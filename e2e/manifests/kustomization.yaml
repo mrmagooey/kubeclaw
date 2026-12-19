@@ -369,7 +369,6 @@ patches:
                 ports:
                   - name: metrics
                     containerPort: 9005
-                    protocol: TCP
                 env:
                   - name: KUBECLAW_BROKER_METRICS_BIND
                     value: "0.0.0.0:9005"

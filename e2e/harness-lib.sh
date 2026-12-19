@@ -10,6 +10,9 @@
 #   * port-forwards are stopped by PID file (e2e/tests/support/mod.rs records each one it starts), never by pattern;
 #   * KUBECLAW_E2E_DRY_RUN=1 prints each destructive action instead of running it.
 #
+# Data plane: KUBECLAW_E2E_DATA_PLANE (rust default or empty, envoy). envoy applies e2e/manifests-envoy (e2e/manifests + the envoy-egress
+#   component) and runs on the single-replica profile only; anything else is refused.
+#
 # Coordinator replicas: KUBECLAW_E2E_COORDINATOR_REPLICAS (1 default, 2 or 3). 2 applies e2e/manifests-replicas (the e2e overlay with
 #   replicas 2 and KUBECLAW_COORDINATOR_MODE=active) instead of e2e/manifests; only e2e/tests/replica_recovery.rs needs it, and
 #   it can also switch a running profile itself (support::replicas::ensure_active_replicas). 3 is the HA profile: it applies

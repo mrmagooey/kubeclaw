@@ -1953,7 +1953,8 @@ fn assert_broker_metrics(rendered: &str) {
         "{dep}"
     );
     assert!(
-        dep.contains("- containerPort: 9005\n          name: metrics\n          protocol: TCP"),
+        dep.contains("- containerPort: 9005\n          name: metrics\n        ")
+            && !dep.contains("- containerPort: 9005\n          name: metrics\n          protocol"),
         "{dep}"
     );
     for p in ["8443", "8444"] {
@@ -5086,4 +5087,75 @@ fn envoy_overlay_differs_from_the_rust_overlay_only_in_the_broker_pod_and_the_tw
             "{kind}/{name} must be equal in both overlays"
         );
     }
+}
+
+// N4 task 4 fix: the component's bare `$patch: delete` of the broker's `http` 8443 port works whatever else touches the port list.
+fn assert_broker_has_no_8443_and_unique_port_names(label: &str, spec: &serde_yaml::Value) {
+    let broker = named(&spec["containers"], "broker");
+    assert!(
+        port_pairs(broker).iter().all(|(_, p)| *p != 8443),
+        "{label}: the broker must not declare 8443: {:?}",
+        port_pairs(broker)
+    );
+    let mut names = Vec::new();
+    for list in ["containers", "initContainers"] {
+        for c in spec[list].as_sequence().expect("list") {
+            names.extend(port_pairs(c).into_iter().map(|(n, _)| n));
+        }
+    }
+    let unique: std::collections::BTreeSet<_> = names.iter().collect();
+    assert_eq!(
+        unique.len(),
+        names.len(),
+        "{label}: duplicate container port names {names:?}"
+    );
+}
+
+#[test]
+fn envoy_component_deletes_the_broker_port_in_every_component_order_with_metrics() {
+    let prod = "resources: [../../deploy/overlays/production]\ncomponents:\n";
+    let envoy = "  - ../../deploy/components/envoy-egress\n";
+    let metrics = "  - ../../deploy/components/metrics\n";
+    for (label, comps) in [
+        ("envoy", envoy.to_string()),
+        ("metrics then envoy", format!("{metrics}{envoy}")),
+        ("envoy then metrics", format!("{envoy}{metrics}")),
+    ] {
+        let docs = yaml_docs(&render_scratch_kustomization(&format!("{prod}{comps}")));
+        let spec = pod_spec(&find_obj(&docs, "Deployment", "broker"));
+        assert_broker_has_no_8443_and_unique_port_names(label, &spec);
+        if comps.contains("metrics") {
+            assert!(
+                port_pairs(named(&spec["containers"], "broker"))
+                    .contains(&("metrics".to_string(), 9005)),
+                "{label}"
+            );
+        }
+    }
+    assert_broker_has_no_8443_and_unique_port_names("e2e overlay", &e2e_envoy_broker());
+}
+
+#[test]
+fn metrics_component_broker_port_carries_no_explicit_protocol_and_nothing_else_changed() {
+    let docs = yaml_docs(&render_scratch_kustomization(
+        "resources: [../../deploy/overlays/production]\ncomponents:\n  - ../../deploy/components/metrics\n",
+    ));
+    let spec = pod_spec(&find_obj(&docs, "Deployment", "broker"));
+    let broker = named(&spec["containers"], "broker");
+    let port: Vec<_> = broker["ports"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter(|p| p["name"].as_str() == Some("metrics"))
+        .collect();
+    assert_eq!(port.len(), 1);
+    assert!(
+        port[0].get("protocol").is_none(),
+        "TCP is the default; the explicit field is what broke the delete"
+    );
+    assert_eq!(port[0]["containerPort"].as_u64(), Some(9005));
+    assert_eq!(
+        env_value(broker, "KUBECLAW_BROKER_METRICS_BIND").unwrap()["value"].as_str(),
+        Some("0.0.0.0:9005")
+    );
 }
