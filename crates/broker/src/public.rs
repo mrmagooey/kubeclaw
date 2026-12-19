@@ -265,6 +265,7 @@ pub(crate) enum PickError {
 
 impl PickError {
     /// The audit `reason=` value.
+    #[cfg(test)]
     pub(crate) fn reason(&self) -> Reason {
         match self {
             PickError::Denied => Reason::DenyList,

@@ -14,22 +14,21 @@
 //! reaches either `Router::call` or this module's `handle` -- that branch
 //! is the whole reason `BrokerService` exists instead of an ordinary axum
 //! route.
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::catalog::{ipv4_is_denied, CatalogEntry, Destination, ServableCatalog};
-use crate::decision::{decide, DecisionCtx, Mode, RequestMeta, Verdict};
+use crate::decision::{decide, Allow, DecisionCtx, Mode, RequestMeta, Route, Verdict};
 use crate::egress_report::{reason_word, Actor, Reason, Who};
 use crate::proxy::{escape_for_audit_line, AppState};
-use crate::public::{connect_candidates, connect_credential, parse_ipv4_literal, pick_connect_dial};
 
 /// T4 fix round 1, item 3: the seam that makes `resolve_and_check`'s DNS
 /// lookup swappable for a test double. `#[async_trait]` (not a plain
@@ -331,8 +330,17 @@ impl ConnectKind {
         }
     }
 
+    /// The kind a decision's `AuditCtx.kind` word names.
+    pub(crate) fn from_word(word: &str) -> Self {
+        if word == "tcp" {
+            ConnectKind::Tcp
+        } else {
+            ConnectKind::Public
+        }
+    }
+
     /// The kind of a chosen (or matched) entry.
-    fn of(entry: &CatalogEntry) -> Self {
+    pub(crate) fn of(entry: &CatalogEntry) -> Self {
         if matches!(entry.destination, Destination::Tcp { .. }) {
             ConnectKind::Tcp
         } else {
@@ -342,7 +350,7 @@ impl ConnectKind {
 
     /// A denial with no chosen entry: `tcp` for a strict IPv4 literal (only a tcp entry could admit it) or when
     /// any candidate is a tcp entry (plan ruling 3), else `public` (item 2's lines, unchanged).
-    fn denial(literal: bool, candidates: &[&CatalogEntry]) -> Self {
+    pub(crate) fn denial(literal: bool, candidates: &[&CatalogEntry]) -> Self {
         if literal || candidates.iter().any(|e| Self::of(e) == ConnectKind::Tcp) {
             ConnectKind::Tcp
         } else {
@@ -612,14 +620,12 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
     let Some((host, port)) = normalize_authority(&authority) else {
         return plain_response(StatusCode::BAD_REQUEST);
     };
-    let Some(entry) = find_tunnel_entry(&state.catalog, &host, port) else {
-        // H5: no Tunnel entry matches, so this is a public CONNECT (the old 404 is gone; H6 explains the 407).
-        return public_connect(state, req, host, port, label).await;
-    };
-    let entry_id = entry.id.clone();
-    label.clone_from(&entry_id);
-
-    // The decision owns the token, address and cap steps (`decision/connect.rs`) and writes every refusal line.
+    // The decision owns the token, address and cap steps for both CONNECT kinds (`decision/connect.rs`) and writes every
+    // refusal line. A tunnel entry's label is known before the verdict; a public or tcp entry's comes with the Allow.
+    let tunnel_id = find_tunnel_entry(&state.catalog, &host, port).map(|e| e.id.clone());
+    if let Some(id) = &tunnel_id {
+        label.clone_from(id);
+    }
     let meta = RequestMeta {
         mode: Mode::Connect,
         method: Method::CONNECT,
@@ -632,6 +638,11 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
         Verdict::Allow(allow) => allow,
         Verdict::Deny(deny) => return deny.into_response(),
     };
+    if allow.route == Route::PublicConnect {
+        label.clone_from(&allow.audit.entry_label);
+        return public_connect(state, req, allow).await;
+    }
+    let entry_id = allow.entry_id.clone();
     let dial_addr = allow.dial[0];
     let who = Actor::who(&allow.actor);
     let upstream = match TcpStream::connect(dial_addr).await {
@@ -705,92 +716,13 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
 /// Responses are `plain_response(status)` as Tunnel's, plus the 407 header. Every denial writes exactly one
 /// `audit_public_connect` line; an allowed open writes one, and its close writes one `audit_public_close`. `kind=` per
 /// T10.
-async fn public_connect(state: Arc<AppState>, req: Request, host: String, port: u16, label: &mut String) -> Response {
-    let hp = format!("{host}:{port}");
-    // T3/T10: a strict IPv4 literal can only be admitted by a tcp entry; every denial of one is kind=tcp.
-    let literal = parse_ipv4_literal(&host);
-    let denied_kind = if literal.is_some() { ConnectKind::Tcp } else { ConnectKind::Public };
-
-    // (a) H3/H6: no credential -> the standard proxy challenge, the same for every authority.
-    let Some(token) = connect_credential(req.headers()) else {
-        audit_public_connect(denied_kind, Who::ANON, "unknown", &hp, "-", "denied", Some(Reason::NoCredential));
-        let mut resp = plain_response(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
-        resp.headers_mut().insert(
-            header::PROXY_AUTHENTICATE,
-            HeaderValue::from_static("Basic realm=\"kubeclaw\""),
-        );
-        return resp;
-    };
-    // (b) H2: `verify` (typ broker), never `verify_tunnel`.
-    let claims = match state.keyring.verify(&token) {
-        Ok(c) => c,
-        Err(e) => {
-            crate::metrics::token_rejected(&e);
-            // Plan ruling S4 (item 2): a tunnel holder naming an authority that matches no Tunnel entry keeps its
-            // old 404 and the old Tunnel-style denial line.
-            if state.keyring.verify_tunnel(&token).is_ok() {
-                audit_tunnel("connect", Who::ANON, "unknown", &hp, "denied", Some(Reason::InvalidToken));
-                return plain_response(StatusCode::NOT_FOUND);
-            }
-            audit_public_connect(denied_kind, Who::ANON, "unknown", &hp, "-", "denied", Some(Reason::InvalidToken));
-            return plain_response(StatusCode::FORBIDDEN);
-        }
-    };
-    let sub = claims.sub.as_str();
-    let who = Who::of(&claims);
-    // (c) T3: a strict IPv4 literal or a DNS name (`normalize_authority` already lowercased and stripped one trailing
-    // dot). Non-strict numeric spellings (`127.1`, `0x7f.1`) are not literals and fail `validate_host`: bad_host,
-    // kind=public.
-    if literal.is_none() && crate::dynamic::validate_host(&host).is_err() {
-        audit_public_connect(ConnectKind::Public, who, "unknown", &hp, "-", "denied", Some(Reason::NotAdmitted));
-        return plain_response(StatusCode::FORBIDDEN);
-    }
-    // (d) T8: Public and Tcp candidates in catalog order.
-    let candidates = connect_candidates(&state.catalog, &claims.creds, &host, port);
-    if candidates.is_empty() {
-        audit_public_connect(denied_kind, who, "unknown", &hp, "-", "denied", Some(Reason::NotAdmitted));
-        return plain_response(StatusCode::FORBIDDEN);
-    }
-    let miss_kind = ConnectKind::denial(literal.is_some(), &candidates);
-    // (e) T4/H8: a literal is the one-element answer (no lookup); a name gets ONE lookup. Each candidate filters
-    // the same set with its own allow list; the first survivor is dialled, pinned.
-    let addrs = match literal {
-        Some(ip) => vec![SocketAddr::new(IpAddr::V4(ip), port)],
-        None => match state.resolver.lookup(&host, port).await {
-            Ok(a) if !a.is_empty() => a,
-            other => {
-                if let Err(e) = other {
-                    eprintln!("kubeclaw-broker: connect lookup for '{host}' failed: {e}");
-                }
-                audit_public_connect(miss_kind, who, "unknown", &hp, "-", "denied", Some(Reason::DnsFailed));
-                return plain_response(StatusCode::FORBIDDEN);
-            }
-        },
-    };
-    let (entry, dial_addr) =
-        match pick_connect_dial(&addrs, &candidates, &state.internal_ranges, state.api_server) {
-            Ok(p) => p,
-            Err(e) => {
-                audit_public_connect(miss_kind, who, "unknown", &hp, "-", "denied", Some(e.reason()));
-                return plain_response(StatusCode::FORBIDDEN);
-            }
-        };
-    let kind = ConnectKind::of(entry);
-    let entry_id = entry.id.clone();
-    label.clone_from(&entry_id);
-    let dest = dial_addr.to_string();
-
-    // (f) H9/T9: RAII permit, held until the pipe closes; every early return below drops it. The same counter for both
-    // kinds.
-    let key = format!("{entry_id}\n{sub}");
-    let Some(permit) = TunnelConcurrency::try_acquire_capped(
-        &state.public_connect_concurrency,
-        &key,
-        MAX_PUBLIC_CONNECTS_PER_PRINCIPAL,
-    ) else {
-        audit_public_connect(kind, who, &entry_id, &hp, &dest, "denied", Some(Reason::CapReached));
-        return plain_response(StatusCode::SERVICE_UNAVAILABLE);
-    };
+async fn public_connect(state: Arc<AppState>, req: Request, mut allow: Box<Allow>) -> Response {
+    // The decision picked the entry and the one pinned address and took the cap slot (H9/T9: RAII permit, held until the
+    // pipe closes; every early return below drops `allow` and with it the permit). The same counter for both kinds.
+    let kind = ConnectKind::from_word(&allow.audit.kind);
+    let who = Actor::who(&allow.actor);
+    let (entry_id, hp, dest) = (allow.entry_id.clone(), allow.authority.clone(), allow.audit.dest.clone());
+    let dial_addr = allow.dial[0];
     // (g) H10: pinned dial, 10 s.
     let upstream = match tokio::time::timeout(PUBLIC_CONNECT_TIMEOUT, TcpStream::connect(dial_addr)).await {
         Ok(Ok(s)) => s,
@@ -801,7 +733,8 @@ async fn public_connect(state: Arc<AppState>, req: Request, host: String, port: 
     };
     // (h) The 200 is the upgrade signal; the token is not re-checked once the pipe is open (T8/H10).
     audit_public_connect(kind, who, &entry_id, &hp, &dest, "allowed", None);
-    let actor = Actor::of(&claims);
+    let permit = allow.cap.take().map(|slot| slot.permit);
+    let actor = allow.actor.take().unwrap_or_default();
     let idle_timeout = state.tunnel_idle_timeout;
     let open = crate::metrics::TunnelGauge::open();
     tokio::spawn(async move {

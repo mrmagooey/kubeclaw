@@ -182,3 +182,36 @@ async fn tunnel(
         }),
     }
 }
+
+/// The public/tcp CONNECT policy (variant 4): ONE answer set (a strict IPv4 literal as a one-element list with no
+/// lookup, a name through one lookup of the static resolver), filtered per candidate with that candidate's own allow
+/// list; the first candidate with a surviving address wins and its first survivor is the one pinned dial address.
+/// `Denied.addr` is always `None` (the audit `dest` of a refusal is `-`).
+pub(crate) async fn check_connect<'a>(
+    ctx: &DecisionCtx<'_>,
+    candidates: &[&'a crate::catalog::CatalogEntry],
+    literal: Option<Ipv4Addr>,
+    host: &str,
+    port: u16,
+) -> Result<(&'a crate::catalog::CatalogEntry, SocketAddr), AddrRefusal> {
+    let addrs = match literal {
+        Some(ip) => vec![SocketAddr::new(IpAddr::V4(ip), port)],
+        None => match ctx.0.resolver.lookup(host, port).await {
+            Ok(a) if !a.is_empty() => a,
+            Ok(_) => return Err(empty_answer()),
+            Err(e) => {
+                eprintln!("kubeclaw-broker: connect lookup for '{host}' failed: {e}");
+                return Err(AddrRefusal::Resolution(e));
+            }
+        },
+    };
+    crate::public::pick_connect_dial(&addrs, candidates, &ctx.0.internal_ranges, ctx.0.api_server)
+        .map_err(|e| AddrRefusal::Denied {
+            not_ipv4: e == crate::public::PickError::NotIpv4,
+            addr: None,
+        })
+}
+
+fn empty_answer() -> AddrRefusal {
+    AddrRefusal::Resolution(io::Error::new(io::ErrorKind::NotFound, "empty answer"))
+}

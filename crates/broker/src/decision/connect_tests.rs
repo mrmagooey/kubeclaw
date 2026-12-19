@@ -328,8 +328,8 @@ async fn tunnel_permit_released_when_verdict_dropped() {
 }
 
 #[tokio::test]
-async fn non_tunnel_authority_is_not_decided_here() {
+async fn non_tunnel_authority_goes_to_the_public_path_and_asks_for_credentials() {
     let r = rig("t-no", "db.t.test", GOOD);
     let d = deny(run(&r, meta("elsewhere.test:5432", None)).await);
-    assert_eq!(d.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(d.status, StatusCode::PROXY_AUTHENTICATION_REQUIRED);
 }
