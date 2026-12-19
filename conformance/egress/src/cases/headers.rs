@@ -32,11 +32,12 @@ pub fn cases() -> Vec<Case> {
         case!(headers_upstream_sees_exact_set),
         case!(headers_client_sent_internal_headers_no_effect),
         case!(headers_public_and_dynamic_strip_set),
+        case!(headers_client_routing_headers_stripped),
+        case!(headers_routing_headers_stripped_on_public_and_dynamic),
         case!(headers_non_authz_routes_not_steerable),
         case!(headers_today_dot_segment_removed),
         case!(headers_today_static_proxy_authorization_forwarded),
         case!(headers_today_dynamic_proxy_authorization_forwarded),
-        case!(headers_today_client_routing_headers_forwarded),
         case!(headers_today_verify_unknown_entry_401),
     ]
 }
@@ -212,15 +213,15 @@ fn headers_client_sent_internal_headers_no_effect(plane: &dyn DataPlane) -> BoxF
             "the request did not reach the entry's upstream"
         );
         assert_eq!(decoy.hits(), 0, "a client header steered the request");
-        // Whether such headers reach the upstream is `headers_today_client_routing_headers_forwarded`.
+        // Whether such headers reach the upstream is `headers_client_routing_headers_stripped`.
     }
     .boxed()
 }
 
-/// SPEC-DELTA pin: client `x-kubeclaw-*` / `x-envoy-*` headers are forwarded verbatim to the upstream.
-fn headers_today_client_routing_headers_forwarded(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+/// R10: client `x-kubeclaw-*` / `x-envoy-*` headers never reach the upstream; `x-request-id` does.
+fn headers_client_routing_headers_stripped(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     async move {
-        let id = entry_id("headers_today_client_routing_headers_forwarded");
+        let id = entry_id("headers_client_routing_headers_stripped");
         let (up, fx, token) = one(&id).await;
         let handle = plane.start(fx).await.expect("plane starts");
         let w = handle.workload;
@@ -239,23 +240,26 @@ fn headers_today_client_routing_headers_forwarded(plane: &dyn DataPlane) -> BoxF
         let r = send(w, req).await.expect("response");
         assert_eq!(r.status, 200, "{}", r.text());
         let seen = &up.seen()[1];
-        // SPEC-DELTA: spec 5.5 assumed every client x-kubeclaw-* and x-envoy-* header is stripped; today the Rust
-        // plane forwards them verbatim (N3 must hold the "no client-sent routing header influences routing" assertion on both planes).
-        for (name, value) in [
-            ("x-kubeclaw-cluster", "other"),
-            ("x-envoy-original-dst-host", "127.0.0.1:1"),
-            ("x-kubeclaw-slot", "x"),
-            ("x-request-id", "abc"),
-            ("x-envoy-foo", "1"),
-            ("x-kubeclaw-anything", "1"),
+        for name in [
+            "x-kubeclaw-cluster",
+            "x-envoy-original-dst-host",
+            "x-kubeclaw-slot",
+            "x-envoy-foo",
+            "x-kubeclaw-anything",
         ] {
             assert_eq!(
                 values(seen, name),
-                vec![value],
+                Vec::<&str>::new(),
                 "{name}: {:?}",
                 seen.headers
             );
         }
+        assert_eq!(
+            values(seen, "x-request-id"),
+            vec!["abc"],
+            "{:?}",
+            seen.headers
+        );
     }
     .boxed()
 }
@@ -348,6 +352,83 @@ fn headers_public_and_dynamic_strip_set(plane: &dyn DataPlane) -> BoxFuture<'_, 
             values(seen, "authorization"),
             vec![format!("Bearer {SECRET}")]
         );
+    }
+    .boxed()
+}
+
+/// R10 on the public path form and `/s/<uuid>`: the same client headers never reach the upstream, a control header does.
+fn headers_routing_headers_stripped_on_public_and_dynamic(
+    plane: &dyn DataPlane,
+) -> BoxFuture<'_, ()> {
+    async move {
+        let pki = Pki::new(&["api.pub.test", "api.acme.test"], &[]);
+        let up = spawn_tls(Reply::Ok, &pki).await;
+        let mut fx = Fixtures::new();
+        fx.ca_pem = Some(pki.ca_pem.clone());
+        let local = std::net::IpAddr::V4(local_ip());
+        for h in ["api.pub.test", "api.acme.test"] {
+            fx.resolver.set(h, &[local]);
+        }
+        let id = format!(
+            "pub-{}",
+            slug("headers_routing_headers_stripped_on_public_and_dynamic")
+        );
+        fx.entries
+            .push(public_entry(&id, &["api.pub.test"], &[up.port()], true));
+        fx.service_policy = Some(dynamic_policy(up.port()));
+        let (owner, svc) = (Uuid::new_v4(), Uuid::new_v4());
+        let desc = descriptor(
+            owner,
+            svc,
+            "api.acme.test",
+            up.port(),
+            ServicePosition::Bearer,
+        );
+        let binding = Some(kubeclaw_broker::HostBinding {
+            host: "api.acme.test".to_string(),
+            port: up.port(),
+        });
+        fx.secrets
+            .put_managed(managed_locator(owner, svc), SECRET, binding);
+        let pub_token = fx.token("job-1", "user:alice", &[&id]);
+        let svc_token = fx.user_token(owner, std::slice::from_ref(&desc), "turn-1");
+        let handle = plane.start(fx).await.expect("plane starts");
+        let w = handle.workload;
+        let public = RawReq::get(&format!("/{id}/api.pub.test:{}/p", up.port())).token(&pub_token);
+        let dynamic = RawReq::get(&format!("/s/{svc}/d")).token(&svc_token);
+        for (i, (route, req)) in [("public", public), ("dynamic", dynamic)]
+            .into_iter()
+            .enumerate()
+        {
+            let req = req
+                .header("x-kubeclaw-cluster", "other")
+                .header("x-envoy-original-dst-host", "127.0.0.1:1")
+                .header("x-kubeclaw-anything", "1")
+                .header("x-envoy-foo", "1")
+                .header("x-keep", "1");
+            let r = send(w, req).await.expect("response");
+            assert_eq!(r.status, 200, "{route}: {}", r.text());
+            let seen = &up.seen()[i];
+            for name in [
+                "x-kubeclaw-cluster",
+                "x-envoy-original-dst-host",
+                "x-kubeclaw-anything",
+                "x-envoy-foo",
+            ] {
+                assert_eq!(
+                    values(seen, name),
+                    Vec::<&str>::new(),
+                    "{route} {name}: {:?}",
+                    seen.headers
+                );
+            }
+            assert_eq!(
+                values(seen, "x-keep"),
+                vec!["1"],
+                "{route}: {:?}",
+                seen.headers
+            );
+        }
     }
     .boxed()
 }

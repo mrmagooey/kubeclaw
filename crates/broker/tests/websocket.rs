@@ -1474,7 +1474,7 @@ async fn ws_echo_upstream_with_hostname_san(
 /// declares as `internal_ranges`-denied (a `/32` of the real address the
 /// dedicated upstream above is bound to) must still upgrade -- spec W1's
 /// "runs the same steps as `proxy_handler`" includes the exemption
-/// `dns_filter::FilteringResolver` already grants that same hostname
+/// the HTTP path's address policy already grants that same hostname
 /// shape on the ordinary HTTP path.
 #[tokio::test]
 async fn a_cluster_local_hostname_resolving_into_a_denied_range_still_upgrades() {

@@ -29,6 +29,9 @@ log sinks are process-global.
 | `Headers` | `cases/headers.rs` | request-target forms, the exact upstream header set, internal-looking client headers, strips |
 | `Observability` | `cases/observe.rs` | audit line formats, egress events, metric deltas, no secret or token in any log, event or audit line |
 
+Client `x-kubeclaw-*`, `x-envoy-*` and `Connection`-nominated request headers are stripped on every route (R10);
+`x-request-id` is forwarded.
+
 Measured constants live in `contract.rs` (`REQUEST_HEAD_LIMIT_BYTES`, the limits and timeouts, checked against the
 broker by a unit test) and `cases/headers.rs` (`EXPECTED_STATIC_UPSTREAM_HEADERS`). `grep -rn SPEC-DELTA` lists every
 place where today's behaviour differs from the spec; each sits in a `_today_` case.
@@ -93,9 +96,7 @@ allow-list line with a reason. The cases:
 - `headers_today_dot_segment_removed`
 - `headers_today_static_proxy_authorization_forwarded`
 - `headers_today_dynamic_proxy_authorization_forwarded`
-- `headers_today_client_routing_headers_forwarded`
 - `headers_today_verify_unknown_entry_401`
-- `errors_today_connection_nominated_header_forwarded`
 
 ## Allow-list
 

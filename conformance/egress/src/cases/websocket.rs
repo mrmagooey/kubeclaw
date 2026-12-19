@@ -33,6 +33,7 @@ pub fn cases() -> Vec<Case> {
         case!(ws_upgrade_echo_and_stamping),
         case!(ws_101_response_headers_allow_list),
         case!(ws_refusals),
+        case!(websocket_routing_headers_stripped),
         case!(ws_destination_policy),
         case!(ws_cap_8_per_entry_and_release),
         case!(ws_idle_and_close_audit),
@@ -150,6 +151,50 @@ fn ws_upgrade_echo_and_stamping(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
         assert!(header_of(s, TOKEN).is_empty(), "{:?}", s.headers);
         assert!(!s.headers.iter().any(|(_, v)| v.contains("workload-own")));
         assert!(!s.headers.iter().any(|(_, v)| v.contains(&token)));
+    }
+    .boxed()
+}
+
+/// R10: the upstream handshake carries none of the client's `x-kubeclaw-*` / `x-envoy-*` headers nor a header its
+/// `Connection` value names; the upgrade still works and a control header passes.
+fn websocket_routing_headers_stripped(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let up = spawn_ws_echo(None).await;
+        let (fx, id) = ws_fixtures("websocket_routing_headers_stripped", &up);
+        let token = fx.token("job-1", "user:alice", &[&id]);
+        let handle = plane.start(fx).await.expect("plane starts");
+        let (resp, stream) = ws_handshake(
+            handle.workload,
+            &format!("/{id}/chat"),
+            &[
+                (TOKEN, &token),
+                ("x-kubeclaw-cluster", "other"),
+                ("x-envoy-original-dst-host", "127.0.0.1:1"),
+                ("x-kubeclaw-anything", "1"),
+                ("x-envoy-foo", "1"),
+                ("x-nominated", "1"),
+                ("x-keep", "1"),
+                ("connection", "x-nominated"),
+            ],
+        )
+        .await
+        .expect("handshake");
+        assert_eq!(resp.status, 101, "{}", resp.text());
+        let mut stream = stream.expect("stream");
+        assert_eq!(ws_echo_roundtrip(&mut stream, "hi").await.unwrap(), "hi");
+        let seen = up.seen();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let s = &seen[0];
+        for name in [
+            "x-kubeclaw-cluster",
+            "x-envoy-original-dst-host",
+            "x-kubeclaw-anything",
+            "x-envoy-foo",
+            "x-nominated",
+        ] {
+            assert!(header_of(s, name).is_empty(), "{name}: {:?}", s.headers);
+        }
+        assert_eq!(header_of(s, "x-keep"), vec!["1"], "{:?}", s.headers);
     }
     .boxed()
 }

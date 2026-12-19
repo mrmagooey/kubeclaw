@@ -41,7 +41,7 @@ pub fn cases() -> Vec<Case> {
         case!(error_request_header_limit_recorded),
         case!(error_secret_unavailable_statuses),
         case!(error_hop_by_hop_not_forwarded_and_bad_method),
-        case!(errors_today_connection_nominated_header_forwarded),
+        case!(errors_connection_nominated_header_stripped),
     ]
 }
 
@@ -402,8 +402,8 @@ fn error_secret_unavailable_statuses(plane: &dyn DataPlane) -> BoxFuture<'_, ()>
 }
 
 /// Hop-by-hop request headers do not reach the upstream and no `Connection` value naming one is forwarded; an ordinary
-/// header does. (Whether a header a `Connection` value names is dropped is
-/// `errors_today_connection_nominated_header_forwarded`.)
+/// header does. (Dropping the header a `Connection` value names is
+/// `errors_connection_nominated_header_stripped`.)
 fn error_hop_by_hop_not_forwarded_and_bad_method(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     async move {
         let id = entry_id("error_hop_by_hop_not_forwarded_and_bad_method");
@@ -439,10 +439,11 @@ fn error_hop_by_hop_not_forwarded_and_bad_method(plane: &dyn DataPlane) -> BoxFu
     .boxed()
 }
 
-/// SPEC-DELTA pin: a header named by the client's `Connection` value is forwarded.
-fn errors_today_connection_nominated_header_forwarded(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+/// R10: a header named by the client's `Connection` value is not forwarded (the harness client writes its own
+/// `Connection: close` first, so every `Connection` value is read).
+fn errors_connection_nominated_header_stripped(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     async move {
-        let id = entry_id("errors_today_connection_nominated_header_forwarded");
+        let id = entry_id("errors_connection_nominated_header_stripped");
         let s = one(&id).await;
         let handle = plane.start(s.fx).await.expect("plane starts");
         let req = RawReq::get(&format!("/{id}/x"))
@@ -455,9 +456,7 @@ fn errors_today_connection_nominated_header_forwarded(plane: &dyn DataPlane) -> 
         let seen = &s.up.seen()[0];
         let has = |n: &str| seen.headers.iter().any(|(k, _)| k == n);
         assert!(has("x-keep"), "control header lost: {:?}", seen.headers);
-        // SPEC-DELTA: spec assumed `x-drop-me` (named by `Connection`) is not forwarded; today it is forwarded (the broker strips the fixed
-        // hop-by-hop set, not the headers a `Connection` value names).
-        assert!(has("x-drop-me"), "{:?}", seen.headers);
+        assert!(!has("x-drop-me"), "{:?}", seen.headers);
     }
     .boxed()
 }

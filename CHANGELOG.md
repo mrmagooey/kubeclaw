@@ -10,6 +10,10 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 
 - None.
 
+### Changed
+
+- Operator change (broker): the broker now removes every request header the workload sends whose name starts with `x-kubeclaw-` or `x-envoy-` (the capability token header is consumed as before), and every header named in any `Connection` header value, before forwarding to the upstream, on every route (path, public, `/s/`, WebSocket). Previously such headers were forwarded verbatim, and only the first `Connection` value was read. A workload that relied on an upstream seeing its own `x-kubeclaw-*` or `x-envoy-*` header must send it under another name. `x-request-id` is still forwarded.
+
 ## [0.1.0] - unreleased
 
 Not tagged yet: no `v0.1.0` tag exists (see `docs/channel-adapter-guide.md` section 17). This section is the prepared first release

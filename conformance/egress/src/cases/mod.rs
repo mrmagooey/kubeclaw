@@ -36,9 +36,7 @@ pub const TODAY_CASES: &[&str] = &[
     "headers_today_dot_segment_removed",
     "headers_today_static_proxy_authorization_forwarded",
     "headers_today_dynamic_proxy_authorization_forwarded",
-    "headers_today_client_routing_headers_forwarded",
     "headers_today_verify_unknown_entry_401",
-    "errors_today_connection_nominated_header_forwarded",
 ];
 
 /// The source of every case module, for the `SPEC-DELTA` check.
