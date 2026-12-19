@@ -4827,6 +4827,26 @@ fn envoy_image_pin_is_one_value_everywhere() {
         std::fs::read_to_string(root.join("deploy/components/envoy-egress/kustomization.yaml"))
             .unwrap();
     assert!(kust.contains(&format!("newName: {name}")) && kust.contains(&format!("newTag: {tag}")));
+    // The chart's default Envoy image (broker.envoy.image) is the same pin.
+    let values: serde_yaml::Value = serde_yaml::from_str(
+        &std::fs::read_to_string(root.join("charts/kubeclaw/values.yaml")).unwrap(),
+    )
+    .expect("chart values.yaml");
+    let image = &values["broker"]["envoy"]["image"];
+    assert_eq!(image["repository"].as_str(), Some(name), "chart repository");
+    assert_eq!(image["tag"].as_str(), Some(tag), "chart tag");
+}
+
+#[test]
+fn envoy_chart_config_copy_equals_the_production_file() {
+    let root = repo_root();
+    let prod = std::fs::read(root.join("crates/broker/envoy/envoy.yaml")).unwrap();
+    let chart = std::fs::read(root.join("charts/kubeclaw/files/envoy.yaml"))
+        .expect("charts/kubeclaw/files/envoy.yaml");
+    assert!(
+        prod == chart,
+        "charts/kubeclaw/files/envoy.yaml drifted from crates/broker/envoy/envoy.yaml"
+    );
 }
 
 #[test]

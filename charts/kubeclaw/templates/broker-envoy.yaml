@@ -1,0 +1,46 @@
+{{- /*
+  Hand-written (the generator neither writes nor compares it). The two whole objects of broker.dataPlane=envoy
+  (docs/specs/2026-12-19-v2-envoy-egress.md 5.8 to 5.12); the pieces inside the broker Deployment are generator rows 21 to 25, and
+  tests/chart_test.sh compares this render with `kubectl kustomize` of deploy/overlays/production plus deploy/components/envoy-egress.
+  files/envoy.yaml is byte-equal to crates/broker/envoy/envoy.yaml (a test pins that). The ConfigMap name carries no hash, so a config
+  change does not roll the pod by itself: `kubectl rollout restart deployment/broker`.
+*/ -}}
+{{- if not (has .Values.broker.dataPlane (list "rust" "envoy")) }}
+{{- fail "broker.dataPlane must be rust or envoy" }}
+{{- end }}
+{{- if eq .Values.broker.dataPlane "envoy" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: envoy-config
+  namespace: {{ .Release.Namespace | quote }}
+data:
+  envoy.yaml: |
+{{ .Files.Get "files/envoy.yaml" | trimSuffix "\n" | indent 4 }}
+{{- if .Values.broker.envoy.statsIngress }}
+---
+# Additive to broker-ingress: opens 9006 only, for the metrics scraper peer (namespace AND pod labelled kubeclaw.io/metrics-scraper).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: envoy-stats-ingress
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  podSelector:
+    matchLabels:
+      app: broker
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubeclaw.io/metrics-scraper: "true"
+      podSelector:
+        matchLabels:
+          kubeclaw.io/metrics-scraper: "true"
+    ports:
+    - protocol: TCP
+      port: 9006
+{{- end }}
+{{- end }}

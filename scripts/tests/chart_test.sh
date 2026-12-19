@@ -69,6 +69,11 @@ cat >"$T/rows.want" <<'ROWS'
 18 ha-pod-spec
 19 ha-peer-ingress
 20 ha-peer-egress
+21 envoy-broker-pod
+22 envoy-broker-env
+23 envoy-broker-probes-ports
+24 envoy-broker-containers
+25 envoy-broker-volumes
 ROWS
 find scripts/chart -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
 diff -u "$T/rows.want" "$T/rows" >/dev/null; check "the substitution table is in the pinned execution order" $?
@@ -84,7 +89,7 @@ cp -r charts/kubeclaw "$T/mut2"; echo 'kind: X' >"$T/mut2/templates/extra.yaml"
 cp -r charts/kubeclaw "$T/mut3"; echo '# hand' >>"$T/mut3/templates/bootstrap-job.yaml"
 "${GEN[@]}" --check --chart-dir "$T/mut3" >/dev/null 2>&1; check "bootstrap-job.yaml is hand-written and ignored by --check" $?
 "${GEN[@]}" --out "$T/regen" >/dev/null 2>&1
-diff -r -x bootstrap-job.yaml -x broker-egress-extra.yaml -x coordinator-pdb.yaml -x _helpers.tpl -x NOTES.txt "$T/regen" charts/kubeclaw/templates >/dev/null; check "--out writes exactly the committed generated files" $?
+diff -r -x bootstrap-job.yaml -x broker-egress-extra.yaml -x broker-envoy.yaml -x coordinator-pdb.yaml -x _helpers.tpl -x NOTES.txt "$T/regen" charts/kubeclaw/templates >/dev/null; check "--out writes exactly the committed generated files" $?
 
 # ---- the committed templates ----
 grep -rn '10\.96\.\|10\.244\.\|REGISTRY/\|CHANGEME' charts/kubeclaw/templates >/dev/null; [ "$?" = 1 ]; check "no Service-CIDR, Pod-CIDR, REGISTRY or CHANGEME literal in the templates" $?
@@ -96,6 +101,8 @@ allowed = re.compile(
     r"|with \.Values\.coordinator\.extraEnv|range \.|\.(?:name|value) \| quote"
     r"|if has \.name \(list (?:\"[A-Z0-9_]+\" ?)+\)|fail \(printf \"coordinator\.extraEnv: %s is already set by the chart(?:: use coordinator\.ha)?\" \.name\)"
     r"|\. \| quote"
+    r"|if eq \.Values\.broker\.dataPlane \"envoy\"|toYaml \.Values\.broker\.envoy\.resources \| nindent 10"
+    r"|\.Values\.broker\.envoy\.image\.(?:repository|tag)"
     r"|if \.Values\.coordinator\.ha\.enabled|include \"kubeclaw\.coordinator\.(?:drain|replicas)\" \.(?: \| quote)?"
     r"|add \(include \"kubeclaw\.coordinator\.drain\" \. \| int\) 45"
     r"|\.Release\.Namespace(?: \| quote)?"
@@ -104,7 +111,7 @@ allowed = re.compile(
 )
 bad = []
 for f in sorted(glob.glob("charts/kubeclaw/templates/*.yaml")):
-    if f.endswith(("bootstrap-job.yaml", "broker-egress-extra.yaml", "coordinator-pdb.yaml")):
+    if f.endswith(("bootstrap-job.yaml", "broker-egress-extra.yaml", "broker-envoy.yaml", "coordinator-pdb.yaml")):
         continue
     for m in re.finditer(r"\{\{.*?\}\}", open(f).read()):
         if not allowed.match(m.group(0)):
@@ -113,7 +120,7 @@ print("\n".join(bad))
 PY
 ! grep -q . "$T/actions"; check "the generated templates hold only the table's actions" $?
 grep -q . "$T/actions" && sed 's/^/       /' "$T/actions"
-n="$(grep -h '^kind: ' $(ls charts/kubeclaw/templates/*.yaml | grep -v 'bootstrap-job\|broker-egress-extra\|coordinator-pdb') | wc -l)"
+n="$(grep -h '^kind: ' $(ls charts/kubeclaw/templates/*.yaml | grep -v 'bootstrap-job\|broker-egress-extra\|broker-envoy\|coordinator-pdb') | wc -l)"
 [ "$n" = 40 ]; check "40 generated objects (the render's 41 minus the Namespace): $n" $?
 grep -q '^kind: Namespace' charts/kubeclaw/templates/*.yaml; [ "$?" = 1 ]; check "no Namespace object in the chart" $?
 head -1 charts/kubeclaw/templates/deployments.yaml | grep -q 'DO NOT EDIT'; check "generated files carry the DO NOT EDIT header" $?
@@ -184,6 +191,22 @@ else
   fails extraenv-reserved 'KUBECLAW_NAMESPACE is already set by the chart' --set coordinator.extraEnv[0].name=KUBECLAW_NAMESPACE --set coordinator.extraEnv[0].value=x
   fails extraenv-model 'KUBECLAW_MODEL is already set by the chart' --set coordinator.extraEnv[0].name=KUBECLAW_MODEL --set coordinator.extraEnv[0].value=x
   fails extraenv-generated 'KUBECLAW_GRPC_BIND is already set by the chart' --set coordinator.extraEnv[0].name=KUBECLAW_GRPC_BIND --set coordinator.extraEnv[0].value=x
+  render rustexplicit --set broker.dataPlane=rust; check "helm template (broker.dataPlane=rust)" $?
+  render envoy --set broker.dataPlane=envoy; check "helm template (broker.dataPlane=envoy)" $?
+  render envoystats --set broker.dataPlane=envoy --set broker.envoy.statsIngress=true; check "helm template (envoy, statsIngress)" $?
+  render envoyimg --set broker.dataPlane=envoy --set broker.envoy.image.tag=x --set broker.envoy.image.repository=r.example/envoy; check "helm template (envoy image overrides)" $?
+  render envoyres --set broker.dataPlane=envoy --set broker.envoy.resources.limits.memory=2Gi --set broker.envoy.resources.requests.memory=2Gi; check "helm template (envoy resources)" $?
+  render envoyoff --set broker.dataPlane=rust --set broker.envoy.statsIngress=true --set broker.envoy.image.tag=x; check "helm template (rust, envoy values ignored)" $?
+  fails dataplane-bogus 'broker.dataPlane must be rust or envoy' --set broker.dataPlane=bogus
+  fails dataplane-empty 'broker.dataPlane must be rust or envoy' --set broker.dataPlane=
+  # the reference for the parity check: kustomize production + the envoy-egress component, rendered from a scratch overlay (the
+  # recipe of e2e/tests/install_render.rs envoy_overlay_render: the overlay's own files, `../../` rewritten, one `components:` entry)
+  EOV="target/envoy-chart-parity-$$"; mkdir -p "$EOV"
+  for f in deploy/overlays/production/*; do [ "$(basename "$f")" = kustomization.yaml ] || cp "$f" "$EOV/"; done
+  { sed 's#- \.\./\.\./#- ../../deploy/#' deploy/overlays/production/kustomization.yaml; printf 'components:\n  - ../../deploy/components/envoy-egress\n'; } >"$EOV/kustomization.yaml"
+  kubectl kustomize "$EOV" >"$R/kustomize-envoy.yaml"; check "kubectl kustomize production + the envoy-egress component" $?
+  rm -rf "$EOV"
+  cmp -s charts/kubeclaw/files/envoy.yaml crates/broker/envoy/envoy.yaml; check "the chart file files/envoy.yaml is byte-equal to crates/broker/envoy/envoy.yaml" $?
   render ha --set coordinator.ha.enabled=true; check "helm template (coordinator.ha.enabled)" $?
   render ha30 --set coordinator.ha.enabled=true --set coordinator.ha.drainSeconds=30; check "helm template (ha, drainSeconds 30)" $?
   render haoff --set coordinator.ha.enabled=false --set coordinator.ha.replicas=1 --set coordinator.ha.drainSeconds=999; check "helm template (ha off, ha values ignored)" $?
@@ -225,7 +248,7 @@ def check(d, cond, extra=""):
 def load(name):
     out = {}
     for o in yaml.safe_load_all(open(f"{R}/{name}.yaml")):
-        if not o or o.get("kind") == "Namespace" and name == "kustomize":
+        if not o or o.get("kind") == "Namespace" and name.startswith("kustomize"):
             continue
         md = o["metadata"]
         out[f'{o["kind"]}/{md.get("namespace", "")}/{md["name"]}'] = o
@@ -262,6 +285,48 @@ check("40 objects in the default render", len(d) == 40, str(len(d)))
 check("no hook in the default render", not any(k.startswith("Job/") for k in d))
 check("the default render has no storageClassName", "storageClassName" not in d["PersistentVolumeClaim/kubeclaw/postgres-data"]["spec"])
 check("the default render has no KUBECLAW_MODEL", "KUBECLAW_MODEL" not in json.dumps(d))
+
+# broker.dataPlane
+check("default render with broker.dataPlane=rust set explicitly equals the default render", load("rustexplicit") == d)
+check("rust render ignores the broker.envoy values", load("envoyoff") == d)
+ke = json.loads(json.dumps(load("kustomize-envoy")).replace("REGISTRY/", "ghcr.io/mrmagooey/").replace(":CHANGEME", ":0.1.0"))
+ke_nostats = {k: v for k, v in ke.items() if not k.endswith("/envoy-stats-ingress")}
+ev, evs = load("envoy"), load("envoystats")
+check("envoy render: 41 objects (40 + the ConfigMap envoy-config)", len(ev) == 41 and "ConfigMap/kubeclaw/envoy-config" in ev, str(len(ev)))
+check("envoystats render: 42 objects (+ NetworkPolicy envoy-stats-ingress)", len(evs) == 42 and "NetworkPolicy/kubeclaw/envoy-stats-ingress" in evs, str(len(evs)))
+check("envoy render has no envoy-stats-ingress policy", "NetworkPolicy/kubeclaw/envoy-stats-ingress" not in ev)
+check("envoy render has the same object keys as kustomize production + the component (without the stats policy)", set(ev) == set(ke_nostats),
+      f"only kustomize: {sorted(set(ke_nostats) - set(ev))}; only chart: {sorted(set(ev) - set(ke_nostats))}")
+mism = [k for k in ke_nostats if k in ev and ke_nostats[k] != ev[k]]
+check("envoy render: every object equals kustomize production + the envoy-egress component", not mism,
+      "\n".join(f"{k}: {leafdiff({k: ke_nostats[k]}, {k: ev[k]})[:4]}" for k in mism))
+check("envoystats render equals kustomize production + the envoy-egress component, policy included", evs == ke,
+      str([k for k in ke if evs.get(k) != ke[k]]))
+check("envoy render differs from the default in the broker Deployment and the ConfigMap only",
+      {k for k in ev if ev.get(k) != d.get(k)} == {"Deployment/kubeclaw/broker", "ConfigMap/kubeclaw/envoy-config"})
+for label, r in (("envoy", ev), ("envoystats", evs)):
+    ps = r["Deployment/kubeclaw/broker"]["spec"]["template"]["spec"]
+    ports = [(c["name"], p["name"], p["containerPort"]) for c in ps["containers"] + ps.get("initContainers", []) for p in c.get("ports", [])]
+    names = [n for _, n, _ in ports]
+    check(f"{label} render: container port names are unique across containers and initContainers", len(names) == len(set(names)) and "http" in names, str(ports))
+    bp = [p for c, n, p in ports if c == "broker"]
+    check(f"{label} render: the broker container has no 8443 port", 8443 not in bp and 9008 in bp, str(ports))
+    broker = [c for c in ps["containers"] if c["name"] == "broker"][0]
+    check(f"{label} render: the broker probes use 9008", broker["readinessProbe"]["httpGet"]["port"] == 9008 and broker["livenessProbe"]["httpGet"]["port"] == 9008)
+    roots = [c for c in ps["initContainers"] if c["name"] == "envoy-roots"][0]
+    check(f"{label} render: the envoy-roots initContainer image equals the broker container image", roots["image"] == broker["image"], f"{roots['image']} {broker['image']}")
+    check(f"{label} render: the container order is broker, envoy (default-container keeps logs on the broker)",
+          [c["name"] for c in ps["containers"]] == ["broker", "envoy"]
+          and r["Deployment/kubeclaw/broker"]["spec"]["template"]["metadata"]["annotations"] == {"kubectl.kubernetes.io/default-container": "broker"})
+ep = [c for c in evs["Deployment/kubeclaw/broker"]["spec"]["template"]["spec"]["containers"] if c["name"] == "envoy"][0]
+check("the default envoy image is envoyproxy/envoy:distroless-v1.40.2 and memory is 1536Mi", ep["image"] == "envoyproxy/envoy:distroless-v1.40.2"
+      and ep["resources"] == {"requests": {"memory": "1536Mi"}, "limits": {"memory": "1536Mi"}}, str(ep))
+eo = [c for c in load("envoyimg")["Deployment/kubeclaw/broker"]["spec"]["template"]["spec"]["containers"] if c["name"] == "envoy"][0]
+check("broker.envoy.image overrides land on the envoy container", eo["image"] == "r.example/envoy:x", eo["image"])
+er = [c for c in load("envoyres")["Deployment/kubeclaw/broker"]["spec"]["template"]["spec"]["containers"] if c["name"] == "envoy"][0]
+check("broker.envoy.resources overrides land on the envoy container", er["resources"]["limits"] == {"memory": "2Gi"} and er["resources"]["requests"] == {"memory": "2Gi"}, str(er["resources"]))
+check("the chart's envoy-config data equals crates/broker/envoy/envoy.yaml byte for byte",
+      ev["ConfigMap/kubeclaw/envoy-config"]["data"] == {"envoy.yaml": open("crates/broker/envoy/envoy.yaml").read()})
 
 # coordinator.ha
 def cdep(o): return o["Deployment/kubeclaw/coordinator"]
