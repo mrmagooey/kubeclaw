@@ -10,8 +10,8 @@ use ipnet::Ipv4Net;
 use kubeclaw_broker::connect::{Resolver, DEFAULT_IDLE_TIMEOUT};
 use kubeclaw_broker::{
     CatalogEntry, CredentialId, CredentialPosition, Destination, HostBinding, KeyRing,
-    PublicPolicy, SecretError, SecretLocator, SecretRef, SecretStore, ServicePolicy, StoredSecret,
-    SvcDescriptor, TcpPolicy, UpstreamScheme,
+    PublicPolicy, SecretError, SecretLocator, SecretOwner, SecretRef, SecretStore, ServicePolicy,
+    ServicePosition, StoredSecret, SvcDescriptor, SvcSecret, TcpPolicy, UpstreamScheme,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -282,6 +282,55 @@ pub fn public_entry(id: &str, hosts: &[&str], ports: &[u16], open_local: bool) -
     );
     e.scheme = UpstreamScheme::Https;
     e
+}
+
+/// The operator's dynamic-service boundary: `*.acme.test` on `port`, opened to this host's address (`<local>/32`, only
+/// when that address is private or shared space, as `public_entry` does).
+pub fn dynamic_policy(port: u16) -> ServicePolicy {
+    let local_is_private = kubeclaw_broker::dynamic::private_shared_space()
+        .iter()
+        .any(|n| n.contains(&local_ip()));
+    let allow = if local_is_private {
+        vec![format!("{}/32", local_ip()).parse().unwrap()]
+    } else {
+        vec![]
+    };
+    ServicePolicy {
+        host_patterns: vec!["*.acme.test".to_string()],
+        ports: vec![port],
+        max_services_per_user: 20,
+        allow_private_cidrs: allow,
+    }
+}
+
+/// A user-owned service descriptor whose secret is the managed one keyed by its own id.
+pub fn descriptor(
+    owner: Uuid,
+    svc: Uuid,
+    host: &str,
+    port: u16,
+    position: ServicePosition,
+) -> SvcDescriptor {
+    SvcDescriptor {
+        id: svc,
+        owner: Some(owner),
+        host: host.to_string(),
+        port,
+        path_prefix: String::new(),
+        position,
+        secret: SvcSecret::Managed {
+            key: svc.to_string(),
+        },
+        template: false,
+    }
+}
+
+/// Where the broker looks up the managed secret of a user's service.
+pub fn managed_locator(owner: Uuid, svc: Uuid) -> SecretLocator {
+    SecretLocator::Managed {
+        owner: SecretOwner::User(owner),
+        key: svc.to_string(),
+    }
 }
 
 pub fn tcp_entry(id: &str, hosts: &[&str], cidrs: &[&str], ports: &[u16]) -> CatalogEntry {

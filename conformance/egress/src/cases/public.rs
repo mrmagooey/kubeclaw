@@ -7,7 +7,7 @@ use futures_util::FutureExt;
 
 use crate::client::{send, RawReq};
 use crate::fixtures::{local_ip, public_entry, slug, Fixtures, Pki};
-use crate::plane::{wait_events, DataPlane};
+use crate::plane::{wait_event_matching, wait_events, DataPlane};
 use crate::runner::{Area, Case, Scope};
 use crate::upstream::{spawn_http, spawn_tls, Reply, Upstream};
 
@@ -135,13 +135,16 @@ fn public_host_port_malformed_not_admitted_403(plane: &dyn DataPlane) -> BoxFutu
             assert_eq!(resp.text(), DENIED, "{target}");
         }
         assert_eq!(s.up.hits(), 1, "a refused destination was dialled");
-        let events = wait_events(handle.obs.as_ref(), &s.id, 2).await;
         for dest in ["other.pub.test", "api.pub.test:1"] {
-            let hit = events
-                .iter()
-                .find(|e| e.dest.starts_with(dest))
-                .unwrap_or_else(|| panic!("no event for {dest}: {events:?}"));
-            assert_eq!(hit.reason, "not_admitted", "{events:?}");
+            let hit = wait_event_matching(handle.obs.as_ref(), &s.id, |e| {
+                e.dest.starts_with(dest) && e.reason == "not_admitted"
+            })
+            .await;
+            assert!(
+                hit.is_some(),
+                "no not_admitted event for {dest}: {:?}",
+                handle.obs.events(&s.id)
+            );
         }
     }
     .boxed()

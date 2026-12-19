@@ -100,3 +100,13 @@ pub async fn wait_audit(obs: &dyn Observe, entry: &str, needle: &str) -> Option<
     })
     .await
 }
+
+/// Polls until an event of `entry` satisfies `pred`; returns it. The reporter may deliver in several batches, so a case
+/// waits for the event it means, never for a count.
+pub async fn wait_event_matching(
+    obs: &dyn Observe,
+    entry: &str,
+    pred: impl Fn(&EgressEvent) -> bool,
+) -> Option<EgressEvent> {
+    poll(|| obs.events(entry).into_iter().find(|e| pred(e))).await
+}

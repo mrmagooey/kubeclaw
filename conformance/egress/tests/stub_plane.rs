@@ -15,3 +15,11 @@ async fn stub_fails_every_public_case() {
     assert!(r.passed.is_empty(), "{:?}", r.passed);
     assert!(!r.failed.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stub_fails_every_dynamic_case() {
+    let _serial = serial().await;
+    let r = run_area(&AcceptAllPlane, Area::Dynamic).await;
+    assert!(r.passed.is_empty(), "{:?}", r.passed);
+    assert!(!r.failed.is_empty());
+}
