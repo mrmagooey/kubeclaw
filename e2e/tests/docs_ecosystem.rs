@@ -347,7 +347,7 @@ fn the_changelog_leads_with_consumers_and_keeps_an_operator_section() {
     }
     let stub = &log[unreleased..release];
     assert!(
-        stub.lines().count() < 10,
+        stub.lines().count() < 14, // short: one Changed entry may sit here until the next release (N3 task 12 rewrites it)
         "[Unreleased] must stay a short stub until the next change"
     );
     assert_mentions(
