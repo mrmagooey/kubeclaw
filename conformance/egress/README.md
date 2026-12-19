@@ -123,7 +123,7 @@ needs review. The list for `envoy` as it stands:
 
 | Case | Why Envoy differs |
 |---|---|
-| `path_body_form_stamped`, `path_basic_stamped`, `path_json_body_stamped`, `dynamic_positions_stamped` | body credential positions: ext_authz never sees the body, so the request is refused 403 `unsupported_position` (spec 6.3, D4; pre-approved) |
+| `path_body_form_stamped`, `path_basic_stamped`, `path_json_body_stamped`, `dynamic_body_positions_stamped` | body credential positions: ext_authz never sees the body, so the request is refused 403 `unsupported_position` (spec 6.3, D4; pre-approved); the refusal itself (control, 403 body, audit line, event, untouched upstream) is pinned on the real Envoy by the Envoy-only `envoy_unsupported_positions_are_refused_untouched`. The dynamic header, basic and query positions run on both planes in `dynamic_positions_stamped` |
 | `error_request_header_limit_recorded` | `max_request_headers_kb: 496` measures 507 828 bytes on Envoy against hyper's 507 904 (pre-approved ruling: fail closed) |
 | `path_upstream_101_with_bare_websocket_upgrade_becomes_502` | a non-handshake `Upgrade: websocket` cannot be refused before ext_authz; its upstream 101 is answered 502 only when the upstream stream ends (NEW-DIVERGENCE) |
 | `errors_codec_laxity_differences` | Envoy's codec reads missing/odd `Host`, `content-length` with `chunked`, `HTTP/2.0` (served as 1.0), double spaces, broken chunks and asterisk-form differently from hyper; pinned by `envoy_codec_answers_are_pinned` (NEW-DIVERGENCE) |
@@ -132,4 +132,4 @@ needs review. The list for `envoy` as it stands:
 
 Known limit: an upstream 101 to a request that is not a WebSocket handshake is answered 502 on both planes, but on Envoy the 502 arrives when the upstream stream ends (Lua cannot answer from the response flow), so an upstream that answers 101 and keeps the socket open delays it up to the 300 s HCM stream idle timeout (Rust: at once). A request with an `Upgrade` Envoy has no type for (`foo`) is refused 403 by Envoy itself (no dial) and mapped to the same 502 body. A bare `Upgrade: websocket` (no key or version) must be let through to ext_authz, so its upstream 101 is the delayed case above (allow-listed: `path_upstream_101_with_bare_websocket_upgrade_becomes_502`).
 
-The multi-address fallback, 503 `overloaded` and cap-restart cases of Task 11 are the other pre-approved lines.
+The multi-address fallback has no line and no case: Envoy dials the single address the decision picked (ORIGINAL_DST), so a name with several A records whose first address is dead works on the Rust plane and answers 502 on Envoy. Spec section 6.3 records it as a documented divergence (allow-list entry 2) and the N1 suite has no case for it. The 503 `overloaded` and the cap-restart cases are Envoy-only cases (`Scope::Only`) and need no allow-list line.

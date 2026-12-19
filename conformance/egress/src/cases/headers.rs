@@ -39,6 +39,7 @@ pub fn cases() -> Vec<Case> {
         case!(headers_today_static_proxy_authorization_forwarded),
         case!(headers_today_dynamic_proxy_authorization_forwarded),
         case!(headers_today_verify_unknown_entry_401),
+        case!(headers_verify_lookalike_paths_are_ordinary_requests),
     ]
 }
 
@@ -490,6 +491,38 @@ fn headers_non_authz_routes_not_steerable(plane: &dyn DataPlane) -> BoxFuture<'_
         );
         // The refusal itself is `headers_today_verify_unknown_entry_401`.
         assert!(r.status >= 400, "{}", r.text());
+    }
+    .boxed()
+}
+
+/// Only `/verify/<one segment>` is the verify route. `/verify/`, `/verify/a/` and `/verify/a/b` are ordinary requests
+/// (the proxy handler: an entry named `verify`), so each is answered exactly as the same shape under another name is.
+fn headers_verify_lookalike_paths_are_ordinary_requests(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let (_up, fx, _token) = one(&entry_id("headers_verify_lookalike_paths_are_ordinary_requests")).await;
+        let handle = plane.start(fx).await.expect("plane starts");
+        let w = handle.workload;
+        let control = send(w, verify_unknown()).await.expect("response");
+        assert_eq!(control.status, 401, "positive control: the verify route itself");
+        for tail in ["/", "/a/", "/a/b"] {
+            for method in ["GET", "POST"] {
+                let ask = |head: &str| {
+                    RawReq::get(&format!("{head}{tail}"))
+                        .method(method)
+                        .header("content-type", "application/json")
+                        .body("{}")
+                };
+                let lookalike = send(w, ask("/verify")).await.expect("response");
+                let ordinary = send(w, ask("/vrfy")).await.expect("response");
+                assert_eq!(
+                    (lookalike.status, lookalike.body.clone()),
+                    (ordinary.status, ordinary.body.clone()),
+                    "{method} /verify{tail} is answered unlike /vrfy{tail}: {} / {}",
+                    lookalike.text(),
+                    ordinary.text()
+                );
+            }
+        }
     }
     .boxed()
 }

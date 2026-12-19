@@ -6,13 +6,13 @@ use std::net::SocketAddr;
 
 use futures_util::future::BoxFuture;
 use futures_util::FutureExt;
-use kubeclaw_broker::{CredentialPosition, Destination};
+use kubeclaw_broker::{CredentialPosition, Destination, ServicePosition};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::client::{connect_via, send, send_raw, RawReq};
 use crate::contract::DEST_NOT_ALLOWED;
 use crate::fixtures::{host_entry, local_ip, slug, tunnel_entry, Fixtures, Pki};
-use crate::plane::{wait_events, DataPlane, Observe, WAIT};
+use crate::plane::{wait_audit, wait_event_matching, wait_events, DataPlane, Observe, WAIT};
 use crate::runner::{Area, Case, Scope};
 use crate::upstream::{spawn_http, spawn_tcp_echo, spawn_tls, Reply};
 
@@ -36,6 +36,7 @@ pub fn cases() -> Vec<Case> {
         case!(envoy_no_stamped_credential_in_logs_or_access_log_wire),
         case!(envoy_query_stamped_value_absent_from_access_log_wire),
         case!(envoy_codec_answers_are_pinned),
+        case!(envoy_unsupported_positions_are_refused_untouched),
     ]
 }
 
@@ -521,4 +522,103 @@ fn envoy_codec_answers_are_pinned(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
         run_probes(plane, PINNED).await;
     }
     .boxed()
+}
+
+/// The refusal of a credential position Envoy cannot stamp (D4, spec 5.4), through the real Envoy: a header-position
+/// entry is served (control), and each of the `body`, `basic` and `json_body` static positions and the dynamic `body`
+/// and `json_body` positions is answered 403 `unsupported_position` with its audit line and event, and the upstream is
+/// never touched (so a request carrying the caller's own `token=` or `api_key` value goes nowhere).
+fn envoy_unsupported_positions_are_refused_untouched(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        use super::dynamic::{position_request, setup_many};
+        const FORM: (&str, &str) = ("content-type", "application/x-www-form-urlencoded");
+        const REFUSED: &str = "credential position not supported by this data plane";
+        let name = "envoy_unsupported_positions_are_refused_untouched";
+        let mut fx = Fixtures::new();
+        fx.secrets.put_file("up-secret", "token", "s3cret-pos");
+        // One upstream and entry per static position; the header entry is the control.
+        let mut statics = Vec::new();
+        for (word, position, body) in [
+            ("header", CredentialPosition::Header, ""),
+            (
+                "body",
+                CredentialPosition::Body {
+                    field: "token".to_string(),
+                },
+                "token=evil&a=1",
+            ),
+            (
+                "basic",
+                CredentialPosition::Basic {
+                    username_field: "user".to_string(),
+                },
+                "user=alice",
+            ),
+            (
+                "json",
+                CredentialPosition::JsonBody {
+                    field: "api_key".to_string(),
+                },
+                "{\"api_key\":\"evil\"}",
+            ),
+        ] {
+            let up = spawn_http(Reply::Ok).await;
+            let id = format!("up-{}-{word}", slug(name));
+            fx.entries
+                .push(host_entry(&id, &up, Some("up-secret"), position));
+            statics.push((word, id, up, body));
+        }
+        let ids: Vec<&str> = statics.iter().map(|(_, id, _, _)| id.as_str()).collect();
+        let token = fx.token("job-1", "user:alice", &ids);
+        // The dynamic services, one per refused position, on one upstream and under one token.
+        let (dyn_up, dyn_token, services) = setup_many(&mut fx, &[
+            ServicePosition::Body {
+                field: "token".to_string(),
+            },
+            ServicePosition::JsonBody {
+                field: "api_key".to_string(),
+            },
+        ])
+        .await;
+        let handle = plane.start(fx).await.expect("plane starts");
+        let (w, obs) = (handle.workload, handle.obs.clone());
+
+        for (word, id, up, body) in &statics {
+            let mut req = RawReq::get(&format!("/{id}/submit")).token(&token);
+            if !body.is_empty() {
+                let ctype = if *word == "json" {
+                    ("content-type", "application/json")
+                } else {
+                    FORM
+                };
+                req = req.method("POST").header(ctype.0, ctype.1).body(*body);
+            }
+            let r = send(w, req).await.expect("response");
+            if *word == "header" {
+                assert_eq!((r.status, r.text().as_str()), (200, "up-ok"), "control");
+                assert_eq!(up.hits(), 1, "control reached its upstream");
+                continue;
+            }
+            assert_eq!((r.status, r.text().as_str()), (403, REFUSED), "{word}");
+            assert_eq!(up.hits(), 0, "{word}: the upstream saw the request");
+            expect_unsupported(obs.as_ref(), id, word).await;
+        }
+        for (position, svc) in &services {
+            let r = send(w, position_request(position, *svc, &dyn_token))
+                .await
+                .expect("response");
+            assert_eq!((r.status, r.text().as_str()), (403, REFUSED), "{position:?}");
+            assert_eq!(dyn_up.hits(), 0, "{position:?}: the upstream saw the request");
+            expect_unsupported(obs.as_ref(), &format!("svc:{svc}"), &format!("{position:?}")).await;
+        }
+    }
+    .boxed()
+}
+
+/// One audit line with `reason=unsupported_position` and one event of that reason for `entry`.
+async fn expect_unsupported(obs: &dyn Observe, entry: &str, what: &str) {
+    let line = wait_audit(obs, entry, "reason=unsupported_position").await;
+    assert!(line.is_some(), "{what}: no audit line in {:?}", obs.audit_lines(entry));
+    let event = wait_event_matching(obs, entry, |e| e.reason == "unsupported_position").await;
+    assert!(event.is_some(), "{what}: no event in {:?}", obs.events(entry));
 }

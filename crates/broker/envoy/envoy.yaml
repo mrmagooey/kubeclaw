@@ -304,8 +304,10 @@ static_resources:
                 match: {path: /healthz}
                 route: {cluster: broker_router, timeout: 0s}
                 typed_per_filter_config: *control
+              # `/verify/<one segment>` only: `/verify/`, `/verify/a/` and `/verify/a/b` are ordinary requests on the Rust
+              # plane (the route is `/verify/:entry_id`), so they take the normal path through ext_authz here too.
               - name: control
-                match: {prefix: /verify/}
+                match: {safe_regex: {regex: "/verify/[^/]+"}}
                 route: {cluster: broker_router, timeout: 0s}
                 typed_per_filter_config: *control
               # (2) CONNECT: tunnel idle 300 s (Rust truth, Decision 5), no buffer.

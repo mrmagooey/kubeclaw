@@ -32,8 +32,8 @@ pub const DIVERGENCES: &[Divergence] = &[
     },
     Divergence {
         plane: "envoy",
-        case: "dynamic_positions_stamped",
-        reason: "[pre-approved, spec 6.3/D4] The dynamic-service `body` and `json_body` positions read or rewrite the request body, which ext_authz does not see: each is refused 403 `unsupported_position` as above (the header, basic and query positions of the same case work).",
+        case: "dynamic_body_positions_stamped",
+        reason: "[pre-approved, spec 6.3/D4] The dynamic-service `body` and `json_body` positions read or rewrite the request body, which ext_authz does not see: each is refused 403 `unsupported_position` as above (pinned by `envoy_unsupported_positions_are_refused_untouched`). The header, basic and query positions run on both planes in `dynamic_positions_stamped`.",
     },
     // --- pre-approved: request head limit ------------------------------------------------------------------------
     Divergence {

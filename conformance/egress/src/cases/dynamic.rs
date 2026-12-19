@@ -29,6 +29,7 @@ pub fn cases() -> Vec<Case> {
     vec![
         case!(dynamic_bearer_stamped_and_prefix_joined),
         case!(dynamic_positions_stamped),
+        case!(dynamic_body_positions_stamped),
         case!(dynamic_token_errors),
         case!(dynamic_owner_mismatch_service_not_authorized),
         case!(dynamic_secret_errors_are_coded_json),
@@ -40,18 +41,18 @@ pub fn cases() -> Vec<Case> {
     ]
 }
 
-const HOST: &str = "api.acme.test";
+pub(super) const HOST: &str = "api.acme.test";
 const KEY: &str = "sk-user-key";
 
 /// A TLS upstream for `api.acme.test`, one user-owned service pointing at it, its managed secret bound to the right
 /// host and port, DNS to this host, and a token naming the service.
-struct Setup {
-    up: Upstream,
-    fx: Fixtures,
-    owner: Uuid,
-    svc: Uuid,
-    desc: SvcDescriptor,
-    token: String,
+pub(super) struct Setup {
+    pub(super) up: Upstream,
+    pub(super) fx: Fixtures,
+    pub(super) owner: Uuid,
+    pub(super) svc: Uuid,
+    pub(super) desc: SvcDescriptor,
+    pub(super) token: String,
 }
 
 fn local() -> IpAddr {
@@ -65,7 +66,7 @@ fn binding(host: &str, port: u16) -> Option<HostBinding> {
     })
 }
 
-async fn setup(reply: Reply, position: ServicePosition, prefix: &str) -> Setup {
+pub(super) async fn setup(reply: Reply, position: ServicePosition, prefix: &str) -> Setup {
     let pki = Pki::new(&[HOST], &[]);
     let up = spawn_tls(reply, &pki).await;
     let mut fx = Fixtures::new();
@@ -87,6 +88,31 @@ async fn setup(reply: Reply, position: ServicePosition, prefix: &str) -> Setup {
         desc,
         token,
     }
+}
+
+/// One TLS upstream and one user token carrying one service per position (all owned by one user, one managed
+/// secret each), added to `fx`: the upstream, the token and the `(position, service id)` pairs.
+pub(super) async fn setup_many(
+    fx: &mut Fixtures,
+    positions: &[ServicePosition],
+) -> (Upstream, String, Vec<(ServicePosition, Uuid)>) {
+    let pki = Pki::new(&[HOST], &[]);
+    let up = spawn_tls(Reply::Ok, &pki).await;
+    fx.ca_pem = Some(pki.ca_pem.clone());
+    fx.resolver.set(HOST, &[local()]);
+    fx.service_policy = Some(dynamic_policy(up.port()));
+    let owner = Uuid::new_v4();
+    let mut descs = Vec::new();
+    let mut services = Vec::new();
+    for position in positions {
+        let svc = Uuid::new_v4();
+        descs.push(descriptor(owner, svc, HOST, up.port(), position.clone()));
+        fx.secrets
+            .put_managed(managed_locator(owner, svc), KEY, binding(HOST, up.port()));
+        services.push((position.clone(), svc));
+    }
+    let token = fx.user_token(owner, &descs, "turn-1");
+    (up, token, services)
 }
 
 fn get(svc: Uuid, tail: &str, token: &str) -> RawReq {
@@ -195,7 +221,7 @@ fn check_position(position: &ServicePosition, seen: &Seen) {
     }
 }
 
-fn position_request(position: &ServicePosition, svc: Uuid, token: &str) -> RawReq {
+pub(super) fn position_request(position: &ServicePosition, svc: Uuid, token: &str) -> RawReq {
     match position {
         ServicePosition::Header { name } => get(svc, "/x", token).header(name, "attacker"),
         ServicePosition::Basic { .. } => {
@@ -214,7 +240,19 @@ fn position_request(position: &ServicePosition, svc: Uuid, token: &str) -> RawRe
     }
 }
 
-/// Every credential position stamps the managed secret and displaces the caller's own value of the same slot.
+/// One position of one service: the managed secret is stamped and the caller's own value of the slot displaced.
+async fn assert_position_stamped(plane: &dyn DataPlane, position: ServicePosition) {
+    let s = setup(Reply::Ok, position.clone(), "").await;
+    let handle = start(plane, s.fx).await;
+    ok(&handle, position_request(&position, s.svc, &s.token)).await;
+    let seen = s.up.seen();
+    assert_eq!(seen.len(), 1, "{position:?}");
+    check_position(&position, &seen[0]);
+    assert!(header_values(&seen[0], "x-kubeclaw-token").is_empty());
+}
+
+/// The header, basic and query credential positions stamp the managed secret and displace the caller's own value of
+/// the same slot. (The body positions are `dynamic_body_positions_stamped`.)
 fn dynamic_positions_stamped(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     async move {
         let positions = [
@@ -224,24 +262,31 @@ fn dynamic_positions_stamped(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
             ServicePosition::Basic {
                 username: "bob".to_string(),
             },
-            ServicePosition::Body {
-                field: "token".to_string(),
-            },
             ServicePosition::Query {
                 param: "k".to_string(),
+            },
+        ];
+        for position in positions {
+            assert_position_stamped(plane, position).await;
+        }
+    }
+    .boxed()
+}
+
+/// The positions that read or rewrite the request body: stamped the same way on the Rust plane (allow-listed on Envoy,
+/// which refuses them 403 `unsupported_position`: `envoy_unsupported_positions_are_refused_untouched`).
+fn dynamic_body_positions_stamped(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let positions = [
+            ServicePosition::Body {
+                field: "token".to_string(),
             },
             ServicePosition::JsonBody {
                 field: "api_key".to_string(),
             },
         ];
         for position in positions {
-            let s = setup(Reply::Ok, position.clone(), "").await;
-            let handle = start(plane, s.fx).await;
-            ok(&handle, position_request(&position, s.svc, &s.token)).await;
-            let seen = s.up.seen();
-            assert_eq!(seen.len(), 1, "{position:?}");
-            check_position(&position, &seen[0]);
-            assert!(header_values(&seen[0], "x-kubeclaw-token").is_empty());
+            assert_position_stamped(plane, position).await;
         }
     }
     .boxed()
