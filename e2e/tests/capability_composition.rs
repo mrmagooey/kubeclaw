@@ -2858,21 +2858,18 @@ fn nested_call_to_a_down_capability_is_refused_capability_unavailable() -> Resul
             || format!("{:?}", EchoScaledDown::health(&admin)),
         )?;
         // The prober runs on the leader, and the health it writes reaches the other coordinators' breakers within about 5 s
-        // (RegistrySync's follower reload, INSTALL "Per-coordinator limits"). A call served by a follower in that window is still
-        // dialled and refused `could not verify the tool definition`; retry (bounded) until a coordinator answers from its breaker.
-        // One replica: the first call is already the breaker's answer.
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let v = loop {
-            let (s, v) = call()?;
-            assert_eq!(s, 200, "{v}");
-            assert_eq!(v["result"]["isError"], true, "{v}");
-            let text = result_text(&v);
-            if text == "capability unavailable" || Instant::now() >= deadline {
-                break v;
-            }
-            assert_eq!(text, "could not verify the tool definition", "only a not-yet-reloaded follower dials: {v}");
-            std::thread::sleep(Duration::from_secs(1));
-        };
+        // (FOLLOWER_HEALTH_LAG). A call served by a follower in that window is still dialled and refused `could not verify the
+        // tool definition`; only that answer is waited out. One replica: a single call.
+        let v = settle_follower_health(
+            "a call answered from the breaker (`capability unavailable`)",
+            || {
+                let (s, v) = call()?;
+                assert_eq!(s, 200, "{v}");
+                assert_eq!(v["result"]["isError"], true, "{v}");
+                Ok(v)
+            },
+            |v| result_text(v) == "could not verify the tool definition",
+        )?;
         assert_eq!(result_text(&v), "capability unavailable", "{v}");
         assert_eq!(
             audit_reason_rows(hw, &svc, "capability_unavailable")?,
@@ -2882,16 +2879,15 @@ fn nested_call_to_a_down_capability_is_refused_capability_unavailable() -> Resul
     }
 
     // The way back has the same follower lag: a follower still on `unreachable` answers from its breaker until its reload.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let v = loop {
-        let (s, v) = call()?;
-        assert_eq!(s, 200, "echo is back: {v}");
-        if v["result"]["isError"] == false || Instant::now() >= deadline {
-            break v;
-        }
-        assert_eq!(result_text(&v), "capability unavailable", "only a not-yet-reloaded follower refuses: {v}");
-        std::thread::sleep(Duration::from_secs(1));
-    };
+    let v = settle_follower_health(
+        "a call served after recovery",
+        || {
+            let (s, v) = call()?;
+            assert_eq!(s, 200, "echo is back: {v}");
+            Ok(v)
+        },
+        |v| v["result"]["isError"] == true && result_text(v) == "capability unavailable",
+    )?;
     assert_eq!(v["result"]["isError"], false, "{v}");
     Ok(())
 }

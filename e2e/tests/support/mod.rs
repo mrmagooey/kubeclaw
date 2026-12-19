@@ -893,6 +893,49 @@ pub fn coordinator_pod_metrics(pod: &str) -> Result<String> {
         .with_context(|| format!("scraping {pod}'s /metrics through a port-forward"))
 }
 
+/// How long a coordinator that is not the leader may keep serving stale capability health after the leader wrote it: about 2x the
+/// documented follower reload of "about 5 s" (docs/INSTALL.md, "Per-coordinator limits": caches derived from the registry, capability
+/// health among them, follow a registry write made on another coordinator within about 5 s), so a regression from 5 s to 15 s fails.
+pub const FOLLOWER_HEALTH_LAG: Duration = Duration::from_secs(10);
+
+/// `spec.replicas` of the coordinator Deployment.
+pub fn coordinator_replicas() -> Result<u32> {
+    kubectl(&["-n", NAMESPACE, "get", "deployment/coordinator", "-o", "jsonpath={.spec.replicas}"])?
+        .trim()
+        .parse()
+        .context("the coordinator Deployment's spec.replicas was not a number")
+}
+
+/// Runs `attempt` until `stale` no longer holds for its answer, and returns that answer; the caller then asserts the exact answer it
+/// wants. `stale` names the ONE interim answer a coordinator that has not yet reloaded the leader's capability health gives (see
+/// [`FOLLOWER_HEALTH_LAG`]); any other answer ends the wait at once, so it is asserted by the caller and never retried over. With
+/// one replica there is no follower: `attempt` runs exactly once, as a plain single-shot assertion. On timeout the error names the lag
+/// bound and the last answer.
+pub fn settle_follower_health<T: std::fmt::Debug>(
+    what: &str,
+    mut attempt: impl FnMut() -> Result<T>,
+    stale: impl Fn(&T) -> bool,
+) -> Result<T> {
+    if coordinator_replicas()? <= 1 {
+        return attempt();
+    }
+    let last = std::cell::RefCell::new(String::new());
+    wait_until(
+        &format!("{what} (follower health lag bound {FOLLOWER_HEALTH_LAG:?}, INSTALL \"Per-coordinator limits\")"),
+        FOLLOWER_HEALTH_LAG,
+        Duration::from_secs(1),
+        || {
+            let v = attempt()?;
+            if stale(&v) {
+                *last.borrow_mut() = format!("{v:?}");
+                return Ok(None);
+            }
+            Ok(Some(v))
+        },
+        || last.borrow().clone(),
+    )
+}
+
 /// The podIP of a coordinator whose own `/metrics` has `series` (a name with its exact label set) at `min` or more. The metrics
 /// are per process: on the HA profile a turn is counted by whichever of the three replicas ran it, so a test that probes the
 /// metrics listener over the network must probe that replica. One replica: that pod (or an error naming the values seen).
