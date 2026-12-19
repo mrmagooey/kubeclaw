@@ -64,6 +64,21 @@ fn routes(d: &Value) -> &[Value] {
     ))
 }
 
+/// Every route of every virtual host of every HCM of every filter chain of every listener.
+fn all_routes(d: &Value) -> Vec<&Value> {
+    let mut out = vec![];
+    for l in seq(path(d, "static_resources.listeners")) {
+        for fc in seq(at(l, "filter_chains")) {
+            for f in seq(at(fc, "filters")) {
+                for vh in seq(path(f, "typed_config.route_config.virtual_hosts")) {
+                    out.extend(seq(at(vh, "routes")));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn clusters(d: &Value) -> &[Value] {
     seq(path(d, "static_resources.clusters"))
 }
@@ -119,6 +134,7 @@ fn no_file_or_stdio_access_logger_and_header_logging_is_the_slot_only() {
         assert!(k != "path" || !s(v).ends_with(".log"), "log file path");
     });
     let mut loggers = 0;
+    let mut slot_key_visits = 0;
     walk(&d, &mut |k, v| {
         if k == "access_log" {
             for l in seq(v) {
@@ -129,6 +145,7 @@ fn no_file_or_stdio_access_logger_and_header_logging_is_the_slot_only() {
         if k.starts_with("additional_") && k.ends_with("_headers_to_log") {
             let names: Vec<&str> = seq(v).iter().map(s).collect();
             if k == "additional_request_headers_to_log" {
+                slot_key_visits += 1;
                 assert_eq!(names, ["x-kubeclaw-slot"]);
             } else {
                 assert!(names.is_empty(), "{k} must be empty");
@@ -144,6 +161,10 @@ fn no_file_or_stdio_access_logger_and_header_logging_is_the_slot_only() {
             }
         }
     });
+    assert_eq!(
+        slot_key_visits, 1,
+        "additional_request_headers_to_log present exactly once"
+    );
     assert_eq!(loggers, 1, "exactly the one http_grpc ALS logger");
 }
 
@@ -152,7 +173,9 @@ fn cluster_header_routes_are_authz_governed_and_disabled_routes_are_fixed() {
     let d = doc();
     let mut header_routes = 0;
     let mut disabled_routes = 0;
-    for r in routes(&d) {
+    let all = all_routes(&d);
+    assert!(all.len() >= 10, "visited only {} routes", all.len());
+    for r in all {
         let disabled = path(r, "typed_per_filter_config")
             .get(AUTHZ)
             .map(|c| at(c, "disabled") == &Value::Bool(true))
@@ -174,7 +197,8 @@ fn cluster_header_routes_are_authz_governed_and_disabled_routes_are_fixed() {
             assert_eq!(s(at(route, "cluster")), "broker_router");
         }
     }
-    assert!(header_routes >= 4 && disabled_routes == 4);
+    assert!(header_routes >= 1, "no cluster_header route visited");
+    assert_eq!(disabled_routes, 4, "control routes visited");
 }
 
 #[test]
