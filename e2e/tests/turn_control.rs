@@ -76,23 +76,31 @@ fn live_turns(admin: &AdminSession) -> Result<Vec<serde_json::Value>> {
     listed.as_array().cloned().with_context(|| format!("turn list is not an array: {listed}"))
 }
 
-/// Waits (bounded) until EVERY coordinator lists exactly `n` QUEUED turns for `conv` (the arrival order of the messages is observed,
-/// not assumed). Every replica answers the whole list, so the lists of all replicas together hold each queued turn once per replica.
+/// Waits (bounded) until EACH coordinator lists exactly `n` QUEUED turns for `conv`, and they are the same turns (the arrival order of
+/// the messages is observed, not assumed). Every replica answers the whole cluster's list (HA R11 P2), so one replica listing none and
+/// another listing all of them does not pass.
 fn wait_for_queued(admin: &AdminSession, conv: &str, n: usize, budget: Duration) -> Result<()> {
     let replicas = coordinator_pods()?.len();
     let last = std::cell::RefCell::new(String::new());
     wait_until(
-        &format!("every coordinator ({replicas}) listing {n} queued turn(s) for {conv}"),
+        &format!("every coordinator ({replicas}) listing the same {n} queued turn(s) for {conv}"),
         budget,
         Duration::from_millis(300),
         || {
-            let listed = admin_list_on_every_coordinator(&admin.token, "/admin/turns?limit=200")?;
-            let queued = listed
+            let lists = admin_list_per_coordinator(&admin.token, "/admin/turns?limit=200")?;
+            *last.borrow_mut() = format!("{lists:?}");
+            let queued_ids: Vec<std::collections::BTreeSet<String>> = lists
                 .iter()
-                .filter(|t| t["conversation_ref"] == conv && t["status"] == "queued")
-                .count();
-            *last.borrow_mut() = serde_json::Value::from(listed).to_string();
-            Ok((queued == n * replicas).then_some(()))
+                .map(|(_, items)| {
+                    items
+                        .iter()
+                        .filter(|t| t["conversation_ref"] == conv && t["status"] == "queued")
+                        .filter_map(|t| t["id"].as_str().map(str::to_string))
+                        .collect()
+                })
+                .collect();
+            let same = queued_ids.windows(2).all(|w| w[0] == w[1]);
+            Ok((same && queued_ids.iter().all(|ids| ids.len() == n)).then_some(()))
         },
         || last.borrow().clone(),
     )

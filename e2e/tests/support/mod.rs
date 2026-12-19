@@ -988,11 +988,12 @@ pub fn coordinator_ip_counting(series: &str, min: f64) -> Result<String> {
     )
 }
 
-/// `GET <path>` (an admin list route answering `{items, next_cursor}`) on EVERY coordinator pod's admin listener with `token`, the
-/// items concatenated. Lists of live, in-process state (`/admin/turns`) show only the serving coordinator's entries (ADMIN-API),
-/// so a test that must see a turn wherever it runs asks every replica. Sessions live in Postgres: one token works on all of them.
-pub fn admin_list_on_every_coordinator(token: &str, path: &str) -> Result<Vec<serde_json::Value>> {
-    let mut items = Vec::new();
+/// `GET <path>` (an admin list route answering `{items, next_cursor}`) on EVERY coordinator pod's admin listener with `token`: one
+/// `(pod, items)` entry per pod, in pod-name order. In active mode every replica lists every coordinator's live turns from rows
+/// (`/admin/turns`, HA R11 P2), so a test can compare the replicas' views one by one. Sessions live in Postgres: one token works on
+/// all of them.
+pub fn admin_list_per_coordinator(token: &str, path: &str) -> Result<Vec<(String, Vec<serde_json::Value>)>> {
+    let mut lists = Vec::new();
     for (name, _) in coordinator_pods()? {
         let pf = PortForward::start_target(NAMESPACE, &format!("pod/{name}"), 9002)?;
         let body: serde_json::Value = reqwest::blocking::Client::new()
@@ -1003,9 +1004,9 @@ pub fn admin_list_on_every_coordinator(token: &str, path: &str) -> Result<Vec<se
             .and_then(|r| r.error_for_status())
             .and_then(|r| r.json())
             .with_context(|| format!("GET {path} on {name}"))?;
-        items.extend(body["items"].as_array().cloned().unwrap_or_default());
+        lists.push((name, body["items"].as_array().cloned().unwrap_or_default()));
     }
-    Ok(items)
+    Ok(lists)
 }
 
 /// Counts `deployment_logs(deployment)`'s lines matching `matches` right
