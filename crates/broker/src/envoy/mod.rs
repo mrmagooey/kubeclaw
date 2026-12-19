@@ -60,6 +60,7 @@ pub mod api {
     }
 }
 
+pub mod authz;
 pub mod slots;
 
 #[cfg(feature = "test-support")]
