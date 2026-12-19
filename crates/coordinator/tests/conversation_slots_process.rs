@@ -951,6 +951,21 @@ async fn every_replica_lists_the_running_and_queued_turns_and_cancels_a_queued_o
         "a replica that holds none of them\n{}",
         r.logs()
     );
+    // Paged one at a time on B, the cursor walks the same order (only the page is rendered).
+    let mut walked = Vec::new();
+    let mut path = "/admin/turns?limit=1".to_string();
+    loop {
+        let (status, body) = admin_get(&r, &r.b, &token_b, &path).await;
+        assert_eq!(status, 200, "{body}");
+        let items = body["items"].as_array().unwrap();
+        assert!(items.len() <= 1, "{body}");
+        walked.extend(items.iter().map(|t| t["id"].as_str().unwrap().to_string()));
+        match body["next_cursor"].as_str() {
+            Some(c) => path = format!("/admin/turns?limit=1&cursor={c}"),
+            None => break,
+        }
+    }
+    assert_eq!(walked, want.iter().map(|w| w.0.clone()).collect::<Vec<_>>());
     // One queued turn by id on the replica that does not hold it.
     let (status, one) = admin_get(&r, &r.b, &token_b, &format!("/admin/turns/{q1}")).await;
     assert_eq!(

@@ -431,8 +431,9 @@ impl ActiveOutbound {
     }
 
     /// Where the instance's current session is for a task delivery (HA-D17, HA R11), from one read of the table. A draining replica answers
-    /// elsewhere: it starts no unsolicited work (HA-D22) and must not count attempts for a peer. An error reads as nowhere, so the row is
-    /// deferred at most once per due window (the due-only deferral), as one replica would.
+    /// elsewhere: it starts no unsolicited work (HA-D22) and must not count attempts for a peer. An error reads as elsewhere too, as
+    /// `may_fire_schedule` reads an error as "may not fire": the row is left untouched (no attempt without a delivery failure behind it),
+    /// and the 24 h age cap still bounds it on any replica.
     pub async fn session_place(&self, instance: &str) -> crate::turn::SessionPlace {
         use super::presence::CurrentPlace;
         use crate::turn::SessionPlace;
@@ -449,7 +450,7 @@ impl ActiveOutbound {
             Ok(CurrentPlace::Nowhere) => SessionPlace::Nowhere,
             Err(e) => {
                 tracing::warn!(error = ?e, instance_id = instance, "reading the current channel session failed");
-                SessionPlace::Nowhere
+                SessionPlace::Elsewhere
             }
         }
     }

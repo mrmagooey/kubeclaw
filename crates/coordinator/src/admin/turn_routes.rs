@@ -47,8 +47,30 @@ pub(crate) struct ListTurnsQuery {
 }
 strict_page!(ListTurnsQuery);
 
-/// One list entry: its keyset key and the turn object.
-type Entry = (Vec<String>, serde_json::Value);
+/// One live turn before it is rendered: a `turn` row (with its `cancelling`) or an in-memory turn.
+enum Live {
+    Row(kubeclaw_store::turn::TurnRow, bool),
+    Local(TurnInfo),
+}
+
+impl Live {
+    fn principal(&self) -> uuid::Uuid {
+        match self {
+            Live::Row(r, _) => r.principal_id,
+            Live::Local(t) => t.principal.0,
+        }
+    }
+
+    fn render(&self, users: &UserRefs) -> serde_json::Value {
+        match self {
+            Live::Row(r, cancelling) => row_json(r, users, *cancelling),
+            Live::Local(t) => turn_json(t, users),
+        }
+    }
+}
+
+/// One list entry: its keyset key and the turn.
+type Entry = (Vec<String>, Live);
 
 /// Single mode: the zero-padded enqueue time, then the unique turn id (oldest first).
 fn entry_key(at: chrono::DateTime<chrono::Utc>, id: &str) -> Vec<String> {
@@ -63,13 +85,12 @@ fn seq_key(seq: Option<i64>, id: &str) -> Vec<String> {
 }
 
 /// Single mode: the live turns of this coordinator's in-memory table (unchanged).
-async fn local_entries(state: &AdminState, principal: Option<uuid::Uuid>) -> Result<Vec<Entry>, AdminError> {
+fn local_entries(state: &AdminState, principal: Option<uuid::Uuid>) -> Vec<Entry> {
     let mut turns = state.turns.snapshot();
     if let Some(id) = principal {
         turns.retain(|t| t.principal.0 == id);
     }
-    let users = UserRefs::load(&state.pool, turns.iter().map(|t| t.principal.0).collect()).await?;
-    Ok(turns.iter().map(|t| (entry_key(t.enqueued_at, &t.turn_id), turn_json(t, &users))).collect())
+    turns.into_iter().map(|t| (entry_key(t.enqueued_at, &t.turn_id), Live::Local(t))).collect()
 }
 
 /// Active mode (HA R11): every replica's live turns, read from the unfinished `turn` rows, so a turn queued in its row (R7: it enters a
@@ -93,18 +114,15 @@ async fn cluster_entries(state: &AdminState, principal: Option<uuid::Uuid>) -> R
         .filter(|t| principal.is_none_or(|id| t.principal.0 == id))
         .map(|t| (t.turn_id.clone(), t))
         .collect();
-    let mut ids: Vec<uuid::Uuid> = rows.iter().map(|r| r.principal_id).collect();
-    ids.extend(local.values().map(|t| t.principal.0));
-    let users = UserRefs::load(&state.pool, ids).await?;
     let mut out: Vec<Entry> = rows
-        .iter()
+        .into_iter()
         .map(|r| {
             let id = r.id.to_string();
-            let held = local.remove(&id).is_some_and(|t| t.cancelling);
-            (seq_key(Some(r.queue_seq), &id), row_json(r, &users, r.cancel_requested_at.is_some() || held))
+            let cancelling = r.cancel_requested_at.is_some() || local.remove(&id).is_some_and(|t| t.cancelling);
+            (seq_key(Some(r.queue_seq), &id), Live::Row(r, cancelling))
         })
         .collect();
-    out.extend(local.values().map(|t| (seq_key(None, &t.turn_id), turn_json(t, &users))));
+    out.extend(local.into_values().map(|t| (seq_key(None, &t.turn_id), Live::Local(t))));
     Ok(out)
 }
 
@@ -131,12 +149,13 @@ pub async fn list_turns_route(
     let rows = if state.turns.db_slots().is_some() {
         cluster_entries(&state, principal).await?
     } else {
-        local_entries(&state, principal).await?
+        local_entries(&state, principal)
     };
-    // The list is computed whole (memory, or the bounded row read), so the keyset is applied to it.
+    // The list is computed whole (memory, or the bounded row read), so the keyset is applied to it; only the page is rendered.
     let page = Page::from_all(rows, &page, |(k, _)| k.clone());
+    let users = UserRefs::load(&state.pool, page.items.iter().map(|(_, t)| t.principal()).collect()).await?;
     Ok(Json(Page {
-        items: page.items.into_iter().map(|(_, v)| v).collect(),
+        items: page.items.iter().map(|(_, t)| t.render(&users)).collect(),
         next_cursor: page.next_cursor,
     }))
 }

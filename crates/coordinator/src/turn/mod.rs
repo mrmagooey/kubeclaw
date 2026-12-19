@@ -155,7 +155,7 @@ pub struct TurnContext {
 pub enum SessionPlace {
     /// On this replica: this replica delivers.
     Here,
-    /// On another alive replica, or this replica is draining: the holder delivers, so this replica leaves the row untouched.
+    /// On another alive replica, this replica is draining, or the place could not be read: this replica leaves the row untouched.
     Elsewhere,
     /// No live session anywhere: the delivery waits, counted and backed off.
     Nowhere,
