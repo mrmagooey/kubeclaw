@@ -185,6 +185,12 @@ impl SlotInfo {
     /// Base64url (no padding) of JSON: ASCII, at most `MAX_SLOT_BYTES`, no secret. When the full form would be
     /// longer, the turn, then the workload, then the audit facts are dropped (they only label audit lines).
     pub fn encode(&self) -> String {
+        self.try_encode().unwrap_or_default()
+    }
+
+    /// `encode`, or `None` when even the reduced form overflows (an absurd entry id): the caller must refuse the
+    /// request, because a slot Envoy cannot carry would silently turn the cap accounting and audit off.
+    pub fn try_encode(&self) -> Option<String> {
         for (turn, workload, audit) in [
             (true, true, true),
             (false, true, true),
@@ -194,12 +200,10 @@ impl SlotInfo {
             let json = serde_json::to_vec(&self.wire(turn, workload, audit)).unwrap_or_default();
             let text = URL_SAFE_NO_PAD.encode(json);
             if text.len() <= MAX_SLOT_BYTES {
-                return text;
+                return Some(text);
             }
         }
-        // Entry, key and principal alone overflow: an unparseable value is refused by `decode` and the slot is
-        // simply never refreshed, so it expires.
-        String::new()
+        None
     }
 
     pub fn decode(value: &str) -> Result<SlotInfo, SlotError> {
@@ -358,7 +362,8 @@ impl SlotBook {
         self.lock().slots.contains_key(id)
     }
 
-    /// The log stream broke with Envoy dead: frees every slot last reported on `stream`.
+    /// The log stream broke: frees every slot last reported on `stream`. The ids are NOT remembered as released,
+    /// so a live Envoy that re-reports its still-open tunnels on a new stream gets them re-adopted.
     pub fn release_stream(&self, stream: u64) -> usize {
         let freed: Vec<Slot> = {
             let mut st = self.lock();
@@ -368,7 +373,8 @@ impl SlotBook {
                 .filter(|(_, s)| s.stream == Some(stream))
                 .map(|(id, _)| *id)
                 .collect();
-            st.free(&ids)
+            // Not remembered: Envoy may be alive and re-report these tunnels on its next stream.
+            ids.iter().filter_map(|id| st.slots.remove(id)).collect()
         };
         freed.len()
     }
@@ -644,6 +650,23 @@ mod tests {
         assert!(b.release(&held.id));
         assert_eq!(c.tracked_keys(), 0);
         assert!(!b.adopt(&info(None, Route::Static, 3), &c, 5));
+    }
+
+    #[test]
+    fn a_stream_released_slot_is_readopted_when_reported_again() {
+        let (b, _) = book(6);
+        let c = Arc::new(TunnelConcurrency::default());
+        let all: Vec<SlotInfo> = (1..=8).map(tunnel).collect();
+        for i in &all {
+            b.take(i, Some(slot_for(i, &c, 8)));
+            b.refresh(&i.id, 1);
+        }
+        assert_eq!(b.release_stream(1), 8);
+        for i in &all {
+            assert!(b.adopt_bounded(i, &c, 2, 4096, 8), "re-adopted on the new stream");
+        }
+        assert_eq!(b.open_count(), 8);
+        assert!(!b.adopt_bounded(&tunnel(9), &c, 2, 4096, 8), "9th refused");
     }
 
     #[test]

@@ -1136,6 +1136,27 @@ fn deny_after_cap_drops_permit() {
 }
 
 #[test]
+fn a_slot_too_large_for_the_metadata_fails_closed_and_returns_the_permit() {
+    let conc = Arc::new(TunnelConcurrency::default());
+    let book = new_book();
+    let mut a = capped_allow(&conc, "e");
+    a.entry_id = "x".repeat(3000);
+    let resp = to_check_response(Verdict::Allow(Box::new(a)), &book);
+    assert_eq!(deny_status(&resp).0, 503);
+    assert!(resp.dynamic_metadata.is_none());
+    assert_eq!(conc.tracked_keys(), 0, "the permit went back");
+    assert_eq!(book.open_count(), 0);
+    // Without a cap there is nothing to count, but the audit would still be lost: refused too.
+    let mut a = base_allow();
+    a.entry_id = "x".repeat(3000);
+    let resp = to_check_response(Verdict::Allow(Box::new(a)), &book);
+    assert_eq!(
+        deny_status(&resp),
+        (500, "upstream request failed".to_string())
+    );
+}
+
+#[test]
 fn a_routing_value_that_is_not_a_header_value_fails_closed() {
     let conc = Arc::new(TunnelConcurrency::default());
     let book = new_book();

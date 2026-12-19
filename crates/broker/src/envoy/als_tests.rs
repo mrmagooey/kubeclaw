@@ -454,6 +454,78 @@ fn a_tunnel_the_upstream_never_accepted_reports_the_failure_and_no_close_line() 
     assert_eq!(requests("t-dialfail", "upstream_error"), 1);
 }
 
+/// A periodic entry of a stream that is still dialling carries no response code (probed on the pinned Envoy
+/// image). It keeps the slot alive but is not an established tunnel.
+#[test]
+fn a_slow_dial_is_not_established_by_periodic_entries_and_its_failure_is_reported() {
+    for (route, kind, word) in [
+        (Route::Tunnel, CapKind::Tunnel, "connect"),
+        (Route::WebSocket, CapKind::WebSocket, "ws"),
+    ] {
+        let name = format!("slow-{word}");
+        let r = rig();
+        let info = who_info(&name, Some(kind), route, 3);
+        r.take(&info, 8);
+        let pending = |sent| {
+            log_entry(&Shape {
+                kind: AccessLogType::DownstreamPeriodic,
+                slot: Some(&info.encode()),
+                code: 0,
+                sent,
+                ..Default::default()
+            })
+        };
+        // Three flush intervals of a dial that has not finished: alive, but no `allowed`, no `ok`.
+        for _ in 0..3 {
+            r.advance(2);
+            r.feed(1, &[pending(0)]);
+            assert_eq!(r.als.sweep(), 0, "the pending entries refresh the slot");
+        }
+        assert!(r.book.holds(&info.id));
+        assert!(lines_with(&format!("entry={name} ")).is_empty());
+        assert_eq!(requests(&name, "ok"), 0);
+        // The dial then fails.
+        let fail = log_entry(&Shape {
+            slot: Some(&info.encode()),
+            flags: &["UF"],
+            code: 502,
+            details: "delayed connect error: 111",
+            ..Default::default()
+        });
+        r.feed(1, &[fail]);
+        assert_eq!(r.book.open_count(), 0);
+        let l = lines_with(&format!("entry={name} "));
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert!(l[0].ends_with("decision=denied reason=dial_failed"), "{}", l[0]);
+        assert_eq!(events_for(&name).len(), 1);
+        assert_eq!(requests(&name, "upstream_error"), 1);
+        assert_eq!(requests(&name, "ok"), 0);
+    }
+}
+
+/// The same dial that succeeds late: the first periodic entry WITH a code announces it, once.
+#[test]
+fn a_slow_dial_that_succeeds_is_announced_at_its_first_periodic_with_a_code() {
+    let r = rig();
+    let info = tunnel("slow-ok", 4);
+    r.take(&info, 8);
+    let pending = log_entry(&Shape {
+        kind: AccessLogType::DownstreamPeriodic,
+        slot: Some(&info.encode()),
+        code: 0,
+        ..Default::default()
+    });
+    r.advance(2);
+    r.feed(1, &[pending]);
+    assert!(lines_with("entry=slow-ok ").is_empty());
+    r.feed(1, &[ev(AccessLogType::DownstreamPeriodic, &info)]);
+    r.feed(1, &[ev(AccessLogType::DownstreamPeriodic, &info)]);
+    let l = lines_with("entry=slow-ok ");
+    assert_eq!(l.len(), 1, "{l:?}");
+    assert!(l[0].ends_with("decision=allowed reason=-"));
+    assert_eq!(requests("slow-ok", "ok"), 1);
+}
+
 #[test]
 fn static_failure_and_success_use_the_static_audit_format() {
     let r = rig();
@@ -710,7 +782,8 @@ fn adoption_is_gated_by_window_catalog_cap_total_and_the_released_set() {
     r.als.stream_ended(2);
     assert_eq!(r.book.open_count(), 0);
     r.feed(3, &[ev(AccessLogType::DownstreamPeriodic, &broken)]);
-    assert_eq!(r.book.open_count(), 0, "stream-released id stays released");
+    // A stream break with Envoy alive is different: the tunnel is re-reported and re-adopted.
+    assert_eq!(r.book.open_count(), 1, "stream-released id is re-adoptable");
 }
 
 #[test]

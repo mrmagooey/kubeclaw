@@ -455,6 +455,15 @@ pub struct AlsRecord {
     pub req_bytes: u64,
     pub resp_bytes: u64,
     pub request_id: String,
+    /// `time_to_first_downstream_tx_byte` is set (the response head went to the client).
+    pub first_downstream_tx: bool,
+    /// `upstream_remote_address` is set (an upstream host was selected).
+    pub upstream_remote: bool,
+    /// `time_to_first_upstream_tx_byte` / `time_to_first_upstream_rx_byte` are set.
+    pub first_upstream_tx: bool,
+    pub first_upstream_rx: bool,
+    /// The response code details (a local reply or `via_upstream`).
+    pub code_details: String,
 }
 
 fn flag_names(f: &ResponseFlags) -> Vec<String> {
@@ -591,6 +600,11 @@ impl AccessLogService for AlsSvc {
                     req_bytes: req.request_body_bytes,
                     resp_bytes: resp.response_body_bytes,
                     request_id: req.request_id.clone(),
+                    first_downstream_tx: c.time_to_first_downstream_tx_byte.is_some(),
+                    upstream_remote: c.upstream_remote_address.is_some(),
+                    first_upstream_tx: c.time_to_first_upstream_tx_byte.is_some(),
+                    first_upstream_rx: c.time_to_first_upstream_rx_byte.is_some(),
+                    code_details: resp.response_code_details.clone(),
                 });
             }
         }

@@ -320,7 +320,19 @@ fn allow_response(mut allow: Box<Allow>, book: &SlotBook) -> Result<CheckRespons
         ));
     };
     let info = slot_of(&allow);
-    let encoded = info.encode();
+    let Some(encoded) = info.try_encode() else {
+        // A slot that cannot ride in the metadata could never be refreshed or accounted: refuse (fail closed).
+        return Err(if allow.cap.is_some() {
+            Deny::empty(StatusCode::SERVICE_UNAVAILABLE, Reason::CapReached)
+        } else {
+            Deny::opaque(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("entry '{}': the slot does not fit the metadata", allow.entry_id),
+                UPSTREAM_FAILED_BODY,
+                Reason::UpstreamError,
+            )
+        });
+    };
     let response = CheckResponse {
         status: rpc_status(0, ""),
         dynamic_metadata: Some(slot_metadata(&encoded)),

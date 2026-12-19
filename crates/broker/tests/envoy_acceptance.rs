@@ -551,6 +551,8 @@ struct Targets {
     ws: u16,
     echo: u16,
     closed: u16,
+    /// A port whose SYNs are dropped (`blackhole`): a dial to it hangs.
+    slow: u16,
     slot: Option<String>,
 }
 
@@ -571,6 +573,8 @@ fn route(
         "connect" => ("tcp", t.echo, ""),
         "connect-public" => ("tcp_public", t.echo, ""),
         "connect-closed" => ("tcp", t.closed, ""),
+        "connect-slow" => ("tcp", t.slow, ""),
+        "ws-slow" => ("plain", t.slow, "ws.test"),
         _ => return deny_response(401, &[], "no token"),
     };
     let dst = format!("127.0.0.1:{port}");
@@ -683,6 +687,7 @@ fn targets(plain: &Upstream, tls: &Upstream, ws: u16, echo: u16) -> Targets {
         ws,
         echo,
         closed: free_port(),
+        slow: 0,
         slot: None,
     }
 }
@@ -1039,6 +1044,7 @@ async fn m6_uid_65532_read_only_root_disable_hot_restart_ready_and_live() {
         ws: 0,
         echo: 0,
         closed: 0,
+        slow: 0,
         slot: None,
     };
     let mut authz = ScriptedAuthz::new(ports.authz, token_handler(t));
@@ -1683,4 +1689,138 @@ async fn expect_100_continue_over_limit_gets_413_without_reaching_the_upstream()
         "the upstream saw {:?}",
         plain.seen().len()
     );
+}
+
+/// A loopback listener that never accepts and whose accept queue is full, so a further SYN is dropped and a dial
+/// to it hangs (until the listener is dropped: the next SYN retransmit then gets a reset). Returns the listener,
+/// its port and the connections that filled the queue.
+fn blackhole() -> (std::net::TcpListener, u16, Vec<std::net::TcpStream>) {
+    use std::os::fd::FromRawFd;
+    // SAFETY: plain socket calls on a descriptor this function owns; ownership moves into the std listener.
+    let l = unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        assert!(fd >= 0);
+        let mut a: libc::sockaddr_in = std::mem::zeroed();
+        a.sin_family = libc::AF_INET as libc::sa_family_t;
+        a.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+        let rc = libc::bind(
+            fd,
+            std::ptr::addr_of!(a).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(libc::listen(fd, 0), 0);
+        std::net::TcpListener::from_raw_fd(fd)
+    };
+    let port = l.local_addr().unwrap().port();
+    let mut filler = Vec::new();
+    for _ in 0..6 {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
+            Ok(c) => filler.push(c),
+            Err(_) => break,
+        }
+    }
+    assert!(
+        std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_millis(300)
+        )
+        .is_err(),
+        "the accept queue did not fill"
+    );
+    (l, port, filler)
+}
+
+fn describe(r: &AlsRecord) -> String {
+    format!(
+        "{} flags={:?} code={} details={:?} first_ds_tx={} up_remote={} first_up_tx={} first_up_rx={} ({:?})",
+        type_name(r.log_type),
+        r.flags,
+        r.code,
+        r.code_details,
+        r.first_downstream_tx,
+        r.upstream_remote,
+        r.first_upstream_tx,
+        r.first_upstream_rx,
+        r.at.elapsed()
+    )
+}
+
+/// A-I2 probe: which access-log field tells a periodic entry of a stream still dialling from one of an
+/// established tunnel? Runs a CONNECT and a WebSocket to a dial that hangs for ~5 s, then fails.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "docker; run by scripts/ci.sh conformance-envoy"]
+async fn probe_periodic_entries_before_and_after_establishment() {
+    require_docker();
+    let plain = spawn_http(None, None).await;
+    let pki = pki(&["a.test"]);
+    let tls = spawn_http(Some(pki.server.clone()), None).await;
+    let (echo, _e) = spawn_echo().await;
+    let (wsp, _ws, _wt) = spawn_ws().await;
+    let (hole, hole_port, _fill) = blackhole();
+    let mut t = targets(&plain, &tls, wsp, echo);
+    t.slow = hole_port;
+    let handler: CheckHandler = Arc::new(move |r: &CheckRequest| {
+        let token = header_values(r, "x-kubeclaw-token")
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let mut t = t.clone();
+        t.slot = Some(format!("slot-{token}"));
+        route(&t, &token, method_of(r) == "CONNECT")
+    });
+    let env = start_env(handler, |_| {}, pki.ca_pem.clone(), 2).await;
+    let port = env.ports.connect();
+    let http = env.ports.http;
+    let c = tokio::spawn(async move { connect_head(port, "connect-slow", "e.test:443").await.1.status });
+    let w = tokio::spawn(async move { ws_handshake(http, "ws-slow").await.1.status });
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    drop(hole);
+    let cs = tokio::time::timeout(Duration::from_secs(15), c).await.unwrap().unwrap();
+    let ws = tokio::time::timeout(Duration::from_secs(15), w).await.unwrap().unwrap();
+    eprintln!("slow CONNECT answered {cs}, slow WS answered {ws}");
+    eventually("both close entries", Duration::from_secs(10), || {
+        let n = ["slot-connect-slow", "slot-ws-slow"]
+            .iter()
+            .filter(|s| slot_records(&env.authz, s).iter().any(|r| type_name(r.log_type) == "end"))
+            .count();
+        (n == 2).then_some(())
+    })
+    .await;
+    for slot in ["slot-connect-slow", "slot-ws-slow"] {
+        eprintln!("--- {slot} (dial hangs ~5 s then is refused)");
+        for r in slot_records(&env.authz, slot) {
+            eprintln!("{}", describe(&r));
+        }
+    }
+    // The control: an established tunnel's periodic entries.
+    let (mut tunnel, c) = connect_head(env.ports.connect(), "connect", "e.test:443").await;
+    assert_eq!(c.status, 200);
+    tunnel.write_all(b"x").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (_ws, h) = ws_handshake(env.ports.http, "ws").await;
+    assert_eq!(h.status, 101);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    for slot in ["slot-connect", "slot-ws"] {
+        eprintln!("--- {slot} (established)");
+        for r in slot_records(&env.authz, slot) {
+            eprintln!("{}", describe(&r));
+        }
+    }
+    // The finding the access-log consumer relies on: a periodic entry is of an established stream exactly when
+    // it carries a response code (the 200 of a CONNECT, the 101 of an upgrade). Before, the code is absent.
+    for slot in ["slot-connect-slow", "slot-ws-slow"] {
+        let per: Vec<_> = slot_records(&env.authz, slot)
+            .into_iter()
+            .filter(|r| type_name(r.log_type) == "periodic")
+            .collect();
+        assert!(per.len() >= 2, "{slot}: periodic entries while dialling");
+        assert!(per.iter().all(|r| r.code == 0 && !r.first_downstream_tx), "{slot}: {per:?}");
+    }
+    let mut est = slot_records(&env.authz, "slot-connect");
+    est.extend(slot_records(&env.authz, "slot-ws"));
+    let per: Vec<_> = est.iter().filter(|r| type_name(r.log_type) == "periodic").collect();
+    assert!(per.len() >= 2);
+    assert!(per.iter().all(|r| r.code == 200 || r.code == 101), "{per:?}");
 }
