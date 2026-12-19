@@ -182,13 +182,25 @@ pub struct AppState {
 /// (axum default 2 MiB JSON, plus `MAX_VERIFY_MESSAGE_BYTES`) cap.
 pub const PROXY_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
-pub fn build_router(state: Arc<AppState>) -> Router {
+/// The control routes (`/keys`, `/keys.jwks`, `/healthz`, `/verify/:entry_id`), shared by the Rust plane's router and the
+/// Envoy plane's loopback control router.
+fn control_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/keys", get(keys_handler))
         .route("/keys.jwks", get(keys_jwks_handler))
         // Unauthenticated liveness/readiness probe target (deploy/base/broker.yaml).
         .route("/healthz", get(|| async { "ok" }))
         .route("/verify/:entry_id", post(verify_handler))
+}
+
+/// The control routes only, with no proxy fallback: what the Envoy data plane routes `control` traffic to (loopback
+/// 18443). Anything else is a plain 404.
+pub fn build_control_router(state: Arc<AppState>) -> Router {
+    control_routes().with_state(state)
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    control_routes()
         .fallback(proxy_handler.layer(DefaultBodyLimit::max(PROXY_MAX_BODY_BYTES)))
         .with_state(state)
 }

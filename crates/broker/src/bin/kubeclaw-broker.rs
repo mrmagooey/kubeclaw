@@ -181,6 +181,48 @@ fn start_egress_reporting(catalog: &Catalog, keyring: &KeyRing) -> anyhow::Resul
     Ok(())
 }
 
+/// The future serving the data plane, listeners already bound: the Rust plane's 8443 (`BrokerService` over `router`),
+/// or, when `envoy_binds` is `Some`, the Envoy plane's loopback services (`envoy::serve::run`), which binds no 8443.
+async fn serve_data_plane(
+    envoy_binds: Option<kubeclaw_broker::envoy::config::EnvoyBinds>,
+    state: Arc<AppState>,
+    router: axum::Router,
+    shutdown: kubeclaw_broker::shutdown::Shutdown,
+) -> anyhow::Result<std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>> {
+    if let Some(binds) = envoy_binds {
+        return Ok(Box::pin(async move {
+            kubeclaw_broker::envoy::serve::run(state, shutdown, binds)
+                .await
+                .map_err(|e| std::io::Error::other(format!("{e:#}")))
+        }));
+    }
+    // Same test-only override rationale as KUBECLAW_KEYRING_PATH above; also
+    // test-only: KUBECLAW_DRAIN_DEADLINE_SECS (see `shutdown::drain_deadline`).
+    let bind = std::env::var("KUBECLAW_BROKER_BIND").unwrap_or_else(|_| "0.0.0.0:8443".to_string());
+    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    println!("kubeclaw-broker listening on {bind}");
+    // T1/T15: `BrokerService` (not `build_router` directly) is what's
+    // actually served -- it branches CONNECT off to the tunnel handler
+    // before axum's `Router` ever sees the request; every other request
+    // still goes through the exact same, unmodified `Router` this binary
+    // has always built. `tower::make::Shared` is the `MakeService` glue
+    // `axum::serve` needs to turn one cloneable `Service` into "produce a
+    // service per accepted connection" -- see `broker_service`'s doc.
+    //
+    // Graceful shutdown (handler installed at the top of `main`): stop
+    // accepting and let in-flight HTTP request/response exchanges finish,
+    // bounded by `DRAIN_DEADLINE`. Upgraded CONNECT tunnels / WebSocket
+    // sessions (detached copy tasks) and streams still open at the deadline
+    // are severed at process exit, by design -- and that is exit 0.
+    let serve = axum::serve(
+        listener,
+        tower::make::Shared::new(kubeclaw_broker::broker_service(state, router)),
+    )
+    .with_graceful_shutdown(shutdown.wait());
+    Ok(Box::pin(std::future::IntoFuture::into_future(serve)))
+}
+
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -191,8 +233,16 @@ async fn main() -> anyhow::Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("usage: kubeclaw-broker init-keyring <path>"))?;
             return init_keyring(Path::new(&path));
         }
+        if cmd == "write-roots" {
+            let path = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("usage: kubeclaw-broker write-roots <path>"))?;
+            return kubeclaw_broker::envoy::serve::write_roots(Path::new(&path));
+        }
         anyhow::bail!("unknown subcommand: {cmd}");
     }
+    // KUBECLAW_BROKER_DATA_PLANE: `Some` selects the Envoy plane (loopback binds validated here, before any other work).
+    let envoy_binds = kubeclaw_broker::envoy::config::from_env()?;
 
     // Installed before any startup work so a SIGTERM during startup is not
     // lost (the subcommand branch above is a short one-shot and exempt). The
@@ -262,6 +312,9 @@ async fn main() -> anyhow::Result<()> {
 
     // Public egress builds its per-entry clients from the validated catalog; `into_servable` consumes it, so clone first.
     let public_catalog = catalog.clone();
+    if envoy_binds.is_some() {
+        kubeclaw_broker::envoy::serve::warn_body_positions(&public_catalog.entries);
+    }
     let catalog = catalog.into_servable(&internal_ranges, api_server)?;
 
     // Load, never generate — see the step's prose above for why a fallback
@@ -371,34 +424,14 @@ async fn main() -> anyhow::Result<()> {
         }
         None => None,
     };
-    // Same test-only override rationale as KUBECLAW_KEYRING_PATH above; also
-    // test-only: KUBECLAW_DRAIN_DEADLINE_SECS (see `shutdown::drain_deadline`).
-    let bind = std::env::var("KUBECLAW_BROKER_BIND").unwrap_or_else(|_| "0.0.0.0:8443".to_string());
-    let listener = tokio::net::TcpListener::bind(&bind).await?;
-    println!("kubeclaw-broker listening on {bind}");
-    // T1/T15: `BrokerService` (not `build_router` directly) is what's
-    // actually served -- it branches CONNECT off to the tunnel handler
-    // before axum's `Router` ever sees the request; every other request
-    // still goes through the exact same, unmodified `Router` this binary
-    // has always built. `tower::make::Shared` is the `MakeService` glue
-    // `axum::serve` needs to turn one cloneable `Service` into "produce a
-    // service per accepted connection" -- see `broker_service`'s doc.
-    //
-    // Graceful shutdown (handler installed at the top of `main`): stop
-    // accepting and let in-flight HTTP request/response exchanges finish,
-    // bounded by `DRAIN_DEADLINE`. Upgraded CONNECT tunnels / WebSocket
-    // sessions (detached copy tasks) and streams still open at the deadline
-    // are severed at process exit, by design -- and that is exit 0.
+    // Graceful shutdown (handler installed at the top of `main`): stop accepting and let in-flight HTTP
+    // request/response exchanges finish, bounded by `DRAIN_DEADLINE` (see `serve_data_plane`).
     let logged = shutdown.clone();
     tokio::spawn(async move {
         logged.wait().await;
         println!("kubeclaw-broker: shutdown signal received; draining");
     });
-    let serve = axum::serve(
-        listener,
-        tower::make::Shared::new(kubeclaw_broker::broker_service(state, router)),
-    )
-    .with_graceful_shutdown(shutdown.clone().wait());
+    let serve = serve_data_plane(envoy_binds, state, router, shutdown.clone()).await?;
     // --- Task 4: serve the internal listener beside 8443, drained by the same shutdown ---
     let serve_internal = axum::serve(internal_listener, internal_router.into_make_service())
         .with_graceful_shutdown(shutdown.clone().wait());
@@ -416,7 +449,7 @@ async fn main() -> anyhow::Result<()> {
         // try_join!: if either listener stops with an error the other is dropped and the process exits non-zero,
         // never limping on with half its surface. On shutdown both drain gracefully and finish Ok.
         tokio::try_join!(
-            std::future::IntoFuture::into_future(serve),
+            serve,
             std::future::IntoFuture::into_future(serve_internal),
         )
         .map(|_| ())

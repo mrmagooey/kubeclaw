@@ -62,6 +62,9 @@ pub mod api {
 
 pub mod als;
 pub mod authz;
+pub mod config;
+pub mod roots;
+pub mod serve;
 pub mod slots;
 
 #[cfg(feature = "test-support")]
