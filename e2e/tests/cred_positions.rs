@@ -7,6 +7,27 @@ use support::{ensure_control_plane, kubectl, kubectl_apply};
 const REAL_SECRET: &str = "upstream-secret-abc123"; // broker-credentials/demo-secret-token (e2e/cluster-up.sh)
 const BROKER: &str = "http://broker.kubeclaw-e2e.svc.cluster.local:8443";
 
+/// What the JSON-body steps must show on the active data plane. The Rust plane stamps the body; the Envoy plane cannot
+/// (spec 5.8, D17): it refuses every `json_body` entry with 403 `credential position not supported by this data plane`. The
+/// query and header steps are the same on both.
+#[derive(Debug, PartialEq, Eq)]
+struct BodyExpectation {
+    /// The JSON step's response body is the refusal text instead of the upstream echo.
+    json_refused: bool,
+    /// The status of the `text/plain` body on a `json_body` entry.
+    bad_status: &'static str,
+}
+
+const UNSUPPORTED_POSITION_BODY: &str = "credential position not supported by this data plane";
+
+fn body_expectation(envoy: bool) -> BodyExpectation {
+    if envoy {
+        BodyExpectation { json_refused: true, bad_status: "403" }
+    } else {
+        BodyExpectation { json_refused: false, bad_status: "400" }
+    }
+}
+
 fn probe_job(name: &str, token_secret: &str) -> String {
     // One curl per position; each response is bracketed by markers so the test can split the log.
     let script = format!(
@@ -17,37 +38,7 @@ echo HEADER_BEGIN; curl -s -H "x-kubeclaw-token: $T" -H 'X-Subscription-Token: a
 echo BAD_BEGIN; curl -s -o /dev/null -w '%{{http_code}}' -H "x-kubeclaw-token: $T" -H 'content-type: text/plain' -d 'x' "{b}/echo-pos-json/anything"; echo; echo BAD_END"#,
         b = BROKER
     );
-    format!(
-        r#"apiVersion: batch/v1
-kind: Job
-metadata:
-  name: {name}
-  namespace: kubeclaw-e2e
-  labels: {{ kubeclaw.io/workload: "true" }}
-spec:
-  backoffLimit: 0
-  activeDeadlineSeconds: 90
-  ttlSecondsAfterFinished: 300
-  template:
-    metadata:
-      labels: {{ kubeclaw.io/workload: "true" }}
-    spec:
-      restartPolicy: Never
-      automountServiceAccountToken: false
-      dnsPolicy: "None"
-      dnsConfig: {{ nameservers: ["10.96.0.53"] }}
-      containers:
-        - name: probe
-          image: curlimages/curl:8.10.1
-          command: ["/bin/sh", "-c"]
-          args:
-            - |
-{script_indented}
-          volumeMounts: [ {{ name: token, mountPath: /var/run/kubeclaw, readOnly: true }} ]
-      volumes: [ {{ name: token, secret: {{ secretName: {token_secret} }} }} ]
-"#,
-        script_indented = script.lines().map(|l| format!("              {l}")).collect::<Vec<_>>().join("\n"),
-    )
+    support::workload_probe_job(name, token_secret, &script)
 }
 
 fn between<'a>(logs: &'a str, tag: &str) -> &'a str {
@@ -89,18 +80,36 @@ fn catalog_positions_place_the_secret_where_declared() -> Result<()> {
     ensure!(q["args"]["keep"] == serde_json::json!(["1"]), "the other pair survives: {q}");
     ensure!(!q.to_string().contains("attacker"), "no caller value reached the upstream: {q}");
 
-    let j: serde_json::Value = serde_json::from_str(between(&logs, "JSON"))?;
-    ensure!(j["json"] == serde_json::json!({"keep": 1, "api_key": REAL_SECRET}), "{j}");
-    ensure!(!j.to_string().contains("attacker"), "{j}");
+    let expect = body_expectation(support::data_plane_is_envoy());
+    let json_step = between(&logs, "JSON");
+    if expect.json_refused {
+        ensure!(json_step == UNSUPPORTED_POSITION_BODY, "the Envoy plane refuses a json_body entry with its fixed text: {json_step}");
+        ensure!(!json_step.contains(REAL_SECRET) && !json_step.contains("attacker"), "{json_step}");
+    } else {
+        let j: serde_json::Value = serde_json::from_str(json_step)?;
+        ensure!(j["json"] == serde_json::json!({"keep": 1, "api_key": REAL_SECRET}), "{j}");
+        ensure!(!j.to_string().contains("attacker"), "{j}");
+    }
 
     let h: serde_json::Value = serde_json::from_str(between(&logs, "HEADER"))?;
     ensure!(h["headers"]["X-Subscription-Token"] == serde_json::json!([REAL_SECRET]), "raw value, no Bearer: {h}");
     ensure!(!h.to_string().contains("attacker"), "{h}");
     ensure!(h["headers"].get("Authorization").is_none(), "Authorization is not stamped by a named-header entry: {h}");
 
-    ensure!(between(&logs, "BAD") == "400", "a text/plain body on a json_body entry is refused with 400: {logs}");
+    ensure!(
+        between(&logs, "BAD") == expect.bad_status,
+        "a text/plain body on a json_body entry is refused with {} on this data plane: {logs}",
+        expect.bad_status
+    );
 
     // No broker-log absence check: the static proxy path logs nothing per request (no tracing/println in proxy.rs), so such a
     // check would be vacuous. The secret never leaving the broker is covered by the workload only ever holding the token.
     Ok(())
+}
+
+#[test]
+fn cred_positions_expectation_depends_on_the_data_plane() {
+    assert_eq!(body_expectation(false), BodyExpectation { json_refused: false, bad_status: "400" });
+    assert_eq!(body_expectation(true), BodyExpectation { json_refused: true, bad_status: "403" });
+    assert!(support::data_plane_is_envoy_value(Some("envoy")) && !support::data_plane_is_envoy_value(Some("rust")));
 }

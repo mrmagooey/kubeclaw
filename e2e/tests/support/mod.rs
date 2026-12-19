@@ -102,6 +102,52 @@ pub fn overlay_dir_for(replicas: Option<&str>, data_plane: Option<&str>) -> Resu
     })
 }
 
+/// The probe Job the credential-position style tests run: a workload-labelled pod in the e2e namespace that mounts the minted
+/// token Secret `token_secret` at /var/run/kubeclaw (file `token`) and runs `script` under `sh -c` (curl 8.10.1, cluster DNS).
+pub fn workload_probe_job(name: &str, token_secret: &str, script: &str) -> String {
+    format!(
+        r#"apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {name}
+  namespace: kubeclaw-e2e
+  labels: {{ kubeclaw.io/workload: "true" }}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 90
+  ttlSecondsAfterFinished: 300
+  template:
+    metadata:
+      labels: {{ kubeclaw.io/workload: "true" }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      dnsPolicy: "None"
+      dnsConfig: {{ nameservers: ["10.96.0.53"] }}
+      containers:
+        - name: probe
+          image: curlimages/curl:8.10.1
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+{script_indented}
+          volumeMounts: [ {{ name: token, mountPath: /var/run/kubeclaw, readOnly: true }} ]
+      volumes: [ {{ name: token, secret: {{ secretName: {token_secret} }} }} ]
+"#,
+        script_indented = script.lines().map(|l| format!("              {l}")).collect::<Vec<_>>().join("\n"),
+    )
+}
+
+/// True when `KUBECLAW_E2E_DATA_PLANE` is exactly `envoy` (the profile `harness_overlay_dir` maps to `e2e/manifests-envoy`).
+pub fn data_plane_is_envoy() -> bool {
+    data_plane_is_envoy_value(std::env::var("KUBECLAW_E2E_DATA_PLANE").ok().as_deref())
+}
+
+/// The pure part of [`data_plane_is_envoy`]: only the exact value `envoy` (no case folding, no trimming).
+pub fn data_plane_is_envoy_value(value: Option<&str>) -> bool {
+    value == Some("envoy")
+}
+
 /// The coordinator mode `dir`'s overlay runs (`harness_overlay_mode`): `single` for `e2e/manifests`, `active` for the others.
 pub fn overlay_mode_of(dir: &str) -> &'static str {
     if dir == "e2e/manifests" || dir == "e2e/manifests-envoy" {
