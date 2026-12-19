@@ -333,6 +333,15 @@ pub fn managed_locator(owner: Uuid, svc: Uuid) -> SecretLocator {
     }
 }
 
+/// The `Proxy-Authorization` value `Basic base64(user:token)`.
+pub fn basic_proxy_auth(user: &str, token: &str) -> String {
+    use base64::Engine;
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{token}"))
+    )
+}
+
 pub fn tcp_entry(id: &str, hosts: &[&str], cidrs: &[&str], ports: &[u16]) -> CatalogEntry {
     entry(
         id,

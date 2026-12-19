@@ -23,3 +23,11 @@ async fn rust_plane_dynamic() {
     assert!(r.failed.is_empty(), "{:#?}", r.failed);
     assert!(!r.passed.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rust_plane_connect() {
+    let _serial = serial().await;
+    let r = run_area(&RustPlane::new(), Area::Connect).await;
+    assert!(r.failed.is_empty(), "{:#?}", r.failed);
+    assert!(!r.passed.is_empty());
+}

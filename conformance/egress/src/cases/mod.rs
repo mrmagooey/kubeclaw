@@ -2,6 +2,7 @@
 
 use crate::runner::Case;
 
+pub mod connect;
 pub mod dynamic;
 pub mod path;
 pub mod public;
@@ -12,5 +13,6 @@ pub fn all() -> Vec<Case> {
     v.extend(path::cases());
     v.extend(public::cases());
     v.extend(dynamic::cases());
+    v.extend(connect::cases());
     v
 }
