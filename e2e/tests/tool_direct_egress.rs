@@ -144,21 +144,21 @@ fn answers_through_forward(target: &str, remote_port: u16, probe: &[u8]) -> Resu
 /// target is a literal IP) or ANY TLS error (a certificate or handshake failure means the TCP connect SUCCEEDED, so for
 /// the https API server it would be a leak, not a block) is the wrong failure.
 ///
-/// `by_name`: the URL is a plain-http host NAME. reqwest runs two 10 s connect timers: its connector wrapper (around DNS AND the
-/// TCP connect: `client error (Connect): operation timed out`) and hyper's TCP-only one (`tcp connect error: deadline has
-/// elapsed`). The wrapper starts before the lookup, so for a name it usually fires first; for a literal IP the two start in the
-/// same tick and hyper's wins. For a plain-http name the wrapper's `(Connect): operation timed out` is therefore the same verdict
-/// (no TLS runs inside the connect, and the 30 s total timeout reads without `(Connect)`). Never accepted for https.
-fn ensure_blocked_at_connect(label: &str, text: &str, by_name: bool) -> Result<()> {
+/// Two 10 s connect timers race (reqwest 0.12): reqwest's connector wrapper, started first, around the lookup, the TCP connect
+/// and (for https) the TLS handshake, reads `client error (Connect): operation timed out`; hyper's TCP-only timer reads `tcp
+/// connect error: deadline has elapsed`. For a host name the wrapper nearly always wins (it also covers the lookup); for a
+/// literal IP either can win by a timer tick (both were observed: 10.96.0.1:443 read the wrapper's in the R11b full run). Both
+/// are accepted. For https the wrapper also spans the handshake, but a TCP connect that succeeded to the API server is answered at
+/// once (a certificate or handshake error, refused below), never by a 10 s silence, so the wrapper's timeout still means no
+/// connection. The 30 s total timeout reads without `(Connect)` and stays refused.
+fn ensure_blocked_at_connect(label: &str, text: &str) -> Result<()> {
     ensure!(
         text.contains("request failed"),
         "{label}: the tool did not fail in its own request: {text}"
     );
-    let connect_timer = text.contains("client error (Connect): operation timed out");
     ensure!(
-        text.contains("client error (Connect)")
-            && (text.contains("tcp connect error")
-                || (by_name && label.starts_with("http://") && connect_timer)),
+        text.contains("client error (Connect): tcp connect error")
+            || text.contains("client error (Connect): operation timed out"),
         "{label}: expected a failure in the TCP connect phase, got: {text}"
     );
     let lower = text.to_lowercase();
@@ -268,7 +268,7 @@ fn a_dispatched_tool_job_cannot_reach_postgres_the_coordinator_or_the_api_server
     for (label, url) in &attempts {
         let text = w.get_url(url)?;
         eprintln!("direct attempt {label}: {text}");
-        ensure_blocked_at_connect(label, &text, false)?;
+        ensure_blocked_at_connect(label, &text)?;
     }
 
     // The fully-qualified cluster name DOES resolve under restricted DNS (that resolver serves cluster names; only the
@@ -276,7 +276,7 @@ fn a_dispatched_tool_job_cannot_reach_postgres_the_coordinator_or_the_api_server
     let fqdn = format!("http://coordinator.{NAMESPACE}.svc.cluster.local:9003/");
     let text = w.get_url(&fqdn)?;
     eprintln!("direct attempt {fqdn}: {text}");
-    ensure_blocked_at_connect(&fqdn, &text, true)?;
+    ensure_blocked_at_connect(&fqdn, &text)?;
 
     // The one-label name resolves only through a pod's ClusterFirst search path, which this Job does not have: a
     // resolver error, never an answer.
