@@ -1477,17 +1477,58 @@ impl Drop for RestoreSummarise<'_> {
 }
 
 fn mcp_post(token: &str, method: &str, params: Value) -> Result<(u16, Value)> {
-    let pf = PortForward::start("broker", 8443)?;
+    mcp_post_to(None, token, method, params)
+}
+
+/// The `/mcp` route: through the broker (`None`), or straight to one coordinator pod's gateway listener (`Some(pod)`).
+fn mcp_route(pod: Option<&str>) -> Result<(PortForward, &'static str)> {
+    Ok(match pod {
+        None => (PortForward::start("broker", 8443)?, "/kubeclaw-gateway/mcp"),
+        Some(pod) => (PortForward::start_target(NAMESPACE, &format!("pod/{pod}"), 9003)?, "/mcp"),
+    })
+}
+
+/// One Ready, not-terminating coordinator pod when the Deployment runs several replicas (the HA profile); `None` for one.
+fn pinned_coordinator_pod() -> Result<Option<String>> {
+    let replicas: u32 = kubectl(&["-n", NAMESPACE, "get", "deployment/coordinator", "-o", "jsonpath={.spec.replicas}"])?
+        .trim()
+        .parse()
+        .unwrap_or(1);
+    if replicas <= 1 {
+        return Ok(None);
+    }
+    let out = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "pods",
+        "-l",
+        "app=coordinator",
+        "-o",
+        "jsonpath={range .items[*]}{.metadata.name}{\"|\"}{.metadata.deletionTimestamp}{\"|\"}{.status.conditions[?(@.type==\"Ready\")].status}{\"\\n\"}{end}",
+    ])?;
+    let pod = out
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split('|');
+            let (name, deleting, ready) = (f.next()?, f.next()?, f.next()?);
+            (!name.is_empty() && deleting.is_empty() && ready == "True").then(|| name.to_string())
+        })
+        .min()
+        .ok_or_else(|| anyhow::anyhow!("no Ready coordinator pod among {replicas} replicas: {out}"))?;
+    Ok(Some(pod))
+}
+
+/// [`mcp_post`] through [`mcp_route`].
+fn mcp_post_to(pod: Option<&str>, token: &str, method: &str, params: Value) -> Result<(u16, Value)> {
+    let (pf, url) = mcp_route(pod)?;
     let resp = reqwest::blocking::Client::new()
-        .post(format!(
-            "http://127.0.0.1:{}/kubeclaw-gateway/mcp",
-            pf.local_port
-        ))
+        .post(format!("http://127.0.0.1:{}{url}", pf.local_port))
         .header("x-kubeclaw-delegation", token)
         .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
         .timeout(Duration::from_secs(30))
         .send()
-        .context("POST through the broker's kubeclaw-gateway/mcp route")?;
+        .with_context(|| format!("POST {url} ({})", pod.unwrap_or("through the broker")))?;
     let status = resp.status().as_u16();
     Ok((status, resp.json::<Value>().unwrap_or(Value::Null)))
 }
@@ -2816,9 +2857,22 @@ fn nested_call_to_a_down_capability_is_refused_capability_unavailable() -> Resul
             || Ok((EchoScaledDown::health(&admin)? == "unreachable").then_some(())),
             || format!("{:?}", EchoScaledDown::health(&admin)),
         )?;
-        let (s, v) = call()?;
-        assert_eq!(s, 200, "{v}");
-        assert_eq!(v["result"]["isError"], true, "{v}");
+        // The prober runs on the leader, and the health it writes reaches the other coordinators' breakers within about 5 s
+        // (RegistrySync's follower reload, INSTALL "Per-coordinator limits"). A call served by a follower in that window is still
+        // dialled and refused `could not verify the tool definition`; retry (bounded) until a coordinator answers from its breaker.
+        // One replica: the first call is already the breaker's answer.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let v = loop {
+            let (s, v) = call()?;
+            assert_eq!(s, 200, "{v}");
+            assert_eq!(v["result"]["isError"], true, "{v}");
+            let text = result_text(&v);
+            if text == "capability unavailable" || Instant::now() >= deadline {
+                break v;
+            }
+            assert_eq!(text, "could not verify the tool definition", "only a not-yet-reloaded follower dials: {v}");
+            std::thread::sleep(Duration::from_secs(1));
+        };
         assert_eq!(result_text(&v), "capability unavailable", "{v}");
         assert_eq!(
             audit_reason_rows(hw, &svc, "capability_unavailable")?,
@@ -2827,8 +2881,17 @@ fn nested_call_to_a_down_capability_is_refused_capability_unavailable() -> Resul
         );
     }
 
-    let (s, v) = call()?;
-    assert_eq!(s, 200, "echo is back: {v}");
+    // The way back has the same follower lag: a follower still on `unreachable` answers from its breaker until its reload.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let v = loop {
+        let (s, v) = call()?;
+        assert_eq!(s, 200, "echo is back: {v}");
+        if v["result"]["isError"] == false || Instant::now() >= deadline {
+            break v;
+        }
+        assert_eq!(result_text(&v), "capability unavailable", "only a not-yet-reloaded follower refuses: {v}");
+        std::thread::sleep(Duration::from_secs(1));
+    };
     assert_eq!(v["result"]["isError"], false, "{v}");
     Ok(())
 }
@@ -2840,10 +2903,42 @@ fn metric_sample(body: &str, series: &str) -> Option<f64> {
         .and_then(|v| v.trim().parse().ok())
 }
 
-/// Scrapes the coordinator's metrics listener (9004) through a port-forward to the pod (the NetworkPolicy gates pod-to-pod scrapes, not
-/// the forward).
-fn scrape_coordinator_metrics() -> Result<String> {
-    let pf = PortForward::start_target(NAMESPACE, "deploy/coordinator", 9004)?;
+/// Scrapes EVERY running coordinator pod's metrics listener (9004) through a port-forward per pod (the NetworkPolicy gates pod-to-pod
+/// scrapes, not the forward). The counters are per process: on the HA profile a call is served by any of three replicas, so a
+/// counter's value is the sum over the pods.
+fn scrape_all_coordinator_metrics() -> Result<Vec<String>> {
+    let pods = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "pods",
+        "-l",
+        "app=coordinator",
+        "--field-selector=status.phase=Running",
+        "-o",
+        "jsonpath={range .items[*]}{.metadata.name}{\"|\"}{.metadata.deletionTimestamp}{\"\\n\"}{end}",
+    ])?;
+    let names: Vec<&str> = pods
+        .lines()
+        .filter_map(|l| l.split_once('|'))
+        .filter(|(n, deleting)| !n.is_empty() && deleting.is_empty())
+        .map(|(n, _)| n)
+        .collect();
+    ensure!(!names.is_empty(), "no running coordinator pod to scrape");
+    names
+        .iter()
+        .map(|n| scrape_coordinator_metrics(&format!("pod/{n}")))
+        .collect()
+}
+
+/// The sum of `series` over the scraped bodies (a body without it counts 0).
+fn metric_sum(bodies: &[String], series: &str) -> f64 {
+    bodies.iter().filter_map(|b| metric_sample(b, series)).sum()
+}
+
+/// Scrapes one coordinator target's metrics listener (9004) through a port-forward.
+fn scrape_coordinator_metrics(target: &str) -> Result<String> {
+    let pf = PortForward::start_target(NAMESPACE, target, 9004)?;
     let resp = reqwest::blocking::Client::new()
         .get(format!("http://127.0.0.1:{}/metrics", pf.local_port))
         .timeout(Duration::from_secs(15))
@@ -2867,7 +2962,7 @@ fn gateway_metrics_count_nested_calls() -> Result<()> {
     let _restore = RestoreSummarise(&admin);
     let (token, _svc, _hw) = echo_service_token(&admin, "mcp-metrics")?;
     let calls = r#"kubeclaw_gateway_tool_calls_total{capability="echo",outcome="ok"}"#;
-    let before = metric_sample(&scrape_coordinator_metrics()?, calls).unwrap_or(0.0);
+    let before = metric_sum(&scrape_all_coordinator_metrics()?, calls);
     for i in 0..2 {
         let (s, v) = mcp_post(
             &token,
@@ -2879,14 +2974,15 @@ fn gateway_metrics_count_nested_calls() -> Result<()> {
     }
     // The counter is recorded when the handler finishes: retry the scrape within a bounded deadline until the delta shows.
     let deadline = Instant::now() + Duration::from_secs(20);
-    let (body, after) = loop {
-        let body = scrape_coordinator_metrics()?;
-        let after = metric_sample(&body, calls).unwrap_or(0.0);
+    let (bodies, after) = loop {
+        let bodies = scrape_all_coordinator_metrics()?;
+        let after = metric_sum(&bodies, calls);
         if after >= before + 2.0 || Instant::now() >= deadline {
-            break (body, after);
+            break (bodies, after);
         }
         std::thread::sleep(Duration::from_secs(1));
     };
+    let body = bodies.join("\n");
     assert!(
         after >= before + 2.0,
         "`{calls}` went {before} -> {after}, expected at least +2: {body}"
@@ -3154,25 +3250,30 @@ fn per_caller_cap_returns_429_and_another_caller_still_succeeds() -> Result<()> 
         )
     };
     let token = token_via("capability:summarise")?;
-    let sleep_call = |t: String, ms: u64| {
+    // The cap is per coordinator (INSTALL "Per-coordinator limits"): with several replicas the broker's Service spreads the two
+    // calls over them, and a second call on another replica is rightly admitted. There both calls go to ONE pod's gateway
+    // directly (a port-forward to its 9003, the same delegation header; the broker route is a passthrough and the NetworkPolicy
+    // that confines 9003 to the broker does not apply to a port-forward). One replica keeps the broker route.
+    let pinned = pinned_coordinator_pod()?;
+    let sleep_call = |t: String, ms: u64, pod: Option<String>| {
         std::thread::spawn(move || {
-            mcp_post(&t, "tools/call", json!({"name": "echo__sleep", "arguments": {"ms": ms}}))
+            mcp_post_to(pod.as_deref(), &t, "tools/call", json!({"name": "echo__sleep", "arguments": {"ms": ms}}))
         })
     };
-    let slow = sleep_call(token.clone(), 8000);
+    let slow = sleep_call(token.clone(), 8000, pinned.clone());
     // Wait (bounded) until the first call holds its /mcp permit.
     let mcp_gauge = r#"kubeclaw_gateway_in_flight{pool="mcp"}"#;
     let deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline
-        && metric_sample(&scrape_coordinator_metrics()?, mcp_gauge).unwrap_or(0.0) < 1.0
+        && metric_sum(&scrape_all_coordinator_metrics()?, mcp_gauge) < 1.0
     {
         std::thread::sleep(Duration::from_millis(250));
     }
 
-    // Second call by the same via while the first holds the only permit.
-    let pf = PortForward::start("broker", 8443)?;
+    // Second call by the same via while the first holds the only permit (on the same coordinator).
+    let (pf, url) = mcp_route(pinned.as_deref())?;
     let resp = reqwest::blocking::Client::new()
-        .post(format!("http://127.0.0.1:{}/kubeclaw-gateway/mcp", pf.local_port))
+        .post(format!("http://127.0.0.1:{}{url}", pf.local_port))
         .header("x-kubeclaw-delegation", &token)
         .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo__echo","arguments":{"text":"over the cap"}}}))
         .timeout(Duration::from_secs(30))
