@@ -513,6 +513,8 @@ async fn spawn_broker(
     let catalog = catalog
         .into_servable(&internal_ranges, None)
         .expect("test catalog's Range entries should pass validate_ranges");
+    let (http_builder, static_pins) =
+        kubeclaw_broker::proxy::hardened_client_builder_pinned(&internal_ranges, None);
     let state = Arc::new(AppState {
         catalog,
         keyring,
@@ -524,12 +526,13 @@ async fn spawn_broker(
         // `build_http_client`), so there is exactly one definition of spec
         // E14's two settings, not a hand-built test client that could
         // silently drift from what production actually ships.
-        http: kubeclaw_broker::proxy::hardened_client_builder(&internal_ranges, None)
+        http: http_builder
             // Trusting only our own freshly-minted, test-only self-signed
             // cert — never a production setting.
             .danger_accept_invalid_certs(true)
             .build()
             .unwrap(),
+        static_pins,
         // This helper's tests never issue a CONNECT, so these four fields
         // are never exercised here -- Task 3's own `connect_tests` module
         // below spawns its broker via `connect::spawn_test_broker` instead,

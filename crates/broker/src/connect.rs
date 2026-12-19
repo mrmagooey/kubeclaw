@@ -101,11 +101,8 @@ pub struct TunnelConcurrency {
 /// held by the `tokio::spawn`ed, `'static` copy task for as long as the
 /// pipe stays open, long after `handle` has already returned its response.
 ///
-/// `pub(crate)`: `try_acquire`'s return type -- promoted alongside it
-/// (D3 Task 4, `websocket.rs`) since a `pub(crate)` fn cannot return a
-/// strictly-private type (E0446). Callers outside this module still never
-/// construct one directly; they only ever hold and eventually `drop` the
-/// value `try_acquire` hands back.
+/// `pub`: it is the type of `decision::CapSlot::permit`, a public field. Callers outside this module never construct
+/// one directly; they only ever hold and eventually `drop` the value `try_acquire` hands back.
 pub struct TunnelPermit {
     concurrency: Arc<TunnelConcurrency>,
     entry_id: String,
@@ -959,15 +956,15 @@ pub async fn spawn_test_broker_with(
     resolver: Arc<dyn Resolver>,
     idle_timeout: Duration,
 ) -> SocketAddr {
+    let (http_builder, static_pins) = crate::proxy::hardened_client_builder_pinned(&[], None);
     let state = Arc::new(AppState {
         catalog,
         keyring,
         secrets: Arc::new(crate::proxy::FileSecretStore {
             base_dir: std::env::temp_dir(),
         }),
-        http: crate::proxy::hardened_client_builder(&[], None)
-            .build()
-            .unwrap(),
+        http: http_builder.build().unwrap(),
+        static_pins,
         internal_ranges: vec![],
         api_server: None,
         resolver,
@@ -1305,11 +1302,13 @@ mod tests {
         let internal: Vec<ipnet::Ipv4Net> = vec!["10.96.0.0/12".parse().unwrap()];
         let catalog = Catalog { entries }.into_servable(&internal, None).unwrap();
         let keyring = KeyRing::generate("k1");
+        let (http_builder, static_pins) = crate::proxy::hardened_client_builder_pinned(&[], None);
         let state = Arc::new(AppState {
             catalog,
             keyring: keyring.clone(),
             secrets: Arc::new(crate::proxy::FileSecretStore { base_dir: std::env::temp_dir() }),
-            http: crate::proxy::hardened_client_builder(&[], None).build().unwrap(),
+            http: http_builder.build().unwrap(),
+            static_pins,
             internal_ranges: internal,
             api_server: None,
             resolver,

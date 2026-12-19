@@ -1,0 +1,366 @@
+//! Static catalog routes (`/<entry>/<tail>` for a Host or Range entry): token, destination, deny-list, credential
+//! stamping, then resolve and filter where the old handler dialled. Every step answers the status, body and audit
+//! line the handler always did, in the same order.
+
+use std::net::SocketAddr;
+
+use axum::body::Bytes;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+
+use super::address::{check, AddrRefusal, AddressPolicy};
+use super::headers::removal_list;
+use super::stamp::{needs_body, stamp_static};
+use super::token::{verify_capability, TokenDeny};
+use super::{
+    Allow, AuditCtx, DecisionCtx, Deny, Mode, RequestMeta, Route, Scheme, TimeoutClass, Verdict,
+};
+use crate::catalog::{CatalogEntry, Destination, UpstreamScheme};
+use crate::egress_report::{host_port, literal_denial_reason, Actor, Reason};
+use crate::proxy::{audit_line, has_dotdot_segment};
+
+/// Decides a request whose path routed to the Host or Range entry `entry` (`upstream_path` is what follows the
+/// entry's prefix).
+pub(crate) async fn decide_static(
+    ctx: &DecisionCtx<'_>,
+    meta: &RequestMeta,
+    entry: &CatalogEntry,
+    upstream_path: String,
+) -> Verdict {
+    match run(ctx, meta, entry, upstream_path).await {
+        Ok(allow) => Verdict::Allow(Box::new(allow)),
+        Err(deny) => Verdict::Deny(deny),
+    }
+}
+
+async fn run(
+    ctx: &DecisionCtx<'_>,
+    meta: &RequestMeta,
+    entry: &CatalogEntry,
+    upstream_path: String,
+) -> Result<Allow, Deny> {
+    // Reject traversal before any token work: a hostile path never reaches verification.
+    if has_dotdot_segment(&upstream_path) {
+        return Err(Deny::text(
+            StatusCode::BAD_REQUEST,
+            "path traversal is not allowed",
+            Reason::NotAdmitted,
+        ));
+    }
+    let actor = authenticate(ctx, meta, entry, &upstream_path)?;
+    let (dial_host, dial_port, rest) = destination(entry, upstream_path, &actor)?;
+    refuse_literal(ctx, entry, &actor, &dial_host, dial_port)?;
+    let stamped = stamp(ctx, meta, entry, &actor, &dial_host, dial_port).await?;
+    let dest = format!("{dial_host}:{dial_port}");
+    let dial = if stamped.needs_body {
+        Vec::new()
+    } else {
+        resolve(ctx, entry, &actor, &dial_host, dial_port).await?
+    };
+    let mut path_and_query = rest;
+    if let Some(query) = stamped.query.as_deref() {
+        path_and_query.push('?');
+        path_and_query.push_str(query);
+    }
+    Ok(Allow {
+        route: Route::Static,
+        entry_id: entry.id.clone(),
+        audit: AuditCtx {
+            who: actor.clone(),
+            entry_label: entry.id.clone(),
+            dest: dest.clone(),
+            kind: "static".to_string(),
+        },
+        actor,
+        dial,
+        scheme: match entry.scheme {
+            UpstreamScheme::Http => Scheme::Plain,
+            UpstreamScheme::Https => Scheme::Tls,
+        },
+        authority: dest,
+        path_and_query,
+        set_headers: stamped.set_headers,
+        remove_headers: stamped.remove_headers,
+        body: stamped.body,
+        needs_body: stamped.needs_body,
+        cap: None,
+        timeout: TimeoutClass::None,
+    })
+}
+
+/// Token verification, gated by `auth_required()` (not by `credential_ref`). A refusal is audited here.
+fn authenticate(
+    ctx: &DecisionCtx<'_>,
+    meta: &RequestMeta,
+    entry: &CatalogEntry,
+    upstream_path: &str,
+) -> Result<Option<Actor>, Deny> {
+    if !entry.auth_required() {
+        return Ok(None);
+    }
+    match verify_capability(&meta.headers, &ctx.0.keyring, &entry.id) {
+        Ok(claims) => Ok(Some(Actor::of(&claims))),
+        Err(refusal) => {
+            let TokenDeny { deny, actor } = *refusal;
+            // Destination resolution has not run yet: a Host entry's dest is its static host:port, a Range entry's the
+            // raw requested target. Other shapes were never audited here.
+            let dest = match &entry.destination {
+                Destination::Range { .. } => Some(raw_range_target(upstream_path).to_string()),
+                Destination::Host { host, port } => Some(format!("{host}:{port}")),
+                _ => None,
+            };
+            if let Some(dest) = dest {
+                audit_line(
+                    Actor::who(&actor),
+                    &entry.id,
+                    &dest,
+                    "denied",
+                    Some(deny.reason),
+                );
+            }
+            Err(deny)
+        }
+    }
+}
+
+/// Best-effort leading `<ip>:<port>` segment of a Range request, for a denial audit line only.
+fn raw_range_target(upstream_path: &str) -> &str {
+    let trimmed = upstream_path.strip_prefix('/').unwrap_or(upstream_path);
+    trimmed.split_once('/').map_or(trimmed, |(seg, _)| seg)
+}
+
+/// The dial host and port: static for Host, parsed and validated from the path for Range (spec E3/E5/E7).
+fn destination(
+    entry: &CatalogEntry,
+    upstream_path: String,
+    actor: &Option<Actor>,
+) -> Result<(String, u16, String), Deny> {
+    match &entry.destination {
+        Destination::Host { host, port } => Ok((host.clone(), *port, upstream_path)),
+        Destination::Range { .. } => match entry.resolve_range_destination(&upstream_path) {
+            Ok((addr, port, rest)) => Ok((addr.to_string(), port, rest)),
+            Err(e) => {
+                audit_line(
+                    Actor::who(actor),
+                    &entry.id,
+                    raw_range_target(&upstream_path),
+                    "denied",
+                    Some(Reason::NotAdmitted),
+                );
+                Err(Deny::opaque(
+                    StatusCode::FORBIDDEN,
+                    format!("entry '{}': destination rejected: {e:?}", entry.id),
+                    "destination not allowed",
+                    Reason::NotAdmitted,
+                ))
+            }
+        },
+        Destination::Tunnel { .. } => Err(not_http(entry, "a Tunnel")),
+        Destination::Verify { .. } => Err(not_http(entry, "a Verify")),
+        // A Tcp entry is never routed over HTTP: answer like an unknown id.
+        Destination::Tcp { .. } => Err(Deny::text(
+            StatusCode::NOT_FOUND,
+            "no catalog entry for this path",
+            Reason::NotAdmitted,
+        )),
+        // Public entries have their own decision; they never reach this one.
+        Destination::Public { .. } => Err(Deny::text(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal error",
+            Reason::UpstreamError,
+        )),
+    }
+}
+
+fn not_http(entry: &CatalogEntry, what: &str) -> Deny {
+    Deny::opaque(
+        StatusCode::FORBIDDEN,
+        format!(
+            "entry '{}': is {what} destination, not reachable via ordinary HTTP",
+            entry.id
+        ),
+        "destination not allowed",
+        Reason::NotAdmitted,
+    )
+}
+
+/// An internal-range denial, however it was caught: the audit line, then the opaque 403.
+fn denied_destination(
+    actor: &Option<Actor>,
+    entry_id: &str,
+    host: &str,
+    port: u16,
+    reason: Reason,
+) -> Deny {
+    audit_line(
+        Actor::who(actor),
+        entry_id,
+        &host_port(host, port),
+        "denied",
+        Some(reason),
+    );
+    Deny::opaque(
+        StatusCode::FORBIDDEN,
+        format!(
+            "entry '{entry_id}': destination '{host}' is not allowed by the internal-range deny-list"
+        ),
+        "destination not allowed",
+        reason,
+    )
+}
+
+/// A Host entry configured with an IP literal is checked here, before the secret is read: the client never resolves
+/// a literal, so no other step would see it.
+fn refuse_literal(
+    ctx: &DecisionCtx<'_>,
+    entry: &CatalogEntry,
+    actor: &Option<Actor>,
+    host: &str,
+    port: u16,
+) -> Result<(), Deny> {
+    if !matches!(entry.destination, Destination::Host { .. }) {
+        return Ok(());
+    }
+    let denied =
+        crate::dns_filter::literal_host_denied(host, &ctx.0.internal_ranges, ctx.0.api_server);
+    if denied == Some(true) {
+        return Err(denied_destination(
+            actor,
+            &entry.id,
+            host,
+            port,
+            literal_denial_reason(host),
+        ));
+    }
+    Ok(())
+}
+
+/// What stamping decided about the request.
+struct Stamped {
+    set_headers: Vec<(HeaderName, HeaderValue)>,
+    remove_headers: Vec<HeaderName>,
+    body: Option<Bytes>,
+    query: Option<String>,
+    needs_body: bool,
+}
+
+/// Header differences between the stripped request headers and the stamped copy.
+fn header_changes(
+    before: &HeaderMap,
+    after: &HeaderMap,
+) -> (Vec<(HeaderName, HeaderValue)>, Vec<HeaderName>) {
+    let mut set = Vec::new();
+    for name in after.keys() {
+        let now: Vec<&HeaderValue> = after.get_all(name).iter().collect();
+        let was: Vec<&HeaderValue> = before.get_all(name).iter().collect();
+        if now != was {
+            set.extend(now.into_iter().map(|v| (name.clone(), v.clone())));
+        }
+    }
+    let removed = before
+        .keys()
+        .filter(|name| !after.contains_key(*name))
+        .cloned()
+        .collect();
+    (set, removed)
+}
+
+/// Strips the request headers, reads and stamps the credential (when the entry has one) and reports the changes.
+/// A Range entry's stamping failure is a security-relevant event and is audited here (spec E11).
+async fn stamp(
+    ctx: &DecisionCtx<'_>,
+    meta: &RequestMeta,
+    entry: &CatalogEntry,
+    actor: &Option<Actor>,
+    dial_host: &str,
+    dial_port: u16,
+) -> Result<Stamped, Deny> {
+    let mut remove_headers = removal_list(&meta.headers, Mode::Path);
+    let mut scratch = meta.headers.clone();
+    for name in &remove_headers {
+        scratch.remove(name);
+    }
+    let before = scratch.clone();
+    let mut query = meta.target.split_once('?').map(|(_, q)| q.to_owned());
+    let mut body = meta.body.clone();
+    let mut stamped = Stamped {
+        set_headers: Vec::new(),
+        remove_headers: Vec::new(),
+        body: None,
+        query: query.clone(),
+        needs_body: false,
+    };
+    if let Some(secret_ref) = &entry.credential_ref {
+        if needs_body(&entry.position) && meta.body.is_none() {
+            // Asked to stamp a body it was not given: no secret is read.
+            stamped.remove_headers = remove_headers;
+            stamped.needs_body = true;
+            return Ok(stamped);
+        }
+        let result =
+            stamp_static(ctx, entry, secret_ref, &mut query, &mut body, &mut scratch).await;
+        if let Err(deny) = result {
+            if matches!(entry.destination, Destination::Range { .. }) {
+                audit_line(
+                    Actor::who(actor),
+                    &entry.id,
+                    &format!("{dial_host}:{dial_port}"),
+                    "denied",
+                    Some(Reason::NoCredential),
+                );
+            }
+            return Err(deny);
+        }
+    }
+    let (set, removed) = header_changes(&before, &scratch);
+    remove_headers.extend(removed);
+    stamped.set_headers = set;
+    stamped.remove_headers = remove_headers;
+    stamped.query = query;
+    stamped.body = if body == meta.body { None } else { body };
+    Ok(stamped)
+}
+
+/// The step that replaces the old dial: resolve through the injectable resolver and filter. A failed lookup is a
+/// 502 `error`; a fully refused answer is the 403 `denied` and counts `dns_denied`.
+async fn resolve(
+    ctx: &DecisionCtx<'_>,
+    entry: &CatalogEntry,
+    actor: &Option<Actor>,
+    host: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>, Deny> {
+    match check(ctx, AddressPolicy::StaticHttp, host, port).await {
+        Ok(dial) => Ok(dial),
+        Err(AddrRefusal::Resolution(e)) => {
+            audit_line(
+                Actor::who(actor),
+                &entry.id,
+                &format!("{host}:{port}"),
+                "error",
+                Some(Reason::DnsFailed),
+            );
+            Err(Deny::opaque(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "upstream request to entry '{}' failed: dns error: {e}",
+                    entry.id
+                ),
+                "upstream request failed",
+                Reason::DnsFailed,
+            ))
+        }
+        Err(AddrRefusal::Denied { not_ipv4 }) => {
+            crate::metrics::dns_denied();
+            let reason = if not_ipv4 {
+                Reason::NotIpv4
+            } else {
+                Reason::DenyList
+            };
+            Err(denied_destination(actor, &entry.id, host, port, reason))
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "path_tests.rs"]
+mod tests;

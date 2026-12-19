@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use kubeclaw_broker::connect::{Resolver, TunnelConcurrency};
 use kubeclaw_broker::egress_report::{self, Event, Outcome, Reporter, Sink};
-use kubeclaw_broker::proxy::{build_router, hardened_client_builder, AppState, LOG_LINES};
+use kubeclaw_broker::proxy::{build_router, hardened_client_builder_pinned, AppState, LOG_LINES};
 use kubeclaw_broker::websocket::client_config_with_roots;
 use kubeclaw_broker::{broker_service, Catalog, DynamicEgress, PublicEgress};
 
@@ -266,7 +266,7 @@ fn build_state(fx: Fixtures) -> anyhow::Result<Arc<AppState>> {
     let public = PublicEgress::new(&catalog, &ranges, None, ca_bytes, resolver.clone())?;
     let dynamic = DynamicEgress::new(fx.service_policy, &ranges, None, ca_bytes, resolver.clone())?;
     let catalog = catalog.into_servable(&ranges, None)?;
-    let mut http = hardened_client_builder(&ranges, None);
+    let (mut http, static_pins) = hardened_client_builder_pinned(&ranges, None);
     if let Some(pem) = &ca {
         http = http.add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes())?);
     }
@@ -275,6 +275,7 @@ fn build_state(fx: Fixtures) -> anyhow::Result<Arc<AppState>> {
         keyring: fx.keyring,
         secrets: fx.secrets,
         http: http.build()?,
+        static_pins,
         internal_ranges: ranges,
         api_server: None,
         resolver,

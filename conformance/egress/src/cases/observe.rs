@@ -489,6 +489,8 @@ async fn events_rig(case: &str) -> Events {
     fx.ca_pem = Some(pki.ca_pem.clone());
     let mut looped = host_entry(&ids[1], &up, Some("up-secret"), CredentialPosition::Header);
     set_host(&mut looped, "localhost", up.port());
+    fx.resolver
+        .set("localhost", &[IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]);
     let mut dead = host_entry(&ids[2], &up, Some("up-secret"), CredentialPosition::Header);
     set_host(&mut dead, &local_ip().to_string(), closed_port());
     let redir = host_entry(
@@ -704,6 +706,8 @@ fn metrics_families_and_outcomes(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
         let loc = format!("loc-{}", slug(case));
         let mut e = host_entry(&loc, &up, Some("up-secret"), CredentialPosition::Header);
         set_host(&mut e, "localhost", up.port());
+        fx.resolver
+            .set("localhost", &[IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]);
         fx.entries.push(e);
         let other = fx.token("job-1", "user:alice", &["some-other-entry"]);
         let all = fx.token("job-1", "user:alice", &[&dead, &lo, &loc]);

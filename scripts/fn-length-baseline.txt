@@ -15,11 +15,9 @@
 # EXEMPT keys (see the constant in the test) never appear here.
 
 # reason: egress visibility E1 (V1/V2) adds the reason/workload audit fields and reporter hooks at each refusal site
-crates/broker/src/bin/kubeclaw-broker.rs::main 251
+crates/broker/src/bin/kubeclaw-broker.rs::main 250
 # reason: egress visibility E1 (V1/V2) adds the reason/workload audit fields and reporter hooks at each refusal site
 crates/broker/src/dynamic.rs::handle 221
-# reason: egress visibility E1 (V1/V2) adds the reason/workload audit fields and reporter hooks at each refusal site
-crates/broker/src/proxy.rs::proxy_inner 372
 # reason: egress visibility E1 (V1/V2) adds the reason/workload audit fields and reporter hooks at each refusal site
 crates/broker/src/websocket.rs::handle_inner 398
 crates/coordinator/src/channel/inbound_prep.rs::prepare 261

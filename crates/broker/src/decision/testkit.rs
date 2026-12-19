@@ -20,17 +20,30 @@ pub fn state(
     resolver: Arc<dyn Resolver>,
     secrets: Arc<dyn SecretStore>,
 ) -> Arc<AppState> {
+    state_with_ranges(entries, &[], keyring, resolver, secrets)
+}
+
+/// [`state`] with declared internal ranges (a catalog with a Range entry needs at least one).
+#[doc(hidden)]
+pub fn state_with_ranges(
+    entries: Vec<CatalogEntry>,
+    internal_ranges: &[ipnet::Ipv4Net],
+    keyring: KeyRing,
+    resolver: Arc<dyn Resolver>,
+    secrets: Arc<dyn SecretStore>,
+) -> Arc<AppState> {
     let catalog = Catalog { entries };
-    let public = PublicEgress::new(&catalog, &[], None, None, resolver.clone()).unwrap();
-    let dynamic = DynamicEgress::new(None, &[], None, None, resolver.clone()).unwrap();
+    let public =
+        PublicEgress::new(&catalog, internal_ranges, None, None, resolver.clone()).unwrap();
+    let dynamic = DynamicEgress::new(None, internal_ranges, None, None, resolver.clone()).unwrap();
+    let (http_builder, static_pins) = crate::proxy::hardened_client_builder_pinned(&[], None);
     Arc::new(AppState {
-        catalog: catalog.into_servable(&[], None).unwrap(),
+        catalog: catalog.into_servable(internal_ranges, None).unwrap(),
         keyring,
         secrets,
-        http: crate::proxy::hardened_client_builder(&[], None)
-            .build()
-            .unwrap(),
-        internal_ranges: vec![],
+        http: http_builder.build().unwrap(),
+        static_pins,
+        internal_ranges: internal_ranges.to_vec(),
         api_server: None,
         resolver,
         tunnel_concurrency: Arc::new(TunnelConcurrency::default()),

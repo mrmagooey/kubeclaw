@@ -148,7 +148,7 @@ mod literal_host_denied_tests {
 
 /// The pure decision `resolve` delegates to, split out so it is testable
 /// with no real DNS lookup involved.
-fn filter_addrs(
+pub(crate) fn filter_addrs(
     addrs: Vec<SocketAddr>,
     exempt: bool,
     internal_ranges: &[ipnet::Ipv4Net],

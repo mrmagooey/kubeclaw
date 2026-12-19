@@ -5,7 +5,7 @@ use std::fmt;
 use std::net::SocketAddr;
 
 use axum::body::Bytes;
-use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 use crate::connect::TunnelPermit;
@@ -122,6 +122,31 @@ impl fmt::Debug for Allow {
     }
 }
 
+impl Allow {
+    /// The request headers to send: `headers` without every name in `remove_headers`, with every name in
+    /// `set_headers` replaced by exactly the values listed.
+    pub fn apply_headers(&self, headers: &HeaderMap) -> HeaderMap {
+        let mut out = headers.clone();
+        for name in &self.remove_headers {
+            out.remove(name);
+        }
+        for (name, _) in &self.set_headers {
+            out.remove(name);
+        }
+        for (name, value) in &self.set_headers {
+            out.append(name.clone(), value.clone());
+        }
+        out
+    }
+
+    /// The host part of `authority` (the name the client resolves, the key of its pin).
+    pub fn dial_host(&self) -> &str {
+        self.authority
+            .rsplit_once(':')
+            .map_or(self.authority.as_str(), |(host, _)| host)
+    }
+}
+
 /// The response body of a refusal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DenyBody {
@@ -133,13 +158,24 @@ pub enum DenyBody {
     },
 }
 
-/// The decision to refuse: the exact response and the egress reason.
-#[derive(Debug)]
+/// The decision to refuse: the exact response and the egress reason. `Debug` prints header names only.
 pub struct Deny {
     pub status: StatusCode,
     pub body: DenyBody,
     pub headers: Vec<(HeaderName, HeaderValue)>,
     pub reason: Reason,
+}
+
+impl fmt::Debug for Deny {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.headers.iter().map(|(n, _)| n.as_str()).collect();
+        f.debug_struct("Deny")
+            .field("status", &self.status)
+            .field("body", &self.body)
+            .field("headers", &names)
+            .field("reason", &self.reason)
+            .finish()
+    }
 }
 
 /// Writes one operator log line the way `proxy::opaque_error` does (stderr and the test sink).
@@ -252,6 +288,60 @@ mod tests {
         assert!(!text.contains("Bearer"), "{text}");
         let verdict = format!("{:?}", Verdict::Allow(Box::new(sample_allow())));
         assert!(!verdict.contains("sk-secret"), "{verdict}");
+    }
+
+    #[test]
+    fn deny_debug_prints_header_names_only() {
+        let mut deny = Deny::text(StatusCode::FORBIDDEN, "no", Reason::NotAdmitted);
+        deny.headers.push((
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("sk-secret"),
+        ));
+        let text = format!("{deny:?}");
+        assert!(text.contains("www-authenticate"), "{text}");
+        assert!(!text.contains("sk-secret"), "{text}");
+    }
+
+    #[test]
+    fn apply_headers_removes_then_replaces() {
+        let mut allow = sample_allow();
+        allow.remove_headers = vec![header::HOST];
+        let mut input = HeaderMap::new();
+        input.insert(header::HOST, HeaderValue::from_static("h"));
+        input.append(header::AUTHORIZATION, HeaderValue::from_static("client-1"));
+        input.append(header::AUTHORIZATION, HeaderValue::from_static("client-2"));
+        input.insert("x-keep", HeaderValue::from_static("k"));
+        let out = allow.apply_headers(&input);
+        assert!(!out.contains_key(header::HOST));
+        let auth: Vec<_> = out.get_all(header::AUTHORIZATION).iter().collect();
+        assert_eq!(auth.len(), 1);
+        assert_eq!(auth[0], "Bearer sk-secret");
+        assert_eq!(out.get("x-keep").unwrap(), "k");
+    }
+
+    #[test]
+    fn deny_opaque_logs_exactly_what_proxy_opaque_error_logs() {
+        let sink = crate::proxy::LOG_LINES.get_or_init(Default::default);
+        let before = sink.lock().unwrap().len();
+        let _ = crate::proxy::opaque_error(
+            StatusCode::BAD_GATEWAY,
+            "same detail 7",
+            "upstream request failed",
+        );
+        let _ = Deny::opaque(
+            StatusCode::BAD_GATEWAY,
+            "same detail 7",
+            "upstream request failed",
+            Reason::UpstreamError,
+        );
+        let lines = sink.lock().unwrap();
+        let ours: Vec<&String> = lines[before..]
+            .iter()
+            .filter(|l| l.contains("same detail 7"))
+            .collect();
+        assert_eq!(ours.len(), 2, "{ours:?}");
+        assert_eq!(ours[0], ours[1]);
+        assert_eq!(ours[0], "kubeclaw-broker: same detail 7");
     }
 
     async fn body_of(response: Response) -> (StatusCode, Option<String>, Vec<u8>) {

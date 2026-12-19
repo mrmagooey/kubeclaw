@@ -385,6 +385,10 @@ fn path_static_denied_destination_403(plane: &dyn DataPlane) -> BoxFuture<'_, ()
             port: s.up.port(),
         };
         s.fx.entries.push(bad);
+        s.fx.resolver.set(
+            "localhost",
+            &[std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+        );
         let bad_token = s.fx.token("job-1", "user:alice", &[&bad_id]);
         let handle = plane.start(s.fx).await.expect("plane starts");
         let ok = RawReq::get(&format!("/{}/x", s.id)).token(&s.token);

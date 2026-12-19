@@ -86,3 +86,71 @@ async fn unpinned_host_fails_closed_instead_of_using_the_system_resolver() {
     assert!(result.is_err());
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 }
+
+/// A resolver answering `name` with a list the test can swap, and counting lookups.
+struct SwapResolver {
+    answer: std::sync::Mutex<Vec<SocketAddr>>,
+    lookups: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl kubeclaw_broker::connect::Resolver for SwapResolver {
+    async fn lookup(&self, _host: &str, _port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        Ok(self.answer.lock().unwrap().clone())
+    }
+}
+
+#[tokio::test]
+async fn static_path_dials_exactly_the_decided_list_in_order() {
+    let second = TcpListener::bind("127.0.0.2:0").await.unwrap();
+    let port = second.local_addr().unwrap().port();
+    let second_hits = serve(second);
+    let first_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let second_addr: SocketAddr = format!("127.0.0.2:{port}").parse().unwrap();
+
+    // `.svc.cluster.local` is exempt from the IPv4 deny-list, so loopback answers survive the policy.
+    let catalog = kubeclaw_broker::Catalog::from_json(&serde_json::json!({
+        "entries": [{
+            "id": "pinned-static", "host": "up.ns.svc.cluster.local", "port": port,
+            "scheme": "http", "position": "header", "base_url_envs": {}
+        }]
+    }))
+    .unwrap()
+    .into_servable(&[], None)
+    .unwrap();
+    let resolver = Arc::new(SwapResolver {
+        answer: std::sync::Mutex::new(vec![first_addr, second_addr]),
+        lookups: AtomicUsize::new(0),
+    });
+    let broker = kubeclaw_broker::connect::spawn_test_broker_with(
+        catalog,
+        kubeclaw_broker::KeyRing::generate("k1"),
+        resolver.clone(),
+        std::time::Duration::from_secs(30),
+    )
+    .await;
+    let get = || {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{broker}/pinned-static/x"))
+            .send()
+    };
+
+    // Nothing listens on the first address: refused, the second answers. One lookup, no re-resolution.
+    let response = get().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(second_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(resolver.lookups.load(Ordering::SeqCst), 1);
+
+    // Both listen now and the answer is reversed: the first listed address (127.0.0.2) gets the request.
+    let first_hits = serve(TcpListener::bind(first_addr).await.unwrap());
+    *resolver.answer.lock().unwrap() = vec![second_addr, first_addr];
+    let response = get().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(second_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(first_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(resolver.lookups.load(Ordering::SeqCst), 2);
+}

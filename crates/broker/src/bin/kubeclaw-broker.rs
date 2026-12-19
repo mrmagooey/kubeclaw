@@ -150,11 +150,35 @@ async fn build_secret_store(
 /// the one place those two settings are defined -- shared with
 /// `tests/proxy.rs`'s `spawn_broker`, which builds its own client starting
 /// from the same function.
+#[cfg(test)]
 fn build_http_client(
     internal_ranges: &[ipnet::Ipv4Net],
     api_server: Option<std::net::Ipv4Addr>,
 ) -> reqwest::Result<reqwest::Client> {
-    kubeclaw_broker::proxy::hardened_client_builder(internal_ranges, api_server).build()
+    build_pinned_http_client(internal_ranges, api_server).map(|(client, _)| client)
+}
+
+/// [`build_http_client`] and the `PinnedResolver` the client resolves through, which `AppState.static_pins` must hold.
+fn build_pinned_http_client(
+    internal_ranges: &[ipnet::Ipv4Net],
+    api_server: Option<std::net::Ipv4Addr>,
+) -> reqwest::Result<(
+    reqwest::Client,
+    Arc<kubeclaw_broker::decision::PinnedResolver>,
+)> {
+    let (builder, pins) =
+        kubeclaw_broker::proxy::hardened_client_builder_pinned(internal_ranges, api_server);
+    Ok((builder.build()?, pins))
+}
+
+/// Starts the egress-event reporter and says whether it is on (spec cycle E1).
+fn start_egress_reporting(catalog: &Catalog, keyring: &KeyRing) -> anyhow::Result<()> {
+    let url = env_opt("KUBECLAW_EGRESS_REPORT_URL")?;
+    match kubeclaw_broker::egress_report::start(url.as_deref(), &catalog.entries, keyring)? {
+        Some(url) => println!("kubeclaw-broker: egress events reported to {url}"),
+        None => println!("kubeclaw-broker: egress event reporting is off"),
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -255,10 +279,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Cycle E1: denied/failed attempts are reported to the coordinator (KUBECLAW_EGRESS_REPORT_URL; unset derives it from the
     // `kubeclaw-gateway` catalog entry, empty turns reporting off). The stderr audit lines are written either way.
-    match kubeclaw_broker::egress_report::start(env_opt("KUBECLAW_EGRESS_REPORT_URL")?.as_deref(), &public_catalog.entries, &keyring)? {
-        Some(url) => println!("kubeclaw-broker: egress events reported to {url}"),
-        None => println!("kubeclaw-broker: egress event reporting is off"),
-    }
+    start_egress_reporting(&public_catalog, &keyring)?;
 
     let cache_ttl = parse_cache_ttl(env_opt("KUBECLAW_SECRET_CACHE_SECONDS")?.as_deref())?;
     let secrets = build_secret_store(backend, &secrets_dir, cache_ttl).await?;
@@ -300,11 +321,13 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(kubeclaw_broker::connect::TokioResolver),
     )?;
     // --- end Task 5 ---
+    let (http, static_pins) = build_pinned_http_client(&internal_ranges, api_server)?;
     let state = Arc::new(AppState {
         catalog,
         keyring,
         secrets,
-        http: build_http_client(&internal_ranges, api_server)?,
+        http,
+        static_pins,
         internal_ranges,
         api_server,
         resolver: Arc::new(kubeclaw_broker::connect::TokioResolver),
@@ -638,6 +661,7 @@ mod tests {
                 base_dir: std::env::temp_dir(),
             }),
             http: build_http_client(&[], None).unwrap(),
+            static_pins: kubeclaw_broker::decision::PinnedResolver::new(),
             internal_ranges: vec![],
             api_server: None,
             resolver: Arc::new(kubeclaw_broker::connect::TokioResolver),

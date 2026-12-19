@@ -6,12 +6,18 @@ use axum::http::StatusCode;
 use crate::egress_report::Reason;
 use crate::proxy::AppState;
 
+mod address;
+mod headers;
 mod meta;
+mod path;
 mod pinned;
+pub(crate) mod stamp;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testkit;
+pub(crate) mod token;
 mod verdict;
 
+pub use headers::removal_list;
 pub use meta::{Mode, RequestMeta};
 pub use pinned::{PinGuard, PinnedResolver};
 pub use verdict::{
@@ -27,13 +33,37 @@ impl<'a> DecisionCtx<'a> {
     }
 }
 
-/// The single entry point. Modes not migrated yet answer an internal error.
-pub async fn decide(_ctx: &DecisionCtx<'_>, meta: RequestMeta) -> Verdict {
+/// The single entry point. Modes and routes not migrated yet answer an internal error.
+pub async fn decide(ctx: &DecisionCtx<'_>, meta: RequestMeta) -> Verdict {
     match meta.mode {
-        Mode::Path | Mode::Connect | Mode::WebSocket => Verdict::Deny(Deny::text(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal error",
-            Reason::UpstreamError,
-        )),
+        Mode::Path => decide_path(ctx, &meta).await,
+        Mode::Connect | Mode::WebSocket => internal_error(),
+    }
+}
+
+fn internal_error() -> Verdict {
+    Verdict::Deny(Deny::text(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal error",
+        Reason::UpstreamError,
+    ))
+}
+
+/// `Mode::Path`: the catalog route, then the entry's destination kind.
+async fn decide_path(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Verdict {
+    let path = meta.target.split('?').next().unwrap_or("");
+    if crate::dynamic::is_dynamic_path(path) {
+        return internal_error();
+    }
+    let Some((entry, upstream_path)) = ctx.0.catalog.route(path) else {
+        return Verdict::Deny(Deny::text(
+            StatusCode::NOT_FOUND,
+            "no catalog entry for this path",
+            Reason::NotAdmitted,
+        ));
+    };
+    match entry.destination {
+        crate::catalog::Destination::Public { .. } => internal_error(),
+        _ => path::decide_static(ctx, meta, entry, upstream_path).await,
     }
 }

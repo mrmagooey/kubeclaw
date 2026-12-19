@@ -83,13 +83,14 @@ fn app(catalog_json: serde_json::Value, store: Arc<dyn SecretStore>) -> (axum::R
         .into_servable(&[], None)
         .unwrap();
     let keyring = KeyRing::generate("k1");
+    let (http_builder, static_pins) =
+        kubeclaw_broker::proxy::hardened_client_builder_pinned(&[], None);
     let state = Arc::new(AppState {
         catalog,
         keyring: keyring.clone(),
         secrets: store,
-        http: kubeclaw_broker::proxy::hardened_client_builder(&[], None)
-            .build()
-            .unwrap(),
+        http: http_builder.build().unwrap(),
+        static_pins,
         internal_ranges: vec![],
         api_server: None,
         resolver: Arc::new(kubeclaw_broker::connect::TokioResolver),

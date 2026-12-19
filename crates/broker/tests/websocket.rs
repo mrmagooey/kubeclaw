@@ -317,15 +317,16 @@ async fn spawn_ws_broker_with_extra_entries(
     }
 
     let catalog = Catalog { entries }.into_servable(&[], None).unwrap();
+    let (http_builder, static_pins) =
+        kubeclaw_broker::proxy::hardened_client_builder_pinned(&[], None);
     let state = Arc::new(AppState {
         catalog,
         keyring,
         secrets: Arc::new(FileSecretStore {
             base_dir: secret_dir.to_path_buf(),
         }),
-        http: kubeclaw_broker::proxy::hardened_client_builder(&[], None)
-            .build()
-            .unwrap(),
+        http: http_builder.build().unwrap(),
+        static_pins,
         internal_ranges: vec![],
         api_server: None,
         resolver: Arc::new(kubeclaw_broker::connect::TokioResolver),
@@ -1269,15 +1270,16 @@ async fn spawn_custom_ws_broker(
     for cert in trusted_certs {
         roots.add(cert).unwrap();
     }
+    let (http_builder, static_pins) =
+        kubeclaw_broker::proxy::hardened_client_builder_pinned(&[], None);
     let state = Arc::new(AppState {
         catalog,
         keyring: KeyRing::generate("k1"),
         secrets: Arc::new(FileSecretStore {
             base_dir: std::env::temp_dir(),
         }),
-        http: kubeclaw_broker::proxy::hardened_client_builder(&[], None)
-            .build()
-            .unwrap(),
+        http: http_builder.build().unwrap(),
+        static_pins,
         internal_ranges,
         api_server: None,
         resolver,

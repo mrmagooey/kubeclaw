@@ -233,6 +233,7 @@ async fn spawn_broker(
             base_dir: std::env::temp_dir(),
         }),
         http,
+        static_pins: kubeclaw_broker::decision::PinnedResolver::new(),
         internal_ranges: internal,
         api_server: None,
         resolver: Arc::new(kubeclaw_broker::connect::TokioResolver),
