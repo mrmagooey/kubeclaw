@@ -395,12 +395,12 @@ Order: N1, N2, N3, N4. N2 needs N1; N3 needs N2; N4 needs N3. Each cycle merges 
   - [ ] Existing broker tests unchanged.
 
 ### N2. Decision extraction, behaviour-preserving (D13, R7)
-- **Scope.** `crates/broker/src/decision/` with `RequestMeta`, `Verdict`, `decide`; the Rust handlers call it first and then pipe; `PinnedResolver` carrying the full checked address list; `unsupported_position` is not added yet. No Envoy code.
+- **Scope.** `crates/broker/src/decision/` with `RequestMeta`, `Verdict`, `decide`; the Rust handlers call it first and then pipe; `PinnedResolver` carrying the full checked address list; `unsupported_position` is not added yet. No Envoy code. **One deliberate behaviour change (R10, ruled after N1):** the decision's header-removal list strips every client-sent `x-kubeclaw-*` and `x-envoy-*` header (other than the token it consumes) and every header named in the request's `Connection` header, on both planes, so the planes converge on the safe behaviour instead of an allow-list entry for a routing-relevant header class. The N1 cases `headers_today_client_routing_headers_forwarded` and `errors_today_connection_nominated_header_forwarded` become spec-true cases asserting the stripping; CHANGELOG gets an operator-change line.
 - **Gate.**
-  - [ ] N1 suite green unchanged; the existing broker tests (`crates/broker/tests`) green unchanged, including audit-line format tests.
+  - [ ] N1 suite green with only the two R10 cases changed; the existing broker tests (`crates/broker/tests`) green unchanged, including audit-line format tests.
   - [ ] Token, catalog, address policy and secret lookup each exist once (grep-level check: no second copy of the four address policies).
   - [ ] The Verdict carries every checked address and the Rust plane dials exactly that list in order (a test with a multi-address answer and a refused first address).
-  - [ ] Single-replica, default config: no behaviour change.
+  - [ ] Single-replica, default config: no behaviour change other than R10.
 
 ### N3. ext_authz, access log, Envoy config, host conformance (D3, D5 to D9, D12, D14 to D17, D24 to D26)
 - **Task 1 (first): acceptance tests with the pinned Envoy image**, each a small harness test that must pass before the rest of the cycle is built:
@@ -437,7 +437,7 @@ Order: N1, N2, N3, N4. N2 needs N1; N3 needs N2; N4 needs N3. Each cycle merges 
 
 (Filled in as each cycle merges into `programme/envoy-egress`.)
 
-- [ ] N1 conformance suite vs the Rust plane: not started.
+- [x] N1 conformance suite vs the Rust plane: built on `programme/envoy-egress`, commits d9d7fa14..691da182. Crate `conformance/egress` (8 areas, Rust plane + broken stub, empty Rust allow-list, README "Plane obligations"). Measured: `REQUEST_HEAD_LIMIT_BYTES` 507904 (total request head), `EXPECTED_STATIC_UPSTREAM_HEADERS`. Ten `_today_` cases pin today's behaviour where this spec assumed otherwise: WS 101 carries `date`; WS `.svc.cluster.local` names skip the deny-list including loopback (spec §4.5 to be read that way); public denied DNS does not move `kubeclaw_broker_dns_denied_total`; `/s/` without a service policy is 403 `service not authorized`; `/a/./b` reaches the upstream as `/a/b`; `Proxy-Authorization` is forwarded on static and dynamic routes (stripped on public only); client `x-kubeclaw-*`/`x-envoy-*`/`x-request-id` forwarded (R10 changes this in N2); `/verify` without a token is 401 before entry lookup; `Connection`-nominated headers forwarded (R10 changes this in N2). N3 must match each or take one reasoned allow-list line.
 - [ ] N2 decision extraction: not started.
 - [ ] N3 ext_authz, access log, Envoy config, host conformance: not started. (Record the outcome of Task 1, including whether the M6 fallback was needed.)
 - [ ] N4 component, chart, e2e profile, docs: not started.
