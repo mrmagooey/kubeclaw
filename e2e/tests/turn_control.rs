@@ -69,28 +69,30 @@ fn wait_for_new_job(baseline: &[String], budget: Duration) -> Result<String> {
     )
 }
 
-/// Waits (bounded) until the coordinator lists exactly `n` QUEUED turns for `conv`: the arrival order of
-/// the messages is observed, not assumed.
-/// Every live turn the coordinators list (`GET /admin/turns` on each replica: the list shows only the serving coordinator's own
-/// turns, and on the HA profile the adapter's turn runs on whichever replica its port-forward reached). One replica: its list.
+/// Every live turn, as the coordinator the admin port-forward reaches lists it. With several coordinators (active mode) each one lists
+/// the live turns of all of them, so any one will do (HA R11 P2).
 fn live_turns(admin: &AdminSession) -> Result<Vec<serde_json::Value>> {
-    admin_list_on_every_coordinator(&admin.token, "/admin/turns?limit=200")
+    let listed = admin.json(&["turn", "list"])?;
+    listed.as_array().cloned().with_context(|| format!("turn list is not an array: {listed}"))
 }
 
+/// Waits (bounded) until EVERY coordinator lists exactly `n` QUEUED turns for `conv` (the arrival order of the messages is observed,
+/// not assumed). Every replica answers the whole list, so the lists of all replicas together hold each queued turn once per replica.
 fn wait_for_queued(admin: &AdminSession, conv: &str, n: usize, budget: Duration) -> Result<()> {
+    let replicas = coordinator_pods()?.len();
     let last = std::cell::RefCell::new(String::new());
     wait_until(
-        &format!("the coordinator listing {n} queued turn(s) for {conv}"),
+        &format!("every coordinator ({replicas}) listing {n} queued turn(s) for {conv}"),
         budget,
         Duration::from_millis(300),
         || {
-            let listed = live_turns(admin)?;
+            let listed = admin_list_on_every_coordinator(&admin.token, "/admin/turns?limit=200")?;
             let queued = listed
                 .iter()
                 .filter(|t| t["conversation_ref"] == conv && t["status"] == "queued")
                 .count();
             *last.borrow_mut() = serde_json::Value::from(listed).to_string();
-            Ok((queued == n).then_some(()))
+            Ok((queued == n * replicas).then_some(()))
         },
         || last.borrow().clone(),
     )

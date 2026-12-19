@@ -29150,7 +29150,7 @@
             "bearer": []
           }
         ],
-        "summary": "List the live turns (running and queued) of this coordinator, oldest first.",
+        "summary": "List the live turns (running and queued), oldest first: those of this coordinator in single mode, those of every coordinator in active mode.",
         "tags": [
           "turns"
         ],
@@ -29308,7 +29308,7 @@
             "bearer": []
           }
         ],
-        "summary": "One live turn.",
+        "summary": "One live turn (in active mode, of any coordinator).",
         "tags": [
           "turns"
         ],

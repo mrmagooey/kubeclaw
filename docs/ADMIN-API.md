@@ -397,7 +397,7 @@ Not every `GET` is a collection. These answer one object or a computed report an
 `GET /admin/audit/authz/export` is a stream (NDJSON, oldest first, one audit row per line, resumed with `after_id`), not a
 collection. The event streams are SSE. `GET /v1/activity/turns` and `GET /v1/delegated/activity/turns` page over the live
 entries of the coordinator's memory (a snapshot, keyset on live first, then newest first, then turn id) and carry the hub's
-`epoch` next to `items` and `next_cursor`; `GET /admin/turns` pages over the live turns the same way. A list computed in
+`epoch` next to `items` and `next_cursor`; `GET /admin/turns` pages over the live turns as a whole list (oldest first, then turn id), computed from memory in single mode and from the unfinished `turn` rows in active mode. A list computed in
 memory or from a small configuration table pages by its unique name or id exactly as the others do: nothing is cut off.
 
 ### Time and durations
@@ -1549,11 +1549,11 @@ Grant `admin:tasks`, admin. Cancels a running task and answers `200` with the ta
 
 ### GET /admin/turns
 
-Grant `admin:turns`, read. List of live turns (running or queued) of the coordinator that serves the request. Filter: `user=<username>`. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
+Grant `admin:turns`, read. List of live turns (running or queued), oldest first. In single mode these are the turns of the coordinator that serves the request (its in-memory table). In active mode (several coordinators) every coordinator answers the same list: the unfinished turns of all of them, read from their `turn` rows, including turns that wait queued in their row (a queued turn enters a coordinator's memory only when it starts). A queued entry has `status` `queued`, `started_at` `null` and `created_at` its admission time; within one conversation the queued entries are in queue order. `cancelling` is `true` once a cancel is recorded on the turn's row (an admin cancel through any coordinator records one) or the serving coordinator is cancelling the turn itself. Filter: `user=<username>`. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### GET /admin/turns/:turn_id
 
-Grant `admin:turns`, read. One live turn `{id, channel_instance, conversation_ref, user, status, created_at, started_at, cancelling}`: `id` is the turn id, `status` is `running` or `queued`, `created_at` is when the turn was enqueued; `404` when unknown or already ended.
+Grant `admin:turns`, read. One live turn `{id, channel_instance, conversation_ref, user, status, created_at, started_at, cancelling}`: `id` is the turn id, `status` is `running` or `queued`, `created_at` is when the turn was enqueued; `404` when unknown or already ended. In active mode any coordinator answers for a turn of any coordinator (from its row).
 
 ### POST /admin/turns/:turn_id/cancel
 

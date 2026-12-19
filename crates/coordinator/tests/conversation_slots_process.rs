@@ -886,3 +886,111 @@ async fn a_scheduled_fire_and_an_inbound_for_one_conversation_on_two_replicas_ne
     );
     assert_eq!(r.stub.calls(), 2, "{}", r.logs());
 }
+
+/// `GET path` on `via`'s admin listener with `token`: `(status, body)`.
+async fn admin_get(
+    r: &Rig,
+    via: &Coordinator,
+    token: &str,
+    path: &str,
+) -> (u16, serde_json::Value) {
+    let resp = reqwest::Client::new()
+        .get(format!("http://{}{path}", via.admin))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("{e}\n{}", r.logs()));
+    let status = resp.status().as_u16();
+    (status, resp.json().await.unwrap_or(serde_json::Value::Null))
+}
+
+/// `(id, status, cancelling)` of the turns of [`CONV`] that `via` lists, in list order.
+async fn listed(r: &Rig, via: &Coordinator, token: &str) -> Vec<(String, String, bool)> {
+    let (status, body) = admin_get(r, via, token, "/admin/turns?limit=200").await;
+    r.check(
+        status == 200,
+        &format!("GET /admin/turns answered {status}: {body}"),
+    );
+    body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["conversation_ref"] == CONV)
+        .map(|t| {
+            (
+                t["id"].as_str().unwrap().to_string(),
+                t["status"].as_str().unwrap().to_string(),
+                t["cancelling"].as_bool().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_replica_lists_the_running_and_queued_turns_and_cancels_a_queued_one() {
+    let _s = SERIAL.lock().await;
+    let r = rig().await;
+    // A runs the head (its model call is held) and holds two queued rows; B holds none of them.
+    let (head, q1, q2) = a_with_two_queued(&r).await;
+    let token_a = http_login(r.a.admin.parse().unwrap(), ADMIN, PASSWORD).await;
+    let token_b = http_login(r.b.admin.parse().unwrap(), ADMIN, PASSWORD).await;
+    let want = vec![
+        (head.to_string(), "running".to_string(), false),
+        (q1.to_string(), "queued".to_string(), false),
+        (q2.to_string(), "queued".to_string(), false),
+    ];
+    assert_eq!(
+        listed(&r, &r.a, &token_a).await,
+        want,
+        "the admitter and owner\n{}",
+        r.logs()
+    );
+    assert_eq!(
+        listed(&r, &r.b, &token_b).await,
+        want,
+        "a replica that holds none of them\n{}",
+        r.logs()
+    );
+    // One queued turn by id on the replica that does not hold it.
+    let (status, one) = admin_get(&r, &r.b, &token_b, &format!("/admin/turns/{q1}")).await;
+    assert_eq!(
+        (status, one["status"].as_str()),
+        (200, Some("queued")),
+        "{one}\n{}",
+        r.logs()
+    );
+    assert_eq!(one["user"]["id"], r.user.to_string(), "{one}");
+
+    // A queued turn is cancelled from either replica: B (which never held it) and A (which admitted it).
+    assert_eq!(cancel_via(&r, &r.b, q1).await, 202, "{}", r.logs());
+    assert_eq!(cancel_via(&r, &r.a, q2).await, 202, "{}", r.logs());
+    until("both queued turns to end cancelled", || async {
+        let rows = slot_rows(&r.pool, CONV).await;
+        let ended = rows
+            .iter()
+            .filter(|x| x.state == "ended" && x.end_reason.as_deref() == Some("cancelled"))
+            .map(|x| x.id)
+            .collect::<Vec<_>>();
+        (ended == vec![q1, q2]).then_some(())
+    })
+    .await;
+    assert_eq!(
+        listed(&r, &r.b, &token_b).await,
+        vec![(head.to_string(), "running".to_string(), false)],
+        "{}",
+        r.logs()
+    );
+    let (status, _) = admin_get(&r, &r.b, &token_b, &format!("/admin/turns/{q1}")).await;
+    assert_eq!(status, 404, "an ended turn is not live");
+    // The head is untouched and completes.
+    r.stub.release_first();
+    wait_ended(&r, CONV, 3).await;
+    let rows = slot_rows(&r.pool, CONV).await;
+    assert_eq!(
+        rows[0].end_reason.as_deref(),
+        Some("completed"),
+        "{}",
+        r.logs()
+    );
+    assert!(listed(&r, &r.a, &token_a).await.is_empty(), "{}", r.logs());
+}

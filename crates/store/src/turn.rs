@@ -914,6 +914,30 @@ pub async fn get(exec: impl PgExecutor<'_>, id: Uuid) -> Result<Option<TurnRow>,
         .transpose()
 }
 
+/// The most rows [`live_rows`] returns whatever `limit` is asked for.
+pub const LIVE_ROWS_MAX: i64 = 10_000;
+
+/// The unfinished rows (`running` and `queued`, every kind and owner) in `queue_seq` order (admission order, and within a conversation
+/// the queue order), optionally of one principal: the cluster-wide live-turn list of active mode (`GET /admin/turns`, HA R11). `limit`
+/// is capped at [`LIVE_ROWS_MAX`]. Served by the partial index `turn_unfinished_lease`, so it never reads the retained ended rows.
+pub async fn live_rows(
+    exec: impl PgExecutor<'_>,
+    principal: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<TurnRow>, sqlx::Error> {
+    sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM turn WHERE state <> 'ended' AND ($1::uuid IS NULL OR principal_id = $1) \
+         ORDER BY queue_seq LIMIT $2"
+    ))
+    .bind(principal)
+    .bind(limit.clamp(0, LIVE_ROWS_MAX))
+    .fetch_all(exec)
+    .await?
+    .iter()
+    .map(TurnRow::from_row)
+    .collect()
+}
+
 /// T13: the number of unfinished rows, for the gauge. Served by the partial index `turn_unfinished_lease`, so it never counts the
 /// retained ended rows.
 pub async fn count_unfinished(exec: impl PgExecutor<'_>) -> Result<i64, sqlx::Error> {
