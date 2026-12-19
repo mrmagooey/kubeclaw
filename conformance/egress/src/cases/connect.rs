@@ -616,16 +616,21 @@ fn connect_slow_dial_failure_is_dial_failed(plane: &dyn DataPlane) -> BoxFuture<
         let (mut fx, id) = tunnel_fixtures("connect_slow_dial_failure_is_dial_failed", hole.port());
         let echo = spawn_tcp_echo().await;
         let ok_id = format!("{id}-ok");
-        fx.entries.push(tunnel_entry(&ok_id, "ok.test", echo.port()));
+        fx.entries
+            .push(tunnel_entry(&ok_id, "ok.test", echo.port()));
         fx.resolver.set("ok.test", &[local()]);
         let token = fx.tunnel_token("job-1", "user:alice", &[&id]);
         let ok_token = fx.tunnel_token("job-1", "user:alice", &[&ok_id]);
         let handle = plane.start(fx).await.expect("plane starts");
         let (w, obs) = (handle.workload, handle.obs.clone());
         // Control: the same shape of request, to a reachable echo, is a 200.
-        let control = connect_via(w, &format!("ok.test:{}", echo.port()), &[(TOKEN, &ok_token)])
-            .await
-            .expect("control connect");
+        let control = connect_via(
+            w,
+            &format!("ok.test:{}", echo.port()),
+            &[(TOKEN, &ok_token)],
+        )
+        .await
+        .expect("control connect");
         assert_eq!(control.status, 200, "control");
         let started = std::time::Instant::now();
         let auth = format!("tun.test:{}", hole.port());
@@ -633,7 +638,10 @@ fn connect_slow_dial_failure_is_dial_failed(plane: &dyn DataPlane) -> BoxFuture<
         tokio::time::sleep(SLOW_DIAL).await;
         hole.release();
         let reply = client.await.expect("join").expect("connect answered");
-        assert!(started.elapsed() >= Duration::from_secs(2), "the dial was not slow");
+        assert!(
+            started.elapsed() >= Duration::from_secs(2),
+            "the dial was not slow"
+        );
         assert_eq!(reply.status, 502, "slow dial refused");
         let line = wait_audit(obs.as_ref(), &id, "decision=denied reason=dial_failed").await;
         assert!(line.is_some(), "{:?}", obs.audit_lines(&id));
@@ -645,7 +653,8 @@ fn connect_slow_dial_failure_is_dial_failed(plane: &dyn DataPlane) -> BoxFuture<
         let event = wait_event_matching(obs.as_ref(), &id, |e| e.reason == "dial_failed").await;
         assert!(event.is_some(), "{:?}", obs.events(&id));
         let series = |outcome: &str| {
-            let s = format!("kubeclaw_broker_requests_total{{entry=\"{id}\",outcome=\"{outcome}\"}}");
+            let s =
+                format!("kubeclaw_broker_requests_total{{entry=\"{id}\",outcome=\"{outcome}\"}}");
             super::observe::metric(&obs.metrics(), &s)
         };
         assert_eq!(series("upstream_error"), 1.0, "{}", obs.metrics());

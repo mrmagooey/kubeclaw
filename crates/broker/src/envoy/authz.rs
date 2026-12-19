@@ -327,7 +327,10 @@ fn allow_response(mut allow: Box<Allow>, book: &SlotBook) -> Result<CheckRespons
         } else {
             Deny::opaque(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("entry '{}': the slot does not fit the metadata", allow.entry_id),
+                format!(
+                    "entry '{}': the slot does not fit the metadata",
+                    allow.entry_id
+                ),
                 UPSTREAM_FAILED_BODY,
                 Reason::UpstreamError,
             )

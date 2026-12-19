@@ -496,7 +496,11 @@ fn a_slow_dial_is_not_established_by_periodic_entries_and_its_failure_is_reporte
         assert_eq!(r.book.open_count(), 0);
         let l = lines_with(&format!("entry={name} "));
         assert_eq!(l.len(), 1, "{l:?}");
-        assert!(l[0].ends_with("decision=denied reason=dial_failed"), "{}", l[0]);
+        assert!(
+            l[0].ends_with("decision=denied reason=dial_failed"),
+            "{}",
+            l[0]
+        );
         assert_eq!(events_for(&name).len(), 1);
         assert_eq!(requests(&name, "upstream_error"), 1);
         assert_eq!(requests(&name, "ok"), 0);

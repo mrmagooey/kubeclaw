@@ -572,11 +572,15 @@ fn ws_slow_dial_failure_is_dial_failed(plane: &dyn DataPlane) -> BoxFuture<'_, (
         drop(open(w, &id, &token, "control").await);
         let started = std::time::Instant::now();
         let target = format!("/{slow_id}/chat");
-        let client = tokio::spawn(async move { ws_handshake(w, &target, &[(TOKEN, &token)]).await });
+        let client =
+            tokio::spawn(async move { ws_handshake(w, &target, &[(TOKEN, &token)]).await });
         tokio::time::sleep(super::connect::SLOW_DIAL).await;
         hole.release();
         let (resp, stream) = client.await.expect("join").expect("handshake answered");
-        assert!(started.elapsed() >= Duration::from_secs(2), "the dial was not slow");
+        assert!(
+            started.elapsed() >= Duration::from_secs(2),
+            "the dial was not slow"
+        );
         assert!(stream.is_none());
         assert_eq!(resp.status, 502, "{}", resp.text());
         let line = wait_audit(obs.as_ref(), &slow_id, "decision=denied reason=dial_failed").await;
@@ -586,7 +590,8 @@ fn ws_slow_dial_failure_is_dial_failed(plane: &dyn DataPlane) -> BoxFuture<'_, (
             !lines.iter().any(|l| l.contains("decision=allowed")),
             "an unfinished dial was audited as established: {lines:?}"
         );
-        let event = wait_event_matching(obs.as_ref(), &slow_id, |e| e.reason == "dial_failed").await;
+        let event =
+            wait_event_matching(obs.as_ref(), &slow_id, |e| e.reason == "dial_failed").await;
         assert!(event.is_some(), "{:?}", obs.events(&slow_id));
         let series = |outcome: &str| {
             let s = format!(

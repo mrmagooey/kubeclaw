@@ -571,14 +571,17 @@ fn envoy_unsupported_positions_are_refused_untouched(plane: &dyn DataPlane) -> B
         let ids: Vec<&str> = statics.iter().map(|(_, id, _, _)| id.as_str()).collect();
         let token = fx.token("job-1", "user:alice", &ids);
         // The dynamic services, one per refused position, on one upstream and under one token.
-        let (dyn_up, dyn_token, services) = setup_many(&mut fx, &[
-            ServicePosition::Body {
-                field: "token".to_string(),
-            },
-            ServicePosition::JsonBody {
-                field: "api_key".to_string(),
-            },
-        ])
+        let (dyn_up, dyn_token, services) = setup_many(
+            &mut fx,
+            &[
+                ServicePosition::Body {
+                    field: "token".to_string(),
+                },
+                ServicePosition::JsonBody {
+                    field: "api_key".to_string(),
+                },
+            ],
+        )
         .await;
         let handle = plane.start(fx).await.expect("plane starts");
         let (w, obs) = (handle.workload, handle.obs.clone());
@@ -607,9 +610,22 @@ fn envoy_unsupported_positions_are_refused_untouched(plane: &dyn DataPlane) -> B
             let r = send(w, position_request(position, *svc, &dyn_token))
                 .await
                 .expect("response");
-            assert_eq!((r.status, r.text().as_str()), (403, REFUSED), "{position:?}");
-            assert_eq!(dyn_up.hits(), 0, "{position:?}: the upstream saw the request");
-            expect_unsupported(obs.as_ref(), &format!("svc:{svc}"), &format!("{position:?}")).await;
+            assert_eq!(
+                (r.status, r.text().as_str()),
+                (403, REFUSED),
+                "{position:?}"
+            );
+            assert_eq!(
+                dyn_up.hits(),
+                0,
+                "{position:?}: the upstream saw the request"
+            );
+            expect_unsupported(
+                obs.as_ref(),
+                &format!("svc:{svc}"),
+                &format!("{position:?}"),
+            )
+            .await;
         }
     }
     .boxed()
@@ -618,7 +634,15 @@ fn envoy_unsupported_positions_are_refused_untouched(plane: &dyn DataPlane) -> B
 /// One audit line with `reason=unsupported_position` and one event of that reason for `entry`.
 async fn expect_unsupported(obs: &dyn Observe, entry: &str, what: &str) {
     let line = wait_audit(obs, entry, "reason=unsupported_position").await;
-    assert!(line.is_some(), "{what}: no audit line in {:?}", obs.audit_lines(entry));
+    assert!(
+        line.is_some(),
+        "{what}: no audit line in {:?}",
+        obs.audit_lines(entry)
+    );
     let event = wait_event_matching(obs, entry, |e| e.reason == "unsupported_position").await;
-    assert!(event.is_some(), "{what}: no event in {:?}", obs.events(entry));
+    assert!(
+        event.is_some(),
+        "{what}: no event in {:?}",
+        obs.events(entry)
+    );
 }

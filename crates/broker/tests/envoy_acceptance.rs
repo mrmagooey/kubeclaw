@@ -1773,17 +1773,32 @@ async fn probe_periodic_entries_before_and_after_establishment() {
     let env = start_env(handler, |_| {}, pki.ca_pem.clone(), 2).await;
     let port = env.ports.connect();
     let http = env.ports.http;
-    let c = tokio::spawn(async move { connect_head(port, "connect-slow", "e.test:443").await.1.status });
+    let c = tokio::spawn(async move {
+        connect_head(port, "connect-slow", "e.test:443")
+            .await
+            .1
+            .status
+    });
     let w = tokio::spawn(async move { ws_handshake(http, "ws-slow").await.1.status });
     tokio::time::sleep(Duration::from_secs(5)).await;
     drop(hole);
-    let cs = tokio::time::timeout(Duration::from_secs(15), c).await.unwrap().unwrap();
-    let ws = tokio::time::timeout(Duration::from_secs(15), w).await.unwrap().unwrap();
+    let cs = tokio::time::timeout(Duration::from_secs(15), c)
+        .await
+        .unwrap()
+        .unwrap();
+    let ws = tokio::time::timeout(Duration::from_secs(15), w)
+        .await
+        .unwrap()
+        .unwrap();
     eprintln!("slow CONNECT answered {cs}, slow WS answered {ws}");
     eventually("both close entries", Duration::from_secs(10), || {
         let n = ["slot-connect-slow", "slot-ws-slow"]
             .iter()
-            .filter(|s| slot_records(&env.authz, s).iter().any(|r| type_name(r.log_type) == "end"))
+            .filter(|s| {
+                slot_records(&env.authz, s)
+                    .iter()
+                    .any(|r| type_name(r.log_type) == "end")
+            })
             .count();
         (n == 2).then_some(())
     })
@@ -1816,11 +1831,20 @@ async fn probe_periodic_entries_before_and_after_establishment() {
             .filter(|r| type_name(r.log_type) == "periodic")
             .collect();
         assert!(per.len() >= 2, "{slot}: periodic entries while dialling");
-        assert!(per.iter().all(|r| r.code == 0 && !r.first_downstream_tx), "{slot}: {per:?}");
+        assert!(
+            per.iter().all(|r| r.code == 0 && !r.first_downstream_tx),
+            "{slot}: {per:?}"
+        );
     }
     let mut est = slot_records(&env.authz, "slot-connect");
     est.extend(slot_records(&env.authz, "slot-ws"));
-    let per: Vec<_> = est.iter().filter(|r| type_name(r.log_type) == "periodic").collect();
+    let per: Vec<_> = est
+        .iter()
+        .filter(|r| type_name(r.log_type) == "periodic")
+        .collect();
     assert!(per.len() >= 2);
-    assert!(per.iter().all(|r| r.code == 200 || r.code == 101), "{per:?}");
+    assert!(
+        per.iter().all(|r| r.code == 200 || r.code == 101),
+        "{per:?}"
+    );
 }

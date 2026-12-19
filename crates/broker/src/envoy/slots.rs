@@ -663,7 +663,10 @@ mod tests {
         }
         assert_eq!(b.release_stream(1), 8);
         for i in &all {
-            assert!(b.adopt_bounded(i, &c, 2, 4096, 8), "re-adopted on the new stream");
+            assert!(
+                b.adopt_bounded(i, &c, 2, 4096, 8),
+                "re-adopted on the new stream"
+            );
         }
         assert_eq!(b.open_count(), 8);
         assert!(!b.adopt_bounded(&tunnel(9), &c, 2, 4096, 8), "9th refused");
