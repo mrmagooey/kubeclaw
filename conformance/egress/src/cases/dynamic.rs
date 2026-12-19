@@ -36,6 +36,7 @@ pub fn cases() -> Vec<Case> {
         case!(dynamic_traversal_and_backslash_400),
         case!(dynamic_redirect_not_followed_and_dead_upstream_502),
         case!(dynamic_without_service_policy),
+        case!(dynamic_today_without_policy_403_not_404),
     ]
 }
 
@@ -471,6 +472,25 @@ fn dynamic_redirect_not_followed_and_dead_upstream_502(plane: &dyn DataPlane) ->
 
 /// A plane configured with no service policy refuses user services. The same token is served by a plane that has one.
 fn dynamic_without_service_policy(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let control = setup(Reply::Ok, ServicePosition::Bearer, "").await;
+        let handle = start(plane, control.fx).await;
+        ok(&handle, get(control.svc, "/x", &control.token)).await;
+        let mut s = setup(Reply::Ok, ServicePosition::Bearer, "").await;
+        s.fx.service_policy = None;
+        let handle = start(plane, s.fx).await;
+        let resp = send(handle.workload, get(s.svc, "/x", &s.token))
+            .await
+            .expect("response");
+        // The exact refusal status and body are `dynamic_today_without_policy_403_not_404`.
+        assert!(resp.status >= 400, "{}", resp.text());
+        assert_eq!(s.up.hits(), 0, "a service was served without a policy");
+    }
+    .boxed()
+}
+
+/// SPEC-DELTA pin: with no service policy the refusal is 403 `service not authorized`.
+fn dynamic_today_without_policy_403_not_404(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     async move {
         let control = setup(Reply::Ok, ServicePosition::Bearer, "").await;
         let handle = start(plane, control.fx).await;

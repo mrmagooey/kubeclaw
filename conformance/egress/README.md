@@ -6,7 +6,8 @@ IPv4 address, and observes the plane only through `Observe` (audit lines, egress
 plane (today only the in-process Rust broker, `RustPlane`) runs every case; `AcceptAllPlane` is a deliberately broken
 stub that must fail them.
 
-N1 characterizes: where today's behaviour differs from the spec the case pins today's and tags the line `SPEC-DELTA`.
+N1 characterizes: where today's behaviour differs from the spec, a separate `<area>_today_<what>` case pins today's and
+tags the assertion `SPEC-DELTA`; the rest of the cases assert only spec-true behaviour (see "Today cases").
 
 ## Run
 
@@ -30,7 +31,7 @@ log sinks are process-global.
 
 Measured constants live in `contract.rs` (`REQUEST_HEAD_LIMIT_BYTES`, the limits and timeouts, checked against the
 broker by a unit test) and `cases/headers.rs` (`EXPECTED_STATIC_UPSTREAM_HEADERS`). `grep -rn SPEC-DELTA` lists every
-place where today's behaviour differs from the spec; the case pins today's.
+place where today's behaviour differs from the spec; each sits in a `_today_` case.
 
 ## CI
 
@@ -54,6 +55,47 @@ to `scripts/ci.sh` that runs the same cases against the Envoy plane; N1 adds no 
   plane adds its own output.
 - `Fixtures.idle_timeout` is honoured by the plane.
 - Plane-specific behaviour uses `Scope::Only(&["rust"])` or the allow-list, never an edit of a shared case.
+- The Rust plane listens on 127.0.0.1; an Envoy plane must reach the harness upstreams at `local_ip()` (default route
+  needed, host networking shares it).
+
+## Plane obligations
+
+What any plane (N3 Envoy) must honour without editing a case:
+
+- **`Fixtures` is live state.** Cases keep the `Arc`s (`fx.resolver`, `fx.secrets`) and mutate them after `start`
+  (`resolver.set`, `secrets.set_unavailable`, `secrets.put_*`), then assert on counters (`resolver.lookups(..)`,
+  `secrets.reads()`). The plane's decision path must read DNS and secrets through those same `Arc`s on every request:
+  no caching across requests, and the decision service (not Envoy's own DNS) does the lookup, or `lookups >= 1`
+  fails. `secrets.reads() == 0` on refusals pins the order: owner check and path check before any secret read on the
+  dynamic route.
+- **CONNECT refusals carry empty bodies** (no body or `content-length: 0`); configure local replies accordingly.
+- **Event `dest` values are pinned**, including for `invalid_token`, `no_credential` and `not_admitted` (they carry the
+  allowed entry's `host:port`).
+- **`Observe::metrics`** must expose the broker's text series `kubeclaw_broker_requests_total{entry,outcome}`,
+  `kubeclaw_broker_token_rejections_total{reason}`, `kubeclaw_broker_dns_denied_total` and
+  `kubeclaw_broker_tunnels_active`; **`audit_lines`** must keep the `kubeclaw-broker: audit ` and
+  `kubeclaw-broker: tunnel_audit ` prefixes and field formats.
+- **Response framing** (chunked) is pinned for the Rust plane by the range-entry cases.
+- **Concurrent start:** `entry_ids_isolate_parallel_cases` starts two planes at once; `start` must support that.
+- **One test binary per plane.** `EVENTS` and `LOG_LINES` are process-global and keyed by entry id, so each plane's
+  tests live in their own `tests/*.rs`.
+
+## Today cases
+
+Cases named `<area>_today_<what>` (registered in `cases::TODAY_CASES`, checked by `tests/allowlist.rs`) each pin one
+assertion where today's Rust behaviour differs from the spec (`SPEC-DELTA`). For each, N3 decides: match it, or add one
+allow-list line with a reason. The cases:
+
+- `websocket_today_101_carries_date`
+- `websocket_today_cluster_local_loopback_dialled`
+- `observe_today_public_dns_denied_not_counted`
+- `dynamic_today_without_policy_403_not_404`
+- `headers_today_dot_segment_removed`
+- `headers_today_static_proxy_authorization_forwarded`
+- `headers_today_dynamic_proxy_authorization_forwarded`
+- `headers_today_client_routing_headers_forwarded`
+- `headers_today_verify_unknown_entry_401`
+- `errors_today_connection_nominated_header_forwarded`
 
 ## Allow-list
 

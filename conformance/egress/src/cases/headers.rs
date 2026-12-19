@@ -33,6 +33,11 @@ pub fn cases() -> Vec<Case> {
         case!(headers_client_sent_internal_headers_no_effect),
         case!(headers_public_and_dynamic_strip_set),
         case!(headers_non_authz_routes_not_steerable),
+        case!(headers_today_dot_segment_removed),
+        case!(headers_today_static_proxy_authorization_forwarded),
+        case!(headers_today_dynamic_proxy_authorization_forwarded),
+        case!(headers_today_client_routing_headers_forwarded),
+        case!(headers_today_verify_unknown_entry_401),
     ]
 }
 
@@ -41,11 +46,10 @@ pub fn cases() -> Vec<Case> {
 ///
 /// Only `host` comes from reqwest (the destination authority); reqwest adds no `accept-encoding` and no `accept` when
 /// the client sent one (it adds `accept: */*` only when absent, as the dynamic route shows). Every other name is the
-/// client's (`cookie`, `x-forwarded-for`, `x-api-key`, `accept`, `user-agent`, `content-type`, `proxy-authorization`)
+/// client's (`cookie`, `x-forwarded-for`, `x-api-key`, `accept`, `user-agent`, `content-type`)
 /// or the stamped `authorization`. The order on the wire is not stable, so the case compares sorted names.
 ///
-/// SPEC-DELTA: spec assumed `Proxy-Authorization` is stripped on every route; today it passes through on the static
-/// path (and on the dynamic one) and is stripped only on the public route; N3 must match.
+/// The request of the case sends no `proxy-authorization` (see `headers_today_static_proxy_authorization_forwarded`).
 pub const EXPECTED_STATIC_UPSTREAM_HEADERS: &[&str] = &[
     "cookie",
     "x-forwarded-for",
@@ -53,7 +57,6 @@ pub const EXPECTED_STATIC_UPSTREAM_HEADERS: &[&str] = &[
     "accept",
     "user-agent",
     "content-type",
-    "proxy-authorization",
     "host",
     "authorization",
 ];
@@ -92,7 +95,7 @@ async fn one(id: &str) -> (Upstream, Fixtures, String) {
 }
 
 /// Double slashes, encoded slashes, double encoding, a trailing slash and the query reach the upstream byte for byte;
-/// a dot segment is removed (see the delta noted below). Every form is accepted today.
+/// every form is accepted today. (Dot-segment removal is `headers_today_dot_segment_removed`.)
 fn headers_path_forms_reach_upstream_byte_identical(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     async move {
         let id = entry_id("headers_path_forms_reach_upstream_byte_identical");
@@ -105,10 +108,7 @@ fn headers_path_forms_reach_upstream_byte_identical(plane: &dyn DataPlane) -> Bo
         assert_eq!(control.status, 200, "control: {}", control.text());
         assert_eq!(up.seen()[0].target, "/plain");
         // (raw tail, tail the upstream sees): today every form is accepted (200) and reaches the upstream.
-        // SPEC-DELTA: spec assumed `/a/./b` reaches the upstream byte-identical; today the broker's URL join removes
-        // the dot segment (`/a/b`).
         let tails = [
-            ("/a/./b", "/a/b"),
             ("/a//b", "/a//b"),
             ("/a%2Fb", "/a%2Fb"),
             ("/a%2fb", "/a%2fb"),
@@ -145,7 +145,6 @@ fn headers_upstream_sees_exact_set(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
             .header("accept", "text/plain")
             .header("user-agent", "conformance/1")
             .header("content-type", "application/json")
-            .header("proxy-authorization", "Basic Zm9vOmJhcg==")
             .header("Host", "evil.example")
             .header("authorization", "Bearer c")
             .token(&token);
@@ -168,10 +167,6 @@ fn headers_upstream_sees_exact_set(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
         assert_eq!(values(seen, "cookie"), vec!["sid=1"]);
         assert_eq!(values(seen, "x-forwarded-for"), vec!["1.2.3.4"]);
         assert_eq!(values(seen, "x-api-key"), vec!["k"]);
-        assert_eq!(
-            values(seen, "proxy-authorization"),
-            vec!["Basic Zm9vOmJhcg=="]
-        );
         for absent in [
             "via",
             "x-forwarded-host",
@@ -217,12 +212,38 @@ fn headers_client_sent_internal_headers_no_effect(plane: &dyn DataPlane) -> BoxF
             "the request did not reach the entry's upstream"
         );
         assert_eq!(decoy.hits(), 0, "a client header steered the request");
+        // Whether such headers reach the upstream is `headers_today_client_routing_headers_forwarded`.
+    }
+    .boxed()
+}
+
+/// SPEC-DELTA pin: client `x-kubeclaw-*` / `x-envoy-*` headers are forwarded verbatim to the upstream.
+fn headers_today_client_routing_headers_forwarded(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let id = entry_id("headers_today_client_routing_headers_forwarded");
+        let (up, fx, token) = one(&id).await;
+        let handle = plane.start(fx).await.expect("plane starts");
+        let w = handle.workload;
+        let control = send(w, RawReq::get(&format!("/{id}/x")).token(&token))
+            .await
+            .expect("response");
+        assert_eq!(control.status, 200, "control: {}", control.text());
+        let req = RawReq::get(&format!("/{id}/x"))
+            .token(&token)
+            .header("x-kubeclaw-cluster", "other")
+            .header("x-envoy-original-dst-host", "127.0.0.1:1")
+            .header("x-kubeclaw-slot", "x")
+            .header("x-request-id", "abc")
+            .header("x-envoy-foo", "1")
+            .header("x-kubeclaw-anything", "1");
+        let r = send(w, req).await.expect("response");
+        assert_eq!(r.status, 200, "{}", r.text());
         let seen = &up.seen()[1];
         // SPEC-DELTA: spec 5.5 assumed every client x-kubeclaw-* and x-envoy-* header is stripped; today the Rust
         // plane forwards them verbatim (N3 must hold the "no client-sent routing header influences routing" assertion on both planes).
         for (name, value) in [
             ("x-kubeclaw-cluster", "other"),
-            ("x-envoy-original-dst-host", decoy_addr.as_str()),
+            ("x-envoy-original-dst-host", "127.0.0.1:1"),
             ("x-kubeclaw-slot", "x"),
             ("x-request-id", "abc"),
             ("x-envoy-foo", "1"),
@@ -255,8 +276,12 @@ fn with_caller_headers(mut req: RawReq, token: &str) -> RawReq {
     req
 }
 
-fn assert_only_keep(seen: &Seen, route: &str, passes: &[&str]) {
+/// `passes` survive once; `ignore` is not asserted (a pinned delta); every other caller header is gone but `x-keep`.
+fn assert_only_keep(seen: &Seen, route: &str, passes: &[&str], ignore: &[&str]) {
     for (k, _) in CALLER_HEADERS {
+        if ignore.contains(&k) {
+            continue;
+        }
         let n = values(seen, k).len();
         assert_eq!(
             n,
@@ -305,16 +330,20 @@ fn headers_public_and_dynamic_strip_set(plane: &dyn DataPlane) -> BoxFuture<'_, 
             .await
             .expect("response");
         assert_eq!(r.status, 200, "public: {}", r.text());
-        assert_only_keep(&up.seen()[0], "public", &[]);
+        assert_only_keep(&up.seen()[0], "public", &[], &[]);
         let dynamic = RawReq::get(&format!("/s/{svc}/d"));
         let r = send(w, with_caller_headers(dynamic, &svc_token))
             .await
             .expect("response");
         assert_eq!(r.status, 200, "dynamic: {}", r.text());
         let seen = &up.seen()[1];
-        // SPEC-DELTA: spec assumed `proxy-authorization` is stripped on `/s/` as on public; today it passes through on
-        // static and dynamic routes and is stripped only on the public route (N3 must match).
-        assert_only_keep(seen, "dynamic", &["proxy-authorization", "authorization"]);
+        // `proxy-authorization` on `/s/` is `headers_today_dynamic_proxy_authorization_forwarded`.
+        assert_only_keep(
+            seen,
+            "dynamic",
+            &["authorization"],
+            &["proxy-authorization"],
+        );
         assert_eq!(
             values(seen, "authorization"),
             vec![format!("Bearer {SECRET}")]
@@ -360,11 +389,35 @@ fn headers_non_authz_routes_not_steerable(plane: &dyn DataPlane) -> BoxFuture<'_
             assert_body_has_no_seed(&r, route);
             assert_eq!(r.body, plain.body, "{route} differs when steered");
         }
-        let verify = RawReq::get("/verify/no-such-entry")
-            .method("POST")
-            .header("content-type", "application/json")
-            .body(r#"{"message":"x","signature":"y"}"#);
-        let r = send(w, steer(verify)).await.expect("response");
+        let r = send(w, steer(verify_unknown())).await.expect("response");
+        let plain = send(w, verify_unknown()).await.expect("response");
+        assert_eq!(
+            (r.status, r.body.clone()),
+            (plain.status, plain.body.clone()),
+            "verify steered"
+        );
+        // The refusal itself is `headers_today_verify_unknown_entry_401`.
+        assert!(r.status >= 400, "{}", r.text());
+    }
+    .boxed()
+}
+
+fn verify_unknown() -> RawReq {
+    RawReq::get("/verify/no-such-entry")
+        .method("POST")
+        .header("content-type", "application/json")
+        .body(r#"{"message":"x","signature":"y"}"#)
+}
+
+/// SPEC-DELTA pin: `/verify` of an unknown entry without a token is 401, not 404.
+fn headers_today_verify_unknown_entry_401(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let (_up, fx, _token) = one(&entry_id("headers_today_verify_unknown_entry_401")).await;
+        let handle = plane.start(fx).await.expect("plane starts");
+        let w = handle.workload;
+        let control = send(w, RawReq::get("/healthz")).await.expect("response");
+        assert_eq!(control.status, 200, "control: {}", control.text());
+        let r = send(w, verify_unknown()).await.expect("response");
         // SPEC-DELTA: spec assumed 404 for an unknown entry; today 401 `missing capability token` (the token check
         // precedes the entry lookup on `/verify`); pinned as observed.
         assert_eq!(
@@ -372,6 +425,100 @@ fn headers_non_authz_routes_not_steerable(plane: &dyn DataPlane) -> BoxFuture<'_
             (401, "missing capability token"),
             "verify of an unknown entry"
         );
+    }
+    .boxed()
+}
+
+/// SPEC-DELTA pin: the broker's URL join removes a dot segment from the tail.
+fn headers_today_dot_segment_removed(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let id = entry_id("headers_today_dot_segment_removed");
+        let (up, fx, token) = one(&id).await;
+        let handle = plane.start(fx).await.expect("plane starts");
+        let w = handle.workload;
+        let control = send(w, RawReq::get(&format!("/{id}/a//b")).token(&token))
+            .await
+            .expect("response");
+        assert_eq!(control.status, 200, "control: {}", control.text());
+        assert_eq!(up.seen()[0].target, "/a//b");
+        let r = send(w, RawReq::get(&format!("/{id}/a/./b")).token(&token))
+            .await
+            .expect("response");
+        assert_eq!(r.status, 200, "{}", r.text());
+        // SPEC-DELTA: spec assumed `/a/./b` reaches the upstream byte-identical; today the broker's URL join removes
+        // the dot segment (`/a/b`).
+        assert_eq!(up.seen()[1].target, "/a/b");
+    }
+    .boxed()
+}
+
+/// SPEC-DELTA pin: a client `proxy-authorization` reaches the upstream on a static `Host` entry.
+fn headers_today_static_proxy_authorization_forwarded(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let id = entry_id("headers_today_static_proxy_authorization_forwarded");
+        let (up, fx, token) = one(&id).await;
+        let handle = plane.start(fx).await.expect("plane starts");
+        let req = RawReq::get(&format!("/{id}/x"))
+            .header("proxy-authorization", "Basic Zm9vOmJhcg==")
+            .token(&token);
+        let r = send(handle.workload, req).await.expect("response");
+        assert_eq!(r.status, 200, "{}", r.text());
+        let seen = &up.seen()[0];
+        // Control: the stamp is applied, so this is the real upstream request.
+        assert_eq!(
+            values(seen, "authorization"),
+            vec![format!("Bearer {SECRET}")]
+        );
+        // SPEC-DELTA: spec assumed `Proxy-Authorization` is stripped on every route; today it passes through on the static
+        // path (and on the dynamic one) and is stripped only on the public route; N3 must match.
+        assert_eq!(
+            values(seen, "proxy-authorization"),
+            vec!["Basic Zm9vOmJhcg=="]
+        );
+    }
+    .boxed()
+}
+
+/// SPEC-DELTA pin: a client `proxy-authorization` reaches the upstream on `/s/<uuid>`.
+fn headers_today_dynamic_proxy_authorization_forwarded(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let pki = Pki::new(&["api.acme.test"], &[]);
+        let up = spawn_tls(Reply::Ok, &pki).await;
+        let mut fx = Fixtures::new();
+        fx.ca_pem = Some(pki.ca_pem.clone());
+        fx.resolver
+            .set("api.acme.test", &[std::net::IpAddr::V4(local_ip())]);
+        fx.service_policy = Some(dynamic_policy(up.port()));
+        let (owner, svc) = (Uuid::new_v4(), Uuid::new_v4());
+        let desc = descriptor(
+            owner,
+            svc,
+            "api.acme.test",
+            up.port(),
+            ServicePosition::Bearer,
+        );
+        let binding = Some(kubeclaw_broker::HostBinding {
+            host: "api.acme.test".to_string(),
+            port: up.port(),
+        });
+        fx.secrets
+            .put_managed(managed_locator(owner, svc), SECRET, binding);
+        let svc_token = fx.user_token(owner, std::slice::from_ref(&desc), "turn-1");
+        let handle = plane.start(fx).await.expect("plane starts");
+        let req = RawReq::get(&format!("/s/{svc}/d"))
+            .header("proxy-authorization", "Basic Y2FsbGVy")
+            .token(&svc_token);
+        let r = send(handle.workload, req).await.expect("response");
+        assert_eq!(r.status, 200, "dynamic: {}", r.text());
+        let seen = &up.seen()[0];
+        // Control: the stamp is applied, so this is the real upstream request.
+        assert_eq!(
+            values(seen, "authorization"),
+            vec![format!("Bearer {SECRET}")]
+        );
+        // SPEC-DELTA: spec assumed `proxy-authorization` is stripped on `/s/` as on public; today it passes through on
+        // static and dynamic routes and is stripped only on the public route (N3 must match).
+        assert_eq!(values(seen, "proxy-authorization"), vec!["Basic Y2FsbGVy"]);
     }
     .boxed()
 }

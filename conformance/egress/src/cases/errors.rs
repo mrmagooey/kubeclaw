@@ -41,6 +41,7 @@ pub fn cases() -> Vec<Case> {
         case!(error_request_header_limit_recorded),
         case!(error_secret_unavailable_statuses),
         case!(error_hop_by_hop_not_forwarded_and_bad_method),
+        case!(errors_today_connection_nominated_header_forwarded),
     ]
 }
 
@@ -400,7 +401,9 @@ fn error_secret_unavailable_statuses(plane: &dyn DataPlane) -> BoxFuture<'_, ()>
     .boxed()
 }
 
-/// Hop-by-hop request headers (and the header `Connection` names) do not reach the upstream; an ordinary header does.
+/// Hop-by-hop request headers do not reach the upstream and no `Connection` value naming one is forwarded; an ordinary
+/// header does. (Whether a header a `Connection` value names is dropped is
+/// `errors_today_connection_nominated_header_forwarded`.)
 fn error_hop_by_hop_not_forwarded_and_bad_method(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     async move {
         let id = entry_id("error_hop_by_hop_not_forwarded_and_bad_method");
@@ -420,9 +423,6 @@ fn error_hop_by_hop_not_forwarded_and_bad_method(plane: &dyn DataPlane) -> BoxFu
         let seen = &s.up.seen()[0];
         let has = |n: &str| seen.headers.iter().any(|(k, _)| k == n);
         assert!(has("x-keep"), "control header lost: {:?}", seen.headers);
-        // SPEC-DELTA: spec assumed `x-drop-me` (named by `Connection`) is not forwarded; today it is forwarded (the broker strips the fixed
-        // hop-by-hop set, not the headers a `Connection` value names).
-        assert!(has("x-drop-me"), "{:?}", seen.headers);
         for dropped in ["keep-alive", "te", "upgrade"] {
             assert!(!has(dropped), "{dropped} forwarded: {:?}", seen.headers);
         }
@@ -435,6 +435,29 @@ fn error_hop_by_hop_not_forwarded_and_bad_method(plane: &dyn DataPlane) -> BoxFu
             !conn.iter().any(|(_, v)| v.contains("x-drop-me")),
             "{conn:?}"
         );
+    }
+    .boxed()
+}
+
+/// SPEC-DELTA pin: a header named by the client's `Connection` value is forwarded.
+fn errors_today_connection_nominated_header_forwarded(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let id = entry_id("errors_today_connection_nominated_header_forwarded");
+        let s = one(&id).await;
+        let handle = plane.start(s.fx).await.expect("plane starts");
+        let req = RawReq::get(&format!("/{id}/x"))
+            .token(&s.token)
+            .header("x-keep", "1")
+            .header("connection", "x-drop-me")
+            .header("x-drop-me", "1");
+        let r = send(handle.workload, req).await.expect("response");
+        assert_eq!(r.status, 200, "{}", r.text());
+        let seen = &s.up.seen()[0];
+        let has = |n: &str| seen.headers.iter().any(|(k, _)| k == n);
+        assert!(has("x-keep"), "control header lost: {:?}", seen.headers);
+        // SPEC-DELTA: spec assumed `x-drop-me` (named by `Connection`) is not forwarded; today it is forwarded (the broker strips the fixed
+        // hop-by-hop set, not the headers a `Connection` value names).
+        assert!(has("x-drop-me"), "{:?}", seen.headers);
     }
     .boxed()
 }

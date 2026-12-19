@@ -41,6 +41,7 @@ pub fn cases() -> Vec<Case> {
         case!(metrics_families_and_outcomes),
         case!(no_stamped_credential_in_any_log_line),
         case!(entry_ids_isolate_parallel_cases),
+        case!(observe_today_public_dns_denied_not_counted),
     ]
 }
 
@@ -642,6 +643,45 @@ async fn expect_outcome(
     );
 }
 
+/// SPEC-DELTA pin: a public-route request refused because every DNS answer is denied does not move
+/// `kubeclaw_broker_dns_denied_total`.
+fn observe_today_public_dns_denied_not_counted(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let case = "observe_today_public_dns_denied_not_counted";
+        let echo = spawn_tcp_echo().await;
+        let mut fx = Fixtures::new();
+        let lo = format!("lo-{}", slug(case));
+        fx.entries
+            .push(public_entry(&lo, &[PUB_HOST], &[echo.port()], true));
+        fx.resolver
+            .set(PUB_HOST, &[IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]);
+        let all = fx.token("job-1", "user:alice", &[&lo]);
+        let resolver = fx.resolver.clone();
+        let handle = plane.start(fx).await.expect("plane starts");
+        let (w, obs) = (handle.workload, handle.obs.clone());
+        let obs = obs.as_ref();
+        let dns = "kubeclaw_broker_dns_denied_total";
+        let dns_before = gauge(obs, dns);
+        let denied_host = format!("/{lo}/{PUB_HOST}:{}/x", echo.port());
+        // Control: the plane asked the resolver and refused (403), so the unchanged counter is not "never looked".
+        let r = send(w, RawReq::get(&denied_host).token(&all))
+            .await
+            .expect("response");
+        assert_status(&r, 403, "public denied answer");
+        assert!(
+            resolver.lookups(PUB_HOST) >= 1,
+            "the resolver was not asked"
+        );
+        // SPEC-DELTA: spec assumed a public denied DNS answer moves the counter; today only the static path's
+        // filtering resolver does, the public path (injected resolver) leaves it unchanged.
+        assert!(
+            (gauge(obs, dns) - dns_before).abs() < 0.5,
+            "public moved {dns}"
+        );
+    }
+    .boxed()
+}
+
 /// The request counters, the tunnel gauge, the token-rejection and DNS-denial counters move by the documented deltas.
 fn metrics_families_and_outcomes(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     async move {
@@ -698,18 +738,14 @@ fn metrics_families_and_outcomes(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
         expect_outcome(obs, (w, &id, "error"), down, 503).await;
         secrets.set_unavailable(false);
         let dns = "kubeclaw_broker_dns_denied_total";
-        let dns_before = gauge(obs, dns);
         let denied_host = format!("/{lo}/{PUB_HOST}:{}/x", echo.port());
         let r = send(w, req(&denied_host).token(&all))
             .await
             .expect("response");
         assert_status(&r, 403, "public denied answer");
-        // SPEC-DELTA: spec assumed a public denied DNS answer moves the counter; today only the static path's
-        // filtering resolver does, the public path (injected resolver) leaves it unchanged.
-        assert!(
-            (gauge(obs, dns) - dns_before).abs() < 0.5,
-            "public moved {dns}"
-        );
+        // Whether the public denial moves `dns` is `observe_today_public_dns_denied_not_counted`; the static delta below
+        // is measured from after it.
+        let dns_before = gauge(obs, dns);
         let r = send(w, req(&format!("/{loc}/x")).token(&all))
             .await
             .expect("response");
@@ -874,7 +910,10 @@ fn no_stamped_credential_in_any_log_line(plane: &dyn DataPlane) -> BoxFuture<'_,
         let r = get(w, &format!("/{hdr}/x"), Some(&token)).await;
         assert_status(&r, 503, "store unavailable");
         let r = get(w, &svc_path, Some(&svc_token)).await;
-        assert!(r.status >= 400, "dynamic with the store down: {}", r.status);
+        assert_eq!(r.status, 503, "dynamic with the store down: {}", r.text());
+        let v: serde_json::Value = serde_json::from_slice(&r.body).expect("coded JSON body");
+        assert_eq!(v["error"], "secret store unavailable", "{v}");
+        assert_eq!(v["code"], "secret_store_unavailable", "{v}");
         store.set_unavailable(false);
         let mut t = connect_via(
             w,

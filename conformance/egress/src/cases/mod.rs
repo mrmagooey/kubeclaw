@@ -24,3 +24,31 @@ pub fn all() -> Vec<Case> {
     v.extend(observe::cases());
     v
 }
+
+/// The cases that pin today's Rust behaviour where it differs from the spec (each holds a `SPEC-DELTA` assertion and
+/// nothing else spec-dependent). A plane whose behaviour matches the spec either matches them or lists them on the
+/// allow-list with a reason. Every case named `*_today_*` is here and the reverse (checked in `tests/allowlist.rs`).
+pub const TODAY_CASES: &[&str] = &[
+    "websocket_today_101_carries_date",
+    "websocket_today_cluster_local_loopback_dialled",
+    "observe_today_public_dns_denied_not_counted",
+    "dynamic_today_without_policy_403_not_404",
+    "headers_today_dot_segment_removed",
+    "headers_today_static_proxy_authorization_forwarded",
+    "headers_today_dynamic_proxy_authorization_forwarded",
+    "headers_today_client_routing_headers_forwarded",
+    "headers_today_verify_unknown_entry_401",
+    "errors_today_connection_nominated_header_forwarded",
+];
+
+/// The source of every case module, for the `SPEC-DELTA` check.
+pub const SOURCES: &[&str] = &[
+    include_str!("connect.rs"),
+    include_str!("dynamic.rs"),
+    include_str!("errors.rs"),
+    include_str!("headers.rs"),
+    include_str!("observe.rs"),
+    include_str!("path.rs"),
+    include_str!("public.rs"),
+    include_str!("websocket.rs"),
+];

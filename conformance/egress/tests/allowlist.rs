@@ -55,3 +55,53 @@ fn case_names_are_unique_snake_case() {
         );
     }
 }
+
+/// The body of `fn <name>(` up to the next top-level item.
+fn case_source(name: &str) -> String {
+    let needle = format!("fn {name}(");
+    let src = cases::SOURCES
+        .iter()
+        .find(|s| s.contains(&needle))
+        .unwrap_or_else(|| panic!("no source for {name}"));
+    let start = src.find(&needle).unwrap();
+    let rest = &src[start..];
+    let end = rest.find("\n}\n").map_or(rest.len(), |e| e + 3);
+    rest[..end].to_string()
+}
+
+#[test]
+fn today_cases_are_registered_and_each_holds_a_spec_delta() {
+    let all = cases::all();
+    let mut named: Vec<&str> = all
+        .iter()
+        .map(|c| c.name)
+        .filter(|n| n.contains("_today_"))
+        .collect();
+    let mut listed = cases::TODAY_CASES.to_vec();
+    named.sort_unstable();
+    listed.sort_unstable();
+    assert_eq!(named, listed, "TODAY_CASES and the `_today_` names differ");
+    for name in listed {
+        assert!(
+            case_source(name).contains("SPEC-DELTA:"),
+            "{name} has no SPEC-DELTA assertion"
+        );
+    }
+}
+
+#[test]
+fn spec_deltas_live_only_in_today_cases() {
+    for src in cases::SOURCES {
+        let mut rest: &str = src;
+        while let Some(i) = rest.find("// SPEC-DELTA:") {
+            let before = &rest[..i];
+            let f = before.rfind("\nfn ").expect("inside a fn");
+            let name = before[f + 4..].split('(').next().unwrap();
+            assert!(
+                cases::TODAY_CASES.contains(&name),
+                "SPEC-DELTA inside {name}, which is not a `_today_` case"
+            );
+            rest = &rest[i + 1..];
+        }
+    }
+}

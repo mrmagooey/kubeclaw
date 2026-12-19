@@ -36,6 +36,8 @@ pub fn cases() -> Vec<Case> {
         case!(ws_destination_policy),
         case!(ws_cap_8_per_entry_and_release),
         case!(ws_idle_and_close_audit),
+        case!(websocket_today_101_carries_date),
+        case!(websocket_today_cluster_local_loopback_dialled),
     ]
 }
 
@@ -125,12 +127,11 @@ fn ws_upgrade_echo_and_stamping(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
         for must in ["upgrade", "connection", "sec-websocket-accept"] {
             assert!(names.iter().any(|n| n == must), "{must} missing: {names:?}");
         }
-        for n in &names {
+        // `date` is ignored here: `websocket_today_101_carries_date` pins it.
+        for n in names.iter().filter(|n| *n != "date") {
             // The upstream sent neither protocol nor extensions, so those two are not expected either.
-            // SPEC-DELTA: spec assumed only the allow-listed upgrade headers; today also `date` (hyper's server adds it to the
-            // broker's own 101; it is not relayed from the upstream).
             assert!(
-                allowed[..3].contains(&n.as_str()) || n == "date",
+                allowed[..3].contains(&n.as_str()),
                 "unexpected 101 header {n}: {names:?}"
             );
         }
@@ -272,35 +273,30 @@ fn ws_refusals(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     .boxed()
 }
 
-/// Destination policy of the WebSocket dial: a name resolving to loopback is refused, except under `.svc.cluster.local`
-/// (the deny-list exemption), and a mixed answer fails whole. The DNS answer switches only after a 101 control.
+/// Destination policy of the WebSocket dial: a name resolving to loopback is refused and a mixed answer fails whole. The
+/// DNS answer switches only after a 101 control. (The `.svc.cluster.local` exemption is pinned by
+/// `websocket_today_cluster_local_loopback_dialled`.)
 fn ws_destination_policy(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     async move {
         let up = spawn_ws_echo(None).await;
         let (mut fx, base) = ws_fixtures("ws_destination_policy", &up);
         let loop_id = format!("{base}-loop");
-        let cluster_id = format!("{base}-cluster");
         let mixed_id = format!("{base}-mixed");
-        for (id, host) in [
-            (&loop_id, "loop.test"),
-            (&cluster_id, "x.ns.svc.cluster.local"),
-            (&mixed_id, "mixed.test"),
-        ] {
+        for (id, host) in [(&loop_id, "loop.test"), (&mixed_id, "mixed.test")] {
             fx.entries
                 .push(named_ws_entry(id, host, &up, Some("up-secret")));
             fx.resolver.set(host, &[local()]);
         }
-        let token = fx.token("job-1", "user:alice", &[&loop_id, &cluster_id, &mixed_id]);
+        let token = fx.token("job-1", "user:alice", &[&loop_id, &mixed_id]);
         let resolver = fx.resolver.clone();
         let handle = plane.start(fx).await.expect("plane starts");
         let w = handle.workload;
-        for id in [&loop_id, &cluster_id, &mixed_id] {
+        for id in [&loop_id, &mixed_id] {
             let mut s = open(w, id, &token, &format!("control {id}")).await;
             assert_eq!(ws_echo_roundtrip(&mut s, "ok").await.unwrap(), "ok");
         }
         let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
         resolver.set("loop.test", &[lo]);
-        resolver.set("x.ns.svc.cluster.local", &[lo]);
         resolver.set("mixed.test", &[local(), lo]);
 
         let hits = up.hits();
@@ -328,7 +324,49 @@ fn ws_destination_policy(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
             (403, "destination not allowed")
         );
         assert_eq!(up.hits(), hits, "a refused dial reached the upstream");
+    }
+    .boxed()
+}
 
+/// SPEC-DELTA pin: the broker's own 101 carries a `date` header.
+fn websocket_today_101_carries_date(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let up = spawn_ws_echo(None).await;
+        let (fx, id) = ws_fixtures("websocket_today_101_carries_date", &up);
+        let token = fx.token("job-1", "user:alice", &[&id]);
+        let handle = plane.start(fx).await.expect("plane starts");
+        let (resp, stream) =
+            ws_handshake(handle.workload, &format!("/{id}/chat"), &[(TOKEN, &token)])
+                .await
+                .expect("handshake");
+        // Control: the handshake upgrades.
+        assert_eq!(resp.status, 101, "{}", resp.text());
+        assert!(stream.is_some());
+        // SPEC-DELTA: spec assumed only the allow-listed upgrade headers; today also `date` (hyper's server adds it to the
+        // broker's own 101; it is not relayed from the upstream).
+        assert!(resp.header("date").is_some(), "{:?}", resp.headers);
+    }
+    .boxed()
+}
+
+/// SPEC-DELTA pin: a `.svc.cluster.local` name that resolves to loopback is dialled (the deny-list exemption).
+fn websocket_today_cluster_local_loopback_dialled(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let up = spawn_ws_echo(None).await;
+        let (mut fx, base) = ws_fixtures("websocket_today_cluster_local_loopback_dialled", &up);
+        let cluster_id = format!("{base}-cluster");
+        let host = "x.ns.svc.cluster.local";
+        fx.entries
+            .push(named_ws_entry(&cluster_id, host, &up, Some("up-secret")));
+        fx.resolver.set(host, &[local()]);
+        let token = fx.token("job-1", "user:alice", &[&cluster_id]);
+        let resolver = fx.resolver.clone();
+        let handle = plane.start(fx).await.expect("plane starts");
+        let w = handle.workload;
+        let mut s = open(w, &cluster_id, &token, "control").await;
+        assert_eq!(ws_echo_roundtrip(&mut s, "ok").await.unwrap(), "ok");
+        resolver.set(host, &[IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        let hits = up.hits();
         // SPEC-DELTA: spec 4.5 variant 3 assumed 403 destination not allowed (every denied address fails the attempt); today 101
         // (the `.svc.cluster.local` exemption skips the IPv4 deny-list, so loopback is dialled).
         let mut s = open(
