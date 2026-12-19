@@ -855,6 +855,8 @@ async fn r3_route_selection_and_idle_timeouts_by_class() {
     );
     // A tls_public response that pauses 4 s is CUT by the 2 s public idle: the head
     // arrives (200) and the body is truncated to the first five bytes.
+    // Snapshot first: earlier records (the WS idle-out's SI, authority ws.test) must not count.
+    let before_stall = env.authz.als().len();
     let (head, body) = raw_stall(env.ports.http, "tls-public", 4000).await;
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert_eq!(body, "01234", "public idle must truncate the stalled body");
@@ -865,7 +867,8 @@ async fn r3_route_selection_and_idle_timeouts_by_class() {
             env.authz
                 .als()
                 .into_iter()
-                .find(|r| r.flags.iter().any(|f| f == "SI" || f == "UT"))
+                .skip(before_stall)
+                .find(|r| r.authority == "a.test" && r.flags.iter().any(|f| f == "SI" || f == "UT"))
         },
     )
     .await;
@@ -1489,7 +1492,15 @@ async fn strip_first_removes_every_client_x_envoy_and_internal_header_on_every_r
     let (_ws, h) = ws_handshake_with(env.ports.http, "ws", &extra).await;
     assert_eq!(h.status, 101, "{}", env.envoy.logs());
     let reqs = env.authz.requests();
-    let ws_req = reqs.last().unwrap();
+    let ws_req = reqs
+        .iter()
+        .rev()
+        .find(|r| {
+            method_of(r) == "GET"
+                && header_values(r, "upgrade") == ["websocket".to_string()]
+                && header_values(r, "x-kubeclaw-delegation") == ["d".to_string()]
+        })
+        .expect("the WS check reached authz with the delegation header");
     for (k, _) in CLIENT_INTERNAL {
         assert!(header_values(ws_req, k).is_empty(), "WS authz saw {k}");
     }
