@@ -397,7 +397,7 @@ Not every `GET` is a collection. These answer one object or a computed report an
 `GET /admin/audit/authz/export` is a stream (NDJSON, oldest first, one audit row per line, resumed with `after_id`), not a
 collection. The event streams are SSE. `GET /v1/activity/turns` and `GET /v1/delegated/activity/turns` page over the live
 entries of the coordinator's memory (a snapshot, keyset on live first, then newest first, then turn id) and carry the hub's
-`epoch` next to `items` and `next_cursor`; `GET /admin/turns` pages over the live turns as a whole list (oldest first, then turn id), computed from memory in single mode and from the unfinished `turn` rows in active mode. A list computed in
+`epoch` next to `items` and `next_cursor`; `GET /admin/turns` pages over the live turns as a whole list: in single mode from memory, keyed on the enqueue time then the turn id; in active mode from the unfinished `turn` rows, keyed on `queue_seq` (admission order) then the turn id, the same on every coordinator. A cursor does not carry across a change of mode. A list computed in
 memory or from a small configuration table pages by its unique name or id exactly as the others do: nothing is cut off.
 
 ### Time and durations
