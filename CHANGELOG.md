@@ -8,10 +8,13 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 
 ### Added
 
-- None.
+- Operator change (broker, opt-in): an Envoy data plane. With `KUBECLAW_BROKER_DATA_PLANE=envoy` the broker serves ext_authz, the access-log service and `grpc.health.v1` on loopback only, plus a loopback control router (`/keys`, `/keys.jwks`, `/healthz`, `/verify/:id`) and a health-only listener, and a static Envoy (`crates/broker/envoy/envoy.yaml`) moves the bytes; `kubeclaw-broker write-roots` writes the trust roots Envoy needs. The default (`rust`) plane is unchanged. No component ships yet: deployment arrives in the next cycle. On the Envoy plane a credential position that reads or rewrites the request body (`body`, `basic`, `json_body`) cannot be stamped and the request is refused 403 with the new egress-event reason `unsupported_position`; the broker warns at start when the catalog holds such a position.
+- Operator change (egress events): the new egress-event reason `unsupported_position` (`/v1/egress-events`, OpenAPI, coordinator phrase table).
+- CI: the `conformance-envoy` job runs the egress conformance suite against the pinned Envoy image in docker (needs docker).
 
 ### Changed
 
+- Operator change (broker): request paths now have `.` segments removed on every route, so `/a/./b` is sent upstream as `/a/b` on both the Rust and the Envoy plane. The Rust plane already did this for static entries through its HTTP client; the decision now does it for every route, including WebSocket.
 - Operator change (broker): the broker now removes, before forwarding to the upstream on every route (path, public, `/s/`, WebSocket), every request header the workload sends whose name starts with `x-envoy-`, the internal routing headers `x-kubeclaw-cluster` and `x-kubeclaw-slot`, and every header named in any `Connection` header value. Previously such headers were forwarded verbatim, and only the first `Connection` value was read. Other `x-kubeclaw-*` headers (such as `x-kubeclaw-delegation`) are forwarded as before, the capability token header is consumed as before, and `x-request-id` is still forwarded. A workload that relied on an upstream seeing its own `x-envoy-*`, `x-kubeclaw-cluster` or `x-kubeclaw-slot` header must send it under another name.
 
 ## [0.1.0] - unreleased
