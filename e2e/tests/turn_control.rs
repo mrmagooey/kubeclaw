@@ -71,6 +71,12 @@ fn wait_for_new_job(baseline: &[String], budget: Duration) -> Result<String> {
 
 /// Waits (bounded) until the coordinator lists exactly `n` QUEUED turns for `conv`: the arrival order of
 /// the messages is observed, not assumed.
+/// Every live turn the coordinators list (`GET /admin/turns` on each replica: the list shows only the serving coordinator's own
+/// turns, and on the HA profile the adapter's turn runs on whichever replica its port-forward reached). One replica: its list.
+fn live_turns(admin: &AdminSession) -> Result<Vec<serde_json::Value>> {
+    admin_list_on_every_coordinator(&admin.token, "/admin/turns?limit=200")
+}
+
 fn wait_for_queued(admin: &AdminSession, conv: &str, n: usize, budget: Duration) -> Result<()> {
     let last = std::cell::RefCell::new(String::new());
     wait_until(
@@ -78,16 +84,12 @@ fn wait_for_queued(admin: &AdminSession, conv: &str, n: usize, budget: Duration)
         budget,
         Duration::from_millis(300),
         || {
-            let listed = admin.json(&["turn", "list"])?;
+            let listed = live_turns(admin)?;
             let queued = listed
-                .as_array()
-                .map(|ts| {
-                    ts.iter()
-                        .filter(|t| t["conversation_ref"] == conv && t["status"] == "queued")
-                        .count()
-                })
-                .unwrap_or(0);
-            *last.borrow_mut() = listed.to_string();
+                .iter()
+                .filter(|t| t["conversation_ref"] == conv && t["status"] == "queued")
+                .count();
+            *last.borrow_mut() = serde_json::Value::from(listed).to_string();
             Ok((queued == n).then_some(()))
         },
         || last.borrow().clone(),
@@ -246,14 +248,12 @@ fn another_identitys_cancel_is_refused_the_running_turn_survives_and_then_the_ow
         "{refused}"
     );
     // The turn survived: the coordinator still lists it running and NOT cancelling.
-    let listed = admin.json(&["turn", "list"])?;
+    let listed = live_turns(&admin)?;
     let row = listed
-        .as_array()
-        .context("turn list is not an array")?
         .iter()
         .find(|t| t["conversation_ref"] == conv.as_str())
         .with_context(|| {
-            format!("the owner's turn disappeared after a stranger's cancel: {listed}")
+            format!("the owner's turn disappeared after a stranger's cancel: {listed:?}")
         })?;
     assert_eq!(row["status"], "running");
     assert_eq!(row["cancelling"], false);
@@ -279,13 +279,11 @@ fn the_operator_can_list_and_cancel_a_running_turn() -> Result<()> {
         .adapter
         .say_in_background(NATIVE_USER, &conv, LONG_TOOL, &unique("k-op"));
     wait_for_new_job(&before, Duration::from_secs(90))?;
-    let listed = admin.json(&["turn", "list"])?;
+    let listed = live_turns(&admin)?;
     let row = listed
-        .as_array()
-        .context("turn list is not an array")?
         .iter()
         .find(|t| t["conversation_ref"] == conv.as_str())
-        .with_context(|| format!("the running turn is not listed: {listed}"))?;
+        .with_context(|| format!("the running turn is not listed: {listed:?}"))?;
     assert_eq!(row["status"], "running");
     let id = row["id"].as_str().context("turn id")?.to_string();
 
