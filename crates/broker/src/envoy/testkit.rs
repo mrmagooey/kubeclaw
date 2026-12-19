@@ -105,7 +105,8 @@ pub fn free_port() -> u16 {
     l.local_addr().expect("addr").port()
 }
 
-/// The six listener ports of one test instance.
+/// The listener ports of one test instance (Envoy's http, proxy, stats and health; the broker's authz, router and
+/// health).
 #[derive(Clone, Copy, Debug)]
 pub struct Ports {
     pub http: u16,
@@ -114,17 +115,33 @@ pub struct Ports {
     pub health: u16,
     pub authz: u16,
     pub router: u16,
+    /// The broker's own health listener (Envoy mode), not Envoy's `health`.
+    pub broker_health: u16,
+}
+
+/// `n` distinct free loopback ports: every listener is held until all are drawn, so no two draws can be equal.
+pub fn distinct_free_ports<const N: usize>() -> [u16; N] {
+    let held: Vec<TcpListener> = (0..N)
+        .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind"))
+        .collect();
+    let mut out = [0u16; N];
+    for (slot, l) in out.iter_mut().zip(&held) {
+        *slot = l.local_addr().expect("addr").port();
+    }
+    out
 }
 
 impl Ports {
     pub fn new() -> Ports {
+        let [http, proxy, stats, health, authz, router, broker_health] = distinct_free_ports();
         Ports {
-            http: free_port(),
-            proxy: free_port(),
-            stats: free_port(),
-            health: free_port(),
-            authz: free_port(),
-            router: free_port(),
+            http,
+            proxy,
+            stats,
+            health,
+            authz,
+            router,
+            broker_health,
         }
     }
     /// Where a CONNECT client dials (`LAYOUT` decides; later tasks read only this).
@@ -842,4 +859,32 @@ pub fn als_summaries() -> Vec<AlsSummary> {
             path: e.request.map(|r| r.path).unwrap_or_default(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ports of one start never collide with each other (B-I3): all listeners are held until every port is
+    /// drawn. (A collision of independent bind-and-release draws is a matter of chance, so this repeats.)
+    #[test]
+    fn the_ports_of_one_instance_are_distinct() {
+        for _ in 0..300 {
+            let p = Ports::new();
+            let all = [
+                p.http,
+                p.proxy,
+                p.stats,
+                p.health,
+                p.authz,
+                p.router,
+                p.broker_health,
+            ];
+            let set: std::collections::HashSet<u16> = all.into_iter().collect();
+            assert_eq!(set.len(), all.len(), "{all:?}");
+        }
+        let many: [u16; 64] = distinct_free_ports();
+        let set: std::collections::HashSet<u16> = many.into_iter().collect();
+        assert_eq!(set.len(), 64);
+    }
 }

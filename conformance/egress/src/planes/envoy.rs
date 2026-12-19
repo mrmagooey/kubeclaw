@@ -12,7 +12,7 @@ use std::time::Duration;
 use kubeclaw_broker::envoy::config::EnvoyBinds;
 use kubeclaw_broker::envoy::serve;
 use kubeclaw_broker::envoy::testkit::{
-    free_port, render, EnvoyContainer, Mounts, Overrides, Ports, ENVOY_YAML,
+    render, EnvoyContainer, Mounts, Overrides, Ports, ENVOY_YAML,
 };
 use kubeclaw_broker::proxy::AppState;
 use kubeclaw_broker::shutdown::{Shutdown, Trigger};
@@ -286,7 +286,11 @@ async fn wait_ready(
 /// One `GET /healthz` through the listener (a control route: never audited or metered), so Envoy has opened its
 /// access-log stream to the decision service before a case's first request ends: the first stream's setup would
 /// otherwise delay that request's metric past the response.
-async fn warm_up(workload: SocketAddr) -> anyhow::Result<()> {
+///
+/// With a heap budget set (the overload case), the overload manager may already be shedding when the warm-up arrives:
+/// an Envoy-made 503 then counts as warm (the listener answered), because the case that sets the budget is about
+/// exactly that shedding.
+async fn warm_up(workload: SocketAddr, shed_ok: bool) -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut s = tokio::net::TcpStream::connect(workload).await?;
     s.write_all(b"GET /healthz HTTP/1.1\r\nhost: warm\r\nconnection: close\r\n\r\n")
@@ -294,7 +298,7 @@ async fn warm_up(workload: SocketAddr) -> anyhow::Result<()> {
     let mut raw = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut raw)).await??;
     anyhow::ensure!(
-        raw.starts_with(b"HTTP/1.1 200"),
+        raw.starts_with(b"HTTP/1.1 200") || (shed_ok && raw.starts_with(b"HTTP/1.1 503")),
         "warm-up /healthz answered {:?}",
         String::from_utf8_lossy(&raw[..raw.len().min(40)])
     );
@@ -352,7 +356,7 @@ impl EnvoyPlane {
         let binds = EnvoyBinds {
             authz: loopback(ports.authz),
             router: loopback(ports.router),
-            health: loopback(free_port()),
+            health: loopback(ports.broker_health),
         };
         // The test plane's roots file is the fixture CA itself; the synthesized-roots path is Task 10's.
         // Envoy refuses an empty roots file, so a case without an upstream CA gets a throwaway one (no upstream uses it).
@@ -383,7 +387,7 @@ impl EnvoyPlane {
         let container = Arc::new(EnvoyContainer::start(cfg, Mounts::new(roots))?);
         guard.container = Some(container.clone());
         wait_ready(&container, loopback(ports.health), binds.authz).await?;
-        warm_up(loopback(ports.http)).await?;
+        warm_up(loopback(ports.http), heap.is_some()).await?;
         let obs = Arc::new(EnvoyObs {
             process: ProcessObs,
             container,
