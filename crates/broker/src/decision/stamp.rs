@@ -5,6 +5,7 @@
 use axum::body::Bytes;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use base64::Engine;
+use zeroize::Zeroizing;
 
 use super::{DecisionCtx, Deny};
 use crate::catalog::{CatalogEntry, CredentialPosition, SecretRef};
@@ -13,6 +14,7 @@ use crate::position;
 use crate::secrets::{
     SecretError, SecretLocator, SecretStore, StoredSecret, CODE_SECRET_STORE_UNAVAILABLE,
 };
+use crate::token::ServicePosition;
 
 /// Whether the position reads or rewrites the request body (and so needs it before the secret is read).
 pub(crate) fn needs_body(position: &CredentialPosition) -> bool {
@@ -207,5 +209,74 @@ async fn stamp_basic(
         .map_err(|_| unusable_secret(&entry.id, "basic credential"))?;
     value.set_sensitive(true);
     headers.insert(header::AUTHORIZATION, value);
+    Ok(())
+}
+
+fn sensitive_value(s: &str) -> Result<HeaderValue, &'static str> {
+    let mut v = HeaderValue::from_str(s).map_err(|_| "secret is not a valid header value")?;
+    v.set_sensitive(true);
+    Ok(v)
+}
+
+/// Why dynamic stamping failed: `Secret` is a server-side fault (the secret cannot be placed), `Malformed` is the
+/// caller's request.
+#[derive(Debug)]
+pub(crate) enum StampError {
+    Secret(&'static str),
+    Malformed(&'static str),
+}
+
+/// Stamps a dynamic service's credential per the descriptor's position. Any client-supplied value for the stamped
+/// header or field is removed here (`Authorization` and `Host` were removed before this runs).
+pub(crate) fn stamp_dynamic(
+    position: &ServicePosition,
+    secret: &str,
+    query: &mut Option<String>,
+    body: &mut Bytes,
+    headers: &mut HeaderMap,
+) -> Result<(), StampError> {
+    match position {
+        ServicePosition::Bearer => {
+            let v = Zeroizing::new(format!("Bearer {secret}"));
+            headers.insert(
+                header::AUTHORIZATION,
+                sensitive_value(&v).map_err(StampError::Secret)?,
+            );
+        }
+        ServicePosition::Header { name } => {
+            position::put_header(headers, name, secret).map_err(StampError::Secret)?;
+        }
+        ServicePosition::Basic { username } => {
+            let raw = Zeroizing::new(format!("{username}:{secret}"));
+            let encoded =
+                Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(raw.as_bytes()));
+            let v = Zeroizing::new(format!("Basic {}", encoded.as_str()));
+            headers.insert(
+                header::AUTHORIZATION,
+                sensitive_value(&v).map_err(StampError::Secret)?,
+            );
+        }
+        ServicePosition::Body { field } => {
+            // Discard any caller-supplied value for the field, then insert the real secret and re-encode (same
+            // discipline as the static path).
+            let mut pairs: Vec<(String, String)> = form_urlencoded::parse(body)
+                .into_owned()
+                .filter(|(k, _)| k != field)
+                .collect();
+            pairs.push((field.clone(), secret.to_string()));
+            let encoded = form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(&pairs)
+                .finish();
+            *body = Bytes::from(encoded);
+            headers.remove(header::CONTENT_LENGTH);
+        }
+        ServicePosition::Query { param } => {
+            *query = Some(position::stamp_query(query.as_deref(), param, secret));
+        }
+        ServicePosition::JsonBody { field } => {
+            position::stamp_json_body(field, secret, body, headers)
+                .map_err(|e| StampError::Malformed(e.0))?;
+        }
+    }
     Ok(())
 }

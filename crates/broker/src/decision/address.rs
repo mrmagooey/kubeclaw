@@ -1,5 +1,5 @@
 //! The address policies behind one function: resolve a name (through the injectable resolver) and filter the answer.
-//! The static and public HTTP policies exist so far; the others are added with their modes.
+//! The static, public and dynamic HTTP policies exist so far; the others are added with their modes.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -17,6 +17,8 @@ pub(crate) struct AddressInputs<'a> {
 }
 
 /// Which policy applies to the name being dialled.
+// The CONNECT and WebSocket policies (later tasks) are not `*Http`; the suffix names the request shape.
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AddressPolicy<'a> {
     /// A static Host or Range entry: the internal-range deny-list, IPv4 only, `.svc.cluster.local` exempt from the
@@ -25,6 +27,9 @@ pub(crate) enum AddressPolicy<'a> {
     /// A public entry's request: the entry's own lookup, IPv4 only, the internal-range deny-list and the private/shared
     /// space (re-allowed only by the entry's `allow_private_cidrs`). Never moves `dns_denied`.
     PublicHttp { allow_private: &'a [ipnet::Ipv4Net] },
+    /// A dynamic service's request: the dynamic egress's lookup, IPv4 only, the same filter as the public policy with
+    /// the service policy's `allow_private_cidrs`. Never moves `dns_denied`.
+    DynamicHttp { allow_private: &'a [ipnet::Ipv4Net] },
 }
 
 /// Why no address came back.
@@ -52,12 +57,23 @@ pub(crate) async fn check(
                     "no public egress",
                 )));
             };
-            public_http(public.address_inputs(), allow_private, host, port).await
+            resolve_filtered(public.address_inputs(), allow_private, host, port).await
+        }
+        AddressPolicy::DynamicHttp { allow_private } => {
+            let Some(dynamic) = ctx.0.dynamic.as_ref() else {
+                return Err(AddrRefusal::Resolution(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no dynamic egress",
+                )));
+            };
+            resolve_filtered(dynamic.address_inputs(), allow_private, host, port).await
         }
     }
 }
 
-async fn public_http(
+/// Resolves `host` through `inputs.lookup` and keeps the addresses the dynamic and public deny-list admits (plus
+/// `allow_private`), in answer order, each carrying `port`.
+pub(crate) async fn resolve_filtered(
     inputs: AddressInputs<'_>,
     allow_private: &[ipnet::Ipv4Net],
     host: &str,

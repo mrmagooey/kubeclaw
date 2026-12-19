@@ -69,6 +69,7 @@ async fn run(
             entry_label: entry.id.clone(),
             dest: dest.clone(),
             kind: "static".to_string(),
+            dynamic: None,
         },
         actor,
         dial,
@@ -244,7 +245,7 @@ struct Stamped {
 }
 
 /// Header differences between the stripped request headers and the stamped copy.
-fn header_changes(
+pub(super) fn header_changes(
     before: &HeaderMap,
     after: &HeaderMap,
 ) -> (Vec<(HeaderName, HeaderValue)>, Vec<HeaderName>) {

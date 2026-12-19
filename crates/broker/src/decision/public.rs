@@ -66,6 +66,7 @@ async fn run(
             entry_label: entry.id.clone(),
             dest: target.host.clone(),
             kind: format!("public:{}", target.port),
+            dynamic: None,
         },
         actor,
         dial,

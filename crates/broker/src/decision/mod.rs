@@ -1,5 +1,5 @@
 //! The decision module: every per-request decision of the Rust plane behind one `decide` function returning a
-//! `Verdict`. Static and public path routes are migrated; the other modes answer an internal error until their task.
+//! `Verdict`. Static, public and dynamic path routes are migrated; the other modes answer an internal error until their task.
 
 use axum::http::StatusCode;
 
@@ -7,6 +7,7 @@ use crate::egress_report::Reason;
 use crate::proxy::AppState;
 
 pub(crate) mod address;
+mod dynamic;
 mod headers;
 mod meta;
 mod path;
@@ -22,7 +23,8 @@ pub use headers::removal_list;
 pub use meta::{Mode, RequestMeta};
 pub use pinned::{PinGuard, PinnedResolver};
 pub use verdict::{
-    Allow, AuditCtx, CapKind, CapSlot, Deny, DenyBody, Route, Scheme, TimeoutClass, Verdict,
+    Allow, AuditCtx, CapKind, CapSlot, Deny, DenyBody, DynamicAudit, Route, Scheme, TimeoutClass,
+    Verdict,
 };
 
 /// What a decision reads: the broker state.
@@ -54,7 +56,7 @@ fn internal_error() -> Verdict {
 async fn decide_path(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Verdict {
     let path = meta.target.split('?').next().unwrap_or("");
     if crate::dynamic::is_dynamic_path(path) {
-        return internal_error();
+        return dynamic::decide_dynamic(ctx, meta).await;
     }
     let Some((entry, upstream_path)) = ctx.0.catalog.route(path) else {
         return Verdict::Deny(Deny::text(

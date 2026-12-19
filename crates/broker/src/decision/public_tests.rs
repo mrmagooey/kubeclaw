@@ -218,6 +218,33 @@ async fn public_allow_lists_survivors_https_only_no_credential() {
 }
 
 #[tokio::test]
+async fn public_forwarded_and_referer_headers_pass_through() {
+    let r = one_entry(
+        "p-fwd",
+        MapResolver::with(&[("api.pub.test", &["93.184.216.34"])]),
+    );
+    let token = token_for(&r, &["p-fwd"]);
+    let mut m = meta("/p-fwd/api.pub.test/x", Some(&token));
+    m.headers
+        .insert("forwarded", HeaderValue::from_static("for=1.2.3.4"));
+    m.headers.insert(
+        header::REFERER,
+        HeaderValue::from_static("https://caller.test/"),
+    );
+    let a = allow(run(&r, m.clone()).await);
+    for kept in ["forwarded", "referer"] {
+        assert!(
+            !a.remove_headers.iter().any(|n| n == kept),
+            "{kept} must not be removed: {:?}",
+            a.remove_headers
+        );
+    }
+    let sent = a.apply_headers(&m.headers);
+    assert_eq!(sent.get("forwarded").unwrap(), "for=1.2.3.4");
+    assert_eq!(sent.get(header::REFERER).unwrap(), "https://caller.test/");
+}
+
+#[tokio::test]
 async fn public_unadmitted_host_403_not_admitted_audit_dash() {
     let r = one_entry(
         "p-notadm",

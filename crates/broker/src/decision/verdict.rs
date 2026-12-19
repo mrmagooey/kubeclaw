@@ -76,6 +76,16 @@ pub struct AuditCtx {
     pub entry_label: String,
     pub dest: String,
     pub kind: String,
+    /// Set for a dynamic service request: what `dynamic_audit_text` prints besides the actor and destination.
+    pub dynamic: Option<DynamicAudit>,
+}
+
+/// The identity of a dynamic service request: the service id, its owner and the token's `pri` claim.
+#[derive(Debug, Clone)]
+pub struct DynamicAudit {
+    pub svc: uuid::Uuid,
+    pub owner: Option<uuid::Uuid>,
+    pub pri: String,
 }
 
 /// The decision to proceed: where to dial, what to stamp, what to strip.
@@ -276,6 +286,7 @@ mod tests {
                 entry_label: "e".into(),
                 dest: "d".into(),
                 kind: "k".into(),
+                dynamic: None,
             },
         }
     }

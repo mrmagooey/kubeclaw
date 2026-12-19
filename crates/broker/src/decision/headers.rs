@@ -68,6 +68,24 @@ mod tests {
     }
 
     #[test]
+    fn forwarded_and_referer_are_not_removed_on_any_http_mode() {
+        let h = map(&[
+            ("forwarded", "for=1.2.3.4"),
+            ("referer", "https://caller.test/"),
+            ("x-forwarded-for", "1.2.3.4"),
+        ]);
+        for mode in [Mode::Path, Mode::Connect, Mode::WebSocket] {
+            let words: Vec<String> = removal_list(&h, mode)
+                .iter()
+                .map(|n| n.to_string())
+                .collect();
+            for kept in ["forwarded", "referer", "x-forwarded-for"] {
+                assert!(!words.contains(&kept.to_string()), "{kept} in {words:?}");
+            }
+        }
+    }
+
+    #[test]
     fn websocket_mode_keeps_the_handshake_headers() {
         let h = map(&[("connection", "upgrade"), ("sec-websocket-key", "k")]);
         let words: Vec<String> = removal_list(&h, Mode::WebSocket)

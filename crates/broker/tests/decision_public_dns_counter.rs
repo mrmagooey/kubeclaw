@@ -1,5 +1,7 @@
 //! A public entry whose every answer is denied answers 403 without moving `kubeclaw_broker_dns_denied_total` (only the
-//! static variant counts). The counter is process-global, so this is the only test in its own binary.
+//! static variant counts). The counter is process-global, so this is the only test in its own binary. A positive control
+//! in the same binary (a static route with a denied answer moves it by exactly 1) keeps the "unmoved" assertion from
+//! passing on an absent metric line.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -41,14 +43,21 @@ fn dns_denied_total() -> u64 {
 #[tokio::test]
 async fn public_all_denied_403_and_dns_counter_unmoved() {
     let catalog = Catalog::from_json(&serde_json::json!({"entries": [
-        {"id": "p-denied", "public": {"hosts": ["api.pub.test"], "ports": [443]}}
+        {"id": "p-denied", "public": {"hosts": ["api.pub.test"], "ports": [443]}},
+        {"id": "s-denied", "host": "static.test", "port": 443, "position": "header", "base_url_envs": {}}
     ]}))
     .unwrap();
     let ring = KeyRing::generate("k1");
-    let dns: HashMap<String, Vec<IpAddr>> = HashMap::from([(
-        "api.pub.test".to_string(),
-        vec!["127.0.0.1".parse().unwrap()],
-    )]);
+    let dns: HashMap<String, Vec<IpAddr>> = HashMap::from([
+        (
+            "api.pub.test".to_string(),
+            vec!["127.0.0.1".parse().unwrap()],
+        ),
+        (
+            "static.test".to_string(),
+            vec!["127.0.0.1".parse().unwrap()],
+        ),
+    ]);
     let state = testkit::state_with_ranges(
         catalog.entries,
         &["10.96.0.0/12".parse().unwrap()],
@@ -66,16 +75,27 @@ async fn public_all_denied_403_and_dns_counter_unmoved() {
         .unwrap();
     let mut headers = HeaderMap::new();
     headers.insert("x-kubeclaw-token", HeaderValue::from_str(&token).unwrap());
-    let meta = RequestMeta {
+    let request = |target: &str| RequestMeta {
         mode: Mode::Path,
         method: Method::GET,
-        target: "/p-denied/api.pub.test/x".to_string(),
-        headers,
+        target: target.to_string(),
+        headers: headers.clone(),
         body: None,
         peer: None,
     };
+    let ctx = DecisionCtx::new(&state);
+
+    // Positive control: a static route whose every answer is denied moves the counter by exactly one.
     let before = dns_denied_total();
-    match decide(&DecisionCtx::new(&state), meta).await {
+    match decide(&ctx, request("/s-denied/x")).await {
+        Verdict::Deny(d) => assert_eq!(d.status, StatusCode::FORBIDDEN),
+        Verdict::Allow(a) => panic!("expected a Deny, got {a:?}"),
+    }
+    assert_eq!(dns_denied_total(), before + 1, "the static variant counts");
+
+    // The public route with every answer denied does not.
+    let before = dns_denied_total();
+    match decide(&ctx, request("/p-denied/api.pub.test/x")).await {
         Verdict::Deny(d) => assert_eq!(d.status, StatusCode::FORBIDDEN),
         Verdict::Allow(a) => panic!("expected a Deny, got {a:?}"),
     }

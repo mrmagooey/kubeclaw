@@ -831,12 +831,6 @@ async fn proxy_inner(
             );
         }
     };
-    // `/s/<uuid>[/...]` is the dynamic-service route, authorised only by a coordinator-signed descriptor in the token.
-    // Handled here (the router fallback) rather than as an axum route so the raw, undecoded path reaches
-    // `dynamic::handle`. The static catalog id `s` is reserved (startup refuses it), so nothing is shadowed.
-    if crate::dynamic::is_dynamic_path(uri.path()) {
-        return crate::dynamic::handle(state, method, uri, headers, body).await;
-    }
     let meta = RequestMeta {
         mode: Mode::Path,
         method: method.clone(),
@@ -851,6 +845,9 @@ async fn proxy_inner(
         Verdict::Deny(deny) => deny.into_response(),
         Verdict::Allow(allow) if allow.route == Route::Public => {
             crate::public::handle(&state, method, headers, body, *allow).await
+        }
+        Verdict::Allow(allow) if allow.route == Route::Dynamic => {
+            crate::dynamic::handle(&state, method, headers, body, *allow).await
         }
         Verdict::Allow(allow) => send_static(&state, method, headers, body, *allow).await,
     }
