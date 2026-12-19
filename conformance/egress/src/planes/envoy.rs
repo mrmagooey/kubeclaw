@@ -58,17 +58,20 @@ impl Services {
     }
 }
 
+/// The decision service of one start, shared between its `Guard` and the plane's registry.
 type Shared = Arc<Mutex<Option<Services>>>;
 
-/// Dropping it removes the container, then stops the decision service.
+/// Dropping it removes the container, then stops the decision service of THIS start. It exists before the container
+/// does, so a failed start releases the service too.
 struct Guard {
     // Field order is drop order: the container goes first.
-    _container: Arc<EnvoyContainer>,
+    container: Option<Arc<EnvoyContainer>>,
     services: Shared,
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
+        self.container.take();
         if let Some(s) = self.services.lock().unwrap().take() {
             s.trigger.fire();
             s.task.abort();
@@ -97,16 +100,20 @@ impl Observe for EnvoyObs {
 }
 
 /// The Envoy data plane. `with_heap` and `restart_decision` serve the resilience tests (Task 11).
+///
+/// Every start owns its decision service (in its `Guard`), so concurrent starts on one plane are independent. The plane
+/// keeps weak references to its starts for `restart_decision`, which acts on the most recent live one: Task 11 cases
+/// start one plane instance at a time.
 pub struct EnvoyPlane {
     heap: Option<u64>,
-    running: Shared,
+    starts: Mutex<Vec<std::sync::Weak<Mutex<Option<Services>>>>>,
 }
 
 impl EnvoyPlane {
     pub fn new() -> EnvoyPlane {
         EnvoyPlane {
             heap: None,
-            running: Arc::new(Mutex::new(None)),
+            starts: Mutex::new(Vec::new()),
         }
     }
 
@@ -116,16 +123,22 @@ impl EnvoyPlane {
         self
     }
 
-    /// Stops the decision service and starts it again on the same ports with the same state.
+    /// Stops the decision service of the most recent live start and starts it again on the same ports with the same
+    /// state.
     pub async fn restart_decision(&self) -> anyhow::Result<()> {
-        let old = self
-            .running
+        let shared = {
+            let mut starts = self.starts.lock().unwrap();
+            starts.retain(|w| w.strong_count() > 0);
+            starts.iter().rev().find_map(|w| w.upgrade())
+        }
+        .ok_or_else(|| anyhow::anyhow!("no running Envoy plane"))?;
+        let old = shared
             .lock()
             .unwrap()
             .take()
-            .ok_or_else(|| anyhow::anyhow!("no running Envoy plane"))?;
+            .ok_or_else(|| anyhow::anyhow!("the Envoy plane's decision service is stopped"))?;
         let (state, binds) = old.stop().await;
-        *self.running.lock().unwrap() = Some(Services::spawn(state, binds));
+        *shared.lock().unwrap() = Some(Services::spawn(state, binds));
         wait_port(binds.authz, READY_WAIT).await
     }
 }
@@ -185,7 +198,9 @@ async fn wait_ready(
 ) -> anyhow::Result<()> {
     let deadline = tokio::time::Instant::now() + READY_WAIT;
     loop {
-        if ready_ok(ready).await && tokio::net::TcpStream::connect(authz).await.is_ok() {
+        let envoy_ready = ready_ok(ready).await;
+        let grpc_ready = tokio::net::TcpStream::connect(authz).await.is_ok();
+        if envoy_ready && grpc_ready {
             return Ok(());
         }
         if !container.is_running() {
@@ -193,12 +208,20 @@ async fn wait_ready(
         }
         if tokio::time::Instant::now() >= deadline {
             anyhow::bail!(
-                "envoy not ready within {READY_WAIT:?}:\n{}",
-                container.logs()
+                "not ready within {READY_WAIT:?}: envoy /ready on {ready} {}, decision gRPC on {authz} {}; container log tail:\n{}",
+                if envoy_ready { "ok" } else { "NOT 200" },
+                if grpc_ready { "accepting" } else { "NOT accepting" },
+                log_tail(&container.logs())
             );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// The last 40 lines of a container log.
+fn log_tail(log: &str) -> String {
+    let lines: Vec<&str> = log.lines().collect();
+    lines[lines.len().saturating_sub(40)..].join("\n")
 }
 
 /// A self-signed CA that signs nothing, for cases whose fixtures carry no CA of their own.
@@ -239,12 +262,18 @@ impl DataPlane for EnvoyPlane {
         overrides.bytes_heap = self.heap;
         let cfg = render(ENVOY_YAML, &overrides);
 
-        *self.running.lock().unwrap() = Some(Services::spawn(state, binds));
-        let container = Arc::new(EnvoyContainer::start(cfg, Mounts::new(roots))?);
-        let guard = Guard {
-            _container: container.clone(),
-            services: self.running.clone(),
+        let services: Shared = Arc::new(Mutex::new(Some(Services::spawn(state, binds))));
+        {
+            let mut starts = self.starts.lock().unwrap();
+            starts.retain(|w| w.strong_count() > 0);
+            starts.push(Arc::downgrade(&services));
+        }
+        let mut guard = Guard {
+            container: None,
+            services,
         };
+        let container = Arc::new(EnvoyContainer::start(cfg, Mounts::new(roots))?);
+        guard.container = Some(container.clone());
         wait_ready(&container, loopback(ports.health), binds.authz).await?;
         let obs = Arc::new(EnvoyObs {
             process: ProcessObs,
