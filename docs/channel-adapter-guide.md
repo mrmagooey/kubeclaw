@@ -184,7 +184,7 @@ Read `effective_features`, not your own declaration, for `approvals`, `reply_mod
 
 ### Channel manifest reference
 
-A channel TYPE is registered with `kubeclaw-admin registry put channel <file>` (`PUT /admin/registry/channels/<type>`). The
+A channel TYPE is registered with `kubeclaw-admin registry put channel --file <file>` (`PUT /admin/registry/channels/<type>`). The
 body is checked against `crates/proto/schemas/manifest-channel.schema.json`; no other keys are allowed
 (`additionalProperties: false`). The name must not use the reserved `kubeclaw` namespace.
 
@@ -227,7 +227,7 @@ A message with attachments is refused (`attachments_not_supported`) on this sche
 
 ### Channel instance manifest reference
 
-An instance is registered with `kubeclaw-admin channel-instance put <file>` (`PUT /admin/channel-instances/<id>`, scope
+An instance is registered with `kubeclaw-admin channel-instance put --file <file>` (`PUT /admin/channel-instances/<id>`, scope
 `admin:channel_instances`). It is a full replace: every optional field omitted resets to its default. The body is checked
 against `crates/proto/schemas/manifest-channel-instance.schema.json` (no other keys allowed) and then by
 `crates/coordinator/src/admin/channel_instance_routes.rs`.
@@ -1039,7 +1039,7 @@ all of the sender's queued messages in `conversation_ref`. Send `text` and attac
 carrying one is refused with `identity_invalid`, a CANCEL included), and on `oidc_jwt` channels, where the CANCEL carries the
 ID token in `signed_payload` like a message (table below). `matrix_event` and `signed_webhook` refuse CANCEL
 before they look at `signed_payload` at all. Old adapters never set the field and behave exactly as before.
-Never send a value other than 0 or 1: an unknown value is refused (`unsupported_control`),
+Never send a value other than 0 to 3 (`CONTROL_APPROVE` and `CONTROL_DENY` are below): an unknown value is refused (`unsupported_control`),
 not ignored.
 
 - **Idempotency key.** A CANCEL carrying a NON-EMPTY `idempotency_key` is deduplicated exactly
@@ -1577,8 +1577,7 @@ The wire contract is one file, `crates/proto/proto/kubeclaw/channel/v1/channel.p
 and the crate `kubeclaw-proto` (`crates/proto`) compiles it with the vendored `protoc`, so you need no system `protoc`. Nothing is
 published to crates.io.
 
-**State today: no release has been tagged.** The repository has no `v0.1.0` tag (the tags it has, `credential-istio-complete`,
-`credential-migration-complete` and `split-baseline`, are internal milestone markers, not releases). The first release, `0.1.0`, is prepared:
+**State today: no release has been tagged.** The repository has no `v0.1.0` tag (any other tags it has are internal milestone markers, not releases). The first release, `0.1.0`, is prepared:
 `CHANGELOG.md` has its `[0.1.0]` section, every published crate carries version `0.1.0`, and `scripts/release.sh 0.1.0` (a dry run) packages
 and builds everything. Tagging and publishing it (`scripts/release.sh 0.1.0 --publish`) is the maintainer's act and has not happened. **Pin a
 commit with `rev = "<sha>"` until it does**; from then on pin the tag. Two ways to consume the contract:
@@ -1606,8 +1605,8 @@ The generated code is for `tonic` **0.12** and `prost` **0.13** (`crates/proto/C
 names `tonic` or `prost` types must use the same minor versions. If your environment cannot fetch with cargo's built-in git client
 (a private mirror or authenticated remote, SSH-only access, a credential helper it does not know), set `CARGO_NET_GIT_FETCH_WITH_CLI=true`
 (or `[net] git-fetch-with-cli = true` in `.cargo/config.toml`) so cargo shells out to your `git`, which already has your credentials. The
-repository is public and the fetch was verified anonymously only from the maintainer's LAN, not yet from an external network: if a fetch
-fails with a `401` from yours, set that option and report it.
+repository is public, so an anonymous fetch should need no credentials: if a fetch fails with a `401` from your network, set that option
+and report it.
 
 **B. Vendor the `.proto`** (any language, or Rust without the git dependency): copy
 `crates/proto/proto/kubeclaw/channel/v1/channel.proto` into your repository at a known commit (or tag, once one exists) and generate a client with your own
@@ -1688,9 +1687,9 @@ work with your adapter unchanged.
 
 | Name | Meaning | Required | Read by |
 |---|---|---|---|
-| `KUBECLAW_COORDINATOR_ADDR` | gRPC address of the coordinator's channel listener, e.g. `http://coordinator:9000` (plaintext unless the operator enabled listener TLS; see INSTALL "Network exposure and listener TLS") | yes | all |
-| `KUBECLAW_CHANNEL_INSTANCE_ID` | the instance id the operator created; sent as `Register.instance_id` and, by adapters that call the blob or history endpoints, as `x-kubeclaw-channel-instance` (the channel SDK sends the credential header always and this header only when configured) | yes | all |
-| `KUBECLAW_CHANNEL_CREDENTIAL_FILE` | path to a file holding the session credential (mounted from a Secret; re-read on every connection attempt, so a rotation needs no rebuild) | yes | all |
+| `KUBECLAW_COORDINATOR_ADDR` | gRPC address of the coordinator's channel listener, e.g. `http://coordinator:9000` (plaintext unless the operator enabled listener TLS; see INSTALL "Network exposure and listener TLS") | yes | all but channel-local (a tunnel probe that never dials the coordinator) |
+| `KUBECLAW_CHANNEL_INSTANCE_ID` | the instance id the operator created; sent as `Register.instance_id` and, by adapters that call the blob or history endpoints, as `x-kubeclaw-channel-instance` (the channel SDK sends the credential header always and this header only when configured) | yes | all but channel-local |
+| `KUBECLAW_CHANNEL_CREDENTIAL_FILE` | path to a file holding the session credential (mounted from a Secret; re-read on every connection attempt, so a rotation needs no rebuild) | yes | all but channel-local |
 | `KUBECLAW_CHANNEL_TYPE` | the `channel_type` sent in `Register`; must equal the instance's registered type (`FAILED_PRECONDITION` otherwise) | no, default `http` / `webhook`; the other reference adapters hardcode theirs | channel-http, channel-webhook |
 | `KUBECLAW_HTTP_BIND` | `host:port` for the adapter's own HTTP surface; port `0` picks a free one | no, default `0.0.0.0:8080` | channel-http, channel-web, channel-webhook, channel-device |
 | `KUBECLAW_BLOB_BASE_URL` | base URL of the coordinator's blob listener (9001), for attachments | channel-http: yes | channel-http |

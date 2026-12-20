@@ -185,7 +185,7 @@ make_case nonelf;  sed -i "s|printf '.177ELFbinary'|printf 'notelf'|" "$C/bin/do
 make_case pub; run_release 0.1.0 --publish
 check "publish exits 0" "$RC"
 line() { grep -n -- "$1" "$C/log" | head -1 | cut -d: -f1; }
-t=$(line 'git tag -a v0.1.0'); p=$(line 'git push forgejo refs/tags/v0.1.0'); r=$(line 'POST.*/repos/mrmagooey/kubeclaw-core/releases$')
+t=$(line 'git tag -a v0.1.0'); p=$(line 'git push forgejo refs/tags/v0.1.0'); r=$(line 'POST.*/repos/mrmagooey/kubeclaw/releases$')
 a=$(line 'assets?name=kubeclaw-conformance-channel-v0.1.0-x86_64-linux-musl$'); s=$(line 'assets?name=.*\.sha256'); i=$(line 'docker push forgejo.test/mrmagooey/kubeclaw-conformance-channel:0.1.0')
 [ -n "$t" ] && [ -n "$p" ] && [ -n "$r" ] && [ -n "$a" ] && [ -n "$s" ] && [ -n "$i" ] \
   && [ "$t" -lt "$p" ] && [ "$p" -lt "$r" ] && [ "$r" -lt "$a" ] && [ "$a" -lt "$s" ] && [ "$s" -lt "$i" ]

@@ -423,7 +423,7 @@ fn no_workflow_claims_a_hosted_run_and_the_header_says_there_was_none() {
         "ci.yml's header must say it has not yet run on a hosted runner"
     );
     assert!(
-        ci.contains("not known whether the forgejo server has runners"),
+        ci.contains("not yet known whether every job fits a standard github-hosted runner"),
         "ci.yml's header must say runner availability is unknown"
     );
     assert!(

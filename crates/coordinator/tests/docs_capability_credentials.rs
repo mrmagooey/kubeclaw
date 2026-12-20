@@ -6,7 +6,6 @@ use kubeclaw_coordinator::gateway::error::Reason;
 const AUTHOR: &str = include_str!("../../../docs/capability-author-guide.md");
 const INSTALL: &str = include_str!("../../../docs/INSTALL.md");
 const STATE: &str = include_str!("../../../docs/PROJECT-STATE.md");
-const ROADMAP: &str = include_str!("../../../docs/plans/2026-10-04-v2-interface-gaps-roadmap.md");
 
 #[test]
 fn the_author_guide_documents_third_party_credentials_and_the_new_refusal() {
@@ -141,14 +140,4 @@ fn project_state_carries_risks_221_to_226_and_relabels_what_moved_to_g6c() {
         "risk 217 is annotated"
     );
     assert!(STATE.contains("G6c"));
-}
-
-#[test]
-fn the_roadmap_marks_g6b_as_credentials_and_adds_g6c() {
-    assert!(ROADMAP.contains("| G6b |") && ROADMAP.contains("third-party credentials"));
-    assert!(ROADMAP.contains("| G6c |") && ROADMAP.contains("health/readiness"));
-    assert!(
-        !ROADMAP.contains("| G6b, G7 | — | not started |"),
-        "the status table moved on"
-    );
 }

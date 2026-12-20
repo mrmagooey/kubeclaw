@@ -4,7 +4,7 @@ SDK for KubeClaw capabilities (MCP servers the coordinator calls). It verifies t
 every call and types the hook arguments and results.
 
 ```toml
-kubeclaw-capability-sdk = { git = "https://github.com/mrmagooey/kubeclaw", tag = "v0.1.0", features = ["fetch"] }
+kubeclaw-capability-sdk = { git = "https://github.com/mrmagooey/kubeclaw.git", tag = "v0.1.0", features = ["fetch"] }
 ```
 
 Use `rev = "<sha>"` until the v0.1.0 tag exists.
@@ -25,7 +25,7 @@ let http = reqwest::Client::builder()
     .connect_timeout(Duration::from_secs(5))
     .timeout(Duration::from_secs(30))
     .build()?;
-let client = KeyClient::connect(http, "http://kubeclaw-broker:8443").await; // once, at startup
+let client = KeyClient::connect(http, "http://broker.kubeclaw.svc.cluster.local:8443").await; // once, at startup
 let token = bearer_token(authorization).ok_or_else(|| anyhow::anyhow!("no bearer token"))?;
 let claims = client.verify_with_refresh(token, "my-capability").await?;
 println!("call is for principal {}", claims.principal);

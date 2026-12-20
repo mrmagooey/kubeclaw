@@ -31,7 +31,7 @@ is an additional path); existing patterns (kustomize overlays and components, th
 - A no-key trial is possible with `reference/fake-llm` answering `/anthropic/v1/messages` (echo or scripted replies).
 - Core has no browser UI and no local-session channel scheme; `reference/channel-http` is an unverified (`verification:
   none`) HTTP adapter (`POST /message`); kc-http-channel (out of tree) has a browser UI with local users (`adapter_attested`).
-- The owner's `~/work/kubeclaw-local` automates the whole flow on minikube but hard-codes host paths, needs sudo
+- The owner's private `kubeclaw-local` scripts automates the whole flow on minikube but hard-codes host paths, needs sudo
   and host-built binaries, and runs the adapter on the host.
 
 ## 3. Decision log

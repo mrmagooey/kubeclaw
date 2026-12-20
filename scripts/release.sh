@@ -5,7 +5,7 @@
 # crate, build both static harness binaries + images, build the three core images (broker, coordinator,
 # operator) and smoke-check them, write dist/, verify the built artifacts, print the maintainer steps
 # --publish would run. Outward effects: none.
-# --publish (MAINTAINER ONLY): preflight -> annotated tag -> push tag -> forgejo release -> upload
+# --publish (MAINTAINER ONLY): preflight -> annotated tag -> push tag -> forge release -> upload
 #   assets -> push the two conformance images and the three core images. Every step detects completion,
 #   so --resume continues an interrupted run.
 #
@@ -13,19 +13,23 @@
 #   RELEASE_REMOTE              your git remote that holds $RELEASE_BRANCH (default: origin)
 #   RELEASE_BRANCH              the branch the release commit must be contained in (default: main)
 #   RELEASE_CORE_IMAGE_PREFIX   registry path of the core images (default: $RELEASE_REGISTRY_HOST/mrmagooey)
+#   RELEASE_FORGE_URL           https base URL of a Forgejo/Gitea-compatible forge (required by --publish; the
+#                               release step uses its /api/v1 releases API)
+#   RELEASE_REPO                owner/name on that forge (default: mrmagooey/kubeclaw)
+#   RELEASE_REGISTRY_HOST       image registry host (default: ghcr.io)
 #
-# Prerequisite: the commit must be contained in $RELEASE_REMOTE/$RELEASE_BRANCH: merge programme/arch-review
-# to main and push first (the publish preflight enforces it). charts/kubeclaw/Chart.yaml version and
+# Prerequisite: the commit must be contained in $RELEASE_REMOTE/$RELEASE_BRANCH: push it to main first
+# (the publish preflight enforces it). charts/kubeclaw/Chart.yaml version and
 # appVersion must equal VERSION.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-FORGE_URL="${RELEASE_FORGE_URL:-https://forge.example}"
-REPO="${RELEASE_REPO:-mrmagooey/kubeclaw-core}"
+FORGE_URL="${RELEASE_FORGE_URL:-}"
+REPO="${RELEASE_REPO:-mrmagooey/kubeclaw}"
 REMOTE="${RELEASE_REMOTE:-origin}"
 BRANCH="${RELEASE_BRANCH:-main}"
-REGISTRY_HOST="${RELEASE_REGISTRY_HOST:-forge.example}"
+REGISTRY_HOST="${RELEASE_REGISTRY_HOST:-ghcr.io}"
 IMAGE_REPO="${RELEASE_IMAGE_REPO:-$REGISTRY_HOST/mrmagooey/kubeclaw-conformance-channel}"
 CAP_IMAGE_REPO="${RELEASE_CAP_IMAGE_REPO:-$REGISTRY_HOST/mrmagooey/kubeclaw-conformance-capability}"
 CORE_PREFIX="${RELEASE_CORE_IMAGE_PREFIX:-$REGISTRY_HOST/mrmagooey}"
@@ -50,7 +54,8 @@ for a in "$@"; do
 done
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "VERSION must be X.Y.Z (got '$VERSION')"
 [ "$RESUME" = 0 ] || [ "$PUBLISH" = 1 ] || die "--resume requires --publish"
-[[ "$FORGE_URL" == https://* ]] || die "RELEASE_FORGE_URL must be https:// (the netrc password would travel in clear): $FORGE_URL"
+[ "$PUBLISH" = 0 ] || [ -n "$FORGE_URL" ] || die "--publish needs RELEASE_FORGE_URL (the https base URL of the forge)"
+[ -z "$FORGE_URL" ] || [[ "$FORGE_URL" == https://* ]] || die "RELEASE_FORGE_URL must be https:// (the netrc password would travel in clear): $FORGE_URL"
 
 TAG="v$VERSION"
 FORGE_HOST="${FORGE_URL#*://}"; FORGE_HOST="${FORGE_HOST%%/*}"

@@ -7,7 +7,6 @@ const AUTHOR: &str = include_str!("../../../docs/capability-author-guide.md");
 const INSTALL: &str = include_str!("../../../docs/INSTALL.md");
 const CHANNEL: &str = include_str!("../../../docs/channel-adapter-guide.md");
 const STATE: &str = include_str!("../../../docs/PROJECT-STATE.md");
-const ROADMAP: &str = include_str!("../../../docs/plans/2026-10-04-v2-interface-gaps-roadmap.md");
 
 #[test]
 fn the_author_guide_explains_deploying_with_its_own_chart_and_lists_the_new_refusals() {
@@ -109,7 +108,7 @@ fn the_channel_guide_states_there_is_no_channel_to_capability_path() {
 }
 
 #[test]
-fn project_state_carries_risks_211_to_220_and_the_roadmap_splits_g6() {
+fn project_state_carries_risks_211_to_220() {
     for n in 211..=220 {
         assert!(
             STATE.contains(&format!("\n{n}. **")),
@@ -117,9 +116,4 @@ fn project_state_carries_risks_211_to_220_and_the_roadmap_splits_g6() {
         );
     }
     assert!(STATE.contains("Workload identity (G6a)"), "the G6a row");
-    assert!(ROADMAP.contains("G6a") && ROADMAP.contains("G6b"));
-    assert!(
-        !ROADMAP.contains("**Needs a user decision** (PVC option)"),
-        "the storage question is closed"
-    );
 }

@@ -35,7 +35,7 @@
 #
 # THIS WORKFLOW HAS NOT YET RUN ON A HOSTED RUNNER. It has only been checked by e2e/tests/ci_workflows.rs (valid YAML, every job one
 # listed scripts/ci.sh line, shard counts agree, pinned action versions) and by running each scripts/ci.sh job locally. It is not
-# known whether the Forgejo server has runners at all; the syntax is the one the sibling repositories use and Forgejo Actions reads.
+# yet known whether every job fits a standard GitHub-hosted runner.
 name: ci
 permissions:
   contents: read

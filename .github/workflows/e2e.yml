@@ -9,7 +9,7 @@
 # --cpus=${KUBECLAW_E2E_CPUS:-4}; e2e/cluster-up.sh documents no higher minimum. Those defaults cannot start on a small hosted
 # runner, so this workflow sets 6144 MiB / 2 CPUs explicitly. Assumption about the runner: on GitHub, ubuntu-latest has 16 GB RAM /
 # 4 vCPU for public repositories and 7 GB / 2 vCPU for private ones (6144 MiB for the node then leaves little for the builds:
-# expect to need a larger runner there); on Forgejo it depends entirely on the runner. Override both with the repository
+# expect to need a larger runner there); on a self-hosted runner it depends entirely on the runner. Override both with the repository
 # variables KUBECLAW_E2E_MEMORY and KUBECLAW_E2E_CPUS (for example 8192 / 4 on a larger runner). Whether the smoke tier passes
 # with a 6144 MiB / 2 CPU node is not known.
 #

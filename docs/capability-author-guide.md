@@ -1781,7 +1781,7 @@ file it re-reads, so mount the same Secret into both containers.
 | Upstream unreachable | 502 | Reference detail |
 | Request body over 4 MiB | 413 (the body is read only after authentication) | Reference detail |
 | `PROXY_TIMEOUT_SECS` | Connect timeout plus the longest idle gap between response chunks, not a limit on the total stream | Reference detail |
-| Failed verification | Refreshes KubeClaw's keys at most once per 10 s | Reference detail |
+| A token with an unknown `kid` | Refreshes KubeClaw's keys (single-flight, at most once per 5 s; a bad signature or an expired token never refreshes) | Reference detail |
 | Upstream redirects | Never followed | Reference detail |
 | Response headers | Only `Content-Type` and `Mcp-Session-Id` are copied back | Reference detail |
 
@@ -2305,7 +2305,7 @@ Spec: `docs/specs/2026-10-30-v2-tool-call-guard.md`. An argument guard is a capa
 {"tool": "mail__send", "source": "capability", "turn_kind": "inbound", "arguments": {...}, "capability": "mail", "raw_tool": "send"}
 ```
 
-Every field (built by `tool_call_args` and `tool_call_args_for`, `crates/coordinator/src/turn/hooks.rs:1451-1480`; pinned to the schema, which allows no other key):
+Every field (built by `tool_call_args` and `tool_call_args_for`, `crates/coordinator/src/turn/hooks.rs:1480-1505`; pinned to the schema, which allows no other key):
 
 | Field | Type | Present | Meaning |
 |---|---|---|---|
@@ -2718,7 +2718,7 @@ The run's tools are the profile's tools narrowed by the user's grants and the ch
 
 Every field of a capability manifest, from `crates/proto/schemas/manifest-capability.schema.json` (no other key is allowed: `additionalProperties: false`) and
 the checks on `PUT /admin/registry/capabilities/<name>` (`kubeclaw-admin registry put capability <file>`;
-`parse_capability_manifest` and `validate_parsed_capability` in `crates/coordinator/src/admin/registry_routes.rs:517-600`, helpers in
+`parse_capability_manifest` and `validate_parsed_capability` in `crates/coordinator/src/admin/registry_routes.rs:507-580`, helpers in
 `crates/coordinator/src/admin/validation.rs`). Stored manifests are never re-validated at load, only at PUT.
 
 | Field | Type | Required | Default | Meaning |
@@ -2741,7 +2741,7 @@ the checks on `PUT /admin/registry/capabilities/<name>` (`kubeclaw-admin registr
 
 #### `hook_config` entry
 
-Each entry is an object with no other keys; the checks are `hook_config_errors` (`validation.rs:979`). Every member is optional.
+Each entry is an object with no other keys; the checks are `hook_config_errors` (`validation.rs:990`). Every member is optional.
 
 | Member | Type | Allowed on | Default | Meaning |
 |---|---|---|---|---|

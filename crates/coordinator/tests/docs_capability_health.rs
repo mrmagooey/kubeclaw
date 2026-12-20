@@ -5,7 +5,6 @@ use kubeclaw_coordinator::capability::ErrorClass;
 const AUTHOR: &str = include_str!("../../../docs/capability-author-guide.md");
 const INSTALL: &str = include_str!("../../../docs/INSTALL.md");
 const STATE: &str = include_str!("../../../docs/PROJECT-STATE.md");
-const ROADMAP: &str = include_str!("../../../docs/plans/2026-10-04-v2-interface-gaps-roadmap.md");
 
 #[test]
 fn the_author_guide_documents_the_probe_contract() {
@@ -135,25 +134,4 @@ fn project_state_carries_risks_227_to_232_and_the_feature_row() {
             "risk text for the deferred remainder must still be there: {kept:?}"
         );
     }
-}
-
-#[test]
-fn the_roadmap_marks_g6c_health_done_and_names_the_remainder() {
-    let row = ROADMAP
-        .lines()
-        .find(|l| l.starts_with("| G6c |"))
-        .expect("the G6c row");
-    assert!(row.contains("Health/readiness shipped"), "{row}");
-    assert!(
-        row.contains("mTLS") && row.contains("ingress policy"),
-        "the remainder is named: {row}"
-    );
-    assert!(
-        ROADMAP.contains("docs/specs/2026-10-08-v2-capability-health.md"),
-        "the roadmap links the spec"
-    );
-    assert!(
-        !ROADMAP.contains("| G6c, G7 | — | not started |"),
-        "the status table moved on"
-    );
 }

@@ -14,7 +14,7 @@ credential).
 **`deploy/base` is not installable on its own.** It carries the e2e cluster's values: `KUBECLAW_NAMESPACE=kubeclaw-e2e` and
 `*.kubeclaw-e2e.svc.cluster.local` service URLs in `deploy/base/coordinator.yaml`, while `deploy/base/namespace.yaml`
 declares `kubeclaw`. Always apply it through `deploy/overlays/production`, whose `replacements:` rewrite those values to the
-overlay's namespace (`KUBECLAW_NAMESPACE`, `KUBECLAW_BROKER_ANTHROPIC_BASE_URL`, `KUBECLAW_BROKER_MATRIX_VERIFY_URL`,
+overlay's namespace (`KUBECLAW_NAMESPACE`, `KUBECLAW_BROKER_ANTHROPIC_BASE_URL`, `KUBECLAW_BROKER_PROXY_URL`, `KUBECLAW_BROKER_MATRIX_VERIFY_URL`,
 `KUBECLAW_BROKER_VERIFY_BASE_URL`, `KUBECLAW_BROKER_INTERNAL_URL`, `KUBECLAW_OIDC_ISSUER`, `KUBECLAW_BROKER_OIDC_JWKS_URL`).
 The rewrite only swaps the namespace segment: the OIDC variables still hold the **e2e fixture's values** (the issuer names an in-cluster Dex service,
 `http://dex.<namespace>.svc.cluster.local:5556`, which a production install does not have; the audiences are `KUBECLAW_OIDC_AUDIENCE=kubeclaw-web` and
@@ -142,7 +142,7 @@ The chart `charts/kubeclaw` is the base install (coordinator, broker, Postgres, 
 Helm release. It is generated from `deploy/overlays/production`, so it carries the same objects as the kustomize path below; the kustomize path
 remains the way to add the optional components. Full reference: `charts/kubeclaw/README.md`. Nothing is published yet: install from the checkout,
 and build the images yourself ([1](#1-build-and-push-images-to-a-real-registry)) until the maintainer releases them. The release script
-(`scripts/release.sh VERSION --publish`) is the maintainer's step; it needs `programme/arch-review` merged to `main` and pushed, and its remote is
+(`scripts/release.sh VERSION --publish`) is the maintainer's step; it needs the release commit pushed to `RELEASE_BRANCH` (default `main`) on
 `RELEASE_REMOTE` (default `origin`). The images are built for one architecture, x86_64 (amd64). The chart installs no channel adapter and no
 release image set includes one: the Helm path ends at an admin account, and the first chat needs an adapter you build or deploy yourself
 ([12](#12-register-manifests-and-mint-credentials), [Deploying an out-of-tree adapter](#deploying-an-out-of-tree-adapter)); only the
@@ -227,7 +227,7 @@ leaves the Postgres PersistentVolumeClaim and your Secrets in place and does not
 `kubectl apply -k` needs the `replacements:` field this overlay uses
 (`deploy/overlays/production/kustomization.yaml`), which is newer than the
 bare `vars:` substitution kustomize shipped for years. This was tested and
-confirmed working on this host at **kubectl v1.36.2 / bundled kustomize
+confirmed working at **kubectl v1.36.2 / bundled kustomize
 v5.8.1** — treat that as the known-good floor. (The `replacements` field
 itself dates to the kustomize v4.5.x series; if you're on an older
 `kubectl`, run `kubectl version --client -o yaml | grep -i kustomize` first
@@ -240,7 +240,7 @@ apply -f -` instead of `kubectl apply -k`.)
 
 ## 1. Build and push images to a real registry
 
-Either use the released images (`$PREFIX/kubeclaw-broker:VERSION`, `$PREFIX/kubeclaw-coordinator:VERSION` and `$PREFIX/kubeclaw-operator:VERSION`; pull and
+Either use the released images (`ghcr.io/mrmagooey/kubeclaw-broker:VERSION`, `ghcr.io/mrmagooey/kubeclaw-coordinator:VERSION` and `ghcr.io/mrmagooey/kubeclaw-operator:VERSION`; pull and
 retag them if you mirror) once the maintainer has published them, or build from a checkout with the release profile:
 
 ```bash
@@ -1049,7 +1049,7 @@ accept them (`crates/coordinator/src/auth/oidc.rs`):
   is both an admin UI and a channel adapter should use **two clients and two sign-ins**, one per audience. Issue a
   multi-audience token only when the admin UI and the adapter are one trust domain by design, and accept that whoever can read
   that token can use it for both. How to obtain one is IdP-specific; KubeClaw does not require it.
-- **Clock skew:** `exp` is checked with 60 seconds of leeway.
+- **Clock skew:** `exp` is checked with 60 seconds of leeway (the default of `KUBECLAW_OIDC_CLOCK_SKEW_SECS`).
 - **Optional claims:** `email` and `groups` (the latter only appears if your
   client requests the `groups` scope, see above).
 
@@ -1945,7 +1945,8 @@ kubeclaw-admin audit export --after-id 48213 >> audit-2026-12.ndjson            
 ### Admin API keys
 
 For scripts and CI, which cannot sit through a 1-hour session, a user can mint an **admin API key**: a long-lived,
-revocable bearer credential that authenticates as that user, with exactly that user's grants (no separate scoping).
+revocable bearer credential that authenticates as that user, with exactly that user's grants (no separate grants; a key made with
+`--tool` is narrowed to the tool call API, see "Direct tool calls", and one made with `--approvals` may also use the approvals API, see "The agent runs API").
 Migration `0042` adds the `admin_api_key` table.
 
 ```bash
@@ -3213,7 +3214,7 @@ call cannot connect (the rest of the install is unaffected).
 ### After you upgrade
 
 - [ ] **Migration NOTICE lines.** Migrations run at coordinator startup
-  (`kubeclaw-coordinator.rs`, `run_migrations`). Each role that received the
+  (`crates/coordinator/src/server/db.rs`, `run_migrations`). Each role that received the
   D9 grant raises `D9: granted invoke llm:messages to role <name>`. The
   **Postgres server log** is the certain place to see these lines. The
   coordinator log may also show them as `sqlx::postgres::notice` entries, but
@@ -3239,7 +3240,7 @@ If `KUBECLAW_GATEWAY_BIND` cannot be bound the coordinator aborts startup
 (it does not run without its gateway). Symptom: coordinator
 `CrashLoopBackOff`; the log shows `Error: binding workload gateway listener
 on 0.0.0.0:9003` followed by `Address already in use (os error 98)`
-(`kubeclaw-coordinator.rs`, the `TcpListener::bind` at the gateway). Remedies:
+(`crates/coordinator/src/server/serve.rs`, the `TcpListener::bind` at the gateway). Remedies:
 free port 9003 (a sidecar or `hostNetwork` pod often holds it) or set
 `KUBECLAW_GATEWAY_BIND` to a free address, and point the Service
 `targetPort`, `containerPort` and the catalog entry's `port` at it.
@@ -3293,8 +3294,7 @@ none` channels is denied by default.
    | `KUBECLAW_GATEWAY_MAX_DEPTH` | 3 |
    | `KUBECLAW_GATEWAY_MESSAGES_SERVER_TOOLS` (comma list) | empty (no server or typed tools; both LLM routes) |
    | `KUBECLAW_GATEWAY_MAX_SERVICE_CALLS_PER_MINUTE` | 3000 (minimum 1; service-mode calls per `sub` and `via` in a fixed 60 s window) |
-   | `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_EGRESS` | `8` | Requests of one `via` in the `egress` pool; at most the pool size. | all |
-| `KUBECLAW_GATEWAY_SERVICE_GUARDS` | `on` (`off` skips guards on service-mode `/mcp` calls; see "What mandatory does not cover") |
+   | `KUBECLAW_GATEWAY_SERVICE_GUARDS` | `on` (`off` skips guards on service-mode `/mcp` calls; see "What mandatory does not cover") |
    | `KUBECLAW_GATEWAY_RUN_SCOPE` | `enforce` (`audit` allows and notes; see "Run scope on nested calls") |
    | `KUBECLAW_GATEWAY_MAX_PRE_AUTH` | 64 (pools below) |
    | `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_{LLM,MCP,MCP_NESTED,OTHER,EGRESS}` | 48, 32, 16, 16, 8 |
@@ -3834,6 +3834,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_MCP` | `8` | Requests of one `via` in the `mcp` pool; at most the pool size. | all |
 | `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_MCP_NESTED` | `8` | Requests of one `via` in the `mcp_nested` pool; at most the pool size. | all |
 | `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_OTHER` | `8` | Requests of one `via` in the `other` pool; at most the pool size. | all |
+| `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_EGRESS` | `8` | Requests of one `via` in the `egress` pool; at most the pool size. | all |
 | `KUBECLAW_GATEWAY_SERVICE_GUARDS` | `on` | `on` or `off` (anything else is a startup error), read once at startup. `on` shows a service-mode `/mcp` tool call to the `on_tool_call` guards (principal `svc:<capability>`, no channel); `off` restores the pre-0.1.0 skip (the coordinator logs a WARN at startup; no guard is dialled for a service call and no `guard_hops_required`, while the `guard_chain_too_deep` limit still applies) and is a temporary escape hatch. See "What mandatory does not cover". | coordinator |
 | `KUBECLAW_GATEWAY_RUN_SCOPE` | `enforce` | `enforce` or `audit` (anything else is a startup error). Whether a nested `/mcp` call made inside an agent run is held to the run's `effective_tools` and its API key's `tool_scope` (see "Run scope on nested calls"). | all |
 | `KUBECLAW_GATEWAY_CHAT_UPSTREAM` | unset | Catalog id of the chat upstream; unset leaves `/v1/chat/completions` answering `404 operation_not_configured`. Setting any `CHAT_*` variable without it is a startup error. | all |
@@ -4044,11 +4045,11 @@ Workaround for a tool that truly needs either: an egress profile (see "Operating
 ## Development and CI
 
 Every check CI runs is one command: `scripts/ci.sh <job>` (`scripts/ci.sh --list` names the jobs). The tests need a local
-Docker daemon (Postgres and Vault run as throwaway containers); the `docs` job needs `kubectl` on `PATH` for `kubectl kustomize`
+Docker daemon (Postgres and Vault run as throwaway containers); the `docs` job needs `kubectl` on `PATH` for `kubectl kustomize`, plus `helm` and PyYAML for the chart test,
 but no cluster. After editing anything under `docs/` run `scripts/ci.sh docs`; `docs/DOC-TESTS.md` explains what the doc tests
 check and how to update one. `.github/workflows/ci.yml` runs the same jobs on pushes to main and on pull requests, and
 `.github/workflows/e2e.yml` (manual) runs the smoke tier on one minikube cluster; neither has run on a hosted runner yet. The
-full e2e gate across four clusters is a local procedure (`e2e/gate-shards.sh`). A function-length ratchet (the `fn_length_ratchet` unit test of `test-coordinator-lib`, baseline `scripts/fn-length-baseline.txt`) fails any function over 200 lines that grew past its recorded length; `FN_BASELINE_UPDATE=1 cargo test -p kubeclaw-coordinator --lib fn_length_ratchet` rewrites the baseline shrink-only (a missing baseline is an error: restore it from git, or recreate it deliberately with `FN_BASELINE_UPDATE=bootstrap`), and growth is a hand edit of that file with a `# reason:` comment. The harness's default minikube profile and kubectl context is `kubeclaw-e2e` (override with `KUBECLAW_E2E_PROFILE`); shards 2..4 are `kubeclaw-e2e-2..4`.
+full e2e gate across three clusters (the default `--shards 3`) is a local procedure (`e2e/gate-shards.sh`). A function-length ratchet (the `fn_length_ratchet` unit test of `test-coordinator-lib`, baseline `scripts/fn-length-baseline.txt`) fails any function over 200 lines that grew past its recorded length; `FN_BASELINE_UPDATE=1 cargo test -p kubeclaw-coordinator --lib fn_length_ratchet` rewrites the baseline shrink-only (a missing baseline is an error: restore it from git, or recreate it deliberately with `FN_BASELINE_UPDATE=bootstrap`), and growth is a hand edit of that file with a `# reason:` comment. The harness's default minikube profile and kubectl context is `kubeclaw-e2e` (override with `KUBECLAW_E2E_PROFILE`); shards 2..N are `kubeclaw-e2e-2..N`.
 
 ## Running outside Kubernetes
 
@@ -4401,13 +4402,13 @@ Behaviour to expect: while other calls are in flight, a new call is refused if t
 ```bash
 # who spent what this month (default: the current UTC month, by user); add --json for the server's JSON
 kubeclaw-admin usage report
-kubeclaw-admin usage report --from 2026-12-01 --to 2026-12-07 --group-by model
+kubeclaw-admin usage report --from-date 2026-12-01 --to-date 2026-12-07 --group-by model
 kubeclaw-admin usage report --group-by group --source gateway
 kubeclaw-admin usage report --group-by day --user alice
 
 # individual calls, newest first (the ledger window; at most 100 rows unless the global --limit says otherwise)
 kubeclaw-admin usage calls --user alice --source turn --limit 20
-kubeclaw-admin usage calls --channel-instance <id> --from 2026-12-01T00:00:00Z --to 2026-12-02T00:00:00Z
+kubeclaw-admin usage calls --channel-instance <id> --since 2026-12-01T00:00:00Z --until 2026-12-02T00:00:00Z
 
 # budgets: --user, --group or --channel-instance; --metric tokens|cost-usd; --period day|month
 kubeclaw-admin usage budget set --user alice --metric tokens --period day --max 200000
@@ -4650,7 +4651,7 @@ A tool call that needs approval (`requires_approval`, `approval_tools`, a guard 
 and may refuse a pending one, but can never approve one:
 
 ```bash
-kubeclaw-admin approval list [--user <username>] [--state <state>]   # newest first; state is pending|approved|denied|expired|cancelled
+kubeclaw-admin approval list [--user <username>] [--status <status>]   # newest first; status is pending|approved|denied|expired|cancelled
 kubeclaw-admin approval get <approval-id>                           # one approval (GET /admin/approvals/:id)
 kubeclaw-admin approval deny <approval-id>                          # POST /admin/approvals/:id/deny
 ```
@@ -5905,7 +5906,7 @@ coordinator restarts; the broker is the final authority (risk 224). `mint-worklo
 
 ## Operating secret backends and dynamic services
 
-Spec: `docs/specs/2026-10-10-v2-secret-backends.md`. Plan: `docs/plans/2026-10-10-v2-secret-backends.md`. Migrations:
+Spec: `docs/specs/2026-10-10-v2-secret-backends.md`. Migrations:
 `0034_secret_backends`, `0035_service_name_exclusion`, `0036_tool_user_services`, `0037_service_notice`. Accepted risks:
 PROJECT-STATE 247-263.
 

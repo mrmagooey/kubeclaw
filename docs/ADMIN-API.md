@@ -102,7 +102,7 @@ The envelope is guaranteed at the router, below the handlers, so a route cannot 
 
 **Open values.** Strictness applies to the fields of a request. Where a field is by design an open value, what is inside it is the callee's own: `arguments` of `POST /v1/tool-calls` (the tool's arguments), `args_json_schema` and `resources` of a tool manifest, `exec.paths` of an exec tool, `hook_config` and `tools.pins` / `tools.descriptions` of a capability manifest, `config` of a channel instance. Everything else in a body is closed, a sandbox's `commands` included (an unknown member is `400 unknown_field` with `field` `commands.<name>`). A test injects an unknown key at every object level of every body route except these.
 
-**`Retry-After`.** Every `429` and every retryable `503` carries `Retry-After` (whole seconds): `login_throttled` (the remaining backoff), `too_many_streams`, `too_many_waiters`, `too_many_runs`, `quota_exceeded` (the seconds until the bucket yields one token, at most a day), `capacity_reached`, `export_limit`, `start_busy`, `agent_run_api_unavailable`, `kubernetes_unavailable` and `secret_store_unavailable`. The `503`s that retrying cannot cure carry none: `volumes_unavailable` (this coordinator has no PVC access), `unavailable` (token renewal is not enabled on the listener) and `not_healthy` (a dead loop does not heal: the pod is restarted).
+**`Retry-After`.** Every `429` and every retryable `503` carries `Retry-After` (whole seconds): `login_throttled` (the remaining backoff), `too_many_streams`, `too_many_waiters`, `too_many_runs`, `quota_exceeded` (the seconds until the bucket yields one token, at most a day), `capacity_reached`, `export_limit`, `start_busy`, `agent_run_api_unavailable`, `owner_unavailable`, `kubernetes_unavailable` and `secret_store_unavailable`. The `503`s that retrying cannot cure carry none: `volumes_unavailable` (this coordinator has no PVC access), `unavailable` (token renewal is not enabled on the listener) and `not_healthy` (a dead loop does not heal: the pod is restarted).
 
 The wrong-method and unknown-path answers, `408` and `413` are listed with the other codes. A body that is not valid JSON, lacks `Content-Type: application/json`, or has a mistyped or missing required field is a `400`.
 
@@ -1431,7 +1431,7 @@ obtains tokens by exchange) or whose service principal is disabled.
 ### POST /admin/registry/capabilities/:name/service-token/rotate
 
 Grant `admin:capabilities`, admin. Same body. Rotates the capability's token epoch, which invalidates every earlier
-token. A legacy capability gets `{"token": "..."}`; a `workload` capability gets the new epoch and no token.
+token. A legacy capability gets `{"token": "..."}`; a `workload` capability gets the new epoch and no token (`{"rotated": true, "epoch": n}`).
 
 ## Secrets and services
 
@@ -1472,8 +1472,9 @@ Grant `admin:secrets`, admin. `204`, repeatable (a name that is gone is `204`); 
 ### GET /admin/services
 
 Grant `admin:services`, read. List of services. Filters: `user=<username>` or `operator=true` (not both),
-`status=pending|active|disabled|rejected`. Each row has `id`, `name`, `user` (the owner as a user reference, `null` for an operator service), `scope`, `url`,
-`status`, `shared_secret`, `keys` (count of user keys), `created_by`, `created_at`. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
+`status=pending|active|disabled|rejected|deleting`. Each row has `id`, `name`, `user` (the owner as a user reference, `null` for an operator service), `scope`, `url`,
+`host`, `port`, `path_prefix`, `position` (the parsed `auth`, e.g. `{"type": "header", "name": "..."}`),
+`status`, `shared_secret`, `origin_channel_instance`, `origin_conversation`, `keys` (count of user keys), `created_by`, `created_at`. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### POST /admin/services
 

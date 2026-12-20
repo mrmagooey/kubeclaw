@@ -91,7 +91,7 @@ For each release `vX.Y.Z`, three artifacts, all produced from one musl build:
 
 | Artifact | Where | Name |
 |---|---|---|
-| Git tag | forgejo `mrmagooey/kubeclaw-core` | `vX.Y.Z` (annotated) |
+| Git tag | forgejo `mrmagooey/kubeclaw` | `vX.Y.Z` (annotated) |
 | Static harness binary + checksum | attached to the forgejo release | `kubeclaw-conformance-channel-vX.Y.Z-x86_64-linux-musl` and `….sha256` (`sha256sum` format) |
 | Harness image | forgejo container registry | `ghcr.io/mrmagooey/kubeclaw-conformance-channel:X.Y.Z` |
 
@@ -120,7 +120,7 @@ dependency without it. This is accepted (§9 risk R2); correctness is unaffected
 
 `VERSION` is `X.Y.Z` (no leading `v`). Environment overrides exist for the test (§8) and have
 production defaults: `RELEASE_FORGE_URL` (`https://forge.example`), `RELEASE_REPO`
-(`mrmagooey/kubeclaw-core`), `RELEASE_REMOTE` (`forgejo`), `RELEASE_BRANCH` (`v2`),
+(`mrmagooey/kubeclaw`), `RELEASE_REMOTE` (`forgejo`), `RELEASE_BRANCH` (`v2`),
 `RELEASE_REGISTRY_HOST` (`forge.example`), `RELEASE_IMAGE_REPO`
 (`$RELEASE_REGISTRY_HOST/mrmagooey/kubeclaw-conformance-channel`), `NETRC` (`~/.netrc`).
 
@@ -251,4 +251,4 @@ cluster is needed or touched.
     builtin-git: PASS
     git-cli: PASS
 
-Row of the §6 table that applies: 2, **provisionally**. This run was made from a LAN host: `forge.example` resolved to 192.0.2.33 (RFC1918), so the PASS proves only LAN reachability. The reporter's 401 may come from the external path (e.g. a reverse proxy in front of the forge), which this run cannot see. The maintainer must rerun `scripts/verify-consumer.sh --tag v0.1.0` from an external network after publishing, before closing #41. Guide §17 wording meanwhile: the `git-fetch-with-cli` setting was not needed from the LAN, so say it is recommended for private mirrors and authenticated remotes, and note that it is unverified from outside until the external rerun.
+Row of the §6 table that applies: 2, **provisionally**. This run was made from a LAN host: `forge.example` resolved to a private (RFC1918) address, so the PASS proves only LAN reachability. The reporter's 401 may come from the external path (e.g. a reverse proxy in front of the forge), which this run cannot see. The maintainer must rerun `scripts/verify-consumer.sh --tag v0.1.0` from an external network after publishing, before closing #41. Guide §17 wording meanwhile: the `git-fetch-with-cli` setting was not needed from the LAN, so say it is recommended for private mirrors and authenticated remotes, and note that it is unverified from outside until the external rerun.

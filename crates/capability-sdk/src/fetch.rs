@@ -35,7 +35,7 @@ pub const DEFAULT_MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 ///     .timeout(Duration::from_secs(30))
 ///     .build()?;
 /// // At startup: blocks (retrying) until the broker answers `GET /keys`.
-/// let keys = KeyClient::connect(http, "http://kubeclaw-broker:8443").await;
+/// let keys = KeyClient::connect(http, "http://broker.kubeclaw.svc.cluster.local:8443").await;
 ///
 /// // Per call: the token is the `Authorization: Bearer` value; the audience is this capability's registered name.
 /// // `verify_with_refresh` is strict: it accepts an ordinary tool call (no `purpose`) and nothing else.

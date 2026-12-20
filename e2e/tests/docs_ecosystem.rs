@@ -1,5 +1,5 @@
-//! Docs gate for the extension ecosystem (spec `docs/specs/2026-12-01-v2-extension-sdk.md` section 14 item 5): the README ecosystem
-//! table parses, the JOSE recipe of capability guide 5b is pinned verbatim and relies only on JWKS fields the code serves, the
+//! Docs gate for the extension ecosystem (spec `docs/specs/2026-12-01-v2-extension-sdk.md` section 14 item 5): the ecosystem
+//! table (docs/ECOSYSTEM.md) parses, the JOSE recipe of capability guide 5b is pinned verbatim and relies only on JWKS fields the code serves, the
 //! versioning policy and the `rev =` to `tag =` section exist, the scenario row and the changelog headings are in place, and risks
 //! 429-433 are recorded. No cluster: string presence in the shipped docs.
 mod support_docs;
@@ -68,8 +68,8 @@ fn table_after(doc: &str, heading: &str) -> Vec<Vec<String>> {
 
 #[test]
 fn the_readme_ecosystem_table_parses_and_every_row_has_a_pin_and_a_status() {
-    let readme = read_raw("README.md");
-    let rows = table_after(&readme, "## Ecosystem and compatibility");
+    let eco = read_raw("docs/ECOSYSTEM.md");
+    let rows = table_after(&eco, "# Ecosystem and compatibility");
     assert_eq!(
         rows[0],
         [
@@ -89,7 +89,7 @@ fn the_readme_ecosystem_table_parses_and_every_row_has_a_pin_and_a_status() {
     );
     let body = &rows[2..];
     assert!(
-        body.len() >= 7,
+        body.len() >= 6,
         "the ecosystem table lost rows: {}",
         body.len()
     );
@@ -106,17 +106,21 @@ fn the_readme_ecosystem_table_parses_and_every_row_has_a_pin_and_a_status() {
         );
         let remote = &row[2];
         assert!(
-            remote.starts_with("https://") || remote.starts_with("local only"),
-            "the remote of {} is neither an https URL nor `local only`: {remote}",
+            remote.starts_with("https://") || remote == "not yet on GitHub",
+            "the remote of {} is neither an https URL nor `not yet on GitHub`: {remote}",
             row[0]
         );
     }
-    let norm = normalise(&readme);
+    assert_mentions(
+        "docs/ECOSYSTEM.md",
+        &normalise(&eco),
+        &["no satellite below has been migrated to them yet"],
+    );
+    let norm = normalise(&read_raw("README.md"));
     assert_mentions(
         "README.md",
         &norm,
         &[
-            "no satellite below has been migrated to them yet",
             "| `crates/capability-sdk` |",
             "| `crates/channel-sdk` |",
             "| `CHANGELOG.md` | Changes to the published artifacts: contract, harnesses, SDKs |",

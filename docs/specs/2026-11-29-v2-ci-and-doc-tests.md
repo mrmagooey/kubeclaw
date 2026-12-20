@@ -75,7 +75,7 @@ After D1 (the test now lives in `install_e2e.rs`, which is already in `gate/shar
 ### 4.3 CI jobs: measurements (C3)
 
 `scripts/ci.sh` exports `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`, `CARGO_INCREMENTAL=0`, `CARGO_BUILD_JOBS` (default 4) for its children only.
-Each job was run through `scripts/ci.sh <job>` on a 20-core, 29 GiB host, `CARGO_BUILD_JOBS=6`, `CARGO_TARGET_DIR=~/work/kc-ci-target`, the target
+Each job was run through `scripts/ci.sh <job>` on a 20-core, 29 GiB host, `CARGO_BUILD_JOBS=6`, `CARGO_TARGET_DIR=<scratch dir>`, the target
 directory deleted before every cargo job (a cold CI job), other work running on the host. "Max RSS" is the largest single process of the tree
 (`getrusage(RUSAGE_CHILDREN)`); "extra host memory" is the peak of `free -m` used, sampled every 5 s, minus the value before the job (noisy: it includes
 the throwaway Postgres containers and whatever else the host was doing).

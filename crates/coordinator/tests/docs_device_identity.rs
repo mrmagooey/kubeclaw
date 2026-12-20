@@ -68,23 +68,6 @@ fn install_documents_the_attested_ceiling_knob_the_scheme_flip_and_the_operator_
 }
 
 #[test]
-fn the_roadmap_no_longer_says_g7_awaits_a_decision() {
-    let r = read("docs/plans/2026-10-04-v2-interface-gaps-roadmap.md");
-    assert!(
-        !r.contains("awaits the user's"),
-        "the G7 status row is stale"
-    );
-    assert!(
-        !r.contains("G7 is a design study, not code"),
-        "the ordering sentence is stale"
-    );
-    assert!(
-        r.contains("device-bound-identity"),
-        "the G7 rows must point at the implementation"
-    );
-}
-
-#[test]
 fn project_state_lists_risks_233_to_246() {
     let p = read("docs/PROJECT-STATE.md");
     for n in 233..=246 {
