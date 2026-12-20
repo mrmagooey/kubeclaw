@@ -5,7 +5,7 @@ KubeClaw is a Kubernetes-native platform for running AI agents for many users at
 - A **coordinator** admits messages from **channel adapters** (web, Signal, IRC, Matrix, HTTP, ...), runs the model turn, and
   runs **tools** (Kubernetes Jobs) and **capabilities** (MCP servers) under policy, quotas and approvals.
 - A **broker** holds provider credentials and mediates all egress, so models, tools and adapters never see them.
-- Users are local accounts or OIDC identities.
+- Users are local accounts or OIDC identities. See the [architecture diagram](docs/ARCHITECTURE.md).
 
 **Status.** Pre-release. No release has been tagged yet; `main` is the integration branch. See [Versioning](#versioning).
 
@@ -43,6 +43,7 @@ scripts/quickstart/down.sh
 
 | File | Contents |
 |---|---|
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | One-page architecture diagram: trust tiers, broker, gateway, hooks, RBAC |
 | [`docs/INSTALL.md`](docs/INSTALL.md) | Install runbook and operations reference |
 | [`docs/ADMIN-API.md`](docs/ADMIN-API.md), [`docs/openapi.json`](docs/openapi.json) | Admin REST API reference and OpenAPI document |
 | [`docs/API-COMPATIBILITY.md`](docs/API-COMPATIBILITY.md) | What clients may rely on (`/v1` is stable from 0.1.0) |
