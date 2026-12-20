@@ -16,7 +16,7 @@
 #   envoy   8443 http, 9006 envoy-stats, 9007 envoy-health
 #   broker  18443 and 18081 (loopback, no name), 8444 internal, 9005 metrics (metrics component), 9008 broker-health
 # The broker's `http` 8443 containerPort is deleted ($patch: delete), so container port names stay unique. The Service `broker`
-# is unchanged: its http 8443 now lands on Envoy. Probes: broker /healthz on 9008, Envoy /ready and /live on 9007; the pod is
+# is unchanged: its http 8443 now lands on Envoy. Probes: broker /healthz on 9008, Envoy readiness httpGet /ready and liveness tcpSocket on 9007 (overload sheds /live with a 503); the pod is
 # Ready only when both containers are.
 #
 # envoy-stats-ingress admits the metrics scraper peer to 9006; it is edited together with the `metrics` component (same peer

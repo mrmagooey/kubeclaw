@@ -173,7 +173,7 @@ ENVOY_CONTAINER = (
     ENVOY_IF
     + "      - args:\n        - -c\n        - /etc/envoy/envoy.yaml\n        - --disable-hot-restart\n"
     "        image: {{ .Values.broker.envoy.image.repository }}:{{ .Values.broker.envoy.image.tag }}\n"
-    "        livenessProbe:\n          httpGet:\n            path: /live\n            port: 9007\n"
+    "        livenessProbe:\n          tcpSocket:\n            port: 9007\n"
     "          initialDelaySeconds: 5\n          periodSeconds: 10\n"
     "        name: envoy\n        ports:\n        - containerPort: 8443\n          name: http\n"
     "        - containerPort: 9006\n          name: envoy-stats\n        - containerPort: 9007\n          name: envoy-health\n"

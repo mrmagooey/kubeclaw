@@ -1379,7 +1379,7 @@ spec:
 |---|---|---|---|
 | envoy | 8443 | `http` | workload requests and CONNECT; the Service's targetPort 8443 now reaches Envoy |
 | envoy | 9006 | `envoy-stats` | `GET /stats/prometheus` only (404 otherwise) |
-| envoy | 9007 | `envoy-health` | `/ready` and `/live` |
+| envoy | 9007 | `envoy-health` | `/ready` (readiness, HTTP) and `/live` (the liveness probe is a TCP connect) |
 | broker | 18443 | none, loopback | control routes `/keys`, `/keys.jwks`, `/healthz`, `/verify` |
 | broker | 18081 | none, loopback | ext_authz, access log and `grpc.health.v1` |
 | broker | 8444 | `internal` | unchanged |
@@ -1390,13 +1390,13 @@ The broker no longer binds 8443. Envoy's stats listener on 9006 always exists, b
 
 ### Readiness
 
-The pod is Ready only when both containers are. Envoy's `/ready` on 9007 answers 200 only while its active gRPC health check of the broker's decision service (every 1 s) is healthy; the broker's `/healthz` on 9008 answers 503 `not ready` until its gRPC listener is bound. `/live` on 9007 does not depend on the broker. Envoy's own listeners on 9006 and 9007 ignore the 1024-connection limit, so a flood of idle workload connections cannot make the kubelet restart Envoy.
+The pod is Ready only when both containers are. Envoy's `/ready` on 9007 answers 200 only while its active gRPC health check of the broker's decision service (every 1 s) is healthy; the broker's `/healthz` on 9008 answers 503 `not ready` until its gRPC listener is bound. `/live` on 9007 does not depend on the broker, but the kubelet's liveness probe is a TCP connect to 9007, not an HTTP request: while Envoy sheds load (see "Memory and shedding") its HTTP listeners answer 503 `envoy overloaded`, `/live` and `/ready` on 9007 and the stats on 9006 included (measured on the pinned image), and an HTTP liveness probe would restart Envoy and drop every connection at the moment it is shedding to survive. Readiness stays HTTP: an overloaded Envoy is unready (the Service stops sending it new traffic) and is not restarted. Envoy's own listeners on 9006 and 9007 ignore the 1024-connection limit, so a flood of idle workload connections cannot make the kubelet restart Envoy; a TCP connect to 9007 is accepted while it sheds. The TCP probe detects a dead or hung listener, not a wedged request path.
 
 A broker outage shows in Envoy's `/ready` only when it lasts longer than the 1 s health-check interval; requests fail closed with 503 at once either way, whatever `/ready` says. If the broker container is killed while Envoy is healthy, the pod goes unready, workloads get Envoy's 503, and the pod recovers when the broker is back without a pod replacement.
 
 ### Memory and shedding
 
-The Envoy container requests and is limited to `1536Mi`. Its overload manager has a fixed heap of 1 342 177 280 bytes: at 0.90 of it Envoy stops accepting new requests and answers them `503` with the body `overloaded` instead of being killed for memory, and the downstream connection count is capped at 1024 (further connections are refused at accept). Envoy local overflow answers (`UO`, `UH`, `NC`) are also answered `503 overloaded`. The Rust plane has no such threshold. If your tools legitimately hold more than a thousand open connections to the broker, stay on the Rust plane.
+The Envoy container requests and is limited to `1536Mi`. Its overload manager has a fixed heap of 1 342 177 280 bytes: at 0.90 of it Envoy stops accepting new requests and answers them `503` with the body `overloaded` instead of being killed for memory, and the downstream connection count is capped at 1024 (further connections are refused at accept). While the shedding is active the stats on 9006 answer 503 too, so a scraper sees a gap, not a restart. Envoy local overflow answers (`UO`, `UH`, `NC`) are also answered `503 overloaded`. The Rust plane has no such threshold. If your tools legitimately hold more than a thousand open connections to the broker, stay on the Rust plane.
 
 ### Rollout, rollback and config changes
 

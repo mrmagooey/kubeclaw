@@ -4618,7 +4618,13 @@ fn envoy_component_probes() {
     assert_eq!(probe(broker, "readinessProbe"), ("/healthz".into(), 9008));
     assert_eq!(probe(broker, "livenessProbe"), ("/healthz".into(), 9008));
     assert_eq!(probe(envoy, "readinessProbe"), ("/ready".into(), 9007));
-    assert_eq!(probe(envoy, "livenessProbe"), ("/live".into(), 9007));
+    // I1: liveness is a TCP connect to 9007, not an httpGet: `stop_accepting_requests` sheds /live with a 503 too (measured in
+    // envoy_acceptance.rs), which would make the kubelet restart Envoy under memory pressure.
+    assert!(envoy["livenessProbe"]["httpGet"].is_null());
+    assert_eq!(
+        envoy["livenessProbe"]["tcpSocket"]["port"].as_u64(),
+        Some(9007)
+    );
 }
 
 fn mount<'a>(c: &'a serde_yaml::Value, name: &str) -> &'a serde_yaml::Value {

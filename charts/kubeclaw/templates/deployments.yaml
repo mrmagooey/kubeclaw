@@ -107,8 +107,7 @@ spec:
         - --disable-hot-restart
         image: {{ .Values.broker.envoy.image.repository }}:{{ .Values.broker.envoy.image.tag }}
         livenessProbe:
-          httpGet:
-            path: /live
+          tcpSocket:
             port: 9007
           initialDelaySeconds: 5
           periodSeconds: 10

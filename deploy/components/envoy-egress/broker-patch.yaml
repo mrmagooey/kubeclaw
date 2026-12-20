@@ -79,9 +79,10 @@ spec:
               port: 9007
             initialDelaySeconds: 2
             periodSeconds: 3
+          # TCP, not httpGet /live: stop_accepting_requests sheds /live with a 503 too, and the kubelet would restart Envoy
+          # under memory pressure. Readiness (httpGet /ready, shed too) is the right reaction: unready, not restarted.
           livenessProbe:
-            httpGet:
-              path: /live
+            tcpSocket:
               port: 9007
             initialDelaySeconds: 5
             periodSeconds: 10

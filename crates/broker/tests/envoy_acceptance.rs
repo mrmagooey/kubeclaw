@@ -1970,3 +1970,61 @@ async fn authz_cluster_breakers_do_not_open_under_1100_concurrent_clients() {
     );
     drop(router);
 }
+
+/// I1 (N4 final review), measured on envoyproxy/envoy:distroless-v1.40.2: while `stop_accepting_requests` is active (a 1-byte
+/// heap budget makes it active from the first refresh) EVERY HCM sheds, the health and stats listeners included: `/live`, `/ready`
+/// and `/stats/prometheus` all answer 503 `envoy overloaded`. An httpGet liveness probe on 9007 would therefore restart Envoy under
+/// memory pressure, so the component and the chart probe liveness with a TCP connect to 9007 instead (a connect is not shed:
+/// the listener ignores the global connection limit). Readiness stays an httpGet on `/ready`: unready under overload is right.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "docker; run by scripts/ci.sh conformance-envoy"]
+async fn health_listener_sheds_http_but_accepts_tcp_while_stop_accepting_requests_is_active() {
+    require_docker();
+    let plain = spawn_http(None, None).await;
+    let pki = pki(&["a.test"]);
+    let tls = spawn_http(Some(pki.server.clone()), None).await;
+    let (echo, _e) = spawn_echo().await;
+    let ports = Ports::new();
+    let router = spawn_http(None, Some(ports.router)).await;
+    let _authz = ScriptedAuthz::new(ports.authz, token_handler(targets(&plain, &tls, 0, echo)));
+    let mut o = Overrides::for_ports(&ports);
+    o.bytes_heap = Some(1);
+    let envoy = start_envoy(&o, pki.ca_pem.clone(), 2);
+    wait_listening(&envoy, ports.health).await;
+    wait_listening(&envoy, ports.http).await;
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let r = get(ports.http, "/x", &[("x-kubeclaw-token", "plain")]).await;
+        if r.status == 503 && r.text() == "overloaded" {
+            break;
+        }
+        assert!(Instant::now() < end, "never shed: {r:?}\n{}", envoy.logs());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for _ in 0..5 {
+        let live = get(ports.health, "/live", &[]).await;
+        let ready = get(ports.health, "/ready", &[]).await;
+        let stats = get(ports.stats, "/stats/prometheus", &[]).await;
+        println!(
+            "I1 measured: /live {} {:?}, /ready {} {:?}, /stats {}",
+            live.status,
+            live.text(),
+            ready.status,
+            ready.text(),
+            stats.status
+        );
+        assert_eq!(
+            live.status, 503,
+            "/live is shed too (why liveness is a TCP probe)"
+        );
+        assert_eq!(ready.status, 503, "/ready reflects the overload");
+        assert_eq!(stats.status, 503, "the stats listener is shed too");
+        assert!(
+            TcpStream::connect(("127.0.0.1", ports.health))
+                .await
+                .is_ok(),
+            "a TCP connect to 9007 must still be accepted (the TCP liveness probe)"
+        );
+    }
+    drop(router);
+}
