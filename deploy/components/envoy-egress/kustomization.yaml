@@ -25,6 +25,9 @@
 #
 # The ConfigMap name is fixed (no hash suffix), so a config change does not roll the pod by itself:
 #   kubectl rollout restart deployment/broker
+# Container order: `broker` must stay containers[0] (kubectl jsonpath readers and the e2e support code read it). An overlay patch that
+# touches this pod's containers must list `- name: broker` FIRST (even empty): a patch naming only `envoy` makes the strategic merge put
+# `envoy` first (e2e/manifests-envoy/broker-envoy-patch.yaml does this; install_render.rs pins the order).
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 resources:

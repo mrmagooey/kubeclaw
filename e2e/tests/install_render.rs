@@ -5148,6 +5148,29 @@ fn envoy_component_deletes_the_broker_port_in_every_component_order_with_metrics
 }
 
 #[test]
+fn envoy_component_keeps_the_broker_container_first_in_every_component_order() {
+    // The chart pins the same order in scripts/tests/chart_test.sh ("envoy render ... == [broker, envoy]").
+    let prod = "resources: [../../deploy/overlays/production]\ncomponents:\n";
+    let envoy = "  - ../../deploy/components/envoy-egress\n";
+    let metrics = "  - ../../deploy/components/metrics\n";
+    for (label, comps) in [
+        ("envoy", envoy.to_string()),
+        ("metrics then envoy", format!("{metrics}{envoy}")),
+        ("envoy then metrics", format!("{envoy}{metrics}")),
+    ] {
+        let docs = yaml_docs(&render_scratch_kustomization(&format!("{prod}{comps}")));
+        let spec = pod_spec(&find_obj(&docs, "Deployment", "broker"));
+        let names: Vec<&str> = spec["containers"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["broker", "envoy"], "{label}");
+    }
+}
+
+#[test]
 fn metrics_component_broker_port_carries_no_explicit_protocol_and_nothing_else_changed() {
     let docs = yaml_docs(&render_scratch_kustomization(
         "resources: [../../deploy/overlays/production]\ncomponents:\n  - ../../deploy/components/metrics\n",

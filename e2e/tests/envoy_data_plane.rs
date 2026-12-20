@@ -8,7 +8,7 @@ mod support;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use support::{
     admin_session, create_binary_secret, ensure_control_plane, kubectl, kubectl_apply, kubectl_cmd,
     mint, shared_ring, wait_for_rollout_stable, wait_until, PortForward, NAMESPACE,
@@ -641,30 +641,96 @@ fn docker_kill(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// What one look at the pod and Envoy during the outage saw.
+/// What the outage looked like. The pod's Ready=false is proven by the `kubectl wait` watch (a polled look can miss a short window).
+/// Envoy's 503 answers live only while the broker is down (about 1 to 4 s: the restart plus the 1 s authz health interval at each
+/// edge), so they are watched by two independent tight pollers (short per-call timeouts, own threads), never by serial slow calls.
 #[derive(Default)]
 struct Outage {
     pod_unready: bool,
     broker_container_unready: bool,
-    catalog_503: bool,
-    envoy_ready_503: bool,
 }
 
-impl Outage {
-    /// The pod's Ready=false is proven by the `kubectl wait` watch (a polled look can miss a short window); the poll only has to catch
-    /// Envoy's answers while the broker is down.
-    fn complete(&self) -> bool {
-        self.catalog_503 && self.envoy_ready_503
+/// One background poller: it records the first time `probe` reported "seen" (ms since `t0`), and stops when told to.
+struct Poller {
+    first_seen_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+const NOT_SEEN: u64 = u64::MAX;
+
+impl Poller {
+    fn start(t0: Instant, every: Duration, probe: impl Fn() -> bool + Send + 'static) -> Poller {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let first_seen_ms = std::sync::Arc::new(AtomicU64::new(NOT_SEEN));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let (seen, halt) = (first_seen_ms.clone(), stop.clone());
+        let handle = std::thread::spawn(move || {
+            while !halt.load(Ordering::Relaxed) {
+                if probe() {
+                    let ms = t0.elapsed().as_millis() as u64;
+                    let _ =
+                        seen.compare_exchange(NOT_SEEN, ms, Ordering::Relaxed, Ordering::Relaxed);
+                }
+                std::thread::sleep(every);
+            }
+        });
+        Poller {
+            first_seen_ms,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn first_seen(&self) -> Option<u64> {
+        let v = self
+            .first_seen_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (v != NOT_SEEN).then_some(v)
     }
 }
 
-fn observe_outage(
-    seen: &mut Outage,
-    pod_name: &str,
-    token: &str,
+impl Drop for Poller {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn status_of(req: reqwest::blocking::RequestBuilder) -> Option<u16> {
+    req.send().ok().map(|r| r.status().as_u16())
+}
+
+/// Starts the two pollers BEFORE the kill. A refused or timed-out request is "not yet", never a pass.
+fn start_outage_pollers(
+    t0: Instant,
+    token: String,
     http_port: u16,
     health_port: u16,
-) -> Result<()> {
+) -> (Poller, Poller) {
+    let ready = Poller::start(t0, Duration::from_millis(50), move || {
+        let c = reqwest::blocking::Client::new();
+        let req = c
+            .get(format!("http://127.0.0.1:{health_port}/ready"))
+            .timeout(Duration::from_millis(1000));
+        status_of(req) == Some(503)
+    });
+    let catalog = Poller::start(t0, Duration::from_millis(100), move || {
+        let c = reqwest::blocking::Client::new();
+        let req = c
+            .get(format!(
+                "http://127.0.0.1:{http_port}/echo-pos-header/anything"
+            ))
+            .header("x-kubeclaw-token", &token)
+            .timeout(Duration::from_millis(2000));
+        status_of(req) == Some(503)
+    });
+    (ready, catalog)
+}
+
+fn observe_pod(seen: &mut Outage, pod_name: &str) -> Result<()> {
     let pod = the_pod("app=broker")?;
     ensure!(
         name(&pod) == pod_name,
@@ -674,21 +740,6 @@ fn observe_outage(
         seen.pod_unready = true;
         seen.broker_container_unready |= container_status(&pod, "broker")["ready"] == false;
     }
-    let client = reqwest::blocking::Client::new();
-    let catalog = client
-        .get(format!(
-            "http://127.0.0.1:{http_port}/echo-pos-header/anything"
-        ))
-        .header("x-kubeclaw-token", token)
-        .timeout(Duration::from_secs(5))
-        .send();
-    // A refused or timed-out request is "not yet" (the kill has not landed or the restart is racing), never a pass.
-    seen.catalog_503 |= catalog.is_ok_and(|r| r.status().as_u16() == 503);
-    let ready = http_status(
-        &format!("http://127.0.0.1:{health_port}/ready"),
-        Duration::from_secs(5),
-    );
-    seen.envoy_ready_503 |= ready.is_ok_and(|(s, _)| s == 503);
     Ok(())
 }
 
@@ -746,31 +797,39 @@ fn killing_the_broker_container_makes_the_pod_unready_and_envoy_answers_503() ->
         .stderr(std::process::Stdio::piped())
         .spawn()
         .context("spawning kubectl wait")?;
+    let pollers = start_outage_pollers(
+        Instant::now(),
+        token.clone(),
+        http.local_port,
+        health.local_port,
+    );
     docker_kill(&id)?;
     let seen = std::cell::RefCell::new(Outage::default());
+    let (ready_poll, catalog_poll) = pollers;
     let outcome = wait_until(
         "the pod unready with Envoy answering 503",
         Duration::from_secs(30),
         Duration::from_millis(300),
         || {
-            observe_outage(
-                &mut seen.borrow_mut(),
-                &pod_name,
-                &token,
-                http.local_port,
-                health.local_port,
-            )?;
-            Ok(seen.borrow().complete().then_some(()))
+            observe_pod(&mut seen.borrow_mut(), &pod_name)?;
+            Ok(
+                (ready_poll.first_seen().is_some() && catalog_poll.first_seen().is_some())
+                    .then_some(()),
+            )
         },
         || {
             let s = seen.borrow();
             format!(
-                "pod_unready={} broker_container_unready={} catalog_503={} envoy_ready_503={}",
-                s.pod_unready, s.broker_container_unready, s.catalog_503, s.envoy_ready_503
+                "pod_unready={} broker_container_unready={} catalog_503_at_ms={:?} envoy_ready_503_at_ms={:?}",
+                s.pod_unready,
+                s.broker_container_unready,
+                catalog_poll.first_seen(),
+                ready_poll.first_seen()
             )
         },
     );
     outcome?;
+    drop((ready_poll, catalog_poll));
     let watched = unready_watch.wait_with_output().context("kubectl wait")?;
     ensure!(
         watched.status.success(),
