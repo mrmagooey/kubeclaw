@@ -12,8 +12,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .compile_protos_with_config(
             config,
             &[
-                "envoy/service/auth/v3/external_auth.proto",
-                "envoy/service/accesslog/v3/als.proto",
+                // Relative to the crate dir (not to the include dir): tonic-build prints `rerun-if-changed` for each path as
+                // given, and a path that does not exist makes cargo rerun this script (and rebuild the broker and every
+                // dependent) on EVERY build.
+                "proto/envoy/service/auth/v3/external_auth.proto",
+                "proto/envoy/service/accesslog/v3/als.proto",
             ],
             &["proto"],
         )?;
