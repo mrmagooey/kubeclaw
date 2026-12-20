@@ -806,12 +806,27 @@ fn killing_the_broker_container_makes_the_pod_unready_and_envoy_answers_503() ->
     docker_kill(&id)?;
     let seen = std::cell::RefCell::new(Outage::default());
     let (ready_poll, catalog_poll) = pollers;
+    // A first kill of a fresh pod restarts the broker at once (no CrashLoopBackOff yet): gRPC is back in well under Envoy's 1 s health
+    // interval, so /ready may never see authz unhealthy. The property under test is "Envoy answers 503 while the broker is down", so
+    // keep the broker down: kill each restarted container (at most 3 kills) until /ready has answered 503; the kubelet's restart
+    // backoff (10 s, then 20 s) then holds the outage open.
+    let mut kills = (1u32, Instant::now());
     let outcome = wait_until(
         "the pod unready with Envoy answering 503",
         Duration::from_secs(30),
         Duration::from_millis(300),
         || {
             observe_pod(&mut seen.borrow_mut(), &pod_name)?;
+            if ready_poll.first_seen().is_none()
+                && kills.0 < 3
+                && kills.1.elapsed() >= Duration::from_secs(3)
+            {
+                // No running broker container is "restarting", not an error.
+                if let Ok(id) = docker_container_id(&pod_name, "broker") {
+                    docker_kill(&id)?;
+                    kills = (kills.0 + 1, Instant::now());
+                }
+            }
             Ok(
                 (ready_poll.first_seen().is_some() && catalog_poll.first_seen().is_some())
                     .then_some(()),
