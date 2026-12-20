@@ -17,8 +17,6 @@
 // Reaches no host fixture, so it runs on the fixture-less profile too. Run with `-- --test-threads=1`.
 mod support;
 
-use std::io::Write;
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -35,7 +33,6 @@ const TOOL: &str = "egress_cni_get";
 const READER_NS: &str = "kubeclaw-flow-reader";
 const NOTE: &str =
     "[network: outbound connections were refused (destination blocked by network policy)]";
-const FIXTURE_SUBNET_PREFIX: &str = "192.168.58";
 
 fn repo_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -44,52 +41,13 @@ fn repo_root() -> std::path::PathBuf {
         .expect("repo root")
 }
 
-/// Renders `rel_dir` (repo-relative) with the harness's pinned kubectl and rewrites the fixture subnet like
-/// harness-lib.sh's `harness_render_rewrite`.
+/// Renders `rel_dir` with the harness's subnet rewrite (`support::render_overlay`).
 fn render(rel_dir: &str) -> Result<String> {
-    let out = kubectl_cmd()
-        .args(["kustomize", rel_dir])
-        .current_dir(repo_root())
-        .output()
-        .context("spawning kubectl kustomize")?;
-    ensure!(
-        out.status.success(),
-        "kubectl kustomize {rel_dir} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let text = String::from_utf8(out.stdout)?;
-    let subnet = std::env::var("KUBECLAW_E2E_SUBNET").unwrap_or_default();
-    let prefix = subnet
-        .strip_suffix(".0/24")
-        .unwrap_or(FIXTURE_SUBNET_PREFIX);
-    Ok(if prefix == FIXTURE_SUBNET_PREFIX {
-        text
-    } else {
-        text.replace(&format!("{FIXTURE_SUBNET_PREFIX}."), &format!("{prefix}."))
-    })
+    support::render_overlay(rel_dir)
 }
 
-/// `kubectl apply -f -` with the objects' own namespaces (the render spans two namespaces).
 fn apply_rendered(yaml: &str) -> Result<()> {
-    let mut child = kubectl_cmd()
-        .args(["apply", "-f", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("spawning kubectl apply")?;
-    child
-        .stdin
-        .take()
-        .expect("stdin was piped")
-        .write_all(yaml.as_bytes())?;
-    let out = child.wait_with_output()?;
-    ensure!(
-        out.status.success(),
-        "kubectl apply failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(())
+    support::apply_rendered(yaml)
 }
 
 /// The temporary layer: the ACTIVE PROFILE's e2e overlay (`support::profile_overlay_dir`: `e2e/manifests-ha` on the HA profile)

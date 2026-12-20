@@ -2080,3 +2080,27 @@ fn tests_apply_the_active_profile_s_overlay_never_a_literal_one() {
     assert!(cni.contains("ensure_overlay_matches_live_mode()"), "egress_cni must layer over the live profile's overlay");
     assert!(cni.contains("render(self.overlay)"), "egress_cni must restore the overlay it layered over");
 }
+
+/// `support::rewrite_fixture_subnet` (used by `render_overlay`, hence by egress_cni and envoy_data_plane) is `harness_render_rewrite`:
+/// same inputs, same output, for the fixture subnet, a shard subnet and no subnet at all.
+#[test]
+fn the_rust_subnet_rewrite_is_the_shells_harness_render_rewrite() {
+    let text = "a: 192.168.58.10\nb: 192.168.58.0/24\nc: 10.0.0.1\nd: 192.168.580.1 192.168.58.\n";
+    for subnet in [None, Some("192.168.58.0/24"), Some("192.168.60.0/24"), Some("10.9.8.0/24")] {
+        let sb = Sandbox::new();
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", "set -euo pipefail; source \"$1/harness-lib.sh\"; printf '%s' \"$2\" | harness_render_rewrite", "_"])
+            .arg(e2e_root())
+            .arg(text)
+            .env_clear()
+            .env("PATH", sb.path())
+            .env("KUBECLAW_E2E_RUN_DIR", sb.run_dir());
+        if let Some(s) = subnet {
+            cmd.env("KUBECLAW_E2E_SUBNET", s);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{subnet:?}: {}", stderr(&out));
+        assert_eq!(stdout(&out), support::rewrite_fixture_subnet(text, subnet), "{subnet:?}");
+    }
+    assert!(support::rewrite_fixture_subnet("x 192.168.58.5", Some("192.168.60.0/24")).contains("192.168.60.5"));
+}

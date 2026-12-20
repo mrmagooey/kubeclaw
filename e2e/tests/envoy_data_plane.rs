@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 use support::{
     admin_session, create_binary_secret, ensure_control_plane, kubectl, kubectl_apply, kubectl_cmd,
-    kustomize, mint, shared_ring, wait_for_rollout_stable, wait_until, PortForward, NAMESPACE,
+    mint, shared_ring, wait_for_rollout_stable, wait_until, PortForward, NAMESPACE,
 };
 
 const REAL_SECRET: &str = "upstream-secret-abc123"; // broker-credentials/demo-secret-token
@@ -51,31 +51,7 @@ fn overlay(data_plane: &str) -> Result<&'static str> {
 }
 
 fn apply_overlay(dir: &str) -> Result<()> {
-    let rendered = kustomize(dir);
-    kubectl_apply_all(&rendered)
-}
-
-fn kubectl_apply_all(yaml: &str) -> Result<()> {
-    use std::io::Write;
-    let mut child = kubectl_cmd()
-        .args(["apply", "-f", "-"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context("spawning kubectl apply")?;
-    child
-        .stdin
-        .take()
-        .expect("stdin was piped")
-        .write_all(yaml.as_bytes())?;
-    let out = child.wait_with_output()?;
-    ensure!(
-        out.status.success(),
-        "kubectl apply failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(())
+    support::apply_rendered(&support::render_overlay(dir)?)
 }
 
 fn settle_broker() -> Result<()> {
@@ -87,15 +63,45 @@ fn settle_broker() -> Result<()> {
     )
 }
 
-/// Restores the Envoy overlay (and waits for the broker) on every exit path, so a failed test leaves the profile as it found it.
-struct RestoreEnvoy;
+fn restore_envoy() -> Result<()> {
+    apply_overlay(overlay("envoy")?)?;
+    settle_broker()
+}
+
+/// What the cluster looks like, for a failed restore's message.
+fn broker_state() -> String {
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "deployment,pods",
+        "-l",
+        "app=broker",
+        "-o",
+        "wide",
+    ])
+    .unwrap_or_else(|e| format!("<unreadable: {e:#}>"))
+}
+
+/// Restores the Envoy overlay (and waits for the broker). A test calls `finish()` at its end so a failed restore FAILS the test with the
+/// cluster state in the message; Drop is the best-effort path for an early return or panic and prints the state loudly.
+#[derive(Default)]
+struct RestoreEnvoy {
+    done: bool,
+}
+impl RestoreEnvoy {
+    fn finish(mut self) -> Result<()> {
+        self.done = true;
+        restore_envoy().with_context(|| format!("RESTORING THE ENVOY OVERLAY FAILED; the profile is NOT in the envoy state. Cluster now:\n{}", broker_state()))
+    }
+}
 impl Drop for RestoreEnvoy {
     fn drop(&mut self) {
-        let restored = overlay("envoy")
-            .and_then(apply_overlay)
-            .and_then(|()| settle_broker());
-        if let Err(e) = restored {
-            eprintln!("envoy_data_plane: restoring the envoy overlay failed: {e:#}");
+        if self.done {
+            return;
+        }
+        if let Err(e) = restore_envoy() {
+            eprintln!("envoy_data_plane: RESTORING THE ENVOY OVERLAY FAILED ({e:#}); the profile is NOT in the envoy state. Cluster now:\n{}", broker_state());
         }
     }
 }
@@ -447,9 +453,17 @@ fn broker_template_spec() -> Result<Value> {
 
 /// Applies `data_plane`'s overlay, waits for the broker rollout and returns the one resulting pod, asserting it is a NEW pod (its uid is
 /// not in `before`) and that the coordinator pod `coordinator` is unchanged.
-fn switch_plane(data_plane: &str, before: &[String], coordinator: &Value) -> Result<Value> {
+fn switch_plane(
+    data_plane: &str,
+    before: &[String],
+    coordinator: &Value,
+    revision: &mut i64,
+) -> Result<Value> {
     apply_overlay(overlay(data_plane)?)?;
     settle_broker()?;
+    let now = broker_revision()?;
+    ensure!(now == *revision + 1, "the {data_plane} switch must be exactly one Deployment revision (one pod replacement): {} -> {now}", *revision);
+    *revision = now;
     let pod = the_pod("app=broker")?;
     ensure!(
         !before.contains(&uid(&pod)),
@@ -466,6 +480,22 @@ fn switch_plane(data_plane: &str, before: &[String], coordinator: &Value) -> Res
     Ok(pod)
 }
 
+/// `deployment.kubernetes.io/revision` of deployment/broker: it grows by one per ReplicaSet the Deployment rolls to.
+fn broker_revision() -> Result<i64> {
+    let raw = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "deployment",
+        "broker",
+        "-o",
+        "jsonpath={.metadata.annotations.deployment\\.kubernetes\\.io/revision}",
+    ])?;
+    raw.trim()
+        .parse()
+        .with_context(|| format!("the broker revision annotation is not a number: {raw:?}"))
+}
+
 fn all_broker_uids() -> Result<Vec<String>> {
     // Pods of every generation seen so far are tracked by the caller; this reads the live ones.
     Ok(pods_json("app=broker")?.iter().map(uid).collect())
@@ -478,11 +508,12 @@ fn rollout_rust_to_envoy_and_rollback_are_one_pod_replacement_each_with_the_coor
         return Ok(());
     }
     ensure_control_plane()?;
-    let _restore = RestoreEnvoy;
+    let restore = RestoreEnvoy::default();
     let coordinator = the_pod("app=coordinator")?;
     let mut seen = all_broker_uids()?;
+    let mut revision = broker_revision()?;
 
-    let rust_pod = switch_plane("rust", &seen, &coordinator)?;
+    let rust_pod = switch_plane("rust", &seen, &coordinator, &mut revision)?;
     assert_rust_pod(&rust_pod)?;
     seen.push(uid(&rust_pod));
     ensure!(
@@ -490,7 +521,7 @@ fn rollout_rust_to_envoy_and_rollback_are_one_pod_replacement_each_with_the_coor
         "exactly one broker pod after the rollback"
     );
 
-    let envoy_pod = switch_plane("envoy", &seen, &coordinator)?;
+    let envoy_pod = switch_plane("envoy", &seen, &coordinator, &mut revision)?;
     ensure!(
         names(&envoy_pod["spec"]["containers"]) == ["broker", "envoy"],
         "containers after the rollout"
@@ -503,7 +534,7 @@ fn rollout_rust_to_envoy_and_rollback_are_one_pod_replacement_each_with_the_coor
         pods_json("app=broker")?.len() == 1,
         "exactly one broker pod after the rollout"
     );
-    Ok(())
+    restore.finish()
 }
 
 #[test]
@@ -512,11 +543,12 @@ fn rollback_leaves_no_envoy_residue_in_the_pod_and_a_second_apply_changes_nothin
         return Ok(());
     }
     ensure_control_plane()?;
-    let _restore = RestoreEnvoy;
+    let restore = RestoreEnvoy::default();
     let coordinator = the_pod("app=coordinator")?;
     let seen = all_broker_uids()?;
+    let mut revision = broker_revision()?;
 
-    let rust_pod = switch_plane("rust", &seen, &coordinator)?;
+    let rust_pod = switch_plane("rust", &seen, &coordinator, &mut revision)?;
     assert_rust_pod(&rust_pod)?;
     assert_no_envoy_residue(&broker_template_spec()?)?;
     apply_overlay(overlay("rust")?)?;
@@ -525,17 +557,25 @@ fn rollback_leaves_no_envoy_residue_in_the_pod_and_a_second_apply_changes_nothin
         uid(&the_pod("app=broker")?) == uid(&rust_pod),
         "a second apply of the rust overlay replaced the broker pod"
     );
+    ensure!(
+        broker_revision()? == revision,
+        "a second apply of the rust overlay rolled the Deployment"
+    );
 
     let mut seen = seen;
     seen.push(uid(&rust_pod));
-    let envoy_pod = switch_plane("envoy", &seen, &coordinator)?;
+    let envoy_pod = switch_plane("envoy", &seen, &coordinator, &mut revision)?;
     apply_overlay(overlay("envoy")?)?;
     settle_broker()?;
     ensure!(
         uid(&the_pod("app=broker")?) == uid(&envoy_pod),
         "a second apply of the envoy overlay replaced the broker pod"
     );
-    Ok(())
+    ensure!(
+        broker_revision()? == revision,
+        "a second apply of the envoy overlay rolled the Deployment"
+    );
+    restore.finish()
 }
 
 // ---------- killing the broker container ----------
@@ -611,11 +651,10 @@ struct Outage {
 }
 
 impl Outage {
+    /// The pod's Ready=false is proven by the `kubectl wait` watch (a polled look can miss a short window); the poll only has to catch
+    /// Envoy's answers while the broker is down.
     fn complete(&self) -> bool {
-        self.pod_unready
-            && self.broker_container_unready
-            && self.catalog_503
-            && self.envoy_ready_503
+        self.catalog_503 && self.envoy_ready_503
     }
 }
 
@@ -659,7 +698,7 @@ fn killing_the_broker_container_makes_the_pod_unready_and_envoy_answers_503() ->
         return Ok(());
     }
     ensure_control_plane()?;
-    let _restore = RestoreEnvoy;
+    let restore = RestoreEnvoy::default();
     let pod = the_pod("app=broker")?;
     ensure!(
         pod_ready(&pod),
@@ -693,6 +732,20 @@ fn killing_the_broker_container_makes_the_pod_unready_and_envoy_answers_503() ->
     )?;
 
     let id = docker_container_id(&pod_name, "broker")?;
+    // A watch started BEFORE the kill: it sees Ready go true -> false however short the window is.
+    let unready_watch = kubectl_cmd()
+        .args([
+            "-n",
+            NAMESPACE,
+            "wait",
+            "--for=condition=Ready=false",
+            &format!("pod/{pod_name}"),
+            "--timeout=60s",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("spawning kubectl wait")?;
     docker_kill(&id)?;
     let seen = std::cell::RefCell::new(Outage::default());
     let outcome = wait_until(
@@ -718,6 +771,12 @@ fn killing_the_broker_container_makes_the_pod_unready_and_envoy_answers_503() ->
         },
     );
     outcome?;
+    let watched = unready_watch.wait_with_output().context("kubectl wait")?;
+    ensure!(
+        watched.status.success(),
+        "the pod never reported Ready=false after the broker container was killed: {}",
+        String::from_utf8_lossy(&watched.stderr)
+    );
 
     // Recovery: the container restarts, the pod becomes Ready again within 60 s, the same pod, Envoy never restarted.
     let recovered = wait_until(
@@ -735,6 +794,11 @@ fn killing_the_broker_container_makes_the_pod_unready_and_envoy_answers_503() ->
         },
         || "not Ready".to_string(),
     )?;
+    let broker_status = container_status(&recovered, "broker");
+    ensure!(
+        broker_status["restartCount"].as_i64().unwrap_or(0) > broker_restarts && !broker_status["lastState"]["terminated"].is_null(),
+        "the broker container's restartCount/lastState.terminated do not show the kill: {broker_status}"
+    );
     ensure!(
         uid(&recovered) == uid(&pod),
         "the pod was replaced instead of the container restarting"
@@ -754,7 +818,7 @@ fn killing_the_broker_container_makes_the_pod_unready_and_envoy_answers_503() ->
         status == 200,
         "/healthz through Envoy after the recovery: {status} {body}"
     );
-    Ok(())
+    restore.finish()
 }
 
 // ---------- unsupported_position ----------

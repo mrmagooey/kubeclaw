@@ -148,6 +148,46 @@ pub fn data_plane_is_envoy_value(value: Option<&str>) -> bool {
     value == Some("envoy")
 }
 
+/// The fixture subnet prefix the overlays are written against (`HARNESS_FIXTURE_SUBNET` in harness-lib.sh).
+pub const FIXTURE_SUBNET_PREFIX: &str = "192.168.58";
+
+/// harness-lib.sh's `harness_render_rewrite` for a profile whose `KUBECLAW_E2E_SUBNET` is `subnet` (`a.b.c.0/24`, unset = fixture): every
+/// `192.168.58.` becomes the profile's own prefix. harness_safety pins this against the shell function, same inputs, same output.
+pub fn rewrite_fixture_subnet(text: &str, subnet: Option<&str>) -> String {
+    let prefix = subnet.and_then(|s| s.strip_suffix(".0/24")).unwrap_or(FIXTURE_SUBNET_PREFIX);
+    if prefix == FIXTURE_SUBNET_PREFIX {
+        text.to_string()
+    } else {
+        text.replace(&format!("{FIXTURE_SUBNET_PREFIX}."), &format!("{prefix}."))
+    }
+}
+
+/// Renders `rel_dir` (repo-relative) with the pinned kubectl and applies the profile's subnet rewrite (`KUBECLAW_E2E_SUBNET`), exactly
+/// what `harness_apply_kustomization` applies. Every test that applies an overlay to the live cluster must go through this, never
+/// through a bare `kustomize()`: the unrewritten fixture addresses would be written into a shard profile.
+pub fn render_overlay(rel_dir: &str) -> Result<String> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").canonicalize().context("repo root")?;
+    let out = kubectl_cmd().args(["kustomize", rel_dir]).current_dir(root).output().context("spawning kubectl kustomize")?;
+    ensure!(out.status.success(), "kubectl kustomize {rel_dir} failed: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8(out.stdout)?;
+    Ok(rewrite_fixture_subnet(&text, std::env::var("KUBECLAW_E2E_SUBNET").ok().as_deref()))
+}
+
+/// `kubectl apply -f -` of rendered objects, each in its own namespace.
+pub fn apply_rendered(yaml: &str) -> Result<()> {
+    let mut child = kubectl_cmd()
+        .args(["apply", "-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawning kubectl apply")?;
+    child.stdin.take().expect("stdin was piped").write_all(yaml.as_bytes())?;
+    let out = child.wait_with_output()?;
+    ensure!(out.status.success(), "kubectl apply failed: {}", String::from_utf8_lossy(&out.stderr));
+    Ok(())
+}
+
 /// The coordinator mode `dir`'s overlay runs (`harness_overlay_mode`): `single` for `e2e/manifests`, `active` for the others.
 pub fn overlay_mode_of(dir: &str) -> &'static str {
     if dir == "e2e/manifests" || dir == "e2e/manifests-envoy" {
