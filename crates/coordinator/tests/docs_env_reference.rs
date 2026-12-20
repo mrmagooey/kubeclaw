@@ -22,12 +22,6 @@ const NOT_OPERATOR_CONFIG: &[&str] = &[
     "KUBECLAW_COORDINATOR_SIGNAL_POLL_MS",
     // The Envoy acceptance/conformance tests' image override (broker envoy testkit): test-only, never operator config.
     "KUBECLAW_ENVOY_IMAGE",
-    // The Envoy data plane (N3 task 7; spec 5.9). Operator-facing, but the INSTALL section "Operating the Envoy data plane"
-    // lands in N4 with the deploy component: N4 REMOVES these four entries and adds their table rows in the same change.
-    "KUBECLAW_BROKER_DATA_PLANE",
-    "KUBECLAW_BROKER_AUTHZ_BIND",
-    "KUBECLAW_BROKER_ROUTER_BIND",
-    "KUBECLAW_BROKER_HEALTH_BIND",
 ];
 
 fn repo_root() -> PathBuf {

@@ -9,7 +9,7 @@
 #   e2e/build-images.sh                  build only (host daemon)
 #   e2e/build-images.sh --load PROFILE   build, then load all images into PROFILE
 #   e2e/build-images.sh --load-only PROFILE   load already-built images (no build)
-#   e2e/build-images.sh --load-changed PROFILE   load only the tags whose content differs in PROFILE's node (refresh)
+#   e2e/build-images.sh --load-changed PROFILE   load only the tags whose content differs in PROFILE's node (refresh); never builds, so build first
 #   e2e/build-images.sh --prefetch       pull the third-party images into the HOST daemon if missing
 #   e2e/build-images.sh --list-images    print every tag a load sends (e2e images, then third-party)
 #   e2e/build-images.sh -h | --help

@@ -2017,7 +2017,7 @@ Grant `admin:audit`, read. The outbound attempts the tool broker refused or that
 | `scope` | string | the attribution key: `job:<id>` (a registered tool Job or background task), `workload:<id>` (the broker token named a workload no row exists for yet), `turn:<id>`, `principal:<id>` or `unattributed` |
 | `entry` | string | the broker entry the attempt came through (a catalog target name, or the proxy entry) |
 | `dest` | string | `host:port` or `ip:port` only, lower-cased; `*` on a fold row |
-| `reason` | string | `not_admitted`, `invalid_token`, `no_credential`, `deny_list`, `dns_failed`, `redirect_refused` (reserved: no broker site reports it yet), `cap_reached`, `dial_failed`, `upstream_error`, `tls_failed`, `not_ipv4` or `network_policy` (a CNI drop, `source` `cni` only); `other` on a fold row |
+| `reason` | string | `not_admitted`, `invalid_token`, `no_credential`, `deny_list`, `dns_failed`, `redirect_refused` (reserved: no broker site reports it yet), `cap_reached`, `dial_failed`, `upstream_error`, `tls_failed`, `not_ipv4`, `unsupported_position` (Envoy data plane only) or `network_policy` (a CNI drop, `source` `cni` only); `other` on a fold row |
 | `workload` | string or `null` | the broker token's `workload` claim |
 | `user` | user reference or `null` | the user (the table column is `principal`; the API key follows convention 8); `null` for an unattributed row; `username` inside it is `null` once the user is gone |
 | `job_id`, `turn_id`, `call_id`, `tool`, `task_id`, `agent_run_id` | string or `null` | the attribution the job's registration gave (a mapping always wins over what the event itself said) |
