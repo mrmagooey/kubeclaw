@@ -15,7 +15,7 @@ privilege; no default credentials baked into images or manifests; INSTALL's prod
 is an additional path); existing patterns (kustomize overlays and components, the e2e image Dockerfile, the owner's
 `kubeclaw-local` scripts as prior art).
 
-## 2. Facts (base `2b244973`)
+## 2. Facts (base `b73bba2e`)
 
 - A first install is about 17 manual actions (INSTALL steps 1-12 plus admin CLI calls): build and push two images, edit the
   overlay's `images:`, possibly patch ten Service-CIDR literals, three hand-made Secrets (Postgres, broker credentials, the
@@ -150,8 +150,8 @@ Binding notes from the round-2 review:
   cache for these targets spent about 19 minutes before reaching the rollout wait (the image builds dominate); a re-run with cached images
   completed in 174 s from a deleted profile (`down.sh --purge`, then `up.sh`).
 - **First real chat** in demo mode answered `echo: hello from the quick start`.
-- **Bugs found by the real run, both fixed:** (1) `46b01d17`: `database-url` needs the fully qualified Postgres Service name, because
-  the coordinator pod's DNS has no search domains; INSTALL step 5 had the same bug and was corrected. (2) `eb2edb91`: the mode
+- **Bugs found by the real run, both fixed:** (1) `3a5945b3`: `database-url` needs the fully qualified Postgres Service name, because
+  the coordinator pod's DNS has no search domains; INSTALL step 5 had the same bug and was corrected. (2) `312440cb`: the mode
   component's objects landed in `default` because the overlay's namespace did not reach the component, and `chat.sh` exited 0 on a
   failed turn.
 - **e2e** `e2e/tests/quickstart.rs`: `#[ignore]` and env-gated (`KUBECLAW_E2E_QUICKSTART=1`), no cluster client of its own, never the

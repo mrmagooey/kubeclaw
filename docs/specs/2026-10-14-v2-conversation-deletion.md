@@ -3,7 +3,7 @@
 STATUS: APPROVED — decided via auto-develop (decision log D1–D14, revision r2); coherence review round 1 rejected
 (column/CHECK facts, the ref-as-PII contradiction, blob-race text, the turn-exclusion loop, a missing admin-gap
 statement), round 2 approved with plan-level notes (all folded in below), 2026-10-14.
-Base: `v2` @ `a565685a`. Branch `feat/conversation-deletion`.
+Base: `v2` @ `072a8bb6`. Branch `feat/conversation-deletion`.
 
 Binding authority: `docs/channel-adapter-guide.md` §15 (the `History` rpc and its auth), `docs/specs/2026-09-27-v2-attachments.md`
 (A7 blob GC, R5), `docs/specs/2026-10-06-v2-background-tasks.md` (R6 conversation-delete trigger, risk 185 rows are permanent),

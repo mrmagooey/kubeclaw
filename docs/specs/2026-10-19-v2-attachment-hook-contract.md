@@ -5,7 +5,7 @@ capped at the 30 s request cap (#122); dotted hook-name aliases accepted alongsi
 `kubeclaw/…`, dotted preferred (#130); opt-in `_meta["kubeclaw/user_message"]` on a hook's
 `isError` result, sanitised, capped and labelled (#146). The rest follows the triage
 rulings (`docs/specs/2026-10-19-v2-issue-triage-119-171.md` on the batch A branch).
-Base: `v2` @ f623c84a; rebased onto v2 after batch A merges, before its gate.
+Base: `v2` @ 7065a1e2; rebased onto v2 after batch A merges, before its gate.
 Design input (code map with file:line): scratchpad `triage/b-design-input.md`.
 
 ## 1. Hook names (#130)

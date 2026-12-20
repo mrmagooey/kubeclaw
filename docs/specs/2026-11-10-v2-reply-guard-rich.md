@@ -1,6 +1,6 @@
 # Reply guard review of rich output (`hook_config.include_rich`, `_meta["kubeclaw/drop_rich"]`)
 
-**Date:** 2026-11-10. **Base:** `v2` after the capability-tools merge (`b5465788`). **Scenarios:** `docs/scenarios.md` (reply guards).
+**Date:** 2026-11-10. **Base:** `v2` after the capability-tools merge (`ced16369`). **Scenarios:** `docs/scenarios.md` (reply guards).
 Closes `docs/scenario-gaps.md` item 5 (medium): "Rich output (attachments, links) is not reviewed; `reply` is `""` for rich-only
 replies. Shape: opt-in `include_rich`." Extends `docs/specs/2026-10-23-v2-hook-extensions.md` sections 3.3-3.4 (the `on_turn_reply`
 contract).

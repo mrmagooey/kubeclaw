@@ -425,7 +425,7 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
     // valid_resource_string`'s `safe_charset` rejected the hyphen in
     // "echo-passthrough" outright (`"credential:echo-passthrough" is not a
     // valid resource string`, 400 from `PUT /admin/roles/:name`). The
-    // validator now accepts `-` (923bafb), so the grant is restored here.
+    // validator now accepts `-` (cccdfd4), so the grant is restored here.
     // It changes no runtime behaviour: `admit_tool_call` (crates/
     // coordinator/src/turn/mod.rs) only calls `authorize_tool`
     // (`tool:<name>`) before dispatch, and `JobRunner::run` (crates/

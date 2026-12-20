@@ -1,7 +1,7 @@
 # v2 request `_meta` on capability `tools/call` (forgejo #95, #116)
 
 Status: approved by the maintainer in chat (2026-10-17: "Fix the remaining open issues", designs approved, run autonomously).
-Branch `feat/tool-call-meta` off `v2` @ `a176b5a7`.
+Branch `feat/tool-call-meta` off `v2` @ `617452db`.
 
 ## 1. Problem
 

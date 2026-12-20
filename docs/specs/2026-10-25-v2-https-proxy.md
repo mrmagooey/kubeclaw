@@ -1,7 +1,7 @@
 # v2 HTTPS_PROXY: standard CONNECT proxying to `public` catalog entries
 
 Status: design approved by the auto-develop coherence review (2026-10-25, conditions C1-C8 folded in below).
-Date 2026-10-25. Branch `feat/https-proxy` off v2 @ e56fd429. Tool-pod programme item 2 of 5.
+Date 2026-10-25. Branch `feat/https-proxy` off v2 @ 95e7d02f. Tool-pod programme item 2 of 5.
 
 ## 1. Problem
 

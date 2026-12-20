@@ -1,7 +1,7 @@
 # KubeClaw v2 — externally-deployed capabilities: workload identity and reach (interface gap G6a)
 
 STATUS: APPROVED — auto-develop round 2 (round 1 rejected, round 2 approved,
-2026-10-07). Base: `v2` @ `e485e8ae` (G5c merged). Branch
+2026-10-07). Base: `v2` @ `ca3a0b06` (G5c merged). Branch
 `feat/workload-identity`. Roadmap: `docs/plans/2026-10-04-v2-interface-gaps-roadmap.md`
 (G6 row, split by this spec into G6a and G6b). Builds on
 `docs/specs/2026-10-02-v2-capability-composition.md` (the workload gateway,
@@ -1322,7 +1322,7 @@ decision)** above (SD1-SD14, plus the harness design in section 18).
 * Any change to `authorize()`, delegation token claims, the gateway
   admission pipeline, the unverified ceiling, quota kinds or the channel proto.
 
-## Appendix A. Code references verified against the worktree (`v2` @ `e485e8ae`, read-only)
+## Appendix A. Code references verified against the worktree (`v2` @ `ca3a0b06`, read-only)
 
 * Gateway router and no-token routes: `crates/coordinator/src/gateway/mod.rs`
   `router` (:903-925; `/v1/messages`, `/v1/embeddings`, `/v1/chat/completions`,

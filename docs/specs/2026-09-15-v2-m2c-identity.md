@@ -1,7 +1,7 @@
 # M2c — Identity: local accounts, OIDC, the admin surface, and a web channel
 
 **Status:** approved after three coherence-review rounds plus two explicit user
-decisions on scope. Branch `feat/v2-m2c-oidc-web`, off `v2` at `6ab299f`.
+decisions on scope. Branch `feat/v2-m2c-oidc-web`, off `v2` at `110974c`.
 
 **Authority:** `docs/specs/2026-09-12-v2-architecture-design.md` governs. Where
 this document disagrees with it, this document is wrong.

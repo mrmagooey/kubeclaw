@@ -2,7 +2,7 @@
 
 STATUS: IMPLEMENTED (2026-09-30)
 
-Base: `v2` @ `bea2f136`. Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md` §5.1.
+Base: `v2` @ `affaa4c6`. Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md` §5.1.
 
 Decision log (binding, W1–W17 + assembled design, three coherence-review
 rounds, round 3 `coherent: true`): `.superpowers/sdd/gap-closure/d3-decision-log.md`.

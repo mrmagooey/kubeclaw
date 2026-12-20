@@ -2,7 +2,7 @@
 
 Status: approved by the maintainer in chat (2026-10-17: "Fix the remaining open issues"; design: a slim raw-HTTP suite
 with no coordinator dependency, its own `/keys`, positive self-test, non-conforming stub, parity test with
-`HttpMcpClient`). Branch `feat/capability-conformance` off `v2` @ `bf20066c`.
+`HttpMcpClient`). Branch `feat/capability-conformance` off `v2` @ `513e3146`.
 
 ## 1. Problem
 

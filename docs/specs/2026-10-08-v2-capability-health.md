@@ -5,7 +5,7 @@
 > is silently dropped and that the model sees `failed: {e}` describe the behaviour before that change.
 
 STATUS: APPROVED — auto-develop round 2 (round 1 rejected, round 2 approved,
-2026-10-08). Base: `v2` @ `0fdad60b` (G6b merged). Roadmap:
+2026-10-08). Base: `v2` @ `db37bc44` (G6b merged). Roadmap:
 `docs/plans/2026-10-04-v2-interface-gaps-roadmap.md` (G6 row, split by G6a's spec and
 again by G6b's spec; this is the G6c health half). Adds ONE table (migration 0032), ONE
 module pair in the coordinator (`capability/health.rs`, `capability/probe.rs`), ONE
@@ -27,7 +27,7 @@ required by the capability can run safely through kubeclaw."* The standing instr
 is "keep developing until all gaps addressed"; the aim is foundational interfaces for a
 wide range of agentic usage.
 
-**Problem (verified at `0fdad60b`).** There is no notion of capability health anywhere.
+**Problem (verified at `db37bc44`).** There is no notion of capability health anywhere.
 Every turn issues one `initialize` + `tools/list` per authorized capability, concurrently,
 under a 10 s phase budget (`CAPABILITY_LISTING_BUDGET`, `turn/tools.rs:361`; call
 timeout 30 s, `capability/mod.rs:24`). A dead or black-holed capability therefore
@@ -368,7 +368,7 @@ which signs the identity wire struct with `typ = TYP_IDENTITY`, `aud = audience`
 
 ## 9. Opportunistic signals
 
-### 9.1 The exact list of call sites (verified at `0fdad60b`)
+### 9.1 The exact list of call sites (verified at `db37bc44`)
 
 | # | Site | Call | Records |
 |---|------|------|---------|
@@ -782,7 +782,7 @@ budget or introducing per-capability listing timeouts.
 None. Every point the approved decision log left open is a marked **(spec decision)**
 above (SD1-SD12 and the two marked constants in section 16).
 
-## Appendix A. Code references verified (`v2` @ `0fdad60b`, read-only)
+## Appendix A. Code references verified (`v2` @ `db37bc44`, read-only)
 
 * `turn/tools.rs`: `CAPABILITY_LISTING_BUDGET` (10 s, `:361`), `listing_identity`
   (`:~335`, `mint_identity` with the turn principal), `visible_capability_tools`

@@ -97,7 +97,7 @@ struct RecordingSink {
     ended: Mutex<Option<(String, Option<String>)>>,
     /// `(turn_id, conversation_ref)` recorded by `send_start`, or `None` if
     /// it was never called -- added for the `send_start`-before-`send_end`
-    /// regression test below (95ea349); every pre-existing test in this
+    /// regression test below (9dd800b); every pre-existing test in this
     /// file ignores this field.
     started: Mutex<Option<(String, String)>>,
     /// Push-only record of which `send_*` method fired, in call order --

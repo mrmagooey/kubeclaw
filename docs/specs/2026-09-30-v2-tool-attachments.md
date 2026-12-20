@@ -2,7 +2,7 @@
 
 STATUS: IMPLEMENTED (2026-09-30)
 
-Base: `v2` @ `d5450fd4`. Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md`
+Base: `v2` @ `8a1fa525`. Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md`
 (§6.2, §6.5) and `docs/specs/2026-09-27-v2-attachments.md` (A1–A12, which this
 spec extends — the blob store, ownership check and `owned_blobs`/`resolved`
 plumbing it built are reused here unchanged). Decision log (binding, A1–A14 +

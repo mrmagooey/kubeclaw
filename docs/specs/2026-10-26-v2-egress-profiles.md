@@ -1,6 +1,6 @@
 # v2 operator egress profiles: direct egress for operator-bound tool images
 
-Date 2026-10-26. Branch `feat/egress-profiles` off v2 @ c24f2ec1. This is item 4 of 5 in the tool-pod programme. It follows item 2 (`docs/specs/2026-10-25-v2-https-proxy.md`) and item 3 (`docs/specs/2026-10-26-v2-tcp-entries.md`).
+Date 2026-10-26. Branch `feat/egress-profiles` off v2 @ 4d8985e7. This is item 4 of 5 in the tool-pod programme. It follows item 2 (`docs/specs/2026-10-25-v2-https-proxy.md`) and item 3 (`docs/specs/2026-10-26-v2-tcp-entries.md`).
 
 ## 1. Problem
 

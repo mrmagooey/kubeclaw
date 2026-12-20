@@ -19,7 +19,7 @@ Constraints: existing patterns (the `agent_run` lease and recovery, the `channel
 `SKIP LOCKED` claims), least privilege, content-free metrics, every operator env var in INSTALL, YAGNI. Multi-replica
 coordinators are NOT in scope (section 2 lists every other per-process state); this cycle must not make them harder.
 
-## 2. Facts (base `5bd4041d`)
+## 2. Facts (base `c1733011`)
 
 - Turns start from four call sites of `run_turn_inner`: inbound (`channel/mod.rs` `run_accepted` -> `run_turn`), scheduled
   (`schedule/mod.rs` `run_turn(.., Some(payload))`), task follow-up and grouped task follow-up (`task/delivery.rs`). Agent
@@ -163,4 +163,4 @@ Review-fix notes (after the first code and spec reviews):
   their rows are settled by the next process.
 - `turn_unfinished_slot` was dropped from migration `0091` (no query used it); `turn_ended_retention` is on `(ended_at, id)`.
 - A duplicate-turn-id refusal in `run_turn_inner` deliberately does NOT end the row: the row of that id belongs to the live turn.
-- End of cycle: full e2e gate 171/171 files, 937 passed (including `restart_recovery`, a real container kill). Late fix e9856e64: the 30 s startup timeout no longer cancels `recover_pass` (spawned task, bounded wait). e2e runs on a cluster that applied an earlier draft of 0091 need that migration reset (the table and its `_sqlx_migrations` row), because 0091 was edited before release.
+- End of cycle: full e2e gate 171/171 files, 937 passed (including `restart_recovery`, a real container kill). Late fix 72bdc573: the 30 s startup timeout no longer cancels `recover_pass` (spawned task, bounded wait). e2e runs on a cluster that applied an earlier draft of 0091 need that migration reset (the table and its `_sqlx_migrations` row), because 0091 was edited before release.

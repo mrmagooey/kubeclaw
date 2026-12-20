@@ -1,7 +1,7 @@
 # v2 public egress: a catalog destination for hosts the model picks
 
 Status: approved decisions F2-F7 (rulings recorded in section 3); design for implementation.
-Date 2026-10-24. Branch `feat/public-egress` off v2 @ 8a2be6fe.
+Date 2026-10-24. Branch `feat/public-egress` off v2 @ 22ef7c79.
 
 ## 1. Problem
 

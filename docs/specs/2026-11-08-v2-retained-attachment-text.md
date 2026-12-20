@@ -2,7 +2,7 @@
 
 Status: approved (auto-develop; design coherence review passed in round 2 after eight round-1 concerns, folded in below).
 Cycle B of the November scenario-gap work (`docs/scenario-gaps.md`, scenario 4 "PDF summary", the "text derived by an
-`on_attachment` hook is not retained across turns" item). Date 2026-11-08. Base: `v2` @ `429524b3`. This is the authoritative
+`on_attachment` hook is not retained across turns" item). Date 2026-11-08. Base: `v2` @ `c42070da`. This is the authoritative
 spec; it states the reconciled decisions only. Section 16 lists the places where the design's assumptions did not match the tree and
 how each was resolved.
 
@@ -171,7 +171,7 @@ COMMENT ON COLUMN message_attachment.retained IS 'array of {by, text}, in capabi
 
 Compatibility: an older coordinator selects and inserts `message_attachment` by explicit column lists, so it runs against the new
 column unchanged and simply never writes it; rollback is `ALTER TABLE message_attachment DROP COLUMN retained`, which loses the
-retained text only. No Rust or test file hardcodes the latest migration number (checked at `429524b3`).
+retained text only. No Rust or test file hardcodes the latest migration number (checked at `c42070da`).
 
 Store types (`crates/store/src/attachment.rs`):
 
@@ -436,7 +436,7 @@ new claim is pinned in the new docs test.
 - Code comments: the "Injected context is never persisted" comment at Step 7 gains one sentence pointing at this spec for the
   retain exception; the `read_attachment` module header.
 
-Existing docs-pin tests the change touches (greps of `e2e/tests/docs_*.rs` at `429524b3`). None breaks if the pinned substrings stay
+Existing docs-pin tests the change touches (greps of `e2e/tests/docs_*.rs` at `c42070da`). None breaks if the pinned substrings stay
 as written; the doc edits above are worded so they do:
 | Pin | File and line | Pinned phrase | Handling |
 |---|---|---|---|
@@ -641,7 +641,7 @@ One file, `0065_retained_attachment_text.sql` (section 5). The definition there 
 
 None yet.
 
-## 16. Spec-time corrections (design assumptions that did not match the tree at `429524b3`)
+## 16. Spec-time corrections (design assumptions that did not match the tree at `c42070da`)
 
 | # | Design assumption | Tree | Resolution here |
 |---|---|---|---|

@@ -31,7 +31,7 @@ ack, redelivery, attach or resume machinery in the channel SDK; porting `referen
 their own code; no satellite repository is touched); a template directory (the ported vehicles are the examples); `ecosystem-pins.sh`;
 any change to tokens, proto, hooks or manifests on the wire.
 
-## 3. Facts the design rests on (verified in the tree at `2c2ba776`)
+## 3. Facts the design rests on (verified in the tree at `5622afc4`)
 
 - `crates/broker/src/token.rs` (4753 lines, 103 `#[test]`) holds everything: `Claims`, `SvcDescriptor`, `DelegationClaims`,
   `SecretAdminClaims`, `GroupClaim` (`#[non_exhaustive]`, `new`), `PrincipalClaims` (`names()`), the private `IdentityTokenClaims` (with the

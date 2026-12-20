@@ -2,7 +2,7 @@
 
 Status: approved (auto-develop; design coherence review passed, revisions R0-R6 merged, controller spec-time notes applied).
 Cycle 4 of the second scenario-gap programme (`docs/scenario-gaps.md`, cross-cutting gap 5, part **5a**). Date 2026-10-30.
-Base: `v2` @ `9479f898` (drafted against `ab2faf76`; reconciled with gaps 1, 2 and 3, see the last section). Part 5b (task join) is
+Base: `v2` @ `3852c67b` (drafted against `c24c8c20`; reconciled with gaps 1, 2 and 3, see the last section). Part 5b (task join) is
 a separate follow-on cycle with its own spec; nothing here depends on it.
 
 ## 1. Problem
@@ -696,7 +696,7 @@ Tests at all three levels; changed behaviour updates existing tests.
 
 ## 9. Reconciliation with gaps 1, 2 and 3
 
-Base moved from `ab2faf76` to `9479f898` (gap 1 merge `a1706946`, gap 2 merge `bba700e8`, gap 3 merge `9479f898`). Each item
+Base moved from `c24c8c20` to `3852c67b` (gap 1 merge `4ab57c78`, gap 2 merge `22265bbb`, gap 3 merge `3852c67b`). Each item
 below is a change made to the draft or a confirmation that it needed none.
 
 Code references refreshed (the merges inserted code ahead of them): `BACKGROUND_LOG_LIMIT_BYTES` `k8s.rs:107` -> 108; the

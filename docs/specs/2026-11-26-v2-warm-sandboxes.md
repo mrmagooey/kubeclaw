@@ -1,7 +1,7 @@
 # v2 warm sandboxes: one long-lived sandbox pod per conversation
 
 Status: r4 (auto-develop; r1 13, r2 4+7, r3 2 blocking + 4 minor concerns addressed; r3 named the exact fixes applied here). Cycle 3 of 4 of the flexible tools programme (1: command
-templates, merged 7f621eb9; 2: sandbox exec, merged 6e5a4587; 4: managed PVC storage for tools).
+templates, merged 57a39507; 2: sandbox exec, merged 2f92a71f; 4: managed PVC storage for tools).
 
 ## 1. Request
 

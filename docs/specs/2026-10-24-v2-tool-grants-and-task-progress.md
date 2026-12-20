@@ -1,7 +1,7 @@
 # v2 per-tool grants for capability tools, and a task progress note
 
 Status: approved decisions G1-G8 (rulings recorded in section 3); design for implementation.
-Date 2026-10-24. Branch `feat/tool-grants-task-progress` off v2 @ 8a2be6fe.
+Date 2026-10-24. Branch `feat/tool-grants-task-progress` off v2 @ 22ef7c79.
 
 ## 1. Problem
 
@@ -308,7 +308,7 @@ Wire contract (every status the route can return; texts are the existing fixed `
 The 400/401/403/405/408/413/500 rows reuse `Reason` variants and need no new code. The NEW 429 is `Reason::TaskProgressRateLimited { retry_after_secs: u64 }`
 in `gateway/error.rs`: `parts()` gives `(TOO_MANY_REQUESTS, "rate_limit_error", "task_progress_rate_limited: ...")`; the total `openai_type` match
 (`error.rs:268-295`) maps it to `rate_limit_error`; the `Retry-After` insertion (`error.rs:326-331`) adds it to the or-pattern; and the
-exhaustive index in the reason-coverage test (`error.rs:796-835`) gets `Reason::TaskProgressRateLimited { .. } => 36` (the next free index at 8a2be6fe; the current last is `ApprovalRequired => 35`). The two new 400
+exhaustive index in the reason-coverage test (`error.rs:796-835`) gets `Reason::TaskProgressRateLimited { .. } => 36` (the next free index at 22ef7c79; the current last is `ApprovalRequired => 35`). The two new 400
 texts are `Reason::InvalidRequest(&'static str)` values, no new variant.
 
 Audit: none per successful, conflicting or rate-limited update (G7). An unknown or foreign id takes the existing `not_found(state, &claims, &caller)` path

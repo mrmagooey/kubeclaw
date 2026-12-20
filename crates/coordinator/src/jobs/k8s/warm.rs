@@ -144,7 +144,7 @@ mod warm_tests {
     }
 
     /// Goldens: the per-call Job of each sandbox mode, captured from `build_job_spec_with` BEFORE the shared builder
-    /// refactor (daa8fe06~1), with the arguments of `per_call_job`. They catch drift the shared builder could otherwise
+    /// refactor (b3e41ab7~1), with the arguments of `per_call_job`. They catch drift the shared builder could otherwise
     /// introduce unseen. Update them only for a deliberate change to the per-call Job.
     #[test]
     fn the_per_call_jobs_are_byte_for_byte_the_pre_refactor_output() {

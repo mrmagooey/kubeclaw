@@ -2,7 +2,7 @@
 
 STATUS: APPROVED (2026-10-04) — auto-develop; independent coherence review
 rejected rounds 1 and 2 and approved round 3 (six non-blocking notes, folded
-in below). Base: `v2` @ `825729fa`. Roadmap:
+in below). Base: `v2` @ `170b033c`. Roadmap:
 `docs/plans/2026-10-04-v2-interface-gaps-roadmap.md` (G1).
 
 Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md`

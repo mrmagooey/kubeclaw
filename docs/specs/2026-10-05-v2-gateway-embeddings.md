@@ -1,7 +1,7 @@
 # KubeClaw v2 — gateway embeddings and the operation shape (interface gap G4)
 
 STATUS: APPROVED — auto-develop round 1 (design decision log approved
-2026-10-05). Base: `v2` @ `90cfddc5`. Roadmap:
+2026-10-05). Base: `v2` @ `3d22641b`. Roadmap:
 `docs/plans/2026-10-04-v2-interface-gaps-roadmap.md` (G4; the OpenAI-compatible
 chat follow-up is tracked there as G4b).
 

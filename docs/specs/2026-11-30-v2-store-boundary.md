@@ -36,7 +36,7 @@ consolidation table as a deliverable; the locking checklist; the pool-of-one tes
 ## 4. Implementation notes
 
 Every production SQL site the guard (`crates/coordinator/src/sql_boundary_tests.rs`) found at the start of the cycle moved:
-113 sites, 40 in T1 and 73 in T2. Line numbers are the old file's (T1: the tree at `3eb2411d`; T2: at `5f02e9bb`). SQL is
+113 sites, 40 in T1 and 73 in T2. Line numbers are the old file's (T1: the tree at `837866e1`; T2: at `0593804f`). SQL is
 abbreviated to its opening text plus table and predicate; the moved text is byte-identical except for indentation inside
 the Rust source. `rbac` = `kubeclaw_store::rbac`, and so on.
 

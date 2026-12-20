@@ -1,6 +1,6 @@
 # v2 registration policy: closing, gating and approving self-registration
 
-Date 2026-10-27. Branch `feat/registration-policy` off v2 @ 4e56c5ec. Cycle 1 of 4 in the scenario-gaps programme (from the
+Date 2026-10-27. Branch `feat/registration-policy` off v2 @ 931c0a8b. Cycle 1 of 4 in the scenario-gaps programme (from the
 2026-10-27 audit of the "admin blocks new users" and "organisation's users log in to a web RAG interface" scenarios).
 
 ## 1. Problem

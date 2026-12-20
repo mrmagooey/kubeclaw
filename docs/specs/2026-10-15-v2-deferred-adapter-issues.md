@@ -4,7 +4,7 @@ STATUS: APPROVED — decided via auto-develop (decision log D1–D43); coherence
 owner check was bypassable and non-atomic, the CANCEL owner check would have been an oracle, the erase removed the block it
 required, session routing left Presence and mid-turn failover open, a RESTRICT foreign key broke the seed and ~15 cleanups),
 round 3 approved with wording fixes (all folded in below), 2026-10-15.
-Base: `v2` @ `9852c296`. Branch `feat/deferred-adapter-issues`.
+Base: `v2` @ `bbd1cb0e`. Branch `feat/deferred-adapter-issues`.
 
 Binding authority: `docs/channel-adapter-guide.md` (§7 routing, §8a `oidc_jwt`, §10 cancel, §14 redaction, §15 `History` and
 deletion, §17 compatibility), `docs/specs/2026-10-14-v2-conversation-deletion.md` (the erase path this spec reuses),
@@ -13,7 +13,7 @@ permanent, risk 185), `docs/specs/2026-09-27-v2-attachments.md`.
 
 ## 1. Context and request
 
-The second round of forgejo issues (#51–#90) was fixed or documented on `v2` @ `32f6621a`; seven were deferred because each
+The second round of forgejo issues (#51–#90) was fixed or documented on `v2` @ `ead759b7`; seven were deferred because each
 needs a design decision, a wire change or a schema change (PROJECT-STATE §4 deferred list, header line 13). The request was
 *"use auto-develop to deliver those in the order outlined"*:
 

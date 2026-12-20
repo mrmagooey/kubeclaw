@@ -1,7 +1,7 @@
 # v2 small interface items: hook citations, output limit, large by-handle attachments, consume flag
 
-Date 2026-10-29. Branch `feat/small-items` off v2 @ 499f8f74 (after the task-complete-hook merge). Cycle 4 of 4 in the scenario-gaps programme.
-Code citations are against v2 @ 499f8f74 unless marked otherwise.
+Date 2026-10-29. Branch `feat/small-items` off v2 @ fde47f7e (after the task-complete-hook merge). Cycle 4 of 4 in the scenario-gaps programme.
+Code citations are against v2 @ fde47f7e unless marked otherwise.
 
 ## 1. Goal and request
 
@@ -22,7 +22,7 @@ Standing constraints: foundations, not features (no built-in RAG, extractor, mai
 
 **What is NOT built** (section 12): an upload quota (risk 84), a per-instance output limit, a context attribution prefix, range requests, a chunked or resumable upload protocol, citation verification (risk 144). C is a LARGER single-request upload, not a chunked one.
 
-## 2. Current state (v2 @ 499f8f74)
+## 2. Current state (v2 @ fde47f7e)
 
 **A. Links.**
 - `consulted_links` come only from tool-result `resource_link` blocks. `link_block` (`crates/coordinator/src/turn/rich.rs:651`) validates the uri with `valid_link_uri` (`:486`, http(s) only, at most `MAX_LINK_URI_BYTES` = 2048 bytes, `:28`), takes the title from `link_title` (`:527`, at most `MAX_LINK_TITLE_CHARS` = 200, `:29`), and calls `TurnRichState::add_link` (`:260`), which caps the list at `MAX_CONSULTED_LINKS` = 20 (`:27`) and drops duplicates. It returns the model text `[link: <uri>]`, `LINK_USER_ONLY_TEXT` (`[user-facing link]`, `:37`) for a user-only audience, or `UNSUPPORTED_BLOCK_TEXT` (`[unsupported content block]`, `:34`) for a bad uri. Only a non-error result adds a link (`rich.rs:661`).

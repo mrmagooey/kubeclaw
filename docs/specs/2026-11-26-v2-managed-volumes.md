@@ -1,7 +1,7 @@
 # v2 managed volumes: persistent PVC storage for tools
 
 Status: r3 approved (auto-develop; r1 5 blocking + 8 minor, r2 coherent with 8 minor folded in). Cycle 4 of 4 of the flexible tools programme (1: command
-templates 7f621eb9; 2: sandbox exec 6e5a4587; 3: warm sandboxes d0003235).
+templates 57a39507; 2: sandbox exec 2f92a71f; 3: warm sandboxes deee4451).
 
 ## 1. Request
 

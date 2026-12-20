@@ -1,7 +1,7 @@
 # KubeClaw v2 — OpenAI-compatible chat through the gateway (interface gap G4b)
 
 STATUS: APPROVED — auto-develop round 1 (design decision log approved
-2026-10-05). Base: `v2` @ `f07d2be6` (G4 merged). Roadmap:
+2026-10-05). Base: `v2` @ `192e52a3` (G4 merged). Roadmap:
 `docs/plans/2026-10-04-v2-interface-gaps-roadmap.md` (G4b).
 
 Binding authority: `docs/specs/2026-10-05-v2-gateway-embeddings.md` (the

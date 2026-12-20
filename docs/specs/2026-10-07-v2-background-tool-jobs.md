@@ -1,8 +1,8 @@
 # KubeClaw v2 — background registry tool Jobs (interface gap G5c)
 
 STATUS: APPROVED — auto-develop round 3 (rounds 1-2 rejected, round 3
-approved, 2026-10-07). Base: `feat/background-tasks` @ `44b594b3` (= `v2` @
-`48a8f609` + G5b, unmerged at the time of writing; G5c is built on top of
+approved, 2026-10-07). Base: `feat/background-tasks` @ `e6658fe0` (= `v2` @
+`e4849b4b` + G5b, unmerged at the time of writing; G5c is built on top of
 G5b and merges after it). Roadmap:
 `docs/plans/2026-10-04-v2-interface-gaps-roadmap.md` (G5c row). Builds on
 `docs/specs/2026-10-06-v2-background-tasks.md` (G5b: the `task` table, the
@@ -1300,7 +1300,7 @@ asking.
 
 ## Appendix A. Code references verified against the worktree
 
-Checked read-only against `.claude/worktrees/background-tasks` @ `44b594b3`:
+Checked read-only against `.claude/worktrees/background-tasks` @ `e6658fe0`:
 
 * `crates/coordinator/src/jobs/mod.rs`: `trait JobRunner` (one method `run`),
   `enum JobResult { Ok, Error{exit_code, stderr_tail}, Timeout }`,

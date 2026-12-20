@@ -1061,7 +1061,7 @@ async fn add_member_checks_the_permissions_as_of_the_lock_not_a_stale_read() {
 }
 
 /// `remove_member`'s TOCTOU claim, live-tested -- the DELETE-side half of
-/// the S3-T2 correction (306c7b7) that made removal escalation-guarded the
+/// the S3-T2 correction (1c93082) that made removal escalation-guarded the
 /// same way addition is. Identical shape to the `add_member` test above,
 /// except the target user already holds a `'local'` membership in the
 /// group before the race starts (`remove_member` removes it, rather than

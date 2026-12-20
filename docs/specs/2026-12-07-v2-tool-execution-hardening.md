@@ -1,7 +1,7 @@
 # v2 tool-execution hardening programme
 
 Status: approved design (auto-develop; coherence review passed in round 2 after one revision). Date 2026-12-07. Base: `main` @
-`67eb2d2b`. Integration branch `programme/tool-exec`; each cycle branches from it and merges back `--no-ff` after its tests and its
+`f64ed6ac`. Integration branch `programme/tool-exec`; each cycle branches from it and merges back `--no-ff` after its tests and its
 two review stages. Merging `programme/tool-exec` into `main` and pushing is the maintainer's act.
 
 ## 1. Problem

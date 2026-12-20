@@ -2,7 +2,7 @@
 
 **Status:** approved by coherence review (3 rounds) plus an explicit user
 decision on the two residual items. Branch `feat/v2-m2b-capabilities`, off
-`v2` at `cc97857`.
+`v2` at `ee213d7`.
 
 **Spec authority:** `docs/specs/2026-09-12-v2-architecture-design.md` governs.
 Where this document and the architecture spec disagree, the architecture spec
@@ -55,7 +55,7 @@ capabilities runs concurrently under one overall budget. A capability that is
 unreachable *or* times out has its tools omitted from the turn and the fact
 logged (§7.2, fail open). This is not optional polish: an unbounded outbound
 call from the turn loop is a defect class this codebase has already shipped
-once (`9d1acd0`).
+once (`fb7ab0e`).
 
 ## 3. Tool naming and dispatch
 

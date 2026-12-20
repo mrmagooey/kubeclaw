@@ -1,6 +1,6 @@
 # Approval argument ceiling (operator-configurable)
 
-**Date:** 2026-11-09. **Base:** `v2` @ `a5cc569a`. **Scenario:** `docs/scenarios.md` #6 (sending an email).
+**Date:** 2026-11-09. **Base:** `v2` @ `ee38515b`. **Scenario:** `docs/scenarios.md` #6 (sending an email).
 **Amends:** `docs/specs/2026-10-22-v2-tool-approval.md` sections 3 and 4.1 (the fixed 4000-byte ceiling).
 
 ## 1. Problem

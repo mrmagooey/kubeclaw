@@ -111,7 +111,7 @@ struct RecordingSink {
     ended: Mutex<Option<(String, Option<String>)>>,
     /// `(turn_id, conversation_ref)` recorded by `send_start`, or `None` if
     /// it was never called -- added for the `send_start`-before-`send_end`
-    /// regression test below (95ea349); every pre-existing test in this
+    /// regression test below (9dd800b); every pre-existing test in this
     /// file ignores this field.
     started: Mutex<Option<(String, String)>>,
     /// Push-only record of which `send_*` method fired, in call order --
@@ -378,7 +378,7 @@ async fn run_turn_streams_a_tool_using_reply_and_only_shows_the_model_authorized
     );
 }
 
-/// Regression test for 95ea349: `run_turn_body` used to call
+/// Regression test for 9dd800b: `run_turn_body` used to call
 /// `OutboundSink::send_start` only once the prompt was built (step 8),
 /// well after the quota check (step 5). `run_turn`'s own wrapper sends a
 /// terminal `OutboundEnd` on every exit path, success or `?`-propagated

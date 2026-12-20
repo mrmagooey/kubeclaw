@@ -1,6 +1,6 @@
 # v2 `tcp` catalog entries: raw TCP CONNECT for tools
 
-Date 2026-10-26. Branch `feat/tcp-entries` off v2 @ 7f7b4a2f. Tool-pod programme item 3 of 5. Builds on
+Date 2026-10-26. Branch `feat/tcp-entries` off v2 @ efe96dc3. Tool-pod programme item 3 of 5. Builds on
 `docs/specs/2026-10-25-v2-https-proxy.md` (item 2), whose numbering (H1-H18) is referenced as-is.
 
 ## 1. Problem

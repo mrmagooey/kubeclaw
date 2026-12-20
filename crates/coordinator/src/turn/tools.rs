@@ -1055,7 +1055,7 @@ async fn visible_capability_tools(
     // every capability's latency to every turn, before the LLM call: N
     // capabilities each allowed the client's per-request timeout means a slow
     // or down subset costs N x that timeout on a turn that may need none of
-    // them. That is the same unbounded-turn-cost defect class as 9d1acd0, just
+    // them. That is the same unbounded-turn-cost defect class as fb7ab0e, just
     // multiplied by capability count instead of hanging on one call.
     //
     // The per-request timeout inside `CapabilityClient` still bounds each
