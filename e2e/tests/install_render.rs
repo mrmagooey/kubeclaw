@@ -4895,7 +4895,7 @@ fn envoy_roots_follows_the_broker_image_in_a_layered_operator_overlay_with_its_o
     // Both spellings an operator might put in `images:`: the production overlay's already-retargeted name, and the base name.
     for name in ["REGISTRY/kubeclaw-broker", "kubeclaw-broker"] {
         let text = format!(
-            "resources: [../../deploy/overlays/production]\ncomponents: [../../deploy/components/envoy-egress]\nimages:\n  - {{name: {name}, newName: reg.example/b, newTag: v9}}\n"
+            "namespace: kubeclaw\nresources: [../../deploy/overlays/production]\ncomponents: [../../deploy/components/envoy-egress]\nimages:\n  - {{name: {name}, newName: reg.example/b, newTag: v9}}\n"
         );
         let spec = pod_spec(&find_obj(
             &yaml_docs(&render_scratch_kustomization(&text)),
@@ -4907,7 +4907,7 @@ fn envoy_roots_follows_the_broker_image_in_a_layered_operator_overlay_with_its_o
         assert_eq!(broker, init, "images diverge for images: name {name}");
     }
     // The retarget is real (not vacuously equal) for the spelling that matches.
-    let text = "resources: [../../deploy/overlays/production]\ncomponents: [../../deploy/components/envoy-egress]\nimages:\n  - {name: REGISTRY/kubeclaw-broker, newName: reg.example/b, newTag: v9}\n";
+    let text = "namespace: kubeclaw\nresources: [../../deploy/overlays/production]\ncomponents: [../../deploy/components/envoy-egress]\nimages:\n  - {name: REGISTRY/kubeclaw-broker, newName: reg.example/b, newTag: v9}\n";
     let spec = pod_spec(&find_obj(
         &yaml_docs(&render_scratch_kustomization(text)),
         "Deployment",
@@ -4917,6 +4917,37 @@ fn envoy_roots_follows_the_broker_image_in_a_layered_operator_overlay_with_its_o
         named(&spec["initContainers"], "envoy-roots")["image"].as_str(),
         Some("reg.example/b:v9")
     );
+}
+
+/// The shape INSTALL "Enabling it" documents: a layer above production that sets `namespace:` itself. Without that line the
+/// component's ConfigMap and NetworkPolicy would render with no namespace (production's transformer only covers its own
+/// resources) and `kubectl apply -k` would put them in the context namespace.
+#[test]
+fn envoy_component_layered_above_production_carries_the_namespace_the_layer_sets() {
+    let doc = std::fs::read_to_string(repo_root().join("docs/INSTALL.md")).expect("INSTALL");
+    let at = doc.find("### Enabling it").expect("Enabling it section");
+    let section = &doc[at..at + doc[at..].find("### Ports and the stats policy").unwrap()];
+    assert!(
+        section.contains("namespace: kubeclaw") && section.contains("sets `namespace:`"),
+        "INSTALL's envoy example must set namespace in the layer that lists the component"
+    );
+    let text = "namespace: kubeclaw\nresources: [../../deploy/overlays/production]\ncomponents: [../../deploy/components/envoy-egress]\n";
+    let docs = yaml_docs(&render_scratch_kustomization(text));
+    for (kind, name) in [
+        ("ConfigMap", "envoy-config"),
+        ("NetworkPolicy", "envoy-stats-ingress"),
+        ("Deployment", "broker"),
+    ] {
+        assert_eq!(
+            find_obj(&docs, kind, name)["metadata"]["namespace"].as_str(),
+            Some("kubeclaw"),
+            "{kind}/{name}"
+        );
+    }
+    // Negative control: the layer without `namespace:` leaves the component's objects unnamespaced.
+    let bare = "resources: [../../deploy/overlays/production]\ncomponents: [../../deploy/components/envoy-egress]\n";
+    let docs = yaml_docs(&render_scratch_kustomization(bare));
+    assert!(find_obj(&docs, "ConfigMap", "envoy-config")["metadata"]["namespace"].is_null());
 }
 
 #[test]

@@ -1339,9 +1339,10 @@ By default the broker proxies workload traffic itself (the Rust plane, port 8443
 
 ### Enabling it
 
-With kustomize, list `deploy/components/envoy-egress` under `components:` of the overlay that owns `images:` (it is a component, so it goes in a layer above the overlay that sets `namespace:`, like `secret-backend-kubernetes`):
+With kustomize, list `deploy/components/envoy-egress` under `components:` of the kustomization that owns `images:` and sets `namespace:` (your copy of the production overlay does both). A layer above production that only lists `resources: [../production]` and the component renders `ConfigMap/envoy-config` and `NetworkPolicy/envoy-stats-ingress` with no namespace, because production's `namespace:` covers only its own resources: `kubectl apply -k` then puts them in your context namespace and the broker pod stays in `ContainerCreating` (configmap `envoy-config` not found). Such a layer must set the same `namespace:` itself, as in the example:
 
 ```yaml
+namespace: kubeclaw          # the layer sets namespace: itself, same value as production
 resources:
   - ../production            # or your copy of it
 components:
