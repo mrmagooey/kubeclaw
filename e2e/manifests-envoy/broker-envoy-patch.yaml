@@ -17,5 +17,7 @@ spec:
               mountPath: /etc/kubeclaw-dynamic-ca
               readOnly: true
       containers:
+        # Listed first so the merged container order stays broker, envoy (a patch that names only `envoy` moves it to the front).
+        - name: broker
         - name: envoy
           imagePullPolicy: Never

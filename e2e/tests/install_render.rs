@@ -4961,6 +4961,18 @@ fn object_keys(docs: &[serde_yaml::Value]) -> std::collections::BTreeSet<String>
 }
 
 #[test]
+fn envoy_overlay_keeps_the_broker_container_first() {
+    let spec = e2e_envoy_broker();
+    let names: Vec<&str> = spec["containers"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["broker", "envoy"]);
+}
+
+#[test]
 fn envoy_overlay_renders_one_broker_pod_with_the_port_plan() {
     let docs = e2e_envoy_docs();
     for d in &docs {
