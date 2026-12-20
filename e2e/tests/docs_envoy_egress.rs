@@ -116,6 +116,7 @@ fn project_state_names_n4_and_the_follow_ups() {
             "`broker.dataPlane`",
             "the network-trusted entry kind (Cilium toFQDNs",
             "ext_proc body stamping",
+            "`docs/specs/2026-12-20-v2-egress-path-rules-draft.md`",
         ],
     );
 }
@@ -153,4 +154,36 @@ fn changelog_orders_the_envoy_lines_after_the_first_n3_added_line() {
     ] {
         assert!(pos(needle) > 0, "{needle} must follow the first N3 line");
     }
+}
+
+/// The text of INSTALL's "What differs from the Rust plane" section (up to the next `## ` or `### ` heading), whitespace-normalised.
+fn differs_section() -> String {
+    let raw = read_raw("docs/INSTALL.md");
+    let head = "### What differs from the Rust plane";
+    let start = raw
+        .find(head)
+        .expect("INSTALL has the What differs section");
+    let rest = &raw[start + head.len()..];
+    let end = rest
+        .find("\n## ")
+        .into_iter()
+        .chain(rest.find("\n### "))
+        .min()
+        .unwrap_or(rest.len());
+    support_docs::normalise(&rest[..end])
+}
+
+#[test]
+fn what_differs_section_pins_the_security_text_and_the_spec_cross_reference() {
+    assert_mentions(
+        "INSTALL What differs section",
+        &differs_section(),
+        &[
+            "OIDC sign-in configured through a body-position catalog entry",
+            "does not work on the Envoy plane",
+            "the stamped `:path` crosses 127.0.0.1 inside the pod",
+            "It appears in no log line, metric, event or audit line.",
+            "spec section 3.3, items 2 and 3",
+        ],
+    );
 }
