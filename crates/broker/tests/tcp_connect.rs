@@ -150,6 +150,7 @@ async fn spawn_broker(entries: Vec<CatalogEntry>, resolver: Arc<dyn Resolver>) -
             base_dir: std::env::temp_dir(),
         }),
         http: reqwest::Client::new(),
+        static_pins: kubeclaw_broker::decision::PinnedResolver::new(),
         internal_ranges: internal,
         api_server: None,
         resolver,

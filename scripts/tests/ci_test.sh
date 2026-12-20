@@ -15,14 +15,24 @@ check() { # check DESC EXIT-CODE
   if [ "$2" = 0 ]; then ok "$1"; else bad "$1"; fi
 }
 
-# --list: non-empty, stable, the seven jobs
+# --list: non-empty, stable, the eight jobs
 "$CI" --list > "$T/l1"; echo $? > "$T/rc"; "$CI" --list > "$T/l2"
 check "--list exits 0" "$(cat "$T/rc")"
 [ -s "$T/l1" ]; check "--list is non-empty" $?
 cmp -s "$T/l1" "$T/l2"; check "--list is stable" $?
-for j in lint test-core test-coordinator-lib test-coordinator-it docs backup-scripts packaging; do
+for j in lint test-core test-coordinator-lib test-coordinator-it docs backup-scripts packaging conformance-envoy; do
   grep -qx "$j" "$T/l1"; check "--list names $j" $?
 done
+
+# conformance-envoy without docker on PATH: a failure naming docker, never a skip (bash and coreutils-free stub PATH)
+mkdir -p "$T/nodocker"
+PATH="$T/nodocker" /bin/bash "$CI" conformance-envoy > "$T/o" 2> "$T/e"; rc=$?
+[ "$rc" != 0 ]; check "conformance-envoy without docker exits non-zero" $?
+grep -qi "docker" "$T/e"; check "conformance-envoy without docker names docker" $?
+
+# the workflow runs the job on a line of its own
+grep -q 'run: scripts/ci.sh conformance-envoy$' "$ROOT/.github/workflows/ci.yml"; check "the workflow runs scripts/ci.sh conformance-envoy" $?
+grep -q '^  conformance-envoy:' "$ROOT/.github/workflows/ci.yml"; check "the workflow has a job of its own for it" $?
 
 # unknown job: exit 2 and the list on stderr
 "$CI" no-such-job > "$T/o" 2> "$T/e"; rc=$?

@@ -13,12 +13,26 @@ spec:
       app: broker
   template:
     metadata:
+{{- if eq .Values.broker.dataPlane "envoy" }}
+      annotations:
+        kubectl.kubernetes.io/default-container: broker
+{{- end }}
       labels:
         app: broker
     spec:
       automountServiceAccountToken: false
       containers:
       - env:
+{{- if eq .Values.broker.dataPlane "envoy" }}
+        - name: KUBECLAW_BROKER_DATA_PLANE
+          value: envoy
+        - name: KUBECLAW_BROKER_AUTHZ_BIND
+          value: 127.0.0.1:18081
+        - name: KUBECLAW_BROKER_ROUTER_BIND
+          value: 127.0.0.1:18443
+        - name: KUBECLAW_BROKER_HEALTH_BIND
+          value: 0.0.0.0:9008
+{{- end }}
         - name: KUBECLAW_CATALOG_PATH
           value: /etc/kubeclaw/catalog.json
         - name: KUBECLAW_SECRETS_DIR
@@ -27,6 +41,26 @@ spec:
           value: {{ .Values.network.podCIDR }},{{ .Values.network.serviceCIDR }}
         image: {{ .Values.image.registry }}/kubeclaw-broker:{{ .Values.image.tag | default .Chart.AppVersion }}
         imagePullPolicy: IfNotPresent
+{{- if eq .Values.broker.dataPlane "envoy" }}
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 9008
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        name: broker
+        ports:
+        - containerPort: 9008
+          name: broker-health
+        - containerPort: 8444
+          name: internal
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: 9008
+          initialDelaySeconds: 2
+          periodSeconds: 3
+{{- else }}
         livenessProbe:
           httpGet:
             path: /healthz
@@ -45,6 +79,7 @@ spec:
             port: 8443
           initialDelaySeconds: 2
           periodSeconds: 3
+{{- end }}
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
@@ -65,10 +100,76 @@ spec:
           name: signing-key
           readOnly: true
           subPath: keyring.json
+{{- if eq .Values.broker.dataPlane "envoy" }}
+      - args:
+        - -c
+        - /etc/envoy/envoy.yaml
+        - --disable-hot-restart
+        image: {{ .Values.broker.envoy.image.repository }}:{{ .Values.broker.envoy.image.tag }}
+        livenessProbe:
+          tcpSocket:
+            port: 9007
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        name: envoy
+        ports:
+        - containerPort: 8443
+          name: http
+        - containerPort: 9006
+          name: envoy-stats
+        - containerPort: 9007
+          name: envoy-health
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 9007
+          initialDelaySeconds: 2
+          periodSeconds: 3
+        resources:
+{{- toYaml .Values.broker.envoy.resources | nindent 10 }}
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+          runAsGroup: 65532
+          runAsNonRoot: true
+          runAsUser: 65532
+        volumeMounts:
+        - mountPath: /etc/envoy
+          name: envoy-config
+          readOnly: true
+        - mountPath: /roots
+          name: envoy-roots
+          readOnly: true
+        - mountPath: /sock
+          name: envoy-sock
+{{- end }}
       dnsConfig:
         nameservers:
         - {{ .Values.network.brokerDnsIP }}
       dnsPolicy: None
+{{- if eq .Values.broker.dataPlane "envoy" }}
+      initContainers:
+      - args:
+        - write-roots
+        - /roots/ca.pem
+        image: {{ .Values.image.registry }}/kubeclaw-broker:{{ .Values.image.tag | default .Chart.AppVersion }}
+        name: envoy-roots
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+          runAsGroup: 65532
+          runAsNonRoot: true
+          runAsUser: 65532
+        volumeMounts:
+        - mountPath: /roots
+          name: envoy-roots
+{{- end }}
       securityContext:
         fsGroup: 65532
         runAsGroup: 65532
@@ -77,6 +178,15 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       volumes:
+{{- if eq .Values.broker.dataPlane "envoy" }}
+      - configMap:
+          name: envoy-config
+        name: envoy-config
+      - emptyDir: {}
+        name: envoy-roots
+      - emptyDir: {}
+        name: envoy-sock
+{{- end }}
       - emptyDir: {}
         name: tmp
       - configMap:

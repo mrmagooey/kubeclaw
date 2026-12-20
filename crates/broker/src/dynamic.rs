@@ -13,12 +13,12 @@
 //!   services;
 //! * binding: the stored user secret carries the host and port it was stored
 //!   for, and must equal the descriptor's (P3);
-//! * destination: the dynamic client resolves through [`DynamicResolver`],
-//!   which discards every IPv6 / v4-mapped answer and every IPv4 in the
+//! * destination: the dynamic client resolves only through the `PinnedResolver`
+//!   the decision fills from [`filter_dynamic_addrs`], which discards every IPv6 / v4-mapped answer and every IPv4 in the
 //!   dynamic deny-list (E6 list, `KUBECLAW_INTERNAL_RANGES`, the API server
 //!   and ALL private/shared space except the operator's `allow_private_cidrs`)
 //!   (P6); redirects are never followed and no proxy environment is honoured
-//!   (E14, shared with the static path via `hardened_client_builder`).
+//!   (E14, shared with the static path via `hardened_client_builder_pinned`).
 //!
 //! Nothing here logs, returns or audits a secret value. Refusals that carry a
 //! machine-readable `code` (`secret_missing`, `binding_mismatch`,
@@ -32,24 +32,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderName, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use base64::Engine;
-use kubeclaw_proto::TOKEN_HEADER;
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::dns::Resolve;
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 use crate::catalog::{deny_list, ipv4_is_denied, Catalog};
 use crate::connect::Resolver;
-use crate::dns_filter::{is_resolver_denied, ResolverDenied};
-use crate::egress_report::{reason_word, send_error_reason, Reason, Who};
+use crate::decision::address::AddressInputs;
+use crate::decision::{Allow, PinnedResolver};
+use crate::egress_report::{reason_word, send_error_reason, Actor, Reason, Who};
 use crate::proxy::{
-    coded_refusal, escape_for_audit_line, has_dotdot_segment, opaque_error,
-    relay_upstream_response, strip_hop_by_hop_and_ws_header_names, strip_inbound_auth_headers,
-    AppState, LOG_LINES,
+    escape_for_audit_line, has_dotdot_segment, opaque_error, relay_upstream_response, AppState, LOG_LINES,
 };
-use crate::secrets::{parse_external_ref, HostBinding, SecretError, SecretLocator, SecretOwner};
+use crate::secrets::{parse_external_ref, HostBinding, SecretLocator, SecretOwner};
 use crate::service_policy::{is_dns_name, ServicePolicy};
 use crate::token::{ServicePosition, SvcDescriptor, SvcSecret};
 
@@ -65,14 +61,14 @@ pub use crate::secrets::{
 
 /// A token carrying more descriptors than this is refused even though the
 /// signer is trusted (mint-side refuses too).
-const MAX_SVC_ON_VERIFY: usize = 16;
+pub(crate) const MAX_SVC_ON_VERIFY: usize = 16;
 
 // ---------------------------------------------------------------------------
 // Deny-list (P6)
 // ---------------------------------------------------------------------------
 
 /// Maximum silence between reads from a dynamic upstream (M6).
-pub const DYNAMIC_READ_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DYNAMIC_READ_TIMEOUT: Duration = crate::decision::timeouts::PUBLIC_READ_GAP;
 
 const PRIVATE_SHARED_SPACE: [&str; 7] = [
     "10.0.0.0/8",
@@ -101,7 +97,7 @@ pub fn private_shared_space() -> Vec<ipnet::Ipv4Net> {
 /// deny-list (E6 list + `internal_ranges` + `api_server`) is checked FIRST and
 /// cannot be widened by `allow_private`; only addresses that are merely
 /// private/shared space can be re-allowed.
-pub fn dynamic_ipv4_denied(
+pub(crate) fn dynamic_ipv4_denied(
     addr: Ipv4Addr,
     internal_ranges: &[ipnet::Ipv4Net],
     api_server: Option<Ipv4Addr>,
@@ -121,11 +117,11 @@ pub fn dynamic_ipv4_denied(
     !allow_private.iter().any(|n| n.contains(&addr))
 }
 
-/// The pure decision [`DynamicResolver`] delegates to. Every `SocketAddr::V6`
+/// The pure address decision the dynamic and public routes apply. Every `SocketAddr::V6`
 /// (AAAA, and `::ffff:a.b.c.d` v4-mapped) is discarded unconditionally; every
 /// denied IPv4 is discarded. Returns the survivors and how many answers were
 /// discarded.
-pub fn filter_dynamic_addrs(
+pub(crate) fn filter_dynamic_addrs(
     addrs: Vec<SocketAddr>,
     internal_ranges: &[ipnet::Ipv4Net],
     api_server: Option<Ipv4Addr>,
@@ -395,73 +391,6 @@ pub(crate) fn check_descriptor(
 }
 
 // ---------------------------------------------------------------------------
-// Stamping
-// ---------------------------------------------------------------------------
-
-fn sensitive_value(s: &str) -> Result<HeaderValue, &'static str> {
-    let mut v = HeaderValue::from_str(s).map_err(|_| "secret is not a valid header value")?;
-    v.set_sensitive(true);
-    Ok(v)
-}
-
-/// Stamps the credential per the descriptor's position. Any client-supplied
-/// value for the stamped header/field has already been or is removed here
-/// (`Authorization` and `Host` were stripped by
-/// `strip_inbound_auth_headers` before this runs).
-/// Why stamping failed: `Secret` is a server-side fault (the secret cannot be placed), `Malformed` is the caller's request.
-#[derive(Debug)]
-pub(crate) enum StampError {
-    Secret(&'static str),
-    Malformed(&'static str),
-}
-
-pub(crate) fn stamp_dynamic(
-    position: &ServicePosition,
-    secret: &str,
-    query: &mut Option<String>,
-    body: &mut Bytes,
-    headers: &mut HeaderMap,
-) -> Result<(), StampError> {
-    match position {
-        ServicePosition::Bearer => {
-            let v = Zeroizing::new(format!("Bearer {secret}"));
-            headers.insert(header::AUTHORIZATION, sensitive_value(&v).map_err(StampError::Secret)?);
-        }
-        ServicePosition::Header { name } => {
-            crate::position::put_header(headers, name, secret).map_err(StampError::Secret)?;
-        }
-        ServicePosition::Basic { username } => {
-            let raw = Zeroizing::new(format!("{username}:{secret}"));
-            let encoded =
-                Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(raw.as_bytes()));
-            let v = Zeroizing::new(format!("Basic {}", encoded.as_str()));
-            headers.insert(header::AUTHORIZATION, sensitive_value(&v).map_err(StampError::Secret)?);
-        }
-        ServicePosition::Body { field } => {
-            // Discard any caller-supplied value for the field, then insert the
-            // real secret and re-encode (same discipline as the static path).
-            let mut pairs: Vec<(String, String)> = form_urlencoded::parse(body)
-                .into_owned()
-                .filter(|(k, _)| k != field)
-                .collect();
-            pairs.push((field.clone(), secret.to_string()));
-            let encoded = form_urlencoded::Serializer::new(String::new())
-                .extend_pairs(&pairs)
-                .finish();
-            *body = Bytes::from(encoded);
-            headers.remove(header::CONTENT_LENGTH);
-        }
-        ServicePosition::Query { param } => {
-            *query = Some(crate::position::stamp_query(query.as_deref(), param, secret));
-        }
-        ServicePosition::JsonBody { field } => {
-            crate::position::stamp_json_body(field, secret, body, headers).map_err(|e| StampError::Malformed(e.0))?;
-        }
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // Paths
 // ---------------------------------------------------------------------------
 
@@ -494,7 +423,7 @@ pub(crate) fn join_upstream_path(path_prefix: &str, rest: &str) -> String {
 // Logging helpers (no secret value ever reaches them)
 // ---------------------------------------------------------------------------
 
-fn log_line(line: String) {
+pub(crate) fn log_line(line: String) {
     if let Some(sink) = LOG_LINES.get() {
         sink.lock().unwrap().push(line.clone());
     }
@@ -530,24 +459,6 @@ pub(crate) fn dynamic_audit_text(
         escape_for_audit_line(dest),
         reason_word(reason),
     )
-}
-
-/// A refusal with a machine-readable code (R-D): the shared `proxy::coded_refusal` JSON body
-/// `{"error":"<fixed text>","code":"<code>"}`. `log_detail` goes to the server log only.
-pub(crate) fn coded(
-    status: StatusCode,
-    code: &'static str,
-    log_detail: impl std::fmt::Display,
-) -> Response {
-    log_line(format!("kubeclaw-broker: {log_detail} code={code}"));
-    let message = match code {
-        CODE_SECRET_MISSING => "secret missing",
-        CODE_BINDING_MISMATCH => "secret binding mismatch",
-        CODE_SECRET_STORE_UNAVAILABLE => "secret store unavailable",
-        CODE_DESTINATION_DENIED => "destination not allowed",
-        _ => "refused",
-    };
-    coded_refusal(status, code, message)
 }
 
 // ---------------------------------------------------------------------------
@@ -620,83 +531,20 @@ pub fn describe_policy(policy: Option<&ServicePolicy>) -> String {
 // Dynamic egress client (P6)
 // ---------------------------------------------------------------------------
 
-/// Installed as the dynamic client's DNS resolver. Resolves through the
-/// configured [`Resolver`] (production: `TokioResolver`, i.e. the pod's DNS =
-/// broker-dns), discards every non-IPv4 and every denied IPv4 answer, logs the
-/// host and the count of discarded answers, and fails with [`ResolverDenied`]
-/// when nothing is left. reqwest connects only to what this returns, so there
-/// is no separate check-then-connect step to race.
-pub struct DynamicResolver {
-    lookup: Arc<dyn Resolver>,
-    internal_ranges: Vec<ipnet::Ipv4Net>,
-    api_server: Option<Ipv4Addr>,
-    allow_private: Vec<ipnet::Ipv4Net>,
-}
-
-impl Resolve for DynamicResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_string();
-        let lookup = self.lookup.clone();
-        let internal_ranges = self.internal_ranges.clone();
-        let api_server = self.api_server;
-        let allow_private = self.allow_private.clone();
-        Box::pin(async move {
-            // Port 0: reqwest fills in the request's real port itself.
-            let addrs = lookup
-                .lookup(&host, 0)
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-            let not_ipv4 = crate::dns_filter::all_ipv6(&addrs);
-            let (survivors, discarded) =
-                filter_dynamic_addrs(addrs, &internal_ranges, api_server, &allow_private);
-            if discarded > 0 {
-                log_line(format!(
-                    "kubeclaw-broker: WARN dynamic dns host={} discarded_denied_addresses={discarded}",
-                    escape_for_audit_line(&host)
-                ));
-            }
-            if survivors.is_empty() {
-                return Err(Box::new(ResolverDenied {
-                    host: host.clone(),
-                    not_ipv4,
-                })
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            Ok(Box::new(survivors.into_iter()) as Addrs)
-        })
-    }
-}
-
-impl DynamicResolver {
-    /// The one constructor: `DynamicEgress::new` (dynamic services) and `PublicEgress::new` (catalog `public` entries) both
-    /// build their resolver here, so the deny-list semantics cannot diverge between the two.
-    pub(crate) fn new(
-        lookup: Arc<dyn Resolver>,
-        internal_ranges: &[ipnet::Ipv4Net],
-        api_server: Option<Ipv4Addr>,
-        allow_private: &[ipnet::Ipv4Net],
-    ) -> Self {
-        DynamicResolver {
-            lookup,
-            internal_ranges: internal_ranges.to_vec(),
-            api_server,
-            allow_private: allow_private.to_vec(),
-        }
-    }
-}
-
-/// The hardened client both dynamic services and public entries dial with. `hardened_client_builder` (no redirect, no proxy
+/// The hardened client both dynamic services and public entries dial with. `hardened_client_builder_pinned` (no redirect, no proxy
 /// environment: E14) with its DNS resolver replaced by `resolver`, `https_only(true)`, a 10 s connect timeout, a
 /// `DYNAMIC_READ_TIMEOUT` gap between reads, and (private CAs / tests) the roots in `extra_roots_pem` on top of reqwest's
-/// webpki roots. Extracted unchanged from `DynamicEgress::new`.
-pub(crate) fn build_dynamic_client(
-    resolver: DynamicResolver,
+/// webpki roots. `dns` is the client's only name resolution: the `PinnedResolver` the decision pins. Extracted unchanged from
+/// `DynamicEgress::new`.
+pub(crate) fn build_dynamic_client<R: Resolve + 'static>(
+    dns: Arc<R>,
     extra_roots_pem: Option<&[u8]>,
 ) -> anyhow::Result<reqwest::Client> {
-    let mut builder = crate::proxy::hardened_client_builder(&resolver.internal_ranges, resolver.api_server)
-        .dns_resolver(Arc::new(resolver))
+    let mut builder = crate::proxy::hardened_client_builder_pinned(&[], None)
+        .0
+        .dns_resolver(dns)
         .https_only(true)
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(crate::decision::timeouts::PUBLIC_CONNECT)
         // Upstreams are user-chosen: a server that accepts and then stalls must not hold a broker task forever. This bounds the
         // gap between reads, not the whole response, so a long stream that keeps sending is unaffected.
         .read_timeout(DYNAMIC_READ_TIMEOUT);
@@ -729,20 +577,25 @@ impl Resolver for HostMapResolver {
     }
 }
 
-/// Everything the dynamic route needs besides the secret store: the dedicated
-/// client and the (optional) boundary policy.
+/// Everything the dynamic route needs besides the secret store: the dedicated client with its `PinnedResolver`, the
+/// (optional) boundary policy and what the decision's address policy reads (lookup, internal ranges, API server and the
+/// policy's `allow_private_cidrs`).
 pub struct DynamicEgress {
-    pub(crate) client: reqwest::Client,
+    client: reqwest::Client,
+    pins: Arc<PinnedResolver>,
     policy: Option<ServicePolicy>,
+    lookup: Arc<dyn Resolver>,
+    internal_ranges: Vec<ipnet::Ipv4Net>,
+    api_server: Option<Ipv4Addr>,
+    allow_private: Vec<ipnet::Ipv4Net>,
 }
 
 impl DynamicEgress {
-    /// Builds the dynamic client. Starts from `hardened_client_builder`
-    /// (`.redirect(none)`, `.no_proxy()`: E14, one definition for both
-    /// clients), replaces its DNS resolver with [`DynamicResolver`], and adds
-    /// `https_only(true)`, a 10 s connect timeout and (tests / private CAs)
-    /// the roots in `extra_roots_pem` on top of reqwest's webpki roots.
-    /// Validates the policy's `allow_private_cidrs` first.
+    /// Builds the dynamic client. Starts from `hardened_client_builder` (`.redirect(none)`, `.no_proxy()`: E14, one
+    /// definition for both clients), replaces its DNS resolver with this egress's own [`PinnedResolver`] (the decision
+    /// applies the service policy's deny-list and allow list and pins the survivors; the client resolves nothing
+    /// itself), and adds `https_only(true)`, a 10 s connect timeout and (tests / private CAs) the roots in
+    /// `extra_roots_pem` on top of reqwest's webpki roots. Validates the policy's `allow_private_cidrs` first.
     pub fn new(
         policy: Option<ServicePolicy>,
         internal_ranges: &[ipnet::Ipv4Net],
@@ -755,15 +608,44 @@ impl DynamicEgress {
             None => Vec::new(),
         };
         validate_allow_private_cidrs(&allow_private, internal_ranges, api_server)?;
-        let resolver = DynamicResolver::new(lookup, internal_ranges, api_server, &allow_private);
+        let pins = PinnedResolver::new();
+        let client = build_dynamic_client(pins.clone(), extra_roots_pem)?;
         Ok(DynamicEgress {
-            client: build_dynamic_client(resolver, extra_roots_pem)?,
+            client,
+            pins,
             policy,
+            lookup,
+            internal_ranges: internal_ranges.to_vec(),
+            api_server,
+            allow_private,
         })
     }
 
     pub fn policy(&self) -> Option<&ServicePolicy> {
         self.policy.as_ref()
+    }
+
+    pub(crate) fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
+    /// The `PinnedResolver` installed in the client.
+    pub(crate) fn pins(&self) -> &Arc<PinnedResolver> {
+        &self.pins
+    }
+
+    /// The service policy's `allow_private_cidrs` (empty without a policy).
+    pub(crate) fn allow_private(&self) -> &[ipnet::Ipv4Net] {
+        &self.allow_private
+    }
+
+    /// What the dynamic address policy reads.
+    pub(crate) fn address_inputs(&self) -> AddressInputs<'_> {
+        AddressInputs {
+            lookup: &self.lookup,
+            internal_ranges: &self.internal_ranges,
+            api_server: self.api_server,
+        }
     }
 }
 
@@ -771,7 +653,7 @@ impl DynamicEgress {
 // The `/s/<uuid>[/<rest>]` handler
 // ---------------------------------------------------------------------------
 
-fn audit(
+pub(crate) fn audit(
     claims: &crate::token::Claims,
     svc: Uuid,
     owner: Option<Uuid>,
@@ -779,234 +661,81 @@ fn audit(
     decision: &str,
     reason: Option<Reason>,
 ) {
-    let who = Who::of(claims);
-    log_line(dynamic_audit_text(who, &claims.pri, svc, owner, dest, decision, reason));
+    audit_who(Who::of(claims), &claims.pri, svc, owner, dest, decision, reason);
+}
+
+/// One audit line (and, for a reason, the egress report) for a dynamic request, from an already extracted identity.
+pub(crate) fn audit_who(
+    who: Who<'_>,
+    pri: &str,
+    svc: Uuid,
+    owner: Option<Uuid>,
+    dest: &str,
+    decision: &str,
+    reason: Option<Reason>,
+) {
+    log_line(dynamic_audit_text(who, pri, svc, owner, dest, decision, reason));
     if let Some(reason) = reason {
         crate::egress_report::report(&format!("svc:{svc}"), dest, reason, who);
     }
 }
 
-/// Handles one dynamic-service request. Called from `proxy_handler` for any
-/// path under `/s/`. Order (spec §4.3): token -> descriptor lookup ->
-/// descriptor checks -> path checks -> secret fetch -> binding -> strip ->
-/// stamp -> dial (no redirects) -> audit.
+/// The data plane of one dynamic-service request, after `decide` allowed it: pin the checked addresses on the dynamic
+/// client, send (no redirects), relay, and audit the outcome. The decision order (spec 4.3) is token, descriptor, path,
+/// secret, binding, strip, stamp, resolve; this function only dials what it was given.
 pub(crate) async fn handle(
-    state: Arc<AppState>,
+    state: &AppState,
     method: Method,
-    uri: Uri,
     headers: HeaderMap,
-    mut body: Bytes,
+    body: Bytes,
+    allow: Allow,
 ) -> Response {
-    let not_found = || (StatusCode::NOT_FOUND, "no catalog entry for this path").into_response();
     let Some(dynamic) = state.dynamic.as_ref() else {
-        return not_found();
+        return (StatusCode::NOT_FOUND, "no catalog entry for this path").into_response();
     };
-    let Some((svc_id, rest)) = split_dynamic_path(uri.path()) else {
-        return not_found();
-    };
-
-    let Some(token) = headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()) else {
-        return (StatusCode::UNAUTHORIZED, "missing capability token").into_response();
-    };
-    let claims = match state.keyring.verify(token) {
-        Ok(c) => c,
-        Err(e) => {
-            crate::metrics::token_rejected(&e);
-            return opaque_error(
-                StatusCode::UNAUTHORIZED,
-                format!("dynamic service {svc_id}: token verification failed: {e}"),
-                "invalid token",
-            );
-        }
-    };
-
-    if claims.svc.len() > MAX_SVC_ON_VERIFY {
-        audit(&claims, svc_id, None, "-", "denied", Some(Reason::NotAdmitted));
+    let Some(ids) = allow.audit.dynamic.as_ref() else {
         return opaque_error(
-            StatusCode::FORBIDDEN,
-            format!(
-                "dynamic service {svc_id}: token carries {} descriptors (maximum {MAX_SVC_ON_VERIFY})",
-                claims.svc.len()
-            ),
-            "service not authorized",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "dynamic decision carries no service identity",
+            "internal error",
         );
-    }
-    let Some(desc) = claims.svc.iter().find(|d| d.id == svc_id) else {
-        audit(&claims, svc_id, None, "-", "denied", Some(Reason::NotAdmitted));
+    };
+    let (svc_id, owner, dest) = (ids.svc, ids.owner, allow.audit.dest.as_str());
+    let line = |decision: &str, reason: Option<Reason>| {
+        let who = Actor::who(&allow.actor);
+        audit_who(who, &ids.pri, svc_id, owner, dest, decision, reason);
+    };
+    let out_headers = allow.apply_headers(&headers);
+    let body = allow.body.clone().unwrap_or(body);
+    let Ok(url) = reqwest::Url::parse(&format!("https://{}{}", allow.authority, allow.path_and_query)) else {
+        line("error", Some(Reason::UpstreamError));
         return opaque_error(
-            StatusCode::FORBIDDEN,
-            format!("token does not carry a descriptor for service {svc_id}"),
-            "service not authorized",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("dynamic service {svc_id}: decided URL does not parse"),
+            "upstream request failed",
         );
     };
-    let dest = format!("{}:{}", desc.host, desc.port);
-
-    let authorized = match check_descriptor(desc, &claims.pri, dynamic.policy()) {
-        Ok(a) => a,
-        Err(refusal) => {
-            let reason = if refusal == DescriptorRefusal::IpLiteralHost { Reason::DenyList } else { Reason::NotAdmitted };
-            audit(&claims, svc_id, desc.owner, &dest, "denied", Some(reason));
-            let detail = format!("dynamic service {svc_id}: descriptor refused: {refusal:?}");
-            return match refusal.code() {
-                Some(code) => coded(StatusCode::FORBIDDEN, code, detail),
-                None => opaque_error(StatusCode::FORBIDDEN, detail, "service not authorized"),
-            };
-        }
-    };
-
-    // The forwarded path is never percent-decoded; reject traversal on the
-    // decoded form, and a raw backslash (the `url` crate treats it as `/`).
-    if has_dotdot_segment(rest) || rest.contains('\\') {
-        audit(&claims, svc_id, desc.owner, &dest, "denied", Some(Reason::NotAdmitted));
-        return (StatusCode::BAD_REQUEST, "path traversal is not allowed").into_response();
-    }
-    let mut url = format!(
-        "https://{}:{}{}",
-        desc.host,
-        desc.port,
-        join_upstream_path(&desc.path_prefix, rest)
-    );
-    if let Some(query) = uri.query() {
-        url.push('?');
-        url.push_str(query);
-    }
-    let mut parsed = match reqwest::Url::parse(&url) {
-        Ok(u) => u,
-        Err(e) => {
-            audit(&claims, svc_id, desc.owner, &dest, "denied", Some(Reason::NotAdmitted));
-            return opaque_error(
-                StatusCode::BAD_REQUEST,
-                format!("dynamic service {svc_id}: upstream URL does not parse: {e}"),
-                "request malformed",
-            );
-        }
-    };
-    // Belt and braces: the parsed URL must still name exactly the descriptor's
-    // scheme, host and port (nothing in `rest` or the query moved the authority).
-    if parsed.scheme() != "https"
-        || parsed.host_str() != Some(desc.host.as_str())
-        || parsed.port_or_known_default() != Some(desc.port)
-    {
-        audit(&claims, svc_id, desc.owner, &dest, "denied", Some(Reason::NotAdmitted));
-        return coded(
-            StatusCode::FORBIDDEN,
-            CODE_DESTINATION_DENIED,
-            format!("dynamic service {svc_id}: parsed upstream URL does not match the descriptor"),
-        );
-    }
-
-    let mut out_headers = strip_inbound_auth_headers(&headers);
-    for name in strip_hop_by_hop_and_ws_header_names(&out_headers) {
-        out_headers.remove(&name);
-    }
-    // Refuse a malformed json_body request before the secret store is read (same discipline as the static path).
-    if matches!(desc.position, ServicePosition::JsonBody { .. })
-        && crate::position::check_json_request(&out_headers, &body).is_err()
-    {
-        audit(&claims, svc_id, desc.owner, &dest, "denied", Some(Reason::NotAdmitted));
-        return opaque_error(
-            StatusCode::BAD_REQUEST,
-            format!("dynamic service {svc_id}: request body is not a JSON object"),
-            "request malformed",
-        );
-    }
-
-    let stored = match state.secrets.get(&authorized.locator).await {
-        Ok(s) => s,
-        Err(SecretError::NotFound) => {
-            audit(&claims, svc_id, desc.owner, &dest, "denied", Some(Reason::NoCredential));
-            return coded(
-                StatusCode::FAILED_DEPENDENCY,
-                CODE_SECRET_MISSING,
-                format!("dynamic service {svc_id}: secret not found"),
-            );
-        }
-        Err(SecretError::Denied) => {
-            audit(&claims, svc_id, desc.owner, &dest, "denied", Some(Reason::NoCredential));
-            return opaque_error(
-                StatusCode::FORBIDDEN,
-                format!("dynamic service {svc_id}: secret store refused the locator"),
-                "service not authorized",
-            );
-        }
-        Err(SecretError::Unavailable(detail)) => {
-            audit(&claims, svc_id, desc.owner, &dest, "denied", Some(Reason::NoCredential));
-            return coded(
-                StatusCode::SERVICE_UNAVAILABLE,
-                CODE_SECRET_STORE_UNAVAILABLE,
-                format!("dynamic service {svc_id}: secret store unavailable: {detail}"),
-            );
-        }
-    };
-    if !binding_ok(
-        authorized.required_binding.as_ref(),
-        stored.binding.as_ref(),
-    ) {
-        audit(&claims, svc_id, desc.owner, &dest, "denied", Some(Reason::NoCredential));
-        return coded(
-            StatusCode::FORBIDDEN,
-            CODE_BINDING_MISMATCH,
-            format!("dynamic service {svc_id}: stored binding does not match the descriptor"),
-        );
-    }
-
-    let mut query: Option<String> = uri.query().map(str::to_owned);
-    if let Err(e) = stamp_dynamic(&desc.position, &stored.value, &mut query, &mut body, &mut out_headers) {
-        audit(&claims, svc_id, desc.owner, &dest, "denied", Some(Reason::NoCredential));
-        return match e {
-            StampError::Secret(why) => opaque_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("dynamic service {svc_id}: {why}"),
-                "secret unavailable",
-            ),
-            StampError::Malformed(why) => opaque_error(
-                StatusCode::BAD_REQUEST,
-                format!("dynamic service {svc_id}: {why}"),
-                "request malformed",
-            ),
-        };
-    }
-    drop(stored);
-    // The query is part of the URL the upstream sees: use the stamped one. Setting it cannot move the authority checked above.
-    parsed.set_query(query.as_deref());
-
-    let upstream_req = dynamic
-        .client
-        .request(method, parsed)
-        .headers(out_headers)
-        .body(body);
-    match upstream_req.send().await {
+    // The client resolves nothing itself: it dials exactly the list the decision checked, for the whole request.
+    let _pin = dynamic.pins().pin(allow.dial_host(), &allow.dial);
+    match dynamic.client().request(method, url).headers(out_headers).body(body).send().await {
         Ok(resp) => {
             if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
-                audit(&claims, svc_id, desc.owner, &dest, "denied", Some(Reason::UpstreamError));
+                line("denied", Some(Reason::UpstreamError));
                 return opaque_error(
                     StatusCode::BAD_GATEWAY,
-                    format!(
-                        "dynamic service {svc_id}: upstream replied 101 on the non-upgrade path"
-                    ),
+                    format!("dynamic service {svc_id}: upstream replied 101 on the non-upgrade path"),
                     "upstream request failed",
                 );
             }
-            audit(&claims, svc_id, desc.owner, &dest, "allowed", None);
+            line("allowed", None);
             relay_upstream_response(resp)
         }
-        Err(e) if is_resolver_denied(&e) => {
-            audit(&claims, svc_id, desc.owner, &dest, "denied", Some(send_error_reason(&e)));
-            coded(
-                StatusCode::FORBIDDEN,
-                CODE_DESTINATION_DENIED,
-                format!(
-                    "dynamic service {svc_id}: every address for {} was denied",
-                    desc.host
-                ),
-            )
-        }
         Err(e) => {
-            audit(&claims, svc_id, desc.owner, &dest, "error", Some(send_error_reason(&e)));
+            line("error", Some(send_error_reason(&e)));
             opaque_error(
-            StatusCode::BAD_GATEWAY,
-            format!("dynamic service {svc_id}: upstream request failed: {}", e.without_url()),
-            "upstream request failed",
+                StatusCode::BAD_GATEWAY,
+                format!("dynamic service {svc_id}: upstream request failed: {}", e.without_url()),
+                "upstream request failed",
             )
         }
     }
@@ -1015,6 +744,10 @@ pub(crate) async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decision::stamp::{stamp_dynamic, StampError};
+    use axum::http::HeaderValue;
+    use axum::body::Bytes;
+    use base64::Engine;
     use crate::token::{ServicePosition, SvcDescriptor, SvcSecret};
 
     fn net(s: &str) -> ipnet::Ipv4Net {
@@ -2010,11 +1743,14 @@ mod tests {
                 ),
                 (CODE_DESTINATION_DENIED, StatusCode::FORBIDDEN),
             ] {
-                let resp = coded(
+                let resp = crate::decision::Deny::coded(
                     status,
                     code,
+                    "refused",
                     "detail that must not reach the client: sk-leak",
-                );
+                    crate::egress_report::Reason::NoCredential,
+                )
+                .into_response();
                 assert_eq!(resp.status(), status);
                 assert_eq!(
                     resp.headers().get("content-type").unwrap(),
@@ -2075,14 +1811,19 @@ mod resolver_tests {
         IpAddr::V6(s.parse().unwrap())
     }
 
+    /// The decision's lookup-and-filter step on this egress: `Some(not_ipv4)` for a refused answer, `None` for a name
+    /// that did not resolve (an ordinary DNS failure, not a denial).
+    async fn refusal(e: &DynamicEgress, host: &str) -> Option<bool> {
+        use crate::decision::address::{resolve_filtered, AddrRefusal};
+        match resolve_filtered(e.address_inputs(), e.allow_private(), host, 1).await {
+            Err(AddrRefusal::Denied { not_ipv4, .. }) => Some(not_ipv4),
+            Err(AddrRefusal::Resolution(_)) => None,
+            Ok(addrs) => panic!("{host} must not be reachable in this test: {addrs:?}"),
+        }
+    }
+
     async fn denied(e: &DynamicEgress, host: &str) -> bool {
-        let err = e
-            .client
-            .get(format!("https://{host}:1/"))
-            .send()
-            .await
-            .expect_err("nothing may be reachable in this test");
-        is_resolver_denied(&err)
+        refusal(e, host).await.is_some()
     }
 
     #[tokio::test]
@@ -2118,13 +1859,12 @@ mod resolver_tests {
     }
 
     async fn denial_reason(e: &DynamicEgress, host: &str) -> crate::egress_report::Reason {
-        let err = e
-            .client
-            .get(format!("https://{host}:1/"))
-            .send()
-            .await
-            .expect_err("nothing may be reachable in this test");
-        crate::egress_report::send_error_reason(&err)
+        use crate::egress_report::Reason;
+        match refusal(e, host).await {
+            Some(true) => Reason::NotIpv4,
+            Some(false) => Reason::DenyList,
+            None => Reason::DnsFailed,
+        }
     }
 
     /// Cycle E1 fix round 1: the resolver refusal says WHY, so an all-IPv6 answer is `not_ipv4` and every other refusal
@@ -2196,78 +1936,44 @@ mod resolver_tests {
 
     // ---- public egress: the resolver/client seam is reachable without a ServicePolicy -----------------------------
 
-    fn seam_client(answers: &[(&str, Vec<IpAddr>)], allow: &[ipnet::Ipv4Net]) -> reqwest::Client {
-        let map: HashMap<String, Vec<IpAddr>> =
-            answers.iter().map(|(h, ips)| (h.to_string(), ips.clone())).collect();
-        let resolver = DynamicResolver::new(
-            Arc::new(HostMapResolver(map)),
-            &[net("10.244.0.0/16"), net("10.96.0.0/12")],
-            None,
-            allow,
-        );
-        build_dynamic_client(resolver, None).unwrap()
-    }
-
-    async fn client_denies(c: &reqwest::Client, host: &str) -> bool {
-        let err = c
-            .get(format!("https://{host}:1/"))
-            .send()
-            .await
-            .expect_err("nothing may be reachable in this test");
-        is_resolver_denied(&err)
-    }
-
-    #[tokio::test]
-    async fn public_resolver_denies_cluster_private_and_v6() {
-        let c = seam_client(
-            &[
-                ("cluster.acme.test", vec![v4("10.96.5.5")]),
-                ("pod.acme.test", vec![v4("10.244.1.1")]),
-                ("loop.acme.test", vec![v4("127.0.0.1")]),
-                ("meta.acme.test", vec![v4("169.254.169.254")]),
-                ("priv.acme.test", vec![v4("192.168.1.1")]),
-                ("shared.acme.test", vec![v4("100.64.0.1")]),
-                ("six.acme.test", vec![v6("2001:db8::1")]),
-                ("mapped.acme.test", vec![v6("::ffff:10.96.5.5")]),
-            ],
-            &[],
-        );
-        for host in [
-            "cluster.acme.test", "pod.acme.test", "loop.acme.test", "meta.acme.test", "priv.acme.test",
-            "shared.acme.test", "six.acme.test", "mapped.acme.test",
+    #[test]
+    fn public_filter_denies_cluster_private_and_v6() {
+        let internal = [net("10.244.0.0/16"), net("10.96.0.0/12")];
+        for denied in [
+            sa("10.96.5.5:0"),
+            sa("10.244.1.1:0"),
+            sa("127.0.0.1:0"),
+            sa("169.254.169.254:0"),
+            sa("192.168.1.1:0"),
+            sa("100.64.0.1:0"),
+            sa("[2001:db8::1]:0"),
+            sa("[::ffff:10.96.5.5]:0"),
         ] {
-            assert!(client_denies(&c, host).await, "{host} must be a resolver denial");
+            let (kept, dropped) = filter_dynamic_addrs(vec![denied], &internal, None, &[]);
+            assert_eq!((kept, dropped), (vec![], 1), "{denied}");
         }
-        // Control: an ordinary DNS failure is not a denial (the helper can tell the two apart).
-        assert!(!client_denies(&c, "unknown.acme.test").await);
+        // Control: a public address survives.
+        let (kept, dropped) = filter_dynamic_addrs(vec![sa("8.8.8.8:0")], &internal, None, &[]);
+        assert_eq!((kept, dropped), (vec![sa("8.8.8.8:0")], 0));
     }
 
-    #[tokio::test]
-    async fn public_resolver_allow_private_opens_only_private_space_not_internal() {
-        // The resolver does not validate its allow list (PublicEgress::new / validate_ranges do), so even an allow list
+    #[test]
+    fn allow_private_opens_only_private_space_not_internal() {
+        // The filter does not validate its allow list (PublicEgress::new / validate_ranges do), so even an allow list
         // that names loopback, an internal range and the sibling of an opened /32 must not widen the static denials.
         let allow = [net("10.96.0.0/16"), net("127.0.0.0/8"), net("169.254.0.0/16"), net("192.168.58.13/32")];
-        let c = seam_client(
-            &[
-                ("cluster.acme.test", vec![v4("10.96.5.5")]),
-                ("loop.acme.test", vec![v4("127.0.0.1")]),
-                ("meta.acme.test", vec![v4("169.254.169.254")]),
-                ("sibling.acme.test", vec![v4("192.168.58.14")]),
-                ("zero.acme.test", vec![v4("0.1.2.3")]),
-            ],
-            &allow,
-        );
-        for host in ["cluster.acme.test", "loop.acme.test", "meta.acme.test", "sibling.acme.test", "zero.acme.test"] {
-            assert!(client_denies(&c, host).await, "{host} must stay denied");
+        for denied in ["10.96.5.5:0", "127.0.0.1:0", "169.254.169.254:0", "192.168.58.14:0", "0.1.2.3:0"] {
+            let (kept, dropped) = filter_dynamic_addrs(vec![sa(denied)], &internal(), None, &allow);
+            assert_eq!((kept, dropped), (vec![], 1), "{denied} must stay denied");
         }
-        // Positive control, on the pure filter the resolver delegates to: the opened /32 survives, its sibling does not.
+        // Positive control: the opened /32 survives, its sibling does not.
         let (kept, dropped) = filter_dynamic_addrs(vec![sa("192.168.58.13:0"), sa("192.168.58.14:0")], &internal(), None, &allow);
         assert_eq!((kept, dropped), (vec![sa("192.168.58.13:0")], 1));
     }
 
     #[test]
     fn build_dynamic_client_refuses_a_bad_or_empty_ca_bundle_and_accepts_none() {
-        let resolver = || DynamicResolver::new(Arc::new(HostMapResolver(HashMap::new())), &[], None, &[]);
+        let resolver = || PinnedResolver::new();
         assert!(build_dynamic_client(resolver(), Some(b"this is not a pem bundle")).is_err());
         assert!(build_dynamic_client(resolver(), Some(b"")).is_err());
         assert!(build_dynamic_client(resolver(), None).is_ok());

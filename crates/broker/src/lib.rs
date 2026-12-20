@@ -14,9 +14,11 @@ use tower::{Service, ServiceExt};
 
 pub mod catalog;
 pub mod connect;
+pub mod decision;
 pub mod dns_filter;
 pub mod dynamic;
 pub mod egress_report;
+pub mod envoy;
 pub mod internal;
 pub mod metrics;
 pub mod peer_token;
@@ -33,9 +35,7 @@ pub use catalog::{
     Catalog, CatalogEntry, CredentialId, CredentialPosition, Destination, PublicError,
     PublicPolicy, RangeError, SecretRef, ServableCatalog, TcpError, TcpPolicy, UpstreamScheme,
 };
-pub use dns_filter::{
-    cluster_local_service_parts, is_resolver_denied, FilteringResolver, ResolverDenied,
-};
+pub use dns_filter::cluster_local_service_parts;
 pub use dynamic::DynamicEgress;
 pub use internal::{
     build_internal_router, InternalSecretWrite, InternalSecretWriteResponse, InternalState,

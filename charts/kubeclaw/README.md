@@ -114,6 +114,10 @@ shred -u /tmp/kubeclaw-admin-password   # keep a copy somewhere safe first: it i
 | `broker.catalogJson` | empty | the whole `catalog.json`; empty keeps the fixture catalog |
 | `broker.publicHttpsEgress` | `false` (the minimal example sets `true`) | renders the additive NetworkPolicy `broker-egress-extra`: TCP 443 to any address except link-local, CGNAT, RFC 1918 and the `network.*` CIDRs |
 | `broker.extraEgress` | `[]` | NetworkPolicy egress rules (`to`, `ports`) added to `broker-egress-extra`; never edit `broker-egress` itself, `helm upgrade` reverts that |
+| `broker.dataPlane` | `rust` | `envoy` runs the Envoy egress data plane in the broker pod (initContainer `envoy-roots`, container `envoy`, ConfigMap `envoy-config`, two emptyDirs; the broker's probes move to 9008 and its 8443 port is deleted). Any other value fails the render. The default render is unchanged. Equivalent to `deploy/components/envoy-egress`; switching replaces the broker pod once. The ConfigMap has no hash suffix, so after changing its content run `kubectl rollout restart deployment/broker` |
+| `broker.envoy.image.repository`, `broker.envoy.image.tag` | `envoyproxy/envoy`, `distroless-v1.40.2` | the Envoy image (only with `dataPlane: envoy`) |
+| `broker.envoy.resources` | requests and limits `memory: 1536Mi` | the Envoy container's resources |
+| `broker.envoy.statsIngress` | `false` | renders the NetworkPolicy `envoy-stats-ingress` (TCP 9006 from the metrics scraper peer, namespace and pod labelled `kubeclaw.io/metrics-scraper=true`). Set it only when the install runs such a scraper; without it nothing but default deny reaches 9006 |
 | `oidc.enabled` | `true` | false drops the four OIDC variables |
 | `oidc.issuer`, `oidc.brokerJwksUrl` | empty | empty means the in-namespace `dex` and `broker` URLs |
 | `oidc.audience`, `oidc.adminAudience` | `kubeclaw-web`, `kubeclaw-admin` | token audiences |

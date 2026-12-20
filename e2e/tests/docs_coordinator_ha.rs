@@ -220,7 +220,7 @@ fn project_state_changelog_and_the_guides_describe_active_mode() {
     assert_mentions(
         "CHANGELOG.md [Unreleased]",
         &changelog,
-        &["## [Unreleased] ### Added - None. ## [0.1.0] - unreleased"],
+        &["## [Unreleased] ### Added - Operator change (broker, opt-in): an Envoy data plane"],
     );
     assert_mentions(
         "docs/capability-author-guide.md",

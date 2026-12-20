@@ -46,12 +46,12 @@ fn ensure_crypto_provider() {
 /// needs to agree on the exact same address (the catalog's declared cidr
 /// and the URL a test dials against it must match).
 ///
-/// I10: `spawn_broker`'s client is now built from `hardened_client_builder`,
-/// which installs `FilteringResolver` as its DNS resolver -- and that
-/// resolver enforces the exact same non-overridable `127.0.0.0/8` denial
-/// this function's own doc above describes, unconditionally, for every
-/// address it resolves. So every `Destination::Host` fixture in this file
-/// that used to dial "localhost" now dials this address instead, and this
+/// I10: the decision resolves a Host entry's name through the injected resolver,
+/// applies the same non-overridable `127.0.0.0/8` denial this function's own
+/// doc above describes, unconditionally, to every address it returns, and
+/// pins the checked list the client then dials. So every
+/// `Destination::Host` fixture in this file that used to dial "localhost"
+/// now dials this address instead, and this
 /// function is no longer Range-only: the whole broker proxy suite (not just
 /// the Range tests) now needs a real outbound-routable network interface to
 /// run at all.
@@ -66,7 +66,7 @@ fn local_non_loopback_ipv4() -> std::net::Ipv4Addr {
             "this test needs at least one outbound-routable (non-loopback) network interface \
              -- the whole broker proxy suite in crates/broker/tests/proxy.rs cannot run in a \
              fully network-isolated sandbox (e.g. --network=none, loopback-only), because I10's \
-             FilteringResolver denies loopback unconditionally and every Host-entry fixture in \
+             the address policy denies loopback unconditionally and every Host-entry fixture in \
              this file now dials this address instead of \"localhost\"",
         );
         match socket.local_addr().unwrap().ip() {
@@ -160,7 +160,7 @@ async fn spawn_echo_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
     // Bound to 0.0.0.0, not 127.0.0.1: this upstream must be reachable via
     // the discovered non-loopback address both every Host-based test entry
     // below and the Range-based tests dial (loopback itself can never be
-    // approved -- I10's FilteringResolver denies it unconditionally, and
+    // approved -- I10's address policy denies it unconditionally, and
     // for the same reason it can never be an approved Range either -- see
     // `local_non_loopback_ipv4`).
     let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
@@ -199,7 +199,7 @@ async fn spawn_echo_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
 /// `Range`-based entries ("ranged", "ranged-credentialled"): building them
 /// calls `local_non_loopback_ipv4()` an extra time each, which needs a real
 /// outbound-routable network interface and panics without one -- but every
-/// `Destination::Host` entry below now calls it too (I10's FilteringResolver
+/// `Destination::Host` entry below now calls it too (I10's address policy
 /// denies loopback unconditionally, so "localhost" no longer works as a
 /// stand-in), so this function's own network requirement no longer depends
 /// on `with_range_entries`; that flag now only controls whether the two
@@ -427,10 +427,10 @@ async fn spawn_broker(
     entries.push(
         // I10: a Host entry whose configured host is a literal IPv4
         // address inside the declared internal-range deny-list.
-        // hyper-util's `HttpConnector` skips the DNS resolver hook
-        // entirely for a literal-IP host, so this entry exercises
-        // `proxy.rs`'s pre-dial `literal_host_denied` check, not
-        // `FilteringResolver` -- see `a_host_entry_resolving_to_a_denied_address_is_forbidden_with_an_audit_line`.
+        // A literal IP needs no DNS lookup, so this entry exercises the
+        // decision's literal-host check (`dns_filter::literal_host_denied`),
+        // not the resolve-and-filter step -- see
+        // `a_host_entry_resolving_to_a_denied_address_is_forbidden_with_an_audit_line`.
         CatalogEntry {
             websocket: false,
             id: "denied-internal".to_string(),
@@ -448,9 +448,9 @@ async fn spawn_broker(
         // I10: a Host entry whose configured host is a genuine hostname
         // ("localhost", not `.svc.cluster.local`-exempt) that resolves to
         // an address the deny-list rejects. Unlike "denied-internal" above,
-        // this one IS a real hostname, so hyper-util does hand it to
-        // `FilteringResolver` -- this is the DNS-hook half of I10, not the
-        // pre-dial literal-IP check.
+        // this one IS a real hostname, so the decision resolves it and
+        // filters the answer -- this is the resolve-and-filter half of I10,
+        // not the literal-IP check.
         CatalogEntry {
             websocket: false,
             id: "denied-hostname".to_string(),
@@ -513,6 +513,8 @@ async fn spawn_broker(
     let catalog = catalog
         .into_servable(&internal_ranges, None)
         .expect("test catalog's Range entries should pass validate_ranges");
+    let (http_builder, static_pins) =
+        kubeclaw_broker::proxy::hardened_client_builder_pinned(&internal_ranges, None);
     let state = Arc::new(AppState {
         catalog,
         keyring,
@@ -524,12 +526,13 @@ async fn spawn_broker(
         // `build_http_client`), so there is exactly one definition of spec
         // E14's two settings, not a hand-built test client that could
         // silently drift from what production actually ships.
-        http: kubeclaw_broker::proxy::hardened_client_builder(&internal_ranges, None)
+        http: http_builder
             // Trusting only our own freshly-minted, test-only self-signed
             // cert — never a production setting.
             .danger_accept_invalid_certs(true)
             .build()
             .unwrap(),
+        static_pins,
         // This helper's tests never issue a CONNECT, so these four fields
         // are never exercised here -- Task 3's own `connect_tests` module
         // below spawns its broker via `connect::spawn_test_broker` instead,
@@ -2066,10 +2069,9 @@ async fn a_credentialled_range_entry_with_a_working_secret_is_audited_as_allowed
 
 /// I10, pre-dial literal-IP check: a Host entry whose configured host is
 /// already an IPv4 literal inside the internal-range deny-list is refused
-/// with 403 and an audit `decision=denied` line, never dialed --
-/// hyper-util's `HttpConnector` would otherwise skip `FilteringResolver`
-/// entirely for this shape of entry (see `dns_filter::literal_host_denied`'s
-/// doc). `spawn_broker`'s "open" entry (a real upstream, 200 OK) is the
+/// with 403 and an audit `decision=denied` line, never dialed -- a literal
+/// IP is never resolved, so only that check can refuse this shape of entry
+/// (see `dns_filter::literal_host_denied`'s doc). `spawn_broker`'s "open" entry (a real upstream, 200 OK) is the
 /// positive control in the SAME test run, proving the deny-list is scoped
 /// to this one entry, not a global failure of the client.
 #[tokio::test]
@@ -2127,15 +2129,15 @@ async fn a_host_entry_resolving_to_a_denied_address_is_forbidden_with_an_audit_l
     );
 }
 
-/// I10, `FilteringResolver` (DNS-hook) half: a Host entry whose configured
+/// I10, resolve-and-filter half: a Host entry whose configured
 /// host is a genuine hostname -- `"localhost"`, not `.svc.cluster.local`
 /// exempt -- that resolves to an address the deny-list rejects (loopback,
 /// tier one, unconditional) is refused with 403 and an audit
 /// `decision=denied` line, never dialed. Unlike
 /// `a_host_entry_resolving_to_a_denied_address_is_forbidden_with_an_audit_line`,
-/// this entry's host is NOT an IP literal, so hyper-util does hand it to
-/// `FilteringResolver` -- this test exercises the real reqwest/hyper dial
-/// path through that resolver, not the pre-dial literal-IP check.
+/// this entry's host is NOT an IP literal, so the decision resolves it and
+/// filters the answer -- this test exercises that path through the real
+/// reqwest/hyper dial, not the literal-IP check.
 /// `spawn_broker`'s "open" entry is the positive control in the SAME test
 /// run, same reasoning as the sibling test above.
 #[tokio::test]

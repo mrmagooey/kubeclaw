@@ -69,7 +69,7 @@ pub fn append_note(text: &mut String, found: &DeniedSummary) {
 }
 
 /// The closed reason set and the fixed phrase of each (V9). `other` is the fold's reason and the reading of anything unknown.
-const PHRASES: [(&str, &str); 13] = [
+const PHRASES: [(&str, &str); 14] = [
     ("not_admitted", "destination not permitted for this tool"),
     ("invalid_token", "credential token rejected"),
     ("no_credential", "no credential available"),
@@ -82,6 +82,10 @@ const PHRASES: [(&str, &str); 13] = [
     ("tls_failed", "TLS failure"),
     ("not_ipv4", "address family not supported"),
     ("network_policy", "destination blocked by network policy"),
+    (
+        "unsupported_position",
+        "credential position not supported by this data plane",
+    ),
     (OTHER, "other refusals"),
 ];
 

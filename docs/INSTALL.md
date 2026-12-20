@@ -36,7 +36,7 @@ Background and accepted risks: `docs/specs/2026-09-27-v2-install.md` §5
 
 - [Quick start](#quick-start) · [Quick start on minikube (one command)](#quick-start-on-minikube-one-command) · [Install with Helm](#install-with-helm)
 - Install, in order: [0. Tooling](#0-tooling) · [1. Build and push images](#1-build-and-push-images-to-a-real-registry) · [2. Set the image refs](#2-set-the-image-refs) · [3. Service CIDR](#3-if-your-clusters-service-cidr-differs-from-10960012) · [4. Namespace](#4-namespace) · [5. Secrets](#5-secrets-the-manifests-reference-but-do-not-create) · [6. Signing key](#6-the-brokers-signing-key) · [7. Apply](#7-apply) · [8. Populate the catalog](#8-populate-the-catalog) (including [the `anthropic` entry](#the-anthropic-catalog-entry) and [the model](#choose-the-model-kubeclaw_model), [several providers and routing](#multiple-providers-routing-and-fallback)) · [9. Internal addresses](#9-catalog-host-entries-and-internal-addresses-i10) · [10. Seed the admin](#10-seed-the-admin-account-mandatory-no-default--spec-8) · [11. Unverified ceiling](#11-widen-unverified-ceiling-for-the-unverified-channels-you-register-d4) · [12. Manifests and credentials](#12-register-manifests-and-mint-credentials) · [13. Verify](#13-verify)
-- Running it: [Network exposure and listener TLS](#network-exposure-and-listener-tls) · [Single-namespace mode](#single-namespace-mode) · [Several installs in one cluster](#several-installs-in-one-cluster-one-install-per-tenant) · [Sizing](#sizing) · [High availability and restarts](#high-availability-and-restarts) · [Retention](#retention) · [Usage accounting and budgets](#usage-accounting-and-budgets) · [Backup and restore](#backup-and-restore) · [Upgrading](#upgrading) · [Keyring rotation](#keyring-rotation) · [Metrics](#metrics) · [Voice and audio](#voice-and-audio) · [Uninstall](#uninstall)
+- Running it: [Network exposure and listener TLS](#network-exposure-and-listener-tls) · [Single-namespace mode](#single-namespace-mode) · [Several installs in one cluster](#several-installs-in-one-cluster-one-install-per-tenant) · [Operating the Envoy data plane](#operating-the-envoy-data-plane) · [Sizing](#sizing) · [High availability and restarts](#high-availability-and-restarts) · [Retention](#retention) · [Usage accounting and budgets](#usage-accounting-and-budgets) · [Backup and restore](#backup-and-restore) · [Upgrading](#upgrading) · [Keyring rotation](#keyring-rotation) · [Metrics](#metrics) · [Voice and audio](#voice-and-audio) · [Uninstall](#uninstall)
 - Reference: [Environment variable reference](#environment-variable-reference) · [Operator tools](#operator-tools) · [Running outside Kubernetes](#running-outside-kubernetes)
 
 ## Quick start
@@ -1226,7 +1226,7 @@ Accepted risks: the stream is opaque to the broker, so it cannot stop domain fro
 
 ### Egress events
 
-Every refusal or failure of the broker carries one reason from a closed set: `not_admitted`, `invalid_token`, `no_credential`, `deny_list`, `dns_failed`, `redirect_refused` (reserved: the broker returns a 3xx to the caller unfollowed, so no broker site emits it today), `cap_reached`, `dial_failed`, `upstream_error`, `tls_failed`, `not_ipv4`. A twelfth value, `network_policy`, is never a broker reason: it is the reason of a drop the Hubble flow reader reports as `source: cni` (a Cilium network policy dropped a tool pod's egress), and the coordinator accepts it from that source alone.
+Every refusal or failure of the broker carries one reason from a closed set: `not_admitted`, `invalid_token`, `no_credential`, `deny_list`, `dns_failed`, `redirect_refused` (reserved: the broker returns a 3xx to the caller unfollowed, so no broker site emits it today), `cap_reached`, `dial_failed`, `upstream_error`, `tls_failed`, `not_ipv4`, `unsupported_position` (Envoy data plane only: the entry's credential position reads the request body). A thirteenth value, `network_policy`, is never a broker reason: it is the reason of a drop the Hubble flow reader reports as `source: cni` (a Cilium network policy dropped a tool pod's egress), and the coordinator accepts it from that source alone.
 
 **Audit line format change.** Every broker audit line (`audit ...` and `tunnel_audit ...`, open, denial and close alike) now has `workload=<the token's workload claim, or ->` straight after `principal=`, and denial lines end `reason=<value or ->`: `audit principal=<sub> workload=<workload> entry=<id> dest=<host:port> decision=denied reason=deny_list`. The old `decision=denied reason=bad_host` is now `not_admitted`, and `reason=denied` (every address refused) is now `deny_list`. A log parser that matched `principal=<x> entry=` must tolerate the new field; allowed requests still write the line to stderr only.
 
@@ -1332,6 +1332,98 @@ spec:
         - protocol: TCP
           port: 5432                  # the entry's ports
 ```
+
+## Operating the Envoy data plane
+
+By default the broker proxies workload traffic itself (the Rust plane, port 8443). An optional second data plane puts Envoy in the broker pod: Envoy moves the bytes on 8443, and the broker keeps every decision (admission, address checks, credential stamping, caps, audit and egress events) and answers Envoy over loopback. The Service `broker`, the pod labels, the coordinator's `KUBECLAW_BROKER_PROXY_URL` and the catalog are unchanged. Nothing in the base or the overlays turns it on. The design, the divergences and the measurements are in `docs/specs/2026-12-19-v2-envoy-egress.md`.
+
+### Enabling it
+
+With kustomize, list `deploy/components/envoy-egress` under `components:` of the kustomization that owns `images:` and sets `namespace:` (your copy of the production overlay does both). A layer above production that only lists `resources: [../production]` and the component renders `ConfigMap/envoy-config` and `NetworkPolicy/envoy-stats-ingress` with no namespace, because production's `namespace:` covers only its own resources: `kubectl apply -k` then puts them in your context namespace and the broker pod stays in `ContainerCreating` (configmap `envoy-config` not found). Such a layer must set the same `namespace:` itself, as in the example:
+
+```yaml
+namespace: kubeclaw          # the layer sets namespace: itself, same value as production
+resources:
+  - ../production            # or your copy of it
+components:
+  - ../../components/envoy-egress
+```
+
+The component adds to the `broker` Deployment the initContainer `envoy-roots` (the broker image running `write-roots /roots/ca.pem`, which writes the trust roots Envoy dials upstream with), the container `envoy`, the ConfigMap `envoy-config` (generated from the component's `envoy.yaml`, which is byte-equal to `crates/broker/envoy/envoy.yaml`) and two emptyDirs. It sets `KUBECLAW_BROKER_DATA_PLANE=envoy` and the loopback binds on the broker container, deletes the broker's own 8443 port, moves the broker's probes to 9008 and gives Envoy probes on 9007. The Envoy image is `envoyproxy/envoy:distroless-v1.40.2`; retarget it with an `images:` entry for `envoyproxy/envoy`.
+
+With Helm, `--set broker.dataPlane=envoy` renders the same objects (`rust`, the default, renders exactly what it did before). `broker.envoy.image` takes `repository` and `tag` only, so a mirror registry goes into `repository`. `broker.envoy.resources` must not be null (the default is `1536Mi` requests and limits). `broker.envoy.statsIngress` is `false` by default; set it to `true` only when you run a metrics scraper (see "Ports and the stats policy"). Any other `broker.dataPlane` value fails the render.
+
+Three rules for overlays that patch the broker pod:
+- **Image names.** An overlay that layers on another overlay and retargets the broker image must name `REGISTRY/kubeclaw-broker`, not the bare `kubeclaw-broker`: the bare spelling retargets neither container in a layered overlay (this is true without the component too). The component copies the broker container's image string onto `envoy-roots`, so one `images:` entry on the right name retargets both.
+- **Container order and ports.** A patch that touches the broker pod's containers must list `- name: broker` first (an empty entry is enough): the code and the tests read `containers[0]`, and a patch that names only `envoy` makes the strategic merge put `envoy` first. A patch that adds a containerPort to the broker container must omit `protocol:` (TCP is the default); an explicit `protocol: TCP` defeats the component's `$patch: delete` of the broker's 8443 port, and the pod then declares the `http` port name twice.
+- **`KUBECLAW_DYNAMIC_CA_BUNDLE`.** `write-roots` reads that variable from its own environment. An operator who sets it (and mounts the file) on the broker container must set the same variable and the same mount on the `envoy-roots` initContainer, or the extra CA never reaches Envoy's trust file and upstreams signed by it fail with 502. The e2e overlay `e2e/manifests-envoy/broker-envoy-patch.yaml` does exactly this and is the pattern to copy:
+
+```yaml
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: envoy-roots
+          env:
+            - name: KUBECLAW_DYNAMIC_CA_BUNDLE
+              value: /etc/kubeclaw-dynamic-ca/ca.pem
+          volumeMounts:
+            - name: dynamic-ca
+              mountPath: /etc/kubeclaw-dynamic-ca
+              readOnly: true
+```
+
+### Ports and the stats policy
+
+| Container | Port | Name | Purpose |
+|---|---|---|---|
+| envoy | 8443 | `http` | workload requests and CONNECT; the Service's targetPort 8443 now reaches Envoy |
+| envoy | 9006 | `envoy-stats` | `GET /stats/prometheus` only (404 otherwise) |
+| envoy | 9007 | `envoy-health` | `/ready` (readiness, HTTP) and `/live` (the liveness probe is a TCP connect) |
+| broker | 18443 | none, loopback | control routes `/keys`, `/keys.jwks`, `/healthz`, `/verify` |
+| broker | 18081 | none, loopback | ext_authz, access log and `grpc.health.v1` |
+| broker | 8444 | `internal` | unchanged |
+| broker | 9005 | `metrics` | unchanged |
+| broker | 9008 | `broker-health` | `GET /healthz` only |
+
+The broker no longer binds 8443. Envoy's stats listener on 9006 always exists, but nothing admits it except the NetworkPolicy `envoy-stats-ingress`, which admits TCP 9006 from the same scraper peer as `broker-metrics-ingress` (pods labelled `kubeclaw.io/metrics-scraper=true` in namespaces labelled the same). The component ships that policy, so it is meant to be used together with the `metrics` component and edited together with it; the chart renders it only with `broker.envoy.statsIngress: true`. Without a scraper, default deny keeps 9006 closed. No policy admits 9007, 9008, 18443 or 18081 from anything but the kubelet, the node and loopback.
+
+### Readiness
+
+The pod is Ready only when both containers are. Envoy's `/ready` on 9007 answers 200 only while its active gRPC health check of the broker's decision service (every 1 s) is healthy; the broker's `/healthz` on 9008 answers 503 `not ready` until its gRPC listener is bound. `/live` on 9007 does not depend on the broker, but the kubelet's liveness probe is a TCP connect to 9007, not an HTTP request: while Envoy sheds load (see "Memory and shedding") its HTTP listeners answer 503 `envoy overloaded`, `/live` and `/ready` on 9007 and the stats on 9006 included (measured on the pinned image), and an HTTP liveness probe would restart Envoy and drop every connection at the moment it is shedding to survive. Readiness stays HTTP: an overloaded Envoy is unready (the Service stops sending it new traffic) and is not restarted. Envoy's own listeners on 9006 and 9007 ignore the 1024-connection limit, so a flood of idle workload connections cannot make the kubelet restart Envoy; a TCP connect to 9007 is accepted while it sheds. The TCP probe detects a dead or hung listener, not a wedged request path.
+
+A broker outage shows in Envoy's `/ready` only when it lasts longer than the 1 s health-check interval; requests fail closed with 503 at once either way, whatever `/ready` says. If the broker container is killed while Envoy is healthy, the pod goes unready, workloads get Envoy's 503, and the pod recovers when the broker is back without a pod replacement.
+
+### Memory and shedding
+
+The Envoy container requests and is limited to `1536Mi`. Its overload manager has a fixed heap of 1 342 177 280 bytes: at 0.90 of it Envoy stops accepting new requests and answers them `503` with the body `overloaded` instead of being killed for memory, and the downstream connection count is capped at 1024 (further connections are refused at accept). While the shedding is active the stats on 9006 answer 503 too, so a scraper sees a gap, not a restart. Envoy local overflow answers (`UO`, `UH`, `NC`) are also answered `503 overloaded`. The Rust plane has no such threshold. If your tools legitimately hold more than a thousand open connections to the broker, stay on the Rust plane.
+
+### Rollout, rollback and config changes
+
+Adding the component changes the broker pod template, so the switch is one pod replacement (the Deployment runs one replica): in-flight requests, CONNECT tunnels and WebSockets drop, as in any broker restart. Rollback is removing the component (or setting `broker.dataPlane=rust`) and applying again; the Rust plane starts from the same catalog and keyring and the pod has one container, no `envoy-roots` initContainer, port `http` 8443 and probes on 8443 again. Applying the same component twice changes nothing. The ConfigMap `envoy-config` and the NetworkPolicy `envoy-stats-ingress` are not pruned by a plain `kubectl apply`: after a rollback they may be deleted by hand.
+
+The ConfigMap has a fixed name (no hash suffix), so editing the Envoy config does not roll the pod by itself. After a change to it run `kubectl rollout restart deployment/broker`. Per-principal tunnel and WebSocket caps under-count for about 3 s after a restart of the broker container alone, until Envoy's access-log refresh re-adopts the open streams.
+
+### What differs from the Rust plane
+
+The Envoy plane is held to the same conformance suite as the Rust plane (`conformance/egress/README.md`); these are the only differences, each recorded with a reason in `conformance/egress/src/allowlist.rs` and in spec sections 3 and 10.
+
+- **Body credential positions are refused.** Envoy's ext_authz sees headers, not the body, so a catalog entry whose credential position reads or rewrites the request body (`body`, `basic` with the username read from the form body, `json_body`, and the dynamic-service `body` and `json_body` positions) cannot be stamped. Every request to such an entry is answered `403` with the body `credential position not supported by this data plane` and the egress-event reason `unsupported_position`, and the broker logs one warning per such catalog entry at start; it does not refuse to start. Header and query positions work. In particular, OIDC sign-in configured through a body-position catalog entry (for example a `client_secret` sent in the body) does not work on the Envoy plane. Check the catalog for these positions before switching.
+- **Envoy dials one address; there is no multi-address fallback.** The Rust plane tries the next checked address when the first fails to connect; Envoy dials the first checked address only.
+- **Request head limit.** Envoy counts header names and values, not wire bytes, and the limit is 496 KiB: a request head of about 507 828 bytes (for a three-header request) is accepted against 507 904 on the Rust plane, a difference of about 76 to 96 bytes that depends on the number of header lines. It is stricter, never looser.
+- **ND1, codec laxity.** Envoy refuses a missing or malformed `Host`, and `content-length` together with `chunked`, with 400 (stricter). It serves a request line `HTTP/2.0` (read as HTTP/1.0) and one with two spaces, which the Rust plane refuses with 400. Neither has a routing or credential effect.
+- **ND2, WebSocket handshake with a chunked body.** Envoy hides `transfer-encoding: chunked` from ext_authz, so such a handshake is upgraded and its body bytes are tunnel data; when the upstream answers anything but 101 Envoy closes the upstream connection. A content-length handshake is still refused.
+- **ND3, query-stamped path on loopback.** For a query-position credential the stamped `:path` crosses 127.0.0.1 inside the pod, in Envoy's access-log entry to the broker, which already holds the secret. It appears in no log line, metric, event or audit line.
+- **ND4, bare `Upgrade: websocket`.** A path request that carries `Upgrade: websocket` without being a handshake and whose upstream answers 101 is answered `502` only when the upstream stream ends (up to the 300 s idle timeout), not at once. The same holds for an upstream 101 on any non-upgrade request.
+- **Shutdown.** The decision service's gRPC server is capped at 2 s on shutdown, so access-log entries (audit lines and events) for requests that finish more than 2 s after SIGTERM can be lost. No slot leaks.
+- **Cap fail-open window and overload shedding.** Per-principal tunnel and WebSocket caps under-count for about 3 s after a broker-only restart, and under memory pressure Envoy sheds new requests with `503` `overloaded` (spec section 3.3, items 2 and 3; both are described under "Operating the Envoy data plane" above: rollout and restart, and memory).
+- **Public-class cluster after authz.** A bare-websocket request to a public-class destination gets an idle timeout of 0 instead of 60 s.
+
+The approval UI renders the reason verbatim and needs no change. `unsupported_position` is an additive egress-event reason: no migration is needed (the `reason` column of the egress-event table is `TEXT` with no CHECK constraint; the set is closed in code only).
+
+### Running the e2e gate on the Envoy plane
+
+`KUBECLAW_E2E_DATA_PLANE=envoy` selects the overlay `e2e/manifests-envoy` (the e2e overlay plus this component); it requires the single-replica profile. Build the images first (`e2e/build-images.sh`): `--load-changed PROFILE` only loads images whose content differs in the profile's node and never builds, so a stale image is loaded as it is. On a shard that has no host fixtures, `e2e/cluster-refresh.sh` needs `KUBECLAW_E2E_SUBNET` set to the shard's docker subnet (for example `192.168.60.0/24` for `kubeclaw-e2e-2`) or it refuses to run.
 
 ## 9. Catalog Host entries and internal addresses (I10)
 
@@ -3809,6 +3901,10 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_KEYRING_PATH` | `/etc/kubeclaw/keyring.json` | The signing keyring; the broker loads it and never generates one. Overridable so it can run without root-owned paths. | all |
 | `KUBECLAW_SECRETS_DIR` | `/var/run/secrets/kubeclaw` | Directory the `file` backend reads `<credential_ref.name>/<key>` from. | all |
 | `KUBECLAW_BROKER_BIND` | `0.0.0.0:8443` | Socket address of the main listener. | all |
+| `KUBECLAW_BROKER_DATA_PLANE` | `rust` | `rust` or `envoy`. An empty value is `rust`; anything else is a startup error. `envoy` makes the broker the decision service of an Envoy in its pod and stops it binding 8443 ("Operating the Envoy data plane"). Set by `deploy/components/envoy-egress` and the chart option `broker.dataPlane`. | all |
+| `KUBECLAW_BROKER_AUTHZ_BIND` | `127.0.0.1:18081` | Envoy plane only: the ext_authz, access-log and `grpc.health.v1` listener. Loopback only; a non-loopback address is a startup error. | all |
+| `KUBECLAW_BROKER_ROUTER_BIND` | `127.0.0.1:18443` | Envoy plane only: the control router (`/keys`, `/keys.jwks`, `/healthz`, `/verify`) Envoy forwards those paths to. Loopback only; a non-loopback address is a startup error. | all |
+| `KUBECLAW_BROKER_HEALTH_BIND` | `0.0.0.0:9008` | Envoy plane only: the health-only listener (`GET /healthz`) the kubelet probes; 503 `not ready` until the decision service is listening. | all |
 | `KUBECLAW_INTERNAL_LISTEN` | `0.0.0.0:8444` | Coordinator-only write listener for managed secrets. | all |
 | `KUBECLAW_EGRESS_REPORT_URL` | derived from the `kubeclaw-gateway` catalog entry | Where denied and failed attempts are posted as `POST /v1/egress-events`; empty turns reporting off (section 8, "Egress events"). | all |
 | `KUBECLAW_BROKER_METRICS_BIND` | unset (no listener) | Socket address of the opt-in Prometheus `GET /metrics` listener (plain HTTP, unauthenticated, counters only, fixed-word and catalog-entry-name labels). Unset or empty starts no listener; an invalid value or a failed bind aborts startup. Started only when the broker serves (not by `init-keyring`). Reachable only where NetworkPolicy allows it. | all |

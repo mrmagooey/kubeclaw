@@ -1,0 +1,33 @@
+[package]
+publish = false
+name = "kubeclaw-conformance-egress"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Conformance suite for the KubeClaw egress data plane (the broker's HTTP, CONNECT and WebSocket contract)"
+
+[lib]
+name = "conformance_egress"
+path = "src/lib.rs"
+
+[dependencies]
+kubeclaw-broker = { path = "../../crates/broker", features = ["test-support"] }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+futures-util = "0.3"
+axum = { version = "0.7", features = ["ws"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rcgen = "0.13"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+ipnet = "2"
+uuid = { workspace = true }
+zeroize = "1"
+base64 = "0.22"
+serde_json = { workspace = true }
+tower = { version = "0.4", default-features = false, features = ["make", "util"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }

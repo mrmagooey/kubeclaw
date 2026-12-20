@@ -1,0 +1,19 @@
+# e2e overlay for the Envoy data plane (docs/specs/2026-12-19-v2-envoy-egress.md N4). Selected by KUBECLAW_E2E_DATA_PLANE=envoy
+# (e2e/harness-lib.sh harness_overlay_dir; single-replica profile only). It is e2e/manifests plus the envoy-egress component, so
+# ONLY the broker pod and two new objects (ConfigMap envoy-config, NetworkPolicy envoy-stats-ingress) differ from e2e/manifests:
+# a render test pins that.
+#
+# What this overlay adds on top of the component:
+#   - imagePullPolicy: Never on `envoy` and `envoy-roots`, like every other e2e image (build-images.sh loads the Envoy image).
+#   - KUBECLAW_DYNAMIC_CA_BUNDLE and its read-only `dynamic-ca` mount on `envoy-roots`: `write-roots` reads the variable from ITS OWN
+#     environment, so without this the fixture CA set on the broker (e2e/manifests/kustomization.yaml) never reaches /roots/ca.pem.
+namespace: kubeclaw-e2e
+resources:
+  - ../manifests
+components:
+  - ../../deploy/components/envoy-egress
+patches:
+  - path: broker-envoy-patch.yaml
+    target:
+      kind: Deployment
+      name: broker

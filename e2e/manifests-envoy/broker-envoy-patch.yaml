@@ -1,0 +1,23 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: broker
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: envoy-roots
+          imagePullPolicy: Never
+          # Mirrors the broker container's env and mount of e2e/manifests/kustomization.yaml (the `dynamic-ca` volume is already there).
+          env:
+            - name: KUBECLAW_DYNAMIC_CA_BUNDLE
+              value: /etc/kubeclaw-dynamic-ca/ca.pem
+          volumeMounts:
+            - name: dynamic-ca
+              mountPath: /etc/kubeclaw-dynamic-ca
+              readOnly: true
+      containers:
+        # Listed first so the merged container order stays broker, envoy (a patch that names only `envoy` moves it to the front).
+        - name: broker
+        - name: envoy
+          imagePullPolicy: Never

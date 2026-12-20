@@ -10,6 +10,9 @@
 #   * port-forwards are stopped by PID file (e2e/tests/support/mod.rs records each one it starts), never by pattern;
 #   * KUBECLAW_E2E_DRY_RUN=1 prints each destructive action instead of running it.
 #
+# Data plane: KUBECLAW_E2E_DATA_PLANE (rust default or empty, envoy). envoy applies e2e/manifests-envoy (e2e/manifests + the envoy-egress
+#   component) and runs on the single-replica profile only; anything else is refused.
+#
 # Coordinator replicas: KUBECLAW_E2E_COORDINATOR_REPLICAS (1 default, 2 or 3). 2 applies e2e/manifests-replicas (the e2e overlay with
 #   replicas 2 and KUBECLAW_COORDINATOR_MODE=active) instead of e2e/manifests; only e2e/tests/replica_recovery.rs needs it, and
 #   it can also switch a running profile itself (support::replicas::ensure_active_replicas). 3 is the HA profile: it applies
@@ -47,6 +50,8 @@ HARNESS_SUBNET="${KUBECLAW_E2E_SUBNET:-${HARNESS_FIXTURE_SUBNET}}"
 HARNESS_SUBNET_PREFIX="${HARNESS_SUBNET%.0/24}"
 HARNESS_HOST_FIXTURES="${KUBECLAW_E2E_HOST_FIXTURES:-1}"
 HARNESS_COORDINATOR_REPLICAS="${KUBECLAW_E2E_COORDINATOR_REPLICAS:-1}"
+# The broker data plane the profile runs: rust (default or empty) or envoy (e2e/manifests-envoy; single-replica profile only).
+HARNESS_DATA_PLANE="${KUBECLAW_E2E_DATA_PLANE:-rust}"
 # The acme.test fixture CA, leaf and key (secret-backends-up.sh), mounted by acme-https-ext. Like HARNESS_ERGO_TLS_DIR it
 # lives outside every checkout, so deleting the worktree that brought the fixture profile up cannot pull it out from under
 # the running container, and a fixture-less shard reads the fixture profile's ca.pem whichever checkout it runs from.
@@ -117,6 +122,14 @@ harness_check_shard_config() {
     echo "REFUSING: KUBECLAW_E2E_COORDINATOR_REPLICAS='${HARNESS_COORDINATOR_REPLICAS}' must be 1, 2 or 3." >&2
     return 1 ;;
   esac
+  case "${HARNESS_DATA_PLANE}" in rust | envoy) ;; *)
+    echo "REFUSING: KUBECLAW_E2E_DATA_PLANE='${HARNESS_DATA_PLANE}' must be rust or envoy." >&2
+    return 1 ;;
+  esac
+  if [ "${HARNESS_DATA_PLANE}" = envoy ] && [ "${HARNESS_COORDINATOR_REPLICAS}" != 1 ]; then
+    echo "REFUSING: KUBECLAW_E2E_DATA_PLANE=envoy runs on the single-replica profile only" >&2
+    return 1
+  fi
   if [ "${HARNESS_COORDINATOR_REPLICAS}" = 3 ] && [ "${HARNESS_HOST_FIXTURES}" = 1 ]; then
     echo "REFUSING: KUBECLAW_E2E_COORDINATOR_REPLICAS=3 is the HA profile, which is fixture-less (HA-D28: it replaces shard 2):" >&2
     echo "  set KUBECLAW_E2E_HOST_FIXTURES=0 (and KUBECLAW_E2E_PROFILE=kubeclaw-e2e-2 with its own KUBECLAW_E2E_SUBNET)." >&2
@@ -649,8 +662,16 @@ harness_apply_kustomization() {
 
 # The overlay directory (under e2e/) the coordinator replica count selects.
 harness_overlay_dir() {
+  case "${HARNESS_DATA_PLANE}" in rust | envoy) ;; *)
+    echo "REFUSING: KUBECLAW_E2E_DATA_PLANE='${HARNESS_DATA_PLANE}' must be rust or envoy." >&2
+    return 1 ;;
+  esac
+  if [ "${HARNESS_DATA_PLANE}" = envoy ] && [ "${HARNESS_COORDINATOR_REPLICAS}" != 1 ]; then
+    echo "REFUSING: KUBECLAW_E2E_DATA_PLANE=envoy runs on the single-replica profile only" >&2
+    return 1
+  fi
   case "${HARNESS_COORDINATOR_REPLICAS}" in
-    1) echo manifests ;;
+    1) if [ "${HARNESS_DATA_PLANE}" = envoy ]; then echo manifests-envoy; else echo manifests; fi ;;
     2) echo manifests-replicas ;;
     3) echo manifests-ha ;;
     *)

@@ -20,6 +20,8 @@ const NOT_OPERATOR_CONFIG: &[&str] = &[
     "KUBECLAW_UNSTABLE_RECOVERY_TICK_MS",
     "KUBECLAW_UNSTABLE_BINARY_VERSION",
     "KUBECLAW_COORDINATOR_SIGNAL_POLL_MS",
+    // The Envoy acceptance/conformance tests' image override (broker envoy testkit): test-only, never operator config.
+    "KUBECLAW_ENVOY_IMAGE",
 ];
 
 fn repo_root() -> PathBuf {

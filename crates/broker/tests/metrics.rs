@@ -220,3 +220,54 @@ async fn a_connect_tunnel_raises_then_lowers_the_active_gauge() {
     assert_eq!(rejections("wrong_type"), wt + 1.0);
     assert_eq!(sample("kubeclaw_broker_tunnels_active"), active);
 }
+
+/// A cap-refused public or tcp CONNECT is counted under the entry that was chosen before the cap check, never `none`.
+#[tokio::test]
+async fn a_cap_refused_tcp_connect_counts_under_its_chosen_entry() {
+    let _serial = SERIAL.lock().await;
+    let keyring = KeyRing::generate("k1");
+    let ip = local_non_loopback_ipv4();
+    let echo = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = echo.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = echo.accept().await {
+            held.push(s);
+        }
+    });
+    let entry = CatalogEntry {
+        destination: Destination::Tcp {
+            tcp: kubeclaw_broker::TcpPolicy {
+                hosts: Vec::new(),
+                cidrs: vec![format!("{ip}/32").parse().unwrap()],
+                ports: vec![port],
+            },
+        },
+        ..host_entry("m-cap", ip.to_string(), port, false)
+    };
+    // A tcp entry needs a declared cluster range; none of the local addresses is inside it.
+    let ranges = ["10.96.0.0/12".parse().unwrap()];
+    let catalog = kubeclaw_broker::Catalog { entries: vec![entry] }.into_servable(&ranges, None).unwrap();
+    let broker = kubeclaw_broker::connect::spawn_test_broker(catalog, keyring.clone()).await;
+    let token = keyring.mint("probe", "channel:x", &[CredentialId("m-cap".into())], Duration::from_secs(60)).unwrap();
+    let authority = format!("{ip}:{port}");
+    let request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nx-kubeclaw-token: {token}\r\n\r\n");
+    let mut held = Vec::new();
+    let mut buf = [0u8; 256];
+    for i in 0..32 {
+        let mut sock = tokio::net::TcpStream::connect(broker).await.unwrap();
+        sock.write_all(request.as_bytes()).await.unwrap();
+        let n = sock.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"), "pipe {i}");
+        held.push(sock);
+    }
+    let chosen = sample_sum("kubeclaw_broker_requests_total{entry=\"m-cap\"");
+    let none_all = sample_sum("kubeclaw_broker_requests_total{entry=\"none\"");
+    let mut sock = tokio::net::TcpStream::connect(broker).await.unwrap();
+    sock.write_all(request.as_bytes()).await.unwrap();
+    let n = sock.read(&mut buf).await.unwrap();
+    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 503"));
+    assert_eq!(sample_sum("kubeclaw_broker_requests_total{entry=\"m-cap\""), chosen + 1.0);
+    assert_eq!(sample_sum("kubeclaw_broker_requests_total{entry=\"none\""), none_all);
+    drop(held);
+}

@@ -36,6 +36,8 @@ e2e/manifests/channel-*.yaml irc matrix device_identity channel_delivery_ack cha
 e2e/manifests/kustomization.yaml @full
 deploy/* keyring_adoption install_render deploy_ops_render secret_manifests_internal secret_manifests_k8s install_e2e admin_port_policy egress netpol_probe graceful_shutdown
 deploy/base/* @full
+e2e/manifests-envoy/* envoy_data_plane install_render harness_safety
+deploy/components/envoy-egress/* envoy_data_plane install_render
 crates/proto/* @full
 Cargo.toml @full
 Cargo.lock @full
@@ -313,6 +315,7 @@ crates/coordinator/src/turn/claim_gate.rs restart_recovery replica_recovery
 crates/coordinator/src/replica.rs restart_recovery replica_recovery
 crates/store/src/coordinator_instance.rs restart_recovery replica_recovery
 e2e/manifests-replicas/* install_render replica_recovery
+e2e/manifests-envoy/* install_render harness_safety
 crates/coordinator/src/task/supervision.rs replica_singletons
 crates/store/src/schedule.rs replica_singletons
 crates/store/src/task.rs replica_singletons

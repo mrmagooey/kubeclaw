@@ -21,6 +21,7 @@ members = [
     "reference/channel-http",
     "conformance/channel",
     "conformance/capability",
+    "conformance/egress",
     "reference/fake-llm",
     "reference/capability-echo",
     "reference/capability-summarise",

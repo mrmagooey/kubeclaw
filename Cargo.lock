@@ -1940,17 +1940,24 @@ dependencies = [
  "kubeclaw-test-support",
  "libc",
  "percent-encoding",
+ "prost",
+ "prost-types",
+ "protoc-bin-vendored",
  "rand 0.8.8",
  "rcgen",
  "reqwest",
  "rustls",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha2",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tokio-rustls",
+ "tonic",
+ "tonic-build",
+ "tonic-health",
  "tower 0.4.13",
  "uuid",
  "webpki-roots 1.0.9",
@@ -2152,6 +2159,30 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "uuid",
+]
+
+[[package]]
+name = "kubeclaw-conformance-egress"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "kubeclaw-broker",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tower 0.4.13",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

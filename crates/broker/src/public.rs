@@ -1,10 +1,10 @@
 //! Public egress (docs/specs/2026-10-24-v2-public-egress.md): a catalog destination for https hosts the caller names in
 //! the request path, bounded by the operator's `hosts` / `any_public` and `ports`.
 //!
-//! One reqwest client per `public` entry, built at startup: the client's DNS resolver ([`DynamicResolver`]) closes over THAT
-//! entry's `allow_private_cidrs`, so one entry's opened /32 can never admit a request made through a sibling (F9). The
-//! static `AppState.http` client is never used for these requests (it lacks the private-space deny-list). The resolver
-//! filters the one lookup reqwest performs and reqwest dials only what it returns, so there is no check-then-connect gap.
+//! One reqwest client per `public` entry, built at startup, each with its OWN `PinnedResolver`: `decision::public` applies THAT
+//! entry's `allow_private_cidrs` and pins the survivors on THAT entry's instance, so one entry's opened /32 can never admit
+//! a request made through a sibling (F9). The static `AppState.http` client is never used for these requests. The client
+//! dials only what was pinned, so there is no check-then-connect gap.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -16,24 +16,35 @@ use axum::response::Response;
 use base64::Engine;
 use kubeclaw_proto::TOKEN_HEADER;
 
-use crate::catalog::{parse_public_target, Catalog, CatalogEntry, Destination, PublicError, ServableCatalog};
+use crate::catalog::{Catalog, CatalogEntry, Destination, ServableCatalog};
 use crate::connect::Resolver;
-use crate::dns_filter::is_resolver_denied;
+use crate::decision::address::AddressInputs;
+use crate::decision::{Allow, PinnedResolver};
+use crate::dynamic::{build_dynamic_client, validate_allow_private_cidrs};
 use crate::egress_report::{send_error_reason, Actor, Reason};
-use crate::dynamic::{build_dynamic_client, validate_allow_private_cidrs, DynamicResolver};
-use crate::proxy::{
-    drop_proxy_authorization, opaque_error, public_audit_line, relay_upstream_response, AppState, PublicDecision,
-};
+use crate::proxy::{opaque_error, public_audit_line, relay_upstream_response, AppState, PublicDecision};
+
+/// One public entry's client and the `PinnedResolver` installed in it. The decision pins the addresses it checked for
+/// THIS entry on THIS instance, so two entries naming the same host never share a pin.
+struct EntryClient {
+    client: reqwest::Client,
+    pins: Arc<PinnedResolver>,
+}
 
 pub struct PublicEgress {
-    clients: HashMap<String, reqwest::Client>,
+    clients: HashMap<String, EntryClient>,
+    lookup: Arc<dyn Resolver>,
+    internal_ranges: Vec<ipnet::Ipv4Net>,
+    api_server: Option<Ipv4Addr>,
 }
 
 impl PublicEgress {
-    /// Builds one client per `Public` entry of `catalog` with that entry's own `allow_private_cidrs`. It never reads a
-    /// `ServicePolicy`, so the dynamic boundary's allow list is not inherited. Re-validates each entry's allow list (the
-    /// same `validate_allow_private_cidrs` `validate_ranges` runs), so it is safe on a catalog nobody validated.
-    /// `extra_roots_pem` is `KUBECLAW_DYNAMIC_CA_BUNDLE` (F11): extra trust roots on top of webpki for every public client.
+    /// Builds one client per `Public` entry of `catalog`, each with its own `PinnedResolver` (the decision applies that
+    /// entry's `allow_private_cidrs` before pinning). It never reads a `ServicePolicy`, so the dynamic boundary's allow
+    /// list is not inherited. Re-validates each entry's allow list (the same `validate_allow_private_cidrs`
+    /// `validate_ranges` runs), so it is safe on a catalog nobody validated. `extra_roots_pem` is
+    /// `KUBECLAW_DYNAMIC_CA_BUNDLE` (F11): extra trust roots on top of webpki for every public client. `lookup`,
+    /// `internal_ranges` and `api_server` are kept for the decision (`address_inputs`).
     pub fn new(
         catalog: &Catalog,
         internal_ranges: &[ipnet::Ipv4Net],
@@ -52,17 +63,36 @@ impl PublicEgress {
             }
             validate_allow_private_cidrs(&public.allow_private_cidrs, internal_ranges, api_server)
                 .map_err(|e| anyhow::anyhow!("entry '{}': {e}", entry.id))?;
-            let resolver =
-                DynamicResolver::new(lookup.clone(), internal_ranges, api_server, &public.allow_private_cidrs);
-            clients.insert(entry.id.clone(), build_dynamic_client(resolver, extra_roots_pem)?);
+            let pins = PinnedResolver::new();
+            let client = build_dynamic_client(pins.clone(), extra_roots_pem)?;
+            clients.insert(entry.id.clone(), EntryClient { client, pins });
         }
-        Ok(PublicEgress { clients })
+        Ok(PublicEgress {
+            clients,
+            lookup,
+            internal_ranges: internal_ranges.to_vec(),
+            api_server,
+        })
     }
 
     /// The client for `entry_id`, or `None` (a Host entry, an unknown id). The caller answers `None` with a 500 opaque
     /// error -- never with a fallback to `AppState.http`.
     pub(crate) fn client(&self, entry_id: &str) -> Option<&reqwest::Client> {
-        self.clients.get(entry_id)
+        self.clients.get(entry_id).map(|c| &c.client)
+    }
+
+    /// The `PinnedResolver` installed in `entry_id`'s client.
+    pub(crate) fn pins(&self, entry_id: &str) -> Option<&Arc<PinnedResolver>> {
+        self.clients.get(entry_id).map(|c| &c.pins)
+    }
+
+    /// What the public address policy reads: the lookup, internal ranges and API server this egress was built with.
+    pub(crate) fn address_inputs(&self) -> AddressInputs<'_> {
+        AddressInputs {
+            lookup: &self.lookup,
+            internal_ranges: &self.internal_ranges,
+            api_server: self.api_server,
+        }
     }
 
     /// The entry ids that have a client, sorted.
@@ -73,91 +103,45 @@ impl PublicEgress {
     }
 }
 
-/// Serves one request to a `Destination::Public` entry. Called from `proxy_handler` AFTER `verify_capability_token`, so the
-/// destination in `upstream_path` is parsed only for an authenticated caller. Steps (4.4): resolve the destination, take the
-/// entry's client, build the https URL (scheme hardcoded) and re-check it, send, relay. Exactly one audit line on every
-/// path, never carrying the path or query; `opaque_error` details carry the entry id and host only, and reqwest errors go
-/// through `without_url()` (they embed the full URL, query included, otherwise).
-#[allow(clippy::too_many_arguments)]
+/// The data plane of one public request, after `decide` allowed it: pin the checked addresses on this entry's client,
+/// send, relay. Exactly one audit line on every outcome, never carrying the path or query; `opaque_error` details carry
+/// the entry id and host only, and reqwest errors go through `without_url()` (they embed the full URL, query included,
+/// otherwise).
 pub(crate) async fn handle(
     state: &AppState,
-    entry: &CatalogEntry,
-    actor: Option<Actor>,
     method: Method,
-    query: Option<&str>,
-    upstream_path: &str,
-    mut out_headers: HeaderMap,
+    headers: HeaderMap,
     body: Bytes,
+    allow: Allow,
 ) -> Response {
-    let who = Actor::who(&actor);
-    let id = entry.id.as_str();
-
-    let (host, port, path) = match entry.resolve_public_destination(upstream_path) {
-        Ok(t) => t,
-        Err(e) => {
-            // Name the validated host and port only when the shape checks passed (the policy refused them).
-            let (host, port) = match e {
-                PublicError::Malformed => ("-".to_string(), None),
-                PublicError::HostNotAllowed | PublicError::PortNotAllowed => parse_public_target(upstream_path)
-                    .map(|(h, p, _)| (h, Some(p)))
-                    .unwrap_or(("-".to_string(), None)),
-            };
-            public_audit_line(who, id, &host, port, PublicDecision::Denied, None, Some(Reason::NotAdmitted));
-            return opaque_error(
-                StatusCode::FORBIDDEN,
-                format!("entry '{id}': destination rejected: {e:?}"),
-                "destination not allowed",
-            );
-        }
-    };
-
-    let Some(client) = state.public.as_ref().and_then(|p| p.client(id)) else {
-        public_audit_line(who, id, &host, Some(port), PublicDecision::Error, None, Some(Reason::UpstreamError));
+    let who = Actor::who(&allow.actor);
+    let id = allow.entry_id.as_str();
+    let host = allow.dial_host();
+    let port = allow.authority.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok());
+    let public = state.public.as_ref();
+    let (Some(client), Some(pins)) = (
+        public.and_then(|p| p.client(id)),
+        public.and_then(|p| p.pins(id)),
+    ) else {
+        public_audit_line(who, id, host, port, PublicDecision::Error, None, Some(Reason::UpstreamError));
         return opaque_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("entry '{id}': no public egress client (never falling back to the static client)"),
             "upstream request failed",
         );
     };
-
-    // The scheme is hardcoded: a public entry has no `scheme` field and is https only.
-    let mut url = format!("https://{host}:{port}{path}");
-    if let Some(query) = query {
-        url.push('?');
-        url.push_str(query);
-    }
-    let parsed = match reqwest::Url::parse(&url) {
-        Ok(u) => u,
-        Err(e) => {
-            public_audit_line(who, id, &host, Some(port), PublicDecision::Denied, None, Some(Reason::NotAdmitted));
-            return opaque_error(
-                StatusCode::BAD_REQUEST,
-                format!("entry '{id}': upstream URL does not parse: {e}"),
-                "request malformed",
-            );
-        }
-    };
-    // Belt and braces (as dynamic::handle): the parsed URL must still name exactly the validated scheme, host and port.
-    if parsed.scheme() != "https"
-        || parsed.host_str() != Some(host.as_str())
-        || parsed.port_or_known_default() != Some(port)
-    {
-        public_audit_line(who, id, &host, Some(port), PublicDecision::Denied, None, Some(Reason::NotAdmitted));
+    let out_headers = allow.apply_headers(&headers);
+    let Ok(url) = reqwest::Url::parse(&format!("https://{}{}", allow.authority, allow.path_and_query)) else {
+        public_audit_line(who, id, host, port, PublicDecision::Error, None, Some(Reason::UpstreamError));
         return opaque_error(
-            StatusCode::FORBIDDEN,
-            format!("entry '{id}': parsed upstream URL does not match the validated destination"),
-            "destination not allowed",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("entry '{id}': decided URL does not parse"),
+            "upstream request failed",
         );
-    }
-
-    drop_proxy_authorization(&mut out_headers);
-    match client
-        .request(method, parsed)
-        .headers(out_headers)
-        .body(body)
-        .send()
-        .await
-    {
+    };
+    // The client resolves nothing itself: it dials exactly the list the decision checked, for the whole request.
+    let _pin = pins.pin(host, &allow.dial);
+    match client.request(method, url).headers(out_headers).body(body).send().await {
         Ok(resp) => {
             let status = resp.status();
             if status == StatusCode::SWITCHING_PROTOCOLS {
@@ -165,8 +149,8 @@ pub(crate) async fn handle(
                 public_audit_line(
                     who,
                     id,
-                    &host,
-                    Some(port),
+                    host,
+                    port,
                     PublicDecision::Denied,
                     Some(status.as_u16()),
                     Some(Reason::UpstreamError),
@@ -177,28 +161,12 @@ pub(crate) async fn handle(
                     "upstream request failed",
                 );
             }
-            public_audit_line(
-                who,
-                id,
-                &host,
-                Some(port),
-                PublicDecision::Allowed,
-                Some(status.as_u16()),
-                None,
-            );
+            public_audit_line(who, id, host, port, PublicDecision::Allowed, Some(status.as_u16()), None);
             // A 3xx and its Location pass through unfollowed.
             relay_upstream_response(resp)
         }
-        Err(e) if is_resolver_denied(&e) => {
-            public_audit_line(who, id, &host, Some(port), PublicDecision::Denied, None, Some(send_error_reason(&e)));
-            opaque_error(
-                StatusCode::FORBIDDEN,
-                format!("entry '{id}': every address for {host} was denied"),
-                "destination not allowed",
-            )
-        }
         Err(e) => {
-            public_audit_line(who, id, &host, Some(port), PublicDecision::Error, None, Some(send_error_reason(&e)));
+            public_audit_line(who, id, host, port, PublicDecision::Error, None, Some(send_error_reason(&e)));
             opaque_error(
                 StatusCode::BAD_GATEWAY,
                 format!("entry '{id}': upstream request failed: {}", e.without_url()),
@@ -297,6 +265,7 @@ pub(crate) enum PickError {
 
 impl PickError {
     /// The audit `reason=` value.
+    #[cfg(test)]
     pub(crate) fn reason(&self) -> Reason {
         match self {
             PickError::Denied => Reason::DenyList,
@@ -344,11 +313,9 @@ pub(crate) fn pick_connect_dial<'a>(
 mod tests {
     use std::collections::HashMap;
     use std::net::IpAddr;
-    use std::time::Duration;
 
     use super::*;
     use crate::catalog::{CatalogEntry, CredentialPosition, PublicPolicy};
-    use crate::dns_filter::is_resolver_denied;
     use crate::dynamic::HostMapResolver;
 
     fn public_entry(id: &str, allow: &[&str]) -> CatalogEntry {
@@ -464,20 +431,25 @@ mod tests {
         assert!(PublicEgress::new(&catalog, &internal(), None, Some(b"not a pem bundle"), lookup(&[])).is_err());
     }
 
-    /// "dialled" = the resolver let the name through (the connect then fails or times out: nothing listens there).
-    async fn outcome(c: &reqwest::Client, host: &str) -> &'static str {
-        match tokio::time::timeout(Duration::from_millis(500), c.get(format!("https://{host}:1/")).send()).await {
-            Err(_) | Ok(Ok(_)) => "dialled",
-            Ok(Err(e)) if is_resolver_denied(&e) => "denied",
-            Ok(Err(_)) => "dialled",
-        }
+    #[test]
+    fn each_entry_owns_its_own_pin_board() {
+        // The allow_private_cidrs of an entry are applied by the decision before it pins on THAT entry's instance (F9):
+        // two entries never share a board, so one entry's pinned private address is invisible to the other's client.
+        let catalog = Catalog {
+            entries: vec![public_entry("open", &["192.168.9.9/32"]), public_entry("closed", &[])],
+        };
+        let egress = PublicEgress::new(&catalog, &internal(), None, None, lookup(&[])).unwrap();
+        let open = egress.pins("open").unwrap();
+        let closed = egress.pins("closed").unwrap();
+        assert!(!Arc::ptr_eq(open, closed));
+        assert!(egress.pins("missing").is_none());
     }
 
     #[tokio::test]
-    async fn each_entrys_client_carries_its_own_allow_private_cidrs() {
-        // One name, one private address, two entries: only the entry that lists the /32 may dial it (F9).
+    async fn a_public_client_resolves_nothing_by_itself() {
+        // Nothing pinned: the name fails closed (a connect error), whatever the lookup could have answered.
         let catalog = Catalog {
-            entries: vec![public_entry("open", &["192.168.9.9/32"]), public_entry("closed", &[])],
+            entries: vec![public_entry("open", &["192.168.9.9/32"])],
         };
         let egress = PublicEgress::new(
             &catalog,
@@ -487,8 +459,14 @@ mod tests {
             lookup(&[("x.acme.test", "192.168.9.9")]),
         )
         .unwrap();
-        assert_eq!(outcome(egress.client("closed").unwrap(), "x.acme.test").await, "denied");
-        assert_eq!(outcome(egress.client("open").unwrap(), "x.acme.test").await, "dialled");
+        let err = egress
+            .client("open")
+            .unwrap()
+            .get("https://x.acme.test:1/")
+            .send()
+            .await
+            .expect_err("nothing is pinned");
+        assert!(err.is_connect(), "{err}");
     }
 
     #[test]

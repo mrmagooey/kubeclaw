@@ -69,6 +69,27 @@ broker:
   #      - ipBlock: {cidr: 203.0.113.10/32}
   #    ports:
   #      - {protocol: TCP, port: 8443}
+  # The egress data plane: `rust` (default) is the broker's own proxy on 8443; `envoy` runs Envoy in the broker pod, with the broker as its
+  # authorization and routing service (docs/specs/2026-12-19-v2-envoy-egress.md). `envoy` adds the initContainer `envoy-roots`, the container
+  # `envoy`, the ConfigMap `envoy-config` and two emptyDirs, moves the broker's probes to 9008 and deletes its 8443 port. Any other value
+  # fails the render. Switching replaces the broker pod (one rollout); switching back is the same. A change to the ConfigMap alone does not
+  # restart the pod: `kubectl rollout restart deployment/broker`. The same objects as kustomize production + deploy/components/envoy-egress.
+  dataPlane: rust
+  # Used only when dataPlane is envoy.
+  envoy:
+    image:
+      repository: envoyproxy/envoy
+      tag: distroless-v1.40.2
+    # The Envoy container's resources. The default is the size the Envoy config (fixed_heap, connection limit) was measured against.
+    resources:
+      requests:
+        memory: 1536Mi
+      limits:
+        memory: 1536Mi
+    # true renders the NetworkPolicy `envoy-stats-ingress`: TCP 9006 from pods labelled kubeclaw.io/metrics-scraper=true in namespaces
+    # labelled the same. Set it only when the install runs such a scraper (this chart has no metrics option; the kustomize `metrics`
+    # component is its counterpart). Without it nothing but default deny reaches 9006.
+    statsIngress: false
 
 # OIDC for the web channel. The defaults are the values of the e2e fixture; a real install either sets its own or turns OIDC off.
 oidc:

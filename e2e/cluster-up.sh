@@ -24,6 +24,8 @@
 # .10-.13 baked into the manifests, tests and tunnel hosts, and the four container names above. Only one fixture profile
 # can therefore exist per host docker daemon; any number of fixture-less ones can run beside it on other subnets.
 #
+# KUBECLAW_E2E_DATA_PLANE=envoy applies e2e/manifests-envoy (e2e/manifests + the envoy-egress component; single-replica profile only)
+# instead of e2e/manifests; the default (rust, or unset) is unchanged.
 # KUBECLAW_E2E_COORDINATOR_REPLICAS=2 applies e2e/manifests-replicas (two ACTIVE coordinator replicas) instead of e2e/manifests. Such a
 # profile is for e2e/tests/replica_recovery.rs only; the other suites assume one coordinator.
 # KUBECLAW_E2E_COORDINATOR_REPLICAS=3 is the HA profile: it applies e2e/manifests-ha (three active replicas, RollingUpdate, drain 120,

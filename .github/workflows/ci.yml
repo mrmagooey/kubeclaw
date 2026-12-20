@@ -13,6 +13,8 @@
 #   backup-scripts        scripts/tests/postgres_backup_test.sh against a throwaway Postgres (needs Docker).
 #   packaging             scripts/check-packaging.sh: `cargo package` of every publishable crate and out-of-workspace consumers of the
 #                         unpacked crates (NEEDS NETWORK: cargo resolves the crates.io registry; needs jq, present on ubuntu-latest).
+#   conformance-envoy     the Envoy acceptance, config-lint and egress conformance tests against Envoy in docker (pulls
+#                         envoyproxy/envoy:distroless-v1.40.2 when the runner lacks it).
 #
 # Sizes, measured on a 20-core host with CARGO_BUILD_JOBS=6 and a cold target directory (the hosted-runner numbers will differ;
 # a standard runner has 4 cores, so expect wall times several times longer than these):
@@ -145,3 +147,13 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: scripts/ci.sh packaging
+
+  conformance-envoy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+      - run: scripts/ci.sh conformance-envoy

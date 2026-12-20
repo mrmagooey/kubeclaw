@@ -820,7 +820,7 @@ fn image_list() -> Vec<String> {
 /// Every non-e2e `image:` the overlay deploys, from the manifest sources (deploy/base and e2e/manifests).
 fn manifest_images() -> Vec<String> {
     let mut images = vec![];
-    for dir in [e2e_root().join("manifests"), e2e_root().join("../deploy/base")] {
+    for dir in [e2e_root().join("manifests"), e2e_root().join("../deploy/base"), e2e_root().join("../deploy/components/envoy-egress")] {
         for e in std::fs::read_dir(&dir).unwrap().flatten() {
             let text = std::fs::read_to_string(e.path()).unwrap_or_default();
             for l in text.lines() {
@@ -1960,6 +1960,59 @@ fn the_strategy_probe_namespaces_are_scratch_and_only_a_deployment_is_applied() 
     assert!(src.contains("CREATE a scratch namespace"));
 }
 
+/// N4 task 4: `KUBECLAW_E2E_DATA_PLANE=envoy` selects `manifests-envoy` on the single-replica profile in the shell and in the Rust
+/// mirror alike; 2 and 3 replicas and unknown values are refused by both; unset, empty and `rust` keep today's three answers.
+#[test]
+fn the_data_plane_selector_agrees_between_the_shell_and_the_rust_mirror() {
+    let cases: [(Option<&str>, Option<&str>, Option<&str>); 9] = [
+        (None, Some("envoy"), Some("manifests-envoy")),
+        (Some("1"), Some("envoy"), Some("manifests-envoy")),
+        (Some("2"), Some("envoy"), None),
+        (Some("3"), Some("envoy"), None),
+        (None, Some("bogus"), None),
+        (Some("2"), Some("bogus"), None),
+        (Some("1"), Some("rust"), Some("manifests")),
+        (Some("2"), Some("rust"), Some("manifests-replicas")),
+        (Some("3"), Some(""), Some("manifests-ha")),
+    ];
+    for (replicas, plane, want) in cases {
+        let sb = Sandbox::new();
+        let mut set = String::new();
+        if let Some(r) = replicas {
+            set.push_str(&format!("KUBECLAW_E2E_COORDINATOR_REPLICAS={r}; "));
+        }
+        if let Some(p) = plane {
+            set.push_str(&format!("KUBECLAW_E2E_DATA_PLANE={p}; "));
+        }
+        let out = lib_bash(&sb, &format!("{set}source \"$1/harness-lib.sh\"; harness_overlay_dir"));
+        let rust = support::overlay_dir_for(replicas, plane).map_err(|e| e.to_string());
+        match want {
+            Some(w) => {
+                assert!(out.status.success(), "{replicas:?} {plane:?}: {}", stderr(&out));
+                assert_eq!(stdout(&out).trim(), w, "{replicas:?} {plane:?}");
+                assert_eq!(rust.clone().unwrap(), format!("e2e/{w}"), "{replicas:?} {plane:?}");
+                let mode = lib_bash(&sb, &format!("{set}source \"$1/harness-lib.sh\"; harness_overlay_mode"));
+                assert_eq!(stdout(&mode).trim(), support::overlay_mode_of(rust.clone().unwrap()), "{replicas:?} {plane:?}");
+            }
+            None => {
+                assert!(!out.status.success(), "{replicas:?} {plane:?} must be refused by the shell");
+                assert!(stderr(&out).starts_with("REFUSING: KUBECLAW_E2E_DATA_PLANE"), "{}", stderr(&out));
+                let err = rust.expect_err("and by the Rust mirror");
+                assert!(err.starts_with("HARNESS_BROKEN: KUBECLAW_E2E_DATA_PLANE"), "{err}");
+            }
+        }
+    }
+    // The config check refuses the same combinations before any cluster step.
+    let sb = Sandbox::new();
+    for (set, needle) in [
+        ("KUBECLAW_E2E_DATA_PLANE=bogus", "must be rust or envoy"),
+        ("KUBECLAW_E2E_DATA_PLANE=envoy; KUBECLAW_E2E_COORDINATOR_REPLICAS=2", "single-replica profile only"),
+    ] {
+        let out = lib_bash(&sb, &format!("{set}; source \"$1/harness-lib.sh\"; harness_check_shard_config"));
+        assert!(!out.status.success() && stderr(&out).contains(needle), "{set}: {}", stderr(&out));
+    }
+}
+
 /// R11b triage: egress_cni re-applied `e2e/manifests` mid-gate and turned the HA profile (three active replicas, RollingUpdate)
 /// back into one single-mode replica with Recreate, so every later `ha_*` file failed at `ensure_ha_profile`. Every test that
 /// applies an e2e overlay to the live cluster must take it from `support::profile_overlay_dir` (the same choice as
@@ -1973,8 +2026,8 @@ fn tests_apply_the_active_profile_s_overlay_never_a_literal_one() {
         let out = lib_bash(&sb, &format!("{set}harness_overlay_dir"));
         assert!(out.status.success(), "{}", stderr(&out));
         assert_eq!(stdout(&out).trim(), want, "{n:?}");
-        assert_eq!(support::overlay_dir_for(n).unwrap(), format!("e2e/{want}"), "{n:?}");
-        assert_eq!(support::overlay_mode_of(support::overlay_dir_for(n).unwrap()), if want == "manifests" { "single" } else { "active" });
+        assert_eq!(support::overlay_dir_for(n, None).unwrap(), format!("e2e/{want}"), "{n:?}");
+        assert_eq!(support::overlay_mode_of(support::overlay_dir_for(n, None).unwrap()), if want == "manifests" { "single" } else { "active" });
     }
     // Odd values are refused by both mappings, never silently mapped (4 was `manifests` in Rust and `active` in the shell).
     for odd in ["0", "4", "x", "03"] {
@@ -1983,11 +2036,13 @@ fn tests_apply_the_active_profile_s_overlay_never_a_literal_one() {
             let out = lib_bash(&sb, &format!("KUBECLAW_E2E_COORDINATOR_REPLICAS={odd}; source \"$1/harness-lib.sh\"; {func}"));
             assert!(!out.status.success() && stderr(&out).contains("must be 1, 2 or 3"), "{func} {odd:?}: {}", stderr(&out));
         }
-        assert!(support::overlay_dir_for(Some(odd)).is_err(), "{odd:?}");
+        assert!(support::overlay_dir_for(Some(odd), None).is_err(), "{odd:?}");
     }
     assert_eq!(support::overlay_shape_of("e2e/manifests-ha"), (3, "RollingUpdate"));
     assert_eq!(support::overlay_shape_of("e2e/manifests-replicas"), (2, "Recreate"));
     assert_eq!(support::overlay_shape_of("e2e/manifests"), (1, "Recreate"));
+    assert_eq!(support::overlay_shape_of("e2e/manifests-envoy"), (1, "Recreate"));
+    assert_eq!(support::overlay_mode_of("e2e/manifests-envoy"), "single");
     // Files that render a literal overlay but never apply it to the live e2e namespace: offline renders, a server-side dry-run, a
     // scratch namespace (ha_strategy_switch applies ONLY the coordinator Deployment into `kc-ha-strategy-probe-*`).
     const RENDER_ONLY: [&str; 6] =
@@ -2024,4 +2079,28 @@ fn tests_apply_the_active_profile_s_overlay_never_a_literal_one() {
     let cni = std::fs::read_to_string(e2e_root().join("tests/egress_cni.rs")).unwrap();
     assert!(cni.contains("ensure_overlay_matches_live_mode()"), "egress_cni must layer over the live profile's overlay");
     assert!(cni.contains("render(self.overlay)"), "egress_cni must restore the overlay it layered over");
+}
+
+/// `support::rewrite_fixture_subnet` (used by `render_overlay`, hence by egress_cni and envoy_data_plane) is `harness_render_rewrite`:
+/// same inputs, same output, for the fixture subnet, a shard subnet and no subnet at all.
+#[test]
+fn the_rust_subnet_rewrite_is_the_shells_harness_render_rewrite() {
+    let text = "a: 192.168.58.10\nb: 192.168.58.0/24\nc: 10.0.0.1\nd: 192.168.580.1 192.168.58.\n";
+    for subnet in [None, Some("192.168.58.0/24"), Some("192.168.60.0/24"), Some("10.9.8.0/24")] {
+        let sb = Sandbox::new();
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", "set -euo pipefail; source \"$1/harness-lib.sh\"; printf '%s' \"$2\" | harness_render_rewrite", "_"])
+            .arg(e2e_root())
+            .arg(text)
+            .env_clear()
+            .env("PATH", sb.path())
+            .env("KUBECLAW_E2E_RUN_DIR", sb.run_dir());
+        if let Some(s) = subnet {
+            cmd.env("KUBECLAW_E2E_SUBNET", s);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{subnet:?}: {}", stderr(&out));
+        assert_eq!(stdout(&out), support::rewrite_fixture_subnet(text, subnet), "{subnet:?}");
+    }
+    assert!(support::rewrite_fixture_subnet("x 192.168.58.5", Some("192.168.60.0/24")).contains("192.168.60.5"));
 }

@@ -9,7 +9,7 @@
 #   e2e/build-images.sh                  build only (host daemon)
 #   e2e/build-images.sh --load PROFILE   build, then load all images into PROFILE
 #   e2e/build-images.sh --load-only PROFILE   load already-built images (no build)
-#   e2e/build-images.sh --load-changed PROFILE   load only the tags whose content differs in PROFILE's node (refresh)
+#   e2e/build-images.sh --load-changed PROFILE   load only the tags whose content differs in PROFILE's node (refresh); never builds, so build first
 #   e2e/build-images.sh --prefetch       pull the third-party images into the HOST daemon if missing
 #   e2e/build-images.sh --list-images    print every tag a load sends (e2e images, then third-party)
 #   e2e/build-images.sh -h | --help
@@ -71,6 +71,7 @@ IMAGES=(
 #   hashicorp/vault       e2e/manifests/vault.yaml
 #   coredns/coredns       deploy/base/{broker-dns,restricted-dns}.yaml, e2e/manifests/fake-public-dns.yaml
 #   mccutchen/go-httpbin  e2e/manifests/echo-upstream.yaml (the host fixtures run it on the host daemon too)
+#   envoyproxy/envoy      deploy/components/envoy-egress (the e2e envoy overlay e2e/manifests-envoy; the host daemon already has it)
 #   busybox               the DNS-probe Pods install_e2e.rs starts mid-run (kubectl run --image=busybox:1.36)
 THIRD_PARTY_IMAGES=(
   "dexidp/dex:v2.41.1"
@@ -78,6 +79,7 @@ THIRD_PARTY_IMAGES=(
   "coredns/coredns:1.11.3"
   "mccutchen/go-httpbin:v2.15.0"
   "busybox:1.36"
+  "envoyproxy/envoy:distroless-v1.40.2"
 )
 
 # Always the host daemon, even if the caller's shell has minikube's docker-env.

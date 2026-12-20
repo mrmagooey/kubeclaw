@@ -1,0 +1,65 @@
+# Opt-in: the Envoy data plane (docs/specs/2026-12-19-v2-envoy-egress.md, 5.8 to 5.12, N4). NOT part of the base.
+# Enable from an overlay:
+#
+#   components:
+#     - ../../components/envoy-egress
+#
+# List it in the kustomization that sets `namespace:` (a layer above production must set the same `namespace:` itself, or the
+# ConfigMap and NetworkPolicy below render with no namespace and the pod never starts).
+#
+# Adds to the `broker` pod: the initContainer `envoy-roots` (the broker image, `write-roots /roots/ca.pem`), the container `envoy`
+# (envoyproxy/envoy, override with an `images:` entry named envoyproxy/envoy), the ConfigMap `envoy-config` (generated from
+# envoy.yaml, which is byte-equal to crates/broker/envoy/envoy.yaml: a test pins that), and the emptyDirs envoy-roots and
+# envoy-sock. The broker runs with KUBECLAW_BROKER_DATA_PLANE=envoy and no longer binds 8443.
+#
+# Pod port plan (spec 5.9):
+#   envoy   8443 http, 9006 envoy-stats, 9007 envoy-health
+#   broker  18443 and 18081 (loopback, no name), 8444 internal, 9005 metrics (metrics component), 9008 broker-health
+# The broker's `http` 8443 containerPort is deleted ($patch: delete), so container port names stay unique. The Service `broker`
+# is unchanged: its http 8443 now lands on Envoy. Probes: broker /healthz on 9008, Envoy readiness httpGet /ready and liveness tcpSocket on 9007 (overload sheds /live with a 503); the pod is
+# Ready only when both containers are.
+#
+# envoy-stats-ingress admits the metrics scraper peer to 9006; it is edited together with the `metrics` component (same peer
+# selector). Without the metrics component nothing but default deny reaches 9006 from outside; nothing admits 9007, 9008, 18443
+# or 18081 except the kubelet, host and loopback.
+#
+# KUBECLAW_DYNAMIC_CA_BUNDLE: write-roots reads it from ITS OWN environment. When the broker has it (and its mount), put the same
+# env var and mount on the `envoy-roots` initContainer in your overlay, or the extra CA never reaches /roots/ca.pem.
+#
+# The ConfigMap name is fixed (no hash suffix), so a config change does not roll the pod by itself:
+#   kubectl rollout restart deployment/broker
+# Container order: `broker` must stay containers[0] (kubectl jsonpath readers and the e2e support code read it). An overlay patch that
+# touches this pod's containers must list `- name: broker` FIRST (even empty): a patch naming only `envoy` makes the strategic merge put
+# `envoy` first (e2e/manifests-envoy/broker-envoy-patch.yaml does this; install_render.rs pins the order).
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - networkpolicy.yaml
+configMapGenerator:
+  - name: envoy-config
+    files:
+      - envoy.yaml
+    options:
+      disableNameSuffixHash: true
+images:
+  - name: envoyproxy/envoy
+    newName: envoyproxy/envoy
+    newTag: distroless-v1.40.2
+replacements:
+  # envoy-roots must run the broker's image, whatever an overlay's `images:` does to it afterwards: copy the broker container's
+  # image string onto it here, so the two stay equal and any later `images:` entry retargets both.
+  - source:
+      kind: Deployment
+      name: broker
+      fieldPath: spec.template.spec.containers.[name=broker].image
+    targets:
+      - select:
+          kind: Deployment
+          name: broker
+        fieldPaths:
+          - spec.template.spec.initContainers.[name=envoy-roots].image
+patches:
+  - path: broker-patch.yaml
+    target:
+      kind: Deployment
+      name: broker

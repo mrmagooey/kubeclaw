@@ -75,12 +75,26 @@ pub fn kube_context() -> String {
 /// Every test that re-applies the overlay (or layers a component over it) must use this one: applying `e2e/manifests` over the HA
 /// profile turns its coordinator back into one single-mode replica with `Recreate` (R11b triage: egress_cni did, mid-gate).
 pub fn profile_overlay_dir() -> Result<&'static str> {
-    overlay_dir_for(std::env::var("KUBECLAW_E2E_COORDINATOR_REPLICAS").ok().as_deref())
+    overlay_dir_for(
+        std::env::var("KUBECLAW_E2E_COORDINATOR_REPLICAS").ok().as_deref(),
+        std::env::var("KUBECLAW_E2E_DATA_PLANE").ok().as_deref(),
+    )
 }
 
-/// The mapping behind [`profile_overlay_dir`] (pinned against `harness_overlay_dir` by harness_safety). Unset or empty is 1.
-pub fn overlay_dir_for(replicas: Option<&str>) -> Result<&'static str> {
-    Ok(match replicas.filter(|v| !v.is_empty()).unwrap_or("1") {
+/// The mapping behind [`profile_overlay_dir`] (pinned against `harness_overlay_dir` by harness_safety). Unset or empty replicas is 1;
+/// unset or empty `data_plane` is `rust`. `envoy` selects `e2e/manifests-envoy` and only runs on the single-replica profile.
+pub fn overlay_dir_for(replicas: Option<&str>, data_plane: Option<&str>) -> Result<&'static str> {
+    let envoy = match data_plane.filter(|v| !v.is_empty()).unwrap_or("rust") {
+        "rust" => false,
+        "envoy" => true,
+        other => bail!("HARNESS_BROKEN: KUBECLAW_E2E_DATA_PLANE={other:?} must be rust or envoy"),
+    };
+    let replicas = replicas.filter(|v| !v.is_empty()).unwrap_or("1");
+    if envoy && replicas != "1" {
+        bail!("HARNESS_BROKEN: KUBECLAW_E2E_DATA_PLANE=envoy runs on the single-replica profile only");
+    }
+    Ok(match replicas {
+        "1" if envoy => "e2e/manifests-envoy",
         "1" => "e2e/manifests",
         "2" => "e2e/manifests-replicas",
         "3" => "e2e/manifests-ha",
@@ -88,9 +102,95 @@ pub fn overlay_dir_for(replicas: Option<&str>) -> Result<&'static str> {
     })
 }
 
+/// The probe Job the credential-position style tests run: a workload-labelled pod in the e2e namespace that mounts the minted
+/// token Secret `token_secret` at /var/run/kubeclaw (file `token`) and runs `script` under `sh -c` (curl 8.10.1, cluster DNS).
+pub fn workload_probe_job(name: &str, token_secret: &str, script: &str) -> String {
+    format!(
+        r#"apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {name}
+  namespace: kubeclaw-e2e
+  labels: {{ kubeclaw.io/workload: "true" }}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 90
+  ttlSecondsAfterFinished: 300
+  template:
+    metadata:
+      labels: {{ kubeclaw.io/workload: "true" }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      dnsPolicy: "None"
+      dnsConfig: {{ nameservers: ["10.96.0.53"] }}
+      containers:
+        - name: probe
+          image: curlimages/curl:8.10.1
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+{script_indented}
+          volumeMounts: [ {{ name: token, mountPath: /var/run/kubeclaw, readOnly: true }} ]
+      volumes: [ {{ name: token, secret: {{ secretName: {token_secret} }} }} ]
+"#,
+        script_indented = script.lines().map(|l| format!("              {l}")).collect::<Vec<_>>().join("\n"),
+    )
+}
+
+/// True when `KUBECLAW_E2E_DATA_PLANE` is exactly `envoy` (the profile `harness_overlay_dir` maps to `e2e/manifests-envoy`).
+pub fn data_plane_is_envoy() -> bool {
+    data_plane_is_envoy_value(std::env::var("KUBECLAW_E2E_DATA_PLANE").ok().as_deref())
+}
+
+/// The pure part of [`data_plane_is_envoy`]: only the exact value `envoy` (no case folding, no trimming).
+pub fn data_plane_is_envoy_value(value: Option<&str>) -> bool {
+    value == Some("envoy")
+}
+
+/// The fixture subnet prefix the overlays are written against (`HARNESS_FIXTURE_SUBNET` in harness-lib.sh).
+pub const FIXTURE_SUBNET_PREFIX: &str = "192.168.58";
+
+/// harness-lib.sh's `harness_render_rewrite` for a profile whose `KUBECLAW_E2E_SUBNET` is `subnet` (`a.b.c.0/24`, unset = fixture): every
+/// `192.168.58.` becomes the profile's own prefix. harness_safety pins this against the shell function, same inputs, same output.
+pub fn rewrite_fixture_subnet(text: &str, subnet: Option<&str>) -> String {
+    let prefix = subnet.and_then(|s| s.strip_suffix(".0/24")).unwrap_or(FIXTURE_SUBNET_PREFIX);
+    if prefix == FIXTURE_SUBNET_PREFIX {
+        text.to_string()
+    } else {
+        text.replace(&format!("{FIXTURE_SUBNET_PREFIX}."), &format!("{prefix}."))
+    }
+}
+
+/// Renders `rel_dir` (repo-relative) with the pinned kubectl and applies the profile's subnet rewrite (`KUBECLAW_E2E_SUBNET`), exactly
+/// what `harness_apply_kustomization` applies. Every test that applies an overlay to the live cluster must go through this, never
+/// through a bare `kustomize()`: the unrewritten fixture addresses would be written into a shard profile.
+pub fn render_overlay(rel_dir: &str) -> Result<String> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").canonicalize().context("repo root")?;
+    let out = kubectl_cmd().args(["kustomize", rel_dir]).current_dir(root).output().context("spawning kubectl kustomize")?;
+    ensure!(out.status.success(), "kubectl kustomize {rel_dir} failed: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8(out.stdout)?;
+    Ok(rewrite_fixture_subnet(&text, std::env::var("KUBECLAW_E2E_SUBNET").ok().as_deref()))
+}
+
+/// `kubectl apply -f -` of rendered objects, each in its own namespace.
+pub fn apply_rendered(yaml: &str) -> Result<()> {
+    let mut child = kubectl_cmd()
+        .args(["apply", "-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawning kubectl apply")?;
+    child.stdin.take().expect("stdin was piped").write_all(yaml.as_bytes())?;
+    let out = child.wait_with_output()?;
+    ensure!(out.status.success(), "kubectl apply failed: {}", String::from_utf8_lossy(&out.stderr));
+    Ok(())
+}
+
 /// The coordinator mode `dir`'s overlay runs (`harness_overlay_mode`): `single` for `e2e/manifests`, `active` for the others.
 pub fn overlay_mode_of(dir: &str) -> &'static str {
-    if dir == "e2e/manifests" {
+    if dir == "e2e/manifests" || dir == "e2e/manifests-envoy" {
         "single"
     } else {
         "active"

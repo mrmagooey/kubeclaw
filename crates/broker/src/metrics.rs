@@ -14,7 +14,8 @@
 //! * `kubeclaw_broker_dns_denied_total`: DNS answers the filtering resolver refused (every address denied or non-IPv4).
 //! * `kubeclaw_broker_egress_events_dropped_total{kind}`: denied/failed-attempt events the coordinator reporter dropped because
 //!   a queue was full (oldest first); `kind` is `attributed` (the attempt had a workload) or `anonymous`; `rejected` counts events in a batch the
-//!   coordinator refused for good (a 4xx other than 408 and 429), which is dropped, not retried.
+//!   coordinator refused for good (a 4xx other than 408 and 429), which is dropped, not retried. The Envoy data plane's access-log consumer also
+//!   counts under `als_slot` (a slot value that failed to decode) and `als_adopt` (a re-adoption its gate refused).
 //!
 //! `outcome` is a closed set decided at ONE point per front door (the wrapper around the handler), from whether an
 //! upstream replied and the broker's own status:

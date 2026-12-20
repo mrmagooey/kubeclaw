@@ -17272,6 +17272,7 @@
                 "tls_failed",
                 "not_ipv4",
                 "network_policy",
+                "unsupported_position",
                 "other"
               ],
               "type": "string"

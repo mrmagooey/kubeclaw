@@ -15,6 +15,9 @@
 #                                             quickstart_test.sh and chart_test.sh (needs helm and PyYAML: scripts/install-helm.sh)
 #   scripts/ci.sh backup-scripts              scripts/tests/postgres_backup_test.sh with REQUIRE_DOCKER=1 (needs Docker)
 #   scripts/ci.sh packaging                   scripts/check-packaging.sh: `cargo package` of every publishable crate (needs network and jq)
+#   scripts/ci.sh conformance-envoy           the Envoy acceptance and config-lint tests plus the egress conformance suite against
+#                                             Envoy (docker, image envoyproxy/envoy:distroless-v1.40.2, pre-pulled here); a
+#                                             missing docker or daemon is a failure, never a skip
 #
 # The build-trimming environment below is exported HERE ONLY, so it reaches the children of this script and nothing else:
 # scripts/test.sh and the e2e image builds never source this file. The profile variables drop debug info (the dominant part
@@ -44,7 +47,7 @@ trap ci_cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-JOBS=(lint test-core test-coordinator-lib test-coordinator-it docs backup-scripts packaging)
+JOBS=(lint test-core test-coordinator-lib test-coordinator-it docs backup-scripts packaging conformance-envoy)
 FMT_BASELINE="scripts/fmt-baseline.txt"
 CLIPPY_BASELINE="scripts/clippy-baseline.txt"
 IT_DIR="crates/coordinator/tests"
@@ -393,6 +396,17 @@ job_packaging() {
   scripts/check-packaging.sh
 }
 
+# The only job that needs docker for Envoy. Image pin: crates/broker/src/envoy/testkit.rs (KUBECLAW_ENVOY_IMAGE overrides it).
+ENVOY_IMAGE="${KUBECLAW_ENVOY_IMAGE:-envoyproxy/envoy:distroless-v1.40.2}"
+
+job_conformance_envoy() {
+  command -v docker >/dev/null 2>&1 || { echo "ci.sh: conformance-envoy needs docker on PATH (the Envoy tests never skip)" >&2; exit 1; }
+  docker info >/dev/null 2>&1 || { echo "ci.sh: conformance-envoy needs a running docker daemon (docker info failed)" >&2; exit 1; }
+  docker image inspect "$ENVOY_IMAGE" >/dev/null 2>&1 || run docker pull "$ENVOY_IMAGE"
+  run scripts/test.sh -p kubeclaw-broker --test envoy_acceptance --test envoy_config_lint -- --ignored --test-threads=1
+  run scripts/test.sh -p kubeclaw-conformance-egress --test envoy_plane --test envoy_carries -- --ignored --test-threads=1
+}
+
 # ---------------------------------------------------------------- dispatch
 # Sourced (scripts/tests/ci_test.sh does, in a subshell, to test the helper functions without cargo): define, do not run.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
@@ -408,5 +422,6 @@ case "$job" in
   docs) job_docs ;;
   backup-scripts) job_backup_scripts ;;
   packaging) job_packaging ;;
+  conformance-envoy) job_conformance_envoy ;;
   *) unknown "$job" ;;
 esac

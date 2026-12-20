@@ -1,0 +1,24 @@
+# Additive to broker-ingress and broker-metrics-ingress, neither of which is patched: opens 9006 only, for the same scraper
+# peer as broker-metrics-ingress. Edit the two together.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: envoy-stats-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app: broker
+  policyTypes:
+    - Ingress
+  ingress:
+    # ONE peer carrying both selectors (namespaceSelector AND podSelector), as on broker-metrics-ingress.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubeclaw.io/metrics-scraper: "true"
+          podSelector:
+            matchLabels:
+              kubeclaw.io/metrics-scraper: "true"
+      ports:
+        - protocol: TCP
+          port: 9006

@@ -33,7 +33,7 @@ use axum::handler::Handler;
 use axum::{
     body::{Body, Bytes},
     extract::{rejection::BytesRejection, DefaultBodyLimit, Path, State},
-    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
+    http::{header, HeaderMap, HeaderName, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -41,46 +41,22 @@ use axum::{
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-use crate::catalog::{CatalogEntry, CredentialPosition, Destination, SecretRef, ServableCatalog};
+use crate::decision::{decide, DecisionCtx, Mode, RequestMeta, Route, Scheme, Verdict};
+use crate::catalog::{Destination, ServableCatalog};
 use crate::egress_report::{reason_word, Actor, Reason, Who};
-use crate::position;
-use crate::secrets::{SecretError, SecretLocator, StoredSecret, CODE_SECRET_STORE_UNAVAILABLE};
+use crate::decision::stamp::read_static_secret;
+use crate::secrets::SecretError;
 use crate::token::{Claims, KeyRing, VerifyingKeyRing};
+#[cfg(test)]
 use kubeclaw_proto::TOKEN_HEADER;
 
 pub use crate::secrets::{FileSecretStore, SecretStore};
 
-/// Reads the secret a STATIC catalog entry's `credential_ref` names (spec 4.5): the ref becomes a locator, the locator
-/// goes to the configured backend. The value is a `Zeroizing<String>` and is never logged.
-async fn read_static_secret(
-    secrets: &dyn SecretStore,
-    secret_ref: &SecretRef,
-) -> Result<StoredSecret, SecretError> {
-    let locator = SecretLocator::from_catalog_ref(secret_ref)?;
-    secrets.get(&locator).await
-}
-
-/// The one mapping from a `SecretError` on a static entry to a response. `Unavailable` (the backend is down) answers
-/// `503` with the body `secret_store_unavailable`; `NotFound`/`Denied` keep the long-standing generic
-/// `502 "secret unavailable"`. The ref, the backend and the error detail go to the broker's log only (`opaque_error`).
+/// The one mapping from a `SecretError` on a static entry to a response (`decision::stamp::secret_error_deny`):
+/// `Unavailable` answers `503` with the body `secret_store_unavailable`; `NotFound`/`Denied` keep the long-standing
+/// generic `502 "secret unavailable"`. The ref, the backend and the error detail go to the broker's log only.
 pub(crate) fn secret_error_response(entry_id: &str, e: &SecretError) -> Response {
-    match e {
-        SecretError::Unavailable(detail) => {
-            log_line(format!(
-                "kubeclaw-broker: secret store unavailable for entry '{entry_id}': {detail}"
-            ));
-            coded_refusal(
-                StatusCode::SERVICE_UNAVAILABLE,
-                CODE_SECRET_STORE_UNAVAILABLE,
-                "secret store unavailable",
-            )
-        }
-        SecretError::NotFound | SecretError::Denied => opaque_error(
-            StatusCode::BAD_GATEWAY,
-            format!("secret store lookup failed for entry '{entry_id}': {e}"),
-            "secret unavailable",
-        ),
-    }
+    crate::decision::stamp::secret_error_deny(entry_id, e).into_response()
 }
 
 /// A coded refusal (spec section 6, R-D): `{"error": "<fixed text>", "code": "<code>"}` as `application/json`. `text`
@@ -121,20 +97,20 @@ fn log_line(line: String) {
 /// harness's `.danger_accept_invalid_certs(true)`, trusting only its own
 /// freshly-minted self-signed cert) can still chain it before `.build()`.
 ///
-/// Also installs `dns_filter::FilteringResolver` as this client's DNS
-/// resolver (I10): every caller built from this starting point gets the
-/// internal-range deny-list applied to DNS resolution, not just the
-/// redirect/proxy settings above.
-pub fn hardened_client_builder(
-    internal_ranges: &[ipnet::Ipv4Net],
-    api_server: Option<std::net::Ipv4Addr>,
-) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+/// Also installs a fresh `decision::PinnedResolver` as this client's only DNS resolver: the decision resolves and
+/// checks the addresses itself and pins them for the request, so the client never looks a name up on its own. Returns the
+/// builder and that resolver. `AppState.static_pins` must be the handle of
+/// the client in `AppState.http`: the decision pins the addresses it checked on that instance.
+pub fn hardened_client_builder_pinned(
+    _internal_ranges: &[ipnet::Ipv4Net],
+    _api_server: Option<std::net::Ipv4Addr>,
+) -> (reqwest::ClientBuilder, Arc<crate::decision::PinnedResolver>) {
+    let pins = crate::decision::PinnedResolver::new();
+    let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .dns_resolver(std::sync::Arc::new(
-            crate::dns_filter::FilteringResolver::new(internal_ranges.to_vec(), api_server),
-        ))
+        .dns_resolver(pins.clone());
+    (builder, pins)
 }
 
 /// Everything a running broker needs to serve a request. Constructed once
@@ -144,6 +120,9 @@ pub struct AppState {
     pub keyring: KeyRing,
     pub secrets: Arc<dyn SecretStore>,
     pub http: reqwest::Client,
+    /// The `PinnedResolver` installed in `http` (`hardened_client_builder_pinned`): the static decision pins the addresses
+    /// it checked on this instance for the duration of the request.
+    pub static_pins: Arc<crate::decision::PinnedResolver>,
     /// T5: the same deny-list inputs `main()` already computes for
     /// `into_servable` -- kept on `AppState` too so `connect.rs`'s
     /// per-resolved-address check runs at every CONNECT, not just at
@@ -203,13 +182,25 @@ pub struct AppState {
 /// (axum default 2 MiB JSON, plus `MAX_VERIFY_MESSAGE_BYTES`) cap.
 pub const PROXY_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
-pub fn build_router(state: Arc<AppState>) -> Router {
+/// The control routes (`/keys`, `/keys.jwks`, `/healthz`, `/verify/:entry_id`), shared by the Rust plane's router and the
+/// Envoy plane's loopback control router.
+fn control_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/keys", get(keys_handler))
         .route("/keys.jwks", get(keys_jwks_handler))
         // Unauthenticated liveness/readiness probe target (deploy/base/broker.yaml).
         .route("/healthz", get(|| async { "ok" }))
         .route("/verify/:entry_id", post(verify_handler))
+}
+
+/// The control routes only, with no proxy fallback: what the Envoy data plane routes `control` traffic to (loopback
+/// 18443). Anything else is a plain 404.
+pub fn build_control_router(state: Arc<AppState>) -> Router {
+    control_routes().with_state(state)
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    control_routes()
         .fallback(proxy_handler.layer(DefaultBodyLimit::max(PROXY_MAX_BODY_BYTES)))
         .with_state(state)
 }
@@ -514,7 +505,7 @@ pub(crate) fn escape_for_audit_line(s: &str) -> String {
 /// a `Host` entry logs `"allowed"` always, and now (I10) also logs
 /// `"denied"` for an internal-range deny-list hit -- via
 /// `destination_denied_response`, shared by both the ways such a hit can be
-/// caught (`FilteringResolver`, for a genuine hostname; the pre-dial
+/// caught (the resolve-and-filter step, for a genuine hostname; the pre-dial
 /// literal-IP check, for a configured address hyper-util's connector would
 /// otherwise never hand to that resolver at all).
 ///
@@ -527,7 +518,7 @@ pub(crate) fn escape_for_audit_line(s: &str) -> String {
 /// `principal` and `dest` are escaped via `escape_for_audit_line` before
 /// formatting; `entry_id` is operator-authored (a catalog id), never
 /// request-controlled, so it isn't.
-fn audit_line(who: Who<'_>, entry_id: &str, dest: &str, decision: &str, reason: Option<Reason>) {
+pub(crate) fn audit_line(who: Who<'_>, entry_id: &str, dest: &str, decision: &str, reason: Option<Reason>) {
     let principal = escape_for_audit_line(who.principal);
     let workload = escape_for_audit_line(who.workload);
     let dest_escaped = escape_for_audit_line(dest);
@@ -606,25 +597,6 @@ pub(crate) fn public_audit_line(
     }
 }
 
-/// A `Proxy-Authorization` header is meant for a proxy hop, never for the third party behind a public entry: stripped on
-/// top of `strip_inbound_auth_headers` (which already removes Host, the token and Authorization). Every other
-/// tool-supplied header -- Cookie, X-Forwarded-*, Forwarded, Referer, custom ones -- passes through unchanged.
-pub(crate) fn drop_proxy_authorization(headers: &mut HeaderMap) {
-    headers.remove(header::PROXY_AUTHORIZATION);
-}
-
-/// Best-effort, unvalidated extraction of the leading `<ip>:<port>` segment
-/// a `Range` request named, for a denial audit line only -- mirrors the
-/// trimming `resolve_range_destination` does before it parses, without any
-/// of the validation. Used when a request is denied before (or by)
-/// destination resolution, so the audit trail can still answer "what did
-/// this caller attempt to reach" even though the broker never treated that
-/// attempt as a real, validated destination.
-fn raw_range_target(upstream_path: &str) -> &str {
-    let trimmed = upstream_path.strip_prefix('/').unwrap_or(upstream_path);
-    trimmed.split_once('/').map_or(trimmed, |(seg, _)| seg)
-}
-
 /// What `verify_capability_token` hands back on refusal: the exact
 /// `Response` to return (unchanged from what `proxy_handler` and
 /// `websocket::handle` each built inline before this helper existed), plus
@@ -669,7 +641,7 @@ impl TokenRefusal {
 /// instead (a structurally different, non-interchangeable `typ`) and does
 /// NOT call this helper, so a tunnel token can never be accepted here and
 /// a capability token can never open a tunnel through it.
-// Same tradeoff as `stamp_credential` above: this runs once per
+// This runs once per
 // auth-required request, and `TokenRefusal`'s `Response` is already ~128
 // bytes on the happy path's stack regardless -- boxing it would move that
 // cost to the heap for every call, not just the already-rare refusal path.
@@ -679,239 +651,15 @@ pub(crate) fn verify_capability_token(
     keyring: &KeyRing,
     entry_id: &str,
 ) -> Result<Claims, TokenRefusal> {
-    let Some(token) = headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()) else {
-        return Err(TokenRefusal {
-            response: (StatusCode::UNAUTHORIZED, "missing capability token").into_response(),
-            actor: None,
-            reason: Reason::NoCredential,
-        });
-    };
-    let claims = match keyring.verify(token) {
-        Ok(c) => c,
-        Err(e) => {
-            crate::metrics::token_rejected(&e);
-            return Err(TokenRefusal {
-                response: opaque_error(
-                    StatusCode::UNAUTHORIZED,
-                    format!("token verification failed: {e}"),
-                    "invalid token",
-                ),
-                actor: None,
-                reason: Reason::InvalidToken,
-            });
+    crate::decision::token::verify_capability(headers, keyring, entry_id).map_err(|refusal| {
+        let crate::decision::token::TokenDeny { deny, actor } = *refusal;
+        let reason = deny.reason;
+        TokenRefusal {
+            response: deny.into_response(),
+            actor,
+            reason,
         }
-    };
-    // Fail closed: a *valid* token is necessary but not sufficient -- it
-    // must specifically name this catalog entry's credential id.
-    if !claims.creds.iter().any(|c| c == entry_id) {
-        crate::metrics::token_rejected_with("not_authorized");
-        return Err(TokenRefusal {
-            response: opaque_error(
-                StatusCode::FORBIDDEN,
-                format!(
-                    "token for workload '{}' does not authorize credential '{}'",
-                    claims.workload, entry_id
-                ),
-                "credential not authorized",
-            ),
-            actor: Some(Actor::of(&claims)),
-            reason: Reason::NotAdmitted,
-        });
-    }
-    Ok(claims)
-}
-
-/// Stamps `entry`'s credential onto `body`/`out_headers` per `entry.position`
-/// (spec §5). Returns the client-facing `Response` to use, unchanged from
-/// before this function was extracted, if any step fails -- a secret-store
-/// lookup error, a `Basic`-position body missing its declared username
-/// field, or an unencodable header value.
-///
-/// A single `Result` return, rather than each branch `return`ing straight
-/// out of `proxy_handler`, is the whole point of this function existing:
-/// `proxy_handler` has exactly one place that inspects the `Err` case (to
-/// decide whether a Range-entry denial needs an audit line, spec E11), so a
-/// future failure branch added inside here -- another credential position,
-/// another secret-store error case -- automatically gets audited too. It
-/// cannot be forgotten at a `return` site because there is no `return` site
-/// left to forget it at.
-// `Response` is ~128 bytes; boxing it would just move that cost onto the
-// heap for a function that runs once per credentialled request and returns
-// `Err` only on an already-rare failure path (secret store down, malformed
-// request body, unencodable header) -- not worth the extra indirection.
-//
-// `pub(crate)`: D3 Task 4's `websocket::handle` reuses this for its own (always-empty-body) credential stamping; a
-// websocket entry is limited at catalog load to header, named header and query, so the body positions never run there.
-// `query` is the caller's raw query on entry and the query to send upstream on exit.
-#[allow(clippy::result_large_err)]
-pub(crate) async fn stamp_credential(
-    entry: &CatalogEntry,
-    secret_ref: &SecretRef,
-    secrets: &dyn SecretStore,
-    query: &mut Option<String>,
-    body: &mut Bytes,
-    out_headers: &mut HeaderMap,
-) -> Result<(), Response> {
-    // Check what we'd do with the secret *before* reading it — no branch
-    // below should touch the secret store (and the plaintext it returns)
-    // for a request that was never going to use the result.
-    match &entry.position {
-        CredentialPosition::Body { field } => {
-            let secret = read_static_secret(secrets, secret_ref)
-                .await
-                .map_err(|e| secret_error_response(&entry.id, &e))?;
-            // Parse as a form body, DISCARD any caller-supplied value for
-            // the field we're about to stamp — otherwise a compromised
-            // adapter picks its own client_secret and the stamping is
-            // decorative — then insert the real secret and re-encode.
-            // `form_urlencoded::parse` is infallible (lossy
-            // percent-decoding, no error case), so there is no failure
-            // branch here to route through `opaque_error`.
-            let mut pairs: Vec<(String, String)> = form_urlencoded::parse(body)
-                .into_owned()
-                .filter(|(k, _)| k != field)
-                .collect();
-            pairs.push((field.clone(), secret.value.to_string()));
-            let encoded = form_urlencoded::Serializer::new(String::new())
-                .extend_pairs(&pairs)
-                .finish();
-            *body = Bytes::from(encoded);
-            // The rewritten body is a different length than the one the
-            // caller's stale Content-Length names; leaving it in place
-            // truncates what the upstream reads (hyper stops at the
-            // declared length). reqwest recomputes it from `body`.
-            out_headers.remove(header::CONTENT_LENGTH);
-        }
-        CredentialPosition::Basic { username_field } => {
-            // The username half is not secret (a client id, not a client
-            // secret) and is supplied by the caller in the form body; only
-            // the secret half comes from the store. Checked before the
-            // secret-store read, same discipline as above.
-            let Some((_, username)) = form_urlencoded::parse(body)
-                .into_owned()
-                .find(|(k, _)| k == username_field)
-            else {
-                return Err(opaque_error(
-                    StatusCode::BAD_REQUEST,
-                    format!(
-                        "request body missing field '{username_field}' required by entry '{}'",
-                        entry.id
-                    ),
-                    "request malformed",
-                ));
-            };
-            let secret = read_static_secret(secrets, secret_ref)
-                .await
-                .map_err(|e| secret_error_response(&entry.id, &e))?;
-            let encoded = base64::engine::general_purpose::STANDARD
-                .encode(format!("{username}:{}", secret.value.as_str()));
-            let value = HeaderValue::from_str(&format!("Basic {encoded}")).map_err(|_| {
-                opaque_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!(
-                        "basic credential for entry '{}' is not a valid header value",
-                        entry.id
-                    ),
-                    "secret unavailable",
-                )
-            })?;
-            out_headers.insert(header::AUTHORIZATION, value);
-        }
-        CredentialPosition::Header => {
-            // The failure detail names the catalog's secret ref (operator
-            // detail only, never the client's business); no secret *value*
-            // is in play here regardless: this branch only runs when the
-            // read itself failed.
-            let secret = read_static_secret(secrets, secret_ref)
-                .await
-                .map_err(|e| secret_error_response(&entry.id, &e))?;
-            let value = HeaderValue::from_str(&format!("Bearer {}", secret.value.as_str()))
-                .map_err(|_| {
-                    opaque_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!(
-                            "secret for entry '{}' is not a valid header value",
-                            entry.id
-                        ),
-                        "secret unavailable",
-                    )
-                })?;
-            out_headers.insert(header::AUTHORIZATION, value);
-        }
-        CredentialPosition::NamedHeader { name } => {
-            let secret = read_static_secret(secrets, secret_ref)
-                .await
-                .map_err(|e| secret_error_response(&entry.id, &e))?;
-            position::put_header(out_headers, name, secret.value.as_str()).map_err(|why| {
-                opaque_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("entry '{}': {why}", entry.id),
-                    "secret unavailable",
-                )
-            })?;
-        }
-        CredentialPosition::Query { param } => {
-            let secret = read_static_secret(secrets, secret_ref)
-                .await
-                .map_err(|e| secret_error_response(&entry.id, &e))?;
-            *query = Some(position::stamp_query(
-                query.as_deref(),
-                param,
-                secret.value.as_str(),
-            ));
-        }
-        CredentialPosition::JsonBody { field } => {
-            // Refuse a malformed request before the secret store is read (same discipline as `basic`).
-            position::check_json_request(out_headers, body)
-                .map_err(|why| json_refusal(&entry.id, why))?;
-            let secret = read_static_secret(secrets, secret_ref)
-                .await
-                .map_err(|e| secret_error_response(&entry.id, &e))?;
-            position::stamp_json_body(field, secret.value.as_str(), body, out_headers)
-                .map_err(|why| json_refusal(&entry.id, why))?;
-        }
-    }
-    Ok(())
-}
-
-fn json_refusal(entry_id: &str, why: position::JsonStampError) -> Response {
-    opaque_error(
-        StatusCode::BAD_REQUEST,
-        format!("entry '{entry_id}': {}", why.0),
-        "request malformed",
-    )
-}
-
-/// I10: the one response a `Host` destination's internal-range denial ever
-/// produces, however it was caught -- `FilteringResolver` denying every
-/// address a genuine hostname resolved to, or the pre-dial literal-IP check
-/// below denying a catalog entry whose configured host is already an IP
-/// literal (hyper-util's `HttpConnector` skips the DNS resolver hook
-/// entirely for a literal-IP host, so that shape of entry would otherwise
-/// reach the deny-list check by neither path). Both callers share this
-/// rather than each formatting their own audit line and response, so the
-/// two can never drift apart.
-fn destination_denied_response(
-    who: Who<'_>,
-    entry_id: &str,
-    dial_host: &str,
-    dial_port: u16,
-    reason: Reason,
-) -> Response {
-    audit_line(
-        who,
-        entry_id,
-        &crate::egress_report::host_port(dial_host, dial_port),
-        "denied",
-        Some(reason),
-    );
-    opaque_error(
-        StatusCode::FORBIDDEN,
-        format!(
-            "entry '{entry_id}': destination '{dial_host}' is not allowed by the internal-range deny-list"
-        ),
-        "destination not allowed",
-    )
+    })
 }
 
 /// RFC 9110 §7.6.1's hop-by-hop request headers, plus every
@@ -963,20 +711,8 @@ pub(crate) fn strip_hop_by_hop_and_ws_header_names(
     names
 }
 
-/// The request-leg header prep shared, byte-for-byte, by `proxy_handler`
-/// (this file) and `websocket::handle` (websocket.rs): a clone of the
-/// inbound headers with `Host`, `TOKEN_HEADER` (never meant for an
-/// upstream wire), and any client-supplied `Authorization` removed
-/// unconditionally -- see this module's doc comment for why the workload's
-/// own `Authorization` must never reach the upstream, let alone coexist
-/// with the broker's stamped one.
-///
-/// Each caller applies its own further changes afterward. `proxy_handler`
-/// additionally strips the hop-by-hop/`Sec-WebSocket-*` set via
-/// `strip_hop_by_hop_and_ws_header_names` (W15); `websocket::handle` does
-/// not call that at this point -- it is building a fresh handshake to the
-/// upstream rather than relaying one transparently, so `Connection`/
-/// `Upgrade`/`Sec-WebSocket-*` need to survive here.
+/// Test helper: a clone of `headers` without `Host`, the token header and `Authorization`.
+#[cfg(test)]
 pub(crate) fn strip_inbound_auth_headers(headers: &HeaderMap) -> HeaderMap {
     let mut out_headers = headers.clone();
     out_headers.remove(header::HOST);
@@ -1018,13 +754,7 @@ pub(crate) fn relay_upstream_response(resp: reqwest::Response) -> Response {
 /// The metrics label for the entry a path resolves to: a catalog entry id (static `Catalog::route`), `dynamic` for a
 /// `/s/<uuid>` request, else `none`. Never request-supplied text.
 pub(crate) fn entry_label(state: &AppState, path: &str) -> String {
-    if crate::dynamic::is_dynamic_path(path) {
-        return crate::metrics::ENTRY_DYNAMIC.to_string();
-    }
-    state
-        .catalog
-        .route(path)
-        .map_or_else(|| crate::metrics::ENTRY_NONE.to_string(), |(entry, _)| entry.id.clone())
+    crate::decision::path_entry_label(state, path)
 }
 
 /// The request-counting front door of the fallback proxy route; the decision logic is `proxy_inner`.
@@ -1050,7 +780,7 @@ async fn proxy_inner(
 ) -> Response {
     // A body over `PROXY_MAX_BODY_BYTES` (or one that fails mid-read) is refused with the broker's opaque error
     // shape, not axum's default rejection text.
-    let mut body = match body {
+    let body = match body {
         Ok(b) => b,
         Err(rejection) => {
             let status = rejection.status();
@@ -1066,267 +796,53 @@ async fn proxy_inner(
             );
         }
     };
-    // `/s/<uuid>[/...]` is the dynamic-service route, authorised only by a coordinator-signed descriptor in the token.
-    // Handled here (the router fallback) rather than as an axum route so the raw, undecoded path reaches
-    // `dynamic::handle`. The static catalog id `s` is reserved (startup refuses it), so nothing is shadowed.
-    if crate::dynamic::is_dynamic_path(uri.path()) {
-        return crate::dynamic::handle(state, method, uri, headers, body).await;
-    }
-    let Some((entry, upstream_path)) = state.catalog.route(uri.path()) else {
-        return (StatusCode::NOT_FOUND, "no catalog entry for this path").into_response();
+    let meta = RequestMeta {
+        mode: Mode::Path,
+        method: method.clone(),
+        target: uri
+            .path_and_query()
+            .map_or_else(|| uri.path().to_string(), |pq| pq.as_str().to_string()),
+        headers: headers.clone(),
+        body: Some(body.clone()),
+        peer: None,
     };
-
-    // Reject path traversal before any upstream connection is attempted —
-    // see the module-level doc comment. This must happen before auth so a
-    // hostile path never even reaches token verification.
-    if has_dotdot_segment(&upstream_path) {
-        return (StatusCode::BAD_REQUEST, "path traversal is not allowed").into_response();
+    match decide(&DecisionCtx::new(&state), meta).await {
+        Verdict::Deny(deny) => deny.into_response(),
+        Verdict::Allow(allow) if allow.route == Route::Public => {
+            crate::public::handle(&state, method, headers, body, *allow).await
+        }
+        Verdict::Allow(allow) if allow.route == Route::Dynamic => {
+            crate::dynamic::handle(&state, method, headers, body, *allow).await
+        }
+        Verdict::Allow(allow) => send_static(&state, method, headers, body, *allow).await,
     }
+}
 
-    // Strip unconditionally, first. A credentialled route below replaces
-    // Authorization with the real secret; a passthrough route leaves it
-    // removed. Either way the workload's own Authorization header never
-    // reaches the upstream, and it never coexists with the broker's
-    // stamped one.
-    let mut out_headers = strip_inbound_auth_headers(&headers);
-
-    // W15: close the leaked-101 path independently of whether this
-    // request also satisfies the new WS branch's own gate (lib.rs) --
-    // see strip_hop_by_hop_and_ws_header_names's doc comment.
-    for name in strip_hop_by_hop_and_ws_header_names(&out_headers) {
-        out_headers.remove(&name);
+/// The data plane of a static decision: pin the checked addresses on the client, send, relay, audit the outcome.
+async fn send_static(
+    state: &Arc<AppState>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+    allow: crate::decision::Allow,
+) -> Response {
+    let who = Actor::who(&allow.actor);
+    if allow.needs_body {
+        return opaque_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("entry '{}': decision asked for a body it was given", allow.entry_id),
+            "internal error",
+        );
     }
-
-    // Verification is gated by auth_required(), not by credential_ref --
-    // see the module doc. Resolved before destination resolution below, so
-    // an unauthenticated caller never learns anything about an approved
-    // range (which addresses/ports it covers) from the shape of the error.
-    //
-    // `is_range_entry` also scopes the denial audit lines below it (spec
-    // E11, coordinator ruling on Tasks 2+3 fix round 1) that run *after*
-    // destination resolution (resolve_range_destination's own failure,
-    // stamp_credential's failure): a containment feature's denials there
-    // are the security-relevant events an operator needs ("did anything
-    // try to reach the database"), so every Range-entry request gets an
-    // audit line regardless of outcome, while the Host path there is
-    // covered by its own denial audit lines elsewhere (the literal-IP
-    // deny-list check, the leaked-101 check).
-    //
-    // The token-verification denial immediately below is NOT scoped by
-    // `is_range_entry` (R-G1-1 follow-up, fixing a gap the refactor in
-    // d21aff74 surfaced): a Host entry's missing/invalid/expired/wrong-
-    // entry token is just as much a security-relevant denial as a Range
-    // entry's, and every *other* Host-path denial already gets an audit
-    // line (the literal-IP check, the leaked-101 check) -- a silent
-    // exception specifically for a bad token was an asymmetry, not a
-    // deliberate design choice.
-    let is_range_entry = matches!(entry.destination, Destination::Range { .. });
-    let mut actor: Option<Actor> = None;
-    if entry.auth_required() {
-        match verify_capability_token(&headers, &state.keyring, &entry.id) {
-            Ok(claims) => actor = Some(Actor::of(&claims)),
-            Err(refusal) => {
-                // `dial_host`/`dial_port` aren't resolved yet (destination
-                // resolution runs after auth, below) -- a Host entry's
-                // audit `dest` is read straight off its static
-                // `entry.destination`, in the same "host:port" vocabulary
-                // every other Host audit line in this function already
-                // uses (`destination_denied_response`, the leaked-101
-                // line, the "allowed" line). A `Tunnel`-shaped entry can
-                // only reach this far if it also sets `credential_ref`
-                // (unusual -- Tunnel's own refusal, with no audit line
-                // either, happens in the destination-resolution match
-                // below); left un-audited here, matching its pre-existing
-                // behavior, since fixing that is a separate, broader gap
-                // this ruling didn't ask for.
-                let dest = match &entry.destination {
-                    Destination::Range { .. } => Some(raw_range_target(&upstream_path).to_string()),
-                    Destination::Host { host, port } => Some(format!("{host}:{port}")),
-                    Destination::Tunnel { .. } => None,
-                    // Never reaches a dial step; see the match below.
-                    Destination::Verify { .. } => None,
-                    // Never parsed before auth (an unauthenticated caller must not probe the host list): host=- port=-.
-                    // This arm emits its own line and returns no `dest`, so `audit_line` is never used for a public entry.
-                    Destination::Public { .. } => {
-                        public_audit_line(
-                            Actor::who(&refusal.actor),
-                            &entry.id,
-                            "-",
-                            None,
-                            PublicDecision::Denied,
-                            None,
-                            Some(refusal.reason),
-                        );
-                        None
-                    }
-                    // `route` never returns a Tcp entry; nothing to audit here.
-                    Destination::Tcp { .. } => None,
-                };
-                if let Some(dest) = dest {
-                    audit_line(Actor::who(&refusal.actor), &entry.id, &dest, "denied", Some(refusal.reason));
-                }
-                return refusal.response;
-            }
-        }
-    }
-
-    // Resolve the actual dial destination: static for Host, parsed and
-    // validated from the request path for Range (spec E3/E5/E7). Run after
-    // auth, never before -- see the module doc and the comment above.
-    let (dial_host, dial_port, upstream_path) = match &entry.destination {
-        Destination::Host { host, port } => (host.clone(), *port, upstream_path),
-        Destination::Range { .. } => match entry.resolve_range_destination(&upstream_path) {
-            Ok((addr, port, rest)) => (addr.to_string(), port, rest),
-            Err(e) => {
-                audit_line(
-                    Actor::who(&actor),
-                    &entry.id,
-                    raw_range_target(&upstream_path),
-                    "denied",
-                    Some(Reason::NotAdmitted),
-                );
-                return opaque_error(
-                    StatusCode::FORBIDDEN,
-                    format!("entry '{}': destination rejected: {e:?}", entry.id),
-                    "destination not allowed",
-                );
-            }
-        },
-        // A `Tunnel` entry is never reachable over ordinary HTTP -- its
-        // whole point is a byte-opaque CONNECT pipe with its own,
-        // parallel handler (Task 3, T3), which intercepts it before
-        // `proxy_handler` ever routes. Until that handler exists, refuse
-        // rather than dial a bogus destination.
-        Destination::Tunnel { .. } => {
-            return opaque_error(
-                StatusCode::FORBIDDEN,
-                format!(
-                    "entry '{}': is a Tunnel destination, not reachable via ordinary HTTP",
-                    entry.id
-                ),
-                "destination not allowed",
-            );
-        }
-        // A `Verify` entry has no upstream at all -- its whole point is
-        // local HMAC computation inside `verify_handler`, which intercepts
-        // it (by route, not by catalog id) before `proxy_handler` is ever
-        // reached for the ordinary `/<id>/<path>` path. Refuse rather than
-        // fall through to a dial attempt against nothing.
-        Destination::Verify { .. } => {
-            return opaque_error(
-                StatusCode::FORBIDDEN,
-                format!(
-                    "entry '{}': is a Verify destination, not reachable via ordinary HTTP",
-                    entry.id
-                ),
-                "destination not allowed",
-            );
-        }
-        // A public entry is served entirely by `public::handle` and NEVER falls through to the Host dial below: that path
-        // uses `state.http`, which has no private-space deny-list. Every public denial/error is audited inside `handle`
-        // (`is_range_entry` is false for Public, and a public entry has no credential_ref so `stamp_credential` never runs).
-        Destination::Public { .. } => {
-            return crate::public::handle(
-                &state,
-                entry,
-                actor,
-                method,
-                uri.query(),
-                &upstream_path,
-                out_headers,
-                body,
-            )
-            .await;
-        }
-        // `Catalog::route` never returns a `Tcp` entry (CONNECT only), so this is unreachable in production; answer like an
-        // unknown id rather than dial or panic.
-        Destination::Tcp { .. } => {
-            return (StatusCode::NOT_FOUND, "no catalog entry for this path").into_response();
-        }
+    let out_headers = allow.apply_headers(&headers);
+    let body = allow.body.clone().unwrap_or(body);
+    let scheme = match allow.scheme {
+        Scheme::Plain => "http",
+        Scheme::Tls | Scheme::Tcp => "https",
     };
-
-    // I10: hyper-util's `HttpConnector` skips the DNS resolver hook
-    // entirely whenever a request's host is already an IP literal (checked
-    // against the actual hyper-util 0.1.20 source: "If the host is already
-    // an IP addr ... skip resolving the dns"), so `FilteringResolver` never
-    // sees a `Host` entry configured with a literal address -- the
-    // deny-list must be checked here too, before any credential is stamped
-    // or a dial attempted. Scoped to `Host` only: a `Range` entry's
-    // resolved address is already guaranteed non-denied by
-    // `validate_ranges` at catalog-load time (its whole declared CIDR can
-    // never overlap the deny-list), and a `Tunnel` entry already returned
-    // above.
-    if matches!(entry.destination, Destination::Host { .. }) {
-        if let Some(true) = crate::dns_filter::literal_host_denied(
-            &dial_host,
-            &state.internal_ranges,
-            state.api_server,
-        ) {
-            return destination_denied_response(Actor::who(&actor), &entry.id, &dial_host, dial_port, crate::egress_report::literal_denial_reason(&dial_host));
-        }
-    }
-
-    let mut query: Option<String> = uri.query().map(str::to_owned);
-    if let Some(secret_ref) = &entry.credential_ref {
-        // All of this block's failure branches funnel through this single
-        // `Err(Response)` exit below, rather than each `return`ing directly
-        // -- see `stamp_credential`'s doc comment for why (spec E11: a
-        // Range entry that reaches here has already passed token
-        // verification and the CIDR/port check, so a failure here is still
-        // a security-relevant event that needs an audit line).
-        if let Err(resp) = stamp_credential(
-            entry,
-            secret_ref,
-            &*state.secrets,
-            &mut query,
-            &mut body,
-            &mut out_headers,
-        )
-        .await
-        {
-            if is_range_entry {
-                audit_line(
-                    Actor::who(&actor),
-                    &entry.id,
-                    &format!("{dial_host}:{dial_port}"),
-                    "denied",
-                    Some(Reason::NoCredential),
-                );
-            }
-            return resp;
-        }
-    }
-    // else: no credential_ref. Nothing was read from the secret store, and
-    // nothing beyond the strip above happens to Authorization. A `Host`
-    // entry here is a true passthrough (no token was required either); a
-    // `Range` entry here still required a token above, just no secret.
-
-    // I10: the "allowed" audit line used to fire here, unconditionally,
-    // before the dial was even attempted -- that was fine as long as
-    // nothing past this point could still deny the request. Once
-    // `FilteringResolver` could deny a genuine-hostname `Host` entry from
-    // *inside* `.send().await` (below), logging "allowed" here as well
-    // produced two, contradictory audit lines for one request (one
-    // "allowed", one "denied"). So this now only logs on an actual
-    // response (`Ok(resp)` below) -- an ordinary upstream failure gets one
-    // "error" line (egress events, cycle E1; it used to get none), and a
-    // resolver/literal-IP denial gets exactly one line, "denied", never
-    // preceded by a spurious "allowed".
-
-    // Reattach the query string (if any): the caller's verbatim unless a `query` position stamped it. Routing and the
-    // traversal check above both operate on `uri.path()`/`upstream_path`
-    // only, never on the query — a `..` inside a query string can't smuggle
-    // past the segment check because it never becomes part of `upstream_path`,
-    // and reqwest/url only apply dot-segment normalization to the path
-    // component, never to the query that follows `?`.
-    let mut upstream_url = format!(
-        "{}://{}:{}{}",
-        entry.scheme, dial_host, dial_port, upstream_path
-    );
-    if let Some(query) = query.as_deref() {
-        upstream_url.push('?');
-        upstream_url.push_str(query);
-    }
+    // The client resolves nothing itself: it dials exactly the list the decision checked, for the whole request.
+    let _pin = state.static_pins.pin(allow.dial_host(), &allow.dial);
+    let upstream_url = format!("{scheme}://{}{}", allow.authority, allow.path_and_query);
     let upstream_req = state
         .http
         .request(method, upstream_url)
@@ -1335,81 +851,40 @@ async fn proxy_inner(
 
     match upstream_req.send().await {
         Ok(resp) => {
-            let status = resp.status();
-            if status == StatusCode::SWITCHING_PROTOCOLS {
-                // W15: proxy_handler has no upgrade machinery (it already
-                // consumed the workload's request body as Bytes, so
-                // hyper::upgrade::on has nothing left to take) -- relaying
-                // a 101 here would produce exactly the broken,
-                // not-actually-hijacked connection the design research
-                // describes. A genuine WS handshake is handled entirely by
-                // the separate `websocket` branch in `BrokerService::call`;
-                // anything that reaches this function is either not a WS
-                // request at all, or failed that branch's own gate --
-                // either way, a 101 here is always a denial-shaped event,
-                // never a response to relay.
-                //
-                // Fix round 2 (quality review finding 1): this check -- and
-                // its "denied" audit line -- must run *before* the
-                // unconditional "allowed" line below, not after. Logging
-                // "allowed" first and then "denied" here reproduced the
-                // exact contradictory-audit-lines bug the I10 comment a few
-                // lines up (on the literal-IP/resolver-denial checks) was
-                // written to eliminate: one request must produce exactly
-                // one decision line, never both.
-                audit_line(
-                    Actor::who(&actor),
-                    &entry.id,
-                    &format!("{dial_host}:{dial_port}"),
-                    "denied",
-                    Some(Reason::UpstreamError),
-                );
+            if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+                // W15: this path has no upgrade machinery, so a 101 here is always a denial-shaped event, never a
+                // response to relay. Exactly one decision line per request: this one, not "allowed".
+                audit_line(who, &allow.entry_id, &allow.audit.dest, "denied", Some(Reason::UpstreamError));
                 return opaque_error(
                     StatusCode::BAD_GATEWAY,
                     format!(
                         "entry '{}': upstream replied 101 Switching Protocols on the non-upgrade path",
-                        entry.id
+                        allow.entry_id
                     ),
                     "upstream request failed",
                 );
             }
-            audit_line(
-                Actor::who(&actor),
-                &entry.id,
-                &format!("{dial_host}:{dial_port}"),
-                "allowed",
-                None,
-            );
+            audit_line(who, &allow.entry_id, &allow.audit.dest, "allowed", None);
             relay_upstream_response(resp)
         }
         Err(e) => {
-            if crate::dns_filter::is_resolver_denied(&e) {
-                // I10: every resolved address for this dial was rejected
-                // by the internal-range deny-list (or every answer was
-                // non-IPv4) -- a security-relevant denial, not an
-                // ordinary upstream failure, so it gets the same
-                // audit-line treatment every other denial in this
-                // function does (spec E11's own reasoning).
-                destination_denied_response(Actor::who(&actor), &entry.id, &dial_host, dial_port, crate::egress_report::send_error_reason(&e))
-            } else {
-                audit_line(
-                    Actor::who(&actor),
-                    &entry.id,
-                    &format!("{dial_host}:{dial_port}"),
-                    "error",
-                    Some(crate::egress_report::send_error_reason(&e)),
-                );
-                opaque_error(
-                    StatusCode::BAD_GATEWAY,
-                    // reqwest's Display embeds the full URL, query (and so a query-position secret) included.
-                    format!(
-                        "upstream request to entry '{}' failed: {}",
-                        entry.id,
-                        e.without_url()
-                    ),
-                    "upstream request failed",
-                )
-            }
+            audit_line(
+                who,
+                &allow.entry_id,
+                &allow.audit.dest,
+                "error",
+                Some(crate::egress_report::send_error_reason(&e)),
+            );
+            opaque_error(
+                StatusCode::BAD_GATEWAY,
+                // reqwest's Display embeds the full URL, query (and so a query-position secret) included.
+                format!(
+                    "upstream request to entry '{}' failed: {}",
+                    allow.entry_id,
+                    e.without_url()
+                ),
+                "upstream request failed",
+            )
         }
     }
 }
@@ -1418,6 +893,7 @@ async fn proxy_inner(
 mod tests {
     use super::*;
     use crate::catalog::CredentialId;
+    use axum::http::HeaderValue;
 
     #[test]
     fn escape_for_audit_line_escapes_every_line_breaking_character() {
@@ -1714,32 +1190,6 @@ mod tests {
         let line = logged.iter().find(|l| l.contains("principal=entry-esc ")).unwrap();
         assert!(line.contains(" entry=e\\ x\\=1\\nfake dest="), "{line}");
     }
-
-    #[test]
-    fn public_requests_strip_proxy_authorization_and_keep_cookie() {
-        let mut headers = HeaderMap::new();
-        for (name, value) in [
-            ("host", "broker"),
-            ("x-kubeclaw-token", "tok"),
-            ("authorization", "Bearer client"),
-            ("proxy-authorization", "Basic abc"),
-            ("cookie", "a=b"),
-            ("x-forwarded-for", "1.2.3.4"),
-            ("forwarded", "for=1.2.3.4"),
-            ("referer", "http://internal/"),
-            ("x-custom", "c"),
-        ] {
-            headers.insert(HeaderName::from_static(name), HeaderValue::from_static(value));
-        }
-        let mut out = strip_inbound_auth_headers(&headers);
-        drop_proxy_authorization(&mut out);
-        for gone in ["host", "x-kubeclaw-token", "authorization", "proxy-authorization"] {
-            assert!(!out.contains_key(gone), "{gone} must not reach a public host");
-        }
-        for kept in ["cookie", "x-forwarded-for", "forwarded", "referer", "x-custom"] {
-            assert!(out.contains_key(kept), "{kept} passes through unchanged (spec 4.4)");
-        }
-    }
 }
 
 /// `POST /verify/{entry_id}` tests, built in-process against the real
@@ -1796,13 +1246,15 @@ mod verify_handler_tests {
     ) -> (Router, KeyRing, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let catalog = catalog.into_servable(&[], None).unwrap();
+        let (http_builder, static_pins) = hardened_client_builder_pinned(&[], None);
         let state = Arc::new(AppState {
             catalog,
             keyring: keyring.clone(),
             secrets: Arc::new(FileSecretStore {
                 base_dir: dir.path().to_path_buf(),
             }),
-            http: hardened_client_builder(&[], None).build().unwrap(),
+            http: http_builder.build().unwrap(),
+            static_pins,
             internal_ranges: vec![],
             api_server: None,
             resolver: Arc::new(crate::connect::TokioResolver),

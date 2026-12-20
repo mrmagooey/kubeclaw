@@ -317,15 +317,16 @@ async fn spawn_ws_broker_with_extra_entries(
     }
 
     let catalog = Catalog { entries }.into_servable(&[], None).unwrap();
+    let (http_builder, static_pins) =
+        kubeclaw_broker::proxy::hardened_client_builder_pinned(&[], None);
     let state = Arc::new(AppState {
         catalog,
         keyring,
         secrets: Arc::new(FileSecretStore {
             base_dir: secret_dir.to_path_buf(),
         }),
-        http: kubeclaw_broker::proxy::hardened_client_builder(&[], None)
-            .build()
-            .unwrap(),
+        http: http_builder.build().unwrap(),
+        static_pins,
         internal_ranges: vec![],
         api_server: None,
         resolver: Arc::new(kubeclaw_broker::connect::TokioResolver),
@@ -1269,15 +1270,16 @@ async fn spawn_custom_ws_broker(
     for cert in trusted_certs {
         roots.add(cert).unwrap();
     }
+    let (http_builder, static_pins) =
+        kubeclaw_broker::proxy::hardened_client_builder_pinned(&[], None);
     let state = Arc::new(AppState {
         catalog,
         keyring: KeyRing::generate("k1"),
         secrets: Arc::new(FileSecretStore {
             base_dir: std::env::temp_dir(),
         }),
-        http: kubeclaw_broker::proxy::hardened_client_builder(&[], None)
-            .build()
-            .unwrap(),
+        http: http_builder.build().unwrap(),
+        static_pins,
         internal_ranges,
         api_server: None,
         resolver,
@@ -1472,7 +1474,7 @@ async fn ws_echo_upstream_with_hostname_san(
 /// declares as `internal_ranges`-denied (a `/32` of the real address the
 /// dedicated upstream above is bound to) must still upgrade -- spec W1's
 /// "runs the same steps as `proxy_handler`" includes the exemption
-/// `dns_filter::FilteringResolver` already grants that same hostname
+/// the HTTP path's address policy already grants that same hostname
 /// shape on the ordinary HTTP path.
 #[tokio::test]
 async fn a_cluster_local_hostname_resolving_into_a_denied_range_still_upgrades() {

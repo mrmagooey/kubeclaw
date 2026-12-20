@@ -1,0 +1,608 @@
+# KubeClaw Envoy egress data plane: the static, catalog-independent config.
+# Spec docs/specs/2026-12-19-v2-envoy-egress.md section 5.5. Every per-request
+# choice comes from the ext_authz response; Envoy only moves bytes.
+#
+# Lines ending in `# @<tag>` carry a substitutable value (tests render dynamic
+# ports and short timeouts from this same file; see envoy::testkit::render).
+# The values written here are the production values. Do not add a tag to a line
+# whose value is not its last word.
+#
+# Behaviour pinned by crates/broker/tests/envoy_acceptance.rs (N3 Task 1):
+#  - CONNECT idle: the ROUTE idle_timeout governs the CONNECT tunnel, the HCM
+#    stream_idle_timeout does not (see the acceptance test r3_*).
+#  - cluster_header routes are only ever reachable through ext_authz; the
+#    control routes use a FIXED cluster with ext_authz disabled (spike R2-1).
+#  - M1 (SLOT_CARRIER): the upstream header_mutation filter removes headers from the
+#    SAME map the access log reads, so a logged x-kubeclaw-slot request header is
+#    lost (the log entry has x-request-id, not the slot). The slot therefore rides
+#    ext_authz dynamic metadata (field `slot` under envoy.filters.http.ext_authz),
+#    which the http_grpc log carries in common_properties.metadata. The
+#    additional_request_headers_to_log entry stays as the spec lists it.
+admin:
+  address:
+    pipe:
+      path: /sock/admin.sock # @path:admin
+      mode: 384 # @mode:admin
+overload_manager:
+  refresh_interval: 0.25s
+  resource_monitors:
+  - name: envoy.resource_monitors.fixed_heap
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.resource_monitors.fixed_heap.v3.FixedHeapConfig
+      max_heap_size_bytes: 1342177280 # @bytes:heap
+  - name: envoy.resource_monitors.global_downstream_max_connections
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
+      max_active_downstream_connections: 1024 # @n:conn_limit
+  actions:
+  - name: envoy.overload_actions.stop_accepting_requests
+    triggers:
+    - name: envoy.resource_monitors.fixed_heap
+      threshold: {value: 0.90}
+  - name: envoy.overload_actions.shrink_heap
+    triggers:
+    - name: envoy.resource_monitors.fixed_heap
+      threshold: {value: 0.95}
+  # Refuses new connections once the global downstream connection monitor is
+  # fully saturated (1024 active downstream connections).
+  - name: envoy.overload_actions.reject_incoming_connections
+    triggers:
+    - name: envoy.resource_monitors.global_downstream_max_connections
+      threshold: {value: 1.0}
+static_resources:
+  listeners:
+  # ---------------- 8443: path routes and CONNECT, ONE HCM (R1) ----------------
+  - name: http
+    address:
+      socket_address:
+        address: 0.0.0.0 # @addr:bind
+        port_value: 8443 # @port:http
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: http
+          codec_type: HTTP1
+          upgrade_configs:
+          - upgrade_type: websocket
+          - upgrade_type: CONNECT
+          stream_idle_timeout: 300s # @secs:stream_idle
+          normalize_path: false
+          merge_slashes: false
+          path_with_escaped_slashes_action: KEEP_UNCHANGED
+          server_header_transformation: PASS_THROUGH
+          use_remote_address: false
+          skip_xff_append: true
+          generate_request_id: false
+          preserve_external_request_id: true
+          max_request_headers_kb: 496
+          # HTTP/1.0 is served as on the Rust plane (errors_codec_refusals_match); the default host stands in for the
+          # `Host` an HTTP/1.0 request need not carry (the decision never reads the host of a path request).
+          http_protocol_options:
+            accept_http_10: true
+            default_host_for_http_10: broker
+          access_log_options:
+            access_log_flush_interval: 2s
+            flush_log_on_tunnel_successfully_established: true
+          access_log:
+          - name: envoy.access_loggers.http_grpc
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig
+              common_config:
+                log_name: http
+                # No batching: an entry is sent as its stream ends, so audit lines and metrics follow the request
+                # in order and promptly (audit_one_line_per_path_request, audit_public_and_dynamic_line_formats).
+                buffer_size_bytes: 0
+                transport_api_version: V3
+                grpc_service: {envoy_grpc: {cluster_name: authz}}
+              additional_request_headers_to_log: [x-kubeclaw-slot]
+          local_reply_config:
+            mappers:
+            # The decision's own refusals (ext_authz denials, flag UAEX) keep their status, body and headers: the
+            # first matching mapper wins and this one changes nothing.
+            - filter:
+                response_flag_filter: {flags: ["UAEX"]}
+            # connect_tunnel_refusals_are_empty_bodies (C11, C5): the 400 Envoy's own codec or HCM answers for a
+            # malformed request (e.g. a CONNECT authority without a port; the request headers are not available to a
+            # mapper there, and no response flag is set yet) is empty, as hyper answers on the Rust plane.
+            - filter:
+                status_code_filter: {comparison: {op: EQ, value: {default_value: 400, runtime_key: kc.local_reply_400}}}
+              status_code: 400
+              body: {inline_string: ""}
+              body_format_override:
+                text_format_source: {inline_string: ""}
+            # path_upstream_101_with_upgrade_headers_becomes_502 (I1): Envoy itself refuses (403) a request whose
+            # `Upgrade` it has no upgrade type for (`foo`) before ext_authz; the Rust plane dials, gets the upstream's
+            # 101 and answers 502. The nearest equal answer is that 502. The decision's own 403s are UAEX (above).
+            - filter:
+                status_code_filter: {comparison: {op: EQ, value: {default_value: 403, runtime_key: kc.local_reply_403}}}
+              status_code: 502
+              body: {inline_string: "upstream request failed"}
+              body_format_override:
+                text_format_source: {inline_string: "upstream request failed"}
+                content_type: text/plain
+            # errors_codec_refusals_match (C5): a Transfer-Encoding Envoy does not implement (501) and an HTTP version
+            # it does not speak are the 400 hyper answers on the Rust plane.
+            - filter:
+                or_filter:
+                  filters:
+                  - status_code_filter: {comparison: {op: EQ, value: {default_value: 501, runtime_key: kc.local_reply_501}}}
+                  - status_code_filter: {comparison: {op: EQ, value: {default_value: 426, runtime_key: kc.local_reply_426}}}
+              status_code: 400
+              body: {inline_string: ""}
+              body_format_override:
+                text_format_source: {inline_string: ""}
+            - filter:
+                and_filter:
+                  filters:
+                  - response_flag_filter: {flags: ["UF"]}
+                  - header_filter:
+                      header: {name: ":method", string_match: {exact: CONNECT}}
+              status_code: 502
+              body: {inline_string: ""}
+              body_format_override:
+                text_format_source: {inline_string: ""}
+            - filter:
+                response_flag_filter: {flags: ["UF"]}
+              status_code: 502
+              body: {inline_string: "upstream request failed"}
+              body_format_override:
+                text_format_source: {inline_string: "upstream request failed"}
+                content_type: text/plain
+            - filter:
+                status_code_filter: {comparison: {op: EQ, value: {default_value: 413, runtime_key: kc.local_reply_413}}}
+              body: {inline_string: "request too large"}
+              body_format_override:
+                text_format_source: {inline_string: "request too large"}
+                content_type: text/plain
+            # path_upstream_closing_before_headers_becomes_502: an upstream that closes or resets before it answers
+            # (flags UC, URX, UR, LR) is a local 503/502 here; the Rust plane answers 502 `upstream request failed`.
+            # It must come before the overload mapper below, which matches every remaining 503.
+            - filter:
+                response_flag_filter: {flags: ["UC", "URX", "UR", "LR"]}
+              status_code: 502
+              body: {inline_string: "upstream request failed"}
+              body_format_override:
+                text_format_source: {inline_string: "upstream request failed"}
+                content_type: text/plain
+            # overload_sheds_with_503_overloaded: with `stop_accepting_requests` active the HCM answers 503
+            # "envoy overloaded" itself, before any filter and WITHOUT setting the OM response flag (measured on
+            # v1.40.2; there is no response_code_details filter in this version), so the flag alone never matches.
+            # The 503 status of a local reply does. Every other 503 local reply is answered by a mapper above (UAEX,
+            # UF, UC/URX/UR/LR); what is left (UO, UH) is an overflow answer, which `overloaded` fits. An upstream's
+            # own 503 is not a local reply. The case also checks the overload action counter moved.
+            - filter:
+                or_filter:
+                  filters:
+                  - response_flag_filter: {flags: ["OM"]}
+                  - status_code_filter: {comparison: {op: EQ, value: {default_value: 503, runtime_key: kc.local_reply_503}}}
+              status_code: 503
+              body: {inline_string: "overloaded"}
+              body_format_override:
+                text_format_source: {inline_string: "overloaded"}
+                content_type: text/plain
+          http_filters:
+          # 1. strip-first: every client x-envoy-* and the two internal names (request flow); and the
+          #    response-flow rules of the Rust plane (see the comments in envoy_on_response).
+          - name: envoy.filters.http.lua
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+              default_source_code:
+                inline_string: |
+                  local ws101 = {
+                    ["upgrade"] = true, ["connection"] = true, ["sec-websocket-accept"] = true,
+                    ["sec-websocket-protocol"] = true, ["sec-websocket-extensions"] = true, ["date"] = true,
+                  }
+                  function envoy_on_request(handle)
+                    local headers = handle:headers()
+                    local drop = {}
+                    for key, _ in pairs(headers) do
+                      local k = string.lower(key)
+                      if string.sub(k, 1, 8) == "x-envoy-" or k == "x-kubeclaw-cluster" or k == "x-kubeclaw-slot" then
+                        drop[#drop + 1] = key
+                      end
+                    end
+                    for _, key in ipairs(drop) do
+                      headers:remove(key)
+                    end
+                    -- remembered for the response flow
+                    local meta = handle:streamInfo():dynamicMetadata()
+                    -- a legitimate upgrade is exactly the handshake shape the decision accepts (`is_websocket_handshake`)
+                    local up = headers:get("upgrade")
+                    local conn = headers:get("connection")
+                    local handshake = headers:get(":method") == "GET"
+                      and up ~= nil and string.lower(up) == "websocket"
+                      and headers:get("sec-websocket-version") == "13"
+                      and headers:get("sec-websocket-key") ~= nil
+                      and conn ~= nil and string.find(string.lower(conn), "upgrade", 1, true) ~= nil
+                    meta:set("kc", "upgrade", handshake)
+                    meta:set("kc", "head", headers:get(":method") == "HEAD")
+                  end
+                  function envoy_on_response(handle)
+                    local headers = handle:headers()
+                    local meta = handle:streamInfo():dynamicMetadata()
+                    local status = headers:get(":status")
+                    -- Only answers an upstream gave: the decision's own refusals (local replies) have no slot.
+                    local from_upstream = meta:get("envoy.filters.http.ext_authz") ~= nil
+                    if status == "101" and from_upstream and not meta:get("kc").upgrade then
+                      local drop = {}
+                      for key, _ in pairs(headers) do
+                        if string.sub(key, 1, 1) ~= ":" then
+                          drop[#drop + 1] = key
+                        end
+                      end
+                      for _, key in ipairs(drop) do
+                        headers:remove(key)
+                      end
+                      headers:replace(":status", "502")
+                      headers:add("content-type", "text/plain; charset=utf-8")
+                      handle:body():setBytes("upstream request failed")
+                    elseif status == "101" and from_upstream then
+                      -- websocket_today_101_carries_date, ws_101_response_headers_allow_list: only the upgrade
+                      -- headers (and date) of an upstream 101 reach the workload (the Rust plane's allow-list).
+                      local drop = {}
+                      for key, _ in pairs(headers) do
+                        local k = string.lower(key)
+                        if string.sub(k, 1, 1) ~= ":" and not ws101[k] then
+                          drop[#drop + 1] = key
+                        end
+                      end
+                      for _, key in ipairs(drop) do
+                        headers:remove(key)
+                      end
+                    elseif from_upstream and not meta:get("kc").head and status ~= "204" and status ~= "304" then
+                      -- path_response_headers_stripped: the Rust plane re-frames every body as chunked and never
+                      -- forwards the upstream's content-length; without it Envoy chunks the response as well.
+                      headers:remove("content-length")
+                    end
+                  end
+          # 2. the decision service.
+          - name: envoy.filters.http.ext_authz
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+              transport_api_version: V3
+              grpc_service:
+                envoy_grpc: {cluster_name: authz}
+                timeout: 2s
+              clear_route_cache: true
+              failure_mode_allow: false
+              status_on_error: {code: ServiceUnavailable}
+              encode_raw_headers: true
+              decoder_header_mutation_rules:
+                allow_all_routing: true
+                allow_envoy: true
+          # 3. the 8 MiB body cap.
+          - name: envoy.filters.http.buffer
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.buffer.v3.Buffer
+              max_request_bytes: 8388608
+          # 4. (suppress_envoy_headers is a router option)
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+              suppress_envoy_headers: true
+          route_config:
+            name: http
+            virtual_hosts:
+            - name: all
+              domains: ["*"]
+              routes:
+              # (1) control routes: FIXED cluster, no ext_authz (spike R2-1 case b).
+              - name: control
+                match: {path: /keys}
+                route: {cluster: broker_router, timeout: 0s}
+                typed_per_filter_config: &control
+                  envoy.filters.http.ext_authz:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                    disabled: true
+              - name: control
+                match: {path: /keys.jwks}
+                route: {cluster: broker_router, timeout: 0s}
+                typed_per_filter_config: *control
+              - name: control
+                match: {path: /healthz}
+                route: {cluster: broker_router, timeout: 0s}
+                typed_per_filter_config: *control
+              # `/verify/<one segment>` only: `/verify/`, `/verify/a/` and `/verify/a/b` are ordinary requests on the Rust
+              # plane (the route is `/verify/:entry_id`), so they take the normal path through ext_authz here too.
+              - name: control
+                match: {safe_regex: {regex: "/verify/[^/]+"}}
+                route: {cluster: broker_router, timeout: 0s}
+                typed_per_filter_config: *control
+              # (2) CONNECT: tunnel idle 300 s (Rust truth, Decision 5), no buffer.
+              - match: {connect_matcher: {}}
+                route:
+                  cluster_header: x-kubeclaw-cluster
+                  idle_timeout: 300s # @secs:idle
+                  upgrade_configs:
+                  - upgrade_type: CONNECT
+                    connect_config: {}
+                typed_per_filter_config:
+                  envoy.filters.http.buffer:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.buffer.v3.BufferPerRoute
+                    disabled: true
+              # (3) WebSocket: exactly GET + upgrade: websocket + a static cluster (M3).
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":method"
+                    string_match: {exact: GET}
+                  - name: upgrade
+                    string_match: {exact: websocket, ignore_case: true}
+                  - name: x-kubeclaw-cluster
+                    string_match: {safe_regex: {regex: "^(plain|tls)$"}}
+                  # The handshake shape the decision accepts (`is_websocket_handshake`): only that is an upgrade.
+                  - name: sec-websocket-version
+                    string_match: {exact: "13"}
+                  - name: sec-websocket-key
+                    present_match: true
+                  - name: connection
+                    string_match: {safe_regex: {regex: "(?i).*upgrade.*"}}
+                route:
+                  cluster_header: x-kubeclaw-cluster
+                  timeout: 0s
+                  idle_timeout: 300s # @secs:idle
+                typed_per_filter_config:
+                  envoy.filters.http.buffer:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.buffer.v3.BufferPerRoute
+                    disabled: true
+              # (3b) an upgrade-looking request before ext_authz has chosen a cluster (so (3) cannot match yet): the only
+              #      request Envoy lets upgrade. Every other route refuses an upgrade type of websocket, and Envoy
+              #      refuses any other `Upgrade` itself (`foo`) with a 403 that the local-reply mapper answers 502, as
+              #      the Rust plane answers an upstream 101 to a path request. A request here that is not handshake
+              #      shaped (error_post_with_upgrade_over_8_mib_is_413) is decided as a path request by ext_authz;
+              #      the Lua filter keeps its upstream 101 from being an upgrade (see the known limit in the README).
+              - match:
+                  prefix: /
+                  headers:
+                  - name: upgrade
+                    string_match: {exact: websocket, ignore_case: true}
+                  - name: connection
+                    string_match: {safe_regex: {regex: "(?i).*upgrade.*"}}
+                route:
+                  cluster_header: x-kubeclaw-cluster
+                  timeout: 0s
+                  idle_timeout: 0s
+              # (4) public classes: idle 60 s.
+              - match:
+                  prefix: /
+                  headers:
+                  - name: x-kubeclaw-cluster
+                    string_match: {safe_regex: {regex: "^(plain_public|tls_public)$"}}
+                route:
+                  cluster_header: x-kubeclaw-cluster
+                  timeout: 0s
+                  idle_timeout: 60s # @secs:public_idle
+              # (5) everything else authz-governed: no timeouts.
+              - match: {prefix: /}
+                route:
+                  cluster_header: x-kubeclaw-cluster
+                  timeout: 0s
+                  idle_timeout: 0s
+                  upgrade_configs:
+                  - upgrade_type: websocket
+                    enabled: false
+  # ---------------- 9006: stats ----------------
+  - name: stats
+    ignore_global_conn_limit: true
+    address:
+      socket_address:
+        address: 0.0.0.0 # @addr:bind
+        port_value: 9006 # @port:stats
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: stats
+          codec_type: HTTP1
+          normalize_path: false
+          merge_slashes: false
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+          route_config:
+            name: stats
+            virtual_hosts:
+            - name: all
+              domains: ["*"]
+              routes:
+              - match:
+                  path: /stats/prometheus
+                  headers:
+                  - name: ":method"
+                    string_match: {exact: GET}
+                route: {cluster: admin_local}
+              - match: {prefix: /}
+                direct_response: {status: 404, body: {inline_string: "not found"}}
+  # ---------------- 9007: health ----------------
+  - name: health
+    ignore_global_conn_limit: true
+    address:
+      socket_address:
+        address: 0.0.0.0 # @addr:bind
+        port_value: 9007 # @port:health
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: health
+          codec_type: HTTP1
+          normalize_path: false
+          merge_slashes: false
+          http_filters:
+          - name: envoy.filters.http.health_check
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.health_check.v3.HealthCheck
+              pass_through_mode: false
+              headers:
+              - name: ":path"
+                string_match: {exact: /ready}
+              cluster_min_healthy_percentages:
+                authz: {value: 100}
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+          route_config:
+            name: health
+            virtual_hosts:
+            - name: all
+              domains: ["*"]
+              routes:
+              - match: {path: /live}
+                direct_response: {status: 200, body: {inline_string: "live"}}
+              - match: {prefix: /}
+                direct_response: {status: 404, body: {inline_string: "not found"}}
+  clusters:
+  # ---------------- the decision service (ext_authz + access log + grpc health) ----------------
+  - name: authz
+    type: STATIC
+    connect_timeout: 1s
+    # Explicit: the defaults (1024 requests, 1024 pending) would answer UO under 1100 concurrent clients.
+    circuit_breakers:
+      thresholds:
+      - max_connections: 1024
+        max_requests: 4096
+        max_pending_requests: 4096
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config: {http2_protocol_options: {}}
+    health_checks:
+    # no_traffic_interval defaults to 60 s: a decision service that comes up after
+    # Envoy (no ext_authz traffic yet) would otherwise not be noticed for a minute
+    # (found by acceptance test m6_*). All intervals are 1 s.
+    - timeout: 1s
+      interval: 1s
+      no_traffic_interval: 1s
+      no_traffic_healthy_interval: 1s
+      unhealthy_interval: 1s
+      unhealthy_threshold: 1
+      healthy_threshold: 1
+      grpc_health_check: {}
+    load_assignment:
+      cluster_name: authz
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 18081 # @port:authz
+  # ---------------- the broker's control router ----------------
+  - name: broker_router
+    type: STATIC
+    connect_timeout: 1s
+    circuit_breakers:
+      thresholds:
+      - max_connections: 1024
+    load_assignment:
+      cluster_name: broker_router
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 18443 # @port:router
+  # ---------------- the admin pipe, reachable only through the stats listener ----------------
+  - name: admin_local
+    type: STATIC
+    connect_timeout: 1s
+    circuit_breakers:
+      thresholds:
+      - max_connections: 1024
+    load_assignment:
+      cluster_name: admin_local
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              pipe:
+                path: /sock/admin.sock # @path:admin
+  # ---------------- ORIGINAL_DST data clusters (R3) ----------------
+  - name: plain
+    type: ORIGINAL_DST
+    lb_policy: CLUSTER_PROVIDED
+    connect_timeout: 127s
+    original_dst_lb_config: {use_http_header: true}
+    circuit_breakers: &breakers
+      thresholds:
+      - max_connections: 1024
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config: {http_protocol_options: {}}
+        http_filters: &upstream_filters
+        - name: envoy.filters.http.header_mutation
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+            mutations:
+              request_mutations:
+              - remove: x-kubeclaw-cluster
+              - remove: x-envoy-original-dst-host
+              - remove: x-kubeclaw-slot
+              - remove: x-forwarded-proto
+        - name: envoy.filters.http.upstream_codec
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.http.upstream_codec.v3.UpstreamCodec
+  - name: plain_public
+    type: ORIGINAL_DST
+    lb_policy: CLUSTER_PROVIDED
+    connect_timeout: 10s
+    original_dst_lb_config: {use_http_header: true}
+    circuit_breakers: *breakers
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config: {http_protocol_options: {}}
+        http_filters: *upstream_filters
+  - name: tls
+    type: ORIGINAL_DST
+    lb_policy: CLUSTER_PROVIDED
+    connect_timeout: 127s
+    original_dst_lb_config: {use_http_header: true}
+    circuit_breakers: *breakers
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        upstream_http_protocol_options: {auto_sni: true, auto_san_validation: true}
+        explicit_http_config: {http_protocol_options: {}}
+        http_filters: *upstream_filters
+    transport_socket: &tls_socket
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        common_tls_context:
+          validation_context:
+            trusted_ca:
+              filename: /roots/ca.pem # @path:roots
+  - name: tls_public
+    type: ORIGINAL_DST
+    lb_policy: CLUSTER_PROVIDED
+    connect_timeout: 10s
+    original_dst_lb_config: {use_http_header: true}
+    circuit_breakers: *breakers
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        upstream_http_protocol_options: {auto_sni: true, auto_san_validation: true}
+        explicit_http_config: {http_protocol_options: {}}
+        http_filters: *upstream_filters
+    transport_socket: *tls_socket
+  # raw tunnel clusters: no HTTP headers are sent upstream.
+  - name: tcp
+    type: ORIGINAL_DST
+    lb_policy: CLUSTER_PROVIDED
+    connect_timeout: 127s
+    original_dst_lb_config: {use_http_header: true}
+    circuit_breakers: *breakers
+  - name: tcp_public
+    type: ORIGINAL_DST
+    lb_policy: CLUSTER_PROVIDED
+    connect_timeout: 10s
+    original_dst_lb_config: {use_http_header: true}
+    circuit_breakers: *breakers

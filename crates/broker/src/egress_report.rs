@@ -54,11 +54,14 @@ pub enum Reason {
     /// E3: a CNI (Cilium/Hubble) policy drop. Only the flow reader reports it, as `source: cni`; the broker never constructs it, and the
     /// coordinator accepts it from no other source.
     NetworkPolicy,
+    /// A credential position (body, basic, json_body) the data plane cannot stamp. Only the Envoy plane's adapter reports it, per request
+    /// (403 `credential position not supported by this data plane`); the Rust plane can stamp bodies and never constructs it.
+    UnsupportedPosition,
 }
 
 impl Reason {
     /// Every value, for the tests.
-    pub const ALL: [Reason; 12] = [
+    pub const ALL: [Reason; 13] = [
         Reason::NotAdmitted,
         Reason::InvalidToken,
         Reason::NoCredential,
@@ -71,6 +74,7 @@ impl Reason {
         Reason::TlsFailed,
         Reason::NotIpv4,
         Reason::NetworkPolicy,
+        Reason::UnsupportedPosition,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -87,6 +91,7 @@ impl Reason {
             Reason::TlsFailed => "tls_failed",
             Reason::NotIpv4 => "not_ipv4",
             Reason::NetworkPolicy => "network_policy",
+            Reason::UnsupportedPosition => "unsupported_position",
         }
     }
 }
@@ -597,18 +602,11 @@ pub(crate) fn io_reason(e: &std::io::Error) -> Reason {
     }
 }
 
-/// The reason of a failed reqwest exchange with an admitted upstream, read from the error's source chain: the broker's own
-/// resolver refusal is `not_ipv4` (every answer was IPv6) or `deny_list`; a failed name lookup is `dns_failed`; a connect
+/// The reason of a failed reqwest exchange with an admitted upstream, read from the error's source chain: a failed name
+/// lookup (the pinned resolver found nothing) is `dns_failed`; a connect
 /// failure caused by TLS is `tls_failed`, any other connect failure `dial_failed`; everything else (a timeout, a protocol or
 /// body error after connecting) is `upstream_error`.
 pub(crate) fn send_error_reason(e: &reqwest::Error) -> Reason {
-    if let Some(d) = crate::dns_filter::resolver_denied(e) {
-        return if d.not_ipv4 {
-            Reason::NotIpv4
-        } else {
-            Reason::DenyList
-        };
-    }
     if !e.is_connect() {
         return Reason::UpstreamError;
     }
@@ -1302,15 +1300,21 @@ mod tests {
                 "upstream_error",
                 "tls_failed",
                 "not_ipv4",
-                "network_policy"
+                "network_policy",
+                "unsupported_position"
             ]
         );
+        assert_eq!(Reason::ALL.len(), 13);
         let covered: std::collections::HashSet<Reason> = table.iter().map(|(_, r)| *r).collect();
         for r in Reason::ALL {
             // `redirect_refused` is reserved: the broker returns a 3xx to the caller unfollowed and has no refusing site.
             // `network_policy` is the CNI reader's alone (see `the_broker_never_constructs_network_policy`).
+            // `unsupported_position` is the Envoy adapter's alone: the Rust plane stamps every position.
             assert!(
-                covered.contains(&r) || r == Reason::RedirectRefused || r == Reason::NetworkPolicy,
+                covered.contains(&r)
+                    || r == Reason::RedirectRefused
+                    || r == Reason::NetworkPolicy
+                    || r == Reason::UnsupportedPosition,
                 "{r:?} has no site"
             );
         }

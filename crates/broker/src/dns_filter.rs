@@ -1,37 +1,14 @@
-//! I10: a `reqwest::dns::Resolve` hook installed as the broker's single
-//! outbound `reqwest::Client`'s DNS resolver (`proxy::hardened_client_builder`).
-//! It resolves a Host entry's hostname, discards every address
-//! `ipv4_is_denied` would reject and every non-IPv4 address (fail closed --
-//! mirrors `connect.rs::resolve_and_check`'s `CheckError::NotIpv4` rule),
-//! and returns only the survivors. Because reqwest's
-//! `HttpConnector<DynResolver>` connects only to the addresses this hook
-//! returns, there is no separate resolve-then-check step for a rebinding
-//! attacker to race between -- the TOCTOU `connect.rs`'s tunnel path
-//! already closed is closed here the same way, by construction, not by
-//! convention.
+//! Address-policy helpers shared by the decision module: the `.svc.cluster.local` exemption, the label-wise Service
+//! name parse, the pure IPv4-only deny-list filter ([`filter_addrs`]) and the pre-dial literal-IP check
+//! ([`literal_host_denied`]).
 //!
-//! The one exemption: a hostname ending in `.svc.cluster.local` is never
-//! filtered against the deny-list (though it is still held to the
-//! IPv4-only rule). Those names are answered authoritatively by CoreDNS's
-//! `kubernetes` plugin -- never forwarded upstream, so they cannot be
-//! rebound from outside the cluster -- and are the only supported way to
-//! name an in-cluster upstream from a catalog Host entry (every existing
-//! Host entry in `e2e/manifests/broker.yaml` already uses this form).
+//! The reqwest clients never resolve a name themselves: `decision::PinnedResolver` answers only from the addresses a
+//! decision resolved and filtered with these functions, so there is no resolve-then-check step to race.
 //!
-//! [`literal_host_denied`] is the second half of I10, not exercised through
-//! this module's `Resolve` impl at all: hyper-util's `HttpConnector` skips
-//! the DNS resolver hook entirely whenever a request's host is already an
-//! IP literal (confirmed against the compiled `hyper-util` 0.1.20 source,
-//! `connect::http::HttpConnector::call_async` -- "If the host is already an
-//! IP addr ... skip resolving the dns"), so a catalog `Host` entry
-//! configured with a literal address would otherwise never reach
-//! [`FilteringResolver`] at all. `proxy.rs`'s Host path calls
-//! [`literal_host_denied`] itself, pre-dial, for exactly that shape of
-//! entry -- a genuine hostname is untouched by it and still goes through
-//! the DNS hook above as normal.
+//! A hostname ending in `.svc.cluster.local` is never filtered against the deny-list (though it is still held to the
+//! IPv4-only rule): CoreDNS's `kubernetes` plugin answers those authoritatively and they cannot be rebound from
+//! outside the cluster.
 use std::net::SocketAddr;
-
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
 use crate::catalog::ipv4_is_denied;
 
@@ -75,10 +52,10 @@ pub fn cluster_local_service_parts(host: &str) -> Option<(&str, &str)> {
 
 /// I10: whether a catalog `Host` entry's configured `host`, if it is
 /// already an IP literal, must be denied under the same rule
-/// [`FilteringResolver`] applies to a resolved address -- `Some(true)` to
+/// [`filter_addrs`] applies to a resolved address -- `Some(true)` to
 /// deny, `Some(false)` to allow. Returns `None` when `host` isn't an IP
-/// literal at all (a genuine hostname): that shape is left entirely to
-/// `FilteringResolver`, which this function does not duplicate.
+/// literal at all (a genuine hostname): that shape is left to the
+/// resolve-and-filter step, which this function does not duplicate.
 ///
 /// No `.svc.cluster.local` exemption applies here -- that exemption is for
 /// a *hostname* CoreDNS answers authoritatively; a literal IP has no name
@@ -146,9 +123,8 @@ mod literal_host_denied_tests {
     }
 }
 
-/// The pure decision `resolve` delegates to, split out so it is testable
-/// with no real DNS lookup involved.
-fn filter_addrs(
+/// The pure static address policy, testable with no real DNS lookup involved.
+pub(crate) fn filter_addrs(
     addrs: Vec<SocketAddr>,
     exempt: bool,
     internal_ranges: &[ipnet::Ipv4Net],
@@ -257,129 +233,9 @@ mod filter_tests {
     }
 }
 
-/// Returned (boxed) from [`FilteringResolver::resolve`] when every
-/// resolved address was filtered out. `proxy.rs`'s dial `Err(e)` branch
-/// downcasts for this via [`is_resolver_denied`] to turn the resulting
-/// `reqwest::Error` into a 403 with an audit line, instead of the
-/// generic 502 an ordinary connection failure gets.
-#[derive(Debug)]
-pub struct ResolverDenied {
-    pub host: String,
-    /// True when the answer was non-empty and every address in it was IPv6 (the broker dials IPv4 only): reported as
-    /// `not_ipv4` rather than `deny_list`.
-    pub not_ipv4: bool,
-}
-
-impl std::fmt::Display for ResolverDenied {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "every address '{}' resolved to was rejected by the internal-range deny-list",
-            self.host
-        )
-    }
-}
-
-impl std::error::Error for ResolverDenied {}
-
-/// True if `err`'s source chain contains a [`ResolverDenied`] -- reqwest
-/// wraps whatever a `Resolve` hook returns several layers deep (through
-/// hyper_util's connector, then hyper, then reqwest's own `Error`), so a
-/// plain `downcast_ref` on `err` itself never matches; this walks
-/// `source()` until it finds the marker or runs out of chain.
-pub fn is_resolver_denied(err: &reqwest::Error) -> bool {
-    resolver_denied(err).is_some()
-}
-
-/// The [`ResolverDenied`] in `err`'s source chain, if any.
-pub fn resolver_denied(err: &reqwest::Error) -> Option<&ResolverDenied> {
-    use std::error::Error as _;
-    let mut source: Option<&(dyn std::error::Error + 'static)> = err.source();
-    while let Some(e) = source {
-        if let Some(d) = e.downcast_ref::<ResolverDenied>() {
-            return Some(d);
-        }
-        source = e.source();
-    }
-    None
-}
-
 /// True for a non-empty answer made only of IPv6 addresses.
 pub(crate) fn all_ipv6(addrs: &[SocketAddr]) -> bool {
     !addrs.is_empty() && addrs.iter().all(SocketAddr::is_ipv6)
-}
-
-/// Installed as the broker's single outbound `reqwest::Client`'s DNS
-/// resolver. There is no other resolution path a Host (or Range) entry's
-/// hostname/address goes through -- this is the ONLY place to forget the
-/// check, and it can't be forgotten because it's load-bearing for every
-/// request the client makes.
-pub struct FilteringResolver {
-    internal_ranges: Vec<ipnet::Ipv4Net>,
-    api_server: Option<std::net::Ipv4Addr>,
-}
-
-impl FilteringResolver {
-    pub fn new(
-        internal_ranges: Vec<ipnet::Ipv4Net>,
-        api_server: Option<std::net::Ipv4Addr>,
-    ) -> Self {
-        Self {
-            internal_ranges,
-            api_server,
-        }
-    }
-}
-
-impl Resolve for FilteringResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_string();
-        let internal_ranges = self.internal_ranges.clone();
-        let api_server = self.api_server;
-        Box::pin(async move {
-            let exempt = is_cluster_local_exempt(&host);
-            // Port 0: reqwest fills in the request's real port itself once
-            // this returns (`Resolve::resolve`'s own doc comment) -- this
-            // hook only ever decides which ADDRESSES are acceptable.
-            // `tokio::net::lookup_host` also accepts a literal IP string
-            // directly (no real DNS query), which is exactly how a Range
-            // entry's already-resolved dial address reaches this hook too.
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-                .collect();
-            let not_ipv4 = all_ipv6(&addrs);
-            let survivors = filter_addrs(addrs, exempt, &internal_ranges, api_server);
-            if survivors.is_empty() {
-                crate::metrics::dns_denied();
-                return Err(Box::new(ResolverDenied {
-                    host: host.clone(),
-                    not_ipv4,
-                })
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            Ok(Box::new(survivors.into_iter()) as Addrs)
-        })
-    }
-}
-
-#[cfg(test)]
-mod denied_marker_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn a_real_connect_failure_to_an_unbound_port_is_not_a_resolver_denial() {
-        // Positive control for is_resolver_denied's negative case: a
-        // request that fails for an ordinary reason (nothing listening)
-        // must not be classified as a resolver denial.
-        let client = reqwest::Client::new();
-        let err = client
-            .get("http://127.0.0.1:1/")
-            .send()
-            .await
-            .expect_err("port 1 has nothing listening");
-        assert!(!is_resolver_denied(&err));
-    }
 }
 
 #[cfg(test)]
