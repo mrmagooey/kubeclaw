@@ -536,6 +536,8 @@ pub struct GatewayState {
     pub approver: std::sync::OnceLock<std::sync::Weak<dyn GatewayApprover>>,
     /// G7: the permit pool of `POST /v1/agent-runs`, separate from `permits` so long run requests cannot starve the run's own `/mcp` calls.
     pub(crate) agent_run_permits: agent_runs::AgentRunPermits,
+    /// The waiter permits of `GET /v1/agent-runs/:id?wait=` (capability-started background runs).
+    pub(crate) agent_run_waiters: permits::AgentRunWaiters,
     /// The activity hub a capability's task completion reports `task.settled` to, set once at startup; unset in tests (nothing reported).
     activity: std::sync::OnceLock<Arc<crate::activity::ActivityHub>>,
     /// The tool output rules a capability's task completion is filtered by, set once at startup; unset in tests (the empty handle).
@@ -698,6 +700,10 @@ impl GatewayState {
             agent_run_permits: agent_runs::AgentRunPermits::new(
                 agent_runs::MAX_AGENT_RUN_REQUESTS,
                 agent_runs::MAX_AGENT_RUN_REQUESTS_PER_CAPABILITY,
+            ),
+            agent_run_waiters: permits::AgentRunWaiters::new(
+                permits::MAX_RUN_WAITERS,
+                permits::MAX_RUN_WAITERS_PER_CAPABILITY,
             ),
             activity: std::sync::OnceLock::new(),
             output_rules: std::sync::OnceLock::new(),
@@ -1528,7 +1534,8 @@ async fn peer_method_fallback(axum::extract::State(state): axum::extract::State<
 }
 
 /// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `POST /v1/chat/completions`,
-/// `GET /healthz`, `POST /mcp`, `POST /v1/agent-runs`, `POST /v1/tasks/:external_id/complete` and
+/// `GET /healthz`, `POST /mcp`, `POST /v1/agent-runs` (a background start), `GET /v1/agent-runs`, `GET /v1/agent-runs/:id`,
+/// `POST /v1/agent-runs/:id/cancel` (the read, list and cancel routes of capability-started runs), `POST /v1/tasks/:external_id/complete` and
 /// `POST /v1/tasks/:external_id/delegation`, `POST /v1/tasks/:external_id/progress`, `POST /v1/egress-events` (the broker's egress reports), the Job-side routes
 /// `POST /v1/tasks/self/progress`, `POST /v1/tasks/self/output` and `POST /v1/tasks/self/output/finish`
 /// (keyed by the delegation's own task id; the static `self` segment wins for these three paths only: matchit
@@ -1555,7 +1562,17 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/mcp", post(mcp::handler).fallback(method_not_allowed))
         .route(
             "/v1/agent-runs",
-            post(agent_runs::handler).fallback(method_not_allowed),
+            post(agent_runs::handler)
+                .get(agent_runs_bg::list_handler)
+                .fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/agent-runs/:id",
+            get(agent_runs_bg::get_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/agent-runs/:id/cancel",
+            post(agent_runs_bg::cancel_handler).fallback(method_not_allowed),
         )
         .route(
             "/v1/tasks/:external_id/complete",
@@ -1687,6 +1704,8 @@ mod tests {
             ("tasks", "POST", "/v1/tasks/t1/complete"),
             ("task_self", "POST", "/v1/tasks/self/progress"),
             ("agent_runs", "POST", "/v1/agent-runs"),
+            ("agent_runs", "GET", "/v1/agent-runs"),
+            ("agent_runs", "POST", "/v1/agent-runs/x/cancel"),
         ] {
             let req = axum::http::Request::builder()
                 .method(method)

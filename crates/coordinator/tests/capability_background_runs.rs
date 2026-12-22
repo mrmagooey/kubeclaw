@@ -1952,3 +1952,556 @@ async fn task_mode_start_uses_other_pool_not_agent_run_pool() {
     let (status, v) = h.start(&w, None).await;
     assert_eq!(status, 202, "{v}");
 }
+
+// ------------------------------------------------------------------------------------------------ Task 11: read, wait, list, cancel
+
+type Reply = (u16, reqwest::header::HeaderMap, serde_json::Value);
+
+/// One request of `method` to `path` (with its query) carrying `token`.
+async fn call(h: &Http, method: &str, path: &str, token: &str, body: Option<&str>) -> Reply {
+    call_at(&h.base, method, path, token, body).await
+}
+
+async fn call_at(base: &str, method: &str, path: &str, token: &str, body: Option<&str>) -> Reply {
+    let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+    let mut req = reqwest::Client::new()
+        .request(method, format!("{base}{path}"))
+        .header("x-kubeclaw-delegation", token);
+    if let Some(b) = body {
+        req = req
+            .header("content-type", "application/json")
+            .body(b.to_string());
+    }
+    let resp = req.send().await.unwrap();
+    let (status, headers) = (resp.status().as_u16(), resp.headers().clone());
+    (
+        status,
+        headers,
+        resp.json().await.unwrap_or(serde_json::Value::Null),
+    )
+}
+
+async fn get_run(w: &W, h: &Http, path: &str) -> Reply {
+    call(h, "GET", path, &h.token(w), None).await
+}
+
+fn run_path(id: Uuid) -> String {
+    format!("/v1/agent-runs/{id}")
+}
+
+/// A GET with `wait` running in the background, as the join handle of its reply.
+fn spawn_get(h: &Http, token: String, path: String) -> tokio::task::JoinHandle<(Reply, Duration)> {
+    let base = h.base.clone();
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        (
+            call_at(&base, "GET", &path, &token, None).await,
+            started.elapsed(),
+        )
+    })
+}
+
+#[tokio::test]
+async fn get_returns_view_without_wait() {
+    let (w, h) = http_world().await;
+    let id = child(&w, "scan").await;
+    let (status, headers, v) = get_run(&w, &h, &run_path(id)).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(v["id"], json!(id));
+    assert_eq!(
+        (v["status"].as_str(), v["terminal"].as_bool()),
+        (Some("pending"), Some(false))
+    );
+    assert_eq!(
+        v["parent_task"],
+        json!({"id": w.parent.id.0, "external_id": "parent-1"})
+    );
+    assert_eq!(v["started_via"], "capability:echo");
+    assert!(v["result"].is_null() && v["result_source"].is_null(), "{v}");
+    for key in kubeclaw_coordinator::admin::run_view::COMMON_KEYS
+        .iter()
+        .chain(kubeclaw_coordinator::admin::run_view::AGENT_KEYS)
+    {
+        assert!(v.get(key).is_some(), "missing {key}: {v}");
+    }
+}
+
+#[tokio::test]
+async fn get_terminal_has_result_source_task() {
+    let w = world(vec!["REPORT: all done"]).await;
+    let h = serve(&w, |s| s, true).await;
+    let id = child(&w, "scan").await;
+    run_pending(&w).await;
+    let (status, _, v) = get_run(&w, &h, &run_path(id)).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        (v["status"].as_str(), v["terminal"].as_bool()),
+        (Some("completed"), Some(true))
+    );
+    assert_eq!(v["result_source"], "task", "{v}");
+    assert!(v["result"].as_str().unwrap().contains("all done"), "{v}");
+}
+
+#[tokio::test]
+async fn get_pruned_result_source_after_retention() {
+    let w = world(vec!["REPORT: all done"]).await;
+    let h = serve(&w, |s| s, true).await;
+    let id = child(&w, "scan").await;
+    run_pending(&w).await;
+    sqlx::query("UPDATE task SET result_content = NULL, result_pruned_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (status, _, v) = get_run(&w, &h, &run_path(id)).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["result_source"], "pruned", "{v}");
+    assert!(v["result"].is_null(), "{v}");
+}
+
+#[tokio::test]
+async fn get_wait_returns_on_terminal() {
+    let w = world(vec!["REPORT: all done"]).await;
+    let h = serve(&w, |s| s, true).await;
+    let id = child(&w, "scan").await;
+    let open = spawn_get(&h, h.token(&w), format!("{}?wait=10", run_path(id)));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(h.state.agent_run_waiters_open(), 1);
+    run_pending(&w).await;
+    let ((status, _, v), took) = open.await.unwrap();
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["status"], "completed", "{v}");
+    assert!(took < Duration::from_secs(6), "returned early: {took:?}");
+    assert_eq!(h.state.agent_run_waiters_open(), 0);
+}
+
+#[tokio::test]
+async fn get_wait_times_out_at_the_bound_with_non_terminal_view() {
+    // Real time: a paused clock would also fast-forward the database and socket timeouts of the in-process server.
+    let (w, h) = http_world().await;
+    let id = child(&w, "scan").await;
+    let started = std::time::Instant::now();
+    let (status, _, v) = get_run(&w, &h, &format!("{}?wait=2", run_path(id))).await;
+    let took = started.elapsed();
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        (v["status"].as_str(), v["terminal"].as_bool()),
+        (Some("pending"), Some(false))
+    );
+    assert!(
+        took >= Duration::from_millis(1900) && took < Duration::from_secs(8),
+        "{took:?}"
+    );
+    assert_eq!(h.state.agent_run_waiters_open(), 0);
+}
+
+#[tokio::test]
+async fn wait_permit_exhaustion_429_concurrency_cap() {
+    let w = world(vec![]).await;
+    let h = serve(&w, |s| s.with_agent_run_waiters(1, 1), true).await;
+    let id = child(&w, "scan").await;
+    let path = format!("{}?wait=3", run_path(id));
+    let baseline = denies(&w).await;
+    let first = spawn_get(&h, h.token(&w), path.clone());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (status, headers, v) = get_run(&w, &h, &path).await;
+    assert_eq!((status, code(&v).as_str()), (429, "concurrency_cap"), "{v}");
+    assert_eq!(headers["retry-after"], "1");
+    assert_eq!(
+        denies(&w).await,
+        baseline,
+        "a permit refusal is not audited"
+    );
+    let ((status, _, _), _) = first.await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(h.state.agent_run_waiters_open(), 0);
+    let (status, _, v) = get_run(&w, &h, &format!("{}?wait=1", run_path(id))).await;
+    assert_eq!(status, 200, "the permit was released: {v}");
+}
+
+#[tokio::test]
+async fn wait_survives_the_parent_ending() {
+    let w = world(vec![]).await;
+    let h = serve(&w, |s| s, true).await;
+    let id = child(&w, "scan").await;
+    let open = spawn_get(&h, h.token(&w), format!("{}?wait=10", run_path(id)));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    task::admin_cancel_task(&w.pool, w.parent.id, w.alice)
+        .await
+        .unwrap();
+    // The run row turns terminal only when the agent loop ends the pending run of the cancelled child task.
+    run_pending(&w).await;
+    let ((status, _, v), _) = open.await.unwrap();
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        (v["status"].as_str(), v["terminal"].as_bool()),
+        (Some("cancelled"), Some(true)),
+        "{v}"
+    );
+    assert_eq!(h.state.agent_run_waiters_open(), 0);
+    let (status, _, v) = get_run(&w, &h, &run_path(id)).await;
+    assert_eq!((status, code(&v).as_str()), (401, "task_ended"), "{v}");
+}
+
+#[tokio::test]
+async fn bad_id_and_bad_wait_are_400() {
+    let (w, h) = http_world().await;
+    let id = child(&w, "scan").await;
+    let (status, _, v) = get_run(&w, &h, "/v1/agent-runs/not-a-uuid").await;
+    assert_eq!(
+        (status, code(&v).as_str()),
+        (400, "invalid_request_error"),
+        "{v}"
+    );
+    for wait in ["26", "-1", "1.5", "", "1&wait=2", "+1", "0x1", "1&other=1"] {
+        let (status, _, v) = get_run(&w, &h, &format!("{}?wait={wait}", run_path(id))).await;
+        assert_eq!(
+            (status, code(&v).as_str()),
+            (400, "invalid_request_error"),
+            "wait={wait:?}: {v}"
+        );
+    }
+    for ok in ["0", "00", "25"] {
+        let started = std::time::Instant::now();
+        let url = format!("{}?wait={ok}", run_path(id));
+        if ok == "25" {
+            continue; // a pending run would wait the full bound; the digits rule is covered by the others
+        }
+        let (status, _, v) = get_run(&w, &h, &url).await;
+        assert_eq!(status, 200, "wait={ok}: {v}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+}
+
+#[tokio::test]
+async fn foreign_runs_are_404_with_one_text() {
+    let w = world(vec![]).await;
+    let h = serve(&w, |s| s, true).await;
+    let mine = child(&w, "mine").await;
+    // Another task's run of the same user.
+    let other_parent = common::running_task(&w.pool, w.alice, "c1", "parent-2").await;
+    let mut req = request(&w, "theirs");
+    req.parent_task = other_parent.id;
+    let BackgroundRunOutcome::Started(theirs) = start(&w, req).await else {
+        panic!("the second task's child did not start")
+    };
+    // Another user's run under this very task.
+    let bob = common::insert_user(&w.pool, "bob").await;
+    let bobs = child(&w, "bobs").await;
+    sqlx::query("UPDATE agent_run SET principal = $2 WHERE id = $1")
+        .bind(bobs)
+        .bind(bob.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let baseline = denies(&w).await;
+    let mut bodies = vec![];
+    for id in [theirs.run.row.id, bobs, Uuid::new_v4()] {
+        let (status, _, v) = get_run(&w, &h, &run_path(id)).await;
+        assert_eq!(status, 404, "{v}");
+        assert_eq!(v["error"]["type"], "not_found_error");
+        bodies.push(v);
+        let (status, _, v) = call(
+            &h,
+            "POST",
+            &format!("{}/cancel", run_path(id)),
+            &h.token(&w),
+            None,
+        )
+        .await;
+        assert_eq!(status, 404, "{v}");
+        bodies.push(v);
+    }
+    assert!(
+        bodies.windows(2).all(|p| p[0] == p[1]),
+        "one text: {bodies:?}"
+    );
+    assert_eq!(
+        denies(&w).await,
+        baseline,
+        "an ownership miss writes no audit row"
+    );
+    assert_eq!(
+        get_run(&w, &h, &run_path(mine)).await.0,
+        200,
+        "positive control"
+    );
+}
+
+#[tokio::test]
+async fn list_filters_and_keyset() {
+    let w = world(vec!["one", "two"]).await;
+    let h = serve(&w, |s| s, true).await;
+    let (a, b, c) = (
+        child(&w, "a").await,
+        child(&w, "b").await,
+        child(&w, "c").await,
+    );
+    let (status, _, v) = call(
+        &h,
+        "POST",
+        &format!("{}/cancel", run_path(b)),
+        &h.token(&w),
+        None,
+    )
+    .await;
+    assert_eq!(status, 202, "{v}");
+    run_pending(&w).await;
+    let ids = |v: &serde_json::Value| -> Vec<String> {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (status, _, v) = get_run(&w, &h, "/v1/agent-runs").await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(ids(&v), [c, b, a].map(|i| i.to_string()), "newest first");
+    assert!(v["next_cursor"].is_null());
+    for item in v["items"].as_array().unwrap() {
+        assert!(
+            item.get("result").is_none() && item.get("result_source").is_none(),
+            "{item}"
+        );
+        assert_eq!(item["started_via"], "capability:echo");
+    }
+    let (_, _, v) = get_run(&w, &h, "/v1/agent-runs?status=cancelled").await;
+    assert_eq!(ids(&v), [b.to_string()]);
+    let (_, _, v) = get_run(&w, &h, "/v1/agent-runs?status=completed").await;
+    assert_eq!(ids(&v).len(), 2);
+    // Keyset walk, two per page.
+    let (_, _, p1) = get_run(&w, &h, "/v1/agent-runs?limit=2").await;
+    assert_eq!(ids(&p1), [c, b].map(|i| i.to_string()));
+    let cursor = p1["next_cursor"].as_str().expect("more pages").to_string();
+    let (_, _, p2) = get_run(&w, &h, &format!("/v1/agent-runs?limit=2&cursor={cursor}")).await;
+    assert_eq!(ids(&p2), [a.to_string()]);
+    assert!(p2["next_cursor"].is_null());
+    for bad in [
+        "status=nope",
+        "limit=0",
+        "limit=501",
+        "limit=x",
+        "cursor=!!",
+        "other=1",
+        "limit=1&limit=2",
+    ] {
+        let (status, _, v) = get_run(&w, &h, &format!("/v1/agent-runs?{bad}")).await;
+        assert_eq!(
+            (status, code(&v).as_str()),
+            (400, "invalid_request_error"),
+            "{bad}: {v}"
+        );
+    }
+}
+
+async fn task_state(w: &W, id: Uuid) -> (String, Option<String>) {
+    sqlx::query_as("SELECT status, cancelled_by FROM task WHERE id = $1")
+        .bind(id)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn cancel_running_202_audited_cancelled_by_capability() {
+    let w = world(vec![]).await;
+    let h = serve(&w, |s| s, true).await;
+    let id = child(&w, "scan").await;
+    let (status, _, v) = call(
+        &h,
+        "POST",
+        &format!("{}/cancel", run_path(id)),
+        &h.token(&w),
+        Some("{\"ignored\":true}"),
+    )
+    .await;
+    assert_eq!(status, 202, "{v}");
+    assert_eq!(v["id"], json!(id));
+    assert_eq!(
+        task_state(&w, id).await,
+        ("cancelled".to_string(), Some("capability:echo".to_string()))
+    );
+    let audit: (String, String, Option<String>) = sqlx::query_as(
+        "SELECT verdict, resource, via FROM authz_audit WHERE resource = $1 AND reason = 'task cancelled by capability'",
+    )
+    .bind(format!("task:{id}"))
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audit,
+        (
+            "allow".into(),
+            format!("task:{id}"),
+            Some("capability:echo".into())
+        )
+    );
+    // The run's own status settles once the agent loop ends the pending run of the cancelled task.
+    run_pending(&w).await;
+    let (_, _, v) = get_run(&w, &h, &run_path(id)).await;
+    assert_eq!(v["status"], "cancelled", "{v}");
+    assert_eq!(v["terminal"], true);
+}
+
+#[tokio::test]
+async fn cancel_pending_run_is_ended_by_the_pass() {
+    let w = world(vec![]).await;
+    let h = serve(&w, |s| s, true).await;
+    let id = child(&w, "scan").await;
+    let run_status = |w: &W| {
+        let pool = w.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT status FROM agent_run WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        call(
+            &h,
+            "POST",
+            &format!("{}/cancel", run_path(id)),
+            &h.token(&w),
+            None
+        )
+        .await
+        .0,
+        202
+    );
+    assert_eq!(run_status(&w).await, "pending", "nothing ended the run yet");
+    let (ended, _) = agent_run::finish_pending_of_ended_tasks_detailed(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(ended.len(), 1);
+    assert_eq!(run_status(&w).await, "cancelled");
+}
+
+#[tokio::test]
+async fn cancel_twice_200_idempotent() {
+    let w = world(vec![]).await;
+    let h = serve(&w, |s| s, true).await;
+    let id = child(&w, "scan").await;
+    let path = format!("{}/cancel", run_path(id));
+    assert_eq!(call(&h, "POST", &path, &h.token(&w), None).await.0, 202);
+    run_pending(&w).await;
+    let (status, _, again) = call(&h, "POST", &path, &h.token(&w), None).await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["status"], "cancelled");
+    let rows: i64 = count(
+        &w.pool,
+        "SELECT count(*) FROM authz_audit WHERE reason = 'task cancelled by capability'",
+    )
+    .await;
+    assert_eq!(rows, 1, "the second cancel wrote nothing");
+}
+
+#[tokio::test]
+async fn cancel_foreign_404() {
+    let w = world(vec![]).await;
+    let h = serve(&w, |s| s, true).await;
+    let other_parent = common::running_task(&w.pool, w.alice, "c1", "parent-2").await;
+    let mut req = request(&w, "theirs");
+    req.parent_task = other_parent.id;
+    let BackgroundRunOutcome::Started(theirs) = start(&w, req).await else {
+        panic!("no child")
+    };
+    let id = theirs.run.row.id;
+    let (status, _, v) = call(
+        &h,
+        "POST",
+        &format!("{}/cancel", run_path(id)),
+        &h.token(&w),
+        None,
+    )
+    .await;
+    assert_eq!(status, 404, "{v}");
+    assert_eq!(
+        task_state(&w, id).await.0,
+        "running",
+        "the foreign run was not touched"
+    );
+}
+
+#[tokio::test]
+async fn read_routes_refuse_turn_and_service_tokens() {
+    let (w, h) = http_world().await;
+    let id = child(&w, "scan").await;
+    let svc: Uuid = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'svc:echo'"#)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    let service = DelegationClaims {
+        agent_run: None,
+        guard_hops: None,
+        sub: svc.to_string(),
+        via: "capability:echo".into(),
+        mode: DelegationMode::Service,
+        turn_id: None,
+        channel_instance: None,
+        conversation_ref: None,
+        depth: 1,
+        epoch: Some(0),
+        task_id: None,
+    };
+    let tokens = [
+        turn_token(&w, &h, "capability:echo", None).await,
+        h.ring
+            .mint_delegation(&service, Duration::from_secs(120))
+            .unwrap(),
+    ];
+    for token in &tokens {
+        for (method, path) in [
+            ("GET", "/v1/agent-runs".to_string()),
+            ("GET", run_path(id)),
+            ("POST", format!("{}/cancel", run_path(id))),
+        ] {
+            let (status, _, v) = call(&h, method, &path, token, None).await;
+            assert_eq!(
+                (status, code(&v).as_str()),
+                (403, "wrong_kind"),
+                "{method} {path}: {v}"
+            );
+        }
+    }
+    assert_eq!(task_state(&w, id).await.0, "running");
+}
+
+#[tokio::test]
+async fn reads_after_parent_ended_are_task_ended_401() {
+    let (w, h) = http_world().await;
+    let id = child(&w, "scan").await;
+    task::admin_cancel_task(&w.pool, w.parent.id, w.alice)
+        .await
+        .unwrap();
+    for (method, path) in [
+        ("GET", "/v1/agent-runs".to_string()),
+        ("GET", run_path(id)),
+        ("POST", format!("{}/cancel", run_path(id))),
+    ] {
+        let (status, _, v) = call(&h, method, &path, &h.token(&w), None).await;
+        assert_eq!(
+            (status, code(&v).as_str()),
+            (401, "task_ended"),
+            "{method} {path}: {v}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn wrong_method_is_405() {
+    let (w, h) = http_world().await;
+    let id = child(&w, "scan").await;
+    for (method, path) in [
+        ("DELETE", "/v1/agent-runs".to_string()),
+        ("POST", run_path(id)),
+        ("PUT", run_path(id)),
+        ("GET", format!("{}/cancel", run_path(id))),
+    ] {
+        let (status, _, _) = call(&h, method, &path, &h.token(&w), None).await;
+        assert_eq!(status, 405, "{method} {path}");
+    }
+}
