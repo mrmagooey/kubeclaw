@@ -1,0 +1,544 @@
+//! The gateway client (feature `gateway`): mint and refresh the task delegation of a task, and start, read, wait for, list and
+//! cancel background agent runs under that task.
+//!
+//! A capability that holds a running task asks `POST {gateway}/v1/tasks/{external_id}/delegation` (authenticated with its own
+//! service token) for a task delegation, then presents that delegation in the `x-kubeclaw-delegation` header of every
+//! `/v1/agent-runs` call. [`TaskDelegation`] does the first part (cached, refreshed single-flight); [`AgentRuns`] does the second.
+//! When the parent task is over, every call answers [`GatewayError::TaskEnded`]: stop, do not retry.
+
+use std::fmt;
+use std::sync::Mutex as StdMutex;
+use std::time::Duration;
+
+use reqwest::header::{HeaderName, HeaderValue, RETRY_AFTER};
+use serde::de::DeserializeOwned;
+use serde_json::{json, Map, Value};
+use tokio::sync::Mutex;
+use tokio::time::Instant;
+
+/// The largest response body any gateway call reads.
+pub const MAX_GATEWAY_BODY_BYTES: usize = 1024 * 1024;
+/// The longest `wait` the gateway honours on a run read; longer requests are clamped to it.
+pub const MAX_RUN_WAIT: Duration = Duration::from_secs(25);
+/// Slack added to the wait for the per-request timeout of a long-poll read.
+const WAIT_TIMEOUT_SLACK: Duration = Duration::from_secs(10);
+/// A delegation is refreshed when less than this (or 20% of its lifetime, whichever is larger) is left.
+const MIN_REMAINING: Duration = Duration::from_secs(60);
+/// The longest error message kept in a [`GatewayError::Refused`].
+const MAX_MESSAGE_CHARS: usize = 1024;
+/// The header that carries a delegation (or, for the delegation route, the capability's service token).
+const DELEGATION_HEADER: HeaderName = HeaderName::from_static("x-kubeclaw-delegation");
+
+/// Errors of every gateway call.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum GatewayError {
+    /// 409 `task_not_running` or 401 `task_ended` from the delegation or from a run route: the parent task is over. Do not retry.
+    TaskEnded,
+    /// Any other non-2xx: HTTP status, the gateway's code (the text before the first `:` of the error message, for example
+    /// `not_declared`) and the full message.
+    Refused {
+        /// The HTTP status.
+        status: u16,
+        /// The gateway's error code.
+        code: String,
+        /// The full error message (`<code>: <text>`).
+        message: String,
+    },
+    /// 429 with `Retry-After` (seconds, default 1), for `concurrency_cap`, `task_budget_exceeded` and `too_many_runs`.
+    RateLimited {
+        /// How long the gateway asks the caller to wait.
+        retry_after: Duration,
+    },
+    /// Network, TLS, timeout or a malformed or oversized body.
+    Transport(String),
+}
+
+impl fmt::Display for GatewayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GatewayError::TaskEnded => f.write_str("the task has ended"),
+            GatewayError::Refused {
+                status, message, ..
+            } => write!(f, "the gateway refused the request ({status}): {message}"),
+            GatewayError::RateLimited { retry_after } => write!(
+                f,
+                "the gateway is rate limiting: retry after {} s",
+                retry_after.as_secs()
+            ),
+            GatewayError::Transport(m) => write!(f, "gateway transport error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for GatewayError {}
+
+fn transport(e: reqwest::Error) -> GatewayError {
+    // Without the URL: it may carry an external id, and no error text may carry a credential.
+    GatewayError::Transport(e.without_url().to_string())
+}
+
+fn malformed() -> GatewayError {
+    GatewayError::Transport("malformed response body".to_string())
+}
+
+/// Percent-encodes one path segment.
+fn segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn secret_header(token: &str) -> Result<HeaderValue, GatewayError> {
+    let mut v = HeaderValue::from_str(token)
+        .map_err(|_| GatewayError::Transport("the token is not a valid header value".into()))?;
+    v.set_sensitive(true);
+    Ok(v)
+}
+
+/// Reads the body chunk by chunk, refusing more than [`MAX_GATEWAY_BODY_BYTES`].
+async fn read_capped(mut resp: reqwest::Response) -> Result<Vec<u8>, GatewayError> {
+    let too_large = || GatewayError::Transport("response body too large".to_string());
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_GATEWAY_BODY_BYTES as u64)
+    {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(transport)? {
+        if body.len() + chunk.len() > MAX_GATEWAY_BODY_BYTES {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// The gateway's error message (`{"error": {"message": "<code>: <text>"}}`), or the raw body when it is not that shape.
+fn error_message(body: &[u8]) -> String {
+    let parsed = serde_json::from_slice::<Value>(body).ok().and_then(|v| {
+        v.pointer("/error/message")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    let text = parsed.unwrap_or_else(|| String::from_utf8_lossy(body).into_owned());
+    text.chars().take(MAX_MESSAGE_CHARS).collect()
+}
+
+fn retry_after(resp: &reqwest::Response) -> Duration {
+    let secs = resp
+        .headers()
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(1);
+    Duration::from_secs(secs)
+}
+
+/// Turns a non-2xx response into its [`GatewayError`].
+async fn refusal(resp: reqwest::Response) -> GatewayError {
+    let status = resp.status().as_u16();
+    if status == 429 {
+        return GatewayError::RateLimited {
+            retry_after: retry_after(&resp),
+        };
+    }
+    let message = match read_capped(resp).await {
+        Ok(body) => error_message(&body),
+        Err(e) => return e,
+    };
+    let code = message.split(':').next().unwrap_or("").trim().to_string();
+    if (status == 409 && code == "task_not_running") || (status == 401 && code == "task_ended") {
+        return GatewayError::TaskEnded;
+    }
+    GatewayError::Refused {
+        status,
+        code,
+        message,
+    }
+}
+
+/// Sends the request and decodes a 2xx JSON body; returns the status with it.
+async fn send_json<T: DeserializeOwned>(
+    req: reqwest::RequestBuilder,
+) -> Result<(u16, T), GatewayError> {
+    let resp = req.send().await.map_err(transport)?;
+    if !resp.status().is_success() {
+        return Err(refusal(resp).await);
+    }
+    let status = resp.status().as_u16();
+    let body = read_capped(resp).await?;
+    let value = serde_json::from_slice(&body).map_err(|_| malformed())?;
+    Ok((status, value))
+}
+
+#[derive(Debug, Clone)]
+struct Cached {
+    token: String,
+    minted_at: Instant,
+    ttl: Duration,
+}
+
+impl Cached {
+    /// True while at least `max(60 s, 20% of the lifetime)` is left.
+    fn fresh(&self) -> bool {
+        let remaining = self.ttl.saturating_sub(self.minted_at.elapsed());
+        remaining >= MIN_REMAINING.max(self.ttl / 5)
+    }
+}
+
+/// A poisoned lock only means another thread panicked while holding it; the data is a plain value, so keep going.
+fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Mints and refreshes the Task-mode delegation of one task. Cheap to share (`&self`); refreshes are single-flight: concurrent
+/// callers that find the delegation stale wait for one request and reuse its result.
+///
+/// The delegation is refreshed when less than 20% of its lifetime, or less than 60 seconds, is left, whichever is larger. A
+/// `task_not_running` or `task_ended` answer is [`GatewayError::TaskEnded`]: it is never cached and never retried by this client,
+/// but a later [`token`](Self::token) asks again.
+pub struct TaskDelegation {
+    http: reqwest::Client,
+    gateway_url: String,
+    external_id: String,
+    service_token: StdMutex<String>,
+    cached: StdMutex<Option<Cached>>,
+    deadline_at: StdMutex<Option<String>>,
+    /// Held across the refresh request (single-flight).
+    refresh: Mutex<()>,
+}
+
+impl fmt::Debug for TaskDelegation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TaskDelegation")
+            .field("gateway_url", &self.gateway_url)
+            .field("external_id", &self.external_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TaskDelegation {
+    /// A delegation source for the task `external_id` of the capability that owns `service_token`. Nothing is fetched until the
+    /// first [`token`](Self::token).
+    pub fn new(
+        http: reqwest::Client,
+        gateway_url: impl Into<String>,
+        service_token: impl Into<String>,
+        external_id: impl Into<String>,
+    ) -> Self {
+        TaskDelegation {
+            http,
+            gateway_url: gateway_url.into().trim_end_matches('/').to_string(),
+            external_id: external_id.into(),
+            service_token: StdMutex::new(service_token.into()),
+            cached: StdMutex::new(None),
+            deadline_at: StdMutex::new(None),
+            refresh: Mutex::new(()),
+        }
+    }
+
+    /// Replaces the service token used for the next refresh (the capability rotates its own service token).
+    pub fn set_service_token(&self, service_token: impl Into<String>) {
+        *lock(&self.service_token) = service_token.into();
+    }
+
+    /// The current delegation; refreshes (`POST {gateway_url}/v1/tasks/{external_id}/delegation`) when less than 20% of its
+    /// lifetime or 60 s is left.
+    pub async fn token(&self) -> Result<String, GatewayError> {
+        if let Some(t) = self.fresh_token() {
+            return Ok(t);
+        }
+        let _single_flight = self.refresh.lock().await;
+        // A caller that queued behind another refresh reuses its result.
+        if let Some(t) = self.fresh_token() {
+            return Ok(t);
+        }
+        let minted = self.mint().await?;
+        let token = minted.token.clone();
+        *lock(&self.cached) = Some(minted);
+        Ok(token)
+    }
+
+    /// The task's deadline from the last delegation response (RFC 3339), if one was minted.
+    pub fn deadline_at(&self) -> Option<String> {
+        lock(&self.deadline_at).clone()
+    }
+
+    fn fresh_token(&self) -> Option<String> {
+        lock(&self.cached)
+            .as_ref()
+            .filter(|c| c.fresh())
+            .map(|c| c.token.clone())
+    }
+
+    async fn mint(&self) -> Result<Cached, GatewayError> {
+        let service_token = lock(&self.service_token).clone();
+        let url = format!(
+            "{}/v1/tasks/{}/delegation",
+            self.gateway_url,
+            segment(&self.external_id)
+        );
+        let req = self
+            .http
+            .post(url)
+            .header(DELEGATION_HEADER, secret_header(&service_token)?);
+        let (_, view): (u16, Value) = send_json(req).await?;
+        let token = view
+            .get("delegation")
+            .and_then(Value::as_str)
+            .ok_or_else(malformed)?
+            .to_string();
+        let ttl = view
+            .get("expires_in_seconds")
+            .and_then(Value::as_u64)
+            .ok_or_else(malformed)?;
+        *lock(&self.deadline_at) = view
+            .get("deadline_at")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Ok(Cached {
+            token,
+            minted_at: Instant::now(),
+            ttl: Duration::from_secs(ttl),
+        })
+    }
+}
+
+/// The request of [`AgentRuns::start`].
+#[derive(Debug, Clone, Default)]
+pub struct StartRun {
+    /// The agent profile to run.
+    pub profile: String,
+    /// The task text the agent receives.
+    pub task: String,
+    /// Attachment ids (sent only when not empty).
+    pub attachments: Vec<String>,
+    /// The run's deadline in seconds (sent only when set; the gateway caps it at the parent's deadline).
+    pub deadline_seconds: Option<u64>,
+    /// Derive it from the task's external id and the step, for example `format!("{external_id}:{step}")`: a retry with the same
+    /// key returns the same run instead of starting another.
+    pub idempotency_key: Option<String>,
+}
+
+/// The parent task of a run.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ParentTaskRef {
+    /// The task's internal id.
+    pub id: String,
+    /// The task's external id (the capability's own).
+    pub external_id: String,
+}
+
+/// The run view. Unknown fields are kept in `extra`, so a newer coordinator never breaks an older SDK.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct RunView {
+    /// The run id.
+    pub id: String,
+    /// The run status (`pending`, `running`, `completed`, `failed`, `cancelled`, `timed_out`, ...).
+    pub status: String,
+    /// True once the run will not change any more.
+    pub terminal: bool,
+    /// The agent profile.
+    pub profile: String,
+    /// Whether the run ended in error (absent until it ends).
+    #[serde(default)]
+    pub is_error: Option<bool>,
+    /// Creation time (RFC 3339).
+    pub created_at: String,
+    /// Start time (RFC 3339), once started.
+    #[serde(default)]
+    pub started_at: Option<String>,
+    /// End time (RFC 3339), once ended.
+    #[serde(default)]
+    pub ended_at: Option<String>,
+    /// The run's deadline (RFC 3339).
+    #[serde(default)]
+    pub deadline_at: Option<String>,
+    /// The parent task.
+    pub parent_task: ParentTaskRef,
+    /// How the run was started (`capability:<name>`).
+    pub started_via: String,
+    /// Model iterations so far.
+    pub iterations: i64,
+    /// Tool calls so far.
+    pub tool_calls: i64,
+    /// Model calls so far.
+    pub model_calls: i64,
+    /// Input tokens so far.
+    pub input_tokens: i64,
+    /// Output tokens so far.
+    pub output_tokens: i64,
+    /// The run's result text, once it has one.
+    #[serde(default)]
+    pub result: Option<String>,
+    /// Where the result came from.
+    #[serde(default)]
+    pub result_source: Option<String>,
+    /// Fields this SDK version does not know.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// The answer of [`AgentRuns::start`].
+#[derive(Debug, Clone)]
+pub struct Started {
+    /// The run.
+    pub run: RunView,
+    /// True on a 200 answer: the idempotency key matched an earlier start and this is that run.
+    pub replayed: bool,
+}
+
+/// One page of [`AgentRuns::list`].
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct RunPage {
+    /// The runs, newest first.
+    pub items: Vec<RunView>,
+    /// Pass it as [`ListRuns::cursor`] for the next page; `None` on the last page.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+/// The answer of [`AgentRuns::cancel`].
+#[derive(Debug, Clone)]
+pub struct Cancelled {
+    /// The run.
+    pub run: RunView,
+    /// True when the run had already ended (a 200 answer).
+    pub already_ended: bool,
+}
+
+/// The query of [`AgentRuns::list`].
+#[derive(Debug, Clone, Default)]
+pub struct ListRuns {
+    /// Only runs with this status.
+    pub status: Option<String>,
+    /// Page size (1 to 500; the gateway defaults to 100).
+    pub limit: Option<u32>,
+    /// The `next_cursor` of the previous page.
+    pub cursor: Option<String>,
+}
+
+/// Starts, reads, waits for, lists and cancels the background agent runs of one task. Every call takes the task's
+/// [`TaskDelegation`] and gets the current delegation from it.
+#[derive(Debug, Clone)]
+pub struct AgentRuns {
+    http: reqwest::Client,
+    gateway_url: String,
+}
+
+impl AgentRuns {
+    /// A client for `{gateway_url}/v1/agent-runs`. Set timeouts on `http`; this client only adds one for long-poll reads.
+    pub fn new(http: reqwest::Client, gateway_url: impl Into<String>) -> Self {
+        AgentRuns {
+            http,
+            gateway_url: gateway_url.into().trim_end_matches('/').to_string(),
+        }
+    }
+
+    fn url(&self, rest: &str) -> String {
+        format!("{}/v1/agent-runs{rest}", self.gateway_url)
+    }
+
+    async fn authed(
+        &self,
+        delegation: &TaskDelegation,
+        req: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder, GatewayError> {
+        let token = delegation.token().await?;
+        Ok(req.header(DELEGATION_HEADER, secret_header(&token)?))
+    }
+
+    /// Starts a background run (`POST /v1/agent-runs` with `background: true`). 202 is a new run; 200 is the replay of an earlier
+    /// start with the same idempotency key ([`Started::replayed`]).
+    pub async fn start(
+        &self,
+        delegation: &TaskDelegation,
+        req: &StartRun,
+    ) -> Result<Started, GatewayError> {
+        let mut body = json!({"background": true, "profile": req.profile, "task": req.task});
+        if !req.attachments.is_empty() {
+            body["attachments"] = json!(req.attachments);
+        }
+        if let Some(s) = req.deadline_seconds {
+            body["deadline_seconds"] = json!(s);
+        }
+        let mut builder = self.http.post(self.url("")).json(&body);
+        if let Some(key) = &req.idempotency_key {
+            builder = builder.header("Idempotency-Key", key);
+        }
+        let builder = self.authed(delegation, builder).await?;
+        let (status, run): (u16, RunView) = send_json(builder).await?;
+        Ok(Started {
+            run,
+            replayed: status == 200,
+        })
+    }
+
+    /// Reads a run. `wait`: `None` or zero returns at once; otherwise the gateway holds the request up to that long (clamped to
+    /// 25 s) until the run is terminal, so check [`RunView::terminal`] and ask again when it is not.
+    pub async fn get(
+        &self,
+        delegation: &TaskDelegation,
+        id: &str,
+        wait: Option<Duration>,
+    ) -> Result<RunView, GatewayError> {
+        let mut builder = self.http.get(self.url(&format!("/{}", segment(id))));
+        if let Some(w) = wait.filter(|w| !w.is_zero()) {
+            let clamped = w.min(MAX_RUN_WAIT);
+            // Whole seconds, at least one for a non-zero wait.
+            let secs = clamped.as_secs() + u64::from(clamped.subsec_nanos() > 0);
+            builder = builder
+                .query(&[("wait", secs)])
+                .timeout(clamped + WAIT_TIMEOUT_SLACK);
+        }
+        let builder = self.authed(delegation, builder).await?;
+        Ok(send_json::<RunView>(builder).await?.1)
+    }
+
+    /// Lists the task's runs, newest first, one page at a time.
+    pub async fn list(
+        &self,
+        delegation: &TaskDelegation,
+        query: &ListRuns,
+    ) -> Result<RunPage, GatewayError> {
+        let mut pairs: Vec<(&str, String)> = Vec::new();
+        if let Some(s) = &query.status {
+            pairs.push(("status", s.clone()));
+        }
+        if let Some(l) = query.limit {
+            pairs.push(("limit", l.to_string()));
+        }
+        if let Some(c) = &query.cursor {
+            pairs.push(("cursor", c.clone()));
+        }
+        let builder = self.http.get(self.url("")).query(&pairs);
+        let builder = self.authed(delegation, builder).await?;
+        Ok(send_json::<RunPage>(builder).await?.1)
+    }
+
+    /// Cancels a run (`POST /v1/agent-runs/{id}/cancel`). 202 is a cancellation; 200 means the run had already ended
+    /// ([`Cancelled::already_ended`]).
+    pub async fn cancel(
+        &self,
+        delegation: &TaskDelegation,
+        id: &str,
+    ) -> Result<Cancelled, GatewayError> {
+        let builder = self
+            .http
+            .post(self.url(&format!("/{}/cancel", segment(id))));
+        let builder = self.authed(delegation, builder).await?;
+        let (status, run): (u16, RunView) = send_json(builder).await?;
+        Ok(Cancelled {
+            run,
+            already_ended: status == 200,
+        })
+    }
+}

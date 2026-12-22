@@ -26,15 +26,21 @@ rand = { version = "0.8", optional = true }
 default = []
 fetch = ["dep:reqwest", "dep:tokio", "dep:tracing"]
 mint = ["dep:ed25519-dalek", "dep:rand"]
+# Feature `gateway`: `TaskDelegation` and `AgentRuns`, the client of the gateway's task delegation and background agent-run routes.
+gateway = ["fetch"]
 
 [[example]]
 name = "minimal_capability"
 required-features = ["fetch"]
 
+[[example]]
+name = "background_runs"
+required-features = ["gateway"]
+
 [dev-dependencies]
 # The `schemas` feature (default) validates the hook types against the proto JSON Schemas.
 kubeclaw-proto = { path = "../proto", version = "0.1.0" }
-tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time", "test-util"] }
 axum = "0.7"
 tempfile = "3"
 uuid = { workspace = true }
