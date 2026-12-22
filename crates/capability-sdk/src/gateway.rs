@@ -46,9 +46,11 @@ pub enum GatewayError {
         /// The full error message (`<code>: <text>`).
         message: String,
     },
-    /// 429 with `Retry-After` (seconds, default 1), for `concurrency_cap`, `task_budget_exceeded` and `too_many_runs`.
-    /// `task_budget_exceeded` is permanent (the task's nested-call budget is spent): do not retry it. The other two clear
-    /// when a run ends.
+    /// 429 with `Retry-After` (seconds, default 1, never more than 60), for `concurrency_cap`, `capacity_reached`,
+    /// `task_budget_exceeded` and `too_many_runs`. `task_budget_exceeded` is permanent (the task's nested-call budget is spent):
+    /// do not retry it. A permit-pool `concurrency_cap` clears within about a second; `capacity_reached` (`Retry-After: 5`) and
+    /// `too_many_runs` (none, so the default of 1) clear when a run ends. Every refused start still spends its quota tokens, so
+    /// cap your retries.
     RateLimited {
         /// The gateway's error code (the text before the first `:` of the error message), empty when the body has none.
         code: String,
@@ -137,13 +139,17 @@ fn error_message(body: &[u8]) -> String {
     text.chars().take(MAX_MESSAGE_CHARS).collect()
 }
 
+/// The longest `Retry-After` the SDK reports, whatever the header says.
+const MAX_RETRY_AFTER_SECS: u64 = 60;
+
 fn retry_after(resp: &reqwest::Response) -> Duration {
     let secs = resp
         .headers()
         .get(RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(1);
+        .unwrap_or(1)
+        .min(MAX_RETRY_AFTER_SECS);
     Duration::from_secs(secs)
 }
 

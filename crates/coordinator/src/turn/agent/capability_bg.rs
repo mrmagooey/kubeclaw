@@ -89,9 +89,9 @@ pub enum BackgroundRunOutcome {
     Replayed(Box<ChildRun>),
     /// 403: the model path's fixed refusal. `audited`: the policy check already wrote the deny row; when false the gateway writes it.
     NotAvailable { text: String, audited: bool },
-    /// 429 `quota_exceeded` (the text names the quota and the retry delay).
+    /// 403 `permission_error` / `not_permitted` (the text names the quota and the retry delay).
     Quota(String),
-    /// 429 `capacity_reached` (the text names which cap).
+    /// 429 `capacity_reached` with `Retry-After: 5`; the gateway puts `capacity_reached: ` before this text, which names which cap.
     Capacity(String),
     /// The parent task is gone, ended, of another capability or past its deadline.
     ParentNotRunning,
@@ -446,7 +446,7 @@ async fn admit(
     })
 }
 
-/// Step 5: the `task_create` quota, charged like any task start and refused before the task row (so nothing is burned).
+/// Step 5: the `task_create` quota, charged like any task start and refused before the task row, so no row or key is burned. The quota tokens it took stay spent (a refused start costs quota).
 async fn consume_task_quota(
     deps: &TurnDeps,
     req: &BackgroundRunRequest,

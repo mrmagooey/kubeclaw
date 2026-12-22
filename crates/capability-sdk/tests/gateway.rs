@@ -451,10 +451,25 @@ async fn rate_limited_with_retry_after_and_default() {
         429,
         "task_budget_exceeded: the nested-call budget is spent",
     ));
+    // A huge `Retry-After` is clamped to 60 s; a capacity refusal's 5 passes through.
+    let mut huge = err(
+        429,
+        "capacity_reached: too many subagents are running; try later",
+    );
+    huge.headers.push(("retry-after", "86400".into()));
+    fake.push(huge);
+    let mut five = err(
+        429,
+        "capacity_reached: too many subagents are running; try later",
+    );
+    five.headers.push(("retry-after", "5".into()));
+    fake.push(five);
     for (want, want_code) in [
         (7, "too_many_runs"),
         (1, "concurrency_cap"),
         (1, "task_budget_exceeded"),
+        (60, "capacity_reached"),
+        (5, "capacity_reached"),
     ] {
         match runs.get(&d, "r-1", None).await {
             Err(GatewayError::RateLimited { retry_after, code }) => {
