@@ -242,7 +242,7 @@ async fn list_route(
         let page = pending_rows_page(&state, Some(&[principal.0]), after, page.limit).await?;
         return Ok(Json(page.map(|v| to_json(&v))));
     }
-    let rows = approval_request::list_page(&state.pool, Some(principal.0), q.status.as_deref(), after, page.limit + 1)
+    let rows = approval_request::list_page(&state.pool, Some(principal.0), q.status.as_deref(), after, page.limit + 1, false)
         .await
         .map_err(internal)?;
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id));

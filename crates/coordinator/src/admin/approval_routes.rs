@@ -73,7 +73,7 @@ pub async fn list_approvals_route(
         let users = users_of(&state, &page.items).await?;
         return Ok(Json(page.map(|v| admin_json(&v, &users))));
     }
-    let rows = approval_request::list_page(&state.pool, owner.map(|o| o.0), q.status.as_deref(), after, page.limit + 1)
+    let rows = approval_request::list_page(&state.pool, owner.map(|o| o.0), q.status.as_deref(), after, page.limit + 1, true)
         .await
         .map_err(internal)?;
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id));

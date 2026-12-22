@@ -359,6 +359,7 @@ async fn list_route(
         q.status.as_deref(),
         after,
         page.limit + 1,
+        false,
     )
     .await
     .map_err(internal)?;

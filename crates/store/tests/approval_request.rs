@@ -174,26 +174,26 @@ async fn list_page_filters_by_principal_and_state_and_pages_by_keyset() {
     ar::insert(&pool, &b).await.unwrap();
     assert!(ar::resolve_row(&pool, alice_rows[0], "denied", "channel").await.unwrap());
 
-    let all = ar::list_page(&pool, None, None, None, 100).await.unwrap();
+    let all = ar::list_page(&pool, None, None, None, 100, true).await.unwrap();
     assert_eq!(all.len(), 6);
     assert_eq!(all[0].id, b.id, "newest first");
 
-    let mine = ar::list_page(&pool, Some(alice), None, None, 100).await.unwrap();
+    let mine = ar::list_page(&pool, Some(alice), None, None, 100, true).await.unwrap();
     assert_eq!(mine.len(), 5);
     assert!(mine.iter().all(|r| r.principal == alice && r.username.as_deref() == Some("alice")));
     let keys: Vec<_> = mine.iter().map(|r| (r.created_at, r.id)).collect();
     assert!(keys.windows(2).all(|w| w[0] > w[1]), "strictly descending by (created_at, id)");
 
-    let pending = ar::list_page(&pool, Some(alice), Some("pending"), None, 100).await.unwrap();
+    let pending = ar::list_page(&pool, Some(alice), Some("pending"), None, 100, true).await.unwrap();
     assert_eq!(pending.len(), 4);
-    let denied = ar::list_page(&pool, Some(alice), Some("denied"), None, 100).await.unwrap();
+    let denied = ar::list_page(&pool, Some(alice), Some("denied"), None, 100, true).await.unwrap();
     assert_eq!(denied.iter().map(|r| r.id).collect::<Vec<_>>(), vec![alice_rows[0]]);
 
     // Keyset: pages of 2 walk every row once, strictly older than the previous page's last row.
     let mut seen = Vec::new();
     let mut after = None;
     loop {
-        let page = ar::list_page(&pool, Some(alice), None, after, 2).await.unwrap();
+        let page = ar::list_page(&pool, Some(alice), None, after, 2, true).await.unwrap();
         if page.is_empty() {
             break;
         }
@@ -344,7 +344,7 @@ async fn the_rationale_is_stored_read_back_and_audited() {
         Some("the invoice needs sending")
     );
     assert_eq!(ar::get(&pool, plain.id).await.unwrap().unwrap().rationale, None);
-    let listed = ar::list_page(&pool, Some(u), None, None, 10).await.unwrap();
+    let listed = ar::list_page(&pool, Some(u), None, None, 10, true).await.unwrap();
     assert_eq!(listed.iter().filter(|r| r.rationale.is_some()).count(), 1);
     let audit = ApprovalAudit {
         principal: u,
@@ -376,15 +376,15 @@ async fn list_page_for_takes_a_set_of_principals() {
         ids.push((p, a.id));
     }
     assert!(ar::resolve_row(&pool, ids[1].1, "denied", "channel").await.unwrap());
-    let both = ar::list_page_for(&pool, &[alice, bob], None, None, 100).await.unwrap();
+    let both = ar::list_page_for(&pool, &[alice, bob], None, None, 100, true).await.unwrap();
     assert_eq!(both.len(), 3);
     assert!(both.iter().all(|r| r.principal != carol));
     let keys: Vec<_> = both.iter().map(|r| (r.created_at, r.id)).collect();
     assert!(keys.windows(2).all(|w| w[0] > w[1]), "newest first");
-    let denied = ar::list_page_for(&pool, &[alice, bob], Some("denied"), None, 100).await.unwrap();
+    let denied = ar::list_page_for(&pool, &[alice, bob], Some("denied"), None, 100, true).await.unwrap();
     assert_eq!(denied.iter().map(|r| r.id).collect::<Vec<_>>(), vec![ids[1].1]);
-    let page = ar::list_page_for(&pool, &[alice, bob], None, Some(keys[0]), 100).await.unwrap();
+    let page = ar::list_page_for(&pool, &[alice, bob], None, Some(keys[0]), 100, true).await.unwrap();
     assert_eq!(page.len(), 2, "strictly older than the cursor");
-    assert!(ar::list_page_for(&pool, &[], None, None, 100).await.unwrap().is_empty());
+    assert!(ar::list_page_for(&pool, &[], None, None, 100, true).await.unwrap().is_empty());
     assert!(ar::list_parked_pending_for(&pool, &[alice, bob]).await.unwrap().is_empty(), "no parked rows here");
 }

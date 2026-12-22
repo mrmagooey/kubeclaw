@@ -173,6 +173,36 @@ async fn insert_row(conn: &mut sqlx::PgConnection, a: &NewApproval, agent_run_id
     Ok(())
 }
 
+/// Inserts a request a capability run's park was refused for (spec C13, C17): born terminal (`state = 'refused'`, `resolution` one of
+/// `repeat_declined` / `approval_backlog`, `decided_at = now()`), parked, with no channel code and no owner subject. The migration's
+/// trigger writes no `created` event for it.
+pub async fn insert_refused_in(conn: &mut sqlx::PgConnection, a: &NewApproval, agent_run_id: Uuid, resolution: &str) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO approval_request (id, principal, turn_id, channel_instance, conversation_ref, tool, source, \
+         reasons, rewritten_by, arguments_sha256, rationale, expires_at, agent_run_id, parked, required_resources, \
+         channel_code_hash, owner_subject, state, resolution, decided_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, true, $14, NULL, NULL, 'refused', $15, now())",
+    )
+    .bind(a.id)
+    .bind(a.principal)
+    .bind(&a.turn_id)
+    .bind(&a.channel_instance)
+    .bind(&a.conversation_ref)
+    .bind(&a.tool)
+    .bind(&a.source)
+    .bind(&a.reasons)
+    .bind(&a.rewritten_by)
+    .bind(&a.arguments_sha256)
+    .bind(&a.rationale)
+    .bind(a.expires_at)
+    .bind(agent_run_id)
+    .bind(&a.required_resources)
+    .bind(resolution)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 const RESOLVE_SQL: &str = "UPDATE approval_request SET state = $2, resolution = $3, decided_at = now(), channel_code_hash = NULL, owner_subject = NULL, \
                            decided_by_delegate = $4, decided_grant_id = $5 WHERE id = $1 AND state = 'pending'";
 
@@ -284,6 +314,7 @@ pub async fn list_page(
     state: Option<&str>,
     after: Option<(DateTime<Utc>, Uuid)>,
     limit: i64,
+    include_refused: bool,
 ) -> anyhow::Result<Vec<ApprovalRow>> {
     let (after_ts, after_id) = after.unzip();
     Ok(sqlx::query_as(&format!(
@@ -291,6 +322,7 @@ pub async fn list_page(
             WHERE ($1::uuid IS NULL OR a.principal = $1)
               AND ($2::text IS NULL OR {STATE_FILTER})
               AND ($3::timestamptz IS NULL OR (a.created_at, a.id) < ($3, $4))
+              AND ($6 OR a.state <> 'refused')
             ORDER BY a.created_at DESC, a.id DESC LIMIT $5"#
     ))
     .bind(principal)
@@ -298,6 +330,7 @@ pub async fn list_page(
     .bind(after_ts)
     .bind(after_id)
     .bind(limit)
+    .bind(include_refused)
     .fetch_all(pool)
     .await?)
 }
@@ -310,6 +343,7 @@ pub async fn list_page_for(
     state: Option<&str>,
     after: Option<(DateTime<Utc>, Uuid)>,
     limit: i64,
+    include_refused: bool,
 ) -> anyhow::Result<Vec<ApprovalRow>> {
     let (after_ts, after_id) = after.unzip();
     Ok(sqlx::query_as(&format!(
@@ -317,6 +351,7 @@ pub async fn list_page_for(
             WHERE a.principal = ANY($1)
               AND ($2::text IS NULL OR {STATE_FILTER})
               AND ($3::timestamptz IS NULL OR (a.created_at, a.id) < ($3, $4))
+              AND ($6 OR a.state <> 'refused')
             ORDER BY a.created_at DESC, a.id DESC LIMIT $5"#
     ))
     .bind(principals)
@@ -324,6 +359,7 @@ pub async fn list_page_for(
     .bind(after_ts)
     .bind(after_id)
     .bind(limit)
+    .bind(include_refused)
     .fetch_all(pool)
     .await?)
 }
