@@ -172,6 +172,8 @@ Order (every refusal after the principal is known goes through `refuse()` and is
    ceiling }`, a variant of `admit_core` beside `Capability` and `Api`), plus `tool:kubeclaw/read_attachment` with attachments. No turn slot: this origin has no
    turn (as `Api`: no slot, no end signal).
 9. The per-principal start lock (`lock_api_start` with the capability prefix), then the idempotency lookup (B11).
+    *Amendment (pre-flight F5, implemented in the start flow):* the start lock and the idempotency lookup run BEFORE the authorization of step 8, as in the external
+    API, so a replay returns the caller's own existing run without authorizing again; every new start still authorizes before anything is spent.
 10. Caps and quota read-only before the transaction: `agent_run::agent_headroom`-style reads, `consume_agent_run_quota` (`agent_run`, principal and channel) and
     `quota::check_and_consume(.., QuotaKind::TaskCreate)`; the profile, mode and model checks (`mode_allowed`, `model_allowed`) as `admit_core`.
 11. The transaction (5.2), then `agent_run::insert` (`started_by capability`, `started_via capability:<cap>`, `mode background`, `approval_reachable false`,

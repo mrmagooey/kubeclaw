@@ -64,8 +64,8 @@ pub const TOO_MANY_RUNS_TEXT: &str = "too many agent runs are in progress; wait 
 pub const UNAVAILABLE_TEXT: &str = "the agent runs API is not available";
 
 /// The reads of the race resolution (a loser of `create_task` waits for the winner's `agent_run` row) and the pause between them.
-const RACE_READS: u32 = 3;
-const RACE_PAUSE: Duration = Duration::from_millis(100);
+pub(super) const RACE_READS: u32 = 3;
+pub(super) const RACE_PAUSE: Duration = Duration::from_millis(100);
 
 /// How long a start waits for its principal's start lock before answering 409 `request_in_progress`.
 pub const START_LOCK_WAIT: Duration = Duration::from_secs(10);
@@ -633,10 +633,7 @@ impl ApiRunStarter for TurnAgentLauncher {
         // The start runs detached: a client that disconnects drops THIS future, and must not interrupt a start between `create_task` and
         // the run insert. The spawned body always runs to its end (including the unlock); only its answer is lost.
         // The outcome is counted and logged inside it too, so a client that disconnects cannot lose the count.
-        let launcher = TurnAgentLauncher {
-            deps: self.deps.clone(),
-            start_gate: self.start_gate.clone(),
-        };
+        let launcher = self.share();
         let started = tokio::spawn(async move {
             let outcome = match launcher.start_api(request).await {
                 Ok(outcome) => outcome,

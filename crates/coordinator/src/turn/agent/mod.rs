@@ -14,6 +14,7 @@ pub mod discovery;
 pub mod launcher;
 pub mod run_metrics;
 mod run;
+pub mod capability_bg;
 
 pub(crate) use run::{RESULT_HEADER_PREFIX, RESULT_HEADER_SUFFIX};
 pub(crate) use run::{capability_not_forwarded_line, finish_preview, inner_context, result_block, result_block_with, run, run_with, Background, ParkedOutcome, ResumeParked, SharedCounts};
@@ -642,6 +643,29 @@ pub enum AdmitOrigin<'a> {
     /// and no attachments. `ctx` is a synthetic context whose `conversation` is never read.
     /// `tool_call`: `Some(tool)` for a direct tool call (the profile is built, not read; `api:tool_calls` was authorized by the caller).
     Api { approvals: bool, run_id: Uuid, tool_call: Option<&'a str> },
+    /// A capability starting a BACKGROUND run under its own task (`POST /v1/agent-runs` with `background: true`, spec 5.1): like `Api` for the
+    /// slotless parts (no turn slot, no end signal, no approvals, headroom read-only before the quota) but without the API's per-user cap,
+    /// authorizing `tool:kubeclaw/run_agent` first and with `via` on every authorization. `ctx` is the parent task's context.
+    CapabilityTask { via: &'a str, run_id: Uuid, ceiling: Option<&'a [String]> },
+}
+
+impl<'a> AdmitOrigin<'a> {
+    /// The `uses.agents` tool ceiling a capability origin carries.
+    fn ceiling(&self) -> Option<&'a [String]> {
+        match *self {
+            AdmitOrigin::Capability { ceiling, .. } | AdmitOrigin::CapabilityTask { ceiling, .. } => ceiling,
+            _ => None,
+        }
+    }
+}
+
+/// What an origin without a turn adds to the shared core: whether an approval may be reachable, the caller-chosen run id, and whether the
+/// API's per-user cap of non-terminal runs applies.
+#[derive(Clone, Copy)]
+struct Detached {
+    approvals: bool,
+    run_id: Uuid,
+    api_cap: bool,
 }
 
 /// A refusal of the shared core. `TurnEnded` is the capability origin's "the turn is not live" (nothing spent); the model origin maps it to
@@ -762,6 +786,56 @@ pub async fn admit_for_api(deps: &TurnDeps, ctx: &TurnContext, start: &ApiStart,
     })
 }
 
+/// A background run's deadline in seconds: the request's, else the profile's default, clamped into the documented range (never
+/// `unwrap_or(0)`: a malformed row cannot make a run that ends at once), then bounded by `max_deadline`. The store applies the parent
+/// task's own deadline on top of this.
+pub fn background_deadline(requested: Option<u64>, profile_default: i32, max_deadline: u64) -> u64 {
+    let default = u64::try_from(profile_default).unwrap_or(MIN_DEADLINE_SECONDS).clamp(MIN_DEADLINE_SECONDS, MAX_DEADLINE_SECONDS);
+    requested.unwrap_or(default).min(max_deadline)
+}
+
+/// The result of `admit_for_capability_task`: the texts are the model path's fixed ones.
+pub(super) enum CapabilityTaskAdmit {
+    /// Admitted: nothing is written yet; the caller creates the child task and the `pending` run row.
+    Admitted(Box<AgentAdmission>),
+    /// A refusal that wrote no audit row (arguments, mode, model, attachment handle).
+    Refused(String),
+    /// A denied authorization: the policy check already wrote the deny row, with `via`.
+    Denied(String),
+    /// The `agent_run` quota refused (its token stays spent).
+    Quota(String),
+    /// The user's running-task cap or the global background cap is reached (read-only, nothing spent).
+    Capacity(String),
+}
+
+fn refusal_text(r: &PreDispatchRefusal) -> String {
+    r.1["content"][0]["text"].as_str().unwrap_or("agent profile not available").to_string()
+}
+
+/// The capability-task origin of the admission core (see `AdmitOrigin::CapabilityTask`). `ctx` is the parent task's context
+/// (`TurnKind::Scheduled`, `started_via` = `via`); `arguments` is `{profile, task, deadline_seconds?, attachments?}`.
+pub(super) async fn admit_for_capability_task(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    via: &str,
+    run_id: Uuid,
+    ceiling: Option<&[String]>,
+    arguments: &Value,
+) -> anyhow::Result<CapabilityTaskAdmit> {
+    match via.strip_prefix("capability:") {
+        Some(name) if valid_capability_name(name) => {}
+        _ => anyhow::bail!("admit_for_capability_task was handed a malformed via {via:?}; expected capability:<name>"),
+    }
+    Ok(match admit_core(deps, ctx, None, AdmitOrigin::CapabilityTask { via, run_id, ceiling }, "", arguments).await? {
+        Ok((admission, _, _)) => CapabilityTaskAdmit::Admitted(Box::new(admission)),
+        Err(CoreRefusal::Refused(r)) => CapabilityTaskAdmit::Refused(refusal_text(&r)),
+        Err(CoreRefusal::Denied(r)) => CapabilityTaskAdmit::Denied(refusal_text(&r)),
+        Err(CoreRefusal::ApiQuota(r)) => CapabilityTaskAdmit::Quota(refusal_text(&r)),
+        Err(CoreRefusal::ApiCapacity(text)) => CapabilityTaskAdmit::Capacity(text),
+        Err(CoreRefusal::TurnEnded | CoreRefusal::ApiCapped) => anyhow::bail!("a turn-bound refusal came back for a capability task admission"),
+    })
+}
+
 fn turn_limit_reached() -> PreDispatchRefusal {
     refusal(metrics::RefusalKind::Platform, TURN_LIMIT_REACHED, failure::FailureCode::QuotaExceeded)
 }
@@ -857,7 +931,7 @@ async fn admit_core(
     arguments: &Value,
 ) -> anyhow::Result<Result<CoreAdmission, CoreRefusal>> {
     // `capability_via`: the capability that started the run (`capability:<name>`), also the run's `started_via`; `audit_via`: the label on every
-    // authorization row (the capability's, or `api`); `api`: `(approvals, run_id)` of the external API origin.
+    // authorization row (the capability's, or `api`); `api`: the turnless origins' extras (`Detached`).
     let (mode, capability_via, audit_via, api) = match origin {
         AdmitOrigin::Model { tool } => {
             let ToolSource::Agent { mode } = &tool.source else {
@@ -866,7 +940,10 @@ async fn admit_core(
             (*mode, None, None, None)
         }
         AdmitOrigin::Capability { via, .. } => (AgentToolMode::Foreground, Some(via), Some(via), None),
-        AdmitOrigin::Api { approvals, run_id, .. } => (AgentToolMode::Background, None, Some(API_VIA), Some((approvals, run_id))),
+        AdmitOrigin::Api { approvals, run_id, .. } => (AgentToolMode::Background, None, Some(API_VIA), Some(Detached { approvals, run_id, api_cap: true })),
+        AdmitOrigin::CapabilityTask { via, run_id, .. } => {
+            (AgentToolMode::Background, Some(via), Some(via), Some(Detached { approvals: false, run_id, api_cap: false }))
+        }
     };
     let direct_tool = if let AdmitOrigin::Api { tool_call, .. } = origin { tool_call } else { None };
     let args = match parse_args(mode, arguments) {
@@ -942,7 +1019,7 @@ async fn admit_core(
     }
     // A direct tool call's one tool is decided now, BEFORE the cap and the quota, so a refused call spends nothing.
     let direct_listed = match (direct_tool, api) {
-        (Some(tool), Some((approvals, _))) => match tool_call_listing(deps, ctx, tool, approvals, &profile).await? {
+        (Some(tool), Some(d)) => match tool_call_listing(deps, ctx, tool, d.approvals, &profile).await? {
             Some(listed) => Some(listed),
             None => return Ok(Err(refusal(metrics::RefusalKind::Policy, TOOL_NOT_AVAILABLE, failure::FailureCode::NotPermitted).into())),
         },
@@ -952,8 +1029,8 @@ async fn admit_core(
     // (D15): a guard that then refuses the call has still been charged, and the row it opened is closed by `abandon`. The slot and the
     // turn's end signal are taken in ONE locked step: a turn that has ended spends nothing.
     // The API origin has no turn: no slot, no end signal; its gate (per-principal cap, headroom) comes BEFORE the quota (spec 8.2 steps 5, 6).
-    let end = if api.is_some() {
-        if let Err(refused) = detached_gate(deps, ctx, limits, true).await? {
+    let end = if let Some(d) = api {
+        if let Err(refused) = detached_gate(deps, ctx, limits, d.api_cap).await? {
             return Ok(Err(refused));
         }
         None
@@ -971,7 +1048,7 @@ async fn admit_core(
     // capability starts. The user rule is `user_present`, the same one the inner context uses (`inner_context`). The API origin decides it
     // itself (`approvals`: the owner decides on `/v1/approvals`, there is no turn).
     let approval_reachable = match api {
-        Some((approvals, _)) => approvals,
+        Some(d) => d.approvals,
         None => audit_via.is_none() && user_present(ctx),
     };
     let listed: Vec<VisibleTool> = match (given_visible, direct_listed) {
@@ -987,15 +1064,11 @@ async fn admit_core(
     // The two differ (a capability's run has `via` under an ordinary turn context; a capability-started turn's own calls have `ctx.started_via`), so both stay.
     let nest = matches!(origin, AdmitOrigin::Model { .. }) && nests(&profile.tools, ctx.started_via.is_none(), run_depth, limits.max_run_depth);
     let mut effective = effective_tools(visible, deps.jobs.as_ref(), &profile, EffectiveRules { approval_reachable, nest });
-    if let AdmitOrigin::Capability { ceiling: Some(ceiling), .. } = origin {
+    if let Some(ceiling) = origin.ceiling() {
         effective = apply_ceiling(visible, effective, ceiling);
     }
-    let run_id = api.map_or_else(Uuid::new_v4, |(_, id)| id);
-    let deadline = (mode == AgentToolMode::Background).then(|| {
-        // A stored default is clamped into the documented range, never `unwrap_or(0)`: a malformed row cannot make a run that ends at once.
-        let default = u64::try_from(profile.default_deadline_seconds).unwrap_or(MIN_DEADLINE_SECONDS).clamp(MIN_DEADLINE_SECONDS, MAX_DEADLINE_SECONDS);
-        args.deadline_seconds.unwrap_or(default).min(limits.max_deadline_seconds)
-    });
+    let run_id = api.map_or_else(Uuid::new_v4, |d| d.run_id);
+    let deadline = (mode == AgentToolMode::Background).then(|| background_deadline(args.deadline_seconds, profile.default_deadline_seconds, limits.max_deadline_seconds));
     let mut guard = None;
     let owner = deps.background.instance_id();
     if mode == AgentToolMode::Foreground {
