@@ -107,6 +107,9 @@ pub enum Reason {
     RequestInProgress,
     /// Background runs: the parent already has the maximum number of running background runs.
     TooManyRuns,
+    /// Background runs: the user's running-task cap or the global background cap is reached; `Retry-After: 5`. The operation renders it
+    /// with [`Reason::render_with_message`] (`capacity_reached: ` plus the dynamic sentence); the fixed text is only the fallback.
+    CapacityReached,
     /// Background runs: every start slot of the process is taken by other users' starts; `Retry-After: 1`.
     StartBusy,
     /// Background runs: a deadlock or lock failure in the start transaction; nothing was written; `Retry-After: 1`.
@@ -137,6 +140,11 @@ impl Reason {
                 S::TOO_MANY_REQUESTS,
                 "rate_limit_error",
                 "too_many_runs: this task already has the maximum number of running background runs",
+            ),
+            Reason::CapacityReached => (
+                S::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "capacity_reached: too many agent runs are running; try later",
             ),
             Reason::StartBusy => (
                 S::SERVICE_UNAVAILABLE,
@@ -258,7 +266,7 @@ impl Reason {
             | Reason::ToolPinUnverified
             | Reason::OutsideRunScope
             | Reason::OutsideKeyScope
-            | Reason::ApprovalRequired | Reason::GuardHopsRequired | Reason::TaskDeadlineTooClose | Reason::IdempotencyKeyUsed | Reason::RequestInProgress | Reason::TooManyRuns | Reason::StartBusy | Reason::DatabaseBusy => self.tool_gate_parts(),
+            | Reason::ApprovalRequired | Reason::GuardHopsRequired | Reason::TaskDeadlineTooClose | Reason::IdempotencyKeyUsed | Reason::RequestInProgress | Reason::TooManyRuns | Reason::CapacityReached | Reason::StartBusy | Reason::DatabaseBusy => self.tool_gate_parts(),
             Reason::WrongKind => (
                 S::FORBIDDEN,
                 "permission_error",
@@ -471,6 +479,7 @@ impl Reason {
             | ExchangeRateLimited { .. }
             | TaskProgressRateLimited { .. }
             | TooManyRuns
+            | CapacityReached
             | ConcurrencyCap => "rate_limit_error",
             UpstreamTransport
             | UpstreamResponseTooLarge
@@ -526,7 +535,7 @@ impl Reason {
             resp.headers_mut()
                 .insert(RETRY_AFTER, HeaderValue::from(retry_after_secs));
         }
-        if matches!(self, Reason::OutputBusy) {
+        if matches!(self, Reason::OutputBusy | Reason::CapacityReached) {
             resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from(5u64));
         }
         if matches!(self, Reason::ConcurrencyCap | Reason::StartBusy | Reason::DatabaseBusy) {
@@ -546,6 +555,21 @@ impl IntoResponse for Reason {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn capacity_reached_is_a_coded_429_with_retry_after_five_in_both_shapes() {
+        assert_eq!(Reason::CapacityReached.code(), "capacity_reached");
+        for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
+            let resp = Reason::CapacityReached
+                .render_with_message(shape, "capacity_reached: too many subagents are running; try later");
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(resp.headers().get(RETRY_AFTER).unwrap(), "5");
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let message = v["error"]["message"].as_str().unwrap();
+            assert!(message.starts_with("capacity_reached: "), "{message}");
+        }
+    }
 
     #[tokio::test]
     async fn concurrency_cap_carries_retry_after_one_in_both_shapes() {
@@ -650,6 +674,7 @@ mod tests {
             (Reason::TaskNotRunning, S::CONFLICT, "invalid_request_error"),
             (Reason::OutputTooLarge, S::PAYLOAD_TOO_LARGE, "request_too_large"),
             (Reason::OutputBusy, S::SERVICE_UNAVAILABLE, "api_error"),
+            (Reason::CapacityReached, S::TOO_MANY_REQUESTS, "rate_limit_error"),
             (
                 Reason::UsageBudgetExceeded { retry_after_secs: 1 },
                 S::TOO_MANY_REQUESTS,
@@ -1075,6 +1100,7 @@ mod tests {
             (Reason::IdempotencyKeyUsed, S::CONFLICT, "invalid_request_error", "idempotency_key_used"),
             (Reason::RequestInProgress, S::CONFLICT, "invalid_request_error", "request_in_progress"),
             (Reason::TooManyRuns, S::TOO_MANY_REQUESTS, "rate_limit_error", "too_many_runs"),
+            (Reason::CapacityReached, S::TOO_MANY_REQUESTS, "rate_limit_error", "capacity_reached"),
             (Reason::StartBusy, S::SERVICE_UNAVAILABLE, "server_error", "start_busy"),
             (Reason::DatabaseBusy, S::SERVICE_UNAVAILABLE, "server_error", "database_busy"),
             (Reason::UsageBudgetExceeded { retry_after_secs: 60 }, S::TOO_MANY_REQUESTS, "rate_limit_error", "usage_budget_exceeded"),
@@ -1138,12 +1164,13 @@ mod tests {
             Reason::TooManyRuns => 52,
             Reason::StartBusy => 53,
             Reason::DatabaseBusy => 54,
+            Reason::CapacityReached => 55,
         };
         let mut covered: Vec<usize> = rows.iter().map(|r| index(&r.0)).collect();
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..55).collect::<Vec<_>>(),
+            (0..56).collect::<Vec<_>>(),
             "every Reason has exactly one row"
         );
         for (reason, status, ty, code) in rows {
@@ -1160,6 +1187,7 @@ mod tests {
                         | Reason::ExchangeRateLimited { .. }
                         | Reason::TaskProgressRateLimited { .. }
                         | Reason::OutputBusy
+                        | Reason::CapacityReached
                         | Reason::StartBusy
                         | Reason::DatabaseBusy
                         | Reason::ConcurrencyCap

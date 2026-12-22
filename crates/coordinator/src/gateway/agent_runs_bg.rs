@@ -16,7 +16,6 @@ use crate::admin::pagination::{
     decode_cursor, parse_ts_id, ts_id_key, Page, DEFAULT_LIMIT, MAX_LIMIT,
 };
 use crate::admin::run_view;
-use crate::admin::userref::UserRefs;
 use crate::turn::agent::capability_bg::{BackgroundRunOutcome, BackgroundRunRequest};
 use crate::turn::agent::launcher::AgentLauncher;
 use crate::turn::agent::RunBody;
@@ -57,9 +56,12 @@ pub(crate) fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, Rea
 }
 
 /// The run object of a capability-started run without its result: `run_view::base`, the agent counters, `parent_task` and
-/// `started_via`. The read routes add `result` and `result_source`; a start answer adds them as `null`.
-pub(crate) fn view_json(child: &ChildRun, user: &Value) -> Map<String, Value> {
-    let mut m = run_view::base(&child.run, user);
+/// `started_via`. The read routes add `result` and `result_source`; a start answer adds them as `null`. The `user` is `{"id"}` only: a
+/// capability sees a username only through `identity_claims.username` on a verified channel, never from a run view (amended in final
+/// review).
+pub(crate) fn view_json(child: &ChildRun) -> Map<String, Value> {
+    let user = json!({"id": child.run.row.principal});
+    let mut m = run_view::base(&child.run, &user);
     run_view::agent_counters(&mut m, &child.run.row);
     m.insert(
         "parent_task".to_string(),
@@ -70,30 +72,29 @@ pub(crate) fn view_json(child: &ChildRun, user: &Value) -> Map<String, Value> {
 }
 
 /// The answer of a start: the run object with no result yet (202 for a new run, 200 for a replay, which shows the CURRENT state).
-async fn run_response(state: &GatewayState, child: &ChildRun, status: StatusCode) -> Response {
-    let principal = child.run.row.principal;
-    // After the effect: a failed user lookup falls back to the unresolved reference, never to an error answer.
-    let user = UserRefs::load_after_effect(&state.pool, vec![principal])
-        .await
-        .get(principal);
-    let mut view = view_json(child, &user);
+fn run_response(child: &ChildRun, status: StatusCode) -> Response {
+    let mut view = view_json(child);
     view.insert("result".to_string(), Value::Null);
     view.insert("result_source".to_string(), Value::Null);
     (status, Json(Value::Object(view))).into_response()
 }
 
-/// An audited refusal with a caller-chosen status, type and text (the launcher's dynamic texts).
-async fn audited_custom(
+/// The 429 `capacity_reached` (amended in final review): the launcher's dynamic sentence behind the code, `Retry-After: 5`, one deny
+/// row with the same code. It clears when a run ends, so the hint is a pause, not a promise.
+async fn capacity_reached(
     state: &GatewayState,
     principal: PrincipalId,
     via: &str,
     resource: &str,
-    reason: Reason,
-    parts: (StatusCode, &str, &str),
+    text: &str,
 ) -> Result<Response, Reason> {
+    let reason = Reason::CapacityReached;
     match refuse(state, principal, via, resource, reason, None).await {
         Reason::Internal => Err(Reason::Internal),
-        _ => Ok(custom(parts.0, parts.1, parts.2)),
+        _ => Ok(reason.render_with_message(
+            super::error::ErrorShape::Anthropic,
+            &format!("capacity_reached: {text}"),
+        )),
     }
 }
 
@@ -117,12 +118,8 @@ async fn answer(
     outcome: BackgroundRunOutcome,
 ) -> Result<Response, Reason> {
     match outcome {
-        BackgroundRunOutcome::Started(child) => {
-            Ok(run_response(state, &child, StatusCode::ACCEPTED).await)
-        }
-        BackgroundRunOutcome::Replayed(child) => {
-            Ok(run_response(state, &child, StatusCode::OK).await)
-        }
+        BackgroundRunOutcome::Started(child) => Ok(run_response(&child, StatusCode::ACCEPTED)),
+        BackgroundRunOutcome::Replayed(child) => Ok(run_response(&child, StatusCode::OK)),
         // The policy check wrote the deny row, so there is no second one; otherwise the gateway writes it.
         BackgroundRunOutcome::NotAvailable {
             text,
@@ -145,20 +142,7 @@ async fn answer(
             .await
         }
         BackgroundRunOutcome::Capacity(text) => {
-            let parts = (
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate_limit_error",
-                text.as_str(),
-            );
-            audited_custom(
-                state,
-                principal,
-                via,
-                resource,
-                Reason::ConcurrencyCap,
-                parts,
-            )
-            .await
+            capacity_reached(state, principal, via, resource, &text).await
         }
         BackgroundRunOutcome::ParentNotRunning => {
             refused(state, principal, via, resource, Reason::TaskNotRunning).await
@@ -342,14 +326,6 @@ async fn owned(state: &GatewayState, c: &Caller, id: Uuid) -> Result<Option<Chil
         .map_err(internal("gateway background run read failed"))
 }
 
-/// The user reference of the run's owner.
-async fn user_ref(state: &GatewayState, principal: PrincipalId) -> Result<Value, Reason> {
-    let refs = UserRefs::load(&state.pool, vec![principal.0])
-        .await
-        .map_err(|e| internal("gateway user reference lookup failed")(anyhow::anyhow!("{e}")))?;
-    Ok(refs.get(principal.0))
-}
-
 /// The result of a terminal run for its view: the report text of the task (`"task"`), or nothing for a pruned one (`"pruned"`), or
 /// nothing at all.
 async fn result_of(state: &GatewayState, child: &ChildRun) -> Result<(Value, Value), Reason> {
@@ -373,10 +349,9 @@ async fn result_of(state: &GatewayState, child: &ChildRun) -> Result<(Value, Val
 pub(crate) async fn run_view(
     state: &GatewayState,
     child: &ChildRun,
-    user: &Value,
     with_result: bool,
 ) -> Result<Value, Reason> {
-    let mut view = view_json(child, user);
+    let mut view = view_json(child);
     if with_result {
         let (result, source) = result_of(state, child).await?;
         view.insert("result".to_string(), result);
@@ -453,8 +428,7 @@ async fn get(
             None => return Ok(unknown_run()),
         }
     }
-    let user = user_ref(state, c.principal).await?;
-    let view = run_view(state, &child, &user, true).await?;
+    let view = run_view(state, &child, true).await?;
     Ok(Json(view).into_response())
 }
 
@@ -527,11 +501,10 @@ async fn list(state: &GatewayState, headers: &HeaderMap, uri: &Uri) -> Result<Re
     let page = Page::from_probe(rows, q.limit, |r| {
         ts_id_key(r.run.row.created_at, r.run.row.id)
     });
-    let user = user_ref(state, c.principal).await?;
     let items = page
         .items
         .iter()
-        .map(|child| Value::Object(view_json(child, &user)))
+        .map(|child| Value::Object(view_json(child)))
         .collect::<Vec<_>>();
     Ok(Json(json!({"items": items, "next_cursor": page.next_cursor})).into_response())
 }
@@ -583,8 +556,7 @@ async fn cancel(
         CancelTaskOutcome::AlreadyFinished(_) => (StatusCode::OK, child),
         CancelTaskOutcome::NotFound => return Ok(unknown_run()),
     };
-    let user = user_ref(state, c.principal).await?;
-    let view = run_view(state, &child, &user, true).await?;
+    let view = run_view(state, &child, true).await?;
     Ok((status, Json(view)).into_response())
 }
 

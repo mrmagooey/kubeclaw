@@ -1343,8 +1343,14 @@ async fn bg_start_happy_path_202() {
         ),
         (Some("agent_run"), Some("pending"), Some(false))
     );
-    assert_eq!(v["user"]["id"], json!(w.alice.0));
-    assert_eq!(v["user"]["username"], "alice");
+    // The gateway view names the user by id only: a capability learns a username through `identity_claims`, never from a run view.
+    assert_eq!(v["user"], json!({"id": w.alice.0}), "{v}");
+    let (status, _, got) = get_run(&w, &h, &run_path(id)).await;
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["user"], json!({"id": w.alice.0}), "{got}");
+    let (status, _, list) = call(&h, "GET", "/v1/agent-runs", &h.token(&w), None).await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["items"][0]["user"], json!({"id": w.alice.0}), "{list}");
     assert_eq!(
         v["parent_task"],
         json!({"id": w.parent.id.0, "external_id": "parent-1"})
@@ -2102,6 +2108,10 @@ async fn call_at(base: &str, method: &str, path: &str, token: &str, body: Option
         headers,
         resp.json().await.unwrap_or(serde_json::Value::Null),
     )
+}
+
+async fn call_post(h: &Http, token: &str, body: &str) -> Reply {
+    call(h, "POST", "/v1/agent-runs", token, Some(body)).await
 }
 
 async fn get_run(w: &W, h: &Http, path: &str) -> Reply {
@@ -3805,12 +3815,13 @@ async fn assert_one_deny(w: &W, code: &str) {
 }
 
 #[tokio::test]
-async fn http_per_user_cap_is_429_concurrency_cap_audited() {
+async fn http_per_user_cap_is_429_capacity_reached_audited() {
     let (w, h) = http_world().await;
     for i in 0..20 {
         running_task(&w.pool, w.alice, "c1", &format!("filler-{i}")).await;
     }
-    let (status, v) = h.start(&w, None).await;
+    let body = bg_body().to_string();
+    let (status, headers, v) = call_post(&h, &h.token(&w), &body).await;
     assert_eq!(
         (
             status,
@@ -3820,11 +3831,12 @@ async fn http_per_user_cap_is_429_concurrency_cap_audited() {
         (
             429,
             Some("rate_limit_error"),
-            Some("too many running background tasks (limit 20)")
+            Some("capacity_reached: too many running background tasks (limit 20)")
         ),
         "{v}"
     );
-    assert_one_deny(&w, "concurrency_cap").await;
+    assert_eq!(headers["retry-after"], "5");
+    assert_one_deny(&w, "capacity_reached").await;
     assert_eq!(
         (agent_tasks(&w.pool).await, run_rows(&w.pool).await),
         (0, 0),
