@@ -269,6 +269,8 @@ pub struct TaskRow {
     /// When the retention pass cleared `result_content` of an undeliverable / refused task; NULL otherwise (the erase paths
     /// null the result without setting it).
     pub result_pruned_at: Option<DateTime<Utc>>,
+    /// The capability task a background agent run was started under (`source = 'agent'` only); NULL for every other row.
+    pub parent_task_id: Option<uuid::Uuid>,
     /// Filled by the admin list only (a join); `None` everywhere else.
     pub username: Option<String>,
 }
@@ -309,6 +311,7 @@ pub(crate) struct TaskRowRaw {
     origin_tool: Option<String>,
     group_id: Option<uuid::Uuid>,
     result_pruned_at: Option<DateTime<Utc>>,
+    parent_task_id: Option<uuid::Uuid>,
     #[sqlx(default)]
     username: Option<String>,
 }
@@ -355,6 +358,7 @@ impl TryFrom<TaskRowRaw> for TaskRow {
             origin_tool: r.origin_tool,
             group_id: r.group_id,
             result_pruned_at: r.result_pruned_at,
+            parent_task_id: r.parent_task_id,
             username: r.username,
         })
     }
@@ -365,7 +369,7 @@ const COLS: &str = "id, source, capability, external_id, principal, channel_inst
     delivery_attempts, delivery_reason, next_attempt_at, created_at, deadline_at, ended_at, \
     delivered_at, cancelled_by, cancel_reason, result_is_error, result_preview, result_content, \
     result_filtered, nested_calls, cap_notified_at, cap_notify_attempts, notice_sent_at, \
-    progress_note, progress_at, origin_tool, group_id, result_pruned_at";
+    progress_note, progress_at, origin_tool, group_id, result_pruned_at, parent_task_id";
 
 pub(crate) fn rows(raw: Vec<TaskRowRaw>) -> anyhow::Result<Vec<TaskRow>> {
     raw.into_iter().map(TaskRow::try_from).collect()
