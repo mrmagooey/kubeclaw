@@ -1273,8 +1273,11 @@ dependencies = [
  "ed25519-dalek",
  "jsonwebtoken",
  "rand 0.8.8",
+ "reqwest",
  "serde",
  "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1309,6 +1312,7 @@ dependencies = [
  "hmac",
  "ipnet",
  "kubeclaw-broker",
+ "kubeclaw-capability-sdk",
  "kubeclaw-channel-irc",
  "libc",
  "reqwest",
