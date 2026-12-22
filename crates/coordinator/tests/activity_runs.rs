@@ -729,7 +729,7 @@ async fn capability_started_run_gets_its_own_entry() {
         token_exp: chrono::Utc::now().timestamp() + 125,
         profile: "general".to_string(),
         task: "go".to_string(),
-        attachments: vec![],
+        attachments: vec![], ceiling: None,
     };
     let out = tokio::time::timeout(WAIT, launcher.start(req))
         .await
@@ -1110,7 +1110,7 @@ async fn a_capability_started_runs_detail_on_b_is_served_by_its_owner() {
         token_exp: chrono::Utc::now().timestamp() + 125,
         profile: "general".to_string(),
         task: "go".to_string(),
-        attachments: vec![],
+        attachments: vec![], ceiling: None,
     };
     let out = tokio::time::timeout(WAIT, TurnAgentLauncher::new(w.deps.clone()).start(req))
         .await

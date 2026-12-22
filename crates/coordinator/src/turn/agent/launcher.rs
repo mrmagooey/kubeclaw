@@ -5,6 +5,7 @@
 use super::{
     admit_for_capability, capability_not_forwarded_line, inner_context, result_block_with, run, settle_foreground, CapabilityAdmit, RunOutcome, RunRowGuard,
 };
+pub use super::capability_bg::{BackgroundRunOutcome, BackgroundRunRequest};
 use crate::turn::{TurnContext, TurnDeps, TurnKind};
 use kubeclaw_store::agent_run::{self, RunStatus};
 use kubeclaw_store::PrincipalId;
@@ -32,6 +33,8 @@ pub struct AgentRunRequest {
     pub profile: String,
     pub task: String,
     pub attachments: Vec<String>,
+    /// The manifest's `uses.agents` `{profile, tools}` ceiling for this profile; `None` for a plain-name entry.
+    pub ceiling: Option<Vec<String>>,
 }
 
 /// A run that reached an end.
@@ -67,6 +70,13 @@ pub enum AgentRunOutcome {
 #[async_trait::async_trait]
 pub trait AgentLauncher: Send + Sync {
     async fn start(&self, request: AgentRunRequest) -> AgentRunOutcome;
+
+    /// Starts a BACKGROUND run under the capability's own running task (`POST /v1/agent-runs` with `background: true`). The default is for
+    /// launchers that cannot: `Unavailable`.
+    async fn start_background(&self, request: BackgroundRunRequest) -> BackgroundRunOutcome {
+        let _ = request;
+        BackgroundRunOutcome::Unavailable
+    }
 }
 
 /// The window the token leaves a run: `exp - now - 15 s`, or `None` when it is under 10 s (G5).
@@ -87,18 +97,38 @@ pub struct TurnAgentLauncher {
     /// Caps the API starts that hold a start lock (each pins a pool connection): a quarter of the pool, at least one; also holds the
     /// per-principal in-process mutex a start takes before it needs a permit.
     pub(super) start_gate: kubeclaw_store::agent_run::ApiStartGate,
+    /// How long a capability background start waits for its principal's start lock and a gate permit (the API's is `START_LOCK_WAIT`).
+    pub(super) start_wait: Duration,
 }
 
 impl TurnAgentLauncher {
     pub fn new(deps: Arc<TurnDeps>) -> Self {
         let permits = kubeclaw_store::agent_run::api_start_gate_permits(deps.pool.options().get_max_connections());
-        TurnAgentLauncher { deps, start_gate: kubeclaw_store::agent_run::ApiStartGate::new(permits) }
+        TurnAgentLauncher { deps, start_gate: kubeclaw_store::agent_run::ApiStartGate::new(permits), start_wait: super::api::START_LOCK_WAIT }
     }
 
     /// Replaces the start gate with one of `permits` (tests that want a small cap).
     pub fn with_start_permits(mut self, permits: usize) -> Self {
         self.start_gate = kubeclaw_store::agent_run::ApiStartGate::new(permits);
         self
+    }
+
+    /// Test-only: replaces how long a capability background start waits for the start lock.
+    #[doc(hidden)]
+    pub fn with_start_wait(mut self, wait: Duration) -> Self {
+        self.start_wait = wait;
+        self
+    }
+
+    /// Test-only: the start gate (shared by every start of this launcher); tests hold a lock on it to exercise the start's waits.
+    #[doc(hidden)]
+    pub fn start_gate(&self) -> kubeclaw_store::agent_run::ApiStartGate {
+        self.start_gate.clone()
+    }
+
+    /// A launcher over the same deps and the same gate, for a start that runs detached.
+    pub(super) fn share(&self) -> TurnAgentLauncher {
+        TurnAgentLauncher { deps: self.deps.clone(), start_gate: self.start_gate.clone(), start_wait: self.start_wait }
     }
 
     async fn start_inner(&self, req: AgentRunRequest) -> anyhow::Result<AgentRunOutcome> {
@@ -136,7 +166,7 @@ impl TurnAgentLauncher {
             arguments["attachments"] = json!(req.attachments);
         }
         let (mut adm, mut end, visible) =
-            match admit_for_capability(deps, &ctx, &req.via, &arguments).await? {
+            match admit_for_capability(deps, &ctx, &req.via, req.ceiling.as_deref(), &arguments).await? {
                 CapabilityAdmit::Admitted(adm, end, visible) => (*adm, end, visible),
                 CapabilityAdmit::Refused((_, result, _, _)) => {
                     let text = result["content"][0]["text"]
@@ -237,6 +267,10 @@ impl AgentLauncher for TurnAgentLauncher {
                 AgentRunOutcome::Internal
             }
         }
+    }
+
+    async fn start_background(&self, request: BackgroundRunRequest) -> BackgroundRunOutcome {
+        self.start_background_detached(request).await
     }
 }
 

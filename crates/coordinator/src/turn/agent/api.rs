@@ -64,8 +64,8 @@ pub const TOO_MANY_RUNS_TEXT: &str = "too many agent runs are in progress; wait 
 pub const UNAVAILABLE_TEXT: &str = "the agent runs API is not available";
 
 /// The reads of the race resolution (a loser of `create_task` waits for the winner's `agent_run` row) and the pause between them.
-const RACE_READS: u32 = 3;
-const RACE_PAUSE: Duration = Duration::from_millis(100);
+pub(super) const RACE_READS: u32 = 3;
+pub(super) const RACE_PAUSE: Duration = Duration::from_millis(100);
 
 /// How long a start waits for its principal's start lock before answering 409 `request_in_progress`.
 pub const START_LOCK_WAIT: Duration = Duration::from_secs(10);
@@ -474,6 +474,7 @@ impl TurnAgentLauncher {
                 deadline_seconds,
                 refuse: None,
                 origin_tool: Some(START_AGENT_TOOL),
+                parent: None,
             },
             None, // class X (W47): started by an API key, no owning turn, so no fence
         )
@@ -499,11 +500,9 @@ impl TurnAgentLauncher {
                 drop_created_conversation(deps, conversation_id, created_conversation).await;
                 return Ok(Refused(lost_cap_refusal(key_sent)));
             }
-            Ok(CreateOutcome::CapacityReached) => {
+            Ok(refused) => {
                 drop_created_conversation(deps, conversation_id, created_conversation).await;
-                return Ok(Refused(ApiRefusal::Capacity(
-                    crate::task::agent::AGENT_CAPACITY_TEXT.to_string(),
-                )));
+                return Ok(Refused(capacity_refusal(&refused)));
             }
             Err(error) => {
                 drop_created_conversation(deps, conversation_id, created_conversation).await;
@@ -634,10 +633,7 @@ impl ApiRunStarter for TurnAgentLauncher {
         // The start runs detached: a client that disconnects drops THIS future, and must not interrupt a start between `create_task` and
         // the run insert. The spawned body always runs to its end (including the unlock); only its answer is lost.
         // The outcome is counted and logged inside it too, so a client that disconnects cannot lose the count.
-        let launcher = TurnAgentLauncher {
-            deps: self.deps.clone(),
-            start_gate: self.start_gate.clone(),
-        };
+        let launcher = self.share();
         let started = tokio::spawn(async move {
             let outcome = match launcher.start_api(request).await {
                 Ok(outcome) => outcome,
@@ -690,6 +686,24 @@ fn record_outcome(outcome: &ApiStartOutcome) {
             "agent run API start refused or failed"
         ),
     }
+}
+
+/// The refusal for the outcomes that are left after `Created`, `Existing`, `InUse` and `Refused`: the global cap, and (unreachable here,
+/// `parent` is None for an API run) the parent refusals, which fail closed the same way. Explicit, so a new variant must be placed.
+fn capacity_refusal(outcome: &CreateOutcome) -> ApiRefusal {
+    match outcome {
+        CreateOutcome::CapacityReached
+        | CreateOutcome::ParentNotRunning
+        | CreateOutcome::ParentDeadlineTooClose
+        | CreateOutcome::TooManyChildren
+        | CreateOutcome::TaskBudgetExceeded
+        | CreateOutcome::TaskLimit
+        | CreateOutcome::Created(_)
+        | CreateOutcome::Existing(_)
+        | CreateOutcome::InUse
+        | CreateOutcome::Refused { .. } => {}
+    }
+    ApiRefusal::Capacity(crate::task::agent::AGENT_CAPACITY_TEXT.to_string())
 }
 
 #[cfg(test)]

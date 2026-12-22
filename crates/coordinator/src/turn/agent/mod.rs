@@ -14,6 +14,7 @@ pub mod discovery;
 pub mod launcher;
 pub mod run_metrics;
 mod run;
+pub mod capability_bg;
 
 pub(crate) use run::{RESULT_HEADER_PREFIX, RESULT_HEADER_SUFFIX};
 pub(crate) use run::{capability_not_forwarded_line, finish_preview, inner_context, result_block, result_block_with, run, run_with, Background, ParkedOutcome, ResumeParked, SharedCounts};
@@ -73,6 +74,8 @@ pub struct RunRowGuard {
     armed: bool,
     profile: String,
     mode: &'static str,
+    /// `StartedBy::as_str()` of the run: the `started_by` label of its metrics line.
+    started_by: &'static str,
     started: std::time::Instant,
     recorded: bool,
     /// D6: the run's counters, shared with the loop; the drop path finishes the row with what they hold.
@@ -80,7 +83,7 @@ pub struct RunRowGuard {
 }
 
 impl RunRowGuard {
-    pub(crate) fn new(pool: &sqlx::PgPool, run_id: Uuid, owner: Uuid, profile: &str, mode: &'static str, execution: i32) -> Self {
+    pub(crate) fn new(pool: &sqlx::PgPool, run_id: Uuid, owner: Uuid, profile: &str, mode: &'static str, started_by: &'static str, execution: i32) -> Self {
         RunRowGuard {
             run_id,
             owner,
@@ -89,6 +92,7 @@ impl RunRowGuard {
             armed: true,
             profile: profile.to_string(),
             mode,
+            started_by,
             started: std::time::Instant::now(),
             recorded: false,
             counts: SharedCounts::default(),
@@ -130,7 +134,7 @@ impl RunRowGuard {
     pub(crate) fn record_end(&mut self, status: &'static str, millis: u64, input_tokens: i64, output_tokens: i64) {
         if !self.recorded {
             self.recorded = true;
-            run_metrics::record_run(&self.profile, self.mode, status, millis, input_tokens, output_tokens);
+            run_metrics::record_run(&self.profile, self.mode, status, self.started_by, millis, input_tokens, output_tokens);
         }
     }
 }
@@ -145,7 +149,7 @@ impl Drop for RunRowGuard {
         }
         let already_recorded = std::mem::replace(&mut self.recorded, true);
         let (pool, run_id, owner, execution, spent) = (self.pool.clone(), self.run_id, self.owner, self.execution, self.current_counts());
-        let (profile, mode, millis) = (self.profile.clone(), self.mode, u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        let (profile, mode, started_by, millis) = (self.profile.clone(), self.mode, self.started_by, u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX));
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             tracing::warn!(%run_id, "a subagent run row was dropped outside a runtime; lease recovery will close it");
             return;
@@ -153,7 +157,7 @@ impl Drop for RunRowGuard {
         handle.spawn(async move {
             match agent_run::finish_pooled(&pool, run_id, owner, execution, RunStatus::Cancelled, &spent, "the run ended before it finished").await {
                 Ok(true) if !already_recorded => {
-                    run_metrics::record_run(&profile, mode, RunStatus::Cancelled.as_str(), millis, spent.input_tokens, spent.output_tokens);
+                    run_metrics::record_run(&profile, mode, RunStatus::Cancelled.as_str(), started_by, millis, spent.input_tokens, spent.output_tokens);
                 }
                 Ok(_) => {}
                 Err(error) => tracing::warn!(?error, %run_id, "could not close the agent_run row of a dropped subagent run"),
@@ -297,6 +301,16 @@ pub fn effective_tools(parent_visible: &[VisibleTool], jobs: &dyn JobRunner, pro
         })
         .map(|t| t.name.clone())
         .collect()
+}
+
+/// The manifest ceiling (`uses.agents` `{profile, tools}`): retains the names some ceiling item selects, matched as `effective_tools`
+/// matches a profile item (`item_matches` with the tool's capability, found in `visible`). Never widens: only names already in `effective`.
+pub fn apply_ceiling(visible: &[VisibleTool], effective: Vec<String>, ceiling: &[String]) -> Vec<String> {
+    let capability_of = |name: &str| match visible.iter().find(|t| t.name == name).map(|t| &t.source) {
+        Some(ToolSource::Capability { capability, .. }) => Some(capability.name.as_str()),
+        _ => None,
+    };
+    effective.into_iter().filter(|name| ceiling.iter().any(|item| item_matches(item, name, capability_of(name)))).collect()
 }
 
 fn agent_tool(name: &str, description: String, mode: AgentToolMode) -> VisibleTool {
@@ -510,6 +524,50 @@ pub fn validate_run_arguments(arguments: &Value) -> Result<(String, String, Vec<
     }
 }
 
+/// The validated body of `POST /v1/agent-runs` (a foreground run of a Turn token, or a background run of a Task token).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunBody {
+    pub profile: String,
+    pub task: String,
+    pub attachments: Vec<String>,
+    pub background: bool,
+    pub deadline_seconds: Option<u64>,
+}
+
+/// Strict body of `POST /v1/agent-runs`: `background` must be a JSON bool (absent is false); `deadline_seconds` is only allowed with
+/// `background: true`; everything else is `parse_args` (the foreground rules without `background`, the background rules with it).
+/// A background `task` may not hold a NUL character (Postgres text cannot store it, and the task row is written before the run row).
+/// [`validate_run_arguments`] stays for the existing callers.
+pub fn validate_run_body(arguments: &Value) -> Result<RunBody, String> {
+    let Some(map) = arguments.as_object() else {
+        return Err("arguments must be an object".to_string());
+    };
+    let background = match map.get("background") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("background must be a boolean".to_string()),
+    };
+    if !background && map.contains_key("deadline_seconds") {
+        return Err("deadline_seconds needs background: true".to_string());
+    }
+    let mut rest = map.clone();
+    rest.remove("background");
+    let mode = if background { AgentToolMode::Background } else { AgentToolMode::Foreground };
+    let args = parse_args(mode, &Value::Object(rest)).map_err(|(_, result, _, _)| {
+        result["content"][0]["text"].as_str().unwrap_or("invalid arguments").to_string()
+    })?;
+    if background && args.task.contains('\0') {
+        return Err("task must not contain NUL characters".to_string());
+    }
+    Ok(RunBody {
+        profile: args.profile,
+        task: args.task,
+        attachments: args.attachments,
+        background,
+        deadline_seconds: args.deadline_seconds,
+    })
+}
+
 /// The validated body of the external agent-run API's start (docs/specs/2026-12-02-v2-agent-run-api.md 9.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiStart {
@@ -625,13 +683,36 @@ pub enum AdmitOrigin<'a> {
     /// A capability calling `POST /v1/agent-runs` on the turn's behalf (docs/specs/2026-11-23-v2-gateway-agent-runs.md G3, G4): foreground
     /// only, no chain check, and `tool:kubeclaw/run_agent`, `agent:<profile>` and (with attachments) `tool:kubeclaw/read_attachment` are
     /// authorized here with `via` (`capability:<name>`) on the request.
-    Capability { via: &'a str },
+    Capability { via: &'a str, ceiling: Option<&'a [String]> },
     /// The external agent-run API (docs/specs/2026-12-02-v2-agent-run-api.md 8.2, R20): always a background run, `agent:<profile>` authorized
     /// with `via` `api` (no `tool:kubeclaw/run_agent` check), the run id chosen by the caller (idempotency), no chain-depth check and no
     /// per-turn slot (there is no turn), the per-principal API cap before the `agent_run` quota, `approval_reachable` = `approvals`, no nesting
     /// and no attachments. `ctx` is a synthetic context whose `conversation` is never read.
     /// `tool_call`: `Some(tool)` for a direct tool call (the profile is built, not read; `api:tool_calls` was authorized by the caller).
     Api { approvals: bool, run_id: Uuid, tool_call: Option<&'a str> },
+    /// A capability starting a BACKGROUND run under its own task (`POST /v1/agent-runs` with `background: true`, spec 5.1): like `Api` for the
+    /// slotless parts (no turn slot, no end signal, no approvals, headroom read-only before the quota) but without the API's per-user cap,
+    /// authorizing `tool:kubeclaw/run_agent` first and with `via` on every authorization. `ctx` is the parent task's context.
+    CapabilityTask { via: &'a str, run_id: Uuid, ceiling: Option<&'a [String]> },
+}
+
+impl<'a> AdmitOrigin<'a> {
+    /// The `uses.agents` tool ceiling a capability origin carries.
+    fn ceiling(&self) -> Option<&'a [String]> {
+        match *self {
+            AdmitOrigin::Capability { ceiling, .. } | AdmitOrigin::CapabilityTask { ceiling, .. } => ceiling,
+            _ => None,
+        }
+    }
+}
+
+/// What an origin without a turn adds to the shared core: whether an approval may be reachable, the caller-chosen run id, and whether the
+/// API's per-user cap of non-terminal runs applies.
+#[derive(Clone, Copy)]
+struct Detached {
+    approvals: bool,
+    run_id: Uuid,
+    api_cap: bool,
 }
 
 /// A refusal of the shared core. `TurnEnded` is the capability origin's "the turn is not live" (nothing spent); the model origin maps it to
@@ -699,6 +780,7 @@ pub async fn admit_for_capability(
     deps: &TurnDeps,
     ctx: &TurnContext,
     via: &str,
+    ceiling: Option<&[String]>,
     arguments: &Value,
 ) -> anyhow::Result<CapabilityAdmit> {
     // `via` is the caller's own constant (`capability:<name>`), stored on the run row and every audit row: a malformed one is a programming
@@ -709,7 +791,7 @@ pub async fn admit_for_capability(
     }
     // The authorization rows (`tool:kubeclaw/run_agent`, `agent:<profile>`) are written inside the core BEFORE the liveness check, so a turn
     // that has already ended still produces them and then returns `TurnEnded` (nothing spent).
-    Ok(match admit_core(deps, ctx, None, AdmitOrigin::Capability { via }, "", arguments).await? {
+    Ok(match admit_core(deps, ctx, None, AdmitOrigin::Capability { via, ceiling }, "", arguments).await? {
         Ok((admission, Some(end), visible)) => CapabilityAdmit::Admitted(Box::new(admission), end, visible),
         Ok((_, None, _)) => anyhow::bail!("a capability admission came back without its turn's end signal"),
         Err(CoreRefusal::Refused(r)) => CapabilityAdmit::Refused(r),
@@ -748,6 +830,56 @@ pub async fn admit_for_api(deps: &TurnDeps, ctx: &TurnContext, start: &ApiStart,
         Err(CoreRefusal::ApiCapacity(text)) => ApiAdmit::Capacity(text),
         Err(CoreRefusal::ApiQuota((_, result, _, _))) => ApiAdmit::Quota(result["content"][0]["text"].as_str().unwrap_or("quota exceeded for agent_run").to_string()),
         Err(CoreRefusal::TurnEnded) => anyhow::bail!("an API admission reported an ended turn"),
+    })
+}
+
+/// A background run's deadline in seconds: the request's, else the profile's default, clamped into the documented range (never
+/// `unwrap_or(0)`: a malformed row cannot make a run that ends at once), then bounded by `max_deadline`. The store applies the parent
+/// task's own deadline on top of this.
+pub fn background_deadline(requested: Option<u64>, profile_default: i32, max_deadline: u64) -> u64 {
+    let default = u64::try_from(profile_default).unwrap_or(MIN_DEADLINE_SECONDS).clamp(MIN_DEADLINE_SECONDS, MAX_DEADLINE_SECONDS);
+    requested.unwrap_or(default).min(max_deadline)
+}
+
+/// The result of `admit_for_capability_task`: the texts are the model path's fixed ones.
+pub(super) enum CapabilityTaskAdmit {
+    /// Admitted: nothing is written yet; the caller creates the child task and the `pending` run row.
+    Admitted(Box<AgentAdmission>),
+    /// A refusal that wrote no audit row (arguments, mode, model, attachment handle).
+    Refused(String),
+    /// A denied authorization: the policy check already wrote the deny row, with `via`.
+    Denied(String),
+    /// The `agent_run` quota refused (its token stays spent).
+    Quota(String),
+    /// The user's running-task cap or the global background cap is reached (read-only, nothing spent).
+    Capacity(String),
+}
+
+fn refusal_text(r: &PreDispatchRefusal) -> String {
+    r.1["content"][0]["text"].as_str().unwrap_or("agent profile not available").to_string()
+}
+
+/// The capability-task origin of the admission core (see `AdmitOrigin::CapabilityTask`). `ctx` is the parent task's context
+/// (`TurnKind::Scheduled`, `started_via` = `via`); `arguments` is `{profile, task, deadline_seconds?, attachments?}`.
+pub(super) async fn admit_for_capability_task(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    via: &str,
+    run_id: Uuid,
+    ceiling: Option<&[String]>,
+    arguments: &Value,
+) -> anyhow::Result<CapabilityTaskAdmit> {
+    match via.strip_prefix("capability:") {
+        Some(name) if valid_capability_name(name) => {}
+        _ => anyhow::bail!("admit_for_capability_task was handed a malformed via {via:?}; expected capability:<name>"),
+    }
+    Ok(match admit_core(deps, ctx, None, AdmitOrigin::CapabilityTask { via, run_id, ceiling }, "", arguments).await? {
+        Ok((admission, _, _)) => CapabilityTaskAdmit::Admitted(Box::new(admission)),
+        Err(CoreRefusal::Refused(r)) => CapabilityTaskAdmit::Refused(refusal_text(&r)),
+        Err(CoreRefusal::Denied(r)) => CapabilityTaskAdmit::Denied(refusal_text(&r)),
+        Err(CoreRefusal::ApiQuota(r)) => CapabilityTaskAdmit::Quota(refusal_text(&r)),
+        Err(CoreRefusal::ApiCapacity(text)) => CapabilityTaskAdmit::Capacity(text),
+        Err(CoreRefusal::TurnEnded | CoreRefusal::ApiCapped) => anyhow::bail!("a turn-bound refusal came back for a capability task admission"),
     })
 }
 
@@ -805,7 +937,7 @@ pub(crate) fn mode_allowed(profile: &AgentProfile, mode: AgentToolMode) -> bool 
 
 /// The tools `ctx` is offered, listed fresh (a listing authorizes and audits every tool).
 async fn list_for(deps: &TurnDeps, ctx: &TurnContext, approval_reachable: bool) -> anyhow::Result<Vec<VisibleTool>> {
-    Ok(crate::turn::tools::visible_tool_list_with_agent_models(
+    Ok(crate::turn::tools::visible_tool_list_detached(
         &deps.pool,
         deps.policy.as_ref(),
         ctx,
@@ -814,11 +946,24 @@ async fn list_for(deps: &TurnDeps, ctx: &TurnContext, approval_reachable: bool) 
         deps.keyring.as_ref(),
         deps.capability_token_ttl,
         &deps.health,
-        None,
         Some(crate::turn::sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable, jobs: deps.jobs.as_ref(), volumes: crate::turn::volume::available(deps) }),
     )
     .await?
     .tools)
+}
+
+/// The read-only gates of a run with no turn, decided BEFORE the `agent_run` quota is charged so a refusal spends no token: the
+/// API's per-principal cap of non-terminal runs (`api_cap`), then the caps `create_task` enforces. A concurrent start can still take the
+/// last slot after this read (the API's per-user start lock closes that between API starts); `create_task` then decides.
+async fn detached_gate(deps: &TurnDeps, ctx: &TurnContext, limits: &super::control::AgentRunLimits, api_cap: bool) -> anyhow::Result<Result<(), CoreRefusal>> {
+    if api_cap && agent_run::count_active_api_runs(&deps.pool, ctx.principal.0).await? >= i64::from(limits.api_max_per_principal) {
+        return Ok(Err(CoreRefusal::ApiCapped));
+    }
+    Ok(match kubeclaw_store::task::agent_headroom(&deps.pool, ctx.principal.0, i64::from(limits.max_background)).await? {
+        kubeclaw_store::task::Headroom::Ok => Ok(()),
+        kubeclaw_store::task::Headroom::PrincipalCap => Err(CoreRefusal::ApiCapacity(format!("too many running background tasks (limit {})", kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL))),
+        kubeclaw_store::task::Headroom::GlobalCap => Err(CoreRefusal::ApiCapacity(crate::task::agent::AGENT_CAPACITY_TEXT.to_string())),
+    })
 }
 
 async fn admit_core(
@@ -832,7 +977,7 @@ async fn admit_core(
     arguments: &Value,
 ) -> anyhow::Result<Result<CoreAdmission, CoreRefusal>> {
     // `capability_via`: the capability that started the run (`capability:<name>`), also the run's `started_via`; `audit_via`: the label on every
-    // authorization row (the capability's, or `api`); `api`: `(approvals, run_id)` of the external API origin.
+    // authorization row (the capability's, or `api`); `api`: the turnless origins' extras (`Detached`).
     let (mode, capability_via, audit_via, api) = match origin {
         AdmitOrigin::Model { tool } => {
             let ToolSource::Agent { mode } = &tool.source else {
@@ -840,8 +985,11 @@ async fn admit_core(
             };
             (*mode, None, None, None)
         }
-        AdmitOrigin::Capability { via } => (AgentToolMode::Foreground, Some(via), Some(via), None),
-        AdmitOrigin::Api { approvals, run_id, .. } => (AgentToolMode::Background, None, Some(API_VIA), Some((approvals, run_id))),
+        AdmitOrigin::Capability { via, .. } => (AgentToolMode::Foreground, Some(via), Some(via), None),
+        AdmitOrigin::Api { approvals, run_id, .. } => (AgentToolMode::Background, None, Some(API_VIA), Some(Detached { approvals, run_id, api_cap: true })),
+        AdmitOrigin::CapabilityTask { via, run_id, .. } => {
+            (AgentToolMode::Background, Some(via), Some(via), Some(Detached { approvals: false, run_id, api_cap: false }))
+        }
     };
     let direct_tool = if let AdmitOrigin::Api { tool_call, .. } = origin { tool_call } else { None };
     let args = match parse_args(mode, arguments) {
@@ -917,7 +1065,7 @@ async fn admit_core(
     }
     // A direct tool call's one tool is decided now, BEFORE the cap and the quota, so a refused call spends nothing.
     let direct_listed = match (direct_tool, api) {
-        (Some(tool), Some((approvals, _))) => match tool_call_listing(deps, ctx, tool, approvals, &profile).await? {
+        (Some(tool), Some(d)) => match tool_call_listing(deps, ctx, tool, d.approvals, &profile).await? {
             Some(listed) => Some(listed),
             None => return Ok(Err(refusal(metrics::RefusalKind::Policy, TOOL_NOT_AVAILABLE, failure::FailureCode::NotPermitted).into())),
         },
@@ -926,20 +1074,10 @@ async fn admit_core(
     // The per-turn slot (and the quota below) is spent BEFORE the argument guards run, like `tool_invocation` in `admit_tool_call`
     // (D15): a guard that then refuses the call has still been charged, and the row it opened is closed by `abandon`. The slot and the
     // turn's end signal are taken in ONE locked step: a turn that has ended spends nothing.
-    // The API origin has no turn: no slot, no end signal. Its own per-principal cap of non-terminal runs comes BEFORE the quota (spec 8.2 steps 5, 6).
-    let end = if api.is_some() {
-        if agent_run::count_active_api_runs(&deps.pool, ctx.principal.0).await? >= i64::from(limits.api_max_per_principal) {
-            return Ok(Err(CoreRefusal::ApiCapped));
-        }
-        // The caps `create_task` enforces, read here (read-only) BEFORE the `agent_run` quota is charged, so a refusal that can be seen
-        // without writing spends no token. A concurrent start can still take the last slot after this read (the API's per-user start lock
-        // closes that between API starts); `create_task` then decides.
-        match kubeclaw_store::task::agent_headroom(&deps.pool, ctx.principal.0, i64::from(limits.max_background)).await? {
-            kubeclaw_store::task::Headroom::Ok => {}
-            kubeclaw_store::task::Headroom::PrincipalCap => {
-                return Ok(Err(CoreRefusal::ApiCapacity(format!("too many running background tasks (limit {})", kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL))));
-            }
-            kubeclaw_store::task::Headroom::GlobalCap => return Ok(Err(CoreRefusal::ApiCapacity(crate::task::agent::AGENT_CAPACITY_TEXT.to_string()))),
+    // The API origin has no turn: no slot, no end signal; its gate (per-principal cap, headroom) comes BEFORE the quota (spec 8.2 steps 5, 6).
+    let end = if let Some(d) = api {
+        if let Err(refused) = detached_gate(deps, ctx, limits, d.api_cap).await? {
+            return Ok(Err(refused));
         }
         None
     } else {
@@ -956,7 +1094,7 @@ async fn admit_core(
     // capability starts. The user rule is `user_present`, the same one the inner context uses (`inner_context`). The API origin decides it
     // itself (`approvals`: the owner decides on `/v1/approvals`, there is no turn).
     let approval_reachable = match api {
-        Some((approvals, _)) => approvals,
+        Some(d) => d.approvals,
         None => audit_via.is_none() && user_present(ctx),
     };
     let listed: Vec<VisibleTool> = match (given_visible, direct_listed) {
@@ -971,21 +1109,21 @@ async fn admit_core(
     // Model-started: neither this run (`via`, the capability path) nor the turn it belongs to (`ctx.started_via`) was started by a capability.
     // The two differ (a capability's run has `via` under an ordinary turn context; a capability-started turn's own calls have `ctx.started_via`), so both stay.
     let nest = matches!(origin, AdmitOrigin::Model { .. }) && nests(&profile.tools, ctx.started_via.is_none(), run_depth, limits.max_run_depth);
-    let effective = effective_tools(visible, deps.jobs.as_ref(), &profile, EffectiveRules { approval_reachable, nest });
-    let run_id = api.map_or_else(Uuid::new_v4, |(_, id)| id);
-    let deadline = (mode == AgentToolMode::Background).then(|| {
-        // A stored default is clamped into the documented range, never `unwrap_or(0)`: a malformed row cannot make a run that ends at once.
-        let default = u64::try_from(profile.default_deadline_seconds).unwrap_or(MIN_DEADLINE_SECONDS).clamp(MIN_DEADLINE_SECONDS, MAX_DEADLINE_SECONDS);
-        args.deadline_seconds.unwrap_or(default).min(limits.max_deadline_seconds)
-    });
+    let mut effective = effective_tools(visible, deps.jobs.as_ref(), &profile, EffectiveRules { approval_reachable, nest });
+    if let Some(ceiling) = origin.ceiling() {
+        effective = apply_ceiling(visible, effective, ceiling);
+    }
+    let run_id = api.map_or_else(Uuid::new_v4, |d| d.run_id);
+    let deadline = (mode == AgentToolMode::Background).then(|| background_deadline(args.deadline_seconds, profile.default_deadline_seconds, limits.max_deadline_seconds));
     let mut guard = None;
     let owner = deps.background.instance_id();
     if mode == AgentToolMode::Foreground {
+        let started_by = if capability_via.is_some() { StartedBy::Capability } else { StartedBy::Model };
         agent_run::insert(
             &deps.pool,
             &NewRun {
                 chain_depth: deps.live_turns.chain_depth(&ctx.turn_id.0),
-                started_by: if capability_via.is_some() { StartedBy::Capability } else { StartedBy::Model },
+                started_by,
                 started_via: capability_via.map(str::to_string),
                 approval_reachable,
                 run_depth,
@@ -1010,7 +1148,7 @@ async fn admit_core(
             }, owner, deps.background.agent_lease(), crate::turn::durable::fence_of(deps, &ctx.turn_id.0).as_ref()
         )
         .await?;
-        guard = Some(RunRowGuard::new(&deps.pool, run_id, owner, &profile.name, "foreground", 0));
+        guard = Some(RunRowGuard::new(&deps.pool, run_id, owner, &profile.name, "foreground", started_by.as_str(), 0));
     }
     Ok(Ok((AgentAdmission { owner, run_id, profile, effective, task: args.task, tool_use_id: tool_use_id.to_string(), deadline, guard, attachments, run_depth }, end, listed)))
 }
@@ -1153,7 +1291,7 @@ pub(crate) async fn settle_foreground(deps: &TurnDeps, adm: &mut AgentAdmission,
     };
     match adm.guard.as_mut() {
         Some(g) => g.settle(wrote, outcome.status.as_str(), millis, input, output),
-        None if wrote => run_metrics::record_run(&adm.profile.name, "foreground", outcome.status.as_str(), millis, input, output),
+        None if wrote => run_metrics::record_run(&adm.profile.name, "foreground", outcome.status.as_str(), StartedBy::Model.as_str(), millis, input, output),
         None => {}
     }
 }
@@ -1316,6 +1454,7 @@ pub(super) async fn dispatch_background(
             deadline_seconds,
             refuse,
             origin_tool: Some(START_AGENT_TOOL),
+            parent: None,
         },
         fence.as_ref(),
     )
@@ -1332,7 +1471,15 @@ pub(super) async fn dispatch_background(
                 _ => bg::AGENT_LIMIT_TEXT,
             }));
         }
-        Ok(CreateOutcome::CapacityReached) => return Ok(quota_refused(bg::AGENT_CAPACITY_TEXT)),
+        // `parent` is None for a model-started run, so a parent refusal cannot occur; fail closed as capacity.
+        Ok(
+            CreateOutcome::CapacityReached
+            | CreateOutcome::ParentNotRunning
+            | CreateOutcome::ParentDeadlineTooClose
+            | CreateOutcome::TooManyChildren
+            | CreateOutcome::TaskBudgetExceeded
+            | CreateOutcome::TaskLimit,
+        ) => return Ok(quota_refused(bg::AGENT_CAPACITY_TEXT)),
         // A fresh UUID cannot be Existing / InUse: an internal error, logged.
         Ok(CreateOutcome::Existing(_) | CreateOutcome::InUse) => {
             tracing::error!(run = %adm.run_id, "create_task reported a duplicate for a fresh agent run id");
@@ -1393,6 +1540,90 @@ pub(super) async fn dispatch_background(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn body_err(v: Value) -> String {
+        validate_run_body(&v).expect_err("must be refused")
+    }
+
+    #[test]
+    fn validate_run_body_matrix() {
+        let ok = validate_run_body(&json!({"profile": "p", "task": "t", "background": true, "deadline_seconds": 30})).unwrap();
+        assert_eq!(
+            ok,
+            RunBody { profile: "p".into(), task: "t".into(), attachments: vec![], background: true, deadline_seconds: Some(30) }
+        );
+        let fg = validate_run_body(&json!({"profile": "p", "task": "t"})).unwrap();
+        assert!(!fg.background && fg.deadline_seconds.is_none());
+        assert!(!validate_run_body(&json!({"profile": "p", "task": "t", "background": false})).unwrap().background);
+        // `background` must be a bool.
+        for bad in [json!("true"), json!(1), json!(null), json!([true])] {
+            let e = body_err(json!({"profile": "p", "task": "t", "background": bad}));
+            assert!(e.contains("background must be a boolean"), "{e}");
+        }
+        // `deadline_seconds`: 30..=86400, an integer, only with background true.
+        for secs in [30, 86400] {
+            let b = validate_run_body(&json!({"profile": "p", "task": "t", "background": true, "deadline_seconds": secs})).unwrap();
+            assert_eq!(b.deadline_seconds, Some(secs));
+        }
+        for bad in [json!(29), json!(86401), json!("60"), json!(60.5), json!(-1), json!(null)] {
+            let e = body_err(json!({"profile": "p", "task": "t", "background": true, "deadline_seconds": bad}));
+            assert!(e.contains("deadline_seconds must be an integer"), "{bad}: {e}");
+        }
+        for bg in [json!({}), json!({"background": false})] {
+            let mut v = json!({"profile": "p", "task": "t", "deadline_seconds": 60});
+            v.as_object_mut().unwrap().extend(bg.as_object().unwrap().clone());
+            assert!(body_err(v).contains("deadline_seconds needs background"));
+        }
+        // Unknown keys; non-object bodies.
+        assert!(body_err(json!({"profile": "p", "task": "t", "background": true, "x": 1})).contains("unexpected argument `x`"));
+        assert!(body_err(json!({"profile": "p", "task": "t", "approvals": true})).contains("unexpected argument"));
+        assert!(body_err(json!([1])).contains("object"));
+        // The task: 1 to 16000 characters (characters, not bytes); no NUL in a background task.
+        let long = |n: usize| "é".repeat(n);
+        assert!(validate_run_body(&json!({"profile": "p", "task": long(16000), "background": true})).is_ok());
+        assert!(body_err(json!({"profile": "p", "task": long(16001), "background": true})).contains("1 to 16000"));
+        assert!(body_err(json!({"profile": "p", "task": "", "background": true})).contains("1 to 16000"));
+        assert!(body_err(json!({"profile": "p", "task": "a\u{0}b", "background": true})).contains("NUL"));
+        assert!(body_err(json!({"profile": "p", "background": true})).contains("task must be a string"));
+        assert!(body_err(json!({"task": "t", "background": true})).contains("profile must be a string"));
+    }
+
+    fn cap_tool(cap: &str, name: &str) -> VisibleTool {
+        let mut t = agent_tool(name, String::new(), AgentToolMode::Foreground);
+        t.source = ToolSource::Capability {
+            capability: kubeclaw_store::capability::CapabilityRow {
+                upstream: None,
+                tools: None,
+                name: cap.into(),
+                endpoint: "http://x".into(),
+                hooks: vec![],
+                user_credentials: vec![],
+                uses: Default::default(),
+                identity_claims: None,
+                hook_config: Default::default(),
+                approval_tools: vec![],
+                parallel_tools: vec![],
+            },
+            raw_tool_name: name.into(),
+        };
+        t
+    }
+
+    #[test]
+    fn apply_ceiling_matrix() {
+        // `echo__a`, `echo__b` are capability tools; `echo__reg` is a non-capability tool whose name merely starts with `echo__`.
+        let visible = vec![cap_tool("echo", "echo__a"), cap_tool("echo", "echo__b"), agent_tool("echo__reg", String::new(), AgentToolMode::Foreground), cap_tool("other", "other__c")];
+        let effective: Vec<String> = ["echo__a", "echo__b", "echo__reg", "other__c"].map(String::from).to_vec();
+        let c = |items: &[&str]| apply_ceiling(&visible, effective.clone(), &items.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(c(&["echo__a"]), vec!["echo__a"], "exact name");
+        assert_eq!(c(&["*"]), effective, "star keeps all");
+        assert_eq!(c(&["echo__*"]), vec!["echo__a", "echo__b"], "prefix does not sweep the non-capability tool");
+        assert_eq!(c(&["echo__reg"]), vec!["echo__reg"], "exact name selects a non-capability tool");
+        assert_eq!(c(&["nothing"]), Vec::<String>::new(), "empty intersection");
+        assert_eq!(c(&[]), Vec::<String>::new(), "empty ceiling");
+        let narrowed = apply_ceiling(&visible, vec!["echo__a".to_string()], &["*".to_string()]);
+        assert_eq!(narrowed, vec!["echo__a"], "a ceiling never adds a name absent from effective");
+    }
 
     fn summary_named(name: Option<&str>) -> attachment_handle::AttachmentSummary {
         attachment_handle::AttachmentSummary {
@@ -1456,23 +1687,23 @@ mod tests {
     async fn the_run_guard_records_a_run_only_when_its_finish_wrote() {
         let pool = sqlx::PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
         let owner = Uuid::new_v4();
-        drop(RunRowGuard::new(&pool, Uuid::new_v4(), owner, "m1_dropped", "background", 0));
+        drop(RunRowGuard::new(&pool, Uuid::new_v4(), owner, "m1_dropped", "background", "model", 0));
         tokio::task::yield_now().await;
         assert_eq!(run_metrics::runs_total("m1_dropped", "background", "cancelled"), 0, "a drop whose close wrote nothing counts nothing");
 
-        let mut recorded = RunRowGuard::new(&pool, Uuid::new_v4(), owner, "m1_recorded", "foreground", 0);
+        let mut recorded = RunRowGuard::new(&pool, Uuid::new_v4(), owner, "m1_recorded", "foreground", "model", 0);
         recorded.settle(true, "completed", 5, 10, 20);
         drop(recorded);
         assert_eq!(run_metrics::runs_total("m1_recorded", "foreground", "completed"), 1);
         assert_eq!(run_metrics::runs_total("m1_recorded", "foreground", "cancelled"), 0);
 
-        let mut fenced = RunRowGuard::new(&pool, Uuid::new_v4(), owner, "m1_fenced", "foreground", 0);
+        let mut fenced = RunRowGuard::new(&pool, Uuid::new_v4(), owner, "m1_fenced", "foreground", "model", 0);
         fenced.settle(false, "completed", 1, 0, 0);
         drop(fenced);
         assert_eq!(run_metrics::runs_total("m1_fenced", "foreground", "completed"), 0, "a fenced finish counts nothing");
         assert_eq!(run_metrics::runs_total("m1_fenced", "foreground", "cancelled"), 0);
 
-        let mut twice = RunRowGuard::new(&pool, Uuid::new_v4(), owner, "m1_twice", "foreground", 0);
+        let mut twice = RunRowGuard::new(&pool, Uuid::new_v4(), owner, "m1_twice", "foreground", "model", 0);
         twice.record_end("failed", 1, 0, 0);
         twice.record_end("completed", 1, 0, 0);
         drop(twice);

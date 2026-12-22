@@ -1232,6 +1232,7 @@ async fn start_inner(
             deadline_seconds: eff,
             refuse,
             origin_tool: None,
+            parent: None,
         },
         fence.as_ref(),
         Some(deps.background.instance_id()),
@@ -1284,7 +1285,15 @@ async fn start_inner(
                 _ => JOB_LIMIT_TEXT,
             })
         }
-        Ok(CreateOutcome::CapacityReached) => tool_error(JOB_CAPACITY_TEXT),
+        // `parent` is always None here, so a parent refusal cannot occur; fail closed like the global cap.
+        Ok(
+            CreateOutcome::CapacityReached
+            | CreateOutcome::ParentNotRunning
+            | CreateOutcome::ParentDeadlineTooClose
+            | CreateOutcome::TooManyChildren
+            | CreateOutcome::TaskBudgetExceeded
+            | CreateOutcome::TaskLimit,
+        ) => tool_error(JOB_CAPACITY_TEXT),
         // A fresh UUID cannot be Existing / InUse: an internal error, logged.
         Ok(CreateOutcome::Existing(_) | CreateOutcome::InUse) => {
             tracing::error!(task = %task_id.0, "create_task reported a duplicate for a fresh job id");

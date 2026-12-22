@@ -413,3 +413,27 @@ crates/store/src/approval_* ha_cross
 crates/store/src/channel_outbound.rs ha_cross ha_adapters
 crates/store/src/turn_slot.rs ha_cross ha_adapters
 crates/store/src/access_grant.rs ha_cross
+# docs/specs/2026-12-22-v2-capability-background-runs.md: capability-started background agent runs (`POST /v1/agent-runs` with a Task-mode delegation, the
+# parent link and cascade of migration 0120, the SDK `gateway` feature the test drives).
+crates/store/migrations/0120_capability_background_runs.sql @full
+crates/coordinator/src/gateway/agent_runs.rs capability_background_runs
+crates/coordinator/src/gateway/agent_runs_bg.rs capability_background_runs
+crates/coordinator/src/gateway/* capability_background_runs
+crates/coordinator/src/turn/agent/capability_bg.rs capability_background_runs
+crates/coordinator/src/turn/agent/mod.rs capability_background_runs
+crates/coordinator/src/task/agent.rs capability_background_runs
+crates/coordinator/src/task/delivery.rs capability_background_runs
+crates/store/src/task.rs capability_background_runs
+crates/store/src/agent_run.rs capability_background_runs
+crates/store/src/registry.rs capability_background_runs
+crates/capability-sdk/src/gateway.rs capability_background_runs
+reference/capability-echo/* capability_background_runs
+# SR7-style breadth, as the agent_run_api block: the run engine, the policy ceiling, the admin/access paths, usage and the fake LLM the e2e rests on.
+crates/coordinator/src/turn/* capability_background_runs
+crates/coordinator/src/task/* capability_background_runs
+crates/policy/* capability_background_runs
+crates/coordinator/src/admin/* capability_background_runs
+crates/coordinator/src/usage.rs capability_background_runs
+crates/store/src/usage.rs capability_background_runs
+crates/store/src/conversation.rs capability_background_runs
+reference/fake-llm/* capability_background_runs

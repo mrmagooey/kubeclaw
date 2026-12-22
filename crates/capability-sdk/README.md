@@ -13,6 +13,7 @@ Use `rev = "<sha>"` until the v0.1.0 tag exists.
 |---------|------|
 | (none)  | `VerifyingKeyRing` (verification, JWKS), `IdentityClaims`, `GroupClaim`, `PrincipalClaims`, `bearer_token`, the typed `hooks` |
 | `fetch` | `KeyClient`: fetches the broker's `/keys` (10 s timeout, 1 MiB cap) and refreshes on an unknown key id (single-flight, at most once per 5 s) |
+| `gateway` | `TaskDelegation` (mints and refreshes the task delegation of a task, single-flight) and `AgentRuns` (start, wait for, list and cancel background agent runs under that task), with the typed `GatewayError`. Implies `fetch` |
 | `mint`  | `KeyRing`, a signing key ring. Authors do not need this: only the broker signs tokens in production; the capability conformance harness and tests use it |
 
 ```rust
@@ -48,5 +49,7 @@ unrecognised value deserialises to, and enums and structs are `#[non_exhaustive]
 coordinator sends.
 
 One tag versions every published artifact; see the channel adapter guide, section 17, for the versioning policy.
+
+Background runs: `cargo run -p kubeclaw-capability-sdk --example background_runs --features gateway` (`examples/background_runs.rs`) gets a delegation, starts a run, waits for it, reads the result and handles `TaskEnded`.
 
 Worked example: `cargo run -p kubeclaw-capability-sdk --example minimal_capability --features fetch` (`examples/minimal_capability.rs`) shows the fail-closed per-request verifier choice, an ordinary tool and a typed hook.

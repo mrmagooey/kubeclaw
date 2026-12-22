@@ -232,6 +232,10 @@ pub struct RunFilter {
     pub status: Option<RunStatus>,
     pub profile: Option<String>,
     pub conversation_id: Option<Uuid>,
+    /// Only runs a capability started: `started_via = 'capability:<name>'`.
+    pub capability: Option<String>,
+    /// Only runs whose task is a child of this task (`task.parent_task_id`).
+    pub parent_task: Option<Uuid>,
 }
 
 const COLUMNS: &str = "id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
@@ -911,6 +915,8 @@ pub async fn list_page(
            AND ($3::text IS NULL OR profile = $3) \
            AND ($4::uuid IS NULL OR conversation_id = $4) \
            AND ($5::timestamptz IS NULL OR (created_at, id) < ($5, $6)) \
+           AND ($8::text IS NULL OR started_via = 'capability:' || $8) \
+           AND ($9::uuid IS NULL OR task_id IN (SELECT id FROM task WHERE parent_task_id = $9)) \
          ORDER BY created_at DESC, id DESC LIMIT $7"
     ))
     .bind(filter.principal)
@@ -920,6 +926,8 @@ pub async fn list_page(
     .bind(after_ts)
     .bind(after_id)
     .bind(limit)
+    .bind(&filter.capability)
+    .bind(filter.parent_task)
     .fetch_all(pool)
     .await?)
 }
@@ -1153,6 +1161,128 @@ pub async fn api_deadlines_for(pool: &PgPool, principals: &[Uuid], ids: &[Uuid])
     .await?)
 }
 
+/// What a capability-started run id is for one principal and parent task ([`capability_run_state`]).
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // the spec's shape; a short-lived value
+pub enum ChildRunState {
+    /// Nothing has the id: a start may use it.
+    Free,
+    /// The principal's own run, a child of the asking parent task.
+    Existing(RunRow),
+    /// The id is taken (its task exists, or the run belongs to another parent or user) but it is not this caller's run: the id may not be reused.
+    Burned,
+}
+
+/// The state of run `id` for `principal` under `parent_task`: their `agent_run` whose task is a child of `parent_task` is `Existing`;
+/// else a task with `source = 'agent'` and `external_key = agent:<id>` means `Burned`; else `Free`.
+pub async fn capability_run_state(pool: &PgPool, id: Uuid, principal: Uuid, parent_task: Uuid) -> anyhow::Result<ChildRunState> {
+    let q = format!(
+        "SELECT {} FROM agent_run r JOIN task c ON c.id = r.task_id \
+         WHERE r.id = $1 AND r.principal = $2 AND c.parent_task_id = $3",
+        prefixed("r")
+    );
+    if let Some(row) = sqlx::query_as::<_, RunRow>(&q).bind(id).bind(principal).bind(parent_task).fetch_optional(pool).await? {
+        return Ok(ChildRunState::Existing(row));
+    }
+    let burned: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM task WHERE source = 'agent' AND external_key = $1)")
+        .bind(crate::task::external_key(&crate::task::agent_external_id(id)))
+        .fetch_one(pool)
+        .await?;
+    Ok(if burned { ChildRunState::Burned } else { ChildRunState::Free })
+}
+
+/// A capability-started run with what its view needs from the child task and the parent task.
+#[derive(Debug, Clone)]
+pub struct ChildRun {
+    pub run: ApiRun,
+    /// The parent task's id.
+    pub parent_id: Uuid,
+    /// The parent task's `external_id`.
+    pub parent_external_id: String,
+    /// True once retention nulled the child task's stored result.
+    pub result_pruned: bool,
+}
+
+const CHILD_RUN_SELECT: &str = "c.deadline_at AS child_deadline_at, p.id AS parent_id, p.external_id AS parent_external_id, \
+     c.result_pruned_at IS NOT NULL AS result_pruned";
+
+fn child_run_from(row: &sqlx::postgres::PgRow) -> anyhow::Result<ChildRun> {
+    Ok(ChildRun {
+        run: ApiRun { row: <RunRow as sqlx::FromRow<sqlx::postgres::PgRow>>::from_row(row)?, deadline_at: row.try_get("child_deadline_at")? },
+        parent_id: row.try_get("parent_id")?,
+        parent_external_id: row.try_get("parent_external_id")?,
+        result_pruned: row.try_get("result_pruned")?,
+    })
+}
+
+/// Run `id` when its task is a child of `parent_task` AND the run belongs to `principal`; else `None` (one query joining the run, its
+/// task and the parent task).
+pub async fn child_run_owned(pool: &PgPool, id: Uuid, parent_task: Uuid, principal: Uuid) -> anyhow::Result<Option<ChildRun>> {
+    let q = format!(
+        "SELECT {}, {CHILD_RUN_SELECT} FROM agent_run r JOIN task c ON c.id = r.task_id JOIN task p ON p.id = c.parent_task_id \
+         WHERE r.id = $1 AND p.id = $2 AND r.principal = $3",
+        prefixed("r")
+    );
+    let row = sqlx::query(&q).bind(id).bind(parent_task).bind(principal).fetch_optional(pool).await?;
+    row.as_ref().map(child_run_from).transpose()
+}
+
+/// The principal's runs under `parent_task`, newest first (`created_at DESC, id DESC`), keyset-paged by `after`, optionally by status.
+pub async fn list_child_runs(
+    pool: &PgPool,
+    parent_task: Uuid,
+    principal: Uuid,
+    status: Option<RunStatus>,
+    after: Option<(DateTime<Utc>, Uuid)>,
+    limit: i64,
+) -> anyhow::Result<Vec<ChildRun>> {
+    let (after_ts, after_id) = after.unzip();
+    let q = format!(
+        "SELECT {}, {CHILD_RUN_SELECT} FROM agent_run r JOIN task c ON c.id = r.task_id JOIN task p ON p.id = c.parent_task_id \
+         WHERE p.id = $1 AND r.principal = $2 AND ($3::text IS NULL OR r.status = $3) \
+           AND ($4::timestamptz IS NULL OR (r.created_at, r.id) < ($4, $5)) \
+         ORDER BY r.created_at DESC, r.id DESC LIMIT $6",
+        prefixed("r")
+    );
+    let rows = sqlx::query(&q)
+        .bind(parent_task)
+        .bind(principal)
+        .bind(status.map(RunStatus::as_str))
+        .bind(after_ts)
+        .bind(after_id)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+    rows.iter().map(child_run_from).collect()
+}
+
+/// One run's task deadline and, for a capability-started run, its parent task.
+#[derive(Debug, Clone)]
+pub struct RunTaskLink {
+    pub run_id: Uuid,
+    pub deadline_at: DateTime<Utc>,
+    /// `(parent task id, parent external_id)`; `None` for a run that is not a child.
+    pub parent: Option<(Uuid, String)>,
+}
+
+/// `(run id, child deadline, parent id, parent external_id)`.
+type LinkRow = (Uuid, DateTime<Utc>, Option<Uuid>, Option<String>);
+
+/// [`RunTaskLink`]s of runs `ids` on any channel (a run without a task has none).
+pub async fn task_links_of(pool: &PgPool, ids: &[Uuid]) -> anyhow::Result<Vec<RunTaskLink>> {
+    let rows: Vec<LinkRow> = sqlx::query_as(
+        "SELECT r.id, c.deadline_at, p.id, p.external_id FROM agent_run r JOIN task c ON c.id = r.task_id \
+         LEFT JOIN task p ON p.id = c.parent_task_id WHERE r.id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(run_id, deadline_at, pid, pext)| RunTaskLink { run_id, deadline_at, parent: pid.zip(pext) })
+        .collect())
+}
+
 /// The principal's API runs that are not finished (`pending`, `running`, `waiting`).
 pub async fn count_active_api_runs(pool: &PgPool, principal: Uuid) -> anyhow::Result<i64> {
     Ok(sqlx::query_scalar(
@@ -1164,12 +1294,27 @@ pub async fn count_active_api_runs(pool: &PgPool, principal: Uuid) -> anyhow::Re
     .await?)
 }
 
-/// The fixed namespace of the per-principal start lock of the external agent-run API.
-const API_START_LOCK_NAMESPACE: &str = "agent-run-api-start";
+/// Which start a lock serializes: the external agent-run API's or a capability's. One user's starts of different kinds do not wait on
+/// each other (different advisory keys, different in-process mutexes).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum StartLockKind {
+    Api,
+    Capability,
+}
 
-/// The advisory-lock key text of one principal's API starts (hashed by the server with `hashtextextended`, as every advisory key here).
-fn api_start_lock_key(principal: Uuid) -> String {
-    format!("{API_START_LOCK_NAMESPACE}:{principal}")
+impl StartLockKind {
+    /// The fixed advisory-lock namespace of the kind ("agent-run-api-start" is the pre-existing API key text).
+    fn namespace(self) -> &'static str {
+        match self {
+            StartLockKind::Api => "agent-run-api-start",
+            StartLockKind::Capability => "agent-run-start",
+        }
+    }
+}
+
+/// The advisory-lock key text of one principal's starts of `kind` (hashed by the server with `hashtextextended`, as every advisory key here).
+fn start_lock_key(kind: StartLockKind, principal: Uuid) -> String {
+    format!("{}:{principal}", kind.namespace())
 }
 
 /// A session advisory lock on one principal's API starts, held on a dedicated pooled connection (a transaction lock cannot span the
@@ -1190,7 +1335,7 @@ pub fn api_start_gate_permits(max_connections: u32) -> usize {
     usize::try_from((max_connections / 4).max(1)).unwrap_or(1)
 }
 
-type PrincipalMutexes = std::sync::Mutex<std::collections::HashMap<Uuid, std::sync::Weak<tokio::sync::Mutex<()>>>>;
+type PrincipalMutexes = std::sync::Mutex<std::collections::HashMap<(StartLockKind, Uuid), std::sync::Weak<tokio::sync::Mutex<()>>>>;
 
 /// The process-wide start gate: a semaphore of [`api_start_gate_permits`] permits plus one in-process async mutex per principal. The
 /// mutex is taken BEFORE the permit, so a waiter of a user who already has a start in flight holds nothing scarce and cannot starve other
@@ -1211,13 +1356,13 @@ impl ApiStartGate {
         self.principals.lock().map(|m| m.len()).unwrap_or(0)
     }
 
-    fn mutex_of(&self, principal: Uuid) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    fn mutex_of(&self, key: (StartLockKind, Uuid)) -> std::sync::Arc<tokio::sync::Mutex<()>> {
         let mut map = self.principals.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(live) = map.get(&principal).and_then(std::sync::Weak::upgrade) {
+        if let Some(live) = map.get(&key).and_then(std::sync::Weak::upgrade) {
             return live;
         }
         let fresh = std::sync::Arc::new(tokio::sync::Mutex::new(()));
-        map.insert(principal, std::sync::Arc::downgrade(&fresh));
+        map.insert(key, std::sync::Arc::downgrade(&fresh));
         fresh
     }
 }
@@ -1226,7 +1371,7 @@ impl ApiStartGate {
 /// map entry when no other holder or waiter is left.
 struct PrincipalTurn {
     gate: ApiStartGate,
-    principal: Uuid,
+    key: (StartLockKind, Uuid),
     mutex: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
@@ -1236,13 +1381,13 @@ impl Drop for PrincipalTurn {
         drop(self.guard.take());
         drop(self.mutex.take());
         let mut map = self.gate.principals.lock().unwrap_or_else(|e| e.into_inner());
-        if map.get(&self.principal).is_some_and(|w| w.strong_count() == 0) {
-            map.remove(&self.principal);
+        if map.get(&self.key).is_some_and(|w| w.strong_count() == 0) {
+            map.remove(&self.key);
         }
     }
 }
 
-/// Why [`lock_api_start`] gave up.
+/// Why [`lock_start`] gave up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartLockTimeout {
     /// Another start of the SAME principal still held its turn or its advisory lock when the budget ran out (409 `request_in_progress`).
@@ -1262,9 +1407,20 @@ pub async fn lock_api_start(
     principal: Uuid,
     wait: Duration,
 ) -> anyhow::Result<Result<ApiStartLock, StartLockTimeout>> {
-    let key = api_start_lock_key(principal);
+    lock_start(pool, gate, StartLockKind::Api, principal, wait).await
+}
+
+/// [`lock_api_start`] for a start of `kind`: the in-process mutex and the advisory key are per (kind, principal); the permit gate is shared.
+pub async fn lock_start(
+    pool: &PgPool,
+    gate: &ApiStartGate,
+    kind: StartLockKind,
+    principal: Uuid,
+    wait: Duration,
+) -> anyhow::Result<Result<ApiStartLock, StartLockTimeout>> {
+    let key = start_lock_key(kind, principal);
     let deadline = tokio::time::Instant::now() + wait;
-    let mut turn = PrincipalTurn { gate: gate.clone(), principal, mutex: Some(gate.mutex_of(principal)), guard: None };
+    let mut turn = PrincipalTurn { gate: gate.clone(), key: (kind, principal), mutex: Some(gate.mutex_of((kind, principal))), guard: None };
     let waiting_on = turn.mutex.clone().unwrap_or_default();
     let Ok(guard) = tokio::time::timeout_at(deadline, waiting_on.lock_owned()).await else {
         return Ok(Err(StartLockTimeout::SamePrincipal));

@@ -383,6 +383,7 @@ async fn fill_running_tasks(w: &W, n: usize) {
                 deadline_seconds: 3600,
                 refuse: None,
                 origin_tool: None,
+                parent: None,
             },
         )
         .await
@@ -1136,6 +1137,7 @@ async fn dead_start(w: &W, key: &str) -> (Uuid, Uuid) {
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: Some("kubeclaw/start_agent"),
+            parent: None,
         },
     )
     .await
@@ -2053,4 +2055,20 @@ async fn a_user_with_queued_starts_does_not_delay_another_user_when_there_are_tw
             .unwrap();
         assert!(matches!(o, ApiStartOutcome::Started(_)), "{o:?}");
     }
+}
+
+#[tokio::test]
+async fn a_start_writes_no_deny_row_for_the_agent_tools_it_never_uses() {
+    // The API owner holds no `kubeclaw/run_agent` or `kubeclaw/start_agent` grant: the start's tool listing must not ask for either.
+    let w = world(vec![]).await;
+    run_of(start(&w, None, "scan").await);
+    assert_eq!(
+        count(
+            &w.pool,
+            "SELECT count(*) FROM authz_audit WHERE verdict = 'deny'"
+        )
+        .await,
+        0,
+        "no deny row of any kind for a successful API start"
+    );
 }

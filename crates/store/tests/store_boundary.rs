@@ -35,6 +35,7 @@ async fn running_task(pool: &PgPool, principal: Uuid, conv: ConversationId) -> T
         deadline_seconds: 3600,
         refuse: None,
         origin_tool: None,
+        parent: None,
     };
     match task::create_task(pool, &nt).await.unwrap() {
         CreateOutcome::Created(row) => row.id,

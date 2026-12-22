@@ -12,7 +12,7 @@ use crate::turn::agent::{effective_tools, nests, EffectiveRules, finish_preview,
 use crate::turn::tools::visible_tool_list_with_agent_models;
 use crate::turn::{TurnContext, TurnDeps, TurnKind};
 use futures::FutureExt;
-use kubeclaw_store::agent_run::{self, RunCounts, RunRow, RunStatus};
+use kubeclaw_store::agent_run::{self, RunCounts, RunRow, RunStatus, StartedBy};
 use kubeclaw_store::conversation::ConversationId;
 use kubeclaw_store::task::{self, CompleteOutcome, TaskId, TaskStatus};
 use kubeclaw_store::PrincipalId;
@@ -73,7 +73,7 @@ pub fn agent_started(task_id: &str, profile: &str, task: &str) -> String {
 /// the run's own depth is the row's.
 pub(crate) fn background_context(row: &RunRow, nest: bool) -> TurnContext {
     TurnContext {
-        started_via: None,
+        started_via: row.started_via.as_deref().map(Arc::from),
         kind: TurnKind::AgentRun { run: row.id, user_present: false, depth: row.run_depth, nest },
         native_identity: None,
         native_message_id: None,
@@ -84,6 +84,11 @@ pub(crate) fn background_context(row: &RunRow, nest: bool) -> TurnContext {
         conversation_ref: row.conversation_ref.clone(),
         turn_id: crate::TurnId(Uuid::new_v4().to_string()),
     }
+}
+
+/// The `started_by` metric label of a stored `agent_run.started_by` (the column's CHECK keeps it to a known value).
+fn started_by_label(started_by: &str) -> &'static str {
+    StartedBy::ALL.iter().map(|s| s.as_str()).find(|s| *s == started_by).unwrap_or(StartedBy::Model.as_str())
 }
 
 fn mode_label(mode: &str) -> &'static str {
@@ -120,7 +125,7 @@ pub async fn start_pending(deps: &Arc<TurnDeps>) -> anyhow::Result<usize> {
     let (ended, cancelled_requests) = agent_run::finish_pending_of_ended_tasks_detailed(&deps.pool).await?;
     for row in ended {
         let status = RunStatus::parse(&row.status).unwrap_or(RunStatus::Cancelled);
-        run_metrics::record_run(&row.profile, mode_label(&row.mode), status.as_str(), 0, 0, 0);
+        run_metrics::record_run(&row.profile, mode_label(&row.mode), status.as_str(), started_by_label(&row.started_by), 0, 0, 0);
     }
     for id in cancelled_requests {
         crate::turn::approval_row::announce_parked_resolution(&deps.pool, &deps.turn_control, id, "cancelled").await;
@@ -176,7 +181,7 @@ async fn recover_dead_runs(deps: &Arc<TurnDeps>) -> anyhow::Result<()> {
         tracing::warn!(run = %row.id, mode = %row.mode, resume_count = row.resume_count, "a subagent run whose owner stopped was re-queued");
     }
     for row in &recovered {
-        run_metrics::record_run(&row.profile, mode_label(&row.mode), "failed", 0, row.input_tokens, row.output_tokens);
+        run_metrics::record_run(&row.profile, mode_label(&row.mode), "failed", started_by_label(&row.started_by), 0, row.input_tokens, row.output_tokens);
         tracing::warn!(run = %row.id, mode = %row.mode, "a subagent run whose owner stopped was recovered (failed)");
     }
     // A timeout or database error usually means the database is unwell, so the rest of this pass would only repeat it up to
@@ -249,7 +254,7 @@ fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow, claimed_at: tokio::time::Instant
     let deps = deps.clone();
     tokio::spawn(async move {
         let (run_id, profile) = (row.id, row.profile.clone());
-        let mut guard = RunRowGuard::new(&deps.pool, run_id, owner, &profile, "background", row.execution);
+        let mut guard = RunRowGuard::new(&deps.pool, run_id, owner, &profile, "background", started_by_label(&row.started_by), row.execution);
         let ran = AssertUnwindSafe(execute(&deps, row, owner, task_id, &mut guard, stop)).catch_unwind().await;
         if let Err(panic) = ran {
             tracing::error!(task = %task_id.0, run = %run_id, panic = %crate::panic_message(&*panic), "PANIC in a background subagent run -- recovered; the run ends failed");
@@ -1021,6 +1026,15 @@ mod tests {
 
     fn base_block() -> Value {
         json!({"content": [{"type": "text", "text": "REPORT"}, {"type": "resource_link", "uri": "https://x.test/a"}], "isError": false})
+    }
+
+    #[test]
+    fn background_context_carries_started_via() {
+        let mut row = row_with_depth(0);
+        row.started_via = Some("capability:echo".into());
+        assert_eq!(background_context(&row, false).started_via.as_deref(), Some("capability:echo"));
+        row.started_via = None;
+        assert_eq!(background_context(&row, false).started_via, None);
     }
 
     #[test]

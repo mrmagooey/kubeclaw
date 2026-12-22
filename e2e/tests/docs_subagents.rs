@@ -81,7 +81,7 @@ fn install_pins_the_env_vars_grants_and_checklist() {
             "`admin:agent_runs`",
             "--kind agent_run",
             "`coordinator_restarted`",
-            "`kubeclaw_agent_runs_total{profile,mode,status}`",
+            "`kubeclaw_agent_runs_total{profile,mode,status,started_by}`",
             "`kubeclaw_agent_run_seconds`",
             "`kubeclaw_agent_tokens_total{direction}`",
             "`max_iterations` 10 (1 to 25)",
@@ -297,9 +297,86 @@ fn gateway_started_runs_are_documented() {
             "313. **Two capabilities can fill the 8-permit pool.**",
             "314. **Every admission refusal gives the budget unit back; only a quota refusal keeps the slot.**",
             "315. **No parent guard over the result preview.**",
-            "no background runs started from the gateway",
+            "background runs started from the gateway by a capability with a task delegation",
             "risk 114 stands",
         ],
     );
     assert!(!state.contains("no runs started from the gateway (so risk 114"), "risk 300 was rewritten");
+}
+
+#[test]
+fn capability_background_runs_are_documented() {
+    assert_mentions(
+        AUTHOR,
+        &read_norm(AUTHOR),
+        &[
+            "## 5q. Starting subagent runs (`POST /v1/agent-runs`)",
+            "`background: true`",
+            "`task_ended`",
+            "`too_many_runs`",
+            "`task_deadline_too_close`",
+            "`idempotency_key_used`",
+            "`concurrency_cap`",
+            "`start_busy`",
+            "`database_busy`",
+            "`request_in_progress`",
+            "`task_budget_exceeded`",
+            "read every child result BEFORE completing the parent",
+            "{\"profile\": \"general\", \"tools\": [",
+            "`uses.agents.profile`",
+            "`uses.agents.tools`",
+            "`parent_ended`",
+            "`started_by`",
+            "## Porting an agent framework",
+            "Keep state per task, keyed by the task's external id",
+            "Never reuse one user's delegation or results for another",
+            "Derive idempotency keys from the task's external id and the step",
+            "Refresh the delegation with `TaskDelegation` and treat `TaskEnded` as final",
+            "Cancel your children when you abort",
+            "Honour `Retry-After`",
+            "Use `wait`, not a hot poll",
+            "crates/capability-sdk/examples/background_runs.rs",
+        ],
+    );
+    assert_mentions(
+        INSTALL,
+        &read_norm(INSTALL),
+        &[
+            "`KUBECLAW_AGENT_MAX_PER_TASK`",
+            "`0120_capability_background_runs.sql`",
+            "roll every replica before using the object form",
+            "`kubeclaw_agent_runs_total{profile,mode,status,started_by}`",
+            "full stop",
+        ],
+    );
+    assert_mentions(ADMIN, &read_norm(ADMIN), &["`parent_task`", "`uses.agents` object form", "`system:principal_erased`"]);
+    assert_mentions(
+        "CHANGELOG.md",
+        &read_norm("CHANGELOG.md"),
+        &[
+            "`KUBECLAW_AGENT_MAX_PER_TASK`",
+            "`0120_capability_background_runs.sql`",
+            "`started_by` label",
+            "no longer writes spurious `start_agent` deny rows",
+        ],
+    );
+    let state = read_norm("docs/PROJECT-STATE.md");
+    assert_mentions(
+        "PROJECT-STATE.md",
+        &state,
+        &[
+            "513. **The cascade is a trigger on every `task` status update (a).**",
+            "514. **A running child survives manifest and ceiling changes (b).**",
+            "515. **A child's result is readable only while the parent lives (c).**",
+            "516. **Reach: a capability-started run uses the profile's whole tool set (d).**",
+            "517. **A refused start after the quota check keeps the quota token spent (e).**",
+            "518. **A start can fail `database_busy` on a deadlock (f).**",
+            "519. **The engine's own state decides cross-user safety (g).**",
+        ],
+    );
+    assert_mentions(
+        "scenario-gaps.md",
+        &read_norm("docs/scenario-gaps.md"),
+        &["background runs started by a capability with a task delegation", "Porting an agent framework"],
+    );
 }

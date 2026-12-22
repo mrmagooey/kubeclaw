@@ -196,7 +196,10 @@ pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) -> crate::s
                 // holding the session.
                 if !matches!(
                     outcome,
-                    delivery::DeliveryOutcome::Deferred | delivery::DeliveryOutcome::ApiRun | delivery::DeliveryOutcome::NotHere
+                    delivery::DeliveryOutcome::Deferred
+                        | delivery::DeliveryOutcome::ApiRun
+                        | delivery::DeliveryOutcome::Caller
+                        | delivery::DeliveryOutcome::NotHere
                 ) {
                     tracing::info!(task = %id.0, outcome = ?outcome, "task delivery");
                 }

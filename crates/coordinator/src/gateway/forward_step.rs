@@ -315,6 +315,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn route_of_ignores_run_subpaths() {
+        for p in [
+            "/v1/agent-runs/abc",
+            "/v1/agent-runs/abc/cancel",
+            "/v1/agent-runs/",
+        ] {
+            assert_eq!(route_of(p), None, "{p}");
+        }
+    }
+
+    #[test]
     fn route_of_names_exactly_the_six_turn_routes() {
         assert_eq!(route_of("/v1/messages"), Some(RouteKind::Messages));
         assert_eq!(route_of("/v1/embeddings"), Some(RouteKind::Embeddings));

@@ -57,6 +57,8 @@ struct Opts {
     body_read_timeout: Option<Duration>,
     /// `(total, per capability)` agent-run permits instead of the production 8 and 4.
     permits: Option<(usize, usize)>,
+    /// Tools capability `echo` lists (granted to the user and the channel as `capability:echo` when non-empty).
+    tools: Vec<kubeclaw_coordinator::McpTool>,
 }
 
 impl Default for Opts {
@@ -74,6 +76,7 @@ impl Default for Opts {
             hold_tool: false,
             body_read_timeout: None,
             permits: None,
+            tools: vec![],
         }
     }
 }
@@ -84,6 +87,7 @@ struct W {
     ring: KeyRing,
     live: Arc<LiveTurns>,
     jobs: Option<Arc<FakeJobRunner>>,
+    llm: Arc<FakeLlm>,
     principal: PrincipalId,
     ctx: TurnContext,
     _turn: LiveTurnGuard,
@@ -103,6 +107,9 @@ async fn world(o: Opts) -> W {
         grant_role(&pool, "channel_instance", CHAN, "invoke", r).await;
     }
     seed_capability_with_uses(&pool, "echo", "http://echo.test/mcp", o.uses.clone()).await;
+    if !o.tools.is_empty() {
+        grant_both(&pool, &principal, CHAN, "capability:echo").await;
+    }
     if o.hold_tool {
         insert_tool(&pool, "http_get").await;
         grant_both(&pool, &principal, CHAN, "tool:http_get").await;
@@ -151,6 +158,7 @@ async fn world(o: Opts) -> W {
     if let Some((total, per)) = o.permits {
         state = state.with_agent_run_permits(total, per);
     }
+    let llm = Arc::new(FakeLlm::scripted(o.llm));
     let (launcher, held) = match o.launcher {
         None if o.unwired => (None, None),
         Some(l) => {
@@ -160,8 +168,8 @@ async fn world(o: Opts) -> W {
         None => {
             let mut deps = rich_deps(
                 pool.clone(),
-                Arc::new(FakeLlm::scripted(o.llm)),
-                Arc::new(FakeCapability::new(vec![], HashMap::<String, CallResult>::new())),
+                llm.clone(),
+                Arc::new(FakeCapability::new(o.tools, HashMap::<String, CallResult>::new())),
                 Arc::new(RecordingSink::default()),
             );
             deps.live_turns = live.clone();
@@ -177,7 +185,7 @@ async fn world(o: Opts) -> W {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let ctx = turn_ctx(&pool, principal, CHAN, CONV).await;
     let turn = live.register(&ctx.turn_id.0, ctx.principal, 0, 4).unwrap();
-    W { addr, pool, ring, live, jobs: o.hold_tool.then_some(jobs), principal, ctx, _turn: turn, _launcher: launcher, _held: held, _g: g }
+    W { addr, pool, ring, live, jobs: o.hold_tool.then_some(jobs), llm, principal, ctx, _turn: turn, _launcher: launcher, _held: held, _g: g }
 }
 
 impl W {
@@ -277,6 +285,35 @@ async fn happy_path_returns_the_result_block() {
     // The authorizations are audited with the starter.
     let rows = w.audit("tool:kubeclaw/run_agent").await;
     assert!(rows.iter().any(|r| r.0 == "allow" && r.2.as_deref() == Some(VIA)), "{rows:?}");
+}
+
+/// The tool names the run's model was offered on its (one) request.
+fn offered(w: &W) -> Vec<String> {
+    let reqs = w.llm.requests();
+    let mut names: Vec<String> = reqs.last().expect("a model request").tools.iter().map(|t| t.name.clone()).collect();
+    names.sort();
+    names
+}
+
+fn echo_tools() -> Vec<kubeclaw_coordinator::McpTool> {
+    vec![common::tool("only"), common::tool("other")]
+}
+
+#[tokio::test]
+async fn foreground_run_of_a_scoped_entry_is_narrowed() {
+    let uses = json!({"agents": [{"profile": "general", "tools": ["echo__only"]}]});
+    let w = world(Opts { llm: vec![text_turn("REPORT")], uses, tools: echo_tools(), ..Opts::default() }).await;
+    let (status, v) = w.go().await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(offered(&w), vec!["echo__only"], "the run's model sees only the ceiling's tool");
+}
+
+#[tokio::test]
+async fn string_entry_does_not_narrow() {
+    let w = world(Opts { llm: vec![text_turn("REPORT")], tools: echo_tools(), ..Opts::default() }).await;
+    let (status, v) = w.go().await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(offered(&w), vec!["echo__only", "echo__other"]);
 }
 
 #[tokio::test]
@@ -593,8 +630,11 @@ async fn unauthenticated_requests_are_refused_before_anything() {
     assert_eq!((status, code(&v).as_str()), (401, "invalid_token"), "{v}");
     let resp = reqwest::Client::new().post(format!("http://{}/v1/agent-runs", w.addr)).body("{}").send().await.unwrap();
     assert_eq!(resp.status().as_u16(), 401);
+    // GET is the capability run list (capability-started background runs): authenticated like the others.
     let resp = reqwest::Client::new().get(format!("http://{}/v1/agent-runs", w.addr)).send().await.unwrap();
-    assert_eq!(resp.status().as_u16(), 405, "only POST");
+    assert_eq!(resp.status().as_u16(), 401);
+    let resp = reqwest::Client::new().delete(format!("http://{}/v1/agent-runs", w.addr)).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 405, "only POST and GET");
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit").fetch_one(&w.pool).await.unwrap();
     assert_eq!(n, 0, "no verified principal, no audit row");
 }

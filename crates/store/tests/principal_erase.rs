@@ -42,6 +42,7 @@ async fn populate(pool: &PgPool, u: Uuid, conv: Uuid, tag: &str, identity_subjec
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: None,
+            parent: None,
         };
         assert!(matches!(
             task::create_task(pool, &nt).await.unwrap(),

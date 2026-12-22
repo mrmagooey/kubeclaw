@@ -44,6 +44,7 @@ async fn job_in(pool: &PgPool, principal: PrincipalId, conv: ConversationId, con
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: None,
+            parent: None,
         },
     )
     .await

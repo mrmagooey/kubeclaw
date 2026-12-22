@@ -212,6 +212,7 @@ async fn job(pool: &PgPool, p: PrincipalId, r: &str) -> Uuid {
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: None,
+            parent: None,
         },
     )
     .await

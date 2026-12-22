@@ -475,6 +475,7 @@ async fn running_job(pool: &PgPool, conv: ConversationId) -> uuid::Uuid {
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: None,
+            parent: None,
         },
     )
     .await

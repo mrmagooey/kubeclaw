@@ -67,3 +67,6 @@ hex = "0.4"
 
 [dev-dependencies]
 serde_yaml = "0.9"
+# capability_background_runs.rs only: the test process plays a capability's engine worker with the SDK's gateway client
+# (`TaskDelegation`, `AgentRuns`), on a tokio current-thread runtime per worker thread (tokio `rt`, `net`, `time` above).
+kubeclaw-capability-sdk = { path = "../crates/capability-sdk", features = ["gateway"] }

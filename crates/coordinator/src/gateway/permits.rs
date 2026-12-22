@@ -244,6 +244,54 @@ impl ViaCounter {
     }
 }
 
+/// Long-polls of `GET /v1/agent-runs/:id?wait=` open in the gateway, in total.
+pub const MAX_RUN_WAITERS: usize = 32;
+/// Long-polls open for one capability (`via`).
+pub const MAX_RUN_WAITERS_PER_CAPABILITY: usize = 8;
+
+/// The waiter permits of the background-run read route: a total and a per-capability count, try-acquire only. A waiter holds one for
+/// its whole wait, apart from (and after) its route-pool permit, so a wait never occupies the `Other` pool.
+pub(crate) struct AgentRunWaiters {
+    total: Arc<Semaphore>,
+    size: usize,
+    per_capability: ViaCounter,
+}
+
+/// One open long-poll; both counts are released on drop.
+pub(crate) struct WaiterPermit {
+    _total: OwnedSemaphorePermit,
+    _capability: CapabilityPermit,
+}
+
+impl AgentRunWaiters {
+    pub(crate) fn new(total: usize, per_capability: usize) -> Self {
+        AgentRunWaiters {
+            total: Arc::new(Semaphore::new(total)),
+            size: total,
+            per_capability: ViaCounter::new(per_capability),
+        }
+    }
+
+    /// A permit for one more long-poll of `via`, or [`Reason::ConcurrencyCap`].
+    pub(crate) fn take(&self, via: &str) -> Result<WaiterPermit, Reason> {
+        let total = self
+            .total
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Reason::ConcurrencyCap)?;
+        let capability = self.per_capability.take(via)?;
+        Ok(WaiterPermit {
+            _total: total,
+            _capability: capability,
+        })
+    }
+
+    /// Long-polls open now.
+    pub(crate) fn open(&self) -> usize {
+        self.size.saturating_sub(self.total.available_permits())
+    }
+}
+
 struct PoolState {
     sem: Arc<Semaphore>,
     per_via: ViaCounter,

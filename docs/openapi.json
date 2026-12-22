@@ -3066,7 +3066,30 @@
             "properties": {
               "agents": {
                 "items": {
-                  "type": "string"
+                  "oneOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "profile": {
+                          "type": "string"
+                        },
+                        "tools": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "profile",
+                        "tools"
+                      ],
+                      "type": "object"
+                    }
+                  ]
                 },
                 "type": "array"
               },
@@ -3444,9 +3467,39 @@
             "properties": {
               "agents": {
                 "items": {
-                  "maxLength": 61,
-                  "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$",
-                  "type": "string"
+                  "oneOf": [
+                    {
+                      "maxLength": 61,
+                      "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$",
+                      "type": "string"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "profile": {
+                          "maxLength": 61,
+                          "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$",
+                          "type": "string"
+                        },
+                        "tools": {
+                          "items": {
+                            "maxLength": 128,
+                            "pattern": "^(\\*|kubeclaw/run_agent|[A-Za-z0-9_-]{1,125}__\\*|[A-Za-z0-9_-]{1,128})$",
+                            "type": "string"
+                          },
+                          "maxItems": 64,
+                          "minItems": 1,
+                          "type": "array",
+                          "uniqueItems": true
+                        }
+                      },
+                      "required": [
+                        "profile",
+                        "tools"
+                      ],
+                      "type": "object"
+                    }
+                  ]
                 },
                 "maxItems": 20,
                 "type": "array",
@@ -3739,7 +3792,30 @@
             "properties": {
               "agents": {
                 "items": {
-                  "type": "string"
+                  "oneOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "profile": {
+                          "type": "string"
+                        },
+                        "tools": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "profile",
+                        "tools"
+                      ],
+                      "type": "object"
+                    }
+                  ]
                 },
                 "type": "array"
               },
@@ -6633,6 +6709,16 @@
               }
             ]
           },
+          "parent_task": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ParentTask"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "parent_tool_use_id": {
             "type": "string"
           },
@@ -6748,6 +6834,7 @@
           "model",
           "started_by",
           "started_via",
+          "parent_task",
           "result_preview",
           "task",
           "attachments",
@@ -6861,6 +6948,16 @@
           "output_tokens": {
             "type": "integer"
           },
+          "parent_task": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ParentTask"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "parent_tool_use_id": {
             "type": "string"
           },
@@ -6955,6 +7052,7 @@
           "model",
           "started_by",
           "started_via",
+          "parent_task",
           "result_preview"
         ],
         "type": "object"
@@ -7098,6 +7196,16 @@
               }
             ]
           },
+          "parent_task": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ParentTask"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "parent_tool_use_id": {
             "type": "string"
           },
@@ -7217,6 +7325,7 @@
           "model",
           "started_by",
           "started_via",
+          "parent_task",
           "tool",
           "profile_snapshot",
           "effective_tools",
@@ -7328,6 +7437,16 @@
           "output_tokens": {
             "type": "integer"
           },
+          "parent_task": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ParentTask"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "parent_tool_use_id": {
             "type": "string"
           },
@@ -7429,7 +7548,25 @@
           "model",
           "started_by",
           "started_via",
+          "parent_task",
           "tool"
+        ],
+        "type": "object"
+      },
+      "ParentTask": {
+        "additionalProperties": false,
+        "properties": {
+          "external_id": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "external_id"
         ],
         "type": "object"
       },
@@ -8896,6 +9033,16 @@
           "origin_turn_id": {
             "type": "string"
           },
+          "parent_task": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ParentTask"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "result_filtered": {
             "enum": [
               "none",
@@ -8975,7 +9122,8 @@
           "result_preview",
           "result_filtered",
           "result_pruned_at",
-          "nested_calls"
+          "nested_calls",
+          "parent_task"
         ],
         "type": "object"
       },
@@ -9076,6 +9224,16 @@
           "origin_turn_id": {
             "type": "string"
           },
+          "parent_task": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ParentTask"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "result_content": {},
           "result_filtered": {
             "enum": [
@@ -9157,6 +9315,7 @@
           "result_filtered",
           "result_pruned_at",
           "nested_calls",
+          "parent_task",
           "result_content"
         ],
         "type": "object"
@@ -9255,6 +9414,16 @@
           "origin_turn_id": {
             "type": "string"
           },
+          "parent_task": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ParentTask"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "result_filtered": {
             "enum": [
               "none",
@@ -9322,7 +9491,8 @@
           "result_is_error",
           "result_filtered",
           "result_pruned_at",
-          "nested_calls"
+          "nested_calls",
+          "parent_task"
         ],
         "type": "object"
       },
@@ -12712,6 +12882,25 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Only runs this capability started (`started_via` is `capability:<name>`).",
+            "in": "query",
+            "name": "capability",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only runs whose task is a child of this task.",
+            "in": "query",
+            "name": "parent_task",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -12763,7 +12952,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_conversation`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_profile`, `invalid_query`, `invalid_status`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_capability`, `invalid_conversation`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_profile`, `invalid_query`, `invalid_status`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -27694,6 +27883,16 @@
               ],
               "type": "string"
             }
+          },
+          {
+            "description": "Only tasks that are children of this task.",
+            "in": "query",
+            "name": "parent_task",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -27745,7 +27944,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `invalid_status`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `invalid_status`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {

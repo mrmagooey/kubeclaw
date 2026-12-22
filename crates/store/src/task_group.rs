@@ -73,13 +73,14 @@ pub async fn join_group(
     .await?;
     // Lock the candidate rows in id order first: two overlapping joins naming the same ids in different orders would otherwise
     // take the UPDATE's row locks in argument order and deadlock (40P01).
-    sqlx::query("SELECT id FROM task WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+    sqlx::query("SELECT id FROM task WHERE id = ANY($1) AND parent_task_id IS NULL ORDER BY id FOR UPDATE")
         .bind(&uuids)
         .fetch_all(&mut *tx)
         .await?;
     let joined = sqlx::query(
         "UPDATE task SET group_id = $1 \
          WHERE id = ANY($2) AND principal = $3 AND conversation_id = $4 AND group_id IS NULL \
+           AND parent_task_id IS NULL \
            AND delivery_status IN ('none', 'pending') \
            AND (next_attempt_at IS NULL OR next_attempt_at <= now())",
     )
@@ -110,7 +111,7 @@ async fn classify(
     let uuids: Vec<uuid::Uuid> = ids.iter().map(|i| i.0).collect();
     let rows: Vec<(uuid::Uuid, Option<uuid::Uuid>, String, bool)> = sqlx::query_as(
         "SELECT id, group_id, delivery_status, COALESCE(next_attempt_at > now(), false) \
-         FROM task WHERE principal = $1 AND conversation_id = $2 AND id = ANY($3)",
+         FROM task WHERE principal = $1 AND conversation_id = $2 AND id = ANY($3) AND parent_task_id IS NULL",
     )
     .bind(principal.0)
     .bind(conversation.0)

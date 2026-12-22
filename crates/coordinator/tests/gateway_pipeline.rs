@@ -6485,6 +6485,7 @@ async fn new_task(gw: &Gw, user: Uuid, ext: &str) -> kubeclaw_store::task::TaskI
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: None,
+            parent: None,
         },
     )
     .await

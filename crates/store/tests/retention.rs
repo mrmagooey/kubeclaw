@@ -152,6 +152,7 @@ async fn running_task(w: &World, ext: &str) -> Uuid {
         deadline_seconds: 3600,
         refuse: None,
         origin_tool: None,
+        parent: None,
     };
     match task::create_task(&w.pool, &nt).await.unwrap() {
         CreateOutcome::Created(r) => r.id.0,

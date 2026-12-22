@@ -268,13 +268,15 @@ pub(crate) fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, Adm
         return Err(bad());
     }
     let key = first.to_str().map_err(|_| bad())?;
-    if key.is_empty()
-        || key.len() > MAX_KEY_CHARS
-        || !key.bytes().all(|b| (0x21..=0x7e).contains(&b))
-    {
+    if !key_is_valid(key) {
         return Err(bad());
     }
     Ok(Some(key.to_string()))
+}
+
+/// An `Idempotency-Key` value: 1 to 128 visible ASCII characters (`!` to `~`). Shared with the gateway's background start.
+pub(crate) fn key_is_valid(key: &str) -> bool {
+    !key.is_empty() && key.len() <= MAX_KEY_CHARS && key.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
 /// The request field a `validate_api_start` text is about, when it names one.

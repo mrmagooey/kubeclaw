@@ -105,6 +105,7 @@ async fn new_job(gw: &Gw, tool: &str) -> TaskId {
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: None,
+            parent: None,
         },
     )
     .await
@@ -406,6 +407,7 @@ async fn a_same_named_capability_neither_admits_nor_refuses_a_job_task_token() {
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: None,
+            parent: None,
         },
     )
     .await
@@ -541,6 +543,7 @@ async fn a_job_delegation_cannot_complete_or_mint_anything_and_the_row_is_left_b
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: None,
+            parent: None,
         },
     )
     .await

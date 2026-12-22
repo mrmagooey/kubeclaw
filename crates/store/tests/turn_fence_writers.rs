@@ -129,6 +129,7 @@ async fn finished_job(w: &World) -> TaskId {
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: None,
+            parent: None,
         },
     )
     .await
@@ -359,6 +360,7 @@ async fn run_all(
         deadline_seconds: 3600,
         refuse: None,
         origin_tool: None,
+        parent: None,
     };
     out.push((
         "create_task_for_turn",

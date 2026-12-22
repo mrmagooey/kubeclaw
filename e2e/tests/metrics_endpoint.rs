@@ -158,7 +158,7 @@ fn metrics_endpoint_is_reachable_only_by_labelled_scrapers() -> Result<()> {
     // The counter is per process: on the HA profile the run was counted by whichever of the three replicas ran the turn. Probe the
     // IP of a pod that counted it (read through a port-forward to each pod, which the NetworkPolicy does not see); one replica is
     // simply that pod.
-    let ip = coordinator_ip_counting("kubeclaw_agent_runs_total{profile=\"general\",mode=\"foreground\",status=\"completed\"}", 1.0)?;
+    let ip = coordinator_ip_counting("kubeclaw_agent_runs_total{profile=\"general\",mode=\"foreground\",status=\"completed\",started_by=\"model\"}", 1.0)?;
 
     let id = unique("mx").replace('_', "-");
     let scrape_ns = format!("{id}-scrape");
@@ -193,7 +193,7 @@ fn metrics_endpoint_is_reachable_only_by_labelled_scrapers() -> Result<()> {
     assert!(a.contains("PASS scraper-"), "(a) {a}");
     assert!(a.contains("kubeclaw_agent_runs_total"), "(a) body carries the runs counter: {a}");
     // A SAMPLE line (not just HELP/TYPE) proves the recorded run was counted.
-    let sample_prefix = "kubeclaw_agent_runs_total{profile=\"general\",mode=\"foreground\",status=\"completed\"} ";
+    let sample_prefix = "kubeclaw_agent_runs_total{profile=\"general\",mode=\"foreground\",status=\"completed\",started_by=\"model\"} ";
     let value: f64 = a
         .lines()
         .find_map(|l| l.strip_prefix(sample_prefix))

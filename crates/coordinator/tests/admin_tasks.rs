@@ -339,3 +339,59 @@ async fn the_admin_task_json_shows_the_group_or_null() {
     assert_eq!(get(b.id.0).await["group"], group.to_string());
     assert!(get(lone.id.0).await["group"].is_null(), "positive control: an ungrouped task shows null");
 }
+
+#[tokio::test]
+async fn admin_tasks_parent_filter_and_view() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice", None, "active").await;
+    insert_channel(&pool, "chan-a", "none").await;
+    let conv = load_or_create_conversation(&pool, "chan-a", "c1").await.unwrap();
+    let parent = task_for(&pool, alice, "c1", "parent-1").await;
+    let other = task_for(&pool, alice, "c1", "parent-2").await;
+    let child = |parent: &task::TaskRow| {
+        let (pool, id) = (pool.clone(), uuid::Uuid::new_v4());
+        let parent = parent.id.0;
+        async move {
+            sqlx::query(
+                "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
+                 conversation_ref, conversation_id, origin_turn_id, description, deadline_at, parent_task_id) \
+                 VALUES ($1, 'agent', 'general', $2, $2, $3, 'chan-a', 'c1', $4, 't0', 'child', now() + interval '1 hour', $5)",
+            )
+            .bind(id)
+            .bind(format!("agent:{id}"))
+            .bind(alice)
+            .bind(conv.0)
+            .bind(parent)
+            .execute(&pool)
+            .await
+            .unwrap();
+            id
+        }
+    };
+    let kid = child(&parent).await;
+    let _other_kid = child(&other).await;
+    seed_admin(&pool, "root", "pw-root-admin-1").await.unwrap();
+    let addr = spawn_admin_server(pool.clone()).await;
+    let tok = http_login(addr, "root", "pw-root-admin-1").await;
+    let get = |path: String| {
+        let (tok, c) = (tok.clone(), reqwest::Client::new());
+        async move {
+            let r = c.get(format!("http://{addr}{path}")).bearer_auth(tok).send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        }
+    };
+    let (st, v) = get(format!("/admin/tasks?parent_task={}", parent.id.0)).await;
+    assert_eq!(st, 200, "{v}");
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{v}");
+    assert_eq!(items[0]["id"], kid.to_string());
+    let want = json!({"id": parent.id.0.to_string(), "external_id": "parent-1"});
+    assert_eq!(items[0]["parent_task"], want);
+    let (_, one) = get(format!("/admin/tasks/{kid}")).await;
+    assert_eq!(one["parent_task"], want, "the detail view shows the parent too");
+    let (_, v) = get("/admin/tasks".into()).await;
+    let parent_json = v["items"].as_array().unwrap().iter().find(|i| i["id"] == parent.id.0.to_string()).unwrap();
+    assert!(parent_json["parent_task"].is_null(), "a task that is not a child shows null: {parent_json}");
+    let (st, v) = get("/admin/tasks?parent_task=nope".into()).await;
+    assert_eq!((st, v["code"].as_str(), v["field"].as_str()), (400, Some("invalid_id"), Some("parent_task")), "{v}");
+}

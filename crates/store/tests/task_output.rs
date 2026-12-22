@@ -52,6 +52,7 @@ async fn job(w: &World, tool: &str) -> TaskId {
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: None,
+            parent: None,
         },
     )
     .await
@@ -468,6 +469,7 @@ async fn conversation_erase_clears_output_columns_deletes_chunks_and_lifts_the_o
             source: "job", id: Some(id), global_cap: Some(1000), capability: "scan", external_id: &ext, principal: w.principal,
             channel_instance: "chan-1", conversation_ref: "c2", conversation_id: conv2.0, origin_turn_id: "t", description: "d",
             deadline_seconds: 3600, refuse: None, origin_tool: None,
+            parent: None,
         }).await.unwrap() { CreateOutcome::Created(r) => r.id, o => panic!("{o:?}") }
     };
     stage(&w, other, 0, b"other").await;
@@ -519,6 +521,7 @@ async fn conversation_erase_keeps_a_blob_another_conversations_pending_task_outp
         source: "job", id: Some(id), global_cap: Some(1000), capability: "scan", external_id: &ext, principal: w.principal,
         channel_instance: "chan-1", conversation_ref: "c2", conversation_id: conv2.0, origin_turn_id: "t", description: "d",
         deadline_seconds: 3600, refuse: None, origin_tool: None,
+        parent: None,
     }).await.unwrap() { CreateOutcome::Created(r) => r.id, o => panic!("{o:?}") };
     stage(&w, b, 0, &bytes).await;
     let FinishOutcome::Finished { sha256, .. } = out::finish_output(&w.pool, b).await.unwrap() else { panic!("finish") };

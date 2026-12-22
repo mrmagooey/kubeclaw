@@ -383,6 +383,7 @@ mod tests {
             origin_tool: None,
             group_id: None,
             result_pruned_at: None,
+            parent_task_id: None,
             username: None,
         }
     }

@@ -32,6 +32,7 @@ fn internal(e: impl std::fmt::Display) -> AdminError {
 pub(crate) struct ListTasksQuery {
     user: Option<String>,
     status: Option<String>,
+    parent_task: Option<String>,
     limit: Option<u32>,
     cursor: Option<String>,
 }
@@ -39,8 +40,8 @@ strict_page!(ListTasksQuery);
 
 /// One entry of the admin views. The list never carries `result_content`; `GET :id` adds it while retained. `users` holds the owner
 /// and the cancelling user of every row of the page (one lookup).
-fn task_json(row: &TaskRow, users: &UserRefs) -> serde_json::Value {
-    let mut v = task_object(row, users);
+fn task_json(row: &TaskRow, users: &UserRefs, parents: &Parents) -> serde_json::Value {
+    let mut v = task_object(row, users, parents);
     if is_tool_call_task(row) {
         // A direct tool call's task describes its arguments and holds the tool's output: the owner's alone (a restricted view omits keys).
         if let Some(m) = v.as_object_mut() {
@@ -57,7 +58,17 @@ fn is_tool_call_task(row: &TaskRow) -> bool {
     row.source == "agent" && row.capability == kubeclaw_store::agent_run::TOOL_CALL_PROFILE
 }
 
-fn task_object(row: &TaskRow, users: &UserRefs) -> serde_json::Value {
+/// The `external_id` of each parent task of a page, by parent id.
+type Parents = std::collections::HashMap<uuid::Uuid, String>;
+
+/// `{id, external_id}` of the task's parent (the shape of the gateway's run view); `null` for a task that is not a child.
+fn parent_task_json(row: &TaskRow, parents: &Parents) -> serde_json::Value {
+    row.parent_task_id.map_or(serde_json::Value::Null, |id| {
+        serde_json::json!({"id": id.to_string(), "external_id": parents.get(&id)})
+    })
+}
+
+fn task_object(row: &TaskRow, users: &UserRefs, parents: &Parents) -> serde_json::Value {
     serde_json::json!({
         "id": row.id.0.to_string(),
         "source": row.source,
@@ -83,6 +94,7 @@ fn task_object(row: &TaskRow, users: &UserRefs) -> serde_json::Value {
         "result_filtered": row.result_filtered.as_str(),
         "result_pruned_at": timefmt::value(row.result_pruned_at),
         "nested_calls": row.nested_calls,
+        "parent_task": parent_task_json(row, parents),
     })
 }
 
@@ -114,12 +126,19 @@ pub async fn list_tasks_route(
         }
         None => None,
     };
-    let rows = task::list_tasks_admin(&state.pool, filter, status, page.limit + 1, after)
+    let parent = match q.parent_task.as_deref() {
+        None => None,
+        Some(t) => Some(uuid::Uuid::parse_str(t).map_err(|_| {
+            AdminError::bad_request("invalid_id", "parent_task must be a UUID").with_field("parent_task")
+        })?),
+    };
+    let rows = task::list_tasks_admin(&state.pool, filter, status, page.limit + 1, after, parent)
         .await
         .map_err(internal)?;
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id.0));
     let users = users_of(&state, &page.items).await?;
-    Ok(Json(page.map(|r| task_json(&r, &users))))
+    let parents = parents_of(&state.pool, &page.items).await?;
+    Ok(Json(page.map(|r| task_json(&r, &users, &parents))))
 }
 
 pub async fn get_task_route(
@@ -139,17 +158,19 @@ pub async fn get_task_route(
 /// The `GET :id` object: the list entry plus `result_content` while retained.
 async fn full_view(state: &AdminState, row: &TaskRow) -> Result<serde_json::Value, AdminError> {
     let users = users_of(state, std::slice::from_ref(row)).await?;
-    Ok(render_full(row, &users))
+    let parents = parents_of(&state.pool, std::slice::from_ref(row)).await?;
+    Ok(render_full(row, &users, &parents))
 }
 
 /// [`full_view`] after a cancel took effect: a failed user lookup falls back to unresolved references instead of an error answer.
 async fn full_view_after_effect(state: &AdminState, row: &TaskRow) -> serde_json::Value {
     let users = UserRefs::load_after_effect(&state.pool, user_ids_of(std::slice::from_ref(row))).await;
-    render_full(row, &users)
+    let parents = parents_of(&state.pool, std::slice::from_ref(row)).await.unwrap_or_default();
+    render_full(row, &users, &parents)
 }
 
-fn render_full(row: &TaskRow, users: &UserRefs) -> serde_json::Value {
-    let mut v = task_json(row, users);
+fn render_full(row: &TaskRow, users: &UserRefs, parents: &Parents) -> serde_json::Value {
+    let mut v = task_json(row, users, parents);
     if !is_tool_call_task(row) {
         v["result_content"] = row
             .result_content
@@ -157,6 +178,17 @@ fn render_full(row: &TaskRow, users: &UserRefs) -> serde_json::Value {
             .unwrap_or(serde_json::Value::Null);
     }
     v
+}
+
+/// The `external_id` of the parent tasks of `rows`, in one lookup.
+async fn parents_of(pool: &sqlx::PgPool, rows: &[TaskRow]) -> Result<Parents, AdminError> {
+    let mut ids: Vec<uuid::Uuid> = rows.iter().filter_map(|r| r.parent_task_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(Parents::new());
+    }
+    Ok(task::external_ids_of(pool, &ids).await.map_err(internal)?.into_iter().collect())
 }
 
 /// The owners and cancelling users of `rows`, in one lookup.
@@ -228,6 +260,8 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
             .paged()
             .query("user", string(), "Only tasks of this user (username).")
             .query("status", enum_of(&super::openapi::enums::task_statuses()), "Only tasks in this status.")
+            .query("parent_task", uuid(), "Only tasks that are children of this task.")
+            .errors(&["invalid_id"])
             .ok(200, page(item())),
         doc("GET", "/admin/tasks/:id", "One task.", "tasks").ok(200, full()),
         doc("POST", "/admin/tasks/:id/cancel", "Cancel a task (200 with the task as it is now; a finished task is unchanged).", "tasks").ok(200, full()),

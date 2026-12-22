@@ -57,9 +57,49 @@ pub struct Uses {
     /// `is_empty` counts it: the capability needs a turn delegation to reach the endpoint. Names are validated on PUT
     /// (`uses_name_errors`): profile-name shape, at most [`MAX_USES_AGENTS`], no duplicates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub agents: Vec<String>,
+    pub agents: Vec<AgentUse>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+}
+
+/// One `uses.agents` entry: a bare profile name, or `{profile, tools}` whose `tools` is a ceiling that narrows the tools
+/// of capability-started runs (it never widens the profile). The string form re-serialises byte-identically.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AgentUse {
+    Name(String),
+    Scoped(ScopedAgentUse),
+}
+
+/// The object form of an [`AgentUse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedAgentUse {
+    pub profile: String,
+    pub tools: Vec<String>,
+}
+
+impl AgentUse {
+    pub fn profile(&self) -> &str {
+        match self {
+            AgentUse::Name(p) => p,
+            AgentUse::Scoped(s) => &s.profile,
+        }
+    }
+
+    /// The tool-pattern ceiling, `None` for the bare-name form.
+    pub fn ceiling(&self) -> Option<&[String]> {
+        match self {
+            AgentUse::Name(_) => None,
+            AgentUse::Scoped(s) => Some(&s.tools),
+        }
+    }
+}
+
+impl From<&str> for AgentUse {
+    fn from(profile: &str) -> Self {
+        AgentUse::Name(profile.to_string())
+    }
 }
 
 /// The most profiles a manifest may list in `uses.agents`.
@@ -74,6 +114,11 @@ fn is_false(b: &bool) -> bool {
 }
 
 impl Uses {
+    /// The `uses.agents` entry for `profile`, in either form.
+    pub fn agent_entry(&self, profile: &str) -> Option<&AgentUse> {
+        self.agents.iter().find(|a| a.profile() == profile)
+    }
+
     /// `attachments` and `agents` count (each is a gateway target); `tasks` does not.
     pub fn is_empty(&self) -> bool {
         !self.llm && !self.embeddings && !self.chat && !self.attachments && self.agents.is_empty() && self.capabilities.is_empty()

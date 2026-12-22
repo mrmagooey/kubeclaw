@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use kubeclaw_store::registry::{uses_from_db, Uses};
+use kubeclaw_store::registry::{uses_from_db, AgentUse, ScopedAgentUse, Uses};
 
 #[derive(Clone, Default)]
 struct CapturingWriter(Arc<Mutex<Vec<u8>>>);
@@ -173,7 +173,7 @@ fn uses_attachments_round_trips_is_omitted_when_false_and_makes_uses_non_empty()
 fn uses_agents_parses_defaults_empty_and_round_trips() {
     let (uses, log) = decode(serde_json::json!({"agents": ["general", "research_agent"]}));
     assert!(!log.contains("malformed uses JSONB"), "{log}");
-    assert_eq!(uses.agents, vec!["general".to_string(), "research_agent".to_string()]);
+    assert_eq!(uses.agents, vec![AgentUse::from("general"), AgentUse::from("research_agent")]);
     assert!(!uses.is_empty(), "agents is a gateway target, so it counts");
     let back = serde_json::to_value(&uses).unwrap();
     assert_eq!(back, serde_json::json!({"llm": false, "agents": ["general", "research_agent"], "capabilities": []}));
@@ -184,4 +184,52 @@ fn uses_agents_parses_defaults_empty_and_round_trips() {
     assert!(serde_json::to_value(&plain).unwrap().get("agents").is_none());
     // `tasks` alone stays empty (positive control for the contrast).
     assert!(Uses { tasks: true, ..Default::default() }.is_empty());
+}
+
+#[test]
+fn agent_use_string_form_round_trips_byte_identical() {
+    let json = serde_json::json!({"llm": false, "agents": ["general"], "capabilities": []});
+    let (uses, log) = decode(json.clone());
+    assert!(!log.contains("malformed uses JSONB"), "{log}");
+    assert_eq!(serde_json::to_value(&uses).unwrap(), json);
+    assert_eq!(serde_json::to_string(&uses).unwrap(), r#"{"llm":false,"agents":["general"],"capabilities":[]}"#);
+}
+
+#[test]
+fn agent_use_object_form_and_mixed_list() {
+    let json = serde_json::json!({"llm": false, "agents": ["general", {"profile": "research_agent", "tools": ["echo__*", "http_get"]}], "capabilities": []});
+    let (uses, log) = decode(json.clone());
+    assert!(!log.contains("malformed uses JSONB"), "{log}");
+    assert_eq!(uses.agents[0], AgentUse::Name("general".into()));
+    let scoped = AgentUse::Scoped(ScopedAgentUse { profile: "research_agent".into(), tools: vec!["echo__*".into(), "http_get".into()] });
+    assert_eq!(uses.agents[1], scoped);
+    assert_eq!(uses.agents[0].profile(), "general");
+    assert_eq!(uses.agents[0].ceiling(), None);
+    assert_eq!(uses.agents[1].profile(), "research_agent");
+    assert_eq!(uses.agents[1].ceiling(), Some(&["echo__*".to_string(), "http_get".to_string()][..]));
+    assert_eq!(serde_json::to_value(&uses).unwrap(), json);
+}
+
+#[test]
+fn agent_use_object_denies_unknown_fields() {
+    let (uses, log) = decode(serde_json::json!({"agents": [{"profile": "general", "tools": ["a"], "extra": 1}]}));
+    assert!(log.contains("malformed uses JSONB"), "{log}");
+    assert!(uses.agents.is_empty(), "fails closed");
+    let (uses, log) = decode(serde_json::json!({"agents": [{"profile": "general"}]}));
+    assert!(log.contains("malformed uses JSONB") && uses.agents.is_empty(), "{log}");
+}
+
+#[test]
+fn old_shape_vec_of_strings_still_loads() {
+    let (uses, log) = decode(serde_json::json!({"agents": ["a", "b"]}));
+    assert!(!log.contains("malformed uses JSONB"), "{log}");
+    assert_eq!(uses.agents, vec![AgentUse::from("a"), AgentUse::from("b")]);
+}
+
+#[test]
+fn agent_entry_lookup() {
+    let (uses, _) = decode(serde_json::json!({"agents": ["general", {"profile": "scoped", "tools": ["t"]}]}));
+    assert_eq!(uses.agent_entry("general"), Some(&AgentUse::from("general")));
+    assert_eq!(uses.agent_entry("scoped").and_then(AgentUse::ceiling), Some(&["t".to_string()][..]));
+    assert!(uses.agent_entry("other").is_none());
 }

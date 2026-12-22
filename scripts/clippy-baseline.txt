@@ -16,7 +16,6 @@ clippy::filter_next 1
 clippy::int_plus_one 1
 clippy::items_after_test_module 2
 clippy::large_enum_variant 4
-clippy::manual_contains 1
 clippy::manual_div_ceil 2
 clippy::manual_is_multiple_of 2
 clippy::map_or_identity 8

@@ -123,6 +123,7 @@ async fn finished(w: &World, channel: &str, ext: &str, text: &str, is_error: boo
         source: "capability", id: None, global_cap: None, capability: "scanner", external_id: ext, principal: w.alice,
         channel_instance: channel, conversation_ref: "conv-1", conversation_id: conv.0, origin_turn_id: "t1",
         description: "scan example.org", deadline_seconds: 3600, refuse: None, origin_tool: Some("start_scan"),
+        parent: None,
     }).await.unwrap() {
         CreateOutcome::Created(r) => r.id,
         other => panic!("{other:?}"),
@@ -503,6 +504,7 @@ async fn a_row_whose_task_is_not_terminal_gives_up_defensively() {
         source: "capability", id: None, global_cap: None, capability: "scanner", external_id: "run-1", principal: w.alice,
         channel_instance: "chan", conversation_ref: "conv-1", conversation_id: conv.0, origin_turn_id: "t1",
         description: "d", deadline_seconds: 3600, refuse: None, origin_tool: None,
+        parent: None,
     }).await.unwrap() { CreateOutcome::Created(r) => r.id, o => panic!("{o:?}") };
     sqlx::query("INSERT INTO task_event_outbox (event_id, task_id, principal, capability, status, occurred_at) VALUES (gen_random_uuid(), $1, $2, 'notifier', 'completed', now())")
         .bind(running.0).bind(w.alice.0).execute(&w.pool).await.unwrap();
@@ -810,6 +812,7 @@ async fn a_job_completed_by_its_output_sends_the_replacement_text_to_an_include_
         source: "job", id: Some(id), global_cap: Some(1000), capability: "slow", external_id: &ext, principal: w.alice,
         channel_instance: "chan", conversation_ref: "conv-1", conversation_id: conv.0, origin_turn_id: "t1",
         description: "background tool slow", deadline_seconds: 3600, refuse: None, origin_tool: None,
+        parent: None,
     }).await.unwrap() else { panic!("created") };
     kubeclaw_store::task_output::stage_chunk(&w.pool, row.id, 0, b"THE SPILLED FILE CONTENT", 1 << 20).await.unwrap();
     kubeclaw_store::task_output::finish_output(&w.pool, row.id).await.unwrap();

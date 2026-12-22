@@ -159,6 +159,8 @@ pub struct CoordinatorConfig {
     pub agent_max_deadline_seconds: u64,
     /// `KUBECLAW_AGENT_MAX_BACKGROUND` (default 50, `1..=1000`): pending plus running background runs, all principals.
     pub agent_max_background: u32,
+    /// `KUBECLAW_AGENT_MAX_PER_TASK` (default 4, `1..=20`): running capability-started background runs one task may have.
+    pub agent_max_per_task: u32,
     /// `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` (default 3, `0..=10`, docs/specs/2026-11-23-v2-subagent-hardening.md D1): a `start_agent` from a
     /// turn whose chain depth is greater than this is refused.
     pub agent_max_chain_depth: u32,
@@ -364,6 +366,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("db_max_connections", &self.db_max_connections)
             .field("agent_max_deadline_seconds", &self.agent_max_deadline_seconds)
             .field("agent_max_background", &self.agent_max_background)
+            .field("agent_max_per_task", &self.agent_max_per_task)
             .field("agent_max_chain_depth", &self.agent_max_chain_depth)
             .field("agent_max_run_depth", &self.agent_max_run_depth)
             .field("agent_run_api", &self.agent_run_api)
@@ -759,9 +762,8 @@ impl CoordinatorConfig {
         let agent_max_per_turn = parse_agent_max_per_turn(lookup("KUBECLAW_AGENT_MAX_PER_TURN").as_deref())?;
         let agent_max_deadline_seconds =
             parse_agent_max_deadline_seconds(lookup("KUBECLAW_AGENT_MAX_DEADLINE_SECONDS").as_deref())?;
-        let agent_max_background = parse_agent_max_background(lookup("KUBECLAW_AGENT_MAX_BACKGROUND").as_deref())?;
-        let agent_max_chain_depth = parse_agent_max_chain_depth(lookup("KUBECLAW_AGENT_MAX_CHAIN_DEPTH").as_deref())?;
-        let agent_max_run_depth = parse_agent_max_run_depth(lookup("KUBECLAW_AGENT_MAX_RUN_DEPTH").as_deref())?;
+        let (agent_max_background, agent_max_per_task) = parse_agent_run_caps(lookup)?;
+        let (agent_max_chain_depth, agent_max_run_depth) = parse_agent_depths(lookup)?;
         let agent_run_api = parse_true_false("KUBECLAW_AGENT_RUN_API", lookup("KUBECLAW_AGENT_RUN_API").as_deref(), false)?;
         let (agent_run_api_max_per_principal, access_grant_max_ttl_secs) = parse_api_limits(lookup)?;
         let model_windows = parse_model_windows(lookup("KUBECLAW_MODEL_CONTEXT_WINDOWS").as_deref())?;
@@ -817,6 +819,7 @@ impl CoordinatorConfig {
             db_max_connections,
             agent_max_deadline_seconds,
             agent_max_background,
+            agent_max_per_task,
             agent_max_chain_depth,
             agent_max_run_depth,
             agent_run_api,
@@ -1432,6 +1435,18 @@ pub fn parse_agent_max_background(raw: Option<&std::ffi::OsStr>) -> anyhow::Resu
     Ok(u32::try_from(n)?)
 }
 
+/// Parses `KUBECLAW_AGENT_MAX_PER_TASK`: unset = 4; otherwise ASCII digits only within `1..=20`.
+pub fn parse_agent_max_per_task(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u32> {
+    let n = parse_bounded_seconds(
+        "KUBECLAW_AGENT_MAX_PER_TASK",
+        raw,
+        crate::turn::control::DEFAULT_AGENT_MAX_PER_TASK as u64,
+        1,
+        20,
+    )?;
+    Ok(u32::try_from(n)?)
+}
+
 /// Parses `KUBECLAW_AGENT_MAX_CHAIN_DEPTH`: unset = 3; otherwise ASCII digits only within `0..=10`.
 pub fn parse_agent_max_chain_depth(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u32> {
     let n = parse_bounded_seconds(
@@ -1466,6 +1481,22 @@ pub fn parse_agent_run_api_max_per_principal(raw: Option<&std::ffi::OsStr>) -> a
         crate::turn::control::MAX_AGENT_RUN_API_MAX_PER_PRINCIPAL as u64,
     )?;
     Ok(u32::try_from(n)?)
+}
+
+/// The caps on background runs: `(KUBECLAW_AGENT_MAX_BACKGROUND, KUBECLAW_AGENT_MAX_PER_TASK)`.
+fn parse_agent_run_caps(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<(u32, u32)> {
+    Ok((
+        parse_agent_max_background(lookup("KUBECLAW_AGENT_MAX_BACKGROUND").as_deref())?,
+        parse_agent_max_per_task(lookup("KUBECLAW_AGENT_MAX_PER_TASK").as_deref())?,
+    ))
+}
+
+/// The nesting limits: `(KUBECLAW_AGENT_MAX_CHAIN_DEPTH, KUBECLAW_AGENT_MAX_RUN_DEPTH)`.
+fn parse_agent_depths(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<(u32, u32)> {
+    Ok((
+        parse_agent_max_chain_depth(lookup("KUBECLAW_AGENT_MAX_CHAIN_DEPTH").as_deref())?,
+        parse_agent_max_run_depth(lookup("KUBECLAW_AGENT_MAX_RUN_DEPTH").as_deref())?,
+    ))
 }
 
 /// The per-user limits of the user-facing APIs: `(KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL, KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS)`.
@@ -1719,6 +1750,7 @@ mod tests {
         "KUBECLAW_AGENT_MAX_PER_TURN",
         "KUBECLAW_AGENT_MAX_DEADLINE_SECONDS",
         "KUBECLAW_AGENT_MAX_BACKGROUND",
+        "KUBECLAW_AGENT_MAX_PER_TASK",
         "KUBECLAW_AGENT_MAX_CHAIN_DEPTH",
         "KUBECLAW_AGENT_MAX_RUN_DEPTH",
         "KUBECLAW_AGENT_RUN_API",
@@ -2235,6 +2267,7 @@ mod tests {
             db_max_connections: DEFAULT_DB_MAX_CONNECTIONS,
             agent_max_deadline_seconds: crate::turn::control::DEFAULT_AGENT_MAX_DEADLINE_SECONDS,
             agent_max_background: crate::turn::control::DEFAULT_AGENT_MAX_BACKGROUND,
+            agent_max_per_task: crate::turn::control::DEFAULT_AGENT_MAX_PER_TASK,
             agent_max_chain_depth: crate::turn::control::DEFAULT_AGENT_MAX_CHAIN_DEPTH,
             agent_max_run_depth: crate::turn::control::DEFAULT_AGENT_MAX_RUN_DEPTH,
             agent_run_api: false,
@@ -3110,6 +3143,24 @@ mod tests {
             let e = parse_agent_max_background(os(bad)).unwrap_err().to_string();
             assert!(e.contains("KUBECLAW_AGENT_MAX_BACKGROUND"), "{bad:?}: {e}");
         }
+    }
+
+    #[test]
+    fn agent_max_per_task_parse() {
+        let os = |s: &'static str| Some(std::ffi::OsStr::new(s));
+        assert_eq!(parse_agent_max_per_task(None).unwrap(), 4);
+        assert_eq!(parse_agent_max_per_task(os("1")).unwrap(), 1);
+        assert_eq!(parse_agent_max_per_task(os("20")).unwrap(), 20);
+        for bad in ["0", "21", " 4", "+4", "4a", "\u{664}"] {
+            let e = parse_agent_max_per_task(os(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_AGENT_MAX_PER_TASK"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn agent_run_limits_default_includes_max_per_task() {
+        assert_eq!(crate::turn::control::AgentRunLimits::default().max_per_task, 4);
+        assert_eq!(crate::turn::control::DEFAULT_AGENT_MAX_PER_TASK, 4);
     }
 
     #[test]

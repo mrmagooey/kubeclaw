@@ -569,3 +569,178 @@ async fn thinking_budget_is_validated_stored_viewed_and_warned() {
     let (_, v) = put("small", with(json!(0), Some(4000))).await;
     assert!(v["warnings"] == serde_json::json!([]), "an explicit off never warns: {v}");
 }
+
+// ------------------------------------------------------------------------------------------------ capability-started runs (admin views)
+
+/// A running `capability` parent task `ext` of `alice` on `c1`, and a helper to hang runs under it.
+async fn parent_task_row(pool: &sqlx::PgPool, alice: Uuid, ext: &str) -> (Uuid, Uuid) {
+    let conv: Uuid = sqlx::query_scalar("SELECT id FROM conversation WHERE conversation_ref = 'room'").fetch_one(pool).await.unwrap();
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, conversation_ref, \
+         conversation_id, origin_turn_id, description, deadline_at) \
+         VALUES ($1, 'capability', 'echo', $2, $2, $3, 'c1', 'room', $4, 't0', 'parent', now() + interval '2 hours')",
+    )
+    .bind(id)
+    .bind(ext)
+    .bind(alice)
+    .bind(conv)
+    .execute(pool)
+    .await
+    .unwrap();
+    (id, conv)
+}
+
+/// A background run of `alice` with its own task row (a child of `parent` when given), started by `by`/`via`.
+async fn bg_run(
+    pool: &sqlx::PgPool,
+    alice: Uuid,
+    conv: Uuid,
+    parent: Option<Uuid>,
+    by: kubeclaw_store::agent_run::StartedBy,
+    via: Option<&str>,
+) -> Uuid {
+    use kubeclaw_store::agent_run::{self, NewRun, RunStatus};
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, conversation_ref, \
+         conversation_id, origin_turn_id, description, deadline_at, parent_task_id) \
+         VALUES ($1, 'agent', 'general', $2, $2, $3, 'c1', 'room', $4, 't0', 'child', now() + interval '1 hour', $5)",
+    )
+    .bind(id)
+    .bind(format!("agent:{id}"))
+    .bind(alice)
+    .bind(conv)
+    .bind(parent)
+    .execute(pool)
+    .await
+    .unwrap();
+    agent_run::insert(
+        pool,
+        &NewRun {
+            chain_depth: 0,
+            started_by: by,
+            started_via: via.map(str::to_string),
+            approval_reachable: false,
+            run_depth: 0,
+            parent_run_id: None,
+            api_key: None,
+            attachments: vec![],
+            id: Some(id),
+            profile: "general".into(),
+            mode: "background".into(),
+            principal: alice,
+            conversation_id: conv,
+            channel_instance_id: "c1".into(),
+            conversation_ref: "room".into(),
+            parent_turn_id: "t1".into(),
+            parent_tool_use_id: String::new(),
+            task_id: Some(id),
+            status: RunStatus::Running,
+            profile_snapshot: json!({"name": "general"}),
+            effective_tools: json!([]),
+            model: None,
+            task_text: "work".into(),
+        },
+        Uuid::from_u128(1),
+        std::time::Duration::from_secs(60),
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+struct BgWorld {
+    a: Admin,
+    p1: Uuid,
+    p2: Uuid,
+    echo_run: Uuid,
+    other_run: Uuid,
+    model_run: Uuid,
+    api_run: Uuid,
+}
+
+async fn bg_world() -> BgWorld {
+    use kubeclaw_store::agent_run::StartedBy;
+    use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
+    let a = admin_with(&[("admin", "admin:agent_runs")]).await;
+    insert_channel(&a.pool, "c1", "none").await;
+    let alice = insert_user(&a.pool, "alice", None, "active").await;
+    sqlx::query("INSERT INTO conversation (id, channel_instance_id, conversation_ref) VALUES (gen_random_uuid(), 'c1', 'room')")
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    let (p1, conv) = parent_task_row(&a.pool, alice, "parent-1").await;
+    let (p2, _) = parent_task_row(&a.pool, alice, "parent-2").await;
+    let echo_run = bg_run(&a.pool, alice, conv, Some(p1), StartedBy::Capability, Some("capability:echo")).await;
+    let other_run = bg_run(&a.pool, alice, conv, Some(p2), StartedBy::Capability, Some("capability:other")).await;
+    let model_run = bg_run(&a.pool, alice, conv, None, StartedBy::Model, None).await;
+    let api_run = bg_run(&a.pool, alice, conv, None, StartedBy::Api, None).await;
+    BgWorld { a, p1, p2, echo_run, other_run, model_run, api_run }
+}
+
+fn ids(v: &Value) -> Vec<String> {
+    let mut out: Vec<String> = v["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap().to_string()).collect();
+    out.sort();
+    out
+}
+
+fn sorted(runs: &[Uuid]) -> Vec<String> {
+    let mut out: Vec<String> = runs.iter().map(Uuid::to_string).collect();
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn admin_filters_capability_and_parent_task() {
+    let w = bg_world().await;
+    let (st, v) = get_json(&w.a, "/admin/agent-runs?capability=echo").await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(ids(&v), sorted(&[w.echo_run]), "only the echo capability's run");
+    let (_, v) = get_json(&w.a, "/admin/agent-runs?capability=other").await;
+    assert_eq!(ids(&v), sorted(&[w.other_run]));
+    let (_, v) = get_json(&w.a, &format!("/admin/agent-runs?parent_task={}", w.p1)).await;
+    assert_eq!(ids(&v), sorted(&[w.echo_run]));
+    let (_, v) = get_json(&w.a, &format!("/admin/agent-runs?parent_task={}", w.p2)).await;
+    assert_eq!(ids(&v), sorted(&[w.other_run]));
+    let (_, v) = get_json(&w.a, "/admin/agent-runs").await;
+    assert_eq!(ids(&v), sorted(&[w.echo_run, w.other_run, w.model_run, w.api_run]), "no filter: every run");
+    let (_, v) = get_json(&w.a, "/admin/agent-runs?capability=nobody").await;
+    assert!(ids(&v).is_empty(), "a valid name nothing started");
+
+    let (st, v) = get_json(&w.a, "/admin/agent-runs?capability=Bad%20Name").await;
+    assert_eq!((st, v["code"].as_str(), v["field"].as_str()), (400, Some("invalid_capability"), Some("capability")), "{v}");
+    let (st, v) = get_json(&w.a, "/admin/agent-runs?parent_task=nope").await;
+    assert_eq!((st, v["code"].as_str(), v["field"].as_str()), (400, Some("invalid_id"), Some("parent_task")), "{v}");
+}
+
+#[tokio::test]
+async fn admin_views_show_parent_task_and_started_via() {
+    let w = bg_world().await;
+    let want = json!({"id": w.p1.to_string(), "external_id": "parent-1"});
+    let (_, list) = get_json(&w.a, "/admin/agent-runs").await;
+    let item = |id: Uuid| list["items"].as_array().unwrap().iter().find(|i| i["id"] == id.to_string()).unwrap().clone();
+    assert_eq!(item(w.echo_run)["parent_task"], want);
+    assert_eq!(item(w.echo_run)["started_via"], "capability:echo");
+    assert_eq!(item(w.echo_run)["started_by"], "capability");
+    for id in [w.model_run, w.api_run] {
+        assert!(item(id).get("parent_task").is_some_and(Value::is_null), "a run that is not a child has parent_task null");
+    }
+    let (st, full) = get_json(&w.a, &format!("/admin/agent-runs/{}", w.echo_run)).await;
+    assert_eq!(st, 200);
+    assert_eq!(full["parent_task"], want);
+    assert_eq!(full["started_via"], "capability:echo");
+    let (_, full) = get_json(&w.a, &format!("/admin/agent-runs/{}", w.model_run)).await;
+    assert!(full["parent_task"].is_null());
+}
+
+#[tokio::test]
+async fn admin_deadline_shown_for_a_non_api_run() {
+    let w = bg_world().await;
+    for id in [w.echo_run, w.model_run] {
+        let (_, v) = get_json(&w.a, &format!("/admin/agent-runs/{id}")).await;
+        assert!(v["deadline_at"].is_string(), "the task's deadline shows on a non-API background run: {v}");
+    }
+    let (_, list) = get_json(&w.a, "/admin/agent-runs").await;
+    assert!(list["items"].as_array().unwrap().iter().all(|i| i["deadline_at"].is_string()), "{list}");
+}

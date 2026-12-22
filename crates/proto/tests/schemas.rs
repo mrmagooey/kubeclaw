@@ -1098,6 +1098,34 @@ fn uses_agents_is_a_bounded_list_of_profile_names_on_capabilities_only() {
 }
 
 #[test]
+fn uses_agents_accepts_object_form() {
+    let with = |m: serde_json::Value, uses: serde_json::Value| {
+        let mut m = m;
+        m["uses"] = uses;
+        m
+    };
+    let cap = |a: serde_json::Value| validate(SchemaKind::ManifestCapability, &with(capability_with(json!({})), json!({"agents": a})));
+    let obj = |tools: serde_json::Value| json!({"profile": "general", "tools": tools});
+    assert!(cap(json!([obj(json!(["echo__*", "http_get"]))])).is_ok());
+    assert!(cap(json!(["a", obj(json!(["*", "kubeclaw/run_agent"]))])).is_ok(), "mixed");
+    assert!(cap(json!([obj(json!([]))])).is_err(), "empty tools");
+    let sixty_four: Vec<String> = (0..64).map(|i| format!("t{i}")).collect();
+    assert!(cap(json!([obj(json!(sixty_four))])).is_ok(), "64 is the limit");
+    let sixty_five: Vec<String> = (0..65).map(|i| format!("t{i}")).collect();
+    assert!(cap(json!([obj(json!(sixty_five))])).is_err());
+    assert!(cap(json!([obj(json!(["a", "a"]))])).is_err(), "duplicate tools");
+    assert!(cap(json!([{"profile": "general", "tools": ["a"], "extra": 1}])).is_err());
+    assert!(cap(json!([{"profile": "general"}])).is_err());
+    assert!(cap(json!([{"tools": ["a"]}])).is_err());
+    assert!(cap(json!([obj(json!(["a b"]))])).is_err(), "bad item");
+    assert!(cap(json!([{"profile": "A", "tools": ["a"]}])).is_err(), "bad profile");
+    assert!(
+        validate(SchemaKind::ManifestTool, &with(tool_with(json!({})), json!({"agents": [obj(json!(["a"]))]}))).is_err(),
+        "the object form is refused on a tool manifest"
+    );
+}
+
+#[test]
 fn uses_capabilities_is_capped_at_32_on_both_manifest_kinds() {
     let with = |m: serde_json::Value, n: usize| {
         let mut m = m;

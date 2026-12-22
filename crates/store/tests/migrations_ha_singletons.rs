@@ -61,6 +61,7 @@ async fn the_ha_singletons_migration_adds_nullable_supervisor_instance_and_write
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: None,
+            parent: None,
         },
     )
     .await
