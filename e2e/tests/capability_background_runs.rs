@@ -284,6 +284,7 @@ impl Engine {
     fn new(gateway_url: &str, svc_token: &str, ext: &str) -> Engine {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
+            .pool_max_idle_per_host(0)
             .timeout(Duration::from_secs(30))
             .build()
             .expect("an async reqwest client");
@@ -751,12 +752,24 @@ fn cancelling_the_parent_cancels_a_long_running_child() -> Result<()> {
         "a start after the parent ended is task_ended: {err:?}"
     );
     // A cancelled parent delivers nothing, and neither does its child.
-    std::thread::sleep(Duration::from_secs(3));
-    assert!(
-        w.followups(0)?.is_empty(),
-        "no follow-up for a cancelled parent: {:?}",
-        w.followups(0)?
-    );
+    // A cancelled task's delivery state is fixed at 'none' (task_cancel_shape); poll a bounded window and fail the moment it moves or a
+    // follow-up appears, so the check cannot pass on a window in which nothing could have happened.
+    for _ in 0..6 {
+        let delivery = sql(&format!(
+            "SELECT delivery_status FROM task WHERE id = '{}'",
+            p.id
+        ))?;
+        assert_eq!(
+            delivery, "none",
+            "a cancelled parent is never queued for delivery"
+        );
+        let ends = w.followups(0)?;
+        assert!(
+            ends.is_empty(),
+            "no follow-up for a cancelled parent: {ends:?}"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
     Ok(())
 }
 

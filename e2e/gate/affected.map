@@ -428,3 +428,12 @@ crates/store/src/agent_run.rs capability_background_runs
 crates/store/src/registry.rs capability_background_runs
 crates/capability-sdk/src/gateway.rs capability_background_runs
 reference/capability-echo/* capability_background_runs
+# SR7-style breadth, as the agent_run_api block: the run engine, the policy ceiling, the admin/access paths, usage and the fake LLM the e2e rests on.
+crates/coordinator/src/turn/* capability_background_runs
+crates/coordinator/src/task/* capability_background_runs
+crates/policy/* capability_background_runs
+crates/coordinator/src/admin/* capability_background_runs
+crates/coordinator/src/usage.rs capability_background_runs
+crates/store/src/usage.rs capability_background_runs
+crates/store/src/conversation.rs capability_background_runs
+reference/fake-llm/* capability_background_runs
