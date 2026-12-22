@@ -58,6 +58,9 @@ pub enum DeliveryOutcome {
     /// The task belongs to the system API channel: no adapter, no conversation turn, so it ends `undeliverable` (`api_run`) with no deny
     /// audit row and no notice. Not logged (docs/specs/2026-12-02-v2-agent-run-api.md 10.4).
     ApiRun,
+    /// A child task (a background run a capability started under its own running task): its result is read by the capability through
+    /// the gateway, never delivered. It ends `undeliverable` (`caller`) with no deny audit row and no notice. Logged like `ApiRun`.
+    Caller,
 }
 
 /// `toolu_task_<32 lowercase hex of the task id>`.
@@ -606,6 +609,12 @@ async fn store_api_run_preview(deps: &TurnDeps, row: &TaskRow) -> anyhow::Result
 }
 
 async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::Result<Attempt> {
+    // -1. A child's result belongs to the capability that started it (read through the gateway): never delivered, noticed or audited.
+    //     First of all, before the principal check, so not even a disabled user's child produces a deny row.
+    if row.parent_task_id.is_some() {
+        task::mark_undeliverable(&deps.pool, row.id, "caller").await?;
+        return Ok(Attempt::Done(DeliveryOutcome::Caller));
+    }
     // 0. The principal must still be active, BEFORE anything is sent to the channel (including the give-up notice:
     //    access was lost, so the channel learns nothing, spec D8). (`SqlPolicyEngine::authorize` also refuses a
     //    disabled user, but this explicit check runs before the slot is taken and gives its own audited

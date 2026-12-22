@@ -73,7 +73,7 @@ pub fn agent_started(task_id: &str, profile: &str, task: &str) -> String {
 /// the run's own depth is the row's.
 pub(crate) fn background_context(row: &RunRow, nest: bool) -> TurnContext {
     TurnContext {
-        started_via: None,
+        started_via: row.started_via.as_deref().map(Arc::from),
         kind: TurnKind::AgentRun { run: row.id, user_present: false, depth: row.run_depth, nest },
         native_identity: None,
         native_message_id: None,
@@ -1021,6 +1021,15 @@ mod tests {
 
     fn base_block() -> Value {
         json!({"content": [{"type": "text", "text": "REPORT"}, {"type": "resource_link", "uri": "https://x.test/a"}], "isError": false})
+    }
+
+    #[test]
+    fn background_context_carries_started_via() {
+        let mut row = row_with_depth(0);
+        row.started_via = Some("capability:echo".into());
+        assert_eq!(background_context(&row, false).started_via.as_deref(), Some("capability:echo"));
+        row.started_via = None;
+        assert_eq!(background_context(&row, false).started_via, None);
     }
 
     #[test]

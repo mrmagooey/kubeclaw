@@ -321,6 +321,10 @@ async fn deliver_one(deps: &TaskEventDeps, row: OutboxRow) -> Outcome {
 /// `store::conversation::erase` leaves in `conversation_ref`) gets none: the worker would drop it; neither does a task of the system API channel (no adapter). A store failure is logged with ids
 /// only (never the text) and changes nothing else: the event is delivered and recorded as usual.
 async fn queue_notice(deps: &TaskEventDeps, row: &OutboxRow, task: &TaskRow, text: String) {
+    // A child (a capability's own background run) has no conversation turn to notify: the outbox never holds one, and this is the belt.
+    if task.parent_task_id.is_some() {
+        return;
+    }
     if task.conversation_ref.starts_with("erased:") {
         return;
     }
