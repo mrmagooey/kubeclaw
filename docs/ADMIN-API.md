@@ -133,6 +133,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `invalid_capacity` | 400 | - | the quota capacity is not valid |
 | `invalid_channel_instance` | 400 | - | the channel instance does not validate |
 | `invalid_content_type` | 400 | - | the body needs `Content-Type: application/json` |
+| `invalid_capability` | 400 | - | the capability filter is not a capability name |
 | `invalid_conversation` | 400 | - | the conversation filter is not valid |
 | `invalid_cursor` | 400 | - | the cursor is not one this server issued for this list |
 | `invalid_date` | 400 | - | a date is not `YYYY-MM-DD` |
@@ -1538,7 +1539,7 @@ Grant `admin:schedules`, admin. Cancels the schedule (a soft cancel: the row sta
 
 ### GET /admin/tasks
 
-Grant `admin:tasks`, read. List of background tasks (no `result_content`). Filters: `user=<username>`, `status=`. Each task carries `group` (the task group id from `kubeclaw/join_tasks`, or `null`), `result_pruned_at` (`null`, or the time the retention loop cleared the result of an `undeliverable` or `refused` task, see INSTALL "Retention") and `result_filtered` (`none`, `redacted` or `withheld`, see [Tool output rules](#tool-output-rules)). A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
+Grant `admin:tasks`, read. List of background tasks (no `result_content`). Filters: `user=<username>`, `status=`, `parent_task=<uuid>` (only the children of that task; `400 invalid_id` for a non-UUID). Each task carries `parent_task` (`{id, external_id}` of the task a capability-started background run is a child of, else `null`), `group` (the task group id from `kubeclaw/join_tasks`, or `null`), `result_pruned_at` (`null`, or the time the retention loop cleared the result of an `undeliverable` or `refused` task, see INSTALL "Retention") and `result_filtered` (`none`, `redacted` or `withheld`, see [Tool output rules](#tool-output-rules)). A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### GET /admin/tasks/:id
 
@@ -1921,10 +1922,10 @@ Grant `admin:agent_profiles`, admin. `204` (repeatable). A run already started k
 ### GET /admin/agent-runs
 
 Grant `admin:agent_runs`, read. Note that this grant exposes other users' task text, profile snapshots and result previews, as `admin:tasks` does, with one exception: **operators never see the arguments or the output of a direct tool call.** For an item of `kind: "tool_call"` (here, on `GET /admin/agent-runs/:id`, in the cancel's answer, and on the task of such a run under `/admin/tasks*`) the view carries `tool` (the name) and omits `task`, `result_preview`, `result`, `attachments` and, on the task, `description`, `result_preview` and `result_content`; only the owner (`/v1/tool-calls`) reads them. This is enforced in the operator projections (`admin/agent_routes.rs`, `admin/task_routes.rs`); the audit and usage rows are unaffected. Paginated, newest first. Query `user` (a username; an unknown one is `404` naming `user`),
-`conversation` (UUID), `status` (any value of the table below) and `profile`; a bad `status` (`400 invalid_status`) or `conversation` (`400 invalid_id`) is refused naming it. A run in a list is `{id, profile,
+`conversation` (UUID), `status` (any value of the table below), `profile`, `capability` (a capability name: only the runs that capability started, `started_via = capability:<name>`) and `parent_task` (a task UUID: only the runs whose task is a child of it); a bad `status` (`400 invalid_status`), `conversation` or `parent_task` (`400 invalid_id`) or `capability` (`400 invalid_capability`) is refused naming it. A run in a list is `{id, profile,
 kind, user, status, terminal, mode, conversation_id, channel_instance, conversation_ref, parent_turn_id, parent_tool_use_id, task_id,
 model, iterations, tool_calls, model_calls, input_tokens, output_tokens, approvals, approval_count, is_error, result_preview, created_at,
-started_at, ended_at, deadline_at, started_by, started_via, api_key}`: A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
+started_at, ended_at, deadline_at, started_by, started_via, parent_task, api_key}`: A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -1948,6 +1949,7 @@ started_at, ended_at, deadline_at, started_by, started_via, api_key}`: A page: `
 | `result_preview` | string | see below |
 | `created_at`, `started_at`, `ended_at` | RFC 3339, the last two `null` until they happen | admission, first start, end |
 | `started_by`, `started_via` | string, string or `null` | below |
+| `parent_task` | object or `null` | `{id, external_id}` of the capability's task a capability-started background run is a child of; `null` for every other run |
 | `api_key` | object or `null` | `{id, name}` of the API key that started an `api` run or a direct tool call (the name as it was at the start; never the key); `null` for a start with a session and for every other `started_by` |
 
 | `status` | Meaning |

@@ -271,6 +271,11 @@ pub const CODES: &[CodeSpec] = &[
         "the conversation filter is not valid",
     ),
     c(
+        "invalid_capability",
+        400,
+        "the capability filter is not a capability name",
+    ),
+    c(
         "invalid_idempotency_key",
         400,
         "the `Idempotency-Key` header is not valid",

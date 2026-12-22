@@ -945,7 +945,7 @@ async fn usage_is_recorded_on_the_run_row() {
     assert!(run_metrics::runs_total("general", "foreground", "completed") >= 1);
     assert!(run_metrics::tokens_total("input") >= 250 && run_metrics::tokens_total("output") >= 30);
     let text = run_metrics::render();
-    assert!(text.contains("kubeclaw_agent_runs_total{profile=\"general\",mode=\"foreground\",status=\"completed\"}"), "{text}");
+    assert!(text.contains("kubeclaw_agent_runs_total{profile=\"general\",mode=\"foreground\",status=\"completed\",started_by=\"model\"}"), "{text}");
     assert!(text.contains("kubeclaw_agent_run_seconds_count") && text.contains("kubeclaw_agent_tokens_total{direction=\"input\"}"), "{text}");
 }
 

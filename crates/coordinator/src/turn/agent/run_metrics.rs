@@ -1,7 +1,7 @@
 //! Subagent run metrics (docs/specs/2026-11-21-v2-subagents.md Q18). There is no metrics registry (see the precedent of
 //! `OUTPUT_LIMIT_TRUNCATIONS`); `crate::metrics::render_all` is the single exposition point, and these are process-global counters with their reserved exposition names, plus `render`, served by `crate::metrics`:
 //!
-//! - `kubeclaw_agent_runs_total{profile,mode,status}`
+//! - `kubeclaw_agent_runs_total{profile,mode,status,started_by}` (`started_by` is `model`, `capability` or `api`)
 //! - `kubeclaw_agent_run_seconds` (a `_sum` and a `_count`)
 //! - `kubeclaw_agent_tokens_total{direction}` (`input` and `output`)
 //! - `kubeclaw_agent_run_resumes_total{profile}` (a recovered background run requeued, not a run end)
@@ -14,7 +14,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-static RUNS: Mutex<BTreeMap<(String, &'static str, &'static str), u64>> = Mutex::new(BTreeMap::new());
+/// `(profile, mode, status, started_by)`.
+type RunKey = (String, &'static str, &'static str, &'static str);
+static RUNS: Mutex<BTreeMap<RunKey, u64>> = Mutex::new(BTreeMap::new());
 static RESUMES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static COMPACTIONS: Mutex<BTreeMap<(String, &'static str), u64>> = Mutex::new(BTreeMap::new());
 static APPROVALS: Mutex<BTreeMap<(String, &'static str, &'static str), u64>> = Mutex::new(BTreeMap::new());
@@ -28,8 +30,8 @@ static TOKENS_OUTPUT: AtomicU64 = AtomicU64::new(0);
 
 /// One finished run. `profile` is operator-defined (at most 20 profiles, capability-name charset), so the label set stays small.
 #[doc(hidden)]
-pub fn record_run(profile: &str, mode: &'static str, status: &'static str, millis: u64, input_tokens: i64, output_tokens: i64) {
-    *RUNS.lock().unwrap_or_else(|p| p.into_inner()).entry((profile.to_string(), mode, status)).or_insert(0) += 1;
+pub fn record_run(profile: &str, mode: &'static str, status: &'static str, started_by: &'static str, millis: u64, input_tokens: i64, output_tokens: i64) {
+    *RUNS.lock().unwrap_or_else(|p| p.into_inner()).entry((profile.to_string(), mode, status, started_by)).or_insert(0) += 1;
     SECONDS_MILLIS.fetch_add(millis, Ordering::Relaxed);
     SECONDS_COUNT.fetch_add(1, Ordering::Relaxed);
     TOKENS_INPUT.fetch_add(u64::try_from(input_tokens).unwrap_or(0), Ordering::Relaxed);
@@ -86,12 +88,22 @@ pub fn resumes_total(profile: &str) -> u64 {
     RESUMES.lock().unwrap_or_else(|p| p.into_inner()).get(profile).copied().unwrap_or(0)
 }
 
-/// `kubeclaw_agent_runs_total` for one label set.
+/// `kubeclaw_agent_runs_total` for one `profile`, `mode`, `status`, summed over `started_by`.
 pub fn runs_total(profile: &str, mode: &str, status: &str) -> u64 {
     RUNS.lock()
         .unwrap_or_else(|p| p.into_inner())
         .iter()
-        .filter(|((p, m, s), _)| p == profile && *m == mode && *s == status)
+        .filter(|((p, m, s, _), _)| p == profile && *m == mode && *s == status)
+        .map(|(_, n)| *n)
+        .sum()
+}
+
+/// `kubeclaw_agent_runs_total` for one full label set.
+pub fn runs_total_by(profile: &str, mode: &str, status: &str, started_by: &str) -> u64 {
+    RUNS.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter(|((p, m, s, b), _)| p == profile && *m == mode && *s == status && *b == started_by)
         .map(|(_, n)| *n)
         .sum()
 }
@@ -124,11 +136,11 @@ pub fn render() -> String {
     // The Relaxed atomic reads below are not a consistent snapshot (a run may land between the sum and the count); that is
     // acceptable for monotonic counters, which a scraper reads with rate()/increase().
     let mut out = String::from(
-        "# HELP kubeclaw_agent_runs_total Finished subagent runs.\n# TYPE kubeclaw_agent_runs_total counter\n",
+        "# HELP kubeclaw_agent_runs_total Finished subagent runs, by who started them (model, capability or api).\n# TYPE kubeclaw_agent_runs_total counter\n",
     );
-    for ((profile, mode, status), n) in RUNS.lock().unwrap_or_else(|p| p.into_inner()).iter() {
-        let (profile, mode, status) = (escape_label_value(profile), escape_label_value(mode), escape_label_value(status));
-        out.push_str(&format!("kubeclaw_agent_runs_total{{profile=\"{profile}\",mode=\"{mode}\",status=\"{status}\"}} {n}\n"));
+    for ((profile, mode, status, by), n) in RUNS.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+        let (profile, mode, status, by) = (escape_label_value(profile), escape_label_value(mode), escape_label_value(status), escape_label_value(by));
+        out.push_str(&format!("kubeclaw_agent_runs_total{{profile=\"{profile}\",mode=\"{mode}\",status=\"{status}\",started_by=\"{by}\"}} {n}\n"));
     }
     out.push_str("# HELP kubeclaw_agent_run_seconds Wall-clock seconds of the last execution of finished subagent runs (a resumed run counts only its final execution; tokens are cumulative).\n# TYPE kubeclaw_agent_run_seconds summary\n");
     out.push_str(&format!("kubeclaw_agent_run_seconds_sum {}\n", SECONDS_MILLIS.load(Ordering::Relaxed) as f64 / 1000.0));
@@ -166,15 +178,33 @@ mod tests {
 
     #[test]
     fn a_recorded_run_shows_up_in_the_exposition() {
-        record_run("metrics_unit", "foreground", "completed", 1500, 10, 4);
-        record_run("metrics_unit", "foreground", "completed", 500, 1, 1);
+        record_run("metrics_unit", "foreground", "completed", "model", 1500, 10, 4);
+        record_run("metrics_unit", "foreground", "completed", "model", 500, 1, 1);
         assert_eq!(runs_total("metrics_unit", "foreground", "completed"), 2);
         assert_eq!(runs_total("metrics_unit", "foreground", "failed"), 0);
         let text = render();
-        assert!(text.contains("kubeclaw_agent_runs_total{profile=\"metrics_unit\",mode=\"foreground\",status=\"completed\"} 2"), "{text}");
+        assert!(text.contains("kubeclaw_agent_runs_total{profile=\"metrics_unit\",mode=\"foreground\",status=\"completed\",started_by=\"model\"} 2"), "{text}");
         assert!(text.contains("kubeclaw_agent_run_seconds_sum"), "{text}");
         assert!(text.contains("kubeclaw_agent_tokens_total{direction=\"input\"}"), "{text}");
         assert!(tokens_total("input") >= 11 && tokens_total("output") >= 5);
+    }
+
+    #[test]
+    fn runs_total_by_splits_started_by_and_sum_keeps_old_callers() {
+        record_run("metrics_split", "background", "completed", "capability", 1, 0, 0);
+        record_run("metrics_split", "background", "completed", "capability", 1, 0, 0);
+        record_run("metrics_split", "background", "completed", "model", 1, 0, 0);
+        assert_eq!(runs_total_by("metrics_split", "background", "completed", "capability"), 2);
+        assert_eq!(runs_total_by("metrics_split", "background", "completed", "model"), 1);
+        assert_eq!(runs_total_by("metrics_split", "background", "completed", "api"), 0);
+        assert_eq!(runs_total("metrics_split", "background", "completed"), 3);
+    }
+
+    #[test]
+    fn exposition_has_started_by_label() {
+        record_run("metrics_label", "background", "failed", "capability", 1, 0, 0);
+        let text = render();
+        assert!(text.contains("kubeclaw_agent_runs_total{profile=\"metrics_label\",mode=\"background\",status=\"failed\",started_by=\"capability\"} 1"), "{text}");
     }
 
     #[test]
@@ -193,7 +223,7 @@ mod tests {
     #[test]
     fn render_escapes_label_values() {
         assert_eq!(escape_label_value("a\\b\"c\nd"), "a\\\\b\\\"c\\nd");
-        record_run("esc\\p\"q\nr", "foreground", "completed", 1, 0, 0);
+        record_run("esc\\p\"q\nr", "foreground", "completed", "model", 1, 0, 0);
         let text = render();
         assert!(text.contains("profile=\"esc\\\\p\\\"q\\nr\""), "{text}");
         assert!(text.lines().all(|l| !l.is_empty()), "an unescaped newline would split a sample: {text}");

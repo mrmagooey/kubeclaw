@@ -252,6 +252,7 @@ fn op_run_base(kind: &str) -> Vec<(&'static str, Value)> {
         ("model", nullable(string())),
         ("started_by", enum_of(&super::enums::started_by())),
         ("started_via", nullable(string())),
+        ("parent_task", nullable(r("ParentTask"))),
     ]
 }
 
@@ -339,6 +340,7 @@ fn task_props() -> Vec<(&'static str, Value)> {
         ("result_filtered", enum_of(&super::enums::filtered())),
         ("result_pruned_at", ts_or_null()),
         ("nested_calls", integer()),
+        ("parent_task", nullable(r("ParentTask"))),
     ]
 }
 
@@ -698,6 +700,10 @@ pub fn schemas() -> Vec<(&'static str, Value)> {
         ("OperatorToolCallItem", op_tool_call_item()),
         ("OperatorAgentRun", op_agent_run()),
         ("OperatorToolCall", op_tool_call()),
+        (
+            "ParentTask",
+            obj(vec![("id", uuid()), ("external_id", string())]),
+        ),
         ("Task", obj(task_props())),
         (
             "TaskToolCall",

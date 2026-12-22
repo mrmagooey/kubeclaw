@@ -31,10 +31,10 @@ async fn get_metrics_is_200_with_the_exposition_headers() {
 #[tokio::test]
 async fn the_run_counter_increases_after_a_recorded_run() {
     let base = serve().await;
-    let needle = "kubeclaw_agent_runs_total{profile=\"metrics_endpoint_it\",mode=\"foreground\",status=\"completed\"} ";
-    run_metrics::record_run("metrics_endpoint_it", "foreground", "completed", 10, 1, 1);
+    let needle = "kubeclaw_agent_runs_total{profile=\"metrics_endpoint_it\",mode=\"foreground\",status=\"completed\",started_by=\"model\"} ";
+    run_metrics::record_run("metrics_endpoint_it", "foreground", "completed", "model", 10, 1, 1);
     let before = sample(&base, needle).await;
-    run_metrics::record_run("metrics_endpoint_it", "foreground", "completed", 10, 1, 1);
+    run_metrics::record_run("metrics_endpoint_it", "foreground", "completed", "model", 10, 1, 1);
     assert_eq!(sample(&base, needle).await, before + 1);
 }
 

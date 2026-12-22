@@ -5099,7 +5099,7 @@ The coordinator can serve Prometheus text metrics on a separate, opt-in listener
 
 | Family | Type | Meaning |
 |---|---|---|
-| `kubeclaw_agent_runs_total{profile,mode,status}` | counter | subagent runs by profile, mode and final status |
+| `kubeclaw_agent_runs_total{profile,mode,status,started_by}` | counter | subagent runs by profile, mode, final status and starter (`model`, `capability` or `api`) |
 | `kubeclaw_agent_api_runs_total{outcome}` | counter | start attempts of the external agent-run API that passed authentication and the gate, by outcome: `started`, `replayed`, `invalid`, `denied`, `capped`, `quota`, `conflict`, `unavailable`, `error` |
 | `kubeclaw_agent_run_seconds` | summary | seconds of the last execution of a finished run (`_sum` and `_count`); a resumed run counts only its final execution, while the token counters are cumulative |
 | `kubeclaw_agent_tokens_total{direction}` | counter | tokens used, `direction` `input` or `output` |

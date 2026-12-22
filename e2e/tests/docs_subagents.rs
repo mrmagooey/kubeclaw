@@ -81,7 +81,7 @@ fn install_pins_the_env_vars_grants_and_checklist() {
             "`admin:agent_runs`",
             "--kind agent_run",
             "`coordinator_restarted`",
-            "`kubeclaw_agent_runs_total{profile,mode,status}`",
+            "`kubeclaw_agent_runs_total{profile,mode,status,started_by}`",
             "`kubeclaw_agent_run_seconds`",
             "`kubeclaw_agent_tokens_total{direction}`",
             "`max_iterations` 10 (1 to 25)",

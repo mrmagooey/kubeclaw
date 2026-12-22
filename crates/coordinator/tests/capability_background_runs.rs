@@ -3950,3 +3950,87 @@ async fn start_without_a_start_agent_grant_writes_no_deny_row() {
         "no deny row of any kind for a successful capability start"
     );
 }
+
+// ------------------------------------------------------------------------------------------------ Task 13: started_by metric label
+
+/// A world whose alice may start background runs of a profile only this test uses, so the process-global
+/// `kubeclaw_agent_runs_total` counts nothing else.
+async fn world_with_profile(replies: Vec<&str>, name: &str) -> W {
+    let w = world(replies).await;
+    let mut unique = general();
+    unique.name = name.into();
+    agent_profile::put(&w.pool, &unique).await.unwrap();
+    grant_both(&w.pool, &w.alice, "chan-1", &format!("agent:{name}")).await;
+    w
+}
+
+/// Starts a run of `profile` under the world's parent, optionally re-labelled in the database as started by `by` (the run row is
+/// what the executor reads), and runs it to its end.
+async fn run_labelled(w: &W, profile: &str, by: Option<&str>) {
+    let mut req = request(w, "scan");
+    req.profile = profile.into();
+    let id = started(start(w, req).await).run.row.id;
+    if let Some(by) = by {
+        sqlx::query("UPDATE agent_run SET started_by = $2, started_via = NULL WHERE id = $1")
+            .bind(id)
+            .bind(by)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    run_pending(w).await;
+    assert_eq!(run_status(&w.pool, id).await, "completed");
+}
+
+fn by(profile: &str, started_by: &str) -> u64 {
+    kubeclaw_coordinator::turn::agent::run_metrics::runs_total_by(
+        profile,
+        "background",
+        "completed",
+        started_by,
+    )
+}
+
+#[tokio::test]
+async fn metrics_started_by_label_for_capability_run() {
+    const PROFILE: &str = "metrics_cap_unique";
+    let w = world_with_profile(vec!["REPORT: done"], PROFILE).await;
+    run_labelled(&w, PROFILE, None).await;
+    assert_eq!(
+        by(PROFILE, "capability"),
+        1,
+        "the capability-started run counts under its label"
+    );
+    assert_eq!(by(PROFILE, "model"), 0);
+    assert_eq!(by(PROFILE, "api"), 0);
+    let text = kubeclaw_coordinator::turn::agent::run_metrics::render();
+    assert!(
+        text.contains(&format!(
+            "kubeclaw_agent_runs_total{{profile=\"{PROFILE}\",mode=\"background\",status=\"completed\",started_by=\"capability\"}} 1"
+        )),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn api_and_model_runs_keep_their_labels() {
+    const API: &str = "metrics_api_unique";
+    const MODEL: &str = "metrics_model_unique";
+    let w = world_with_profile(vec!["REPORT: one"], API).await;
+    run_labelled(&w, API, Some("api")).await;
+    assert_eq!(
+        (by(API, "api"), by(API, "model"), by(API, "capability")),
+        (1, 0, 0)
+    );
+
+    let w = world_with_profile(vec!["REPORT: two"], MODEL).await;
+    run_labelled(&w, MODEL, Some("model")).await;
+    assert_eq!(
+        (
+            by(MODEL, "model"),
+            by(MODEL, "api"),
+            by(MODEL, "capability")
+        ),
+        (1, 0, 0)
+    );
+}
