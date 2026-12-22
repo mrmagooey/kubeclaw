@@ -1,6 +1,6 @@
 # v2 capability-started background agent runs (`POST /v1/agent-runs` with `background: true`, Task-mode tokens)
 
-Status: approved (auto-develop; coherent at round 3). Branch `feat/capability-background-runs` (worktree `kc-bgruns`, off main `4d008e0a`).
+Status: approved (auto-develop; coherent at round 3). Implemented and merged to `main`.
 Builds on `docs/specs/2026-11-23-v2-gateway-agent-runs.md` (cited as "GW"), `docs/specs/2026-11-21-v2-subagents.md` (background runs, `start_agent`),
 `docs/specs/2026-12-02-v2-agent-run-api.md` (cited as "API": `Idempotency-Key`, `?wait=`, start lock, run view), `docs/specs/2026-11-24-v2-agent-run-transcripts.md`
 (lease and resume) and `docs/specs/2026-12-11-v2-coordinator-ha.md` (rows are the truth; any replica may serve). Closes the "no background runs started from the
@@ -31,7 +31,7 @@ active/active coordinator HA (rows are the truth; any replica may serve).
 
 Out of scope: section 9.
 
-## 2. Facts the design rests on (verified in the tree at `4d008e0a`)
+## 2. Facts the design rests on (verified in the tree before implementation)
 
 Gateway and tokens
 - `POST /v1/agent-runs` (`crates/coordinator/src/gateway/agent_runs.rs`, `run()`) is foreground, Turn mode only, `via = capability:<name>`. Its order: the
@@ -535,7 +535,7 @@ Resume after a coordinator restart is covered at the integration level (7.3); ge
 - `docs/INSTALL.md`: `KUBECLAW_AGENT_MAX_PER_TASK` (table and "Operating subagents"), migration `0120` under "Upgrading", rollout note for the object form, the metric label, the operator
   kill switches (B15), accounting (children count toward the 20 running tasks and the global cap).
 - `docs/PROJECT-STATE.md`: rewrite the risk 300 text (background runs from the gateway added; risk 114 and the remaining non-goals unchanged), status row and "Current numbers"
-  (migration 0120); new residual risks numbered after finding the highest (it is 512 at `4d008e0a`; re-check before writing, then continue from it, so 513 onward): (a) the cascade is
+  (migration 0120); new residual risks numbered after finding the highest (it was 512 before this work; re-check before writing, then continue from it, so 513 onward): (a) the cascade is
   a trigger on every `task` status update (cost and a new pattern); (b) a running child survives manifest or ceiling changes (B15); (c) a child's result is readable only while the parent
   task lives and until retention prunes it; (d) reach: an engine's runs use the profile's whole tool set narrowed only by the optional ceiling (risk 312's counterpart); (e) a refused
   start after the quota check keeps the token spent; (f) `database_busy` on deadlock; (g) the engine's own state (not KubeClaw's) decides cross-user safety, hence the porting checklist.
