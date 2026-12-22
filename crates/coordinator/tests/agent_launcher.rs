@@ -116,7 +116,7 @@ fn request(w: &W, exp_in: i64) -> AgentRunRequest {
         token_exp: chrono::Utc::now().timestamp() + exp_in,
         profile: "general".to_string(),
         task: "go".to_string(),
-        attachments: vec![],
+        attachments: vec![], ceiling: None,
     }
 }
 

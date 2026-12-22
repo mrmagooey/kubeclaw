@@ -32,13 +32,19 @@ struct W {
 
 /// A user on `chan-a` holding exactly the resources in `grants`, with a LIVE turn (one agent slot per turn).
 async fn world(grants: &[&str]) -> W {
+    world_with_tools(grants, vec![]).await
+}
+
+/// As `world`, with capability `echo` listing `tools` (so the principal sees `echo__<tool>`).
+async fn world_with_tools(grants: &[&str], tools: Vec<kubeclaw_coordinator::McpTool>) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let principal = insert_user(&pool, "ann").await;
     insert_channel(&pool, CHAN).await;
+    common::seed_capability(&pool, "echo", "http://echo.test/mcp", &[]).await;
     for r in grants {
         grant_both(&pool, &principal, CHAN, r).await;
     }
-    let mut deps = rich_deps(pool.clone(), Arc::new(FakeLlm::scripted(vec![])), Arc::new(FakeCapability::new(vec![], HashMap::<String, CallResult>::new())), Arc::new(RecordingSink::default()));
+    let mut deps = rich_deps(pool.clone(), Arc::new(FakeLlm::scripted(vec![])), Arc::new(FakeCapability::new(tools, HashMap::<String, CallResult>::new())), Arc::new(RecordingSink::default()));
     deps.jobs = Arc::new(FakeJobRunner::new(HashMap::new()));
     deps.turn_control = Arc::new(TurnControl::new(Duration::from_secs(60)).with_agent_run_limits(AgentRunLimits { max_per_turn: 1, ..AgentRunLimits::default() }));
     let ctx = turn_ctx(&pool, principal, CHAN, "thread-1").await;
@@ -49,7 +55,7 @@ async fn world(grants: &[&str]) -> W {
 const ALL: [&str; 2] = ["tool:kubeclaw/run_agent", "agent:general"];
 
 async fn admit(w: &W, args: Value) -> CapabilityAdmit {
-    agent::admit_for_capability(&w.deps, &w.ctx, VIA, &args).await.expect("admit")
+    agent::admit_for_capability(&w.deps, &w.ctx, VIA, None, &args).await.expect("admit")
 }
 
 fn go() -> Value {
@@ -149,7 +155,7 @@ async fn a_second_run_hits_the_per_turn_limit_and_an_ended_turn_spends_nothing()
     let mut end = end;
     drop(w._live);
     assert!(end.changed().await.is_err());
-    let again = agent::admit_for_capability(&w.deps, &w.ctx, VIA, &go()).await.unwrap();
+    let again = agent::admit_for_capability(&w.deps, &w.ctx, VIA, None, &go()).await.unwrap();
     assert!(matches!(again, CapabilityAdmit::TurnEnded), "a turn that ended is not a limit refusal");
 }
 
@@ -161,7 +167,7 @@ async fn audit_count(pool: &PgPool) -> i64 {
 async fn a_malformed_via_is_an_internal_error_and_writes_nothing() {
     let w = world(&ALL).await;
     for bad in ["echo", "capability:", "capability:Echo", "capability:a__b", "tool:echo", ""] {
-        let r = agent::admit_for_capability(&w.deps, &w.ctx, bad, &go()).await;
+        let r = agent::admit_for_capability(&w.deps, &w.ctx, bad, None, &go()).await;
         assert!(r.is_err(), "{bad:?} is refused");
         assert_eq!(audit_count(&w.pool).await, 0, "no audit rows for {bad:?}");
         assert_eq!(run_count(&w.pool).await, 0, "no run row for {bad:?}");
@@ -176,7 +182,7 @@ async fn a_malformed_via_is_an_internal_error_and_writes_nothing() {
 async fn a_turn_that_was_never_registered_returns_turn_ended_after_the_audit_rows_and_consumes_nothing() {
     let w = world(&ALL).await;
     let ctx = turn_ctx(&w.pool, w.principal, CHAN, "thread-2").await; // a turn that was never registered with `live_turns`
-    let a = agent::admit_for_capability(&w.deps, &ctx, VIA, &go()).await.unwrap();
+    let a = agent::admit_for_capability(&w.deps, &ctx, VIA, None, &go()).await.unwrap();
     assert!(matches!(a, CapabilityAdmit::TurnEnded));
     assert_eq!(audit(&w, "tool:kubeclaw/run_agent").await.len(), 1, "authorization rows are written before the liveness check");
     assert_eq!(audit(&w, "agent:general").await.len(), 1);
@@ -213,4 +219,26 @@ async fn a_request_that_is_refused_before_the_slot_lists_no_tools() {
     let w = world(&["agent:general"]).await;
     assert_eq!(denied_text(&admit(&w, go()).await), PROFILE_NOT_AVAILABLE);
     assert_eq!(listing_rows(&w.pool).await, 0, "a denied delegation performs no listing");
+}
+
+async fn stored_tools(w: &W, run_id: uuid::Uuid) -> Vec<String> {
+    let v: Value = sqlx::query_scalar("SELECT effective_tools FROM agent_run WHERE id = $1").bind(run_id).fetch_one(&w.pool).await.unwrap();
+    let mut names: Vec<String> = serde_json::from_value(v).unwrap();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn ceiling_narrows_effective_tools_stored_on_the_row() {
+    let grants = ["tool:kubeclaw/run_agent", "agent:general", "capability:echo"];
+    let tools = || vec![common::tool("only"), common::tool("other")];
+    let ceiling = vec!["echo__only".to_string()];
+    let w = world_with_tools(&grants, tools()).await;
+    let a = agent::admit_for_capability(&w.deps, &w.ctx, VIA, Some(&ceiling), &go()).await.unwrap();
+    let CapabilityAdmit::Admitted(adm, _end, _) = a else { panic!("admitted") };
+    assert_eq!(stored_tools(&w, adm.run_id).await, vec!["echo__only"], "the intersection is stored");
+    // Twin: no ceiling stores today's list.
+    let w = world_with_tools(&grants, tools()).await;
+    let CapabilityAdmit::Admitted(adm, _end, _) = admit(&w, go()).await else { panic!("admitted") };
+    assert_eq!(stored_tools(&w, adm.run_id).await, vec!["echo__only", "echo__other"]);
 }

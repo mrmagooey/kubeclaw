@@ -214,6 +214,7 @@ async fn run(state: &Arc<GatewayState>, headers: HeaderMap, body: Body) -> Resul
             return Err(refuse(state, principal, &via, &resource, Reason::TurnEnded, agent_run).await)
         }
     }
+    let ceiling = uses.agent_entry(&profile).and_then(kubeclaw_store::registry::AgentUse::ceiling).map(<[String]>::to_vec);
     // 11. The launcher: identity and conversation come from the verified claims only.
     let refund = || state.live_turns.refund_budget(&turn_id);
     let outcome = launcher
@@ -227,6 +228,7 @@ async fn run(state: &Arc<GatewayState>, headers: HeaderMap, body: Body) -> Resul
             profile,
             task,
             attachments,
+            ceiling,
         })
         .await;
     match outcome {

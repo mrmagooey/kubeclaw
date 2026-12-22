@@ -509,7 +509,7 @@ async fn a_capability_started_run_is_not_offered_run_agent() {
         token_exp: chrono::Utc::now().timestamp() + 125,
         profile: "nester".to_string(),
         task: "go".to_string(),
-        attachments: vec![],
+        attachments: vec![], ceiling: None,
     };
     let outcome = tokio::time::timeout(HANG, launcher.start(req)).await.expect("the launcher must not hang");
     assert!(matches!(outcome, AgentRunOutcome::Ok(_)), "{outcome:?}");

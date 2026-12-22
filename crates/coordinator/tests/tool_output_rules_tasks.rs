@@ -596,7 +596,7 @@ async fn launcher_preview_is_filtered() {
         token_exp: Utc::now().timestamp() + 125,
         profile: "general".into(),
         task: "go".into(),
-        attachments: vec![],
+        attachments: vec![], ceiling: None,
     };
     let outcome = tokio::time::timeout(HANG, launcher.start(req)).await.unwrap();
     assert!(matches!(outcome, AgentRunOutcome::Ok(_)), "{outcome:?}");

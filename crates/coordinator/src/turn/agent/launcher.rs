@@ -32,6 +32,8 @@ pub struct AgentRunRequest {
     pub profile: String,
     pub task: String,
     pub attachments: Vec<String>,
+    /// The manifest's `uses.agents` `{profile, tools}` ceiling for this profile; `None` for a plain-name entry.
+    pub ceiling: Option<Vec<String>>,
 }
 
 /// A run that reached an end.
@@ -136,7 +138,7 @@ impl TurnAgentLauncher {
             arguments["attachments"] = json!(req.attachments);
         }
         let (mut adm, mut end, visible) =
-            match admit_for_capability(deps, &ctx, &req.via, &arguments).await? {
+            match admit_for_capability(deps, &ctx, &req.via, req.ceiling.as_deref(), &arguments).await? {
                 CapabilityAdmit::Admitted(adm, end, visible) => (*adm, end, visible),
                 CapabilityAdmit::Refused((_, result, _, _)) => {
                     let text = result["content"][0]["text"]

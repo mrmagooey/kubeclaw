@@ -299,6 +299,16 @@ pub fn effective_tools(parent_visible: &[VisibleTool], jobs: &dyn JobRunner, pro
         .collect()
 }
 
+/// The manifest ceiling (`uses.agents` `{profile, tools}`): retains the names some ceiling item selects, matched as `effective_tools`
+/// matches a profile item (`item_matches` with the tool's capability, found in `visible`). Never widens: only names already in `effective`.
+pub fn apply_ceiling(visible: &[VisibleTool], effective: Vec<String>, ceiling: &[String]) -> Vec<String> {
+    let capability_of = |name: &str| match visible.iter().find(|t| t.name == name).map(|t| &t.source) {
+        Some(ToolSource::Capability { capability, .. }) => Some(capability.name.as_str()),
+        _ => None,
+    };
+    effective.into_iter().filter(|name| ceiling.iter().any(|item| item_matches(item, name, capability_of(name)))).collect()
+}
+
 fn agent_tool(name: &str, description: String, mode: AgentToolMode) -> VisibleTool {
     let mut properties = json!({
         "profile": {"type": "string", "description": "The name of one of the listed profiles."},
@@ -625,7 +635,7 @@ pub enum AdmitOrigin<'a> {
     /// A capability calling `POST /v1/agent-runs` on the turn's behalf (docs/specs/2026-11-23-v2-gateway-agent-runs.md G3, G4): foreground
     /// only, no chain check, and `tool:kubeclaw/run_agent`, `agent:<profile>` and (with attachments) `tool:kubeclaw/read_attachment` are
     /// authorized here with `via` (`capability:<name>`) on the request.
-    Capability { via: &'a str },
+    Capability { via: &'a str, ceiling: Option<&'a [String]> },
     /// The external agent-run API (docs/specs/2026-12-02-v2-agent-run-api.md 8.2, R20): always a background run, `agent:<profile>` authorized
     /// with `via` `api` (no `tool:kubeclaw/run_agent` check), the run id chosen by the caller (idempotency), no chain-depth check and no
     /// per-turn slot (there is no turn), the per-principal API cap before the `agent_run` quota, `approval_reachable` = `approvals`, no nesting
@@ -699,6 +709,7 @@ pub async fn admit_for_capability(
     deps: &TurnDeps,
     ctx: &TurnContext,
     via: &str,
+    ceiling: Option<&[String]>,
     arguments: &Value,
 ) -> anyhow::Result<CapabilityAdmit> {
     // `via` is the caller's own constant (`capability:<name>`), stored on the run row and every audit row: a malformed one is a programming
@@ -709,7 +720,7 @@ pub async fn admit_for_capability(
     }
     // The authorization rows (`tool:kubeclaw/run_agent`, `agent:<profile>`) are written inside the core BEFORE the liveness check, so a turn
     // that has already ended still produces them and then returns `TurnEnded` (nothing spent).
-    Ok(match admit_core(deps, ctx, None, AdmitOrigin::Capability { via }, "", arguments).await? {
+    Ok(match admit_core(deps, ctx, None, AdmitOrigin::Capability { via, ceiling }, "", arguments).await? {
         Ok((admission, Some(end), visible)) => CapabilityAdmit::Admitted(Box::new(admission), end, visible),
         Ok((_, None, _)) => anyhow::bail!("a capability admission came back without its turn's end signal"),
         Err(CoreRefusal::Refused(r)) => CapabilityAdmit::Refused(r),
@@ -821,6 +832,20 @@ async fn list_for(deps: &TurnDeps, ctx: &TurnContext, approval_reachable: bool) 
     .tools)
 }
 
+/// The read-only gates of a run with no turn, decided BEFORE the `agent_run` quota is charged so a refusal spends no token: the
+/// API's per-principal cap of non-terminal runs (`api_cap`), then the caps `create_task` enforces. A concurrent start can still take the
+/// last slot after this read (the API's per-user start lock closes that between API starts); `create_task` then decides.
+async fn detached_gate(deps: &TurnDeps, ctx: &TurnContext, limits: &super::control::AgentRunLimits, api_cap: bool) -> anyhow::Result<Result<(), CoreRefusal>> {
+    if api_cap && agent_run::count_active_api_runs(&deps.pool, ctx.principal.0).await? >= i64::from(limits.api_max_per_principal) {
+        return Ok(Err(CoreRefusal::ApiCapped));
+    }
+    Ok(match kubeclaw_store::task::agent_headroom(&deps.pool, ctx.principal.0, i64::from(limits.max_background)).await? {
+        kubeclaw_store::task::Headroom::Ok => Ok(()),
+        kubeclaw_store::task::Headroom::PrincipalCap => Err(CoreRefusal::ApiCapacity(format!("too many running background tasks (limit {})", kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL))),
+        kubeclaw_store::task::Headroom::GlobalCap => Err(CoreRefusal::ApiCapacity(crate::task::agent::AGENT_CAPACITY_TEXT.to_string())),
+    })
+}
+
 async fn admit_core(
     deps: &TurnDeps,
     ctx: &TurnContext,
@@ -840,7 +865,7 @@ async fn admit_core(
             };
             (*mode, None, None, None)
         }
-        AdmitOrigin::Capability { via } => (AgentToolMode::Foreground, Some(via), Some(via), None),
+        AdmitOrigin::Capability { via, .. } => (AgentToolMode::Foreground, Some(via), Some(via), None),
         AdmitOrigin::Api { approvals, run_id, .. } => (AgentToolMode::Background, None, Some(API_VIA), Some((approvals, run_id))),
     };
     let direct_tool = if let AdmitOrigin::Api { tool_call, .. } = origin { tool_call } else { None };
@@ -926,20 +951,10 @@ async fn admit_core(
     // The per-turn slot (and the quota below) is spent BEFORE the argument guards run, like `tool_invocation` in `admit_tool_call`
     // (D15): a guard that then refuses the call has still been charged, and the row it opened is closed by `abandon`. The slot and the
     // turn's end signal are taken in ONE locked step: a turn that has ended spends nothing.
-    // The API origin has no turn: no slot, no end signal. Its own per-principal cap of non-terminal runs comes BEFORE the quota (spec 8.2 steps 5, 6).
+    // The API origin has no turn: no slot, no end signal; its gate (per-principal cap, headroom) comes BEFORE the quota (spec 8.2 steps 5, 6).
     let end = if api.is_some() {
-        if agent_run::count_active_api_runs(&deps.pool, ctx.principal.0).await? >= i64::from(limits.api_max_per_principal) {
-            return Ok(Err(CoreRefusal::ApiCapped));
-        }
-        // The caps `create_task` enforces, read here (read-only) BEFORE the `agent_run` quota is charged, so a refusal that can be seen
-        // without writing spends no token. A concurrent start can still take the last slot after this read (the API's per-user start lock
-        // closes that between API starts); `create_task` then decides.
-        match kubeclaw_store::task::agent_headroom(&deps.pool, ctx.principal.0, i64::from(limits.max_background)).await? {
-            kubeclaw_store::task::Headroom::Ok => {}
-            kubeclaw_store::task::Headroom::PrincipalCap => {
-                return Ok(Err(CoreRefusal::ApiCapacity(format!("too many running background tasks (limit {})", kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL))));
-            }
-            kubeclaw_store::task::Headroom::GlobalCap => return Ok(Err(CoreRefusal::ApiCapacity(crate::task::agent::AGENT_CAPACITY_TEXT.to_string()))),
+        if let Err(refused) = detached_gate(deps, ctx, limits, true).await? {
+            return Ok(Err(refused));
         }
         None
     } else {
@@ -971,7 +986,10 @@ async fn admit_core(
     // Model-started: neither this run (`via`, the capability path) nor the turn it belongs to (`ctx.started_via`) was started by a capability.
     // The two differ (a capability's run has `via` under an ordinary turn context; a capability-started turn's own calls have `ctx.started_via`), so both stay.
     let nest = matches!(origin, AdmitOrigin::Model { .. }) && nests(&profile.tools, ctx.started_via.is_none(), run_depth, limits.max_run_depth);
-    let effective = effective_tools(visible, deps.jobs.as_ref(), &profile, EffectiveRules { approval_reachable, nest });
+    let mut effective = effective_tools(visible, deps.jobs.as_ref(), &profile, EffectiveRules { approval_reachable, nest });
+    if let AdmitOrigin::Capability { ceiling: Some(ceiling), .. } = origin {
+        effective = apply_ceiling(visible, effective, ceiling);
+    }
     let run_id = api.map_or_else(Uuid::new_v4, |(_, id)| id);
     let deadline = (mode == AgentToolMode::Background).then(|| {
         // A stored default is clamped into the documented range, never `unwrap_or(0)`: a malformed row cannot make a run that ends at once.
@@ -1402,6 +1420,43 @@ pub(super) async fn dispatch_background(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cap_tool(cap: &str, name: &str) -> VisibleTool {
+        let mut t = agent_tool(name, String::new(), AgentToolMode::Foreground);
+        t.source = ToolSource::Capability {
+            capability: kubeclaw_store::capability::CapabilityRow {
+                upstream: None,
+                tools: None,
+                name: cap.into(),
+                endpoint: "http://x".into(),
+                hooks: vec![],
+                user_credentials: vec![],
+                uses: Default::default(),
+                identity_claims: None,
+                hook_config: Default::default(),
+                approval_tools: vec![],
+                parallel_tools: vec![],
+            },
+            raw_tool_name: name.into(),
+        };
+        t
+    }
+
+    #[test]
+    fn apply_ceiling_matrix() {
+        // `echo__a`, `echo__b` are capability tools; `echo__reg` is a non-capability tool whose name merely starts with `echo__`.
+        let visible = vec![cap_tool("echo", "echo__a"), cap_tool("echo", "echo__b"), agent_tool("echo__reg", String::new(), AgentToolMode::Foreground), cap_tool("other", "other__c")];
+        let effective: Vec<String> = ["echo__a", "echo__b", "echo__reg", "other__c"].map(String::from).to_vec();
+        let c = |items: &[&str]| apply_ceiling(&visible, effective.clone(), &items.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(c(&["echo__a"]), vec!["echo__a"], "exact name");
+        assert_eq!(c(&["*"]), effective, "star keeps all");
+        assert_eq!(c(&["echo__*"]), vec!["echo__a", "echo__b"], "prefix does not sweep the non-capability tool");
+        assert_eq!(c(&["echo__reg"]), vec!["echo__reg"], "exact name selects a non-capability tool");
+        assert_eq!(c(&["nothing"]), Vec::<String>::new(), "empty intersection");
+        assert_eq!(c(&[]), Vec::<String>::new(), "empty ceiling");
+        let narrowed = apply_ceiling(&visible, vec!["echo__a".to_string()], &["*".to_string()]);
+        assert_eq!(narrowed, vec!["echo__a"], "a ceiling never adds a name absent from effective");
+    }
 
     fn summary_named(name: Option<&str>) -> attachment_handle::AttachmentSummary {
         attachment_handle::AttachmentSummary {
