@@ -973,3 +973,20 @@ async fn interleave_parent_end_vs_start() {
     assert_eq!(c.status, TaskStatus::Cancelled);
     assert_eq!(c.cancelled_by, Some(format!("task:{}", parent.id.0)));
 }
+
+#[tokio::test]
+async fn existing_replay_spends_nothing() {
+    let w = world().await;
+    let (parent, _) = parent_with_children(&w, 0).await;
+    let id = Uuid::new_v4();
+    let out = start_child(&w, id, link(&parent, 4, 10), 3600, 100)
+        .await
+        .unwrap();
+    assert!(matches!(out, CreateOutcome::Created(_)), "{out:?}");
+    let spent = reload(&w, parent.id).await.nested_calls;
+    let out = start_child(&w, id, link(&parent, 4, 10), 3600, 100)
+        .await
+        .unwrap();
+    assert!(matches!(out, CreateOutcome::Existing(_)), "{out:?}");
+    assert_eq!(reload(&w, parent.id).await.nested_calls, spent);
+}

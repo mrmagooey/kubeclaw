@@ -500,10 +500,9 @@ impl TurnAgentLauncher {
                 drop_created_conversation(deps, conversation_id, created_conversation).await;
                 return Ok(Refused(lost_cap_refusal(key_sent)));
             }
-            // Capacity; `parent` is None here, so any parent refusal is unreachable and fails closed the same way.
-            Ok(_) => {
+            Ok(refused) => {
                 drop_created_conversation(deps, conversation_id, created_conversation).await;
-                return Ok(Refused(capacity_refusal()));
+                return Ok(Refused(capacity_refusal(&refused)));
             }
             Err(error) => {
                 drop_created_conversation(deps, conversation_id, created_conversation).await;
@@ -692,7 +691,21 @@ fn record_outcome(outcome: &ApiStartOutcome) {
     }
 }
 
-fn capacity_refusal() -> ApiRefusal {
+/// The refusal for the outcomes that are left after `Created`, `Existing`, `InUse` and `Refused`: the global cap, and (unreachable here,
+/// `parent` is None for an API run) the parent refusals, which fail closed the same way. Explicit, so a new variant must be placed.
+fn capacity_refusal(outcome: &CreateOutcome) -> ApiRefusal {
+    match outcome {
+        CreateOutcome::CapacityReached
+        | CreateOutcome::ParentNotRunning
+        | CreateOutcome::ParentDeadlineTooClose
+        | CreateOutcome::TooManyChildren
+        | CreateOutcome::TaskBudgetExceeded
+        | CreateOutcome::TaskLimit
+        | CreateOutcome::Created(_)
+        | CreateOutcome::Existing(_)
+        | CreateOutcome::InUse
+        | CreateOutcome::Refused { .. } => {}
+    }
     ApiRefusal::Capacity(crate::task::agent::AGENT_CAPACITY_TEXT.to_string())
 }
 

@@ -614,6 +614,10 @@ pub async fn create_task_supervised(
             }
         }
     };
+    // A parent-linked start that created nothing (a replay or a taken id) must not keep the nested-call unit it spent: roll back.
+    if new.parent.is_some() && !matches!(outcome, CreateOutcome::Created(_)) {
+        return Ok(outcome);
+    }
     tx.commit().await?;
     Ok(outcome)
 }
