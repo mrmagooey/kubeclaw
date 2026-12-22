@@ -34,7 +34,7 @@ means nothing is declared):
 - `attachments`: boolean, allows `GET /v1/attachments/:handle` (section 5e).
 - `tasks`: boolean, capabilities only (a tool manifest cannot): lets you report and complete
   **background tasks** (section 5g). Removing it later cancels your running tasks on the next sweep.
-- `agents`: capabilities only: up to 20 agent profile names (validated like profile names, no duplicates). Lets you start subagent runs from a live turn through `POST /v1/agent-runs` for exactly those profiles (section 5q). Listing a profile hands this capability that profile's whole tool set (section 5q, "Reach"). An older coordinator replica refuses a manifest that carries it (INSTALL "Operating subagents", rollout).
+- `agents`: capabilities only: up to 20 agent profile names (validated like profile names, no duplicates). Each entry is a profile name or an object `{"profile": "<name>", "tools": [..]}` whose `tools` (1 to 64 patterns) narrow what runs of that profile may call. Lets you start subagent runs through `POST /v1/agent-runs` for exactly those profiles: foreground runs from a live turn, and background runs under a task of yours with a Task-mode delegation (section 5q). `uses.agents.profile` and `uses.agents.tools` are the two members of the object form. Listing a profile hands this capability that profile's whole tool set (section 5q, "Reach"). An older coordinator replica refuses a manifest that carries it (INSTALL "Operating subagents", rollout).
 - `capabilities`: at most 32 unique names matching `^[a-z0-9_]+$`; each must be registered
   at `put` time, must not be your own name and must not be a reserved name
   (`kubeclaw`, `kubeclaw_*`, `kubeclaw-*`). Section 5a describes the call path.
@@ -2628,13 +2628,26 @@ A BACKGROUND run whose coordinator restarted (or was stopped for a deploy) is re
 
 ## 5q. Starting subagent runs (`POST /v1/agent-runs`)
 
-Spec: `docs/specs/2026-11-23-v2-gateway-agent-runs.md`. Operator notes: `docs/INSTALL.md`, "Operating subagents"; admin view: `docs/ADMIN-API.md`, "Subagents". A capability that is called during a live turn can start a subagent run of an operator-defined profile ([5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)) and take its report, without the model asking for it. Background runs are not available this way: only the synchronous, in-turn form exists.
+Specs: `docs/specs/2026-11-23-v2-gateway-agent-runs.md` (foreground runs) and `docs/specs/2026-12-22-v2-capability-background-runs.md` (background runs). Operator notes: `docs/INSTALL.md`, "Operating subagents"; admin view: `docs/ADMIN-API.md`, "Subagents". A capability can start a subagent run of an operator-defined profile ([5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)) and take its report, without the model asking for it. There are two modes, chosen by the token you present and by `background` in the body:
 
-**Two routes share the path `POST /v1/agent-runs`.** This section is about the one on the workload gateway: it is synchronous (the call returns the report when the run ends), a capability calls it with a capability delegation token in `x-kubeclaw-delegation`, and it works only inside a live turn. The route of the same path on the admin listener is another API for users and their automation: it is asynchronous (`202` with a run id, then `GET /v1/agent-runs/<id>`), it is called with a user session token or an API key, and it is not available to a capability. See `docs/ADMIN-API.md`, "Agent runs API", and `docs/INSTALL.md`, "The agent runs API".
+| | Foreground | Background |
+|---|---|---|
+| Token | Turn-mode delegation of a live turn | Task-mode delegation of your own running task ([5g](#5g-background-tasks)) |
+| `background` in the body | absent or `false` | `true` (required) |
+| Answer | synchronous: the report when the run ends (up to about 110 seconds) | `202` with the run object at once; you read, wait for, list and cancel it later |
+| Lifetime | the turn | your task: the runs are children of it and end with it |
+| Result goes to | you | you (no follow-up turn per run) |
+| Section | [Foreground runs](#foreground-runs-turn-token) | [Background runs](#background-runs-task-token) |
+
+A Turn token with `background: true` is `403 wrong_kind` (the Turn token dies with the turn, so you could not poll), and a Task token without it is `403 wrong_kind` too. Only a Task-mode token starts background runs.
+
+**Two routes share the path `POST /v1/agent-runs`.** The one on the workload gateway is for capabilities: in foreground mode it is synchronous (the call returns the report when the run ends), a capability calls it with a capability delegation token in `x-kubeclaw-delegation`, and it works only inside a live turn; in background mode (Task token, `background: true`) it answers `202` at once and the sibling read routes follow the run. The route of the same path on the admin listener is another API for users and their automation: it is asynchronous (`202` with a run id, then `GET /v1/agent-runs/<id>`), it is called with a user session token or an API key, and it is not available to a capability. See `docs/ADMIN-API.md`, "Agent runs API", and `docs/INSTALL.md`, "The agent runs API".
+
+## Foreground runs (Turn token)
 
 ### Declare it
 
-List the profiles you may start in `uses.agents` ([section 1](#1-declare-uses)); add `uses.attachments` too if you pass attachments. The user must hold `invoke tool:kubeclaw/run_agent` and `invoke agent:<profile>` (and `invoke tool:kubeclaw/read_attachment` when you pass attachments), under the channel ceiling, exactly as for a model-started run. Neither is seeded.
+List the profiles you may start in `uses.agents` ([section 1](#1-declare-uses)); add `uses.attachments` too if you pass attachments. The user must hold `invoke tool:kubeclaw/run_agent` and `invoke agent:<profile>` (and `invoke tool:kubeclaw/read_attachment` when you pass attachments), under the channel ceiling, exactly as for a model-started run. Neither is seeded. An entry may also be the object form that narrows the run's tools (see "The `tools` ceiling" below); it applies to foreground runs too.
 
 ### Request and response
 
@@ -2708,11 +2721,217 @@ A run started this way does not deliver files: the files its tools produced are 
 
 Errors use the gateway's Anthropic-shaped body (`{"type": "error", "error": {"type", "message"}}`).
 
+## Background runs (Task token)
+
+A capability that serves a task ([5g](#5g-background-tasks)) can hand parts of it to agent runs that execute in the background. Each run is a child of your task. The coordinator runs it (on any replica, with the stored transcript and resume of [5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)), and you read its result over the gateway. This replaces an engine's own lifecycle for sub-steps: you keep the plan, KubeClaw keeps the runs, the deadlines, the cancellation, the audit and the admin view. The worked example is [Porting an agent framework](#porting-an-agent-framework).
+
+### Start: `POST /v1/agent-runs` with `background: true`
+
+Declare the profile in `uses.agents` ([section 1](#1-declare-uses)) and `uses.tasks` (you need a task delegation). Get the delegation with `POST /v1/tasks/<external_id>/delegation` and your service token (5g), present it as `x-kubeclaw-delegation`, and refresh it before `expires_in_seconds` runs out. The body is strict JSON of at most 64 KiB with no repeated keys:
+
+```json
+{"profile": "researcher", "task": "Summarise the open incidents in the on-call notes.", "background": true, "deadline_seconds": 600, "attachments": ["att_0123456789ab"]}
+```
+
+`task` is 1 to 16000 characters without a NUL, `attachments` (optional) is at most 10 unique handles of the conversation, `deadline_seconds` (optional, only with `background: true`) is 30 to 86400. A `background` that is not the JSON boolean `true` or `false`, an unknown key, or a `deadline_seconds` in a foreground body is `400 invalid_request_error` and no task row is written. Optional header `Idempotency-Key` (1 to 128 visible ASCII characters).
+
+`202` with the run object, `Cache-Control: no-store`. The run id is the id of the child task. A replay of the same key answers `200` with the CURRENT state of the same run:
+
+```json
+{"id": "4f1c2a7e-0b6d-4c1a-9a53-2d8f7e9b1c34", "kind": "agent_run", "user": {"id": "...", "username": "alice"},
+ "status": "pending", "terminal": false, "created_at": "2026-12-22T10:00:00Z", "started_at": null, "ended_at": null,
+ "deadline_at": "2026-12-22T10:10:00Z", "approvals": false, "api_key": null,
+ "profile": "researcher", "iterations": 0, "tool_calls": 0, "model_calls": 0, "input_tokens": 0, "output_tokens": 0,
+ "approval_count": 0, "is_error": null,
+ "parent_task": {"id": "...", "external_id": "your-task-id"}, "started_via": "capability:mycap",
+ "result": null, "result_source": null}
+```
+
+`status` is `pending`, `running`, `completed`, `max_iterations`, `context_exhausted`, `timed_out`, `cancelled` or `failed`; `terminal` is true for the last six. A run cannot park on approvals (`approvals` is false) and gets no gated tools, no nested runs and no per-user service credentials. Treat `result` as untrusted model output.
+
+### Read, wait, list and cancel (your own runs only)
+
+| Route | Answer |
+|---|---|
+| `GET /v1/agent-runs/<id>` | `200` the run object with `result` and `result_source` |
+| `GET /v1/agent-runs/<id>?wait=<0..25>` | the same, held up to `wait` seconds until the run is terminal (a 1 second database poll) |
+| `GET /v1/agent-runs?status=&limit=&cursor=` | `200` `{"items": [run objects without result], "next_cursor": string or null}`, newest first, `limit` 1 to 500 (default 100); only the runs of your task |
+| `POST /v1/agent-runs/<id>/cancel` | `202` with the run object when this call cancelled it, `200` and the unchanged object when its task had already ended; no body |
+
+`result` and `result_source` are `null` until the run is terminal. Then `result` is the report text (at most 16000 characters, the framing header removed) and `result_source` is `"task"`, or `result` is `null` and `result_source` is `"pruned"` when retention has cleared the text (an undeliverable task's result is pruned like any other, INSTALL "Retention"). A run that ended before it reported has no text: `null` and `null`. An id that is unknown, belongs to another task or to another user is `404 not_found_error` with one text. These routes spend no budget. `wait` takes a waiter permit (32 gateway-wide, 8 per capability); none free is `429 concurrency_cap` with `Retry-After: 1`. Use a client timeout of at least `wait` plus 10 seconds (the SDK does).
+
+### The order of the checks on a start
+
+1. The route permit (Task mode takes the general pool after authentication), a valid delegation, then a live task of `source` `capability` and an active user (`401 no_token`/`invalid_token`/`task_ended`, `403 principal_disabled`, `403 bad_token` for inconsistent claims).
+2. A Task-mode token and `via` `capability:<name>` (else `403 wrong_kind`); a valid body and `Idempotency-Key` (`400`).
+3. Your LIVE manifest lists the profile in `uses.agents` (and `uses.attachments` with attachments), else `403 not_declared`; no launcher, `503 agent_runs_unavailable`.
+4. The per-user start lock, then the idempotency lookup: **a replay returns the existing run of your own task without authorizing again** (it is a read of your own run); a new start continues.
+5. The user holds `invoke tool:kubeclaw/run_agent` and `invoke agent:<profile>` (and `tool:kubeclaw/read_attachment`), under the channel ceiling, each audited with `via` `capability:<name>` (`403 agent profile not available`, `attachment not available`); the `agent_run` and `task_create` quotas (`403 quota exceeded for agent_run; retry after <n>s`). A refusal after the quota check keeps the quota token spent (risk 517).
+6. One transaction locks the user, conversation and your task row, then checks: the task is still running (`409 task_not_running`), at least 30 seconds are left (`409 task_deadline_too_close`), fewer than `KUBECLAW_AGENT_MAX_PER_TASK` children are running (`429 too_many_runs`), the task's nested-call budget has a unit (`429 task_budget_exceeded`), then the per-user cap of 20 running background tasks and the global cap `KUBECLAW_AGENT_MAX_BACKGROUND` (`429`, text `too many running background tasks (limit 20)` or `too many subagents are running; try later`, audited with the code `concurrency_cap`). A refusal inside the transaction writes nothing and spends nothing, so the same `Idempotency-Key` works when the cause clears.
+
+Every refusal after the principal is known writes a deny row with `via` `capability:<name>`; the exceptions are the 429 of the route and waiter permit pools (`concurrency_cap` from a permit), which are not audited. A capacity refusal (the per-user or global cap) IS audited, with the code `concurrency_cap`.
+
+### Errors at a glance (background routes)
+
+| Status | Code or text | Routes | Cause and what to do |
+|---|---|---|---|
+| 400 | `invalid_request_error` | all | malformed body, query, id, `Idempotency-Key`, `wait` (not 0 to 25), `deadline_seconds` outside 30..=86400; fix the request |
+| 401 | `no_token`, `invalid_token` | all | no or bad delegation; refresh it |
+| 401 | `task_ended` | all | your task has ended: final, stop (the token is refused once the parent ends) |
+| 403 | `wrong_kind` | all | a Turn token with `background: true` (`background runs need a task delegation`), a Task token without it, a service token |
+| 403 | `not_declared` | start | the profile is not in your live `uses.agents` |
+| 403 | `agent profile not available`, `attachment not available`, `quota exceeded for agent_run; retry after <n>s` | start | the user, channel, profile or quota refuses |
+| 403 | `principal_disabled`, `bad_token` | all | the user is disabled; inconsistent claims |
+| 404 | `not_found_error` | get, cancel | unknown id, another task's run, another user's run |
+| 408 / 413 | `request_timeout`, `request_too_large` | start, cancel | body not received in time; over 64 KiB |
+| 409 | `task_not_running` | start | the parent ended or changed (final, do not retry) |
+| 409 | `task_deadline_too_close` | start | under 30 seconds left on your task; nothing was started |
+| 409 | `idempotency_key_used` | start | the key's run no longer exists; use a new key |
+| 409 | `request_in_progress` | start | another start of this user held the start lock for 10 seconds; retry with the same key |
+| 429 | `task_budget_exceeded` | start | the task's nested-call budget is used up (`KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK`); PERMANENT for this task |
+| 429 | `too_many_runs` | start | the task already has `KUBECLAW_AGENT_MAX_PER_TASK` running children; clears when one ends |
+| 429 | `concurrency_cap` | all | a permit pool or the waiter permits is full, or the per-user or global cap of background tasks is reached; clears when a run ends (`Retry-After`) |
+| 503 | `start_busy` | start | every start slot is held by other users' starts; retry (`Retry-After: 1`) |
+| 503 | `database_busy` | start | a deadlock or lock failure in the start transaction; nothing was written; retry (`Retry-After: 1`) |
+| 503 | `agent_runs_unavailable` | start | no launcher in this coordinator |
+
+Errors use the gateway's Anthropic-shaped body (`{"type": "error", "error": {"type", "message"}}`, the code is the text before the first `:`). **Retry guidance:** `429 task_budget_exceeded` is permanent; `429 too_many_runs` and `429 concurrency_cap` clear when a run ends, so wait (honour `Retry-After`) and retry with the SAME key; `503 start_busy`, `503 database_busy` and `409 request_in_progress` are transient and safe to retry with the same key; `401 task_ended` and `409 task_not_running` are final.
+
+### Idempotency
+
+Send `Idempotency-Key` on every start. The run id is derived from your capability, the user, your task, the profile and the key (not the task text, which a replay does not compare), so a restarted engine that repeats the call with the same key finds its run instead of starting a second one (`200` with the current state). Without a key every start is a new run. A key is never burned by a refusal: a start refused by `too_many_runs`, `task_deadline_too_close`, a user cap or a database error rolls back and writes nothing, so the same key succeeds later. `idempotency_key_used` appears only when the id exists as a task without its run row; use a new key.
+
+### Deadline
+
+The child's deadline is `deadline_seconds` (30 to 86400; default the profile's default deadline, clamped to 30..=86400), clamped to `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS` and never later than your task's own deadline. A start with under 30 seconds left on your task is `409 task_deadline_too_close`. A run that reaches its deadline ends `timed_out`; at your task's deadline your task and its children end together.
+
+### Cap and accounting
+
+One start costs one unit of your task's nested-call budget (`KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK`, default 256; a refused start gives it back), at most `KUBECLAW_AGENT_MAX_PER_TASK` (default 4) of your children run at once, and each child counts toward the user's 20 running background tasks, `KUBECLAW_AGENT_MAX_BACKGROUND` and the `agent_run` and `task_create` quotas. Reads, lists and cancels spend nothing.
+
+### Lifecycle: cascade and the unread result
+
+**Read every child result BEFORE completing the parent.** When your task leaves `running` (you complete it, the user or an operator cancels it, it times out), every child still running is cancelled by the database in the same statement: `cancelled_by` `task:<parent id>`, `cancel_reason` `parent_ended`, with an audit row (`task cancelled: parent task ended`). The exceptions: a conversation delete cancels them itself (`system:conversation_deleted`), and a principal erase may end them as `system:principal_erased`. Once the parent has ended, your task token is refused with `401 task_ended`, so a result you did not read before completing is lost to you (the admin view still shows the task row, until retention prunes it). In short: read every child result BEFORE completing the parent. Poll with `wait`, read each `result`, then complete.
+
+A child gets no follow-up turn and no `on_task_complete` hook, emits no `task.started` or settled activity events, and is invisible to the model: it is not in `kubeclaw/list_tasks`, cannot be cancelled with `kubeclaw/cancel_task` and cannot be joined with `kubeclaw/join_tasks`. Its own task ends `undeliverable` with reason `caller`, also when the user is disabled. A user cancels it by cancelling the parent task; an operator can also use `POST /admin/agent-runs/:id/cancel`.
+
+### The `tools` ceiling in `uses.agents`
+
+A `uses.agents` entry is either a profile name or an object:
+
+```json
+"uses": {"tasks": true, "agents": ["scout", {"profile": "general", "tools": ["kubeclaw/web_fetch", "echo__*", "kubeclaw/run_agent"]}]}
+```
+
+`uses.agents.profile` is the profile name; `uses.agents.tools` is 1 to 64 unique patterns, each an exact tool name, `*` (everything), `<capability>__*` (every tool of one capability) or `kubeclaw/run_agent`. A profile may appear once, in either form; at most 20 entries. The ceiling is applied to the run's tools after the profile, the user's grants and the channel ceiling have narrowed them: it only narrows, never widens, and a pattern that matches no tool is not an error. It applies to EVERY run of that profile your capability starts, foreground ones included.
+
+Reach is evaluated at start: the live manifest decides. A running child is not stopped when you edit or remove the entry, change the profile or the user's grants (kill switches: cancel the parent, remove `uses.tasks`, disable the user, or cancel the run). An older coordinator replica refuses an object entry, so roll every replica before using the object form (INSTALL "Operating subagents").
+
+### What guards and the operator see
+
+- Inner calls of the run reach `on_tool_call` and `on_tool_result` guards with `turn_kind: "agent_run"` and `agent_started_via: "capability:<name>"`; inner guard notices are kept.
+- `agent_run.started_by` is `capability`, `started_via` is `capability:<name>`, mode `background`; the child task has `parent_task_id` (shown as `parent_task` `{id, external_id}`). `GET /admin/agent-runs?capability=<name>` and `?parent_task=<uuid>` list them; `GET /admin/tasks?parent_task=<uuid>` the child tasks. The metric `kubeclaw_agent_runs_total` has the label `started_by` (`model`, `capability`, `api`).
+- Audit: the start's authorization rows (`tool:kubeclaw/run_agent`, `agent:<profile>`) carry `via` `capability:<name>`; the child task's own audit row (`task created`, settle) carries `via` `agent:<profile>`; a cancel from you carries `capability:<name>`.
+
 ### Reach: an operator decision
 
 The run's context is `origin: not_direct`, so per-user service credentials are not available to its tools, the same as for background runs.
 
-The run's tools are the profile's tools narrowed by the user's grants and the channel ceiling, exactly as for a model-started run. They are NOT bounded by your own `uses`. Listing a profile in `uses.agents` therefore lets your capability drive that profile's whole tool set with task text of its own choosing, as the user, so operators must review the profile's tools before listing it (risk 312). Declare only the profiles you need, and say in your own documentation what task text you send.
+The run's tools are the profile's tools narrowed by the user's grants and the channel ceiling, exactly as for a model-started run. They are NOT bounded by your own `uses`, but the optional `tools` ceiling of your `uses.agents` entry narrows them (below). Listing a profile in `uses.agents` therefore lets your capability drive that profile's whole tool set with task text of its own choosing, as the user, so operators must review the profile's tools before listing it (risk 312). Declare only the profiles you need, and say in your own documentation what task text you send.
+
+## Porting an agent framework
+
+You have an agent engine with its own run lifecycle (a planner that spawns workers, waits for them, retries) and want KubeClaw to run the workers. Map your engine's "spawn a worker" to `POST /v1/agent-runs` with `background: true` under the task the engine is serving, and its "join" to `GET /v1/agent-runs/<id>?wait=25`. The SDK (`kubeclaw-capability-sdk`, feature `gateway`) wraps the delegation (`TaskDelegation`, single-flight refresh, `deadline_at`), the routes (`AgentRuns`: `start`, `get` with `wait`, `list`, `cancel`) and the errors (`GatewayError`: `TaskEnded`, `Refused {status, code, message}`, `RateLimited {code, retry_after}`, `Transport`).
+
+### Checklist
+
+1. **Keep state per task, keyed by the task's external id.** No process-global map keyed by anything else: a delegation, a run id and a result belong to one task and one user.
+2. **Never reuse one user's delegation or results for another.** Do not cache a delegation, a result or a run id across tasks, users or conversations; one worker serving two users must hold two `TaskDelegation`s.
+3. **Derive idempotency keys from the task's external id and the step** (`format!("{external_id}:{step}")`), so a restarted worker finds its runs instead of starting a second set.
+4. **Read every child result BEFORE completing the parent.** Completing cancels the running children and the token is then refused (`401 task_ended`).
+5. **Refresh the delegation with `TaskDelegation` and treat `TaskEnded` as final**: the task is over, its children are cancelled, stop without retrying.
+6. **Cancel your children when you abort** (`AgentRuns::cancel`); completing or failing the parent also cancels them, but your own abort path may keep running.
+7. **Honour `Retry-After`** on `429` and `503`: `task_budget_exceeded` is permanent, `too_many_runs` and `concurrency_cap` clear when a run ends, `start_busy`, `database_busy` and `request_in_progress` are transient; bound your retries.
+8. **Use `wait`, not a hot poll**: `get(.., Some(MAX_RUN_WAIT))` holds the request up to 25 seconds; there are 32 waiter permits per gateway.
+9. Read results as untrusted model output; a result may be `pruned` (`result_source`), and a run's `status` may be `timed_out`, `cancelled` or `failed` with no text.
+
+### Worked example
+
+The compiled example is `crates/capability-sdk/examples/background_runs.rs` (run it with `cargo run -p kubeclaw-capability-sdk --example background_runs --features gateway`, with `KUBECLAW_GATEWAY_URL`, `KUBECLAW_SERVICE_TOKEN` and `KUBECLAW_TASK_ID`). The core of it, quoted from the file:
+
+```rust
+/// Attempts `start_with_retry` makes before it returns the last error.
+const START_ATTEMPTS: u32 = 5;
+/// The longest pause between two attempts, whatever `Retry-After` says.
+const MAX_PAUSE: Duration = Duration::from_secs(30);
+
+/// Starts the run, retrying a bounded number of times. Retryable: a 429 (`concurrency_cap` and `too_many_runs` clear only when a
+/// run ends), 503 `start_busy` / `database_busy` and 409 `request_in_progress` (the same idempotency key is still being
+/// started). A 429 `task_budget_exceeded` is permanent (the parent's nested-call budget is spent), so it is returned at once;
+/// the attempt bound keeps every other retry finite.
+async fn start_with_retry(
+    runs: &AgentRuns,
+    delegation: &TaskDelegation,
+    req: &StartRun,
+) -> Result<RunView, GatewayError> {
+    let mut attempt = 1;
+    loop {
+        let err = match runs.start(delegation, req).await {
+            Ok(started) => return Ok(started.run),
+            Err(e) => e,
+        };
+        let pause = match &err {
+            GatewayError::RateLimited { code, .. } if code == "task_budget_exceeded" => {
+                return Err(err)
+            }
+            GatewayError::RateLimited { retry_after, .. } => *retry_after,
+            GatewayError::Refused { code, .. }
+                if matches!(
+                    code.as_str(),
+                    "start_busy" | "database_busy" | "request_in_progress"
+                ) =>
+            {
+                Duration::from_secs(1)
+            }
+            _ => return Err(err),
+        };
+        if attempt == START_ATTEMPTS {
+            return Err(err);
+        }
+        attempt += 1;
+        tokio::time::sleep(pause.min(MAX_PAUSE)).await;
+    }
+}
+
+/// Long-polls the run until it is terminal. The gateway holds each request up to 25 seconds; a run that is still going when the
+/// poll returns is read again.
+async fn wait_for_run(
+    runs: &AgentRuns,
+    delegation: &TaskDelegation,
+    mut run: RunView,
+) -> Result<RunView, GatewayError> {
+    while !run.terminal {
+        run = runs.get(delegation, &run.id, Some(MAX_RUN_WAIT)).await?;
+    }
+    Ok(run)
+}
+
+// ... in main, after building `delegation` and `runs`:
+    let step = 1;
+    let request = StartRun {
+        profile: "researcher".into(),
+        task: "Summarise the open incidents in the on-call notes.".into(),
+        deadline_seconds: Some(600),
+        idempotency_key: Some(format!("{external_id}:{step}")),
+        ..Default::default()
+    };
+
+    let outcome = async {
+        let started = start_with_retry(&runs, &delegation, &request).await?;
+        wait_for_run(&runs, &delegation, started).await
+    }
+    .await;
+```
 
 ## 5r. Capability manifest reference
 
@@ -2732,7 +2951,7 @@ the checks on `PUT /admin/registry/capabilities/<name>` (`kubeclaw-admin registr
 | `hook_config` | object keyed by a declared hook name | no | `{}` | Per-hook settings (below). A key must name a hook that `hooks` declares, once. |
 | `approval_tools` | array of at most 64 unique tool names or `"*"` | no | `[]` | Tools whose calls wait for the user's approval (section 5f-1). |
 | `parallel_tools` | array of at most 64 unique tool names or `"*"` | no | `[]` | Tools whose calls may overlap within a turn (section 5f-2); an item also in `approval_tools` is gated and runs alone (warning). |
-| `uses` | object | no | `{}` | Spend and reach declared for the delegation token: `llm`, `embeddings`, `chat`, `attachments`, `tasks` (booleans), `agents` (at most 20 profile names), `capabilities` (names of other capabilities). Section 1. |
+| `uses` | object | no | `{}` | Spend and reach declared for the delegation token: `llm`, `embeddings`, `chat`, `attachments`, `tasks` (booleans), `agents` (at most 20 entries, each a profile name or `{profile, tools}`, section 5q), `capabilities` (names of other capabilities). Section 1. |
 | `identity_claims` | object | no | none (no claim is disclosed) | What the identity token discloses about the user: `username`, `email`, `conversation_kind` (booleans) and `groups` (`true`, or an object `{prefixes, sources}`, at least one of the two, `prefixes` 1 or more strings of at most 128 characters, `sources` `local`, `oidc:*` or `oidc:<issuer>`). Section 5c. |
 | `workload` | object `{namespace, service_account}` | no | none | The Kubernetes ServiceAccount the capability runs as, so it can exchange its pod token for a delegation (section 5h "The exchange"). `namespace` must not be the KubeClaw namespace; the pair may be declared by one capability only. Setting or changing it needs the actor to dominate the capability's service principal's grants. |
 | `upstream` | object `{credential}` | no | none | Registers a third-party MCP server the coordinator reaches through the broker (section 5k-1). |
