@@ -609,6 +609,7 @@ async fn list_tasks_progress_is_null_for_a_job_task_and_for_a_task_with_no_note(
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: None,
+            parent: None,
         },
     )
     .await
@@ -660,6 +661,7 @@ async fn list_tasks_shows_a_job_tasks_progress_note_as_the_self_route_records_it
             source: "job", id: Some(job_id), global_cap: Some(100), capability: "scan", external_id: &ext, principal: t.alice,
             channel_instance: "chan-1", conversation_ref: "c1", conversation_id: t.conv.0, origin_turn_id: "turn-1",
             description: "background tool scan", deadline_seconds: 3600, refuse: None, origin_tool: None,
+            parent: None,
         },
     )
     .await

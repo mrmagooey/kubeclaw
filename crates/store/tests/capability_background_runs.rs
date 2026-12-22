@@ -4,7 +4,7 @@
 use kubeclaw_store::conversation::{load_or_create_conversation, ConversationId};
 use kubeclaw_store::principal_erase::erase_principal_rows;
 use kubeclaw_store::task::{
-    self, CreateOutcome, NewTask, ResultFiltered, TaskId, TaskRow, TaskStatus,
+    self, CreateOutcome, NewTask, ParentLink, ResultFiltered, TaskId, TaskRow, TaskStatus,
 };
 use kubeclaw_store::PrincipalId;
 use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
@@ -51,6 +51,7 @@ async fn capability_task(w: &World, ext: &str) -> TaskRow {
         deadline_seconds: 3600,
         refuse: None,
         origin_tool: None,
+        parent: None,
     };
     match task::create_task(&w.pool, &nt).await.unwrap() {
         CreateOutcome::Created(r) => r,
@@ -419,4 +420,556 @@ async fn conversation_id_set_null_does_not_fire() {
     for k in &kids {
         assert_eq!(reload(&w, k.id).await.status, TaskStatus::Running);
     }
+}
+
+// ---- Task 2: the atomic parent-linked start ------------------------------------------------------------------------------------
+
+fn link(parent: &TaskRow, max_children: i64, max_nested_calls: i32) -> ParentLink<'static> {
+    ParentLink {
+        id: parent.id,
+        capability: "echo",
+        max_children,
+        max_nested_calls,
+        min_remaining_secs: 30,
+    }
+}
+
+/// Start an agent child of `parent` with the given id through the store function.
+async fn start_child(
+    w: &World,
+    id: Uuid,
+    link: ParentLink<'_>,
+    deadline_seconds: u64,
+    global_cap: i64,
+) -> anyhow::Result<CreateOutcome> {
+    start_child_on(
+        &w.pool,
+        (w.principal, w.conv),
+        id,
+        link,
+        deadline_seconds,
+        global_cap,
+    )
+    .await
+}
+
+async fn start_child_on(
+    pool: &PgPool,
+    (principal, conv): (PrincipalId, ConversationId),
+    id: Uuid,
+    link: ParentLink<'_>,
+    deadline_seconds: u64,
+    global_cap: i64,
+) -> anyhow::Result<CreateOutcome> {
+    let ext = format!("agent:{id}");
+    let nt = NewTask {
+        chain_depth: 0,
+        source: "agent",
+        id: Some(id),
+        global_cap: Some(global_cap),
+        capability: "general",
+        external_id: &ext,
+        principal,
+        channel_instance: "chan-1",
+        conversation_ref: "c1",
+        conversation_id: conv.0,
+        origin_turn_id: "turn-1",
+        description: "child",
+        deadline_seconds,
+        refuse: None,
+        origin_tool: Some(task::AGENT_ORIGIN_TOOL),
+        parent: Some(link),
+    };
+    task::create_task_supervised(pool, &nt, None, None).await
+}
+
+async fn task_count(w: &World) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM task")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+async fn set_parent_deadline(w: &World, parent: &TaskRow, interval: &str) {
+    sqlx::query(&format!(
+        "UPDATE task SET deadline_at = now() + interval '{interval}' WHERE id = $1"
+    ))
+    .bind(parent.id.0)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+}
+
+async fn end_child(w: &World, id: TaskId) {
+    sqlx::query(
+        "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'test:done', cancel_reason = 'x' WHERE id = $1",
+    )
+    .bind(id.0)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+}
+
+/// Poll `pg_stat_activity` until a backend running a query containing `fragment` waits on a lock (20 ms steps, 10 s cap).
+async fn wait_blocked(pool: &PgPool, fragment: &str) {
+    for _ in 0..500 {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1 AND pid <> pg_backend_pid()",
+        )
+        .bind(format!("%{fragment}%"))
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if n > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("no backend blocked on a lock in a query containing {fragment:?}");
+}
+
+async fn advisory_locks(w: &World) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn parent_start_success() {
+    let w = world().await;
+    let (parent, _) = parent_with_children(&w, 0).await;
+    set_parent_deadline(&w, &parent, "120 seconds").await;
+    let parent = reload(&w, parent.id).await;
+    let id = Uuid::new_v4();
+    let out = start_child(&w, id, link(&parent, 4, 10), 3600, 100)
+        .await
+        .unwrap();
+    let CreateOutcome::Created(row) = out else {
+        panic!("expected Created, got {out:?}")
+    };
+    assert_eq!(row.id.0, id);
+    assert_eq!(row.parent_task_id, Some(parent.id.0));
+    assert!(
+        row.deadline_at <= parent.deadline_at,
+        "clamped to the parent"
+    );
+    assert!(
+        row.deadline_at > parent.deadline_at - chrono::Duration::seconds(2),
+        "and equal to it for a long request"
+    );
+    assert_eq!(
+        reload(&w, parent.id).await.nested_calls,
+        parent.nested_calls + 1
+    );
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Case {
+    EndedParent,
+    NonCapabilityParent,
+    WrongCapability,
+    PastDeadline,
+    TwentyNineSeconds,
+    FullChildren,
+    BudgetSpent,
+    UserCap,
+    GlobalCap,
+}
+
+async fn arrange(w: &World, case: Case) -> (TaskRow, ParentLink<'static>, i64) {
+    let (parent, _) = parent_with_children(w, 0).await;
+    let (mut max_children, mut max_nested, mut global) = (100, 100, 1000);
+    match case {
+        Case::EndedParent => end_child(w, parent.id).await,
+        Case::NonCapabilityParent => {
+            sqlx::query("UPDATE task SET source = 'agent', external_id = 'agent:' || id, external_key = 'agent:' || id WHERE id = $1")
+                .bind(parent.id.0)
+                .execute(&w.pool)
+                .await
+                .unwrap();
+        }
+        Case::WrongCapability => {
+            sqlx::query("UPDATE task SET capability = 'other' WHERE id = $1")
+                .bind(parent.id.0)
+                .execute(&w.pool)
+                .await
+                .unwrap();
+        }
+        Case::PastDeadline => set_parent_deadline(w, &parent, "-5 seconds").await,
+        Case::TwentyNineSeconds => set_parent_deadline(w, &parent, "20 seconds").await,
+        Case::FullChildren => {
+            for _ in 0..4 {
+                insert_child(w, &parent).await.unwrap();
+            }
+            max_children = 4;
+        }
+        Case::BudgetSpent => {
+            sqlx::query("UPDATE task SET nested_calls = 7 WHERE id = $1")
+                .bind(parent.id.0)
+                .execute(&w.pool)
+                .await
+                .unwrap();
+            max_nested = 7;
+        }
+        Case::UserCap => {
+            for _ in 0..(task::MAX_RUNNING_TASKS_PER_PRINCIPAL - 1) {
+                insert_child(w, &parent).await.unwrap();
+            }
+        }
+        Case::GlobalCap => {
+            for _ in 0..2 {
+                insert_child(w, &parent).await.unwrap();
+            }
+            global = 2;
+        }
+    }
+    let parent = reload(w, parent.id).await;
+    let l = link(&parent, max_children, max_nested);
+    (parent, l, global)
+}
+
+#[tokio::test]
+async fn parent_refusals_write_and_spend_nothing() {
+    use Case::*;
+    for case in [
+        EndedParent,
+        NonCapabilityParent,
+        WrongCapability,
+        PastDeadline,
+        TwentyNineSeconds,
+        FullChildren,
+        BudgetSpent,
+        UserCap,
+        GlobalCap,
+    ] {
+        let w = world().await;
+        let (parent, l, global) = arrange(&w, case).await;
+        let (rows, nested) = (task_count(&w).await, parent.nested_calls);
+        let out = start_child(&w, Uuid::new_v4(), l, 3600, global)
+            .await
+            .unwrap();
+        let ok = match case {
+            EndedParent | NonCapabilityParent | WrongCapability | PastDeadline => {
+                matches!(out, CreateOutcome::ParentNotRunning)
+            }
+            TwentyNineSeconds => matches!(out, CreateOutcome::ParentDeadlineTooClose),
+            FullChildren => matches!(out, CreateOutcome::TooManyChildren),
+            BudgetSpent => matches!(out, CreateOutcome::TaskBudgetExceeded),
+            UserCap => matches!(out, CreateOutcome::TaskLimit),
+            GlobalCap => matches!(out, CreateOutcome::CapacityReached),
+        };
+        assert!(ok, "{case:?}: {out:?}");
+        assert_eq!(task_count(&w).await, rows, "{case:?}: no new task row");
+        let after = reload(&w, parent.id).await.nested_calls;
+        // A refusal after the budget spend (user or global cap) also rolls the spend back.
+        assert_eq!(after, nested, "{case:?}: nested_calls unchanged");
+    }
+}
+
+#[tokio::test]
+async fn thirty_second_floor() {
+    let w = world().await;
+    let (parent, _) = parent_with_children(&w, 0).await;
+    set_parent_deadline(&w, &parent, "32 seconds").await;
+    let out = start_child(&w, Uuid::new_v4(), link(&parent, 4, 10), 3600, 100)
+        .await
+        .unwrap();
+    assert!(matches!(out, CreateOutcome::Created(_)), "{out:?}");
+    set_parent_deadline(&w, &parent, "28 seconds").await;
+    let out = start_child(&w, Uuid::new_v4(), link(&parent, 4, 10), 3600, 100)
+        .await
+        .unwrap();
+    assert!(
+        matches!(out, CreateOutcome::ParentDeadlineTooClose),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn enough_time_left_is_exact() {
+    assert!(task::enough_time_left(30.0, 30));
+    assert!(task::enough_time_left(31.5, 30));
+    assert!(!task::enough_time_left(29.999, 30));
+    assert!(!task::enough_time_left(29.0, 30));
+}
+
+#[tokio::test]
+async fn refused_start_does_not_burn_the_key() {
+    // TooManyChildren: the same id succeeds once a child has finished.
+    let w = world().await;
+    let (parent, kids) = parent_with_children(&w, 4).await;
+    let id = Uuid::new_v4();
+    let out = start_child(&w, id, link(&parent, 4, 100), 3600, 100)
+        .await
+        .unwrap();
+    assert!(matches!(out, CreateOutcome::TooManyChildren), "{out:?}");
+    end_child(&w, kids[0].id).await;
+    let out = start_child(&w, id, link(&parent, 4, 100), 3600, 100)
+        .await
+        .unwrap();
+    assert!(matches!(out, CreateOutcome::Created(_)), "{out:?}");
+
+    // TaskLimit: no born-cancelled row, so the same id succeeds once a slot frees.
+    let w = world().await;
+    let (parent, kids) =
+        parent_with_children(&w, (task::MAX_RUNNING_TASKS_PER_PRINCIPAL - 1) as usize).await;
+    let id = Uuid::new_v4();
+    let out = start_child(&w, id, link(&parent, 100, 100), 3600, 100)
+        .await
+        .unwrap();
+    assert!(matches!(out, CreateOutcome::TaskLimit), "{out:?}");
+    assert!(task::get_task(&w.pool, TaskId(id)).await.unwrap().is_none());
+    end_child(&w, kids[0].id).await;
+    let out = start_child(&w, id, link(&parent, 100, 100), 3600, 100)
+        .await
+        .unwrap();
+    assert!(matches!(out, CreateOutcome::Created(_)), "{out:?}");
+}
+
+async fn race(w: &World, parent: &TaskRow, max_children: i64, max_nested: i32) -> Vec<String> {
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..12 {
+        let pool = w.pool.clone();
+        let (principal, conv, pid) = (w.principal, w.conv.0, parent.id);
+        set.spawn(async move {
+            let id = Uuid::new_v4();
+            let ext = format!("agent:{id}");
+            let nt = NewTask {
+                chain_depth: 0,
+                source: "agent",
+                id: Some(id),
+                global_cap: Some(100),
+                capability: "general",
+                external_id: &ext,
+                principal,
+                channel_instance: "chan-1",
+                conversation_ref: "c1",
+                conversation_id: conv,
+                origin_turn_id: "turn-1",
+                description: "child",
+                deadline_seconds: 3600,
+                refuse: None,
+                origin_tool: None,
+                parent: Some(ParentLink {
+                    id: pid,
+                    capability: "echo",
+                    max_children,
+                    max_nested_calls: max_nested,
+                    min_remaining_secs: 30,
+                }),
+            };
+            let out = task::create_task_supervised(&pool, &nt, None, None)
+                .await
+                .unwrap();
+            format!("{out:?}")
+                .split(['(', ' '])
+                .next()
+                .unwrap()
+                .to_string()
+        });
+    }
+    let mut v = Vec::new();
+    while let Some(r) = set.join_next().await {
+        v.push(r.unwrap());
+    }
+    v
+}
+
+#[tokio::test]
+async fn concurrent_starts_are_exact() {
+    let w = world().await;
+    let (parent, _) = parent_with_children(&w, 0).await;
+    let out = race(&w, &parent, 4, 100).await;
+    assert_eq!(out.iter().filter(|o| *o == "Created").count(), 4, "{out:?}");
+    assert_eq!(
+        out.iter().filter(|o| *o == "TooManyChildren").count(),
+        8,
+        "{out:?}"
+    );
+
+    let w = world().await;
+    let (parent, _) = parent_with_children(&w, 0).await;
+    let out = race(&w, &parent, 100, parent.nested_calls + 3).await;
+    assert_eq!(out.iter().filter(|o| *o == "Created").count(), 3, "{out:?}");
+    assert_eq!(
+        out.iter().filter(|o| *o == "TaskBudgetExceeded").count(),
+        9,
+        "{out:?}"
+    );
+    assert_eq!(
+        reload(&w, parent.id).await.nested_calls,
+        parent.nested_calls + 3
+    );
+}
+
+#[tokio::test]
+async fn is_lock_failure_detects_40p01() {
+    let w = world().await;
+    let (a, _) = parent_with_children(&w, 0).await;
+    let b = capability_task(&w, "parent-2").await;
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let run = |first: TaskId, second: TaskId| {
+        let pool = w.pool.clone();
+        let barrier = barrier.clone();
+        async move {
+            let mut tx = pool.begin().await?;
+            sqlx::query("SELECT 1 FROM task WHERE id = $1 FOR UPDATE")
+                .bind(first.0)
+                .execute(&mut *tx)
+                .await?;
+            barrier.wait().await;
+            sqlx::query("SELECT 1 FROM task WHERE id = $1 FOR UPDATE")
+                .bind(second.0)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            anyhow::Ok(())
+        }
+    };
+    let (r1, r2) = tokio::join!(run(a.id, b.id), run(b.id, a.id));
+    let errs: Vec<_> = [r1, r2].into_iter().filter_map(Result::err).collect();
+    assert_eq!(errs.len(), 1, "exactly one deadlock victim: {errs:?}");
+    assert!(task::is_lock_failure(&errs[0]), "{:?}", errs[0]);
+    assert!(!task::is_lock_failure(&anyhow::anyhow!("plain")));
+}
+
+#[tokio::test]
+async fn interleave_conversation_delete_first() {
+    let w = world().await;
+    let (parent, _) = parent_with_children(&w, 0).await;
+    let mut a = w.pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM conversation WHERE id = $1")
+        .bind(w.conv.0)
+        .execute(&mut *a)
+        .await
+        .unwrap();
+    let rows = task_count(&w).await;
+    let parent_c = parent.clone();
+    let (pool, who) = (w.pool.clone(), (w.principal, w.conv));
+    let h = tokio::spawn(async move {
+        start_child_on(
+            &pool,
+            who,
+            Uuid::new_v4(),
+            link(&parent_c, 4, 10),
+            3600,
+            100,
+        )
+        .await
+    });
+    wait_blocked(&w.pool, "FROM conversation").await;
+    a.commit().await.unwrap();
+    let out = h.await.unwrap().unwrap();
+    assert!(matches!(out, CreateOutcome::ParentNotRunning), "{out:?}");
+    assert_eq!(reload(&w, parent.id).await.status, TaskStatus::Cancelled);
+    assert_eq!(task_count(&w).await, rows, "no new row");
+    assert_eq!(advisory_locks(&w).await, 0);
+}
+
+#[tokio::test]
+async fn interleave_start_first_then_delete() {
+    let w = world().await;
+    let (parent, _) = parent_with_children(&w, 0).await;
+    let out = start_child(&w, Uuid::new_v4(), link(&parent, 4, 10), 3600, 100)
+        .await
+        .unwrap();
+    let CreateOutcome::Created(child) = out else {
+        panic!("{out:?}")
+    };
+    sqlx::query("DELETE FROM conversation WHERE id = $1")
+        .bind(w.conv.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let c = reload(&w, child.id).await;
+    assert_eq!(c.status, TaskStatus::Cancelled);
+    assert_eq!(
+        c.cancelled_by.as_deref(),
+        Some("system:conversation_deleted")
+    );
+    assert_eq!(reload(&w, parent.id).await.status, TaskStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn interleave_principal_erase() {
+    let w = world().await;
+    let (parent, _) = parent_with_children(&w, 0).await;
+    // The erase's shape: the user row locked FOR UPDATE and the principal's tasks ended in one transaction.
+    let mut a = w.pool.begin().await.unwrap();
+    sqlx::query(r#"SELECT 1 FROM "user" WHERE id = $1 FOR UPDATE"#)
+        .bind(w.principal.0)
+        .execute(&mut *a)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:principal_erased', \
+         cancel_reason = 'principal_erased' WHERE principal = $1 AND status = 'running'",
+    )
+    .bind(w.principal.0)
+    .execute(&mut *a)
+    .await
+    .unwrap();
+    let rows = task_count(&w).await;
+    let (pool, who, l) = (w.pool.clone(), (w.principal, w.conv), link(&parent, 4, 10));
+    let h =
+        tokio::spawn(async move { start_child_on(&pool, who, Uuid::new_v4(), l, 3600, 100).await });
+    wait_blocked(&w.pool, "FROM \"user\"").await;
+    a.commit().await.unwrap();
+    match h.await.unwrap() {
+        Ok(CreateOutcome::ParentNotRunning) => {}
+        Err(e) if task::is_lock_failure(&e) => {}
+        other => panic!("expected ParentNotRunning or a lock failure, got {other:?}"),
+    }
+    assert_eq!(task_count(&w).await, rows, "no orphan child row");
+    assert_eq!(
+        advisory_locks(&w).await,
+        0,
+        "no leftover task_principal lock"
+    );
+}
+
+#[tokio::test]
+async fn interleave_parent_end_vs_start() {
+    let w = world().await;
+    let (parent, _) = parent_with_children(&w, 0).await;
+    let mut a = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM task WHERE id = $1 FOR UPDATE")
+        .bind(parent.id.0)
+        .execute(&mut *a)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'admin:x', cancel_reason = 'cancelled' WHERE id = $1",
+    )
+    .bind(parent.id.0)
+    .execute(&mut *a)
+    .await
+    .unwrap();
+    let rows = task_count(&w).await;
+    let (pool, who, l) = (w.pool.clone(), (w.principal, w.conv), link(&parent, 4, 10));
+    let h =
+        tokio::spawn(async move { start_child_on(&pool, who, Uuid::new_v4(), l, 3600, 100).await });
+    wait_blocked(&w.pool, "status, source, capability").await;
+    a.commit().await.unwrap();
+    let out = h.await.unwrap().unwrap();
+    assert!(matches!(out, CreateOutcome::ParentNotRunning), "{out:?}");
+    assert_eq!(task_count(&w).await, rows);
+
+    // Reverse order: the start commits first, then the parent's cancel ends the new child through the trigger.
+    let w = world().await;
+    let (parent, _) = parent_with_children(&w, 0).await;
+    let out = start_child(&w, Uuid::new_v4(), link(&parent, 4, 10), 3600, 100)
+        .await
+        .unwrap();
+    let CreateOutcome::Created(child) = out else {
+        panic!("{out:?}")
+    };
+    let out = task::cancel_task_as(&w.pool, parent.id, w.principal, "admin")
+        .await
+        .unwrap();
+    assert!(matches!(out, task::CancelTaskOutcome::Cancelled), "{out:?}");
+    let c = reload(&w, child.id).await;
+    assert_eq!(c.status, TaskStatus::Cancelled);
+    assert_eq!(c.cancelled_by, Some(format!("task:{}", parent.id.0)));
 }

@@ -401,6 +401,38 @@ pub struct NewTask<'a> {
     pub origin_tool: Option<&'a str>,
     /// The chain depth of the turn creating the task (docs/specs/2026-11-23-v2-subagent-hardening.md D1); 0 for inbound and scheduled turns.
     pub chain_depth: u32,
+    /// `Some` for a background agent run started by a capability under its own running task (spec 5.2): the start is then atomic with
+    /// the parent's state, deadline, child count and nested-call budget. `None` for everything else.
+    pub parent: Option<ParentLink<'a>>,
+}
+
+/// The parent a child task is started under, and the limits the start enforces atomically (lock order in [`lock_parent`]).
+pub struct ParentLink<'a> {
+    pub id: TaskId,
+    /// The capability the parent must belong to (token `via` minus `capability:`).
+    pub capability: &'a str,
+    /// `KUBECLAW_AGENT_MAX_PER_TASK`: running children allowed.
+    pub max_children: i64,
+    /// `GatewayConfig.max_nested_calls_per_task`: the parent's nested-call budget.
+    pub max_nested_calls: i32,
+    /// The parent must have at least this many seconds left (30).
+    pub min_remaining_secs: i64,
+}
+
+/// The parent's remaining time suffices: exact, `left >= min`.
+pub fn enough_time_left(left_secs: f64, min_secs: i64) -> bool {
+    left_secs >= min_secs as f64
+}
+
+/// SQLSTATE 40P01 (deadlock), 40001 (serialization) or 55P03 (lock not available) anywhere in the chain: the caller answers 503
+/// `database_busy`, never "allowed" and never a 500 for contention.
+pub fn is_lock_failure(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<sqlx::Error>()
+            .and_then(|e| e.as_database_error())
+            .and_then(|d| d.code())
+            .is_some_and(|c| matches!(c.as_ref(), "40P01" | "40001" | "55P03"))
+    })
 }
 
 #[derive(Debug)]
@@ -418,6 +450,16 @@ pub enum CreateOutcome {
     },
     /// source = 'job' or 'agent' only: the global cap is reached; NOTHING was written (the task_create token stays spent).
     CapacityReached,
+    /// `parent` set: the parent is gone, ended, of another source, capability, conversation or past its deadline; nothing was written.
+    ParentNotRunning,
+    /// `parent` set: fewer than `min_remaining_secs` left; nothing was written.
+    ParentDeadlineTooClose,
+    /// `parent` set: `max_children` children already running; nothing was written.
+    TooManyChildren,
+    /// `parent` set: the parent's nested-call budget is spent; nothing was written.
+    TaskBudgetExceeded,
+    /// `parent` set: the user's running cap is reached; nothing was written (a born-cancelled row would burn the key).
+    TaskLimit,
 }
 
 /// The only `origin_tool` an agent task may carry unfiltered (D11): a constant, not a model-influenced name.
@@ -485,52 +527,42 @@ pub async fn create_task_supervised(
         return Err(TaskInputError::InvalidDescription.into());
     }
     let mut tx = crate::fence::begin_guarded(pool, fence).await?;
-    // Lock order is FIXED: the per-principal lock first, then (jobs and agent runs only) the one global lock. No path takes
-    // them in the other order, and capability creates never take the global lock (spec §5.4).
+    // Lock order is FIXED (spec 5.2): user, conversation, parent task (parent-linked starts only, `lock_parent`), then the
+    // per-principal lock, then (jobs and agent runs only) the one global lock. No path takes them in another order, and capability
+    // creates never take the global lock (spec §5.4).
+    let mut parent_deadline = None;
+    if let Some(link) = &new.parent {
+        anyhow::ensure!(new.refuse.is_none(), "a parent-linked start is never born refused");
+        match lock_parent(&mut tx, new, link).await? {
+            Ok(deadline) => parent_deadline = Some(deadline),
+            Err(refused) => return Ok(refused), // the transaction rolls back on drop: nothing is written or spent
+        }
+    }
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("task_principal:{}", new.principal.0))
         .execute(&mut *tx)
         .await?;
     let mut refuse = new.refuse;
-    if refuse.is_none() {
-        let running: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM task WHERE principal = $1 AND status = 'running'",
-        )
-        .bind(new.principal.0)
-        .fetch_one(&mut *tx)
-        .await?;
-        if running >= MAX_RUNNING_TASKS_PER_PRINCIPAL {
-            refuse = Some("task_limit");
+    if refuse.is_none() && principal_at_cap(&mut tx, new.principal).await? {
+        if new.parent.is_some() {
+            return Ok(CreateOutcome::TaskLimit);
         }
+        refuse = Some("task_limit");
     }
-    if refuse.is_none() && capped {
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('task_background_global', 0))")
-            .execute(&mut *tx)
-            .await?;
-        // Counted from the database, never an in-process counter: a restart or an adopted Job cannot skew it.
-        // Each source against its own cap: agent rows never count against the Job cap, nor Jobs against the agent cap (N4).
-        let running: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM task WHERE source = $1 AND status = 'running'",
-        )
-        .bind(new.source)
-        .fetch_one(&mut *tx)
-        .await?;
-        let cap = new.global_cap.unwrap_or(0);
-        if running >= cap {
-            return Ok(CreateOutcome::CapacityReached); // the transaction rolls back on drop: nothing is written
-        }
+    if refuse.is_none() && capped && global_cap_reached(&mut tx, new).await? {
+        return Ok(CreateOutcome::CapacityReached);
     }
     let inserted: Option<TaskRowRaw> = sqlx::query_as(&format!(
         "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
             conversation_ref, conversation_id, origin_turn_id, description, deadline_at, \
-            status, ended_at, cancelled_by, cancel_reason, job_reaped_at, origin_tool, chain_depth, supervisor_instance) \
+            status, ended_at, cancelled_by, cancel_reason, job_reaped_at, origin_tool, chain_depth, supervisor_instance, parent_task_id) \
          VALUES (COALESCE($12::uuid, gen_random_uuid()), $13::text, $1, $2, $11, $3, $4, $5, $6, $7, $8, \
-            now() + $9::bigint * interval '1 second', \
+            LEAST(now() + $9::bigint * interval '1 second', $18::timestamptz), \
             CASE WHEN $10::text IS NULL THEN 'running' ELSE 'cancelled' END, \
             CASE WHEN $10::text IS NULL THEN NULL ELSE now() END, \
             CASE WHEN $10::text IS NULL THEN NULL ELSE 'system:' || $10::text END, \
             $10::text, \
-            CASE WHEN $13::text = 'job' AND $10::text IS NOT NULL THEN now() END, $14::text, $15::int, $16::uuid) \
+            CASE WHEN $13::text = 'job' AND $10::text IS NOT NULL THEN now() END, $14::text, $15::int, $16::uuid, $17::uuid) \
          ON CONFLICT (source, capability, external_key) DO NOTHING \
          RETURNING {COLS}"
     ))
@@ -550,6 +582,8 @@ pub async fn create_task_supervised(
     .bind(stored_origin_tool(new))
     .bind(i32::try_from(new.chain_depth).unwrap_or(i32::MAX))
     .bind(supervisor)
+    .bind(new.parent.as_ref().map(|p| p.id.0))
+    .bind(parent_deadline)
     .fetch_optional(&mut *tx)
     .await?;
     let outcome = match inserted {
@@ -582,6 +616,129 @@ pub async fn create_task_supervised(
     };
     tx.commit().await?;
     Ok(outcome)
+}
+
+/// The principal's running tasks (all sources) have reached [`MAX_RUNNING_TASKS_PER_PRINCIPAL`]; under the principal lock.
+async fn principal_at_cap(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    principal: PrincipalId,
+) -> anyhow::Result<bool> {
+    let running: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM task WHERE principal = $1 AND status = 'running'")
+            .bind(principal.0)
+            .fetch_one(&mut **tx)
+            .await?;
+    Ok(running >= MAX_RUNNING_TASKS_PER_PRINCIPAL)
+}
+
+/// Takes the global lock and reports whether the source's own cap is reached. Counted from the database, never an in-process counter:
+/// a restart or an adopted Job cannot skew it. Each source against its own cap: agent rows never count against the Job cap, nor Jobs
+/// against the agent cap (N4).
+async fn global_cap_reached(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    new: &NewTask<'_>,
+) -> anyhow::Result<bool> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('task_background_global', 0))")
+        .execute(&mut **tx)
+        .await?;
+    let running: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM task WHERE source = $1 AND status = 'running'")
+            .bind(new.source)
+            .fetch_one(&mut **tx)
+            .await?;
+    Ok(running >= new.global_cap.unwrap_or(0))
+}
+
+#[derive(sqlx::FromRow)]
+struct ParentState {
+    status: String,
+    source: String,
+    capability: String,
+    channel_instance_id: String,
+    conversation_ref: String,
+    conversation_id: Option<uuid::Uuid>,
+    deadline_at: chrono::DateTime<chrono::Utc>,
+    left_secs: f64,
+}
+
+impl ParentState {
+    /// The parent is a running capability task of the link's capability, in the conversation and channel the child is started in.
+    fn is_the_running_parent(&self, new: &NewTask<'_>, link: &ParentLink<'_>) -> bool {
+        self.status == "running"
+            && self.source == "capability"
+            && self.capability == link.capability
+            && self.conversation_id == Some(new.conversation_id)
+            && self.channel_instance_id == new.channel_instance
+            && self.conversation_ref == new.conversation_ref
+            && self.left_secs > 0.0
+    }
+}
+
+/// The parent steps (a)-(e) of a parent-linked start, in the fixed lock order user -> conversation -> parent task, ahead of the
+/// per-principal lock. `Ok(Ok(deadline))` is the parent's `deadline_at` (the child's clamp); `Ok(Err(outcome))` is a refusal, after
+/// which the caller drops the transaction: nothing is written or spent.
+async fn lock_parent(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    new: &NewTask<'_>,
+    link: &ParentLink<'_>,
+) -> anyhow::Result<Result<chrono::DateTime<chrono::Utc>, CreateOutcome>> {
+    let refused = |o| Ok(Err(o));
+    // (a) the parent's conversation and principal, unlocked: the lock order needs them before any lock is taken.
+    let pre: Option<(Option<uuid::Uuid>, uuid::Uuid)> =
+        sqlx::query_as("SELECT conversation_id, principal FROM task WHERE id = $1")
+            .bind(link.id.0)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if pre != Some((Some(new.conversation_id), new.principal.0)) {
+        return refused(CreateOutcome::ParentNotRunning);
+    }
+    // (b) the user and conversation rows, shared: a concurrent erase or conversation delete takes them exclusively first.
+    for sql in [
+        r#"SELECT 1 FROM "user" WHERE id = $1 FOR KEY SHARE"#,
+        "SELECT 1 FROM conversation WHERE id = $1 FOR KEY SHARE",
+    ] {
+        let id = if sql.contains("conversation") { new.conversation_id } else { new.principal.0 };
+        if sqlx::query(sql).bind(id).fetch_optional(&mut **tx).await?.is_none() {
+            return refused(CreateOutcome::ParentNotRunning);
+        }
+    }
+    // (c) the parent row, exclusive, re-checked under the lock.
+    let state: Option<ParentState> = sqlx::query_as(
+        "SELECT status, source, capability, channel_instance_id, conversation_ref, conversation_id, deadline_at, \
+                extract(epoch from deadline_at - now())::float8 AS left_secs \
+         FROM task WHERE id = $1 FOR UPDATE",
+    )
+    .bind(link.id.0)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(state) = state.filter(|s| s.is_the_running_parent(new, link)) else {
+        return refused(CreateOutcome::ParentNotRunning);
+    };
+    if !enough_time_left(state.left_secs, link.min_remaining_secs) {
+        return refused(CreateOutcome::ParentDeadlineTooClose);
+    }
+    // (d) the running children, exact because the parent row is locked.
+    let kids: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM task WHERE parent_task_id = $1 AND status = 'running'",
+    )
+    .bind(link.id.0)
+    .fetch_one(&mut **tx)
+    .await?;
+    if kids >= link.max_children {
+        return refused(CreateOutcome::TooManyChildren);
+    }
+    // (e) the nested-call budget: spent in this transaction, rolled back with any later refusal.
+    let spent = sqlx::query(
+        "UPDATE task SET nested_calls = nested_calls + 1 WHERE id = $1 AND nested_calls < $2",
+    )
+    .bind(link.id.0)
+    .bind(link.max_nested_calls)
+    .execute(&mut **tx)
+    .await?;
+    if spent.rows_affected() == 0 {
+        return refused(CreateOutcome::TaskBudgetExceeded);
+    }
+    Ok(Ok(state.deadline_at))
 }
 
 /// D1: the largest `chain_depth` among the given task rows (any source), `None` when none of them exists. A follow-up turn's depth is

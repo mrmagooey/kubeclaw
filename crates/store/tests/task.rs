@@ -50,6 +50,7 @@ fn nt<'a>(w: &'a World, capability: &'a str, external_id: &'a str) -> NewTask<'a
         deadline_seconds: 3600,
         refuse: None,
         origin_tool: None,
+        parent: None,
     }
 }
 
@@ -223,6 +224,7 @@ async fn concurrent_creates_never_exceed_the_running_cap() {
                 deadline_seconds: 3600,
                 refuse: None,
                 origin_tool: None,
+                parent: None,
             };
             barrier.wait().await;
             matches!(
@@ -1554,6 +1556,7 @@ fn jnt<'a>(
         deadline_seconds: 3600,
         refuse,
         origin_tool: None,
+        parent: None,
     }
 }
 
@@ -1839,6 +1842,7 @@ async fn concurrent_job_starts_across_principals_never_exceed_the_global_cap() {
                     deadline_seconds: 3600,
                     refuse: None,
                     origin_tool: None,
+                    parent: None,
                 };
                 barrier.wait().await;
                 task::create_task(&pool, &new).await.unwrap()
@@ -1896,6 +1900,7 @@ async fn a_job_create_and_a_capability_create_for_one_principal_never_deadlock()
                     deadline_seconds: 60,
                     refuse: None,
                     origin_tool: None,
+                    parent: None,
                 };
                 b1.wait().await;
                 task::create_task(&p1, &new).await.unwrap()
@@ -1918,6 +1923,7 @@ async fn a_job_create_and_a_capability_create_for_one_principal_never_deadlock()
                     deadline_seconds: 60,
                     refuse: None,
                     origin_tool: None,
+                    parent: None,
                 };
                 b2.wait().await;
                 task::create_task(&p2, &new).await.unwrap()
@@ -2475,6 +2481,7 @@ async fn agent_with(
             deadline_seconds: 3600,
             refuse,
             origin_tool: Some("kubeclaw/start_agent"),
+            parent: None,
         },
     )
     .await

@@ -809,6 +809,7 @@ async fn background_run_with(w: &World, owner: Uuid, name: &str, status: RunStat
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: Some(START),
+            parent: None,
         },
     )
     .await

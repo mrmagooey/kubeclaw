@@ -836,6 +836,7 @@ async fn lease_recovery_fails_expired_runs_and_keeps_pending_and_live_ones() {
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: Some(START),
+            parent: None,
         },
     )
     .await
@@ -1015,6 +1016,7 @@ async fn a_failed_task_completion_in_recovery_is_retried_by_the_sweep() {
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: None,
+            parent: None,
         },
     )
     .await

@@ -95,6 +95,7 @@ async fn new_job_for(gw: &Gw, tool: &str, principal: Uuid, instance: &str) -> Ta
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: None,
+            parent: None,
         },
     )
     .await

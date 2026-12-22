@@ -1316,6 +1316,7 @@ pub(super) async fn dispatch_background(
             deadline_seconds,
             refuse,
             origin_tool: Some(START_AGENT_TOOL),
+            parent: None,
         },
         fence.as_ref(),
     )
@@ -1332,7 +1333,15 @@ pub(super) async fn dispatch_background(
                 _ => bg::AGENT_LIMIT_TEXT,
             }));
         }
-        Ok(CreateOutcome::CapacityReached) => return Ok(quota_refused(bg::AGENT_CAPACITY_TEXT)),
+        // `parent` is None for a model-started run, so a parent refusal cannot occur; fail closed as capacity.
+        Ok(
+            CreateOutcome::CapacityReached
+            | CreateOutcome::ParentNotRunning
+            | CreateOutcome::ParentDeadlineTooClose
+            | CreateOutcome::TooManyChildren
+            | CreateOutcome::TaskBudgetExceeded
+            | CreateOutcome::TaskLimit,
+        ) => return Ok(quota_refused(bg::AGENT_CAPACITY_TEXT)),
         // A fresh UUID cannot be Existing / InUse: an internal error, logged.
         Ok(CreateOutcome::Existing(_) | CreateOutcome::InUse) => {
             tracing::error!(run = %adm.run_id, "create_task reported a duplicate for a fresh agent run id");

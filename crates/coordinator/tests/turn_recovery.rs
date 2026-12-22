@@ -1003,6 +1003,7 @@ async fn a_running_follow_up_row_is_interrupted_never_rerun_and_its_task_stays_p
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: None,
+            parent: None,
         },
     )
     .await

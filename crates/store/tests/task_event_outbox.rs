@@ -52,6 +52,7 @@ async fn new_task(w: &World, principal: PrincipalId, ext: &str) -> Uuid {
         source: "capability", id: None, global_cap: None, capability: "echo", external_id: ext,
         principal, channel_instance: "chan-1", conversation_ref: "c1", conversation_id: conv.0,
         origin_turn_id: "t1", description: "scan example.org", deadline_seconds: 3600, refuse: None, origin_tool: None,
+        parent: None,
     }).await.unwrap() {
         CreateOutcome::Created(r) => r.id.0,
         other => panic!("{other:?}"),

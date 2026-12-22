@@ -1428,6 +1428,7 @@ async fn progress_on_an_unknown_foreign_or_job_id_is_the_same_empty_404_and_one_
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: None,
+            parent: None,
         },
     )
     .await

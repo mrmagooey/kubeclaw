@@ -55,6 +55,7 @@ async fn mk(pool: &PgPool, principal: PrincipalId, source: &str, cap_name: &str,
         source, id: fixed_id, global_cap, capability: cap_name, external_id, principal, channel_instance: "chan-1",
         conversation_ref: conv_ref, conversation_id: conv.0, origin_turn_id: "t1", description: "scan example.org",
         deadline_seconds: 3600, refuse: None, origin_tool: Some("slow_task").filter(|_| source == "capability"),
+        parent: None,
     }).await.unwrap() {
         CreateOutcome::Created(r) => r.id,
         other => panic!("{other:?}"),

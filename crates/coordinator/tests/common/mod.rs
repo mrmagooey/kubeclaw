@@ -1071,6 +1071,7 @@ pub async fn create_task_row(
             deadline_seconds: 3600,
             refuse,
             origin_tool: None,
+            parent: None,
         },
     )
     .await
@@ -1175,6 +1176,7 @@ pub async fn create_job_row(
             deadline_seconds: 3600,
             refuse,
             origin_tool: None,
+            parent: None,
         },
     )
     .await

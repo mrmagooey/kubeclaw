@@ -383,6 +383,7 @@ async fn fill_running_tasks(w: &W, n: usize) {
                 deadline_seconds: 3600,
                 refuse: None,
                 origin_tool: None,
+                parent: None,
             },
         )
         .await
@@ -1136,6 +1137,7 @@ async fn dead_start(w: &W, key: &str) -> (Uuid, Uuid) {
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: Some("kubeclaw/start_agent"),
+            parent: None,
         },
     )
     .await

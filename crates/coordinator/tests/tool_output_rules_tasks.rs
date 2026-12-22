@@ -205,6 +205,7 @@ async fn cap_task(gw: &Gw, ext: &str, origin: Option<&str>) -> TaskRow {
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: origin,
+            parent: None,
         },
     )
     .await
@@ -504,6 +505,7 @@ async fn ended_run_with_open_task(pool: &PgPool, principal: PrincipalId, name: &
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: Some(START),
+            parent: None,
         },
     )
     .await

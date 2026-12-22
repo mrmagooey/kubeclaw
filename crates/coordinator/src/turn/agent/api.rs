@@ -474,6 +474,7 @@ impl TurnAgentLauncher {
                 deadline_seconds,
                 refuse: None,
                 origin_tool: Some(START_AGENT_TOOL),
+                parent: None,
             },
             None, // class X (W47): started by an API key, no owning turn, so no fence
         )
@@ -499,11 +500,10 @@ impl TurnAgentLauncher {
                 drop_created_conversation(deps, conversation_id, created_conversation).await;
                 return Ok(Refused(lost_cap_refusal(key_sent)));
             }
-            Ok(CreateOutcome::CapacityReached) => {
+            // Capacity; `parent` is None here, so any parent refusal is unreachable and fails closed the same way.
+            Ok(_) => {
                 drop_created_conversation(deps, conversation_id, created_conversation).await;
-                return Ok(Refused(ApiRefusal::Capacity(
-                    crate::task::agent::AGENT_CAPACITY_TEXT.to_string(),
-                )));
+                return Ok(Refused(capacity_refusal()));
             }
             Err(error) => {
                 drop_created_conversation(deps, conversation_id, created_conversation).await;
@@ -690,6 +690,10 @@ fn record_outcome(outcome: &ApiStartOutcome) {
             "agent run API start refused or failed"
         ),
     }
+}
+
+fn capacity_refusal() -> ApiRefusal {
+    ApiRefusal::Capacity(crate::task::agent::AGENT_CAPACITY_TEXT.to_string())
 }
 
 #[cfg(test)]

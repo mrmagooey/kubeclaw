@@ -35,6 +35,7 @@ async fn job(pool: &PgPool, principal: PrincipalId, supervisor: Option<Uuid>) ->
         deadline_seconds: 3600,
         refuse: None,
         origin_tool: None,
+        parent: None,
     };
     let out = match supervisor {
         Some(_) => task::create_task_supervised(pool, &new, None, supervisor)

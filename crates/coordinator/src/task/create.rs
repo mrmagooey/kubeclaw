@@ -170,6 +170,7 @@ async fn run(
             deadline_seconds: m.deadline_seconds,
             refuse,
             origin_tool: Some(origin_tool),
+            parent: None,
         },
         fence.as_ref(),
     )
@@ -183,7 +184,13 @@ async fn run(
         // Lost a race with an identical retry: it is the same conversation by construction.
         CreateOutcome::Existing(row) => Attach::Existing(row),
         CreateOutcome::InUse => Attach::Replace(TASK_ID_IN_USE_TEXT),
-        CreateOutcome::CapacityReached => Attach::Replace(TASK_LIMIT_TEXT), // only job creates pass a global cap; fail closed
+        // Only job creates pass a global cap and only an agent start sets `parent`; fail closed.
+        CreateOutcome::CapacityReached
+        | CreateOutcome::ParentNotRunning
+        | CreateOutcome::ParentDeadlineTooClose
+        | CreateOutcome::TooManyChildren
+        | CreateOutcome::TaskBudgetExceeded
+        | CreateOutcome::TaskLimit => Attach::Replace(TASK_LIMIT_TEXT),
         CreateOutcome::Refused { row, reason } => {
             audit_task(
                 &deps.pool,
