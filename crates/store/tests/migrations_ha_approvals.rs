@@ -200,9 +200,23 @@ async fn parked_for(w: &World, user: Uuid) -> (Uuid, Uuid, Uuid) {
                       "arguments_sha256": DIGEST, "reasons": [{"kind": "approval_tools"}], "rewritten_by": null});
     let mut r = req_for(w, user, a, "bg-turn");
     r.source = json!({"kind": "agent", "profile": "general"});
-    let p = agent_run::park_run(&w.pool, run, owner, 0, 1, &rows, &counts, r, None, call, 10)
-        .await
-        .unwrap();
+    let p = agent_run::park_run(
+        &w.pool,
+        run,
+        owner,
+        0,
+        1,
+        &rows,
+        &counts,
+        r,
+        None,
+        call,
+        10,
+        &|_, _| false,
+        &kubeclaw_store::approval_request::CapabilityParkLimits::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(p, Park::Parked);
     (run, t, a)
 }

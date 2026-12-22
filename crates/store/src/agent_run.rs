@@ -1484,6 +1484,25 @@ pub enum Park {
     /// Another pending parked request of the same (instance, conversation) has the notice's code hash (A12); nothing was written. The
     /// caller generates a new code and parks again.
     CodeCollision,
+    /// A capability-started run's park failed the authoritative check (spec 5.4): the run is `pending` with its `parked_call`, its
+    /// request is stored already `refused`, no notice was written and the audit row is written. The caller does not announce it.
+    Refused(ParkRefusal),
+}
+
+/// Why a capability run's park was refused; `as_str` is the stored resolution and the audit reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParkRefusal {
+    RepeatDeclined,
+    ApprovalBacklog,
+}
+
+impl ParkRefusal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ParkRefusal::RepeatDeclined => "repeat_declined",
+            ParkRefusal::ApprovalBacklog => "approval_backlog",
+        }
+    }
 }
 
 /// P6, P15: parks a background run on an approval, ONE transaction. Lock order task -> agent_run (as `complete_run`):
@@ -1497,6 +1516,11 @@ pub enum Park {
 /// `notice` (docs/specs/2026-11-25-v2-parked-approval-notices.md A2, A4, A12) is written in the same transaction: the code hash and
 /// `channel_approve` on the request and the `created` notice row. A hash that another pending parked request of the same conversation
 /// already has returns [`Park::CodeCollision`] (nothing written).
+///
+/// A capability-started run (the row's `started_by`, never the caller's word) is checked first, in the lock order task row, conversation
+/// lock (`code_collides`), per-principal advisory lock: [`capability_park_check`](crate::approval_request::capability_park_check) against
+/// `sibling_match` and `limits`. A refusal parks the run as `pending` (as `decide_parked` leaves it), stores the request already
+/// `refused`, writes the audit row in the same transaction and no notice: [`Park::Refused`].
 ///
 /// Errors (rolled back) when `req.principal` is not the run's principal or `parked_call.approval_id` is not `req.id`: `decide_parked`
 /// and the resume key on both.
@@ -1513,6 +1537,8 @@ pub async fn park_run(
     notice: Option<crate::approval_notice::ParkNotice>,
     parked_call: Value,
     max_approvals: i32,
+    sibling_match: &(dyn Fn(&str, &Value) -> bool + Sync),
+    limits: &crate::approval_request::CapabilityParkLimits,
 ) -> anyhow::Result<Park> {
     anyhow::ensure!(
         parked_call.get("approval_id").and_then(Value::as_str) == Some(req.id.to_string().as_str()),
@@ -1537,9 +1563,14 @@ pub async fn park_run(
             return Ok(Park::CodeCollision);
         }
     }
+    let verdict = match checked_verdict(&mut tx, run, &req, sibling_match, limits).await? {
+        Some(v) => v,
+        None => return Ok(Park::Fenced),
+    };
+    let new_status = if verdict.is_some() { "pending" } else { "waiting" };
     let principal: Option<Uuid> = sqlx::query_scalar(
         "UPDATE agent_run SET iterations = $4, tool_calls = $5, model_calls = $6, input_tokens = $7, output_tokens = $8, \
-            status = 'waiting', owner_instance = NULL, lease_until = NULL, parked_call = $9, approvals = approvals + 1 \
+            status = $11, owner_instance = NULL, lease_until = NULL, parked_call = $9, approvals = approvals + 1 \
          WHERE id = $1 AND owner_instance = $2 AND execution = $3 AND status = 'running' AND approvals < $10 \
          RETURNING principal",
     )
@@ -1553,6 +1584,7 @@ pub async fn park_run(
     .bind(counts.output_tokens)
     .bind(&parked_call)
     .bind(max_approvals)
+    .bind(new_status)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(principal) = principal else {
@@ -1571,12 +1603,57 @@ pub async fn park_run(
     anyhow::ensure!(principal == req.principal, "the parked request's principal is not the run's principal");
     insert_rows(&mut tx, run, rows_from_seq, rows).await?;
     req.expires_at = req.expires_at.min(deadline);
+    if let Some(why) = verdict {
+        write_refused_park(&mut tx, run, &req, why).await?;
+        tx.commit().await?;
+        return Ok(Park::Refused(why));
+    }
     crate::approval_request::insert_in(&mut tx, &req, Some(run), true, None).await?;
     if let Some(n) = &notice {
         crate::approval_notice::insert_created(&mut tx, req.id, n).await?;
     }
     tx.commit().await?;
     Ok(Park::Parked)
+}
+
+/// Step 3 of [`park_run`]: reads the run's `started_by` and, for a capability run, takes the per-principal advisory lock and runs the
+/// authoritative check. `None`: the run row is gone (fenced). `Some(None)`: park normally. `Some(Some(why))`: refuse.
+async fn checked_verdict(
+    tx: &mut sqlx::PgConnection,
+    run: Uuid,
+    req: &crate::approval_request::NewParkedApproval,
+    sibling_match: &(dyn Fn(&str, &Value) -> bool + Sync),
+    limits: &crate::approval_request::CapabilityParkLimits,
+) -> anyhow::Result<Option<Option<ParkRefusal>>> {
+    use crate::approval_request::ParkCheck;
+    let row: Option<(String, Uuid)> = sqlx::query_as("SELECT started_by, principal FROM agent_run WHERE id = $1").bind(run).fetch_optional(&mut *tx).await?;
+    let Some((started_by, principal)) = row else { return Ok(None) };
+    if started_by != StartedBy::Capability.as_str() {
+        return Ok(Some(None));
+    }
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('approval_park:' || $1::text, 0))").bind(principal).execute(&mut *tx).await?;
+    let check = crate::approval_request::capability_park_check(tx, run, principal, &req.tool, sibling_match, limits).await?;
+    Ok(Some(match check {
+        ParkCheck::Clear => None,
+        ParkCheck::RepeatDeclined => Some(ParkRefusal::RepeatDeclined),
+        ParkCheck::Backlog => Some(ParkRefusal::ApprovalBacklog),
+    }))
+}
+
+/// Step 5 of [`park_run`] for a refusal: the already terminal request and its audit row, in the park transaction.
+async fn write_refused_park(tx: &mut sqlx::PgConnection, run: Uuid, req: &crate::approval_request::NewParkedApproval, why: ParkRefusal) -> anyhow::Result<()> {
+    crate::approval_request::insert_refused_in(tx, req, run, why.as_str()).await?;
+    crate::audit::insert_approval_audit_in(
+        &mut *tx,
+        req.principal,
+        &req.tool,
+        why.as_str(),
+        Some(&req.turn_id),
+        &format!("channel:{}", req.channel_instance),
+        req.rationale.as_deref(),
+        Some(run),
+    )
+    .await
 }
 
 /// P10: the consume write before dispatching an approved parked call. Owner-, execution- and status-conditional, and only when

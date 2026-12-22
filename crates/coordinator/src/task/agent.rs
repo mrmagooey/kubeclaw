@@ -570,6 +570,23 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
     drop(stop);
 }
 
+/// The predicate of `park_run`'s sibling-denial check: a stored denial matches when its `ApprovalKey` equals this request's.
+fn sibling_matcher(request: &kubeclaw_store::approval_request::NewParkedApproval) -> impl Fn(&str, &Value) -> bool + Sync {
+    let tool = request.tool.clone();
+    let key = crate::turn::approval::ApprovalKey::stored(&request.tool, &request.arguments_sha256, &request.reasons);
+    move |digest, reasons| crate::turn::approval::ApprovalKey::stored(&tool, digest, reasons) == key
+}
+
+/// D7: the notices of the part of the run that did execute go out under this execution's own turn id, as for any ended execution; only once
+/// the park committed (a fenced, ended or failed park writes nothing, and its run does not announce them).
+async fn flush_park_notices(deps: &Arc<TurnDeps>, ctx: &TurnContext, outcome: &mut RunOutcome) {
+    let buffer = crate::turn::notice::NoticeBuffer::default();
+    for n in std::mem::take(&mut outcome.notices) {
+        buffer.add_at(n, (0, 0));
+    }
+    crate::turn::notice::enqueue_buffered(deps, ctx, &buffer).await;
+}
+
 /// A12: how many times a colliding channel code is regenerated before the request parks without a notice.
 const PARK_CODE_RETRIES: u32 = 3;
 
@@ -593,6 +610,7 @@ async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, 
     request.expires_at = (chrono::Utc::now() + ttl).min(task_deadline);
     let approval_id = request.id;
     let stored = call.stored();
+    let sibling_match = sibling_matcher(&request);
     let batch: Vec<(&str, &Value, Option<i32>)> = rows.iter().map(|(role, content, tokens)| (role.as_str(), content, *tokens)).collect();
     // A1, A3, A4, A12: with notices enabled the park carries a code (stored only as its SHA-256), the rendered `created` text and whether
     // `/approve` may decide it. A collision with another pending request of the conversation regenerates the code up to 3 times; then the
@@ -619,7 +637,7 @@ async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, 
             );
             kubeclaw_store::approval_notice::ParkNotice { text, code_hash: crate::turn::approval::code_hash(&code), channel_approve }
         });
-        let result = tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, agent_run::park_run(&deps.pool, row.id, owner, row.execution, rows_from_seq, &batch, &outcome.counts, request.clone(), notice, stored.clone(), crate::turn::agent::MAX_RUN_APPROVALS))
+        let result = tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, agent_run::park_run(&deps.pool, row.id, owner, row.execution, rows_from_seq, &batch, &outcome.counts, request.clone(), notice, stored.clone(), crate::turn::agent::MAX_RUN_APPROVALS, &sibling_match, &kubeclaw_store::approval_request::CapabilityParkLimits::default()))
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("the park transaction timed out")));
         if matches!(result, Ok(Park::CodeCollision)) {
@@ -633,13 +651,7 @@ async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, 
     };
     match written {
         Ok(Park::Parked) => {
-            // D7: the notices of the part of the run that did execute go out under this execution's own turn id, as for any ended execution;
-            // only once the park committed (a fenced, ended or failed park writes nothing, and its run does not announce them).
-            let buffer = crate::turn::notice::NoticeBuffer::default();
-            for n in std::mem::take(&mut outcome.notices) {
-                buffer.add_at(n, (0, 0));
-            }
-            crate::turn::notice::enqueue_buffered(deps, ctx, &buffer).await;
+            flush_park_notices(deps, ctx, outcome).await;
             tracing::info!(run = %row.id, task = %task_id.0, approval = %approval_id, "a background subagent run parked on an approval");
             guard.settle(false, "", 0, 0, 0);
             // The stored row is the source of truth for the announcement (expiry clamped, the run's label from the join).
@@ -648,6 +660,15 @@ async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, 
                 Ok(None) => tracing::warn!(approval = %approval_id, "a parked request was not found to announce it"),
                 Err(error) => tracing::warn!(?error, approval = %approval_id, "reading a parked request to announce it failed; it is listed on the next read"),
             }
+            None
+        }
+        // Spec 5.4: a capability run's park failed the authoritative check. The run is `pending` with its `parked_call` and the request is stored
+        // `refused`: the resume path appends the refusal as the call's result. Nothing is announced (no `Created` event, no notice).
+        Ok(Park::Refused(why)) => {
+            flush_park_notices(deps, ctx, outcome).await;
+            guard.settle(false, "", 0, 0, 0);
+            run_metrics::record_approval(profile, "background", "refused");
+            tracing::info!(run = %row.id, approval = %approval_id, reason = why.as_str(), "a capability run's park was refused at the authoritative check");
             None
         }
         // The pre-check in the run loop refuses a run at the cap before it gets here, so this is a race the SQL bound closes: stop the run.

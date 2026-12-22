@@ -924,6 +924,108 @@ pub async fn declined_of_run(pool: &PgPool, run: Uuid) -> anyhow::Result<Vec<Dec
     .await?)
 }
 
+/// This run's sibling denials, for the capability gate (spec 5.3): the `denied` requests of OTHER capability-started runs under the same
+/// parent task, newest 200 by `decided_at`. Empty for a run with no parent task.
+pub async fn sibling_denied_of_run(pool: &PgPool, run: Uuid) -> anyhow::Result<Vec<DeclinedRequest>> {
+    Ok(sqlx::query_as(
+        "SELECT a.id, a.tool, a.arguments_sha256, a.reasons, a.state, a.resolution \
+           FROM approval_request a JOIN agent_run r ON r.id = a.agent_run_id JOIN task t ON t.id = r.task_id \
+          WHERE t.parent_task_id = (SELECT c.parent_task_id FROM agent_run own JOIN task c ON c.id = own.task_id WHERE own.id = $1) \
+            AND r.started_by = 'capability' AND r.id <> $1 AND a.state = 'denied' \
+          ORDER BY a.decided_at DESC, a.id LIMIT 200",
+    )
+    .bind(run)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// The prompt limits of a capability-started run (spec 5.3, C8). A count at or above a limit refuses the park.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapabilityParkLimits {
+    /// Pending parked requests of capability-started runs under one parent task.
+    pub per_task: i64,
+    /// Pending parked requests of capability-started runs of one principal.
+    pub per_user: i64,
+    /// Parked requests of capability-started runs of one principal created in the last hour (refused rows excluded).
+    pub per_hour: i64,
+}
+
+impl Default for CapabilityParkLimits {
+    fn default() -> Self {
+        CapabilityParkLimits { per_task: 1, per_user: 3, per_hour: 10 }
+    }
+}
+
+/// The verdict of [`capability_park_check`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParkCheck {
+    Clear,
+    /// A sibling run's denial has this call's key.
+    RepeatDeclined,
+    /// A pending or hourly limit is reached, or the run has no parent task (fail closed).
+    Backlog,
+}
+
+/// Spec 5.3: the ONE check shared by the gate's pre-check (a pool connection, no locks) and `park_run` (its transaction, under the
+/// per-principal advisory lock). Order: sibling denial, per task, per user, per hour; `count >= limit` is [`ParkCheck::Backlog`].
+/// `matches(arguments_sha256, reasons)` says whether a stored denial has this call's key, so the store never reimplements the key rule.
+/// Pending counts include a request past `expires_at` until the agent pass sweeps it, the fail-closed side.
+pub async fn capability_park_check(
+    conn: &mut sqlx::PgConnection,
+    run: Uuid,
+    principal: Uuid,
+    tool: &str,
+    matches: &(dyn Fn(&str, &Value) -> bool + Sync),
+    limits: &CapabilityParkLimits,
+) -> anyhow::Result<ParkCheck> {
+    let parent: Option<Option<Uuid>> =
+        sqlx::query_scalar("SELECT c.parent_task_id FROM agent_run own JOIN task c ON c.id = own.task_id WHERE own.id = $1")
+            .bind(run)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some(Some(parent)) = parent else { return Ok(ParkCheck::Backlog) };
+    let denied: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT a.arguments_sha256, a.reasons FROM approval_request a JOIN agent_run r ON r.id = a.agent_run_id JOIN task t ON t.id = r.task_id \
+          WHERE t.parent_task_id = $1 AND r.started_by = 'capability' AND a.state = 'denied' AND a.tool = $2 \
+          ORDER BY a.decided_at DESC LIMIT 200",
+    )
+    .bind(parent)
+    .bind(tool)
+    .fetch_all(&mut *conn)
+    .await?;
+    if denied.iter().any(|(digest, reasons)| matches(digest, reasons)) {
+        return Ok(ParkCheck::RepeatDeclined);
+    }
+    let per_task: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM approval_request a JOIN agent_run r ON r.id = a.agent_run_id JOIN task t ON t.id = r.task_id \
+          WHERE a.parked AND a.state = 'pending' AND r.started_by = 'capability' AND t.parent_task_id = $1",
+    )
+    .bind(parent)
+    .fetch_one(&mut *conn)
+    .await?;
+    if per_task >= limits.per_task {
+        return Ok(ParkCheck::Backlog);
+    }
+    let per_user: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM approval_request a JOIN agent_run r ON r.id = a.agent_run_id \
+          WHERE a.parked AND a.state = 'pending' AND r.started_by = 'capability' AND a.principal = $1",
+    )
+    .bind(principal)
+    .fetch_one(&mut *conn)
+    .await?;
+    if per_user >= limits.per_user {
+        return Ok(ParkCheck::Backlog);
+    }
+    let per_hour: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM approval_request a JOIN agent_run r ON r.id = a.agent_run_id \
+          WHERE a.principal = $1 AND r.started_by = 'capability' AND a.parked AND a.state <> 'refused' AND a.created_at > now() - interval '1 hour'",
+    )
+    .bind(principal)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(if per_hour >= limits.per_hour { ParkCheck::Backlog } else { ParkCheck::Clear })
+}
+
 /// A request of a turn that the restart cancelled (`state = 'cancelled'`, `resolution = 'coordinator_restart'`): what a resumed turn
 /// uses to word its dangling calls (docs/specs/2026-12-01-v2-turn-resume.md 10.3). The table keeps no `tool_use` id, so a call is
 /// matched by `tool` name and `arguments_sha256` (the canonical arguments' hash the prompt was raised with).
