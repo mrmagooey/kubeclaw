@@ -1087,13 +1087,14 @@ async fn list_orders_running_first_and_is_conversation_scoped() {
         Some(TaskStatus::Running),
         100,
         None,
+        None,
     )
     .await
     .unwrap();
     assert_eq!(admin.len(), 3, "a, c and the elsewhere task");
     assert!(admin.iter().all(|r| r.username.as_deref() == Some("alice")));
     // Exact keyset order, newest first: elsewhere, c, b, a.
-    let elsewhere_id = task::list_tasks_admin(&w.pool, None, None, 100, None)
+    let elsewhere_id = task::list_tasks_admin(&w.pool, None, None, 100, None, None)
         .await
         .unwrap()
         .iter()
@@ -1101,14 +1102,14 @@ async fn list_orders_running_first_and_is_conversation_scoped() {
         .unwrap()
         .id;
     let expected = vec![elsewhere_id, c.id, b.id, a.id];
-    let all: Vec<_> = task::list_tasks_admin(&w.pool, None, None, 100, None)
+    let all: Vec<_> = task::list_tasks_admin(&w.pool, None, None, 100, None, None)
         .await
         .unwrap()
         .iter()
         .map(|r| r.id)
         .collect();
     assert_eq!(all, expected);
-    let first = task::list_tasks_admin(&w.pool, None, None, 2, None)
+    let first = task::list_tasks_admin(&w.pool, None, None, 2, None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -1121,6 +1122,7 @@ async fn list_orders_running_first_and_is_conversation_scoped() {
         None,
         100,
         Some((first[1].created_at, first[1].id.0)),
+        None,
     )
     .await
     .unwrap();
@@ -1136,7 +1138,7 @@ async fn list_orders_running_first_and_is_conversation_scoped() {
     let mut seen = Vec::new();
     let mut after = None;
     loop {
-        let page = task::list_tasks_admin(&w.pool, None, None, 1, after)
+        let page = task::list_tasks_admin(&w.pool, None, None, 1, after, None)
             .await
             .unwrap();
         let Some(row) = page.first() else { break };

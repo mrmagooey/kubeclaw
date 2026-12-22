@@ -1,6 +1,10 @@
 //! Migration 0120: `task.parent_task_id`, the `task_parent_shape` CHECK and the parent-ended cascade trigger
 //! (docs/specs/2026-12-22-v2-capability-background-runs.md 5.3, B3, B7).
 
+use kubeclaw_store::agent_run::{
+    self, ApiStartGate, ChildRunState, NewRun, RunFilter, RunStatus, StartLockKind,
+    StartLockTimeout, StartedBy,
+};
 use kubeclaw_store::conversation::{load_or_create_conversation, ConversationId};
 use kubeclaw_store::principal_erase::erase_principal_rows;
 use kubeclaw_store::task::{
@@ -1241,4 +1245,341 @@ async fn retention_prunes_child_result() {
             .await
             .unwrap();
     assert!(preview.is_some());
+}
+
+// ---- Task 4: store reads for capability runs -----------------------------------------------------------------------------------
+
+const OWNER: Uuid = Uuid::from_u128(7);
+const LEASE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The `agent_run` row for the child task `kid` (the run id is the task id), started by capability `echo`.
+async fn run_for(w: &World, kid: &TaskRow, started_via: Option<&str>) -> Uuid {
+    let new = NewRun {
+        id: Some(kid.id.0),
+        profile: "general".into(),
+        mode: "background".into(),
+        principal: w.principal.0,
+        conversation_id: w.conv.0,
+        channel_instance_id: "chan-1".into(),
+        conversation_ref: "c1".into(),
+        parent_turn_id: "turn-1".into(),
+        parent_tool_use_id: String::new(),
+        task_id: Some(kid.id.0),
+        status: RunStatus::Pending,
+        profile_snapshot: json!({"name": "general"}),
+        effective_tools: json!([]),
+        model: None,
+        task_text: "do it".into(),
+        chain_depth: 0,
+        attachments: vec![],
+        started_by: if started_via.is_some() {
+            StartedBy::Capability
+        } else {
+            StartedBy::Model
+        },
+        started_via: started_via.map(str::to_string),
+        approval_reachable: false,
+        run_depth: 0,
+        parent_run_id: None,
+        api_key: None,
+    };
+    agent_run::insert(&w.pool, &new, OWNER, LEASE, None)
+        .await
+        .unwrap()
+}
+
+async fn other_user(w: &World) -> Uuid {
+    insert_user(&w.pool, "bob", None, "active").await
+}
+
+#[tokio::test]
+async fn lock_kinds_do_not_block_each_other() {
+    let w = world().await;
+    let gate = ApiStartGate::new(4);
+    let p = w.principal.0;
+    let wait = std::time::Duration::from_millis(200);
+    let api = agent_run::lock_start(&w.pool, &gate, StartLockKind::Api, p, wait)
+        .await
+        .unwrap()
+        .unwrap();
+    let cap = agent_run::lock_start(&w.pool, &gate, StartLockKind::Capability, p, wait)
+        .await
+        .unwrap()
+        .unwrap();
+    let again = agent_run::lock_start(&w.pool, &gate, StartLockKind::Capability, p, wait)
+        .await
+        .unwrap();
+    assert_eq!(again.err(), Some(StartLockTimeout::SamePrincipal));
+    let again_api = agent_run::lock_start(&w.pool, &gate, StartLockKind::Api, p, wait)
+        .await
+        .unwrap();
+    assert_eq!(again_api.err(), Some(StartLockTimeout::SamePrincipal));
+    api.unlock().await;
+    cap.unlock().await;
+    assert_eq!(gate.map_len(), 0);
+}
+
+#[tokio::test]
+async fn capability_run_state_free_existing_burned() {
+    let w = world().await;
+    let (parent, kids) = parent_with_children(&w, 1).await;
+    let p = w.principal.0;
+    let id = kids[0].id.0;
+    let state = |id, who| agent_run::capability_run_state(&w.pool, id, who, parent.id.0);
+    assert!(matches!(
+        state(Uuid::new_v4(), p).await.unwrap(),
+        ChildRunState::Free
+    ));
+    // The child task exists but has no run row yet: its id is taken.
+    assert!(matches!(state(id, p).await.unwrap(), ChildRunState::Burned));
+    run_for(&w, &kids[0], Some("capability:echo")).await;
+    match state(id, p).await.unwrap() {
+        ChildRunState::Existing(r) => assert_eq!(r.id, id),
+        other => panic!("expected Existing, got {other:?}"),
+    }
+    let bob = other_user(&w).await;
+    assert!(matches!(
+        state(id, bob).await.unwrap(),
+        ChildRunState::Burned
+    ));
+    // Another parent task: the run is not this parent's, so it is never Existing.
+    let other_parent = capability_task(&w, "parent-2").await;
+    let wrong = agent_run::capability_run_state(&w.pool, id, p, other_parent.id.0)
+        .await
+        .unwrap();
+    assert!(matches!(wrong, ChildRunState::Burned));
+    sqlx::query("DELETE FROM agent_run WHERE id = $1")
+        .bind(id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert!(matches!(state(id, p).await.unwrap(), ChildRunState::Burned));
+}
+
+#[tokio::test]
+async fn child_run_owned_matrix() {
+    let w = world().await;
+    let (parent, kids) = parent_with_children(&w, 1).await;
+    let p = w.principal.0;
+    let id = run_for(&w, &kids[0], Some("capability:echo")).await;
+    let own = agent_run::child_run_owned(&w.pool, id, parent.id.0, p)
+        .await
+        .unwrap()
+        .expect("own child");
+    assert_eq!(own.parent_external_id, "parent-1");
+    assert!(!own.result_pruned);
+    assert_eq!(own.run.row.id, id);
+    assert_eq!(own.run.deadline_at, Some(kids[0].deadline_at));
+    let other_parent = capability_task(&w, "parent-2").await;
+    let none = |id, parent, who| agent_run::child_run_owned(&w.pool, id, parent, who);
+    assert!(none(id, other_parent.id.0, p).await.unwrap().is_none());
+    let bob = other_user(&w).await;
+    assert!(none(id, parent.id.0, bob).await.unwrap().is_none());
+    assert!(none(Uuid::new_v4(), parent.id.0, p)
+        .await
+        .unwrap()
+        .is_none());
+    // A model run with no parent.
+    let model_task = insert_child_without_parent(&w).await;
+    let model_run = run_for(&w, &model_task, None).await;
+    assert!(none(model_run, parent.id.0, p).await.unwrap().is_none());
+    // After retention the result is pruned.
+    complete_child(&w, &kids[0]).await;
+    sqlx::query(
+        "UPDATE task SET delivery_status = 'undeliverable', delivery_reason = 'caller', ended_at = now() - interval '40 days' WHERE id = $1",
+    )
+    .bind(kids[0].id.0)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let day = std::time::Duration::from_secs(86_400);
+    kubeclaw_store::retention::prune_task_results_batch(&w.pool, 30 * day, 100)
+        .await
+        .unwrap();
+    let pruned = none(id, parent.id.0, p).await.unwrap().unwrap();
+    assert!(pruned.result_pruned);
+}
+
+async fn insert_child_without_parent(w: &World) -> TaskRow {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
+         conversation_ref, conversation_id, origin_turn_id, description, deadline_at) \
+         VALUES ($1, 'agent', 'general', $2, $2, $3, 'chan-1', 'c1', $4, 'turn-1', 'model run', now() + interval '1 hour')",
+    )
+    .bind(id)
+    .bind(format!("agent:{id}"))
+    .bind(w.principal.0)
+    .bind(w.conv.0)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    reload(w, TaskId(id)).await
+}
+
+async fn set_run_created(w: &World, id: Uuid, secs_ago: i64) {
+    sqlx::query(
+        "UPDATE agent_run SET created_at = now() - make_interval(secs => $2) WHERE id = $1",
+    )
+    .bind(id)
+    .bind(secs_ago as f64)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn list_child_runs_keyset_and_status() {
+    let w = world().await;
+    let (parent, kids) = parent_with_children(&w, 3).await;
+    let p = w.principal.0;
+    let mut ids = Vec::new();
+    for (i, k) in kids.iter().enumerate() {
+        let id = run_for(&w, k, Some("capability:echo")).await;
+        set_run_created(&w, id, 100 - 10 * i as i64).await;
+        ids.push(id);
+    }
+    // Another parent's run is never listed.
+    let other_parent = capability_task(&w, "parent-2").await;
+    let stray = insert_child(&w, &other_parent).await.unwrap();
+    run_for(&w, &stray, Some("capability:echo")).await;
+    // Newest first: ids[2], ids[1], ids[0].
+    let first = agent_run::list_child_runs(&w.pool, parent.id.0, p, None, None, 2)
+        .await
+        .unwrap();
+    let got: Vec<_> = first.iter().map(|c| c.run.row.id).collect();
+    assert_eq!(got, vec![ids[2], ids[1]]);
+    let last = &first[1].run.row;
+    let rest = agent_run::list_child_runs(
+        &w.pool,
+        parent.id.0,
+        p,
+        None,
+        Some((last.created_at, last.id)),
+        2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rest.iter().map(|c| c.run.row.id).collect::<Vec<_>>(),
+        vec![ids[0]]
+    );
+    assert!(first.iter().all(|c| c.parent_external_id == "parent-1"));
+    sqlx::query("UPDATE agent_run SET status = 'failed', ended_at = now() WHERE id = $1")
+        .bind(ids[1])
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let failed =
+        agent_run::list_child_runs(&w.pool, parent.id.0, p, Some(RunStatus::Failed), None, 10)
+            .await
+            .unwrap();
+    assert_eq!(
+        failed.iter().map(|c| c.run.row.id).collect::<Vec<_>>(),
+        vec![ids[1]]
+    );
+    let bob = other_user(&w).await;
+    let theirs = agent_run::list_child_runs(&w.pool, parent.id.0, bob, None, None, 10)
+        .await
+        .unwrap();
+    assert!(theirs.is_empty());
+}
+
+#[tokio::test]
+async fn run_filter_capability_and_parent_task() {
+    let w = world().await;
+    let (parent, kids) = parent_with_children(&w, 2).await;
+    let a = run_for(&w, &kids[0], Some("capability:echo")).await;
+    let b = run_for(&w, &kids[1], Some("capability:other")).await;
+    let other_parent = capability_task(&w, "parent-2").await;
+    let stray = insert_child(&w, &other_parent).await.unwrap();
+    let c = run_for(&w, &stray, Some("capability:echo")).await;
+    let loose = insert_child_without_parent(&w).await;
+    let d = run_for(&w, &loose, None).await;
+    let ids = |f: RunFilter| {
+        let pool = w.pool.clone();
+        async move {
+            let mut v: Vec<_> = agent_run::list_page(&pool, &f, None, 100)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.id)
+                .collect();
+            v.sort();
+            v
+        }
+    };
+    let sorted = |mut v: Vec<Uuid>| {
+        v.sort();
+        v
+    };
+    let by_cap = RunFilter {
+        capability: Some("echo".into()),
+        ..Default::default()
+    };
+    assert_eq!(ids(by_cap).await, sorted(vec![a, c]));
+    let by_parent = RunFilter {
+        parent_task: Some(parent.id.0),
+        ..Default::default()
+    };
+    assert_eq!(ids(by_parent).await, sorted(vec![a, b]));
+    let both = RunFilter {
+        capability: Some("echo".into()),
+        parent_task: Some(parent.id.0),
+        ..Default::default()
+    };
+    assert_eq!(ids(both).await, vec![a]);
+    assert_eq!(ids(RunFilter::default()).await, sorted(vec![a, b, c, d]));
+}
+
+#[tokio::test]
+async fn task_links_of_any_channel() {
+    let w = world().await;
+    let (parent, kids) = parent_with_children(&w, 1).await;
+    let child_run = run_for(&w, &kids[0], Some("capability:echo")).await;
+    let loose = insert_child_without_parent(&w).await;
+    let model_run = run_for(&w, &loose, None).await;
+    let links = agent_run::task_links_of(&w.pool, &[child_run, model_run, Uuid::new_v4()])
+        .await
+        .unwrap();
+    assert_eq!(links.len(), 2);
+    let of = |id| links.iter().find(|l| l.run_id == id).unwrap();
+    assert_eq!(
+        of(child_run).parent,
+        Some((parent.id.0, "parent-1".to_string()))
+    );
+    assert_eq!(of(child_run).deadline_at, kids[0].deadline_at);
+    assert_eq!(of(model_run).parent, None);
+    assert_eq!(of(model_run).deadline_at, loose.deadline_at);
+}
+
+#[tokio::test]
+async fn list_tasks_admin_parent_filter_and_external_ids() {
+    let w = world().await;
+    let (parent, kids) = parent_with_children(&w, 2).await;
+    let other = capability_task(&w, "parent-2").await;
+    let of_parent = task::list_tasks_admin(&w.pool, None, None, 100, None, Some(parent.id.0))
+        .await
+        .unwrap();
+    let mut got: Vec<_> = of_parent.iter().map(|t| t.id.0).collect();
+    got.sort();
+    let mut want: Vec<_> = kids.iter().map(|t| t.id.0).collect();
+    want.sort();
+    assert_eq!(got, want);
+    let all = task::list_tasks_admin(&w.pool, None, None, 100, None, None)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 4);
+    let ext = task::external_ids_of(&w.pool, &[parent.id.0, other.id.0, Uuid::new_v4()])
+        .await
+        .unwrap();
+    let mut ext = ext;
+    ext.sort_by(|a, b| a.1.cmp(&b.1));
+    assert_eq!(
+        ext,
+        vec![
+            (parent.id.0, "parent-1".to_string()),
+            (other.id.0, "parent-2".to_string())
+        ]
+    );
 }

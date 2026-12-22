@@ -114,7 +114,7 @@ pub async fn list_tasks_route(
         }
         None => None,
     };
-    let rows = task::list_tasks_admin(&state.pool, filter, status, page.limit + 1, after)
+    let rows = task::list_tasks_admin(&state.pool, filter, status, page.limit + 1, after, None)
         .await
         .map_err(internal)?;
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id.0));

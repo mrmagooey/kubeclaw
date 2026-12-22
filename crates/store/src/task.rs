@@ -811,11 +811,13 @@ pub async fn list_tasks_admin(
     status: Option<TaskStatus>,
     limit: i64,
     after: Option<(chrono::DateTime<chrono::Utc>, uuid::Uuid)>,
+    parent: Option<uuid::Uuid>,
 ) -> anyhow::Result<Vec<TaskRow>> {
     let raw: Vec<TaskRowRaw> = sqlx::query_as(
         r#"SELECT t.*, u.username FROM task t LEFT JOIN "user" u ON u.id = t.principal
            WHERE ($1::uuid IS NULL OR t.principal = $1) AND ($2::text IS NULL OR t.status = $2)
              AND ($3::timestamptz IS NULL OR (t.created_at, t.id) < ($3, $4::uuid))
+             AND ($6::uuid IS NULL OR t.parent_task_id = $6)
            ORDER BY t.created_at DESC, t.id DESC LIMIT $5"#,
     )
     .bind(principal.map(|p| p.0))
@@ -823,9 +825,15 @@ pub async fn list_tasks_admin(
     .bind(after.map(|a| a.0))
     .bind(after.map(|a| a.1))
     .bind(limit)
+    .bind(parent)
     .fetch_all(pool)
     .await?;
     rows(raw)
+}
+
+/// The `external_id` of each task in `ids` that exists (unknown ids are absent from the result).
+pub async fn external_ids_of(pool: &PgPool, ids: &[uuid::Uuid]) -> anyhow::Result<Vec<(uuid::Uuid, String)>> {
+    Ok(sqlx::query_as("SELECT id, external_id FROM task WHERE id = ANY($1)").bind(ids).fetch_all(pool).await?)
 }
 
 #[derive(Debug)]

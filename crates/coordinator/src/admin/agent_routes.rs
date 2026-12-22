@@ -285,7 +285,7 @@ pub async fn list_agent_runs_route(
             })?)
         }
     };
-    let filter = RunFilter { principal: owner, status, profile: q.profile.clone(), conversation_id };
+    let filter = RunFilter { principal: owner, status, profile: q.profile.clone(), conversation_id, ..Default::default() };
     let rows = agent_run::list_page(&state.pool, &filter, after, page.limit + 1)
         .await
         .map_err(|_| AdminError::internal())?;
