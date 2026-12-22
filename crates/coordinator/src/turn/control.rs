@@ -530,6 +530,8 @@ pub const DEFAULT_AGENT_MAX_DEADLINE_SECONDS: u64 = 3600;
 /// Default of `KUBECLAW_AGENT_RUN_APPROVAL_SECONDS` (P9).
 pub const DEFAULT_AGENT_RUN_APPROVAL_SECONDS: u64 = 3600;
 pub const DEFAULT_AGENT_MAX_BACKGROUND: u32 = 50;
+/// Default of `KUBECLAW_AGENT_MAX_PER_TASK`: running capability-started background runs one task may have.
+pub const DEFAULT_AGENT_MAX_PER_TASK: u32 = 4;
 pub const DEFAULT_AGENT_MAX_CHAIN_DEPTH: u32 = 3;
 /// The ceiling of `KUBECLAW_AGENT_MAX_CHAIN_DEPTH`.
 pub const MAX_AGENT_CHAIN_DEPTH: u32 = 10;
@@ -553,6 +555,8 @@ pub struct AgentRunLimits {
     pub max_per_turn: u32,
     pub max_deadline_seconds: u64,
     pub max_background: u32,
+    /// `KUBECLAW_AGENT_MAX_PER_TASK`: running capability-started background runs one parent task may have.
+    pub max_per_task: u32,
     pub allowed_models: Vec<String>,
     pub max_chain_depth: u32,
     /// `KUBECLAW_AGENT_MAX_RUN_DEPTH` (N2): a run is offered `run_agent` only while its `run_depth` is below this; `0` disables nesting.
@@ -576,6 +580,7 @@ impl Default for AgentRunLimits {
             max_per_turn: DEFAULT_AGENT_MAX_PER_TURN,
             max_deadline_seconds: DEFAULT_AGENT_MAX_DEADLINE_SECONDS,
             max_background: DEFAULT_AGENT_MAX_BACKGROUND,
+            max_per_task: DEFAULT_AGENT_MAX_PER_TASK,
             allowed_models: Vec::new(),
             max_chain_depth: DEFAULT_AGENT_MAX_CHAIN_DEPTH,
             max_run_depth: DEFAULT_AGENT_MAX_RUN_DEPTH,
@@ -673,6 +678,7 @@ impl TurnControl {
                 max_per_turn: config.agent_max_per_turn,
                 max_deadline_seconds: config.agent_max_deadline_seconds,
                 max_background: config.agent_max_background,
+                max_per_task: config.agent_max_per_task,
                 allowed_models: config.profile_allowed_models(),
                 max_chain_depth: config.agent_max_chain_depth,
                 max_run_depth: config.agent_max_run_depth,
@@ -1586,8 +1592,8 @@ mod tests {
     #[test]
     fn agent_run_limits_default_and_builder() {
         let d = TurnControl::default();
-        assert_eq!(d.agent_run_limits(), &AgentRunLimits { max_per_turn: 8, max_deadline_seconds: 3600, max_background: 50, allowed_models: vec![], max_chain_depth: 3, max_run_depth: 1, api_max_per_principal: 5, model_windows: Default::default() });
-        let l = AgentRunLimits { max_per_turn: 2, max_deadline_seconds: 60, max_background: 3, allowed_models: vec!["m".into()], max_chain_depth: 1, max_run_depth: 0, api_max_per_principal: 2, model_windows: [("m".to_string(), 64_000)].into() };
+        assert_eq!(d.agent_run_limits(), &AgentRunLimits { max_per_turn: 8, max_deadline_seconds: 3600, max_background: 50, max_per_task: 4, allowed_models: vec![], max_chain_depth: 3, max_run_depth: 1, api_max_per_principal: 5, model_windows: Default::default() });
+        let l = AgentRunLimits { max_per_turn: 2, max_deadline_seconds: 60, max_background: 3, max_per_task: 2, allowed_models: vec!["m".into()], max_chain_depth: 1, max_run_depth: 0, api_max_per_principal: 2, model_windows: [("m".to_string(), 64_000)].into() };
         assert_eq!(TurnControl::default().with_agent_run_limits(l.clone()).agent_run_limits(), &l);
     }
 
