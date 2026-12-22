@@ -873,6 +873,40 @@ pub async fn visible_tool_list_with_agent_models(
     agent_models: Option<(&str, &[String])>,
     sandbox: Option<super::sandbox::SandboxOffer<'_>>,
 ) -> anyhow::Result<VisibleTools> {
+    visible_tool_list_inner(pool, policy, ctx, builtins, capabilities, keyring, capability_token_ttl, health, Some(agent_models), sandbox).await
+}
+
+/// The listing of a DETACHED run (a capability's or the API's start): no `run_agent` / `start_agent` offer, so no audit row for an agent
+/// tool grant the start never uses (`effective_tools` drops the agent tools of a run that does not nest, and only a model-started run does).
+#[allow(clippy::too_many_arguments)]
+pub async fn visible_tool_list_detached(
+    pool: &sqlx::PgPool,
+    policy: &dyn PolicyEngine,
+    ctx: &TurnContext,
+    builtins: &[Arc<dyn BuiltinTool>],
+    capabilities: &dyn CapabilityClient,
+    keyring: Option<&KeyRing>,
+    capability_token_ttl: Duration,
+    health: &CapabilityHealth,
+    sandbox: Option<super::sandbox::SandboxOffer<'_>>,
+) -> anyhow::Result<VisibleTools> {
+    visible_tool_list_inner(pool, policy, ctx, builtins, capabilities, keyring, capability_token_ttl, health, None, sandbox).await
+}
+
+/// `agent_models` is `None` for no agent offer at all, `Some(models)` for the offer with that model filter.
+#[allow(clippy::too_many_arguments)]
+async fn visible_tool_list_inner(
+    pool: &sqlx::PgPool,
+    policy: &dyn PolicyEngine,
+    ctx: &TurnContext,
+    builtins: &[Arc<dyn BuiltinTool>],
+    capabilities: &dyn CapabilityClient,
+    keyring: Option<&KeyRing>,
+    capability_token_ttl: Duration,
+    health: &CapabilityHealth,
+    agent_models: Option<Option<(&str, &[String])>>,
+    sandbox: Option<super::sandbox::SandboxOffer<'_>>,
+) -> anyhow::Result<VisibleTools> {
     let mut visible = Vec::new();
     // V13: only the turn's own listing says managed volumes are usable here; the helpers that pass no offer never offer such a tool.
     let volumes_usable = sandbox.is_some_and(|o| o.volumes);
@@ -894,7 +928,9 @@ pub async fn visible_tool_list_with_agent_models(
         }
     }
 
-    visible.extend(super::agent::offer(pool, policy, ctx, agent_models).await?);
+    if let Some(models) = agent_models {
+        visible.extend(super::agent::offer(pool, policy, ctx, models).await?);
+    }
 
     if let Some(offer) = sandbox {
         visible.extend(super::sandbox::offer(pool, policy, ctx, offer).await?);

@@ -934,7 +934,7 @@ pub(crate) fn mode_allowed(profile: &AgentProfile, mode: AgentToolMode) -> bool 
 
 /// The tools `ctx` is offered, listed fresh (a listing authorizes and audits every tool).
 async fn list_for(deps: &TurnDeps, ctx: &TurnContext, approval_reachable: bool) -> anyhow::Result<Vec<VisibleTool>> {
-    Ok(crate::turn::tools::visible_tool_list_with_agent_models(
+    Ok(crate::turn::tools::visible_tool_list_detached(
         &deps.pool,
         deps.policy.as_ref(),
         ctx,
@@ -943,7 +943,6 @@ async fn list_for(deps: &TurnDeps, ctx: &TurnContext, approval_reachable: bool) 
         deps.keyring.as_ref(),
         deps.capability_token_ttl,
         &deps.health,
-        None,
         Some(crate::turn::sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable, jobs: deps.jobs.as_ref(), volumes: crate::turn::volume::available(deps) }),
     )
     .await?

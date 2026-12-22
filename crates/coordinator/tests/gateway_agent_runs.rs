@@ -630,8 +630,11 @@ async fn unauthenticated_requests_are_refused_before_anything() {
     assert_eq!((status, code(&v).as_str()), (401, "invalid_token"), "{v}");
     let resp = reqwest::Client::new().post(format!("http://{}/v1/agent-runs", w.addr)).body("{}").send().await.unwrap();
     assert_eq!(resp.status().as_u16(), 401);
+    // GET is the capability run list (capability-started background runs): authenticated like the others.
     let resp = reqwest::Client::new().get(format!("http://{}/v1/agent-runs", w.addr)).send().await.unwrap();
-    assert_eq!(resp.status().as_u16(), 405, "only POST");
+    assert_eq!(resp.status().as_u16(), 401);
+    let resp = reqwest::Client::new().delete(format!("http://{}/v1/agent-runs", w.addr)).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 405, "only POST and GET");
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit").fetch_one(&w.pool).await.unwrap();
     assert_eq!(n, 0, "no verified principal, no audit row");
 }

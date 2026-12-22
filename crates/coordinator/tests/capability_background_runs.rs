@@ -2736,8 +2736,8 @@ async fn end_parent(w: &W, writer: &str) {
                 .unwrap();
             assert_eq!(out["status"], "cancelled", "{out}");
         }
-        "complete_route" => complete_parent(w, false).await,
-        "complete_route_failed" => complete_parent(w, true).await,
+        "complete_task" => complete_parent(w, false).await,
+        "complete_task_failed" => complete_parent(w, true).await,
         "timeout" => {
             sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = $1")
                 .bind(parent.0)
@@ -2780,8 +2780,8 @@ async fn end_parent(w: &W, writer: &str) {
 const WRITERS: [&str; 8] = [
     "admin_cancel",
     "model_tool",
-    "complete_route",
-    "complete_route_failed",
+    "complete_task",
+    "complete_task_failed",
     "timeout",
     "capability_cancel",
     "capability_removed",
@@ -3587,14 +3587,12 @@ async fn ceiling_survives_resume_and_profile_change() {
     assert_eq!(stored, json!(["plain"]));
 }
 
-/// Run metrics are process-global: the test that reads them takes this lock.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 #[tokio::test]
 async fn resume_after_restart_second_turn_deps() {
-    let _serial = SERIAL.lock().await;
+    // A profile only this test uses, so the process-global metric counts nothing else.
+    const PROFILE: &str = "resume_unique";
     let completed_before = kubeclaw_coordinator::turn::agent::run_metrics::runs_total(
-        "general",
+        PROFILE,
         "background",
         "completed",
     );
@@ -3605,7 +3603,12 @@ async fn resume_after_restart_second_turn_deps() {
         ..Opts::default()
     })
     .await;
+    let mut unique = general();
+    unique.name = PROFILE.into();
+    agent_profile::put(&w.pool, &unique).await.unwrap();
+    grant_both(&w.pool, &w.alice, "chan-1", &format!("agent:{PROFILE}")).await;
     let mut req = request(&w, "scan");
+    req.profile = PROFILE.into();
     req.ceiling = Some(vec!["plain".into()]);
     let id = started(start(&w, req).await).run.row.id;
     start_runs(&w).await;
@@ -3664,13 +3667,14 @@ async fn resume_after_restart_second_turn_deps() {
         "one run row"
     );
     let completed_after = kubeclaw_coordinator::turn::agent::run_metrics::runs_total(
-        "general",
+        PROFILE,
         "background",
         "completed",
     );
-    assert!(
-        completed_after > completed_before,
-        "runs_total counted the completion ({completed_before} -> {completed_after})"
+    assert_eq!(
+        completed_after - completed_before,
+        1,
+        "runs_total counted the one completion"
     );
 }
 
@@ -3717,9 +3721,20 @@ async fn per_user_and_global_caps_count_children() {
         ..AgentRunLimits::default()
     };
     let w = world_with(vec![], Some(limits)).await;
-    for i in 0..3 {
+    for i in 0..2 {
         started(start(&w, request(&w, &format!("run {i}"))).await);
     }
+    // A running agent task of another user takes the third global slot.
+    let bob = common::insert_user(&w.pool, "bob").await;
+    let other = running_task(&w.pool, bob, "c1", "bob-parent").await;
+    sqlx::query(
+        "UPDATE task SET source = 'agent', capability = 'general', external_id = $2, external_key = $2 WHERE id = $1",
+    )
+    .bind(other.id.0)
+    .bind(task::agent_external_id(other.id.0))
+    .execute(&w.pool)
+    .await
+    .unwrap();
     let BackgroundRunOutcome::Capacity(text) = start(&w, request(&w, "fourth")).await else {
         panic!("expected Capacity");
     };
@@ -3764,12 +3779,10 @@ async fn capability_service_epoch_rotation_ends_reads_not_runs() {
 
 // ------------------------------------------------------------------------------------------------ Task 12: gateway refusals and their audit rows
 
-/// `(resource, reason, via)` of the deny rows the gateway wrote for the capability (`via capability:echo`). The admission's tool offer
-/// also writes a deny row of its own (`tool:kubeclaw/start_agent`, `via` NULL: the user holds no `start_agent` grant); it is not one of
-/// the start's refusals.
+/// `(resource, reason, via)` of every deny row of alice (nothing is filtered out: a start writes no deny row of its own).
 async fn gateway_denies(w: &W) -> Vec<(String, String, Option<String>)> {
     sqlx::query_as(
-        "SELECT resource, reason, via FROM authz_audit WHERE principal = $1 AND verdict = 'deny' AND via = 'capability:echo' ORDER BY id",
+        "SELECT resource, reason, via FROM authz_audit WHERE principal = $1 AND verdict = 'deny' ORDER BY id",
     )
     .bind(w.alice.0)
     .fetch_all(&w.pool)
@@ -3912,4 +3925,28 @@ async fn http_idempotency_key_used_is_audited() {
         "{v}"
     );
     assert_one_deny(&w, "idempotency_key_used").await;
+}
+
+#[tokio::test]
+async fn start_without_a_start_agent_grant_writes_no_deny_row() {
+    // alice holds `run_agent` and the profile grant, and NO `kubeclaw/start_agent` grant: the start's tool listing must not ask for it.
+    let w = world(vec![]).await;
+    assert_eq!(
+        count(
+            &w.pool,
+            "SELECT count(*) FROM authz_audit WHERE verdict = 'deny'"
+        )
+        .await,
+        0
+    );
+    started(start(&w, request(&w, "scan")).await);
+    assert_eq!(
+        count(
+            &w.pool,
+            "SELECT count(*) FROM authz_audit WHERE verdict = 'deny'"
+        )
+        .await,
+        0,
+        "no deny row of any kind for a successful capability start"
+    );
 }
