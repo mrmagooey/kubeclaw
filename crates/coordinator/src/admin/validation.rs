@@ -91,18 +91,33 @@ pub fn uses_name_errors(own_name: &str, uses: &Uses) -> Vec<String> {
         ));
     }
     let mut seen = std::collections::BTreeSet::new();
-    for name in &uses.agents {
-        if !valid_agent_profile_name(name) {
+    for entry in &uses.agents {
+        if !valid_agent_profile_name(entry.profile()) {
             errs.push("uses.agents names an entry which is not an agent profile name (lower-case letters, digits and single underscores, at most 61)".to_string());
         }
-        if !seen.insert(name.as_str()) {
+        if !seen.insert(entry.profile()) {
             errs.push("uses.agents names an entry more than once".to_string());
+        }
+        if let Some(tools) = entry.ceiling() {
+            agent_ceiling_errors(tools, &mut errs);
         }
     }
     errs
 }
 
 use crate::agent_names::valid_agent_profile_name;
+
+/// A `uses.agents` ceiling holds 1 to 64 distinct tool patterns, each shaped like a profile `tools` item. A pattern
+/// that matches no registered tool is not an error.
+fn agent_ceiling_errors(tools: &[String], errs: &mut Vec<String>) {
+    let distinct = tools.iter().collect::<std::collections::BTreeSet<_>>().len();
+    if tools.is_empty() || tools.len() > 64 || distinct != tools.len() {
+        errs.push("uses.agents tools must hold 1 to 64 distinct tool patterns".to_string());
+    }
+    if tools.iter().any(|t| !agent_tool_item_ok(t)) {
+        errs.push("uses.agents tools names an entry which is not a tool pattern".to_string());
+    }
+}
 
 /// Spec R15 (tools only, EVERY tool, matching the run-time guard in `K8sJobRunner`): a tool may
 /// not declare a credential whose catalog entry's `base_url_envs` sets a name the coordinator
@@ -1505,6 +1520,7 @@ pub fn agent_profile_uses_warnings(items: &[String], capabilities: &[(String, Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kubeclaw_store::registry::{AgentUse, ScopedAgentUse};
 
     fn hc(
         v: serde_json::Value,
@@ -2515,19 +2531,41 @@ mod tests {
 
     #[test]
     fn uses_agents_names_are_validated_like_profile_names() {
-        let with = |agents: Vec<String>| Uses { agents, ..Uses::default() };
-        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let with = |agents: Vec<AgentUse>| Uses { agents, ..Uses::default() };
+        let names = |v: &[&str]| v.iter().map(|s| AgentUse::from(*s)).collect::<Vec<_>>();
         assert!(uses_name_errors("c", &with(names(&["general", "research_agent", "a1"]))).is_empty(), "positive control");
         for bad in ["", "A", "a-b", "_a", "a__b", "a/b", &"a".repeat(62)] {
             assert_eq!(uses_name_errors("c", &with(names(&[bad]))).len(), 1, "{bad:?}");
         }
         let dup = uses_name_errors("c", &with(names(&["general", "general"])));
         assert_eq!(dup.len(), 1, "{dup:?}");
-        let twenty: Vec<String> = (0..20).map(|i| format!("p{i}")).collect();
+        let twenty: Vec<AgentUse> = (0..20).map(|i| AgentUse::from(format!("p{i}").as_str())).collect();
         assert!(uses_name_errors("c", &with(twenty.clone())).is_empty(), "20 is allowed");
         let mut twenty_one = twenty;
-        twenty_one.push("p20".into());
+        twenty_one.push(AgentUse::from("p20"));
         assert_eq!(uses_name_errors("c", &with(twenty_one)).len(), 1, "21 is refused");
+    }
+
+    #[test]
+    fn uses_agents_object_form_errors() {
+        let with = |agents: Vec<AgentUse>| Uses { agents, ..Uses::default() };
+        let scoped = |p: &str, t: &[&str]| AgentUse::Scoped(ScopedAgentUse { profile: p.into(), tools: t.iter().map(|s| s.to_string()).collect() });
+        assert!(uses_name_errors("c", &with(vec![AgentUse::from("a"), scoped("b", &["echo__*", "*", "kubeclaw/run_agent", "nomatch"])])).is_empty(), "positive control; a no-match item is fine");
+        let dup = uses_name_errors("c", &with(vec![AgentUse::from("a"), scoped("a", &["t"])]));
+        assert_eq!(dup, vec!["uses.agents names an entry more than once".to_string()]);
+        let mut twenty_one: Vec<AgentUse> = (0..20).map(|i| scoped(&format!("p{i}"), &["t"])).collect();
+        assert!(uses_name_errors("c", &with(twenty_one.clone())).is_empty());
+        twenty_one.push(scoped("p20", &["t"]));
+        assert_eq!(uses_name_errors("c", &with(twenty_one)).len(), 1);
+        assert_eq!(uses_name_errors("c", &with(vec![scoped("A", &["t"])])).len(), 1, "invalid profile");
+        let count_msg = "uses.agents tools must hold 1 to 64 distinct tool patterns".to_string();
+        assert_eq!(uses_name_errors("c", &with(vec![scoped("a", &[])])), vec![count_msg.clone()]);
+        let sixty_five: Vec<String> = (0..65).map(|i| format!("t{i}")).collect();
+        let refs: Vec<&str> = sixty_five.iter().map(String::as_str).collect();
+        assert_eq!(uses_name_errors("c", &with(vec![scoped("a", &refs)])), vec![count_msg.clone()]);
+        assert_eq!(uses_name_errors("c", &with(vec![scoped("a", &["t", "t"])])), vec![count_msg]);
+        let bad = uses_name_errors("c", &with(vec![scoped("a", &["a b"])]));
+        assert_eq!(bad, vec!["uses.agents tools names an entry which is not a tool pattern".to_string()]);
     }
 
     #[test]

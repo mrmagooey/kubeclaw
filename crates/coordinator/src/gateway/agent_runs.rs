@@ -193,7 +193,7 @@ async fn run(state: &Arc<GatewayState>, headers: HeaderMap, body: Body) -> Resul
     let Some(uses) = live_uses(state, &via).await.map_err(internal("gateway manifest read failed"))? else {
         return Err(refuse(state, principal, &via, &resource, Reason::ViaUnknown, agent_run).await);
     };
-    if !uses.agents.iter().any(|a| *a == profile) || (!attachments.is_empty() && !uses.attachments) {
+    if uses.agent_entry(&profile).is_none() || (!attachments.is_empty() && !uses.attachments) {
         return Err(refuse(state, principal, &via, &resource, Reason::NotDeclared, agent_run).await);
     }
     // 9. What dooms a request is checked BEFORE the budget unit is taken, so a doomed request spends nothing: a launcher is wired, and the
