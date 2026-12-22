@@ -195,6 +195,17 @@ async fn short_lifetime_uses_the_sixty_second_floor() {
 }
 
 #[tokio::test]
+async fn a_delegation_of_sixty_seconds_or_less_is_minted_on_every_call() {
+    let (fake, url) = serve().await;
+    let d = TaskDelegation::new(http(), &url, "svc-1", "job-1");
+    fake.push(minted("d-1", 30));
+    fake.push(minted("d-2", 30));
+    assert_eq!(d.token().await.unwrap(), "d-1");
+    assert_eq!(d.token().await.unwrap(), "d-2");
+    assert_eq!(fake.mints(), 2);
+}
+
+#[tokio::test]
 async fn concurrent_token_calls_refresh_once() {
     let (fake, url) = serve().await;
     let mut slow = minted("d-1", 900);

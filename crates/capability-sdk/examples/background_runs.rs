@@ -16,18 +16,43 @@ use kubeclaw_capability_sdk::{
 };
 use serde_json::json;
 
-/// Starts the run, sleeping and retrying while the gateway rate limits (`too_many_runs`, `concurrency_cap`).
+/// Attempts `start_with_retry` makes before it returns the last error.
+const START_ATTEMPTS: u32 = 5;
+/// The longest pause between two attempts, whatever `Retry-After` says.
+const MAX_PAUSE: Duration = Duration::from_secs(30);
+
+/// Starts the run, retrying a bounded number of times. Retryable: a 429 (`concurrency_cap` and `too_many_runs` clear only when a
+/// run ends), 503 `start_busy` / `database_busy` and 409 `request_in_progress` (the same idempotency key is still being
+/// started). A 429 `task_budget_exceeded` is permanent (the parent's nested-call budget is spent) and surfaces as the same
+/// `RateLimited`, so the bound is what ends it: never loop forever on a 429.
 async fn start_with_retry(
     runs: &AgentRuns,
     delegation: &TaskDelegation,
     req: &StartRun,
 ) -> Result<RunView, GatewayError> {
+    let mut attempt = 1;
     loop {
-        match runs.start(delegation, req).await {
+        let err = match runs.start(delegation, req).await {
             Ok(started) => return Ok(started.run),
-            Err(GatewayError::RateLimited { retry_after }) => tokio::time::sleep(retry_after).await,
-            Err(e) => return Err(e),
+            Err(e) => e,
+        };
+        let pause = match &err {
+            GatewayError::RateLimited { retry_after } => *retry_after,
+            GatewayError::Refused { code, .. }
+                if matches!(
+                    code.as_str(),
+                    "start_busy" | "database_busy" | "request_in_progress"
+                ) =>
+            {
+                Duration::from_secs(1)
+            }
+            _ => return Err(err),
+        };
+        if attempt == START_ATTEMPTS {
+            return Err(err);
         }
+        attempt += 1;
+        tokio::time::sleep(pause.min(MAX_PAUSE)).await;
     }
 }
 

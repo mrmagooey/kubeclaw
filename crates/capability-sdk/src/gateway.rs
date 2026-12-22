@@ -36,7 +36,8 @@ pub enum GatewayError {
     /// 409 `task_not_running` or 401 `task_ended` from the delegation or from a run route: the parent task is over. Do not retry.
     TaskEnded,
     /// Any other non-2xx: HTTP status, the gateway's code (the text before the first `:` of the error message, for example
-    /// `not_declared`) and the full message.
+    /// `not_declared`) and the full message. 503 (`start_busy`, `database_busy`) and 409 `request_in_progress` arrive here and are
+    /// safe to retry (with the same idempotency key for a start).
     Refused {
         /// The HTTP status.
         status: u16,
@@ -205,6 +206,10 @@ fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// The delegation is refreshed when less than 20% of its lifetime, or less than 60 seconds, is left, whichever is larger. A
 /// `task_not_running` or `task_ended` answer is [`GatewayError::TaskEnded`]: it is never cached and never retried by this client,
 /// but a later [`token`](Self::token) asks again.
+///
+/// A delegation with a lifetime of 60 s or less (the gateway mints one near the task deadline) is never considered fresh, so
+/// every [`token`](Self::token) call mints a new one (one request at a time). The cached delegation is not dropped on a 401
+/// other than `task_ended` (for example after the service token was rotated): build a new `TaskDelegation` in that case.
 pub struct TaskDelegation {
     http: reqwest::Client,
     gateway_url: String,
@@ -227,7 +232,7 @@ impl fmt::Debug for TaskDelegation {
 
 impl TaskDelegation {
     /// A delegation source for the task `external_id` of the capability that owns `service_token`. Nothing is fetched until the
-    /// first [`token`](Self::token).
+    /// first [`token`](Self::token). Set connect and request timeouts on `http`: the refresh request uses them as they are.
     pub fn new(
         http: reqwest::Client,
         gateway_url: impl Into<String>,

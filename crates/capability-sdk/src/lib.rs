@@ -74,8 +74,8 @@ pub use fetch::{
 };
 #[cfg(feature = "gateway")]
 pub use gateway::{
-    AgentRuns, Cancelled, GatewayError, ListRuns, ParentTaskRef, RunPage, RunView, StartRun, Started,
-    TaskDelegation, MAX_GATEWAY_BODY_BYTES, MAX_RUN_WAIT,
+    AgentRuns, Cancelled, GatewayError, ListRuns, ParentTaskRef, RunPage, RunView, StartRun,
+    Started, TaskDelegation, MAX_GATEWAY_BODY_BYTES, MAX_RUN_WAIT,
 };
 #[cfg(feature = "mint")]
 pub use keyring::KeyRing;
