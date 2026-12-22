@@ -990,3 +990,255 @@ async fn existing_replay_spends_nothing() {
     assert!(matches!(out, CreateOutcome::Existing(_)), "{out:?}");
     assert_eq!(reload(&w, parent.id).await.nested_calls, spent);
 }
+
+// ---- hidden children (Task 3) ----
+
+const HOOK: &str = "kubeclaw.on_task_complete";
+
+async fn subscriber(w: &World, name: &str) {
+    sqlx::query(
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, hook_config) \
+         VALUES ($1, $2, $3, '{}'::text[], $4, '{}'::jsonb)",
+    )
+    .bind(name)
+    .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+    .bind(format!("http://{name}:8080/mcp"))
+    .bind(vec![HOOK.to_string()])
+    .execute(&w.pool)
+    .await
+    .unwrap();
+}
+
+async fn outbox_rows(w: &World, id: TaskId) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM task_event_outbox WHERE task_id = $1")
+        .bind(id.0)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+async fn complete_child(w: &World, child: &TaskRow) {
+    task::complete_task(
+        &w.pool,
+        "agent",
+        "general",
+        &child.external_id,
+        &json!([{"type": "text", "text": "big result"}]),
+        false,
+        ResultFiltered::None,
+    )
+    .await
+    .unwrap();
+}
+
+async fn make_overdue(w: &World, id: TaskId) {
+    sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = $1")
+        .bind(id.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn list_conversation_tasks_hides_children() {
+    let w = world().await;
+    let (parent, _kids) = parent_with_children(&w, 2).await;
+    let rows = task::list_conversation_tasks(&w.pool, w.principal, "chan-1", "c1", 50)
+        .await
+        .unwrap();
+    let ids: Vec<_> = rows.iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![parent.id]);
+}
+
+#[tokio::test]
+async fn cancel_owned_task_ignores_a_child_id() {
+    let w = world().await;
+    let (_parent, kids) = parent_with_children(&w, 1).await;
+    let out = task::cancel_owned_task(&w.pool, w.principal, "chan-1", "c1", kids[0].id)
+        .await
+        .unwrap();
+    assert_eq!(out, task::CancelTaskOutcome::NotFound);
+    assert_eq!(reload(&w, kids[0].id).await.status, TaskStatus::Running);
+}
+
+#[tokio::test]
+async fn join_group_ignores_children() {
+    use kubeclaw_store::task_group::{join_group, JoinOutcome, JoinRefusal};
+    let w = world().await;
+    let (_parent, kids) = parent_with_children(&w, 1).await;
+    let other = capability_task(&w, "other-1").await;
+    let out = join_group(
+        &w.pool,
+        w.principal,
+        "chan-1",
+        "c1",
+        w.conv,
+        &[kids[0].id, other.id],
+        60,
+    )
+    .await
+    .unwrap();
+    match out {
+        JoinOutcome::Refused { id, reason } => {
+            assert_eq!(id, kids[0].id);
+            assert!(matches!(reason, JoinRefusal::NoSuchTask));
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(reload(&w, kids[0].id).await.group_id.is_none());
+    assert!(reload(&w, other.id).await.group_id.is_none());
+}
+
+#[tokio::test]
+async fn enqueue_in_tx_skips_children_and_keeps_parents() {
+    let w = world().await;
+    subscriber(&w, "watcher").await;
+    let (parent, kids) = parent_with_children(&w, 1).await;
+    complete_child(&w, &kids[0]).await;
+    assert_eq!(
+        outbox_rows(&w, kids[0].id).await,
+        0,
+        "child writes no outbox row"
+    );
+    let mut tx = w.pool.begin().await.unwrap();
+    let r = task::complete_task_in_tx(
+        &mut tx,
+        "capability",
+        "echo",
+        &parent.external_id,
+        &json!([{"type": "text", "text": "ok"}]),
+        false,
+        None,
+        ResultFiltered::None,
+    )
+    .await
+    .unwrap();
+    assert!(r.1);
+    tx.commit().await.unwrap();
+    assert_eq!(
+        outbox_rows(&w, parent.id).await,
+        1,
+        "one row per subscribing manifest"
+    );
+}
+
+#[tokio::test]
+async fn timeout_overdue_writes_no_outbox_row_for_a_child() {
+    let w = world().await;
+    subscriber(&w, "watcher").await;
+    let (parent, kids) = parent_with_children(&w, 1).await;
+    make_overdue(&w, kids[0].id).await;
+    let ids = task::timeout_overdue(&w.pool, 10).await.unwrap();
+    assert_eq!(ids, vec![kids[0].id]);
+    assert_eq!(reload(&w, kids[0].id).await.status, TaskStatus::TimedOut);
+    assert_eq!(outbox_rows(&w, kids[0].id).await, 0);
+    make_overdue(&w, parent.id).await;
+    let ids = task::timeout_overdue(&w.pool, 10).await.unwrap();
+    assert_eq!(ids, vec![parent.id]);
+    assert_eq!(
+        outbox_rows(&w, parent.id).await,
+        1,
+        "an overdue parent still gets its rows"
+    );
+}
+
+#[tokio::test]
+async fn cancel_task_labelled_writes_status_and_audit() {
+    let w = world().await;
+    let (_parent, kids) = parent_with_children(&w, 1).await;
+    let id = kids[0].id;
+    let out = task::cancel_task_labelled(
+        &w.pool,
+        id,
+        w.principal,
+        "capability:echo",
+        "capability:echo",
+    )
+    .await
+    .unwrap();
+    assert_eq!(out, task::CancelTaskOutcome::Cancelled);
+    let r = reload(&w, id).await;
+    assert_eq!(r.status, TaskStatus::Cancelled);
+    assert_eq!(r.cancelled_by.as_deref(), Some("capability:echo"));
+    assert_eq!(r.cancel_reason.as_deref(), Some("cancelled"));
+    let audit = |w: &World| {
+        let pool = w.pool.clone();
+        async move {
+            sqlx::query_as::<_, (Option<Uuid>, String, String, String, String)>(
+                "SELECT principal, verb, verdict, reason, via FROM authz_audit WHERE resource = $1 AND reason = 'task cancelled by capability'",
+            )
+            .bind(format!("task:{}", id.0))
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(
+        audit(&w).await,
+        vec![(
+            Some(w.principal.0),
+            "invoke".into(),
+            "allow".into(),
+            "task cancelled by capability".into(),
+            "capability:echo".into()
+        )]
+    );
+    let again = task::cancel_task_labelled(
+        &w.pool,
+        id,
+        w.principal,
+        "capability:echo",
+        "capability:echo",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        again,
+        task::CancelTaskOutcome::AlreadyFinished(TaskStatus::Cancelled)
+    );
+    assert_eq!(audit(&w).await.len(), 1, "no audit row on the second call");
+    let missing = task::cancel_task_labelled(
+        &w.pool,
+        TaskId(Uuid::new_v4()),
+        w.principal,
+        "capability:echo",
+        "capability:echo",
+    )
+    .await
+    .unwrap();
+    assert_eq!(missing, task::CancelTaskOutcome::NotFound);
+}
+
+#[tokio::test]
+async fn retention_prunes_child_result() {
+    let w = world().await;
+    let (_parent, kids) = parent_with_children(&w, 1).await;
+    complete_child(&w, &kids[0]).await;
+    sqlx::query(
+        "UPDATE task SET delivery_status = 'undeliverable', delivery_reason = 'caller', ended_at = now() - interval '40 days' WHERE id = $1",
+    )
+    .bind(kids[0].id.0)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let day = std::time::Duration::from_secs(86_400);
+    let n = kubeclaw_store::retention::prune_task_results_batch(&w.pool, 30 * day, 100)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    let (nulled, pruned): (bool, bool) = sqlx::query_as(
+        "SELECT result_content IS NULL, result_pruned_at IS NOT NULL FROM task WHERE id = $1",
+    )
+    .bind(kids[0].id.0)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert!(nulled && pruned);
+    let preview: Option<String> =
+        sqlx::query_scalar("SELECT result_preview FROM task WHERE id = $1")
+            .bind(kids[0].id.0)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert!(preview.is_some());
+}

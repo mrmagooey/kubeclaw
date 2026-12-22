@@ -102,7 +102,7 @@ pub async fn enqueue_in_tx(
          CROSS JOIN LATERAL (SELECT \
              COALESCE((m.hook_config -> 'kubeclaw.on_task_complete' -> 'include_result') = 'true'::jsonb, false) \
              OR COALESCE((m.hook_config -> 'kubeclaw/on_task_complete' -> 'include_result') = 'true'::jsonb, false) AS v) inc \
-         WHERE t.id = $1",
+         WHERE t.id = $1 AND t.parent_task_id IS NULL",
     )
     .bind(task_id)
     .bind(Uuid::new_v4())

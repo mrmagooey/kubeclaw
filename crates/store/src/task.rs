@@ -791,6 +791,7 @@ pub async fn list_conversation_tasks(
     let raw: Vec<TaskRowRaw> = sqlx::query_as(&format!(
         "SELECT {COLS} FROM task \
          WHERE principal = $1 AND channel_instance_id = $2 AND conversation_ref = $3 \
+           AND parent_task_id IS NULL \
          ORDER BY (status <> 'running'), created_at DESC, id DESC LIMIT $4"
     ))
     .bind(principal.0)
@@ -1036,6 +1037,7 @@ pub async fn cancel_owned_task(
     let status: Option<String> = sqlx::query_scalar(
         "SELECT status FROM task \
          WHERE id = $1 AND principal = $2 AND channel_instance_id = $3 AND conversation_ref = $4 \
+           AND parent_task_id IS NULL \
          FOR UPDATE",
     )
     .bind(id.0)
@@ -1080,6 +1082,44 @@ pub async fn cancel_task_as(
     let status = TaskStatus::parse(&status)
         .ok_or_else(|| anyhow::anyhow!("unknown task.status {status:?}"))?;
     finish_cancel(tx, id, status, &format!("{via}:{}", actor.0)).await
+}
+
+/// Cancels `id` for a capability: like `cancel_task_as`, but `cancelled_by` is the given label, and the same transaction writes
+/// one `authz_audit` row (`principal` = the task's user, verb `invoke`, resource `task:<id>`, verdict `allow`, reason
+/// `task cancelled by capability`, `via` = `audit_via`). `cancel_task_as` writes no audit row (its callers audit themselves), so
+/// this one does. `principal` is the caller's claimed owner: a task of another user reads `NotFound`.
+pub async fn cancel_task_labelled(
+    pool: &PgPool,
+    id: TaskId,
+    principal: PrincipalId,
+    cancelled_by: &str,
+    audit_via: &str,
+) -> anyhow::Result<CancelTaskOutcome> {
+    let mut tx = pool.begin().await?;
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM task WHERE id = $1 AND principal = $2 FOR UPDATE",
+    )
+    .bind(id.0)
+    .bind(principal.0)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(status) = status else {
+        return Ok(CancelTaskOutcome::NotFound);
+    };
+    let status = TaskStatus::parse(&status)
+        .ok_or_else(|| anyhow::anyhow!("unknown task.status {status:?}"))?;
+    if status == TaskStatus::Running {
+        sqlx::query(
+            "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
+             VALUES ($1, 'invoke', $2, 'allow', 'task cancelled by capability', $3)",
+        )
+        .bind(principal.0)
+        .bind(format!("task:{}", id.0))
+        .bind(audit_via)
+        .execute(&mut *tx)
+        .await?;
+    }
+    finish_cancel(tx, id, status, cancelled_by).await
 }
 
 /// What gateway admission needs about a LIVE task.
@@ -1203,7 +1243,7 @@ pub async fn timeout_overdue(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<Ta
          upd AS ( \
              UPDATE task t SET status = 'timed_out', ended_at = now(), delivery_status = 'pending', \
                     next_attempt_at = now() \
-             FROM due WHERE t.id = due.id RETURNING t.id, t.capability, t.source, t.principal, t.ended_at), \
+             FROM due WHERE t.id = due.id RETURNING t.id, t.capability, t.source, t.principal, t.ended_at, t.parent_task_id), \
          aud AS ( \
              INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
              SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
@@ -1213,7 +1253,8 @@ pub async fn timeout_overdue(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<Ta
          ins AS ( \
              INSERT INTO task_event_outbox (event_id, task_id, principal, capability, status, occurred_at) \
              SELECT ev.event_id, upd.id, upd.principal, m.name, 'timed_out', upd.ended_at \
-             FROM upd JOIN ev ON ev.id = upd.id JOIN capability_manifest m ON m.upstream IS NULL AND m.hooks && $2::text[]) \
+             FROM upd JOIN ev ON ev.id = upd.id JOIN capability_manifest m ON m.upstream IS NULL AND m.hooks && $2::text[] \
+             WHERE upd.parent_task_id IS NULL) \
          SELECT id FROM upd",
     )
     .bind(limit)
