@@ -7,11 +7,14 @@ mod common;
 
 use common::{grant_both, rich_deps, running_task, task_world, RecordingSink};
 use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing};
+use kubeclaw_coordinator::config::BackgroundConfig;
 use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
 use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
+use kubeclaw_coordinator::task::background::BackgroundJobs;
 use kubeclaw_coordinator::task::delivery::DeliveryOutcome;
 use kubeclaw_coordinator::task::events::{deliver_pass, TaskEventDeps};
+use kubeclaw_coordinator::task::tools::CancelTaskBuiltin;
 use kubeclaw_coordinator::task::{agent_pass, task_tick_and_wait};
 use kubeclaw_coordinator::turn::agent::capability_bg::{
     capability_run_id, BackgroundRunOutcome, BackgroundRunRequest,
@@ -19,6 +22,7 @@ use kubeclaw_coordinator::turn::agent::capability_bg::{
 use kubeclaw_coordinator::turn::agent::launcher::{AgentLauncher, TurnAgentLauncher};
 use kubeclaw_coordinator::turn::agent::profile_snapshot;
 use kubeclaw_coordinator::turn::control::{AgentRunLimits, TurnControl};
+use kubeclaw_coordinator::turn::tools::{BuiltinTool, CallMeta};
 use kubeclaw_coordinator::turn::TurnDeps;
 use kubeclaw_coordinator::{FakeCapability, HttpMcpClient};
 use kubeclaw_store::agent_profile::{self, AgentMode, AgentProfile};
@@ -29,6 +33,7 @@ use kubeclaw_store::PrincipalId;
 use serde_json::json;
 use sqlx::PgPool;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -46,6 +51,10 @@ pub struct W {
     pub deps: Arc<TurnDeps>,
     pub launcher: Arc<TurnAgentLauncher>,
     pub llm: Arc<FakeLlm>,
+    /// Holds model requests from a chosen number on (see [`Opts::hold_from`]); open by default.
+    pub gate: Arc<Gate>,
+    /// The capability client of `deps`: what the hooks and capability tools were called with.
+    pub cap: Arc<FakeCapability>,
     pub sink: Arc<RecordingSink>,
     pub alice: PrincipalId,
     pub conv: ConversationId,
@@ -86,6 +95,99 @@ pub async fn world(replies: Vec<&str>) -> W {
 
 /// [`world`] with the agent-run limits `limits` (the defaults when `None`).
 pub async fn world_with(replies: Vec<&str>, limits: Option<AgentRunLimits>) -> W {
+    world_opts(Opts {
+        events: replies.into_iter().map(reply).collect(),
+        limits,
+        ..Opts::default()
+    })
+    .await
+}
+
+/// What a world is built from. `events` are the scripted model answers in request order (parent follow-ups and runs share them).
+#[derive(Default)]
+pub struct Opts {
+    pub events: Vec<Vec<StreamEvent>>,
+    pub limits: Option<AgentRunLimits>,
+    /// The capability client (no tools and no answers when `None`).
+    pub cap: Option<FakeCapability>,
+    /// How often a run's watcher reads its task row (the production default when `None`).
+    pub poll: Option<Duration>,
+    /// Model requests number `n` and later wait until [`Gate::release`] (`0`: none waits). The request is recorded first.
+    pub hold_from: usize,
+}
+
+/// Holds model requests from number `hold_from` on; counts every request.
+pub struct Gate {
+    hold_from: AtomicUsize,
+    entered: AtomicUsize,
+    changed: tokio::sync::Notify,
+}
+
+impl Gate {
+    /// Lets every held and later request through.
+    pub fn release(&self) {
+        self.hold_from.store(0, Ordering::SeqCst);
+        self.changed.notify_waiters();
+    }
+
+    /// Requests that reached the model so far.
+    pub fn entered(&self) -> usize {
+        self.entered.load(Ordering::SeqCst)
+    }
+
+    /// Returns once `n` requests reached the model.
+    pub async fn wait_entered(&self, n: usize) {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let notified = self.changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.entered() >= n {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("fewer than {n} model requests arrived ({})", self.entered()));
+    }
+}
+
+/// The scripted model, with the gate in front of its answer.
+struct HoldLlm {
+    inner: Arc<FakeLlm>,
+    gate: Arc<Gate>,
+}
+
+#[async_trait::async_trait]
+impl kubeclaw_coordinator::llm::LlmProvider for HoldLlm {
+    async fn complete(
+        &self,
+        req: kubeclaw_coordinator::llm::CompletionRequest,
+    ) -> anyhow::Result<kubeclaw_coordinator::llm::CompletionStream> {
+        let answer = self.inner.complete(req).await;
+        let n = self.gate.entered.fetch_add(1, Ordering::SeqCst) + 1;
+        self.gate.changed.notify_waiters();
+        loop {
+            let notified = self.gate.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let from = self.gate.hold_from.load(Ordering::SeqCst);
+            if from == 0 || n < from {
+                break;
+            }
+            notified.await;
+        }
+        answer
+    }
+
+    fn supports_images(&self) -> bool {
+        self.inner.supports_images()
+    }
+}
+
+/// [`world`] with every option.
+pub async fn world_opts(opts: Opts) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let t = task_world(&pool, json!({"tasks": true, "agents": ["general"]}), true).await;
     for resource in ["tool:kubeclaw/run_agent", "agent:general"] {
@@ -94,21 +196,32 @@ pub async fn world_with(replies: Vec<&str>, limits: Option<AgentRunLimits>) -> W
     agent_profile::put(&pool, &general()).await.unwrap();
     common::insert_tool(&pool, "plain").await;
     grant_both(&pool, &t.principal, "chan-1", "tool:plain").await;
-    let llm = Arc::new(FakeLlm::scripted(replies.into_iter().map(reply).collect()));
+    let llm = Arc::new(FakeLlm::scripted(opts.events));
+    let gate = Arc::new(Gate {
+        hold_from: AtomicUsize::new(opts.hold_from),
+        entered: AtomicUsize::new(0),
+        changed: tokio::sync::Notify::new(),
+    });
+    let held: Arc<dyn kubeclaw_coordinator::llm::LlmProvider> = Arc::new(HoldLlm {
+        inner: llm.clone(),
+        gate: gate.clone(),
+    });
     let sink = Arc::new(RecordingSink::default());
-    let mut deps = rich_deps(
-        pool.clone(),
-        llm.clone(),
-        Arc::new(FakeCapability::new(vec![], HashMap::new())),
-        sink.clone(),
+    let cap = Arc::new(
+        opts.cap
+            .unwrap_or_else(|| FakeCapability::new(vec![], HashMap::new())),
     );
-    deps.jobs = Arc::new(FakeJobRunner::new(HashMap::from([(
-        "plain".to_string(),
-        JobResult::Ok(json!({"content": [{"type": "text", "text": "ok"}], "isError": false})),
-    )])));
-    if let Some(limits) = limits {
+    let mut deps = rich_deps(pool.clone(), held, cap.clone(), sink.clone());
+    deps.jobs = plain_jobs();
+    if let Some(limits) = opts.limits {
         deps.turn_control =
             Arc::new(TurnControl::new(Duration::from_secs(60)).with_agent_run_limits(limits));
+    }
+    if let Some(poll) = opts.poll {
+        deps.background = Arc::new(BackgroundJobs::new(BackgroundConfig {
+            poll_interval: poll,
+            ..Default::default()
+        }));
     }
     let deps = Arc::new(deps);
     let launcher = Arc::new(TurnAgentLauncher::new(deps.clone()).with_start_wait(START_WAIT));
@@ -118,12 +231,22 @@ pub async fn world_with(replies: Vec<&str>, limits: Option<AgentRunLimits>) -> W
         deps,
         launcher,
         llm,
+        gate,
+        cap,
         sink,
         alice: t.principal,
         conv: t.conv,
         parent,
         _g: g,
     }
+}
+
+/// The tool runner: `plain` answers `ok`.
+fn plain_jobs() -> Arc<FakeJobRunner> {
+    Arc::new(FakeJobRunner::new(HashMap::from([(
+        "plain".to_string(),
+        JobResult::Ok(json!({"content": [{"type": "text", "text": "ok"}], "isError": false})),
+    )])))
 }
 
 /// The request every test starts from: alice's `echo` task, profile `general`, no key.
@@ -2001,6 +2124,22 @@ fn spawn_get(h: &Http, token: String, path: String) -> tokio::task::JoinHandle<(
     })
 }
 
+/// Polls until `n` long-polls are open at the gateway (the request has reached its wait), never a fixed sleep.
+async fn wait_waiters(h: &Http, n: usize) {
+    tokio::time::timeout(WAIT, async {
+        while h.state.agent_run_waiters_open() != n {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "waiters open stayed at {}, not {n}",
+            h.state.agent_run_waiters_open()
+        )
+    });
+}
+
 #[tokio::test]
 async fn get_returns_view_without_wait() {
     let (w, h) = http_world().await;
@@ -2066,8 +2205,7 @@ async fn get_wait_returns_on_terminal() {
     let h = serve(&w, |s| s, true).await;
     let id = child(&w, "scan").await;
     let open = spawn_get(&h, h.token(&w), format!("{}?wait=10", run_path(id)));
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(h.state.agent_run_waiters_open(), 1);
+    wait_waiters(&h, 1).await;
     run_pending(&w).await;
     let ((status, _, v), took) = open.await.unwrap();
     assert_eq!(status, 200, "{v}");
@@ -2104,7 +2242,7 @@ async fn wait_permit_exhaustion_429_concurrency_cap() {
     let path = format!("{}?wait=3", run_path(id));
     let baseline = denies(&w).await;
     let first = spawn_get(&h, h.token(&w), path.clone());
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_waiters(&h, 1).await;
     let (status, headers, v) = get_run(&w, &h, &path).await;
     assert_eq!((status, code(&v).as_str()), (429, "concurrency_cap"), "{v}");
     assert_eq!(headers["retry-after"], "1");
@@ -2162,12 +2300,9 @@ async fn bad_id_and_bad_wait_are_400() {
             "wait={wait:?}: {v}"
         );
     }
-    for ok in ["0", "00", "25"] {
+    for ok in ["0", "00"] {
         let started = std::time::Instant::now();
         let url = format!("{}?wait={ok}", run_path(id));
-        if ok == "25" {
-            continue; // a pending run would wait the full bound; the digits rule is covered by the others
-        }
         let (status, _, v) = get_run(&w, &h, &url).await;
         assert_eq!(status, 200, "wait={ok}: {v}");
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -2504,4 +2639,1277 @@ async fn wrong_method_is_405() {
         let (status, _, _) = call(&h, method, &path, &h.token(&w), None).await;
         assert_eq!(status, 405, "{method} {path}");
     }
+}
+
+// ------------------------------------------------------------------------------------------------ Task 12: end to end
+
+/// Polls until `check` holds (a detached write or a watcher has no await point to join); never a fixed sleep.
+async fn eventually<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    tokio::time::timeout(WAIT, async {
+        while !check().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never became true: {what}"));
+}
+
+/// The agent pass alone, bounded: claims the pending runs and spawns them without awaiting them.
+async fn start_runs(w: &W) {
+    tokio::time::timeout(WAIT, agent_pass(&w.deps))
+        .await
+        .expect("the agent pass must not hang");
+}
+
+async fn idle(w: &W) {
+    tokio::time::timeout(WAIT, w.deps.background.wait_agents_idle())
+        .await
+        .expect("the runs drain");
+}
+
+async fn run_status(pool: &PgPool, id: Uuid) -> String {
+    sqlx::query_scalar("SELECT status FROM agent_run WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// `(status, cancelled_by, cancel_reason)` of task `id`.
+async fn task_end(pool: &PgPool, id: Uuid) -> (String, Option<String>, Option<String>) {
+    sqlx::query_as("SELECT status, cancelled_by, cancel_reason FROM task WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+fn call_plain(id: &str) -> Vec<StreamEvent> {
+    common::tool_call(id, "plain", json!({}))
+}
+
+fn done_content() -> serde_json::Value {
+    json!([{"type": "text", "text": "parent result"}])
+}
+
+/// Completes the parent the way the capability's complete route does (`is_error` true: a failed completion).
+async fn complete_parent(w: &W, is_error: bool) {
+    let done = task::complete_task(
+        &w.pool,
+        "capability",
+        "echo",
+        "parent-1",
+        &done_content(),
+        is_error,
+        task::ResultFiltered::None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(done, task::CompleteOutcome::Completed(_)),
+        "{done:?}"
+    );
+}
+
+/// One of the writers that ends the parent task.
+async fn end_parent(w: &W, writer: &str) {
+    let (pool, parent) = (&w.pool, w.parent.id);
+    match writer {
+        "admin_cancel" => {
+            task::admin_cancel_task(pool, parent, w.alice)
+                .await
+                .unwrap();
+        }
+        "model_tool" => {
+            let ctx = common::turn_ctx(pool, w.alice, "chan-1", "c1").await;
+            let out = CancelTaskBuiltin::new(pool.clone())
+                .call(
+                    &ctx,
+                    json!({"task_id": parent.0.to_string()}),
+                    CallMeta { group_size: 1 },
+                )
+                .await
+                .unwrap();
+            assert_eq!(out["status"], "cancelled", "{out}");
+        }
+        "complete_route" => complete_parent(w, false).await,
+        "complete_route_failed" => complete_parent(w, true).await,
+        "timeout" => {
+            sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = $1")
+                .bind(parent.0)
+                .execute(pool)
+                .await
+                .unwrap();
+            let timed_out = task::timeout_overdue(pool, 10).await.unwrap();
+            assert_eq!(timed_out, vec![parent], "only the parent is overdue");
+        }
+        "capability_cancel" => {
+            let out = task::cancel_task_labelled(
+                pool,
+                parent,
+                w.alice,
+                "capability:echo",
+                "capability:echo",
+            )
+            .await
+            .unwrap();
+            assert!(matches!(out, task::CancelTaskOutcome::Cancelled), "{out:?}");
+        }
+        "capability_removed" => {
+            set_uses(w, json!({})).await;
+            assert_eq!(
+                task::cancel_removed_capabilities(pool, 10).await.unwrap(),
+                1
+            );
+        }
+        "system_cancel" => {
+            assert!(task::cancel_task_system(pool, parent, "agent_start_failed")
+                .await
+                .unwrap());
+        }
+        other => panic!("unknown writer {other}"),
+    }
+    let (status, _, _) = task_end(pool, parent.0).await;
+    assert_ne!(status, "running", "{writer}: the writer ended the parent");
+}
+
+const WRITERS: [&str; 8] = [
+    "admin_cancel",
+    "model_tool",
+    "complete_route",
+    "complete_route_failed",
+    "timeout",
+    "capability_cancel",
+    "capability_removed",
+    "system_cancel",
+];
+
+/// A world whose first model request is held, so a started child stays running; the watcher polls fast.
+async fn held_world() -> W {
+    world_opts(Opts {
+        events: vec![reply("never")],
+        poll: Some(Duration::from_millis(25)),
+        hold_from: 1,
+        ..Opts::default()
+    })
+    .await
+}
+
+#[tokio::test]
+async fn cascade_parent_cancel_via_admin_model_tool_complete_route_and_timeout() {
+    // One labelled case per writer: a failure names the writer.
+    for writer in WRITERS {
+        let w = held_world().await;
+        let id = child(&w, "scan").await;
+        start_runs(&w).await;
+        w.gate.wait_entered(1).await;
+        assert_eq!(
+            run_status(&w.pool, id).await,
+            "running",
+            "{writer}: the run is running before the parent ends"
+        );
+
+        end_parent(&w, writer).await;
+
+        assert_eq!(
+            task_end(&w.pool, id).await,
+            (
+                "cancelled".to_string(),
+                Some(format!("task:{}", w.parent.id.0)),
+                Some("parent_ended".to_string())
+            ),
+            "{writer}: the child task is cancelled by the parent's end"
+        );
+        let audited = count(
+            &w.pool,
+            &format!(
+                "SELECT count(*) FROM authz_audit WHERE resource = 'task:{id}' AND reason = 'task cancelled: parent task ended'"
+            ),
+        )
+        .await;
+        assert_eq!(audited, 1, "{writer}: the cascade is audited once");
+        // The run is ended by its own watcher, which notices the task row.
+        let pool = w.pool.clone();
+        eventually(&format!("{writer}: the run ends cancelled"), || {
+            let pool = pool.clone();
+            async move { run_status(&pool, id).await == "cancelled" }
+        })
+        .await;
+        idle(&w).await;
+    }
+}
+
+#[tokio::test]
+async fn cascade_pending_child_is_ended_by_the_pass() {
+    let w = world(vec![]).await;
+    let id = child(&w, "scan").await;
+    assert_eq!(run_status(&w.pool, id).await, "pending");
+    task::admin_cancel_task(&w.pool, w.parent.id, w.alice)
+        .await
+        .unwrap();
+    assert_eq!(
+        task_end(&w.pool, id).await.2.as_deref(),
+        Some("parent_ended")
+    );
+    assert_eq!(
+        run_status(&w.pool, id).await,
+        "pending",
+        "the cascade ends the task, not the run row"
+    );
+    start_runs(&w).await;
+    assert_eq!(run_status(&w.pool, id).await, "cancelled");
+    assert_eq!(w.llm.requests().len(), 0, "the run never reached the model");
+    idle(&w).await;
+}
+
+/// The lock key the held-insert trigger waits on.
+const HOLD_KEY: i64 = 7_402_011;
+
+/// Polls `pg_stat_activity` until a backend of this database waits on a lock (`wait_event_type = 'Lock'`).
+async fn wait_blocked(pool: &PgPool) {
+    eventually("a backend waits on a lock", || async {
+        count(
+            pool,
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()",
+        )
+        .await
+            > 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn start_racing_parent_end_leaves_no_running_orphan() {
+    let w = world(vec![]).await;
+    // The insert of the `agent_run` row waits for an advisory lock the test holds: the parent ends between the store transaction (the
+    // child task exists, running) and the run insert.
+    sqlx::query("CREATE FUNCTION hold_run_insert() RETURNS trigger AS $$ BEGIN PERFORM pg_advisory_xact_lock(7402011); RETURN NEW; END $$ LANGUAGE plpgsql")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER hold_run_insert BEFORE INSERT ON agent_run FOR EACH ROW EXECUTE FUNCTION hold_run_insert()")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let mut held = w.pool.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(HOLD_KEY)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+
+    let launcher = w.launcher.clone();
+    let req = request(&w, "scan");
+    let racing = tokio::spawn(async move { launcher.start_background(req).await });
+    wait_blocked(&w.pool).await;
+    assert_eq!(
+        agent_tasks(&w.pool).await,
+        1,
+        "the child task is committed, its run row is not"
+    );
+    assert_eq!(run_rows(&w.pool).await, 0);
+
+    task::admin_cancel_task(&w.pool, w.parent.id, w.alice)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(HOLD_KEY)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let outcome = tokio::time::timeout(WAIT, racing)
+        .await
+        .expect("the start returns")
+        .unwrap();
+    let id = started(outcome).run.row.id;
+
+    assert_eq!(
+        task_end(&w.pool, id).await,
+        (
+            "cancelled".to_string(),
+            Some(format!("task:{}", w.parent.id.0)),
+            Some("parent_ended".to_string())
+        )
+    );
+    assert_eq!(
+        run_status(&w.pool, id).await,
+        "pending",
+        "the run row landed after the parent's end"
+    );
+    start_runs(&w).await;
+    assert_eq!(run_status(&w.pool, id).await, "cancelled");
+    assert_eq!(
+        count(
+            &w.pool,
+            "SELECT count(*) FROM task WHERE source = 'agent' AND status = 'running'"
+        )
+        .await,
+        0,
+        "no running orphan task"
+    );
+    assert_eq!(
+        count(
+            &w.pool,
+            "SELECT count(*) FROM agent_run WHERE status IN ('pending', 'running')"
+        )
+        .await,
+        0,
+        "no live run"
+    );
+    assert_eq!(w.llm.requests().len(), 0);
+}
+
+#[tokio::test]
+async fn engine_completes_parent_with_running_and_unread_children() {
+    // Request 1 answers the first child; request 2 (the second child's) is held, so that child is still running.
+    let w = world_opts(Opts {
+        events: vec![reply("REPORT: first done"), reply("never")],
+        poll: Some(Duration::from_millis(25)),
+        hold_from: 2,
+        ..Opts::default()
+    })
+    .await;
+    let h = serve(&w, |s| s, true).await;
+    let unread = child(&w, "first").await;
+    run_pending(&w).await;
+    assert_eq!(task_end(&w.pool, unread).await.0, "completed");
+    let running = child(&w, "second").await;
+    start_runs(&w).await;
+    w.gate.wait_entered(2).await;
+    let token = h.token(&w);
+    let (status, _, v) = call(&h, "GET", &run_path(unread), &token, None).await;
+    assert_eq!(status, 200, "positive control: the engine can read: {v}");
+
+    complete_parent(&w, false).await;
+
+    assert_eq!(
+        task_end(&w.pool, running).await,
+        (
+            "cancelled".to_string(),
+            Some(format!("task:{}", w.parent.id.0)),
+            Some("parent_ended".to_string())
+        ),
+        "completing the parent cancels its running child"
+    );
+    assert_eq!(
+        task_end(&w.pool, unread).await.0,
+        "completed",
+        "a finished child is untouched"
+    );
+    // The engine's token is refused on every route now.
+    let list = "/v1/agent-runs";
+    for (method, path) in [
+        ("GET", run_path(unread)),
+        ("GET", run_path(running)),
+        ("GET", list.to_string()),
+        ("POST", format!("{}/cancel", run_path(running))),
+    ] {
+        let (status, _, v) = call(&h, method, &path, &token, Some("{}")).await;
+        assert_eq!(
+            (status, code(&v).as_str()),
+            (401, "task_ended"),
+            "{method} {path}: {v}"
+        );
+    }
+    let (status, v) = h.post(&token, None, &bg_body()).await;
+    assert_eq!((status, code(&v).as_str()), (401, "task_ended"), "{v}");
+    // The unread result is still stored (store level; the admin views of it are Task 13's).
+    let row = task::get_task(&w.pool, TaskId(unread))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.result_content.is_some(), "the result is kept");
+    let text = task::api_result_text(&w.pool, unread)
+        .await
+        .unwrap()
+        .expect("the unread result text");
+    assert!(text.contains("first done"), "{text}");
+    let pool = w.pool.clone();
+    eventually("the cancelled child's run ends", || {
+        let pool = pool.clone();
+        async move { run_status(&pool, running).await == "cancelled" }
+    })
+    .await;
+    idle(&w).await;
+}
+
+#[tokio::test]
+async fn child_deadline_never_exceeds_parent_and_ends_timed_out() {
+    let mut profile = general();
+    profile.default_deadline_seconds = 86_400;
+    let w = world_opts(Opts {
+        events: vec![reply("never")],
+        poll: Some(Duration::from_millis(25)),
+        hold_from: 1,
+        ..Opts::default()
+    })
+    .await;
+    agent_profile::put(&w.pool, &profile).await.unwrap();
+    sqlx::query("UPDATE task SET deadline_at = now() + interval '90 seconds' WHERE id = $1")
+        .bind(w.parent.id.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let mut req = request(&w, "scan");
+    req.deadline_seconds = Some(86_400);
+    let id = started(start(&w, req).await).run.row.id;
+    let mut default = request(&w, "scan");
+    default.deadline_seconds = None;
+    let by_default = started(start(&w, default).await).run.row.id;
+    let parent = task::get_task(&w.pool, w.parent.id).await.unwrap().unwrap();
+    for run in [id, by_default] {
+        let child = task::get_task(&w.pool, TaskId(run)).await.unwrap().unwrap();
+        assert!(
+            child.deadline_at <= parent.deadline_at,
+            "{} > {}",
+            child.deadline_at,
+            parent.deadline_at
+        );
+    }
+    // Only the first child runs on: the second was a check of the profile default.
+    task::cancel_task_labelled(
+        &w.pool,
+        TaskId(by_default),
+        w.alice,
+        "capability:echo",
+        "capability:echo",
+    )
+    .await
+    .unwrap();
+    // Advance the clock: the parent and the child are both a second from their deadline.
+    start_runs(&w).await;
+    w.gate.wait_entered(1).await;
+    sqlx::query("UPDATE task SET deadline_at = now() + interval '1 second' WHERE id = ANY($1)")
+        .bind(vec![w.parent.id.0, id])
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let pool = w.pool.clone();
+    eventually("the run ends timed_out", || {
+        let pool = pool.clone();
+        async move { run_status(&pool, id).await == "timed_out" }
+    })
+    .await;
+    idle(&w).await;
+}
+
+#[tokio::test]
+async fn execution_uses_parent_conversation_user_and_channel() {
+    let w = world_opts(Opts {
+        events: vec![vec![
+            StreamEvent::usage(10, Some(3)),
+            StreamEvent::TextDelta("REPORT: ok".into()),
+            StreamEvent::End {
+                stop_reason: "end_turn".into(),
+            },
+        ]],
+        ..Opts::default()
+    })
+    .await;
+    let id = child(&w, "scan").await;
+    run_pending(&w).await;
+
+    let run = agent_run::get(&w.pool, id).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            run.principal,
+            run.conversation_id,
+            run.channel_instance_id.as_str(),
+            run.conversation_ref.as_str(),
+            run.status.as_str()
+        ),
+        (w.alice.0, w.conv.0, "chan-1", "c1", "completed"),
+        "the run is the parent's user's, in the parent's conversation and channel"
+    );
+    let req = &w.llm.requests()[0];
+    assert_eq!(
+        req.messages[0].content,
+        json!("scan"),
+        "the model got the task"
+    );
+    let pool = w.pool.clone();
+    eventually("the usage is recorded", || {
+        let pool = pool.clone();
+        async move { count(&pool, "SELECT count(*) FROM llm_usage").await == 1 }
+    })
+    .await;
+    let usage: (Uuid, Option<String>, Option<Uuid>, Option<Uuid>, String) = sqlx::query_as(
+        "SELECT principal, channel_instance_id, conversation_id, agent_run_id, source FROM llm_usage",
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        usage,
+        (
+            w.alice.0,
+            Some("chan-1".to_string()),
+            Some(w.conv.0),
+            Some(id),
+            "agent".to_string()
+        ),
+        "the usage is charged to the parent's user"
+    );
+}
+
+const GUARD_URL: &str = "http://guard.test/mcp";
+const CALL_HOOK: &str = "kubeclaw.on_tool_call";
+const RESULT_HOOK: &str = "kubeclaw.on_tool_result";
+
+fn ok_result() -> kubeclaw_coordinator::capability::CallResult {
+    kubeclaw_coordinator::capability::CallResult {
+        content: json!([]),
+        is_error: false,
+        structured_content: None,
+    }
+}
+
+/// A guard capability answering both inner hooks.
+fn guard_cap() -> FakeCapability {
+    FakeCapability::new(vec![], HashMap::new())
+        .with_endpoint_answer(GUARD_URL, CALL_HOOK, ok_result(), None)
+        .with_endpoint_answer(GUARD_URL, RESULT_HOOK, ok_result(), None)
+}
+
+async fn seed_guard(w: &W, hooks: &[&str]) {
+    common::seed_capability(&w.pool, "guard", GUARD_URL, hooks).await;
+    grant_both(&w.pool, &w.alice, "chan-1", "capability:guard").await;
+}
+
+/// The hook payloads the guard saw for calls of `plain`.
+fn guard_payloads(cap: &FakeCapability) -> Vec<serde_json::Value> {
+    cap.arguments()
+        .into_iter()
+        .filter(|(endpoint, a)| endpoint == GUARD_URL && a["tool"] == "plain")
+        .map(|(_, a)| a)
+        .collect()
+}
+
+fn assert_started_via(payloads: &[serde_json::Value], what: &str) {
+    assert!(!payloads.is_empty(), "{what}: the guard saw the inner call");
+    for payload in payloads {
+        assert_eq!(
+            payload["agent_started_via"], "capability:echo",
+            "{what}: {payload}"
+        );
+        assert_eq!(payload["turn_kind"], "agent_run", "{what}: {payload}");
+    }
+}
+
+/// A second coordinator process on the same database.
+struct Peer {
+    deps: Arc<TurnDeps>,
+    llm: Arc<FakeLlm>,
+    cap: Arc<FakeCapability>,
+}
+
+fn peer(w: &W, events: Vec<Vec<StreamEvent>>, cap: FakeCapability) -> Peer {
+    let llm = Arc::new(FakeLlm::scripted(events));
+    let cap = Arc::new(cap);
+    let mut deps = rich_deps(
+        w.pool.clone(),
+        llm.clone(),
+        cap.clone(),
+        Arc::new(RecordingSink::default()),
+    );
+    deps.jobs = plain_jobs();
+    deps.background = Arc::new(BackgroundJobs::new(BackgroundConfig {
+        poll_interval: Duration::from_millis(25),
+        ..Default::default()
+    }));
+    Peer {
+        deps: Arc::new(deps),
+        llm,
+        cap,
+    }
+}
+
+impl Peer {
+    /// One agent pass (recovers the expired runs and starts the pending ones), then every run drained.
+    async fn recover_and_finish(&self) {
+        tokio::time::timeout(WAIT, agent_pass(&self.deps))
+            .await
+            .expect("the peer's agent pass");
+        tokio::time::timeout(WAIT, self.deps.background.wait_agents_idle())
+            .await
+            .expect("the peer's runs drain");
+    }
+}
+
+/// `w`'s process dies: no heartbeat, no self-stop, and its lease has lapsed.
+async fn kill(w: &W) {
+    w.deps.background.pause_heartbeat(true);
+    w.deps.background.disable_self_stop(true);
+    sqlx::query("UPDATE agent_run SET lease_until = now() - interval '1 second' WHERE task_id IS NOT NULL AND status = 'running'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn inner_hook_payload_carries_agent_started_via() {
+    // Without a restart.
+    let w = world_opts(Opts {
+        events: vec![call_plain("t1"), reply("REPORT")],
+        cap: Some(guard_cap()),
+        ..Opts::default()
+    })
+    .await;
+    seed_guard(&w, &[CALL_HOOK, RESULT_HOOK]).await;
+    child(&w, "scan").await;
+    run_pending(&w).await;
+    assert_started_via(&guard_payloads(&w.cap), "first run");
+
+    // After a resume: the first process dies in its second model request; the second process finishes the run with a new tool call.
+    let w = world_opts(Opts {
+        events: vec![call_plain("t1"), reply("held")],
+        poll: Some(Duration::from_millis(25)),
+        hold_from: 2,
+        cap: Some(guard_cap()),
+        ..Opts::default()
+    })
+    .await;
+    seed_guard(&w, &[CALL_HOOK, RESULT_HOOK]).await;
+    let id = child(&w, "scan").await;
+    start_runs(&w).await;
+    w.gate.wait_entered(2).await;
+    assert_started_via(&guard_payloads(&w.cap), "before the restart");
+    let b = peer(&w, vec![call_plain("t2"), reply("REPORT")], guard_cap());
+    kill(&w).await;
+    b.recover_and_finish().await;
+    assert_eq!(run_status(&w.pool, id).await, "completed");
+    let after = guard_payloads(&b.cap);
+    assert_eq!(
+        after.len(),
+        2,
+        "the resumed run's one new call reached the guard (call and result), the stored one was not replayed: {after:?}"
+    );
+    assert_started_via(&after, "after the resume");
+}
+
+#[tokio::test]
+async fn approvals_are_excluded() {
+    let w = world_opts(Opts {
+        events: vec![common::tool_call("g1", "gated", json!({})), reply("REPORT")],
+        ..Opts::default()
+    })
+    .await;
+    common::insert_tool(&w.pool, "gated").await;
+    sqlx::query("UPDATE tool_manifest SET requires_approval = true WHERE name = 'gated'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    grant_both(&w.pool, &w.alice, "chan-1", "tool:gated").await;
+    let run = started(start(&w, request(&w, "scan")).await);
+    let tools = run.run.row.effective_tools.to_string();
+    assert!(tools.contains("plain"), "positive control: {tools}");
+    assert!(
+        !tools.contains("gated"),
+        "a gated tool is not offered: {tools}"
+    );
+    assert!(!run.run.row.approval_reachable);
+    run_pending(&w).await;
+    let seen: Vec<String> = w.llm.requests()[0]
+        .tools
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+    assert!(!seen.contains(&"gated".to_string()), "{seen:?}");
+    assert_eq!(
+        count(&w.pool, "SELECT count(*) FROM approval_request").await,
+        0,
+        "the model's call of the gated tool created no approval request"
+    );
+    assert_eq!(
+        run_status(&w.pool, run.run.row.id).await,
+        "completed",
+        "the run ended instead of parking"
+    );
+}
+
+#[tokio::test]
+async fn completed_child_no_followup_no_outbox_no_notice_parent_one_followup() {
+    // The child calls a tool (an inner guard notice), reports; the parent's follow-up is the third model answer.
+    let w = world_opts(Opts {
+        events: vec![
+            call_plain("t1"),
+            reply("REPORT: child done"),
+            reply("all done"),
+        ],
+        cap: Some(
+            FakeCapability::new(vec![], HashMap::new())
+                .with_endpoint_answer(GUARD_URL, RESULT_HOOK, ok_result(), None)
+                .with_notice_per_tool_use(GUARD_URL, RESULT_HOOK, "seen-"),
+        ),
+        ..Opts::default()
+    })
+    .await;
+    seed_guard(&w, &[RESULT_HOOK]).await;
+    common::seed_capability(
+        &w.pool,
+        "notifier",
+        "http://notifier.test/mcp",
+        &["kubeclaw.on_task_complete"],
+    )
+    .await;
+    let id = child(&w, "scan").await;
+    run_pending(&w).await;
+    assert_eq!(task_end(&w.pool, id).await.0, "completed");
+
+    let notices: Vec<(String, String)> = sqlx::query_as("SELECT hook, text FROM hook_notice")
+        .fetch_all(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        notices,
+        vec![("kubeclaw/on_tool_result".to_string(), "seen-t1".to_string())],
+        "the inner guard notice of the child's tool call is delivered; the child's end queues none"
+    );
+
+    complete_parent(&w, false).await;
+    let outbox = |task: Uuid| {
+        let pool = w.pool.clone();
+        async move {
+            count(
+                &pool,
+                &format!("SELECT count(*) FROM task_event_outbox WHERE task_id = '{task}'"),
+            )
+            .await
+        }
+    };
+    assert_eq!(
+        outbox(id).await,
+        0,
+        "no on_task_complete outbox row for the child"
+    );
+    assert_eq!(outbox(w.parent.id.0).await, 1, "one for the parent");
+
+    let outcomes = tokio::time::timeout(WAIT, task_tick_and_wait(&w.deps))
+        .await
+        .expect("a tick");
+    let of = |t: Uuid| {
+        outcomes
+            .iter()
+            .filter(|(i, _)| i.0 == t)
+            .map(|(_, o)| o.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(of(id), vec![DeliveryOutcome::Caller]);
+    assert_eq!(
+        of(w.parent.id.0),
+        vec![DeliveryOutcome::Started],
+        "{outcomes:?}"
+    );
+    assert_eq!(
+        w.sink.starts().len(),
+        1,
+        "exactly one follow-up turn: the parent's"
+    );
+    assert_eq!(
+        w.llm.requests().len(),
+        3,
+        "the child's two requests and the parent's follow-up"
+    );
+    assert_eq!(
+        count(
+            &w.pool,
+            "SELECT count(*) FROM hook_notice WHERE hook = 'kubeclaw/on_task_complete'"
+        )
+        .await,
+        0,
+        "no completion notice"
+    );
+}
+
+#[tokio::test]
+async fn disabled_user_child_ends_caller_without_deny_row() {
+    let w = world(vec!["REPORT: done"]).await;
+    let id = child(&w, "scan").await;
+    run_pending(&w).await;
+    assert_eq!(task_end(&w.pool, id).await.0, "completed");
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(w.alice.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let denies_before = denies(&w).await;
+
+    let outcomes = tokio::time::timeout(WAIT, task_tick_and_wait(&w.deps))
+        .await
+        .expect("a tick");
+    assert_eq!(outcomes, vec![(TaskId(id), DeliveryOutcome::Caller)]);
+    let (delivery, reason): (String, Option<String>) =
+        sqlx::query_as("SELECT delivery_status, delivery_reason FROM task WHERE id = $1")
+            .bind(id)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (delivery.as_str(), reason.as_deref()),
+        ("undeliverable", Some("caller"))
+    );
+    assert_eq!(
+        count(
+            &w.pool,
+            "SELECT count(*) FROM authz_audit WHERE reason = 'principal_disabled'"
+        )
+        .await,
+        0,
+        "no principal_disabled row"
+    );
+    assert_eq!(denies(&w).await, denies_before, "no deny row at all");
+}
+
+#[tokio::test]
+async fn children_hidden_from_model_tools_visible_to_admin() {
+    use kubeclaw_coordinator::task::tools::{JoinTasksBuiltin, ListTasksBuiltin};
+    let w = world(vec![]).await;
+    let id = child(&w, "scan").await;
+    let other = running_task(&w.pool, w.alice, "c1", "parent-2").await;
+    let ctx = common::turn_ctx(&w.pool, w.alice, "chan-1", "c1").await;
+    let meta = || CallMeta { group_size: 1 };
+
+    let listed = ListTasksBuiltin::new(w.pool.clone())
+        .call(&ctx, json!({}), meta())
+        .await
+        .unwrap()
+        .to_string();
+    assert!(
+        listed.contains(&w.parent.id.0.to_string()),
+        "control: {listed}"
+    );
+    assert!(
+        !listed.contains(&id.to_string()),
+        "list_tasks omits the child: {listed}"
+    );
+
+    let cancel = CancelTaskBuiltin::new(w.pool.clone())
+        .call(&ctx, json!({"task_id": id.to_string()}), meta())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(cancel.contains("no such task"), "{cancel}");
+    assert_eq!(
+        task_end(&w.pool, id).await.0,
+        "running",
+        "the child was not cancelled"
+    );
+
+    let join = JoinTasksBuiltin::new(w.pool.clone())
+        .call(
+            &ctx,
+            json!({"task_ids": [id.to_string(), other.id.0.to_string()]}),
+            meta(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        join.contains("no such task"),
+        "join_tasks refuses the child: {join}"
+    );
+
+    // The operator's store-level view shows it with its parent.
+    let all = task::list_tasks_admin(&w.pool, None, None, 50, None, None)
+        .await
+        .unwrap();
+    let row = all
+        .iter()
+        .find(|t| t.id.0 == id)
+        .expect("the admin list shows the child");
+    assert_eq!(
+        (row.source.as_str(), row.parent_task_id),
+        ("agent", Some(w.parent.id.0))
+    );
+    let of_parent = task::list_tasks_admin(&w.pool, None, None, 50, None, Some(w.parent.id.0))
+        .await
+        .unwrap();
+    assert_eq!(
+        of_parent.iter().map(|t| t.id.0).collect::<Vec<_>>(),
+        vec![id]
+    );
+}
+
+#[tokio::test]
+async fn ceiling_survives_resume_and_profile_change() {
+    let w = world_opts(Opts {
+        events: vec![call_plain("t1"), reply("held")],
+        poll: Some(Duration::from_millis(25)),
+        hold_from: 2,
+        ..Opts::default()
+    })
+    .await;
+    common::insert_tool(&w.pool, "extra").await;
+    grant_both(&w.pool, &w.alice, "chan-1", "tool:extra").await;
+    let mut req = request(&w, "scan");
+    req.ceiling = Some(vec!["plain".into()]);
+    let id = started(start(&w, req).await).run.row.id;
+    let names = |req: &kubeclaw_coordinator::llm::CompletionRequest| -> Vec<String> {
+        req.tools.iter().map(|t| t.name.clone()).collect()
+    };
+    start_runs(&w).await;
+    w.gate.wait_entered(2).await;
+    let first = names(&w.llm.requests()[0]);
+    assert!(first.contains(&"plain".to_string()), "{first:?}");
+    assert!(
+        !first.contains(&"extra".to_string()),
+        "narrowed by the ceiling: {first:?}"
+    );
+
+    // The profile is deleted and the manifest entry removed mid-run: the running child goes on.
+    assert!(agent_profile::delete(&w.pool, "general").await.unwrap());
+    set_uses(&w, json!({"tasks": true})).await;
+    assert_eq!(run_status(&w.pool, id).await, "running");
+    assert_eq!(task_end(&w.pool, id).await.0, "running");
+
+    // A resume keeps the narrowed list (it only narrows).
+    let b = peer(
+        &w,
+        vec![reply("REPORT")],
+        FakeCapability::new(vec![], HashMap::new()),
+    );
+    kill(&w).await;
+    b.recover_and_finish().await;
+    assert_eq!(run_status(&w.pool, id).await, "completed");
+    let resumed = names(&b.llm.requests()[0]);
+    assert!(resumed.contains(&"plain".to_string()), "{resumed:?}");
+    assert!(!resumed.contains(&"extra".to_string()), "{resumed:?}");
+    let stored: serde_json::Value =
+        sqlx::query_scalar("SELECT effective_tools FROM agent_run WHERE id = $1")
+            .bind(id)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, json!(["plain"]));
+}
+
+/// Run metrics are process-global: the test that reads them takes this lock.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tokio::test]
+async fn resume_after_restart_second_turn_deps() {
+    let _serial = SERIAL.lock().await;
+    let completed_before = kubeclaw_coordinator::turn::agent::run_metrics::runs_total(
+        "general",
+        "background",
+        "completed",
+    );
+    let w = world_opts(Opts {
+        events: vec![call_plain("t1"), reply("held")],
+        poll: Some(Duration::from_millis(25)),
+        hold_from: 2,
+        ..Opts::default()
+    })
+    .await;
+    let mut req = request(&w, "scan");
+    req.ceiling = Some(vec!["plain".into()]);
+    let id = started(start(&w, req).await).run.row.id;
+    start_runs(&w).await;
+    w.gate.wait_entered(2).await;
+
+    // The first process dies; the second TurnDeps (its own background supervisor) recovers the lease and finishes the run.
+    let b = peer(
+        &w,
+        vec![reply("REPORT: after the restart")],
+        FakeCapability::new(vec![], HashMap::new()),
+    );
+    kill(&w).await;
+    b.recover_and_finish().await;
+
+    assert_eq!(
+        b.llm.requests().len(),
+        1,
+        "one model request after the resume"
+    );
+    let row: (String, i32, Option<String>, serde_json::Value) = sqlx::query_as(
+        "SELECT status, resume_count, started_via, effective_tools FROM agent_run WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        (
+            "completed".to_string(),
+            1,
+            Some("capability:echo".to_string()),
+            json!(["plain"])
+        ),
+        "started_via and the narrowed ceiling are intact after the resume"
+    );
+    let t = task::get_task(&w.pool, TaskId(id)).await.unwrap().unwrap();
+    assert_eq!(
+        (t.status, t.parent_task_id),
+        (task::TaskStatus::Completed, Some(w.parent.id.0))
+    );
+    assert!(
+        task::api_result_text(&w.pool, id)
+            .await
+            .unwrap()
+            .is_some_and(|text| text.contains("after the restart")),
+        "the task holds the one result"
+    );
+    assert_eq!(
+        count(
+            &w.pool,
+            &format!("SELECT count(*) FROM agent_run WHERE id = '{id}'")
+        )
+        .await,
+        1,
+        "one run row"
+    );
+    let completed_after = kubeclaw_coordinator::turn::agent::run_metrics::runs_total(
+        "general",
+        "background",
+        "completed",
+    );
+    assert!(
+        completed_after > completed_before,
+        "runs_total counted the completion ({completed_before} -> {completed_after})"
+    );
+}
+
+#[tokio::test]
+async fn per_user_and_global_caps_count_children() {
+    // The user's 20 running tasks (all sources): the parent, 4 children and 15 others.
+    let limits = AgentRunLimits {
+        max_per_task: 20,
+        ..AgentRunLimits::default()
+    };
+    let w = world_with(vec![], Some(limits)).await;
+    for i in 0..15 {
+        running_task(&w.pool, w.alice, "c1", &format!("filler-{i}")).await;
+    }
+    let mut ids = vec![];
+    for i in 0..4 {
+        ids.push(
+            started(start(&w, request(&w, &format!("run {i}"))).await)
+                .run
+                .row
+                .id,
+        );
+    }
+    let BackgroundRunOutcome::Capacity(text) = start(&w, request(&w, "one too many")).await else {
+        panic!("expected Capacity: the children count toward the user's 20");
+    };
+    assert_eq!(text, "too many running background tasks (limit 20)");
+    // Ending one child frees its slot.
+    task::cancel_task_labelled(
+        &w.pool,
+        TaskId(ids[0]),
+        w.alice,
+        "capability:echo",
+        "capability:echo",
+    )
+    .await
+    .unwrap();
+    started(start(&w, request(&w, "fits again")).await);
+
+    // The global background cap counts children of every user.
+    let limits = AgentRunLimits {
+        max_background: 3,
+        max_per_task: 20,
+        ..AgentRunLimits::default()
+    };
+    let w = world_with(vec![], Some(limits)).await;
+    for i in 0..3 {
+        started(start(&w, request(&w, &format!("run {i}"))).await);
+    }
+    let BackgroundRunOutcome::Capacity(text) = start(&w, request(&w, "fourth")).await else {
+        panic!("expected Capacity");
+    };
+    assert_eq!(text, "too many subagents are running; try later");
+}
+
+#[tokio::test]
+async fn capability_service_epoch_rotation_ends_reads_not_runs() {
+    let w = world(vec!["REPORT: done"]).await;
+    let h = serve(&w, |s| s, true).await;
+    let id = child(&w, "scan").await;
+    let token = h.token(&w);
+    let (status, _, v) = call(&h, "GET", &run_path(id), &token, None).await;
+    assert_eq!(status, 200, "positive control: {v}");
+
+    kubeclaw_store::identity::rotate_service_token_epoch(&w.pool, "echo")
+        .await
+        .unwrap()
+        .expect("svc:echo exists");
+
+    for (method, path) in [
+        ("GET", run_path(id)),
+        ("GET", format!("{}?wait=1", run_path(id))),
+        ("GET", "/v1/agent-runs".to_string()),
+        ("POST", format!("{}/cancel", run_path(id))),
+    ] {
+        let (status, _, v) = call(&h, method, &path, &token, Some("{}")).await;
+        assert_eq!(
+            (status, code(&v).as_str()),
+            (401, "token_revoked"),
+            "{method} {path}: {v}"
+        );
+    }
+    let (status, v) = h.post(&token, None, &bg_body()).await;
+    assert_eq!((status, code(&v).as_str()), (401, "token_revoked"), "{v}");
+    // The run itself is not the token's: it goes on and completes.
+    assert_eq!(task_end(&w.pool, id).await.0, "running");
+    run_pending(&w).await;
+    assert_eq!(run_status(&w.pool, id).await, "completed");
+    assert_eq!(task_end(&w.pool, id).await.0, "completed");
+}
+
+// ------------------------------------------------------------------------------------------------ Task 12: gateway refusals and their audit rows
+
+/// `(resource, reason, via)` of the deny rows the gateway wrote for the capability (`via capability:echo`). The admission's tool offer
+/// also writes a deny row of its own (`tool:kubeclaw/start_agent`, `via` NULL: the user holds no `start_agent` grant); it is not one of
+/// the start's refusals.
+async fn gateway_denies(w: &W) -> Vec<(String, String, Option<String>)> {
+    sqlx::query_as(
+        "SELECT resource, reason, via FROM authz_audit WHERE principal = $1 AND verdict = 'deny' AND via = 'capability:echo' ORDER BY id",
+    )
+    .bind(w.alice.0)
+    .fetch_all(&w.pool)
+    .await
+    .unwrap()
+}
+
+/// The one deny row a refused start wrote: `agent:general` with the refusal's code, `via` the capability.
+async fn assert_one_deny(w: &W, code: &str) {
+    let rows = gateway_denies(w).await;
+    assert_eq!(
+        rows,
+        vec![(
+            "agent:general".to_string(),
+            code.to_string(),
+            Some("capability:echo".to_string())
+        )],
+        "one deny row, with the refusal's code"
+    );
+}
+
+#[tokio::test]
+async fn http_per_user_cap_is_429_concurrency_cap_audited() {
+    let (w, h) = http_world().await;
+    for i in 0..20 {
+        running_task(&w.pool, w.alice, "c1", &format!("filler-{i}")).await;
+    }
+    let (status, v) = h.start(&w, None).await;
+    assert_eq!(
+        (
+            status,
+            v["error"]["type"].as_str(),
+            v["error"]["message"].as_str()
+        ),
+        (
+            429,
+            Some("rate_limit_error"),
+            Some("too many running background tasks (limit 20)")
+        ),
+        "{v}"
+    );
+    assert_one_deny(&w, "concurrency_cap").await;
+    assert_eq!(
+        (agent_tasks(&w.pool).await, run_rows(&w.pool).await),
+        (0, 0),
+        "nothing written"
+    );
+    assert_eq!(parent_nested_calls(&w).await, 0, "no budget unit spent");
+}
+
+#[tokio::test]
+async fn http_parent_not_running_is_409_audited() {
+    let (w, h) = http_world().await;
+    // The token is still good (the row is running in its channel and conversation), but the parent has lost its conversation row.
+    sqlx::query("UPDATE task SET conversation_id = NULL WHERE id = $1")
+        .bind(w.parent.id.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (status, v) = h.start(&w, None).await;
+    assert_eq!(
+        (status, code(&v).as_str(), v["error"]["type"].as_str()),
+        (409, "task_not_running", Some("invalid_request_error")),
+        "{v}"
+    );
+    assert_one_deny(&w, "task_not_running").await;
+    assert_eq!(
+        (agent_tasks(&w.pool).await, run_rows(&w.pool).await),
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn http_deadline_too_close_is_audited() {
+    let (w, h) = http_world().await;
+    sqlx::query("UPDATE task SET deadline_at = now() + interval '20 seconds' WHERE id = $1")
+        .bind(w.parent.id.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (status, v) = h.start(&w, None).await;
+    assert_eq!(
+        (status, code(&v).as_str()),
+        (409, "task_deadline_too_close"),
+        "{v}"
+    );
+    assert_one_deny(&w, "task_deadline_too_close").await;
+}
+
+#[tokio::test]
+async fn http_too_many_runs_is_audited() {
+    let limits = AgentRunLimits {
+        max_per_task: 1,
+        ..AgentRunLimits::default()
+    };
+    let w = world_with(vec![], Some(limits)).await;
+    let h = serve(&w, |s| s, true).await;
+    assert_eq!(h.start(&w, None).await.0, 202);
+    assert!(
+        gateway_denies(&w).await.is_empty(),
+        "an accepted start writes no deny row"
+    );
+    let (status, v) = h.start(&w, None).await;
+    assert_eq!((status, code(&v).as_str()), (429, "too_many_runs"), "{v}");
+    assert_one_deny(&w, "too_many_runs").await;
+}
+
+#[tokio::test]
+async fn http_task_budget_exceeded_is_audited() {
+    let (w, h) = http_world().await;
+    sqlx::query("UPDATE task SET nested_calls = 100 WHERE id = $1")
+        .bind(w.parent.id.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (status, v) = h.start(&w, None).await;
+    assert_eq!(
+        (status, code(&v).as_str()),
+        (429, "task_budget_exceeded"),
+        "{v}"
+    );
+    assert_one_deny(&w, "task_budget_exceeded").await;
+}
+
+#[tokio::test]
+async fn http_idempotency_key_used_is_audited() {
+    let (w, h) = http_world().await;
+    let (status, a) = h.start(&w, Some("k")).await;
+    assert_eq!(status, 202, "{a}");
+    assert!(gateway_denies(&w).await.is_empty());
+    sqlx::query("DELETE FROM agent_run WHERE id = $1")
+        .bind(a["id"].as_str().unwrap().parse::<Uuid>().unwrap())
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (status, v) = h.start(&w, Some("k")).await;
+    assert_eq!(
+        (status, code(&v).as_str()),
+        (409, "idempotency_key_used"),
+        "{v}"
+    );
+    assert_one_deny(&w, "idempotency_key_used").await;
 }

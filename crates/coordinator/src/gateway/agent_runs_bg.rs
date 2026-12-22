@@ -564,6 +564,8 @@ async fn cancel(
     };
     // A child always has its task (the run id is the task id).
     let task_id = child.run.row.task_id.ok_or(Reason::Internal)?;
+    // Neither `report_task_settled` nor `audit_task` here: a capability child emits no `task.started` tap (so no settle to report), and
+    // `cancel_task_labelled` writes the audit row in its own transaction.
     let outcome = kubeclaw_store::task::cancel_task_labelled(
         &state.pool,
         TaskId(task_id),
