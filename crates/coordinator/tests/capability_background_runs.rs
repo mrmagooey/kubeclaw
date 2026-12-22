@@ -6,6 +6,8 @@
 mod common;
 
 use common::{grant_both, rich_deps, running_task, task_world, RecordingSink};
+use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing};
+use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
 use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
 use kubeclaw_coordinator::task::delivery::DeliveryOutcome;
@@ -1030,4 +1032,923 @@ async fn parent_of_another_user_or_without_conversation_is_not_running() {
         ),
         (5.0, 5.0)
     );
+}
+
+// ------------------------------------------------------------------------------------------------ Task 10: the gateway start route
+
+/// The HTTP part of a world: the gateway over the SAME pool, deps, live turns and launcher as `W`, served on a loopback port. Built by
+/// [`serve`] (a separate value, so the tests above stay untouched by it).
+pub struct Http {
+    pub state: Arc<GatewayState>,
+    pub ring: KeyRing,
+    pub base: String,
+}
+
+fn gateway_config() -> GatewayConfig {
+    GatewayConfig {
+        run_scope: Default::default(),
+        max_pre_auth: kubeclaw_coordinator::gateway::permits::DEFAULT_MAX_PRE_AUTH,
+        pools: kubeclaw_coordinator::gateway::permits::PoolConfig::default(),
+        messages_server_tools: vec![],
+        max_service_calls_per_minute: 3000,
+        allowed_models: vec!["m".into()],
+        max_tokens_cap: 100,
+        max_nested_calls_per_turn: 32,
+        max_nested_calls_per_task: 100,
+        max_depth: 3,
+        identity_token_max_bytes: 4096,
+        embeddings: None,
+        chat: None,
+    }
+}
+
+/// Serves the gateway for `w`; `tune` adjusts the state before it is shared (permits, timeouts), `wired` false leaves the launcher out.
+pub async fn serve(w: &W, tune: impl FnOnce(GatewayState) -> GatewayState, wired: bool) -> Http {
+    let ring = KeyRing::generate("k1");
+    let state = GatewayState::try_new(
+        w.pool.clone(),
+        w.deps.policy.clone(),
+        Some(ring.clone()),
+        w.deps.live_turns.clone(),
+        gateway_config(),
+        "http://127.0.0.1:9",
+    )
+    .expect("gateway state");
+    let state = tune(state);
+    if wired {
+        let launcher: Arc<dyn AgentLauncher> = w.launcher.clone();
+        state.set_agents(Arc::downgrade(&launcher)).unwrap();
+    }
+    let state = Arc::new(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Http {
+        state,
+        ring,
+        base: format!("http://{addr}"),
+    }
+}
+
+impl Http {
+    /// The Task delegation of `w.parent`.
+    pub fn token(&self, w: &W) -> String {
+        common::task_token(&self.ring, &w.parent, "echo", 0)
+    }
+
+    pub async fn post_raw(
+        &self,
+        token: &str,
+        key: Option<&str>,
+        body: String,
+    ) -> (u16, serde_json::Value) {
+        let mut req = reqwest::Client::new()
+            .post(format!("{}/v1/agent-runs", self.base))
+            .header("x-kubeclaw-delegation", token)
+            .header("content-type", "application/json");
+        if let Some(k) = key {
+            req = req.header("idempotency-key", k);
+        }
+        let resp = req.body(body).send().await.unwrap();
+        let status = resp.status().as_u16();
+        (status, resp.json().await.unwrap_or(serde_json::Value::Null))
+    }
+
+    pub async fn post(
+        &self,
+        token: &str,
+        key: Option<&str>,
+        body: &serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        self.post_raw(token, key, body.to_string()).await
+    }
+
+    /// A background start of profile `general` with the parent's Task token.
+    pub async fn start(&self, w: &W, key: Option<&str>) -> (u16, serde_json::Value) {
+        self.post(&self.token(w), key, &bg_body()).await
+    }
+}
+
+fn bg_body() -> serde_json::Value {
+    json!({"profile": "general", "task": "scan", "background": true})
+}
+
+/// The message's code (the text before the first `:`).
+fn code(v: &serde_json::Value) -> String {
+    v["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+async fn http_world() -> (W, Http) {
+    let w = world(vec![]).await;
+    let h = serve(&w, |s| s, true).await;
+    (w, h)
+}
+
+/// `(resource, reason)` of every deny row of `principal`.
+async fn denies(w: &W) -> Vec<(String, String)> {
+    sqlx::query_as("SELECT resource, reason FROM authz_audit WHERE principal = $1 AND verdict = 'deny' ORDER BY id")
+        .bind(w.alice.0)
+        .fetch_all(&w.pool)
+        .await
+        .unwrap()
+}
+
+async fn revoke(w: &W, subject_kind: &str, resource: &str) {
+    sqlx::query(
+        "DELETE FROM role_permission WHERE resource = $1 AND role_id IN (SELECT role_id FROM role_binding WHERE subject_kind = $2)",
+    )
+    .bind(resource)
+    .bind(subject_kind)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+}
+
+async fn set_uses(w: &W, uses: serde_json::Value) {
+    sqlx::query("UPDATE capability_manifest SET uses = $1 WHERE name = 'echo'")
+        .bind(uses)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+/// A live Turn-mode token of alice's conversation (registered with the gateway's live turns) with `via`.
+async fn turn_token(w: &W, h: &Http, via: &str, agent_run: Option<Uuid>) -> String {
+    let ctx = common::turn_ctx(&w.pool, w.alice, "chan-1", "c1").await;
+    let guard = w
+        .deps
+        .live_turns
+        .register(&ctx.turn_id.0, ctx.principal, 0, 4)
+        .unwrap();
+    std::mem::forget(guard);
+    let claims = DelegationClaims {
+        agent_run: agent_run.map(|r| r.to_string()),
+        guard_hops: None,
+        sub: w.alice.0.to_string(),
+        via: via.into(),
+        mode: DelegationMode::Turn,
+        turn_id: Some(ctx.turn_id.0.clone()),
+        channel_instance: Some("chan-1".into()),
+        conversation_ref: Some("c1".into()),
+        depth: 1,
+        epoch: None,
+        task_id: None,
+    };
+    h.ring
+        .mint_delegation(&claims, Duration::from_secs(120))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn bg_start_happy_path_202() {
+    let (w, h) = http_world().await;
+    let (status, v) = h.start(&w, None).await;
+    assert_eq!(status, 202, "{v}");
+    let id: Uuid = v["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        (
+            v["kind"].as_str(),
+            v["status"].as_str(),
+            v["terminal"].as_bool()
+        ),
+        (Some("agent_run"), Some("pending"), Some(false))
+    );
+    assert_eq!(v["user"]["id"], json!(w.alice.0));
+    assert_eq!(v["user"]["username"], "alice");
+    assert_eq!(
+        v["parent_task"],
+        json!({"id": w.parent.id.0, "external_id": "parent-1"})
+    );
+    assert_eq!(v["started_via"], "capability:echo");
+    assert_eq!(v["profile"], "general");
+    assert!(v["result"].is_null() && v["result_source"].is_null(), "{v}");
+    assert!(
+        v["api_key"].is_null()
+            && v["ended_at"].is_null()
+            && v["created_at"].is_string()
+            && v["deadline_at"].is_string(),
+        "{v}"
+    );
+    assert_eq!(v["approvals"], false);
+    for key in kubeclaw_coordinator::admin::run_view::COMMON_KEYS
+        .iter()
+        .chain(kubeclaw_coordinator::admin::run_view::AGENT_KEYS)
+    {
+        assert!(v.get(key).is_some(), "missing {key}: {v}");
+    }
+    // The rows exist and are linked.
+    let (parent, source): (Option<Uuid>, String) =
+        sqlx::query_as("SELECT parent_task_id, source FROM task WHERE id = $1")
+            .bind(id)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!((parent, source.as_str()), (Some(w.parent.id.0), "agent"));
+    assert_eq!(run_rows(&w.pool).await, 1);
+    let (by, via): (String, Option<String>) =
+        sqlx::query_as("SELECT started_by, started_via FROM agent_run WHERE id = $1")
+            .bind(id)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (by.as_str(), via.as_deref()),
+        ("capability", Some("capability:echo"))
+    );
+}
+
+#[tokio::test]
+async fn turn_token_with_background_is_wrong_kind_with_text() {
+    let (w, h) = http_world().await;
+    let token = turn_token(&w, &h, "capability:echo", None).await;
+    let (status, v) = h.post(&token, None, &bg_body()).await;
+    assert_eq!(status, 403, "{v}");
+    assert_eq!(
+        v["error"]["message"],
+        "wrong_kind: background runs need a task delegation"
+    );
+    assert_eq!(
+        denies(&w).await,
+        vec![("agent-runs".to_string(), "wrong_kind".to_string())]
+    );
+    assert_eq!(
+        (agent_tasks(&w.pool).await, run_rows(&w.pool).await),
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn task_token_without_background_is_wrong_kind() {
+    let (w, h) = http_world().await;
+    for body in [
+        json!({"profile": "general", "task": "scan"}),
+        json!({"profile": "general", "task": "scan", "background": false}),
+    ] {
+        let (status, v) = h.post(&h.token(&w), None, &body).await;
+        assert_eq!((status, code(&v).as_str()), (403, "wrong_kind"), "{v}");
+    }
+    assert_eq!(
+        denies(&w)
+            .await
+            .iter()
+            .filter(|d| d.1 == "wrong_kind")
+            .count(),
+        2,
+        "every wrong_kind refusal is audited"
+    );
+    assert_eq!(
+        (agent_tasks(&w.pool).await, run_rows(&w.pool).await),
+        (0, 0)
+    );
+    // The twin: with `background: true` the same token starts a run.
+    assert_eq!(h.start(&w, None).await.0, 202);
+}
+
+#[tokio::test]
+async fn service_token_and_tool_via_refused() {
+    let (w, h) = http_world().await;
+    let svc: Uuid = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'svc:echo'"#)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    let service = DelegationClaims {
+        agent_run: None,
+        guard_hops: None,
+        sub: svc.to_string(),
+        via: "capability:echo".into(),
+        mode: DelegationMode::Service,
+        turn_id: None,
+        channel_instance: None,
+        conversation_ref: None,
+        depth: 1,
+        epoch: Some(0),
+        task_id: None,
+    };
+    let token = h
+        .ring
+        .mint_delegation(&service, Duration::from_secs(120))
+        .unwrap();
+    let (status, v) = h.post(&token, None, &bg_body()).await;
+    assert_eq!(
+        (status, code(&v).as_str()),
+        (403, "wrong_kind"),
+        "service: {v}"
+    );
+    let token = turn_token(&w, &h, "tool:plain", None).await;
+    let (status, v) = h.post(&token, None, &bg_body()).await;
+    assert_eq!(
+        (status, code(&v).as_str()),
+        (403, "wrong_kind"),
+        "tool via: {v}"
+    );
+    assert_eq!(
+        (agent_tasks(&w.pool).await, run_rows(&w.pool).await),
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn token_claiming_agent_task_is_bad_token() {
+    let (w, h) = http_world().await;
+    let child = child(&w, "scan").await;
+    let row = task::get_task(&w.pool, TaskId(child))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.source, "agent");
+    // The child's own row-consistent `via`, so only the `source = 'agent'` rule can refuse it.
+    let via = kubeclaw_store::task::via_label(&row.source, &row.capability);
+    let claims = DelegationClaims {
+        agent_run: None,
+        guard_hops: None,
+        sub: w.alice.0.to_string(),
+        via,
+        mode: DelegationMode::Task,
+        turn_id: None,
+        channel_instance: Some(row.channel_instance.clone()),
+        conversation_ref: Some(row.conversation_ref.clone()),
+        depth: 1,
+        epoch: Some(0),
+        task_id: Some(child.to_string()),
+    };
+    let token = h
+        .ring
+        .mint_delegation(&claims, Duration::from_secs(120))
+        .unwrap();
+    let before = agent_tasks(&w.pool).await;
+    let (status, v) = h.post(&token, None, &bg_body()).await;
+    assert_eq!((status, code(&v).as_str()), (401, "invalid_token"), "{v}");
+    assert_eq!(agent_tasks(&w.pool).await, before, "no grandchild");
+}
+
+#[tokio::test]
+async fn agent_run_claim_refused() {
+    let (w, h) = http_world().await;
+    // A Task token cannot carry an agent_run claim at all (shape-guarded at mint).
+    let mut claims = DelegationClaims {
+        agent_run: Some(Uuid::new_v4().to_string()),
+        guard_hops: None,
+        sub: w.alice.0.to_string(),
+        via: "capability:echo".into(),
+        mode: DelegationMode::Task,
+        turn_id: None,
+        channel_instance: Some("chan-1".into()),
+        conversation_ref: Some("c1".into()),
+        depth: 1,
+        epoch: Some(0),
+        task_id: Some(w.parent.id.0.to_string()),
+    };
+    assert!(h
+        .ring
+        .mint_delegation(&claims, Duration::from_secs(60))
+        .is_err());
+    claims.agent_run = None;
+    assert!(h
+        .ring
+        .mint_delegation(&claims, Duration::from_secs(60))
+        .is_ok());
+    // A token minted inside a run (Turn mode) is no background starter.
+    let token = turn_token(&w, &h, "capability:echo", Some(Uuid::new_v4())).await;
+    let (status, v) = h.post(&token, None, &bg_body()).await;
+    assert_eq!((status, code(&v).as_str()), (403, "wrong_kind"), "{v}");
+    assert_eq!(
+        (agent_tasks(&w.pool).await, run_rows(&w.pool).await),
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn not_declared_without_entry() {
+    let (w, h) = http_world().await;
+    set_uses(&w, json!({"tasks": true, "agents": ["other"]})).await;
+    let (status, v) = h.start(&w, None).await;
+    assert_eq!((status, code(&v).as_str()), (403, "not_declared"), "{v}");
+    set_uses(&w, json!({"tasks": true})).await;
+    let (status, v) = h.start(&w, None).await;
+    assert_eq!((status, code(&v).as_str()), (403, "not_declared"), "{v}");
+    assert!(denies(&w)
+        .await
+        .iter()
+        .any(|d| d == &("agent:general".to_string(), "not_declared".to_string())));
+    assert_eq!(
+        (agent_tasks(&w.pool).await, run_rows(&w.pool).await),
+        (0, 0)
+    );
+    // The twin: declared, it starts.
+    set_uses(&w, json!({"tasks": true, "agents": ["general"]})).await;
+    assert_eq!(h.start(&w, None).await.0, 202);
+}
+
+#[tokio::test]
+async fn missing_run_agent_grant_denied_and_audited_once() {
+    let (w, h) = http_world().await;
+    revoke(&w, "user", "tool:kubeclaw/run_agent").await;
+    let (status, v) = h.start(&w, None).await;
+    assert_eq!(
+        (status, v["error"]["type"].as_str()),
+        (403, Some("permission_error")),
+        "{v}"
+    );
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT resource, verdict, via FROM authz_audit WHERE principal = $1 AND verdict = 'deny'",
+    )
+    .bind(w.alice.0)
+    .fetch_all(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![(
+            "tool:kubeclaw/run_agent".to_string(),
+            "deny".to_string(),
+            Some("capability:echo".to_string())
+        )],
+        "one row, from the policy check"
+    );
+    assert_eq!(
+        (agent_tasks(&w.pool).await, run_rows(&w.pool).await),
+        (0, 0)
+    );
+    assert_eq!(parent_nested_calls(&w).await, 0, "nothing spent");
+}
+
+#[tokio::test]
+async fn missing_agent_profile_grant() {
+    let (w, h) = http_world().await;
+    revoke(&w, "user", "agent:general").await;
+    let (status, v) = h.start(&w, None).await;
+    assert_eq!(
+        (status, v["error"]["type"].as_str()),
+        (403, Some("permission_error")),
+        "{v}"
+    );
+    assert!(
+        denies(&w).await.iter().any(|d| d.0 == "agent:general"),
+        "{:?}",
+        denies(&w).await
+    );
+    assert_eq!(
+        (agent_tasks(&w.pool).await, run_rows(&w.pool).await),
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn channel_ceiling_denies() {
+    let (w, h) = http_world().await;
+    revoke(&w, "channel_instance", "agent:general").await;
+    let (status, v) = h.start(&w, None).await;
+    assert_eq!(
+        (status, v["error"]["type"].as_str()),
+        (403, Some("permission_error")),
+        "{v}"
+    );
+    assert_eq!(
+        (agent_tasks(&w.pool).await, run_rows(&w.pool).await),
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn attachments_need_uses_attachments() {
+    let (w, h) = http_world().await;
+    let body = json!({"profile": "general", "task": "scan", "background": true, "attachments": ["att_0123456789ab"]});
+    let (status, v) = h.post(&h.token(&w), None, &body).await;
+    assert_eq!((status, code(&v).as_str()), (403, "not_declared"), "{v}");
+    // The twin: with `uses.attachments` the request gets past the manifest check (the unknown handle is the launcher's refusal).
+    set_uses(
+        &w,
+        json!({"tasks": true, "agents": ["general"], "attachments": true}),
+    )
+    .await;
+    let (status, v) = h.post(&h.token(&w), None, &body).await;
+    assert_eq!(status, 403, "{v}");
+    assert_ne!(code(&v), "not_declared", "{v}");
+    assert_eq!(
+        (agent_tasks(&w.pool).await, run_rows(&w.pool).await),
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn quota_refusals_403() {
+    let (w, h) = http_world().await;
+    bucket(&w, "agent_run", 0).await;
+    bucket(&w, "task_create", 5).await;
+    let (status, v) = h.start(&w, None).await;
+    assert_eq!(
+        (status, v["error"]["type"].as_str()),
+        (403, Some("permission_error")),
+        "{v}"
+    );
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("quota exceeded for agent_run"),
+        "{v}"
+    );
+    let (w, h) = http_world().await;
+    bucket(&w, "agent_run", 5).await;
+    bucket(&w, "task_create", 0).await;
+    let (status, v) = h.start(&w, None).await;
+    assert_eq!(status, 403, "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("quota exceeded for task_create"),
+        "{v}"
+    );
+    assert_eq!(
+        tokens(&w, "agent_run").await,
+        4.0,
+        "the agent_run token stays spent"
+    );
+    assert_eq!(
+        (agent_tasks(&w.pool).await, run_rows(&w.pool).await),
+        (0, 0)
+    );
+    assert!(
+        denies(&w)
+            .await
+            .contains(&("agent:general".to_string(), "not_permitted".to_string())),
+        "the quota refusal is audited"
+    );
+}
+
+#[tokio::test]
+async fn profile_unavailable_403() {
+    let (w, h) = http_world().await;
+    let mut p = general();
+    p.name = "fgonly".into();
+    p.modes = AgentMode::Foreground;
+    agent_profile::put(&w.pool, &p).await.unwrap();
+    set_uses(&w, json!({"tasks": true, "agents": ["general", "fgonly"]})).await;
+    for resource in ["agent:fgonly"] {
+        common::grant_both(&w.pool, &w.alice, "chan-1", resource).await;
+    }
+    let body = json!({"profile": "fgonly", "task": "scan", "background": true});
+    let (status, v) = h.post(&h.token(&w), None, &body).await;
+    assert_eq!(
+        (status, v["error"]["type"].as_str()),
+        (403, Some("permission_error")),
+        "{v}"
+    );
+    assert_eq!(
+        (agent_tasks(&w.pool).await, run_rows(&w.pool).await),
+        (0, 0)
+    );
+    // The twin: a profile that allows background starts.
+    assert_eq!(h.start(&w, None).await.0, 202);
+}
+
+#[tokio::test]
+async fn launcher_unwired_503() {
+    let w = world(vec![]).await;
+    let h = serve(&w, |s| s, false).await;
+    let (status, v) = h.start(&w, None).await;
+    assert_eq!(
+        (status, code(&v).as_str()),
+        (503, "agent_runs_unavailable"),
+        "{v}"
+    );
+    assert_eq!(
+        denies(&w)
+            .await
+            .iter()
+            .filter(|d| d.0 == "agent:general")
+            .count(),
+        1,
+        "audited"
+    );
+    assert_eq!(
+        (agent_tasks(&w.pool).await, run_rows(&w.pool).await),
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn idempotent_replay_200_same_run() {
+    let (w, h) = http_world().await;
+    let (first, a) = h.start(&w, Some("key-1")).await;
+    let (second, b) = h.start(&w, Some("key-1")).await;
+    assert_eq!((first, second), (202, 200), "{a} {b}");
+    assert_eq!(a["id"], b["id"]);
+    assert_eq!(agent_tasks(&w.pool).await, 1);
+    assert_eq!(run_rows(&w.pool).await, 1);
+    let (third, c) = h.start(&w, Some("key-2")).await;
+    assert_eq!(third, 202);
+    assert_ne!(a["id"], c["id"], "another key is another run");
+    // A malformed key is a 400 (audited), and starts nothing.
+    for bad in ["two words", &"k".repeat(129)] {
+        let (status, v) = h.start(&w, Some(bad)).await;
+        assert_eq!(
+            (status, code(&v).as_str()),
+            (400, "invalid_request_error"),
+            "{v}"
+        );
+    }
+    assert_eq!(agent_tasks(&w.pool).await, 2);
+    assert!(denies(&w)
+        .await
+        .iter()
+        .any(|d| d.1 == "invalid_request_error"));
+}
+
+#[tokio::test]
+async fn burned_key_409() {
+    let (w, h) = http_world().await;
+    let (_, a) = h.start(&w, Some("k")).await;
+    sqlx::query("DELETE FROM agent_run WHERE id = $1")
+        .bind(a["id"].as_str().unwrap().parse::<Uuid>().unwrap())
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (status, v) = h.start(&w, Some("k")).await;
+    assert_eq!(
+        (status, code(&v).as_str()),
+        (409, "idempotency_key_used"),
+        "{v}"
+    );
+    assert_eq!(h.start(&w, Some("k2")).await.0, 202, "a new key starts");
+}
+
+#[tokio::test]
+async fn refused_start_with_key_then_retry_succeeds() {
+    let (w, h) = http_world().await;
+    sqlx::query("UPDATE task SET deadline_at = now() + interval '20 seconds' WHERE id = $1")
+        .bind(w.parent.id.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (status, v) = h.start(&w, Some("retry")).await;
+    assert_eq!(
+        (status, code(&v).as_str()),
+        (409, "task_deadline_too_close"),
+        "{v}"
+    );
+    assert_eq!(
+        (agent_tasks(&w.pool).await, run_rows(&w.pool).await),
+        (0, 0),
+        "a refused start writes no task row"
+    );
+    sqlx::query("UPDATE task SET deadline_at = now() + interval '1 hour' WHERE id = $1")
+        .bind(w.parent.id.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (status, v) = h.start(&w, Some("retry")).await;
+    assert_eq!(
+        status, 202,
+        "the retry with the same key is not burned: {v}"
+    );
+    // The same for the per-task cap.
+    let limits = AgentRunLimits {
+        max_per_task: 1,
+        ..AgentRunLimits::default()
+    };
+    let w = world_with(vec![], Some(limits)).await;
+    let h = serve(&w, |s| s, true).await;
+    assert_eq!(h.start(&w, Some("one")).await.0, 202);
+    let (status, v) = h.start(&w, Some("two")).await;
+    assert_eq!((status, code(&v).as_str()), (429, "too_many_runs"), "{v}");
+    let running: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM task WHERE parent_task_id = $1")
+        .bind(w.parent.id.0)
+        .fetch_all(&w.pool)
+        .await
+        .unwrap();
+    for id in running {
+        task::cancel_task_labelled(
+            &w.pool,
+            TaskId(id),
+            w.alice,
+            "capability:echo",
+            "capability:echo",
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        h.start(&w, Some("two")).await.0,
+        202,
+        "the refused key was not burned"
+    );
+}
+
+#[tokio::test]
+async fn too_many_runs_429_budget_429_nothing_spent() {
+    let limits = AgentRunLimits {
+        max_per_task: 1,
+        ..AgentRunLimits::default()
+    };
+    let w = world_with(vec![], Some(limits)).await;
+    let h = serve(&w, |s| s, true).await;
+    assert_eq!(h.start(&w, None).await.0, 202);
+    let spent = parent_nested_calls(&w).await;
+    assert_eq!(spent, 1, "a start spends one unit, inside the transaction");
+    let (status, v) = h.start(&w, None).await;
+    assert_eq!(
+        (status, code(&v).as_str(), v["error"]["type"].as_str()),
+        (429, "too_many_runs", Some("rate_limit_error")),
+        "{v}"
+    );
+    assert_eq!(
+        parent_nested_calls(&w).await,
+        spent,
+        "a refused start spends nothing"
+    );
+    // The budget: used up (the gateway config's 100).
+    let (w, h) = http_world().await;
+    sqlx::query("UPDATE task SET nested_calls = 100 WHERE id = $1")
+        .bind(w.parent.id.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (status, v) = h.start(&w, None).await;
+    assert_eq!(
+        (status, code(&v).as_str()),
+        (429, "task_budget_exceeded"),
+        "{v}"
+    );
+    assert_eq!(
+        (parent_nested_calls(&w).await, agent_tasks(&w.pool).await),
+        (100, 0)
+    );
+}
+
+#[tokio::test]
+async fn deadline_floor_409() {
+    let (w, h) = http_world().await;
+    sqlx::query("UPDATE task SET deadline_at = now() + interval '29 seconds' WHERE id = $1")
+        .bind(w.parent.id.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (status, v) = h.start(&w, None).await;
+    assert_eq!(
+        (status, code(&v).as_str()),
+        (409, "task_deadline_too_close"),
+        "{v}"
+    );
+    assert_eq!(
+        (agent_tasks(&w.pool).await, parent_nested_calls(&w).await),
+        (0, 0)
+    );
+    sqlx::query("UPDATE task SET deadline_at = now() + interval '90 seconds' WHERE id = $1")
+        .bind(w.parent.id.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let body = json!({"profile": "general", "task": "scan", "background": true, "deadline_seconds": 86400});
+    let (status, v) = h.post(&h.token(&w), None, &body).await;
+    assert_eq!(status, 202, "{v}");
+    let deadline: chrono::DateTime<chrono::Utc> =
+        v["deadline_at"].as_str().unwrap().parse().unwrap();
+    let parent = task::get_task(&w.pool, w.parent.id).await.unwrap().unwrap();
+    assert!(
+        deadline <= parent.deadline_at,
+        "the child's deadline never exceeds the parent's"
+    );
+}
+
+#[tokio::test]
+async fn hostile_bodies_leave_no_task_row() {
+    let w = world(vec![]).await;
+    let h = serve(
+        &w,
+        |s| s.with_body_read_timeout(Duration::from_millis(300)),
+        true,
+    )
+    .await;
+    let token = h.token(&w);
+    let b = |extra: serde_json::Value| {
+        let mut v = bg_body();
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        v.to_string()
+    };
+    let cases: Vec<(&str, u16, String)> = vec![
+        ("NUL in task", 400, b(json!({"task": "a\u{0}b"}))),
+        (
+            "task of 16001 characters",
+            400,
+            b(json!({"task": "x".repeat(16_001)})),
+        ),
+        ("empty task", 400, b(json!({"task": ""}))),
+        (
+            "background as a string",
+            400,
+            b(json!({"background": "true"})),
+        ),
+        ("background as a number", 400, b(json!({"background": 1}))),
+        ("deadline 29", 400, b(json!({"deadline_seconds": 29}))),
+        (
+            "deadline 86401",
+            400,
+            b(json!({"deadline_seconds": 86_401})),
+        ),
+        (
+            "deadline as a string",
+            400,
+            b(json!({"deadline_seconds": "60"})),
+        ),
+        ("unknown key", 400, b(json!({"approvals": true}))),
+        ("identity in the body", 400, b(json!({"sub": "x"}))),
+        (
+            "duplicate key",
+            400,
+            r#"{"profile":"general","task":"a","task":"b","background":true}"#.to_string(),
+        ),
+        ("not json", 400, "nope".to_string()),
+        (
+            "body over 64 KiB",
+            413,
+            format!(
+                "{{\"profile\":\"general\",\"task\":\"scan\",\"background\":true,\"pad\":\"{}\"}}",
+                "x".repeat(65_537)
+            ),
+        ),
+    ];
+    for (label, expected, body) in cases {
+        let (status, v) = h.post_raw(&token, Some("hostile"), body).await;
+        assert_eq!(status, expected, "{label}: {v}");
+        assert_eq!(
+            (agent_tasks(&w.pool).await, run_rows(&w.pool).await),
+            (0, 0),
+            "{label}: no task row"
+        );
+    }
+    // A client that stalls mid-body: 408.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = tokio::net::TcpStream::connect(h.base.trim_start_matches("http://"))
+        .await
+        .unwrap();
+    let head = format!(
+        "POST /v1/agent-runs HTTP/1.1\r\nHost: x\r\nx-kubeclaw-delegation: {token}\r\nidempotency-key: hostile\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{{"
+    );
+    tcp.write_all(head.as_bytes()).await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_secs(10), tcp.read(&mut buf))
+        .await
+        .expect("the stalled body is refused")
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 408"),
+        "{}",
+        String::from_utf8_lossy(&buf[..n])
+    );
+    assert_eq!(
+        (
+            agent_tasks(&w.pool).await,
+            run_rows(&w.pool).await,
+            parent_nested_calls(&w).await
+        ),
+        (0, 0, 0)
+    );
+    // The key is unburned, and the boundaries are accepted: 16000 characters, deadlines 30 and 86400.
+    let (status, v) = h
+        .post_raw(
+            &token,
+            Some("hostile"),
+            b(json!({"task": "x".repeat(16_000), "deadline_seconds": 30})),
+        )
+        .await;
+    assert_eq!(status, 202, "{v}");
+    let (status, v) = h
+        .post_raw(&token, None, b(json!({"deadline_seconds": 86_400})))
+        .await;
+    assert_eq!(status, 202, "{v}");
+    // A body of exactly 64 KiB passes the cap.
+    let base = bg_body().to_string();
+    let padded = format!("{base}{}", " ".repeat(65_536 - base.len()));
+    assert_eq!(padded.len(), 65_536);
+    let (status, v) = h.post_raw(&token, None, padded).await;
+    assert_eq!(status, 202, "{v}");
+}
+
+#[tokio::test]
+async fn task_mode_start_uses_other_pool_not_agent_run_pool() {
+    let w = world(vec![]).await;
+    // An agent-run pool with no room at all: Turn requests are refused, a Task start does not need it.
+    let h = serve(&w, |s| s.with_agent_run_permits(0, 0), true).await;
+    let token = turn_token(&w, &h, "capability:echo", None).await;
+    let (status, v) = h
+        .post(&token, None, &json!({"profile": "general", "task": "go"}))
+        .await;
+    assert_eq!(
+        (status, code(&v).as_str()),
+        (429, "concurrency_cap"),
+        "positive control: {v}"
+    );
+    let (status, v) = h.start(&w, None).await;
+    assert_eq!(status, 202, "{v}");
 }

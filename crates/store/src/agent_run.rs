@@ -1195,18 +1195,21 @@ pub async fn capability_run_state(pool: &PgPool, id: Uuid, principal: Uuid, pare
 #[derive(Debug, Clone)]
 pub struct ChildRun {
     pub run: ApiRun,
+    /// The parent task's id.
+    pub parent_id: Uuid,
     /// The parent task's `external_id`.
     pub parent_external_id: String,
     /// True once retention nulled the child task's stored result.
     pub result_pruned: bool,
 }
 
-const CHILD_RUN_SELECT: &str = "c.deadline_at AS child_deadline_at, p.external_id AS parent_external_id, \
+const CHILD_RUN_SELECT: &str = "c.deadline_at AS child_deadline_at, p.id AS parent_id, p.external_id AS parent_external_id, \
      c.result_pruned_at IS NOT NULL AS result_pruned";
 
 fn child_run_from(row: &sqlx::postgres::PgRow) -> anyhow::Result<ChildRun> {
     Ok(ChildRun {
         run: ApiRun { row: <RunRow as sqlx::FromRow<sqlx::postgres::PgRow>>::from_row(row)?, deadline_at: row.try_get("child_deadline_at")? },
+        parent_id: row.try_get("parent_id")?,
         parent_external_id: row.try_get("parent_external_id")?,
         result_pruned: row.try_get("result_pruned")?,
     })

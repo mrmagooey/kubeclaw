@@ -99,9 +99,59 @@ pub enum Reason {
     ServiceBudgetExceeded {
         retry_after_secs: u64,
     },
+    /// Background runs: the parent task has under 30 seconds left, so no run was started.
+    TaskDeadlineTooClose,
+    /// Background runs: the `Idempotency-Key`'s run id exists as a task but no run row (burned); use a new key.
+    IdempotencyKeyUsed,
+    /// Background runs: another start by this user held the start lock for the whole wait.
+    RequestInProgress,
+    /// Background runs: the parent already has the maximum number of running background runs.
+    TooManyRuns,
+    /// Background runs: every start slot of the process is taken by other users' starts; `Retry-After: 1`.
+    StartBusy,
+    /// Background runs: a deadlock or lock failure in the start transaction; nothing was written; `Retry-After: 1`.
+    DatabaseBusy,
 }
 
 impl Reason {
+    /// The background-run start refusals, split out of `parts` (reached through `tool_gate_parts`' fallback).
+    fn background_parts(self) -> (StatusCode, &'static str, &'static str) {
+        use StatusCode as S;
+        match self {
+            Reason::TaskDeadlineTooClose => (
+                S::CONFLICT,
+                "invalid_request_error",
+                "task_deadline_too_close: the task has under 30 seconds left; no run was started",
+            ),
+            Reason::IdempotencyKeyUsed => (
+                S::CONFLICT,
+                "invalid_request_error",
+                "idempotency_key_used: this Idempotency-Key was used for a run that no longer exists; use a new key",
+            ),
+            Reason::RequestInProgress => (
+                S::CONFLICT,
+                "invalid_request_error",
+                "request_in_progress: another start by this user is still running; retry",
+            ),
+            Reason::TooManyRuns => (
+                S::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "too_many_runs: this task already has the maximum number of running background runs",
+            ),
+            Reason::StartBusy => (
+                S::SERVICE_UNAVAILABLE,
+                "api_error",
+                "start_busy: too many agent runs are starting at once; retry shortly",
+            ),
+            Reason::DatabaseBusy => (
+                S::SERVICE_UNAVAILABLE,
+                "api_error",
+                "database_busy: the database was busy; retry",
+            ),
+            _ => unreachable!("not a background-run reason"),
+        }
+    }
+
     /// The `/mcp` tool-gate refusals (all 403 `permission_error`), split out of `parts`.
     fn tool_gate_parts(self) -> (StatusCode, &'static str, &'static str) {
         use StatusCode as S;
@@ -136,7 +186,7 @@ impl Reason {
                 "permission_error",
                 "guard_hops_required: a capability that declares an on_tool_call hook must call through the delegation it was handed, not its own token",
             ),
-            _ => unreachable!("not a tool-gate reason"),
+            _ => self.background_parts(),
         }
     }
 
@@ -208,7 +258,7 @@ impl Reason {
             | Reason::ToolPinUnverified
             | Reason::OutsideRunScope
             | Reason::OutsideKeyScope
-            | Reason::ApprovalRequired | Reason::GuardHopsRequired => self.tool_gate_parts(),
+            | Reason::ApprovalRequired | Reason::GuardHopsRequired | Reason::TaskDeadlineTooClose | Reason::IdempotencyKeyUsed | Reason::RequestInProgress | Reason::TooManyRuns | Reason::StartBusy | Reason::DatabaseBusy => self.tool_gate_parts(),
             Reason::WrongKind => (
                 S::FORBIDDEN,
                 "permission_error",
@@ -403,6 +453,9 @@ impl Reason {
             | BodyTooLarge
             | OutputTooLarge
             | TaskNotRunning
+            | TaskDeadlineTooClose
+            | IdempotencyKeyUsed
+            | RequestInProgress
             | AmbiguousHandle => "invalid_request_error",
             DepthExceeded | PrincipalDisabled | ViaUnknown | NotDeclared | NotPermitted
             | HookNotCallable | ToolNotAllowed | ToolPinUnverified | OutsideRunScope | OutsideKeyScope | ApprovalRequired | GuardHopsRequired | WrongKind | AnonymousDenied | TargetUnknown
@@ -417,6 +470,7 @@ impl Reason {
             | UsageBudgetExceeded { .. }
             | ExchangeRateLimited { .. }
             | TaskProgressRateLimited { .. }
+            | TooManyRuns
             | ConcurrencyCap => "rate_limit_error",
             UpstreamTransport
             | UpstreamResponseTooLarge
@@ -424,6 +478,8 @@ impl Reason {
             | Internal
             | TokenReviewUnavailable
             | CredentialCheckUnavailable
+            | StartBusy
+            | DatabaseBusy
             | OutputBusy => "server_error",
         }
     }
@@ -473,7 +529,7 @@ impl Reason {
         if matches!(self, Reason::OutputBusy) {
             resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from(5u64));
         }
-        if matches!(self, Reason::ConcurrencyCap) {
+        if matches!(self, Reason::ConcurrencyCap | Reason::StartBusy | Reason::DatabaseBusy) {
             resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from(1u64));
         }
         resp.extensions_mut().insert(super::metrics::GatewayOutcome(self.code()));
@@ -1015,6 +1071,12 @@ mod tests {
             (Reason::AmbiguousHandle, S::CONFLICT, "invalid_request_error", "ambiguous_handle"),
             (Reason::OutputTooLarge, S::PAYLOAD_TOO_LARGE, "invalid_request_error", "output_too_large"),
             (Reason::OutputBusy, S::SERVICE_UNAVAILABLE, "server_error", "output_busy"),
+            (Reason::TaskDeadlineTooClose, S::CONFLICT, "invalid_request_error", "task_deadline_too_close"),
+            (Reason::IdempotencyKeyUsed, S::CONFLICT, "invalid_request_error", "idempotency_key_used"),
+            (Reason::RequestInProgress, S::CONFLICT, "invalid_request_error", "request_in_progress"),
+            (Reason::TooManyRuns, S::TOO_MANY_REQUESTS, "rate_limit_error", "too_many_runs"),
+            (Reason::StartBusy, S::SERVICE_UNAVAILABLE, "server_error", "start_busy"),
+            (Reason::DatabaseBusy, S::SERVICE_UNAVAILABLE, "server_error", "database_busy"),
             (Reason::UsageBudgetExceeded { retry_after_secs: 60 }, S::TOO_MANY_REQUESTS, "rate_limit_error", "usage_budget_exceeded"),
             (Reason::ServiceBudgetExceeded { retry_after_secs: 9 }, S::TOO_MANY_REQUESTS, "rate_limit_error", "service_budget_exceeded"),
         ];
@@ -1070,12 +1132,18 @@ mod tests {
             Reason::OutsideKeyScope => 46,
             Reason::GuardHopsRequired => 47,
             Reason::ServiceBudgetExceeded { .. } => 48,
+            Reason::TaskDeadlineTooClose => 49,
+            Reason::IdempotencyKeyUsed => 50,
+            Reason::RequestInProgress => 51,
+            Reason::TooManyRuns => 52,
+            Reason::StartBusy => 53,
+            Reason::DatabaseBusy => 54,
         };
         let mut covered: Vec<usize> = rows.iter().map(|r| index(&r.0)).collect();
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..49).collect::<Vec<_>>(),
+            (0..55).collect::<Vec<_>>(),
             "every Reason has exactly one row"
         );
         for (reason, status, ty, code) in rows {
@@ -1092,6 +1160,8 @@ mod tests {
                         | Reason::ExchangeRateLimited { .. }
                         | Reason::TaskProgressRateLimited { .. }
                         | Reason::OutputBusy
+                        | Reason::StartBusy
+                        | Reason::DatabaseBusy
                         | Reason::ConcurrencyCap
                 ),
                 "{reason:?}"
@@ -1259,6 +1329,72 @@ mod tests {
                 if shape == ErrorShape::OpenAi {
                     assert_eq!(v["error"]["type"], openai);
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn new_reasons_have_fixed_status_type_and_retry_after() {
+        use StatusCode as S;
+        for (reason, status, ty, code, text, retry) in [
+            (
+                Reason::TaskDeadlineTooClose,
+                S::CONFLICT,
+                "invalid_request_error",
+                "task_deadline_too_close",
+                "task_deadline_too_close: the task has under 30 seconds left; no run was started",
+                false,
+            ),
+            (
+                Reason::IdempotencyKeyUsed,
+                S::CONFLICT,
+                "invalid_request_error",
+                "idempotency_key_used",
+                "idempotency_key_used: this Idempotency-Key was used for a run that no longer exists; use a new key",
+                false,
+            ),
+            (
+                Reason::RequestInProgress,
+                S::CONFLICT,
+                "invalid_request_error",
+                "request_in_progress",
+                "request_in_progress: another start by this user is still running; retry",
+                false,
+            ),
+            (
+                Reason::TooManyRuns,
+                S::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "too_many_runs",
+                "too_many_runs: this task already has the maximum number of running background runs",
+                false,
+            ),
+            (
+                Reason::StartBusy,
+                S::SERVICE_UNAVAILABLE,
+                "api_error",
+                "start_busy",
+                "start_busy: too many agent runs are starting at once; retry shortly",
+                true,
+            ),
+            (
+                Reason::DatabaseBusy,
+                S::SERVICE_UNAVAILABLE,
+                "api_error",
+                "database_busy",
+                "database_busy: the database was busy; retry",
+                true,
+            ),
+        ] {
+            assert_eq!((reason.status(), reason.error_type(), reason.code()), (status, ty, code), "{reason:?}");
+            for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
+                let resp = reason.render(shape);
+                assert_eq!(resp.status(), status);
+                let header = resp.headers().get(RETRY_AFTER).map(|v| v.to_str().unwrap().to_string());
+                assert_eq!(header, retry.then(|| "1".to_string()), "{reason:?} {shape:?}");
+                let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(v["error"]["message"], text, "{reason:?} {shape:?}");
             }
         }
     }

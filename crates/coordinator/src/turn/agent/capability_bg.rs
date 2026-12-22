@@ -362,6 +362,7 @@ impl TurnAgentLauncher {
                         ApiRun::fresh(&new_run, adm.run_id, child.created_at, child.deadline_at);
                     ChildRun {
                         run,
+                        parent_id: parent.id.0,
                         parent_external_id: parent.external_id.clone(),
                         result_pruned: false,
                     }

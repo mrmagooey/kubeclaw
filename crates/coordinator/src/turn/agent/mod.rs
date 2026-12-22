@@ -521,6 +521,50 @@ pub fn validate_run_arguments(arguments: &Value) -> Result<(String, String, Vec<
     }
 }
 
+/// The validated body of `POST /v1/agent-runs` (a foreground run of a Turn token, or a background run of a Task token).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunBody {
+    pub profile: String,
+    pub task: String,
+    pub attachments: Vec<String>,
+    pub background: bool,
+    pub deadline_seconds: Option<u64>,
+}
+
+/// Strict body of `POST /v1/agent-runs`: `background` must be a JSON bool (absent is false); `deadline_seconds` is only allowed with
+/// `background: true`; everything else is `parse_args` (the foreground rules without `background`, the background rules with it).
+/// A background `task` may not hold a NUL character (Postgres text cannot store it, and the task row is written before the run row).
+/// [`validate_run_arguments`] stays for the existing callers.
+pub fn validate_run_body(arguments: &Value) -> Result<RunBody, String> {
+    let Some(map) = arguments.as_object() else {
+        return Err("arguments must be an object".to_string());
+    };
+    let background = match map.get("background") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("background must be a boolean".to_string()),
+    };
+    if !background && map.contains_key("deadline_seconds") {
+        return Err("deadline_seconds needs background: true".to_string());
+    }
+    let mut rest = map.clone();
+    rest.remove("background");
+    let mode = if background { AgentToolMode::Background } else { AgentToolMode::Foreground };
+    let args = parse_args(mode, &Value::Object(rest)).map_err(|(_, result, _, _)| {
+        result["content"][0]["text"].as_str().unwrap_or("invalid arguments").to_string()
+    })?;
+    if background && args.task.contains('\0') {
+        return Err("task must not contain NUL characters".to_string());
+    }
+    Ok(RunBody {
+        profile: args.profile,
+        task: args.task,
+        attachments: args.attachments,
+        background,
+        deadline_seconds: args.deadline_seconds,
+    })
+}
+
 /// The validated body of the external agent-run API's start (docs/specs/2026-12-02-v2-agent-run-api.md 9.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiStart {
@@ -1493,6 +1537,53 @@ pub(super) async fn dispatch_background(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn body_err(v: Value) -> String {
+        validate_run_body(&v).expect_err("must be refused")
+    }
+
+    #[test]
+    fn validate_run_body_matrix() {
+        let ok = validate_run_body(&json!({"profile": "p", "task": "t", "background": true, "deadline_seconds": 30})).unwrap();
+        assert_eq!(
+            ok,
+            RunBody { profile: "p".into(), task: "t".into(), attachments: vec![], background: true, deadline_seconds: Some(30) }
+        );
+        let fg = validate_run_body(&json!({"profile": "p", "task": "t"})).unwrap();
+        assert!(!fg.background && fg.deadline_seconds.is_none());
+        assert!(!validate_run_body(&json!({"profile": "p", "task": "t", "background": false})).unwrap().background);
+        // `background` must be a bool.
+        for bad in [json!("true"), json!(1), json!(null), json!([true])] {
+            let e = body_err(json!({"profile": "p", "task": "t", "background": bad}));
+            assert!(e.contains("background must be a boolean"), "{e}");
+        }
+        // `deadline_seconds`: 30..=86400, an integer, only with background true.
+        for secs in [30, 86400] {
+            let b = validate_run_body(&json!({"profile": "p", "task": "t", "background": true, "deadline_seconds": secs})).unwrap();
+            assert_eq!(b.deadline_seconds, Some(secs));
+        }
+        for bad in [json!(29), json!(86401), json!("60"), json!(60.5), json!(-1), json!(null)] {
+            let e = body_err(json!({"profile": "p", "task": "t", "background": true, "deadline_seconds": bad}));
+            assert!(e.contains("deadline_seconds must be an integer"), "{bad}: {e}");
+        }
+        for bg in [json!({}), json!({"background": false})] {
+            let mut v = json!({"profile": "p", "task": "t", "deadline_seconds": 60});
+            v.as_object_mut().unwrap().extend(bg.as_object().unwrap().clone());
+            assert!(body_err(v).contains("deadline_seconds needs background"));
+        }
+        // Unknown keys; non-object bodies.
+        assert!(body_err(json!({"profile": "p", "task": "t", "background": true, "x": 1})).contains("unexpected argument `x`"));
+        assert!(body_err(json!({"profile": "p", "task": "t", "approvals": true})).contains("unexpected argument"));
+        assert!(body_err(json!([1])).contains("object"));
+        // The task: 1 to 16000 characters (characters, not bytes); no NUL in a background task.
+        let long = |n: usize| "é".repeat(n);
+        assert!(validate_run_body(&json!({"profile": "p", "task": long(16000), "background": true})).is_ok());
+        assert!(body_err(json!({"profile": "p", "task": long(16001), "background": true})).contains("1 to 16000"));
+        assert!(body_err(json!({"profile": "p", "task": "", "background": true})).contains("1 to 16000"));
+        assert!(body_err(json!({"profile": "p", "task": "a\u{0}b", "background": true})).contains("NUL"));
+        assert!(body_err(json!({"profile": "p", "background": true})).contains("task must be a string"));
+        assert!(body_err(json!({"task": "t", "background": true})).contains("profile must be a string"));
+    }
 
     fn cap_tool(cap: &str, name: &str) -> VisibleTool {
         let mut t = agent_tool(name, String::new(), AgentToolMode::Foreground);

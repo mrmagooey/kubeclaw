@@ -1381,3 +1381,33 @@ async fn until_row_exists(unpublished: impl Fn() -> bool) {
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
 }
+
+/// A Task-mode delegation as the gateway's `/v1/tasks/:id/delegation` route mints it for `parent` (a running capability task):
+/// `sub` the parent's principal, `via` `capability:<capability>`, the parent's channel and conversation, depth 1, no turn and no run,
+/// `epoch` the service principal's token epoch at mint. Valid for two minutes.
+#[allow(dead_code)]
+pub fn task_token(
+    ring: &kubeclaw_broker::KeyRing,
+    parent: &kubeclaw_store::task::TaskRow,
+    capability: &str,
+    epoch: i32,
+) -> String {
+    use kubeclaw_broker::{DelegationClaims, DelegationMode};
+    ring.mint_delegation(
+        &DelegationClaims {
+            agent_run: None,
+            guard_hops: None,
+            sub: parent.principal.0.to_string(),
+            via: format!("capability:{capability}"),
+            mode: DelegationMode::Task,
+            turn_id: None,
+            channel_instance: Some(parent.channel_instance.clone()),
+            conversation_ref: Some(parent.conversation_ref.clone()),
+            depth: 1,
+            epoch: Some(epoch),
+            task_id: Some(parent.id.0.to_string()),
+        },
+        std::time::Duration::from_secs(120),
+    )
+    .expect("a task delegation mints")
+}

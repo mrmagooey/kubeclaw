@@ -240,6 +240,7 @@ pub fn route_label(path: &str) -> Option<&'static str> {
         "/v1/service-token" => "exchange",
         "/v1/agent-runs" => "agent_runs",
         "/v1/egress-events" => "egress_events",
+        p if p.starts_with("/v1/agent-runs/") => "agent_runs",
         p if p.starts_with("/v1/attachments/") => "attachments",
         p if p.starts_with("/v1/tasks/self/") => "task_self",
         p if p.starts_with("/v1/tasks/") => "tasks",
@@ -526,6 +527,14 @@ mod tests {
             .unwrap();
         let _ = tokio::time::timeout(Duration::from_millis(50), app.oneshot(req)).await;
         assert!(read() >= before + 1.0);
+    }
+
+    #[test]
+    fn route_label_covers_agent_run_subpaths() {
+        for p in ["/v1/agent-runs/abc", "/v1/agent-runs/abc/cancel"] {
+            assert_eq!(route_label(p), Some("agent_runs"), "{p}");
+        }
+        assert_eq!(route_label("/v1/agent-runsX"), None);
     }
 
     #[test]
