@@ -339,7 +339,7 @@ pub enum GatewayError {
     /// Any other non-2xx: HTTP status, the gateway's code (the text before the first ':' of the error message, e.g. `not_declared`) and the full message.
     Refused { status: u16, code: String, message: String },
     /// 429 with `Retry-After` (seconds, default 1) for `concurrency_cap`, `task_budget_exceeded`, `too_many_runs`.
-    RateLimited { retry_after: std::time::Duration },
+    RateLimited { code: String, retry_after: std::time::Duration }, // amended in Task 14: `code` tells the permanent `task_budget_exceeded` from the transient 429s
     /// Network, TLS, timeout or a malformed body.
     Transport(String),
 }
@@ -456,7 +456,7 @@ variants with fixed status and type (`409 invalid_request_error`, `429 rate_limi
 - `RunView` assembly: `result_source` `task`/`pruned`/null, `parent_task`, no `task` text.
 - SDK (`crates/capability-sdk/tests/gateway.rs`, feature `gateway`, local axum fake): `TaskDelegation` refreshes under 20% / 60 s, is single-flight under concurrent
   `token()`, returns `TaskEnded` on 409 and 401 and does not retry; `AgentRuns` request shapes (`x-kubeclaw-delegation`, `Idempotency-Key`, `background: true`, query),
-  202 vs 200 `replayed`, `wait` clamp and timeout, 429 `RateLimited{retry_after}`, error code parsing, unknown response fields kept in `extra`, oversized body.
+  202 vs 200 `replayed`, `wait` clamp and timeout, 429 `RateLimited{code, retry_after}`, error code parsing, unknown response fields kept in `extra`, oversized body.
 
 ### 7.2 Store tests (`crates/store/tests/capability_background_runs.rs`, real Postgres)
 

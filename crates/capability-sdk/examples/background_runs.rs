@@ -23,8 +23,8 @@ const MAX_PAUSE: Duration = Duration::from_secs(30);
 
 /// Starts the run, retrying a bounded number of times. Retryable: a 429 (`concurrency_cap` and `too_many_runs` clear only when a
 /// run ends), 503 `start_busy` / `database_busy` and 409 `request_in_progress` (the same idempotency key is still being
-/// started). A 429 `task_budget_exceeded` is permanent (the parent's nested-call budget is spent) and surfaces as the same
-/// `RateLimited`, so the bound is what ends it: never loop forever on a 429.
+/// started). A 429 `task_budget_exceeded` is permanent (the parent's nested-call budget is spent), so it is returned at once;
+/// the attempt bound keeps every other retry finite.
 async fn start_with_retry(
     runs: &AgentRuns,
     delegation: &TaskDelegation,
@@ -37,7 +37,10 @@ async fn start_with_retry(
             Err(e) => e,
         };
         let pause = match &err {
-            GatewayError::RateLimited { retry_after } => *retry_after,
+            GatewayError::RateLimited { code, .. } if code == "task_budget_exceeded" => {
+                return Err(err)
+            }
+            GatewayError::RateLimited { retry_after, .. } => *retry_after,
             GatewayError::Refused { code, .. }
                 if matches!(
                     code.as_str(),

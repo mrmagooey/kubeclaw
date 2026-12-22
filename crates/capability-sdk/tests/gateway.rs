@@ -447,10 +447,19 @@ async fn rate_limited_with_retry_after_and_default() {
     with.headers.push(("retry-after", "7".into()));
     fake.push(with);
     fake.push(err(429, "concurrency_cap: busy"));
-    for want in [7, 1] {
+    fake.push(err(
+        429,
+        "task_budget_exceeded: the nested-call budget is spent",
+    ));
+    for (want, want_code) in [
+        (7, "too_many_runs"),
+        (1, "concurrency_cap"),
+        (1, "task_budget_exceeded"),
+    ] {
         match runs.get(&d, "r-1", None).await {
-            Err(GatewayError::RateLimited { retry_after }) => {
-                assert_eq!(retry_after, Duration::from_secs(want))
+            Err(GatewayError::RateLimited { retry_after, code }) => {
+                assert_eq!(retry_after, Duration::from_secs(want));
+                assert_eq!(code, want_code);
             }
             other => panic!("{other:?}"),
         }

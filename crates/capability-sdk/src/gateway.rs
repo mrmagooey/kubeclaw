@@ -47,7 +47,11 @@ pub enum GatewayError {
         message: String,
     },
     /// 429 with `Retry-After` (seconds, default 1), for `concurrency_cap`, `task_budget_exceeded` and `too_many_runs`.
+    /// `task_budget_exceeded` is permanent (the task's nested-call budget is spent): do not retry it. The other two clear
+    /// when a run ends.
     RateLimited {
+        /// The gateway's error code (the text before the first `:` of the error message), empty when the body has none.
+        code: String,
         /// How long the gateway asks the caller to wait.
         retry_after: Duration,
     },
@@ -62,9 +66,9 @@ impl fmt::Display for GatewayError {
             GatewayError::Refused {
                 status, message, ..
             } => write!(f, "the gateway refused the request ({status}): {message}"),
-            GatewayError::RateLimited { retry_after } => write!(
+            GatewayError::RateLimited { code, retry_after } => write!(
                 f,
-                "the gateway is rate limiting: retry after {} s",
+                "the gateway is rate limiting ({code}): retry after {} s",
                 retry_after.as_secs()
             ),
             GatewayError::Transport(m) => write!(f, "gateway transport error: {m}"),
@@ -146,16 +150,15 @@ fn retry_after(resp: &reqwest::Response) -> Duration {
 /// Turns a non-2xx response into its [`GatewayError`].
 async fn refusal(resp: reqwest::Response) -> GatewayError {
     let status = resp.status().as_u16();
-    if status == 429 {
-        return GatewayError::RateLimited {
-            retry_after: retry_after(&resp),
-        };
-    }
+    let retry_after = retry_after(&resp);
     let message = match read_capped(resp).await {
         Ok(body) => error_message(&body),
         Err(e) => return e,
     };
     let code = message.split(':').next().unwrap_or("").trim().to_string();
+    if status == 429 {
+        return GatewayError::RateLimited { code, retry_after };
+    }
     if (status == 409 && code == "task_not_running") || (status == 401 && code == "task_ended") {
         return GatewayError::TaskEnded;
     }
