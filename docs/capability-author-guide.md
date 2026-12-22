@@ -2738,7 +2738,7 @@ Declare the profile in `uses.agents` ([section 1](#1-declare-uses)) and `uses.ta
 `202` with the run object, `Cache-Control: no-store`. The run id is the id of the child task. A replay of the same key answers `200` with the CURRENT state of the same run:
 
 ```json
-{"id": "4f1c2a7e-0b6d-4c1a-9a53-2d8f7e9b1c34", "kind": "agent_run", "user": {"id": "...", "username": "alice", "integration": false},
+{"id": "4f1c2a7e-0b6d-4c1a-9a53-2d8f7e9b1c34", "kind": "agent_run", "user": {"id": "..."},
  "status": "pending", "terminal": false, "created_at": "2026-12-22T10:00:00Z", "started_at": null, "ended_at": null,
  "deadline_at": "2026-12-22T10:10:00Z", "approvals": false, "api_key": null,
  "profile": "researcher", "iterations": 0, "tool_calls": 0, "model_calls": 0, "input_tokens": 0, "output_tokens": 0,
@@ -2758,7 +2758,7 @@ Declare the profile in `uses.agents` ([section 1](#1-declare-uses)) and `uses.ta
 | `GET /v1/agent-runs?status=&limit=&cursor=` | `200` `{"items": [run objects without result], "next_cursor": string or null}`, newest first, `limit` 1 to 500 (default 100); only the runs of your task |
 | `POST /v1/agent-runs/<id>/cancel` | `202` with the run object when this call cancelled it, `200` and the unchanged object when its task had already ended; no body |
 
-`result` and `result_source` are `null` until the run is terminal. Then `result` is the report text (at most 16000 characters, the framing header removed) and `result_source` is `"task"`, or `result` is `null` and `result_source` is `"pruned"` when retention has cleared the text (an undeliverable task's result is pruned like any other, INSTALL "Retention"). A run that ended before it reported has no text: `null` and `null`. An id that is unknown, belongs to another task or to another user is `404 not_found_error` with one text. These routes spend no budget. `wait` takes a waiter permit (32 gateway-wide, 8 per capability); none free is `429 concurrency_cap` with `Retry-After: 1`. Use a client timeout of at least `wait` plus 10 seconds (the SDK does).
+`result` and `result_source` are `null` until the run is terminal. Then `result` is the report text (at most 16000 characters, the framing header removed) and `result_source` is `"task"`, or `result` is `null` and `result_source` is `"pruned"` when retention has cleared the text (an undeliverable task's result is pruned like any other, INSTALL "Retention"). A run that ended before it reported has no text: `null` and `null`. An id that is unknown, belongs to another task or to another user is `404 not_found_error` with one text. These routes spend no budget. `wait` takes a waiter permit (32 per coordinator replica, 8 per capability per replica); none free is `429 concurrency_cap` with `Retry-After: 1`. Use a client timeout of at least `wait` plus 10 seconds (the SDK does).
 
 ### The order of the checks on a start
 
@@ -2767,9 +2767,9 @@ Declare the profile in `uses.agents` ([section 1](#1-declare-uses)) and `uses.ta
 3. Your LIVE manifest lists the profile in `uses.agents` (and `uses.attachments` with attachments), else `403 not_declared`; no launcher, `503 agent_runs_unavailable`; then the `Idempotency-Key` is validated (`400`), then the launcher takes over.
 4. The per-user start lock, then the idempotency lookup: **a replay returns the existing run of your own task without authorizing again** (it is a read of your own run); a new start continues.
 5. The user holds `invoke tool:kubeclaw/run_agent` and `invoke agent:<profile>` (and `tool:kubeclaw/read_attachment`), under the channel ceiling, each audited with `via` `capability:<name>` (`403 agent profile not available`, `attachment not available`); the `agent_run` and `task_create` quotas (`403 quota exceeded for agent_run; retry after <n>s`). A refusal after the quota check keeps the quota token spent (risk 517).
-6. One transaction locks the user, conversation and your task row, then checks: the task is still running (`409 task_not_running`), at least 30 seconds are left (`409 task_deadline_too_close`), fewer than `KUBECLAW_AGENT_MAX_PER_TASK` children are running (`429 too_many_runs`), the task's nested-call budget has a unit (`429 task_budget_exceeded`), then the per-user cap of 20 running background tasks and the global cap `KUBECLAW_AGENT_MAX_BACKGROUND` (`429`, text `too many running background tasks (limit 20)` or `too many subagents are running; try later`, audited with the code `concurrency_cap`). A refusal inside the transaction writes no row, burns no `Idempotency-Key` and charges no nested-call unit, so the same key works when the cause clears; the `agent_run` and `task_create` quota tokens consumed before the transaction STAY spent.
+6. One transaction locks the user, conversation and your task row, then checks: the task is still running (`409 task_not_running`), at least 30 seconds are left (`409 task_deadline_too_close`), fewer than `KUBECLAW_AGENT_MAX_PER_TASK` children are running (`429 too_many_runs`), the task's nested-call budget has a unit (`429 task_budget_exceeded`), then the per-user cap of 20 running background tasks and the global cap `KUBECLAW_AGENT_MAX_BACKGROUND` (`429 capacity_reached`, text `capacity_reached: too many running background tasks (limit 20)` or `capacity_reached: too many subagents are running; try later`, with `Retry-After: 5`, audited with the code `capacity_reached`; amended in final review). A refusal inside the transaction writes no row, burns no `Idempotency-Key` and charges no nested-call unit, so the same key works when the cause clears; the `agent_run` and `task_create` quota tokens consumed before the transaction STAY spent.
 
-Every refusal after the principal is known writes a deny row with `via` `capability:<name>`; the exceptions are the 429 of the route and waiter permit pools (`concurrency_cap` from a permit), which are not audited. A capacity refusal (the per-user or global cap) IS audited, with the code `concurrency_cap`.
+Every refusal after the principal is known writes a deny row with `via` `capability:<name>`; the exceptions are the 429 of the route and waiter permit pools (`concurrency_cap` from a permit), which are not audited. A capacity refusal (the per-user or global cap) IS audited, with the code `capacity_reached`.
 
 ### Errors at a glance (background routes)
 
@@ -2791,12 +2791,12 @@ Every refusal after the principal is known writes a deny row with `via` `capabil
 | 429 | `task_budget_exceeded` | start | the task's nested-call budget is used up (`KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK`); PERMANENT for this task |
 | 429 | `too_many_runs` | start | the task already has `KUBECLAW_AGENT_MAX_PER_TASK` running children; clears when one ends; no `Retry-After` |
 | 429 | `concurrency_cap` | all | a route permit pool or the waiter permits is full (`Retry-After: 1`, not audited) |
-| 429 | `too many running background tasks (limit 20)`, `too many subagents are running; try later` | start | the user's cap of 20 running background tasks or the global `KUBECLAW_AGENT_MAX_BACKGROUND`; the message is the plain sentence with no `<code>:` prefix and there is no `Retry-After` (the SDK's `RateLimited.code` is the whole sentence and `retry_after` defaults to 1 second); only the audit row carries the code `concurrency_cap`; clears when a run ends |
+| 429 | `capacity_reached` | start | the user's cap of 20 running background tasks or the global `KUBECLAW_AGENT_MAX_BACKGROUND`; the message is `capacity_reached: too many running background tasks (limit 20)` or `capacity_reached: too many subagents are running; try later`; `Retry-After: 5`; audited with the code `capacity_reached`; clears when a run ends. Children share the user's cap of 20 with the user's model-started background tasks |
 | 503 | `start_busy` | start | every start slot is held by other users' starts; retry (`Retry-After: 1`) |
 | 503 | `database_busy` | start | a deadlock or lock failure in the start transaction; nothing was written; retry (`Retry-After: 1`) |
 | 503 | `agent_runs_unavailable` | start | no launcher in this coordinator |
 
-Errors use the gateway's Anthropic-shaped body (`{"type": "error", "error": {"type", "message"}}`, the code is the text before the first `:`). **Retry guidance:** `429 task_budget_exceeded` is permanent; `429 too_many_runs` and the capacity sentences (`too many running background tasks (limit 20)`, `too many subagents are running; try later`) clear when a run ends and carry no `Retry-After`, so back off yourself (the SDK defaults `retry_after` to 1 second) and retry with the SAME key; `429 concurrency_cap` (a permit pool) carries `Retry-After: 1`; `503 start_busy` and `database_busy` carry `Retry-After: 1`; `503 start_busy`, `503 database_busy` and `409 request_in_progress` are transient and safe to retry with the same key; `401 task_ended` and `409 task_not_running` are final.
+Errors use the gateway's Anthropic-shaped body (`{"type": "error", "error": {"type", "message"}}`, the code is the text before the first `:`). **Retry guidance:** `429 task_budget_exceeded` is permanent; `429 too_many_runs` clears when a run ends and carries no `Retry-After`, so back off yourself (the SDK defaults `retry_after` to 1 second); `429 capacity_reached` clears when a run ends and carries `Retry-After: 5`; `429 concurrency_cap` (a permit pool) clears quickly and carries `Retry-After: 1`; the SDK clamps any `Retry-After` to 60 seconds; `503 start_busy` and `database_busy` carry `Retry-After: 1`; `503 start_busy`, `503 database_busy` and `409 request_in_progress` are transient and safe to retry with the same key (a refused start burns no key, so retry with the SAME key); `401 task_ended` and `409 task_not_running` are final. **Each refused start keeps the quota tokens (`agent_run`, `task_create`) it consumed, so every retry costs quota: cap your retries** (the example makes 5 attempts).
 
 ### Idempotency
 
@@ -2852,7 +2852,7 @@ You have an agent engine with its own run lifecycle (a planner that spawns worke
 4. **Read every child result BEFORE completing the parent.** Completing cancels the running children and the token is then refused (`401 task_ended`).
 5. **Refresh the delegation with `TaskDelegation` and treat `TaskEnded` as final**: the task is over, its children are cancelled, stop without retrying.
 6. **Cancel your children when you abort** (`AgentRuns::cancel`); completing or failing the parent also cancels them, but your own abort path may keep running.
-7. **Honour `Retry-After` where it is sent and back off where it is not**: it comes only with `concurrency_cap`, `start_busy` and `database_busy`. `task_budget_exceeded` is permanent; `too_many_runs` and the capacity sentences (no `Retry-After`, the SDK defaults to 1 second) clear when a run ends; `start_busy`, `database_busy` and `request_in_progress` are transient; bound your retries.
+7. **Honour `Retry-After` where it is sent and back off where it is not**: it comes with `concurrency_cap`, `capacity_reached` (5), `start_busy` and `database_busy`, and the SDK clamps it to 60 seconds. `task_budget_exceeded` is permanent; `too_many_runs` (no `Retry-After`, the SDK defaults to 1 second) and `capacity_reached` clear when a run ends; `start_busy`, `database_busy` and `request_in_progress` are transient; bound your retries, because each refused start keeps the quota tokens it spent.
 8. **Use `wait`, not a hot poll**: `get(.., Some(MAX_RUN_WAIT))` holds the request up to 25 seconds; there are 32 waiter permits per gateway.
 9. Read results as untrusted model output; a result may be `pruned` (`result_source`), and a run's `status` may be `timed_out`, `cancelled` or `failed` with no text.
 
@@ -2866,10 +2866,11 @@ const START_ATTEMPTS: u32 = 5;
 /// The longest pause between two attempts, whatever `Retry-After` says.
 const MAX_PAUSE: Duration = Duration::from_secs(30);
 
-/// Starts the run, retrying a bounded number of times. Retryable: a 429 (`concurrency_cap` and `too_many_runs` clear only when a
-/// run ends), 503 `start_busy` / `database_busy` and 409 `request_in_progress` (the same idempotency key is still being
-/// started). A 429 `task_budget_exceeded` is permanent (the parent's nested-call budget is spent), so it is returned at once;
-/// the attempt bound keeps every other retry finite.
+/// Starts the run, retrying a bounded number of times. Retryable: a 429 (`concurrency_cap` of a permit pool clears within a
+/// second; `capacity_reached` and `too_many_runs` clear when a run ends), 503 `start_busy` / `database_busy` and 409
+/// `request_in_progress` (the same idempotency key is still being started). A 429 `task_budget_exceeded` is permanent (the
+/// parent's nested-call budget is spent), so it is returned at once. Every refused start still spends its quota tokens, so the
+/// attempt bound keeps both the retries and their cost finite.
 async fn start_with_retry(
     runs: &AgentRuns,
     delegation: &TaskDelegation,
@@ -2994,7 +2995,7 @@ through verbatim.
 | 408 `request_timeout` | the body was not fully received within 30 s |
 | 413 `request_too_large` | body over 4 MiB (a `Content-Length` over the cap is refused up front, on `/v1/messages` and `/mcp` alike; any other body-read error is 400); the token exchange (`/v1/service-token`) caps its body at 16 KiB instead |
 | 429 `rate_limit_error` | quota exhausted (honour `retry-after`), the turn's (or, in task mode, the task's: `task_budget_exceeded`) nested-call budget used up, or the gateway's concurrency cap (`concurrency_cap`, with `Retry-After: 1`: the pre-auth pool, the route pool of the request or your own per-`via` share of it is full; `/mcp` calls made at delegation depth 2 or more use a separate nested pool, so a busy entry pool does not block a nested hop; see "Concurrency pools" in `docs/INSTALL.md`); on the token exchange, `exchange_rate_limited` (honour `retry-after`, [section 5h](#5h-deploying-your-capability-with-its-own-chart)) |
-| 409 / 429 / 503 (background agent runs) | `task_deadline_too_close`, `idempotency_key_used`, `request_in_progress`, `too_many_runs`, `start_busy`, `database_busy`: see the table in [5q](#background-runs-task-token) |
+| 409 / 429 / 503 (background agent runs) | `task_deadline_too_close`, `idempotency_key_used`, `request_in_progress`, `too_many_runs`, `capacity_reached`, `start_busy`, `database_busy`: see the table in [5q](#background-runs-task-token) |
 | 409 `invalid_request_error` | `task_not_running`: the task you are completing or delegating for is cancelled, timed out or past its deadline (final, [section 5g](#5g-background-tasks)) |
 | 503 `api_error` | `token_review_unavailable`: the cluster could not verify your ServiceAccount token (token exchange only, [section 5h](#5h-deploying-your-capability-with-its-own-chart)); retry with backoff |
 | 500 / 502 `api_error` | internal failure / upstream or broker transport failure |

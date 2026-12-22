@@ -294,7 +294,7 @@ one), `approvals` false, `api_key` null) and `run_view::agent_counters` (`profil
 `result` and `result_source` are null until terminal; `result_source` is `"task"` (text blocks of `task.result_content`, framing header stripped as
 `report_text` does for the admin API) or `"pruned"` (`result_pruned_at` set: the text is gone). The implementer confirms that `task.result_pruned_at`
 (`store/src/task.rs` line 271) is the only pruned marker and that the admin API's `"preview"` fallback is NOT used here (the preview is not written for children, B4).
-Start answers with `fresh_view`-style output (`pending`, no result). `user` is the `{id, username}` reference used by `UserRefs`.
+Start answers with `fresh_view`-style output (`pending`, no result). `user` is `{"id": "<uuid>"}` only (amended in final review): the gateway run view never carries `username` or `integration`, because a capability learns a username only through `identity_claims.username` on a verified channel. The admin views keep the full `UserRefs` reference.
 
 ### 5.8 Manifest `uses.agents` object form
 
@@ -338,7 +338,7 @@ pub enum GatewayError {
     TaskEnded,
     /// Any other non-2xx: HTTP status, the gateway's code (the text before the first ':' of the error message, e.g. `not_declared`) and the full message.
     Refused { status: u16, code: String, message: String },
-    /// 429 with `Retry-After` (seconds, default 1) for `concurrency_cap`, `task_budget_exceeded`, `too_many_runs`.
+    /// 429 with `Retry-After` (seconds, default 1, clamped to 60) for `concurrency_cap`, `capacity_reached`, `task_budget_exceeded`, `too_many_runs`. (amended in final review)
     RateLimited { code: String, retry_after: std::time::Duration }, // amended in Task 14: `code` tells the permanent `task_budget_exceeded` from the transient 429s
     /// Network, TLS, timeout or a malformed body.
     Transport(String),
@@ -434,7 +434,7 @@ Body shape: Anthropic-style `{"type":"error","error":{"type":..,"message":"<code
 | 429 | `too_many_runs` | start | the parent already has `KUBECLAW_AGENT_MAX_PER_TASK` running children |
 | 429 | `task_budget_exceeded` | start | the parent's nested-call budget is used up |
 | 429 | `concurrency_cap` | all | route permit pool, or the waiter permits of `get` (`Retry-After: 1`; not audited) |
-| 429 | `too many running background tasks (limit 20)`, `too many subagents are running; try later` | start | per-user or global cap (the task row was refused; nothing written, token spent) |
+| 429 | `capacity_reached` | start | per-user or global cap; message `capacity_reached: too many running background tasks (limit 20)` or `capacity_reached: too many subagents are running; try later`; `Retry-After: 5`; audited with the code `capacity_reached`; the task row was refused, nothing written, quota tokens spent (amended in final review) |
 | 503 | `start_busy` | start | the start gate's permits are all held by other users' starts (`Retry-After: 1`) |
 | 503 | `agent_runs_unavailable` | start | no launcher |
 | 503 | `database_busy` (`Retry-After: 1`) | start | 40P01 deadlock or lock failure in the start transaction (B25) |
