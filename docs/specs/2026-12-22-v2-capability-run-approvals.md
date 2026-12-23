@@ -55,8 +55,9 @@ Everything downstream keys off the STORED flag
 What does not exist today
 - No cap on pending parked approvals per principal, per capability or per parent task, and no rate limit on prompts or notices. The only limiter near
   approvals is the failed `/approve` code limiter (`CodeLimiter`, A12).
-- No `Refusal::RepeatDeclined`. A repeat of a declined call is refused from `TurnApprovals::recorded(key)` with the TEXT of the first refusal and the audit
-  reason `repeat_declined` written by `note_refusal` in `approval_gate`; there is no enum variant, no `Resolution` and no state for it.
+- A repeat of a declined call is refused from `TurnApprovals::recorded(key)` with the TEXT of the first refusal and the audit reason `repeat_declined`
+  written by `note_refusal` in `approval_gate`. At the time of the survey it had no state; the build added `Resolution::RepeatDeclined` and
+  `Refusal::RepeatDeclined` (the variants a refused request row carries), though the in-turn repeat itself is still answered from memory.
 - No `refused` approval state. `approval_request.state` allows `pending, approved, denied, expired, cancelled` (inline CHECK of migration 0070,
   default name `approval_request_state_check`; no later migration touches it) and `resolution` allows the nine values of migration 0103's
   `approval_request_resolution_check`.

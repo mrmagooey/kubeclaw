@@ -1578,8 +1578,8 @@ exactly the principal whose turn raised it.
 - **Object.** `{id, status, resolution, tool, source, reasons, rewritten_by, arguments_sha256, turn_id, channel_instance, conversation_ref, created_at, expires_at, decided_at, rationale}`, and the subagent fields `{agent_run, parked, announced, decided_by, started_via, parent_task}` (`decided_by` is the delegate that decided it, as a user reference) (`source` and `reasons` are JSON values; `resolution`, `rewritten_by`, `decided_at` and `decided_by` are null while pending). Every key is always present. The owner's own view carries no `user`; the operator and delegated views add `user`, the owner as a user reference. `status` is the lifecycle key; the channel protocol's `Approval.state` is unchanged.
   `agent_run` is `null` for a call of the turn itself, else `{id, profile, mode}` of the subagent run the request was raised inside (`mode` is `foreground` or `background`; `null` again once the run row is erased). When that run is an API run or a direct tool call that was started with an API key, the object also carries `api_key`: `{id, name}` of that key (the name as it was at the start; never the key), so the person deciding sees which key asked; the member is absent otherwise. `parked` is `true` for a request that a background run parked (set when the run parks and never cleared: while the run is `waiting` on it the request is durable, survives a coordinator restart and is decided from the stored row, and after the run resumes it stays `true` on the decided or expired row), `false` for every foreground request. `announced` is `true` once the request's notice (carrying the code for `/deny`) was delivered in the run's conversation (`KUBECLAW_PARKED_APPROVAL_NOTICES`); it is always `false` for a foreground request, and the code is never part of any view. `decided_by` is the user reference of the delegate who decided the request when `resolution` is `delegate` (see [Delegated access](#delegated-access)), else `null`; it is `null` too once that user's erase cleared it, and the resolution then stays `delegate`.
   `started_via` is `capability:<name>` when a capability started the background run the request was raised in, else `null` (a turn's own call, a run the model started, or an erased run). `parent_task` is `{id, external_id}` of the capability's own task that the run belongs under (the task the capability started the run from), else `null`; it lets the person deciding see which capability job is waiting. Both appear on every approval view (owner, operator and delegated, lists, `GET` and the event streams) and are not part of the channel protocol's `Approval`.
-  `status` is `pending`, `approved`, `denied`, `expired` or `cancelled`; `resolution` is `channel`, `api`, `admin`, `delegate`,
-  `timeout`, `turn_cancelled`, `record_failed` or `coordinator_restart`. For a command-template (exec) tool `arguments` is the object `{args, command, stdin_sha256}` (see the registry tool manifest). `arguments` appear only on
+  `status` is `pending`, `approved`, `denied`, `expired`, `cancelled` or, on the operator routes only, `refused`; `resolution` is `channel`, `api`, `admin`, `delegate`,
+  `timeout`, `turn_cancelled`, `record_failed`, `coordinator_restart` or, with `refused`, `repeat_declined` or `approval_backlog`. A `refused` request is one a capability-started background run could not park on (a backlog over the `KUBECLAW_CAPABILITY_PARKED_PER_*` and `KUBECLAW_CAPABILITY_PARKS_PER_HOUR` limits, or a repeat of a call a sibling run's denial already settled): it is born terminal, never asked of anyone, writes no event, and is visible to operators only (below). The owner's and delegates' routes never list it and answer `404 not_found` for its id. For a command-template (exec) tool `arguments` is the object `{args, command, stdin_sha256}` (see the registry tool manifest). `arguments` appear only on
   the single-approval route and only while the approval is pending.
 - **`rationale`.** Always present: a string, or `null` when the model gave none (or the call has no model behind it). It is
   the assistant's own stated reason for the call (the optional `kubeclaw_rationale` property the coordinator adds to each
@@ -1766,7 +1766,7 @@ approve: an operator can only refuse.
 ### GET /admin/approvals
 
 Read on `admin:approvals`. A page of approvals newest first (`limit`, `cursor`); filters `user` (a username; an unknown
-one is `404 not_found` naming `user`) and `status` (`400 invalid_status` for an unknown value). `kubeclaw-admin approval list [--user U] [--status S]`. `status=expired` includes a pending approval past its `expires_at`; `status=pending` does not list it.
+one is `404 not_found` naming `user`) and `status` (`400 invalid_status` for an unknown value). `status=refused` is valid for operators only: it lists the `refused` requests of capability-started background runs, which no other listing shows. The owner's `GET /v1/approvals` and the delegated `GET /v1/delegated/approvals` answer `400 invalid_status` for it, and their by-id routes answer `404 not_found` for a refused request. An unfiltered operator list includes refused rows as well. `kubeclaw-admin approval list [--user U] [--status S]`. `status=expired` includes a pending approval past its `expires_at`; `status=pending` does not list it.
 
 ### GET /admin/approvals/:id
 
@@ -1776,7 +1776,7 @@ Read on `admin:approvals`. One approval view, or `404 not_found`. `kubeclaw-admi
 
 Admin on `admin:approvals`. Declines a pending approval. The model sees `An operator declined this tool call.` (failure
 code `approval_declined`) and a repeat of the same call in the turn is refused the same way; the audit row has reason
-`operator_denied` and `via` `admin:<principal uuid>`. `200` with the recorded view (never `202`), `409 not_pending` with `status`, `404 not_found`. `kubeclaw-admin approval deny <id>`.
+`operator_denied` and `via` `admin:<principal uuid>`. `200` with the recorded view (never `202`), `409 not_pending` with `status` (for a refused request `status` is `refused`: it was never pending, so an operator cannot deny it), `404 not_found`. `kubeclaw-admin approval deny <id>`.
 
 ## Agent runs API
 
@@ -1936,7 +1936,7 @@ started_at, ended_at, deadline_at, started_by, started_via, parent_task, api_key
 | `kind` | string | `agent_run`, or `tool_call` for a direct tool call (a run of the reserved profile `kubeclaw-tool-call`) |
 | `user` | user reference | the owning user |
 | `terminal` | boolean | `true` for every final status (the six terminal ones below), `false` for `pending`, `running` and `waiting` |
-| `approvals` | boolean | whether the run may park on approvals (decided at admission and never recomputed: `true` when the parent turn has a user present who could be asked; otherwise the run's tools exclude every approval-gated tool) |
+| `approvals` | boolean | whether the run may park on approvals (decided at admission and never recomputed: `true` when the parent turn has a user present who could be asked, or for a capability-started background run when the operator opted the capability and profile in with `approvals: true` in its `uses.agents` entry; otherwise the run's tools exclude every approval-gated tool) |
 | `approval_count` | integer | how many times the run has parked on an approval |
 | `is_error` | boolean or `null` | `null` until the run ends, then `true` for `timed_out`, `cancelled` and `failed` |
 | `deadline_at` | RFC 3339 or `null` | the deadline of an API run's task; `null` for any other run |
