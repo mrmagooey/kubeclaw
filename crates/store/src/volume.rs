@@ -324,6 +324,15 @@ pub async fn task_class_names(pool: &PgPool) -> anyhow::Result<Vec<String>> {
         .await?)
 }
 
+/// Whether `task` exists and is running: the check a per-call acquire of an existing task volume makes before it takes the row.
+pub async fn task_running(pool: &PgPool, task: Uuid) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar::<_, i32>("SELECT 1 FROM task WHERE id = $1 AND status = 'running'")
+        .bind(task)
+        .fetch_optional(pool)
+        .await?
+        .is_some())
+}
+
 /// Every deployment class's `claim`: the orphan sweep must never touch them (V11).
 pub async fn class_claims(pool: &PgPool) -> anyhow::Result<Vec<String>> {
     Ok(

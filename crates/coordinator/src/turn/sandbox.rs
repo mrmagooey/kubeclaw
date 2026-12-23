@@ -6,7 +6,7 @@
 //! with the call (`canonical`), and dispatch builds the synthetic Job row and the executor spec from the SAME entry (`job_row`,
 //! `executor_spec`), after checking that the stored sandbox still matches (`fingerprint`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 
 use kubeclaw_policy::PolicyEngine;
@@ -28,6 +28,10 @@ pub const MAX_AUTHORIZATION_CHECKS: usize = 64;
 pub const MAX_LISTED_COMMANDS: usize = 20;
 /// Refusal texts (model-visible).
 pub const NO_SUCH_SANDBOX: &str = "no such sandbox";
+/// A task-scoped sandbox or volume outside a background run (TW4): the whole model-visible text.
+pub const BACKGROUND_ONLY: &str = "available only in background runs";
+/// A task-scoped sandbox in a context without a conversation.
+pub const NEEDS_CONVERSATION: &str = "this sandbox needs a conversation";
 pub const SANDBOX_CHANGED: &str = "the sandbox changed; ask again";
 pub const GUARD_CHANGED_SANDBOX: &str = "a guard may not change the sandbox";
 pub const CALL_TOO_LARGE: &str = "this call is too large to show for approval (raise KUBECLAW_APPROVAL_MAX_ARGS_BYTES or send less stdin)";
@@ -658,6 +662,27 @@ fn description(entries: &BTreeMap<String, SandboxEntry>, scopes: &BTreeMap<Strin
     out
 }
 
+/// The call-time rule for a task-scoped sandbox (TW4): a background run with a scope task and a conversation. `None` = allowed.
+pub fn task_refusal(ctx: &TurnContext) -> Option<&'static str> {
+    if ctx.scope_task().is_none() {
+        Some(BACKGROUND_ONLY)
+    } else if ctx.conversation.0.is_nil() {
+        Some(NEEDS_CONVERSATION)
+    } else {
+        None
+    }
+}
+
+/// Whether the listing skips this stored sandbox for `ctx` before asking the policy anything: a task-scoped warm sandbox, or one declaring
+/// a task class, outside a background run. A warm switch that is off makes the sandbox per call (it keeps only its volumes' rule).
+fn hidden_from(ctx: &TurnContext, row: &kubeclaw_store::sandbox::SandboxManifest, warm: bool, task_classes: &HashSet<String>) -> bool {
+    if ctx.scope_task().is_some() {
+        return false;
+    }
+    super::volume::hides_task_classes(None, &row.volumes, task_classes)
+        || SandboxEntry::from_manifest(row).is_ok_and(|e| e.with_warm_switch(warm).task_scoped())
+}
+
 /// The listing of S18, after the `KUBECLAW_SANDBOX_EXEC` switch and the approval-reachable rule, in this order: per-sandbox authorization
 /// in name order, stopping once `MAX_OFFERED` are granted, then network readiness for the `none` ones. `None` when nothing remains.
 pub async fn offer(
@@ -687,6 +712,7 @@ async fn offer_inner(
     }
     let mut granted = Vec::new();
     let mut volume_asked = std::collections::HashMap::new();
+    let task_classes: HashSet<String> = kubeclaw_store::volume::task_class_names(pool).await?.into_iter().collect();
     for (checks, row) in kubeclaw_store::sandbox::list(pool).await?.into_iter().enumerate() {
         if granted.len() >= MAX_OFFERED {
             break;
@@ -695,8 +721,11 @@ async fn offer_inner(
             tracing::warn!("sandbox listing stopped after {MAX_AUTHORIZATION_CHECKS} checks");
             break;
         }
+        if hidden_from(ctx, &row, offer.warm, &task_classes) {
+            continue;
+        }
         if authorize_sandbox(policy, ctx, &row.name, None).await?
-            && super::volume::listed(policy, ctx, &row.volumes, offer.volumes, &mut volume_asked).await?
+            && super::volume::listed(policy, ctx, &row.volumes, offer.volumes, &mut volume_asked, &task_classes).await?
         {
             granted.push(row);
         }

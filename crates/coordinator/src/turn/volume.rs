@@ -5,7 +5,7 @@
 //! No database lock is held while a call runs: every step is one short statement or transaction (`kubeclaw_store::volume`), and the
 //! lease the call holds is renewed by one heartbeat task per row for the call's whole duration, the spawned release included.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -54,6 +54,7 @@ pub fn sentences(decls: &[VolumeDecl], scopes: &BTreeMap<String, String>) -> Str
                 " Files in {} persist for this conversation.",
                 d.path
             )),
+            Some("task") => out.push_str(&format!(" Files in {} persist for this task.", d.path)),
             Some("deployment") => out.push_str(&format!(" {} is read-only shared data.", d.path)),
             _ => {}
         }
@@ -79,19 +80,30 @@ pub async fn scopes_of<'a>(
 
 // ---------- authorization (V5) ----------
 
-/// The listing's rule for one tool or sandbox: no volumes, or volumes usable here and `invoke volume:<class>` for every declared class.
-/// `asked` caches the decisions of this listing, so a class shared by several tools is asked (and audited) once.
+/// Whether a declaration of a task class is out of place: there is no scope task (a live turn), so nothing task-scoped is offered.
+pub fn hides_task_classes(
+    scope_task: Option<Uuid>,
+    decls: &[VolumeDecl],
+    task_classes: &HashSet<String>,
+) -> bool {
+    scope_task.is_none() && decls.iter().any(|d| task_classes.contains(&d.class))
+}
+
+/// The listing's rule for one tool or sandbox: no volumes, or volumes usable here and `invoke volume:<class>` for every declared class,
+/// and no task class outside a background run. `asked` caches the decisions of this listing, so a class shared by several tools is asked
+/// (and audited) once. `task_classes` is every task-scoped class, read once per listing.
 pub async fn listed(
     policy: &dyn PolicyEngine,
     ctx: &TurnContext,
     decls: &[VolumeDecl],
     usable: bool,
     asked: &mut HashMap<String, bool>,
+    task_classes: &HashSet<String>,
 ) -> anyhow::Result<bool> {
     if decls.is_empty() {
         return Ok(true);
     }
-    if !usable {
+    if !usable || hides_task_classes(ctx.scope_task(), decls, task_classes) {
         return Ok(false);
     }
     let mut all = true;
@@ -141,6 +153,13 @@ pub async fn check_call(
     }
     if !available(deps) {
         return Ok(Some(Refusal::unavailable(NOT_ENABLED)));
+    }
+    let task_classes: HashSet<String> = store::task_class_names(&deps.pool)
+        .await?
+        .into_iter()
+        .collect();
+    if hides_task_classes(ctx.scope_task(), decls, &task_classes) {
+        return Ok(Some(Refusal::unavailable(super::sandbox::BACKGROUND_ONLY)));
     }
     let mut denied = Vec::new();
     for class in store::declared_classes(decls) {
@@ -378,6 +397,44 @@ fn busy_refusal(class: &str) -> Refusal {
     Refusal::unavailable(format!("the volume '{class}' is busy; try again"))
 }
 
+/// The `(conversation, task)` key of the row a class has in this context: a principal class has neither, a conversation class the
+/// conversation, a task class both (a task class is only reached with a scope task: `scope_refusal`).
+fn row_key(ctx: &TurnContext, scope: &str) -> (Option<Uuid>, Option<Uuid>) {
+    match scope {
+        "conversation" => (Some(ctx.conversation.0), None),
+        "task" => (Some(ctx.conversation.0), ctx.scope_task()),
+        _ => (None, None),
+    }
+}
+
+/// The per-call rules of a class's scope: a conversation class needs a conversation; a task class needs a background run with a scope
+/// task that is still running (`available only in background runs`, then the conversation, then `the task has ended`).
+async fn scope_refusal(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    class: &VolumeClass,
+) -> Result<(), Refusal> {
+    let needs_conversation =
+        || Refusal::unavailable(format!("the volume '{}' needs a conversation", class.name));
+    match class.scope.as_str() {
+        "conversation" if ctx.conversation.0.is_nil() => Err(needs_conversation()),
+        "task" => {
+            let Some(task) = ctx.scope_task() else {
+                return Err(Refusal::unavailable(super::sandbox::BACKGROUND_ONLY));
+            };
+            if ctx.conversation.0.is_nil() {
+                return Err(needs_conversation());
+            }
+            match store::task_running(&deps.pool, task).await {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(Refusal::unavailable("the task has ended")),
+                Err(e) => Err(db_refusal(e, &class.name)),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
 fn being_deleted(class: &str) -> Refusal {
     Refusal::unavailable(format!("the volume '{class}' is being deleted"))
 }
@@ -409,7 +466,7 @@ async fn acquire(
         .into_iter()
         .map(|c| (c.name.clone(), c))
         .collect();
-    let (principal, conversation) = (ctx.principal.0, ctx.conversation.0);
+    let principal = ctx.principal.0;
     for d in decls {
         let Some(class) = classes.get(&d.class) else {
             return Err(Refusal::unavailable(format!(
@@ -417,12 +474,7 @@ async fn acquire(
                 d.class
             )));
         };
-        if class.scope == "conversation" && conversation.is_nil() {
-            return Err(Refusal::unavailable(format!(
-                "the volume '{}' needs a conversation",
-                d.class
-            )));
-        }
+        scope_refusal(deps, ctx, class).await?;
     }
 
     // One deadline for every wait of this call.
@@ -439,8 +491,8 @@ async fn acquire(
             if class.scope == "deployment" {
                 continue;
             }
-            let key = (class.scope == "conversation").then_some(conversation);
-            let existing = store::get_instance_for(&deps.pool, &d.class, principal, key, None)
+            let (key, task) = row_key(ctx, &class.scope);
+            let existing = store::get_instance_for(&deps.pool, &d.class, principal, key, task)
                 .await
                 .map_err(|e| db_refusal(e, &d.class))?;
             order.push((i, existing));
@@ -511,8 +563,8 @@ async fn take(
     first: Option<VolumeRow>,
     deadline: Instant,
 ) -> Result<Taken, Refusal> {
-    let (principal, conversation) = (ctx.principal.0, ctx.conversation.0);
-    let key = (class.scope == "conversation").then_some(conversation);
+    let principal = ctx.principal.0;
+    let key = row_key(ctx, &class.scope);
     let (me, lease) = (held.me, held.lease);
     let mut first = Some(first);
     let mut attempts = 0u32;
@@ -525,7 +577,7 @@ async fn take(
     loop {
         let looked_up = match first.take() {
             Some(row) => row,
-            None => store::get_instance_for(&deps.pool, &class.name, principal, key, None)
+            None => store::get_instance_for(&deps.pool, &class.name, principal, key.0, key.1)
                 .await
                 .map_err(|e| db_refusal(e, &class.name))?,
         };
@@ -598,7 +650,7 @@ async fn create(
     held: &mut Held,
     class: &VolumeClass,
     principal: Uuid,
-    key: Option<Uuid>,
+    key: (Option<Uuid>, Option<Uuid>),
     me: Uuid,
     lease: Duration,
 ) -> Result<Option<VolumeRow>, Refusal> {
@@ -609,8 +661,8 @@ async fn create(
         id,
         &class.name,
         principal,
-        key,
-        None,
+        key.0,
+        key.1,
         caps,
         me,
         lease,
@@ -718,3 +770,41 @@ pub use super::volume_metrics::{
     record_created, record_delete_failure, record_deleted, render, set_active,
     set_orphan_sweep_held,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decl(class: &str, path: &str) -> VolumeDecl {
+        VolumeDecl {
+            class: class.into(),
+            path: path.into(),
+            read_only: None,
+        }
+    }
+
+    #[test]
+    fn listed_hides_task_classes_without_a_scope_task() {
+        let tasks: HashSet<String> = ["wk".to_string()].into();
+        let (with, without) = (vec![decl("wk", "/data")], vec![decl("other", "/data")]);
+        assert!(hides_task_classes(None, &with, &tasks));
+        assert!(
+            !hides_task_classes(Some(Uuid::new_v4()), &with, &tasks),
+            "a background run sees it"
+        );
+        assert!(
+            !hides_task_classes(None, &without, &tasks),
+            "other classes are untouched"
+        );
+        assert!(!hides_task_classes(None, &[], &tasks));
+    }
+
+    #[test]
+    fn the_task_sentence_says_for_this_task() {
+        let scopes: BTreeMap<String, String> = [("wk".to_string(), "task".to_string())].into();
+        assert_eq!(
+            sentences(&[decl("wk", "/data")], &scopes),
+            " Files in /data persist for this task."
+        );
+    }
+}

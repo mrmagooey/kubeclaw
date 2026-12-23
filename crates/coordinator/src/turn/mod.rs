@@ -2483,6 +2483,9 @@ async fn dispatch_sandbox(
     let Some(entry) = sandbox::named(&arguments).and_then(|n| snapshot.entries.get(n)) else {
         return refused("unknown", "refused", failure::FailureCode::InvalidCall, sandbox::NO_SUCH_SANDBOX);
     };
+    if let Some(text) = entry.task_scoped().then(|| sandbox::task_refusal(ctx)).flatten() {
+        return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, text);
+    }
     match kubeclaw_store::sandbox::get(&deps.pool, &entry.name).await {
         // Deleted: the name is no longer a registered one, so it counts under `unknown`; changed: the name is still registered, so it is the label.
         Ok(None) => return refused("unknown", "refused", failure::FailureCode::ToolUnavailable, sandbox::NO_SUCH_SANDBOX),
