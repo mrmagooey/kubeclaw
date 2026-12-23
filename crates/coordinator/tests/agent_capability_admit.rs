@@ -189,9 +189,11 @@ async fn a_turn_that_was_never_registered_returns_turn_ended_after_the_audit_row
     assert_nothing_spent(&w).await;
 }
 
-/// Number of audit rows for tools other than the two delegation resources: the per-tool rows a tool listing writes.
+/// Number of audit rows a tool listing writes: one per capability (`capability:<name>`) and one per other tool, never the two
+/// delegation resources. (A capability is audited at capability level, so a world with a seeded capability gets a `capability:echo` row
+/// even with no tools.)
 async fn listing_rows(pool: &PgPool) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource LIKE 'tool:%' AND resource <> 'tool:kubeclaw/run_agent'")
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE (resource LIKE 'tool:%' OR resource LIKE 'capability:%') AND resource <> 'tool:kubeclaw/run_agent'")
         .fetch_one(pool)
         .await
         .unwrap()
