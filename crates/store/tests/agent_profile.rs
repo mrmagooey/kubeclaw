@@ -77,7 +77,8 @@ async fn check_constraints_refuse_out_of_range_iterations() {
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
     let bad: Vec<(&str, Box<dyn Fn(&mut AgentProfile)>)> = vec![
         ("iterations 0", Box::new(|p| p.max_iterations = 0)),
-        ("iterations 26", Box::new(|p| p.max_iterations = 26)),
+        // The column allows 1..=100; the operator ceiling (not the column) bounds 26..=100.
+        ("iterations 101", Box::new(|p| p.max_iterations = 101)),
         ("timeout 9", Box::new(|p| p.timeout_seconds = 9)),
         ("timeout 601", Box::new(|p| p.timeout_seconds = 601)),
         ("deadline 29", Box::new(|p| p.default_deadline_seconds = 29)),
@@ -107,7 +108,7 @@ async fn check_constraints_refuse_out_of_range_iterations() {
     }
     // The boundaries themselves are accepted.
     let mut p = profile(&"a".repeat(61));
-    p.max_iterations = 25;
+    p.max_iterations = 100;
     p.timeout_seconds = 10;
     p.default_deadline_seconds = 86400;
     p.max_output_tokens = Some(1);
