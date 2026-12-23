@@ -533,7 +533,7 @@ async fn wait_blocked(pool: &PgPool, fragment: &str) {
 }
 
 async fn advisory_locks(w: &World) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'")
+    sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())")
         .fetch_one(&w.pool)
         .await
         .unwrap()
@@ -1590,16 +1590,30 @@ async fn list_tasks_admin_parent_filter_and_external_ids() {
 // them in scan order, so it may hold a child while it waits for the parent: a lock cycle. Both writers lock parents first.
 
 async fn deadlock_count(pool: &PgPool) -> i64 {
-    // The counter is flushed by the victim's backend when it goes idle; give it a moment.
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-    sqlx::query_scalar("SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()")
+    // The counter is flushed by the victim's backend when it goes idle: poll until two reads 600 ms apart agree (20 s cap).
+    let read = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()",
+        )
         .fetch_one(pool)
         .await
         .unwrap()
+    };
+    let mut last = read().await;
+    for _ in 0..33 {
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let now = read().await;
+        if now == last {
+            return now;
+        }
+        last = now;
+    }
+    last
 }
 
 /// A running parent with one running child where the parent's row version sits AFTER the child's in the heap, so a scan of the
-/// conversation's running tasks reaches the child first.
+/// conversation's running tasks reaches the child first. In a fresh database that order is deterministic: the non-HOT update (an
+/// indexed key column changes) writes the parent's new tuple and index entry after the child's, and the scan follows them.
 async fn parent_after_child(w: &World) -> (TaskRow, TaskRow) {
     let (parent, kids) = parent_with_children(w, 1).await;
     sqlx::query(

@@ -9,7 +9,7 @@ BEGIN
   PERFORM id FROM task
    WHERE conversation_id = OLD.id AND status = 'running'
    ORDER BY (parent_task_id IS NOT NULL), id
-   FOR UPDATE;
+   FOR NO KEY UPDATE;
   WITH upd AS (
     UPDATE task SET status = 'cancelled', ended_at = now(),
                     cancelled_by = 'system:conversation_deleted',
