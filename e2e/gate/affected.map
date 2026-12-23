@@ -125,22 +125,22 @@ crates/coordinator/src/db_metrics.rs runtime_visibility
 crates/coordinator/src/outbox_metrics.rs runtime_visibility
 crates/coordinator/src/turn/metrics.rs runtime_visibility
 crates/broker/src/metrics.rs runtime_visibility install_render
-crates/coordinator/src/turn/sandbox.rs sandbox_exec warm_sandboxes managed_volumes
+crates/coordinator/src/turn/sandbox.rs sandbox_exec warm_sandboxes managed_volumes task_workspaces
 crates/coordinator/src/admin/mod.rs sandbox_exec warm_sandboxes managed_volumes
-crates/coordinator/src/admin/sandbox_routes.rs sandbox_exec warm_sandboxes managed_volumes
+crates/coordinator/src/admin/sandbox_routes.rs sandbox_exec warm_sandboxes managed_volumes task_workspaces
 crates/store/src/sandbox.rs sandbox_exec warm_sandboxes managed_volumes
 deploy/components/warm-sandboxes/* warm_sandboxes install_render
-crates/coordinator/src/turn/warm.rs warm_sandboxes
-crates/coordinator/src/task/warm_sweep.rs warm_sandboxes
-crates/store/src/warm_sandbox.rs warm_sandboxes
+crates/coordinator/src/turn/warm.rs warm_sandboxes task_workspaces
+crates/coordinator/src/task/warm_sweep.rs warm_sandboxes task_workspaces
+crates/store/src/warm_sandbox.rs warm_sandboxes task_workspaces
 deploy/components/managed-volumes/* managed_volumes install_render
 deploy/components/postgres-backup/* postgres_backup install_render sweep_hold
 deploy/reference/postgres-restore-job.yaml postgres_backup install_render
 deploy/base/postgres.yaml postgres_backup install_render
-crates/store/src/volume.rs managed_volumes
-crates/coordinator/src/admin/volume_routes.rs managed_volumes
-crates/coordinator/src/turn/volume*.rs managed_volumes
-crates/coordinator/src/task/volume_sweep.rs managed_volumes
+crates/store/src/volume.rs managed_volumes task_workspaces
+crates/coordinator/src/admin/volume_routes.rs managed_volumes task_workspaces
+crates/coordinator/src/turn/volume*.rs managed_volumes task_workspaces
+crates/coordinator/src/task/volume_sweep.rs managed_volumes task_workspaces
 e2e/manifests/kustomization.yaml warm_sandboxes sandbox_exec managed_volumes
 crates/coordinator/src/config.rs warm_sandboxes managed_volumes
 crates/coordinator/src/metrics.rs warm_sandboxes managed_volumes
@@ -234,7 +234,7 @@ crates/store/migrations/0096_agent_run_api.sql @full
 crates/coordinator/src/admin/agent_run_api.rs agent_run_api
 crates/coordinator/src/turn/agent/api.rs agent_run_api
 crates/coordinator/src/turn/agent/mod.rs agent_run_api
-crates/coordinator/src/task/agent.rs agent_run_api
+crates/coordinator/src/task/agent.rs agent_run_api task_workspaces
 crates/coordinator/src/task/delivery.rs agent_run_api
 crates/store/src/agent_run.rs agent_run_api
 crates/store/src/task.rs agent_run_api
@@ -441,3 +441,5 @@ crates/coordinator/src/usage.rs capability_background_runs
 crates/store/src/usage.rs capability_background_runs
 crates/store/src/conversation.rs capability_background_runs
 reference/fake-llm/* capability_background_runs
+crates/coordinator/src/turn/warm_*.rs warm_sandboxes managed_volumes task_workspaces
+crates/coordinator/src/jobs/* task_workspaces
