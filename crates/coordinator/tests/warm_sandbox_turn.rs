@@ -362,6 +362,7 @@ async fn seed(w: &W, sb: &Sb, conv: Uuid, state: &str, approved: Option<&str>) -
             tool: entry.job_row("/", 60),
             lifetime: Duration::from_secs(3600),
             work: WorkSource::EmptyDir,
+            mounts: Vec::new(),
         },
         WarmPhase::Running,
         chrono::Utc::now(),
@@ -1192,6 +1193,7 @@ async fn orphan_pods_are_deleted_only_past_the_age_floor_and_pods_with_rows_neve
         tool: entry.job_row("/", 60),
         lifetime: Duration::from_secs(60),
         work: WorkSource::EmptyDir,
+        mounts: Vec::new(),
     };
     let now = chrono::Utc::now();
     w.jobs.insert_warm_pod(
@@ -1448,6 +1450,7 @@ async fn a_preapproved_call_whose_row_was_replaced_before_dispatch_fails_closed(
                     tool: entry.job_row("/", 60),
                     lifetime: Duration::from_secs(3600),
                     work: WorkSource::EmptyDir,
+                    mounts: Vec::new(),
                 },
                 WarmPhase::Running,
                 chrono::Utc::now(),
@@ -1538,6 +1541,7 @@ async fn an_approved_call_that_dispatches_after_replacement_seeds_only_the_row_i
                     tool: entry.job_row("/", 60),
                     lifetime: Duration::from_secs(3600),
                     work: WorkSource::EmptyDir,
+                    mounts: Vec::new(),
                 },
                 WarmPhase::Running,
                 chrono::Utc::now(),

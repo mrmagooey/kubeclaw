@@ -524,6 +524,7 @@ async fn start(
         tool: entry.job_row("/", entry.limits.timeout_seconds),
         lifetime,
         work: WorkSource::EmptyDir,
+        mounts: Vec::new(),
     };
     let fail = |text: &'static str| start_failed(deps, entry, &row, text);
     if let Err(e) = deps.jobs.warm_start(&pod).await {

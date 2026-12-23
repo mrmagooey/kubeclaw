@@ -350,7 +350,7 @@ fn build_job_json(
     // A mount at `/work` replaces the emptyDir (and its mount) with that volume, named `work` (below); `HOME=/work` stays.
     if let Some(sb) = &tool.sandbox {
         if !work_mounted {
-            volumes.push(work_volume_json(work, sb.work_mib.min(scratch_max_mib)));
+            volumes.push(work_volume_json(work, sb.work_mib.min(scratch_max_mib))?);
             volume_mounts.push(serde_json::json!({ "name": SANDBOX_WORK_VOLUME_NAME, "mountPath": SANDBOX_WORK_PATH }));
         }
     }
@@ -523,12 +523,14 @@ fn apply_foreground_lifecycle(job_json: &mut serde_json::Value) {
 }
 
 /// S8/W14: the `work` volume of a sandbox pod.
-fn work_volume_json(work: &crate::jobs::WorkSource, size_mib: u32) -> serde_json::Value {
+fn work_volume_json(work: &crate::jobs::WorkSource, size_mib: u32) -> anyhow::Result<serde_json::Value> {
     match work {
-        crate::jobs::WorkSource::EmptyDir => serde_json::json!({
+        crate::jobs::WorkSource::EmptyDir => Ok(serde_json::json!({
             "name": SANDBOX_WORK_VOLUME_NAME,
             "emptyDir": { "sizeLimit": format!("{size_mib}Mi") }
-        }),
+        })),
+        // A PVC-backed `/work` is a mount in `inv.mounts` (it replaces this volume), so this arm means the mount is missing.
+        crate::jobs::WorkSource::Pvc => anyhow::bail!("a PVC-backed /work needs a mount at {SANDBOX_WORK_PATH}"),
     }
 }
 
@@ -591,13 +593,18 @@ pub fn build_warm_pod(
 ) -> anyhow::Result<Pod> {
     anyhow::ensure!(spec.tool.sandbox.is_some(), "a warm pod is built from a sandbox row");
     anyhow::ensure!(spec.lifetime >= Duration::from_secs(1), "a warm pod's lifetime must be at least 1 second");
+    let work_mounted = spec.mounts.iter().any(|m| m.path == SANDBOX_WORK_PATH);
+    anyhow::ensure!(
+        work_mounted == (spec.work == crate::jobs::WorkSource::Pvc),
+        "a warm pod's /work comes from a mount exactly when its work source is a PVC"
+    );
     let inv = ToolInvocation {
         tool: spec.tool.name.clone(),
         arguments: serde_json::json!({}),
         turn_id: "warm".into(),
         workspace: "/workspace".into(),
         exec_spec: None,
-        mounts: Vec::new(),
+        mounts: spec.mounts.clone(),
         job_id: None,
     };
     let mut job = build_job_json(

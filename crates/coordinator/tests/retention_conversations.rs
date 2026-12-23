@@ -479,6 +479,7 @@ async fn warm_row(pool: &PgPool, jobs: &FakeJobRunner, principal: Uuid, conv: Uu
             tool: entry.job_row("/", 60),
             lifetime: Duration::from_secs(3600),
             work: WorkSource::EmptyDir,
+            mounts: Vec::new(),
         },
         WarmPhase::Running,
         chrono::Utc::now(),
