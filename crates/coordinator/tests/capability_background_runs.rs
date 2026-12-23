@@ -3568,6 +3568,43 @@ async fn start_without_a_start_agent_grant_writes_no_deny_row() {
     );
 }
 
+#[tokio::test]
+async fn execution_and_resume_of_a_capability_run_audit_no_start_agent_row() {
+    // alice has no `kubeclaw/start_agent` grant. Neither the start (above) nor the execution, nor a resume, may ask for it: a capability's
+    // run never nests, so its tool listing carries no agent offer and writes no row for one.
+    let start_agent_rows =
+        "SELECT count(*) FROM authz_audit WHERE resource = 'tool:kubeclaw/start_agent'";
+    let w = world_opts(Opts {
+        events: vec![call_plain("t1"), reply("held")],
+        poll: Some(Duration::from_millis(25)),
+        hold_from: 2,
+        ..Opts::default()
+    })
+    .await;
+    let id = started(start(&w, request(&w, "scan")).await).run.row.id;
+    assert_eq!(count(&w.pool, start_agent_rows).await, 0, "after the start");
+    start_runs(&w).await;
+    w.gate.wait_entered(2).await;
+    assert_eq!(
+        count(&w.pool, start_agent_rows).await,
+        0,
+        "after the execution began"
+    );
+    let b = peer(
+        &w,
+        vec![reply("REPORT")],
+        FakeCapability::new(vec![], HashMap::new()),
+    );
+    kill(&w).await;
+    b.recover_and_finish().await;
+    assert_eq!(run_status(&w.pool, id).await, "completed");
+    assert_eq!(
+        count(&w.pool, start_agent_rows).await,
+        0,
+        "after the resume"
+    );
+}
+
 // ------------------------------------------------------------------------------------------------ Task 13: started_by metric label
 
 /// A world whose alice may start background runs of a profile only this test uses, so the process-global
