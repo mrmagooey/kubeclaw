@@ -1201,10 +1201,14 @@ pub struct ChildRun {
     pub parent_external_id: String,
     /// True once retention nulled the child task's stored result.
     pub result_pruned: bool,
+    /// The approval a `waiting` run is parked on: the id only, never the call. `None` unless the run is `waiting` (a self-refused park
+    /// leaves the run `pending`, so a refused request's id is never shown).
+    pub pending_approval_id: Option<Uuid>,
 }
 
 const CHILD_RUN_SELECT: &str = "c.deadline_at AS child_deadline_at, p.id AS parent_id, p.external_id AS parent_external_id, \
-     c.result_pruned_at IS NOT NULL AS result_pruned";
+     c.result_pruned_at IS NOT NULL AS result_pruned, \
+     CASE WHEN r.status = 'waiting' THEN r.parked_call->>'approval_id' END AS pending_approval_id";
 
 fn child_run_from(row: &sqlx::postgres::PgRow) -> anyhow::Result<ChildRun> {
     Ok(ChildRun {
@@ -1212,6 +1216,7 @@ fn child_run_from(row: &sqlx::postgres::PgRow) -> anyhow::Result<ChildRun> {
         parent_id: row.try_get("parent_id")?,
         parent_external_id: row.try_get("parent_external_id")?,
         result_pruned: row.try_get("result_pruned")?,
+        pending_approval_id: row.try_get::<Option<String>, _>("pending_approval_id")?.and_then(|s| Uuid::parse_str(&s).ok()),
     })
 }
 

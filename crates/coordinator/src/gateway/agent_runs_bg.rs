@@ -68,6 +68,11 @@ pub(crate) fn view_json(child: &ChildRun) -> Map<String, Value> {
         json!({"id": child.parent_id, "external_id": child.parent_external_id}),
     );
     m.insert("started_via".to_string(), json!(child.run.row.started_via));
+    // The id only, null unless `waiting`: the engine never sees the parked call.
+    m.insert(
+        "pending_approval_id".to_string(),
+        json!(child.pending_approval_id),
+    );
     m
 }
 
@@ -371,8 +376,20 @@ fn finish(answer: Result<Response, Reason>) -> Response {
     resp
 }
 
-/// The wait: reads `id` once a second until it is terminal or `wait` seconds have passed (a deadline-bounded loop; nothing is held
-/// between reads). `None` when the run disappeared meanwhile.
+/// One poll of the transition-wait: `(return_now, armed_next)`. A `waiting` run returns only when the wait is `armed`, i.e. it has
+/// seen the run outside `waiting` (or started on a run that was not `waiting`); a wait that started on `waiting` therefore blocks until
+/// the run leaves `waiting` and parks again, so a caller looping on the wait never spins.
+fn wait_decision(armed: bool, waiting: bool) -> (bool, bool) {
+    if waiting {
+        (armed, armed)
+    } else {
+        (false, true)
+    }
+}
+
+/// The wait: reads `id` once a second until it is terminal, until it moves INTO `waiting` (see [`wait_decision`]) or `wait` seconds
+/// have passed (a deadline-bounded loop; nothing is held between reads). A park decided within one poll interval is missed; the next
+/// `GET` shows the truth. `None` when the run disappeared meanwhile.
 async fn wait_for(
     state: &GatewayState,
     c: &Caller,
@@ -381,6 +398,7 @@ async fn wait_for(
 ) -> Result<Option<ChildRun>, Reason> {
     let id = child.run.row.id;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
+    let mut armed = child.run.row.status != RunStatus::Waiting.as_str();
     while !run_view::is_terminal(&child.run.row) {
         let now = tokio::time::Instant::now();
         if now >= deadline {
@@ -391,6 +409,12 @@ async fn wait_for(
             Some(next) => child = next,
             None => return Ok(None),
         }
+        let waiting = child.run.row.status == RunStatus::Waiting.as_str();
+        let (return_now, armed_next) = wait_decision(armed, waiting);
+        if return_now {
+            break;
+        }
+        armed = armed_next;
     }
     Ok(Some(child))
 }
@@ -650,6 +674,41 @@ mod tests {
         }
         assert!(pairs("?wait=1&wait=2").is_none(), "a repeated key");
         assert!(pairs("?other=1").is_none(), "an unknown key");
+    }
+
+    #[test]
+    fn wait_decision_table() {
+        assert_eq!(wait_decision(true, true), (true, true));
+        assert_eq!(wait_decision(false, true), (false, false));
+        assert_eq!(wait_decision(true, false), (false, true));
+        assert_eq!(wait_decision(false, false), (false, true));
+    }
+
+    /// The index of the poll at which a wait started on `seq[0]` returns, if it does (`seq[1..]` are the polled statuses).
+    fn returns_at(seq: &[&str]) -> Option<usize> {
+        let mut armed = seq[0] != "waiting";
+        for (i, status) in seq.iter().enumerate().skip(1) {
+            let (now, next) = wait_decision(armed, *status == "waiting");
+            if now {
+                return Some(i);
+            }
+            armed = next;
+        }
+        None
+    }
+
+    #[test]
+    fn wait_sequence_over_statuses() {
+        assert_eq!(returns_at(&["running", "running", "waiting"]), Some(2));
+        assert_eq!(returns_at(&["running", "waiting"]), Some(1));
+        assert_eq!(
+            returns_at(&["waiting", "waiting", "waiting", "running", "waiting"]),
+            Some(4)
+        );
+        assert_eq!(returns_at(&["waiting", "waiting", "waiting"]), None);
+        assert_eq!(returns_at(&["pending", "running", "waiting"]), Some(2));
+        // Within one poll window a decided-and-parked-again run is not seen leaving `waiting`: documented miss.
+        assert_eq!(returns_at(&["waiting", "waiting", "waiting"]), None);
     }
 
     #[test]

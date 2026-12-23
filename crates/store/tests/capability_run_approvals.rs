@@ -1421,3 +1421,84 @@ async fn a_request_whose_run_was_erased_has_none() {
     assert_eq!(r.parent_task_id, None);
     assert_eq!(r.parent_task_external_id, None);
 }
+
+async fn pending_id_of(w: &World, parent: Uuid, run: Uuid) -> Option<Uuid> {
+    agent_run::child_run_owned(&w.pool, run, parent, w.user)
+        .await
+        .unwrap()
+        .unwrap()
+        .pending_approval_id
+}
+
+#[tokio::test]
+async fn child_run_pending_approval_id_only_when_waiting_and_never_the_call() {
+    let w = world().await;
+    let p = parent(&w).await;
+    let (run, _, owner) = child(&w, p, StartedBy::Capability).await;
+    assert_eq!(
+        pending_id_of(&w, p, run).await,
+        None,
+        "running, nothing parked"
+    );
+    let a = Uuid::new_v4();
+    let got = park(&w.pool, w.user, run, owner, a, Parkit::default())
+        .await
+        .unwrap();
+    assert_eq!(got, Park::Parked);
+    assert_eq!(pending_id_of(&w, p, run).await, Some(a));
+    let listed = agent_run::list_child_runs(&w.pool, p, w.user, None, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(listed[0].pending_approval_id, Some(a));
+    // A stale parked_call on a run that left `waiting` shows nothing.
+    sqlx::query("UPDATE agent_run SET status = 'running' WHERE id = $1")
+        .bind(run)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(pending_id_of(&w, p, run).await, None);
+    // A malformed id is None, not an error.
+    sqlx::query("UPDATE agent_run SET status = 'waiting', parked_call = jsonb_set(parked_call, '{approval_id}', '\"not-a-uuid\"') WHERE id = $1")
+        .bind(run)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(pending_id_of(&w, p, run).await, None);
+}
+
+#[tokio::test]
+async fn a_self_refused_park_shows_no_pending_approval_id() {
+    let w = world().await;
+    let p = parent(&w).await;
+    let (run, _, owner) = child(&w, p, StartedBy::Capability).await;
+    let (sib, _, _) = child(&w, p, StartedBy::Capability).await;
+    pend(&w, sib).await;
+    let a = Uuid::new_v4();
+    let limits = CapabilityParkLimits {
+        per_task: 1,
+        per_user: 99,
+        per_hour: 99,
+    };
+    let got = park(
+        &w.pool,
+        w.user,
+        run,
+        owner,
+        a,
+        Parkit {
+            limits,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(got, Park::Refused(ParkRefusal::ApprovalBacklog));
+    // The run is `pending` with the refused id stored, and the view hides it.
+    assert_eq!(run_status(&w, run).await, "pending");
+    let stored = agent_run::parked_call_of(&w.pool, run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored["approval_id"], json!(a.to_string()));
+    assert_eq!(pending_id_of(&w, p, run).await, None);
+}

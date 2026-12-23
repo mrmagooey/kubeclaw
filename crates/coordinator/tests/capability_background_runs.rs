@@ -4184,3 +4184,137 @@ async fn api_and_model_runs_keep_their_labels() {
         (1, 0, 0)
     );
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// `pending_approval_id` and the transition-wait (spec approvals 5.10)
+
+/// Puts the run in `status`; `waiting` also stores a parked call naming `approval` (a fake id: the view reads only the run row).
+async fn set_parked(w: &W, id: Uuid, status: &str, approval: Option<Uuid>) {
+    let parked = approval.map(|a| json!({"approval_id": a.to_string()}));
+    sqlx::query("UPDATE agent_run SET status = $2, parked_call = $3 WHERE id = $1")
+        .bind(id)
+        .bind(status)
+        .bind(parked)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn start_answer_carries_pending_approval_id_null() {
+    let (w, h) = http_world().await;
+    let (status, _, v) = call_post(&h, &h.token(&w), &bg_body().to_string()).await;
+    assert_eq!(status, 202, "{v}");
+    assert!(
+        v.get("pending_approval_id").is_some_and(|x| x.is_null()),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn get_and_list_show_the_id_while_waiting_and_null_after() {
+    let (w, h) = http_world().await;
+    let id = child(&w, "scan").await;
+    let a = Uuid::new_v4();
+    set_parked(&w, id, "waiting", Some(a)).await;
+    let (_, _, v) = get_run(&w, &h, &run_path(id)).await;
+    assert_eq!(v["status"], "waiting", "{v}");
+    assert_eq!(v["pending_approval_id"], json!(a), "{v}");
+    assert!(
+        v.get("parked_call").is_none() && !v.to_string().contains("arguments"),
+        "{v}"
+    );
+    let (_, _, list) = get_run(&w, &h, "/v1/agent-runs").await;
+    assert_eq!(list["items"][0]["pending_approval_id"], json!(a), "{list}");
+    set_parked(&w, id, "running", Some(a)).await;
+    let (_, _, v) = get_run(&w, &h, &run_path(id)).await;
+    assert!(v["pending_approval_id"].is_null(), "{v}");
+    let (_, _, list) = get_run(&w, &h, "/v1/agent-runs").await;
+    assert!(list["items"][0]["pending_approval_id"].is_null(), "{list}");
+}
+
+#[tokio::test]
+async fn wait_started_on_running_returns_when_the_run_parks() {
+    let (w, h) = http_world().await;
+    let id = child(&w, "scan").await;
+    set_parked(&w, id, "running", None).await;
+    let a = Uuid::new_v4();
+    let open = spawn_get(&h, h.token(&w), format!("{}?wait=15", run_path(id)));
+    wait_waiters(&h, 1).await;
+    set_parked(&w, id, "waiting", Some(a)).await;
+    let ((status, _, v), took) = open.await.unwrap();
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["status"], "waiting", "{v}");
+    assert_eq!(v["pending_approval_id"], json!(a), "{v}");
+    assert!(
+        took < Duration::from_secs(8),
+        "returned on the park: {took:?}"
+    );
+}
+
+#[tokio::test]
+async fn wait_started_on_waiting_blocks_until_it_changes_or_times_out() {
+    let (w, h) = http_world().await;
+    let id = child(&w, "scan").await;
+    set_parked(&w, id, "waiting", Some(Uuid::new_v4())).await;
+    let started = std::time::Instant::now();
+    let (status, _, v) = get_run(&w, &h, &format!("{}?wait=2", run_path(id))).await;
+    let took = started.elapsed();
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["status"], "waiting", "{v}");
+    assert!(
+        took >= Duration::from_millis(1900),
+        "never earlier: {took:?}"
+    );
+}
+
+#[tokio::test]
+async fn wait_started_on_waiting_returns_when_it_parks_again() {
+    let (w, h) = http_world().await;
+    let id = child(&w, "scan").await;
+    set_parked(&w, id, "waiting", Some(Uuid::new_v4())).await;
+    let second = Uuid::new_v4();
+    let open = spawn_get(&h, h.token(&w), format!("{}?wait=20", run_path(id)));
+    wait_waiters(&h, 1).await;
+    set_parked(&w, id, "running", None).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    set_parked(&w, id, "waiting", Some(second)).await;
+    let ((status, _, v), _) = open.await.unwrap();
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["pending_approval_id"], json!(second), "{v}");
+}
+
+#[tokio::test]
+async fn a_park_decided_inside_one_poll_is_missed_by_the_wait_and_get_shows_the_truth() {
+    let (w, h) = http_world().await;
+    let id = child(&w, "scan").await;
+    let first = Uuid::new_v4();
+    set_parked(&w, id, "waiting", Some(first)).await;
+    let open = spawn_get(&h, h.token(&w), format!("{}?wait=3", run_path(id)));
+    wait_waiters(&h, 1).await;
+    // waiting -> running -> waiting between two polls: the wait sees `waiting` both times and does not return early.
+    set_parked(&w, id, "running", None).await;
+    let second = Uuid::new_v4();
+    set_parked(&w, id, "waiting", Some(second)).await;
+    let ((status, _, v), took) = open.await.unwrap();
+    assert_eq!(status, 200, "{v}");
+    assert!(took >= Duration::from_millis(2900), "the miss: {took:?}");
+    assert_eq!(
+        v["pending_approval_id"],
+        json!(second),
+        "the view is the truth: {v}"
+    );
+}
+
+#[tokio::test]
+async fn the_waiter_permit_is_released_on_the_early_return() {
+    let (w, h) = http_world().await;
+    let id = child(&w, "scan").await;
+    set_parked(&w, id, "running", None).await;
+    let open = spawn_get(&h, h.token(&w), format!("{}?wait=15", run_path(id)));
+    wait_waiters(&h, 1).await;
+    set_parked(&w, id, "waiting", Some(Uuid::new_v4())).await;
+    let ((status, _, _), _) = open.await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(h.state.agent_run_waiters_open(), 0);
+}

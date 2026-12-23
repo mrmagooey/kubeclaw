@@ -368,6 +368,7 @@ impl TurnAgentLauncher {
                         parent_id: parent.id.0,
                         parent_external_id: parent.external_id.clone(),
                         result_pruned: false,
+                        pending_approval_id: None,
                     }
                 }
             },
