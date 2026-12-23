@@ -7,6 +7,7 @@ pub mod agent;
 pub mod approval;
 pub mod approval_row;
 pub mod approval_wait;
+pub(crate) mod capability_park;
 #[doc(hidden)]
 pub mod approval_decide;
 pub mod attachment_tools;
@@ -1128,6 +1129,9 @@ async fn approval_gate(
         let Some(cell) = parked else {
             return refuse(Refusal::CannotWait).await; // fail closed: a park without a cell
         };
+        if let Some(refusal) = capability_precheck(deps, run, name, key).await {
+            return refuse(refusal).await;
+        }
         let asked: Vec<(&str, Option<&str>)> = asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
         let request = kubeclaw_store::approval_request::NewParkedApproval {
             id: uuid::Uuid::new_v4(),
@@ -1174,6 +1178,13 @@ async fn approval_gate(
         trace: None,
     };
     prompt_and_wait(deps, &PromptSubject::of(ctx), input).await
+}
+
+/// Spec 5.3: for a capability-started run, the live sibling-denial and prompt-limit check before the call is stored for the park.
+/// `None` when the park may go ahead (or the run is not a capability run); a store error is `CannotWait`.
+async fn capability_precheck(deps: &TurnDeps, run: Option<RunGate<'_>>, name: &str, key: &approval::ApprovalKey) -> Option<approval::Refusal> {
+    let cap = run.and_then(|g| g.capability)?;
+    capability_park::precheck(&deps.pool, &cap, name, key).await.err()
 }
 
 /// Who a prompt is for: the turn's owner and the conversation the prompt is delivered to. Built from a turn's context
@@ -1705,6 +1716,8 @@ pub(crate) struct RunGate<'a> {
     refusal: approval::Refusal,
     /// P16: set only by the resume step of an approved parked call.
     pre_approval: Option<&'a PreApproval>,
+    /// Spec 5.3: set only for a run whose stored `started_by` is `capability` (never from the manifest); the park is pre-checked.
+    capability: Option<capability_park::CapabilityGate>,
 }
 
 /// The `call_index` of a main-loop call in the activity stream: 1-based across the turn's batches; `None` inside a subagent run.
@@ -6672,6 +6685,7 @@ mod claims_site_tests {
             mode: "foreground",
             refusal: approval::Refusal::NoUser,
             pre_approval: None,
+            capability: None,
         };
         let approvals = approval::TurnApprovals::default();
         let gate = approval_gate(&d, &ctx, "gated", approval::canonical_args(&serde_json::json!({})), "tu1", &approvals, None, &[], true, &source, false, None, None, None, Some(run), None).await;
@@ -6708,6 +6722,7 @@ mod claims_site_tests {
             mode: "foreground",
             refusal: approval::Refusal::NoUser,
             pre_approval: None,
+            capability: None,
         };
         let approvals = approval::TurnApprovals::default();
         let gate = approval_gate(&d, &ctx, "gated", approval::canonical_args(&serde_json::json!({})), "tu1", &approvals, None, &[], true, &gated_source(), false, None, None, None, Some(run), None).await;
@@ -6738,6 +6753,7 @@ mod claims_site_tests {
             mode: "background",
             refusal: approval::Refusal::NoUser,
             pre_approval: None,
+            capability: None,
         };
         let first = approval_gate(&d, &ctx, "gated", approval::canonical_args(&serde_json::json!({"n": 1})), "tu1", &approvals, None, &[], true, &source, false, None, None, None, Some(run()), Some(&cell)).await;
         assert!(matches!(first, GateOutcome::Parked), "the first call parks");
@@ -6750,6 +6766,168 @@ mod claims_site_tests {
         assert!(d.turn_control.approvals().pending_all().is_empty(), "nothing registered");
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM approval_request").fetch_one(&pool).await.unwrap();
         assert_eq!(rows, 0, "the gate writes no row: the park transaction does");
+    }
+
+    /// A conversation, a capability parent task, a child agent task under it and a running run of `by` on it, for `user`.
+    async fn seed_run_under_parent(pool: &sqlx::PgPool, user: uuid::Uuid, by: kubeclaw_store::agent_run::StartedBy) -> uuid::Uuid {
+        use kubeclaw_store::agent_run::{self, NewRun, RunStatus, StartedBy};
+        let conv: uuid::Uuid = sqlx::query_scalar("INSERT INTO conversation (id, channel_instance_id, conversation_ref) VALUES (gen_random_uuid(), 'chan', 'conv') RETURNING id")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let insert_task = |source: &'static str, parent: Option<uuid::Uuid>| {
+            let id = uuid::Uuid::new_v4();
+            let q = sqlx::query(
+                "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, conversation_ref, conversation_id, origin_turn_id, description, deadline_at, parent_task_id) \
+                 VALUES ($1, $2, $7, $3, $3, $4, 'chan', 'conv', $5, 't1', 'd', now() + interval '1 hour', $6)",
+            )
+            .bind(id)
+            .bind(source)
+            .bind(if source == "agent" { format!("agent:{id}") } else { format!("ext-{id}") })
+            .bind(user)
+            .bind(conv)
+            .bind(parent)
+            .bind(if source == "agent" { "general" } else { "echo" });
+            (id, q)
+        };
+        let (parent, q) = insert_task("capability", None);
+        q.execute(pool).await.unwrap();
+        let (child, q) = insert_task("agent", Some(parent));
+        q.execute(pool).await.unwrap();
+        let new = NewRun {
+            chain_depth: 0,
+            started_by: by,
+            started_via: (by == StartedBy::Capability).then(|| "capability:echo".to_string()),
+            approval_reachable: true,
+            run_depth: 0,
+            parent_run_id: None,
+            api_key: None,
+            attachments: vec![],
+            id: None,
+            profile: "general".into(),
+            mode: "background".into(),
+            principal: user,
+            conversation_id: conv,
+            channel_instance_id: "chan".into(),
+            conversation_ref: "conv".into(),
+            parent_turn_id: "turn-1".into(),
+            parent_tool_use_id: "tu-1".into(),
+            task_id: Some(child),
+            status: RunStatus::Running,
+            profile_snapshot: serde_json::json!({"name": "general"}),
+            effective_tools: serde_json::json!(["gated"]),
+            model: None,
+            task_text: "t".into(),
+        };
+        agent_run::insert(pool, &new, uuid::Uuid::new_v4(), std::time::Duration::from_secs(60), None).await.unwrap()
+    }
+
+    fn capability_run(profile: &str, run: uuid::Uuid, principal: uuid::Uuid, per_task: i64) -> RunGate<'_> {
+        RunGate {
+            disposition: Disposition::Park,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            profile,
+            mode: "background",
+            refusal: approval::Refusal::NoUser,
+            pre_approval: None,
+            capability: Some(capability_park::CapabilityGate {
+                run,
+                principal,
+                limits: kubeclaw_store::approval_request::CapabilityParkLimits { per_task, per_user: 1000, per_hour: 1000 },
+            }),
+        }
+    }
+
+    async fn audit_reasons(pool: &sqlx::PgPool) -> Vec<String> {
+        sqlx::query_scalar("SELECT reason FROM authz_audit WHERE resource = 'approval:gated' ORDER BY id").fetch_all(pool).await.unwrap()
+    }
+
+    /// Spec 5.3: a capability run's pre-check fails closed (a run with no parent reads as `Backlog`): the model sees the backlog text, the
+    /// refusal is audited and counted, and the park cell is never reached.
+    #[tokio::test]
+    async fn the_gate_pre_check_fails_closed_for_a_run_with_no_parent() {
+        let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+        let (_off, on) = seed_users(&pool).await;
+        let ring = KeyRing::generate("k1");
+        let d = deps(&pool, &ring);
+        let ctx = ctx_for(on);
+        let cell: std::sync::Mutex<Option<ParkedCall>> = std::sync::Mutex::new(None);
+        let approvals = approval::TurnApprovals::default();
+        let run = capability_run("precheck_closed_unit", uuid::Uuid::new_v4(), on, 1);
+        let gate = approval_gate(&d, &ctx, "gated", approval::canonical_args(&serde_json::json!({})), "tu1", &approvals, None, &[], true, &gated_source(), false, None, None, None, Some(run), Some(&cell)).await;
+        match gate {
+            GateOutcome::Refused(code, result) => {
+                assert_eq!(code, failure::FailureCode::ApprovalDeclined);
+                assert_eq!(result["content"][0]["text"], approval::Refusal::ApprovalBacklog.text());
+            }
+            _ => panic!("an unknown run must be refused"),
+        }
+        assert_eq!(audit_reasons(&pool).await, vec!["approval_backlog".to_string()]);
+        assert_eq!(crate::turn::agent::run_metrics::approvals_total("precheck_closed_unit", "background", "refused"), 1);
+        assert!(cell.lock().unwrap().is_none(), "claim_park was never reached");
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM approval_request").fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 0, "no approval_request row");
+    }
+
+    /// An approved parked call is consumed above the pre-check: the same gate that would refuse the run proceeds.
+    #[tokio::test]
+    async fn an_approved_pre_approval_proceeds_before_the_pre_check() {
+        let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+        let (_off, on) = seed_users(&pool).await;
+        let ring = KeyRing::generate("k1");
+        let d = deps(&pool, &ring);
+        let ctx = ctx_for(on);
+        let source = gated_source();
+        let canon = approval::canonical_args(&serde_json::json!({}));
+        let pre = PreApproval {
+            tool: "gated".into(),
+            arguments_sha256: approval::arguments_sha256(&canon),
+            reasons: approval::approval_reasons(&source, false, &[]),
+            rewritten_by: None,
+        };
+        let mut run = capability_run("preapproved_unit", uuid::Uuid::new_v4(), on, 1);
+        run.pre_approval = Some(&pre);
+        let cell: std::sync::Mutex<Option<ParkedCall>> = std::sync::Mutex::new(None);
+        let gate = approval_gate(&d, &ctx, "gated", canon, "tu1", &approval::TurnApprovals::default(), None, &[], true, &source, false, None, None, None, Some(run), Some(&cell)).await;
+        assert!(matches!(gate, GateOutcome::Proceed), "the approved call is not re-checked");
+        assert!(audit_reasons(&pool).await.is_empty());
+    }
+
+    /// Review Focus 3: a backlog refusal is remembered for the rest of the execution under the call's key. The control proves a re-query
+    /// would now be clear (the second gate's limit is not reached); the identical call is still refused with the backlog text and the audit
+    /// reason `repeat_declined`, and the park cell stays empty.
+    #[tokio::test]
+    async fn a_backlog_refusal_is_remembered_for_the_execution() {
+        use kubeclaw_store::agent_run::StartedBy;
+        let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+        let (_off, on) = seed_users(&pool).await;
+        let ring = KeyRing::generate("k1");
+        let d = deps(&pool, &ring);
+        let ctx = ctx_for(on);
+        let run_id = seed_run_under_parent(&pool, on, StartedBy::Capability).await;
+        let source = gated_source();
+        async fn call(d: &TurnDeps, ctx: &TurnContext, source: &ToolSource, run_id: uuid::Uuid, approvals: &approval::TurnApprovals, per_task: i64, cell: &std::sync::Mutex<Option<ParkedCall>>) -> GateOutcome {
+            let run = capability_run("backlog_memory_unit", run_id, ctx.principal.0, per_task);
+            let canon = approval::canonical_args(&serde_json::json!({"n": 1}));
+            approval_gate(d, ctx, "gated", canon, "tu1", approvals, None, &[], true, source, false, None, None, None, Some(run), Some(cell)).await
+        }
+        let text = |g: GateOutcome| match g {
+            GateOutcome::Refused(_, r) => r["content"][0]["text"].as_str().unwrap().to_string(),
+            _ => panic!("expected a refusal"),
+        };
+        let approvals = approval::TurnApprovals::default();
+        let cell1: std::sync::Mutex<Option<ParkedCall>> = std::sync::Mutex::new(None);
+        // A per-task limit of zero is reached by the empty count: Backlog.
+        assert_eq!(text(call(&d, &ctx, &source, run_id, &approvals, 0, &cell1).await), approval::Refusal::ApprovalBacklog.text());
+        // Control (a fresh memory): the same call under the raised limit parks, so a re-query WOULD be clear.
+        let fresh = approval::TurnApprovals::default();
+        let control_cell: std::sync::Mutex<Option<ParkedCall>> = std::sync::Mutex::new(None);
+        assert!(matches!(call(&d, &ctx, &source, run_id, &fresh, 4, &control_cell).await, GateOutcome::Parked), "positive control");
+        // The identical call in the same execution is answered from memory, without a query.
+        let cell2: std::sync::Mutex<Option<ParkedCall>> = std::sync::Mutex::new(None);
+        assert_eq!(text(call(&d, &ctx, &source, run_id, &approvals, 4, &cell2).await), approval::Refusal::ApprovalBacklog.text());
+        assert!(cell2.lock().unwrap().is_none(), "no park, no query");
+        assert_eq!(audit_reasons(&pool).await, vec!["approval_backlog".to_string(), "repeat_declined".to_string()]);
     }
 
     #[tokio::test]

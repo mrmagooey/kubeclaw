@@ -342,6 +342,20 @@ async fn load_resume_approvals(deps: &TurnDeps, row: &RunRow) -> anyhow::Result<
     Ok((Some(ResumeParked { approval_id: id, tool_use_id, pre_approval, decision }), declined))
 }
 
+/// Whether the run was started by a capability, from the stored `agent_run.started_by` (never the manifest or the request): the gate
+/// pre-check and the sibling load apply to such runs only.
+fn started_by_capability(row: &RunRow) -> bool {
+    row.started_by == StartedBy::Capability.as_str()
+}
+
+/// C7 (i): the parked call and declined set of `load_resume_approvals`, plus (for a capability run only) the denials of its sibling
+/// runs under the same parent task. A load error ends the run, as for the run's own.
+async fn load_background_approvals(deps: &TurnDeps, row: &RunRow) -> anyhow::Result<(Option<ResumeParked>, Vec<kubeclaw_store::approval_request::DeclinedRequest>, Vec<kubeclaw_store::approval_request::DeclinedRequest>)> {
+    let (parked, declined) = load_resume_approvals(deps, row).await?;
+    let siblings = if started_by_capability(row) { kubeclaw_store::approval_request::sibling_denied_of_run(&deps.pool, row.id).await? } else { Vec::new() };
+    Ok((parked, declined, siblings))
+}
+
 /// HA R11 decision 11: the activity entry id of a run is a fresh random turn id no `turn` row holds, so the run row records it for the
 /// activity routes of the other replicas to find this one. Written in both modes and for background and capability-started runs; a stale
 /// execution or a lost lease leaves it unwritten.
@@ -451,7 +465,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
     };
     // P10, P16: the parked call this execution answers (if any) and the requests this run has had declined. Neither is ever guessed: a
     // store error ends the run, as an unreadable transcript does.
-    let (parked, declined) = match load_resume_approvals(deps, &row).await {
+    let (parked, declined, siblings) = match load_background_approvals(deps, &row).await {
         Ok(v) => v,
         Err(error) => {
             tracing::error!(?error, run = %row.id, "loading a background subagent run's parked call failed");
@@ -459,7 +473,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
             return end_failed(deps, row.id, owner, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
         }
     };
-    let mut bg = Background { execution: row.execution, base, compactions: row.compactions, summary, through, rows: stored_rows, approvals: row.approvals, approval_reachable: row.approval_reachable, parked, declined };
+    let mut bg = Background { execution: row.execution, base, compactions: row.compactions, summary, through, rows: stored_rows, approvals: row.approvals, approval_reachable: row.approval_reachable, parked, declined, siblings, started_by_capability: started_by_capability(&row) };
     let adm = AgentAdmission {
         owner,
         run_id: row.id,
@@ -1137,5 +1151,28 @@ mod tests {
             agent_started("0b0f", "research", "find the thing"),
             format!("task 0b0f started: subagent research: find the thing{}", super::super::JOIN_HINT)
         );
+    }
+    /// Review Focus 4: the gate's capability determination comes from the stored `started_by`, never from the manifest. The manifest is
+    /// not an input anywhere on this path: a row's `approval_reachable` (the stored flag) is what it was at start, and a model-started row
+    /// of the same user is never limited or checked.
+    #[test]
+    fn the_capability_gate_follows_the_stored_started_by_only() {
+        use crate::turn::capability_park::CapabilityGate;
+        let limits = kubeclaw_store::approval_request::CapabilityParkLimits::default();
+        let (run, principal) = (Uuid::new_v4(), Uuid::new_v4());
+        for reachable in [false, true] {
+            let mut model = row_with_depth(0);
+            model.approval_reachable = reachable;
+            assert_eq!(model.started_by, "model");
+            assert!(!started_by_capability(&model));
+            assert!(CapabilityGate::for_run(started_by_capability(&model), run, principal, limits).is_none(), "a model-started run is not checked");
+
+            let mut cap = row_with_depth(0);
+            cap.started_by = "capability".into();
+            cap.approval_reachable = reachable;
+            assert!(started_by_capability(&cap));
+            let gate = CapabilityGate::for_run(started_by_capability(&cap), run, principal, limits).expect("a capability run is checked");
+            assert_eq!((gate.run, gate.principal, gate.limits), (run, principal, limits));
+        }
     }
 }

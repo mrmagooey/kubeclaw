@@ -209,6 +209,9 @@ pub(crate) fn outcome_metric(state: ApprovalState) -> &'static str {
         ApprovalState::Approved => "approved",
         ApprovalState::Denied => "denied",
         ApprovalState::Expired => "expired",
+        // A `refused` row (a lost park race) is never waited on: it is stored already terminal and the resume path reads it through
+        // `Refusal::of_decided`. Counted by the park, as `refused`; the arm keeps a stray one from reading as `cancelled`.
+        ApprovalState::Refused => "refused",
         _ => "cancelled",
     }
 }
@@ -451,6 +454,7 @@ mod tests {
         assert_eq!(outcome_metric(S::Denied), "denied");
         assert_eq!(outcome_metric(S::Expired), "expired");
         assert_eq!(outcome_metric(S::Cancelled), "cancelled");
+        assert_eq!(outcome_metric(S::Refused), "refused");
     }
 
     #[test]
