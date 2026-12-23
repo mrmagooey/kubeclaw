@@ -1089,7 +1089,17 @@ async fn approval_gate(
         refuse_resolved(r)
     };
 
-    if let Some(text) = approvals.recorded(key) {
+    // P10, P16, C7: an approved parked call is let through only if everything the approval was bound to is unchanged: the tool, the digest of
+    // the arguments as they are NOW (after the current guards), the reasons it needs approval and the guard that rewrote it. Anything
+    // else falls through to the disposition (a new park, counted against the cap) as a call that was never approved.
+    let pre_approved = run.and_then(|g| g.pre_approval).is_some_and(|pre| {
+        let asked_now: Vec<(&str, Option<&str>)> = asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
+        let reasons_now = approval::approval_reasons(source, profile_requires_approval, &asked_now);
+        pre.matches(name, &approval::arguments_sha256(&canon), &reasons_now, rewritten_by)
+    });
+    // An approved call is not refused from the execution's memory either: its owner decided that exact call, so a denial recorded for the
+    // same key (a sibling run's, loaded at the start of this execution) does not apply to it (spec C7). Any other call is refused as before.
+    if let Some(text) = approvals.recorded(key).filter(|_| !pre_approved) {
         metric.set("refused");
         note_refusal("repeat_declined").await;
         return GateOutcome::Refused(failure::FailureCode::ApprovalDeclined, error_result(approval_refusal_text(source, text)));
@@ -1109,17 +1119,10 @@ async fn approval_gate(
     if canon.len() > deps.turn_control.approval_max_args_bytes() {
         return refuse(Refusal::ArgsTooLarge).await;
     }
-    // P10, P16: an approved parked call is let through only if everything the approval was bound to is unchanged: the tool, the digest of
-    // the arguments as they are NOW (after the current guards), the reasons it needs approval and the guard that rewrote it. Anything
-    // else falls through to the disposition (a new park, counted against the cap) as a call that was never approved.
-    if let Some(pre) = run.and_then(|g| g.pre_approval) {
-        let asked_now: Vec<(&str, Option<&str>)> = asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
-        let reasons_now = approval::approval_reasons(source, profile_requires_approval, &asked_now);
-        if pre.matches(name, &approval::arguments_sha256(&canon), &reasons_now, rewritten_by) {
-            metric.disarm(); // the decision was counted when it was made
-            tracing::info!(turn_id = %ctx.turn_id.0, tool = %name, reason = "approved", "parked tool approval consumed");
-            return GateOutcome::Proceed;
-        }
+    if pre_approved {
+        metric.disarm(); // the decision was counted when it was made
+        tracing::info!(turn_id = %ctx.turn_id.0, tool = %name, reason = "approved", "parked tool approval consumed");
+        return GateOutcome::Proceed;
     }
     if disposition == Disposition::Refuse {
         return refuse(refusal).await;
@@ -6894,6 +6897,38 @@ mod claims_site_tests {
         let gate = approval_gate(&d, &ctx, "gated", canon, "tu1", &approval::TurnApprovals::default(), None, &[], true, &source, false, None, None, None, Some(run), Some(&cell)).await;
         assert!(matches!(gate, GateOutcome::Proceed), "the approved call is not re-checked");
         assert!(audit_reasons(&pool).await.is_empty());
+    }
+
+    /// Spec C7: a sibling's denial, loaded into the execution's memory under the call's key, does not refuse the approved parked call
+    /// that resumes (its owner decided that exact call); the same memory still refuses a call that is not pre-approved.
+    #[tokio::test]
+    async fn an_approved_pre_approval_is_not_refused_by_a_recorded_sibling_denial() {
+        let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+        let (_off, on) = seed_users(&pool).await;
+        let ring = KeyRing::generate("k1");
+        let d = deps(&pool, &ring);
+        let ctx = ctx_for(on);
+        let source = gated_source();
+        let canon = approval::canonical_args(&serde_json::json!({}));
+        let pre = PreApproval {
+            tool: "gated".into(),
+            arguments_sha256: approval::arguments_sha256(&canon),
+            reasons: approval::approval_reasons(&source, false, &[]),
+            rewritten_by: None,
+        };
+        let approvals = approval::TurnApprovals::default();
+        approvals.record(&approval::ApprovalKey::live(true, "gated", &canon), approval::Refusal::RepeatDeclined);
+        let mut run = capability_run("preapproved_vs_memory_unit", uuid::Uuid::new_v4(), on, 1);
+        run.pre_approval = Some(&pre);
+        let cell: std::sync::Mutex<Option<ParkedCall>> = std::sync::Mutex::new(None);
+        let gate = approval_gate(&d, &ctx, "gated", canon.clone(), "tu1", &approvals, None, &[], true, &source, false, None, None, None, Some(run), Some(&cell)).await;
+        assert!(matches!(gate, GateOutcome::Proceed), "the approved call is not refused from the memory");
+        assert!(audit_reasons(&pool).await.is_empty());
+        // The control: the same call without the approval is refused from the memory.
+        let run = capability_run("preapproved_vs_memory_unit", uuid::Uuid::new_v4(), on, 1);
+        let gate = approval_gate(&d, &ctx, "gated", canon, "tu1", &approvals, None, &[], true, &source, false, None, None, None, Some(run), Some(&cell)).await;
+        assert!(matches!(gate, GateOutcome::Refused(..)), "an unapproved call still is");
+        assert_eq!(audit_reasons(&pool).await, vec!["repeat_declined".to_string()]);
     }
 
     /// Review Focus 3: a backlog refusal is remembered for the rest of the execution under the call's key. The control proves a re-query
