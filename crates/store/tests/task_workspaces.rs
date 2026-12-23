@@ -499,6 +499,72 @@ async fn put_class_round_trips_retain_seconds_and_keeps_scope_immutable() {
     );
 }
 
+/// A second conversation of the world's user and a running task of it, plus a running task of another user.
+async fn foreign_tasks(w: &World) -> (Uuid, Uuid) {
+    let other_conv = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO conversation (id, channel_instance_id, conversation_ref) VALUES ($1, 'c1', $1::text)",
+    )
+    .bind(other_conv)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let bob = insert_user(&w.pool, "bob", None, "active").await;
+    let mut ids = Vec::new();
+    for (principal, conv) in [(w.user, other_conv), (bob, w.conv)] {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
+                conversation_ref, conversation_id, origin_turn_id, description, status, deadline_at) \
+             VALUES ($1, 'agent', 'general', $2, $2, $3, 'c1', 'ref', $4, 't1', 'subagent', 'running', now() + interval '1 hour')",
+        )
+        .bind(id)
+        .bind(format!("agent:{id}"))
+        .bind(principal)
+        .bind(conv)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    (ids[0], ids[1])
+}
+
+#[tokio::test]
+async fn a_task_of_another_principal_or_conversation_is_refused_as_ended_and_creates_nothing() {
+    let w = world().await;
+    put(&w, &class("scratch", "task")).await;
+    let (other_conv_task, other_user_task) = foreign_tasks(&w).await;
+    for task in [other_conv_task, other_user_task] {
+        let r = start_in(&w, "box", Some(task), CAPS).await;
+        assert!(
+            matches!(r, Err(StartError::TaskEnded)),
+            "warm {task}: {r:?}"
+        );
+        let v = make_vol(&w, "scratch", Some(w.conv), Some(task), VOL_CAPS).await;
+        assert!(
+            matches!(v, Err(CreateError::TaskEnded)),
+            "volume {task}: {v:?}"
+        );
+    }
+    assert_eq!(count(&w, "warm_sandbox").await, 0);
+    assert_eq!(count(&w, "warm_sandbox_scope").await, 0);
+    assert_eq!(count(&w, "managed_volume").await, 0);
+}
+
+#[test]
+fn a_deadlock_or_serialization_failure_on_a_volume_create_is_the_retryable_busy_variant() {
+    for code in ["40P01", "40001"] {
+        let e = CreateError::from(sqlx::Error::Database(Box::new(Stub(code))));
+        assert!(matches!(e, CreateError::Busy), "{code}: {e:?}");
+    }
+    let other = CreateError::from(sqlx::Error::Database(Box::new(Stub("23503"))));
+    assert!(matches!(other, CreateError::Db(_)), "{other:?}");
+    assert_eq!(CreateError::Busy.to_string(), "the database was busy");
+    let bad = CreateError::BadScope.to_string();
+    assert!(bad.contains("task"), "{bad}");
+}
+
 #[tokio::test]
 async fn create_instance_for_a_task_scope_needs_a_running_task_and_a_conversation() {
     let w = world().await;

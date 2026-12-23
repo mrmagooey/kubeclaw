@@ -257,9 +257,9 @@ pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) -> crate::s
             result = result.worse(PassResult::Panicked);
         }
     }
-    // Warm sandbox sweep (W6): Kubernetes work too, so after the deliveries; every process runs it, at most every 30 s.
+    // Warm sandbox sweep (W6): Kubernetes work too, so after the deliveries; only the leader sweeps, at most every 30 s.
     warm_sweep::tick(deps).await;
-    // Managed volume sweep (V11): the same shape, at most every 60 s per process.
+    // Managed volume sweep (V11): the same shape (leader only), at most every 60 s.
     volume_sweep::tick(deps).await;
     result
 }

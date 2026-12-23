@@ -819,6 +819,7 @@ async fn create(
                 crate::task::background_text::TOOL_COULD_NOT_BE_RUN,
             ))
         }
+        Err(CreateError::Busy) => return Err(busy_refusal(&class.name)),
         Err(CreateError::Db(e)) => return Err(db_refusal(e, &class.name)),
     };
     // The row is busy and owned by this call from here: its lease needs the heartbeat while the PVC is created.

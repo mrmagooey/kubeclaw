@@ -488,6 +488,8 @@ pub enum CreateError {
     UnknownClass,
     /// The class is a deployment class, or its scope does not match the key given (a conversation id for a principal class and so on).
     BadScope,
+    /// A deadlock or serialization failure: retryable.
+    Busy,
     Db(anyhow::Error),
 }
 
@@ -501,8 +503,9 @@ impl std::fmt::Display for CreateError {
             CreateError::UnknownClass => write!(f, "no such volume class"),
             CreateError::BadScope => write!(
                 f,
-                "the class is not a managed (principal or conversation) class for this key"
+                "the class is not a managed (principal, conversation or task) class for this key"
             ),
+            CreateError::Busy => write!(f, "the database was busy"),
             CreateError::Db(e) => write!(f, "{e:#}"),
         }
     }
@@ -517,6 +520,8 @@ impl From<sqlx::Error> for CreateError {
         });
         if live_idx {
             CreateError::Exists
+        } else if crate::db::is_retryable_sqlx(&e) {
+            CreateError::Busy
         } else {
             CreateError::Db(e.into())
         }
@@ -562,12 +567,17 @@ pub async fn create_instance(
             return Err(CreateError::Gone);
         }
     }
-    if let Some(task) = task_id {
-        let running: Option<i32> =
-            sqlx::query_scalar("SELECT 1 FROM task WHERE id = $1 AND status = 'running' FOR SHARE")
-                .bind(task)
-                .fetch_optional(&mut *tx)
-                .await?;
+    // A task key without a conversation fits no class (`key_fits` below refuses it as `BadScope`), so only a full key is checked here.
+    if let (Some(task), Some(conv)) = (task_id, conversation_id) {
+        // The task must also belong to this principal and conversation: a foreign task id is refused exactly as an ended one.
+        let running: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM task WHERE id = $1 AND status = 'running' AND principal = $2 AND conversation_id = $3 FOR SHARE",
+        )
+        .bind(task)
+        .bind(principal)
+        .bind(conv)
+        .fetch_optional(&mut *tx)
+        .await?;
         if running.is_none() {
             return Err(CreateError::TaskEnded);
         }

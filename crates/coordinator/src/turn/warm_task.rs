@@ -99,23 +99,36 @@ impl Drop for WaitTimer {
     }
 }
 
+/// How often a failing poll is logged: the first failure, then at most one per this interval.
+const POLL_WARN_EVERY: Duration = Duration::from_secs(30);
+
 /// Polls the row with non-locking reads until it is no longer `starting`/`busy` (`false`: claim again) or `deadline` passes (`true`).
-/// A task pod polls with jitter; a dropped call stops polling at its next await.
+/// A task pod polls with jitter; a dropped call stops polling at its next await. A wait is counted (and timed) only when the first poll
+/// found the row still busy: a row that freed between the claim and the poll never waited.
 pub(super) async fn wait_busy(
-    deps: &TurnDeps,
+    pool: &sqlx::PgPool,
     id: Uuid,
     deadline: Instant,
     task_scoped: bool,
 ) -> bool {
-    let _timer = WaitTimer {
-        scope: if task_scoped { "task" } else { "conversation" },
-        started: Instant::now(),
-    };
+    let scope = if task_scoped { "task" } else { "conversation" };
+    let mut _timer = None;
+    let mut last_warn: Option<Instant> = None;
     loop {
-        match store::get(&deps.pool, id).await {
-            Ok(Some(r)) if r.state == "starting" || r.state == "busy" => {}
+        match store::get(pool, id).await {
+            Ok(Some(r)) if r.state == "starting" || r.state == "busy" => {
+                _timer.get_or_insert_with(|| WaitTimer {
+                    scope,
+                    started: Instant::now(),
+                });
+            }
             Ok(_) => return false,
-            Err(e) => tracing::warn!(warm = %id, error = ?e, "polling a busy warm sandbox failed"),
+            Err(e) => {
+                if last_warn.is_none_or(|t| t.elapsed() >= POLL_WARN_EVERY) {
+                    last_warn = Some(Instant::now());
+                    tracing::warn!(warm = %id, error = ?e, "polling a busy warm sandbox failed");
+                }
+            }
         }
         let now = Instant::now();
         if now >= deadline {
@@ -206,6 +219,69 @@ mod tests {
         SandboxEntry::from_manifest(&manifest)
             .unwrap()
             .with_warm_switch(true)
+    }
+
+    /// A starting row of a fresh world (the caller moves it on).
+    async fn starting_row(pool: &sqlx::PgPool) -> store::WarmRow {
+        use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
+        insert_channel(pool, "c1", "none").await;
+        let user = insert_user(pool, "alice", None, "active").await;
+        let conv = Uuid::new_v4();
+        sqlx::query("INSERT INTO conversation (id, channel_instance_id, conversation_ref) VALUES ($1, 'c1', $1::text)")
+            .bind(conv)
+            .execute(pool)
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        store::start_row(
+            pool,
+            &store::NewWarm {
+                id,
+                sandbox: "box",
+                principal: user,
+                conversation_id: conv,
+                task_id: None,
+                pod_name: "p",
+                fingerprint: "fp",
+                lifetime: s(3600),
+            },
+            store::Caps {
+                per_principal: 5,
+                task_per_principal: 5,
+                total: 5,
+            },
+            Uuid::new_v4(),
+            s(60),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_a_poll_that_found_the_row_busy_counts_as_a_wait() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let row = starting_row(&pool).await;
+        let before = sandbox::warm_waits("task");
+        // A busy (starting) row that stays busy past the deadline: one counted wait, and it times out.
+        let timed_out = wait_busy(
+            &pool,
+            row.id,
+            Instant::now() + Duration::from_millis(300),
+            true,
+        )
+        .await;
+        assert!(timed_out);
+        assert_eq!(sandbox::warm_waits("task"), before + 1);
+        // A row that is free at the first poll never waited: nothing is counted.
+        sqlx::query("UPDATE warm_sandbox SET state = 'ready' WHERE id = $1")
+            .bind(row.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let timed_out =
+            wait_busy(&pool, row.id, Instant::now() + Duration::from_secs(5), true).await;
+        assert!(!timed_out);
+        assert_eq!(sandbox::warm_waits("task"), before + 1);
     }
 
     #[test]

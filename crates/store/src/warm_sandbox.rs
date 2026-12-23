@@ -127,6 +127,35 @@ impl From<sqlx::Error> for StartError {
     }
 }
 
+/// A non-locking look at the caps `start_row` enforces: the cap a start of this scope would hit now, if any. Only a hint for callers that
+/// would otherwise do costly work (create volumes) before `start_row`; `start_row` stays the authoritative check, under the cap lock.
+pub async fn cap_precheck(
+    pool: &PgPool,
+    principal: Uuid,
+    task_scoped: bool,
+    caps: Caps,
+) -> Result<Option<CapKind>, sqlx::Error> {
+    let (mine, total): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE principal = $1 AND (task_id IS NOT NULL) = $2), count(*) FROM warm_sandbox",
+    )
+    .bind(principal)
+    .bind(task_scoped)
+    .fetch_one(pool)
+    .await?;
+    let cap = if task_scoped {
+        caps.task_per_principal
+    } else {
+        caps.per_principal
+    };
+    Ok(if mine >= i64::from(cap) {
+        Some(CapKind::PerPrincipal)
+    } else if total >= i64::from(caps.total) {
+        Some(CapKind::Total)
+    } else {
+        None
+    })
+}
+
 /// What `start_row` inserts.
 #[derive(Debug, Clone)]
 pub struct NewWarm<'a> {
@@ -199,10 +228,14 @@ pub async fn start_row_with_holds(
         // cascades, principal erase) changes `task.status` with an UPDATE, which takes the row lock and so conflicts with this SHARE
         // (the sweeps that use SKIP LOCKED skip the row until it is free). A running status seen here therefore cannot change until
         // this transaction ends. An ended or missing task creates no row.
-        let task_status: Option<String> =
-            sqlx::query_scalar("SELECT status FROM task WHERE id = $1 FOR SHARE")
-                .bind(task)
-                .fetch_optional(&mut *tx)
+        // The task must also belong to this principal and conversation: a foreign task id is refused exactly as an ended one.
+        let task_status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM task WHERE id = $1 AND principal = $2 AND conversation_id = $3 FOR SHARE",
+        )
+        .bind(task)
+        .bind(n.principal)
+        .bind(n.conversation_id)
+        .fetch_optional(&mut *tx)
                 .await?;
         if task_status.as_deref() != Some("running") {
             return Err(StartError::TaskEnded);

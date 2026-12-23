@@ -160,7 +160,9 @@ pub(super) async fn dispatch(
                 break (row, hb, false);
             }
             Claim::Busy(row) => {
-                if warm_task::wait_busy(deps, row.id, wait_deadline, entry.task_scoped()).await {
+                if warm_task::wait_busy(&deps.pool, row.id, wait_deadline, entry.task_scoped())
+                    .await
+                {
                     return refuse("busy", failure::FailureCode::ToolUnavailable, BUSY);
                 }
             }
@@ -395,7 +397,8 @@ fn start_refused_definitively(e: &anyhow::Error) -> bool {
     })
 }
 
-/// A start the API server definitively refused (a 4xx): the pod certainly does not exist, so the row goes at once.
+/// A start the API server definitively refused (a 4xx): the pod certainly does not exist, so the row goes at once. The delete releases
+/// the row's volume holds without `volumes_clear`: a definitive refusal means no pod ever mounted them, so there is nothing to wait for.
 async fn drop_row_without_pod(deps: &TurnDeps, row: &WarmRow) {
     match store::mark_stopping(&deps.pool, row.id, "failed").await {
         Ok(_) => match store::delete_row(&deps.pool, row.id).await {
@@ -451,6 +454,20 @@ async fn start(
     let id = Uuid::new_v4();
     let name = pod_name(id);
     let lifetime = warm_task::lifetime(warm, settings, task_id.is_some());
+    let caps = Caps {
+        per_principal: settings.per_principal,
+        task_per_principal: settings.task_per_principal,
+        total: settings.total,
+    };
+    // A user already at a cap creates no volume for a start that must be refused (`start_row` below stays the authoritative check).
+    if !entry.volumes.is_empty()
+        && matches!(
+            store::cap_precheck(&deps.pool, ctx.principal.0, task_id.is_some(), caps).await,
+            Ok(Some(_))
+        )
+    {
+        return refused("refused", failure::FailureCode::QuotaExceeded, TOO_MANY);
+    }
     // A task pod's volumes are taken under this call's lease first; the start below converts them into holds of the new row.
     let deadline = Instant::now() + deps.turn_control.warm_start_wait();
     let mut volumes = None;
@@ -470,11 +487,6 @@ async fn start(
         pod_name: &name,
         fingerprint,
         lifetime,
-    };
-    let caps = Caps {
-        per_principal: settings.per_principal,
-        task_per_principal: settings.task_per_principal,
-        total: settings.total,
     };
     let ids = volumes.as_ref().map(|v| v.held.ids()).unwrap_or_default();
     let holds = Holds {
