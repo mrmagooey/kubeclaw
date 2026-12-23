@@ -145,6 +145,11 @@ pub(crate) fn finish_preview(o: &RunOutcome) -> &str {
 /// recomputed here against the CURRENT maximum.
 pub(crate) fn inner_context(deps: &TurnDeps, parent: &TurnContext, adm: &AgentAdmission) -> TurnContext {
     let nest = super::nests(&adm.profile.tools, parent.started_via.is_none(), adm.run_depth, deps.turn_control.agent_run_limits().max_run_depth);
+    inner_context_with(parent, adm, nest)
+}
+
+/// `inner_context` with `nest` decided. A child inherits the parent's scope task (`None` under any other kind).
+fn inner_context_with(parent: &TurnContext, adm: &AgentAdmission, nest: bool) -> TurnContext {
     let run = adm.run_id;
     TurnContext {
         // A capability-started run's inner calls name their starter (hook payloads, G9).
@@ -157,7 +162,7 @@ pub(crate) fn inner_context(deps: &TurnDeps, parent: &TurnContext, adm: &AgentAd
         origin: parent.origin,
         native_identity: parent.native_identity.clone(),
         native_message_id: parent.native_message_id.clone(),
-        kind: TurnKind::AgentRun { run, user_present: super::user_present(parent), depth: adm.run_depth, nest },
+        kind: TurnKind::AgentRun { run, user_present: super::user_present(parent), depth: adm.run_depth, nest, scope_task: parent.scope_task() },
     }
 }
 
@@ -1419,6 +1424,43 @@ mod tests {
     }
     fn tool_row(id: i64, tool: &str) -> StoredMessage {
         row(id, StoreRole::Tool, json!([tool_result_block(tool, "r", false)]), None)
+    }
+
+    #[test]
+    fn inner_context_inherits_the_parents_scope_task_and_a_parent_without_one_gives_none() {
+        let adm = AgentAdmission {
+            owner: Uuid::new_v4(),
+            run_id: Uuid::new_v4(),
+            profile: crate::turn::agent::tool_call_profile("t"),
+            effective: Vec::new(),
+            task: String::new(),
+            tool_use_id: String::new(),
+            deadline: None,
+            guard: None,
+            attachments: Vec::new(),
+            run_depth: 1,
+        };
+        let mut parent = TurnContext {
+            started_via: None,
+            kind: TurnKind::Inbound,
+            native_identity: None,
+            native_message_id: None,
+            origin: Default::default(),
+            conversation: crate::ids::ConversationId(Uuid::new_v4()),
+            principal: kubeclaw_store::PrincipalId(Uuid::new_v4()),
+            channel_instance: "chan".into(),
+            conversation_ref: "conv".into(),
+            turn_id: crate::ids::TurnId("t".into()),
+        };
+        let scope = Uuid::new_v4();
+        parent.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: true, scope_task: Some(scope) };
+        assert_eq!(inner_context_with(&parent, &adm, false).scope_task(), Some(scope));
+        parent.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: true, scope_task: None };
+        assert_eq!(inner_context_with(&parent, &adm, false).scope_task(), None);
+        for kind in [TurnKind::Inbound, TurnKind::Scheduled, TurnKind::TaskResult] {
+            parent.kind = kind;
+            assert_eq!(inner_context_with(&parent, &adm, false).scope_task(), None, "{kind:?}");
+        }
     }
 
     #[test]

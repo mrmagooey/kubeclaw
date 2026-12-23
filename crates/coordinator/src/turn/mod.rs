@@ -98,7 +98,11 @@ pub enum TurnKind {
     /// `depth` is the run's OWN `agent_run.run_depth` (a top-level run is 0) and `nest` whether the run is offered `kubeclaw/run_agent`
     /// (docs/specs/2026-11-24-v2-nested-agent-runs.md N3): its profile names the tool, it is model-started and `depth` is below
     /// `KUBECLAW_AGENT_MAX_RUN_DEPTH`. `user_present` of a child is its parent's, so the root turn's user can still answer.
-    AgentRun { run: uuid::Uuid, user_present: bool, depth: i32, nest: bool },
+    ///
+    /// `scope_task` is the task the run's task-scoped resources (warm sandbox, volumes) belong to: a background run's parent task, else its
+    /// own task, resolved once when the run starts; `None` for a foreground run outside a task and when it could not be resolved (task
+    /// scoped resources are then refused). A foreground child inherits its parent's.
+    AgentRun { run: uuid::Uuid, user_present: bool, depth: i32, nest: bool, scope_task: Option<uuid::Uuid> },
 }
 
 impl TurnKind {
@@ -118,6 +122,14 @@ impl TurnContext {
     pub fn agent_run(&self) -> Option<uuid::Uuid> {
         match self.kind {
             TurnKind::AgentRun { run, .. } => Some(run),
+            _ => None,
+        }
+    }
+
+    /// The task this context's task-scoped resources belong to; `None` for every kind but an `AgentRun` that has one.
+    pub fn scope_task(&self) -> Option<uuid::Uuid> {
+        match self.kind {
+            TurnKind::AgentRun { scope_task, .. } => scope_task,
             _ => None,
         }
     }
@@ -6426,6 +6438,19 @@ mod claims_site_tests {
         }
     }
 
+    #[test]
+    fn every_other_turn_kind_has_no_scope_task() {
+        for kind in [TurnKind::Inbound, TurnKind::Scheduled, TurnKind::TaskResult] {
+            let mut c = ctx_for(uuid::Uuid::new_v4());
+            c.kind = kind;
+            assert_eq!(c.scope_task(), None, "{kind:?}");
+        }
+        let scope = uuid::Uuid::new_v4();
+        let mut run = ctx_for(uuid::Uuid::new_v4());
+        run.kind = TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: false, depth: 0, nest: false, scope_task: Some(scope) };
+        assert_eq!(run.scope_task(), Some(scope));
+    }
+
     fn ctx_for(principal: uuid::Uuid) -> TurnContext {
         TurnContext {
             started_via: None,
@@ -6522,7 +6547,7 @@ mod claims_site_tests {
         // An agent run: never, even under a user (its approvals route to the root gate).
         for user_present in [true, false] {
             let mut run = ctx_for(uuid::Uuid::new_v4());
-            run.kind = TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present, depth: 1, nest: false };
+            run.kind = TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present, depth: 1, nest: false, scope_task: None };
             assert!(approval_context_of(&run).is_none(), "agent run, user_present={user_present}");
         }
     }

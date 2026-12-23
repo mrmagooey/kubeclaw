@@ -2985,3 +2985,39 @@ async fn a_due_only_deferral_counts_once_per_due_window_and_never_touches_a_row_
         .unwrap();
     assert_eq!(task::defer_delivery_if_due(&w.pool, row.id).await.unwrap(), None);
 }
+
+/// A raw INSERT of a running `source = 'agent'` task, optionally the child of `parent`.
+async fn insert_agent_task(w: &World, parent: Option<TaskId>) -> TaskId {
+    let id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
+         conversation_ref, conversation_id, origin_turn_id, description, deadline_at, parent_task_id) \
+         VALUES ($1, 'agent', 'general', $2, $2, $3, 'chan-1', 'c1', $4, 'turn-1', 'run', now() + interval '1 hour', $5)",
+    )
+    .bind(id)
+    .bind(format!("agent:{id}"))
+    .bind(w.principal.0)
+    .bind(w.conv.0)
+    .bind(parent.map(|p| p.0))
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    TaskId(id)
+}
+
+#[tokio::test]
+async fn scope_task_of_is_the_parent_for_a_child_and_the_own_id_otherwise() {
+    let w = world().await;
+    let parent = created(&w, "scanner", "parent-1").await;
+    let child = insert_agent_task(&w, Some(parent.id)).await;
+    assert_eq!(task::scope_task_of(&w.pool, child).await.unwrap(), Some(parent.id.0));
+    assert_eq!(task::scope_task_of(&w.pool, parent.id).await.unwrap(), Some(parent.id.0));
+    let lone = insert_agent_task(&w, None).await;
+    assert_eq!(task::scope_task_of(&w.pool, lone).await.unwrap(), Some(lone.0));
+}
+
+#[tokio::test]
+async fn a_missing_task_has_no_scope_task() {
+    let w = world().await;
+    assert_eq!(task::scope_task_of(&w.pool, TaskId(uuid::Uuid::new_v4())).await.unwrap(), None);
+}
