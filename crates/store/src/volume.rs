@@ -706,6 +706,82 @@ pub async fn acquire(
     Ok(Acquire::Acquired(row))
 }
 
+/// Converts the per-call lease `owner` holds on a provisioned `busy` volume into a hold of the warm row `warm_id`: the lease, owner and
+/// heartbeat are gone, only `holder_warm_id` keeps the volume `busy`. False = the lease lapsed, the volume is unprovisioned, already
+/// held, or owned by someone else (nothing changes).
+pub(crate) async fn convert_to_hold(
+    tx: &mut PgConnection,
+    volume_id: Uuid,
+    warm_id: Uuid,
+    owner: Uuid,
+) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        "UPDATE managed_volume SET holder_warm_id = $2, owner_instance = NULL, lease_until = NULL \
+         WHERE id = $1 AND owner_instance = $3 AND lease_until > now() AND provisioned_at IS NOT NULL AND state = 'busy' \
+            AND holder_warm_id IS NULL",
+    )
+    .bind(volume_id)
+    .bind(warm_id)
+    .bind(owner)
+    .execute(&mut *tx)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// The volumes of a starting pod: lock them `FOR UPDATE` in ascending id (the caller already inserted the warm row), then convert each
+/// lease into a hold. The first volume that does not convert is the error; the caller rolls back.
+pub(crate) async fn hold_all(
+    tx: &mut PgConnection,
+    volumes: &[Uuid],
+    warm_id: Uuid,
+    owner: Uuid,
+) -> Result<(), crate::warm_sandbox::StartError> {
+    let mut ids = volumes.to_vec();
+    ids.sort();
+    ids.dedup();
+    for id in ids {
+        sqlx::query("SELECT 1 FROM managed_volume WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let converted = convert_to_hold(tx, id, warm_id, owner)
+            .await
+            .map_err(|e| match e.downcast::<sqlx::Error>() {
+                Ok(db) => crate::warm_sandbox::StartError::from(db),
+                Err(other) => crate::warm_sandbox::StartError::Db(other),
+            })?;
+        if !converted {
+            return Err(crate::warm_sandbox::StartError::VolumeBusy(id));
+        }
+    }
+    Ok(())
+}
+
+/// Releases every hold of the warm row `warm_id`; call it in the transaction that deleted the row, AFTER the warm `DELETE`. A `busy`
+/// volume becomes `ready` (`last_used_at` advances); an `erasing` one stays `erasing`. Returns how many volumes were released.
+pub async fn release_holds_of(tx: &mut PgConnection, warm_id: Uuid) -> anyhow::Result<u64> {
+    let res = sqlx::query(
+        "UPDATE managed_volume SET holder_warm_id = NULL, owner_instance = NULL, lease_until = NULL, \
+            state = CASE WHEN state = 'busy' THEN 'ready' ELSE state END, \
+            last_used_at = CASE WHEN state = 'busy' THEN now() ELSE last_used_at END \
+         WHERE holder_warm_id = $1",
+    )
+    .bind(warm_id)
+    .execute(&mut *tx)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+/// The volumes a warm row holds, ascending id.
+pub async fn held_by(pool: &PgPool, warm_id: Uuid) -> anyhow::Result<Vec<VolumeRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM managed_volume WHERE holder_warm_id = $1 ORDER BY id"
+    ))
+    .bind(warm_id)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Renews the lease: conditional on id, owner and state `busy`. False = the row was erased or lapsed and returned: cancel the call.
 pub async fn heartbeat(
     pool: &PgPool,

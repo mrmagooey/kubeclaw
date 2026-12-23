@@ -627,3 +627,221 @@ async fn task_volumes_count_toward_the_per_user_caps() {
         Err(CreateError::CapExceeded(VolCapKind::PrincipalMib))
     ));
 }
+
+// ---------- holds: a warm pod holds its task volumes through a row ----------
+
+use kubeclaw_store::volume::Acquire;
+use kubeclaw_store::warm_sandbox::Holds;
+
+/// A `busy`, provisioned task volume of class `class`, owned by `w.me` with a live lease.
+async fn leased_task_volume(w: &World, class: &str, task: Uuid) -> vol::VolumeRow {
+    let row = make_vol(w, class, Some(w.conv), Some(task), VOL_CAPS)
+        .await
+        .unwrap();
+    assert!(vol::mark_provisioned(&w.pool, row.id, w.me).await.unwrap());
+    vol::get_instance(&w.pool, row.id).await.unwrap().unwrap()
+}
+
+async fn start_holding(
+    w: &World,
+    task: Uuid,
+    volumes: &[Uuid],
+    owner: Uuid,
+) -> Result<WarmRow, StartError> {
+    let id = Uuid::new_v4();
+    let pod = format!("warm-{id}");
+    warm::start_row_with_holds(
+        &w.pool,
+        &NewWarm {
+            id,
+            sandbox: "box",
+            principal: w.user,
+            conversation_id: w.conv,
+            task_id: Some(task),
+            pod_name: &pod,
+            fingerprint: "fp1",
+            lifetime: LIFE,
+        },
+        CAPS,
+        w.me,
+        LEASE,
+        &Holds { volumes, owner },
+    )
+    .await
+}
+
+async fn volume(w: &World, id: Uuid) -> vol::VolumeRow {
+    vol::get_instance(&w.pool, id).await.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn a_per_call_lease_converts_into_a_hold_at_start() {
+    let w = world().await;
+    put(&w, &class("scratch", "task")).await;
+    let t = running_task(&w).await;
+    let v = leased_task_volume(&w, "scratch", t).await;
+    assert_eq!(v.owner_instance, Some(w.me));
+    assert!(v.lease_until.is_some());
+
+    let warm_row = start_holding(&w, t, &[v.id], w.me).await.unwrap();
+    let held = volume(&w, v.id).await;
+    assert_eq!(held.holder_warm_id, Some(warm_row.id));
+    assert_eq!(held.owner_instance, None);
+    assert_eq!(held.lease_until, None);
+    assert_eq!(held.state, "busy");
+    let listed = vol::held_by(&w.pool, warm_row.id).await.unwrap();
+    assert_eq!(listed.iter().map(|r| r.id).collect::<Vec<_>>(), vec![v.id]);
+}
+
+#[tokio::test]
+async fn a_conversion_that_matches_nothing_rolls_everything_back() {
+    let w = world().await;
+    put(&w, &class("scratch", "task")).await;
+    let t = running_task(&w).await;
+
+    async fn assert_untouched(w: &World, v: Uuid) {
+        assert_eq!(count(w, "warm_sandbox").await, 0);
+        assert_eq!(count(w, "warm_sandbox_scope").await, 0);
+        let row = volume(w, v).await;
+        assert_eq!(row.holder_warm_id, None);
+    }
+
+    // Lease expired.
+    let v = leased_task_volume(&w, "scratch", t).await;
+    sqlx::query(
+        "UPDATE managed_volume SET lease_until = now() - interval '1 minute' WHERE id = $1",
+    )
+    .bind(v.id)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        start_holding(&w, t, &[v.id], w.me).await,
+        Err(StartError::VolumeBusy(id)) if id == v.id
+    ));
+    assert_untouched(&w, v.id).await;
+    assert_eq!(volume(&w, v.id).await.owner_instance, Some(w.me));
+
+    // Owner mismatch.
+    sqlx::query(
+        "UPDATE managed_volume SET lease_until = now() + interval '1 minute' WHERE id = $1",
+    )
+    .bind(v.id)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        start_holding(&w, t, &[v.id], Uuid::new_v4()).await,
+        Err(StartError::VolumeBusy(id)) if id == v.id
+    ));
+    assert_untouched(&w, v.id).await;
+
+    // Already held by another row.
+    sqlx::query(
+        "UPDATE managed_volume SET holder_warm_id = $2, owner_instance = NULL, lease_until = NULL WHERE id = $1",
+    )
+    .bind(v.id)
+    .bind(Uuid::new_v4())
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        start_holding(&w, t, &[v.id], w.me).await,
+        Err(StartError::VolumeBusy(id)) if id == v.id
+    ));
+    assert_eq!(count(&w, "warm_sandbox").await, 0);
+
+    // Unprovisioned.
+    put(&w, &class("fresh", "task")).await;
+    let u = make_vol(&w, "fresh", Some(w.conv), Some(t), VOL_CAPS)
+        .await
+        .unwrap();
+    assert!(matches!(
+        start_holding(&w, t, &[u.id], w.me).await,
+        Err(StartError::VolumeBusy(id)) if id == u.id
+    ));
+    assert_untouched(&w, u.id).await;
+
+    // Two volumes, the second fails: the first keeps its per-call owner and has no holder.
+    put(&w, &class("a", "task")).await;
+    put(&w, &class("b", "task")).await;
+    let a = leased_task_volume(&w, "a", t).await;
+    let b = make_vol(&w, "b", Some(w.conv), Some(t), VOL_CAPS)
+        .await
+        .unwrap();
+    let mut ids = [a.id, b.id];
+    ids.sort();
+    let failing = b.id;
+    assert!(matches!(
+        start_holding(&w, t, &ids, w.me).await,
+        Err(StartError::VolumeBusy(id)) if id == failing
+    ));
+    assert_eq!(count(&w, "warm_sandbox").await, 0);
+    assert_eq!(count(&w, "warm_sandbox_scope").await, 0);
+    let first = volume(&w, a.id).await;
+    assert_eq!(first.holder_warm_id, None);
+    assert_eq!(first.owner_instance, Some(w.me));
+    assert!(first.lease_until.is_some());
+}
+
+#[tokio::test]
+async fn delete_row_releases_the_hold_busy_to_ready_and_erasing_stays_erasing() {
+    let w = world().await;
+    put(&w, &class("a", "task")).await;
+    put(&w, &class("b", "task")).await;
+    let t = running_task(&w).await;
+    let a = leased_task_volume(&w, "a", t).await;
+    let b = leased_task_volume(&w, "b", t).await;
+    let mut ids = [a.id, b.id];
+    ids.sort();
+    let row = start_holding(&w, t, &ids, w.me).await.unwrap();
+    sqlx::query(
+        "UPDATE managed_volume SET last_used_at = now() - interval '1 hour', state = CASE WHEN id = $1 THEN 'erasing' ELSE state END \
+         WHERE id = ANY($2)",
+    )
+    .bind(b.id)
+    .bind(&ids[..])
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let before = volume(&w, a.id).await.last_used_at;
+
+    // A row that is not stopping is not deleted and releases nothing.
+    assert!(!warm::delete_row(&w.pool, row.id).await.unwrap());
+    assert_eq!(vol::held_by(&w.pool, row.id).await.unwrap().len(), 2);
+
+    assert!(warm::mark_stopping(&w.pool, row.id, "idle").await.unwrap());
+    assert!(warm::delete_row(&w.pool, row.id).await.unwrap());
+    assert!(warm::get(&w.pool, row.id).await.unwrap().is_none());
+    assert!(vol::held_by(&w.pool, row.id).await.unwrap().is_empty());
+
+    let a_after = volume(&w, a.id).await;
+    assert_eq!(a_after.state, "ready");
+    assert_eq!(a_after.holder_warm_id, None);
+    assert_eq!(a_after.owner_instance, None);
+    assert_eq!(a_after.lease_until, None);
+    assert!(a_after.last_used_at > before);
+    let b_after = volume(&w, b.id).await;
+    assert_eq!(b_after.state, "erasing");
+    assert_eq!(b_after.holder_warm_id, None);
+}
+
+#[tokio::test]
+async fn a_hold_blocks_per_call_acquire_the_lapse_sweep_and_the_idle_step() {
+    let w = world().await;
+    put(&w, &class("scratch", "task")).await;
+    let t = running_task(&w).await;
+    let v = leased_task_volume(&w, "scratch", t).await;
+    let row = start_holding(&w, t, &[v.id], w.me).await.unwrap();
+
+    assert_eq!(
+        vol::acquire(&w.pool, v.id, Uuid::new_v4(), LEASE)
+            .await
+            .unwrap(),
+        Acquire::Busy
+    );
+    assert!(vol::lapsed_busy(&w.pool).await.unwrap().is_empty());
+    assert!(!vol::release(&w.pool, v.id, w.me).await.unwrap());
+    assert!(!vol::release(&w.pool, v.id, row.id).await.unwrap());
+    assert_eq!(volume(&w, v.id).await.holder_warm_id, Some(row.id));
+}

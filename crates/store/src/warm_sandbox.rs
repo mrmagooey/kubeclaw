@@ -152,6 +152,28 @@ pub async fn start_row(
     owner: Uuid,
     lease: Duration,
 ) -> Result<WarmRow, StartError> {
+    start_row_with_holds(pool, n, caps, owner, lease, &Holds::default()).await
+}
+
+/// The volumes a starting pod holds for its life: each is `busy` under the per-call lease of `owner` and becomes held by the new row.
+#[derive(Debug, Default)]
+pub struct Holds<'a> {
+    pub volumes: &'a [Uuid],
+    /// The per-call volume owner token the leases were taken with.
+    pub owner: Uuid,
+}
+
+/// [`start_row`] that also converts the per-call leases of `holds` into holds of the new row, in the same transaction: a volume that is
+/// no longer leased by `holds.owner` (lease lapsed, unprovisioned, held, other owner) rolls everything back as `VolumeBusy`. Lock order
+/// (the warm row before any volume row): the warm insert comes first, then the volume rows `FOR UPDATE` in ascending id.
+pub async fn start_row_with_holds(
+    pool: &PgPool,
+    n: &NewWarm<'_>,
+    caps: Caps,
+    owner: Uuid,
+    lease: Duration,
+    holds: &Holds<'_>,
+) -> Result<WarmRow, StartError> {
     let mut tx = pool.begin().await?;
     // Serialise against erase (W8): principal erase locks the user row FOR UPDATE (then conversations), conversation erase locks the
     // conversation FOR UPDATE. Same order as principal erase (user, then conversation); taken before the global cap lock so a start
@@ -236,6 +258,7 @@ pub async fn start_row(
     .bind(n.task_id)
     .fetch_one(&mut *tx)
     .await?;
+    crate::volume::hold_all(&mut tx, holds.volumes, row.id, holds.owner).await?;
     tx.commit().await?;
     Ok(row)
 }
@@ -497,12 +520,20 @@ pub async fn stop_all_live(
 }
 
 /// Deletes a row once its pod is confirmed gone (404). Only a `stopping` row is deleted. The scope row stays (generation survives).
+/// ONE transaction: the warm `DELETE` first, then the release of the volumes the row held (the warm row is always locked before a
+/// volume row).
 pub async fn delete_row(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await?;
     let res = sqlx::query("DELETE FROM warm_sandbox WHERE id = $1 AND state = 'stopping'")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    Ok(res.rows_affected() == 1)
+    let deleted = res.rows_affected() == 1;
+    if deleted {
+        crate::volume::release_holds_of(&mut tx, id).await?;
+    }
+    tx.commit().await?;
+    Ok(deleted)
 }
 
 /// Erase of a conversation (W8), inside the erase transaction: a plain `UPDATE` of its rows to `stopping` (`erased`; an already
