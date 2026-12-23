@@ -5,6 +5,8 @@
 //!
 //! The order is what the guarantees rest on, and it is the external API's (`api.rs`):
 //!
+//! 0. (in `start_under_lock`, after the idempotency state) a read-only pre-check of the parent: running, the capability's, time left,
+//!    child count, nested-call budget. Its refusals answer the same outcomes as step 6 and spend nothing; step 6 stays authoritative.
 //! 1. the parent task row is read (existence, conversation, channel, origin turn; its status, source and capability are the store
 //!    transaction's to decide, in step 6);
 //! 2. the per-principal start lock (`StartLockKind::Capability`; a start of the external API does not wait for it);
@@ -170,6 +172,10 @@ impl TurnAgentLauncher {
                 return Ok(outcome);
             }
         }
+        // Read-only, before any authorization, quota token or listing: a refusal the parent alone decides spends nothing.
+        if let Err(outcome) = self.precheck(req, parent).await? {
+            return Ok(outcome);
+        }
         let ctx = parent_context(req, parent);
         let adm = match admit(deps, &ctx, req, run_id).await? {
             Ok(adm) => adm,
@@ -184,6 +190,28 @@ impl TurnAgentLauncher {
         };
         let run = self.insert_pending(req, parent, &ctx, &adm, &child).await?;
         Ok(BackgroundRunOutcome::Started(Box::new(run)))
+    }
+
+    /// The parent's state read without a lock (not running, deadline floor, child cap, nested-call budget), answering the outcomes the
+    /// start transaction answers. An optimisation only: the transaction (`create_child`) stays authoritative for a change that lands after
+    /// this read. `Ok(Ok(depth))` is the parent's chain depth.
+    async fn precheck(
+        &self,
+        req: &BackgroundRunRequest,
+        parent: &TaskRow,
+    ) -> anyhow::Result<Result<u32, BackgroundRunOutcome>> {
+        let limits = self.deps.turn_control.agent_run_limits();
+        let link = parent_link(req, parent, limits)?;
+        let checked = task::precheck_parent(
+            &self.deps.pool,
+            req.principal,
+            parent.conversation_id.unwrap_or_default(),
+            &parent.channel_instance,
+            &parent.conversation_ref,
+            &link,
+        )
+        .await?;
+        Ok(checked.map_err(refused_create))
     }
 
     /// For a start that sent a key: `Some` ends the start (the replayed run, or the burned key), `None` means the id is free.
@@ -248,7 +276,6 @@ impl TurnAgentLauncher {
         let Some(deadline_seconds) = adm.deadline else {
             anyhow::bail!("a background admission carries its deadline");
         };
-        let capability = capability_of(&req.via)?;
         let external_id = task::agent_external_id(run_id);
         let description = crate::task::agent::agent_description(&adm.profile.name, &adm.task);
         let created = task::create_task_supervised(
@@ -269,13 +296,7 @@ impl TurnAgentLauncher {
                 deadline_seconds,
                 refuse: None,
                 origin_tool: None,
-                parent: Some(ParentLink {
-                    id: parent.id,
-                    capability,
-                    max_children: i64::from(limits.max_per_task),
-                    max_nested_calls: i32::try_from(req.max_nested_calls).unwrap_or(i32::MAX),
-                    min_remaining_secs: MIN_PARENT_REMAINING_SECS,
-                }),
+                parent: Some(parent_link(req, parent, limits)?),
             },
             None, // class X (W47): started through the gateway, no owning turn, so no fence
             None,
@@ -374,6 +395,21 @@ impl TurnAgentLauncher {
             },
         )
     }
+}
+
+/// The parent link of a start: the limits the store enforces in the start transaction and reads in the pre-check.
+fn parent_link<'a>(
+    req: &'a BackgroundRunRequest,
+    parent: &TaskRow,
+    limits: &crate::turn::control::AgentRunLimits,
+) -> anyhow::Result<ParentLink<'a>> {
+    Ok(ParentLink {
+        id: parent.id,
+        capability: capability_of(&req.via)?,
+        max_children: i64::from(limits.max_per_task),
+        max_nested_calls: i32::try_from(req.max_nested_calls).unwrap_or(i32::MAX),
+        min_remaining_secs: MIN_PARENT_REMAINING_SECS,
+    })
 }
 
 /// The capability name of a `capability:<name>` via; anything else is a programming error of the caller.

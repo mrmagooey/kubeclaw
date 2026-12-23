@@ -427,6 +427,18 @@ impl Http {
         self.post_raw(token, key, body.to_string()).await
     }
 
+    /// [`Http::start`] answering the whole response (headers included).
+    pub async fn start_raw(&self, w: &W, key: Option<&str>) -> reqwest::Response {
+        let mut req = reqwest::Client::new()
+            .post(format!("{}/v1/agent-runs", self.base))
+            .header("x-kubeclaw-delegation", self.token(w))
+            .header("content-type", "application/json");
+        if let Some(k) = key {
+            req = req.header("idempotency-key", k);
+        }
+        req.body(bg_body().to_string()).send().await.unwrap()
+    }
+
     /// A background start of profile `general` with the parent's Task token.
     pub async fn start(&self, w: &W, key: Option<&str>) -> (u16, serde_json::Value) {
         self.post(&self.token(w), key, &bg_body()).await

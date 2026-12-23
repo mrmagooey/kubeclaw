@@ -105,7 +105,7 @@ pub enum Reason {
     IdempotencyKeyUsed,
     /// Background runs: another start by this user held the start lock for the whole wait.
     RequestInProgress,
-    /// Background runs: the parent already has the maximum number of running background runs.
+    /// Background runs: the parent already has the maximum number of running background runs; `Retry-After: 5`.
     TooManyRuns,
     /// Background runs: the user's running-task cap or the global background cap is reached; `Retry-After: 5`. The operation renders it
     /// with [`Reason::render_with_message`] (`capacity_reached: ` plus the dynamic sentence); the fixed text is only the fallback.
@@ -535,7 +535,7 @@ impl Reason {
             resp.headers_mut()
                 .insert(RETRY_AFTER, HeaderValue::from(retry_after_secs));
         }
-        if matches!(self, Reason::OutputBusy | Reason::CapacityReached) {
+        if matches!(self, Reason::OutputBusy | Reason::CapacityReached | Reason::TooManyRuns) {
             resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from(5u64));
         }
         if matches!(self, Reason::ConcurrencyCap | Reason::StartBusy | Reason::DatabaseBusy) {

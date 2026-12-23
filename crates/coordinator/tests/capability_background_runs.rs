@@ -3918,3 +3918,124 @@ async fn a_claim_arriving_while_the_run_is_still_registered_is_handed_back_and_r
     run_pending(&w).await;
     assert_eq!(run_status(&w.pool, id).await, "completed");
 }
+
+// ------------------------------------------------------------------------------------------------ refuse before spending (BR4)
+
+async fn audit_rows(w: &W) -> i64 {
+    count(&w.pool, "SELECT count(*) FROM authz_audit").await
+}
+
+/// The user's quota state and the audit row count: what a refusal that is decided from the parent alone must leave untouched.
+async fn spend_snapshot(w: &W) -> (f64, f64, i64) {
+    (
+        tokens(w, "agent_run").await,
+        tokens(w, "task_create").await,
+        audit_rows(w).await,
+    )
+}
+
+#[tokio::test]
+async fn parent_refusals_spend_no_quota_and_write_no_audit_row() {
+    let limits = AgentRunLimits {
+        max_per_task: 1,
+        ..AgentRunLimits::default()
+    };
+    let w = world_with(vec![], Some(limits)).await;
+    bucket(&w, "agent_run", 5).await;
+    bucket(&w, "task_create", 5).await;
+    started(start(&w, request(&w, "one")).await);
+    let before = spend_snapshot(&w).await;
+    assert_eq!(before.0, 4.0, "the first start spent its tokens");
+
+    // The per-task cap.
+    let outcome = start(&w, request(&w, "two")).await;
+    assert!(
+        matches!(outcome, BackgroundRunOutcome::TooManyRuns),
+        "{outcome:?}"
+    );
+    assert_eq!(spend_snapshot(&w).await, before, "too_many_runs");
+
+    // The nested-call budget of the parent is used up.
+    let mut spent = request(&w, "three");
+    spent.max_nested_calls = 1;
+    let outcome = start(&w, spent).await;
+    assert!(
+        matches!(outcome, BackgroundRunOutcome::TooManyRuns),
+        "the cap is read first, as the transaction does: {outcome:?}"
+    );
+    let running: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM task WHERE parent_task_id = $1")
+        .bind(w.parent.id.0)
+        .fetch_all(&w.pool)
+        .await
+        .unwrap();
+    for id in running {
+        task::cancel_task_labelled(
+            &w.pool,
+            TaskId(id),
+            w.alice,
+            "capability:echo",
+            "capability:echo",
+        )
+        .await
+        .unwrap();
+    }
+    let before = spend_snapshot(&w).await;
+    let mut spent = request(&w, "three");
+    spent.max_nested_calls = 1;
+    let outcome = start(&w, spent).await;
+    assert!(
+        matches!(outcome, BackgroundRunOutcome::TaskBudget),
+        "{outcome:?}"
+    );
+    assert_eq!(spend_snapshot(&w).await, before, "task_budget_exceeded");
+
+    // The deadline floor.
+    sqlx::query("UPDATE task SET deadline_at = now() + interval '29 seconds' WHERE id = $1")
+        .bind(w.parent.id.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let outcome = start(&w, request(&w, "four")).await;
+    assert!(
+        matches!(outcome, BackgroundRunOutcome::DeadlineTooClose),
+        "{outcome:?}"
+    );
+    assert_eq!(spend_snapshot(&w).await, before, "task_deadline_too_close");
+
+    // The parent has ended.
+    task::cancel_task_labelled(
+        &w.pool,
+        w.parent.id,
+        w.alice,
+        "capability:echo",
+        "capability:echo",
+    )
+    .await
+    .unwrap();
+    let before = spend_snapshot(&w).await;
+    let outcome = start(&w, request(&w, "five")).await;
+    assert!(
+        matches!(outcome, BackgroundRunOutcome::ParentNotRunning),
+        "{outcome:?}"
+    );
+    assert_eq!(spend_snapshot(&w).await, before, "task_not_running");
+}
+
+#[tokio::test]
+async fn too_many_runs_carries_retry_after_five() {
+    let limits = AgentRunLimits {
+        max_per_task: 1,
+        ..AgentRunLimits::default()
+    };
+    let w = world_with(vec![], Some(limits)).await;
+    let h = serve(&w, |s| s, true).await;
+    assert_eq!(h.start(&w, None).await.0, 202);
+    let resp = h.start_raw(&w, None).await;
+    assert_eq!(resp.status().as_u16(), 429);
+    assert_eq!(
+        resp.headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("5")
+    );
+}

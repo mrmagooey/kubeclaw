@@ -567,7 +567,7 @@ Resume after a coordinator restart is covered at the integration level (7.3); ge
 - The cascade is a database trigger on every `task` status update that leaves `running` for a capability task. It costs one index probe per ending task; the trigger is new
   (first UPDATE trigger on `task`), hence the per-writer tests.
 - Running children outlive manifest, ceiling and profile changes (B15, Q21); kill switches are cancelling the parent, removing `uses.tasks`, or disabling the user.
-- A refused start after the quota checks keeps the quota token spent (as the API path); a refused start inside the transaction spends nothing.
+- A refused start after the quota checks keeps the quota token spent (as the API path); a refused start inside the transaction spends nothing. A read-only pre-check of the parent runs before the quota and the listing and answers the same codes, so only a change after that read reaches the transaction.
 - A start can fail 503 `database_busy` on a Postgres deadlock between a principal erase or conversation delete and a start; the engine retries (`Retry-After: 1`).
 - Reach is an operator decision (risk 312 applies unchanged): listing a profile gives the capability a run with that profile's tool set; the optional `tools` ceiling narrows it.
 - Children are not joinable and not visible to the model; a user cannot cancel one from chat, only by cancelling the parent task or through the admin API.

@@ -48,9 +48,9 @@ pub enum GatewayError {
     },
     /// 429 with `Retry-After` (seconds, default 1, never more than 60), for `concurrency_cap`, `capacity_reached`,
     /// `task_budget_exceeded` and `too_many_runs`. `task_budget_exceeded` is permanent (the task's nested-call budget is spent):
-    /// do not retry it. A permit-pool `concurrency_cap` clears within about a second; `capacity_reached` (`Retry-After: 5`) and
-    /// `too_many_runs` (none, so the default of 1) clear when a run ends. Every refused start still spends its quota tokens, so
-    /// cap your retries.
+    /// do not retry it. A permit-pool `concurrency_cap` clears within about a second; `capacity_reached` and
+    /// `too_many_runs` (both `Retry-After: 5`) clear when a run ends. A start refused for the parent's state (`too_many_runs`,
+    /// `task_budget_exceeded`) spends no quota, but one refused for capacity can have spent tokens, so cap your retries.
     RateLimited {
         /// The gateway's error code (the text before the first `:` of the error message), empty when the body has none.
         code: String,
