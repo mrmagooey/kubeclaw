@@ -340,6 +340,25 @@ pub async fn claim_pending(pool: &PgPool, limit: i64, owner: Uuid, lease: Durati
     .await?)
 }
 
+/// Hands a claimed run back: `running` -> `pending`, owner and lease cleared, only when `owner` holds the row in `execution`. The claimer
+/// that finds the run still registered in its own process (an older execution winding down) calls it so the next pass takes the row
+/// instead of leaving it `running` and owned with nothing executing. The older execution stays fenced: the next claim sets a different
+/// execution number from the counters. Returns whether this call moved the row (a foreign owner, another execution or a row that is not
+/// `running` is a no-op).
+pub async fn unclaim(pool: &PgPool, id: Uuid, owner: Uuid, execution: i32) -> anyhow::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE agent_run SET status = 'pending', owner_instance = NULL, lease_until = NULL \
+         WHERE id = $1 AND status = 'running' AND owner_instance = $2 AND execution = $3",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(execution)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
 /// Ends a `running` run that `owner` holds in `execution` (L5, T14 fencing). `status` must be terminal. `result_preview` is cut to
 /// [`RESULT_PREVIEW_CHARS`] characters. It holds a FIXED core text only (D4): a model-derived ending passes `""` and the guarded text is
 /// written later by [`set_result_preview`]. An empty `result_preview` KEEPS what the row holds: finishing must not blank a preview that

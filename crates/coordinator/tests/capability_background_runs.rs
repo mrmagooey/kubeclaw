@@ -3864,3 +3864,33 @@ async fn nested_task_token_of_another_capability_is_wrong_kind_everywhere() {
     );
     assert_eq!(h.start(&w, None).await.0, 202);
 }
+
+// ------------------------------------------------------------------------------------------------ duplicate claim hand-back
+
+#[tokio::test]
+async fn a_claim_arriving_while_the_run_is_still_registered_is_handed_back_and_run_next_pass() {
+    let w = world(vec!["done"]).await;
+    let id = child(&w, "scan").await;
+    // The old execution still holds the task's in-flight slot (a self-refused park whose `execute` has not returned).
+    let held = w
+        .deps
+        .background
+        .register_agent(TaskId(id))
+        .expect("the slot is free");
+    start_runs(&w).await;
+    eventually("the duplicate claim is handed back", || async {
+        let row: (String, Option<Uuid>, bool) = sqlx::query_as(
+            "SELECT status, owner_instance, lease_until IS NULL FROM agent_run WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        row == ("pending".to_string(), None, true)
+    })
+    .await;
+    // The old execution ends; the next pass takes the row and it runs to its end.
+    drop(held);
+    run_pending(&w).await;
+    assert_eq!(run_status(&w.pool, id).await, "completed");
+}

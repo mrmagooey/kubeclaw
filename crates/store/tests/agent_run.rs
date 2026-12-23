@@ -103,6 +103,31 @@ async fn claim_pending_moves_to_running_once() {
 }
 
 #[tokio::test]
+async fn unclaim_moves_only_the_matching_owner_execution_running_row() {
+    let w = world().await;
+    let task = agent_task(&w, "running").await;
+    let id = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task)), OWNER, LEASE, None).await.unwrap();
+    let other = Uuid::from_u128(0x6b63_6c65_6173_6500_0000_0000_0000_0002);
+    // A pending row is not running: nothing to hand back.
+    assert!(!agent_run::unclaim(&w.pool, id, OWNER, 0).await.unwrap());
+    let claimed = agent_run::claim_pending(&w.pool, 10, OWNER, LEASE).await.unwrap().remove(0);
+    // A foreign owner and another execution move nothing.
+    assert!(!agent_run::unclaim(&w.pool, id, other, claimed.execution).await.unwrap());
+    assert!(!agent_run::unclaim(&w.pool, id, OWNER, claimed.execution + 1).await.unwrap());
+    assert_eq!(agent_run::get(&w.pool, id).await.unwrap().unwrap().status, "running");
+    // The matching owner and execution hand it back, with no owner and no lease.
+    assert!(agent_run::unclaim(&w.pool, id, OWNER, claimed.execution).await.unwrap());
+    let back = agent_run::get(&w.pool, id).await.unwrap().unwrap();
+    assert_eq!((back.status.as_str(), back.owner_instance, back.lease_until), ("pending", None, None));
+    assert!(!agent_run::unclaim(&w.pool, id, OWNER, claimed.execution).await.unwrap(), "twice is a no-op");
+    // The next pass takes it.
+    assert_eq!(agent_run::claim_pending(&w.pool, 10, OWNER, LEASE).await.unwrap().len(), 1);
+    // An ended row is never revived.
+    assert!(agent_run::finish_pooled(&w.pool, id, OWNER, claimed.execution, RunStatus::Completed, &RunCounts::default(), "x").await.unwrap());
+    assert!(!agent_run::unclaim(&w.pool, id, OWNER, claimed.execution).await.unwrap());
+}
+
+#[tokio::test]
 async fn claim_skips_rows_whose_task_is_not_running() {
     let w = world().await;
     let done = agent_task(&w, "cancelled").await;
