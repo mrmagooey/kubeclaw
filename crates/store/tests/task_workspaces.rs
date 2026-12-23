@@ -736,7 +736,8 @@ async fn a_conversion_that_matches_nothing_rolls_everything_back() {
     ));
     assert_untouched(&w, v.id).await;
 
-    // Already held by another row.
+    // Already held by another row. (This case fails on the owner match: the shape CHECK forces owner NULL under a holder, so
+    // `holder_warm_id IS NULL` in the conversion is defensive.)
     sqlx::query(
         "UPDATE managed_volume SET holder_warm_id = $2, owner_instance = NULL, lease_until = NULL WHERE id = $1",
     )
@@ -762,23 +763,30 @@ async fn a_conversion_that_matches_nothing_rolls_everything_back() {
     ));
     assert_untouched(&w, u.id).await;
 
-    // Two volumes, the second fails: the first keeps its per-call owner and has no holder.
+    // Two volumes, the one with the GREATER id fails: the holds are taken in ascending id, so the first is converted before the second
+    // fails and its rollback is always exercised.
     put(&w, &class("a", "task")).await;
     put(&w, &class("b", "task")).await;
     let a = leased_task_volume(&w, "a", t).await;
-    let b = make_vol(&w, "b", Some(w.conv), Some(t), VOL_CAPS)
+    let b = leased_task_volume(&w, "b", t).await;
+    let (first_id, failing) = if a.id < b.id {
+        (a.id, b.id)
+    } else {
+        (b.id, a.id)
+    };
+    assert!(first_id < failing);
+    sqlx::query("UPDATE managed_volume SET provisioned_at = NULL WHERE id = $1")
+        .bind(failing)
+        .execute(&w.pool)
         .await
         .unwrap();
-    let mut ids = [a.id, b.id];
-    ids.sort();
-    let failing = b.id;
     assert!(matches!(
-        start_holding(&w, t, &ids, w.me).await,
+        start_holding(&w, t, &[a.id, b.id], w.me).await,
         Err(StartError::VolumeBusy(id)) if id == failing
     ));
     assert_eq!(count(&w, "warm_sandbox").await, 0);
     assert_eq!(count(&w, "warm_sandbox_scope").await, 0);
-    let first = volume(&w, a.id).await;
+    let first = volume(&w, first_id).await;
     assert_eq!(first.holder_warm_id, None);
     assert_eq!(first.owner_instance, Some(w.me));
     assert!(first.lease_until.is_some());
@@ -840,6 +848,7 @@ async fn a_hold_blocks_per_call_acquire_the_lapse_sweep_and_the_idle_step() {
             .unwrap(),
         Acquire::Busy
     );
+    // A held row has a NULL owner and lease, which is why the lapse sweep and `release` skip it.
     assert!(vol::lapsed_busy(&w.pool).await.unwrap().is_empty());
     assert!(!vol::release(&w.pool, v.id, w.me).await.unwrap());
     assert!(!vol::release(&w.pool, v.id, row.id).await.unwrap());

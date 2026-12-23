@@ -760,6 +760,11 @@ pub(crate) async fn hold_all(
 /// Releases every hold of the warm row `warm_id`; call it in the transaction that deleted the row, AFTER the warm `DELETE`. A `busy`
 /// volume becomes `ready` (`last_used_at` advances); an `erasing` one stays `erasing`. Returns how many volumes were released.
 pub async fn release_holds_of(tx: &mut PgConnection, warm_id: Uuid) -> anyhow::Result<u64> {
+    // Lock the held rows in ascending id first (the multi-volume lock rule), then update.
+    sqlx::query("SELECT id FROM managed_volume WHERE holder_warm_id = $1 ORDER BY id FOR UPDATE")
+        .bind(warm_id)
+        .fetch_all(&mut *tx)
+        .await?;
     let res = sqlx::query(
         "UPDATE managed_volume SET holder_warm_id = NULL, owner_instance = NULL, lease_until = NULL, \
             state = CASE WHEN state = 'busy' THEN 'ready' ELSE state END, \
