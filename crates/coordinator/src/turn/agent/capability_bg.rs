@@ -252,7 +252,8 @@ impl TurnAgentLauncher {
             )),
             // The run row is gone but the task `agent:<id>` remains and task keys are unique forever: the key is burned. Under the start
             // lock no start of THIS principal is in flight, so a task still running with no run row is one whose process died between the
-            // task insert and the run insert: dead weight that would hold a running-task slot to its deadline, so it is cancelled here.
+            // task insert and the run insert, from before the atomic start: dead weight that would hold a running-task slot to its
+            // deadline, so it is cancelled here.
             ChildRunState::Burned => {
                 self.cancel_orphan(req, run_id).await;
                 Ok(Some(BackgroundRunOutcome::KeyUsed))
@@ -568,7 +569,7 @@ fn pending_run(
 
 impl TurnAgentLauncher {
     /// [`AgentLauncher::start_background`](super::launcher::AgentLauncher::start_background) for the production launcher: detached, so a
-    /// client that disconnects drops THIS future and cannot interrupt a start between the task insert and the run insert.
+    /// client that disconnects drops THIS future and cannot interrupt a start between the commit and the audit row.
     pub(super) async fn start_background_detached(
         &self,
         request: BackgroundRunRequest,

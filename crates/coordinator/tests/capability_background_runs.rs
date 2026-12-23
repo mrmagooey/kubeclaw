@@ -4007,7 +4007,7 @@ async fn a_claim_arriving_while_the_run_is_still_registered_is_handed_back_and_r
     assert_eq!(run_status(&w.pool, id).await, "completed");
 }
 
-// ------------------------------------------------------------------------------------------------ refuse before spending (BR4)
+// ------------------------------------------------------------------------------------------------ refuse before spending quota
 
 async fn audit_rows(w: &W) -> i64 {
     count(&w.pool, "SELECT count(*) FROM authz_audit").await

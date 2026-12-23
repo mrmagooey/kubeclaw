@@ -1584,7 +1584,7 @@ async fn list_tasks_admin_parent_filter_and_external_ids() {
     );
 }
 
-// ---- Lock order: a parent ending against a conversation delete or a principal erase (review finding BR5) ----
+// ---- Lock order: a parent ending against a conversation delete or a principal erase ----
 //
 // The parent-ended trigger locks the parent row and then its children. A writer that ends every running task in one statement locks
 // them in scan order, so it may hold a child while it waits for the parent: a lock cycle. Both writers lock parents first.
@@ -1728,7 +1728,7 @@ async fn parent_end_and_principal_erase_do_not_deadlock() {
     assert_ne!(reload(&w, parent.id).await.status, TaskStatus::Running);
 }
 
-// ---- Task D: the child task and its run row start in ONE transaction -------------------------------------------------------------
+// ---- The child task and its run row start in ONE transaction -------------------------------------------------------------
 
 fn atomic_task<'a>(
     w: &World,

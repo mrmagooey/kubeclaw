@@ -504,8 +504,9 @@ pub async fn create_task_supervised(
 
 /// A parent-linked agent task started TOGETHER with its `pending` `agent_run` row (the capability background start): one transaction, so
 /// a crash or a failed run insert leaves neither row (no task without a run holding a slot to its deadline) and a refusal writes
-/// neither. No fence (class X: the start has no owning turn). The run row is inserted last, after every refusal point, and takes no
-/// lock another path orders against (its foreign keys share the user and conversation rows the start already holds shared).
+/// neither. No fence (class X: the start has no owning turn). The run row is inserted last, after every refusal point. Its insert takes
+/// only the foreign-key key-share locks on the user and conversation rows the start already holds shared, so it adds no lock that
+/// another path orders against.
 pub async fn create_task_with_run(
     pool: &PgPool,
     new: &NewTask<'_>,
