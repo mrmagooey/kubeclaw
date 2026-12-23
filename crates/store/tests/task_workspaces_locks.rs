@@ -1,6 +1,7 @@
 //! Lock order of the erase paths against the warm reap and a starting pod: a `warm_sandbox` row is always locked or updated before
 //! a `managed_volume` row (docs/specs/2026-12-23-v2-task-workspaces.md section 8). Real concurrency, no mocks.
 
+use kubeclaw_store::task;
 use kubeclaw_store::volume::{self as vol, Caps as VolCaps, VolumeClass};
 use kubeclaw_store::warm_sandbox::{self as warm, Caps, Holds, NewWarm};
 use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
@@ -400,6 +401,207 @@ async fn a_lost_race_with_no_attempts_left_is_holder_race_and_changes_nothing() 
             ("busy", Some(holder))
         );
         assert_eq!(warm_state(&w, holder).await.0, "ready");
+    })
+    .await;
+}
+
+// ---------- start_row against every task-ending path ----------
+
+#[derive(Clone, Copy, Debug)]
+enum Ender {
+    Complete,
+    Cancel,
+    Timeout,
+    ParentCancelled,
+    ConversationDeleted,
+}
+
+/// A fresh conversation of the world's user.
+async fn new_conversation(w: &World) -> Uuid {
+    let conv = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO conversation (id, channel_instance_id, conversation_ref) VALUES ($1, 'c1', $1::text)",
+    )
+    .bind(conv)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    conv
+}
+
+/// A running capability task (`external_id` returned) in `conv`.
+async fn capability_task(w: &World, conv: Uuid) -> (Uuid, String) {
+    let ext = format!("ext-{}", Uuid::new_v4());
+    let conv_ref = conv.to_string();
+    let nt = task::NewTask {
+        chain_depth: 0,
+        source: "capability",
+        id: None,
+        global_cap: None,
+        capability: "echo",
+        external_id: &ext,
+        principal: kubeclaw_store::PrincipalId(w.user),
+        channel_instance: "c1",
+        conversation_ref: &conv_ref,
+        conversation_id: conv,
+        origin_turn_id: "turn-1",
+        description: "scan",
+        deadline_seconds: 3600,
+        refuse: None,
+        origin_tool: None,
+        parent: None,
+    };
+    match task::create_task(&w.pool, &nt).await.unwrap() {
+        task::CreateOutcome::Created(r) => (r.id.0, ext),
+        other => panic!("expected Created, got {other:?}"),
+    }
+}
+
+/// A running `agent` child of `parent`.
+async fn child_of(w: &World, conv: Uuid, parent: Uuid) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, conversation_ref, \
+            conversation_id, origin_turn_id, description, deadline_at, parent_task_id) \
+         VALUES ($1, 'agent', 'general', $2, $2, $3, 'c1', $4, $5, 'turn-1', 'child', now() + interval '1 hour', $6)",
+    )
+    .bind(id)
+    .bind(format!("agent:{id}"))
+    .bind(w.user)
+    .bind(conv.to_string())
+    .bind(conv)
+    .bind(parent)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// One iteration: the task a warm row is scoped to, and the future-to-be that ends it.
+async fn run_ender(w: &World, kind: Ender, conv: Uuid, ext: &str, ended: Uuid, parent: Uuid) {
+    let me = kubeclaw_store::PrincipalId(w.user);
+    match kind {
+        Ender::Complete => {
+            task::complete_task(
+                &w.pool,
+                "capability",
+                "echo",
+                ext,
+                &serde_json::json!([]),
+                false,
+                task::ResultFiltered::None,
+            )
+            .await
+            .expect("complete_task failed (deadlock?)");
+        }
+        Ender::Cancel | Ender::ParentCancelled => {
+            let id = if matches!(kind, Ender::Cancel) {
+                ended
+            } else {
+                parent
+            };
+            task::cancel_task_as(&w.pool, task::TaskId(id), me, "admin")
+                .await
+                .expect("cancel_task_as failed (deadlock?)");
+        }
+        Ender::Timeout => {
+            task::timeout_overdue(&w.pool, 50)
+                .await
+                .expect("timeout_overdue failed (deadlock?)");
+        }
+        Ender::ConversationDeleted => {
+            sqlx::query("DELETE FROM conversation WHERE id = $1")
+                .bind(conv)
+                .execute(&w.pool)
+                .await
+                .expect("conversation delete failed (deadlock?)");
+        }
+    }
+}
+
+#[tokio::test]
+async fn start_row_runs_against_every_task_ending_path_without_a_deadlock() {
+    let w = world().await;
+    bounded(async {
+        for kind in [
+            Ender::Complete,
+            Ender::Cancel,
+            Ender::Timeout,
+            Ender::ParentCancelled,
+            Ender::ConversationDeleted,
+        ] {
+            let mut started = 0;
+            for i in 0..30u64 {
+                let conv = new_conversation(&w).await;
+                let (parent, ext) = capability_task(&w, conv).await;
+                // The warm row belongs to the child for the parent-cancel case, otherwise to the task itself.
+                let scope = if matches!(kind, Ender::ParentCancelled) {
+                    child_of(&w, conv, parent).await
+                } else {
+                    parent
+                };
+                if matches!(kind, Ender::Timeout) {
+                    sqlx::query(
+                        "UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = $1",
+                    )
+                    .bind(parent)
+                    .execute(&w.pool)
+                    .await
+                    .unwrap();
+                }
+                let owner = Uuid::new_v4();
+                let v = vol::create_instance(
+                    &w.pool,
+                    Uuid::new_v4(),
+                    "scratch",
+                    w.user,
+                    Some(conv),
+                    Some(scope),
+                    VOL_CAPS,
+                    owner,
+                    LEASE,
+                )
+                .await
+                .unwrap();
+                assert!(vol::mark_provisioned(&w.pool, v.id, owner).await.unwrap());
+                let id = Uuid::new_v4();
+                let pod = format!("warm-{id}");
+                let ids = [v.id];
+                let new_warm = NewWarm {
+                    id,
+                    sandbox: "box",
+                    principal: w.user,
+                    conversation_id: conv,
+                    task_id: Some(scope),
+                    pod_name: &pod,
+                    fingerprint: "fp1",
+                    lifetime: LIFE,
+                };
+                let holds = Holds {
+                    volumes: &ids,
+                    owner,
+                };
+                let start =
+                    warm::start_row_with_holds(&w.pool, &new_warm, CAPS, w.me, LEASE, &holds);
+                let (res, ()) = tokio::join!(start, async {
+                    // Staggered, so the ender lands at every point of the start.
+                    tokio::time::sleep(Duration::from_micros(i * 120)).await;
+                    run_ender(&w, kind, conv, &ext, scope, parent).await
+                });
+                match res {
+                    Ok(_) => started += 1,
+                    Err(warm::StartError::TaskEnded | warm::StartError::Gone) => {}
+                    Err(e) => panic!("{kind:?}: unexpected start outcome: {e}"),
+                }
+                for table in ["warm_sandbox", "managed_volume"] {
+                    sqlx::query(&format!("DELETE FROM {table}"))
+                        .execute(&w.pool)
+                        .await
+                        .unwrap();
+                }
+            }
+            eprintln!("{kind:?}: {started} of 30 starts won the race");
+        }
     })
     .await;
 }

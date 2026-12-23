@@ -195,7 +195,9 @@ pub async fn start_row_with_holds(
         return Err(StartError::Gone);
     }
     if let Some(task) = n.task_id {
-        // A start racing the task end: the task end paths lock the task row, so a running status seen under SHARE cannot change until
+        // A start racing the task end: every path that ends a task (complete, cancel, timeout, the parent-ended and conversation-delete
+        // cascades, principal erase) changes `task.status` with an UPDATE, which takes the row lock and so conflicts with this SHARE
+        // (the sweeps that use SKIP LOCKED skip the row until it is free). A running status seen here therefore cannot change until
         // this transaction ends. An ended or missing task creates no row.
         let task_status: Option<String> =
             sqlx::query_scalar("SELECT status FROM task WHERE id = $1 FOR SHARE")
@@ -482,6 +484,35 @@ pub async fn stop_orphaned(pool: &PgPool) -> anyhow::Result<Vec<Stopped>> {
     )
     .fetch_all(pool)
     .await?)
+}
+
+/// Task-end sweep: live rows whose task is no longer running (completed, failed, cancelled, timed out, or deleted) -> `stopping`
+/// (`task_ended`). A `starting` row with a live lease is skipped: its starter is still creating the pod and stops it itself when the
+/// start fails; once the lease lapses the next sweep stops it. A conversation row (`task_id` NULL) is never touched, and an already
+/// `stopping` row keeps its reason. Database-only: the pods are deleted by the reap that follows.
+pub async fn stop_task_ended(pool: &PgPool) -> anyhow::Result<Vec<Stopped>> {
+    Ok(sqlx::query_as(
+        "UPDATE warm_sandbox w SET state = 'stopping', stop_reason = 'task_ended', owner_instance = NULL, lease_until = NULL \
+         WHERE w.task_id IS NOT NULL AND w.state <> 'stopping' AND NOT (w.state = 'starting' AND w.lease_until > now()) \
+           AND NOT EXISTS (SELECT 1 FROM task t WHERE t.id = w.task_id AND t.status = 'running') \
+         RETURNING w.id, w.sandbox, w.stop_reason AS reason",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Deletes the `warm_sandbox_scope` rows of task keys whose task is not running (or gone), so they do not wait for the 30-day
+/// sweep. A scope row a live warm row still refers to is kept. Returns how many.
+pub async fn drop_task_scopes(pool: &PgPool) -> anyhow::Result<u64> {
+    let res = sqlx::query(
+        "DELETE FROM warm_sandbox_scope s WHERE s.task_id IS NOT NULL \
+         AND NOT EXISTS (SELECT 1 FROM task t WHERE t.id = s.task_id AND t.status = 'running') \
+         AND NOT EXISTS (SELECT 1 FROM warm_sandbox w WHERE w.sandbox = s.sandbox AND w.principal = s.principal \
+                AND w.conversation_id = s.conversation_id AND w.task_id = s.task_id)",
+    )
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
 }
 
 /// Every live (non-stopping) row, for the sweep's pod comparison (step 3, step 6).

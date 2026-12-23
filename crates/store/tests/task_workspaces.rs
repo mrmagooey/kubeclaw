@@ -1001,3 +1001,302 @@ async fn erase_conversation_and_erase_principal_stop_the_holder_of_every_volume_
     );
     assert_eq!(volume(&w, vc.id).await.state, "erasing");
 }
+
+// ---------- task-end sweep queries ----------
+
+/// A `ready`, provisioned task volume of `class` for `task`.
+async fn ready_task_volume(w: &World, class: &str, task: Uuid) -> vol::VolumeRow {
+    let v = leased_task_volume(w, class, task).await;
+    assert!(vol::release(&w.pool, v.id, w.me).await.unwrap());
+    volume(w, v.id).await
+}
+
+async fn delete_task(w: &World, id: Uuid) {
+    sqlx::query("DELETE FROM task WHERE id = $1")
+        .bind(id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+async fn backdate_end(w: &World, id: Uuid, seconds: i32) {
+    sqlx::query("UPDATE task SET ended_at = now() - make_interval(secs => $2) WHERE id = $1")
+        .bind(id)
+        .bind(f64::from(seconds))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stop_task_ended_stops_rows_of_ended_cancelled_and_deleted_tasks_only() {
+    let w = world().await;
+    let (done, cancelled, deleted, running, lapsed, live_start, already) = (
+        running_task(&w).await,
+        running_task(&w).await,
+        running_task(&w).await,
+        running_task(&w).await,
+        running_task(&w).await,
+        running_task(&w).await,
+        running_task(&w).await,
+    );
+    let mut rows = Vec::new();
+    for (name, task) in [
+        ("done", done),
+        ("cancelled", cancelled),
+        ("deleted", deleted),
+        ("running", running),
+        ("lapsed", lapsed),
+        ("live", live_start),
+        ("already", already),
+    ] {
+        let r = start_in(&w, name, Some(task), CAPS).await.unwrap();
+        if !matches!(name, "lapsed" | "live") {
+            make_ready(&w, &r).await;
+        }
+        rows.push((name, r));
+    }
+    let conv_row = start_in(&w, "conv", None, CAPS).await.unwrap();
+    make_ready(&w, &conv_row).await;
+    let id_of = |n: &str| rows.iter().find(|(name, _)| *name == n).unwrap().1.id;
+    assert!(warm::mark_stopping(&w.pool, id_of("already"), "idle")
+        .await
+        .unwrap());
+    sqlx::query("UPDATE warm_sandbox SET lease_until = now() - interval '1 second' WHERE id = $1")
+        .bind(id_of("lapsed"))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    for t in [done, lapsed, live_start, already] {
+        end_task(&w, t, "completed").await;
+    }
+    end_task(&w, cancelled, "cancelled").await;
+    delete_task(&w, deleted).await;
+
+    let stopped = warm::stop_task_ended(&w.pool).await.unwrap();
+    let mut got: Vec<Uuid> = stopped.iter().map(|s| s.id).collect();
+    got.sort();
+    let mut want = vec![
+        id_of("done"),
+        id_of("cancelled"),
+        id_of("deleted"),
+        id_of("lapsed"),
+    ];
+    want.sort();
+    assert_eq!(got, want);
+    assert!(stopped.iter().all(|s| s.reason == "task_ended"));
+    for n in ["done", "cancelled", "deleted", "lapsed"] {
+        let r = warm_row(&w, id_of(n)).await;
+        assert_eq!(r.state, "stopping", "{n}");
+        assert_eq!(r.owner_instance, None, "{n}");
+        assert_eq!(r.lease_until, None, "{n}");
+    }
+    let sql = "SELECT stop_reason FROM warm_sandbox WHERE id = $1";
+    let reason = |id: Uuid| {
+        let pool = w.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<String>>(sql)
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(reason(id_of("done")).await.as_deref(), Some("task_ended"));
+    for n in ["running", "live"] {
+        assert_ne!(warm_row(&w, id_of(n)).await.state, "stopping", "{n}");
+    }
+    // An already stopping row keeps its reason.
+    assert_eq!(reason(id_of("already")).await.as_deref(), Some("idle"));
+    // A conversation row is never touched.
+    assert_ne!(warm_row(&w, conv_row.id).await.state, "stopping");
+    assert!(warm::stop_task_ended(&w.pool).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn drop_task_scopes_deletes_only_scope_rows_of_tasks_that_are_not_running() {
+    let w = world().await;
+    let (running, done, gone) = (
+        running_task(&w).await,
+        running_task(&w).await,
+        running_task(&w).await,
+    );
+    for t in [running, done, gone] {
+        let r = start_in(&w, "box", Some(t), CAPS).await.unwrap();
+        assert!(warm::mark_stopping(&w.pool, r.id, "idle").await.unwrap());
+        assert!(warm::delete_row(&w.pool, r.id).await.unwrap());
+    }
+    start_in(&w, "box", None, CAPS).await.unwrap();
+    assert_eq!(count(&w, "warm_sandbox_scope").await, 4);
+    end_task(&w, done, "completed").await;
+    delete_task(&w, gone).await;
+
+    assert_eq!(warm::drop_task_scopes(&w.pool).await.unwrap(), 2);
+    assert_eq!(count(&w, "warm_sandbox_scope").await, 2);
+    let left: Vec<Option<Uuid>> =
+        sqlx::query_scalar("SELECT task_id FROM warm_sandbox_scope ORDER BY task_id NULLS LAST")
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(left, vec![Some(running), None]);
+    assert_eq!(warm::drop_task_scopes(&w.pool).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn the_task_end_volume_step_erases_after_retain_seconds_from_ended_at() {
+    let w = world().await;
+    put(&w, &class("now", "task")).await;
+    let mut slow = class("slow", "task");
+    slow.retain_seconds = 3600;
+    put(&w, &slow).await;
+    put(&w, &class("held", "task")).await;
+    put(&w, &class("perc", "task")).await;
+
+    let (t_now, t_early, t_late, t_gone, t_run, t_held, t_busy) = (
+        running_task(&w).await,
+        running_task(&w).await,
+        running_task(&w).await,
+        running_task(&w).await,
+        running_task(&w).await,
+        running_task(&w).await,
+        running_task(&w).await,
+    );
+    let v_now = ready_task_volume(&w, "now", t_now).await;
+    let v_early = ready_task_volume(&w, "slow", t_early).await;
+    let v_late = ready_task_volume(&w, "slow", t_late).await;
+    let v_gone = ready_task_volume(&w, "now", t_gone).await;
+    let v_run = ready_task_volume(&w, "now", t_run).await;
+    let v_busy = leased_task_volume(&w, "perc", t_busy).await;
+    let held = leased_task_volume(&w, "held", t_held).await;
+    let row = start_holding(&w, t_held, &[held.id], w.me).await.unwrap();
+
+    for t in [t_now, t_early, t_late, t_held, t_busy] {
+        end_task(&w, t, "completed").await;
+    }
+    backdate_end(&w, t_early, 3599).await;
+    backdate_end(&w, t_late, 3601).await;
+    delete_task(&w, t_gone).await;
+
+    let moved = vol::stop_task_ended(&w.pool).await.unwrap();
+    let mut got: Vec<Uuid> = moved.iter().map(|v| v.id).collect();
+    got.sort();
+    let mut want = vec![v_now.id, v_late.id, v_gone.id];
+    want.sort();
+    assert_eq!(got, want);
+    for id in want {
+        let v = volume(&w, id).await;
+        assert_eq!(v.state, "erasing");
+        assert_eq!(v.stop_reason.as_deref(), Some("task_ended"));
+        assert_eq!(v.owner_instance, None);
+        assert_eq!(v.lease_until, None);
+    }
+    assert_eq!(volume(&w, v_early.id).await.state, "ready");
+    assert_eq!(volume(&w, v_run.id).await.state, "ready");
+    // A per-call lease in flight and a hold wait for their release.
+    let busy = volume(&w, v_busy.id).await;
+    assert_eq!(
+        (busy.state.as_str(), busy.owner_instance),
+        ("busy", Some(w.me))
+    );
+    let h = volume(&w, held.id).await;
+    assert_eq!((h.state.as_str(), h.holder_warm_id), ("busy", Some(row.id)));
+    assert!(vol::stop_task_ended(&w.pool).await.unwrap().is_empty());
+
+    // The release of the lease makes the row catchable by a later sweep.
+    assert!(vol::release(&w.pool, v_busy.id, w.me).await.unwrap());
+    assert_eq!(vol::stop_task_ended(&w.pool).await.unwrap().len(), 1);
+    // An erasing held row stays untouched.
+    sqlx::query(
+        "UPDATE managed_volume SET state = 'erasing', stop_reason = 'operator' WHERE id = $1",
+    )
+    .bind(held.id)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    assert!(vol::stop_task_ended(&w.pool).await.unwrap().is_empty());
+    assert_eq!(
+        volume(&w, held.id).await.stop_reason.as_deref(),
+        Some("operator")
+    );
+}
+
+#[tokio::test]
+async fn the_task_end_steps_write_no_authz_audit_row() {
+    let w = world().await;
+    put(&w, &class("scratch", "task")).await;
+    let t = running_task(&w).await;
+    let r = start_in(&w, "box", Some(t), CAPS).await.unwrap();
+    make_ready(&w, &r).await;
+    ready_task_volume(&w, "scratch", t).await;
+    end_task(&w, t, "completed").await;
+    let before = count(&w, "authz_audit").await;
+    assert_eq!(warm::stop_task_ended(&w.pool).await.unwrap().len(), 1);
+    assert_eq!(vol::stop_task_ended(&w.pool).await.unwrap().len(), 1);
+    // The scope row stays while the stopping row exists, and goes once the reap deleted it.
+    assert!(warm::delete_row(&w.pool, r.id).await.unwrap());
+    assert_eq!(warm::drop_task_scopes(&w.pool).await.unwrap(), 1);
+    assert_eq!(count(&w, "authz_audit").await, before);
+}
+
+#[tokio::test]
+async fn the_hold_backstop_clears_a_hold_whose_warm_row_is_missing() {
+    let w = world().await;
+    put(&w, &class("a", "task")).await;
+    put(&w, &class("b", "task")).await;
+    put(&w, &class("c", "task")).await;
+    let (ta, tb, tc) = (
+        running_task(&w).await,
+        running_task(&w).await,
+        running_task(&w).await,
+    );
+    let orphan = leased_task_volume(&w, "a", ta).await;
+    start_holding(&w, ta, &[orphan.id], w.me).await.unwrap();
+    let live = leased_task_volume(&w, "b", tb).await;
+    let live_row = start_holding(&w, tb, &[live.id], w.me).await.unwrap();
+    let erasing = leased_task_volume(&w, "c", tc).await;
+    start_holding(&w, tc, &[erasing.id], w.me).await.unwrap();
+    // Remove two warm rows without the release a delete does (the backstop's case).
+    for v in [&orphan, &erasing] {
+        sqlx::query("DELETE FROM warm_sandbox WHERE id = (SELECT holder_warm_id FROM managed_volume WHERE id = $1)")
+            .bind(v.id)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "UPDATE managed_volume SET state = 'erasing', stop_reason = 'operator' WHERE id = $1",
+    )
+    .bind(erasing.id)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let before = volume(&w, orphan.id).await.last_used_at;
+
+    let mut listed: Vec<Uuid> = vol::orphan_holds(&w.pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|v| v.id)
+        .collect();
+    listed.sort();
+    let mut want = vec![orphan.id, erasing.id];
+    want.sort();
+    assert_eq!(listed, want);
+    assert!(!listed.contains(&live.id));
+
+    assert!(vol::clear_orphan_hold(&w.pool, orphan.id).await.unwrap());
+    let cleared = volume(&w, orphan.id).await;
+    assert_eq!(
+        (cleared.state.as_str(), cleared.holder_warm_id),
+        ("ready", None)
+    );
+    assert!(cleared.last_used_at > before);
+    assert!(vol::clear_orphan_hold(&w.pool, erasing.id).await.unwrap());
+    let e = volume(&w, erasing.id).await;
+    assert_eq!((e.state.as_str(), e.holder_warm_id), ("erasing", None));
+    assert!(!vol::clear_orphan_hold(&w.pool, orphan.id).await.unwrap());
+    // A row whose warm row exists is never cleared, even when asked.
+    assert!(!vol::clear_orphan_hold(&w.pool, live.id).await.unwrap());
+    assert_eq!(volume(&w, live.id).await.holder_warm_id, Some(live_row.id));
+    assert!(vol::orphan_holds(&w.pool).await.unwrap().is_empty());
+}

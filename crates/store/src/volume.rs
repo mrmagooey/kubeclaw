@@ -925,6 +925,76 @@ pub async fn stop_idle(pool: &PgPool) -> anyhow::Result<Vec<VolumeRow>> {
     .await?)
 }
 
+/// Task-end sweep: `ready` task volumes with no holder, whose task is not running and ended at least the class's `retain_seconds`
+/// ago (or no longer exists), -> `erasing` (`task_ended`). A `busy` row (a per-call lease in flight, or a hold) waits for its release
+/// and is caught by a later sweep; an `erasing` row is untouched. Reads `task` and `volume_class` only, never `warm_sandbox`: a hold
+/// is respected through `holder_warm_id IS NULL` on the row being updated.
+pub async fn stop_task_ended(pool: &PgPool) -> anyhow::Result<Vec<VolumeRow>> {
+    Ok(sqlx::query_as(&format!(
+        "UPDATE managed_volume m SET state = 'erasing', stop_reason = 'task_ended', owner_instance = NULL, lease_until = NULL \
+         FROM volume_class c \
+         WHERE c.name = m.class AND m.task_id IS NOT NULL AND m.state = 'ready' AND m.holder_warm_id IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM task t WHERE t.id = m.task_id \
+                 AND (t.status = 'running' OR t.ended_at + make_interval(secs => c.retain_seconds) > now())) \
+         RETURNING {COLUMNS_M}"
+    ))
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Volumes whose `holder_warm_id` names no `warm_sandbox` row (the hold backstop). Two statements, so no statement touches both
+/// tables; a warm row id is only ever named by a hold inside the transaction that inserts it, so a missing row stays missing.
+pub async fn orphan_holds(pool: &PgPool) -> anyhow::Result<Vec<VolumeRow>> {
+    let held: Vec<VolumeRow> = sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM managed_volume WHERE holder_warm_id IS NOT NULL ORDER BY id"
+    ))
+    .fetch_all(pool)
+    .await?;
+    if held.is_empty() {
+        return Ok(held);
+    }
+    let holders: Vec<Uuid> = held.iter().filter_map(|v| v.holder_warm_id).collect();
+    let present: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM warm_sandbox WHERE id = ANY($1)")
+        .bind(&holders)
+        .fetch_all(pool)
+        .await?;
+    Ok(held
+        .into_iter()
+        .filter(|v| v.holder_warm_id.is_some_and(|h| !present.contains(&h)))
+        .collect())
+}
+
+/// Clears the hold of `volume_id` when its holder names no warm row: a `busy` row becomes `ready` (`last_used_at` advances), an
+/// `erasing` one stays `erasing`. Conditional on the holder still being the one that was read. False = nothing to clear.
+pub async fn clear_orphan_hold(pool: &PgPool, volume_id: Uuid) -> anyhow::Result<bool> {
+    let holder: Option<Uuid> = sqlx::query_scalar("SELECT holder_warm_id FROM managed_volume WHERE id = $1")
+        .bind(volume_id)
+        .fetch_optional(pool)
+        .await?
+        .flatten();
+    let Some(holder) = holder else {
+        return Ok(false);
+    };
+    let exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM warm_sandbox WHERE id = $1")
+        .bind(holder)
+        .fetch_optional(pool)
+        .await?;
+    if exists.is_some() {
+        return Ok(false);
+    }
+    let res = sqlx::query(
+        "UPDATE managed_volume SET holder_warm_id = NULL, owner_instance = NULL, lease_until = NULL, \
+            state = CASE WHEN state = 'busy' THEN 'ready' ELSE state END, \
+            last_used_at = CASE WHEN state = 'busy' THEN now() ELSE last_used_at END \
+         WHERE id = $1 AND holder_warm_id = $2",
+    )
+    .bind(volume_id)
+    .bind(holder)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
 /// Every `erasing` row: the sweep deletes its PVC and then [`delete_row`].
 pub async fn erasing_rows(pool: &PgPool) -> anyhow::Result<Vec<VolumeRow>> {
     Ok(sqlx::query_as(&format!(
