@@ -836,11 +836,11 @@ async fn the_race_denial_between_pre_check_and_park_gives_a_refused_request() {
     .await
     .unwrap();
     assert_eq!((status.as_str(), approvals, parked), ("pending", 1, true));
-    // L1: the refused park is no wait. The run's entry ends with a status the activity stream already knows, and never `waiting`.
+    // The refused park is no wait: the run's entry ends `pending` (the row's status; the run resumes in a new execution), never `waiting`.
     assert_eq!(
         run_ended_statuses(w, b),
-        vec!["completed".to_string()],
-        "a refused park ends its activity entry as a finished segment"
+        vec!["pending".to_string()],
+        "a refused park ends its activity entry `pending`, the status its row has"
     );
     let refused: Uuid =
         sqlx::query_scalar("SELECT id FROM approval_request WHERE state = 'refused'")

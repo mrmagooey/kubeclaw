@@ -377,7 +377,7 @@ async fn deadlocks(pool: &PgPool) -> i64 {
 async fn wait_blocked(pool: &PgPool, fragment: &str) {
     for _ in 0..500 {
         let n: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1 AND pid <> pg_backend_pid()",
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE $1 AND pid <> pg_backend_pid()",
         )
         .bind(format!("%{fragment}%"))
         .fetch_one(pool)

@@ -1740,12 +1740,12 @@ An event is a JSON object: `id`, `turn_id` (the turn it belongs to), `at` (RFC 3
 | `approval.created` | `approval`: `{id (the owner only), tool, status ("pending"), expires_at, parked}` |
 | `approval.resolved` | `approval`: `{id (the owner only), tool, status, resolution}` |
 | `run.started` | `run` (`id`, `profile`, `mode`), `parent_run_id` |
-| `run.ended` | `status` (`completed`, `max_iterations`, `context_exhausted`, `timed_out`, `cancelled`, `failed`, `waiting`), `model_calls`, `tool_calls`, `input_tokens`, `output_tokens` |
+| `run.ended` | `status` (`completed`, `max_iterations`, `context_exhausted`, `timed_out`, `cancelled`, `failed`, `waiting`, `pending`), `model_calls`, `tool_calls`, `input_tokens`, `output_tokens` |
 | `task.started` | `task_id`, `source` (`capability`, `job`, `agent`), `tool` |
 | `task.settled` | `task_id`, `status` (`completed`, `failed`, `cancelled`, `timed_out`) |
 
 `turn.ended` tells `timed_out` from `failed`. A foreground run dropped with its parent ends `run.ended` with `cancelled`; a background run parked on an approval ends its own entry `completed` with a last
-`run.ended` of `waiting` (the resumed execution opens a new entry). A capability run whose park was refused (it never waited) ends its entry `completed` with a `run.ended` of `completed`, and the resume opens a new entry. Background-task settles from store-layer sweeps, a disabled principal or a removed capability are not reported (risk 391). A `task.settled` or `approval.resolved` (and the `tool.finished` of a call still open) that
+`run.ended` of `waiting` (the resumed execution opens a new entry). A `run.ended` of `pending` means the execution ended and the run will resume (a capability run whose park was refused never waited: its entry ends `pending`, and the resume opens a new entry). Background-task settles from store-layer sweeps, a disabled principal or a removed capability are not reported (risk 391). A `task.settled` or `approval.resolved` (and the `tool.finished` of a call still open) that
 arrives after its turn ended is shown while the turn is retained: it is added to the ended turn and streamed, and `turn.ended` does not change.
 
 **Bounds.** A turn keeps its last 512 events; the process keeps 256 turns and about 32 MiB of event text. Ended turns are kept for `KUBECLAW_ACTIVITY_RETENTION_SECS` (default 900), then removed. Over the

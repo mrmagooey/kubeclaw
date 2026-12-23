@@ -705,9 +705,8 @@ async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, 
             guard.settle(false, "", 0, 0, 0);
             run_metrics::record_approval(profile, "background", "refused");
             tracing::info!(run = %row.id, approval = %approval_id, reason = why.as_str(), "a capability run's park was refused at the authoritative check");
-            // The run never waited, so its entry does not end `waiting`: this execution segment finished (`completed`) and the resume opens a
-            // new entry.
-            Some(RunStatus::Completed)
+            // The run never waited: its row is `pending` and the resume opens a new entry, so the entry ends `run.ended{pending}` (`run_outcome` maps it to `completed` for the turn).
+            Some(RunStatus::Pending)
         }
         // The pre-check in the run loop refuses a run at the cap before it gets here, so this is a race the SQL bound closes: stop the run.
         Ok(Park::CapReached) => {

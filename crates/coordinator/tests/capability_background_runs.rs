@@ -3400,6 +3400,49 @@ async fn capability_service_epoch_rotation_ends_reads_not_runs() {
     assert_eq!(task_end(&w.pool, id).await.0, "completed");
 }
 
+#[tokio::test]
+async fn capability_service_principal_disable_ends_reads_not_runs() {
+    let w = world(vec!["REPORT: done"]).await;
+    let h = serve(&w, |s| s, true).await;
+    let id = child(&w, "scan").await;
+    let token = h.token(&w);
+    let (status, _, v) = call(&h, "GET", &run_path(id), &token, None).await;
+    assert_eq!(status, 200, "positive control: {v}");
+
+    let disabled =
+        sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE username = 'svc:echo'"#)
+            .execute(&w.pool)
+            .await
+            .unwrap()
+            .rows_affected();
+    assert_eq!(disabled, 1, "svc:echo exists");
+
+    for (method, path) in [
+        ("GET", run_path(id)),
+        ("GET", format!("{}?wait=1", run_path(id))),
+        ("GET", "/v1/agent-runs".to_string()),
+        ("POST", format!("{}/cancel", run_path(id))),
+    ] {
+        let (status, _, v) = call(&h, method, &path, &token, Some("{}")).await;
+        assert_eq!(
+            (status, code(&v).as_str()),
+            (403, "principal_disabled"),
+            "{method} {path}: {v}"
+        );
+    }
+    let (status, v) = h.post(&token, None, &bg_body()).await;
+    assert_eq!(
+        (status, code(&v).as_str()),
+        (403, "principal_disabled"),
+        "{v}"
+    );
+    // The run itself is not the service principal's: it goes on and completes.
+    assert_eq!(task_end(&w.pool, id).await.0, "running");
+    run_pending(&w).await;
+    assert_eq!(run_status(&w.pool, id).await, "completed");
+    assert_eq!(task_end(&w.pool, id).await.0, "completed");
+}
+
 // ------------------------------------------------------------------------------------------------ Task 12: gateway refusals and their audit rows
 
 /// `(resource, reason, via)` of every deny row of alice (nothing is filtered out: a start writes no deny row of its own).
