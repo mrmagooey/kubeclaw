@@ -703,3 +703,60 @@ async fn first_use_needs_warm_an_allowlist_and_no_interpreter() {
     sh["commands"] = serde_json::json!({"mode": "allowlist", "allow": ["/usr/bin/python3.11"]});
     f.refused(sh, "commands.allow", "first_use").await;
 }
+
+#[tokio::test]
+async fn warm_scope_validation_matrix() {
+    let f = Fixture::new().await; // conversation ceiling 1800, task ceiling 86400
+    let put = |warm: serde_json::Value| {
+        let f = &f;
+        async move {
+            let mut b = box_json("ws");
+            b["warm"] = warm;
+            f.put("ws", &b).await
+        }
+    };
+    // task scope is stored with its scope; a conversation block never carries one
+    let (s, v) = put(serde_json::json!({"scope": "task"})).await;
+    assert_eq!(s, 201, "{v}");
+    assert_eq!(v["warm"], serde_json::json!({"idle_seconds": 900, "max_seconds": 86400, "scope": "task"}), "an unset task max is the task ceiling");
+    let (_, v) = put(serde_json::json!({"scope": "task", "max_seconds": 600})).await;
+    assert_eq!(v["warm"], serde_json::json!({"idle_seconds": 600, "max_seconds": 600, "scope": "task"}), "the idle default is capped at max_seconds");
+    let (_, v) = put(serde_json::json!({"scope": "task", "idle_seconds": 120, "max_seconds": 86400})).await;
+    assert_eq!(v["warm"], serde_json::json!({"idle_seconds": 120, "max_seconds": 86400, "scope": "task"}));
+    for w in [serde_json::json!({"scope": "conversation"}), serde_json::json!({})] {
+        let (s, v) = put(w.clone()).await;
+        assert_eq!(s, 200, "{w}: {v}");
+        assert_eq!(v["warm"], serde_json::json!({"idle_seconds": 900, "max_seconds": 1800}), "{w}");
+    }
+    assert_eq!(f.get("/admin/sandboxes/ws").await.1["warm"], serde_json::json!({"idle_seconds": 900, "max_seconds": 1800}));
+    // refusals
+    for (warm, field) in [
+        (serde_json::json!({"scope": "pod"}), "warm.scope"),
+        (serde_json::json!({"scope": "Task"}), "warm.scope"),
+        (serde_json::json!({"scope": "conversation", "max_seconds": 14401}), "warm.max_seconds"),
+        (serde_json::json!({"max_seconds": 86400}), "warm.max_seconds"),
+        (serde_json::json!({"scope": "task", "max_seconds": 86401}), "warm.max_seconds"),
+        (serde_json::json!({"scope": "task", "max_seconds": 299}), "warm.max_seconds"),
+        (serde_json::json!({"scope": "task", "idle_seconds": 59}), "warm.idle_seconds"),
+        (serde_json::json!({"scope": "task", "idle_seconds": 700, "max_seconds": 600}), "warm.idle_seconds"),
+    ] {
+        let mut b = box_json("wz");
+        b["warm"] = warm.clone();
+        let (s, v) = f.put("wz", &b).await;
+        assert_eq!(s, 400, "{warm}: {v}");
+        assert!(v["field"].as_str().unwrap().starts_with(field), "{warm}: {v}");
+    }
+    // credentials stay refused for a task sandbox
+    let mut c = box_json("wc");
+    c["network"] = "broker".into();
+    c["credentials"] = serde_json::json!(["echo-passthrough"]);
+    c["warm"] = serde_json::json!({"scope": "task"});
+    f.refused(c, "warm", "credentials").await;
+    // volumes: only with a task scope
+    for w in [serde_json::json!({}), serde_json::json!({"scope": "conversation"})] {
+        let mut b = box_json("wv");
+        b["warm"] = w;
+        b["volumes"] = serde_json::json!([{"class": "tmp", "path": "/work"}]);
+        f.refused(b, "volumes", "volumes can be combined with warm only when warm.scope is task").await;
+    }
+}

@@ -2315,7 +2315,7 @@ async fn admit_sandbox(
     // per-call copy (and returned for dispatch, which fails closed unless it claims that very row).
     let mut narrowed = snapshot.only(&entry.name);
     let mut pre = None;
-    if entry.approval == sandbox::Approval::FirstUse && entry.warm.is_some() {
+    if entry.approval == sandbox::Approval::FirstUse && entry.warm.is_some() && !entry.task_scoped() {
         match kubeclaw_store::warm_sandbox::peek(&deps.pool, &entry.name, ctx.principal.0, ctx.conversation.0, None).await {
             Ok(Some(row)) if row.fingerprint == entry.fingerprint() && row.approved_commands.iter().any(|c| c == &prepared.argv[0]) => {
                 pre = Some(row.id);
@@ -2501,8 +2501,9 @@ async fn dispatch_sandbox(
     };
     // W5-W11: a warm sandbox (only while warm sandboxes are switched on: `with_warm_switch`) runs in its conversation's pod.
     if entry.warm.is_some() {
-        // V4: a warm sandbox mounts no volumes this cycle (the admin route refuses the pair; a hand-edited row fails closed).
-        if !entry.volumes.is_empty() {
+        // A task-scoped warm sandbox is not dispatched yet (its pod would be claimed without the task), and a conversation-scoped one
+        // mounts no volumes (the admin route refuses the pair; a hand-edited row fails closed).
+        if entry.task_scoped() || !entry.volumes.is_empty() {
             return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, crate::task::background_text::TOOL_COULD_NOT_BE_RUN);
         }
         return warm::dispatch(deps, ctx, entry, &prepared, pre).await;

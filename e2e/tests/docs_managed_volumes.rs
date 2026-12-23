@@ -36,7 +36,7 @@ fn the_tool_author_guide_documents_managed_volumes() {
             "`reclaimPolicy`",
             "A background tool (`background`) refuses `volumes`",
             "a `parallel_safe` tool may mount only read-only volumes",
-            "a `warm` sandbox refuses `volumes`",
+            "a conversation-scoped `warm` sandbox refuses `volumes`",
             "Files in <path> persist across conversations.",
             "Files in <path> persist for this conversation.",
             "<path> is read-only shared data.",
@@ -92,7 +92,7 @@ fn admin_api_and_changelog_mention_the_feature() {
             "The optional `volumes` list (default absent",
             "naming a class the stored manifest did not name needs `admin:volumes` besides `admin:tools`",
             "`volumes` (optional, absent when not set) has the shape and rules of a tool manifest's `volumes`",
-            "`volumes` together with `warm` is a `400` `invalid_sandbox`",
+            "`volumes` together with `warm` is a `400` `invalid_sandbox` (`field: volumes`) unless `warm.scope` is `task`",
         ],
     );
     assert_mentions("CHANGELOG.md", &read_norm("CHANGELOG.md"), &["Managed volumes", "`deploy/components/managed-volumes`", "`invoke volume:<class>`", "`KUBECLAW_VOLUMES`", "`0084`", "`volumes_pending`"]);

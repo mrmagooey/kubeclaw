@@ -71,11 +71,28 @@ impl Approval {
     }
 }
 
+/// Whose pod a warm sandbox is: one per conversation (the default), or one per background task, shared by its sibling runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmScope {
+    Conversation,
+    Task,
+}
+
+impl WarmScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WarmScope::Conversation => "conversation",
+            WarmScope::Task => "task",
+        }
+    }
+}
+
 /// The `warm` block of a sandbox (W1), defaults applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Warm {
     pub idle_seconds: u64,
     pub max_seconds: u64,
+    pub scope: WarmScope,
 }
 
 /// One offered sandbox, as it was when the turn listed its tools (S16).
@@ -115,6 +132,33 @@ impl SandboxSnapshot {
     }
 }
 
+/// The `warm` block of a stored row: `scope` is `conversation` (default) or `task`; an unset task `max_seconds` reads the task default.
+fn warm_from_manifest(w: Option<&Value>) -> Result<Option<Warm>, String> {
+    let w = match w {
+        None | Some(Value::Null) => return Ok(None),
+        Some(w) => w,
+    };
+    let scope = match w.get("scope") {
+        None | Some(Value::Null) => WarmScope::Conversation,
+        Some(Value::String(s)) if s == "conversation" => WarmScope::Conversation,
+        Some(Value::String(s)) if s == "task" => WarmScope::Task,
+        Some(_) => return Err("warm.scope is invalid".into()),
+    };
+    let field = |key: &str, default: u64| match w.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("warm.{key} is invalid")),
+    };
+    let default_max = match scope {
+        WarmScope::Conversation => crate::admin::sandbox_routes::DEFAULT_WARM_MAX_SECONDS,
+        WarmScope::Task => crate::admin::sandbox_routes::DEFAULT_WARM_TASK_MAX_SECONDS,
+    };
+    Ok(Some(Warm {
+        idle_seconds: field("idle_seconds", kubeclaw_store::warm_sandbox::DEFAULT_IDLE_SECONDS)?,
+        max_seconds: field("max_seconds", default_max)?,
+        scope,
+    }))
+}
+
 fn u32_field(v: &Value, key: &str) -> Result<u32, String> {
     v.get(key).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| format!("limits.{key} is missing or invalid"))
 }
@@ -134,22 +178,13 @@ impl SandboxEntry {
             "never" => Approval::Never,
             other => return Err(format!("unknown approval mode {other:?}")),
         };
-        let warm = match &m.warm {
-            None | Some(Value::Null) => None,
-            Some(w) => {
-                let field = |key: &str, default: u64| match w.get(key) {
-                    None | Some(Value::Null) => Ok(default),
-                    Some(v) => v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("warm.{key} is invalid")),
-                };
-                Some(Warm {
-                    idle_seconds: field("idle_seconds", kubeclaw_store::warm_sandbox::DEFAULT_IDLE_SECONDS)?,
-                    max_seconds: field("max_seconds", crate::admin::sandbox_routes::DEFAULT_WARM_MAX_SECONDS)?,
-                })
-            }
-        };
+        let warm = warm_from_manifest(m.warm.as_ref())?;
         // Fail closed on a hand-edited row the admin route would have refused (W1, W9).
         if warm.is_some() && !m.credentials.is_empty() {
             return Err("a warm sandbox may not hold credentials".into());
+        }
+        if warm.is_some_and(|w| w.scope == WarmScope::Conversation) && !m.volumes.is_empty() {
+            return Err("a conversation-scoped warm sandbox may not mount volumes".into());
         }
         if approval == Approval::FirstUse && warm.is_none() {
             return Err("approval first_use needs a warm block".into());
@@ -260,8 +295,19 @@ impl SandboxEntry {
         }
     }
 
+    /// Whether this is a warm sandbox whose pod belongs to a background task rather than a conversation.
+    pub fn task_scoped(&self) -> bool {
+        self.warm.is_some_and(|w| w.scope == WarmScope::Task)
+    }
+
+    /// `scope` appears only for a task sandbox, so a conversation sandbox fingerprints exactly as it always did.
     fn warm_json(&self) -> Value {
-        self.warm.map(|w| json!({"idle_seconds": w.idle_seconds, "max_seconds": w.max_seconds})).unwrap_or(Value::Null)
+        let Some(w) = self.warm else { return Value::Null };
+        let mut v = json!({"idle_seconds": w.idle_seconds, "max_seconds": w.max_seconds});
+        if w.scope == WarmScope::Task {
+            v["scope"] = json!(w.scope.as_str());
+        }
+        v
     }
 
     fn commands_json(&self) -> Value {
@@ -973,7 +1019,7 @@ mod tests {
             ("runtime_class", Box::new(|m| m.runtime_class = Some("gvisor".into()))),
             ("approval", Box::new(|m| m.approval = Approval::Never)),
             ("approval first_use", Box::new(|m| m.approval = Approval::FirstUse)),
-            ("warm", Box::new(|m| m.warm = Some(Warm { idle_seconds: 60, max_seconds: 600 }))),
+            ("warm", Box::new(|m| m.warm = Some(Warm { idle_seconds: 60, max_seconds: 600, scope: WarmScope::Conversation }))),
             ("commands mode", Box::new(|m| m.commands = Commands::Any)),
             ("commands allowlist", Box::new(|m| m.commands = Commands::Allowlist(vec!["/bin/sh".into()]))),
             ("commands allowlist extra", Box::new(|m| m.commands = Commands::Allowlist(vec!["/bin/cat".into(), "/bin/ls".into()]))),
@@ -1024,7 +1070,7 @@ mod tests {
     #[test]
     fn warm_and_first_use_are_part_of_the_fingerprint_and_the_recorded_row_is_not() {
         let mut base = allow(&["/bin/cat"]);
-        base.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600 });
+        base.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600, scope: WarmScope::Conversation });
         base.approval = Approval::FirstUse;
         let f = base.fingerprint();
         let call = Prepared { argv: vec!["/bin/cat".into()], stdin: None, cwd: "/work".into(), timeout_seconds: 60 };
@@ -1042,9 +1088,79 @@ mod tests {
     }
 
     #[test]
+    fn a_conversation_sandbox_fingerprints_exactly_as_before() {
+        let mut base = allow(&["/bin/cat"]);
+        base.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600, scope: WarmScope::Conversation });
+        base.approval = Approval::FirstUse;
+        // Computed with the code before the scope existed.
+        let before = r#"{"approval":"first_use","commands":{"allow":["/bin/cat"],"mode":"allowlist"},"credentials":[],"image":"registry.example/box@sha256:0000000000000000000000000000000000000000000000000000000000000000","limits":{"cpu":"1","memory":"512Mi","output_max_bytes":262144,"timeout_seconds":60,"work_mib":256},"name":"box","network":"none","run_as":null,"runtime_class":null,"warm":{"idle_seconds":900,"max_seconds":3600}}"#;
+        assert_eq!(base.fingerprint(), before);
+        let plain = allow(&["/bin/cat"]);
+        assert!(plain.fingerprint().ends_with(r#""warm":null}"#), "{}", plain.fingerprint());
+    }
+
+    #[test]
+    fn a_task_scope_changes_the_fingerprint_and_the_approval_canonical_settings() {
+        let mut conv = allow(&["/bin/cat"]);
+        conv.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600, scope: WarmScope::Conversation });
+        let mut task = conv.clone();
+        task.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600, scope: WarmScope::Task });
+        assert!(task.task_scoped() && !conv.task_scoped() && !allow(&["/bin/cat"]).task_scoped());
+        assert_ne!(conv.fingerprint(), task.fingerprint());
+        assert!(task.fingerprint().contains(r#""warm":{"idle_seconds":900,"max_seconds":3600,"scope":"task"}"#), "{}", task.fingerprint());
+        assert!(!conv.fingerprint().contains("scope"));
+        let call = Prepared { argv: vec!["/bin/cat".into()], stdin: None, cwd: "/work".into(), timeout_seconds: 60 };
+        let v: Value = serde_json::from_str(&canonical(&task, &call)).unwrap();
+        assert_eq!(v["settings"]["warm"], json!({"idle_seconds": 900, "max_seconds": 3600, "scope": "task"}));
+        let v: Value = serde_json::from_str(&canonical(&conv, &call)).unwrap();
+        assert_eq!(v["settings"]["warm"], json!({"idle_seconds": 900, "max_seconds": 3600}));
+        let mut with_vol = task.clone();
+        with_vol.volumes = vec![kubeclaw_store::volume::VolumeDecl { class: "scratch".into(), path: "/work".into(), read_only: None }];
+        assert_ne!(with_vol.fingerprint(), task.fingerprint(), "volumes change it as before");
+    }
+
+    #[test]
+    fn from_manifest_reads_the_scope_and_fails_closed() {
+        let base = |warm: Value| kubeclaw_store::sandbox::SandboxManifest {
+            name: "box".into(),
+            image: "img".into(),
+            description: "d".into(),
+            commands: allow_json(&["/bin/cat"]),
+            network: "none".into(),
+            credentials: vec![],
+            runtime_class: None,
+            limits: json!({"timeout_seconds": 60, "cpu": "1", "memory": "512Mi", "output_max_bytes": 1024, "work_mib": 16}),
+            approval: "always".into(),
+            warm: Some(warm),
+            run_as: None,
+            volumes: vec![],
+        };
+        let w = |m: &kubeclaw_store::sandbox::SandboxManifest| SandboxEntry::from_manifest(m).unwrap().warm.unwrap();
+        assert_eq!(w(&base(json!({"idle_seconds": 120}))).scope, WarmScope::Conversation);
+        assert_eq!(w(&base(json!({"scope": "conversation"}))).scope, WarmScope::Conversation);
+        assert_eq!(w(&base(json!({"scope": null}))).scope, WarmScope::Conversation);
+        let t = w(&base(json!({"scope": "task"})));
+        assert_eq!((t.scope, t.max_seconds, t.idle_seconds), (WarmScope::Task, 86_400, 900), "an unset task max_seconds reads the task default");
+        assert_eq!(w(&base(json!({"scope": "task", "max_seconds": 7200}))).max_seconds, 7200);
+        for bad in [json!({"scope": "x"}), json!({"scope": 1}), json!({"scope": "Task"})] {
+            assert!(SandboxEntry::from_manifest(&base(bad.clone())).is_err(), "{bad}");
+        }
+        let vols = vec![kubeclaw_store::volume::VolumeDecl { class: "scratch".into(), path: "/work".into(), read_only: None }];
+        let mut conv_vols = base(json!({"idle_seconds": 120}));
+        conv_vols.volumes = vols.clone();
+        assert!(SandboxEntry::from_manifest(&conv_vols).is_err(), "a conversation warm sandbox with volumes");
+        let mut task_vols = base(json!({"scope": "task"}));
+        task_vols.volumes = vols;
+        assert!(SandboxEntry::from_manifest(&task_vols).is_ok(), "a task warm sandbox may hold volumes");
+        let mut task_creds = base(json!({"scope": "task"}));
+        task_creds.credentials = vec!["c".into()];
+        assert!(SandboxEntry::from_manifest(&task_creds).is_err(), "a task warm sandbox refuses credentials");
+    }
+
+    #[test]
     fn the_warm_switch_off_makes_a_warm_sandbox_per_call_and_first_use_always() {
         let mut e = allow(&["/bin/cat"]);
-        e.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600 });
+        e.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600, scope: WarmScope::Conversation });
         e.approval = Approval::FirstUse;
         let off = e.clone().with_warm_switch(false);
         assert_eq!((off.warm, off.approval), (None, Approval::Always));
@@ -1071,7 +1187,7 @@ mod tests {
             volumes: vec![],
         };
         let e = SandboxEntry::from_manifest(&base()).unwrap();
-        assert_eq!((e.approval, e.warm), (Approval::FirstUse, Some(Warm { idle_seconds: 120, max_seconds: 3600 })));
+        assert_eq!((e.approval, e.warm), (Approval::FirstUse, Some(Warm { idle_seconds: 120, max_seconds: 3600, scope: WarmScope::Conversation })));
         let mut no_warm = base();
         no_warm.warm = None;
         assert!(SandboxEntry::from_manifest(&no_warm).is_err(), "first_use needs warm");
@@ -1097,7 +1213,7 @@ mod tests {
     fn the_description_is_per_sandbox() {
         let mut warm = allow(&["/bin/cat"]);
         warm.name = "w".into();
-        warm.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600 });
+        warm.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600, scope: WarmScope::Conversation });
         let mut per_call = allow(&["/bin/cat"]);
         per_call.name = "p".into();
         let d = description(&[("w".to_string(), warm), ("p".to_string(), per_call)].into_iter().collect(), &BTreeMap::new());
