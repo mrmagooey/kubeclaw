@@ -164,10 +164,9 @@ fn the_changelog_and_the_design_files_record_it() {
         "`kubeclaw_audio_requests_total`",
         "`kubeclaw_audio_request_seconds`",
     ]);
-    for f in ["docs/specs/2026-12-03-v2-voice.md"] {
-        assert!(
-            support_docs::repo_root().join(f).is_file(),
-            "{f} is missing"
-        );
-    }
+    let f = "docs/specs/2026-12-03-v2-voice.md";
+    assert!(
+        support_docs::repo_root().join(f).is_file(),
+        "{f} is missing"
+    );
 }

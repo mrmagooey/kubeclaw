@@ -590,3 +590,37 @@ async fn error_display_never_contains_the_token() {
     assert!(!e.to_string().contains("svc-secret"));
     assert!(!format!("{e:?}").contains("svc-secret"));
 }
+
+#[tokio::test]
+async fn run_view_pending_approval_id_present_absent_and_null() {
+    let (fake, url) = serve().await;
+    let d = delegation(&fake, &url).await;
+    let runs = AgentRuns::new(http(), &url);
+    fake.push(minted("d-1", 900));
+
+    // Present: a waiting run names the approval it is parked on.
+    let mut waiting = run_json("r-1", "waiting", false);
+    waiting["pending_approval_id"] = json!("a-1");
+    fake.push(reply(200, waiting));
+
+    // Absent: an older coordinator omits the field.
+    fake.push(reply(200, run_json("r-1", "running", false)));
+
+    // Null: a run that is not waiting says so with null.
+    let mut null = run_json("r-1", "running", false);
+    null["pending_approval_id"] = Value::Null;
+    fake.push(reply(200, null));
+
+    let w = runs.get(&d, "r-1", None).await.unwrap();
+    assert_eq!(w.status, "waiting");
+    assert!(!w.terminal, "a waiting run is not terminal");
+    assert_eq!(w.pending_approval_id.as_deref(), Some("a-1"));
+
+    let absent = runs.get(&d, "r-1", None).await.unwrap();
+    assert_eq!(absent.pending_approval_id, None);
+
+    let null = runs.get(&d, "r-1", None).await.unwrap();
+    assert_eq!(null.pending_approval_id, None);
+    // The field is a known field now, so it is not kept in `extra`.
+    assert!(!null.extra.contains_key("pending_approval_id"));
+}

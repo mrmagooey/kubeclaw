@@ -1156,6 +1156,16 @@
             "format": "uuid",
             "type": "string"
           },
+          "parent_task": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalParentTask"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "parked": {
             "type": "boolean"
           },
@@ -1198,6 +1208,16 @@
           "source": {
             "$ref": "#/components/schemas/ApprovalSource"
           },
+          "started_via": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "status": {
             "$ref": "#/components/schemas/ApprovalStatus"
           },
@@ -1231,6 +1251,8 @@
           "parked",
           "announced",
           "decided_by",
+          "started_via",
+          "parent_task",
           "user"
         ],
         "type": "object"
@@ -1908,6 +1930,16 @@
             "format": "uuid",
             "type": "string"
           },
+          "parent_task": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalParentTask"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "parked": {
             "type": "boolean"
           },
@@ -1950,6 +1982,16 @@
           "source": {
             "$ref": "#/components/schemas/ApprovalSource"
           },
+          "started_via": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "status": {
             "$ref": "#/components/schemas/ApprovalStatus"
           },
@@ -1979,7 +2021,9 @@
           "agent_run",
           "parked",
           "announced",
-          "decided_by"
+          "decided_by",
+          "started_via",
+          "parent_task"
         ],
         "type": "object"
       },
@@ -2075,6 +2119,16 @@
             "format": "uuid",
             "type": "string"
           },
+          "parent_task": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalParentTask"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "parked": {
             "type": "boolean"
           },
@@ -2117,6 +2171,16 @@
           "source": {
             "$ref": "#/components/schemas/ApprovalSource"
           },
+          "started_via": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "status": {
             "$ref": "#/components/schemas/ApprovalStatus"
           },
@@ -2146,7 +2210,26 @@
           "agent_run",
           "parked",
           "announced",
-          "decided_by"
+          "decided_by",
+          "started_via",
+          "parent_task"
+        ],
+        "type": "object"
+      },
+      "ApprovalParentTask": {
+        "additionalProperties": false,
+        "properties": {
+          "external_id": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "external_id"
         ],
         "type": "object"
       },
@@ -2227,6 +2310,16 @@
             "format": "uuid",
             "type": "string"
           },
+          "parent_task": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalParentTask"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "parked": {
             "type": "boolean"
           },
@@ -2269,6 +2362,16 @@
           "source": {
             "$ref": "#/components/schemas/ApprovalSource"
           },
+          "started_via": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "status": {
             "$ref": "#/components/schemas/ApprovalStatus"
           },
@@ -2297,7 +2400,9 @@
           "agent_run",
           "parked",
           "announced",
-          "decided_by"
+          "decided_by",
+          "started_via",
+          "parent_task"
         ],
         "type": "object"
       },
@@ -2310,7 +2415,9 @@
           "timeout",
           "turn_cancelled",
           "record_failed",
-          "coordinator_restart"
+          "coordinator_restart",
+          "repeat_declined",
+          "approval_backlog"
         ],
         "type": "string"
       },
@@ -2373,12 +2480,14 @@
         "type": "object"
       },
       "ApprovalStatus": {
+        "description": "`refused` occurs on the operator surface only: a capability run's park that was refused at the gate (never pending, never decided by a person). The owner and delegated routes never serve such a request.",
         "enum": [
           "pending",
           "approved",
           "denied",
           "expired",
-          "cancelled"
+          "cancelled",
+          "refused"
         ],
         "type": "string"
       },
@@ -3072,7 +3181,22 @@
                     },
                     {
                       "additionalProperties": false,
+                      "anyOf": [
+                        {
+                          "required": [
+                            "tools"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "approvals"
+                          ]
+                        }
+                      ],
                       "properties": {
+                        "approvals": {
+                          "type": "boolean"
+                        },
                         "profile": {
                           "type": "string"
                         },
@@ -3084,8 +3208,7 @@
                         }
                       },
                       "required": [
-                        "profile",
-                        "tools"
+                        "profile"
                       ],
                       "type": "object"
                     }
@@ -3475,7 +3598,22 @@
                     },
                     {
                       "additionalProperties": false,
+                      "anyOf": [
+                        {
+                          "required": [
+                            "tools"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "approvals"
+                          ]
+                        }
+                      ],
                       "properties": {
+                        "approvals": {
+                          "type": "boolean"
+                        },
                         "profile": {
                           "maxLength": 61,
                           "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$",
@@ -3494,8 +3632,7 @@
                         }
                       },
                       "required": [
-                        "profile",
-                        "tools"
+                        "profile"
                       ],
                       "type": "object"
                     }
@@ -3798,7 +3935,22 @@
                     },
                     {
                       "additionalProperties": false,
+                      "anyOf": [
+                        {
+                          "required": [
+                            "tools"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "approvals"
+                          ]
+                        }
+                      ],
                       "properties": {
+                        "approvals": {
+                          "type": "boolean"
+                        },
                         "profile": {
                           "type": "string"
                         },
@@ -3810,8 +3962,7 @@
                         }
                       },
                       "required": [
-                        "profile",
-                        "tools"
+                        "profile"
                       ],
                       "type": "object"
                     }
@@ -5972,6 +6123,16 @@
             "format": "uuid",
             "type": "string"
           },
+          "parent_task": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalParentTask"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "parked": {
             "type": "boolean"
           },
@@ -6014,6 +6175,16 @@
           "source": {
             "$ref": "#/components/schemas/ApprovalSource"
           },
+          "started_via": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "status": {
             "$ref": "#/components/schemas/ApprovalStatus"
           },
@@ -6046,6 +6217,8 @@
           "parked",
           "announced",
           "decided_by",
+          "started_via",
+          "parent_task",
           "user",
           "can_decide"
         ],
@@ -13469,7 +13642,8 @@
                 "approved",
                 "denied",
                 "expired",
-                "cancelled"
+                "cancelled",
+                "refused"
               ],
               "type": "string"
             }

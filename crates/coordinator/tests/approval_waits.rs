@@ -696,6 +696,8 @@ async fn the_foreground_gate_still_registers_before_it_prompts_and_a_collision_f
     let mut view = kubeclaw_coordinator::turn::approval::ApprovalView {
         announced: false,
         decided_by: None,
+        started_via: None,
+        parent_task: None,
         id: Uuid::new_v4(),
         principal: w.alice,
         state: kubeclaw_coordinator::turn::approval::ApprovalState::Pending,

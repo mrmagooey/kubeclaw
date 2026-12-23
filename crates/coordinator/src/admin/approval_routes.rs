@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::approval_api::{not_pending_as, check_status, decide_parked_route, internal, not_found, pending_rows_page, row_view, to_json, undecided};
+use super::approval_api::{not_pending_as, check_status_admin, decide_parked_route, internal, not_found, pending_rows_page, row_view, to_json, undecided};
 use super::error::AdminError;
 use super::userref::UserRefs;
 use super::strict::{NoBody, AdminPath, NoParams, StrictPage, StrictQuery, strict_page};
@@ -53,7 +53,7 @@ pub async fn list_approvals_route(
     _: Authed,
     StrictQuery(q): StrictQuery<ListApprovalsQuery>,
 ) -> Result<Json<Page<Value>>, AdminError> {
-    check_status(q.status.as_deref())?;
+    check_status_admin(q.status.as_deref())?;
     let page = q.page().resolve()?;
     let after = parse_ts_id(&page.after)?;
     let owner = match &q.user {
@@ -73,7 +73,7 @@ pub async fn list_approvals_route(
         let users = users_of(&state, &page.items).await?;
         return Ok(Json(page.map(|v| admin_json(&v, &users))));
     }
-    let rows = approval_request::list_page(&state.pool, owner.map(|o| o.0), q.status.as_deref(), after, page.limit + 1)
+    let rows = approval_request::list_page(&state.pool, owner.map(|o| o.0), q.status.as_deref(), after, page.limit + 1, true)
         .await
         .map_err(internal)?;
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id));
@@ -194,6 +194,8 @@ mod tests {
         ApprovalView {
             announced: false,
             decided_by: None,
+            started_via: None,
+            parent_task: None,
             id: Uuid::new_v4(),
             principal: PrincipalId(principal),
             state: ApprovalState::Denied,

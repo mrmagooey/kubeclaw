@@ -60,15 +60,26 @@ async fn start_with_retry(
     }
 }
 
-/// Long-polls the run until it is terminal. The gateway holds each request up to 25 seconds; a run that is still going when the
-/// poll returns is read again.
+/// Long-polls the run until it is terminal. The gateway holds each request up to 25 seconds and returns early when the run
+/// enters `waiting` (parked on an approval the user must decide): the worker logs that and keeps polling, because the run
+/// resumes once the user decides. A run that is still going when the poll returns is read again.
 async fn wait_for_run(
     runs: &AgentRuns,
     delegation: &TaskDelegation,
     mut run: RunView,
 ) -> Result<RunView, GatewayError> {
+    // The approval last announced, so a run that stays parked is logged once, not on every poll.
+    let mut announced: Option<String> = None;
     while !run.terminal {
         run = runs.get(delegation, &run.id, Some(MAX_RUN_WAIT)).await?;
+        if run.status == "waiting" && announced != run.pending_approval_id {
+            println!(
+                "run {} is waiting for the user's approval {}",
+                run.id,
+                run.pending_approval_id.as_deref().unwrap_or("(unknown)")
+            );
+            announced = run.pending_approval_id.clone();
+        }
     }
     Ok(run)
 }

@@ -160,6 +160,8 @@ async fn parked_with(w: &World, code: &str, approve: bool) -> (Uuid, Uuid, Uuid)
         Some(notice(code, approve)),
         call(a),
         10,
+        &|_, _| false,
+        &kubeclaw_store::approval_request::CapabilityParkLimits::default(),
     )
     .await
     .unwrap();
@@ -347,7 +349,9 @@ async fn park_writes_the_notice_the_hash_and_the_approve_flag() {
             req(&w, c),
             None,
             call(c),
-            10
+            10,
+            &|_, _| false,
+            &kubeclaw_store::approval_request::CapabilityParkLimits::default(),
         )
         .await
         .unwrap(),
@@ -700,6 +704,8 @@ async fn a_code_collision_in_the_same_conversation_writes_nothing_and_other_scop
         Some(notice("AAA111", false)),
         call(b),
         10,
+        &|_, _| false,
+        &kubeclaw_store::approval_request::CapabilityParkLimits::default(),
     )
     .await
     .unwrap();
@@ -723,6 +729,8 @@ async fn a_code_collision_in_the_same_conversation_writes_nothing_and_other_scop
         Some(notice("EEE555", false)),
         call(b),
         10,
+        &|_, _| false,
+        &kubeclaw_store::approval_request::CapabilityParkLimits::default(),
     )
     .await
     .unwrap();
@@ -747,6 +755,8 @@ async fn a_code_collision_in_the_same_conversation_writes_nothing_and_other_scop
         Some(notice("AAA111", false)),
         call(c),
         10,
+        &|_, _| false,
+        &kubeclaw_store::approval_request::CapabilityParkLimits::default(),
     )
     .await
     .unwrap();

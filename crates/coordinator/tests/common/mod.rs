@@ -24,6 +24,7 @@ pub mod activity_world;
 pub mod admin_http;
 pub mod approvals_world;
 pub mod binary;
+pub mod cbr_world;
 pub mod delegated_http;
 pub mod forward_world;
 pub mod llm_stub;

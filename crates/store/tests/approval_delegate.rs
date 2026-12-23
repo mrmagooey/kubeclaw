@@ -154,6 +154,8 @@ async fn parked(w: &World) -> (Uuid, Uuid) {
         None,
         call,
         10,
+        &|_, _| false,
+        &kubeclaw_store::approval_request::CapabilityParkLimits::default(),
     )
     .await
     .unwrap();

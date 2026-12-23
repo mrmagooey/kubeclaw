@@ -16,10 +16,11 @@ pub(crate) const COLUMNS: &str = "a.id, a.principal, u.username, a.turn_id, a.ch
      a.source, a.reasons, a.rewritten_by, a.arguments_sha256, a.state, a.resolution, a.created_at, a.expires_at, \
      a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, \
      r.api_key_id AS agent_api_key_id, r.api_key_name AS agent_api_key_name, a.parked, \
-     (a.announced_at IS NOT NULL) AS announced, a.decided_by_delegate, dd.username AS decided_by_username, dd.integration AS decided_by_integration, a.required_resources";
+     (a.announced_at IS NOT NULL) AS announced, a.decided_by_delegate, dd.username AS decided_by_username, dd.integration AS decided_by_integration, a.required_resources, \
+     r.started_via, pt.id AS parent_task_id, pt.external_id AS parent_task_external_id";
 
 /// The `FROM` and joins every [`COLUMNS`] select shares.
-pub(crate) const FROM_JOINS: &str = r#"FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id LEFT JOIN "user" dd ON dd.id = a.decided_by_delegate"#;
+pub(crate) const FROM_JOINS: &str = r#"FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id LEFT JOIN "user" dd ON dd.id = a.decided_by_delegate LEFT JOIN task ct ON ct.id = r.task_id LEFT JOIN task pt ON pt.id = ct.parent_task_id"#;
 
 pub use crate::approval_live::{
     decide_live, find_pending_by_code, get_many, owner_of_approval, owners_of_approvals, pending_page, pending_page_in, state_of, Check,
@@ -91,6 +92,12 @@ pub struct ApprovalRow {
     pub decided_by_integration: Option<bool>,
     /// See [`NewApproval::required_resources`]. Never sent to a client.
     pub required_resources: Option<Vec<String>>,
+    /// `capability:<name>` when a capability started the run the request was raised in (`agent_run.started_via`); `None` for a turn's own
+    /// call, a model-started run and an erased run.
+    pub started_via: Option<String>,
+    /// The parent task of that run's task and its external id (`None` without a run or a parent).
+    pub parent_task_id: Option<Uuid>,
+    pub parent_task_external_id: Option<String>,
 }
 
 /// The delegate behind a decision (D10): who decided and the grant that allowed it. Stored on the row; the audit principal stays the owner.
@@ -168,6 +175,36 @@ async fn insert_row(conn: &mut sqlx::PgConnection, a: &NewApproval, agent_run_id
     .bind(&a.required_resources)
     .bind(&a.channel_code_hash)
     .bind(&a.owner_subject)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Inserts a request a capability run's park was refused for (spec C13, C17): born terminal (`state = 'refused'`, `resolution` one of
+/// `repeat_declined` / `approval_backlog`, `decided_at = now()`), parked, with no channel code and no owner subject. The migration's
+/// trigger writes no `created` event for it.
+pub async fn insert_refused_in(conn: &mut sqlx::PgConnection, a: &NewApproval, agent_run_id: Uuid, resolution: &str) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO approval_request (id, principal, turn_id, channel_instance, conversation_ref, tool, source, \
+         reasons, rewritten_by, arguments_sha256, rationale, expires_at, agent_run_id, parked, required_resources, \
+         channel_code_hash, owner_subject, state, resolution, decided_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, true, $14, NULL, NULL, 'refused', $15, now())",
+    )
+    .bind(a.id)
+    .bind(a.principal)
+    .bind(&a.turn_id)
+    .bind(&a.channel_instance)
+    .bind(&a.conversation_ref)
+    .bind(&a.tool)
+    .bind(&a.source)
+    .bind(&a.reasons)
+    .bind(&a.rewritten_by)
+    .bind(&a.arguments_sha256)
+    .bind(&a.rationale)
+    .bind(a.expires_at)
+    .bind(agent_run_id)
+    .bind(&a.required_resources)
+    .bind(resolution)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -262,7 +299,7 @@ pub async fn resolve_stale(pool: &PgPool, id: Uuid, older_than: Duration) -> any
 
 pub async fn get(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<ApprovalRow>> {
     Ok(sqlx::query_as(&format!(
-        r#"SELECT {COLUMNS} FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id LEFT JOIN "user" dd ON dd.id = a.decided_by_delegate WHERE a.id = $1"#
+        r#"SELECT {COLUMNS} {FROM_JOINS} WHERE a.id = $1"#
     ))
     .bind(id)
     .fetch_optional(pool)
@@ -284,13 +321,15 @@ pub async fn list_page(
     state: Option<&str>,
     after: Option<(DateTime<Utc>, Uuid)>,
     limit: i64,
+    include_refused: bool,
 ) -> anyhow::Result<Vec<ApprovalRow>> {
     let (after_ts, after_id) = after.unzip();
     Ok(sqlx::query_as(&format!(
-        r#"SELECT {COLUMNS} FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id LEFT JOIN "user" dd ON dd.id = a.decided_by_delegate
+        r#"SELECT {COLUMNS} {FROM_JOINS}
             WHERE ($1::uuid IS NULL OR a.principal = $1)
               AND ($2::text IS NULL OR {STATE_FILTER})
               AND ($3::timestamptz IS NULL OR (a.created_at, a.id) < ($3, $4))
+              AND ($6 OR a.state <> 'refused')
             ORDER BY a.created_at DESC, a.id DESC LIMIT $5"#
     ))
     .bind(principal)
@@ -298,6 +337,7 @@ pub async fn list_page(
     .bind(after_ts)
     .bind(after_id)
     .bind(limit)
+    .bind(include_refused)
     .fetch_all(pool)
     .await?)
 }
@@ -310,13 +350,15 @@ pub async fn list_page_for(
     state: Option<&str>,
     after: Option<(DateTime<Utc>, Uuid)>,
     limit: i64,
+    include_refused: bool,
 ) -> anyhow::Result<Vec<ApprovalRow>> {
     let (after_ts, after_id) = after.unzip();
     Ok(sqlx::query_as(&format!(
-        r#"SELECT {COLUMNS} FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id LEFT JOIN "user" dd ON dd.id = a.decided_by_delegate
+        r#"SELECT {COLUMNS} {FROM_JOINS}
             WHERE a.principal = ANY($1)
               AND ($2::text IS NULL OR {STATE_FILTER})
               AND ($3::timestamptz IS NULL OR (a.created_at, a.id) < ($3, $4))
+              AND ($6 OR a.state <> 'refused')
             ORDER BY a.created_at DESC, a.id DESC LIMIT $5"#
     ))
     .bind(principals)
@@ -324,6 +366,7 @@ pub async fn list_page_for(
     .bind(after_ts)
     .bind(after_id)
     .bind(limit)
+    .bind(include_refused)
     .fetch_all(pool)
     .await?)
 }
@@ -798,9 +841,11 @@ const PARKED_SELECT: &str = "SELECT a.id, a.principal, u.username, a.turn_id, a.
      a.source, a.reasons, a.rewritten_by, a.arguments_sha256, a.state, a.resolution, a.created_at, a.expires_at, \
      a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, \
      r.api_key_id AS agent_api_key_id, r.api_key_name AS agent_api_key_name, a.parked, \
-     (a.announced_at IS NOT NULL) AS announced, a.decided_by_delegate, dd.username AS decided_by_username, dd.integration AS decided_by_integration, a.required_resources, NULL::text AS canonical_args \
+     (a.announced_at IS NOT NULL) AS announced, a.decided_by_delegate, dd.username AS decided_by_username, dd.integration AS decided_by_integration, a.required_resources, \
+     r.started_via, pt.id AS parent_task_id, pt.external_id AS parent_task_external_id, NULL::text AS canonical_args \
      FROM approval_request a LEFT JOIN \"user\" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id \
      LEFT JOIN \"user\" dd ON dd.id = a.decided_by_delegate \
+     LEFT JOIN task ct ON ct.id = r.task_id LEFT JOIN task pt ON pt.id = ct.parent_task_id \
      WHERE a.parked AND a.state = 'pending' AND a.expires_at > now()";
 
 /// The principal's pending, unexpired parked requests, newest first (P8). `canonical_args` is NULL: the arguments are not read.
@@ -886,6 +931,108 @@ pub async fn declined_of_run(pool: &PgPool, run: Uuid) -> anyhow::Result<Vec<Dec
     .bind(run)
     .fetch_all(pool)
     .await?)
+}
+
+/// This run's sibling denials, for the capability gate (spec 5.3): the `denied` requests of OTHER capability-started runs under the same
+/// parent task, newest 200 by `decided_at`. Empty for a run with no parent task.
+pub async fn sibling_denied_of_run(pool: &PgPool, run: Uuid) -> anyhow::Result<Vec<DeclinedRequest>> {
+    Ok(sqlx::query_as(
+        "SELECT a.id, a.tool, a.arguments_sha256, a.reasons, a.state, a.resolution \
+           FROM approval_request a JOIN agent_run r ON r.id = a.agent_run_id JOIN task t ON t.id = r.task_id \
+          WHERE t.parent_task_id = (SELECT c.parent_task_id FROM agent_run own JOIN task c ON c.id = own.task_id WHERE own.id = $1) \
+            AND r.started_by = 'capability' AND r.id <> $1 AND a.state = 'denied' \
+          ORDER BY a.decided_at DESC, a.id LIMIT 200",
+    )
+    .bind(run)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// The prompt limits of a capability-started run (spec 5.3, C8). A count at or above a limit refuses the park.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapabilityParkLimits {
+    /// Pending parked requests of capability-started runs under one parent task.
+    pub per_task: i64,
+    /// Pending parked requests of capability-started runs of one principal.
+    pub per_user: i64,
+    /// Parked requests of capability-started runs of one principal created in the last hour (refused rows excluded).
+    pub per_hour: i64,
+}
+
+impl Default for CapabilityParkLimits {
+    fn default() -> Self {
+        CapabilityParkLimits { per_task: 1, per_user: 3, per_hour: 10 }
+    }
+}
+
+/// The verdict of [`capability_park_check`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParkCheck {
+    Clear,
+    /// A sibling run's denial has this call's key.
+    RepeatDeclined,
+    /// A pending or hourly limit is reached, or the run has no parent task (fail closed).
+    Backlog,
+}
+
+/// Spec 5.3: the ONE check shared by the gate's pre-check (a pool connection, no locks) and `park_run` (its transaction, under the
+/// per-principal advisory lock). Order: sibling denial, per task, per user, per hour; `count >= limit` is [`ParkCheck::Backlog`].
+/// `matches(arguments_sha256, reasons)` says whether a stored denial has this call's key, so the store never reimplements the key rule.
+/// Pending counts include a request past `expires_at` until the agent pass sweeps it, the fail-closed side.
+pub async fn capability_park_check(
+    conn: &mut sqlx::PgConnection,
+    run: Uuid,
+    principal: Uuid,
+    tool: &str,
+    matches: &(dyn Fn(&str, &Value) -> bool + Sync),
+    limits: &CapabilityParkLimits,
+) -> anyhow::Result<ParkCheck> {
+    let parent: Option<Option<Uuid>> =
+        sqlx::query_scalar("SELECT c.parent_task_id FROM agent_run own JOIN task c ON c.id = own.task_id WHERE own.id = $1")
+            .bind(run)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some(Some(parent)) = parent else { return Ok(ParkCheck::Backlog) };
+    let denied: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT a.arguments_sha256, a.reasons FROM approval_request a JOIN agent_run r ON r.id = a.agent_run_id JOIN task t ON t.id = r.task_id \
+          WHERE t.parent_task_id = $1 AND r.started_by = 'capability' AND a.state = 'denied' AND a.tool = $2 \
+          ORDER BY a.decided_at DESC LIMIT 200",
+    )
+    .bind(parent)
+    .bind(tool)
+    .fetch_all(&mut *conn)
+    .await?;
+    if denied.iter().any(|(digest, reasons)| matches(digest, reasons)) {
+        return Ok(ParkCheck::RepeatDeclined);
+    }
+    let per_task: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM approval_request a JOIN agent_run r ON r.id = a.agent_run_id JOIN task t ON t.id = r.task_id \
+          WHERE a.parked AND a.state = 'pending' AND r.started_by = 'capability' AND t.parent_task_id = $1",
+    )
+    .bind(parent)
+    .fetch_one(&mut *conn)
+    .await?;
+    if per_task >= limits.per_task {
+        return Ok(ParkCheck::Backlog);
+    }
+    let per_user: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM approval_request a JOIN agent_run r ON r.id = a.agent_run_id \
+          WHERE a.parked AND a.state = 'pending' AND r.started_by = 'capability' AND a.principal = $1",
+    )
+    .bind(principal)
+    .fetch_one(&mut *conn)
+    .await?;
+    if per_user >= limits.per_user {
+        return Ok(ParkCheck::Backlog);
+    }
+    let per_hour: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM approval_request a JOIN agent_run r ON r.id = a.agent_run_id \
+          WHERE a.principal = $1 AND r.started_by = 'capability' AND a.parked AND a.state <> 'refused' AND a.created_at > now() - interval '1 hour'",
+    )
+    .bind(principal)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(if per_hour >= limits.per_hour { ParkCheck::Backlog } else { ParkCheck::Clear })
 }
 
 /// A request of a turn that the restart cancelled (`state = 'cancelled'`, `resolution = 'coordinator_restart'`): what a resumed turn

@@ -68,6 +68,11 @@ pub(crate) fn view_json(child: &ChildRun) -> Map<String, Value> {
         json!({"id": child.parent_id, "external_id": child.parent_external_id}),
     );
     m.insert("started_via".to_string(), json!(child.run.row.started_via));
+    // The id only, null unless `waiting`: the engine never sees the parked call.
+    m.insert(
+        "pending_approval_id".to_string(),
+        json!(child.pending_approval_id),
+    );
     m
 }
 
@@ -204,6 +209,9 @@ pub(crate) async fn start(
         .agent_entry(&body.profile)
         .and_then(kubeclaw_store::registry::AgentUse::ceiling)
         .map(<[String]>::to_vec);
+    let approvals = uses
+        .agent_entry(&body.profile)
+        .is_some_and(kubeclaw_store::registry::AgentUse::approvals);
     let outcome = launcher
         .start_background(BackgroundRunRequest {
             principal,
@@ -215,6 +223,7 @@ pub(crate) async fn start(
             deadline_seconds: body.deadline_seconds,
             idempotency_key,
             ceiling,
+            approvals,
             max_nested_calls: state.config.max_nested_calls_per_task,
         })
         .await;
@@ -243,6 +252,25 @@ struct Caller {
     via: String,
 }
 
+/// Whether a Task token is the capability's OWN token for its live task: depth 1 and `via` equal to the task's own party. A nested child
+/// token (depth > 1, minted for a callee capability) keeps the caller's task and `sub` but carries the callee's `via`; it must not act
+/// on the caller's runs. A task that is not live is not the token's own.
+pub(super) async fn is_own_task_token(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+) -> Result<bool, Reason> {
+    let Some(task_id) = task_id_of(claims) else {
+        return Ok(false);
+    };
+    let live = kubeclaw_store::task::running_task(&state.pool, task_id)
+        .await
+        .map_err(super::internal("gateway background run task read failed"))?;
+    Ok(live.is_some_and(|task| {
+        claims.depth == 1
+            && claims.via == kubeclaw_store::task::via_label(&task.source, &task.capability)
+    }))
+}
+
 /// The shared prologue (spec 5.6): pre-auth permit, authentication, the `Other` permit, session admission (an ended parent is
 /// `task_ended`), then the mode: a Task token of a capability, else `wrong_kind` (audited). The route permit is returned for the caller
 /// to hold or to drop (a wait drops it).
@@ -252,7 +280,9 @@ async fn admit(state: &GatewayState, headers: &HeaderMap) -> Result<(Caller, Rou
     let route = state.take_route(Pool::Other, &claims)?;
     drop(pre_auth);
     let (principal, _channel) = admit_session(state, &claims, RESOURCE, false).await?;
-    let task_ok = claims.mode == DelegationMode::Task && claims.via.starts_with("capability:");
+    let task_ok = claims.mode == DelegationMode::Task
+        && claims.via.starts_with("capability:")
+        && is_own_task_token(state, &claims).await?;
     let parent = task_id_of(&claims).filter(|_| task_ok);
     let Some(parent) = parent else {
         return Err(refuse(
@@ -367,8 +397,20 @@ fn finish(answer: Result<Response, Reason>) -> Response {
     resp
 }
 
-/// The wait: reads `id` once a second until it is terminal or `wait` seconds have passed (a deadline-bounded loop; nothing is held
-/// between reads). `None` when the run disappeared meanwhile.
+/// One poll of the transition-wait: `(return_now, armed_next)`. A `waiting` run returns only when the wait is `armed`, i.e. it has
+/// seen the run outside `waiting` (or started on a run that was not `waiting`); a wait that started on `waiting` therefore blocks until
+/// the run leaves `waiting` and parks again, so a caller looping on the wait never spins.
+fn wait_decision(armed: bool, waiting: bool) -> (bool, bool) {
+    if waiting {
+        (armed, armed)
+    } else {
+        (false, true)
+    }
+}
+
+/// The wait: reads `id` once a second until it is terminal, until it moves INTO `waiting` (see [`wait_decision`]) or `wait` seconds
+/// have passed (a deadline-bounded loop; nothing is held between reads). A park decided within one poll interval is missed; the next
+/// `GET` shows the truth. `None` when the run disappeared meanwhile.
 async fn wait_for(
     state: &GatewayState,
     c: &Caller,
@@ -377,6 +419,7 @@ async fn wait_for(
 ) -> Result<Option<ChildRun>, Reason> {
     let id = child.run.row.id;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
+    let mut armed = child.run.row.status != RunStatus::Waiting.as_str();
     while !run_view::is_terminal(&child.run.row) {
         let now = tokio::time::Instant::now();
         if now >= deadline {
@@ -387,6 +430,12 @@ async fn wait_for(
             Some(next) => child = next,
             None => return Ok(None),
         }
+        let waiting = child.run.row.status == RunStatus::Waiting.as_str();
+        let (return_now, armed_next) = wait_decision(armed, waiting);
+        if return_now {
+            break;
+        }
+        armed = armed_next;
     }
     Ok(Some(child))
 }
@@ -646,6 +695,41 @@ mod tests {
         }
         assert!(pairs("?wait=1&wait=2").is_none(), "a repeated key");
         assert!(pairs("?other=1").is_none(), "an unknown key");
+    }
+
+    #[test]
+    fn wait_decision_table() {
+        assert_eq!(wait_decision(true, true), (true, true));
+        assert_eq!(wait_decision(false, true), (false, false));
+        assert_eq!(wait_decision(true, false), (false, true));
+        assert_eq!(wait_decision(false, false), (false, true));
+    }
+
+    /// The index of the poll at which a wait started on `seq[0]` returns, if it does (`seq[1..]` are the polled statuses).
+    fn returns_at(seq: &[&str]) -> Option<usize> {
+        let mut armed = seq[0] != "waiting";
+        for (i, status) in seq.iter().enumerate().skip(1) {
+            let (now, next) = wait_decision(armed, *status == "waiting");
+            if now {
+                return Some(i);
+            }
+            armed = next;
+        }
+        None
+    }
+
+    #[test]
+    fn wait_sequence_over_statuses() {
+        assert_eq!(returns_at(&["running", "running", "waiting"]), Some(2));
+        assert_eq!(returns_at(&["running", "waiting"]), Some(1));
+        assert_eq!(
+            returns_at(&["waiting", "waiting", "waiting", "running", "waiting"]),
+            Some(4)
+        );
+        assert_eq!(returns_at(&["waiting", "waiting", "waiting"]), None);
+        assert_eq!(returns_at(&["pending", "running", "waiting"]), Some(2));
+        // Within one poll window a decided-and-parked-again run is not seen leaving `waiting`: documented miss.
+        assert_eq!(returns_at(&["waiting", "waiting", "waiting"]), None);
     }
 
     #[test]

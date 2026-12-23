@@ -13,6 +13,7 @@ use crate::turn::{
     CallEnv, Disposition, ModelCall, ParkedCall, RunGate, Transcript, TurnContext, TurnDeps, TurnKind, TurnTrail, OUTPUT_LIMIT_MARKER,
 };
 use crate::turn::agent::{run_metrics, AgentAdmission};
+use crate::turn::capability_park::CapabilityGate;
 use futures::future::BoxFuture;
 use futures::StreamExt;
 use kubeclaw_store::agent_run::{self, Appended, RunAttachment, RunCounts, RunStatus, StoredRow};
@@ -266,6 +267,10 @@ pub(crate) struct Background {
     pub parked: Option<ResumeParked>,
     /// P10: this run's decided `denied` / `expired` requests; the declined set is rebuilt from them at every start.
     pub declined: Vec<kubeclaw_store::approval_request::DeclinedRequest>,
+    /// C7 (i): `denied` requests of OTHER capability-started runs under the same parent task; empty for every other run.
+    pub siblings: Vec<kubeclaw_store::approval_request::DeclinedRequest>,
+    /// The stored `agent_run.started_by` is `capability` (never the manifest): the gate pre-checks this run's parks.
+    pub started_by_capability: bool,
 }
 
 /// P16: a resumed run's parked call and what its owner (or the clock) decided. Built in `execute` from `agent_run.parked_call` and the
@@ -688,9 +693,9 @@ async fn drive(
         Some(b) => (b.parked.take(), Some(b)),
         None => (None, None),
     };
-    for d in bg.as_deref_mut().map(|b| std::mem::take(&mut b.declined)).unwrap_or_default() {
-        approvals.record_stored(&d.tool, &d.arguments_sha256, &d.reasons, approval::Refusal::of_decided(&d.state, d.resolution.as_deref()));
-    }
+    let (own, siblings) = bg.as_deref_mut().map(|b| (std::mem::take(&mut b.declined), std::mem::take(&mut b.siblings))).unwrap_or_default();
+    record_declined(approvals, &own, &siblings);
+    let capability = CapabilityGate::for_run(bg.as_deref().is_some_and(|b| b.started_by_capability), adm.run_id, inner.principal.0, deps.turn_control.agent_run_limits().capability_park_limits());
     let tool_defs: Vec<ToolDef> = visible
         .iter()
         .map(|t| {
@@ -734,7 +739,7 @@ async fn drive(
     }
     // P16: the parked call is answered before the first model call of the loop.
     if let Some(p) = resume_parked {
-        let step = ParkedStep { deps, inner, visible, adm, trail, approvals, guard_authz, shared, images_enabled, deadline, window, mode, transcript, approval_reachable, anonymous, approvals_so_far, user_present, tap };
+        let step = ParkedStep { deps, inner, visible, adm, trail, approvals, guard_authz, shared, images_enabled, deadline, window, mode, transcript, approval_reachable, anonymous, approvals_so_far, user_present, capability, tap };
         match parked_step(&step, state, rich, p).await {
             Ok(None) => {}
             Ok(Some(done)) => return done,
@@ -823,7 +828,7 @@ async fn drive(
         }
         let batch_at = state.ctxw.messages.len();
         let (disposition, refusal) = disposition_of(state.sink.as_ref(), approval_reachable, anonymous, approvals_so_far, user_present);
-        let run_gate = Some(RunGate { disposition, deadline, profile: &adm.profile.name, mode, refusal, pre_approval: None });
+        let run_gate = Some(RunGate { disposition, deadline, profile: &adm.profile.name, mode, refusal, pre_approval: None, capability });
         let park_cell: std::sync::Mutex<Option<ParkedCall>> = std::sync::Mutex::new(None);
         let env = CallEnv {
             deps,
@@ -1191,7 +1196,21 @@ struct ParkedStep<'a> {
     anonymous: bool,
     approvals_so_far: i32,
     user_present: bool,
+    /// The capability pre-check of the run's gate (spec 5.3), from the stored `started_by`.
+    capability: Option<CapabilityGate>,
     tap: &'a ActivityTap,
+}
+
+/// P10, C7 (i): rebuilds the execution's declined set before anything is admitted. The run's own `denied` / `expired` requests are
+/// recorded with the stored state's refusal; a sibling's denial with `RepeatDeclined` (it never says who denied). The first record of a key
+/// wins, so the run's own come first.
+fn record_declined(approvals: &approval::TurnApprovals, own: &[kubeclaw_store::approval_request::DeclinedRequest], siblings: &[kubeclaw_store::approval_request::DeclinedRequest]) {
+    for d in own {
+        approvals.record_stored(&d.tool, &d.arguments_sha256, &d.reasons, approval::Refusal::of_decided(&d.state, d.resolution.as_deref()));
+    }
+    for d in siblings {
+        approvals.record_stored(&d.tool, &d.arguments_sha256, &d.reasons, approval::Refusal::RepeatDeclined);
+    }
 }
 
 /// The `tool_use` block `tool_use_id` names in the rows loaded so far, as the model's call (its rationale is not stored).
@@ -1245,7 +1264,7 @@ async fn parked_step(s: &ParkedStep<'_>, state: &mut RunState, rich: &mut rich::
 async fn approved_step(s: &ParkedStep<'_>, state: &mut RunState, rich: &mut rich::TurnRichState, p: ResumeParked, call: ModelCall, from: usize) -> Result<Option<(RunStatus, String)>, Fenced> {
     let ParkedStep { deps, adm, shared, trail, .. } = *s;
     let (disposition, refusal) = disposition_of(state.sink.as_ref(), s.approval_reachable, s.anonymous, s.approvals_so_far, s.user_present);
-    let run_gate = Some(RunGate { disposition, deadline: s.deadline, profile: &adm.profile.name, mode: s.mode, refusal, pre_approval: Some(&p.pre_approval) });
+    let run_gate = Some(RunGate { disposition, deadline: s.deadline, profile: &adm.profile.name, mode: s.mode, refusal, pre_approval: Some(&p.pre_approval), capability: s.capability });
     let park_cell: std::sync::Mutex<Option<ParkedCall>> = std::sync::Mutex::new(None);
     let owned_blobs = Vec::new();
     let resolved = HashMap::new();
@@ -1492,5 +1511,33 @@ mod tests {
         let mut o = outcome(RunStatus::TimedOut, "  ", vec![]);
         o.unforwarded = 2;
         assert!(result_block(Uuid::nil(), "p", &o)["content"][0]["text"].as_str().unwrap().ends_with(&not_forwarded_line(2)));
+    }
+    fn declined(tool: &str, digest: &str, reasons: Value, state: &str, resolution: Option<&str>) -> kubeclaw_store::approval_request::DeclinedRequest {
+        kubeclaw_store::approval_request::DeclinedRequest { id: Uuid::new_v4(), tool: tool.into(), arguments_sha256: digest.into(), reasons, state: state.into(), resolution: resolution.map(str::to_string) }
+    }
+
+    #[test]
+    fn record_declined_uses_the_stored_state_for_own_and_declined_text_for_siblings() {
+        let ask = json!([{"kind": "guard_ask"}]);
+        let gate = json!([{"kind": "requires_approval"}]);
+        let own = [
+            declined("mail__send", "d1", ask.clone(), "expired", Some("timeout")),
+            declined("mail__draft", "d2", ask.clone(), "denied", Some("admin")),
+        ];
+        let siblings = [declined("mail__send", "d3", ask.clone(), "denied", Some("denied")), declined("deploy", "d4", gate, "denied", Some("denied"))];
+        let a = approval::TurnApprovals::default();
+        record_declined(&a, &own, &siblings);
+        let key = |t: &str, d: &str| approval::ApprovalKey::stored(t, d, &ask);
+        assert_eq!(a.recorded(&key("mail__send", "d1")), Some(approval::Refusal::Expired.text()));
+        assert_eq!(a.recorded(&key("mail__draft", "d2")), Some(approval::Refusal::OperatorDenied.text()));
+        assert_eq!(a.recorded(&key("mail__send", "d3")), Some(approval::Refusal::RepeatDeclined.text()));
+        // A Call-keyed sibling denial blocks only its own digest.
+        assert_eq!(a.recorded(&key("mail__send", "other")), None);
+        // A statically gated sibling denial is keyed by tool: it blocks another digest.
+        assert_eq!(a.recorded(&approval::ApprovalKey::live(true, "deploy", "anything")), Some(approval::Refusal::RepeatDeclined.text()));
+        // The run's own record of a key wins over a sibling's.
+        let b = approval::TurnApprovals::default();
+        record_declined(&b, &[declined("mail__send", "d1", ask.clone(), "expired", Some("timeout"))], &[declined("mail__send", "d1", ask.clone(), "denied", Some("denied"))]);
+        assert_eq!(b.recorded(&key("mail__send", "d1")), Some(approval::Refusal::Expired.text()));
     }
 }

@@ -1115,13 +1115,22 @@ fn uses_agents_accepts_object_form() {
     assert!(cap(json!([obj(json!(sixty_five))])).is_err());
     assert!(cap(json!([obj(json!(["a", "a"]))])).is_err(), "duplicate tools");
     assert!(cap(json!([{"profile": "general", "tools": ["a"], "extra": 1}])).is_err());
-    assert!(cap(json!([{"profile": "general"}])).is_err());
+    assert!(cap(json!([{"profile": "general"}])).is_err(), "neither tools nor approvals");
+    assert!(cap(json!([{"profile": "general", "approvals": true}])).is_ok());
+    assert!(cap(json!([{"profile": "general", "tools": ["a"], "approvals": true}])).is_ok());
+    assert!(cap(json!([{"profile": "general", "approvals": false}])).is_ok(), "the key is present; validation refuses it");
+    assert!(cap(json!([{"profile": "general", "approvals": "yes"}])).is_err());
+    assert!(cap(json!([{"profile": "general", "tools": ["a"], "approvals": null}])).is_err());
     assert!(cap(json!([{"tools": ["a"]}])).is_err());
     assert!(cap(json!([obj(json!(["a b"]))])).is_err(), "bad item");
     assert!(cap(json!([{"profile": "A", "tools": ["a"]}])).is_err(), "bad profile");
     assert!(
         validate(SchemaKind::ManifestTool, &with(tool_with(json!({})), json!({"agents": [obj(json!(["a"]))]}))).is_err(),
         "the object form is refused on a tool manifest"
+    );
+    assert!(
+        validate(SchemaKind::ManifestTool, &with(tool_with(json!({})), json!({"agents": [{"profile": "general", "approvals": true}]}))).is_err(),
+        "the approvals form is refused on a tool manifest"
     );
 }
 

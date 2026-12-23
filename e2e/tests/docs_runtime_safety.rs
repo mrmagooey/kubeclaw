@@ -95,10 +95,10 @@ fn project_state_records_risks_441_to_444_and_the_narrowed_417() {
         assert_risk_exists(n);
     }
     let raw = read_raw("docs/PROJECT-STATE.md");
-    // The highest accepted risk moves with every new risk: risk 519 (the engine's own state decides cross-user safety, the last of the capability background run risks 513 to 519) is the last (docs_governance.rs pins it).
+    // The highest accepted risk moves with every new risk: risk 530 (the capability run approvals release is a full stop, the last of the capability run approval risks 520 to 530) is the last (docs_governance.rs pins it).
     assert_eq!(
         highest_risk(&raw),
-        519,
+        530,
         "a new accepted risk changes the highest number: update this pin and docs_governance.rs"
     );
     assert_table_row(

@@ -94,6 +94,8 @@ pub(super) fn approval_props() -> Vec<(&'static str, Value)> {
         ("parked", boolean()),
         ("announced", boolean()),
         ("decided_by", nullable(r("UserRef"))),
+        ("started_via", nullable(string())),
+        ("parent_task", nullable(r("ApprovalParentTask"))),
     ]
 }
 
@@ -579,14 +581,19 @@ fn build_schemas() -> Map<String, Value> {
     });
     put("UserRef", user_ref());
     put("ApiKeyLabel", api_key_label());
-    put(
-        "ApprovalStatus",
-        enum_of(&super::enums::approval_statuses()),
-    );
+    put("ApprovalStatus", {
+        let mut e = enum_of(&super::enums::approval_statuses());
+        e["description"] = json!("`refused` occurs on the operator surface only: a capability run's park that was refused at the gate (never pending, never decided by a person). The owner and delegated routes never serve such a request.");
+        e
+    });
     put("ApprovalResolution", enum_of(&super::enums::resolutions()));
     put("ApprovalSource", approval_source());
     put("ApprovalReason", approval_reason());
     put("ApprovalAgentRun", agent_run_label());
+    put(
+        "ApprovalParentTask",
+        obj(vec![("id", uuid()), ("external_id", string())]),
+    );
     put("Approval", obj(approval_props()));
     put(
         "ApprovalDetail",

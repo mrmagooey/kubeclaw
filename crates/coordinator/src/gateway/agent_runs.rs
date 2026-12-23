@@ -236,7 +236,15 @@ async fn check_kind(
     let capability = claims.via.starts_with("capability:");
     let allowed = match claims.mode {
         DelegationMode::Turn => capability && !background,
-        DelegationMode::Task => capability && background,
+        DelegationMode::Task => {
+            // A background start is the capability's own depth-1 Task token only; a nested child token is `wrong_kind`.
+            capability && background && {
+                match super::agent_runs_bg::is_own_task_token(state, claims).await {
+                    Ok(own) => own,
+                    Err(reason) => return Err(Box::new(reason.into_response())),
+                }
+            }
+        }
         DelegationMode::Service => false,
     };
     if allowed {

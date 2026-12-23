@@ -416,6 +416,7 @@ crates/store/src/access_grant.rs ha_cross
 # docs/specs/2026-12-22-v2-capability-background-runs.md: capability-started background agent runs (`POST /v1/agent-runs` with a Task-mode delegation, the
 # parent link and cascade of migration 0120, the SDK `gateway` feature the test drives).
 crates/store/migrations/0120_capability_background_runs.sql @full
+crates/store/migrations/0121* @full
 crates/coordinator/src/gateway/agent_runs.rs capability_background_runs
 crates/coordinator/src/gateway/agent_runs_bg.rs capability_background_runs
 crates/coordinator/src/gateway/* capability_background_runs
@@ -425,6 +426,7 @@ crates/coordinator/src/task/agent.rs capability_background_runs
 crates/coordinator/src/task/delivery.rs capability_background_runs
 crates/store/src/task.rs capability_background_runs
 crates/store/src/agent_run.rs capability_background_runs
+crates/store/src/approval_request.rs capability_background_runs
 crates/store/src/registry.rs capability_background_runs
 crates/capability-sdk/src/gateway.rs capability_background_runs
 reference/capability-echo/* capability_background_runs

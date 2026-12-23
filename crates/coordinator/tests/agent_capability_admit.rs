@@ -189,9 +189,11 @@ async fn a_turn_that_was_never_registered_returns_turn_ended_after_the_audit_row
     assert_nothing_spent(&w).await;
 }
 
-/// Number of audit rows for tools other than the two delegation resources: the per-tool rows a tool listing writes.
+/// Number of audit rows a tool listing writes: one per capability (`capability:<name>`) and one per other tool, never the two
+/// delegation resources. (A capability is audited at capability level, so a world with a seeded capability gets a `capability:echo` row
+/// even with no tools.)
 async fn listing_rows(pool: &PgPool) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource LIKE 'tool:%' AND resource <> 'tool:kubeclaw/run_agent'")
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE (resource LIKE 'tool:%' OR resource LIKE 'capability:%') AND resource <> 'tool:kubeclaw/run_agent'")
         .fetch_one(pool)
         .await
         .unwrap()
@@ -241,4 +243,18 @@ async fn ceiling_narrows_effective_tools_stored_on_the_row() {
     let w = world_with_tools(&grants, tools()).await;
     let CapabilityAdmit::Admitted(adm, _end, _) = admit(&w, go()).await else { panic!("admitted") };
     assert_eq!(stored_tools(&w, adm.run_id).await, vec!["echo__only", "echo__other"]);
+}
+
+#[tokio::test]
+async fn foreground_capability_start_ignores_the_opt_in() {
+    // The foreground origin has no opt-in input: even with a manifest entry `approvals: true` the stored flag is false.
+    let w = world(&ALL).await;
+    sqlx::query("UPDATE capability_manifest SET uses = $1 WHERE name = 'echo'")
+        .bind(json!({"agents": [{"profile": "general", "approvals": true}]}))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let CapabilityAdmit::Admitted(adm, _end, _) = admit(&w, go()).await else { panic!("admitted") };
+    let reachable: bool = sqlx::query_scalar("SELECT approval_reachable FROM agent_run WHERE id = $1").bind(adm.run_id).fetch_one(&w.pool).await.unwrap();
+    assert!(!reachable);
 }

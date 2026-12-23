@@ -7,7 +7,7 @@
 //! - `kubeclaw_agent_run_resumes_total{profile}` (a recovered background run requeued, not a run end)
 //! - `kubeclaw_agent_run_compactions_total{profile,mode}` (a run transcript compaction that happened, in memory ones included)
 //! - `kubeclaw_agent_run_approvals_total{profile,mode,outcome}` (an approval request raised inside a run, by how it ended: `approved`,
-//!   `denied`, `expired`, `cancelled`, `refused`; a turn's own approvals are not counted)
+//!   `denied`, `expired`, `cancelled`, `refused`, which also covers backlog and repeat refusals of capability runs; a turn's own approvals are not counted)
 //! - `kubeclaw_agent_api_runs_total{outcome}` (one per external API start attempt that passed authentication and the gate, see `API_OUTCOMES`)
 
 use std::collections::BTreeMap;
@@ -156,7 +156,7 @@ pub fn render() -> String {
     for ((profile, mode), n) in COMPACTIONS.lock().unwrap_or_else(|p| p.into_inner()).iter() {
         out.push_str(&format!("kubeclaw_agent_run_compactions_total{{profile=\"{}\",mode=\"{}\"}} {n}\n", escape_label_value(profile), escape_label_value(mode)));
     }
-    out.push_str("# HELP kubeclaw_agent_run_approvals_total Approval requests raised inside subagent runs, by outcome.\n# TYPE kubeclaw_agent_run_approvals_total counter\n");
+    out.push_str("# HELP kubeclaw_agent_run_approvals_total Approval requests raised inside subagent runs, by outcome (refused also covers backlog and repeat refusals of capability runs).\n# TYPE kubeclaw_agent_run_approvals_total counter\n");
     for ((profile, mode, outcome), n) in APPROVALS.lock().unwrap_or_else(|p| p.into_inner()).iter() {
         out.push_str(&format!(
             "kubeclaw_agent_run_approvals_total{{profile=\"{}\",mode=\"{}\",outcome=\"{}\"}} {n}\n",

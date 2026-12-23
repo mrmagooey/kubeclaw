@@ -179,6 +179,8 @@ pub struct ParkedNoticeInput<'a> {
     pub code: &'a str,
     pub expires_at: DateTime<Utc>,
     pub max_args_bytes: usize,
+    /// The capability that started the run (a validated name), or `None` for a model-started run.
+    pub started_by_capability: Option<&'a str>,
 }
 
 /// A name for interpolation between backticks: backticks and control (Cc) and format (Cf) characters are dropped, so a name can neither close
@@ -201,17 +203,18 @@ pub fn render_parked_notice(settings: &ParkedNoticeSettings, n: &ParkedNoticeInp
         inline_code(n.profile),
         inline_code(n.tool)
     );
+    let by = n.started_by_capability.map(|c| format!(" It was started by capability `{}`.", inline_code(c))).unwrap_or_default();
     if settings.arguments && n.canonical_args.len() <= n.max_args_bytes {
         let review = link.map(|l| format!(" You can also review it in the approval UI: {l}.")).unwrap_or_default();
         let text = format!(
-            "{head} with these arguments:\n{}\n(arguments fingerprint `{fingerprint}`).{review} To allow it, reply: /approve {}. To refuse it, reply: /deny {}. {expiry}",
+            "{head} with these arguments:\n{}\n(arguments fingerprint `{fingerprint}`).{by}{review} To allow it, reply: /approve {}. To refuse it, reply: /deny {}. {expiry}",
             n.canonical_args, n.code, n.code
         );
         return (text, true);
     }
     let ui = link.map(|l| format!(": {l}")).unwrap_or_default();
     let text = format!(
-        "{head} (arguments fingerprint `{fingerprint}`). Review and approve it in the approval UI{ui}. To refuse it here, reply: /deny {}. {expiry}",
+        "{head} (arguments fingerprint `{fingerprint}`).{by} Review and approve it in the approval UI{ui}. To refuse it here, reply: /deny {}. {expiry}",
         n.code
     );
     (text, false)
@@ -406,6 +409,7 @@ wire_enum! {
         Denied => "denied",
         Expired => "expired",
         Cancelled => "cancelled",
+        Refused => "refused",
     }
 }
 
@@ -420,6 +424,8 @@ wire_enum! {
         TurnCancelled => "turn_cancelled",
         RecordFailed => "record_failed",
         CoordinatorRestart => "coordinator_restart",
+        RepeatDeclined => "repeat_declined",
+        ApprovalBacklog => "approval_backlog",
     }
 }
 
@@ -460,6 +466,18 @@ pub struct ApprovalView {
     /// D10 (docs/specs/2026-12-05-v2-delegated-access.md): the delegate that decided the request (resolution `delegate`), `null`
     /// otherwise.
     pub decided_by: Option<DeciderLabel>,
+    /// `capability:<name>` when a capability started the background run the request was raised in; `null` otherwise. Never reaches the
+    /// channel protocol ([`ApprovalView::to_proto`]).
+    pub started_via: Option<String>,
+    /// The parent task of that run's task (the capability's own task): `{id, external_id}`, or `null`.
+    pub parent_task: Option<ParentTaskLabel>,
+}
+
+/// The task a capability-started run belongs under, as an approval names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ParentTaskLabel {
+    pub id: Uuid,
+    pub external_id: String,
 }
 
 /// The delegate behind a `delegate` resolution as it is named in a view: the user reference `{id, username, integration}`, with the
@@ -533,6 +551,8 @@ impl From<&ApprovalRow> for ApprovalView {
             parked: r.parked,
             announced: r.announced,
             decided_by: r.decided_by_delegate.zip(r.decided_by_username.clone()).map(|(id, username)| DeciderLabel { id, username, integration: r.decided_by_integration.unwrap_or(false) }),
+            started_via: r.started_via.clone(),
+            parent_task: r.parent_task_id.zip(r.parent_task_external_id.clone()).map(|(id, external_id)| ParentTaskLabel { id, external_id }),
         }
     }
 }
@@ -973,6 +993,10 @@ pub enum Refusal {
     TooManyApprovals,
     /// P16: a resumed run's `parked_call` and its request row disagree (run, digest, principal or tool): fail closed.
     Inconsistent,
+    /// A capability run's call repeats one the user already declined for the same parent task: answered without a new prompt.
+    RepeatDeclined,
+    /// A capability run's park was refused by the per-task, per-user or hourly limit: no prompt was raised.
+    ApprovalBacklog,
 }
 
 impl Refusal {
@@ -988,6 +1012,8 @@ impl Refusal {
             Refusal::CannotWait => "cannot_wait",
             Refusal::TooManyApprovals => "too_many_approvals",
             Refusal::Inconsistent => "inconsistent_record",
+            Refusal::RepeatDeclined => "repeat_declined",
+            Refusal::ApprovalBacklog => "approval_backlog",
         }
     }
 
@@ -1003,18 +1029,22 @@ impl Refusal {
             Refusal::CannotWait => "This tool needs approval, but this run cannot wait for one.",
             Refusal::TooManyApprovals => "This run has asked for approval too many times.",
             Refusal::Inconsistent => "The approval record for this tool call could not be verified, so the tool call was not run.",
+            Refusal::RepeatDeclined => "The user declined this tool call.",
+            Refusal::ApprovalBacklog => "Approval requests are limited right now. Try again later or finish without this call.",
         }
     }
 }
 
 impl Refusal {
-    /// The refusal a decided parked request stands for (P10, P16): `denied` by an operator, `denied` by the owner, or `expired`; any
+    /// The refusal a decided parked request stands for (P10, P16): `denied` by an operator, `denied` by the owner, `refused` (a limit or a repeat), or `expired`; any
     /// other state (a cancelled request) reads as expired, the one "it was never approved" text.
     pub fn of_decided(state: &str, resolution: Option<&str>) -> Refusal {
         match (state, resolution) {
             ("denied", Some("admin")) => Refusal::OperatorDenied,
             ("denied", Some("delegate")) => Refusal::DelegateDenied,
             ("denied", _) => Refusal::Declined,
+            ("refused", Some("repeat_declined")) => Refusal::RepeatDeclined,
+            ("refused", _) => Refusal::ApprovalBacklog,
             _ => Refusal::Expired,
         }
     }
@@ -1092,6 +1122,8 @@ mod tests {
         ApprovalView {
             announced: false,
             decided_by: None,
+            started_via: None,
+            parent_task: None,
             id: Uuid::from_u128(id),
             principal: PrincipalId(Uuid::from_u128(principal)),
             state: ApprovalState::Pending,
@@ -1701,6 +1733,7 @@ mod tests {
             (ApprovalState::Denied, "denied"),
             (ApprovalState::Expired, "expired"),
             (ApprovalState::Cancelled, "cancelled"),
+            (ApprovalState::Refused, "refused"),
         ];
         for (s, text) in states {
             assert_eq!(s.as_str(), text);
@@ -1716,6 +1749,8 @@ mod tests {
             (Resolution::TurnCancelled, "turn_cancelled"),
             (Resolution::RecordFailed, "record_failed"),
             (Resolution::CoordinatorRestart, "coordinator_restart"),
+            (Resolution::RepeatDeclined, "repeat_declined"),
+            (Resolution::ApprovalBacklog, "approval_backlog"),
         ];
         for (s, text) in resolutions {
             assert_eq!(s.as_str(), text);
@@ -1723,6 +1758,53 @@ mod tests {
             assert_eq!(serde_json::to_value(s).unwrap(), serde_json::json!(text));
         }
         assert_eq!((ApprovalState::parse("Pending"), Resolution::parse("")), (None, None));
+    }
+
+    #[test]
+    fn refusal_reason_and_text_of_the_new_variants() {
+        assert_eq!(Refusal::RepeatDeclined.reason(), "repeat_declined");
+        assert_eq!(Refusal::RepeatDeclined.text(), "The user declined this tool call.");
+        assert_eq!(Refusal::ApprovalBacklog.reason(), "approval_backlog");
+        assert_eq!(
+            Refusal::ApprovalBacklog.text(),
+            "Approval requests are limited right now. Try again later or finish without this call."
+        );
+    }
+
+    #[test]
+    fn from_approval_refusal_maps_both_new_variants_to_approval_declined() {
+        use crate::turn::failure::{from_approval_refusal, FailureCode};
+        assert_eq!(from_approval_refusal(Refusal::RepeatDeclined), FailureCode::ApprovalDeclined);
+        assert_eq!(from_approval_refusal(Refusal::ApprovalBacklog), FailureCode::ApprovalDeclined);
+    }
+
+    #[test]
+    fn of_decided_refused_arms() {
+        assert_eq!(Refusal::of_decided("refused", Some("repeat_declined")), Refusal::RepeatDeclined);
+        assert_eq!(Refusal::of_decided("refused", Some("approval_backlog")), Refusal::ApprovalBacklog);
+        assert_eq!(Refusal::of_decided("refused", Some("x")), Refusal::ApprovalBacklog);
+        assert_eq!(Refusal::of_decided("refused", None), Refusal::ApprovalBacklog);
+        assert_eq!(Refusal::of_decided("denied", Some("admin")), Refusal::OperatorDenied);
+        assert_eq!(Refusal::of_decided("cancelled", None), Refusal::Expired);
+    }
+
+    /// The quoted values of the `IN (...)` list that follows `marker` in the migration.
+    fn check_list(sql: &str, marker: &str) -> std::collections::BTreeSet<String> {
+        let rest = &sql[sql.find(marker).unwrap_or_else(|| panic!("{marker} not found"))..];
+        let open = rest.find("IN (").expect("IN list") + 4;
+        let list = &rest[open..open + rest[open..].find(')').expect("closing paren")];
+        list.split(',').map(|v| v.trim().trim_matches('\'').to_string()).collect()
+    }
+
+    #[test]
+    fn state_and_resolution_lists_match_migration_0121() {
+        let sql = include_str!("../../../store/migrations/0121_capability_run_approvals.sql");
+        let states = check_list(sql, "ADD CONSTRAINT approval_request_state_check");
+        let resolutions = check_list(sql, "ADD CONSTRAINT approval_request_resolution_check");
+        let ours = |all: Vec<&str>| all.into_iter().map(String::from).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(states, ours(ApprovalState::ALL.iter().map(|s| s.as_str()).collect()));
+        assert_eq!(resolutions, ours(Resolution::ALL.iter().map(|s| s.as_str()).collect()));
+        assert_eq!(resolutions.len(), 10);
     }
 
     #[test]
@@ -1754,6 +1836,31 @@ mod tests {
         let p = v.to_proto();
         assert_eq!((p.state.as_str(), p.resolution.as_str(), p.rewritten_by.as_str()), ("denied", "admin", "g"));
         assert_eq!(p.decided_at, "2026-01-02T03:04:05.000Z");
+    }
+
+    #[test]
+    fn approval_view_serialises_started_via_and_parent_task_present_and_null() {
+        let mut v = view(3, 1);
+        let j = serde_json::to_value(&v).unwrap();
+        assert!(j.as_object().unwrap().contains_key("started_via"));
+        assert!(j["started_via"].is_null());
+        assert!(j.as_object().unwrap().contains_key("parent_task"));
+        assert!(j["parent_task"].is_null());
+        let parent = Uuid::from_u128(9);
+        v.started_via = Some("capability:echo".into());
+        v.parent_task = Some(ParentTaskLabel { id: parent, external_id: "ext-9".into() });
+        let j = serde_json::to_value(&v).unwrap();
+        assert_eq!(j["started_via"], "capability:echo");
+        assert_eq!(j["parent_task"], serde_json::json!({"id": parent, "external_id": "ext-9"}));
+    }
+
+    #[test]
+    fn the_proto_approval_does_not_carry_them() {
+        let plain = view(3, 1).to_proto();
+        let mut v = view(3, 1);
+        v.started_via = Some("capability:echo".into());
+        v.parent_task = Some(ParentTaskLabel { id: Uuid::from_u128(9), external_id: "ext-9".into() });
+        assert_eq!(v.to_proto(), plain);
     }
 
     #[test]
@@ -1895,5 +2002,62 @@ mod tests {
     fn operator_denied_refusal_text_and_reason() {
         assert_eq!(Refusal::OperatorDenied.reason(), "operator_denied");
         assert_eq!(Refusal::OperatorDenied.text(), "An operator declined this tool call.");
+    }
+
+    fn notice_input<'a>(args: &'a str, cap: Option<&'a str>) -> ParkedNoticeInput<'a> {
+        ParkedNoticeInput {
+            approval_id: Uuid::nil(),
+            tool: "mail__send",
+            profile: "p",
+            canonical_args: args,
+            arguments_sha256: "0123456789abcdef0123",
+            code: "AB2CD3",
+            expires_at: chrono::DateTime::parse_from_rfc3339("2026-11-25T13:45:00Z").unwrap().into(),
+            max_args_bytes: 4000,
+            started_by_capability: cap,
+        }
+    }
+
+    #[test]
+    fn render_parked_notice_default_variant_with_and_without_the_capability() {
+        let settings = ParkedNoticeSettings { enabled: true, arguments: false, ui_url: Some("https://ui.example.com/kca".into()) };
+        let (old, approve) = render_parked_notice(&settings, &notice_input("{}", None));
+        assert!(!approve);
+        assert_eq!(
+            old,
+            "kubeclaw: A background task (profile `p`) is waiting for your approval to call `mail__send` (arguments fingerprint `0123456789ab`). \
+             Review and approve it in the approval UI: https://ui.example.com/kca#approval=00000000-0000-0000-0000-000000000000. \
+             To refuse it here, reply: /deny AB2CD3. Expires at 2026-11-25 13:45 UTC."
+        );
+        let (new, approve) = render_parked_notice(&settings, &notice_input("{}", Some("digest`er")));
+        assert!(!approve);
+        assert_eq!(
+            new,
+            "kubeclaw: A background task (profile `p`) is waiting for your approval to call `mail__send` (arguments fingerprint `0123456789ab`). \
+             It was started by capability `digester`. \
+             Review and approve it in the approval UI: https://ui.example.com/kca#approval=00000000-0000-0000-0000-000000000000. \
+             To refuse it here, reply: /deny AB2CD3. Expires at 2026-11-25 13:45 UTC."
+        );
+    }
+
+    #[test]
+    fn render_parked_notice_arguments_variant_with_and_without_the_capability() {
+        let settings = ParkedNoticeSettings { enabled: true, arguments: true, ui_url: Some("https://ui.example.com/kca".into()) };
+        let (old, approve) = render_parked_notice(&settings, &notice_input("{\"a\":1}", None));
+        assert!(approve);
+        assert_eq!(
+            old,
+            "kubeclaw: A background task (profile `p`) is waiting for your approval to call `mail__send` with these arguments:\n{\"a\":1}\n\
+             (arguments fingerprint `0123456789ab`). You can also review it in the approval UI: https://ui.example.com/kca#approval=00000000-0000-0000-0000-000000000000. \
+             To allow it, reply: /approve AB2CD3. To refuse it, reply: /deny AB2CD3. Expires at 2026-11-25 13:45 UTC."
+        );
+        let (new, approve) = render_parked_notice(&settings, &notice_input("{\"a\":1}", Some("digester")));
+        assert!(approve);
+        assert_eq!(
+            new,
+            "kubeclaw: A background task (profile `p`) is waiting for your approval to call `mail__send` with these arguments:\n{\"a\":1}\n\
+             (arguments fingerprint `0123456789ab`). It was started by capability `digester`. You can also review it in the approval UI: https://ui.example.com/kca#approval=00000000-0000-0000-0000-000000000000. \
+             To allow it, reply: /approve AB2CD3. To refuse it, reply: /deny AB2CD3. Expires at 2026-11-25 13:45 UTC."
+        );
     }
 }

@@ -99,6 +99,23 @@ pub const PARKED_KEY_NAME: &str = "ci-bot-key";
 /// (carrying `marker` as its canonical arguments) started by an API key, and the pending parked `approval_request` linked to it.
 /// Returns `(run id, approval id)`.
 pub async fn park_run_rows(pool: &PgPool, owner: &str, marker: &str) -> (Uuid, Uuid) {
+    let approval = Uuid::new_v4();
+    let (run, principal) = parked_run(pool, owner, approval, marker).await;
+    let mut conn = pool.acquire().await.unwrap();
+    kubeclaw_store::approval_request::insert_in(
+        &mut conn,
+        &parked_request(principal, approval),
+        Some(run),
+        true,
+        None,
+    )
+    .await
+    .unwrap();
+    (run, approval)
+}
+
+/// A `waiting` API run of `owner` parked on `approval`, with no approval row yet. Returns `(run id, owner id)`.
+async fn parked_run(pool: &PgPool, owner: &str, approval: Uuid, marker: &str) -> (Uuid, Uuid) {
     registry::ensure_api_channel(pool).await.unwrap();
     let principal = uid(pool, owner).await;
     let conv: Uuid = sqlx::query_scalar(
@@ -152,7 +169,6 @@ pub async fn park_run_rows(pool: &PgPool, owner: &str, marker: &str) -> (Uuid, U
     agent_run::insert(pool, &new, Uuid::new_v4(), Duration::from_secs(60), None)
         .await
         .unwrap();
-    let approval = Uuid::new_v4();
     let parked_call = json!({
         "approval_id": approval.to_string(),
         "tool": "mail__send",
@@ -169,7 +185,30 @@ pub async fn park_run_rows(pool: &PgPool, owner: &str, marker: &str) -> (Uuid, U
     .execute(pool)
     .await
     .unwrap();
-    let req = kubeclaw_store::approval_request::NewApproval {
+    (run, principal)
+}
+
+/// The refused request of a capability run's park, born terminal beside a parked `owner` run: the approval id. Never pending, no event.
+pub async fn refused_row(pool: &PgPool, owner: &str, resolution: &str) -> Uuid {
+    let approval = Uuid::new_v4();
+    let (run, principal) = parked_run(pool, owner, approval, "refused-marker").await;
+    let mut conn = pool.acquire().await.unwrap();
+    kubeclaw_store::approval_request::insert_refused_in(
+        &mut conn,
+        &parked_request(principal, approval),
+        run,
+        resolution,
+    )
+    .await
+    .unwrap();
+    approval
+}
+
+fn parked_request(
+    principal: Uuid,
+    approval: Uuid,
+) -> kubeclaw_store::approval_request::NewApproval {
+    kubeclaw_store::approval_request::NewApproval {
         id: approval,
         principal,
         turn_id: "t1".into(),
@@ -185,12 +224,7 @@ pub async fn park_run_rows(pool: &PgPool, owner: &str, marker: &str) -> (Uuid, U
         required_resources: None,
         channel_code_hash: None,
         owner_subject: None,
-    };
-    let mut conn = pool.acquire().await.unwrap();
-    kubeclaw_store::approval_request::insert_in(&mut conn, &req, Some(run), true, None)
-        .await
-        .unwrap();
-    (run, approval)
+    }
 }
 
 /// Server-sent events off a response body.

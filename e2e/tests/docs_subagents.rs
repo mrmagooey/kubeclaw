@@ -299,6 +299,8 @@ fn gateway_started_runs_are_documented() {
             "315. **No parent guard over the result preview.**",
             "background runs started from the gateway by a capability with a task delegation",
             "risk 114 stands",
+            "capability-started BACKGROUND runs of an opted-in capability park",
+            "foreground capability runs and runs whose parent had no user keep the stripped list and the `no_user` refusal",
         ],
     );
     assert!(!state.contains("no runs started from the gateway (so risk 114"), "risk 300 was rewritten");
@@ -378,5 +380,75 @@ fn capability_background_runs_are_documented() {
         "scenario-gaps.md",
         &read_norm("docs/scenario-gaps.md"),
         &["background runs started by a capability with a task delegation", "Porting an agent framework"],
+    );
+}
+
+#[test]
+fn capability_run_approvals_are_documented() {
+    assert_mentions(
+        AUTHOR,
+        &read_norm(AUTHOR),
+        &[
+            "{\"profile\": \"general\", \"approvals\": true}",
+            "`approvals: true`",
+            "`pending_approval_id`",
+            "GET the run first; if it is `waiting`, tell the user and then wait",
+            "a backlog or repeat refusal text is the model's, not an error of the run",
+            "The engine cannot approve, deny or read the arguments; only the user decides",
+            "Approval requests are limited right now. Try again later or finish without this call.",
+        ],
+    );
+    assert_mentions(
+        INSTALL,
+        &read_norm(INSTALL),
+        &[
+            "`KUBECLAW_CAPABILITY_PARKED_PER_TASK`",
+            "`KUBECLAW_CAPABILITY_PARKED_PER_USER`",
+            "`KUBECLAW_CAPABILITY_PARKS_PER_HOUR`",
+            "`0121_capability_run_approvals.sql`",
+            "full stop",
+            "roll every replica before setting `approvals: true`",
+        ],
+    );
+    assert_mentions(
+        ADMIN,
+        &read_norm(ADMIN),
+        &["`status=refused`", "operators only", "`not_pending`"],
+    );
+    assert_mentions(
+        "CHANGELOG.md",
+        &read_norm("CHANGELOG.md"),
+        &[
+            "`approvals: true`",
+            "`pending_approval_id`",
+            "`0121_capability_run_approvals.sql`",
+            "`KUBECLAW_CAPABILITY_PARKS_PER_HOUR`",
+        ],
+    );
+    let state = read_norm("docs/PROJECT-STATE.md");
+    assert_mentions(
+        "PROJECT-STATE.md",
+        &state,
+        &[
+            "520. **One opted-in capability can use all of a user's approval slots.**",
+            "521. **A `Call` denial key is evaded by changing the arguments.**",
+            "522. **The run's model writes the rationale.**",
+            "523. **A lost park race spends one of the run's parks.**",
+            "524. **The pending counts include a request past its expiry.**",
+            "525. **`?wait=` is a one-second poll.**",
+            "526. **A refused request is operator-visible only.**",
+            "527. **An opted-in profile that lists `kubeclaw/sandbox_exec` can park on sandbox commands.**",
+            "528. **A parent on the system API channel gets no channel notice.**",
+            "529. **Removing the opt-in does not stop runs in flight.**",
+            "530. **The release is a full stop.**",
+            "A backlog or repeat refusal is remembered for the rest of the execution under the call's key",
+            "Sibling-denial candidates are limited to the newest 200",
+            "capability run approvals",
+        ],
+    );
+    assert_mentions(
+        "scenario-gaps.md",
+        &read_norm("docs/scenario-gaps.md"),
+        &["approvals inside capability-started background runs"],
     );
 }

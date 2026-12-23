@@ -388,10 +388,15 @@ pub fn url(w: &W, path: &str) -> String {
     format!("http://{}{}", w.addr, path)
 }
 
-pub async fn get_as(w: &W, bearer: &str, path: &str) -> (u16, Value) {
-    let r = w
-        .http
-        .get(url(w, path))
+/// `GET path` with `bearer` on the admin listener at `addr` (for worlds that are not an approvals [`W`]).
+pub async fn get_as_addr(
+    http: &reqwest::Client,
+    addr: std::net::SocketAddr,
+    bearer: &str,
+    path: &str,
+) -> (u16, Value) {
+    let r = http
+        .get(format!("http://{addr}{path}"))
         .bearer_auth(bearer)
         .send()
         .await
@@ -399,8 +404,31 @@ pub async fn get_as(w: &W, bearer: &str, path: &str) -> (u16, Value) {
     (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
 }
 
+pub async fn get_as(w: &W, bearer: &str, path: &str) -> (u16, Value) {
+    get_as_addr(&w.http, w.addr, bearer, path).await
+}
+
 pub async fn get(w: &W, path: &str) -> (u16, Value) {
     get_as(w, &w.token, path).await
+}
+
+/// `POST /v1/approvals/:id/decision` with `bearer` on the admin listener at `addr`.
+pub async fn decide_as_addr(
+    http: &reqwest::Client,
+    addr: std::net::SocketAddr,
+    bearer: &str,
+    id: impl std::fmt::Display,
+    decision: &str,
+    sha: &str,
+) -> (u16, Value) {
+    let r = http
+        .post(format!("http://{addr}/v1/approvals/{id}/decision"))
+        .bearer_auth(bearer)
+        .json(&json!({"decision": decision, "arguments_sha256": sha}))
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
 }
 
 pub async fn decide_as(
@@ -410,15 +438,7 @@ pub async fn decide_as(
     decision: &str,
     sha: &str,
 ) -> (u16, Value) {
-    let r = w
-        .http
-        .post(url(w, &format!("/v1/approvals/{id}/decision")))
-        .bearer_auth(bearer)
-        .json(&json!({"decision": decision, "arguments_sha256": sha}))
-        .send()
-        .await
-        .unwrap();
-    (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    decide_as_addr(&w.http, w.addr, bearer, id, decision, sha).await
 }
 
 pub async fn decide(w: &W, id: Uuid, decision: &str, sha: &str) -> (u16, Value) {
@@ -481,19 +501,22 @@ pub async fn mint_key(w: &W, name: &str, approvals: bool) -> (String, String) {
 
 /// A user with a password and one grant on `admin:approvals`; returns a session token.
 pub async fn admin_with(w: &W, name: &str, verb: &str) -> String {
-    let user = super::insert_user(&w.pool, name).await;
-    seed_password(&w.pool, user).await;
+    admin_with_addr(&w.pool, w.addr, name, verb).await
+}
+
+/// [`admin_with`] for a world that is not an approvals [`W`]: a pool and the admin listener's address.
+pub async fn admin_with_addr(
+    pool: &PgPool,
+    addr: std::net::SocketAddr,
+    name: &str,
+    verb: &str,
+) -> String {
+    let user = super::insert_user(pool, name).await;
+    seed_password(pool, user).await;
     if !verb.is_empty() {
-        super::grant_role(
-            &w.pool,
-            "user",
-            &user.0.to_string(),
-            verb,
-            "admin:approvals",
-        )
-        .await;
+        super::grant_role(pool, "user", &user.0.to_string(), verb, "admin:approvals").await;
     }
-    super::http_login(w.addr, name, PASSWORD).await
+    super::http_login(addr, name, PASSWORD).await
 }
 
 /// A second coordinator process on `w`'s database: its own `TurnControl` (its registry holds nothing of `w`'s turns), its own admin

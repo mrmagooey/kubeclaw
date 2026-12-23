@@ -218,6 +218,17 @@ async fn recover_dead_runs(deps: &Arc<TurnDeps>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Hands a duplicate claim back to `pending` (owner and lease cleared; conditional on this owner and execution). A failure leaves the row
+/// `running` and owned, which the lease expiry recovers as before.
+fn hand_back(deps: &TurnDeps, id: Uuid, owner: Uuid, execution: i32) {
+    let pool = deps.pool.clone();
+    tokio::spawn(async move {
+        if let Err(error) = agent_run::unclaim(&pool, id, owner, execution).await {
+            tracing::warn!(?error, run = %id, "handing a duplicate claim back failed; the lease expiry recovers the run");
+        }
+    });
+}
+
 /// Registers the run in the in-flight set and spawns it. A panic is caught and ends the run failed.
 fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow, claimed_at: tokio::time::Instant) {
     let owner = deps.background.instance_id();
@@ -231,10 +242,13 @@ fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow, claimed_at: tokio::time::Instant
     };
     // T14 belt: an older execution of this run still alive in this process (a frozen process whose lease lapsed, recovered and re-claimed
     // by this same instance) holds the task's in-flight slot and the run registry. Both registrations refuse atomically (neither
-    // overwrites), and a refusal writes nothing: ending the row here would fail the NEW claim; the row stays `running`, the heartbeat
-    // keeps renewing it, and the old execution is fenced by its next execution-conditional write.
+    // overwrites), and a refusal ends nothing: ending the row here would fail the NEW claim. The claim is handed back instead (`pending`,
+    // no owner, no lease), so the next pass takes the row; the old execution is fenced by its next execution-conditional write. The
+    // window is real: a self-refused park leaves the row `pending` while its execution is still winding down, and a fast approval
+    // decision after a normal park does the same.
     let Some(inflight) = deps.background.register_agent(task_id) else {
-        tracing::warn!(run = %row.id, task = %task_id.0, execution = row.execution, "a claimed subagent run was refused as a duplicate: an older execution of it is still in flight in this process; nothing is written");
+        tracing::warn!(run = %row.id, task = %task_id.0, execution = row.execution, "a claimed subagent run was refused as a duplicate: an older execution of it is still in flight in this process; the claim is handed back");
+        hand_back(deps, row.id, owner, row.execution);
         return;
     };
     // L5: the stop handle and the lease clock of this run; registered here, before the spawn, so a heartbeat in between sees it. Refused
@@ -247,7 +261,8 @@ fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow, claimed_at: tokio::time::Instant
             return;
         }
         Err(RegisterRefused::Present) => {
-            tracing::warn!(run = %row.id, task = %task_id.0, execution = row.execution, "a claimed subagent run was refused as a duplicate: an older execution of it is still registered; nothing is written");
+            tracing::warn!(run = %row.id, task = %task_id.0, execution = row.execution, "a claimed subagent run was refused as a duplicate: an older execution of it is still registered; the claim is handed back");
+            hand_back(deps, row.id, owner, row.execution);
             return;
         }
     };
@@ -340,6 +355,20 @@ async fn load_resume_approvals(deps: &TurnDeps, row: &RunRow) -> anyhow::Result<
     };
     let pre_approval = crate::turn::PreApproval { tool, arguments_sha256: digest, reasons: call.get("reasons").cloned().unwrap_or(Value::Null), rewritten_by: text("rewritten_by") };
     Ok((Some(ResumeParked { approval_id: id, tool_use_id, pre_approval, decision }), declined))
+}
+
+/// Whether the run was started by a capability, from the stored `agent_run.started_by` (never the manifest or the request): the gate
+/// pre-check and the sibling load apply to such runs only.
+fn started_by_capability(row: &RunRow) -> bool {
+    row.started_by == StartedBy::Capability.as_str()
+}
+
+/// C7 (i): the parked call and declined set of `load_resume_approvals`, plus (for a capability run only) the denials of its sibling
+/// runs under the same parent task. A load error ends the run, as for the run's own.
+async fn load_background_approvals(deps: &TurnDeps, row: &RunRow) -> anyhow::Result<(Option<ResumeParked>, Vec<kubeclaw_store::approval_request::DeclinedRequest>, Vec<kubeclaw_store::approval_request::DeclinedRequest>)> {
+    let (parked, declined) = load_resume_approvals(deps, row).await?;
+    let siblings = if started_by_capability(row) { kubeclaw_store::approval_request::sibling_denied_of_run(&deps.pool, row.id).await? } else { Vec::new() };
+    Ok((parked, declined, siblings))
 }
 
 /// HA R11 decision 11: the activity entry id of a run is a fresh random turn id no `turn` row holds, so the run row records it for the
@@ -451,7 +480,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
     };
     // P10, P16: the parked call this execution answers (if any) and the requests this run has had declined. Neither is ever guessed: a
     // store error ends the run, as an unreadable transcript does.
-    let (parked, declined) = match load_resume_approvals(deps, &row).await {
+    let (parked, declined, siblings) = match load_background_approvals(deps, &row).await {
         Ok(v) => v,
         Err(error) => {
             tracing::error!(?error, run = %row.id, "loading a background subagent run's parked call failed");
@@ -459,7 +488,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
             return end_failed(deps, row.id, owner, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
         }
     };
-    let mut bg = Background { execution: row.execution, base, compactions: row.compactions, summary, through, rows: stored_rows, approvals: row.approvals, approval_reachable: row.approval_reachable, parked, declined };
+    let mut bg = Background { execution: row.execution, base, compactions: row.compactions, summary, through, rows: stored_rows, approvals: row.approvals, approval_reachable: row.approval_reachable, parked, declined, siblings, started_by_capability: started_by_capability(&row) };
     let adm = AgentAdmission {
         owner,
         run_id: row.id,
@@ -570,6 +599,29 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
     drop(stop);
 }
 
+/// The capability a run was started by, for the parked-approval notice: only a `capability:<name>` via whose name passes the
+/// capability-name check; anything else (a model-started or API run, a malformed value) is `None` and the notice is unchanged.
+fn notice_capability(started_via: Option<&str>) -> Option<&str> {
+    started_via?.strip_prefix("capability:").filter(|name| crate::agent_names::valid_capability_name(name))
+}
+
+/// The predicate of `park_run`'s sibling-denial check: a stored denial matches when its `ApprovalKey` equals this request's.
+fn sibling_matcher(request: &kubeclaw_store::approval_request::NewParkedApproval) -> impl Fn(&str, &Value) -> bool + Sync {
+    let tool = request.tool.clone();
+    let key = crate::turn::approval::ApprovalKey::stored(&request.tool, &request.arguments_sha256, &request.reasons);
+    move |digest, reasons| crate::turn::approval::ApprovalKey::stored(&tool, digest, reasons) == key
+}
+
+/// D7: the notices of the part of the run that did execute go out under this execution's own turn id, as for any ended execution; only once
+/// the park committed (a fenced, ended or failed park writes nothing, and its run does not announce them).
+async fn flush_park_notices(deps: &Arc<TurnDeps>, ctx: &TurnContext, outcome: &mut RunOutcome) {
+    let buffer = crate::turn::notice::NoticeBuffer::default();
+    for n in std::mem::take(&mut outcome.notices) {
+        buffer.add_at(n, (0, 0));
+    }
+    crate::turn::notice::enqueue_buffered(deps, ctx, &buffer).await;
+}
+
 /// A12: how many times a colliding channel code is regenerated before the request parks without a notice.
 const PARK_CODE_RETRIES: u32 = 3;
 
@@ -593,6 +645,7 @@ async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, 
     request.expires_at = (chrono::Utc::now() + ttl).min(task_deadline);
     let approval_id = request.id;
     let stored = call.stored();
+    let sibling_match = sibling_matcher(&request);
     let batch: Vec<(&str, &Value, Option<i32>)> = rows.iter().map(|(role, content, tokens)| (role.as_str(), content, *tokens)).collect();
     // A1, A3, A4, A12: with notices enabled the park carries a code (stored only as its SHA-256), the rendered `created` text and whether
     // `/approve` may decide it. A collision with another pending request of the conversation regenerates the code up to 3 times; then the
@@ -615,11 +668,12 @@ async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, 
                     code: &code,
                     expires_at: request.expires_at,
                     max_args_bytes: deps.turn_control.approval_max_args_bytes(),
+                    started_by_capability: notice_capability(row.started_via.as_deref()),
                 },
             );
             kubeclaw_store::approval_notice::ParkNotice { text, code_hash: crate::turn::approval::code_hash(&code), channel_approve }
         });
-        let result = tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, agent_run::park_run(&deps.pool, row.id, owner, row.execution, rows_from_seq, &batch, &outcome.counts, request.clone(), notice, stored.clone(), crate::turn::agent::MAX_RUN_APPROVALS))
+        let result = tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, agent_run::park_run(&deps.pool, row.id, owner, row.execution, rows_from_seq, &batch, &outcome.counts, request.clone(), notice, stored.clone(), crate::turn::agent::MAX_RUN_APPROVALS, &sibling_match, &deps.turn_control.agent_run_limits().capability_park_limits()))
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("the park transaction timed out")));
         if matches!(result, Ok(Park::CodeCollision)) {
@@ -633,13 +687,7 @@ async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, 
     };
     match written {
         Ok(Park::Parked) => {
-            // D7: the notices of the part of the run that did execute go out under this execution's own turn id, as for any ended execution;
-            // only once the park committed (a fenced, ended or failed park writes nothing, and its run does not announce them).
-            let buffer = crate::turn::notice::NoticeBuffer::default();
-            for n in std::mem::take(&mut outcome.notices) {
-                buffer.add_at(n, (0, 0));
-            }
-            crate::turn::notice::enqueue_buffered(deps, ctx, &buffer).await;
+            flush_park_notices(deps, ctx, outcome).await;
             tracing::info!(run = %row.id, task = %task_id.0, approval = %approval_id, "a background subagent run parked on an approval");
             guard.settle(false, "", 0, 0, 0);
             // The stored row is the source of truth for the announcement (expiry clamped, the run's label from the join).
@@ -648,6 +696,15 @@ async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, 
                 Ok(None) => tracing::warn!(approval = %approval_id, "a parked request was not found to announce it"),
                 Err(error) => tracing::warn!(?error, approval = %approval_id, "reading a parked request to announce it failed; it is listed on the next read"),
             }
+            None
+        }
+        // Spec 5.4: a capability run's park failed the authoritative check. The run is `pending` with its `parked_call` and the request is stored
+        // `refused`: the resume path appends the refusal as the call's result. Nothing is announced (no `Created` event, no notice).
+        Ok(Park::Refused(why)) => {
+            flush_park_notices(deps, ctx, outcome).await;
+            guard.settle(false, "", 0, 0, 0);
+            run_metrics::record_approval(profile, "background", "refused");
+            tracing::info!(run = %row.id, approval = %approval_id, reason = why.as_str(), "a capability run's park was refused at the authoritative check");
             None
         }
         // The pre-check in the run loop refuses a run at the cap before it gets here, so this is a race the SQL bound closes: stop the run.
@@ -1116,5 +1173,38 @@ mod tests {
             agent_started("0b0f", "research", "find the thing"),
             format!("task 0b0f started: subagent research: find the thing{}", super::super::JOIN_HINT)
         );
+    }
+    /// Review Focus 4: the gate's capability determination comes from the stored `started_by`, never from the manifest. The manifest is
+    /// not an input anywhere on this path: a row's `approval_reachable` (the stored flag) is what it was at start, and a model-started row
+    /// of the same user is never limited or checked.
+    #[test]
+    fn the_capability_gate_follows_the_stored_started_by_only() {
+        use crate::turn::capability_park::CapabilityGate;
+        let limits = kubeclaw_store::approval_request::CapabilityParkLimits::default();
+        let (run, principal) = (Uuid::new_v4(), Uuid::new_v4());
+        for reachable in [false, true] {
+            let mut model = row_with_depth(0);
+            model.approval_reachable = reachable;
+            assert_eq!(model.started_by, "model");
+            assert!(!started_by_capability(&model));
+            assert!(CapabilityGate::for_run(started_by_capability(&model), run, principal, limits).is_none(), "a model-started run is not checked");
+
+            let mut cap = row_with_depth(0);
+            cap.started_by = "capability".into();
+            cap.approval_reachable = reachable;
+            assert!(started_by_capability(&cap));
+            let gate = CapabilityGate::for_run(started_by_capability(&cap), run, principal, limits).expect("a capability run is checked");
+            assert_eq!((gate.run, gate.principal, gate.limits), (run, principal, limits));
+        }
+    }
+
+    #[test]
+    fn notice_capability_rejects_other_prefixes_and_invalid_names() {
+        assert_eq!(notice_capability(Some("capability:digester")), Some("digester"));
+        for bad in [None, Some("api"), Some("capability:"), Some("capability:Bad Name"), Some("capability:a`b")] {
+            assert_eq!(notice_capability(bad), None, "{bad:?}");
+        }
+        let long = format!("capability:{}", "a".repeat(100));
+        assert_eq!(notice_capability(Some(&long)), None);
     }
 }

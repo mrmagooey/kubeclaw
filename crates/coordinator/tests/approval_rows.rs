@@ -64,6 +64,8 @@ fn fixture() -> Fixture {
         agent_run: None,
         parked: false,
         decided_by: None,
+        started_via: None,
+        parent_task: None,
     };
     Fixture { new, view }
 }

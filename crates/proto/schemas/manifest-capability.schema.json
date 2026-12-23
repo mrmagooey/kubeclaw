@@ -125,12 +125,14 @@
         "agents": { "type": "array", "uniqueItems": true, "maxItems": 20,
                     "items": { "oneOf": [
                       { "type": "string", "maxLength": 61, "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$" },
-                      { "type": "object", "additionalProperties": false, "required": ["profile", "tools"],
+                      { "type": "object", "additionalProperties": false, "required": ["profile"],
+                        "anyOf": [ { "required": ["tools"] }, { "required": ["approvals"] } ],
                         "properties": {
                           "profile": { "type": "string", "maxLength": 61, "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$" },
                           "tools": { "type": "array", "minItems": 1, "maxItems": 64, "uniqueItems": true,
                                      "items": { "type": "string", "maxLength": 128,
-                                                "pattern": "^(\\*|kubeclaw/run_agent|[A-Za-z0-9_-]{1,125}__\\*|[A-Za-z0-9_-]{1,128})$" } }
+                                                "pattern": "^(\\*|kubeclaw/run_agent|[A-Za-z0-9_-]{1,125}__\\*|[A-Za-z0-9_-]{1,128})$" } },
+                          "approvals": { "type": "boolean" }
                         } }
                     ] } },
         "capabilities": { "type": "array", "uniqueItems": true, "maxItems": 32,

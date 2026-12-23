@@ -284,6 +284,8 @@ impl Two {
         let view = ApprovalView {
             announced: false,
             decided_by: None,
+            started_via: None,
+            parent_task: None,
             id,
             principal: owner,
             state: ApprovalState::Pending,
@@ -1256,6 +1258,8 @@ async fn via_after(resolution: &str, delegated: bool) -> (String, Uuid) {
     let view = ApprovalView {
         announced: false,
         decided_by: None,
+        started_via: None,
+        parent_task: None,
         id,
         principal: PrincipalId(new.principal),
         state: ApprovalState::Pending,

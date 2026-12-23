@@ -74,8 +74,11 @@ pub struct BackgroundRunRequest {
     pub deadline_seconds: Option<u64>,
     /// The `Idempotency-Key` header (already validated); `None` starts a fresh run every time.
     pub idempotency_key: Option<String>,
-    /// The manifest's `uses.agents` `{profile, tools}` ceiling for this profile; `None` for a plain-name entry.
+    /// The manifest's `uses.agents` `tools` ceiling for this profile; `None` for a plain-name entry or an object entry without `tools`.
     pub ceiling: Option<Vec<String>>,
+    /// The manifest's `uses.agents` `approvals` opt-in for this profile, read once at start and stored as the run's
+    /// `approval_reachable`; the start body can never set it.
+    pub approvals: bool,
     /// `GatewayConfig.max_nested_calls_per_task`: the parent's nested-call budget (a start spends one).
     pub max_nested_calls: u32,
 }
@@ -365,6 +368,7 @@ impl TurnAgentLauncher {
                         parent_id: parent.id.0,
                         parent_external_id: parent.external_id.clone(),
                         result_pruned: false,
+                        pending_approval_id: None,
                     }
                 }
             },
@@ -428,6 +432,7 @@ async fn admit(
         &req.via,
         run_id,
         req.ceiling.as_deref(),
+        req.approvals,
         &arguments,
     )
     .await?;
@@ -509,7 +514,7 @@ fn pending_run(
         chain_depth: 0,
         started_by: StartedBy::Capability,
         started_via: Some(req.via.clone()),
-        approval_reachable: false,
+        approval_reachable: req.approvals,
         run_depth: 0,
         parent_run_id: None,
         api_key: None,

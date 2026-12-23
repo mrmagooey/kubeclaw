@@ -34,7 +34,7 @@ means nothing is declared):
 - `attachments`: boolean, allows `GET /v1/attachments/:handle` (section 5e).
 - `tasks`: boolean, capabilities only (a tool manifest cannot): lets you report and complete
   **background tasks** (section 5g). Removing it later cancels your running tasks on the next sweep.
-- `agents`: capabilities only: up to 20 agent profile names (validated like profile names, no duplicates). Each entry is a profile name or an object `{"profile": "<name>", "tools": [..]}` whose `tools` (1 to 64 patterns) narrow what runs of that profile may call. Lets you start subagent runs through `POST /v1/agent-runs` for exactly those profiles: foreground runs from a live turn, and background runs under a task of yours with a Task-mode delegation (section 5q). `uses.agents.profile` and `uses.agents.tools` are the two members of the object form. Listing a profile hands this capability that profile's whole tool set (section 5q, "Reach"). An older coordinator replica refuses a manifest that carries it (INSTALL "Operating subagents", rollout).
+- `agents`: capabilities only: up to 20 agent profile names (validated like profile names, no duplicates). Each entry is a profile name or an object `{"profile": "<name>", "tools": [..], "approvals": true}` where `tools` (1 to 64 patterns, optional) narrow what runs of that profile may call and `approvals: true` (optional, background runs only; the operator sets it) lets those runs park on an approval the user decides (section 5q, "Approvals inside background runs"). Lets you start subagent runs through `POST /v1/agent-runs` for exactly those profiles: foreground runs from a live turn, and background runs under a task of yours with a Task-mode delegation (section 5q). `uses.agents.profile`, `uses.agents.tools` and `uses.agents.approvals` are the members of the object form. Listing a profile hands this capability that profile's whole tool set (section 5q, "Reach"). An older coordinator replica refuses a manifest that carries it (INSTALL "Operating subagents", rollout).
 - `capabilities`: at most 32 unique names matching `^[a-z0-9_]+$`; each must be registered
   at `put` time, must not be your own name and must not be a reserved name
   (`kubeclaw`, `kubeclaw_*`, `kubeclaw-*`). Section 5a describes the call path.
@@ -2723,7 +2723,7 @@ Errors use the gateway's Anthropic-shaped body (`{"type": "error", "error": {"ty
 
 ## Background runs (Task token)
 
-A capability that serves a task ([5g](#5g-background-tasks)) can hand parts of it to agent runs that execute in the background. Each run is a child of your task. The coordinator runs it (on any replica, with the stored transcript and resume of [5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)), and you read its result over the gateway. This replaces an engine's own lifecycle for sub-steps: you keep the plan, KubeClaw keeps the runs, the deadlines, the cancellation, the audit and the admin view. The worked example is [Porting an agent framework](#porting-an-agent-framework).
+A capability that serves a task ([5g](#5g-background-tasks)) can hand parts of it to agent runs that execute in the background. Each run is a child of your task. The coordinator runs it (on any replica, with the stored transcript and resume of [5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)), and you read its result over the gateway. This replaces an engine's own lifecycle for sub-steps: you keep the plan, KubeClaw keeps the runs, the deadlines, the cancellation, the audit and the admin view. The worked example is [Porting an agent framework](#porting-an-agent-framework). These routes accept only your own depth-1 Task token for your own task: the child token that a call through `/mcp` hands to a callee capability keeps your task and user but is refused `wrong_kind`.
 
 ### Start: `POST /v1/agent-runs` with `background: true`
 
@@ -2747,14 +2747,14 @@ Declare the profile in `uses.agents` ([section 1](#1-declare-uses)) and `uses.ta
  "result": null, "result_source": null}
 ```
 
-`status` is `pending`, `running`, `waiting` (valid as a `status=` filter but it never occurs for these runs, since approvals are excluded), `completed`, `max_iterations`, `context_exhausted`, `timed_out`, `cancelled` or `failed`; `terminal` is true for the last six (`completed` to `failed`). A run cannot park on approvals (`approvals` is false) and gets no gated tools, no nested runs and no per-user service credentials. Treat `result` as untrusted model output.
+`status` is `pending`, `running`, `waiting` (a run of an opted-in profile that parked on an approval; see "Approvals inside background runs"), `completed`, `max_iterations`, `context_exhausted`, `timed_out`, `cancelled` or `failed`; `terminal` is true for the last six (`completed` to `failed`). A run parks on approvals only when the operator opted this capability and profile in (`approvals: true`, the run object's `approvals` is then `true`); otherwise it gets no gated tools. It never gets nested runs or per-user service credentials. While `waiting`, the run object carries `pending_approval_id` (the request id only, never the arguments; `null` in every other status, and also while no request exists). Treat `result` as untrusted model output.
 
 ### Read, wait, list and cancel (your own runs only)
 
 | Route | Answer |
 |---|---|
 | `GET /v1/agent-runs/<id>` | `200` the run object with `result` and `result_source` |
-| `GET /v1/agent-runs/<id>?wait=<0..25>` | the same, held up to `wait` seconds until the run is terminal (a 1 second database poll) |
+| `GET /v1/agent-runs/<id>?wait=<0..25>` | the same, held up to `wait` seconds until the run changes: it becomes terminal, or it moves from another status into `waiting` (a transition-wait; a 1 second database poll) |
 | `GET /v1/agent-runs?status=&limit=&cursor=` | `200` `{"items": [run objects without result], "next_cursor": string or null}`, newest first, `limit` 1 to 500 (default 100); only the runs of your task |
 | `POST /v1/agent-runs/<id>/cancel` | `202` with the run object when this call cancelled it, `200` and the unchanged object when its task had already ended; no body |
 
@@ -2816,6 +2816,19 @@ One start costs one unit of your task's nested-call budget (`KUBECLAW_GATEWAY_MA
 
 A child gets no follow-up turn and no `on_task_complete` hook, emits no `task.started` or settled activity events, and is invisible to the model: it is not in `kubeclaw/list_tasks`, cannot be cancelled with `kubeclaw/cancel_task` and cannot be joined with `kubeclaw/join_tasks`. Its own task ends `undeliverable` with reason `caller`, also when the user is disabled. A user cancels it by cancelling the parent task; an operator can also use `POST /admin/agent-runs/:id/cancel`.
 
+### Approvals inside background runs
+
+By default a background run of yours gets no approval-gated tools and never parks. The OPERATOR can opt a capability and profile in, in your manifest: `"uses": {"tasks": true, "agents": [{"profile": "general", "approvals": true}]}` (`tools` may be added to narrow the profile; it is optional). You cannot opt yourself in at runtime, a foreground run stays excluded whatever the manifest says, and a run's flag is fixed when the run is admitted: removing `approvals: true` later does not stop a run in flight, and a run started before it was added is not changed.
+
+What the opt-in does:
+
+- A tool call of the run that needs approval (`requires_approval`, `approval_tools`, an egress profile that needs approval, a guard `ask`) PARKS the run: its status becomes `waiting`, the run has no lease and costs no worker, and the user is told in the parent task's conversation (a notice that names your capability and the tool, never your task's `external_id`). The user decides on `/v1/approvals`, with a reply in the channel or in kc-approval-ui, or a delegate with `approvals_decide` decides. Approved, the run resumes and the call runs; denied or expired, the model sees the refusal and carries on or ends. You cannot approve, deny or read the arguments: the engine sees only the status and the id.
+- The run object shows `status: "waiting"` and `pending_approval_id` (a uuid) only while the run is parked on a request. `pending_approval_id` is `null` otherwise, and in particular it is never set for a refused park (below).
+- `GET /v1/agent-runs/<id>?wait=N` is a transition-wait: it returns when the run becomes terminal or when it moves INTO `waiting`. A wait that starts on a run that is already `waiting` does not return at once; it holds until the run is terminal, resumes and parks AGAIN, or `N` seconds pass. A park that is decided within one poll interval (1 second) is not seen as a transition; read the run with `GET` for its current state.
+- Denial memory is scoped to the PARENT TASK. A denied call is refused again, without asking the user again, for every sibling run under the same parent task. The key is the tool for a statically gated tool (one denial blocks that tool for every sibling for the life of the parent task) and the tool plus the exact arguments for a call-keyed ask. An approved call that resumes is not re-checked against a sibling's denial, though a changed arguments digest parks again. A denial is remembered per parent task, not per capability, and not after the task ends.
+- Limits: `KUBECLAW_CAPABILITY_PARKED_PER_TASK` (default 1) pending requests per parent task, `KUBECLAW_CAPABILITY_PARKED_PER_USER` (default 3) per user across all capability runs, and `KUBECLAW_CAPABILITY_PARKS_PER_HOUR` (default 10) requests raised for a user in the last hour. A park over a limit does not wait: the model is told "Approval requests are limited right now. Try again later or finish without this call." and the same call is answered the same way for the rest of that run's execution, even if a slot frees. The refusal is written to the audit log (reason `approval_backlog`) and counted in a metric, but no approval request is stored for it, so nobody sees it as a question. Only when a park loses a race to another run at the very last moment is a `refused` request stored, and that one is visible to operators only.
+- A backlog or repeat refusal text is a tool result the run's model reads and acts on; it is not an error of the run and the run does not fail because of it.
+
 ### The `tools` ceiling in `uses.agents`
 
 A `uses.agents` entry is either a profile name or an object:
@@ -2824,7 +2837,7 @@ A `uses.agents` entry is either a profile name or an object:
 "uses": {"tasks": true, "agents": ["scout", {"profile": "general", "tools": ["echo__ping", "echo__*"]}]}
 ```
 
-`uses.agents.profile` is the profile name; `uses.agents.tools` is 1 to 64 unique patterns, each an exact tool name, `*` (everything), `<capability>__*` (every tool of one capability) or `kubeclaw/run_agent`. Built-in tools other than `kubeclaw/run_agent` cannot be named (the manifest is refused), so narrow built-ins through the profile instead; `kubeclaw/run_agent` is accepted but has no effect in a capability-started run's ceiling, because those runs never nest. A profile may appear once, in either form; at most 20 entries. The ceiling is applied to the run's tools after the profile, the user's grants and the channel ceiling have narrowed them: it only narrows, never widens, and a pattern that matches no tool is not an error. It applies to EVERY run of that profile your capability starts, foreground ones included.
+`uses.agents.profile` is the profile name; `uses.agents.tools` is 1 to 64 unique patterns, each an exact tool name, `*` (everything), `<capability>__*` (every tool of one capability) or `kubeclaw/run_agent`. Built-in tools other than `kubeclaw/run_agent` cannot be named (the manifest is refused), so narrow built-ins through the profile instead; `kubeclaw/run_agent` is accepted but has no effect in a capability-started run's ceiling, because those runs never nest. `uses.agents.approvals` is an optional boolean, default `false`; it is valid only in the object form, and an object entry needs `tools` or `approvals` (or both). A profile may appear once, in either form; at most 20 entries. The ceiling is applied to the run's tools after the profile, the user's grants and the channel ceiling have narrowed them: it only narrows, never widens, and a pattern that matches no tool is not an error. It applies to EVERY run of that profile your capability starts, foreground ones included.
 
 Reach is evaluated at start: the live manifest decides. A running child is not stopped when you edit or remove the entry, change the profile or the user's grants (kill switches: cancel the parent, remove `uses.tasks`, disable the user, or cancel the run). An older coordinator replica refuses an object entry, so roll every replica before using the object form (INSTALL "Operating subagents").
 
@@ -2854,7 +2867,9 @@ You have an agent engine with its own run lifecycle (a planner that spawns worke
 6. **Cancel your children when you abort** (`AgentRuns::cancel`); completing or failing the parent also cancels them, but your own abort path may keep running.
 7. **Honour `Retry-After` where it is sent and back off where it is not**: it comes with `concurrency_cap`, `capacity_reached` (5), `start_busy` and `database_busy`, and the SDK clamps it to 60 seconds. `task_budget_exceeded` is permanent; `too_many_runs` (no `Retry-After`, the SDK defaults to 1 second) and `capacity_reached` clear when a run ends; `start_busy`, `database_busy` and `request_in_progress` are transient; bound your retries, because each refused start keeps the quota tokens it spent.
 8. **Use `wait`, not a hot poll**: `get(.., Some(MAX_RUN_WAIT))` holds the request up to 25 seconds; there are 32 waiter permits per gateway.
-9. Read results as untrusted model output; a result may be `pruned` (`result_source`), and a run's `status` may be `timed_out`, `cancelled` or `failed` with no text.
+9. **GET the run first; if it is `waiting`, tell the user and then wait** (a wait that starts on a waiting run blocks until it changes or times out). A parked run is not stuck and not failed: it waits for the user, up to the approval's expiry. The engine cannot approve, deny or read the arguments; only the user decides (or a delegate, or an operator's deny).
+10. **Remember that a backlog or repeat refusal text is the model's, not an error of the run**: do not retry the run or treat its `completed` result as a fault because the model reported "Approval requests are limited right now".
+11. Read results as untrusted model output; a result may be `pruned` (`result_source`), and a run's `status` may be `timed_out`, `cancelled` or `failed` with no text.
 
 ### Worked example
 

@@ -43,6 +43,10 @@ const PROFILE: &str = "general";
 /// Every parent external id of this suite starts with this (the cleanup keys on it).
 const EXT_PREFIX: &str = "cbr-";
 const BUDGET: Duration = Duration::from_secs(120);
+/// The local password of a user of an approvals world (the owner logs in to decide on `/v1/approvals`).
+const OWNER_PW: &str = "cbr-owner-password-1";
+/// The registry tool the approval cases flag `requires_approval` (the echo ceiling lets a run reach it).
+const GATED: &str = "http_get";
 
 /// Removes this suite's tasks and conversations, pass or fail. Children first (they reference the parent), then parents, then conversations:
 /// deleting a conversation cancels its running tasks through a trigger (and audits it), which is not what a cleanup should leave behind.
@@ -53,6 +57,7 @@ impl Cleanup {
         let channels = format!("'{}', '{}'", ALICE.1, BOB.1);
         let users = format!("'{}', '{}'", ALICE.0, BOB.0);
         for sql in [
+            format!("UPDATE tool_manifest SET requires_approval = false WHERE name = '{GATED}'"),
             format!(
                 "DELETE FROM task WHERE source = 'agent' AND parent_task_id IN (SELECT id FROM task WHERE external_id LIKE '{EXT_PREFIX}%')"
             ),
@@ -103,17 +108,29 @@ struct World {
 }
 
 /// `echo`'s `uses`: tasks, and the `{profile, tools}` ceiling for `general`.
-fn echo_uses(ceiling_tools: &[&str]) -> String {
-    format!(
-        "echo:{}",
-        json!({"tasks": true, "agents": [{"profile": PROFILE, "tools": ceiling_tools}]})
-    )
+/// With `approvals`, the `general` entry opts the profile in to parking runs on approvals.
+fn echo_uses(ceiling_tools: &[&str], approvals: bool) -> String {
+    let mut entry = json!({"profile": PROFILE, "tools": ceiling_tools});
+    if approvals {
+        entry["approvals"] = json!(true);
+    }
+    format!("echo:{}", json!({"tasks": true, "agents": [entry]}))
 }
 
 impl World {
     /// Seeds one user per entry of `users` (each with `http_get` and `slowfg` registered and granted, so the ceiling is what narrows a run) and
     /// starts an adapter for each.
     fn new(users: &[(&'static str, &'static str)], ceiling_tools: &[&str]) -> Result<World> {
+        World::new_with_approvals(users, ceiling_tools, false)
+    }
+
+    /// As `new`; with `approvals` the echo manifest opts `general` in to approvals, the gated tool is flagged `requires_approval`, and every
+    /// user gets a local password so the test can log in as the owner.
+    fn new_with_approvals(
+        users: &[(&'static str, &'static str)],
+        ceiling_tools: &[&str],
+        approvals: bool,
+    ) -> Result<World> {
         let serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let _ring = shared_ring();
         if wait_for_deployment("capability-echo", Duration::from_secs(120)) != RolloutOutcome::Ready
@@ -124,7 +141,7 @@ impl World {
         let cleanup = Cleanup;
         let admin = admin_session(ADMIN, ADMIN_PW)?;
         background_tasks_configured(&admin)?;
-        let uses = echo_uses(ceiling_tools);
+        let uses = echo_uses(ceiling_tools, approvals);
         let slow_registration = format!("{SLOW}:tool-slow:e2e:");
         let coord_pf = PortForward::start("coordinator", 9000)?;
         let binary = channel_http_binary()?;
@@ -171,6 +188,31 @@ impl World {
                 adapter,
                 _credential_file: credential_file,
             });
+        }
+        if approvals {
+            let tag = psql_scalar(&format!(
+                "UPDATE tool_manifest SET requires_approval = true WHERE name = '{GATED}'"
+            ))?;
+            ensure!(
+                tag == "UPDATE 1",
+                "flagging {GATED}: unexpected psql tag {tag:?}"
+            );
+            for (user, _) in users {
+                let (ok, _, err) = run_admin_cli(
+                    &admin.binary,
+                    &admin.addr,
+                    &[
+                        "user",
+                        "set-password",
+                        "--username",
+                        user,
+                        "--token",
+                        &admin.token,
+                    ],
+                    Some(&format!("{OWNER_PW}\n")),
+                )?;
+                ensure!(ok, "user set-password for {user}: {err}");
+            }
         }
         let svc_echo = mint_service_token(&admin, "echo")?;
         Ok(World {
@@ -241,6 +283,32 @@ impl World {
         Engine::new(&self.gateway_url(), &self.svc_echo, &p.ext)
     }
 
+    /// Seat `i`'s user logged in on the admin API: an approval is visible and decidable only by its own principal.
+    fn owner(&self, i: usize) -> Result<Owner> {
+        let user = self.seats[i].user;
+        let http = reqwest::blocking::Client::new();
+        let resp = http
+            .post(format!("{}/v1/session", self.admin.addr))
+            .json(&json!({"type": "local", "username": user, "password": OWNER_PW}))
+            .timeout(Duration::from_secs(30))
+            .send()
+            .context("POST /v1/session")?;
+        ensure!(
+            resp.status().is_success(),
+            "login as {user}: HTTP {}",
+            resp.status()
+        );
+        let token = resp.json::<Value>()?["token"]
+            .as_str()
+            .context("no token in /v1/session")?
+            .to_string();
+        Ok(Owner {
+            addr: self.admin.addr.clone(),
+            token,
+            http,
+        })
+    }
+
     /// The Ends channel-http of seat `i` received with no waiting request.
     fn unsolicited(&self, i: usize) -> Result<Vec<Value>> {
         self.seats[i].adapter.unsolicited()
@@ -257,6 +325,43 @@ impl World {
                     .is_some_and(|t| t.contains("[background task "))
             })
             .collect())
+    }
+}
+
+/// A user's session on the admin API.
+struct Owner {
+    addr: String,
+    token: String,
+    http: reqwest::blocking::Client,
+}
+
+impl Owner {
+    /// The pending approval objects of the owner.
+    fn pending(&self) -> Result<Vec<Value>> {
+        let r = self
+            .http
+            .get(format!("{}/v1/approvals?status=pending", self.addr))
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .context("GET /v1/approvals")?;
+        let status = r.status().as_u16();
+        let body: Value = r.json().unwrap_or(Value::Null);
+        ensure!(status == 200, "GET /v1/approvals: HTTP {status} {body}");
+        Ok(body["items"].as_array().cloned().unwrap_or_default())
+    }
+
+    fn decide(&self, id: &str, decision: &str, sha: &str) -> Result<(u16, Value)> {
+        let r = self
+            .http
+            .post(format!("{}/v1/approvals/{id}/decision", self.addr))
+            .bearer_auth(&self.token)
+            .json(&json!({"decision": decision, "arguments_sha256": sha}))
+            .timeout(Duration::from_secs(40))
+            .send()
+            .context("POST /v1/approvals/:id/decision")?;
+        let status = r.status().as_u16();
+        Ok((status, r.json().unwrap_or(Value::Null)))
     }
 }
 
@@ -313,6 +418,27 @@ impl Engine {
                 }
                 other => return other,
             }
+        }
+    }
+
+    /// `get(wait)` until the run is `waiting` with a `pending_approval_id`: returns that id.
+    async fn wait_parked(&self, id: &str) -> Result<String> {
+        let deadline = Instant::now() + BUDGET;
+        loop {
+            let view = self
+                .runs
+                .get(&self.delegation, id, Some(Duration::from_secs(25)))
+                .await?;
+            if view.status == "waiting" {
+                if let Some(approval) = view.pending_approval_id {
+                    return Ok(approval);
+                }
+            }
+            ensure!(
+                !view.terminal && Instant::now() < deadline,
+                "run {id} did not park within {BUDGET:?} (status {})",
+                view.status
+            );
         }
     }
 
@@ -902,6 +1028,191 @@ fn bob_cannot_read_alices_run() -> Result<()> {
             "SELECT principal::text FROM agent_run WHERE id = '{b_id}'"
         ))?,
         pb.user_id
+    );
+    Ok(())
+}
+
+/// The script of a run that calls the gated tool once.
+fn gated_call(marker: &str) -> String {
+    format!("CALL_TOOL:{GATED}:{{\"path\":\"/get?m={marker}\"}}")
+}
+
+/// The pending object `approval_id` of the owner, with the capability contract checked: `started_via` and the parent link.
+fn parked_item(owner: &Owner, approval_id: &str, p: &Parent) -> Result<Value> {
+    let items = owner.pending()?;
+    let item = items
+        .iter()
+        .find(|i| i["id"] == approval_id)
+        .cloned()
+        .ok_or_else(|| anyhow!("the parked request is not listed: {items:?}"))?;
+    ensure!(
+        item["parked"] == true && item["status"] == "pending",
+        "parked flag/state: {item}"
+    );
+    ensure!(item["tool"] == GATED, "tool: {item}");
+    ensure!(
+        item["started_via"] == "capability:echo",
+        "started_via: {item}"
+    );
+    ensure!(
+        item["parent_task"]["id"] == p.id.as_str()
+            && item["parent_task"]["external_id"] == p.ext.as_str(),
+        "parent_task: {item}"
+    );
+    Ok(item)
+}
+
+/// A capability run's gated call parks: the engine sees `waiting` plus `pending_approval_id`, the owner sees the request with its origin, and
+/// approving it lets the run finish; the engine reads the result BEFORE it completes the parent.
+#[test]
+fn child_run_parks_and_the_user_approves() -> Result<()> {
+    let w = World::new_with_approvals(&[ALICE], &[GATED], true)?;
+    let p = w.start_parent(0)?;
+    let engine = w.engine(&p);
+    let rt = runtime()?;
+    let marker = "cbr-approve-4801";
+    let run_id = rt.block_on(async {
+        let started = engine
+            .start(&gated_call(marker), Some(&format!("{}:gated", p.ext)))
+            .await?;
+        anyhow::Ok(started.run.id)
+    })?;
+    let approval_id = rt.block_on(engine.wait_parked(&run_id))?;
+    let owner = w.owner(0)?;
+    let item = parked_item(&owner, &approval_id, &p)?;
+    let sha = item["arguments_sha256"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let (status, body) = owner.decide(&approval_id, "approve", &sha)?;
+    ensure!(
+        status == 200 && body["status"] == "approved",
+        "decision: HTTP {status} {body}"
+    );
+
+    ensure!(
+        sql(&format!(
+            "SELECT count(*) || '|' || min(state) FROM approval_request WHERE agent_run_id = '{run_id}'"
+        ))? == "1|approved",
+        "exactly one request for the run, approved"
+    );
+    let view = rt.block_on(engine.wait_terminal(&run_id))?;
+    ensure!(
+        view.status == "completed" && view.is_error != Some(true),
+        "the run ended {}: {view:?}",
+        view.status
+    );
+    let result = view.result.clone().unwrap_or_default();
+    ensure!(
+        result.contains(marker),
+        "the approved tool's output reached the result: {result}"
+    );
+    ensure!(
+        sql(&format!("SELECT status FROM task WHERE id = '{}'", p.id))? == "running",
+        "the parent is still running while its engine reads the result"
+    );
+    let (status, body) = gateway_post_via_broker(
+        w.broker_pf.local_port,
+        &format!("/v1/tasks/{}/complete", p.ext),
+        &w.svc_echo,
+        &json!({"content": [{"type": "text", "text": "cbr approved engine finished"}], "isError": false}),
+    )?;
+    ensure!(
+        status == 202,
+        "completing the parent {}: {status} {body}",
+        p.ext
+    );
+    Ok(())
+}
+
+/// A denial is remembered for the parent task: a second child run making the identical call is refused without a new request, and the tool
+/// never runs in either run.
+#[test]
+fn denied_request_blocks_the_sibling_call() -> Result<()> {
+    let w = World::new_with_approvals(&[ALICE], &[GATED], true)?;
+    let p = w.start_parent(0)?;
+    let engine = w.engine(&p);
+    let rt = runtime()?;
+    let marker = "cbr-deny-4802";
+    let start = |key: &str| {
+        rt.block_on(async {
+            let started = engine
+                .start(&gated_call(marker), Some(&format!("{}:{key}", p.ext)))
+                .await?;
+            anyhow::Ok(started.run.id)
+        })
+    };
+    let first = start("first")?;
+    let approval_id = rt.block_on(engine.wait_parked(&first))?;
+    let owner = w.owner(0)?;
+    let item = parked_item(&owner, &approval_id, &p)?;
+    let sha = item["arguments_sha256"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let (status, body) = owner.decide(&approval_id, "deny", &sha)?;
+    ensure!(
+        status == 200 && body["status"] == "denied",
+        "deny: HTTP {status} {body}"
+    );
+    let view = rt.block_on(engine.wait_terminal(&first))?;
+    ensure!(
+        view.status == "completed",
+        "the first run ended {}: {view:?}",
+        view.status
+    );
+    let result = view.result.unwrap_or_default();
+    ensure!(
+        !result.contains(marker),
+        "a denied call must not run the tool: {result}"
+    );
+
+    // The sibling makes the identical call: it ends without parking.
+    let second = start("second")?;
+    let view = rt.block_on(engine.wait_terminal(&second))?;
+    ensure!(
+        view.status == "completed",
+        "the sibling ended {}: {view:?}",
+        view.status
+    );
+    let result = view.result.unwrap_or_default();
+    ensure!(
+        !result.contains(marker),
+        "the sibling's refused call must not run the tool: {result}"
+    );
+    ensure!(
+        result.contains("The user declined this tool call."),
+        "the model got the repeat-declined text: {result}"
+    );
+    ensure!(
+        sql(&format!(
+            "SELECT count(*) FROM authz_audit WHERE agent_run_id = '{second}' AND resource = 'approval:{GATED}' AND reason = 'repeat_declined'"
+        ))? == "1",
+        "exactly one repeat_declined audit row for the sibling"
+    );
+    ensure!(
+        sql(&format!(
+            "SELECT count(*) FROM approval_request WHERE agent_run_id = '{second}'"
+        ))? == "0",
+        "the refused sibling call created no approval request"
+    );
+    ensure!(
+        owner
+            .pending()?
+            .iter()
+            .all(|i| i["parent_task"]["id"] != p.id.as_str()),
+        "nothing is pending for the parent"
+    );
+    let (status, body) = gateway_post_via_broker(
+        w.broker_pf.local_port,
+        &format!("/v1/tasks/{}/complete", p.ext),
+        &w.svc_echo,
+        &json!({"content": [{"type": "text", "text": "cbr denied engine finished"}], "isError": false}),
+    )?;
+    ensure!(
+        status == 202,
+        "completing the parent {}: {status} {body}",
+        p.ext
     );
     Ok(())
 }

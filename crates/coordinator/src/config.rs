@@ -161,6 +161,12 @@ pub struct CoordinatorConfig {
     pub agent_max_background: u32,
     /// `KUBECLAW_AGENT_MAX_PER_TASK` (default 4, `1..=20`): running capability-started background runs one task may have.
     pub agent_max_per_task: u32,
+    /// `KUBECLAW_CAPABILITY_PARKED_PER_TASK` (default 1, `1..=4`): pending approvals of capability-started runs under one task.
+    pub capability_parked_per_task: u32,
+    /// `KUBECLAW_CAPABILITY_PARKED_PER_USER` (default 3, `1..=20`): pending approvals of capability-started runs of one user.
+    pub capability_parked_per_user: u32,
+    /// `KUBECLAW_CAPABILITY_PARKS_PER_HOUR` (default 10, `1..=100`): approvals of capability-started runs one user may raise per hour.
+    pub capability_parks_per_hour: u32,
     /// `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` (default 3, `0..=10`, docs/specs/2026-11-23-v2-subagent-hardening.md D1): a `start_agent` from a
     /// turn whose chain depth is greater than this is refused.
     pub agent_max_chain_depth: u32,
@@ -367,6 +373,9 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("agent_max_deadline_seconds", &self.agent_max_deadline_seconds)
             .field("agent_max_background", &self.agent_max_background)
             .field("agent_max_per_task", &self.agent_max_per_task)
+            .field("capability_parked_per_task", &self.capability_parked_per_task)
+            .field("capability_parked_per_user", &self.capability_parked_per_user)
+            .field("capability_parks_per_hour", &self.capability_parks_per_hour)
             .field("agent_max_chain_depth", &self.agent_max_chain_depth)
             .field("agent_max_run_depth", &self.agent_max_run_depth)
             .field("agent_run_api", &self.agent_run_api)
@@ -739,30 +748,14 @@ impl CoordinatorConfig {
         let sandbox_warm_total =
             parse_bounded_seconds("KUBECLAW_SANDBOX_WARM_TOTAL", lookup("KUBECLAW_SANDBOX_WARM_TOTAL").as_deref(), 50, 1, 500)? as u32;
         let volumes = parse_true_false("KUBECLAW_VOLUMES", lookup("KUBECLAW_VOLUMES").as_deref(), false)?;
-        let volume_max_mib = parse_bounded_seconds(
-            "KUBECLAW_VOLUME_MAX_MIB",
-            lookup("KUBECLAW_VOLUME_MAX_MIB").as_deref(),
-            DEFAULT_VOLUME_MAX_MIB,
-            64,
-            1_048_576,
-        )?;
-        let volume_per_principal =
-            parse_bounded_seconds("KUBECLAW_VOLUME_PER_PRINCIPAL", lookup("KUBECLAW_VOLUME_PER_PRINCIPAL").as_deref(), 10, 1, 100)? as u32;
-        let volume_principal_max_mib = parse_bounded_seconds(
-            "KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB",
-            lookup("KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB").as_deref(),
-            20_480,
-            64,
-            1_048_576,
-        )?;
-        let volume_total =
-            parse_bounded_seconds("KUBECLAW_VOLUME_TOTAL", lookup("KUBECLAW_VOLUME_TOTAL").as_deref(), 500, 1, 10_000)? as u32;
+        let (volume_max_mib, volume_per_principal, volume_principal_max_mib, volume_total) = parse_volume_limits(lookup)?;
         let approval_ui_url = parse_approval_ui_url(lookup("KUBECLAW_APPROVAL_UI_URL").as_deref())?;
         let db_max_connections = parse_db_max_connections(lookup("KUBECLAW_DB_MAX_CONNECTIONS").as_deref())?;
         let agent_max_per_turn = parse_agent_max_per_turn(lookup("KUBECLAW_AGENT_MAX_PER_TURN").as_deref())?;
         let agent_max_deadline_seconds =
             parse_agent_max_deadline_seconds(lookup("KUBECLAW_AGENT_MAX_DEADLINE_SECONDS").as_deref())?;
         let (agent_max_background, agent_max_per_task) = parse_agent_run_caps(lookup)?;
+        let (capability_parked_per_task, capability_parked_per_user, capability_parks_per_hour) = parse_capability_park_caps(lookup)?;
         let (agent_max_chain_depth, agent_max_run_depth) = parse_agent_depths(lookup)?;
         let agent_run_api = parse_true_false("KUBECLAW_AGENT_RUN_API", lookup("KUBECLAW_AGENT_RUN_API").as_deref(), false)?;
         let (agent_run_api_max_per_principal, access_grant_max_ttl_secs) = parse_api_limits(lookup)?;
@@ -820,6 +813,9 @@ impl CoordinatorConfig {
             agent_max_deadline_seconds,
             agent_max_background,
             agent_max_per_task,
+            capability_parked_per_task,
+            capability_parked_per_user,
+            capability_parks_per_hour,
             agent_max_chain_depth,
             agent_max_run_depth,
             agent_run_api,
@@ -1491,6 +1487,44 @@ fn parse_agent_run_caps(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> 
     ))
 }
 
+/// The managed-volume limits: `(KUBECLAW_VOLUME_MAX_MIB, KUBECLAW_VOLUME_PER_PRINCIPAL, KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB, KUBECLAW_VOLUME_TOTAL)`.
+fn parse_volume_limits(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<(u64, u32, u64, u32)> {
+    let get = |k: &str, default: u64, lo: u64, hi: u64| parse_bounded_seconds(k, lookup(k).as_deref(), default, lo, hi);
+    Ok((
+        get("KUBECLAW_VOLUME_MAX_MIB", DEFAULT_VOLUME_MAX_MIB, 64, 1_048_576)?,
+        get("KUBECLAW_VOLUME_PER_PRINCIPAL", 10, 1, 100)? as u32,
+        get("KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB", 20_480, 64, 1_048_576)?,
+        get("KUBECLAW_VOLUME_TOTAL", 500, 1, 10_000)? as u32,
+    ))
+}
+
+/// Parses `KUBECLAW_CAPABILITY_PARKED_PER_TASK`: unset = 1; otherwise ASCII digits only within `1..=4`.
+pub fn parse_capability_parked_per_task(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u32> {
+    let default = crate::turn::control::DEFAULT_CAPABILITY_PARKED_PER_TASK as u64;
+    Ok(u32::try_from(parse_bounded_seconds("KUBECLAW_CAPABILITY_PARKED_PER_TASK", raw, default, 1, 4)?)?)
+}
+
+/// Parses `KUBECLAW_CAPABILITY_PARKED_PER_USER`: unset = 3; otherwise ASCII digits only within `1..=20`.
+pub fn parse_capability_parked_per_user(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u32> {
+    let default = crate::turn::control::DEFAULT_CAPABILITY_PARKED_PER_USER as u64;
+    Ok(u32::try_from(parse_bounded_seconds("KUBECLAW_CAPABILITY_PARKED_PER_USER", raw, default, 1, 20)?)?)
+}
+
+/// Parses `KUBECLAW_CAPABILITY_PARKS_PER_HOUR`: unset = 10; otherwise ASCII digits only within `1..=100`.
+pub fn parse_capability_parks_per_hour(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u32> {
+    let default = crate::turn::control::DEFAULT_CAPABILITY_PARKS_PER_HOUR as u64;
+    Ok(u32::try_from(parse_bounded_seconds("KUBECLAW_CAPABILITY_PARKS_PER_HOUR", raw, default, 1, 100)?)?)
+}
+
+/// The capability park limits: `(PARKED_PER_TASK, PARKED_PER_USER, PARKS_PER_HOUR)`.
+fn parse_capability_park_caps(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<(u32, u32, u32)> {
+    Ok((
+        parse_capability_parked_per_task(lookup("KUBECLAW_CAPABILITY_PARKED_PER_TASK").as_deref())?,
+        parse_capability_parked_per_user(lookup("KUBECLAW_CAPABILITY_PARKED_PER_USER").as_deref())?,
+        parse_capability_parks_per_hour(lookup("KUBECLAW_CAPABILITY_PARKS_PER_HOUR").as_deref())?,
+    ))
+}
+
 /// The nesting limits: `(KUBECLAW_AGENT_MAX_CHAIN_DEPTH, KUBECLAW_AGENT_MAX_RUN_DEPTH)`.
 fn parse_agent_depths(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<(u32, u32)> {
     Ok((
@@ -1751,6 +1785,9 @@ mod tests {
         "KUBECLAW_AGENT_MAX_DEADLINE_SECONDS",
         "KUBECLAW_AGENT_MAX_BACKGROUND",
         "KUBECLAW_AGENT_MAX_PER_TASK",
+        "KUBECLAW_CAPABILITY_PARKED_PER_TASK",
+        "KUBECLAW_CAPABILITY_PARKED_PER_USER",
+        "KUBECLAW_CAPABILITY_PARKS_PER_HOUR",
         "KUBECLAW_AGENT_MAX_CHAIN_DEPTH",
         "KUBECLAW_AGENT_MAX_RUN_DEPTH",
         "KUBECLAW_AGENT_RUN_API",
@@ -2268,6 +2305,9 @@ mod tests {
             agent_max_deadline_seconds: crate::turn::control::DEFAULT_AGENT_MAX_DEADLINE_SECONDS,
             agent_max_background: crate::turn::control::DEFAULT_AGENT_MAX_BACKGROUND,
             agent_max_per_task: crate::turn::control::DEFAULT_AGENT_MAX_PER_TASK,
+            capability_parked_per_task: crate::turn::control::DEFAULT_CAPABILITY_PARKED_PER_TASK,
+            capability_parked_per_user: crate::turn::control::DEFAULT_CAPABILITY_PARKED_PER_USER,
+            capability_parks_per_hour: crate::turn::control::DEFAULT_CAPABILITY_PARKS_PER_HOUR,
             agent_max_chain_depth: crate::turn::control::DEFAULT_AGENT_MAX_CHAIN_DEPTH,
             agent_max_run_depth: crate::turn::control::DEFAULT_AGENT_MAX_RUN_DEPTH,
             agent_run_api: false,
@@ -3154,6 +3194,46 @@ mod tests {
         for bad in ["0", "21", " 4", "+4", "4a", "\u{664}"] {
             let e = parse_agent_max_per_task(os(bad)).unwrap_err().to_string();
             assert!(e.contains("KUBECLAW_AGENT_MAX_PER_TASK"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn capability_park_parsers() {
+        let os = |s: &'static str| Some(std::ffi::OsStr::new(s));
+        type P = fn(Option<&std::ffi::OsStr>) -> anyhow::Result<u32>;
+        let cases: [(&str, P, u32, u32); 3] = [
+            ("KUBECLAW_CAPABILITY_PARKED_PER_TASK", parse_capability_parked_per_task, 1, 4),
+            ("KUBECLAW_CAPABILITY_PARKED_PER_USER", parse_capability_parked_per_user, 3, 20),
+            ("KUBECLAW_CAPABILITY_PARKS_PER_HOUR", parse_capability_parks_per_hour, 10, 100),
+        ];
+        let defaults = (
+            crate::turn::control::DEFAULT_CAPABILITY_PARKED_PER_TASK,
+            crate::turn::control::DEFAULT_CAPABILITY_PARKED_PER_USER,
+            crate::turn::control::DEFAULT_CAPABILITY_PARKS_PER_HOUR,
+        );
+        assert_eq!(defaults, (1, 3, 10));
+        for (name, parse, default, max) in cases {
+            assert_eq!(parse(None).unwrap(), default, "{name}");
+            assert_eq!(parse(os("1")).unwrap(), 1, "{name}");
+            let top = max.to_string();
+            assert_eq!(parse(Some(std::ffi::OsStr::new(&top))).unwrap(), max, "{name}");
+            let over = (max + 1).to_string();
+            let bad = ["0", over.as_str(), "", "+1", " 1", "1 ", "0x1", "1a", "\u{664}"];
+            for b in bad {
+                let e = parse(os_str(b)).unwrap_err().to_string();
+                assert!(e.contains(name), "{name} {b:?}: {e}");
+            }
+        }
+    }
+
+    fn os_str(s: &str) -> Option<&std::ffi::OsStr> {
+        Some(std::ffi::OsStr::new(s))
+    }
+
+    #[test]
+    fn capability_variables_are_in_the_env_reference_array() {
+        for v in ["KUBECLAW_CAPABILITY_PARKED_PER_TASK", "KUBECLAW_CAPABILITY_PARKED_PER_USER", "KUBECLAW_CAPABILITY_PARKS_PER_HOUR"] {
+            assert!(ALL_VARS.contains(&v), "{v}");
         }
     }
 

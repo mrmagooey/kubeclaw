@@ -62,8 +62,9 @@ pub struct Uses {
     pub capabilities: Vec<String>,
 }
 
-/// One `uses.agents` entry: a bare profile name, or `{profile, tools}` whose `tools` is a ceiling that narrows the tools
-/// of capability-started runs (it never widens the profile). The string form re-serialises byte-identically.
+/// One `uses.agents` entry: a bare profile name, or `{profile, tools?, approvals?}`. `tools` is a ceiling that narrows the tools
+/// of capability-started runs (it never widens the profile); `approvals: true` lets a background run the capability starts park
+/// on an approval. The string form re-serialises byte-identically.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AgentUse {
@@ -76,7 +77,10 @@ pub enum AgentUse {
 #[serde(deny_unknown_fields)]
 pub struct ScopedAgentUse {
     pub profile: String,
-    pub tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub approvals: bool,
 }
 
 impl AgentUse {
@@ -87,11 +91,19 @@ impl AgentUse {
         }
     }
 
-    /// The tool-pattern ceiling, `None` for the bare-name form.
+    /// The tool-pattern ceiling, `None` for the bare-name form and for an object entry without `tools`.
     pub fn ceiling(&self) -> Option<&[String]> {
         match self {
             AgentUse::Name(_) => None,
-            AgentUse::Scoped(s) => Some(&s.tools),
+            AgentUse::Scoped(s) => s.tools.as_deref(),
+        }
+    }
+
+    /// Whether the operator opted this profile in to approvals for the capability's background runs.
+    pub fn approvals(&self) -> bool {
+        match self {
+            AgentUse::Name(_) => false,
+            AgentUse::Scoped(s) => s.approvals,
         }
     }
 }

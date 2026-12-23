@@ -82,7 +82,7 @@ async fn rows(w: &World) -> Rows {
 }
 
 async fn list(w: &World, state: Option<&str>) -> Vec<Uuid> {
-    let mut v: Vec<Uuid> = ar::list_page(&w.pool, None, state, None, 50)
+    let mut v: Vec<Uuid> = ar::list_page(&w.pool, None, state, None, 50, true)
         .await
         .unwrap()
         .into_iter()
@@ -135,7 +135,7 @@ async fn list_page_for_applies_the_same_predicates() {
         let who = [w.alice];
         async move {
             sorted(
-                ar::list_page_for(&pool, &who, Some(state), None, 50)
+                ar::list_page_for(&pool, &who, Some(state), None, 50, true)
                     .await
                     .unwrap()
                     .into_iter()

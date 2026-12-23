@@ -2005,7 +2005,7 @@ enum ApprovalAction {
         /// Filter to one user by username. Unknown username -> 404.
         #[arg(long)]
         user: Option<String>,
-        /// pending | approved | denied | expired | cancelled
+        /// pending | approved | denied | expired | cancelled | refused (operators only)
         #[arg(long)]
         status: Option<String>,
         #[command(flatten)]

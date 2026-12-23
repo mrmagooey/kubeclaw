@@ -352,8 +352,8 @@ fn the_changelog_leads_with_consumers_and_keeps_an_operator_section() {
     let stub = &log[unreleased..release];
     assert!(
         // Short: a handful of entries may sit here until the next release. N4 task 7 widened the bound from 14 to 30 (the stub was at 13
-        // lines; the Envoy component, chart option, e2e profile and env-variable lines add about a dozen).
-        stub.lines().count() < 30,
+        // lines; the Envoy component, chart option, e2e profile and env-variable lines add about a dozen). The capability run approvals work widened it from 30 to 40 (five entries).
+        stub.lines().count() < 40,
         "[Unreleased] must stay a short stub until the next change"
     );
     assert_mentions(
