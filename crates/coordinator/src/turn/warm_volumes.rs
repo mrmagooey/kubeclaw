@@ -132,7 +132,8 @@ pub(super) async fn acquire_for_start(
     }
 }
 
-/// The work source of a pod with these mounts: a mount at `/work` replaces the emptyDir.
+/// The work source of a pod with these mounts: any mount at `/work` replaces the emptyDir (the pod builder requires the two to agree,
+/// a read-only deployment claim at `/work` included).
 pub(super) fn work_source(mounts: &[VolumeMount]) -> WorkSource {
     if mounts.iter().any(|m| m.path == "/work") {
         WorkSource::Pvc
@@ -141,12 +142,19 @@ pub(super) fn work_source(mounts: &[VolumeMount]) -> WorkSource {
     }
 }
 
-/// The note prefixed to the result of a call that started a replacement pod.
-pub(super) fn restart_note(entry: &SandboxEntry) -> &'static str {
-    if entry.volumes.iter().any(|v| v.path == "/work") {
-        RESET_NOTE_KEPT
-    } else {
-        RESET_NOTE
+/// The note prefixed to the result of a call that started a replacement pod `row`: the files-kept note only when a task volume (one the
+/// row holds) is mounted at `/work`; a read-only deployment claim there keeps nothing.
+pub(super) async fn restart_note(
+    pool: &sqlx::PgPool,
+    entry: &SandboxEntry,
+    row: &WarmRow,
+) -> &'static str {
+    let Some(work) = entry.volumes.iter().find(|v| v.path == "/work") else {
+        return RESET_NOTE;
+    };
+    match kubeclaw_store::volume::held_by(pool, row.id).await {
+        Ok(held) if held.iter().any(|v| v.class == work.class) => RESET_NOTE_KEPT,
+        _ => RESET_NOTE,
     }
 }
 

@@ -631,12 +631,14 @@ fn human_seconds(s: u64) -> String {
 }
 
 /// W10: what a sandbox says about its state, per sandbox.
-fn state_sentence(e: &SandboxEntry) -> String {
+fn state_sentence(e: &SandboxEntry, scopes: &BTreeMap<String, String>) -> String {
     let mut out = match e.warm {
-        // A task volume at /work: the pod's own files are not the ones that persist (the volume's own sentence is folded in here).
-        Some(w) if w.scope == WarmScope::Task && e.volumes.iter().any(|v| v.path == "/work") => {
+        // A task volume at /work: the pod's own files are not the ones that persist (the volume's own sentence is folded in here). Any
+        // other volume at /work (a read-only deployment claim) keeps its own sentence and nothing persists.
+        Some(w) if w.scope == WarmScope::Task && work_is_task(e, scopes) => {
             "Processes do not persist between calls; files in /work persist for this task.".to_string()
         }
+        Some(_) if e.volumes.iter().any(|v| v.path == "/work") => "Processes do not persist between calls.".to_string(),
         Some(w) => format!(
             "Files in /work persist between calls in this {} (up to {} idle, {} total); processes do not.",
             if w.scope == WarmScope::Task { "task" } else { "conversation" },
@@ -655,9 +657,14 @@ fn state_sentence(e: &SandboxEntry) -> String {
     out
 }
 
-/// The declarations whose own sentence the description adds: a warm task sandbox's `/work` volume is already in its state sentence.
-fn sentence_decls(e: &SandboxEntry) -> Vec<kubeclaw_store::volume::VolumeDecl> {
-    let folded = e.warm.is_some_and(|w| w.scope == WarmScope::Task);
+/// Whether the volume at `/work` is a task volume.
+fn work_is_task(e: &SandboxEntry, scopes: &BTreeMap<String, String>) -> bool {
+    e.volumes.iter().any(|v| v.path == "/work" && scopes.get(&v.class).map(String::as_str) == Some("task"))
+}
+
+/// The declarations whose own sentence the description adds: a warm task sandbox's task volume at `/work` is already in its state sentence.
+fn sentence_decls(e: &SandboxEntry, scopes: &BTreeMap<String, String>) -> Vec<kubeclaw_store::volume::VolumeDecl> {
+    let folded = e.warm.is_some_and(|w| w.scope == WarmScope::Task) && work_is_task(e, scopes);
     e.volumes.iter().filter(|v| !(folded && v.path == "/work")).cloned().collect()
 }
 
@@ -671,7 +678,7 @@ fn description(entries: &BTreeMap<String, SandboxEntry>, scopes: &BTreeMap<Strin
             Commands::Any => "any program in the image (absolute paths)".to_string(),
             Commands::Allowlist(allow) => format!("allowed commands: {}", list_commands(allow)),
         };
-        let tail = format!("{}{}", state_sentence(e), super::volume::sentences(&sentence_decls(e), scopes));
+        let tail = format!("{}{}", state_sentence(e, scopes), super::volume::sentences(&sentence_decls(e, scopes), scopes));
         out.push_str(&format!("- {} (network: {}): {} -- {} {}\n", e.name, e.network.as_str(), e.description, commands, tail.trim()));
     }
     out

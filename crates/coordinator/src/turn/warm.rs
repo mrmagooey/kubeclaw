@@ -267,7 +267,10 @@ pub(super) async fn dispatch(
     let failure = failure::from_job_result(&result);
     let mut content = job_result_to_content(result);
     if started && row.generation > 1 {
-        prefix_note(&mut content, warm_volumes::restart_note(entry));
+        prefix_note(
+            &mut content,
+            warm_volumes::restart_note(&deps.pool, entry, &row).await,
+        );
     }
     Ok(DispatchResult::of(content, failure))
 }

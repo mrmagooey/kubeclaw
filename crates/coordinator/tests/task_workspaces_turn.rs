@@ -2139,3 +2139,104 @@ async fn a_start_after_the_task_ended_creates_no_pvc_for_a_sandbox_with_volumes(
     assert!(w.jobs.pvc_names().is_empty());
     assert_eq!(w.jobs.warm_starts(), 0);
 }
+
+#[tokio::test]
+async fn a_conversation_warm_sandbox_with_volumes_is_refused_and_creates_nothing() {
+    let w = world_with(
+        script(&[("c1", "tv-conv-task"), ("c2", "tv-conv-dep")]),
+        warm_settings(),
+    )
+    .await;
+    put_task_class(&w, "tv_cwt").await;
+    let mut dep = task_class("tv_cwd");
+    dep.scope = "deployment".into();
+    dep.size_mib = None;
+    dep.claim = Some("tv-cwd-data".into());
+    vol::put_class(&w.pool, &dep).await.unwrap();
+    // A hand-edited row: the admin route never stores a conversation-scoped warm sandbox with volumes.
+    add_sandbox(
+        &w,
+        "tv-conv-task",
+        conversation_warm(),
+        vec![decl("tv_cwt", "/work")],
+    )
+    .await;
+    add_sandbox(
+        &w,
+        "tv-conv-dep",
+        conversation_warm(),
+        vec![decl("tv_cwd", "/ref")],
+    )
+    .await;
+    let task = running_task(&w).await;
+    for id in ["c1", "c2"] {
+        run_in(&w, ctx_of(&w, Some(task)).await).await;
+        // `SandboxEntry::from_manifest` rejects the pair, so the tool is not even offered; the dispatch guard behind it is defence in depth.
+        assert_eq!(seen(&w, id), "unknown tool kubeclaw/sandbox_exec", "{id}");
+    }
+    assert_eq!(w.jobs.warm_starts(), 0);
+    assert!(w.jobs.pvc_names().is_empty());
+    assert!(rows(&w, "tv_cwt").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_deployment_class_at_work_keeps_its_own_sentence_and_the_old_restart_note() {
+    let w = world_with(
+        script(&[("c1", "tv-depwork"), ("c2", "tv-depwork")]),
+        warm_settings(),
+    )
+    .await;
+    let mut dep = task_class("tv_depwork");
+    dep.scope = "deployment".into();
+    dep.size_mib = None;
+    dep.claim = Some("tv-depwork-data".into());
+    vol::put_class(&w.pool, &dep).await.unwrap();
+    add_sandbox(
+        &w,
+        "tv-depwork",
+        task_warm(),
+        vec![decl("tv_depwork", "/work")],
+    )
+    .await;
+    let task = running_task(&w).await;
+    let (desc, _) = listing(&w, &ctx_of(&w, Some(task)).await, true, true)
+        .await
+        .unwrap();
+    assert!(
+        desc.contains("Processes do not persist between calls. /work is read-only shared data."),
+        "{desc}"
+    );
+    assert!(!desc.contains("persist for this task"), "{desc}");
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    assert_eq!(seen(&w, "c1"), "/bin/echo x");
+    let spec = w.jobs.warm_pod_spec(&w.jobs.warm_pod_names()[0]).unwrap();
+    assert!(spec.mounts[0].read_only && spec.mounts[0].volume_id.is_none());
+    backdate(&w, "tv-depwork").await;
+    sweep_once(&w.deps).await.unwrap();
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    assert_eq!(seen(&w, "c2"), format!("{NOTE_GONE}\n/bin/echo x"));
+}
+
+#[tokio::test]
+async fn a_start_refused_while_volumes_are_held_leaves_them_ready_with_no_lease_and_no_holder() {
+    let settings = SandboxWarm {
+        task_per_principal: 1,
+        ..warm_settings()
+    };
+    let w = world_with(script(&[("c1", "tv-cap-a"), ("c2", "tv-cap-b")]), settings).await;
+    task_box(&w, "tv-cap-a", "tv_cap_a", "/work").await;
+    task_box(&w, "tv-cap-b", "tv_cap_b", "/work").await;
+    let task = running_task(&w).await;
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    assert_eq!(seen(&w, "c1"), "/bin/echo x");
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    assert_eq!(
+        seen(&w, "c2"),
+        "too many warm sandboxes are running; try again later"
+    );
+    let v = the_volume(&w, "tv_cap_b").await;
+    wait_state(&w, v.id, "ready").await;
+    assert_released(&w, v.id, "a refused start").await;
+    assert!(warm_rows(&w, "tv-cap-b").await.is_empty());
+    assert_eq!(w.jobs.warm_starts(), 1);
+}
