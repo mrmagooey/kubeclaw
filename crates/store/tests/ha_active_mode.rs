@@ -576,8 +576,26 @@ async fn pending_migrations_is_true_through_118_and_false_after_run_migrations()
 }
 
 #[test]
-fn known_schema_version_is_119() {
-    assert_eq!(known_schema_version(), 119);
+fn known_schema_version_is_the_highest_migration() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/migrations");
+    let highest = std::fs::read_dir(dir)
+        .expect("read the migrations directory")
+        .map(|entry| {
+            entry
+                .expect("read a migrations directory entry")
+                .file_name()
+        })
+        .filter_map(|name| {
+            let name = name.to_string_lossy().into_owned();
+            if !name.ends_with(".sql") {
+                return None;
+            }
+            let digits: String = name.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<i64>().ok()
+        })
+        .max()
+        .expect("at least one numbered migration");
+    assert_eq!(known_schema_version(), highest);
 }
 
 #[tokio::test]
