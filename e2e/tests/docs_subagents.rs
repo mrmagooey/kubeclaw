@@ -394,6 +394,7 @@ fn capability_run_approvals_are_documented() {
             "`pending_approval_id`",
             "GET the run first; if it is `waiting`, tell the user and then wait",
             "a backlog or repeat refusal text is the model's, not an error of the run",
+            "The engine cannot approve, deny or read the arguments; only the user decides",
             "Approval requests are limited right now. Try again later or finish without this call.",
         ],
     );
