@@ -3006,16 +3006,6 @@ async fn children_hidden_from_model_tools_visible_to_admin() {
     );
 }
 
-/// A gated tool `gated` the user may call, for the opt-in tests.
-async fn seed_gated(w: &W) {
-    common::insert_tool(&w.pool, "gated").await;
-    sqlx::query("UPDATE tool_manifest SET requires_approval = true WHERE name = 'gated'")
-        .execute(&w.pool)
-        .await
-        .unwrap();
-    grant_both(&w.pool, &w.alice, "chan-1", "tool:gated").await;
-}
-
 async fn stored_reachable(pool: &PgPool, id: Uuid) -> bool {
     sqlx::query_scalar("SELECT approval_reachable FROM agent_run WHERE id = $1")
         .bind(id)

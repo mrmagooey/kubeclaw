@@ -46,6 +46,8 @@ pub struct W {
     pub gate: Arc<Gate>,
     /// The capability client of `deps`: what the hooks and capability tools were called with.
     pub cap: Arc<FakeCapability>,
+    /// The tool runner of `deps` (it records what each tool was called with).
+    pub jobs: Arc<FakeJobRunner>,
     pub sink: Arc<RecordingSink>,
     pub alice: PrincipalId,
     pub conv: ConversationId,
@@ -118,6 +120,12 @@ impl Gate {
     /// Lets every held and later request through.
     pub fn release(&self) {
         self.hold_from.store(0, Ordering::SeqCst);
+        self.changed.notify_waiters();
+    }
+
+    /// Holds the model requests number `from` and later (`0`: none), releasing the ones before it.
+    pub fn hold_from(&self, from: usize) {
+        self.hold_from.store(from, Ordering::SeqCst);
         self.changed.notify_waiters();
     }
 
@@ -203,7 +211,8 @@ pub async fn world_opts(opts: Opts) -> W {
             .unwrap_or_else(|| FakeCapability::new(vec![], HashMap::new())),
     );
     let mut deps = rich_deps(pool.clone(), held, cap.clone(), sink.clone());
-    deps.jobs = plain_jobs();
+    let jobs = plain_jobs();
+    deps.jobs = jobs.clone();
     if let Some(limits) = opts.limits {
         deps.turn_control =
             Arc::new(TurnControl::new(Duration::from_secs(60)).with_agent_run_limits(limits));
@@ -224,6 +233,7 @@ pub async fn world_opts(opts: Opts) -> W {
         llm,
         gate,
         cap,
+        jobs,
         sink,
         alice: t.principal,
         conv: t.conv,
@@ -232,12 +242,15 @@ pub async fn world_opts(opts: Opts) -> W {
     }
 }
 
-/// The tool runner: `plain` answers `ok`.
+/// The tool runner: `plain` answers `ok` and `gated` answers `gated-ok`.
 pub fn plain_jobs() -> Arc<FakeJobRunner> {
-    Arc::new(FakeJobRunner::new(HashMap::from([(
-        "plain".to_string(),
-        JobResult::Ok(json!({"content": [{"type": "text", "text": "ok"}], "isError": false})),
-    )])))
+    let answer = |text: &str| {
+        JobResult::Ok(json!({"content": [{"type": "text", "text": text}], "isError": false}))
+    };
+    Arc::new(FakeJobRunner::new(HashMap::from([
+        ("plain".to_string(), answer("ok")),
+        ("gated".to_string(), answer("gated-ok")),
+    ])))
 }
 
 /// The request every test starts from: alice's `echo` task, profile `general`, no key.
@@ -570,4 +583,55 @@ pub async fn wait_waiters(h: &Http, n: usize) {
             h.state.agent_run_waiters_open()
         )
     });
+}
+
+// ------------------------------------------------------------------------------------------------ approvals
+
+/// The `uses.agents` entry of `general` for `approvals` (the object form only when the opt-in is on: an object that says nothing is
+/// invalid).
+pub fn agents_uses(approvals: bool) -> serde_json::Value {
+    let entry = if approvals {
+        json!({"profile": "general", "approvals": true})
+    } else {
+        json!("general")
+    };
+    json!({"tasks": true, "agents": [entry]})
+}
+
+/// `W` and `Http` with the approval opt-in: the gated tool `gated` (`requires_approval`) granted to alice on `chan-1`, `uses.agents`
+/// naming `general` with `approvals`, and the admin API (alice logged in) served over the SAME `TurnControl` as the runs.
+pub struct ApprovalsWorld {
+    pub w: W,
+    pub h: Http,
+    pub addr: std::net::SocketAddr,
+    pub alice_token: String,
+    pub http: reqwest::Client,
+}
+
+/// A gated tool `gated` the user may call.
+pub async fn seed_gated(w: &W) {
+    common::insert_tool(&w.pool, "gated").await;
+    sqlx::query("UPDATE tool_manifest SET requires_approval = true WHERE name = 'gated'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    grant_both(&w.pool, &w.alice, "chan-1", "tool:gated").await;
+}
+
+pub async fn approvals_world(opts: Opts, approvals: bool) -> ApprovalsWorld {
+    let w = world_opts(opts).await;
+    seed_gated(&w).await;
+    set_uses(&w, agents_uses(approvals)).await;
+    let h = serve(&w, |s| s, true).await;
+    let addr =
+        common::spawn_admin_server_with_turns(w.pool.clone(), w.deps.turn_control.clone()).await;
+    common::approvals_world::seed_password(&w.pool, w.alice).await;
+    let alice_token = common::http_login(addr, "alice", common::approvals_world::PASSWORD).await;
+    ApprovalsWorld {
+        w,
+        h,
+        addr,
+        alice_token,
+        http: reqwest::Client::new(),
+    }
 }
