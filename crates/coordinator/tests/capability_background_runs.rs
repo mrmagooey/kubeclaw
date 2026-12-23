@@ -3812,6 +3812,14 @@ async fn run_snapshot(w: &W) -> Vec<(Uuid, String, i32)> {
 async fn nested_task_token_of_another_capability_is_wrong_kind_everywhere() {
     let (w, h) = http_world().await;
     let id = child(&w, "scan").await;
+    // The callee is a real capability that may start `general` runs, so without the guard its start would go on to 202.
+    common::seed_capability(&w.pool, "other", "http://other:8080/mcp", &[]).await;
+    sqlx::query("UPDATE capability_manifest SET uses = $1 WHERE name = 'other'")
+        .bind(json!({"tasks": true, "agents": ["general"]}))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    grant_both(&w.pool, &w.parent.principal, "chan-1", "agent:general").await;
     bucket(&w, "agent_run", 5).await;
     bucket(&w, "task_create", 5).await;
     let nested = nested_task_token(&w, &h, "other");
