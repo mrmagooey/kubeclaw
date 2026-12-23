@@ -540,6 +540,12 @@ mod tests {
     use super::*;
     use chrono::{Duration, Utc};
 
+    #[test]
+    fn not_pending_as_owner_hides_refused_and_reports_denied() {
+        assert_eq!(not_pending_as_owner("refused").status, http::StatusCode::NOT_FOUND);
+        assert_eq!(not_pending_as_owner("denied").status, http::StatusCode::CONFLICT);
+    }
+
     fn row(state: &str, expires_in: Duration) -> ApprovalRow {
         let now = Utc::now();
         ApprovalRow {

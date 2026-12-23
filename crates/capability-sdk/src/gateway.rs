@@ -502,7 +502,7 @@ impl AgentRuns {
     /// Reads a run. `wait`: `None` or zero returns at once; otherwise the gateway holds the request up to that long (clamped to
     /// 25 s) and returns when the run is terminal or when it enters `waiting` (a run parked on an approval). Check
     /// [`RunView::status`] and [`RunView::terminal`], and ask again when the run is neither. A run that is already `waiting`
-    /// when the request arrives is not an early return: the wait holds until it moves on or the time is up.
+    /// when the request arrives is not an early return: the wait holds until it is terminal, parks again, or the time is up.
     pub async fn get(
         &self,
         delegation: &TaskDelegation,

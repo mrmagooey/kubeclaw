@@ -91,7 +91,7 @@ impl AgentUse {
         }
     }
 
-    /// The tool-pattern ceiling, `None` for the bare-name form.
+    /// The tool-pattern ceiling, `None` for the bare-name form and for an object entry without `tools`.
     pub fn ceiling(&self) -> Option<&[String]> {
         match self {
             AgentUse::Name(_) => None,

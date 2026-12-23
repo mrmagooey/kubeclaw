@@ -1511,20 +1511,21 @@ impl ParkRefusal {
 }
 
 /// P6, P15: parks a background run on an approval, ONE transaction. Lock order task -> agent_run (as `complete_run`):
-/// (1) the run's task row `FOR UPDATE`; not `running` or past `deadline_at` -> [`Park::TaskEnded`], nothing written. (2) The owner-,
-/// execution- and status-conditional UPDATE is the fence: it writes the counters, sets `status = 'waiting'`, clears owner and lease, stores
-/// `parked_call` and `approvals + 1`; no row -> [`Park::Fenced`]. (3) The batch rows go in at consecutive `seq` from `rows_from_seq`.
-/// (4) The pending, `parked` request row is inserted with `agent_run_id = run` (the same insert as the main gate's, `expires_at` clamped
-/// to the task deadline). `approvals` is written only here, and only below `max_approvals` (the fence UPDATE carries the cap: 0 rows for a
+/// (1) the run's task row `FOR UPDATE`; not `running` or past `deadline_at` -> [`Park::TaskEnded`], nothing written. (2) The code
+/// collision check ([`Park::CodeCollision`]), when a notice is passed. (3) For a capability run, the per-principal advisory lock and the
+/// authoritative checks. (4) The owner-, execution- and status-conditional UPDATE is the fence: it writes the counters, sets `status`
+/// (`waiting`, or `pending` for a refusal), clears owner and lease, stores `parked_call` and `approvals + 1`; no row -> [`Park::Fenced`].
+/// (5) The batch rows go in at consecutive `seq` from `rows_from_seq`. (6) The request row is inserted with `agent_run_id = run` (the
+/// same insert as the main gate's, `expires_at` clamped to the task deadline): pending and `parked`, or already `refused`. `approvals` is written only here, and only below `max_approvals` (the fence UPDATE carries the cap: 0 rows for a
 /// run at the cap is [`Park::CapReached`]).
 ///
 /// `notice` (docs/specs/2026-11-25-v2-parked-approval-notices.md A2, A4, A12) is written in the same transaction: the code hash and
 /// `channel_approve` on the request and the `created` notice row. A hash that another pending parked request of the same conversation
 /// already has returns [`Park::CodeCollision`] (nothing written).
 ///
-/// A capability-started run (the row's `started_by`, never the caller's word) is checked first, in the lock order task row, conversation
-/// lock (`code_collides`), per-principal advisory lock: [`capability_park_check`](crate::approval_request::capability_park_check) against
-/// `sibling_match` and `limits`. A refusal parks the run as `pending` (as `decide_parked` leaves it), stores the request already
+/// A capability-started run (the row's `started_by`, never the caller's word) is checked before the fence UPDATE, in the lock order task
+/// row, conversation lock (`code_collides`), per-principal advisory lock: [`capability_park_check`](crate::approval_request::capability_park_check)
+/// against `sibling_match` and `limits`. A refusal parks the run as `pending` (as `decide_parked` leaves it), stores the request already
 /// `refused`, writes the audit row in the same transaction and no notice: [`Park::Refused`].
 ///
 /// Errors (rolled back) when `req.principal` is not the run's principal or `parked_call.approval_id` is not `req.id`: `decide_parked`

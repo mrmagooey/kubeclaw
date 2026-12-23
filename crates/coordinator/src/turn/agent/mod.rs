@@ -691,7 +691,7 @@ pub enum AdmitOrigin<'a> {
     /// `tool_call`: `Some(tool)` for a direct tool call (the profile is built, not read; `api:tool_calls` was authorized by the caller).
     Api { approvals: bool, run_id: Uuid, tool_call: Option<&'a str> },
     /// A capability starting a BACKGROUND run under its own task (`POST /v1/agent-runs` with `background: true`, spec 5.1): like `Api` for the
-    /// slotless parts (no turn slot, no end signal, no approvals, headroom read-only before the quota) but without the API's per-user cap,
+    /// slotless parts (no turn slot, no end signal, approvals only when the manifest opts in (`approvals`), headroom read-only before the quota) but without the API's per-user cap,
     /// authorizing `tool:kubeclaw/run_agent` first and with `via` on every authorization. `ctx` is the parent task's context.
     CapabilityTask { via: &'a str, run_id: Uuid, ceiling: Option<&'a [String]>, approvals: bool },
 }

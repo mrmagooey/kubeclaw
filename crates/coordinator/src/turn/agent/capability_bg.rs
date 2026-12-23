@@ -74,7 +74,7 @@ pub struct BackgroundRunRequest {
     pub deadline_seconds: Option<u64>,
     /// The `Idempotency-Key` header (already validated); `None` starts a fresh run every time.
     pub idempotency_key: Option<String>,
-    /// The manifest's `uses.agents` `{profile, tools}` ceiling for this profile; `None` for a plain-name entry.
+    /// The manifest's `uses.agents` `tools` ceiling for this profile; `None` for a plain-name entry or an object entry without `tools`.
     pub ceiling: Option<Vec<String>>,
     /// The manifest's `uses.agents` `approvals` opt-in for this profile, read once at start and stored as the run's
     /// `approval_reachable`; the start body can never set it.

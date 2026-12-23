@@ -729,7 +729,7 @@ async fn sibling_denied_of_run_returns_only_denied_of_siblings_newest_200() {
         .iter()
         .all(|d| d.arguments_sha256 != format!("{:064}", 0)));
     let own = ar::sibling_denied_of_run(&w.pool, sib).await.unwrap();
-    assert!(own.iter().any(|d| d.arguments_sha256 == DIGEST), "the model-started and the other runs' denials of the same parent: only capability-started siblings count");
+    assert!(own.iter().any(|d| d.arguments_sha256 == DIGEST), "a sibling sees the denial of the capability-started run under the same parent (the model-started run's denial does not count)");
 }
 
 // ---- park_run --------------------------------------------------------------------------------------------------------------
@@ -775,13 +775,7 @@ async fn park_run_clear_path_for_a_capability_run() {
     assert_eq!(count(&w, "SELECT count(*) FROM approval_notice").await, 1);
 }
 
-async fn refused_row_asserts(
-    w: &World,
-    run: Uuid,
-    a: Uuid,
-    resolution: &str,
-    notices_passed: bool,
-) {
+async fn refused_row_asserts(w: &World, run: Uuid, a: Uuid, resolution: &str) {
     let r = agent_run::get(&w.pool, run).await.unwrap().unwrap();
     assert_eq!(r.status, "pending");
     assert!(r.owner_instance.is_none() && r.lease_until.is_none());
@@ -816,7 +810,6 @@ async fn refused_row_asserts(
     assert!(row.6, "channel_code_hash is NULL");
     assert!(row.7, "owner_subject is NULL");
     assert!(row.8, "expiry is clamped to the task deadline");
-    let _ = notices_passed;
     assert_eq!(
         count(w, "SELECT count(*) FROM approval_notice").await,
         0,
@@ -859,7 +852,7 @@ async fn park_run_refuses_on_a_sibling_denial_and_on_each_limit() {
     .await
     .unwrap();
     assert_eq!(got, Park::Refused(ParkRefusal::RepeatDeclined));
-    refused_row_asserts(&w, run, a, "repeat_declined", true).await;
+    refused_row_asserts(&w, run, a, "repeat_declined").await;
     // each limit
     for (cause, limits) in [
         (
@@ -908,7 +901,7 @@ async fn park_run_refuses_on_a_sibling_denial_and_on_each_limit() {
         .await
         .unwrap();
         assert_eq!(got, Park::Refused(ParkRefusal::ApprovalBacklog), "{cause}");
-        refused_row_asserts(&w, run, a, "approval_backlog", true).await;
+        refused_row_asserts(&w, run, a, "approval_backlog").await;
         assert_eq!(ParkRefusal::ApprovalBacklog.as_str(), "approval_backlog");
         assert_eq!(ParkRefusal::RepeatDeclined.as_str(), "repeat_declined");
     }
