@@ -712,8 +712,15 @@ async fn offer_inner(
     }
     let mut granted = Vec::new();
     let mut volume_asked = std::collections::HashMap::new();
-    let task_classes: HashSet<String> = kubeclaw_store::volume::task_class_names(pool).await?.into_iter().collect();
-    for (checks, row) in kubeclaw_store::sandbox::list(pool).await?.into_iter().enumerate() {
+    let rows = kubeclaw_store::sandbox::list(pool).await?;
+    let task_classes: HashSet<String> = if rows.iter().any(|r| !r.volumes.is_empty()) {
+        kubeclaw_store::volume::task_class_names(pool).await?.into_iter().collect()
+    } else {
+        HashSet::new()
+    };
+    // Only rows that reach the policy count against the check budget: a hidden task sandbox costs nothing.
+    let mut checks = 0usize;
+    for row in rows {
         if granted.len() >= MAX_OFFERED {
             break;
         }
@@ -724,6 +731,7 @@ async fn offer_inner(
         if hidden_from(ctx, &row, offer.warm, &task_classes) {
             continue;
         }
+        checks += 1;
         if authorize_sandbox(policy, ctx, &row.name, None).await?
             && super::volume::listed(policy, ctx, &row.volumes, offer.volumes, &mut volume_asked, &task_classes).await?
         {

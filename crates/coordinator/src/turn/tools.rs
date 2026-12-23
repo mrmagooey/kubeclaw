@@ -837,8 +837,13 @@ pub async fn visible_registry_tools_among(
     among: &(dyn Fn(&str) -> bool + Sync),
 ) -> anyhow::Result<Vec<VisibleTool>> {
     let mut visible = Vec::new();
-    let task_classes: std::collections::HashSet<String> = kubeclaw_store::volume::task_class_names(pool).await?.into_iter().collect();
-    for row in load_all_tool_manifests(pool).await? {
+    let manifests = load_all_tool_manifests(pool).await?;
+    let task_classes: std::collections::HashSet<String> = if manifests.iter().any(|m| !m.volumes.is_empty()) {
+        kubeclaw_store::volume::task_class_names(pool).await?.into_iter().collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    for row in manifests {
         if !among(&row.name) {
             continue;
         }

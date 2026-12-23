@@ -6702,6 +6702,42 @@ mod claims_site_tests {
         }
     }
 
+    /// A task-scoped sandbox entry reaching dispatch in a live turn (no scope task) is refused with the exact text before anything starts:
+    /// no warm row, no pod.
+    #[tokio::test]
+    async fn dispatch_refuses_a_task_scoped_sandbox_outside_a_background_run() {
+        let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+        let (_off, on) = seed_users(&pool).await;
+        let ring = KeyRing::generate("k1");
+        let d = deps(&pool, &ring);
+        let ctx = ctx_for(on);
+        assert_eq!(ctx.scope_task(), None);
+        let manifest = kubeclaw_store::sandbox::SandboxManifest {
+            name: "box_task_unit".into(),
+            image: "registry.example/box@sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+            description: "d".into(),
+            commands: serde_json::json!({"mode": "allowlist", "allow": ["/bin/echo"]}),
+            network: "none".into(),
+            credentials: vec![],
+            runtime_class: None,
+            limits: serde_json::json!({"timeout_seconds": 60, "cpu": "1", "memory": "512Mi", "output_max_bytes": 262_144, "work_mib": 256}),
+            approval: "never".into(),
+            warm: Some(serde_json::json!({"idle_seconds": 900, "max_seconds": 3600, "scope": "task"})),
+            run_as: None,
+            volumes: vec![],
+        };
+        let entry = sandbox::SandboxEntry::from_manifest(&manifest).unwrap().with_warm_switch(true);
+        assert!(entry.task_scoped());
+        let snapshot = sandbox::SandboxSnapshot { entries: [(entry.name.clone(), entry)].into() };
+        let args = serde_json::json!({"sandbox": "box_task_unit", "argv": ["/bin/echo", "hi"]});
+        let out = dispatch_sandbox(&d, &ctx, &snapshot, args, None, "tu1").await.unwrap();
+        assert_eq!(out.failure, Some(failure::FailureCode::ToolUnavailable));
+        assert_eq!(out.result["isError"], true);
+        assert_eq!(out.result["content"][0]["text"], "available only in background runs");
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM warm_sandbox").fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 0, "no warm row");
+    }
+
     /// P4: a turn that is not live fails closed, driven through the gate itself: no mutex to wait on, no prompt, no registry entry, no
     /// row; the model sees the not-delivered text and the refusal is counted `refused`.
     #[tokio::test]

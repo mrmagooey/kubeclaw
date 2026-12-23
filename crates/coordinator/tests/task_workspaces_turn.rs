@@ -502,3 +502,20 @@ async fn a_per_call_sandbox_with_a_task_volume_shares_it_between_sibling_runs_an
     let err = prepare(&w, &a, &decls).await.err().expect("refused");
     assert_eq!(err.text, "the task has ended");
 }
+
+#[tokio::test]
+async fn hidden_task_sandboxes_do_not_use_up_the_authorization_budget() {
+    let w = world().await;
+    // More than the 64-check budget of hidden task sandboxes sort before the visible ones.
+    for i in 0..70 {
+        add_sandbox(&w, &format!("a-task-{i:02}"), task_warm(), vec![]).await;
+    }
+    for name in ["z-plain-1", "z-plain-2"] {
+        add_sandbox(&w, name, None, vec![]).await;
+    }
+    let live = ctx_of(&w, None).await;
+    let (_, names) = listing(&w, &live, true, true)
+        .await
+        .expect("the plain sandboxes are offered");
+    assert_eq!(names, ["z-plain-1", "z-plain-2"]);
+}
