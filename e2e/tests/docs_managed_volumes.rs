@@ -39,6 +39,12 @@ fn the_tool_author_guide_documents_managed_volumes() {
             "a conversation-scoped `warm` sandbox refuses `volumes`",
             "Files in <path> persist across conversations.",
             "Files in <path> persist for this conversation.",
+            "Files in <path> persist for this task.",
+            "`task`: one PVC per user, conversation and background task",
+            "`retain_seconds`",
+            "`available only in background runs`",
+            "`the task has ended`",
+            "`volume in use by sandbox <name>`",
             "<path> is read-only shared data.",
             "Volumes add risks 369 to 374",
         ],
@@ -80,6 +86,7 @@ fn install_documents_the_component_the_accepted_risk_and_the_switches() {
             "`retain_seconds`",
             "within about two minutes of the task's end",
             "See PROJECT-STATE risks 369-374.",
+            "### Upgrading to task-scoped workspaces (migration 0123)",
         ],
     );
 }

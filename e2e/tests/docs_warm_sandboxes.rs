@@ -67,7 +67,50 @@ fn install_documents_the_component_the_accepted_risk_and_the_switches() {
             "stops the task's pods within one sweep (30 s)",
             "`kubeclaw-exec serve`",
             "See PROJECT-STATE risks 362-368.",
+            "**Task-scoped pods.**",
+            "the six environment variables (`KUBECLAW_SANDBOX_WARM`, `KUBECLAW_SANDBOX_WARM_MAX_SECONDS`",
+            "### Upgrading to task-scoped workspaces (migration 0123)",
+            "`kubeclaw_sandbox_warm_waits_total{scope}`",
+            "`kubeclaw_sandbox_warm_wait_seconds_total{scope}`",
         ],
+    );
+}
+
+#[test]
+fn the_task_scope_is_documented_in_the_guide_the_specs_and_the_changelog() {
+    assert_mentions(
+        "docs/tool-author-guide.md",
+        &read_norm("docs/tool-author-guide.md"),
+        &[
+            "`warm.scope`",
+            "`KUBECLAW_SANDBOX_WARM_TASK_MAX_SECONDS`",
+            "Files in /work persist between calls in this task (up to 15 min idle, 1 h total); processes do not.",
+            "Processes do not persist between calls; files in /work persist for this task.",
+            "(a new sandbox was started; earlier processes are gone; files in /work are kept)",
+            "`available only in background runs`",
+            "`this sandbox needs a conversation`",
+            "`the task has ended`",
+        ],
+    );
+    assert_mentions(
+        "docs/specs/2026-11-26-v2-warm-sandboxes.md",
+        &read_norm("docs/specs/2026-11-26-v2-warm-sandboxes.md"),
+        &["`warm.scope: task`", "`task_ended`, `volume_erased`", "`managed_volume.holder_warm_id`"],
+    );
+    assert_mentions(
+        "docs/specs/2026-12-23-v2-task-workspaces.md",
+        &read_norm("docs/specs/2026-12-23-v2-task-workspaces.md"),
+        &["No `authz_audit` row is written on a task-end erase", "the warm sweep and the volume sweep are leader duties"],
+    );
+    assert_mentions(
+        "docs/ADMIN-API.md",
+        &read_norm("docs/ADMIN-API.md"),
+        &["a volume erase raced a warm pod start; retry"],
+    );
+    assert_mentions(
+        "CHANGELOG.md",
+        &read_norm("CHANGELOG.md"),
+        &["Task-scoped workspaces", "`warm.scope`", "`retain_seconds`", "`0123`", "`KUBECLAW_SANDBOX_WARM_TASK_MAX_SECONDS`", "`kubeclaw_sandbox_warm_waits_total`", "`volume_erased`"],
     );
 }
 

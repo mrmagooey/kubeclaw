@@ -1,6 +1,6 @@
 # v2 task-scoped workspaces: warm sandbox pods and managed volumes that live as long as a task
 
-Status: proposed.
+Status: built. Sections 9 (the audit paragraph), 6.5 and 14 (the sweeps are leader duties) and the `TaskEnded` naming describe what was built; the amendments of section 11 are applied to the earlier specs.
 Builds on `docs/specs/2026-11-26-v2-warm-sandboxes.md` (cited as "W": warm sandbox pods, W1-W14), `docs/specs/2026-11-26-v2-managed-volumes.md` (cited as "V":
 managed PVC volumes, V1-V16), `docs/specs/2026-12-22-v2-capability-background-runs.md` (capability-started background runs under a parent task) and
 `docs/specs/2026-12-11-v2-coordinator-ha.md` (rows are the truth; any replica may act). It amends W2, W10 and W14 and V1, V2 and V4 (section 10).
@@ -28,7 +28,7 @@ Warm sandboxes
 - `crates/store/src/warm_sandbox.rs`: `start_row` (locks the user and the conversation `FOR SHARE`, then the cap advisory lock, upserts the scope row, inserts the
   `starting` row), `claim`, `peek`, `release`, `mark_stopping`, `lapse_leases`, `stop_idle_and_expired` (the ceiling clause `created_at + ceiling < now()` sits in
   both the `CASE` and the `WHERE`), `stop_orphaned`, `delete_row` (only a `stopping` row), `erase_conversation`, `erase_principal` (plain `UPDATE ... stopping`
-  in the erase transaction), `drop_stale_scopes`. `StartError` has `Gone`, `Exists`, `CapExceeded` and `Db`.
+  in the erase transaction), `drop_stale_scopes`. `StartError` has `Gone` (conversation or principal gone), `Exists`, `CapExceeded` and `Db`; the task feature adds `TaskEnded` (the task is not running), `Busy` (40P01 or 40001) and `VolumeBusy` (a volume is held or leased by another sandbox).
 - `crates/coordinator/src/turn/warm.rs`: `dispatch`, `start`, `reap` and `reap_inline` (delete the pod, then poll `warm_pod_exists`; `INLINE_SETTLE` is 8 s),
   `drop_row_without_pod`, `wait_for_change` (busy wait `BUSY_WAIT_MAX` 30 s, poll 250 ms), `START_WAIT` 120 s, `RESET_NOTE`, the refusal constants `BUSY`,
   `TOO_MANY`, `COULD_NOT_START`, `CONVERSATION_GONE`. The pod is built from `WarmPodSpec { pod_name, warm_id, tool, lifetime, work: WorkSource }` and `/work` is an
@@ -112,7 +112,7 @@ Non-goals
 | TW19 | Restart ordering | A new warm row for a key cannot take a hold until the previous holder is reaped. Outside any transaction, the starter that finds a declared volume held by another warm row reads that row: `stopping` means `reap_inline` it (idempotent, any instance) and retry, bounded by the 120 s start wait; a live holder of the SAME key means a concurrent starter won, so loop back to claim; a live holder of another sandbox means fail fast `volume in use by sandbox <name>`. It never creates a pod that would hang on the ReadWriteOnce attach. | high |
 | TW20 | Caps | New `KUBECLAW_SANDBOX_WARM_TASK_PER_PRINCIPAL` (default 4, `1..=20`) counted over task rows only; conversation rows keep `KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL`; `KUBECLAW_SANDBOX_WARM_TOTAL` counts both. All count `stopping` rows as today. Task volumes count toward `KUBECLAW_VOLUME_PER_PRINCIPAL` (default 10), the size cap and the total; there is no separate task-volume cap (sizing guidance goes in INSTALL). | medium |
 | TW21 | Concurrency | One call at a time per pod (accepted, stated). The busy wait of a task pod is `min(call timeout, 600 s)` with jittered polling (250 ms, plus or minus 25 %); conversation pods keep `min(30 s, call timeout)`. The tool result is unchanged; the wait is counted (section 9). A cancel of one call deletes the pod: waiters start a fresh pod (generation + 1). | low |
-| TW22 | A start after the task ended | `start_row` and task volume creation take `SELECT 1 FROM task WHERE id = $t AND status = 'running' FOR SHARE` and return a distinct `Gone` (`the task has ended`) otherwise, which serialises a start against the task ending. | high |
+| TW22 | A start after the task ended | `start_row` and task volume creation take `SELECT 1 FROM task WHERE id = $t AND status = 'running' FOR SHARE` and return a distinct `TaskEnded` (`the task has ended`; `Gone` stays the conversation or principal) otherwise, which serialises a start against the task ending. | high |
 | TW23 | Task-end sweeps | Warm: mark-stopping of task rows and deletion of task scope rows are database-only steps placed with the other database steps, before the early return of `sweep_once`; `reap_stopping` stays after it. Volume: the task-end mark-erasing is database-only, outside the Kubernetes gate, and requires `state = 'ready' AND holder_warm_id IS NULL` after `retain_seconds`. Cleanup is never gated by the feature switches; it needs a working job runner to delete pods, and with none the holds persist and the volume step waits for them. A task-end step skips `starting` rows with a live lease (TW22 makes the window harmless). | high |
 | TW24 | In-flight call at task end | The parent-end cascade cancels the child tasks; the task-end step stops the row; the conditional release at the end of the call affects 0 rows and the output is discarded (the call returns `the sandbox connection failed`). | medium |
 | TW25 | Processes and a cancelled call | Processes do not persist across calls. A cancelled or failed call deletes the pod (W11); with a volume at `/work` the files survive, and the next call's result carries the volume-aware restart note (section 11). | medium |
@@ -211,7 +211,7 @@ CREATE INDEX managed_volume_holder_idx ON managed_volume (holder_warm_id) WHERE 
 1. Readiness and the caps are checked as in W7 (network readiness before any row).
 2. Volumes, outside any transaction, in ascending class-name order, for each declared task class:
    a. the key row `(class, principal, conversation, task)` is looked up. None: `create_instance` (busy, unprovisioned, per-call lease), then the PVC create and
-      `mark_provisioned`. It takes the task row `FOR SHARE` and returns `Gone` when the task is not running (TW22). A volume held by another warm row: the restart
+      `mark_provisioned`. It takes the task row `FOR SHARE` and returns `CreateError::TaskEnded` when the task is not running (TW22). A volume held by another warm row: the restart
       wait of step 3. A `ready` row: `acquire` (per-call lease). `busy` with a per-call owner: the existing 250 ms poll up to the start deadline, then
       `the volume '<class>' is busy; try again`.
    b. Deployment classes need nothing (read-only, unleased).
@@ -220,7 +220,7 @@ CREATE INDEX managed_volume_holder_idx ON managed_volume (holder_warm_id) WHERE 
    `reap_inline` on it (idempotent, any instance; it deletes the pod, applies TW16 and, deleting the row, releases the hold in the same transaction) and retry the
    acquire. A live holder of the SAME key (same sandbox, principal, conversation and task): a concurrent starter won, loop back to claim. A live holder of another
    sandbox: fail `volume in use by sandbox <name>`, release what was taken.
-4. `start_row` (one transaction): user `FOR SHARE`, conversation `FOR SHARE`, task `FOR SHARE` and running (else `Gone`, `the task has ended`), the cap advisory
+4. `start_row` (one transaction): user `FOR SHARE`, conversation `FOR SHARE`, task `FOR SHARE` and running (else `TaskEnded`, `the task has ended`), the cap advisory
    lock, the scope upsert (generation + 1, conflict target the four-column unique index), the `starting` insert (`expires_at` from TW10), then the volume rows
    `FOR UPDATE` in ascending id order and, for each task volume, the conversion of the caller's per-call lease into the hold:
    `UPDATE managed_volume SET holder_warm_id = $warm, owner_instance = NULL, lease_until = NULL WHERE id = $v AND owner_instance = $me AND lease_until > now() AND
@@ -254,7 +254,7 @@ Warm sweep (`sweep_once`, every 30 s, leader):
    - `drop_task_scopes`: delete the `warm_sandbox_scope` rows of task keys whose task is not running (no 30-day accumulation).
 2. After the early return, as today: `reap_stopping`, the pod comparison, the network check, orphan pods.
 
-Volume sweep (every 60 s, any process):
+Volume sweep (every 60 s, leader):
 1. Database-only, outside the Kubernetes gate, after the lapse step and beside the idle step: rows with `task_id` set, `state = 'ready'`, `holder_warm_id IS NULL` and
    no task that is either running or ended less than the class's `retain_seconds` ago go to `erasing` with `stop_reason = 'task_ended'`. A `busy` row (a per-call
    lease in flight, or a hold) waits for its release and is caught by a later sweep. This runs whatever `KUBECLAW_VOLUMES` says.
@@ -269,7 +269,8 @@ sweep). Documented.
 - `mark_erasing(id, reason)`, `mark_class_erasing(class, reason)` and `abandon(id, owner)` each run in ONE transaction: a plain `SELECT holder_warm_id` of the
   row(s); `UPDATE warm_sandbox SET state = 'stopping', stop_reason = 'volume_erased', owner_instance = NULL, lease_until = NULL WHERE id = ANY($holders) AND state <> 'stopping'`
   FIRST; then the volume `UPDATE ... RETURNING holder_warm_id`. If a returned holder differs from the ones that were stopped (a start converted a lease in the
-  window), the transaction rolls back and retries from the select, at most three times, then fails retryably. `abandon` is conditional on the per-call owner, which
+  window), the transaction rolls back and retries from the select, at most three times, then fails retryably: the store returns `HolderRace` and both instance-erase
+  routes answer it as the existing admin code `start_busy` (`503`, `Retry-After: 2`), whose meaning is widened accordingly (no new error code). `abandon` is conditional on the per-call owner, which
   the holder CHECK makes mutually exclusive with a holder; it shares the code path.
 - `erase_conversation` and `erase_principal` run inside the erase transactions after the warm erase (which already stops every task row of the conversation or
   principal, because task rows carry both), and defensively stop the holder of every volume they mark before the volume `UPDATE`.
@@ -333,9 +334,16 @@ Metrics:
 
 Activity and audit:
 - A tool result that is a TW4/TW7/TW22 refusal shows in the run's activity entry as an ordinary refused call with the refusal text.
-- The task-end volume erase writes one `authz_audit` row per erased volume in the same transaction as the `erasing` update: resource `volume:<class>`, verb `invoke`,
-  verdict `allow`, reason `volume.erased`, the stop reason `task_ended` in the row's detail, the volume's principal, `via` the system sweep, no turn id (the same
-  shape as `sandbox.first_use_preapproved`; the plan checks the column list). A warm task-end stop writes none (the pod is scratch; the stop is a metric).
+- No `authz_audit` row is written on a task-end erase, of a volume or of a warm pod. `authz_audit` records authorization decisions (principal, verb, resource,
+  verdict, reason, via); a sweep that erases scratch storage of an ended task makes none, and the existing volume sweep records its idle erasures the same way.
+  The record is: `stop_reason = 'task_ended'` on the row; the metric `kubeclaw_volume_deleted_total{class,reason="task_ended"}` when the PVC is gone; one
+  `tracing` line at info level per row moved to `erasing` (volume id, class, `task_ended`); and the `task_ended` count of the sweep report (rows moved in that
+  pass). A warm task-end stop is a metric (`kubeclaw_sandbox_warm_stops_total{reason="task_ended"}`). A test asserts that the `authz_audit` row count is unchanged by
+  a task-end sweep.
+- Audit rows double in one case: when a task-scoped sandbox or a task-scoped volume class exists, the admission of a model-started background run lists the tools
+  twice (once under the parent's visible tools, once under the run's own scope task), so the authorization rows of that listing appear twice. The doubling is limited
+  to such installs and to model-started background runs; the run's execution context, and so its own audit rows, are unchanged. (A capability child lists once, under
+  the parent task.)
 
 ## 10. Model-visible texts
 
@@ -345,7 +353,7 @@ Exact strings (each is the whole `isError` text, typed `ToolUnavailable` unless 
 |---|---|
 | a task-scoped sandbox or class named outside a background run | `available only in background runs` |
 | a task sandbox in a context with no conversation | `this sandbox needs a conversation` |
-| a start or a task volume creation after the task ended (`StartError::Gone` for the task) | `the task has ended` |
+| a start or a task volume creation after the task ended (`StartError::TaskEnded`; the volume twin is `CreateError::TaskEnded`) | `the task has ended` |
 | the volume is held by another sandbox's pod | `volume in use by sandbox <name>` (`<name>` is the holder's registered sandbox name) |
 | a volume busy at start or conversion | `the volume '<class>' is busy; try again` (existing) |
 | a busy task pod after the wait | `the sandbox is busy; try again` (existing) |
@@ -412,7 +420,7 @@ Other specs: the capability-background-runs spec gets one cross-reference senten
 - Keys: a conversation row and a task row of one sandbox and conversation coexist and never claim each other; two task rows of different tasks coexist; the same
   for volumes of the three scopes; `drop_stale_scopes` keeps a task scope that has a row and ignores task scopes it does not own; scope rows of a task are deleted
   by the task-end step.
-- `start_row`: `Gone` for a missing or non-running task (`the task has ended`) and for a missing conversation (distinct variants); the split per-principal cap (task
+- `start_row`: `TaskEnded` for a missing or non-running task (`the task has ended`) and for a missing conversation (distinct variants); the split per-principal cap (task
   versus conversation rows); the total cap over both; the conversion of a per-call lease into a hold (success; stale lease; unprovisioned; already held; two volumes
   with one failing rolls both back); a deadlock mapped to the retryable busy refusal.
 - `release_holds_of`: called by `delete_row`, the reap path and `drop_row_without_pod` (one test per delete path, a hold of a `busy` row returns it `ready`, an
@@ -477,7 +485,8 @@ Rollout
   `crates/coordinator/src/turn/sandbox.rs`, `crates/coordinator/src/task/warm_sweep.rs`, `crates/coordinator/src/task/volume_sweep.rs`,
   `crates/coordinator/src/task/agent.rs` and `crates/coordinator/src/admin/sandbox_routes.rs` and `volume_routes.rs`.
 - HA: every sweep step is conditional on the row's state and idempotent; the holds are rows, so any replica's sweep or `reap_inline` finishes a release; the
-  warm sweep stays a leader duty, the volume sweep runs in every process as today.
+  warm sweep and the volume sweep are leader duties (each begins with the singleton gate), so a replica that is not the leader runs neither; a leader change hands
+  both to the next leader and every step is conditional on the row's state.
 
 Residual risks (numbered after finding the highest, see section 12)
 - One call at a time per task pod: a long call blocks its sibling runs up to 600 s, then they are refused busy. Engines that need parallel execution use a non-warm

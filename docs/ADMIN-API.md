@@ -318,7 +318,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `not_healthy` | 503 | - | `GET /healthz`: a background loop of the coordinator has ended (`loops` names them); the kubelet restarts the pod |
 | `secret_store_unavailable` | 503 | 5 s | the secret store cannot be reached |
 | `service_unavailable` | 503 | 5 s | a layer answered 503 without a code of its own |
-| `start_busy` | 503 | 2 s | every start slot stayed taken for the whole budget |
+| `start_busy` | 503 | 2 s | every start slot stayed taken for the whole budget; also, on the volume instance erase routes, a volume erase raced a warm pod start; retry |
 | `unavailable` | 503 | - | the feature is not enabled on this listener |
 | `volumes_unavailable` | 503 | - | this coordinator cannot list or delete PVCs (no RBAC component) |
 | `gateway_timeout` | 504 | - | an upstream service did not answer in time (net-level; no route produces it today) |
@@ -1219,11 +1219,11 @@ Grant `admin:volumes`, read. A page of the class's instances: `id`, `class`, `sc
 
 ### DELETE /admin/volumes/:name/instances
 
-Grant `admin:volumes`, admin. Marks every live instance of the class `erasing` (`stop_reason` `operator`); the coordinator deletes the PVCs. `204` (repeatable), or `404` for an unknown class.
+Grant `admin:volumes`, admin. Marks every live instance of the class `erasing` (`stop_reason` `operator`) and stops the warm pod that holds a task instance (`volume_erased`); the coordinator deletes the PVCs. `204` (repeatable), `404` for an unknown class, or `503` `start_busy` with `Retry-After: 2` when an erase lost a race with a warm pod start three times in a row (retry).
 
 ### DELETE /admin/volumes/:name/instances/:id
 
-Grant `admin:volumes`, admin. Marks one instance `erasing` (`operator`). `204` (also when it is already erasing, gone, or never existed under that class), `400` for an id that is not a UUID.
+Grant `admin:volumes`, admin. Marks one instance `erasing` (`operator`) and stops the warm pod that holds it, if any. `204` (also when it is already erasing, gone, or never existed under that class), `400` for an id that is not a UUID, `503` `start_busy` with `Retry-After: 2` when the erase raced a warm pod start (retry).
 
 ### GET /admin/volume-orphans
 
