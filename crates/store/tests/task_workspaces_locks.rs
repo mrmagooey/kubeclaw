@@ -233,19 +233,24 @@ async fn a_conversion_in_the_erase_window_never_leaves_an_erasing_volume_with_a_
 
 /// Waits until some statement of this database is blocked on a lock.
 async fn wait_for_lock_wait(w: &World) {
+    wait_for_lock_waits(w, 1).await
+}
+
+/// Waits until at least `n` statements of this database are blocked on a lock.
+async fn wait_for_lock_waits(w: &World, n: i64) {
     for _ in 0..200 {
-        let n: i64 = sqlx::query_scalar(
+        let waiting: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
         )
         .fetch_one(&w.pool)
         .await
         .unwrap();
-        if n > 0 {
+        if waiting >= n {
             return;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("no statement ever blocked on a lock");
+    panic!("fewer than {n} statements ever blocked on a lock");
 }
 
 /// On transaction `tx` (connection B): a `ready` warm row of the task, then the volume held by it. Owner and lease stay NULL (the CHECK
@@ -519,6 +524,8 @@ async fn run_ender(w: &World, kind: Ender, conv: Uuid, ext: &str, ended: Uuid, p
     }
 }
 
+/// A randomised smoke test: the ender is staggered, so which side wins varies and most runs have the start ahead. The deterministic
+/// end-first and start-first interleaves follow it.
 #[tokio::test]
 async fn start_row_runs_against_every_task_ending_path_without_a_deadlock() {
     let w = world().await;
@@ -602,6 +609,152 @@ async fn start_row_runs_against_every_task_ending_path_without_a_deadlock() {
             }
             eprintln!("{kind:?}: {started} of 30 starts won the race");
         }
+    })
+    .await;
+}
+
+/// End-first: the task end holds the task row while the start waits for its SHARE lock; once the end commits the start is refused
+/// and leaves no warm row and no hold.
+#[tokio::test]
+async fn a_start_that_waits_for_the_task_row_while_the_task_ends_is_refused_and_leaves_nothing() {
+    let w = world().await;
+    let t = running_task(&w).await;
+    let v = leased_volume(&w, t, w.me).await;
+    bounded(async {
+        let mut b = w.pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM task WHERE id = $1 FOR UPDATE")
+            .bind(t)
+            .fetch_all(&mut *b)
+            .await
+            .unwrap();
+        let pool = w.pool.clone();
+        let (user, conv, me) = (w.user, w.conv, w.me);
+        let start = tokio::spawn(async move {
+            let id = Uuid::new_v4();
+            let pod = format!("warm-{id}");
+            let ids = [v.id];
+            warm::start_row_with_holds(
+                &pool,
+                &NewWarm {
+                    id,
+                    sandbox: "box",
+                    principal: user,
+                    conversation_id: conv,
+                    task_id: Some(t),
+                    pod_name: &pod,
+                    fingerprint: "fp1",
+                    lifetime: LIFE,
+                },
+                CAPS,
+                me,
+                LEASE,
+                &Holds {
+                    volumes: &ids,
+                    owner: me,
+                },
+            )
+            .await
+        });
+        wait_for_lock_wait(&w).await;
+        sqlx::query(
+            "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'test' WHERE id = $1",
+        )
+        .bind(t)
+        .execute(&mut *b)
+        .await
+        .unwrap();
+        b.commit().await.unwrap();
+
+        let err = start.await.unwrap().expect_err("the task ended first");
+        assert!(matches!(err, warm::StartError::TaskEnded), "{err}");
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM warm_sandbox")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+        let after = vol::get_instance(&w.pool, v.id).await.unwrap().unwrap();
+        assert_eq!(after.holder_warm_id, None);
+        assert_eq!(after.owner_instance, Some(w.me));
+    })
+    .await;
+}
+
+/// Start-first: the start holds the task SHARE lock (blocked on the volume row, after the warm insert) while the task end waits
+/// for the task row; both finish once the volume row is free, and the task-end sweep then stops the row with its hold intact.
+#[tokio::test]
+async fn a_task_end_that_waits_for_a_starting_pod_lets_the_start_finish_and_the_sweep_stop_it() {
+    let w = world().await;
+    let t = running_task(&w).await;
+    let v = leased_volume(&w, t, w.me).await;
+    bounded(async {
+        let mut b = w.pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM managed_volume WHERE id = $1 FOR UPDATE")
+            .bind(v.id)
+            .fetch_all(&mut *b)
+            .await
+            .unwrap();
+        let pool = w.pool.clone();
+        let (user, conv, me) = (w.user, w.conv, w.me);
+        let start = tokio::spawn(async move {
+            let id = Uuid::new_v4();
+            let pod = format!("warm-{id}");
+            let ids = [v.id];
+            warm::start_row_with_holds(
+                &pool,
+                &NewWarm {
+                    id,
+                    sandbox: "box",
+                    principal: user,
+                    conversation_id: conv,
+                    task_id: Some(t),
+                    pod_name: &pod,
+                    fingerprint: "fp1",
+                    lifetime: LIFE,
+                },
+                CAPS,
+                me,
+                LEASE,
+                &Holds {
+                    volumes: &ids,
+                    owner: me,
+                },
+            )
+            .await
+        });
+        wait_for_lock_waits(&w, 1).await;
+        let pool = w.pool.clone();
+        let ender = tokio::spawn(async move {
+            task::cancel_task_as(
+                &pool,
+                task::TaskId(t),
+                kubeclaw_store::PrincipalId(user),
+                "admin",
+            )
+            .await
+        });
+        wait_for_lock_waits(&w, 2).await;
+        b.commit().await.unwrap();
+
+        let row = start.await.unwrap().expect("the start was first");
+        ender
+            .await
+            .unwrap()
+            .expect("the end completes after the start");
+        // The pod is up (ready), so the lease exclusion no longer applies.
+        assert!(warm::mark_busy(&w.pool, row.id, w.me, LEASE).await.unwrap());
+        assert!(warm::release(&w.pool, row.id, w.me, None).await.unwrap());
+        let stopped = warm::stop_task_ended(&w.pool).await.unwrap();
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].id, row.id);
+        assert_eq!(
+            warm_state(&w, row.id).await,
+            ("stopping".into(), Some("task_ended".into()))
+        );
+        let held = vol::get_instance(&w.pool, v.id).await.unwrap().unwrap();
+        assert_eq!(
+            (held.state.as_str(), held.holder_warm_id),
+            ("busy", Some(row.id))
+        );
     })
     .await;
 }

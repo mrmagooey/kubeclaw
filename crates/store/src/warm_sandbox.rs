@@ -493,7 +493,7 @@ pub async fn stop_orphaned(pool: &PgPool) -> anyhow::Result<Vec<Stopped>> {
 pub async fn stop_task_ended(pool: &PgPool) -> anyhow::Result<Vec<Stopped>> {
     Ok(sqlx::query_as(
         "UPDATE warm_sandbox w SET state = 'stopping', stop_reason = 'task_ended', owner_instance = NULL, lease_until = NULL \
-         WHERE w.task_id IS NOT NULL AND w.state <> 'stopping' AND NOT (w.state = 'starting' AND w.lease_until > now()) \
+         WHERE w.task_id IS NOT NULL AND w.state <> 'stopping' AND NOT (w.state = 'starting' AND COALESCE(w.lease_until > now(), false)) \
            AND NOT EXISTS (SELECT 1 FROM task t WHERE t.id = w.task_id AND t.status = 'running') \
          RETURNING w.id, w.sandbox, w.stop_reason AS reason",
     )

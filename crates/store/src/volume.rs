@@ -964,6 +964,9 @@ pub async fn orphan_holds(pool: &PgPool) -> anyhow::Result<Vec<VolumeRow>> {
         .collect())
 }
 
+/// The caller must first confirm that no pod still mounts the volume (`pods_with_volume == 0` on two checks at least 1 s apart): a
+/// missing warm row only says the row was deleted, not that its pod is gone. Warm ids are generated once per start attempt and never
+/// reused, so an absent row means "deleted without the release" (the holder cannot reappear).
 /// Clears the hold of `volume_id` when its holder names no warm row: a `busy` row becomes `ready` (`last_used_at` advances), an
 /// `erasing` one stays `erasing`. Conditional on the holder still being the one that was read. False = nothing to clear.
 pub async fn clear_orphan_hold(pool: &PgPool, volume_id: Uuid) -> anyhow::Result<bool> {

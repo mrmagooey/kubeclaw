@@ -1300,3 +1300,22 @@ async fn the_hold_backstop_clears_a_hold_whose_warm_row_is_missing() {
     assert_eq!(volume(&w, live.id).await.holder_warm_id, Some(live_row.id));
     assert!(vol::orphan_holds(&w.pool).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn stop_task_ended_stops_a_starting_row_with_a_null_lease() {
+    let w = world().await;
+    let (t, u) = (running_task(&w).await, running_task(&w).await);
+    let null_lease = start_in(&w, "a", Some(t), CAPS).await.unwrap();
+    let live_lease = start_in(&w, "b", Some(u), CAPS).await.unwrap();
+    sqlx::query("UPDATE warm_sandbox SET lease_until = NULL WHERE id = $1")
+        .bind(null_lease.id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    end_task(&w, t, "completed").await;
+    end_task(&w, u, "completed").await;
+    let stopped = warm::stop_task_ended(&w.pool).await.unwrap();
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(stopped[0].id, null_lease.id);
+    assert_eq!(warm_row(&w, live_lease.id).await.state, "starting");
+}
