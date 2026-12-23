@@ -2875,6 +2875,16 @@ You have an agent engine with its own run lifecycle (a planner that spawns worke
 12. **Read the result from a `GET`, not from the start answer.** A replayed start answers the current view (with its result when the run has ended), but a worker that restarts after its run finished should not depend on it: when the start answer is already `terminal`, read the run once more with a plain `GET` before completing the parent, and complete only with the text you read.
 13. **Percent-encode the task's external id** when you build the `/v1/tasks/<external_id>/complete` URL (the example uses `Url::path_segments_mut`).
 
+### Execution for your engine's tools
+
+A ported engine's tools are not run by the run itself; each kind has its own place in KubeClaw.
+
+- **Domain tools** (graph, facts, findings, reports and the like) are your capability's own MCP tools. A run calls them as `<cap>__<tool>`, limited by the `uses.agents` `tools` ceiling and the profile's `tools` ([5q](#5q-starting-subagent-runs-post-v1agent-runs)).
+- **Bash, scripts and files** run through `kubeclaw/sandbox_exec`. Warm sandboxes keep files in `/work` between calls of one conversation, and managed volumes keep files for good (tool author guide, section 14 "Sandboxes", "Warm sandboxes" and "Managed volumes"). A capability-started run is offered the tool only when all three hold: the operator's `uses.agents` entry for the profile has `approvals: true`, the profile's `tools` names `kubeclaw/sandbox_exec` exactly (`"*"` never selects it, and a ceiling must name it too), and the user holds `invoke sandbox:<name>`. The operator therefore configures: the sandbox resource (`kubeclaw-admin sandbox put`), `KUBECLAW_SANDBOX_EXEC=true`, the profile, the opt-in and the grant. `approval: always` sandboxes park the run until the user decides (section "Approvals inside background runs" of 5q); `approval: never` ones run at once.
+- **HTTP fetch and browser.** KubeClaw has no built-in fetch or browser tool. Use a registry tool, or a sandbox image, that has an egress catalog entry (tool author guide, section 11, and [the network](#the-network)).
+- **Scope today** is an `on_tool_call` guard ([5n-3](#5n-3-argument-guard-kubeclawon_tool_call)) on the inner calls, plus the egress catalog and profile, plus a NetworkPolicy; there is no per-run policy object.
+- **Limits that matter to an engine.** The run stops after the profile's `max_iterations` (1 to 25, default 10; status `max_iterations`) and at its deadline (`deadline_seconds`, default the profile's `default_deadline_secs`, 3600). A tool call is bounded by its manifest or sandbox `timeout_seconds`. A foreground tool Job's log is read up to `KUBECLAW_TOOL_OUTPUT_MAX_BYTES` (default 8 MiB; the background path keeps a fixed 8 MiB), and a longer log becomes the result `tool output too large`. Files a capability-started run produces are not returned ([Files](#files) in 5q): write what you need to the result text, or fetch it yourself in a later tool call.
+
 ### Worked example
 
 The compiled example is `crates/capability-sdk/examples/background_runs.rs` (run it with `cargo run -p kubeclaw-capability-sdk --example background_runs --features gateway`, with `KUBECLAW_GATEWAY_URL`, `KUBECLAW_SERVICE_TOKEN` and `KUBECLAW_TASK_ID`). The core of it, quoted from the file:
