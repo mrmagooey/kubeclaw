@@ -4039,3 +4039,49 @@ async fn too_many_runs_carries_retry_after_five() {
         Some("5")
     );
 }
+
+// ------------------------------------------------------------------------------------------------ chain depth
+
+async fn set_parent_depth(w: &W, depth: i32) {
+    sqlx::query("UPDATE task SET chain_depth = $2 WHERE id = $1")
+        .bind(w.parent.id.0)
+        .bind(depth)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_child_inherits_the_chain_depth_of_its_parent_at_the_limit() {
+    // The default limit is 3: a parent created by a turn of depth 3 may still start a run, and the run and its task carry that depth.
+    let w = world(vec![]).await;
+    set_parent_depth(&w, 3).await;
+    let run = started(start(&w, request(&w, "scan")).await);
+    let (task_depth, run_depth): (i32, i32) = sqlx::query_as(
+        "SELECT t.chain_depth, r.chain_depth FROM task t JOIN agent_run r ON r.task_id = t.id WHERE t.id = $1",
+    )
+    .bind(run.run.row.id)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!((task_depth, run_depth), (3, 3));
+}
+
+#[tokio::test]
+async fn a_parent_past_the_chain_limit_starts_nothing_and_spends_nothing() {
+    let w = world(vec![]).await;
+    bucket(&w, "agent_run", 5).await;
+    bucket(&w, "task_create", 5).await;
+    set_parent_depth(&w, 4).await;
+    let before = spend_snapshot(&w).await;
+    let outcome = start(&w, request(&w, "scan")).await;
+    let BackgroundRunOutcome::NotAvailable { text, .. } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(text, "subagent chain limit reached");
+    assert_eq!(spend_snapshot(&w).await, before);
+    assert_eq!(
+        (agent_tasks(&w.pool).await, parent_nested_calls(&w).await),
+        (0, 0)
+    );
+}

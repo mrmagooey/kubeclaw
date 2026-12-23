@@ -173,9 +173,10 @@ impl TurnAgentLauncher {
             }
         }
         // Read-only, before any authorization, quota token or listing: a refusal the parent alone decides spends nothing.
-        if let Err(outcome) = self.precheck(req, parent).await? {
-            return Ok(outcome);
-        }
+        let depth = match self.precheck(req, parent).await? {
+            Ok(depth) => depth,
+            Err(outcome) => return Ok(outcome),
+        };
         let ctx = parent_context(req, parent);
         let adm = match admit(deps, &ctx, req, run_id).await? {
             Ok(adm) => adm,
@@ -184,11 +185,16 @@ impl TurnAgentLauncher {
         if let Some(outcome) = consume_task_quota(deps, req, parent).await? {
             return Ok(outcome);
         }
-        let child = match self.create_child(req, parent, &ctx, &adm, run_id).await? {
+        let child = match self
+            .create_child(req, parent, &ctx, &adm, run_id, depth)
+            .await?
+        {
             Ok(row) => row,
             Err(outcome) => return Ok(outcome),
         };
-        let run = self.insert_pending(req, parent, &ctx, &adm, &child).await?;
+        let run = self
+            .insert_pending(req, parent, &ctx, &adm, &child, depth)
+            .await?;
         Ok(BackgroundRunOutcome::Started(Box::new(run)))
     }
 
@@ -211,7 +217,19 @@ impl TurnAgentLauncher {
             &link,
         )
         .await?;
-        Ok(checked.map_err(refused_create))
+        let depth = match checked {
+            Ok(depth) => depth,
+            Err(refused) => return Ok(Err(refused_create(refused))),
+        };
+        // D1 (subagent hardening): the child carries the depth of the turn that created the parent, and a parent past the limit starts
+        // nothing, as `start_agent` refuses a turn past it, so a follow-up chain cannot reach a run through a capability's task.
+        if depth > limits.max_chain_depth {
+            return Ok(Err(BackgroundRunOutcome::NotAvailable {
+                text: super::CHAIN_LIMIT_REACHED.to_string(),
+                audited: false,
+            }));
+        }
+        Ok(Ok(depth))
     }
 
     /// For a start that sent a key: `Some` ends the start (the replayed run, or the burned key), `None` means the id is free.
@@ -270,6 +288,7 @@ impl TurnAgentLauncher {
         ctx: &TurnContext,
         adm: &super::AgentAdmission,
         run_id: Uuid,
+        chain_depth: u32,
     ) -> anyhow::Result<Result<TaskRow, BackgroundRunOutcome>> {
         let deps = &*self.deps;
         let limits = deps.turn_control.agent_run_limits();
@@ -281,7 +300,7 @@ impl TurnAgentLauncher {
         let created = task::create_task_supervised(
             &deps.pool,
             &NewTask {
-                chain_depth: 0,
+                chain_depth,
                 source: "agent",
                 id: Some(run_id),
                 global_cap: Some(i64::from(limits.max_background)),
@@ -345,6 +364,7 @@ impl TurnAgentLauncher {
         ctx: &TurnContext,
         adm: &super::AgentAdmission,
         child: &TaskRow,
+        chain_depth: u32,
     ) -> anyhow::Result<ChildRun> {
         let deps = &*self.deps;
         let mut cleanup = StartGuard {
@@ -352,7 +372,7 @@ impl TurnAgentLauncher {
             task: child.id,
             armed: true,
         };
-        let new_run = pending_run(req, parent, ctx, adm, child);
+        let new_run = pending_run(req, parent, ctx, adm, child, chain_depth);
         let inserted = agent_run::insert(
             &deps.pool,
             &new_run,
@@ -545,9 +565,10 @@ fn pending_run(
     ctx: &TurnContext,
     adm: &super::AgentAdmission,
     child: &TaskRow,
+    chain_depth: u32,
 ) -> NewRun {
     NewRun {
-        chain_depth: 0,
+        chain_depth,
         started_by: StartedBy::Capability,
         started_via: Some(req.via.clone()),
         approval_reachable: req.approvals,
