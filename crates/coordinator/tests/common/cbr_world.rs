@@ -107,6 +107,8 @@ pub struct Opts {
     pub poll: Option<Duration>,
     /// Model requests number `n` and later wait until [`Gate::release`] (`0`: none waits). The request is recorded first.
     pub hold_from: usize,
+    /// Switches `kubeclaw/sandbox_exec` on in the deployment (`TurnControl::with_sandbox_exec`).
+    pub sandbox_exec: bool,
 }
 
 /// Holds model requests from number `hold_from` on; counts every request.
@@ -213,9 +215,13 @@ pub async fn world_opts(opts: Opts) -> W {
     let mut deps = rich_deps(pool.clone(), held, cap.clone(), sink.clone());
     let jobs = plain_jobs();
     deps.jobs = jobs.clone();
-    if let Some(limits) = opts.limits {
-        deps.turn_control =
-            Arc::new(TurnControl::new(Duration::from_secs(60)).with_agent_run_limits(limits));
+    if opts.limits.is_some() || opts.sandbox_exec {
+        let mut control =
+            TurnControl::new(Duration::from_secs(60)).with_sandbox_exec(opts.sandbox_exec);
+        if let Some(limits) = opts.limits {
+            control = control.with_agent_run_limits(limits);
+        }
+        deps.turn_control = Arc::new(control);
     }
     if let Some(poll) = opts.poll {
         deps.background = Arc::new(BackgroundJobs::new(BackgroundConfig {
