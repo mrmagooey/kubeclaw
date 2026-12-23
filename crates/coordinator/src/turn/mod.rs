@@ -49,6 +49,7 @@ pub mod speak;
 pub mod volume;
 pub mod volume_metrics;
 pub(crate) mod warm;
+mod warm_task;
 mod schedule;
 pub mod system_prompt;
 pub mod tools;
@@ -2315,8 +2316,10 @@ async fn admit_sandbox(
     // per-call copy (and returned for dispatch, which fails closed unless it claims that very row).
     let mut narrowed = snapshot.only(&entry.name);
     let mut pre = None;
-    if entry.approval == sandbox::Approval::FirstUse && entry.warm.is_some() && !entry.task_scoped() {
-        match kubeclaw_store::warm_sandbox::peek(&deps.pool, &entry.name, ctx.principal.0, ctx.conversation.0, None).await {
+    // A task pod is looked up under the scope task's key, so only a pod of this run's own task can pre-approve its calls.
+    if entry.approval == sandbox::Approval::FirstUse && entry.warm.is_some() && sandbox::task_refusal_for(entry, ctx).is_none() {
+        let scope_task = entry.task_scoped().then(|| ctx.scope_task()).flatten();
+        match kubeclaw_store::warm_sandbox::peek(&deps.pool, &entry.name, ctx.principal.0, ctx.conversation.0, scope_task).await {
             Ok(Some(row)) if row.fingerprint == entry.fingerprint() && row.approved_commands.iter().any(|c| c == &prepared.argv[0]) => {
                 pre = Some(row.id);
                 if let Some(e) = narrowed.entries.get_mut(&entry.name) {
@@ -2483,7 +2486,7 @@ async fn dispatch_sandbox(
     let Some(entry) = sandbox::named(&arguments).and_then(|n| snapshot.entries.get(n)) else {
         return refused("unknown", "refused", failure::FailureCode::InvalidCall, sandbox::NO_SUCH_SANDBOX);
     };
-    if let Some(text) = entry.task_scoped().then(|| sandbox::task_refusal(ctx)).flatten() {
+    if let Some(text) = sandbox::task_refusal_for(entry, ctx) {
         return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, text);
     }
     match kubeclaw_store::sandbox::get(&deps.pool, &entry.name).await {
@@ -2504,9 +2507,8 @@ async fn dispatch_sandbox(
     };
     // W5-W11: a warm sandbox (only while warm sandboxes are switched on: `with_warm_switch`) runs in its conversation's pod.
     if entry.warm.is_some() {
-        // A task-scoped warm sandbox is not dispatched yet (its pod would be claimed without the task), and a conversation-scoped one
-        // mounts no volumes (the admin route refuses the pair; a hand-edited row fails closed).
-        if entry.task_scoped() || !entry.volumes.is_empty() {
+        // A warm sandbox mounts no volumes yet (the admin route refuses a conversation-scoped pair; a hand-edited row fails closed).
+        if !entry.volumes.is_empty() {
             return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, crate::task::background_text::TOOL_COULD_NOT_BE_RUN);
         }
         return warm::dispatch(deps, ctx, entry, &prepared, pre).await;

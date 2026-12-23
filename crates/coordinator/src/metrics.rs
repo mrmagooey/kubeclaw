@@ -76,6 +76,8 @@ mod tests {
             ("kubeclaw_sandbox_exec_total", "counter"),
             ("kubeclaw_sandbox_warm_starts_total", "counter"),
             ("kubeclaw_sandbox_warm_stops_total", "counter"),
+            ("kubeclaw_sandbox_warm_waits_total", "counter"),
+            ("kubeclaw_sandbox_warm_wait_seconds_total", "counter"),
             ("kubeclaw_sandbox_warm_active", "gauge"),
             ("kubeclaw_volume_created_total", "counter"),
             ("kubeclaw_volume_deleted_total", "counter"),

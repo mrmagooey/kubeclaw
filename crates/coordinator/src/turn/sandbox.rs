@@ -629,8 +629,11 @@ fn human_seconds(s: u64) -> String {
 /// W10: what a sandbox says about its state, per sandbox.
 fn state_sentence(e: &SandboxEntry) -> String {
     let mut out = match e.warm {
+        // A task volume at /work says it itself (volume.rs); the pod's own files are then not the ones that persist.
+        Some(w) if w.scope == WarmScope::Task && e.volumes.iter().any(|v| v.path == "/work") => String::new(),
         Some(w) => format!(
-            "Files in /work persist between calls in this conversation (up to {} idle, {} total); processes do not.",
+            "Files in /work persist between calls in this {} (up to {} idle, {} total); processes do not.",
+            if w.scope == WarmScope::Task { "task" } else { "conversation" },
             human_seconds(w.idle_seconds),
             human_seconds(w.max_seconds)
         ),
@@ -660,6 +663,11 @@ fn description(entries: &BTreeMap<String, SandboxEntry>, scopes: &BTreeMap<Strin
         out.push_str(&format!("- {} (network: {}): {} -- {} {}\n", e.name, e.network.as_str(), e.description, commands, tail.trim()));
     }
     out
+}
+
+/// [`task_refusal`] for `entry`: a sandbox that is not task-scoped is never refused by it.
+pub fn task_refusal_for(entry: &SandboxEntry, ctx: &TurnContext) -> Option<&'static str> {
+    entry.task_scoped().then(|| task_refusal(ctx)).flatten()
 }
 
 /// The call-time rule for a task-scoped sandbox (TW4): a background run with a scope task and a conversation. `None` = allowed.
@@ -811,6 +819,8 @@ pub fn exec_total(sandbox: &str, outcome: &str) -> u64 {
 
 static WARM_STARTS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static WARM_STOPS: Mutex<BTreeMap<(String, &'static str), u64>> = Mutex::new(BTreeMap::new());
+/// Per `scope` label (`conversation` or `task`): the busy-pod waits and the seconds they took.
+static WARM_WAITS: Mutex<BTreeMap<&'static str, (u64, f64)>> = Mutex::new(BTreeMap::new());
 static WARM_ACTIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The `reason` label values of `kubeclaw_sandbox_warm_stops_total` (W12); anything else counts as `other`.
@@ -825,6 +835,24 @@ pub fn record_warm_start(sandbox: &str) {
 pub fn record_warm_stop(sandbox: &str, reason: &str) {
     let reason = STOP_REASONS.iter().find(|r| **r == reason).copied().unwrap_or("other");
     *WARM_STOPS.lock().unwrap_or_else(|p| p.into_inner()).entry((sandbox.to_string(), reason)).or_insert(0) += 1;
+}
+
+/// `kubeclaw_sandbox_warm_waits_total{scope}` and `kubeclaw_sandbox_warm_wait_seconds_total{scope}`: a call waited `waited` for a busy pod
+/// (`scope` is `task`; anything else counts as `conversation`).
+pub fn record_warm_wait(scope: &str, waited: std::time::Duration) {
+    let scope = if scope == "task" { "task" } else { "conversation" };
+    let mut waits = WARM_WAITS.lock().unwrap_or_else(|p| p.into_inner());
+    let entry = waits.entry(scope).or_insert((0, 0.0));
+    entry.0 += 1;
+    entry.1 += waited.as_secs_f64();
+}
+
+pub fn warm_waits(scope: &str) -> u64 {
+    WARM_WAITS.lock().unwrap_or_else(|p| p.into_inner()).get(scope).map_or(0, |w| w.0)
+}
+
+pub fn warm_wait_seconds(scope: &str) -> f64 {
+    WARM_WAITS.lock().unwrap_or_else(|p| p.into_inner()).get(scope).map_or(0.0, |w| w.1)
 }
 
 /// `kubeclaw_sandbox_warm_active`: the live (non-stopping) rows the last sweep saw.
@@ -869,6 +897,16 @@ pub fn render() -> String {
         let sandbox = super::agent::run_metrics::escape_label_value(sandbox);
         out.push_str(&format!("kubeclaw_sandbox_warm_stops_total{{sandbox=\"{sandbox}\",reason=\"{reason}\"}} {n}\n"));
     }
+    let waits = WARM_WAITS.lock().unwrap_or_else(|p| p.into_inner());
+    out.push_str("# HELP kubeclaw_sandbox_warm_waits_total Calls that waited for a busy warm sandbox, by scope.\n# TYPE kubeclaw_sandbox_warm_waits_total counter\n");
+    for (scope, (n, _)) in waits.iter() {
+        out.push_str(&format!("kubeclaw_sandbox_warm_waits_total{{scope=\"{scope}\"}} {n}\n"));
+    }
+    out.push_str("# HELP kubeclaw_sandbox_warm_wait_seconds_total Seconds calls spent waiting for a busy warm sandbox, by scope.\n# TYPE kubeclaw_sandbox_warm_wait_seconds_total counter\n");
+    for (scope, (_, seconds)) in waits.iter() {
+        out.push_str(&format!("kubeclaw_sandbox_warm_wait_seconds_total{{scope=\"{scope}\"}} {seconds}\n"));
+    }
+    drop(waits);
     out.push_str("# HELP kubeclaw_sandbox_warm_active Live warm sandbox rows at the last sweep of this process.\n# TYPE kubeclaw_sandbox_warm_active gauge\n");
     out.push_str(&format!("kubeclaw_sandbox_warm_active {}\n", warm_active()));
     out
