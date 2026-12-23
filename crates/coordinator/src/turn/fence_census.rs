@@ -44,8 +44,10 @@ const UNFENCED_OK: &[(&str, &str)] = &[
     // W47: an agent run started through the API has no owning turn.
     ("turn/agent/api.rs", "create_task_for_turn"),
     ("turn/agent/api.rs", "insert"),
-    // W47: a capability background start has no owning turn, because its parent is a task reached through a Task token. The start is
-    // serialised by the child and parent task rows inside the start transaction, so it is a class X writer like the API start.
+    // W47: a capability background start has no owning turn, because its parent is a task reached through a Task token. The run
+    // insert happens after the start transaction (which creates the child task) has committed; it is protected by the `StartGuard`
+    // (a failed insert cancels the child task) and the pending sweep (a pending run of an ended task is finished), so it is a class X
+    // writer like the API start.
     ("turn/agent/capability_bg.rs", "insert"),
 ];
 
