@@ -1745,7 +1745,7 @@ An event is a JSON object: `id`, `turn_id` (the turn it belongs to), `at` (RFC 3
 | `task.settled` | `task_id`, `status` (`completed`, `failed`, `cancelled`, `timed_out`) |
 
 `turn.ended` tells `timed_out` from `failed`. A foreground run dropped with its parent ends `run.ended` with `cancelled`; a background run parked on an approval ends its own entry `completed` with a last
-`run.ended` of `waiting` (the resumed execution opens a new entry). Background-task settles from store-layer sweeps, a disabled principal or a removed capability are not reported (risk 391). A `task.settled` or `approval.resolved` (and the `tool.finished` of a call still open) that
+`run.ended` of `waiting` (the resumed execution opens a new entry). A capability run whose park was refused (it never waited) ends its entry `completed` with a `run.ended` of `completed`, and the resume opens a new entry. Background-task settles from store-layer sweeps, a disabled principal or a removed capability are not reported (risk 391). A `task.settled` or `approval.resolved` (and the `tool.finished` of a call still open) that
 arrives after its turn ended is shown while the turn is retained: it is added to the ended turn and streamed, and `turn.ended` does not change.
 
 **Bounds.** A turn keeps its last 512 events; the process keeps 256 turns and about 32 MiB of event text. Ended turns are kept for `KUBECLAW_ACTIVITY_RETENTION_SECS` (default 900), then removed. Over the
