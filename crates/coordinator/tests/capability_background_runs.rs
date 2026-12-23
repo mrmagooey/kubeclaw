@@ -754,7 +754,7 @@ async fn parent_gone_between_read_and_create() {
 }
 
 #[tokio::test]
-async fn insert_failure_cancels_the_task() {
+async fn insert_failure_leaves_no_task() {
     let w = world(vec![]).await;
     let mut req = request(&w, "scan");
     req.idempotency_key = Some("k".into());
@@ -800,16 +800,17 @@ async fn insert_failure_cancels_the_task() {
         matches!(outcome, BackgroundRunOutcome::Internal),
         "{outcome:?}"
     );
-    let (status, by): (String, Option<String>) =
-        sqlx::query_as("SELECT status, cancelled_by FROM task WHERE id = $1")
-            .bind(run_id)
-            .fetch_one(&w.pool)
-            .await
-            .unwrap();
+    // One transaction: the failed run insert took the task row with it, the parent's nested-call unit is not spent and the key is free.
     assert_eq!(
-        (status.as_str(), by.as_deref()),
-        ("cancelled", Some("system:agent_start_failed"))
+        count(
+            &w.pool,
+            &format!("SELECT count(*) FROM task WHERE id = '{run_id}'")
+        )
+        .await,
+        0,
+        "no task row survives a failed run insert"
     );
+    assert_eq!(parent_nested_calls(&w).await, 0);
 }
 
 #[tokio::test]
@@ -2373,8 +2374,8 @@ async fn wait_blocked(pool: &PgPool) {
 #[tokio::test]
 async fn start_racing_parent_end_leaves_no_running_orphan() {
     let w = world(vec![]).await;
-    // The insert of the `agent_run` row waits for an advisory lock the test holds: the parent ends between the store transaction (the
-    // child task exists, running) and the run insert.
+    // The insert of the `agent_run` row waits for an advisory lock the test holds. The run insert is inside the start transaction, which
+    // holds the parent row, so the parent's end waits for the start to commit; the cascade then cancels the child it just created.
     sqlx::query("CREATE FUNCTION hold_run_insert() RETURNS trigger AS $$ BEGIN PERFORM pg_advisory_xact_lock(7402011); RETURN NEW; END $$ LANGUAGE plpgsql")
         .execute(&w.pool)
         .await
@@ -2395,15 +2396,17 @@ async fn start_racing_parent_end_leaves_no_running_orphan() {
     let racing = tokio::spawn(async move { launcher.start_background(req).await });
     wait_blocked(&w.pool).await;
     assert_eq!(
-        agent_tasks(&w.pool).await,
-        1,
-        "the child task is committed, its run row is not"
+        (agent_tasks(&w.pool).await, run_rows(&w.pool).await),
+        (0, 0),
+        "neither row is visible before the start commits"
     );
-    assert_eq!(run_rows(&w.pool).await, 0);
-
-    task::admin_cancel_task(&w.pool, w.parent.id, w.alice)
-        .await
-        .unwrap();
+    let (pool, parent, alice) = (w.pool.clone(), w.parent.id, w.alice);
+    let ending = tokio::spawn(async move { task::admin_cancel_task(&pool, parent, alice).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !ending.is_finished(),
+        "the parent's end waits for the start"
+    );
     sqlx::query("SELECT pg_advisory_unlock($1)")
         .bind(HOLD_KEY)
         .execute(&mut *held)
@@ -2412,6 +2415,11 @@ async fn start_racing_parent_end_leaves_no_running_orphan() {
     let outcome = tokio::time::timeout(WAIT, racing)
         .await
         .expect("the start returns")
+        .unwrap();
+    tokio::time::timeout(WAIT, ending)
+        .await
+        .expect("the parent's end returns")
+        .unwrap()
         .unwrap();
     let id = started(outcome).run.row.id;
 
@@ -2426,7 +2434,7 @@ async fn start_racing_parent_end_leaves_no_running_orphan() {
     assert_eq!(
         run_status(&w.pool, id).await,
         "pending",
-        "the run row landed after the parent's end"
+        "the run row committed with the task, before the parent's end"
     );
     start_runs(&w).await;
     assert_eq!(run_status(&w.pool, id).await, "cancelled");

@@ -499,6 +499,34 @@ pub async fn create_task_supervised(
     fence: Option<&crate::fence::Fence>,
     supervisor: Option<Uuid>,
 ) -> anyhow::Result<CreateOutcome> {
+    create_task_inner(pool, new, fence, supervisor, None).await
+}
+
+/// A parent-linked agent task started TOGETHER with its `pending` `agent_run` row (the capability background start): one transaction, so
+/// a crash or a failed run insert leaves neither row (no task without a run holding a slot to its deadline) and a refusal writes
+/// neither. No fence (class X: the start has no owning turn). The run row is inserted last, after every refusal point, and takes no
+/// lock another path orders against (its foreign keys share the user and conversation rows the start already holds shared).
+pub async fn create_task_with_run(
+    pool: &PgPool,
+    new: &NewTask<'_>,
+    run: &crate::agent_run::NewRun,
+    owner: Uuid,
+    lease: std::time::Duration,
+) -> anyhow::Result<CreateOutcome> {
+    anyhow::ensure!(
+        new.source == "agent" && new.parent.is_some() && new.id.is_some() && new.id == run.id && run.task_id == new.id,
+        "a task started with its run is a parent-linked agent task whose run has the task's id"
+    );
+    create_task_inner(pool, new, None, None, Some((run, owner, lease))).await
+}
+
+async fn create_task_inner(
+    pool: &PgPool,
+    new: &NewTask<'_>,
+    fence: Option<&crate::fence::Fence>,
+    supervisor: Option<Uuid>,
+    run: Option<(&crate::agent_run::NewRun, Uuid, std::time::Duration)>,
+) -> anyhow::Result<CreateOutcome> {
     anyhow::ensure!(
         matches!(new.source, "capability" | "job" | "agent"),
         "invalid task source"
@@ -617,6 +645,9 @@ pub async fn create_task_supervised(
     // A parent-linked start that created nothing (a replay or a taken id) must not keep the nested-call unit it spent: roll back.
     if new.parent.is_some() && !matches!(outcome, CreateOutcome::Created(_)) {
         return Ok(outcome);
+    }
+    if let (Some((run, owner, lease)), CreateOutcome::Created(_)) = (run, &outcome) {
+        crate::agent_run::insert_in_tx(&mut tx, run, owner, lease).await?;
     }
     tx.commit().await?;
     Ok(outcome)

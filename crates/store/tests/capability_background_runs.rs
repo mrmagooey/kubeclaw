@@ -1727,3 +1727,133 @@ async fn parent_end_and_principal_erase_do_not_deadlock() {
     assert_eq!(reload(&w, child.id).await.status, TaskStatus::Cancelled);
     assert_ne!(reload(&w, parent.id).await.status, TaskStatus::Running);
 }
+
+// ---- Task D: the child task and its run row start in ONE transaction -------------------------------------------------------------
+
+fn atomic_task<'a>(
+    w: &World,
+    id: Uuid,
+    ext: &'a str,
+    parent: &TaskRow,
+    max_children: i64,
+) -> NewTask<'a> {
+    NewTask {
+        chain_depth: 0,
+        source: "agent",
+        id: Some(id),
+        global_cap: Some(100),
+        capability: "general",
+        external_id: ext,
+        principal: w.principal,
+        channel_instance: "chan-1",
+        conversation_ref: "c1",
+        conversation_id: w.conv.0,
+        origin_turn_id: "turn-1",
+        description: "child",
+        deadline_seconds: 3600,
+        refuse: None,
+        origin_tool: None,
+        parent: Some(link(parent, max_children, 8)),
+    }
+}
+
+fn atomic_run(w: &World, id: Uuid, conversation: Uuid) -> NewRun {
+    NewRun {
+        id: Some(id),
+        profile: "general".into(),
+        mode: "background".into(),
+        principal: w.principal.0,
+        conversation_id: conversation,
+        channel_instance_id: "chan-1".into(),
+        conversation_ref: "c1".into(),
+        parent_turn_id: "turn-1".into(),
+        parent_tool_use_id: String::new(),
+        task_id: Some(id),
+        status: RunStatus::Pending,
+        profile_snapshot: json!({"name": "general"}),
+        effective_tools: json!([]),
+        model: None,
+        task_text: "do it".into(),
+        chain_depth: 0,
+        attachments: vec![],
+        started_by: StartedBy::Capability,
+        started_via: Some("capability:echo".into()),
+        approval_reachable: false,
+        run_depth: 0,
+        parent_run_id: None,
+        api_key: None,
+    }
+}
+
+#[tokio::test]
+async fn task_and_run_start_together() {
+    let w = world().await;
+    let parent = capability_task(&w, "parent-1").await;
+    let id = Uuid::new_v4();
+    let ext = task::agent_external_id(id);
+    let out = task::create_task_with_run(
+        &w.pool,
+        &atomic_task(&w, id, &ext, &parent, 4),
+        &atomic_run(&w, id, w.conv.0),
+        OWNER,
+        LEASE,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out, CreateOutcome::Created(_)), "{out:?}");
+    assert!(matches!(
+        agent_run::capability_run_state(&w.pool, id, w.principal.0, parent.id.0)
+            .await
+            .unwrap(),
+        ChildRunState::Existing(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_failed_run_insert_leaves_no_task_and_spends_nothing() {
+    let w = world().await;
+    let parent = capability_task(&w, "parent-1").await;
+    let id = Uuid::new_v4();
+    let ext = task::agent_external_id(id);
+    // The run names a conversation that does not exist: the foreign key refuses it, after the task row went in.
+    let res = task::create_task_with_run(
+        &w.pool,
+        &atomic_task(&w, id, &ext, &parent, 4),
+        &atomic_run(&w, id, Uuid::new_v4()),
+        OWNER,
+        LEASE,
+    )
+    .await;
+    assert!(res.is_err());
+    assert!(task::get_task(&w.pool, TaskId(id)).await.unwrap().is_none());
+    assert_eq!(reload(&w, parent.id).await.nested_calls, 0);
+    assert!(matches!(
+        agent_run::capability_run_state(&w.pool, id, w.principal.0, parent.id.0)
+            .await
+            .unwrap(),
+        ChildRunState::Free
+    ));
+}
+
+#[tokio::test]
+async fn a_refused_start_inserts_no_run() {
+    let w = world().await;
+    let parent = capability_task(&w, "parent-1").await;
+    let id = Uuid::new_v4();
+    let ext = task::agent_external_id(id);
+    let out = task::create_task_with_run(
+        &w.pool,
+        &atomic_task(&w, id, &ext, &parent, 0),
+        &atomic_run(&w, id, w.conv.0),
+        OWNER,
+        LEASE,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out, CreateOutcome::TooManyChildren), "{out:?}");
+    let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(runs, 0);
+}

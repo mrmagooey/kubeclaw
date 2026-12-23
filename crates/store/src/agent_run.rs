@@ -274,8 +274,20 @@ pub async fn insert(
         "a pending agent run needs a task_id: without one it can never be claimed"
     );
     debug_assert!(!owner.is_nil(), "an agent_run owner is a real instance id, never nil");
-    let id = r.id.unwrap_or_else(Uuid::new_v4);
     let mut tx = crate::fence::begin_guarded(pool, fence).await?;
+    let id = insert_in_tx(&mut tx, r, owner, lease).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// [`insert`]'s statement inside the caller's transaction (the capability background start inserts the run with its child task).
+pub(crate) async fn insert_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    r: &NewRun,
+    owner: Uuid,
+    lease: Duration,
+) -> anyhow::Result<Uuid> {
+    let id = r.id.unwrap_or_else(Uuid::new_v4);
     sqlx::query(
         "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
             parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
@@ -311,9 +323,8 @@ pub async fn insert(
     .bind(r.parent_run_id)
     .bind(r.api_key.as_ref().map(|k| k.0))
     .bind(r.api_key.as_ref().map(|k| &k.1))
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
     Ok(id)
 }
 

@@ -18,13 +18,15 @@
 //! 6. the atomic store start (`create_task_supervised` with a `ParentLink`): the parent's state, deadline, child count and nested-call
 //!    budget are enforced in the one transaction that inserts the child, and a refusal there writes NOTHING (a retry with the same key
 //!    is not burned);
-//! 7. the `pending` `agent_run` row under a [`StartGuard`], then the audit row and the wake.
+//!    The `pending` `agent_run` row is inserted in that same transaction (`create_task_with_run`), so a crash, a failed insert or a
+//!    dropped request leaves either both rows or neither: no child task without a run ever holds a slot to its deadline;
+//! 7. the audit row and the wake.
 //!
-//! The whole start runs in a spawned task, so a request that is dropped cannot stop it between the task row and the run row.
+//! The whole start runs in a spawned task, so a request that is dropped cannot stop it between the commit and the audit row.
 
 use super::api::{RACE_PAUSE, RACE_READS};
 use super::launcher::TurnAgentLauncher;
-use super::{admit_for_capability_task, profile_snapshot, CapabilityTaskAdmit, StartGuard};
+use super::{admit_for_capability_task, profile_snapshot, CapabilityTaskAdmit};
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::turn::{TurnContext, TurnDeps, TurnKind};
 use kubeclaw_store::agent_run::{
@@ -185,16 +187,15 @@ impl TurnAgentLauncher {
         if let Some(outcome) = consume_task_quota(deps, req, parent).await? {
             return Ok(outcome);
         }
+        let new_run = pending_run(req, parent, &ctx, &adm, depth);
         let child = match self
-            .create_child(req, parent, &ctx, &adm, run_id, depth)
+            .create_child(req, parent, &ctx, &adm, &new_run, depth)
             .await?
         {
             Ok(row) => row,
             Err(outcome) => return Ok(outcome),
         };
-        let run = self
-            .insert_pending(req, parent, &ctx, &adm, &child, depth)
-            .await?;
+        let run = self.finish_start(req, parent, &adm, &child, &new_run).await;
         Ok(BackgroundRunOutcome::Started(Box::new(run)))
     }
 
@@ -287,9 +288,10 @@ impl TurnAgentLauncher {
         parent: &TaskRow,
         ctx: &TurnContext,
         adm: &super::AgentAdmission,
-        run_id: Uuid,
+        new_run: &NewRun,
         chain_depth: u32,
     ) -> anyhow::Result<Result<TaskRow, BackgroundRunOutcome>> {
+        let run_id = adm.run_id;
         let deps = &*self.deps;
         let limits = deps.turn_control.agent_run_limits();
         let Some(deadline_seconds) = adm.deadline else {
@@ -297,7 +299,7 @@ impl TurnAgentLauncher {
         };
         let external_id = task::agent_external_id(run_id);
         let description = crate::task::agent::agent_description(&adm.profile.name, &adm.task);
-        let created = task::create_task_supervised(
+        let created = task::create_task_with_run(
             &deps.pool,
             &NewTask {
                 chain_depth,
@@ -317,8 +319,10 @@ impl TurnAgentLauncher {
                 origin_tool: None,
                 parent: Some(parent_link(req, parent, limits)?),
             },
-            None, // class X (W47): started through the gateway, no owning turn, so no fence
-            None,
+            // class X (W47): started through the gateway, no owning turn, so no fence; the run row goes in the same transaction
+            new_run,
+            deps.background.instance_id(),
+            deps.background.agent_lease(),
         )
         .await?;
         Ok(match created {
@@ -329,8 +333,8 @@ impl TurnAgentLauncher {
         })
     }
 
-    /// The loser of the task-insert race: the winner inserts its `agent_run` row a moment after the task. Three reads, 100 ms apart; a
-    /// found row is the replay, otherwise the client retries (409 `request_in_progress`).
+    /// The loser of the task-insert race: the winner's task and run rows commit together, so the run is normally there already; a few
+    /// reads (100 ms apart) cover the winner's read-back. A found row is the replay, otherwise the client retries (409 `request_in_progress`).
     async fn resolve_key_race(
         &self,
         req: &BackgroundRunRequest,
@@ -355,65 +359,34 @@ impl TurnAgentLauncher {
         Ok(BackgroundRunOutcome::RequestInProgress)
     }
 
-    /// The `pending` run row. Dropped armed (a failure, or this future dropped) the guard cancels the task, so a task with no run never
-    /// lingers to its deadline.
-    async fn insert_pending(
+    /// After the commit of the task and its run: the audit row, the wake and the run view.
+    async fn finish_start(
         &self,
         req: &BackgroundRunRequest,
         parent: &TaskRow,
-        ctx: &TurnContext,
         adm: &super::AgentAdmission,
         child: &TaskRow,
-        chain_depth: u32,
-    ) -> anyhow::Result<ChildRun> {
+        new_run: &NewRun,
+    ) -> ChildRun {
         let deps = &*self.deps;
-        let mut cleanup = StartGuard {
-            pool: deps.pool.clone(),
-            task: child.id,
-            armed: true,
-        };
-        let new_run = pending_run(req, parent, ctx, adm, child, chain_depth);
-        let inserted = agent_run::insert(
-            &deps.pool,
-            &new_run,
-            deps.background.instance_id(),
-            deps.background.agent_lease(),
-            None,
-        )
-        .await;
-        if let Err(error) = inserted {
-            tracing::error!(?error, run = %adm.run_id, "inserting the pending agent_run row of a capability run failed; the task is cancelled");
-            cleanup.armed = false;
-            if let Err(error) =
-                task::cancel_task_system(&deps.pool, child.id, "agent_start_failed").await
-            {
-                tracing::warn!(?error, task = %child.id.0, "could not cancel the task of a failed capability run start");
-            }
-            anyhow::bail!("inserting the agent_run row of a capability run failed");
-        }
-        cleanup.armed = false;
         crate::task::audit_task(&deps.pool, child, "allow", "task created").await;
         deps.background.wake_agents();
         // A failed read after the run exists must not turn into a 500: the view falls back to one built from the insert's inputs.
-        Ok(
-            match agent_run::child_run_owned(&deps.pool, adm.run_id, parent.id.0, req.principal.0)
-                .await
-            {
-                Ok(Some(run)) => run,
-                other => {
-                    tracing::warn!(?other, run = %adm.run_id, "reading back the run just started failed; answering from the insert's inputs");
-                    let run =
-                        ApiRun::fresh(&new_run, adm.run_id, child.created_at, child.deadline_at);
-                    ChildRun {
-                        run,
-                        parent_id: parent.id.0,
-                        parent_external_id: parent.external_id.clone(),
-                        result_pruned: false,
-                        pending_approval_id: None,
-                    }
+        match agent_run::child_run_owned(&deps.pool, adm.run_id, parent.id.0, req.principal.0).await
+        {
+            Ok(Some(run)) => run,
+            other => {
+                tracing::warn!(?other, run = %adm.run_id, "reading back the run just started failed; answering from the insert's inputs");
+                let run = ApiRun::fresh(new_run, adm.run_id, child.created_at, child.deadline_at);
+                ChildRun {
+                    run,
+                    parent_id: parent.id.0,
+                    parent_external_id: parent.external_id.clone(),
+                    result_pruned: false,
+                    pending_approval_id: None,
                 }
-            },
-        )
+            }
+        }
     }
 }
 
@@ -564,7 +537,6 @@ fn pending_run(
     parent: &TaskRow,
     ctx: &TurnContext,
     adm: &super::AgentAdmission,
-    child: &TaskRow,
     chain_depth: u32,
 ) -> NewRun {
     NewRun {
@@ -584,7 +556,7 @@ fn pending_run(
         conversation_ref: ctx.conversation_ref.clone(),
         parent_turn_id: parent.origin_turn_id.clone(),
         parent_tool_use_id: String::new(),
-        task_id: Some(child.id.0),
+        task_id: Some(adm.run_id),
         status: RunStatus::Pending,
         profile_snapshot: profile_snapshot(&adm.profile),
         effective_tools: Value::from(adm.effective.clone()),
