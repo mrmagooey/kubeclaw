@@ -1,13 +1,13 @@
 // e2e/tests/task_workspaces.rs
 //
-// Task-scoped workspaces (docs/specs/2026-12-23-v2-task-workspaces.md): the sibling background runs of one capability (engine) task (started one
-// after the other, never concurrently) share a warm
-// sandbox pod and a task volume at /work, nobody else sees them, and both are cleaned up when the task ends. The test process plays the engine
+// Task-scoped workspaces (docs/specs/2026-12-23-v2-task-workspaces.md): the sibling background runs of one capability (engine) task (started
+// one after the other, never concurrently) share a warm sandbox pod and a task volume at /work, nobody else sees them, and both are cleaned
+// up when the task ends. The test process plays the engine
 // worker of `capability-echo` exactly as e2e/tests/capability_background_runs.rs does (a model turn calls `echo__slow_task` to create the
 // PARENT capability task, then the worker starts background agent runs under it through the gateway with the `svc:echo` token). The runs are
 // scripted by fake-llm: a run whose task text is `CALL_TOOL:kubeclaw/sandbox_exec:{...}` makes one sandbox call and ends with its result.
 //
-// Fixture: sandbox `box-task` (`network: none`, `approval: never`, allowlist touch/ls/cat, `warm {idle_seconds: 150, max_seconds: 600, scope:
+// Fixture: sandbox `box-task` (`network: none`, `approval: never`, allowlist touch/ls/cat, `warm {idle_seconds: 300, max_seconds: 1800, scope:
 // task}`, volume class `e2e-task-work` at /work), the task class `e2e-task-work` (64 MiB, `retain_seconds: 0`), the agent profile `e2e_task_box`
 // (tools: exactly `kubeclaw/sandbox_exec`) and the echo capability's `uses.agents` entry for it (ceiling naming the tool, `approvals: true`:
 // a run is offered the sandbox tool only with the exact profile item, the opt-in and the user's sandbox grant). The sandbox is seeded straight
@@ -48,10 +48,10 @@ const KEPT_NOTE: &str =
     "(a new sandbox was started; earlier processes are gone; files in /work are kept)";
 /// A run that makes one sandbox call: the pod and PVC start inside the call, which can take a while on a cold node.
 const RUN_BUDGET: Duration = Duration::from_secs(240);
-/// 150 s idle + two 30 s warm sweep ticks, plus slack for the pod delete on a loaded node.
-const IDLE_REAP_BUDGET: Duration = Duration::from_secs(330);
-/// How often a test that waits longer than the idle window (150 s) touches its other task's pod so it is not idle-reaped.
-const KEEPALIVE_EVERY: Duration = Duration::from_secs(20);
+/// 300 s idle + two 30 s warm sweep ticks, plus slack for the pod delete on a loaded node.
+const IDLE_REAP_BUDGET: Duration = Duration::from_secs(480);
+/// How often a test that waits longer than the idle window (300 s) touches its other task's pod so it is not idle-reaped.
+const KEEPALIVE_EVERY: Duration = Duration::from_secs(60);
 /// Task end: warm sweep (30 s) stops the pod, the volume sweep (60 s) erases the volume; two sweep intervals of each plus slack.
 const TASK_END_BUDGET: Duration = Duration::from_secs(360);
 
@@ -208,7 +208,7 @@ impl World {
         )?;
         let limits = json!({"timeout_seconds": 30, "cpu": "1", "memory": "512Mi", "output_max_bytes": 262144, "work_mib": 256});
         let commands = json!({"mode": "allowlist", "allow": ["/bin/touch", "/bin/ls", "/bin/cat"]});
-        let warm = json!({"idle_seconds": 150, "max_seconds": 600, "scope": "task"});
+        let warm = json!({"idle_seconds": 300, "max_seconds": 1800, "scope": "task"});
         let volumes = json!([{"class": CLASS, "path": "/work"}]);
         let tag = psql_scalar(&format!(
             "INSERT INTO sandbox_manifest (name, image, description, commands, network, credentials, limits, approval, warm, volumes) \
@@ -411,7 +411,7 @@ impl Engine {
         );
         let result = view.result.clone().unwrap_or_default();
         ensure!(
-            !result.contains("exit ") && !result.contains("the sandbox is busy") && !result.contains("the task has ended") && !result.contains("volume in use by sandbox") && !result.contains("not offered") && !result.contains("unknown tool") && !result.contains("available only in background runs"),
+            !result.contains("exit ") && !result.contains("the sandbox is busy") && !result.contains("is busy") && !result.contains("could not") && !result.contains("the task has ended") && !result.contains("volume in use by sandbox") && !result.contains("not offered") && !result.contains("unknown tool") && !result.contains("available only in background runs"),
             "the sandbox call of run {key} ({argv:?}) failed (is the tool offered to the run?): {result:?}"
         );
         Ok(result)
@@ -634,6 +634,8 @@ fn sibling_runs_share_a_pod_and_a_volume_and_a_second_task_does_not() -> Result<
         volumes_b[0].2 == rows_b[0].0,
         "task B's pod should hold its own volume: {volumes_b:?} {rows_b:?}"
     );
+    // A cold start of B can take minutes: touch A's pod so it is not idle-reaped before the two are counted.
+    ea.sandbox_run(&rt, &format!("{}:ls1", a.ext), &["ls", "/work"])?;
     ensure!(
         live_pods("kubeclaw.io/warm=true")?.len() == 2,
         "two tasks, two pods: {:?}",
@@ -673,7 +675,7 @@ fn an_idle_reap_keeps_the_pvc_and_the_next_call_gets_the_volume_aware_note() -> 
     let (row_id, pod) = rows[0].clone();
     let pvc = volumes[0].1.clone();
 
-    // Idle past 60 s plus a warm sweep tick: the pod is gone, the hold is released, the PVC (and the file on it) stays.
+    // Idle past 300 s plus a warm sweep tick: the pod is gone, the hold is released, the PVC (and the file on it) stays.
     wait_until(
         "the idle task pod to be reaped",
         IDLE_REAP_BUDGET,
