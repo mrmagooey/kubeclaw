@@ -1321,6 +1321,22 @@ async fn idempotent_replay_200_same_run() {
 }
 
 #[tokio::test]
+async fn replay_of_a_completed_run_returns_its_result() {
+    let w = world(vec!["REPORT: all done"]).await;
+    let h = serve(&w, |s| s, true).await;
+    let (first, a) = h.start(&w, Some("done-key")).await;
+    assert_eq!(first, 202, "{a}");
+    run_pending(&w).await;
+    // The worker restarts after the run ended and replays its key: the answer is the full view, as a GET would give.
+    let (second, b) = h.start(&w, Some("done-key")).await;
+    assert_eq!(second, 200, "{b}");
+    assert_eq!(b["id"], a["id"]);
+    assert_eq!(b["terminal"], true, "{b}");
+    assert_eq!(b["result_source"], "task", "{b}");
+    assert!(b["result"].as_str().unwrap().contains("all done"), "{b}");
+}
+
+#[tokio::test]
 async fn burned_key_409() {
     let (w, h) = http_world().await;
     let (_, a) = h.start(&w, Some("k")).await;
