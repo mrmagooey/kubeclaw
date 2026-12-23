@@ -693,7 +693,7 @@ pub enum AdmitOrigin<'a> {
     /// A capability starting a BACKGROUND run under its own task (`POST /v1/agent-runs` with `background: true`, spec 5.1): like `Api` for the
     /// slotless parts (no turn slot, no end signal, no approvals, headroom read-only before the quota) but without the API's per-user cap,
     /// authorizing `tool:kubeclaw/run_agent` first and with `via` on every authorization. `ctx` is the parent task's context.
-    CapabilityTask { via: &'a str, run_id: Uuid, ceiling: Option<&'a [String]> },
+    CapabilityTask { via: &'a str, run_id: Uuid, ceiling: Option<&'a [String]>, approvals: bool },
 }
 
 impl<'a> AdmitOrigin<'a> {
@@ -867,13 +867,14 @@ pub(super) async fn admit_for_capability_task(
     via: &str,
     run_id: Uuid,
     ceiling: Option<&[String]>,
+    approvals: bool,
     arguments: &Value,
 ) -> anyhow::Result<CapabilityTaskAdmit> {
     match via.strip_prefix("capability:") {
         Some(name) if valid_capability_name(name) => {}
         _ => anyhow::bail!("admit_for_capability_task was handed a malformed via {via:?}; expected capability:<name>"),
     }
-    Ok(match admit_core(deps, ctx, None, AdmitOrigin::CapabilityTask { via, run_id, ceiling }, "", arguments).await? {
+    Ok(match admit_core(deps, ctx, None, AdmitOrigin::CapabilityTask { via, run_id, ceiling, approvals }, "", arguments).await? {
         Ok((admission, _, _)) => CapabilityTaskAdmit::Admitted(Box::new(admission)),
         Err(CoreRefusal::Refused(r)) => CapabilityTaskAdmit::Refused(refusal_text(&r)),
         Err(CoreRefusal::Denied(r)) => CapabilityTaskAdmit::Denied(refusal_text(&r)),
@@ -987,8 +988,8 @@ async fn admit_core(
         }
         AdmitOrigin::Capability { via, .. } => (AgentToolMode::Foreground, Some(via), Some(via), None),
         AdmitOrigin::Api { approvals, run_id, .. } => (AgentToolMode::Background, None, Some(API_VIA), Some(Detached { approvals, run_id, api_cap: true })),
-        AdmitOrigin::CapabilityTask { via, run_id, .. } => {
-            (AgentToolMode::Background, Some(via), Some(via), Some(Detached { approvals: false, run_id, api_cap: false }))
+        AdmitOrigin::CapabilityTask { via, run_id, approvals, .. } => {
+            (AgentToolMode::Background, Some(via), Some(via), Some(Detached { approvals, run_id, api_cap: false }))
         }
     };
     let direct_tool = if let AdmitOrigin::Api { tool_call, .. } = origin { tool_call } else { None };

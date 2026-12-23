@@ -201,7 +201,7 @@ fn agent_use_object_form_and_mixed_list() {
     let (uses, log) = decode(json.clone());
     assert!(!log.contains("malformed uses JSONB"), "{log}");
     assert_eq!(uses.agents[0], AgentUse::Name("general".into()));
-    let scoped = AgentUse::Scoped(ScopedAgentUse { profile: "research_agent".into(), tools: vec!["echo__*".into(), "http_get".into()] });
+    let scoped = AgentUse::Scoped(ScopedAgentUse { profile: "research_agent".into(), tools: Some(vec!["echo__*".into(), "http_get".into()]), approvals: false });
     assert_eq!(uses.agents[1], scoped);
     assert_eq!(uses.agents[0].profile(), "general");
     assert_eq!(uses.agents[0].ceiling(), None);
@@ -215,8 +215,6 @@ fn agent_use_object_denies_unknown_fields() {
     let (uses, log) = decode(serde_json::json!({"agents": [{"profile": "general", "tools": ["a"], "extra": 1}]}));
     assert!(log.contains("malformed uses JSONB"), "{log}");
     assert!(uses.agents.is_empty(), "fails closed");
-    let (uses, log) = decode(serde_json::json!({"agents": [{"profile": "general"}]}));
-    assert!(log.contains("malformed uses JSONB") && uses.agents.is_empty(), "{log}");
 }
 
 #[test]
@@ -232,4 +230,44 @@ fn agent_entry_lookup() {
     assert_eq!(uses.agent_entry("general"), Some(&AgentUse::from("general")));
     assert_eq!(uses.agent_entry("scoped").and_then(AgentUse::ceiling), Some(&["t".to_string()][..]));
     assert!(uses.agent_entry("other").is_none());
+}
+
+#[test]
+fn scoped_entry_round_trips_byte_identically() {
+    let raw = r#"{"llm":false,"agents":[{"profile":"general","tools":["echo__*"]}],"capabilities":[]}"#;
+    let (uses, log) = decode(serde_json::from_str(raw).unwrap());
+    assert!(!log.contains("malformed uses JSONB"), "{log}");
+    assert_eq!(serde_json::to_string(&uses).unwrap(), raw);
+}
+
+#[test]
+fn approvals_only_entry_round_trips_and_skips_absent_tools_and_false_approvals() {
+    let json = serde_json::json!({"llm": false, "agents": [{"profile": "a", "approvals": true}, {"profile": "b", "tools": ["t"], "approvals": true}], "capabilities": []});
+    let (uses, log) = decode(json.clone());
+    assert!(!log.contains("malformed uses JSONB"), "{log}");
+    assert_eq!(serde_json::to_value(&uses).unwrap(), json);
+    // `approvals: false` is read but never written back.
+    let (uses, _) = decode(serde_json::json!({"agents": [{"profile": "c", "tools": ["t"], "approvals": false}]}));
+    assert_eq!(serde_json::to_value(&uses).unwrap()["agents"], serde_json::json!([{"profile": "c", "tools": ["t"]}]));
+    // `tools: null` is `None`.
+    let (uses, log) = decode(serde_json::json!({"agents": [{"profile": "d", "tools": null, "approvals": true}]}));
+    assert!(!log.contains("malformed uses JSONB"), "{log}");
+    assert_eq!(uses.agents[0].ceiling(), None);
+}
+
+#[test]
+fn approvals_null_or_non_boolean_fails_closed_to_declaring_nothing() {
+    for bad in [serde_json::json!(null), serde_json::json!("yes"), serde_json::json!(1)] {
+        let (uses, log) = decode(serde_json::json!({"agents": [{"profile": "a", "tools": ["t"], "approvals": bad}]}));
+        assert!(log.contains("malformed uses JSONB"), "{bad}: {log}");
+        assert!(uses.agents.is_empty(), "fails closed: {bad}");
+    }
+}
+
+#[test]
+fn ceiling_and_approvals_accessors() {
+    let (uses, _) = decode(serde_json::json!({"agents": ["n", {"profile": "t", "tools": ["x"]}, {"profile": "a", "approvals": true}, {"profile": "ta", "tools": ["x"], "approvals": true}]}));
+    let got: Vec<(Option<Vec<String>>, bool)> = uses.agents.iter().map(|a| (a.ceiling().map(<[String]>::to_vec), a.approvals())).collect();
+    let x = || Some(vec!["x".to_string()]);
+    assert_eq!(got, vec![(None, false), (x(), false), (None, true), (x(), true)]);
 }

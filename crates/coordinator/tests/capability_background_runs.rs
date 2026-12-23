@@ -261,6 +261,7 @@ pub fn request(w: &W, task: &str) -> BackgroundRunRequest {
         deadline_seconds: None,
         idempotency_key: None,
         ceiling: None,
+        approvals: false,
         max_nested_calls: 100,
     }
 }
@@ -3541,6 +3542,143 @@ async fn children_hidden_from_model_tools_visible_to_admin() {
     assert_eq!(
         of_parent.iter().map(|t| t.id.0).collect::<Vec<_>>(),
         vec![id]
+    );
+}
+
+/// A gated tool `gated` the user may call, for the opt-in tests.
+async fn seed_gated(w: &W) {
+    common::insert_tool(&w.pool, "gated").await;
+    sqlx::query("UPDATE tool_manifest SET requires_approval = true WHERE name = 'gated'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    grant_both(&w.pool, &w.alice, "chan-1", "tool:gated").await;
+}
+
+async fn stored_reachable(pool: &PgPool, id: Uuid) -> bool {
+    sqlx::query_scalar("SELECT approval_reachable FROM agent_run WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn opted_in_start_stores_approval_reachable_true() {
+    let w = world_opts(Opts::default()).await;
+    seed_gated(&w).await;
+    let mut req = request(&w, "scan");
+    req.approvals = true;
+    let run = started(start(&w, req).await);
+    assert!(run.run.row.approval_reachable);
+    assert!(stored_reachable(&w.pool, run.run.row.id).await);
+    let tools = run.run.row.effective_tools.to_string();
+    assert!(
+        tools.contains("gated") && tools.contains("plain"),
+        "{tools}"
+    );
+    // The twin: opt-in off is unchanged.
+    let w = world_opts(Opts::default()).await;
+    seed_gated(&w).await;
+    let run = started(start(&w, request(&w, "scan")).await);
+    assert!(!stored_reachable(&w.pool, run.run.row.id).await);
+    assert!(!run.run.row.effective_tools.to_string().contains("gated"));
+}
+
+#[tokio::test]
+async fn opt_in_still_narrowed_by_the_ceiling_and_grants() {
+    let w = world_opts(Opts::default()).await;
+    seed_gated(&w).await;
+    let mut req = request(&w, "scan");
+    req.approvals = true;
+    req.ceiling = Some(vec!["plain".into()]);
+    let run = started(start(&w, req).await);
+    let tools = run.run.row.effective_tools.to_string();
+    assert!(
+        tools.contains("plain") && !tools.contains("gated"),
+        "the ceiling narrows: {tools}"
+    );
+    assert!(
+        stored_reachable(&w.pool, run.run.row.id).await,
+        "the flag is still stored"
+    );
+    // Without the user's grant the gated tool is absent although opted in.
+    let w = world_opts(Opts::default()).await;
+    common::insert_tool(&w.pool, "gated").await;
+    sqlx::query("UPDATE tool_manifest SET requires_approval = true WHERE name = 'gated'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let mut req = request(&w, "scan");
+    req.approvals = true;
+    let run = started(start(&w, req).await);
+    assert!(!run.run.row.effective_tools.to_string().contains("gated"));
+}
+
+#[tokio::test]
+async fn resume_keeps_the_stored_flag_after_the_manifest_drops_it() {
+    let w = world_opts(Opts {
+        events: vec![call_plain("t1"), reply("held")],
+        poll: Some(Duration::from_millis(25)),
+        hold_from: 2,
+        ..Opts::default()
+    })
+    .await;
+    let mut req = request(&w, "scan");
+    req.approvals = true;
+    let id = started(start(&w, req).await).run.row.id;
+    start_runs(&w).await;
+    w.gate.wait_entered(2).await;
+    set_uses(&w, json!({"tasks": true, "agents": ["general"]})).await;
+    let b = peer(
+        &w,
+        vec![reply("REPORT")],
+        FakeCapability::new(vec![], HashMap::new()),
+    );
+    kill(&w).await;
+    b.recover_and_finish().await;
+    assert_eq!(run_status(&w.pool, id).await, "completed");
+    assert!(
+        stored_reachable(&w.pool, id).await,
+        "the flag is read from the row, never recomputed"
+    );
+}
+
+#[tokio::test]
+async fn start_body_with_an_approvals_key_is_still_unknown_key_400() {
+    let (w, h) = http_world().await;
+    set_uses(
+        &w,
+        json!({"tasks": true, "agents": [{"profile": "general", "approvals": true}]}),
+    )
+    .await;
+    let mut body = bg_body();
+    body["approvals"] = json!(true);
+    let (status, v) = h.post(&h.token(&w), None, &body).await;
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(run_rows(&w.pool).await, 0);
+}
+
+#[tokio::test]
+async fn gateway_start_reads_the_live_manifest() {
+    let (w, h) = http_world().await;
+    set_uses(
+        &w,
+        json!({"tasks": true, "agents": [{"profile": "general", "approvals": true}]}),
+    )
+    .await;
+    let (status, v) = h.start(&w, None).await;
+    assert_eq!(status, 202, "{v}");
+    let on: Uuid = v["id"].as_str().unwrap().parse().unwrap();
+    assert!(stored_reachable(&w.pool, on).await);
+    set_uses(&w, json!({"tasks": true, "agents": ["general"]})).await;
+    let (status, v) = h.start(&w, None).await;
+    assert_eq!(status, 202, "{v}");
+    let off: Uuid = v["id"].as_str().unwrap().parse().unwrap();
+    assert!(!stored_reachable(&w.pool, off).await);
+    assert!(
+        stored_reachable(&w.pool, on).await,
+        "the earlier run keeps its flag"
     );
 }
 

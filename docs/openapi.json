@@ -3075,7 +3075,22 @@
                     },
                     {
                       "additionalProperties": false,
+                      "anyOf": [
+                        {
+                          "required": [
+                            "tools"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "approvals"
+                          ]
+                        }
+                      ],
                       "properties": {
+                        "approvals": {
+                          "type": "boolean"
+                        },
                         "profile": {
                           "type": "string"
                         },
@@ -3087,8 +3102,7 @@
                         }
                       },
                       "required": [
-                        "profile",
-                        "tools"
+                        "profile"
                       ],
                       "type": "object"
                     }
@@ -3478,7 +3492,22 @@
                     },
                     {
                       "additionalProperties": false,
+                      "anyOf": [
+                        {
+                          "required": [
+                            "tools"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "approvals"
+                          ]
+                        }
+                      ],
                       "properties": {
+                        "approvals": {
+                          "type": "boolean"
+                        },
                         "profile": {
                           "maxLength": 61,
                           "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$",
@@ -3497,8 +3526,7 @@
                         }
                       },
                       "required": [
-                        "profile",
-                        "tools"
+                        "profile"
                       ],
                       "type": "object"
                     }
@@ -3801,7 +3829,22 @@
                     },
                     {
                       "additionalProperties": false,
+                      "anyOf": [
+                        {
+                          "required": [
+                            "tools"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "approvals"
+                          ]
+                        }
+                      ],
                       "properties": {
+                        "approvals": {
+                          "type": "boolean"
+                        },
                         "profile": {
                           "type": "string"
                         },
@@ -3813,8 +3856,7 @@
                         }
                       },
                       "required": [
-                        "profile",
-                        "tools"
+                        "profile"
                       ],
                       "type": "object"
                     }

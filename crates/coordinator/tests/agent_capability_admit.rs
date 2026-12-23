@@ -242,3 +242,17 @@ async fn ceiling_narrows_effective_tools_stored_on_the_row() {
     let CapabilityAdmit::Admitted(adm, _end, _) = admit(&w, go()).await else { panic!("admitted") };
     assert_eq!(stored_tools(&w, adm.run_id).await, vec!["echo__only", "echo__other"]);
 }
+
+#[tokio::test]
+async fn foreground_capability_start_ignores_the_opt_in() {
+    // The foreground origin has no opt-in input: even with a manifest entry `approvals: true` the stored flag is false.
+    let w = world(&ALL).await;
+    sqlx::query("UPDATE capability_manifest SET uses = $1 WHERE name = 'echo'")
+        .bind(json!({"agents": [{"profile": "general", "approvals": true}]}))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let CapabilityAdmit::Admitted(adm, _end, _) = admit(&w, go()).await else { panic!("admitted") };
+    let reachable: bool = sqlx::query_scalar("SELECT approval_reachable FROM agent_run WHERE id = $1").bind(adm.run_id).fetch_one(&w.pool).await.unwrap();
+    assert!(!reachable);
+}

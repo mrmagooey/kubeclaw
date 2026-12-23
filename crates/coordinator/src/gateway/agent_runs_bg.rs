@@ -204,6 +204,9 @@ pub(crate) async fn start(
         .agent_entry(&body.profile)
         .and_then(kubeclaw_store::registry::AgentUse::ceiling)
         .map(<[String]>::to_vec);
+    let approvals = uses
+        .agent_entry(&body.profile)
+        .is_some_and(kubeclaw_store::registry::AgentUse::approvals);
     let outcome = launcher
         .start_background(BackgroundRunRequest {
             principal,
@@ -215,6 +218,7 @@ pub(crate) async fn start(
             deadline_seconds: body.deadline_seconds,
             idempotency_key,
             ceiling,
+            approvals,
             max_nested_calls: state.config.max_nested_calls_per_task,
         })
         .await;
