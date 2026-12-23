@@ -3067,6 +3067,8 @@ async fn abandon(
     }
 ```
 
+If the gateway is unreachable, the example can neither complete nor cancel, and the parent ends at its deadline.
+
 ## 5r. Capability manifest reference
 
 Every field of a capability manifest, from `crates/proto/schemas/manifest-capability.schema.json` (no other key is allowed: `additionalProperties: false`) and
