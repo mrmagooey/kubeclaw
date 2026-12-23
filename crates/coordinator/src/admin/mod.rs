@@ -241,6 +241,8 @@ pub struct AdminState {
     pub tool_scratch_max_mib: u32,
     /// The ceiling `warm.max_seconds` of a sandbox is validated against (`KUBECLAW_SANDBOX_WARM_MAX_SECONDS`).
     pub sandbox_warm_max_seconds: u64,
+    /// The ceiling `warm.max_seconds` of a task-scoped sandbox is validated against (`KUBECLAW_SANDBOX_WARM_TASK_MAX_SECONDS`).
+    pub sandbox_warm_task_max_seconds: u64,
     /// The ceiling a volume class's `size_mib` is validated against (`KUBECLAW_VOLUME_MAX_MIB`).
     pub volume_max_mib: u64,
     /// The job runner, for deleting the warm sandbox pods of an erased conversation or user after its transaction commits (W8). `None`
@@ -349,6 +351,7 @@ impl AdminState {
             background_max_seconds: crate::config::BackgroundConfig::default().max_deadline_seconds,
             tool_scratch_max_mib: crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
             sandbox_warm_max_seconds: crate::config::DEFAULT_SANDBOX_WARM_MAX_SECONDS,
+            sandbox_warm_task_max_seconds: crate::config::DEFAULT_SANDBOX_WARM_TASK_MAX_SECONDS,
             volume_max_mib: crate::config::DEFAULT_VOLUME_MAX_MIB,
             conversation_retention_days: 0,
             jobs: None,
@@ -554,6 +557,12 @@ impl AdminState {
     /// The ceiling `warm.max_seconds` is validated against (`KUBECLAW_SANDBOX_WARM_MAX_SECONDS`).
     pub fn with_sandbox_warm_max_seconds(mut self, seconds: u64) -> Self {
         self.sandbox_warm_max_seconds = seconds;
+        self
+    }
+
+    /// The ceiling `warm.max_seconds` of a task-scoped sandbox is validated against (`KUBECLAW_SANDBOX_WARM_TASK_MAX_SECONDS`).
+    pub fn with_sandbox_warm_task_max_seconds(mut self, seconds: u64) -> Self {
+        self.sandbox_warm_task_max_seconds = seconds;
         self
     }
 

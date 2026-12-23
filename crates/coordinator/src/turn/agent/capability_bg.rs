@@ -26,7 +26,9 @@
 
 use super::api::{RACE_PAUSE, RACE_READS};
 use super::launcher::TurnAgentLauncher;
-use super::{admit_for_capability_task, profile_snapshot, CapabilityTaskAdmit};
+use super::{
+    admit_for_capability_task, profile_snapshot, CapabilityTaskAdmit, CapabilityTaskStart,
+};
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::turn::{TurnContext, TurnDeps, TurnKind};
 use kubeclaw_store::agent_run::{
@@ -180,7 +182,7 @@ impl TurnAgentLauncher {
             Err(outcome) => return Ok(outcome),
         };
         let ctx = parent_context(req, parent);
-        let adm = match admit(deps, &ctx, req, run_id).await? {
+        let adm = match admit(deps, &ctx, req, parent, run_id).await? {
             Ok(adm) => adm,
             Err(outcome) => return Ok(outcome),
         };
@@ -447,6 +449,7 @@ async fn admit(
     deps: &TurnDeps,
     ctx: &TurnContext,
     req: &BackgroundRunRequest,
+    parent: &TaskRow,
     run_id: Uuid,
 ) -> anyhow::Result<Result<super::AgentAdmission, BackgroundRunOutcome>> {
     let mut arguments = json!({"profile": req.profile, "task": req.task});
@@ -459,10 +462,13 @@ async fn admit(
     let admitted = admit_for_capability_task(
         deps,
         ctx,
-        &req.via,
-        run_id,
-        req.ceiling.as_deref(),
-        req.approvals,
+        CapabilityTaskStart {
+            via: &req.via,
+            run_id,
+            ceiling: req.ceiling.as_deref(),
+            approvals: req.approvals,
+            scope_task: parent.parent_task_id.unwrap_or(parent.id.0),
+        },
         &arguments,
     )
     .await?;

@@ -109,6 +109,8 @@ pub struct Opts {
     pub hold_from: usize,
     /// Switches `kubeclaw/sandbox_exec` on in the deployment (`TurnControl::with_sandbox_exec`).
     pub sandbox_exec: bool,
+    /// Switches warm sandboxes on with these settings (`TurnControl::with_sandbox_warm`).
+    pub sandbox_warm: Option<kubeclaw_coordinator::turn::control::SandboxWarm>,
 }
 
 /// Holds model requests from number `hold_from` on; counts every request.
@@ -215,9 +217,12 @@ pub async fn world_opts(opts: Opts) -> W {
     let mut deps = rich_deps(pool.clone(), held, cap.clone(), sink.clone());
     let jobs = plain_jobs();
     deps.jobs = jobs.clone();
-    if opts.limits.is_some() || opts.sandbox_exec {
+    if opts.limits.is_some() || opts.sandbox_exec || opts.sandbox_warm.is_some() {
         let mut control =
             TurnControl::new(Duration::from_secs(60)).with_sandbox_exec(opts.sandbox_exec);
+        if let Some(warm) = opts.sandbox_warm {
+            control = control.with_sandbox_warm(warm);
+        }
         if let Some(limits) = opts.limits {
             control = control.with_agent_run_limits(limits);
         }

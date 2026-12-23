@@ -2560,3 +2560,19 @@ fn hook_result_schema_describes_kubeclaw_retain() {
     assert!(doc["description"].as_str().unwrap().contains("kubeclaw/retain"), "the description names the key");
     assert!(doc.get("additionalProperties").is_none(), "the schema stays open");
 }
+
+#[test]
+fn warm_scope_accepts_conversation_and_task_only() {
+    let sandbox = |warm: serde_json::Value| {
+        json!({"name":"s","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+               "description":"d","commands":{"mode":"any"},"warm":warm})
+    };
+    for scope in ["conversation", "task"] {
+        let r = validate(SchemaKind::ManifestSandbox, &sandbox(json!({"scope": scope, "idle_seconds": 60, "max_seconds": 300})));
+        assert!(r.is_ok(), "{scope}: {:?}", r.err().map(|e| e.message));
+    }
+    assert!(validate(SchemaKind::ManifestSandbox, &sandbox(json!({"idle_seconds": 60}))).is_ok(), "scope is optional");
+    for bad in [json!("pod"), json!(""), json!(1), json!(null)] {
+        assert!(validate(SchemaKind::ManifestSandbox, &sandbox(json!({"scope": bad}))).is_err(), "{bad}");
+    }
+}

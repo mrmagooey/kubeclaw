@@ -447,6 +447,8 @@ pub struct TurnControl {
     /// `KUBECLAW_VOLUMES` and the volume caps (docs/specs/2026-11-26-v2-managed-volumes.md V8, V13).
     volumes: ManagedVolumes,
     volume_barrier: Duration,
+    /// How long a warm pod start waits for the pod to run (default 120 s).
+    warm_start_wait: Duration,
     /// The subagent limits (`KUBECLAW_AGENT_*`, docs/specs/2026-11-21-v2-subagents.md Q12).
     agent_run_limits: AgentRunLimits,
     /// The tool output rules (docs/specs/2026-11-29-v2-tool-output-rules.md); empty until the binary installs the loaded handle.
@@ -503,11 +505,15 @@ pub struct SandboxWarm {
     pub max_seconds: u64,
     pub per_principal: u32,
     pub total: u32,
+    /// The ceiling of a task-scoped warm pod's lifetime (`KUBECLAW_SANDBOX_WARM_TASK_MAX_SECONDS`).
+    pub task_max_seconds: u64,
+    /// Task-scoped warm rows per principal (`KUBECLAW_SANDBOX_WARM_TASK_PER_PRINCIPAL`).
+    pub task_per_principal: u32,
 }
 
 impl Default for SandboxWarm {
     fn default() -> Self {
-        SandboxWarm { enabled: false, max_seconds: 3600, per_principal: 2, total: 50 }
+        SandboxWarm { enabled: false, max_seconds: 3600, per_principal: 2, total: 50, task_max_seconds: 86_400, task_per_principal: 4 }
     }
 }
 
@@ -647,6 +653,7 @@ impl TurnControl {
             sandbox_warm: SandboxWarm::default(),
             volumes: ManagedVolumes::default(),
             volume_barrier: crate::turn::volume::BARRIER_TIMEOUT,
+            warm_start_wait: Duration::from_secs(120),
             agent_run_limits: AgentRunLimits::default(),
             output_rules: crate::output_rules::OutputRules::empty(),
             stt: None,
@@ -689,6 +696,8 @@ impl TurnControl {
                 max_seconds: config.sandbox_warm_max_seconds,
                 per_principal: config.sandbox_warm_per_principal,
                 total: config.sandbox_warm_total,
+                task_max_seconds: config.sandbox_warm_task_max_seconds,
+                task_per_principal: config.sandbox_warm_task_per_principal,
             })
             .with_volumes(ManagedVolumes {
                 enabled: config.volumes,
@@ -817,7 +826,7 @@ impl TurnControl {
         self.sandbox_exec
     }
 
-    /// Sets the warm sandbox knobs (`KUBECLAW_SANDBOX_WARM`, `_MAX_SECONDS`, `_PER_PRINCIPAL`, `_TOTAL`).
+    /// Sets the warm sandbox knobs (`KUBECLAW_SANDBOX_WARM`, `_MAX_SECONDS`, `_PER_PRINCIPAL`, `_TOTAL`, `_TASK_MAX_SECONDS`, `_TASK_PER_PRINCIPAL`).
     pub fn with_sandbox_warm(mut self, warm: SandboxWarm) -> Self {
         self.sandbox_warm = warm;
         self
@@ -851,6 +860,17 @@ impl TurnControl {
     #[doc(hidden)]
     pub fn with_volume_barrier_timeout(mut self, timeout: Duration) -> Self {
         self.volume_barrier = timeout;
+        self
+    }
+
+    /// How long a warm pod start waits for the pod to run.
+    pub fn warm_start_wait(&self) -> Duration {
+        self.warm_start_wait
+    }
+
+    #[doc(hidden)]
+    pub fn with_warm_start_wait(mut self, wait: Duration) -> Self {
+        self.warm_start_wait = wait;
         self
     }
 
@@ -1527,6 +1547,16 @@ impl TurnControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_warm_defaults_carry_the_task_knobs() {
+        let warm = SandboxWarm::default();
+        assert_eq!((warm.task_max_seconds, warm.task_per_principal), (86_400, 4));
+        let control = TurnControl::default();
+        assert_eq!(control.warm_start_wait(), Duration::from_secs(120));
+        let control = control.with_warm_start_wait(Duration::from_millis(50));
+        assert_eq!(control.warm_start_wait(), Duration::from_millis(50));
+    }
 
     fn secs(n: i64) -> chrono::Duration {
         chrono::Duration::seconds(n)

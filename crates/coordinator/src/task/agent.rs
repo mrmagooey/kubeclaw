@@ -71,10 +71,10 @@ pub fn agent_started(task_id: &str, profile: &str, task: &str) -> String {
 ///
 /// N3: `nest` (whether the run is offered `run_agent`) is computed by the caller from the profile snapshot and the CURRENT maximum depth;
 /// the run's own depth is the row's.
-pub(crate) fn background_context(row: &RunRow, nest: bool) -> TurnContext {
+pub(crate) fn background_context(row: &RunRow, nest: bool, scope_task: Option<Uuid>) -> TurnContext {
     TurnContext {
         started_via: row.started_via.as_deref().map(Arc::from),
-        kind: TurnKind::AgentRun { run: row.id, user_present: false, depth: row.run_depth, nest },
+        kind: TurnKind::AgentRun { run: row.id, user_present: false, depth: row.run_depth, nest, scope_task },
         native_identity: None,
         native_message_id: None,
         origin: crate::secrets::resolve::TurnOrigin::not_direct(),
@@ -83,6 +83,22 @@ pub(crate) fn background_context(row: &RunRow, nest: bool) -> TurnContext {
         channel_instance: row.channel_instance_id.clone(),
         conversation_ref: row.conversation_ref.clone(),
         turn_id: crate::TurnId(Uuid::new_v4().to_string()),
+    }
+}
+
+/// The task the run's task-scoped resources belong to (the parent task of a child run, else its own task), resolved once per execution.
+/// A store error or a vanished task is logged and gives `None`: the run's task-scoped resources are refused later (fail closed).
+async fn resolve_scope_task(deps: &TurnDeps, run: Uuid, task_id: TaskId) -> Option<Uuid> {
+    match task::scope_task_of(&deps.pool, task_id).await {
+        Ok(Some(scope)) => Some(scope),
+        Ok(None) => {
+            tracing::warn!(run = %run, task = %task_id.0, "a background run's task is gone: its task-scoped resources are refused");
+            None
+        }
+        Err(error) => {
+            tracing::error!(?error, run = %run, task = %task_id.0, "resolving a background run's scope task failed: its task-scoped resources are refused");
+            None
+        }
     }
 }
 
@@ -403,7 +419,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
     };
     // R24: only a model-started run nests (a capability's has `started_via`, an API run has neither and must not satisfy the old test).
     let nest = nests(&profile.tools, row.started_by == "model", row.run_depth, deps.turn_control.agent_run_limits().max_run_depth);
-    let ctx = background_context(&row, nest);
+    let ctx = background_context(&row, nest, resolve_scope_task(deps, row.id, task_id).await);
     let _live = match deps.live_turns.register(&ctx.turn_id.0, ctx.principal, run_live_depth(&row), deps.turn_control.tool_concurrency()) {
         Ok(g) => g,
         Err(_) => {
@@ -442,7 +458,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
         &deps.health,
         None,
         // The restart re-lists with the reachability decided at admission (P2), never a fresh one: it only narrows.
-        Some(crate::turn::sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable: row.approval_reachable, jobs: deps.jobs.as_ref(), volumes: crate::turn::volume::available(deps) }),
+        Some(crate::turn::sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable: row.approval_reachable, jobs: deps.jobs.as_ref(), volumes: crate::turn::volume::available(deps), scope_task: None }),
     )
     .await
     {
@@ -1090,9 +1106,17 @@ mod tests {
     fn background_context_carries_started_via() {
         let mut row = row_with_depth(0);
         row.started_via = Some("capability:echo".into());
-        assert_eq!(background_context(&row, false).started_via.as_deref(), Some("capability:echo"));
+        assert_eq!(background_context(&row, false, None).started_via.as_deref(), Some("capability:echo"));
         row.started_via = None;
-        assert_eq!(background_context(&row, false).started_via, None);
+        assert_eq!(background_context(&row, false, None).started_via, None);
+    }
+
+    #[test]
+    fn background_context_carries_the_scope_task() {
+        let row = row_with_depth(0);
+        let scope = Uuid::new_v4();
+        assert_eq!(background_context(&row, false, Some(scope)).scope_task(), Some(scope));
+        assert_eq!(background_context(&row, true, None).scope_task(), None);
     }
 
     #[test]

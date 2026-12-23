@@ -184,3 +184,4 @@
 300.00 ha_adapters 2 estimate
 0.00 docs_coordinator_ha 8
 240.00 capability_background_runs 5 estimate
+800.00 task_workspaces 3 estimate

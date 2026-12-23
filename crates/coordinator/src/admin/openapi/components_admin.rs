@@ -628,6 +628,7 @@ fn volume_class() -> Value {
             ("storage_class", string()),
             ("idle_days", integer()),
             ("claim", string()),
+            ("retain_seconds", integer()),
         ],
     )
 }
@@ -636,13 +637,15 @@ fn volume_instance() -> Value {
     obj(vec![
         ("id", uuid()),
         ("class", string()),
-        ("scope", enum_of(&["principal", "conversation"])),
+        ("scope", enum_of(&["principal", "conversation", "task"])),
         ("user", r("UserRef")),
         ("conversation_id", nullable(uuid())),
         ("pvc_name", string()),
         ("size_mib", integer()),
         ("status", enum_of(&["ready", "busy", "erasing"])),
         ("stop_reason", nullable(string())),
+        ("task_id", nullable(uuid())),
+        ("holder_warm_id", nullable(uuid())),
         ("created_at", ts()),
         ("last_used_at", ts()),
     ])

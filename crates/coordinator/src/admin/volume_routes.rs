@@ -245,6 +245,32 @@ pub async fn may_add_classes(
 
 // ---------- class routes ----------
 
+/// The most a task class may keep a volume after its task ended.
+pub const MAX_RETAIN_SECONDS: u32 = 86_400;
+
+/// The scope-dependent lifetime fields of a class that owns storage: a task class keeps a volume `retain_seconds` after its task and
+/// has no `idle_days`; the other scopes lapse by `idle_days` (defaulted) and have no `retain_seconds`.
+fn check_retention(c: &mut VolumeClass) -> Result<(), AdminError> {
+    if c.scope == "task" {
+        if c.idle_days.is_some() {
+            return Err(invalid("idle_days", "a task class takes no idle_days: its volumes live as long as their task"));
+        }
+        if c.retain_seconds > MAX_RETAIN_SECONDS {
+            return Err(invalid("retain_seconds", format!("retain_seconds must be between 0 and {MAX_RETAIN_SECONDS}")));
+        }
+        return Ok(());
+    }
+    if c.retain_seconds != 0 {
+        return Err(invalid("retain_seconds", "retain_seconds is only for a task class"));
+    }
+    match c.idle_days {
+        None => c.idle_days = Some(DEFAULT_IDLE_DAYS),
+        Some(d) if !(1..=365).contains(&d) => return Err(invalid("idle_days", "idle_days must be between 1 and 365")),
+        Some(_) => {}
+    }
+    Ok(())
+}
+
 fn validate_class(body: &serde_json::Value, ceiling: u64) -> Result<VolumeClass, AdminError> {
     let mut c: VolumeClass = from_value_as("invalid_volume", body)?;
     if !is_class_name(&c.name) {
@@ -253,7 +279,7 @@ fn validate_class(body: &serde_json::Value, ceiling: u64) -> Result<VolumeClass,
     if !volume::SCOPES.contains(&c.scope.as_str()) {
         return Err(invalid(
             "scope",
-            "scope must be \"deployment\", \"principal\" or \"conversation\"",
+            "scope must be \"deployment\", \"principal\", \"conversation\" or \"task\"",
         ));
     }
     if c.description.chars().count() > 1000 {
@@ -288,6 +314,7 @@ fn validate_class(body: &serde_json::Value, ceiling: u64) -> Result<VolumeClass,
             ("size_mib", c.size_mib.is_some()),
             ("storage_class", c.storage_class.is_some()),
             ("idle_days", c.idle_days.is_some()),
+            ("retain_seconds", c.retain_seconds != 0),
         ] {
             if set {
                 return Err(invalid(
@@ -308,16 +335,7 @@ fn validate_class(body: &serde_json::Value, ceiling: u64) -> Result<VolumeClass,
         if !(MIN_SIZE_MIB..=ceiling).contains(&u64::from(size)) {
             return Err(invalid("size_mib", format!("size_mib must be between {MIN_SIZE_MIB} and the operator ceiling {ceiling}")));
         }
-        match c.idle_days {
-            None => c.idle_days = Some(DEFAULT_IDLE_DAYS),
-            Some(d) if !(1..=365).contains(&d) => {
-                return Err(invalid(
-                    "idle_days",
-                    "idle_days must be between 1 and 365",
-                ))
-            }
-            Some(_) => {}
-        }
+        check_retention(&mut c)?;
     }
     Ok(c)
 }
@@ -617,6 +635,10 @@ pub struct InstanceView {
     /// `ready`, `busy` or `erasing`.
     status: String,
     stop_reason: Option<String>,
+    /// The task a `task`-scoped instance belongs to.
+    task_id: Option<Uuid>,
+    /// The warm sandbox row whose pod holds the instance for its life.
+    holder_warm_id: Option<Uuid>,
     #[serde(serialize_with = "super::timefmt::ser::dt")]
     created_at: chrono::DateTime<chrono::Utc>,
     #[serde(serialize_with = "super::timefmt::ser::dt")]
@@ -635,6 +657,8 @@ impl InstanceView {
             size_mib: r.size_mib,
             status: r.state,
             stop_reason: r.stop_reason,
+            task_id: r.task_id,
+            holder_warm_id: r.holder_warm_id,
             created_at: r.created_at,
             last_used_at: r.last_used_at,
         }
@@ -665,6 +689,20 @@ pub async fn list_instances_route(
     Ok(Json(Page::from_probe(items, page.limit, |v| ts_id_key(v.created_at, v.id))))
 }
 
+/// A store erase that lost the race with a starting pod on every attempt is the retryable busy answer (`503` with `Retry-After`; the
+/// repeat finds the holder and stops it); anything else is internal.
+fn erase_error(e: anyhow::Error) -> AdminError {
+    if e.downcast_ref::<volume::HolderRace>().is_none() {
+        return AdminError::internal();
+    }
+    AdminError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "start_busy",
+        "a sandbox was starting on the volume; try again",
+    )
+    .with_retry_after(2)
+}
+
 /// `DELETE /admin/volumes/:name/instances`: every live instance -> `erasing` (`operator`). The PVCs are deleted by the sweep.
 pub async fn delete_instances_route(
     State(state): State<Arc<AdminState>>,
@@ -675,7 +713,7 @@ pub async fn delete_instances_route(
     require_class(&state, &name).await?;
     let rows = volume::mark_class_erasing(&state.pool, &name, "operator")
         .await
-        .map_err(|_| AdminError::internal())?;
+        .map_err(erase_error)?;
     tracing::info!(admin = %principal.0, kind = "volume", name = %name, action = "delete_instances", marked = rows.len(), "admin volume instances erase");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -696,7 +734,7 @@ pub async fn delete_instance_route(
     };
     volume::mark_erasing(&state.pool, row.id, "operator")
         .await
-        .map_err(|_| AdminError::internal())?;
+        .map_err(erase_error)?;
     tracing::info!(admin = %principal.0, kind = "volume", name = %name, instance = %id, action = "delete_instance", "admin volume instance erase");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -715,6 +753,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
             ("idle_days", integer()),
             ("claim", string()),
             ("description", string()),
+            ("retain_seconds", integer()),
         ],
     );
     let release = obj_opt(vec![("expected_orphans", integer())], vec![("expected_names_sha256", string())]);
@@ -737,14 +776,24 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
             .no_content(204)
             .errors(&["volume_in_use", "volume_has_instances"]),
         doc("GET", "/admin/volumes/:name/instances", "List the instances of a class.", "volumes").paged().ok(200, page(r("VolumeInstance"))),
-        doc("DELETE", "/admin/volumes/:name/instances", "Mark every live instance of the class erasing (204; the coordinator deletes the PVCs).", "volumes").no_content(204),
-        doc("DELETE", "/admin/volumes/:name/instances/:id", "Mark one instance erasing.", "volumes").no_content(204),
+        doc("DELETE", "/admin/volumes/:name/instances", "Mark every live instance of the class erasing (204; the coordinator deletes the PVCs).", "volumes").no_content(204).errors(&["start_busy"]),
+        doc("DELETE", "/admin/volumes/:name/instances/:id", "Mark one instance erasing.", "volumes").no_content(204).errors(&["start_busy"]),
     ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_holder_race_is_a_retryable_503_and_other_errors_stay_internal() {
+        let busy = erase_error(volume::HolderRace.into());
+        assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.code, "start_busy");
+        assert_eq!(busy.retry_after_secs, Some(2));
+        let other = erase_error(anyhow::anyhow!("boom"));
+        assert_eq!(other.status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
     fn d(class: &str, path: &str) -> VolumeDecl {
         VolumeDecl {
@@ -837,6 +886,7 @@ mod tests {
             idle_days: (scope != "deployment").then_some(30),
             claim: (scope == "deployment").then(|| "shared".to_string()),
             description: String::new(),
+            retain_seconds: 0,
         }
     }
 
@@ -872,6 +922,18 @@ mod tests {
         assert_eq!(c.idle_days, Some(30), "default");
         assert!(ok(json!({"name": "scratch", "scope": "conversation", "size_mib": 64, "idle_days": 365, "storage_class": "fast"})).is_ok());
         assert!(ok(json!({"name": "ref", "scope": "deployment", "claim": "shared-data"})).is_ok());
+        let t = ok(json!({"name": "tmp", "scope": "task", "size_mib": 64, "retain_seconds": 86400})).unwrap();
+        assert_eq!((t.idle_days, t.retain_seconds), (None, 86400), "a task class has no idle_days default");
+        assert_eq!(ok(json!({"name": "tmp", "scope": "task", "size_mib": 64})).unwrap().retain_seconds, 0);
+        for bad in [
+            json!({"name": "t", "scope": "task", "size_mib": 64, "idle_days": 3}),
+            json!({"name": "t", "scope": "task", "size_mib": 64, "claim": "x"}),
+            json!({"name": "t", "scope": "task", "size_mib": 64, "retain_seconds": 86401}),
+            json!({"name": "t", "scope": "principal", "size_mib": 64, "retain_seconds": 1}),
+            json!({"name": "t", "scope": "deployment", "claim": "x", "retain_seconds": 1}),
+        ] {
+            assert!(ok(bad.clone()).is_err(), "{bad}");
+        }
         for bad in [
             json!({"name": "Scratch", "scope": "principal", "size_mib": 512}),
             json!({"name": "s", "scope": "tool", "size_mib": 512}),

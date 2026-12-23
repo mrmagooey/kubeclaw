@@ -6,12 +6,13 @@
 //! with the call (`canonical`), and dispatch builds the synthetic Job row and the executor spec from the SAME entry (`job_row`,
 //! `executor_spec`), after checking that the stored sandbox still matches (`fingerprint`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 
 use kubeclaw_policy::PolicyEngine;
 use kubeclaw_store::registry::RunAs;
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 use super::tools::{authorize_sandbox, ToolArgsCheck, ToolSource, VisibleTool};
 use super::TurnContext;
@@ -28,6 +29,10 @@ pub const MAX_AUTHORIZATION_CHECKS: usize = 64;
 pub const MAX_LISTED_COMMANDS: usize = 20;
 /// Refusal texts (model-visible).
 pub const NO_SUCH_SANDBOX: &str = "no such sandbox";
+/// A task-scoped sandbox or volume outside a background run (TW4): the whole model-visible text.
+pub const BACKGROUND_ONLY: &str = "available only in background runs";
+/// A task-scoped sandbox in a context without a conversation.
+pub const NEEDS_CONVERSATION: &str = "this sandbox needs a conversation";
 pub const SANDBOX_CHANGED: &str = "the sandbox changed; ask again";
 pub const GUARD_CHANGED_SANDBOX: &str = "a guard may not change the sandbox";
 pub const CALL_TOO_LARGE: &str = "this call is too large to show for approval (raise KUBECLAW_APPROVAL_MAX_ARGS_BYTES or send less stdin)";
@@ -71,11 +76,28 @@ impl Approval {
     }
 }
 
+/// Whose pod a warm sandbox is: one per conversation (the default), or one per background task, shared by its sibling runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmScope {
+    Conversation,
+    Task,
+}
+
+impl WarmScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WarmScope::Conversation => "conversation",
+            WarmScope::Task => "task",
+        }
+    }
+}
+
 /// The `warm` block of a sandbox (W1), defaults applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Warm {
     pub idle_seconds: u64,
     pub max_seconds: u64,
+    pub scope: WarmScope,
 }
 
 /// One offered sandbox, as it was when the turn listed its tools (S16).
@@ -115,6 +137,33 @@ impl SandboxSnapshot {
     }
 }
 
+/// The `warm` block of a stored row: `scope` is `conversation` (default) or `task`; an unset task `max_seconds` reads the task default.
+fn warm_from_manifest(w: Option<&Value>) -> Result<Option<Warm>, String> {
+    let w = match w {
+        None | Some(Value::Null) => return Ok(None),
+        Some(w) => w,
+    };
+    let scope = match w.get("scope") {
+        None | Some(Value::Null) => WarmScope::Conversation,
+        Some(Value::String(s)) if s == "conversation" => WarmScope::Conversation,
+        Some(Value::String(s)) if s == "task" => WarmScope::Task,
+        Some(_) => return Err("warm.scope is invalid".into()),
+    };
+    let field = |key: &str, default: u64| match w.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("warm.{key} is invalid")),
+    };
+    let default_max = match scope {
+        WarmScope::Conversation => crate::admin::sandbox_routes::DEFAULT_WARM_MAX_SECONDS,
+        WarmScope::Task => crate::admin::sandbox_routes::DEFAULT_WARM_TASK_MAX_SECONDS,
+    };
+    Ok(Some(Warm {
+        idle_seconds: field("idle_seconds", kubeclaw_store::warm_sandbox::DEFAULT_IDLE_SECONDS)?,
+        max_seconds: field("max_seconds", default_max)?,
+        scope,
+    }))
+}
+
 fn u32_field(v: &Value, key: &str) -> Result<u32, String> {
     v.get(key).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| format!("limits.{key} is missing or invalid"))
 }
@@ -134,22 +183,13 @@ impl SandboxEntry {
             "never" => Approval::Never,
             other => return Err(format!("unknown approval mode {other:?}")),
         };
-        let warm = match &m.warm {
-            None | Some(Value::Null) => None,
-            Some(w) => {
-                let field = |key: &str, default: u64| match w.get(key) {
-                    None | Some(Value::Null) => Ok(default),
-                    Some(v) => v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("warm.{key} is invalid")),
-                };
-                Some(Warm {
-                    idle_seconds: field("idle_seconds", kubeclaw_store::warm_sandbox::DEFAULT_IDLE_SECONDS)?,
-                    max_seconds: field("max_seconds", crate::admin::sandbox_routes::DEFAULT_WARM_MAX_SECONDS)?,
-                })
-            }
-        };
+        let warm = warm_from_manifest(m.warm.as_ref())?;
         // Fail closed on a hand-edited row the admin route would have refused (W1, W9).
         if warm.is_some() && !m.credentials.is_empty() {
             return Err("a warm sandbox may not hold credentials".into());
+        }
+        if warm.is_some_and(|w| w.scope == WarmScope::Conversation) && !m.volumes.is_empty() {
+            return Err("a conversation-scoped warm sandbox may not mount volumes".into());
         }
         if approval == Approval::FirstUse && warm.is_none() {
             return Err("approval first_use needs a warm block".into());
@@ -260,8 +300,19 @@ impl SandboxEntry {
         }
     }
 
+    /// Whether this is a warm sandbox whose pod belongs to a background task rather than a conversation.
+    pub fn task_scoped(&self) -> bool {
+        self.warm.is_some_and(|w| w.scope == WarmScope::Task)
+    }
+
+    /// `scope` appears only for a task sandbox, so a conversation sandbox fingerprints exactly as it always did.
     fn warm_json(&self) -> Value {
-        self.warm.map(|w| json!({"idle_seconds": w.idle_seconds, "max_seconds": w.max_seconds})).unwrap_or(Value::Null)
+        let Some(w) = self.warm else { return Value::Null };
+        let mut v = json!({"idle_seconds": w.idle_seconds, "max_seconds": w.max_seconds});
+        if w.scope == WarmScope::Task {
+            v["scope"] = json!(w.scope.as_str());
+        }
+        v
     }
 
     fn commands_json(&self) -> Value {
@@ -542,6 +593,9 @@ pub struct SandboxOffer<'a> {
     /// Managed volumes are usable here (`volume::available`): `KUBECLAW_VOLUMES` and the runner's probe. Tools and sandboxes declaring
     /// volumes are offered only when it is true (V13).
     pub volumes: bool,
+    /// The task the listed tools will run under when `ctx` has none yet: an admission listing of a BACKGROUND run passes the run's scope
+    /// task (the parent task of a capability's run, the run's own id otherwise), so the run is offered what it will be allowed to call.
+    pub scope_task: Option<Uuid>,
 }
 
 fn input_schema(names: &[String]) -> Value {
@@ -577,10 +631,17 @@ fn human_seconds(s: u64) -> String {
 }
 
 /// W10: what a sandbox says about its state, per sandbox.
-fn state_sentence(e: &SandboxEntry) -> String {
+fn state_sentence(e: &SandboxEntry, scopes: &BTreeMap<String, String>) -> String {
     let mut out = match e.warm {
+        // A task volume at /work: the pod's own files are not the ones that persist (the volume's own sentence is folded in here). Any
+        // other volume at /work (a read-only deployment claim) keeps its own sentence and nothing persists.
+        Some(w) if w.scope == WarmScope::Task && work_is_task(e, scopes) => {
+            "Processes do not persist between calls; files in /work persist for this task.".to_string()
+        }
+        Some(_) if e.volumes.iter().any(|v| v.path == "/work") => "Processes do not persist between calls.".to_string(),
         Some(w) => format!(
-            "Files in /work persist between calls in this conversation (up to {} idle, {} total); processes do not.",
+            "Files in /work persist between calls in this {} (up to {} idle, {} total); processes do not.",
+            if w.scope == WarmScope::Task { "task" } else { "conversation" },
             human_seconds(w.idle_seconds),
             human_seconds(w.max_seconds)
         ),
@@ -596,6 +657,17 @@ fn state_sentence(e: &SandboxEntry) -> String {
     out
 }
 
+/// Whether the volume at `/work` is a task volume.
+fn work_is_task(e: &SandboxEntry, scopes: &BTreeMap<String, String>) -> bool {
+    e.volumes.iter().any(|v| v.path == "/work" && scopes.get(&v.class).map(String::as_str) == Some("task"))
+}
+
+/// The declarations whose own sentence the description adds: a warm task sandbox's task volume at `/work` is already in its state sentence.
+fn sentence_decls(e: &SandboxEntry, scopes: &BTreeMap<String, String>) -> Vec<kubeclaw_store::volume::VolumeDecl> {
+    let folded = e.warm.is_some_and(|w| w.scope == WarmScope::Task) && work_is_task(e, scopes);
+    e.volumes.iter().filter(|v| !(folded && v.path == "/work")).cloned().collect()
+}
+
 fn description(entries: &BTreeMap<String, SandboxEntry>, scopes: &BTreeMap<String, String>) -> String {
     let mut out = String::from(
         "Run a command in one of the sandboxes below. Each sandbox says whether files in /work persist between calls; only standard output \
@@ -606,10 +678,45 @@ fn description(entries: &BTreeMap<String, SandboxEntry>, scopes: &BTreeMap<Strin
             Commands::Any => "any program in the image (absolute paths)".to_string(),
             Commands::Allowlist(allow) => format!("allowed commands: {}", list_commands(allow)),
         };
-        let tail = format!("{}{}", state_sentence(e), super::volume::sentences(&e.volumes, scopes));
+        let tail = format!("{}{}", state_sentence(e, scopes), super::volume::sentences(&sentence_decls(e, scopes), scopes));
         out.push_str(&format!("- {} (network: {}): {} -- {} {}\n", e.name, e.network.as_str(), e.description, commands, tail.trim()));
     }
     out
+}
+
+/// Whether any sandbox or volume class is task-scoped: when none is, a listing under a scope task shows nothing more than one without.
+pub async fn any_task_scoped(pool: &sqlx::PgPool) -> anyhow::Result<bool> {
+    let rows = kubeclaw_store::sandbox::list(pool).await?;
+    if rows.iter().any(|r| r.warm.as_ref().and_then(|w| w.get("scope")).and_then(Value::as_str) == Some("task")) {
+        return Ok(true);
+    }
+    Ok(!kubeclaw_store::volume::task_class_names(pool).await?.is_empty())
+}
+
+/// [`task_refusal`] for `entry`: a sandbox that is not task-scoped is never refused by it.
+pub fn task_refusal_for(entry: &SandboxEntry, ctx: &TurnContext) -> Option<&'static str> {
+    entry.task_scoped().then(|| task_refusal(ctx)).flatten()
+}
+
+/// The call-time rule for a task-scoped sandbox (TW4): a background run with a scope task and a conversation. `None` = allowed.
+pub fn task_refusal(ctx: &TurnContext) -> Option<&'static str> {
+    if ctx.scope_task().is_none() {
+        Some(BACKGROUND_ONLY)
+    } else if ctx.conversation.0.is_nil() {
+        Some(NEEDS_CONVERSATION)
+    } else {
+        None
+    }
+}
+
+/// Whether the listing skips this stored sandbox for `ctx` before asking the policy anything: a task-scoped warm sandbox, or one declaring
+/// a task class, outside a background run. A warm switch that is off makes the sandbox per call (it keeps only its volumes' rule).
+fn hidden_from(scope_task: Option<Uuid>, row: &kubeclaw_store::sandbox::SandboxManifest, warm: bool, task_classes: &HashSet<String>) -> bool {
+    if scope_task.is_some() {
+        return false;
+    }
+    super::volume::hides_task_classes(None, &row.volumes, task_classes)
+        || SandboxEntry::from_manifest(row).is_ok_and(|e| e.with_warm_switch(warm).task_scoped())
 }
 
 /// The listing of S18, after the `KUBECLAW_SANDBOX_EXEC` switch and the approval-reachable rule, in this order: per-sandbox authorization
@@ -641,7 +748,15 @@ async fn offer_inner(
     }
     let mut granted = Vec::new();
     let mut volume_asked = std::collections::HashMap::new();
-    for (checks, row) in kubeclaw_store::sandbox::list(pool).await?.into_iter().enumerate() {
+    let rows = kubeclaw_store::sandbox::list(pool).await?;
+    let task_classes: HashSet<String> = if rows.iter().any(|r| !r.volumes.is_empty()) {
+        kubeclaw_store::volume::task_class_names(pool).await?.into_iter().collect()
+    } else {
+        HashSet::new()
+    };
+    // Only rows that reach the policy count against the check budget: a hidden task sandbox costs nothing.
+    let mut checks = 0usize;
+    for row in rows {
         if granted.len() >= MAX_OFFERED {
             break;
         }
@@ -649,8 +764,13 @@ async fn offer_inner(
             tracing::warn!("sandbox listing stopped after {MAX_AUTHORIZATION_CHECKS} checks");
             break;
         }
+        let scope_task = ctx.scope_task().or(offer.scope_task);
+        if hidden_from(scope_task, &row, offer.warm, &task_classes) {
+            continue;
+        }
+        checks += 1;
         if authorize_sandbox(policy, ctx, &row.name, None).await?
-            && super::volume::listed(policy, ctx, &row.volumes, offer.volumes, &mut volume_asked).await?
+            && super::volume::listed(policy, ctx, scope_task, &row.volumes, offer.volumes, &mut volume_asked, &task_classes).await?
         {
             granted.push(row);
         }
@@ -728,10 +848,12 @@ pub fn exec_total(sandbox: &str, outcome: &str) -> u64 {
 
 static WARM_STARTS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static WARM_STOPS: Mutex<BTreeMap<(String, &'static str), u64>> = Mutex::new(BTreeMap::new());
+/// Per `scope` label (`conversation` or `task`): the busy-pod waits and the seconds they took.
+static WARM_WAITS: Mutex<BTreeMap<&'static str, (u64, f64)>> = Mutex::new(BTreeMap::new());
 static WARM_ACTIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The `reason` label values of `kubeclaw_sandbox_warm_stops_total` (W12); anything else counts as `other`.
-const STOP_REASONS: [&str; 10] = ["idle", "expired", "changed", "failed", "erased", "lease", "network", "principal", "orphan", "disabled"];
+const STOP_REASONS: [&str; 12] = ["idle", "expired", "changed", "failed", "erased", "lease", "network", "principal", "orphan", "disabled", "task_ended", "volume_erased"];
 
 /// `kubeclaw_sandbox_warm_starts_total{sandbox}`: a warm pod was created for a sandbox.
 pub fn record_warm_start(sandbox: &str) {
@@ -742,6 +864,24 @@ pub fn record_warm_start(sandbox: &str) {
 pub fn record_warm_stop(sandbox: &str, reason: &str) {
     let reason = STOP_REASONS.iter().find(|r| **r == reason).copied().unwrap_or("other");
     *WARM_STOPS.lock().unwrap_or_else(|p| p.into_inner()).entry((sandbox.to_string(), reason)).or_insert(0) += 1;
+}
+
+/// `kubeclaw_sandbox_warm_waits_total{scope}` and `kubeclaw_sandbox_warm_wait_seconds_total{scope}`: a call waited `waited` for a busy pod
+/// (`scope` is `task`; anything else counts as `conversation`).
+pub fn record_warm_wait(scope: &str, waited: std::time::Duration) {
+    let scope = if scope == "task" { "task" } else { "conversation" };
+    let mut waits = WARM_WAITS.lock().unwrap_or_else(|p| p.into_inner());
+    let entry = waits.entry(scope).or_insert((0, 0.0));
+    entry.0 += 1;
+    entry.1 += waited.as_secs_f64();
+}
+
+pub fn warm_waits(scope: &str) -> u64 {
+    WARM_WAITS.lock().unwrap_or_else(|p| p.into_inner()).get(scope).map_or(0, |w| w.0)
+}
+
+pub fn warm_wait_seconds(scope: &str) -> f64 {
+    WARM_WAITS.lock().unwrap_or_else(|p| p.into_inner()).get(scope).map_or(0.0, |w| w.1)
 }
 
 /// `kubeclaw_sandbox_warm_active`: the live (non-stopping) rows the last sweep saw.
@@ -786,6 +926,16 @@ pub fn render() -> String {
         let sandbox = super::agent::run_metrics::escape_label_value(sandbox);
         out.push_str(&format!("kubeclaw_sandbox_warm_stops_total{{sandbox=\"{sandbox}\",reason=\"{reason}\"}} {n}\n"));
     }
+    let waits = WARM_WAITS.lock().unwrap_or_else(|p| p.into_inner());
+    out.push_str("# HELP kubeclaw_sandbox_warm_waits_total Calls that waited for a busy warm sandbox, by scope.\n# TYPE kubeclaw_sandbox_warm_waits_total counter\n");
+    for (scope, (n, _)) in waits.iter() {
+        out.push_str(&format!("kubeclaw_sandbox_warm_waits_total{{scope=\"{scope}\"}} {n}\n"));
+    }
+    out.push_str("# HELP kubeclaw_sandbox_warm_wait_seconds_total Seconds calls spent waiting for a busy warm sandbox, by scope.\n# TYPE kubeclaw_sandbox_warm_wait_seconds_total counter\n");
+    for (scope, (_, seconds)) in waits.iter() {
+        out.push_str(&format!("kubeclaw_sandbox_warm_wait_seconds_total{{scope=\"{scope}\"}} {seconds}\n"));
+    }
+    drop(waits);
     out.push_str("# HELP kubeclaw_sandbox_warm_active Live warm sandbox rows at the last sweep of this process.\n# TYPE kubeclaw_sandbox_warm_active gauge\n");
     out.push_str(&format!("kubeclaw_sandbox_warm_active {}\n", warm_active()));
     out
@@ -973,7 +1123,7 @@ mod tests {
             ("runtime_class", Box::new(|m| m.runtime_class = Some("gvisor".into()))),
             ("approval", Box::new(|m| m.approval = Approval::Never)),
             ("approval first_use", Box::new(|m| m.approval = Approval::FirstUse)),
-            ("warm", Box::new(|m| m.warm = Some(Warm { idle_seconds: 60, max_seconds: 600 }))),
+            ("warm", Box::new(|m| m.warm = Some(Warm { idle_seconds: 60, max_seconds: 600, scope: WarmScope::Conversation }))),
             ("commands mode", Box::new(|m| m.commands = Commands::Any)),
             ("commands allowlist", Box::new(|m| m.commands = Commands::Allowlist(vec!["/bin/sh".into()]))),
             ("commands allowlist extra", Box::new(|m| m.commands = Commands::Allowlist(vec!["/bin/cat".into(), "/bin/ls".into()]))),
@@ -1024,7 +1174,7 @@ mod tests {
     #[test]
     fn warm_and_first_use_are_part_of_the_fingerprint_and_the_recorded_row_is_not() {
         let mut base = allow(&["/bin/cat"]);
-        base.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600 });
+        base.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600, scope: WarmScope::Conversation });
         base.approval = Approval::FirstUse;
         let f = base.fingerprint();
         let call = Prepared { argv: vec!["/bin/cat".into()], stdin: None, cwd: "/work".into(), timeout_seconds: 60 };
@@ -1042,9 +1192,79 @@ mod tests {
     }
 
     #[test]
+    fn a_conversation_sandbox_fingerprints_exactly_as_before() {
+        let mut base = allow(&["/bin/cat"]);
+        base.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600, scope: WarmScope::Conversation });
+        base.approval = Approval::FirstUse;
+        // Computed with the code before the scope existed.
+        let before = r#"{"approval":"first_use","commands":{"allow":["/bin/cat"],"mode":"allowlist"},"credentials":[],"image":"registry.example/box@sha256:0000000000000000000000000000000000000000000000000000000000000000","limits":{"cpu":"1","memory":"512Mi","output_max_bytes":262144,"timeout_seconds":60,"work_mib":256},"name":"box","network":"none","run_as":null,"runtime_class":null,"warm":{"idle_seconds":900,"max_seconds":3600}}"#;
+        assert_eq!(base.fingerprint(), before);
+        let plain = allow(&["/bin/cat"]);
+        assert!(plain.fingerprint().ends_with(r#""warm":null}"#), "{}", plain.fingerprint());
+    }
+
+    #[test]
+    fn a_task_scope_changes_the_fingerprint_and_the_approval_canonical_settings() {
+        let mut conv = allow(&["/bin/cat"]);
+        conv.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600, scope: WarmScope::Conversation });
+        let mut task = conv.clone();
+        task.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600, scope: WarmScope::Task });
+        assert!(task.task_scoped() && !conv.task_scoped() && !allow(&["/bin/cat"]).task_scoped());
+        assert_ne!(conv.fingerprint(), task.fingerprint());
+        assert!(task.fingerprint().contains(r#""warm":{"idle_seconds":900,"max_seconds":3600,"scope":"task"}"#), "{}", task.fingerprint());
+        assert!(!conv.fingerprint().contains("scope"));
+        let call = Prepared { argv: vec!["/bin/cat".into()], stdin: None, cwd: "/work".into(), timeout_seconds: 60 };
+        let v: Value = serde_json::from_str(&canonical(&task, &call)).unwrap();
+        assert_eq!(v["settings"]["warm"], json!({"idle_seconds": 900, "max_seconds": 3600, "scope": "task"}));
+        let v: Value = serde_json::from_str(&canonical(&conv, &call)).unwrap();
+        assert_eq!(v["settings"]["warm"], json!({"idle_seconds": 900, "max_seconds": 3600}));
+        let mut with_vol = task.clone();
+        with_vol.volumes = vec![kubeclaw_store::volume::VolumeDecl { class: "scratch".into(), path: "/work".into(), read_only: None }];
+        assert_ne!(with_vol.fingerprint(), task.fingerprint(), "volumes change it as before");
+    }
+
+    #[test]
+    fn from_manifest_reads_the_scope_and_fails_closed() {
+        let base = |warm: Value| kubeclaw_store::sandbox::SandboxManifest {
+            name: "box".into(),
+            image: "img".into(),
+            description: "d".into(),
+            commands: allow_json(&["/bin/cat"]),
+            network: "none".into(),
+            credentials: vec![],
+            runtime_class: None,
+            limits: json!({"timeout_seconds": 60, "cpu": "1", "memory": "512Mi", "output_max_bytes": 1024, "work_mib": 16}),
+            approval: "always".into(),
+            warm: Some(warm),
+            run_as: None,
+            volumes: vec![],
+        };
+        let w = |m: &kubeclaw_store::sandbox::SandboxManifest| SandboxEntry::from_manifest(m).unwrap().warm.unwrap();
+        assert_eq!(w(&base(json!({"idle_seconds": 120}))).scope, WarmScope::Conversation);
+        assert_eq!(w(&base(json!({"scope": "conversation"}))).scope, WarmScope::Conversation);
+        assert_eq!(w(&base(json!({"scope": null}))).scope, WarmScope::Conversation);
+        let t = w(&base(json!({"scope": "task"})));
+        assert_eq!((t.scope, t.max_seconds, t.idle_seconds), (WarmScope::Task, 86_400, 900), "an unset task max_seconds reads the task default");
+        assert_eq!(w(&base(json!({"scope": "task", "max_seconds": 7200}))).max_seconds, 7200);
+        for bad in [json!({"scope": "x"}), json!({"scope": 1}), json!({"scope": "Task"})] {
+            assert!(SandboxEntry::from_manifest(&base(bad.clone())).is_err(), "{bad}");
+        }
+        let vols = vec![kubeclaw_store::volume::VolumeDecl { class: "scratch".into(), path: "/work".into(), read_only: None }];
+        let mut conv_vols = base(json!({"idle_seconds": 120}));
+        conv_vols.volumes = vols.clone();
+        assert!(SandboxEntry::from_manifest(&conv_vols).is_err(), "a conversation warm sandbox with volumes");
+        let mut task_vols = base(json!({"scope": "task"}));
+        task_vols.volumes = vols;
+        assert!(SandboxEntry::from_manifest(&task_vols).is_ok(), "a task warm sandbox may hold volumes");
+        let mut task_creds = base(json!({"scope": "task"}));
+        task_creds.credentials = vec!["c".into()];
+        assert!(SandboxEntry::from_manifest(&task_creds).is_err(), "a task warm sandbox refuses credentials");
+    }
+
+    #[test]
     fn the_warm_switch_off_makes_a_warm_sandbox_per_call_and_first_use_always() {
         let mut e = allow(&["/bin/cat"]);
-        e.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600 });
+        e.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600, scope: WarmScope::Conversation });
         e.approval = Approval::FirstUse;
         let off = e.clone().with_warm_switch(false);
         assert_eq!((off.warm, off.approval), (None, Approval::Always));
@@ -1071,7 +1291,7 @@ mod tests {
             volumes: vec![],
         };
         let e = SandboxEntry::from_manifest(&base()).unwrap();
-        assert_eq!((e.approval, e.warm), (Approval::FirstUse, Some(Warm { idle_seconds: 120, max_seconds: 3600 })));
+        assert_eq!((e.approval, e.warm), (Approval::FirstUse, Some(Warm { idle_seconds: 120, max_seconds: 3600, scope: WarmScope::Conversation })));
         let mut no_warm = base();
         no_warm.warm = None;
         assert!(SandboxEntry::from_manifest(&no_warm).is_err(), "first_use needs warm");
@@ -1097,7 +1317,7 @@ mod tests {
     fn the_description_is_per_sandbox() {
         let mut warm = allow(&["/bin/cat"]);
         warm.name = "w".into();
-        warm.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600 });
+        warm.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600, scope: WarmScope::Conversation });
         let mut per_call = allow(&["/bin/cat"]);
         per_call.name = "p".into();
         let d = description(&[("w".to_string(), warm), ("p".to_string(), per_call)].into_iter().collect(), &BTreeMap::new());
@@ -1115,6 +1335,15 @@ mod tests {
         let text = render();
         assert!(text.contains("kubeclaw_sandbox_warm_stops_total{sandbox=\"unit_w\",reason=\"idle\"} 1"), "{text}");
         assert!(text.contains("# TYPE kubeclaw_sandbox_warm_active gauge\nkubeclaw_sandbox_warm_active "), "{text}");
+    }
+
+    #[test]
+    fn warm_stops_count_the_task_and_volume_reasons() {
+        record_warm_stop("unit_reasons", "task_ended");
+        record_warm_stop("unit_reasons", "volume_erased");
+        assert_eq!(warm_stops("unit_reasons", "task_ended"), 1);
+        assert_eq!(warm_stops("unit_reasons", "volume_erased"), 1);
+        assert_eq!(warm_stops("unit_reasons", "other"), 0);
     }
 
     #[test]

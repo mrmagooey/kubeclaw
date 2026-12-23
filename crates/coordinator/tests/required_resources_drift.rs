@@ -211,6 +211,7 @@ async fn put_class(pool: &PgPool, name: &str) {
         idle_days: Some(30),
         claim: None,
         description: String::new(),
+        retain_seconds: 0,
     };
     vol::put_class(pool, &c).await.unwrap();
 }

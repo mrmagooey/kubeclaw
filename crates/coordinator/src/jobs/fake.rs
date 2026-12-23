@@ -169,6 +169,7 @@ struct Vols {
     inflight: Vec<(u64, Vec<uuid::Uuid>)>,
     next_inflight: u64,
     barriers: Vec<(String, Vec<uuid::Uuid>)>,
+    pod_counts: usize,
 }
 
 /// Removes a run's in-flight mounts when `run` returns or is dropped.
@@ -328,6 +329,11 @@ impl FakeJobRunner {
             p.created = created;
         }
     }
+    /// Warm pods (any phase, `deleting` ones included) whose mounts hold the managed volume `id`.
+    fn warm_pods_mounting(&self, id: uuid::Uuid) -> usize {
+        let w = self.warm.lock().unwrap();
+        w.pods.values().filter(|p| p.spec.mounts.iter().any(|m| m.volume_id == Some(id))).count()
+    }
     /// Test hook: adds a pod as if it had been created out of band (no start counted).
     pub fn insert_warm_pod(&self, spec: WarmPodSpec, phase: WarmPhase, created: chrono::DateTime<chrono::Utc>) {
         self.warm.lock().unwrap().pods.insert(spec.pod_name.clone(), FakeWarmPod { spec, phase, created, deleting: false, hide_warm_id: false });
@@ -408,6 +414,10 @@ impl FakeJobRunner {
     /// Every `run` that carried mounts.
     pub fn volume_jobs(&self) -> Vec<RecordedMounts> {
         self.vols.lock().unwrap().jobs.clone()
+    }
+    /// How many times `pods_with_volume` was asked.
+    pub fn pods_with_volume_calls(&self) -> usize {
+        self.vols.lock().unwrap().pod_counts
     }
     /// The `(job name, ids)` of every `volume_release_barrier` call.
     pub fn volume_barriers(&self) -> Vec<(String, Vec<uuid::Uuid>)> {
@@ -656,6 +666,10 @@ impl JobRunner for FakeJobRunner {
         if w.fail_start {
             anyhow::bail!("FakeJobRunner: warm_start is scripted to fail");
         }
+        let work_mounted = spec.mounts.iter().any(|m| m.path == "/work");
+        anyhow::ensure!(work_mounted == (spec.work == crate::jobs::WorkSource::Pvc), "FakeJobRunner: /work source and mounts disagree");
+        let mut paths = std::collections::HashSet::new();
+        anyhow::ensure!(spec.mounts.iter().all(|m| paths.insert(m.path.as_str())), "FakeJobRunner: two volume mounts share a path");
         if w.pods.contains_key(&spec.pod_name) {
             anyhow::bail!("FakeJobRunner: pod '{}' already exists", spec.pod_name);
         }
@@ -840,7 +854,8 @@ impl JobRunner for FakeJobRunner {
 
     async fn pods_with_volume(&self, id: uuid::Uuid) -> anyhow::Result<usize> {
         let mut v = self.vols.lock().unwrap();
-        let running = v.inflight.iter().filter(|(_, ids)| ids.contains(&id)).count();
+        v.pod_counts += 1;
+        let running = v.inflight.iter().filter(|(_, ids)| ids.contains(&id)).count() + self.warm_pods_mounting(id);
         let Some((n, left)) = v.pods.get_mut(&id) else { return Ok(running) };
         let answer = *n;
         match left {
@@ -1705,5 +1720,28 @@ mod tests {
         assert_eq!(rec[0].mounts, [m]);
         assert_eq!(rec[0].pod_labels["kubeclaw.io/volumes"], "true");
         assert_eq!(rec[0].job_name.as_deref(), Some(crate::jobs::k8s::tool_job_name("t", "turn-1", vid(9)).as_str()));
+    }
+
+    #[tokio::test]
+    async fn the_fake_counts_warm_pods_that_mount_a_volume_until_they_are_gone() {
+        let f = FakeJobRunner::new(HashMap::new());
+        let id = vid(5);
+        let s = crate::jobs::WarmPodSpec {
+            pod_name: "kc-warm-a".into(),
+            warm_id: vid(1),
+            tool: tool("t"),
+            lifetime: std::time::Duration::from_secs(60),
+            work: crate::jobs::WorkSource::Pvc,
+            mounts: vec![VolumeMount { claim: crate::jobs::volume_pvc_name(id), path: "/work".into(), read_only: false, volume_id: Some(id) }],
+        };
+        f.insert_warm_pod(s, WarmPhase::Running, chrono::Utc::now());
+        assert_eq!(f.pods_with_volume(id).await.unwrap(), 1);
+        assert_eq!(f.pods_with_volume(vid(6)).await.unwrap(), 0);
+        f.set_warm_delete_leaves_pod(true);
+        f.warm_delete("kc-warm-a").await.unwrap();
+        assert_eq!(f.pods_with_volume(id).await.unwrap(), 1, "a deleting pod still counts");
+        f.set_warm_delete_leaves_pod(false);
+        f.warm_delete("kc-warm-a").await.unwrap();
+        assert_eq!(f.pods_with_volume(id).await.unwrap(), 0);
     }
 }

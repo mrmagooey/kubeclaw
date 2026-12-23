@@ -135,6 +135,11 @@ pub struct CoordinatorConfig {
     pub sandbox_warm_max_seconds: u64,
     /// `KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL` (default 2, `1..=10`): warm sandbox rows per principal, stopping ones included.
     pub sandbox_warm_per_principal: u32,
+    /// `KUBECLAW_SANDBOX_WARM_TASK_MAX_SECONDS` (default 86400, `300..=86400`): the ceiling of a task-scoped warm pod's lifetime and of
+    /// `warm.max_seconds` for `scope: task`.
+    pub sandbox_warm_task_max_seconds: u64,
+    /// `KUBECLAW_SANDBOX_WARM_TASK_PER_PRINCIPAL` (default 4, `1..=20`): task-scoped warm sandbox rows per principal, stopping ones included.
+    pub sandbox_warm_task_per_principal: u32,
     /// `KUBECLAW_SANDBOX_WARM_TOTAL` (default 50, `1..=500`): warm sandbox rows in the deployment, stopping ones included.
     pub sandbox_warm_total: u32,
     /// `KUBECLAW_VOLUMES` (`true|false`, default `false`, docs/specs/2026-11-26-v2-managed-volumes.md V13): whether tools and sandboxes declaring `volumes`
@@ -396,6 +401,8 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("sandbox_warm", &self.sandbox_warm)
             .field("sandbox_warm_max_seconds", &self.sandbox_warm_max_seconds)
             .field("sandbox_warm_per_principal", &self.sandbox_warm_per_principal)
+            .field("sandbox_warm_task_max_seconds", &self.sandbox_warm_task_max_seconds)
+            .field("sandbox_warm_task_per_principal", &self.sandbox_warm_task_per_principal)
             .field("sandbox_warm_total", &self.sandbox_warm_total)
             .field("volumes", &self.volumes)
             .field("volume_max_mib", &self.volume_max_mib)
@@ -738,15 +745,8 @@ impl CoordinatorConfig {
             300,
             14_400,
         )?;
-        let sandbox_warm_per_principal = parse_bounded_seconds(
-            "KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL",
-            lookup("KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL").as_deref(),
-            2,
-            1,
-            10,
-        )? as u32;
-        let sandbox_warm_total =
-            parse_bounded_seconds("KUBECLAW_SANDBOX_WARM_TOTAL", lookup("KUBECLAW_SANDBOX_WARM_TOTAL").as_deref(), 50, 1, 500)? as u32;
+        let (sandbox_warm_per_principal, sandbox_warm_total, sandbox_warm_task_max_seconds, sandbox_warm_task_per_principal) =
+            parse_warm_pod_caps(lookup)?;
         let volumes = parse_true_false("KUBECLAW_VOLUMES", lookup("KUBECLAW_VOLUMES").as_deref(), false)?;
         let (volume_max_mib, volume_per_principal, volume_principal_max_mib, volume_total) = parse_volume_limits(lookup)?;
         let approval_ui_url = parse_approval_ui_url(lookup("KUBECLAW_APPROVAL_UI_URL").as_deref())?;
@@ -801,6 +801,8 @@ impl CoordinatorConfig {
             sandbox_warm,
             sandbox_warm_max_seconds,
             sandbox_warm_per_principal,
+            sandbox_warm_task_max_seconds,
+            sandbox_warm_task_per_principal,
             sandbox_warm_total,
             volumes,
             volume_max_mib,
@@ -1051,6 +1053,9 @@ impl Default for BackgroundConfig {
 
 /// The default of `KUBECLAW_SANDBOX_WARM_MAX_SECONDS`.
 pub const DEFAULT_SANDBOX_WARM_MAX_SECONDS: u64 = 3600;
+
+/// The default of `KUBECLAW_SANDBOX_WARM_TASK_MAX_SECONDS`.
+pub const DEFAULT_SANDBOX_WARM_TASK_MAX_SECONDS: u64 = 86_400;
 
 /// The default of `KUBECLAW_VOLUME_MAX_MIB`.
 pub const DEFAULT_VOLUME_MAX_MIB: u64 = 10_240;
@@ -1487,6 +1492,18 @@ fn parse_agent_run_caps(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> 
     ))
 }
 
+/// The warm sandbox pod caps: `(KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL, KUBECLAW_SANDBOX_WARM_TOTAL, KUBECLAW_SANDBOX_WARM_TASK_MAX_SECONDS,
+/// KUBECLAW_SANDBOX_WARM_TASK_PER_PRINCIPAL)`.
+fn parse_warm_pod_caps(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<(u32, u32, u64, u32)> {
+    let get = |k: &str, default: u64, lo: u64, hi: u64| parse_bounded_seconds(k, lookup(k).as_deref(), default, lo, hi);
+    Ok((
+        get("KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL", 2, 1, 10)? as u32,
+        get("KUBECLAW_SANDBOX_WARM_TOTAL", 50, 1, 500)? as u32,
+        get("KUBECLAW_SANDBOX_WARM_TASK_MAX_SECONDS", DEFAULT_SANDBOX_WARM_TASK_MAX_SECONDS, 300, 86_400)?,
+        get("KUBECLAW_SANDBOX_WARM_TASK_PER_PRINCIPAL", 4, 1, 20)? as u32,
+    ))
+}
+
 /// The managed-volume limits: `(KUBECLAW_VOLUME_MAX_MIB, KUBECLAW_VOLUME_PER_PRINCIPAL, KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB, KUBECLAW_VOLUME_TOTAL)`.
 fn parse_volume_limits(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<(u64, u32, u64, u32)> {
     let get = |k: &str, default: u64, lo: u64, hi: u64| parse_bounded_seconds(k, lookup(k).as_deref(), default, lo, hi);
@@ -1773,6 +1790,8 @@ mod tests {
         "KUBECLAW_SANDBOX_WARM",
         "KUBECLAW_SANDBOX_WARM_MAX_SECONDS",
         "KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL",
+        "KUBECLAW_SANDBOX_WARM_TASK_MAX_SECONDS",
+        "KUBECLAW_SANDBOX_WARM_TASK_PER_PRINCIPAL",
         "KUBECLAW_SANDBOX_WARM_TOTAL",
         "KUBECLAW_VOLUMES",
         "KUBECLAW_VOLUME_MAX_MIB",
@@ -2293,6 +2312,8 @@ mod tests {
             sandbox_warm: false,
             sandbox_warm_max_seconds: DEFAULT_SANDBOX_WARM_MAX_SECONDS,
             sandbox_warm_per_principal: 2,
+            sandbox_warm_task_max_seconds: DEFAULT_SANDBOX_WARM_TASK_MAX_SECONDS,
+            sandbox_warm_task_per_principal: 4,
             sandbox_warm_total: 50,
             volumes: false,
             volume_max_mib: DEFAULT_VOLUME_MAX_MIB,
@@ -3562,6 +3583,7 @@ mod tests {
         assert!(CoordinatorConfig::from_env().unwrap_err().to_string().contains("KUBECLAW_SANDBOX_EXEC"));
         std::env::remove_var("KUBECLAW_SANDBOX_EXEC");
         assert!(!c.sandbox_warm && c.sandbox_warm_max_seconds == 3600 && c.sandbox_warm_per_principal == 2 && c.sandbox_warm_total == 50, "warm defaults");
+        assert_eq!((c.sandbox_warm_task_max_seconds, c.sandbox_warm_task_per_principal), (86_400, 4), "task warm defaults");
         std::env::set_var("KUBECLAW_SANDBOX_WARM", "true");
         assert!(CoordinatorConfig::from_env().unwrap().sandbox_warm);
         std::env::set_var("KUBECLAW_SANDBOX_WARM", "1");
@@ -3571,6 +3593,8 @@ mod tests {
             ("KUBECLAW_SANDBOX_WARM_MAX_SECONDS", 300u64, 14_400u64),
             ("KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL", 1, 10),
             ("KUBECLAW_SANDBOX_WARM_TOTAL", 1, 500),
+            ("KUBECLAW_SANDBOX_WARM_TASK_MAX_SECONDS", 300, 86_400),
+            ("KUBECLAW_SANDBOX_WARM_TASK_PER_PRINCIPAL", 1, 20),
         ] {
             for ok in [lo, hi] {
                 std::env::set_var(var, ok.to_string());
