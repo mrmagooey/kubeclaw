@@ -1583,3 +1583,133 @@ async fn list_tasks_admin_parent_filter_and_external_ids() {
         ]
     );
 }
+
+// ---- Lock order: a parent ending against a conversation delete or a principal erase (review finding BR5) ----
+//
+// The parent-ended trigger locks the parent row and then its children. A writer that ends every running task in one statement locks
+// them in scan order, so it may hold a child while it waits for the parent: a lock cycle. Both writers lock parents first.
+
+async fn deadlock_count(pool: &PgPool) -> i64 {
+    // The counter is flushed by the victim's backend when it goes idle; give it a moment.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    sqlx::query_scalar("SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A running parent with one running child where the parent's row version sits AFTER the child's in the heap, so a scan of the
+/// conversation's running tasks reaches the child first.
+async fn parent_after_child(w: &World) -> (TaskRow, TaskRow) {
+    let (parent, kids) = parent_with_children(w, 1).await;
+    sqlx::query(
+        "UPDATE task SET external_id = 'parent-moved', external_key = 'parent-moved' WHERE id = $1",
+    )
+    .bind(parent.id.0)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    (parent, kids[0].clone())
+}
+
+/// The parent end lands while the other writer waits on the parent: `holder` holds the parent row, the writer runs and blocks, then the
+/// holder ends the parent (its trigger takes the child). Returns the holder's own result.
+async fn end_parent_while_writer_waits(
+    w: &World,
+    parent: &TaskRow,
+    writer_fragment: &str,
+    writer: tokio::task::JoinHandle<()>,
+    holder: sqlx::Transaction<'static, sqlx::Postgres>,
+) -> sqlx::Result<()> {
+    wait_blocked(&w.pool, writer_fragment).await;
+    let mut holder = holder;
+    let ended = sqlx::query(
+        "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'test:done', cancel_reason = 'x' \
+         WHERE id = $1 AND status = 'running'",
+    )
+    .bind(parent.id.0)
+    .execute(&mut *holder)
+    .await;
+    let out = match ended {
+        Ok(_) => holder.commit().await,
+        Err(e) => Err(e),
+    };
+    writer.await.unwrap();
+    out
+}
+
+async fn hold_parent(w: &World, parent: &TaskRow) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut holder = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM task WHERE id = $1 FOR UPDATE")
+        .bind(parent.id.0)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    holder
+}
+
+#[tokio::test]
+async fn parent_end_and_conversation_delete_do_not_deadlock() {
+    let w = world().await;
+    let (parent, child) = parent_after_child(&w).await;
+    let before = deadlock_count(&w.pool).await;
+    let holder = hold_parent(&w, &parent).await;
+    let (pool, conv) = (w.pool.clone(), w.conv.0);
+    let writer = tokio::spawn(async move {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("DELETE FROM conversation WHERE id = $1")
+            .bind(conv)
+            .execute(&mut *tx)
+            .await
+            .expect("conversation delete must not fail (40P01 deadlock)");
+        tx.commit().await.unwrap();
+    });
+    let ended =
+        end_parent_while_writer_waits(&w, &parent, "DELETE FROM conversation", writer, holder)
+            .await;
+    ended.expect("parent end must not fail (40P01 deadlock)");
+    assert_eq!(
+        deadlock_count(&w.pool).await,
+        before,
+        "no deadlock was detected"
+    );
+    assert_eq!(reload(&w, child.id).await.status, TaskStatus::Cancelled);
+    assert_eq!(reload(&w, parent.id).await.status, TaskStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn parent_end_and_principal_erase_do_not_deadlock() {
+    let w = world().await;
+    let (parent, child) = parent_after_child(&w).await;
+    let admin = PrincipalId(insert_user(&w.pool, "admin", None, "active").await);
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(w.principal.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let before = deadlock_count(&w.pool).await;
+    let holder = hold_parent(&w, &parent).await;
+    let (pool, who) = (w.pool.clone(), w.principal.0);
+    let writer = tokio::spawn(async move {
+        // The erase retries a deadlock victim on its own; the deadlock counter below still shows that one happened.
+        erase_principal_rows(&pool, who, admin, "admin")
+            .await
+            .expect("principal erase must succeed");
+    });
+    let ended = end_parent_while_writer_waits(
+        &w,
+        &parent,
+        "ORDER BY (parent_task_id IS NOT NULL)",
+        writer,
+        holder,
+    )
+    .await;
+    ended.expect("parent end must not fail (40P01 deadlock)");
+    assert_eq!(
+        deadlock_count(&w.pool).await,
+        before,
+        "no deadlock was detected"
+    );
+    assert_eq!(reload(&w, child.id).await.status, TaskStatus::Cancelled);
+    assert_ne!(reload(&w, parent.id).await.status, TaskStatus::Running);
+}

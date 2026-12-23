@@ -152,6 +152,14 @@ async fn erase_principal_rows_once(
         .execute(&mut *tx)
         .await?
         .rows_affected();
+    // Lock order parent -> child: the parent-ended trigger (0120) locks a parent's children while it holds the parent, so the one UPDATE
+    // below must not take a child first and then wait for its parent. Lock the principal's running tasks parents-first up front.
+    sqlx::query(
+        "SELECT id FROM task WHERE principal = $1 AND status = 'running' ORDER BY (parent_task_id IS NOT NULL), id FOR UPDATE",
+    )
+    .bind(user)
+    .fetch_all(&mut *tx)
+    .await?;
     let tasks_cancelled = sqlx::query(
         "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:principal_erased', \
                 cancel_reason = 'cancelled' WHERE principal = $1 AND status = 'running'",
