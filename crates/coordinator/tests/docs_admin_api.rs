@@ -461,6 +461,8 @@ fn the_approval_object_documents_every_serialized_field() {
         parked: false,
         announced: false,
         decided_by: None,
+        started_via: None,
+        parent_task: None,
     };
     let keys: Set<String> = serde_json::to_value(&view)
         .unwrap()

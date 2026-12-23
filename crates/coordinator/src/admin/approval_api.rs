@@ -546,6 +546,9 @@ mod tests {
             decided_by_username: None,
             decided_by_integration: None,
             required_resources: None,
+            started_via: None,
+            parent_task_id: None,
+            parent_task_external_id: None,
         }
     }
 

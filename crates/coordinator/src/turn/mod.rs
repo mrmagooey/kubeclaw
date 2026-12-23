@@ -1379,6 +1379,9 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
         // P12: the label of a request raised inside a run; a foreground one is never parked.
         agent_run: run.zip(subject.agent_run).map(|(g, id)| approval::AgentRunLabel { id, profile: g.profile.to_string(), mode: g.mode.to_string(), api_key: None }),
         parked: false,
+        // An in-turn request is never a capability background run's.
+        started_via: None,
+        parent_task: None,
     };
     let id = view.id;
     let registry = deps.turn_control.approvals();

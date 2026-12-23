@@ -16,10 +16,11 @@ pub(crate) const COLUMNS: &str = "a.id, a.principal, u.username, a.turn_id, a.ch
      a.source, a.reasons, a.rewritten_by, a.arguments_sha256, a.state, a.resolution, a.created_at, a.expires_at, \
      a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, \
      r.api_key_id AS agent_api_key_id, r.api_key_name AS agent_api_key_name, a.parked, \
-     (a.announced_at IS NOT NULL) AS announced, a.decided_by_delegate, dd.username AS decided_by_username, dd.integration AS decided_by_integration, a.required_resources";
+     (a.announced_at IS NOT NULL) AS announced, a.decided_by_delegate, dd.username AS decided_by_username, dd.integration AS decided_by_integration, a.required_resources, \
+     r.started_via, pt.id AS parent_task_id, pt.external_id AS parent_task_external_id";
 
 /// The `FROM` and joins every [`COLUMNS`] select shares.
-pub(crate) const FROM_JOINS: &str = r#"FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id LEFT JOIN "user" dd ON dd.id = a.decided_by_delegate"#;
+pub(crate) const FROM_JOINS: &str = r#"FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id LEFT JOIN "user" dd ON dd.id = a.decided_by_delegate LEFT JOIN task ct ON ct.id = r.task_id LEFT JOIN task pt ON pt.id = ct.parent_task_id"#;
 
 pub use crate::approval_live::{
     decide_live, find_pending_by_code, get_many, owner_of_approval, owners_of_approvals, pending_page, pending_page_in, state_of, Check,
@@ -91,6 +92,12 @@ pub struct ApprovalRow {
     pub decided_by_integration: Option<bool>,
     /// See [`NewApproval::required_resources`]. Never sent to a client.
     pub required_resources: Option<Vec<String>>,
+    /// `capability:<name>` when a capability started the run the request was raised in (`agent_run.started_via`); `None` for a turn's own
+    /// call, a model-started run and an erased run.
+    pub started_via: Option<String>,
+    /// The parent task of that run's task and its external id (`None` without a run or a parent).
+    pub parent_task_id: Option<Uuid>,
+    pub parent_task_external_id: Option<String>,
 }
 
 /// The delegate behind a decision (D10): who decided and the grant that allowed it. Stored on the row; the audit principal stays the owner.
@@ -292,7 +299,7 @@ pub async fn resolve_stale(pool: &PgPool, id: Uuid, older_than: Duration) -> any
 
 pub async fn get(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<ApprovalRow>> {
     Ok(sqlx::query_as(&format!(
-        r#"SELECT {COLUMNS} FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id LEFT JOIN "user" dd ON dd.id = a.decided_by_delegate WHERE a.id = $1"#
+        r#"SELECT {COLUMNS} {FROM_JOINS} WHERE a.id = $1"#
     ))
     .bind(id)
     .fetch_optional(pool)
@@ -318,7 +325,7 @@ pub async fn list_page(
 ) -> anyhow::Result<Vec<ApprovalRow>> {
     let (after_ts, after_id) = after.unzip();
     Ok(sqlx::query_as(&format!(
-        r#"SELECT {COLUMNS} FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id LEFT JOIN "user" dd ON dd.id = a.decided_by_delegate
+        r#"SELECT {COLUMNS} {FROM_JOINS}
             WHERE ($1::uuid IS NULL OR a.principal = $1)
               AND ($2::text IS NULL OR {STATE_FILTER})
               AND ($3::timestamptz IS NULL OR (a.created_at, a.id) < ($3, $4))
@@ -347,7 +354,7 @@ pub async fn list_page_for(
 ) -> anyhow::Result<Vec<ApprovalRow>> {
     let (after_ts, after_id) = after.unzip();
     Ok(sqlx::query_as(&format!(
-        r#"SELECT {COLUMNS} FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id LEFT JOIN "user" dd ON dd.id = a.decided_by_delegate
+        r#"SELECT {COLUMNS} {FROM_JOINS}
             WHERE a.principal = ANY($1)
               AND ($2::text IS NULL OR {STATE_FILTER})
               AND ($3::timestamptz IS NULL OR (a.created_at, a.id) < ($3, $4))
@@ -834,9 +841,11 @@ const PARKED_SELECT: &str = "SELECT a.id, a.principal, u.username, a.turn_id, a.
      a.source, a.reasons, a.rewritten_by, a.arguments_sha256, a.state, a.resolution, a.created_at, a.expires_at, \
      a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, \
      r.api_key_id AS agent_api_key_id, r.api_key_name AS agent_api_key_name, a.parked, \
-     (a.announced_at IS NOT NULL) AS announced, a.decided_by_delegate, dd.username AS decided_by_username, dd.integration AS decided_by_integration, a.required_resources, NULL::text AS canonical_args \
+     (a.announced_at IS NOT NULL) AS announced, a.decided_by_delegate, dd.username AS decided_by_username, dd.integration AS decided_by_integration, a.required_resources, \
+     r.started_via, pt.id AS parent_task_id, pt.external_id AS parent_task_external_id, NULL::text AS canonical_args \
      FROM approval_request a LEFT JOIN \"user\" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id \
      LEFT JOIN \"user\" dd ON dd.id = a.decided_by_delegate \
+     LEFT JOIN task ct ON ct.id = r.task_id LEFT JOIN task pt ON pt.id = ct.parent_task_id \
      WHERE a.parked AND a.state = 'pending' AND a.expires_at > now()";
 
 /// The principal's pending, unexpired parked requests, newest first (P8). `canonical_args` is NULL: the arguments are not read.

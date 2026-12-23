@@ -1335,3 +1335,89 @@ async fn a_refused_row_survives_the_parent_ending_before_the_reclaim() {
         audits
     );
 }
+
+fn assert_labels(r: &ar::ApprovalRow, parent: Uuid, parent_external: &str, via: &str) {
+    assert_eq!(r.started_via.as_deref(), Some(via));
+    assert_eq!(r.parent_task_id, Some(parent));
+    assert_eq!(r.parent_task_external_id.as_deref(), Some(parent_external));
+}
+
+#[tokio::test]
+async fn every_select_shape_carries_started_via_and_parent() {
+    let w = world().await;
+    let p = parent(&w).await;
+    let ext: String = sqlx::query_scalar("SELECT external_id FROM task WHERE id = $1")
+        .bind(p)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    let (run, _, _) = child(&w, p, StartedBy::Capability).await;
+    let a = pend(&w, run).await;
+    let via = "capability:echo";
+
+    assert_labels(&ar::get(&w.pool, a).await.unwrap().unwrap(), p, &ext, via);
+    let page = ar::list_page(&w.pool, None, None, None, 10, true)
+        .await
+        .unwrap();
+    assert_labels(page.iter().find(|r| r.id == a).unwrap(), p, &ext, via);
+    let page = ar::list_page_for(&w.pool, &[w.user], None, None, 10, true)
+        .await
+        .unwrap();
+    assert_labels(page.iter().find(|r| r.id == a).unwrap(), p, &ext, via);
+    for list in [
+        ar::list_parked_pending(&w.pool, w.user).await.unwrap(),
+        ar::list_parked_pending_for(&w.pool, &[w.user])
+            .await
+            .unwrap(),
+        ar::list_parked_pending_any(&w.pool, None).await.unwrap(),
+    ] {
+        assert_labels(
+            &list.iter().find(|r| r.row.id == a).unwrap().row,
+            p,
+            &ext,
+            via,
+        );
+    }
+    let page = ar::pending_page(&w.pool, None, None, 10).await.unwrap();
+    assert_labels(page.iter().find(|r| r.id == a).unwrap(), p, &ext, via);
+    let page = ar::pending_page_in(&w.pool, Some(&[w.user]), None, 10)
+        .await
+        .unwrap();
+    assert_labels(page.iter().find(|r| r.id == a).unwrap(), p, &ext, via);
+    let many = ar::get_many(&w.pool, &[a]).await.unwrap();
+    assert_labels(&many[0], p, &ext, via);
+}
+
+#[tokio::test]
+async fn a_model_started_request_has_none_of_them() {
+    let w = world().await;
+    let (run, _, _) = child_for(&w, w.user, None, StartedBy::Model).await;
+    let a = pend(&w, run).await;
+    let none = |r: &ar::ApprovalRow| {
+        assert_eq!(r.started_via, None);
+        assert_eq!(r.parent_task_id, None);
+        assert_eq!(r.parent_task_external_id, None);
+    };
+    none(&ar::get(&w.pool, a).await.unwrap().unwrap());
+    let parked = ar::list_parked_pending(&w.pool, w.user).await.unwrap();
+    none(&parked.iter().find(|r| r.row.id == a).unwrap().row);
+    none(&ar::get_many(&w.pool, &[a]).await.unwrap()[0]);
+}
+
+#[tokio::test]
+async fn a_request_whose_run_was_erased_has_none() {
+    let w = world().await;
+    let p = parent(&w).await;
+    let (run, _, _) = child(&w, p, StartedBy::Capability).await;
+    let a = pend(&w, run).await;
+    sqlx::query("DELETE FROM agent_run WHERE id = $1")
+        .bind(run)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let r = ar::get(&w.pool, a).await.unwrap().unwrap();
+    assert_eq!(r.agent_run_id, None);
+    assert_eq!(r.started_via, None);
+    assert_eq!(r.parent_task_id, None);
+    assert_eq!(r.parent_task_external_id, None);
+}

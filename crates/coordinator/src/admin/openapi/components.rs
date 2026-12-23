@@ -94,6 +94,8 @@ pub(super) fn approval_props() -> Vec<(&'static str, Value)> {
         ("parked", boolean()),
         ("announced", boolean()),
         ("decided_by", nullable(r("UserRef"))),
+        ("started_via", nullable(string())),
+        ("parent_task", nullable(r("ApprovalParentTask"))),
     ]
 }
 
@@ -587,6 +589,10 @@ fn build_schemas() -> Map<String, Value> {
     put("ApprovalSource", approval_source());
     put("ApprovalReason", approval_reason());
     put("ApprovalAgentRun", agent_run_label());
+    put(
+        "ApprovalParentTask",
+        obj(vec![("id", uuid()), ("external_id", string())]),
+    );
     put("Approval", obj(approval_props()));
     put(
         "ApprovalDetail",

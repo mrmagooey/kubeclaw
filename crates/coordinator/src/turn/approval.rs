@@ -463,6 +463,18 @@ pub struct ApprovalView {
     /// D10 (docs/specs/2026-12-05-v2-delegated-access.md): the delegate that decided the request (resolution `delegate`), `null`
     /// otherwise.
     pub decided_by: Option<DeciderLabel>,
+    /// `capability:<name>` when a capability started the background run the request was raised in; `null` otherwise. Never reaches the
+    /// channel protocol ([`ApprovalView::to_proto`]).
+    pub started_via: Option<String>,
+    /// The parent task of that run's task (the capability's own task): `{id, external_id}`, or `null`.
+    pub parent_task: Option<ParentTaskLabel>,
+}
+
+/// The task a capability-started run belongs under, as an approval names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ParentTaskLabel {
+    pub id: Uuid,
+    pub external_id: String,
 }
 
 /// The delegate behind a `delegate` resolution as it is named in a view: the user reference `{id, username, integration}`, with the
@@ -536,6 +548,8 @@ impl From<&ApprovalRow> for ApprovalView {
             parked: r.parked,
             announced: r.announced,
             decided_by: r.decided_by_delegate.zip(r.decided_by_username.clone()).map(|(id, username)| DeciderLabel { id, username, integration: r.decided_by_integration.unwrap_or(false) }),
+            started_via: r.started_via.clone(),
+            parent_task: r.parent_task_id.zip(r.parent_task_external_id.clone()).map(|(id, external_id)| ParentTaskLabel { id, external_id }),
         }
     }
 }
@@ -1105,6 +1119,8 @@ mod tests {
         ApprovalView {
             announced: false,
             decided_by: None,
+            started_via: None,
+            parent_task: None,
             id: Uuid::from_u128(id),
             principal: PrincipalId(Uuid::from_u128(principal)),
             state: ApprovalState::Pending,
@@ -1817,6 +1833,31 @@ mod tests {
         let p = v.to_proto();
         assert_eq!((p.state.as_str(), p.resolution.as_str(), p.rewritten_by.as_str()), ("denied", "admin", "g"));
         assert_eq!(p.decided_at, "2026-01-02T03:04:05.000Z");
+    }
+
+    #[test]
+    fn approval_view_serialises_started_via_and_parent_task_present_and_null() {
+        let mut v = view(3, 1);
+        let j = serde_json::to_value(&v).unwrap();
+        assert!(j.as_object().unwrap().contains_key("started_via"));
+        assert!(j["started_via"].is_null());
+        assert!(j.as_object().unwrap().contains_key("parent_task"));
+        assert!(j["parent_task"].is_null());
+        let parent = Uuid::from_u128(9);
+        v.started_via = Some("capability:echo".into());
+        v.parent_task = Some(ParentTaskLabel { id: parent, external_id: "ext-9".into() });
+        let j = serde_json::to_value(&v).unwrap();
+        assert_eq!(j["started_via"], "capability:echo");
+        assert_eq!(j["parent_task"], serde_json::json!({"id": parent, "external_id": "ext-9"}));
+    }
+
+    #[test]
+    fn the_proto_approval_does_not_carry_them() {
+        let plain = view(3, 1).to_proto();
+        let mut v = view(3, 1);
+        v.started_via = Some("capability:echo".into());
+        v.parent_task = Some(ParentTaskLabel { id: Uuid::from_u128(9), external_id: "ext-9".into() });
+        assert_eq!(v.to_proto(), plain);
     }
 
     #[test]

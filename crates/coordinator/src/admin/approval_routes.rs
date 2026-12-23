@@ -194,6 +194,8 @@ mod tests {
         ApprovalView {
             announced: false,
             decided_by: None,
+            started_via: None,
+            parent_task: None,
             id: Uuid::new_v4(),
             principal: PrincipalId(principal),
             state: ApprovalState::Denied,

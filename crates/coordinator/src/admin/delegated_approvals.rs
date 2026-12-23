@@ -107,6 +107,8 @@ pub(crate) fn delegated_json(view: &ApprovalView, label: &Value, caller: Princip
         parked,
         announced,
         decided_by,
+        started_via,
+        parent_task,
     } = view;
     // The only decider shown is the caller, who holds an active grant as a delegate and so is not an integration user (the active rule).
     let decided_by = decided_by
@@ -118,7 +120,7 @@ pub(crate) fn delegated_json(view: &ApprovalView, label: &Value, caller: Princip
         "rewritten_by": rewritten_by, "turn_id": turn_id, "channel_instance": channel_instance,
         "conversation_ref": conversation_ref, "created_at": created_at, "expires_at": expires_at, "decided_at": decided_at,
         "rationale": rationale, "agent_run": agent_run, "parked": parked, "announced": announced, "decided_by": decided_by,
-        "user": label, "can_decide": false,
+        "started_via": started_via, "parent_task": parent_task, "user": label, "can_decide": false,
     });
     timefmt::instants(&mut v, timefmt::APPROVAL_INSTANTS);
     v
@@ -797,6 +799,11 @@ mod tests {
                 username: "dee".into(),
                 integration: false,
             }),
+            started_via: Some("capability:echo".into()),
+            parent_task: Some(crate::turn::approval::ParentTaskLabel {
+                id: Uuid::nil(),
+                external_id: "ext-1".into(),
+            }),
         }
     }
 
@@ -820,12 +827,14 @@ mod tests {
                 "decided_by",
                 "expires_at",
                 "id",
+                "parent_task",
                 "parked",
                 "rationale",
                 "reasons",
                 "resolution",
                 "rewritten_by",
                 "source",
+                "started_via",
                 "status",
                 "tool",
                 "turn_id",
@@ -852,5 +861,22 @@ mod tests {
         {
             assert!(own.get(k).is_some(), "{k}");
         }
+    }
+
+    #[test]
+    fn delegated_json_allow_lists_both_keys() {
+        let caller = PrincipalId(Uuid::new_v4());
+        let v = delegated_json(&view(Uuid::new_v4()), &json!({"id": 1}), caller);
+        assert_eq!(v["started_via"], "capability:echo");
+        assert_eq!(
+            v["parent_task"],
+            json!({"id": Uuid::nil(), "external_id": "ext-1"})
+        );
+        let mut plain = view(Uuid::new_v4());
+        plain.started_via = None;
+        plain.parent_task = None;
+        let v = delegated_json(&plain, &json!({"id": 1}), caller);
+        assert!(v.get("started_via").is_some_and(Value::is_null));
+        assert!(v.get("parent_task").is_some_and(Value::is_null));
     }
 }
