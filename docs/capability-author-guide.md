@@ -2735,7 +2735,7 @@ Declare the profile in `uses.agents` ([section 1](#1-declare-uses)) and `uses.ta
 
 `task` is 1 to 16000 characters without a NUL, `attachments` (optional) is at most 10 unique handles of the conversation, `deadline_seconds` (optional, only with `background: true`) is 30 to 86400. A `background` that is not the JSON boolean `true` or `false`, an unknown key, or a `deadline_seconds` in a foreground body is `400 invalid_request_error` and no task row is written. Optional header `Idempotency-Key` (1 to 128 visible ASCII characters).
 
-`202` with the run object, `Cache-Control: no-store`. The run id is the id of the child task. A replay of the same key answers `200` with the CURRENT state of the same run:
+`202` with the run object, `Cache-Control: no-store`. The run id is the id of the child task. A replay of the same key answers `200` with the CURRENT state of the same run, as a `GET` would show it, including `result` and `result_source` when the run has ended since the first answer:
 
 ```json
 {"id": "4f1c2a7e-0b6d-4c1a-9a53-2d8f7e9b1c34", "kind": "agent_run", "user": {"id": "..."},
@@ -2866,10 +2866,12 @@ You have an agent engine with its own run lifecycle (a planner that spawns worke
 5. **Refresh the delegation with `TaskDelegation` and treat `TaskEnded` as final**: the task is over, its children are cancelled, stop without retrying.
 6. **Cancel your children when you abort** (`AgentRuns::cancel`); completing or failing the parent also cancels them, but your own abort path may keep running.
 7. **Honour `Retry-After` where it is sent and back off where it is not**: it comes with `concurrency_cap`, `capacity_reached` (5), `start_busy` and `database_busy`, and the SDK clamps it to 60 seconds. `task_budget_exceeded` is permanent; `too_many_runs` (no `Retry-After`, the SDK defaults to 1 second) and `capacity_reached` clear when a run ends; `start_busy`, `database_busy` and `request_in_progress` are transient; bound your retries, because each refused start keeps the quota tokens it spent.
-8. **Use `wait`, not a hot poll**: `get(.., Some(MAX_RUN_WAIT))` holds the request up to 25 seconds; there are 32 waiter permits per gateway.
+8. **Use `wait`, not a hot poll**: `get(.., Some(MAX_RUN_WAIT))` holds the request up to 25 seconds. The long polls are capped per gateway replica: 32 in total and 8 per capability by default (operators change them with `KUBECLAW_GATEWAY_MAX_RUN_WAITERS` and `KUBECLAW_GATEWAY_MAX_RUN_WAITERS_PER_CAPABILITY`), so an engine that serves several users at once can meet `429 concurrency_cap` on a waited `GET`. That is not an error of the run: sleep `Retry-After` (`GatewayError::RateLimited`) and ask again, fall back to a `GET` without `wait` (it takes no waiter permit) after a few refusals, and never let a 429 end the worker with the parent task neither completed nor cancelled.
 9. **GET the run first; if it is `waiting`, tell the user and then wait** (a wait that starts on a waiting run blocks until it changes or times out). A parked run is not stuck and not failed: it waits for the user, up to the approval's expiry. The engine cannot approve, deny or read the arguments; only the user decides (or a delegate, or an operator's deny).
 10. **Remember that a backlog or repeat refusal text is the model's, not an error of the run**: do not retry the run or treat its `completed` result as a fault because the model reported "Approval requests are limited right now".
 11. Read results as untrusted model output; a result may be `pruned` (`result_source`), and a run's `status` may be `timed_out`, `cancelled` or `failed` with no text.
+12. **Read the result from a `GET`, not from the start answer.** A replayed start answers the current view (with its result when the run has ended), but a worker that restarts after its run finished should not depend on it: when the start answer is already `terminal`, read the run once more with a plain `GET` before completing the parent, and complete only with the text you read.
+13. **Percent-encode the task's external id** when you build the `/v1/tasks/<external_id>/complete` URL (the example uses `Url::path_segments_mut`).
 
 ### Worked example
 
@@ -2880,6 +2882,12 @@ The compiled example is `crates/capability-sdk/examples/background_runs.rs` (run
 const START_ATTEMPTS: u32 = 5;
 /// The longest pause between two attempts, whatever `Retry-After` says.
 const MAX_PAUSE: Duration = Duration::from_secs(30);
+/// Consecutive 429s of a long poll before the worker reads without `wait`.
+const WAITER_RETRIES: u32 = 3;
+/// Further 429s of a plain read before the error is returned.
+const READ_ATTEMPTS: u32 = 5;
+/// The pause after a read without `wait` that found the run still going.
+const PLAIN_POLL: Duration = Duration::from_secs(2);
 
 /// Starts the run, retrying a bounded number of times. Retryable: a 429 (`concurrency_cap` of a permit pool clears within a
 /// second; `capacity_reached` and `too_many_runs` clear when a run ends), 503 `start_busy` / `database_busy` and 409
@@ -2920,17 +2928,62 @@ async fn start_with_retry(
     }
 }
 
-/// Long-polls the run until it is terminal. The gateway holds each request up to 25 seconds; a run that is still going when the
-/// poll returns is read again.
+/// Reads the run once (a long poll when `wait`). The gateway caps the long polls it holds (32 per replica and 8 per capability by
+/// default, `429 concurrency_cap`): several users of one engine can reach the per-capability cap, so a 429 is not an error of the
+/// run. Sleep `Retry-After` and ask again; after `WAITER_RETRIES` refused long polls fall back to a plain read, which takes no
+/// waiter permit; after `READ_ATTEMPTS` more refusals give the error to the caller, which stops without completing the parent
+/// (the parent then ends at its deadline; cancel your runs and fail the task yourself if you can).
+async fn read_run(
+    runs: &AgentRuns,
+    delegation: &TaskDelegation,
+    id: &str,
+    wait: bool,
+) -> Result<RunView, GatewayError> {
+    let mut limited = 0;
+    loop {
+        let long_poll = wait && limited < WAITER_RETRIES;
+        let wait_for = long_poll.then_some(MAX_RUN_WAIT);
+        match runs.get(delegation, id, wait_for).await {
+            Err(GatewayError::RateLimited { retry_after, .. })
+                if limited < WAITER_RETRIES + READ_ATTEMPTS =>
+            {
+                limited += 1;
+                tokio::time::sleep(retry_after.min(MAX_PAUSE)).await;
+            }
+            Ok(run) if !long_poll && !run.terminal => {
+                tokio::time::sleep(PLAIN_POLL).await;
+                return Ok(run);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Waits until the run is terminal and returns it WITH its result. A run that is already terminal when the start answers (a
+/// replayed key of a run that ended while the worker was down) is read once more with a plain GET, so the result never
+/// depends on the start answer. (The example also logs a run that parks on an approval; omitted here.)
 async fn wait_for_run(
     runs: &AgentRuns,
     delegation: &TaskDelegation,
     mut run: RunView,
 ) -> Result<RunView, GatewayError> {
+    if run.terminal {
+        return read_run(runs, delegation, &run.id, false).await;
+    }
     while !run.terminal {
-        run = runs.get(delegation, &run.id, Some(MAX_RUN_WAIT)).await?;
+        run = read_run(runs, delegation, &run.id, true).await?;
     }
     Ok(run)
+}
+
+/// The URL that completes the task. The external id is percent-encoded as one path segment (an id may hold `/`, `?` or `#`).
+fn complete_url(gateway_url: &str, external_id: &str) -> anyhow::Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(gateway_url)?;
+    url.path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("the gateway URL cannot be a base"))?
+        .pop_if_empty()
+        .extend(["v1", "tasks", external_id, "complete"]);
+    Ok(url)
 }
 
 // ... in main, after building `delegation` and `runs`:
