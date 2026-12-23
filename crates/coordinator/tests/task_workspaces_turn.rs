@@ -141,6 +141,18 @@ fn decl(class: &str, path: &str) -> VolumeDecl {
 
 /// A sandbox granted to alice (and the channel); `warm` is the stored `warm` block.
 async fn add_sandbox(w: &W, name: &str, warm: Option<Value>, volumes: Vec<VolumeDecl>) {
+    add_sandbox_with(w, name, warm, volumes, true, true).await;
+}
+
+/// [`add_sandbox`] granting the sandbox and/or its volume classes only when asked.
+async fn add_sandbox_with(
+    w: &W,
+    name: &str,
+    warm: Option<Value>,
+    volumes: Vec<VolumeDecl>,
+    grant_sandbox: bool,
+    grant_volumes: bool,
+) {
     kubeclaw_store::sandbox::put(
         &w.pool,
         &SandboxManifest {
@@ -160,8 +172,10 @@ async fn add_sandbox(w: &W, name: &str, warm: Option<Value>, volumes: Vec<Volume
     )
     .await
     .unwrap();
-    grant_both(&w.pool, &w.alice, CHAN, &format!("sandbox:{name}")).await;
-    for d in &volumes {
+    if grant_sandbox {
+        grant_both(&w.pool, &w.alice, CHAN, &format!("sandbox:{name}")).await;
+    }
+    for d in volumes.iter().filter(|_| grant_volumes) {
         grant_both(&w.pool, &w.alice, CHAN, &format!("volume:{}", d.class)).await;
     }
 }
@@ -172,6 +186,10 @@ fn task_warm() -> Option<Value> {
 
 /// A registry tool declaring `volumes`, granted to alice and the channel together with every declared class.
 async fn add_tool(w: &W, name: &str, volumes: &[VolumeDecl]) {
+    add_tool_with(w, name, volumes, true).await;
+}
+
+async fn add_tool_with(w: &W, name: &str, volumes: &[VolumeDecl], grant_volumes: bool) {
     sqlx::query(
         "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, volumes) \
          VALUES ($1, $2, 'a tool', '{}'::jsonb, '{}', '{}'::jsonb, 30, false, $3)",
@@ -183,7 +201,7 @@ async fn add_tool(w: &W, name: &str, volumes: &[VolumeDecl]) {
     .await
     .unwrap();
     grant_both(&w.pool, &w.alice, CHAN, &format!("tool:{name}")).await;
-    for d in volumes {
+    for d in volumes.iter().filter(|_| grant_volumes) {
         grant_both(&w.pool, &w.alice, CHAN, &format!("volume:{}", d.class)).await;
     }
 }
@@ -1083,8 +1101,14 @@ async fn a_first_use_task_pod_pre_approves_its_own_tasks_commands_only() {
 
 /// A world whose model starts a `general` run (a profile naming the sandbox tool) and that holds the task sandbox `name`.
 async fn agent_world(script: Vec<Vec<StreamEvent>>, name: &str) -> W {
-    let w = world_with(script, warm_settings()).await;
+    let w = bare_agent_world(script, &[SANDBOX_EXEC_TOOL]).await;
     add_sandbox(&w, name, task_warm(), vec![]).await;
+    w
+}
+
+/// A world whose `general` profile selects `profile_tools`; no sandbox or tool of its own.
+async fn bare_agent_world(script: Vec<Vec<StreamEvent>>, profile_tools: &[&str]) -> W {
+    let w = world_with(script, warm_settings()).await;
     for r in [
         "tool:kubeclaw/start_agent",
         "tool:kubeclaw/run_agent",
@@ -1093,7 +1117,7 @@ async fn agent_world(script: Vec<Vec<StreamEvent>>, name: &str) -> W {
         grant_both(&w.pool, &w.alice, CHAN, r).await;
     }
     let mut profile = common::cbr_world::general();
-    profile.tools = vec![SANDBOX_EXEC_TOOL.to_string()];
+    profile.tools = profile_tools.iter().map(|t| t.to_string()).collect();
     kubeclaw_store::agent_profile::put(&w.pool, &profile)
         .await
         .unwrap();
@@ -1203,4 +1227,147 @@ async fn a_foreground_run_is_not_offered_the_task_sandbox() {
         "a foreground run has no scope task"
     );
     assert_eq!(w.jobs.warm_starts(), 0);
+}
+
+// ---------- the admission override grants nothing by itself ----------
+
+fn start_script() -> Vec<Vec<StreamEvent>> {
+    vec![
+        tool_use(
+            "s1",
+            "kubeclaw/start_agent",
+            json!({"profile": "general", "task": "scan"}),
+        ),
+        vec![
+            StreamEvent::TextDelta("started".into()),
+            StreamEvent::End {
+                stop_reason: "end_turn".into(),
+            },
+        ],
+    ]
+}
+
+/// The tools a model-started background run is admitted with.
+async fn started_tools(w: &W) -> Vec<Value> {
+    run_in(w, ctx_of(w, None).await).await;
+    run_effective_tools(w).await
+}
+
+/// A capability's background child run in a world where the sandbox `tp-neg` is task-scoped; `grant` is the user's `invoke sandbox:tp-neg`.
+async fn capability_child_tools(profile_tools: &[&str], grant: bool) -> Value {
+    use common::cbr_world as cbr;
+    let w = cbr::world_opts(cbr::Opts {
+        events: vec![cbr::reply("REPORT"), cbr::reply("FOLLOW-UP")],
+        sandbox_exec: true,
+        sandbox_warm: Some(warm_settings()),
+        ..cbr::Opts::default()
+    })
+    .await;
+    let manifest = SandboxManifest {
+        name: "tp-neg".into(),
+        image: IMAGE.into(),
+        description: "a sandbox".into(),
+        commands: json!({"mode": "any"}),
+        network: "none".into(),
+        credentials: vec![],
+        runtime_class: None,
+        limits: json!({"timeout_seconds": 60, "cpu": "1", "memory": "512Mi", "output_max_bytes": 262_144, "work_mib": 256}),
+        approval: "never".into(),
+        warm: task_warm(),
+        run_as: None,
+        volumes: vec![],
+    };
+    kubeclaw_store::sandbox::put(&w.pool, &manifest)
+        .await
+        .unwrap();
+    if grant {
+        grant_both(&w.pool, &w.alice, "chan-1", "sandbox:tp-neg").await;
+    }
+    let mut profile = cbr::general();
+    profile.tools = profile_tools.iter().map(|t| t.to_string()).collect();
+    kubeclaw_store::agent_profile::put(&w.pool, &profile)
+        .await
+        .unwrap();
+    let mut request = cbr::request(&w, "scan");
+    request.approvals = true;
+    let run = cbr::started(cbr::start(&w, request).await).run.row.id;
+    sqlx::query_scalar("SELECT effective_tools FROM agent_run WHERE id = $1")
+        .bind(run)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_capability_child_is_offered_the_task_sandbox_only_with_the_profile_item_and_the_grant() {
+    assert_eq!(
+        capability_child_tools(&[SANDBOX_EXEC_TOOL], true).await,
+        json!([SANDBOX_EXEC_TOOL]),
+        "twin: the profile names it and the user holds the grant"
+    );
+    assert_eq!(
+        capability_child_tools(&["plain"], true).await,
+        json!(["plain"]),
+        "a profile that does not name the sandbox tool is not offered it"
+    );
+    assert_eq!(
+        capability_child_tools(&[SANDBOX_EXEC_TOOL], false).await,
+        json!([]),
+        "without `invoke sandbox:<name>` it is not offered"
+    );
+}
+
+#[tokio::test]
+async fn a_model_started_run_gets_no_task_sandbox_the_profile_does_not_name_or_the_user_lacks() {
+    let w = bare_agent_world(start_script(), &["plain"]).await;
+    add_sandbox(&w, "tp-neg-profile", task_warm(), vec![]).await;
+    assert_eq!(
+        started_tools(&w).await,
+        [json!([])],
+        "the profile does not name the sandbox tool"
+    );
+
+    let w = bare_agent_world(start_script(), &[SANDBOX_EXEC_TOOL]).await;
+    add_sandbox_with(&w, "tp-neg-grant", task_warm(), vec![], false, true).await;
+    assert_eq!(
+        started_tools(&w).await,
+        [json!([])],
+        "the user lacks invoke sandbox:<name>"
+    );
+
+    let w = bare_agent_world(start_script(), &[SANDBOX_EXEC_TOOL]).await;
+    add_sandbox(&w, "tp-neg-twin", task_warm(), vec![]).await;
+    assert_eq!(
+        started_tools(&w).await,
+        [json!([SANDBOX_EXEC_TOOL])],
+        "twin: named and granted"
+    );
+}
+
+#[tokio::test]
+async fn a_task_volume_class_the_user_lacks_hides_its_sandbox_and_its_tool_from_a_started_run() {
+    let w = bare_agent_world(start_script(), &[SANDBOX_EXEC_TOOL, "tp-vtool"]).await;
+    put_task_class(&w, "tp_neg_cls").await;
+    let volumes = vec![decl("tp_neg_cls", "/data")];
+    add_sandbox_with(&w, "tp-neg-vol", None, volumes.clone(), true, false).await;
+    add_tool_with(&w, "tp-vtool", &volumes, false).await;
+    assert_eq!(
+        started_tools(&w).await,
+        [json!([])],
+        "no invoke volume:<class>: neither is offered"
+    );
+
+    let w = bare_agent_world(start_script(), &[SANDBOX_EXEC_TOOL, "tp-vtool"]).await;
+    put_task_class(&w, "tp_neg_cls2").await;
+    let volumes = vec![decl("tp_neg_cls2", "/data")];
+    add_sandbox_with(&w, "tp-neg-vol2", None, volumes.clone(), true, true).await;
+    add_tool_with(&w, "tp-vtool", &volumes, true).await;
+    let tools = started_tools(&w).await;
+    assert!(
+        tools[0]
+            .as_array()
+            .unwrap()
+            .contains(&json!(SANDBOX_EXEC_TOOL)),
+        "twin: with the class granted the sandbox is offered: {tools:?}"
+    );
 }

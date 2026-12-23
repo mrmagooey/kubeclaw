@@ -699,7 +699,6 @@ pub enum AdmitOrigin<'a> {
 }
 
 impl<'a> AdmitOrigin<'a> {
-    /// The `uses.agents` tool ceiling a capability origin carries.
     /// The scope task of a background run: the capability's task for a capability's run, `own` (the run's own task id) otherwise.
     fn scope_task_or(&self, own: Uuid) -> Uuid {
         match *self {
@@ -708,6 +707,7 @@ impl<'a> AdmitOrigin<'a> {
         }
     }
 
+    /// The `uses.agents` tool ceiling a capability origin carries.
     fn ceiling(&self) -> Option<&'a [String]> {
         match *self {
             AdmitOrigin::Capability { ceiling, .. } | AdmitOrigin::CapabilityTask { ceiling, .. } => ceiling,
@@ -959,6 +959,7 @@ async fn add_task_scoped(deps: &TurnDeps, ctx: &TurnContext, profile: &AgentProf
     if !crate::turn::sandbox::any_task_scoped(&deps.pool).await? {
         return Ok(());
     }
+    // This repeats the authorization listing (its audit rows are written twice), and only when task-scoped resources exist.
     let fresh = list_for(deps, ctx, approval_reachable, Some(scope)).await?;
     for name in effective_tools(&fresh, deps.jobs.as_ref(), profile, EffectiveRules { approval_reachable, nest: false }) {
         if !visible.iter().any(|v| v.name == name) {
