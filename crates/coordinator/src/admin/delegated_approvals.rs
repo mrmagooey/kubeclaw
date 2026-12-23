@@ -419,6 +419,7 @@ async fn get_route(
         let row = approval_request::get(&state.pool, id)
             .await
             .map_err(internal)?
+            .filter(|row| row.state != "refused")
             .ok_or_else(not_found)?;
         let grant = visible_owner(&state, caller, row.principal).await?;
         (grant, row_view(&row, chrono::Utc::now()))
@@ -732,7 +733,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     vec![
         doc("GET", "/v1/delegated/approvals", "The granted users' approvals (`approvals_read`); a delegate who may decide sees the arguments of a pending one.", "delegated")
             .query("user", string(), "Only this granted user.")
-            .query("status", enum_of(&super::openapi::enums::approval_statuses()), "Only approvals in this state.")
+            .query("status", enum_of(&super::openapi::enums::user_approval_statuses()), "Only approvals in this state.")
             .paged()
             .ok(200, page(r("DelegatedApproval")))
             .errors(&["session_required"]),

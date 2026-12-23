@@ -661,3 +661,37 @@ async fn the_stream_snapshot_lists_only_visible_pending_approvals_and_a_dead_ses
     assert_eq!(decide(&d.w, id, "deny", &sha).await.0, 200);
     finish(&d.w, run).await;
 }
+
+// ---- refused rows (a capability run's park refused at the gate): invisible to a delegate ----
+
+#[tokio::test]
+async fn delegate_get_list_stream_and_status_refused_never_show_a_refused_row() {
+    let d = world(vec![]).await;
+    d.grant("bob", "alice", &[Scope::ApprovalsRead]).await;
+    let refused = dh::refused_row(&d.w.pool, "alice", "approval_backlog").await;
+    let (status, v) = d
+        .get(&d.bob, &format!("/v1/delegated/approvals/{refused}"))
+        .await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (404, Some("not_found")),
+        "{v}"
+    );
+    let (status, list) = d.get(&d.bob, "/v1/delegated/approvals").await;
+    assert_eq!(status, 200, "{list}");
+    assert!(items(&list).is_empty(), "{list}");
+    let (status, v) = d
+        .get(&d.bob, "/v1/delegated/approvals?status=refused")
+        .await;
+    assert_eq!(
+        (status, v["code"].as_str(), v["field"].as_str()),
+        (400, Some("invalid_status"), Some("status")),
+        "{v}"
+    );
+    let mut sse = Sse::open(d.w.addr, &d.bob, "/v1/delegated/approval-events")
+        .await
+        .unwrap();
+    let snap = sse.next().await;
+    assert_eq!(snap.name, "snapshot");
+    assert!(items(&snap.data).is_empty(), "{}", snap.data);
+}

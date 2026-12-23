@@ -764,3 +764,70 @@ async fn a_batch_audits_each_gated_call_with_its_own_rationale() {
         ]
     );
 }
+
+// ---- refused rows (a capability run's park refused at the gate): invisible to the owner ----
+
+use common::delegated_http as dh;
+
+const REFUSED_SHA: &str = "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef";
+
+#[tokio::test]
+async fn owner_get_and_decide_of_a_refused_row_are_404() {
+    let w = world(vec![]).await;
+    let id = dh::refused_row(&w.pool, "alice", "approval_backlog").await;
+    let (status, v) = get(&w, &format!("/v1/approvals/{id}")).await;
+    assert_eq!((status, v["code"].as_str()), (404, Some("not_found")), "{v}");
+    for decision in ["approve", "deny"] {
+        let (status, v) = decide(&w, id, decision, REFUSED_SHA).await;
+        assert_eq!((status, v["code"].as_str()), (404, Some("not_found")), "{decision}: {v}");
+    }
+    // The same answer as for an id that never existed.
+    let unknown = decide(&w, Uuid::new_v4(), "deny", REFUSED_SHA).await;
+    assert_eq!(unknown.0, 404);
+    assert_eq!(rows(&w.pool).await, vec![("refused".to_string(), Some("approval_backlog".to_string()))], "the row stays as stored");
+}
+
+#[tokio::test]
+async fn owner_list_omits_it_and_status_refused_is_400() {
+    let w = world(vec![]).await;
+    let refused = dh::refused_row(&w.pool, "alice", "repeat_declined").await;
+    let (status, v) = get(&w, "/v1/approvals").await;
+    assert_eq!(status, 200, "{v}");
+    let ids: Vec<&str> = v["items"].as_array().unwrap().iter().filter_map(|i| i["id"].as_str()).collect();
+    assert!(!ids.contains(&refused.to_string().as_str()), "{v}");
+    let (status, v) = get(&w, "/v1/approvals?status=refused").await;
+    assert_eq!((status, v["code"].as_str(), v["field"].as_str()), (400, Some("invalid_status"), Some("status")), "{v}");
+}
+
+#[tokio::test]
+async fn the_stream_snapshot_and_events_never_contain_a_refused_row() {
+    let w = world(vec![batch("c1"), done()]).await;
+    let refused = dh::refused_row(&w.pool, "alice", "approval_backlog").await;
+    let mut sse = Sse::open(&w, &w.token).await.expect("stream opens");
+    let (name, snapshot) = sse.event().await;
+    assert_eq!(name, "snapshot");
+    assert!(snapshot["items"].as_array().unwrap().is_empty(), "{snapshot}");
+    // A pending approval raised afterwards is the next frame; the refused row produced none before it.
+    let (r, id, sha) = start(&w, "c1").await;
+    let (name, created) = sse.event().await;
+    assert_eq!((name.as_str(), created["id"].as_str()), ("approval.created", Some(id.to_string().as_str())));
+    assert_ne!(created["id"].as_str(), Some(refused.to_string().as_str()));
+    assert_eq!(decide(&w, id, "approve", &sha).await.0, 200);
+    finish(&w, r).await;
+    let kinds: Vec<(String, Option<String>)> = events_of(&w.pool, refused).await;
+    assert!(kinds.is_empty(), "no approval_event is written for a refused row: {kinds:?}");
+}
+
+#[tokio::test]
+async fn a_refused_row_is_pruned_by_the_retention_pass() {
+    let w = world(vec![]).await;
+    let id = dh::refused_row(&w.pool, "alice", "repeat_declined").await;
+    sqlx::query("UPDATE approval_request SET decided_at = now() - interval '2 days' WHERE id = $1")
+        .bind(id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let n = ar::prune_resolved_older_than(&w.pool, Duration::from_secs(3600)).await.unwrap();
+    assert_eq!(n, 1);
+    assert!(ar::get(&w.pool, id).await.unwrap().is_none());
+}

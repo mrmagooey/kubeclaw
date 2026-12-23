@@ -107,3 +107,50 @@ fn every_operation_declares_its_stability() {
     }
     assert!(v1 > 40 && admin > 100, "v1 {v1}, admin {admin}");
 }
+
+/// The `status` filter of a list route, from the generated document.
+fn status_filter(route: &str) -> Vec<String> {
+    let doc = openapi::document();
+    let params = doc["paths"][route]["get"]["parameters"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{route} has no parameters"));
+    let status = params
+        .iter()
+        .find(|p| p["name"] == "status")
+        .unwrap_or_else(|| panic!("{route} has no status parameter"));
+    let schema = &status["schema"];
+    let schema = match schema["$ref"].as_str() {
+        Some(r) => &doc["components"]["schemas"][r.rsplit('/').next().unwrap()],
+        None => schema,
+    };
+    schema["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect()
+}
+
+/// `refused` is on the operator surface only: the owner and delegated filters answer `400 invalid_status` for it, so they must not advertise it.
+#[test]
+fn only_the_operator_approval_filter_and_response_enum_advertise_refused() {
+    let five = ["pending", "approved", "denied", "expired", "cancelled"];
+    assert_eq!(status_filter("/v1/approvals"), five);
+    assert_eq!(status_filter("/v1/delegated/approvals"), five);
+    let admin = status_filter("/admin/approvals");
+    assert!(admin.iter().any(|s| s == "refused"), "{admin:?}");
+    let doc = openapi::document();
+    let response: Vec<&str> = doc["components"]["schemas"]["ApprovalStatus"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(response.contains(&"refused"), "{response:?}");
+    assert!(
+        doc["components"]["schemas"]["ApprovalStatus"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("operator surface only")
+    );
+}

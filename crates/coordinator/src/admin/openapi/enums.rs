@@ -30,6 +30,13 @@ use kubeclaw_store::usage::{GroupBy, Metric, Period, Source, SubjectKind};
 pub fn approval_statuses() -> Vec<&'static str> {
     ApprovalState::ALL.iter().map(|v| v.as_str()).collect()
 }
+/// The `status` filter values of the owner and delegated lists: `refused` is the operator surface's alone.
+pub fn user_approval_statuses() -> Vec<&'static str> {
+    approval_statuses()
+        .into_iter()
+        .filter(|s| *s != "refused")
+        .collect()
+}
 pub fn resolutions() -> Vec<&'static str> {
     Resolution::ALL.iter().map(|v| v.as_str()).collect()
 }

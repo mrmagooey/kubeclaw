@@ -98,7 +98,8 @@ async fn load(state: &AdminState, id: Uuid) -> Result<Option<Loaded>, AdminError
     let row = approval_request::get(&state.pool, id)
         .await
         .map_err(internal)?;
-    Ok(row.map(|row| {
+    // A refused request does not exist to a delegate (as to its owner).
+    Ok(row.filter(|row| row.state != "refused").map(|row| {
         let view = ApprovalView::from(&row);
         // Any pending, unexpired row: the owner may be another replica (the decision is the row's conditional write).
         let decidable = view.state == ApprovalState::Pending

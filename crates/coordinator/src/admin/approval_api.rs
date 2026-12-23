@@ -181,6 +181,7 @@ pub(crate) fn row_view(row: &ApprovalRow, now: chrono::DateTime<chrono::Utc>) ->
 }
 
 const STATES: [&str; 5] = ["pending", "approved", "denied", "expired", "cancelled"];
+const ADMIN_STATES: [&str; 6] = ["pending", "approved", "denied", "expired", "cancelled", "refused"];
 
 /// Refuses a `status` filter that is not one of the five lifecycle values.
 pub(crate) fn check_status(status: Option<&str>) -> Result<(), AdminError> {
@@ -188,6 +189,18 @@ pub(crate) fn check_status(status: Option<&str>) -> Result<(), AdminError> {
         Some(s) if !STATES.contains(&s) => Err(AdminError::bad_request(
             "invalid_status",
             "status must be one of pending, approved, denied, expired, cancelled",
+        )
+        .with_field("status")),
+        _ => Ok(()),
+    }
+}
+
+/// [`check_status`] for the operator surface: the sixth value, `refused`, is a valid filter there only.
+pub(crate) fn check_status_admin(status: Option<&str>) -> Result<(), AdminError> {
+    match status {
+        Some(s) if !ADMIN_STATES.contains(&s) => Err(AdminError::bad_request(
+            "invalid_status",
+            "status must be one of pending, approved, denied, expired, cancelled, refused",
         )
         .with_field("status")),
         _ => Ok(()),
@@ -204,6 +217,10 @@ pub(crate) async fn undecided(state: &AdminState, id: Uuid, owner: Option<Uuid>)
     match row {
         Some(row) if owner.is_none_or(|o| row.principal == o) => {
             let mut s = ApprovalView::from(&row).state;
+            // A refused request is the operator's to see (`owner` is `None`); to its owner it does not exist.
+            if s == ApprovalState::Refused && owner.is_some() {
+                return not_found();
+            }
             // Still `pending` past its deadline: the gate takes it as expired.
             if s == ApprovalState::Pending && row.expires_at <= chrono::Utc::now() {
                 s = ApprovalState::Expired;
@@ -217,6 +234,14 @@ pub(crate) async fn undecided(state: &AdminState, id: Uuid, owner: Option<Uuid>)
 /// The error of a decision that changed nothing, from the row's state as `decide_live` read it.
 pub(crate) fn not_pending_as(state: &str) -> AdminError {
     not_pending(ApprovalState::parse(state).unwrap_or(ApprovalState::Cancelled))
+}
+
+/// [`not_pending_as`] for a decision of an owner or a delegate: a `refused` row does not exist to them (`404`, as an unknown id).
+pub(crate) fn not_pending_as_owner(state: &str) -> AdminError {
+    if ApprovalState::parse(state) == Some(ApprovalState::Refused) {
+        return not_found();
+    }
+    not_pending_as(state)
 }
 
 #[derive(Deserialize)]
@@ -265,7 +290,7 @@ pub(crate) async fn owner_object(state: &AdminState, principal: PrincipalId, id:
         }
     }
     match approval_request::get(&state.pool, id).await.map_err(internal)? {
-        Some(row) if row.principal == principal.0 => {
+        Some(row) if row.principal == principal.0 && row.state != "refused" => {
             let mut v = to_json(&row_view(&row, chrono::Utc::now()));
             // P8: a pending, unexpired PARKED request shows its call's arguments to its owner, exactly as a registry entry does.
             if row.parked && row.state == "pending" && row.expires_at > chrono::Utc::now() {
@@ -361,7 +386,7 @@ pub(crate) async fn decide_and_answer(
             "arguments_sha256 does not match the approval's arguments",
         )
         .with_field("arguments_sha256")),
-        LiveOutcome::NotPending { state } => Err(not_pending_as(&state)),
+        LiveOutcome::NotPending { state } => Err(not_pending_as_owner(&state)),
         // P8: not a live row; a parked request is decided in the store instead (200, 404 or 409 from that transaction).
         LiveOutcome::NotFound => match decide_parked_route(state, id, decision, decider, digest, surface).await? {
             Some(view) => Ok((StatusCode::OK, view)),
@@ -482,7 +507,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     const KEY: &[&str] = &["approvals_key_required"];
     vec![
         doc("GET", "/v1/approvals", "The caller's approvals, newest first (a session or an approvals key).", "approvals")
-            .query("status", enum_of(&super::openapi::enums::approval_statuses()), "Only approvals in this state.")
+            .query("status", enum_of(&super::openapi::enums::user_approval_statuses()), "Only approvals in this state.")
             .paged()
             .ok(200, page(r("Approval")))
             .errors(KEY),

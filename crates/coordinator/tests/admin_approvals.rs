@@ -227,3 +227,46 @@ async fn the_admin_views_and_the_deny_response_carry_the_rationale_or_null() {
     assert_eq!(rows.iter().filter(|(r,)| r.as_deref() == Some("to send the weekly report")).count(), 1, "{rows:?}");
     assert_eq!(rows.iter().filter(|(r,)| r.is_none()).count(), 1, "{rows:?}");
 }
+
+// ---- refused rows: operators see them, answer a deny with 409 ----
+
+use common::delegated_http as dh;
+
+#[tokio::test]
+async fn admin_list_shows_a_refused_row_and_status_refused_is_200() {
+    let w = world(vec![]).await;
+    let reader = admin_with(&w, "reader", "read").await;
+    let id = dh::refused_row(&w.pool, "alice", "approval_backlog").await;
+    let (status, v) = get_as(&w, &reader, "/admin/approvals").await;
+    assert_eq!(status, 200, "{v}");
+    let item = &v["items"][0];
+    assert_eq!((item["id"].as_str(), item["status"].as_str(), item["resolution"].as_str()), (Some(id.to_string().as_str()), Some("refused"), Some("approval_backlog")));
+    let (status, v) = get_as(&w, &reader, "/admin/approvals?status=refused").await;
+    assert_eq!((status, v["items"].as_array().map(Vec::len)), (200, Some(1)), "{v}");
+    // The five lifecycle filters do not match it.
+    let (_, v) = get_as(&w, &reader, "/admin/approvals?status=denied").await;
+    assert!(v["items"].as_array().unwrap().is_empty());
+    let (status, v) = get_as(&w, &reader, "/admin/approvals?status=bogus").await;
+    assert_eq!((status, v["code"].as_str()), (400, Some("invalid_status")));
+}
+
+#[tokio::test]
+async fn admin_get_returns_a_refused_row() {
+    let w = world(vec![]).await;
+    let reader = admin_with(&w, "reader", "read").await;
+    let id = dh::refused_row(&w.pool, "alice", "repeat_declined").await;
+    let (status, v) = get_as(&w, &reader, &format!("/admin/approvals/{id}")).await;
+    assert_eq!((status, v["status"].as_str(), v["user"]["username"].as_str()), (200, Some("refused"), Some("alice")), "{v}");
+    assert!(v.get("arguments").is_none());
+}
+
+#[tokio::test]
+async fn operator_deny_of_a_refused_row_is_409_not_pending_with_status_refused() {
+    let w = world(vec![]).await;
+    let op = admin_with(&w, "op", "admin").await;
+    let id = dh::refused_row(&w.pool, "alice", "approval_backlog").await;
+    let (status, v) = deny_as(&w, &op, id).await;
+    assert_eq!((status, v["code"].as_str(), v["status"].as_str()), (409, Some("not_pending"), Some("refused")), "{v}");
+    let (_, got) = get_as(&w, &op, &format!("/admin/approvals/{id}")).await;
+    assert_eq!(got["status"], "refused", "unchanged");
+}

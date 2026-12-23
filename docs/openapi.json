@@ -2480,6 +2480,7 @@
         "type": "object"
       },
       "ApprovalStatus": {
+        "description": "`refused` occurs on the operator surface only: a capability run's park that was refused at the gate (never pending, never decided by a person). The owner and delegated routes never serve such a request.",
         "enum": [
           "pending",
           "approved",
@@ -39001,8 +39002,7 @@
                 "approved",
                 "denied",
                 "expired",
-                "cancelled",
-                "refused"
+                "cancelled"
               ],
               "type": "string"
             }
@@ -40520,8 +40520,7 @@
                 "approved",
                 "denied",
                 "expired",
-                "cancelled",
-                "refused"
+                "cancelled"
               ],
               "type": "string"
             }

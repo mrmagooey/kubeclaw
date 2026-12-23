@@ -1490,3 +1490,20 @@ async fn a_delegate_decision_on_b_needs_a_live_grant_and_a_revoked_grant_changes
     finish(&d.w, run).await;
     assert_eq!(sends(&d.w), 1);
 }
+
+#[tokio::test]
+async fn a_delegate_decision_of_a_refused_row_is_404() {
+    let d = world(vec![]).await;
+    d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
+    d.tool_grant("bob", "capability:mail/send").await;
+    let refused = dh::refused_row(&d.w.pool, "alice", "repeat_declined").await;
+    for decision in ["approve", "deny"] {
+        let (status, v) = d.decide(&d.bob, refused, decision, &"ef".repeat(32)).await;
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (404, Some("not_found")),
+            "{decision}: {v}"
+        );
+    }
+    assert!(decision_audit(&d).await.is_empty());
+}
