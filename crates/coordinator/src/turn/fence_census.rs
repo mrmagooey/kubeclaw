@@ -9,8 +9,8 @@
 //!    characters" cut a call with a large struct literal off from its trailing fence argument).
 //!
 //! Known heuristic: rule 2 checks that the word is present, not that the right fence is passed; review still reads each site. The usage
-//! ledger (`usage::record_at`) is class X (W45) and has no fence parameter, so it is not in the guarded list. The two allowed sites
-//! below are class X (W47): an agent run started by an API key has no owning turn.
+//! ledger (`usage::record_at`) is class X (W45) and has no fence parameter, so it is not in the guarded list. The allowed sites
+//! below are class X (W47): an agent run started by an API key, or by a capability background start, has no owning turn.
 
 use crate::source_scan::{lex_full, non_test_code, production_sources, Tok};
 
@@ -44,6 +44,9 @@ const UNFENCED_OK: &[(&str, &str)] = &[
     // W47: an agent run started through the API has no owning turn.
     ("turn/agent/api.rs", "create_task_for_turn"),
     ("turn/agent/api.rs", "insert"),
+    // W47: a capability background start has no owning turn, because its parent is a task reached through a Task token. The start is
+    // serialised by the child and parent task rows inside the start transaction, so it is a class X writer like the API start.
+    ("turn/agent/capability_bg.rs", "insert"),
 ];
 
 /// One call that breaks a rule: where it is and which rule.
