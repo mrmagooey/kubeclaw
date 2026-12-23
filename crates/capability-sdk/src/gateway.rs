@@ -217,8 +217,9 @@ fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// but a later [`token`](Self::token) asks again.
 ///
 /// A delegation with a lifetime of 60 s or less (the gateway mints one near the task deadline) is never considered fresh, so
-/// every [`token`](Self::token) call mints a new one (one request at a time). The cached delegation is not dropped on a 401
-/// other than `task_ended` (for example after the service token was rotated): build a new `TaskDelegation` in that case.
+/// every [`token`](Self::token) call mints a new one (one request at a time). A 401 from a run route drops the cached delegation
+/// (it may have been revoked), so the next call mints a new one; after a rotated service token call
+/// [`set_service_token`](Self::set_service_token) first.
 pub struct TaskDelegation {
     http: reqwest::Client,
     gateway_url: String,
@@ -279,6 +280,11 @@ impl TaskDelegation {
         let token = minted.token.clone();
         *lock(&self.cached) = Some(minted);
         Ok(token)
+    }
+
+    /// Drops the cached delegation: the gateway refused it with a 401, so the next [`token`](Self::token) mints a new one.
+    fn invalidate(&self) {
+        *lock(&self.cached) = None;
     }
 
     /// The task's deadline from the last delegation response (RFC 3339), if one was minted.
@@ -464,6 +470,19 @@ impl AgentRuns {
         format!("{}/v1/agent-runs{rest}", self.gateway_url)
     }
 
+    /// Sends a run-route request and decodes a 2xx JSON body; a 401 drops the delegation's cache.
+    async fn send<T: DeserializeOwned>(
+        &self,
+        delegation: &TaskDelegation,
+        req: reqwest::RequestBuilder,
+    ) -> Result<(u16, T), GatewayError> {
+        let result = send_json(req).await;
+        if matches!(result, Err(GatewayError::Refused { status: 401, .. })) {
+            delegation.invalidate();
+        }
+        result
+    }
+
     async fn authed(
         &self,
         delegation: &TaskDelegation,
@@ -492,7 +511,7 @@ impl AgentRuns {
             builder = builder.header("Idempotency-Key", key);
         }
         let builder = self.authed(delegation, builder).await?;
-        let (status, run): (u16, RunView) = send_json(builder).await?;
+        let (status, run): (u16, RunView) = self.send(delegation, builder).await?;
         Ok(Started {
             run,
             replayed: status == 200,
@@ -519,7 +538,7 @@ impl AgentRuns {
                 .timeout(clamped + WAIT_TIMEOUT_SLACK);
         }
         let builder = self.authed(delegation, builder).await?;
-        Ok(send_json::<RunView>(builder).await?.1)
+        Ok(self.send::<RunView>(delegation, builder).await?.1)
     }
 
     /// Lists the task's runs, newest first, one page at a time.
@@ -540,7 +559,7 @@ impl AgentRuns {
         }
         let builder = self.http.get(self.url("")).query(&pairs);
         let builder = self.authed(delegation, builder).await?;
-        Ok(send_json::<RunPage>(builder).await?.1)
+        Ok(self.send::<RunPage>(delegation, builder).await?.1)
     }
 
     /// Cancels a run (`POST /v1/agent-runs/{id}/cancel`). 202 is a cancellation; 200 means the run had already ended
@@ -554,7 +573,7 @@ impl AgentRuns {
             .http
             .post(self.url(&format!("/{}/cancel", segment(id))));
         let builder = self.authed(delegation, builder).await?;
-        let (status, run): (u16, RunView) = send_json(builder).await?;
+        let (status, run): (u16, RunView) = self.send(delegation, builder).await?;
         Ok(Cancelled {
             run,
             already_ended: status == 200,
