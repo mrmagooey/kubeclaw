@@ -498,6 +498,7 @@ async fn volume_row(w: &W, principal: PrincipalId, conv: Uuid) -> String {
             idle_days: Some(30),
             claim: None,
             description: String::new(),
+            retain_seconds: 0,
         },
     )
     .await
@@ -509,6 +510,7 @@ async fn volume_row(w: &W, principal: PrincipalId, conv: Uuid) -> String {
         "scratch",
         principal.0,
         Some(conv),
+        None,
         Caps {
             per_principal: 10,
             principal_mib: 10_000,

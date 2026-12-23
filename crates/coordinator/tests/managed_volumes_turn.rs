@@ -254,6 +254,7 @@ fn class(name: &str, scope: &str) -> VolumeClass {
         idle_days: (scope != "deployment").then_some(30),
         claim: None,
         description: String::new(),
+        retain_seconds: 0,
     }
 }
 
@@ -371,6 +372,7 @@ async fn seed_row(w: &W, class: &str, principal: PrincipalId, conv: Option<Uuid>
         class,
         principal.0,
         conv,
+        None,
         w.deps.turn_control.volume_caps(),
         me,
         Duration::from_secs(60),

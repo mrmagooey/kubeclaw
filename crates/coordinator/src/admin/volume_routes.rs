@@ -837,6 +837,7 @@ mod tests {
             idle_days: (scope != "deployment").then_some(30),
             claim: (scope == "deployment").then(|| "shared".to_string()),
             description: String::new(),
+            retain_seconds: 0,
         }
     }
 

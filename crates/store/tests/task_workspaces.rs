@@ -395,3 +395,235 @@ fn a_deadlock_or_serialization_failure_is_the_retryable_busy_variant() {
     assert!(matches!(other, StartError::Db(_)), "{other:?}");
     assert_eq!(StartError::Busy.to_string(), "the database was busy");
 }
+
+// ---------- managed volumes: the task scope, key and retention ----------
+
+use kubeclaw_store::volume::{
+    self as vol, CapKind as VolCapKind, Caps as VolCaps, ClassPutError, ClassPutOutcome,
+    CreateError, VolumeClass,
+};
+
+const VOL_CAPS: VolCaps = VolCaps {
+    per_principal: 10,
+    principal_mib: 100_000,
+    total: 100,
+};
+
+fn class(name: &str, scope: &str) -> VolumeClass {
+    let task = scope == "task";
+    VolumeClass {
+        name: name.to_string(),
+        scope: scope.to_string(),
+        size_mib: Some(64),
+        storage_class: None,
+        idle_days: if task { None } else { Some(7) },
+        claim: None,
+        description: String::new(),
+        retain_seconds: 0,
+    }
+}
+
+async fn put(w: &World, c: &VolumeClass) {
+    vol::put_class(&w.pool, c).await.unwrap();
+}
+
+async fn make_vol(
+    w: &World,
+    class: &str,
+    conv: Option<Uuid>,
+    task: Option<Uuid>,
+    caps: VolCaps,
+) -> Result<vol::VolumeRow, CreateError> {
+    vol::create_instance(
+        &w.pool,
+        Uuid::new_v4(),
+        class,
+        w.user,
+        conv,
+        task,
+        caps,
+        w.me,
+        LEASE,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn put_class_round_trips_retain_seconds_and_keeps_scope_immutable() {
+    let w = world().await;
+    let mut c = class("scratch", "task");
+    c.retain_seconds = 3600;
+    assert_eq!(
+        vol::put_class(&w.pool, &c).await.unwrap(),
+        ClassPutOutcome::Created
+    );
+    assert_eq!(
+        vol::get_class(&w.pool, "scratch")
+            .await
+            .unwrap()
+            .unwrap()
+            .retain_seconds,
+        3600
+    );
+    assert_eq!(
+        vol::task_class_names(&w.pool).await.unwrap(),
+        vec!["scratch".to_string()]
+    );
+
+    let t = running_task(&w).await;
+    make_vol(&w, "scratch", Some(w.conv), Some(t), VOL_CAPS)
+        .await
+        .unwrap();
+
+    let mut changed = c.clone();
+    changed.scope = "conversation".into();
+    changed.idle_days = Some(3);
+    changed.retain_seconds = 0;
+    match vol::put_class(&w.pool, &changed).await {
+        Err(ClassPutError::Immutable { field, .. }) => assert_eq!(field, "scope"),
+        other => panic!("expected Immutable scope, got {other:?}"),
+    }
+    let mut retained = c.clone();
+    retained.retain_seconds = 60;
+    assert_eq!(
+        vol::put_class(&w.pool, &retained).await.unwrap(),
+        ClassPutOutcome::Updated
+    );
+    assert_eq!(
+        vol::get_class(&w.pool, "scratch")
+            .await
+            .unwrap()
+            .unwrap()
+            .retain_seconds,
+        60
+    );
+}
+
+#[tokio::test]
+async fn create_instance_for_a_task_scope_needs_a_running_task_and_a_conversation() {
+    let w = world().await;
+    put(&w, &class("scratch", "task")).await;
+    put(&w, &class("convvol", "conversation")).await;
+    put(&w, &class("princ", "principal")).await;
+    let t = running_task(&w).await;
+
+    let row = make_vol(&w, "scratch", Some(w.conv), Some(t), VOL_CAPS)
+        .await
+        .unwrap();
+    assert_eq!(row.scope, "task");
+    assert_eq!(row.task_id, Some(t));
+    assert_eq!(row.conversation_id, Some(w.conv));
+    assert_eq!(row.size_mib, 64);
+    assert_eq!(row.holder_warm_id, None);
+
+    let done = running_task(&w).await;
+    end_task(&w, done, "completed").await;
+    assert!(matches!(
+        make_vol(&w, "scratch", Some(w.conv), Some(done), VOL_CAPS).await,
+        Err(CreateError::TaskEnded)
+    ));
+    assert!(matches!(
+        make_vol(&w, "scratch", Some(w.conv), Some(Uuid::new_v4()), VOL_CAPS).await,
+        Err(CreateError::TaskEnded)
+    ));
+    assert_eq!(CreateError::TaskEnded.to_string(), "the task has ended");
+
+    assert!(matches!(
+        make_vol(&w, "scratch", None, Some(t), VOL_CAPS).await,
+        Err(CreateError::BadScope)
+    ));
+    assert!(matches!(
+        make_vol(&w, "scratch", Some(w.conv), None, VOL_CAPS).await,
+        Err(CreateError::BadScope)
+    ));
+    assert!(matches!(
+        make_vol(&w, "convvol", Some(w.conv), Some(t), VOL_CAPS).await,
+        Err(CreateError::BadScope)
+    ));
+    assert!(matches!(
+        make_vol(&w, "princ", None, Some(t), VOL_CAPS).await,
+        Err(CreateError::BadScope)
+    ));
+}
+
+#[tokio::test]
+async fn volumes_of_three_scopes_coexist_and_are_found_by_their_own_key() {
+    let w = world().await;
+    put(&w, &class("p", "principal")).await;
+    put(&w, &class("c", "conversation")).await;
+    put(&w, &class("t", "task")).await;
+    let (t1, t2) = (running_task(&w).await, running_task(&w).await);
+
+    let rp = make_vol(&w, "p", None, None, VOL_CAPS).await.unwrap();
+    let rc = make_vol(&w, "c", Some(w.conv), None, VOL_CAPS)
+        .await
+        .unwrap();
+    let r1 = make_vol(&w, "t", Some(w.conv), Some(t1), VOL_CAPS)
+        .await
+        .unwrap();
+    let r2 = make_vol(&w, "t", Some(w.conv), Some(t2), VOL_CAPS)
+        .await
+        .unwrap();
+    assert!(matches!(
+        make_vol(&w, "t", Some(w.conv), Some(t1), VOL_CAPS).await,
+        Err(CreateError::Exists)
+    ));
+
+    let get = |class: &'static str, conv, task| {
+        let pool = w.pool.clone();
+        let user = w.user;
+        async move {
+            vol::get_instance_for(&pool, class, user, conv, task)
+                .await
+                .unwrap()
+                .map(|r| r.id)
+        }
+    };
+    assert_eq!(get("p", None, None).await, Some(rp.id));
+    assert_eq!(get("c", Some(w.conv), None).await, Some(rc.id));
+    assert_eq!(get("t", Some(w.conv), Some(t1)).await, Some(r1.id));
+    assert_eq!(get("t", Some(w.conv), Some(t2)).await, Some(r2.id));
+    assert_eq!(get("t", Some(w.conv), None).await, None);
+    assert_eq!(get("t", None, None).await, None);
+}
+
+#[tokio::test]
+async fn task_volumes_count_toward_the_per_user_caps() {
+    let w = world().await;
+    put(&w, &class("c1", "conversation")).await;
+    put(&w, &class("c2", "conversation")).await;
+    put(&w, &class("t", "task")).await;
+    put(&w, &class("t2", "task")).await;
+    let t = running_task(&w).await;
+    let caps = VolCaps {
+        per_principal: 3,
+        ..VOL_CAPS
+    };
+
+    make_vol(&w, "c1", Some(w.conv), None, caps).await.unwrap();
+    make_vol(&w, "c2", Some(w.conv), None, caps).await.unwrap();
+    make_vol(&w, "t", Some(w.conv), Some(t), caps)
+        .await
+        .unwrap();
+    assert!(matches!(
+        make_vol(&w, "t2", Some(w.conv), Some(t), caps).await,
+        Err(CreateError::CapExceeded(VolCapKind::PerPrincipal))
+    ));
+
+    // The size cap counts the task volume's size: 64 MiB held, another 64 passes the 100 MiB cap.
+    let w2 = world().await;
+    put(&w2, &class("a", "conversation")).await;
+    put(&w2, &class("t", "task")).await;
+    let t2 = running_task(&w2).await;
+    let mib = VolCaps {
+        principal_mib: 100,
+        ..VOL_CAPS
+    };
+    make_vol(&w2, "t", Some(w2.conv), Some(t2), mib)
+        .await
+        .unwrap();
+    assert!(matches!(
+        make_vol(&w2, "a", Some(w2.conv), None, mib).await,
+        Err(CreateError::CapExceeded(VolCapKind::PrincipalMib))
+    ));
+}

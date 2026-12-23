@@ -6,7 +6,7 @@
 //! functions return. The one difference to warm sandboxes: a row created by `create_instance` is born `busy` and owned by the creator
 //! (so no other call mounts the PVC before it exists); the creator then releases it like any other holder.
 //!
-//! Lock order (no cycles): `"user"` FOR SHARE, `conversation` FOR SHARE, `volume_class` row (FOR SHARE here, FOR UPDATE in class
+//! Lock order (no cycles): `"user"` FOR SHARE, `conversation` FOR SHARE, `task` FOR SHARE (task classes), `volume_class` row (FOR SHARE here, FOR UPDATE in class
 //! put/delete), then the cap advisory lock.
 
 use chrono::{DateTime, Utc};
@@ -21,7 +21,7 @@ const LIVE_INDEX: &str = "managed_volume_live_idx";
 /// The transaction advisory lock key serialising the cap check and the insert of `create_instance`.
 const CAP_LOCK_KEY: &str = "managed_volume:caps";
 
-pub const SCOPES: [&str; 3] = ["deployment", "principal", "conversation"];
+pub const SCOPES: [&str; 4] = ["deployment", "principal", "conversation", "task"];
 
 /// The PVC name of a volume row: `kc-vol-` and the first 12 hex digits of its id (V6). The sweep's orphan guard matches this shape.
 pub fn pvc_name(id: Uuid) -> String {
@@ -150,6 +150,13 @@ pub struct VolumeClass {
     pub claim: Option<String>,
     #[serde(default)]
     pub description: String,
+    /// Task classes only: seconds the volume is kept after its task ended (0 = erased at the next sweep).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub retain_seconds: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(sqlx::FromRow)]
@@ -161,9 +168,11 @@ struct ClassRow {
     idle_days: Option<i32>,
     claim: Option<String>,
     description: String,
+    retain_seconds: i32,
 }
 
-const CLASS_COLUMNS: &str = "name, scope, size_mib, storage_class, idle_days, claim, description";
+const CLASS_COLUMNS: &str =
+    "name, scope, size_mib, storage_class, idle_days, claim, description, retain_seconds";
 
 fn class_from_row(r: ClassRow) -> VolumeClass {
     VolumeClass {
@@ -174,6 +183,7 @@ fn class_from_row(r: ClassRow) -> VolumeClass {
         idle_days: r.idle_days.and_then(|n| u32::try_from(n).ok()),
         claim: r.claim,
         description: r.description,
+        retain_seconds: u32::try_from(r.retain_seconds).unwrap_or(0),
     }
 }
 
@@ -251,10 +261,11 @@ pub async fn put_class(pool: &PgPool, c: &VolumeClass) -> Result<ClassPutOutcome
         }
     }
     let created: bool = sqlx::query_scalar(
-        "INSERT INTO volume_class (name, scope, size_mib, storage_class, idle_days, claim, description) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+        "INSERT INTO volume_class (name, scope, size_mib, storage_class, idle_days, claim, description, retain_seconds) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
          ON CONFLICT (name) DO UPDATE SET scope = EXCLUDED.scope, size_mib = EXCLUDED.size_mib, storage_class = EXCLUDED.storage_class, \
-            idle_days = EXCLUDED.idle_days, claim = EXCLUDED.claim, description = EXCLUDED.description, updated_at = now() \
+            idle_days = EXCLUDED.idle_days, claim = EXCLUDED.claim, description = EXCLUDED.description, \
+            retain_seconds = EXCLUDED.retain_seconds, updated_at = now() \
          RETURNING (xmax = 0)",
     )
     .bind(&c.name)
@@ -264,6 +275,7 @@ pub async fn put_class(pool: &PgPool, c: &VolumeClass) -> Result<ClassPutOutcome
     .bind(c.idle_days.map(i32::try_from).transpose().map_err(|e| ClassPutError::Db(e.into()))?)
     .bind(&c.claim)
     .bind(&c.description)
+    .bind(i32::try_from(c.retain_seconds).map_err(|e| ClassPutError::Db(e.into()))?)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -303,6 +315,13 @@ pub async fn classes_named(pool: &PgPool, names: &[String]) -> anyhow::Result<Ve
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(class_from_row).collect())
+}
+
+/// The names of the task-scoped classes (the listing needs them to hide a class whose volumes the context cannot use).
+pub async fn task_class_names(pool: &PgPool) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar("SELECT name FROM volume_class WHERE scope = 'task' ORDER BY name")
+        .fetch_all(pool)
+        .await?)
 }
 
 /// Every deployment class's `claim`: the orphan sweep must never touch them (V11).
@@ -392,7 +411,7 @@ pub async fn delete_class(pool: &PgPool, name: &str) -> Result<bool, ClassDelete
 pub struct VolumeRow {
     pub id: Uuid,
     pub class: String,
-    /// `principal` or `conversation`.
+    /// `principal`, `conversation` or `task`.
     pub scope: String,
     pub principal: Uuid,
     pub conversation_id: Option<Uuid>,
@@ -407,14 +426,18 @@ pub struct VolumeRow {
     pub stop_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub last_used_at: DateTime<Utc>,
+    /// Set for a task-scoped row (always with a conversation).
+    pub task_id: Option<Uuid>,
+    /// The `warm_sandbox` row of the pod that holds the volume for its life (no lease, no heartbeat).
+    pub holder_warm_id: Option<Uuid>,
 }
 
 const COLUMNS: &str = "id, class, scope, principal, conversation_id, pvc_name, size_mib, state, owner_instance, lease_until, provisioned_at, \
-    stop_reason, created_at, last_used_at";
+    stop_reason, created_at, last_used_at, task_id, holder_warm_id";
 
 /// `COLUMNS` qualified with the alias `m` (for UPDATE ... FROM).
 const COLUMNS_M: &str = "m.id, m.class, m.scope, m.principal, m.conversation_id, m.pvc_name, m.size_mib, m.state, m.owner_instance, \
-    m.lease_until, m.provisioned_at, m.stop_reason, m.created_at, m.last_used_at";
+    m.lease_until, m.provisioned_at, m.stop_reason, m.created_at, m.last_used_at, m.task_id, m.holder_warm_id";
 
 /// The operator caps (`KUBECLAW_VOLUME_PER_PRINCIPAL`, `KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB`, `KUBECLAW_VOLUME_TOTAL`). All count every row,
 /// `erasing` included (the PVC still exists).
@@ -450,6 +473,8 @@ pub enum CreateError {
     Exists,
     /// The conversation was erased or the principal is disabled or erased: no row is created.
     Gone,
+    /// The task of a task-scoped class is not running (ended, cancelled or deleted): no row is created.
+    TaskEnded,
     /// No such class.
     UnknownClass,
     /// The class is a deployment class, or its scope does not match the key given (a conversation id for a principal class and so on).
@@ -463,6 +488,7 @@ impl std::fmt::Display for CreateError {
             CreateError::CapExceeded(k) => write!(f, "{}", k.reason()),
             CreateError::Exists => write!(f, "a volume already exists for this scope"),
             CreateError::Gone => write!(f, "the conversation or the principal is gone"),
+            CreateError::TaskEnded => write!(f, "the task has ended"),
             CreateError::UnknownClass => write!(f, "no such volume class"),
             CreateError::BadScope => write!(
                 f,
@@ -503,6 +529,7 @@ pub async fn create_instance(
     class: &str,
     principal: Uuid,
     conversation_id: Option<Uuid>,
+    task_id: Option<Uuid>,
     caps: Caps,
     owner: Uuid,
     lease: Duration,
@@ -526,6 +553,16 @@ pub async fn create_instance(
             return Err(CreateError::Gone);
         }
     }
+    if let Some(task) = task_id {
+        let running: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM task WHERE id = $1 AND status = 'running' FOR SHARE")
+                .bind(task)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if running.is_none() {
+            return Err(CreateError::TaskEnded);
+        }
+    }
     let cls: Option<(String, Option<i32>)> =
         sqlx::query_as("SELECT scope, size_mib FROM volume_class WHERE name = $1 FOR SHARE")
             .bind(class)
@@ -536,9 +573,7 @@ pub async fn create_instance(
         Some((scope, Some(size_mib))) => (scope, size_mib),
         Some((_, None)) => return Err(CreateError::BadScope),
     };
-    if !((scope == "principal" && conversation_id.is_none())
-        || (scope == "conversation" && conversation_id.is_some()))
-    {
+    if !key_fits(&scope, conversation_id, task_id) {
         return Err(CreateError::BadScope);
     }
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -566,8 +601,8 @@ pub async fn create_instance(
         return Err(CreateError::CapExceeded(CapKind::Total));
     }
     let row: VolumeRow = sqlx::query_as(&format!(
-        "INSERT INTO managed_volume (id, class, scope, principal, conversation_id, pvc_name, size_mib, state, owner_instance, lease_until) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'busy', $8, now() + make_interval(secs => $9)) RETURNING {COLUMNS}"
+        "INSERT INTO managed_volume (id, class, scope, principal, conversation_id, task_id, pvc_name, size_mib, state, owner_instance, lease_until) \
+         VALUES ($1, $2, $3, $4, $5, $10, $6, $7, 'busy', $8, now() + make_interval(secs => $9)) RETURNING {COLUMNS}"
     ))
     .bind(id)
     .bind(class)
@@ -578,10 +613,21 @@ pub async fn create_instance(
     .bind(size_mib)
     .bind(owner)
     .bind(secs(lease))
+    .bind(task_id)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(row)
+}
+
+/// The key shape each scope needs: a principal row has neither conversation nor task, a conversation row a conversation, a task row both.
+fn key_fits(scope: &str, conversation_id: Option<Uuid>, task_id: Option<Uuid>) -> bool {
+    match scope {
+        "principal" => conversation_id.is_none() && task_id.is_none(),
+        "conversation" => conversation_id.is_some() && task_id.is_none(),
+        "task" => conversation_id.is_some() && task_id.is_some(),
+        _ => false,
+    }
 }
 
 /// The scope key's non-erasing row, if any (non-locking).
@@ -590,13 +636,16 @@ pub async fn get_instance_for(
     class: &str,
     principal: Uuid,
     conversation_id: Option<Uuid>,
+    task_id: Option<Uuid>,
 ) -> anyhow::Result<Option<VolumeRow>> {
     Ok(sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM managed_volume WHERE class = $1 AND principal = $2 AND conversation_id IS NOT DISTINCT FROM $3 AND state <> 'erasing'"
+        "SELECT {COLUMNS} FROM managed_volume WHERE class = $1 AND principal = $2 AND conversation_id IS NOT DISTINCT FROM $3 \
+            AND task_id IS NOT DISTINCT FROM $4 AND state <> 'erasing'"
     ))
     .bind(class)
     .bind(principal)
     .bind(conversation_id)
+    .bind(task_id)
     .fetch_optional(pool)
     .await?)
 }

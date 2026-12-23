@@ -440,7 +440,7 @@ async fn acquire(
                 continue;
             }
             let key = (class.scope == "conversation").then_some(conversation);
-            let existing = store::get_instance_for(&deps.pool, &d.class, principal, key)
+            let existing = store::get_instance_for(&deps.pool, &d.class, principal, key, None)
                 .await
                 .map_err(|e| db_refusal(e, &d.class))?;
             order.push((i, existing));
@@ -525,7 +525,7 @@ async fn take(
     loop {
         let looked_up = match first.take() {
             Some(row) => row,
-            None => store::get_instance_for(&deps.pool, &class.name, principal, key)
+            None => store::get_instance_for(&deps.pool, &class.name, principal, key, None)
                 .await
                 .map_err(|e| db_refusal(e, &class.name))?,
         };
@@ -604,34 +604,42 @@ async fn create(
 ) -> Result<Option<VolumeRow>, Refusal> {
     let id = Uuid::new_v4();
     let caps = deps.turn_control.volume_caps();
-    let row =
-        match store::create_instance(&deps.pool, id, &class.name, principal, key, caps, me, lease)
-            .await
-        {
-            Ok(r) => r,
-            Err(CreateError::CapExceeded(k)) => {
-                return Err(Refusal {
-                    code: failure::FailureCode::QuotaExceeded,
-                    text: format!("your storage quota is full: {}", k.reason()),
-                });
-            }
-            Err(CreateError::Exists) => return Ok(None),
-            Err(CreateError::Gone) => {
-                return Err(Refusal::unavailable(super::warm::CONVERSATION_GONE))
-            }
-            Err(CreateError::UnknownClass) => {
-                return Err(Refusal::unavailable(format!(
-                    "the volume '{}' no longer exists",
-                    class.name
-                )))
-            }
-            Err(CreateError::BadScope) => {
-                return Err(Refusal::unavailable(
-                    crate::task::background_text::TOOL_COULD_NOT_BE_RUN,
-                ))
-            }
-            Err(CreateError::Db(e)) => return Err(db_refusal(e, &class.name)),
-        };
+    let row = match store::create_instance(
+        &deps.pool,
+        id,
+        &class.name,
+        principal,
+        key,
+        None,
+        caps,
+        me,
+        lease,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(CreateError::CapExceeded(k)) => {
+            return Err(Refusal {
+                code: failure::FailureCode::QuotaExceeded,
+                text: format!("your storage quota is full: {}", k.reason()),
+            });
+        }
+        Err(CreateError::Exists) => return Ok(None),
+        Err(CreateError::Gone) => return Err(Refusal::unavailable(super::warm::CONVERSATION_GONE)),
+        Err(CreateError::TaskEnded) => return Err(Refusal::unavailable("the task has ended")),
+        Err(CreateError::UnknownClass) => {
+            return Err(Refusal::unavailable(format!(
+                "the volume '{}' no longer exists",
+                class.name
+            )))
+        }
+        Err(CreateError::BadScope) => {
+            return Err(Refusal::unavailable(
+                crate::task::background_text::TOOL_COULD_NOT_BE_RUN,
+            ))
+        }
+        Err(CreateError::Db(e)) => return Err(db_refusal(e, &class.name)),
+    };
     // The row is busy and owned by this call from here: its lease needs the heartbeat while the PVC is created.
     held.add(row.id, &class.name);
     let spec = VolumeSpec {
