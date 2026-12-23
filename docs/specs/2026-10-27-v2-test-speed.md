@@ -1,6 +1,6 @@
 # v2 test speed: a tiered gate runner, no per-binary reseed, fewer flips, cheaper seeds and probes
 
-Date 2026-10-27. Branch `feat/test-speed` off v2 @ 199176c8. This is a harness and test-time cycle, not a feature. The only product
+Date 2026-10-27. Branch `feat/test-speed` off v2. This is a harness and test-time cycle, not a feature. The only product
 change is one config knob (`KUBECLAW_OIDC_CLOCK_SKEW_SECS`) whose default leaves behaviour unchanged.
 
 ## 1. Request
@@ -26,7 +26,7 @@ exception), run through the new `gate.sh`.
 
 ## 2. Evidence and baseline
 
-Baseline: the last full gate, v2 @ 199176c8's tree, 101 e2e files, 484 tests passed / 0 failed / 3 ignored, 8750 s of test time
+Baseline: the last full gate, v2's tree, 101 e2e files, 484 tests passed / 0 failed / 3 ignored, 8750 s of test time
 (145.8 min), plus at least 100 min of per-file host-quiet waits in a scratchpad runner that is not in the repo. Per-file seconds are
 committed as `e2e/gate/baseline-durations.txt` (D17). The five biggest files are `secret_backends` 1412 s, `background_jobs` 530 s,
 `capability_composition` 471 s, `capability_user_credentials` 460 s and `identity` 407 s.
@@ -308,7 +308,7 @@ sweep deletes every pod carrying `kubeclaw.io/e2e-probe-pod` regardless of proce
 
 ## 11. Corrections to the investigation
 
-Checked against the tree at 199176c8:
+Checked against the tree at the base:
 
 - `docs_public_egress` needs no cluster. The harness report counted it as calling `ensure_control_plane`; its only hits are two comments.
   The no-cluster set is 32 files (26 `docs_*` plus 6), not 31, and the "25 docs files" count is 26.

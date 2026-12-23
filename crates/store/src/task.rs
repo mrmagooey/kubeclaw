@@ -499,6 +499,35 @@ pub async fn create_task_supervised(
     fence: Option<&crate::fence::Fence>,
     supervisor: Option<Uuid>,
 ) -> anyhow::Result<CreateOutcome> {
+    create_task_inner(pool, new, fence, supervisor, None).await
+}
+
+/// A parent-linked agent task started TOGETHER with its `pending` `agent_run` row (the capability background start): one transaction, so
+/// a crash or a failed run insert leaves neither row (no task without a run holding a slot to its deadline) and a refusal writes
+/// neither. No fence (class X: the start has no owning turn). The run row is inserted last, after every refusal point. Its insert takes
+/// only the foreign-key key-share locks on the user and conversation rows the start already holds shared, so it adds no lock that
+/// another path orders against.
+pub async fn create_task_with_run(
+    pool: &PgPool,
+    new: &NewTask<'_>,
+    run: &crate::agent_run::NewRun,
+    owner: Uuid,
+    lease: std::time::Duration,
+) -> anyhow::Result<CreateOutcome> {
+    anyhow::ensure!(
+        new.source == "agent" && new.parent.is_some() && new.id.is_some() && new.id == run.id && run.task_id == new.id,
+        "a task started with its run is a parent-linked agent task whose run has the task's id"
+    );
+    create_task_inner(pool, new, None, None, Some((run, owner, lease))).await
+}
+
+async fn create_task_inner(
+    pool: &PgPool,
+    new: &NewTask<'_>,
+    fence: Option<&crate::fence::Fence>,
+    supervisor: Option<Uuid>,
+    run: Option<(&crate::agent_run::NewRun, Uuid, std::time::Duration)>,
+) -> anyhow::Result<CreateOutcome> {
     anyhow::ensure!(
         matches!(new.source, "capability" | "job" | "agent"),
         "invalid task source"
@@ -618,6 +647,9 @@ pub async fn create_task_supervised(
     if new.parent.is_some() && !matches!(outcome, CreateOutcome::Created(_)) {
         return Ok(outcome);
     }
+    if let (Some((run, owner, lease)), CreateOutcome::Created(_)) = (run, &outcome) {
+        crate::agent_run::insert_in_tx(&mut tx, run, owner, lease).await?;
+    }
     tx.commit().await?;
     Ok(outcome)
 }
@@ -663,19 +695,69 @@ struct ParentState {
     conversation_id: Option<uuid::Uuid>,
     deadline_at: chrono::DateTime<chrono::Utc>,
     left_secs: f64,
+    nested_calls: i32,
+    chain_depth: i32,
+    principal: uuid::Uuid,
+}
+
+/// Where a child is started: the conversation and channel the parent must be in.
+struct ChildPlace<'a> {
+    conversation_id: uuid::Uuid,
+    channel_instance: &'a str,
+    conversation_ref: &'a str,
 }
 
 impl ParentState {
     /// The parent is a running capability task of the link's capability, in the conversation and channel the child is started in.
-    fn is_the_running_parent(&self, new: &NewTask<'_>, link: &ParentLink<'_>) -> bool {
+    fn is_the_running_parent(&self, place: &ChildPlace<'_>, link: &ParentLink<'_>) -> bool {
         self.status == "running"
             && self.source == "capability"
             && self.capability == link.capability
-            && self.conversation_id == Some(new.conversation_id)
-            && self.channel_instance_id == new.channel_instance
-            && self.conversation_ref == new.conversation_ref
+            && self.conversation_id == Some(place.conversation_id)
+            && self.channel_instance_id == place.channel_instance
+            && self.conversation_ref == place.conversation_ref
             && self.left_secs > 0.0
     }
+}
+
+const PARENT_STATE_SQL: &str = "SELECT status, source, capability, channel_instance_id, conversation_ref, conversation_id, deadline_at, \
+                extract(epoch from deadline_at - now())::float8 AS left_secs, nested_calls, chain_depth, principal \
+         FROM task WHERE id = $1";
+
+/// A READ-ONLY look at the parent of a start, before anything is spent: the same refusals, in the same order, that [`lock_parent`] answers
+/// in the start transaction (not running, deadline floor, child cap, nested-call budget), without a lock and without spending the budget
+/// unit. `Ok(Ok(chain_depth))` is the parent's chain depth. It is an optimisation only: a concurrent change after this read is still
+/// decided, authoritatively, by the transaction.
+pub async fn precheck_parent(
+    pool: &PgPool,
+    principal: PrincipalId,
+    conversation_id: uuid::Uuid,
+    channel_instance: &str,
+    conversation_ref: &str,
+    link: &ParentLink<'_>,
+) -> anyhow::Result<Result<u32, CreateOutcome>> {
+    let state: Option<ParentState> = sqlx::query_as(PARENT_STATE_SQL)
+        .bind(link.id.0)
+        .fetch_optional(pool)
+        .await?;
+    let place = ChildPlace { conversation_id, channel_instance, conversation_ref };
+    let Some(state) = state.filter(|s| s.principal == principal.0 && s.is_the_running_parent(&place, link)) else {
+        return Ok(Err(CreateOutcome::ParentNotRunning));
+    };
+    if !enough_time_left(state.left_secs, link.min_remaining_secs) {
+        return Ok(Err(CreateOutcome::ParentDeadlineTooClose));
+    }
+    let kids: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE parent_task_id = $1 AND status = 'running'")
+        .bind(link.id.0)
+        .fetch_one(pool)
+        .await?;
+    if kids >= link.max_children {
+        return Ok(Err(CreateOutcome::TooManyChildren));
+    }
+    if state.nested_calls >= link.max_nested_calls {
+        return Ok(Err(CreateOutcome::TaskBudgetExceeded));
+    }
+    Ok(Ok(u32::try_from(state.chain_depth).unwrap_or(0)))
 }
 
 /// The parent steps (a)-(e) of a parent-linked start, in the fixed lock order user -> conversation -> parent task, ahead of the
@@ -707,15 +789,12 @@ async fn lock_parent(
         }
     }
     // (c) the parent row, exclusive, re-checked under the lock.
-    let state: Option<ParentState> = sqlx::query_as(
-        "SELECT status, source, capability, channel_instance_id, conversation_ref, conversation_id, deadline_at, \
-                extract(epoch from deadline_at - now())::float8 AS left_secs \
-         FROM task WHERE id = $1 FOR UPDATE",
-    )
-    .bind(link.id.0)
-    .fetch_optional(&mut **tx)
-    .await?;
-    let Some(state) = state.filter(|s| s.is_the_running_parent(new, link)) else {
+    let state: Option<ParentState> = sqlx::query_as(&format!("{PARENT_STATE_SQL} FOR UPDATE"))
+        .bind(link.id.0)
+        .fetch_optional(&mut **tx)
+        .await?;
+    let place = ChildPlace { conversation_id: new.conversation_id, channel_instance: new.channel_instance, conversation_ref: new.conversation_ref };
+    let Some(state) = state.filter(|s| s.is_the_running_parent(&place, link)) else {
         return refused(CreateOutcome::ParentNotRunning);
     };
     if !enough_time_left(state.left_secs, link.min_remaining_secs) {

@@ -7,7 +7,7 @@ User request (verbatim, 2026-12-03): "Task fable subagents to review the scenari
 
 Standing constraints: no merge to main, no push, no tags/publishing; cycles branch off and merge --no-ff into local `programme/arch-review`. Leaves run Sonnet. Host build rules (CARGO_BUILD_JOBS=6, one build at a time, rustfmt only new/clean files, fn-length ratchet never raised).
 
-Reviews: S1S5.md S2.md S3.md S4.md S6.md S7.md S8.md S10.md in the session scratchpad (not committed); each finding id below is <scenario>-<n> from those reports (8 Fable reviewers, read-only, HEAD 1f120fce). One high finding (S1-1), ~17 medium, the rest low.
+Reviews: S1S5.md S2.md S3.md S4.md S6.md S7.md S8.md S10.md in the session scratchpad (not committed); each finding id below is <scenario>-<n> from those reports (8 Fable reviewers, read-only). One high finding (S1-1), ~17 medium, the rest low.
 
 ## Policy decisions
 

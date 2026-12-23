@@ -1076,17 +1076,26 @@ async fn a_failed_task_completion_in_recovery_is_retried_by_the_sweep() {
 }
 
 #[tokio::test]
-async fn a_duplicate_in_flight_registration_is_refused_without_a_write() {
+async fn a_duplicate_in_flight_registration_is_handed_back() {
     let w = world(Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started")])).await;
     turn(&w).await;
     let task_id = TaskId(the_run(&w.pool).await.task_id.unwrap());
     let held = w.deps.background.register_agent(task_id).expect("first registration");
     assert!(w.deps.background.register_agent(task_id).is_none(), "a second registration of the same task is refused");
     start_runs(&w).await; // the claim finds the task already in flight
-    // T14: the refusal writes nothing (ending the row would fail the new claim): the row stays `running` and its task `running`.
-    assert_eq!(the_run(&w.pool).await.status, "running");
+    // T14: the refusal ends nothing (ending the row would fail the new claim): the claim is handed back, so the row is `pending`
+    // with no owner and no lease, its execution and resume count unchanged, and its task stays `running`.
+    let before: (i32, i32) = sqlx::query_as("SELECT execution, resume_count FROM agent_run WHERE task_id IS NOT NULL").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(the_run(&w.pool).await.status, "pending");
+    let (owner, lease): (Option<uuid::Uuid>, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as("SELECT owner_instance, lease_until FROM agent_run WHERE task_id IS NOT NULL").fetch_one(&w.pool).await.unwrap();
+    assert!((owner, lease) == (None, None), "handed back without owner or lease");
     assert_eq!(task_status(&w.pool, task_id.0).await, "running");
     assert!(w.router.run_requests().is_empty(), "the duplicate never ran");
+    start_runs(&w).await; // still held: handed back again, nothing changes
+    let after: (i32, i32) = sqlx::query_as("SELECT execution, resume_count FROM agent_run WHERE task_id IS NOT NULL").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(after, before, "repeated refusals burn no resume and move no execution");
+    assert_eq!(the_run(&w.pool).await.status, "pending");
     drop(held);
     assert!(w.deps.background.register_agent(task_id).is_some(), "the slot is free again once the holder is gone");
 }

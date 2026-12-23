@@ -2,7 +2,7 @@
 
 STATUS: PROPOSED (2026-10-02)
 
-Base: `v2` @ `f21218bd`. Binding authority:
+Base: `v2`. Binding authority:
 `docs/specs/2026-09-12-v2-architecture-design.md` (§3, §3.1, §4.4, §5.4, §6.2,
 §6.3). This spec **amends §3 and §3.1** (verbatim text in §11) and extends
 §4.4, §5.4, §6.2 and §6.3. Every file/line reference below was read against

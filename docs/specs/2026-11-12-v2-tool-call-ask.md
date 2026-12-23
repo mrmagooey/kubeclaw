@@ -1,8 +1,7 @@
 # v2 tool-call guard `ask` verdict: per-call user approval (`_meta["kubeclaw/verdict"]: "ask"`)
 
 Status: approved (auto-develop; design coherence review passed in round 2 after round-1 fixes to the declined memory, the
-`/mcp` outcome, the prompt framing, rewrite-and-ask and the parallel-segment behaviour). Date 2026-11-12. Base: `v2` @
-`e79da5b2`. Closes the "per-argument policies" non-goal of `2026-10-22-v2-tool-approval.md` §2 by letting a guard hold the
+`/mcp` outcome, the prompt framing, rewrite-and-ask and the parallel-segment behaviour). Date 2026-11-12. Base: `v2`. Closes the "per-argument policies" non-goal of `2026-10-22-v2-tool-approval.md` §2 by letting a guard hold the
 policy.
 
 ## 1. Problem

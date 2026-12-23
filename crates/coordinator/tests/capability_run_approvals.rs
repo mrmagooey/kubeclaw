@@ -836,6 +836,12 @@ async fn the_race_denial_between_pre_check_and_park_gives_a_refused_request() {
     .await
     .unwrap();
     assert_eq!((status.as_str(), approvals, parked), ("pending", 1, true));
+    // The refused park is no wait: the run's entry ends `pending` (the row's status; the run resumes in a new execution), never `waiting`.
+    assert_eq!(
+        run_ended_statuses(w, b),
+        vec!["pending".to_string()],
+        "a refused park ends its activity entry `pending`, the status its row has"
+    );
     let refused: Uuid =
         sqlx::query_scalar("SELECT id FROM approval_request WHERE state = 'refused'")
             .fetch_one(&w.pool)
@@ -875,6 +881,35 @@ async fn the_race_denial_between_pre_check_and_park_gives_a_refused_request() {
         .count();
     assert_eq!(told, 2, "both runs were told the call was declined");
     assert_eq!(w.jobs.received_for("gated").len(), 0);
+}
+
+/// The `run.ended` statuses of the activity entries of run `run`, oldest entry first.
+fn run_ended_statuses(w: &W, run: Uuid) -> Vec<String> {
+    use kubeclaw_coordinator::activity::access::Reader;
+    use kubeclaw_coordinator::activity::event::EventBody;
+    let hub = w.deps.turn_control.activity();
+    let owner = Reader {
+        principal: w.alice,
+        admin: false,
+        members: std::collections::HashSet::new(),
+    };
+    let mut entries = hub.visible_summaries(&owner, None, None);
+    entries.sort_by_key(|e| e.started_at);
+    let mut out = Vec::new();
+    for e in entries
+        .iter()
+        .filter(|e| e.run.as_ref().map(|r| r.id) == Some(run))
+    {
+        let view = hub
+            .turn_view(&owner, &e.turn_id)
+            .expect("the entry is readable");
+        for ev in view.events {
+            if let EventBody::RunEnded { status, .. } = &ev.body {
+                out.push(status.clone());
+            }
+        }
+    }
+    out
 }
 
 /// Waits until `n` backends wait for a lock inside the park transaction (its first statement locks the child task row).

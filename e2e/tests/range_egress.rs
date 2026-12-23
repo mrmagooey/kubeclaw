@@ -4,7 +4,7 @@
 //! Adaptation from the task-6 brief: the brief's draft assumed the
 //! in-range target was a `hostNetwork` pod (`e2e/manifests/range-target.yaml`)
 //! reached at the node's own `InternalIP`. That approach was rejected before
-//! this file was written (see `5822281`'s commit message and
+//! this file was written (see the commit message that added the `range-probe` entry and
 //! `e2e/cluster-up.sh`'s own comment): Cilium classifies the node's own
 //! address as `reserved:host`, an identity that outranks any CIDR identity,
 //! so a NetworkPolicy `ipBlock` never matches traffic to it -- verified live

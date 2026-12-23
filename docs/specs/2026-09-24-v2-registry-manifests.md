@@ -1,6 +1,6 @@
 # KubeClaw v2 — Registry, cycle 1: manifest registration
 
-**Date:** 2026-09-24. **Branch:** `feat/v2-registry` (from `v2` @ `5738da4`).
+**Date:** 2026-09-24. **Branch:** `feat/v2-registry` (from `v2`).
 **Authority:** architecture spec `2026-09-12-v2-architecture-design.md` §6.4 and §11. This design passed an independent coherence review in two rounds: round 1 rejected it, and round 2 approved it with three plan-level notes, all folded in below.
 
 ## 1. Why

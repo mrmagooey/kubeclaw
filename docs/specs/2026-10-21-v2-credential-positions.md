@@ -1,7 +1,7 @@
 # Broker credential positions: named header, query parameter, JSON body field
 
 Status: approved (auto-develop; coherence review passed 2026-10-21 with fixes folded in). Cycle A of the
-interface-gaps programme. Branch `feat/cred-positions` off v2 @ c61fe94a.
+interface-gaps programme. Branch `feat/cred-positions` off v2.
 
 ## 1. Problem
 

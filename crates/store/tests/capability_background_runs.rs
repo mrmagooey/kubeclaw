@@ -533,7 +533,7 @@ async fn wait_blocked(pool: &PgPool, fragment: &str) {
 }
 
 async fn advisory_locks(w: &World) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'")
+    sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())")
         .fetch_one(&w.pool)
         .await
         .unwrap()
@@ -1582,4 +1582,278 @@ async fn list_tasks_admin_parent_filter_and_external_ids() {
             (other.id.0, "parent-2".to_string())
         ]
     );
+}
+
+// ---- Lock order: a parent ending against a conversation delete or a principal erase ----
+//
+// The parent-ended trigger locks the parent row and then its children. A writer that ends every running task in one statement locks
+// them in scan order, so it may hold a child while it waits for the parent: a lock cycle. Both writers lock parents first.
+
+async fn deadlock_count(pool: &PgPool) -> i64 {
+    // The counter is flushed by the victim's backend when it goes idle: poll until two reads 600 ms apart agree (20 s cap).
+    let read = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    let mut last = read().await;
+    for _ in 0..33 {
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let now = read().await;
+        if now == last {
+            return now;
+        }
+        last = now;
+    }
+    last
+}
+
+/// A running parent with one running child where the parent's row version sits AFTER the child's in the heap, so a scan of the
+/// conversation's running tasks reaches the child first. In a fresh database that order is deterministic: the non-HOT update (an
+/// indexed key column changes) writes the parent's new tuple and index entry after the child's, and the scan follows them.
+async fn parent_after_child(w: &World) -> (TaskRow, TaskRow) {
+    let (parent, kids) = parent_with_children(w, 1).await;
+    sqlx::query(
+        "UPDATE task SET external_id = 'parent-moved', external_key = 'parent-moved' WHERE id = $1",
+    )
+    .bind(parent.id.0)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    (parent, kids[0].clone())
+}
+
+/// The parent end lands while the other writer waits on the parent: `holder` holds the parent row, the writer runs and blocks, then the
+/// holder ends the parent (its trigger takes the child). Returns the holder's own result.
+async fn end_parent_while_writer_waits(
+    w: &World,
+    parent: &TaskRow,
+    writer_fragment: &str,
+    writer: tokio::task::JoinHandle<()>,
+    holder: sqlx::Transaction<'static, sqlx::Postgres>,
+) -> sqlx::Result<()> {
+    wait_blocked(&w.pool, writer_fragment).await;
+    let mut holder = holder;
+    let ended = sqlx::query(
+        "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'test:done', cancel_reason = 'x' \
+         WHERE id = $1 AND status = 'running'",
+    )
+    .bind(parent.id.0)
+    .execute(&mut *holder)
+    .await;
+    let out = match ended {
+        Ok(_) => holder.commit().await,
+        Err(e) => Err(e),
+    };
+    writer.await.unwrap();
+    out
+}
+
+async fn hold_parent(w: &World, parent: &TaskRow) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut holder = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM task WHERE id = $1 FOR UPDATE")
+        .bind(parent.id.0)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    holder
+}
+
+#[tokio::test]
+async fn parent_end_and_conversation_delete_do_not_deadlock() {
+    let w = world().await;
+    let (parent, child) = parent_after_child(&w).await;
+    let before = deadlock_count(&w.pool).await;
+    let holder = hold_parent(&w, &parent).await;
+    let (pool, conv) = (w.pool.clone(), w.conv.0);
+    let writer = tokio::spawn(async move {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("DELETE FROM conversation WHERE id = $1")
+            .bind(conv)
+            .execute(&mut *tx)
+            .await
+            .expect("conversation delete must not fail (40P01 deadlock)");
+        tx.commit().await.unwrap();
+    });
+    let ended =
+        end_parent_while_writer_waits(&w, &parent, "DELETE FROM conversation", writer, holder)
+            .await;
+    ended.expect("parent end must not fail (40P01 deadlock)");
+    assert_eq!(
+        deadlock_count(&w.pool).await,
+        before,
+        "no deadlock was detected"
+    );
+    assert_eq!(reload(&w, child.id).await.status, TaskStatus::Cancelled);
+    assert_eq!(reload(&w, parent.id).await.status, TaskStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn parent_end_and_principal_erase_do_not_deadlock() {
+    let w = world().await;
+    let (parent, child) = parent_after_child(&w).await;
+    let admin = PrincipalId(insert_user(&w.pool, "admin", None, "active").await);
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(w.principal.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let before = deadlock_count(&w.pool).await;
+    let holder = hold_parent(&w, &parent).await;
+    let (pool, who) = (w.pool.clone(), w.principal.0);
+    let writer = tokio::spawn(async move {
+        // The erase retries a deadlock victim on its own; the deadlock counter below still shows that one happened.
+        erase_principal_rows(&pool, who, admin, "admin")
+            .await
+            .expect("principal erase must succeed");
+    });
+    let ended = end_parent_while_writer_waits(
+        &w,
+        &parent,
+        "ORDER BY (parent_task_id IS NOT NULL)",
+        writer,
+        holder,
+    )
+    .await;
+    ended.expect("parent end must not fail (40P01 deadlock)");
+    assert_eq!(
+        deadlock_count(&w.pool).await,
+        before,
+        "no deadlock was detected"
+    );
+    assert_eq!(reload(&w, child.id).await.status, TaskStatus::Cancelled);
+    assert_ne!(reload(&w, parent.id).await.status, TaskStatus::Running);
+}
+
+// ---- The child task and its run row start in ONE transaction -------------------------------------------------------------
+
+fn atomic_task<'a>(
+    w: &World,
+    id: Uuid,
+    ext: &'a str,
+    parent: &TaskRow,
+    max_children: i64,
+) -> NewTask<'a> {
+    NewTask {
+        chain_depth: 0,
+        source: "agent",
+        id: Some(id),
+        global_cap: Some(100),
+        capability: "general",
+        external_id: ext,
+        principal: w.principal,
+        channel_instance: "chan-1",
+        conversation_ref: "c1",
+        conversation_id: w.conv.0,
+        origin_turn_id: "turn-1",
+        description: "child",
+        deadline_seconds: 3600,
+        refuse: None,
+        origin_tool: None,
+        parent: Some(link(parent, max_children, 8)),
+    }
+}
+
+fn atomic_run(w: &World, id: Uuid, conversation: Uuid) -> NewRun {
+    NewRun {
+        id: Some(id),
+        profile: "general".into(),
+        mode: "background".into(),
+        principal: w.principal.0,
+        conversation_id: conversation,
+        channel_instance_id: "chan-1".into(),
+        conversation_ref: "c1".into(),
+        parent_turn_id: "turn-1".into(),
+        parent_tool_use_id: String::new(),
+        task_id: Some(id),
+        status: RunStatus::Pending,
+        profile_snapshot: json!({"name": "general"}),
+        effective_tools: json!([]),
+        model: None,
+        task_text: "do it".into(),
+        chain_depth: 0,
+        attachments: vec![],
+        started_by: StartedBy::Capability,
+        started_via: Some("capability:echo".into()),
+        approval_reachable: false,
+        run_depth: 0,
+        parent_run_id: None,
+        api_key: None,
+    }
+}
+
+#[tokio::test]
+async fn task_and_run_start_together() {
+    let w = world().await;
+    let parent = capability_task(&w, "parent-1").await;
+    let id = Uuid::new_v4();
+    let ext = task::agent_external_id(id);
+    let out = task::create_task_with_run(
+        &w.pool,
+        &atomic_task(&w, id, &ext, &parent, 4),
+        &atomic_run(&w, id, w.conv.0),
+        OWNER,
+        LEASE,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out, CreateOutcome::Created(_)), "{out:?}");
+    assert!(matches!(
+        agent_run::capability_run_state(&w.pool, id, w.principal.0, parent.id.0)
+            .await
+            .unwrap(),
+        ChildRunState::Existing(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_failed_run_insert_leaves_no_task_and_spends_nothing() {
+    let w = world().await;
+    let parent = capability_task(&w, "parent-1").await;
+    let id = Uuid::new_v4();
+    let ext = task::agent_external_id(id);
+    // The run names a conversation that does not exist: the foreign key refuses it, after the task row went in.
+    let res = task::create_task_with_run(
+        &w.pool,
+        &atomic_task(&w, id, &ext, &parent, 4),
+        &atomic_run(&w, id, Uuid::new_v4()),
+        OWNER,
+        LEASE,
+    )
+    .await;
+    assert!(res.is_err());
+    assert!(task::get_task(&w.pool, TaskId(id)).await.unwrap().is_none());
+    assert_eq!(reload(&w, parent.id).await.nested_calls, 0);
+    assert!(matches!(
+        agent_run::capability_run_state(&w.pool, id, w.principal.0, parent.id.0)
+            .await
+            .unwrap(),
+        ChildRunState::Free
+    ));
+}
+
+#[tokio::test]
+async fn a_refused_start_inserts_no_run() {
+    let w = world().await;
+    let parent = capability_task(&w, "parent-1").await;
+    let id = Uuid::new_v4();
+    let ext = task::agent_external_id(id);
+    let out = task::create_task_with_run(
+        &w.pool,
+        &atomic_task(&w, id, &ext, &parent, 0),
+        &atomic_run(&w, id, w.conv.0),
+        OWNER,
+        LEASE,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out, CreateOutcome::TooManyChildren), "{out:?}");
+    let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(runs, 0);
 }

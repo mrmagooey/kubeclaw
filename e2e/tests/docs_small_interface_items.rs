@@ -115,7 +115,7 @@ fn the_changelog_and_project_state_record_the_cycle_and_the_stale_spec_fix_holds
         "Large attachments (upload tier, `by_handle`, pending registry, consume flag)",
         "about 2-3x its body at worst",
     ]);
-    // The cycle-2 spec's gateway reason is spelled `not_declared` (commit bfcbc1d6): pin it so the drift cannot return.
+    // The cycle-2 spec's gateway reason is spelled `not_declared`: pin it so the drift cannot return.
     let handles = read_norm("docs/specs/2026-10-28-v2-attachment-handles.md");
     assert!(handles.matches("not_declared").count() >= 4, "cycle-2 spec lost `not_declared`");
 }

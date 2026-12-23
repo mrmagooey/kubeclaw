@@ -377,7 +377,7 @@ async fn deadlocks(pool: &PgPool) -> i64 {
 async fn wait_blocked(pool: &PgPool, fragment: &str) {
     for _ in 0..500 {
         let n: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1 AND pid <> pg_backend_pid()",
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE $1 AND pid <> pg_backend_pid()",
         )
         .bind(format!("%{fragment}%"))
         .fetch_one(pool)
@@ -1232,54 +1232,66 @@ async fn five_parks_of_one_user_under_per_user_three() {
 
 #[tokio::test]
 async fn park_lock_order_has_no_deadlock_against_a_parent_end() {
-    for _ in 0..3 {
-        let w = world().await;
-        let p = parent(&w).await;
-        let mut set = Vec::new();
-        for _ in 0..4 {
-            set.push(child(&w, p, StartedBy::Capability).await);
-        }
-        let dl = deadlocks(&w.pool).await;
-        let mut hs = Vec::new();
-        for (run, _, owner) in set {
-            let (pool, user) = (w.pool.clone(), w.user);
-            hs.push(tokio::spawn(async move {
-                park(
-                    &pool,
-                    user,
-                    run,
-                    owner,
-                    Uuid::new_v4(),
-                    Parkit {
-                        notice: Some(ParkNotice {
-                            text: "t".into(),
-                            code_hash: Uuid::new_v4().simple().to_string()
-                                + &Uuid::new_v4().simple().to_string(),
-                            channel_approve: true,
-                        }),
-                        ..Default::default()
-                    },
-                )
-                .await
-            }));
-        }
-        let pool = w.pool.clone();
-        let end = tokio::spawn(async move {
-            sqlx::query("UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'test' WHERE id = $1").bind(p).execute(&pool).await.unwrap();
-        });
-        end.await.unwrap();
-        for h in hs {
-            let got = h.await.unwrap().expect("no error");
-            assert!(
-                matches!(
-                    got,
-                    Park::Parked | Park::Refused(_) | Park::TaskEnded | Park::Fenced
-                ),
-                "{got:?}"
-            );
-        }
-        assert_eq!(deadlocks(&w.pool).await, dl, "no deadlock");
-    }
+    // Interleaved on three connections, forcing the parent end to land in the middle of the park: A holds the principal's park lock; the
+    // park of the child locks its task row and blocks on A; the parent's end then updates the parent row and its trigger waits on the
+    // child row the park holds; A commits. The park (which never needs the parent row) finishes first and the end follows: no deadlock.
+    let w = world().await;
+    let p = parent(&w).await;
+    let (run, _, owner) = child(&w, p, StartedBy::Capability).await;
+    let dl = deadlocks(&w.pool).await;
+    let mut a = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('approval_park:' || $1::text, 0))")
+        .bind(w.user)
+        .execute(&mut *a)
+        .await
+        .unwrap();
+    let (pool, user) = (w.pool.clone(), w.user);
+    let parked = tokio::spawn(async move {
+        park(
+            &pool,
+            user,
+            run,
+            owner,
+            Uuid::new_v4(),
+            Parkit {
+                notice: Some(ParkNotice {
+                    text: "t".into(),
+                    code_hash: Uuid::new_v4().simple().to_string()
+                        + &Uuid::new_v4().simple().to_string(),
+                    channel_approve: true,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+    wait_blocked(&w.pool, "approval_park").await;
+    let pool = w.pool.clone();
+    let ended = tokio::spawn(async move {
+        sqlx::query("UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'parent-end-test' WHERE id = $1")
+            .bind(p)
+            .execute(&pool)
+            .await
+            .unwrap();
+    });
+    // The end holds the parent row and waits (in its trigger) for the child row the park holds.
+    wait_blocked(&w.pool, "parent-end-test").await;
+    assert!(!ended.is_finished(), "the end waits for the park");
+    a.commit().await.unwrap();
+    assert_eq!(parked.await.unwrap().unwrap(), Park::Parked);
+    ended.await.unwrap();
+    assert_eq!(deadlocks(&w.pool).await, dl, "no deadlock");
+    let child_task: String = sqlx::query_scalar(
+        "SELECT t.status FROM task t JOIN agent_run a ON a.task_id = t.id WHERE a.id = $1",
+    )
+    .bind(run)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        child_task, "cancelled",
+        "the parent's end then cancelled the child"
+    );
 }
 
 #[tokio::test]

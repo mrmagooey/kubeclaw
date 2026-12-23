@@ -858,12 +858,13 @@ async fn an_old_execution_in_the_same_process_is_fenced() {
     let (resumes_before, completed_before, failed_before) = (resumes(), run_metrics::runs_total("general", "background", "completed"), failed_background());
     freeze(&w.a);
 
-    // The lease lapses while the process is frozen: recovery requeues the row and THIS instance re-claims it as execution 1. The old
-    // execution (0) is still alive, so the spawn is refused.
+    // The lease lapses while the process is frozen: recovery requeues the row (one resume) and THIS instance re-claims it as execution 1.
+    // The old execution (0) is still alive, so the spawn is refused and the claim is handed back: pending, no owner, no lease.
     lapse_background_leases(&w.pool).await;
     agent_pass(&w.a).await;
     let (status, execution, resume_count, owner, ..) = execution_state(&w.pool).await;
-    assert_eq!((status.as_str(), execution, resume_count, owner), ("running", 1, 1, Some(w.a.background.instance_id())));
+    assert_eq!((status.as_str(), execution, resume_count, owner), ("pending", 1, 1, None));
+    assert!(row_json(&w.pool).await["lease_until"].is_null(), "the hand-back clears the lease");
     assert_eq!(resumes() - resumes_before, 1);
     assert_eq!(task_state(&w.pool, task).await.0, "running", "a requeue does not complete the task");
 
@@ -880,8 +881,10 @@ async fn an_old_execution_in_the_same_process_is_fenced() {
         }
         after_old = now;
     }
-    assert_eq!(after_old["status"], "running", "the old execution's finish wrote nothing");
+    assert_eq!(after_old["status"], "pending", "the old execution's finish wrote nothing: the row is still handed back");
     assert_eq!(after_old["execution"], 1);
+    assert_eq!(after_old["resume_count"], 1);
+    assert!(after_old["owner_instance"].is_null());
     assert_eq!(task_state(&w.pool, task).await.0, "running", "and did not complete the task");
     let owner = w.a.background.instance_id();
     assert!(!agent_run::set_task_text(&w.pool, id, owner, 0, "stale").await.unwrap(), "the old execution's task text is fenced");
@@ -889,23 +892,22 @@ async fn an_old_execution_in_the_same_process_is_fenced() {
     assert_eq!(row_json(&w.pool).await, after_old, "still nothing written");
     assert_eq!(run_metrics::runs_total("general", "background", "completed") - completed_before, 0, "the fenced execution counted nothing");
 
-    // Nobody drives execution 1 (the refused claim): its lease lapses and the next pass requeues it again; execution 2 runs and completes.
-    lapse_background_leases(&w.pool).await;
+    // The old execution is gone, so the very next pass claims the handed-back row and runs it (no lapse, no further resume) to completion.
     agent_pass(&w.a).await;
     w.router.wait_run_request_count(2).await;
     let (_, execution, resume_count, ..) = execution_state(&w.pool).await;
-    assert_eq!((execution, resume_count), (2, 2));
+    assert_eq!((execution, resume_count), (1, 1), "the hand-back and re-claim burned no resume");
     gate_new.notify_one();
     tokio::time::timeout(WAIT, w.a.background.wait_agents_idle()).await.expect("the new execution completes");
     assert_eq!(the_background_row(&w.pool).await.status, "completed");
     assert_eq!(task_state(&w.pool, task).await.0, "completed");
     assert_eq!(run_metrics::runs_total("general", "background", "completed") - completed_before, 1, "one end, by the new execution");
     assert_eq!(failed_background() - failed_before, 0);
-    assert_eq!(resumes() - resumes_before, 2);
+    assert_eq!(resumes() - resumes_before, 1);
 }
 
 #[tokio::test]
-async fn a_reclaim_while_the_old_execution_lives_writes_nothing() {
+async fn a_reclaim_while_the_old_execution_lives_hands_the_claim_back() {
     let _s = SERIAL.lock().await;
     let w = world_with(Duration::from_secs(60), Script::Never, 2).await;
     let task = the_background_row(&w.pool).await.task_id.unwrap();
@@ -913,13 +915,19 @@ async fn a_reclaim_while_the_old_execution_lives_writes_nothing() {
     lapse_background_leases(&w.pool).await;
     let ended_before: u64 = ["completed", "failed", "cancelled", "timed_out"].iter().map(|s| run_metrics::runs_total("general", "background", s)).sum();
     agent_pass(&w.a).await;
-    // The claim itself moved the row (execution 1); the refused spawn wrote nothing on top of it.
-    let claimed = row_json(&w.pool).await;
-    assert_eq!((claimed["status"].as_str(), claimed["execution"].as_i64(), claimed["result_preview"].as_str()), (Some("running"), Some(1), Some("")));
+    // Recovery requeued the row (one resume) and the claim moved it to execution 1; the refused spawn handed the claim back and wrote nothing else.
+    let handed_back = row_json(&w.pool).await;
+    assert_eq!(
+        (handed_back["status"].as_str(), handed_back["execution"].as_i64(), handed_back["resume_count"].as_i64(), handed_back["result_preview"].as_str()),
+        (Some("pending"), Some(1), Some(1), Some(""))
+    );
+    assert!(handed_back["owner_instance"].is_null() && handed_back["lease_until"].is_null(), "no owner and no lease: {handed_back}");
+    // While the old execution lives every pass claims and hands back again; the row does not change and no resume is burned.
     for _ in 0..3 {
+        lapse_background_leases(&w.pool).await; // moot: a pending row has no lease to lapse
         agent_pass(&w.a).await;
     }
-    assert_eq!(row_json(&w.pool).await, claimed, "further passes change nothing");
+    assert_eq!(row_json(&w.pool).await, handed_back, "further passes change nothing");
     assert_eq!(w.router.run_requests.load(std::sync::atomic::Ordering::SeqCst), 1, "no second execution started");
     assert_eq!(task_state(&w.pool, task).await.0, "running");
     let ended: u64 = ["completed", "failed", "cancelled", "timed_out"].iter().map(|s| run_metrics::runs_total("general", "background", s)).sum();
@@ -950,17 +958,33 @@ async fn resume_is_bounded_by_max_resumes() {
     freeze(&w.a);
     let task = the_background_row(&w.pool).await.task_id.unwrap();
     let (resumes_before, failed_before) = (resumes(), failed_background());
+    // Each round stands for another process that claimed the row and died: `running`, a foreign owner, a lapsed lease. This process
+    // recovers it (one resume per round) and re-claims it, but its own older execution is still registered, so the claim is handed
+    // back: `pending` with the resume count the recovery left, never one more.
     for expected in 1..=2 {
-        lapse_background_leases(&w.pool).await;
+        sqlx::query("UPDATE agent_run SET status = 'running', owner_instance = $1, lease_until = now() - interval '1 second' WHERE task_id IS NOT NULL")
+            .bind(Uuid::new_v4())
+            .execute(&w.pool)
+            .await
+            .unwrap();
         agent_pass(&w.a).await;
-        let (status, execution, resume_count, ..) = execution_state(&w.pool).await;
-        assert_eq!((status.as_str(), execution, resume_count), ("running", expected, expected), "requeue {expected}");
+        let (status, execution, resume_count, owner, ..) = execution_state(&w.pool).await;
+        assert_eq!((status.as_str(), execution, resume_count, owner), ("pending", expected, expected, None), "requeue {expected}");
         assert_eq!(resumes() - resumes_before, expected as u64, "exactly one resume metric per requeue");
         assert_eq!(failed_background() - failed_before, 0, "a requeue is not a run end");
         assert_eq!(task_state(&w.pool, task).await.0, "running", "and does not complete the task");
     }
+    // Refused claims alone burn nothing: more passes leave the count at the bound's edge.
+    for _ in 0..3 {
+        agent_pass(&w.a).await;
+    }
+    assert_eq!(execution_state(&w.pool).await.2, 2, "a refused duplicate claim does not burn a resume");
     // The third recovery is past the bound: the row fails and the task completes `coordinator_restarted` (cycle 5).
-    lapse_background_leases(&w.pool).await;
+    sqlx::query("UPDATE agent_run SET status = 'running', owner_instance = $1, lease_until = now() - interval '1 second' WHERE task_id IS NOT NULL")
+        .bind(Uuid::new_v4())
+        .execute(&w.pool)
+        .await
+        .unwrap();
     agent_pass(&w.a).await;
     let row = the_background_row(&w.pool).await;
     assert_eq!((row.status.as_str(), row.preview.as_str()), ("failed", RECOVERED_PREVIEW));

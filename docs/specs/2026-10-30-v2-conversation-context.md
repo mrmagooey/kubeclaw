@@ -1,8 +1,7 @@
 # v2 conversation context for capabilities: `conversation_kind` claim and `MessageRetracted`
 
 Status: approved (auto-develop; design coherence review passed in round 4). Cycle 6 of the second scenario-gap
-programme (`docs/scenario-gaps.md`, cross-cutting gap 7). Date 2026-10-30. Base: `v2` @ `7b80197e` (approved against
-`c24c8c20`; rebased 2026-11-07 after gaps 1-6; amendments in section 19). This is the authoritative spec; it merges the
+programme (`docs/scenario-gaps.md`, cross-cutting gap 7). Date 2026-10-30. Base: `v2` (approved; rebased 2026-11-07 after gaps 1-6; amendments in section 19). This is the authoritative spec; it merges the
 design's R1-R9 revisions and R6'' (later text supersedes earlier).
 
 ## 1. Problem
@@ -150,7 +149,7 @@ message MessageRetracted {
 - `ChannelMsg.payload` oneof: `MessageRetracted message_retracted = 6;` (tags 1-5 are taken; 6 is the next free tag).
 - `Features`: `bool retractions = 11;` The adapter may send `MessageRetracted`. Gap 2 is merged and holds
   `Features.tool_events = 10` and `OutboundEnd.tool_failures = 8`; `ChannelMsg` tags 1-5 are taken, so 6 and 11 are the
-  next free numbers (checked at `7b80197e`).
+  next free numbers.
 - `Inbound.native_message_id` (field 13): its comment in `channel.proto` is rewritten from "Used only so the coordinator can
   ask the adapter to redact a consumed /secret message; never used for dedupe or routing" to add "and as the target of
   MessageRetracted". The `OutboundStart`/`Ack` `native_message_id` fields are separate; no change.
@@ -394,7 +393,7 @@ bounds at `min(128000, W/4)`; `SUMMARY_MAX_TOKENS` is 2048; `MIN_CONTEXT_WINDOW_
    cannot wedge. Gap 5b/5a rows do not change the bound: group results are budgeted `render_budget / n` each, so a group's tool rows still total `<= W/8`, and its assistant row carries `N <= 20` (`GROUP_MAX_TASKS`) small `tool_use` blocks. Only an unbroken stream of retractions (each discarding the in-flight pass via the epoch) can keep
    losing passes; that is accepted (section 17).
 
-Tests that currently expect the irreducible error after one compaction must be audited and updated (known candidates, verified to exist at `7b80197e`:
+Tests that currently expect the irreducible error after one compaction must be audited and updated (known candidates, verified to exist at the base:
 `a_prompt_that_cannot_be_reduced_fails_without_calling_the_llm` and `a_racing_turns_stale_anchor_over_estimates_and_does_not_loop`
 in `crates/coordinator/tests/context_window.rs`, and the IRREDUCIBLE regression around line 821 of
 `crates/coordinator/tests/attachments_turn.rs`). Their intent (a truly irreducible prompt fails without calling the LLM
@@ -531,13 +530,13 @@ Follow-ups (recorded in `docs/PROJECT-STATE.md`, none built here):
 
 ## 18. Migrations
 
-One file, `0063_conversation_context.sql` (the latest at `7b80197e` is `0062_task_group.sql`; 0060 is `hook_notice`, 0061
+One file, `0063_conversation_context.sql` (the latest at the base is `0062_task_group.sql`; 0060 is `hook_notice`, 0061
 `task_progress_output`). Content: sections 4.4 and 6 (the `conversation.kind` column, the `message` columns and index,
 `conversation.retraction_epoch`, `pending_retraction` and its index). The column and table definitions above are final.
 
 ## 19. Rebase amendments (2026-11-07)
 
-Applied after gaps 1-6 merged (base `7b80197e`), from the staleness audit. Later text in this document already reflects them.
+Applied after gaps 1-6 merged, from the staleness audit. Later text in this document already reflects them.
 
 | # | section | change | evidence |
 |---|---|---|---|

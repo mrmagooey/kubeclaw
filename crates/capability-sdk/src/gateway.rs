@@ -48,9 +48,9 @@ pub enum GatewayError {
     },
     /// 429 with `Retry-After` (seconds, default 1, never more than 60), for `concurrency_cap`, `capacity_reached`,
     /// `task_budget_exceeded` and `too_many_runs`. `task_budget_exceeded` is permanent (the task's nested-call budget is spent):
-    /// do not retry it. A permit-pool `concurrency_cap` clears within about a second; `capacity_reached` (`Retry-After: 5`) and
-    /// `too_many_runs` (none, so the default of 1) clear when a run ends. Every refused start still spends its quota tokens, so
-    /// cap your retries.
+    /// do not retry it. A permit-pool `concurrency_cap` clears within about a second; `capacity_reached` and
+    /// `too_many_runs` (both `Retry-After: 5`) clear when a run ends. A start refused for the parent's state (`too_many_runs`,
+    /// `task_budget_exceeded`) spends no quota, but one refused for capacity can have spent tokens, so cap your retries.
     RateLimited {
         /// The gateway's error code (the text before the first `:` of the error message), empty when the body has none.
         code: String,
@@ -217,8 +217,9 @@ fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// but a later [`token`](Self::token) asks again.
 ///
 /// A delegation with a lifetime of 60 s or less (the gateway mints one near the task deadline) is never considered fresh, so
-/// every [`token`](Self::token) call mints a new one (one request at a time). The cached delegation is not dropped on a 401
-/// other than `task_ended` (for example after the service token was rotated): build a new `TaskDelegation` in that case.
+/// every [`token`](Self::token) call mints a new one (one request at a time). A 401 from a run route drops the cached delegation
+/// (it may have been revoked), so the next call mints a new one; after a rotated service token call
+/// [`set_service_token`](Self::set_service_token) first.
 pub struct TaskDelegation {
     http: reqwest::Client,
     gateway_url: String,
@@ -279,6 +280,15 @@ impl TaskDelegation {
         let token = minted.token.clone();
         *lock(&self.cached) = Some(minted);
         Ok(token)
+    }
+
+    /// Drops the cached delegation when it is `token`, the one the gateway refused with a 401, so the next [`token`](Self::token)
+    /// mints a new one. A delegation another call refreshed in the meantime is kept.
+    fn invalidate(&self, token: &str) {
+        let mut cached = lock(&self.cached);
+        if cached.as_ref().is_some_and(|c| c.token == token) {
+            *cached = None;
+        }
     }
 
     /// The task's deadline from the last delegation response (RFC 3339), if one was minted.
@@ -464,13 +474,26 @@ impl AgentRuns {
         format!("{}/v1/agent-runs{rest}", self.gateway_url)
     }
 
+    /// Sends a run-route request and decodes a 2xx JSON body; a 401 drops the delegation's cache.
+    async fn send<T: DeserializeOwned>(
+        &self,
+        delegation: &TaskDelegation,
+        (req, token): (reqwest::RequestBuilder, String),
+    ) -> Result<(u16, T), GatewayError> {
+        let result = send_json(req).await;
+        if matches!(result, Err(GatewayError::Refused { status: 401, .. })) {
+            delegation.invalidate(&token);
+        }
+        result
+    }
+
     async fn authed(
         &self,
         delegation: &TaskDelegation,
         req: reqwest::RequestBuilder,
-    ) -> Result<reqwest::RequestBuilder, GatewayError> {
+    ) -> Result<(reqwest::RequestBuilder, String), GatewayError> {
         let token = delegation.token().await?;
-        Ok(req.header(DELEGATION_HEADER, secret_header(&token)?))
+        Ok((req.header(DELEGATION_HEADER, secret_header(&token)?), token))
     }
 
     /// Starts a background run (`POST /v1/agent-runs` with `background: true`). 202 is a new run; 200 is the replay of an earlier
@@ -492,7 +515,7 @@ impl AgentRuns {
             builder = builder.header("Idempotency-Key", key);
         }
         let builder = self.authed(delegation, builder).await?;
-        let (status, run): (u16, RunView) = send_json(builder).await?;
+        let (status, run): (u16, RunView) = self.send(delegation, builder).await?;
         Ok(Started {
             run,
             replayed: status == 200,
@@ -519,7 +542,7 @@ impl AgentRuns {
                 .timeout(clamped + WAIT_TIMEOUT_SLACK);
         }
         let builder = self.authed(delegation, builder).await?;
-        Ok(send_json::<RunView>(builder).await?.1)
+        Ok(self.send::<RunView>(delegation, builder).await?.1)
     }
 
     /// Lists the task's runs, newest first, one page at a time.
@@ -540,7 +563,7 @@ impl AgentRuns {
         }
         let builder = self.http.get(self.url("")).query(&pairs);
         let builder = self.authed(delegation, builder).await?;
-        Ok(send_json::<RunPage>(builder).await?.1)
+        Ok(self.send::<RunPage>(delegation, builder).await?.1)
     }
 
     /// Cancels a run (`POST /v1/agent-runs/{id}/cancel`). 202 is a cancellation; 200 means the run had already ended
@@ -554,10 +577,34 @@ impl AgentRuns {
             .http
             .post(self.url(&format!("/{}/cancel", segment(id))));
         let builder = self.authed(delegation, builder).await?;
-        let (status, run): (u16, RunView) = send_json(builder).await?;
+        let (status, run): (u16, RunView) = self.send(delegation, builder).await?;
         Ok(Cancelled {
             run,
             already_ended: status == 200,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalidate_keeps_a_delegation_refreshed_since_the_refused_one() {
+        let d = TaskDelegation::new(reqwest::Client::new(), "http://x", "svc", "job-1");
+        let cached = |token: &str| Cached {
+            token: token.into(),
+            minted_at: Instant::now(),
+            ttl: Duration::from_secs(900),
+        };
+        *lock(&d.cached) = Some(cached("new"));
+        d.invalidate("old");
+        assert_eq!(
+            d.fresh_token().as_deref(),
+            Some("new"),
+            "a newer token stays"
+        );
+        d.invalidate("new");
+        assert!(d.fresh_token().is_none(), "the refused token is dropped");
     }
 }

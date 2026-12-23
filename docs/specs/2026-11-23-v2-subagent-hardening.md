@@ -1,6 +1,6 @@
 # v2 subagent hardening (follow-up cycle 1)
 
-Status: approved r3 (auto-develop; round 1 rejected r1 (B1-B4), round 2 rejected r2 (B5, B6), round 3 approved; its notes folded in, see §6). Date 2026-11-23. Base `main` @ `d8cc144b` (subagents merged).
+Status: approved r3 (auto-develop; round 1 rejected r1 (B1-B4), round 2 rejected r2 (B5, B6), round 3 approved; its notes folded in, see §6). Date 2026-11-23. Base `main` (subagents merged).
 Parent spec: `docs/specs/2026-11-21-v2-subagents.md`; items come from its §9, the final review (`F5`, `F7`, `F8`, `F9`,
 `F11`) and rulings R11, R12, R15.
 

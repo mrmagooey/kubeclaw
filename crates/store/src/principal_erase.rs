@@ -147,11 +147,8 @@ async fn erase_principal_rows_once(
     .await?;
     // docs/specs/2026-10-30-v2-task-join.md 4.10: the principal's groups (the conversation_ref copy goes with the row). First, before
     // any task-row write: lock order task_group -> task, as `mark_ready_groups` takes it; the FK `ON DELETE SET NULL` clears group_id.
-    let task_groups_removed = sqlx::query("DELETE FROM task_group WHERE principal = $1")
-        .bind(user)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+    let task_groups_removed = delete_task_groups(&mut tx, user).await?;
+    lock_running_tasks_parents_first(&mut tx, user).await?;
     let tasks_cancelled = sqlx::query(
         "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:principal_erased', \
                 cancel_reason = 'cancelled' WHERE principal = $1 AND status = 'running'",
@@ -369,4 +366,31 @@ async fn scrub_rationale(tx: &mut sqlx::PgConnection, user: uuid::Uuid) -> Resul
         .await?
         .rows_affected();
     Ok(approvals + audit)
+}
+
+/// Lock order parent -> child: the parent-ended trigger (0120) locks a parent's children while it holds the parent, so the one UPDATE
+/// that cancels the principal's running tasks must not take a child first and then wait for its parent. Locks them parents-first.
+async fn lock_running_tasks_parents_first(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user: uuid::Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "SELECT id FROM task WHERE principal = $1 AND status = 'running' ORDER BY (parent_task_id IS NOT NULL), id FOR NO KEY UPDATE",
+    )
+    .bind(user)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Deletes the principal's task groups; first of the task-row writes (lock order task_group -> task).
+async fn delete_task_groups(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user: uuid::Uuid,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query("DELETE FROM task_group WHERE principal = $1")
+        .bind(user)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected())
 }

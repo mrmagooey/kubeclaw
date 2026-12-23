@@ -1,7 +1,7 @@
 # v2 hook extensions: reply veto, turn metadata, credentials on on_turn_pre
 
 Status: approved (auto-develop; coherence review round 1 passed, amendments adopted). Cycle E of the remaining-gaps programme.
-Date 2026-10-23. Branch `feat/hook-extensions` off v2 @ ac1a7007.
+Date 2026-10-23. Branch `feat/hook-extensions` off v2.
 
 ## 1. Problem
 

@@ -1,7 +1,7 @@
 # v2 sandbox exec: model-written commands in operator-registered sandboxes
 
 Status: approved r4 (auto-develop; r1 C1-C9, r2 B1-B3 and N1-N9 folded in; r3 judged coherent, its text fixes folded in). Cycle 2 of 4 of the flexible tools programme (1: command-template
-tools, merged 57a39507; 3: warm sandboxes; 4: managed PVC storage for tools).
+tools, merged; 3: warm sandboxes; 4: managed PVC storage for tools).
 
 ## 1. Request
 

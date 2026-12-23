@@ -624,3 +624,28 @@ async fn run_view_pending_approval_id_present_absent_and_null() {
     // The field is a known field now, so it is not kept in `extra`.
     assert!(!null.extra.contains_key("pending_approval_id"));
 }
+
+#[tokio::test]
+async fn a_401_on_a_run_route_drops_the_cached_delegation() {
+    let (fake, url) = serve().await;
+    let d = delegation(&fake, &url).await;
+    let runs = AgentRuns::new(http(), &url);
+    fake.push(minted("d-1", 900));
+    fake.push(err(401, "invalid_token: the delegation was revoked"));
+    let first = runs.get(&d, "run-1", None).await;
+    assert!(
+        matches!(first, Err(GatewayError::Refused { status: 401, .. })),
+        "{first:?}"
+    );
+    assert_eq!(fake.mints(), 1);
+    // The revoked token is not reused: the next call mints a new one.
+    fake.push(minted("d-2", 900));
+    fake.push(reply(200, run_json("run-1", "running", false)));
+    runs.get(&d, "run-1", None).await.unwrap();
+    assert_eq!(fake.mints(), 2, "the 401 dropped the cached delegation");
+    let recs = fake.recs();
+    assert_eq!(
+        recs.last().unwrap().header("x-kubeclaw-delegation"),
+        Some("d-2")
+    );
+}

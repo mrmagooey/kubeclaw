@@ -1,12 +1,12 @@
 # `on_turn_post` arguments and opt-in turn text
 
-Status: approved (auto-develop; coherence review passed 2026-10-21). Branch `feat/turn-post-text` off v2 @ c8335a85.
+Status: approved (auto-develop; coherence review passed 2026-10-21). Branch `feat/turn-post-text` off v2.
 
 ## 1. Problem
 
 `kubeclaw.on_turn_post` is called with `{}`. No capability can learn what was said in a turn, so a
 skills capability cannot run a curator that learns from conversations (the v1 skill-harvest
-pattern). `on_turn_pre` can opt in to the user's text (`include_text`, shipped @ c8335a85), but
+pattern). `on_turn_pre` can opt in to the user's text (`include_text`, shipped), but
 nothing ever sees the model's reply.
 
 ## 2. Goals and non-goals

@@ -1,6 +1,6 @@
 # v2 approvals for capability-started background agent runs (opt-in, parent-task denial memory, park visibility)
 
-Status: approved (auto-develop; coherent at round 3).
+Status: implemented.
 Builds on `docs/specs/2026-12-22-v2-capability-background-runs.md` (cited as "CBR": capability-started background runs, B1-B25),
 `docs/specs/2026-11-24-v2-agent-run-approvals.md` (cited as "ARA": parking, P1-P17),
 `docs/specs/2026-11-25-v2-parked-approval-notices.md` (channel notices of a parked request, A1-A12),
@@ -59,7 +59,7 @@ What does not exist today
   written by `note_refusal` in `approval_gate`. At the time of the survey it had no state; the build added `Resolution::RepeatDeclined` and
   `Refusal::RepeatDeclined` (the variants a refused request row carries), though the in-turn repeat itself is still answered from memory.
 - No `refused` approval state. `approval_request.state` allows `pending, approved, denied, expired, cancelled` (inline CHECK of migration 0070,
-  default name `approval_request_state_check`; no later migration touches it) and `resolution` allows the nine values of migration 0103's
+  default name `approval_request_state_check`; no later migration touches it) and `resolution` allows the eight values of migration 0103's
   `approval_request_resolution_check`.
 - `ApprovalView` (`turn/approval.rs`) has `agent_run {id, profile, mode, api_key}`, `parked`, `announced` and `decided_by`, no `started_via` and no
   `parent_task`. The stored columns exist: `agent_run.started_via` (0075) and `task.parent_task_id` (0120); `task.external_id` is the capability's id for
@@ -103,7 +103,7 @@ The latest version of each row wins. The implementation corrections of the round
 | C14 | Out of scope | Foreground capability runs (stay excluded), service-mode runs, any capability decide path, notice-rate suppression, approvals for API runs beyond the existing ones. | high |
 | C15 | Docs | Guide 5q and the porting checklist; the `uses.agents` object form; the ADMIN-API approval object; INSTALL (opt-in, the three variables, limits, rollout, migration 0121); PROJECT-STATE (sections 11 and 13); CHANGELOG; amendments to the CBR spec (section 9); docs pins. | high |
 | C16 | Tests | Section 10. Every case of C16 (r1 + r2 + r3) is listed there. | high |
-| C17 | Losing the race at park time | Self-refused park. `park_run` does EVERYTHING a normal park does, under the same fences and in the same transaction: the counts, the batch rows (`insert_rows`), `parked_call`, `approvals + 1` and the `approval_request` row. The differences: when the authoritative check fails (a sibling denial matching the key, or any C8 limit), the request is inserted ALREADY TERMINAL with state `refused` and `resolution` `repeat_declined` or `approval_backlog` (its own insert variant: `decided_at = now()`, no `channel_code_hash`), the run is set to `pending` instead of `waiting`, no notice is written and `code_collides` is skipped for it; an `authz_audit` row is written in the same transaction (reason `repeat_declined` or `approval_backlog`, `via` the channel's). The run is then reclaimed by the normal agent pass (claim poll, not immediate), and the existing decided-parked-call resume (`load_resume_approvals`, `parked_step`) delivers the refusal to the model: `Refusal::of_decided` maps state `refused` to `Refusal::RepeatDeclined` or `Refusal::ApprovalBacklog` (arms BEFORE the `Expired` fallback; a `refused` row with an unknown resolution maps to `ApprovalBacklog`, failing closed). Consequences, all inside existing invariants: the execution number advances (`approvals + 1`, P17 holds); the unique pending-parked index is untouched; one lost race spends one of the run's 10 parks (documented; bounded); the batch rows are persisted exactly as for a park. A `refused` row is NOT listed on `/v1/approvals`, the SSE stream or the delegated views (it was never a question to the user); it is visible to operators on the admin approvals list; it does NOT count as a denial in any memory (C7 counts `denied` only); it is pruned by the existing retention. The coordinator's `park()` gets a `Park::Refused` arm: flush `outcome.notices`, settle the guard, do NOT emit `Created`, count `kubeclaw_agent_run_approvals_total{outcome="refused"}` once. | high |
+| C17 | Losing the race at park time | Self-refused park. `park_run` does EVERYTHING a normal park does, under the same fences and in the same transaction: the counts, the batch rows (`insert_rows`), `parked_call`, `approvals + 1` and the `approval_request` row. The differences: when the authoritative check fails (a sibling denial matching the key, or any C8 limit), the request is inserted ALREADY TERMINAL with state `refused` and `resolution` `repeat_declined` or `approval_backlog` (its own insert variant: `decided_at = now()`, no `channel_code_hash`), the run is set to `pending` instead of `waiting`, no notice is written, and `code_collides` has already run before the authoritative check whenever a notice is passed (section 5.4, step 2), so a self-refused park does not skip it; an `authz_audit` row is written in the same transaction (reason `repeat_declined` or `approval_backlog`, `via` the channel's). The run is then reclaimed by the normal agent pass (claim poll, not immediate), and the existing decided-parked-call resume (`load_resume_approvals`, `parked_step`) delivers the refusal to the model: `Refusal::of_decided` maps state `refused` to `Refusal::RepeatDeclined` or `Refusal::ApprovalBacklog` (arms BEFORE the `Expired` fallback; a `refused` row with an unknown resolution maps to `ApprovalBacklog`, failing closed). Consequences, all inside existing invariants: the execution number advances (`approvals + 1`, P17 holds); the unique pending-parked index is untouched; one lost race spends one of the run's 10 parks (documented; bounded); the batch rows are persisted exactly as for a park. A `refused` row is NOT listed on `/v1/approvals`, the SSE stream or the delegated views (it was never a question to the user); it is visible to operators on the admin approvals list; it does NOT count as a denial in any memory (C7 counts `denied` only); it is pruned by the existing retention. The coordinator's `park()` gets a `Park::Refused` arm: flush `outcome.notices`, settle the guard, do NOT emit `Created`, count `kubeclaw_agent_run_approvals_total{outcome="refused"}` once. | high |
 
 ## 4. Scope
 
@@ -160,6 +160,8 @@ pub struct ScopedAgentUse {
   calls get `Refusal::CannotWait` from `disposition_of` (nobody can decide for it).
 
 ### 5.3 The gate pre-checks (C7 ii, C8)
+
+The code sample below is illustrative: the real pre-check lives in a helper with different argument and error plumbing.
 
 Placement, in `crates/coordinator/src/turn/mod.rs` `approval_gate`: inside `if disposition == Disposition::Park { .. }`, immediately after the guard
 `let Some(cell) = parked else { return refuse(Refusal::CannotWait).await }` and BEFORE the `NewParkedApproval` is built and `claim_park` is called. That
@@ -653,7 +655,7 @@ OpenAPI document that has the two new fields. The implementer verifies the file 
 - `app.js`: `fillMeta` (the shared meta-row builder for own and delegated cards) adds the rows "Started by" (`capability <name>`, from `started_via` by stripping
   `capability:`) and "Parent task" (`parent_task.external_id`), each only when present; the own and delegated history row builders add "started by capability
   <name>". All values are inserted as text nodes, never HTML (`external_id` is capability-chosen).
-- `render.js`: `runText` ("inside subagent run <profile> (<mode>)") appends " started by capability <name>" when `started_via` is set.
+- `render.js`: the UI builds the "started by capability <name>" text with separate helpers beside `runText` (which keeps its own wording), shown when `started_via` is set.
 - `delegated.js`: the delegated card and history rows use the same helpers (the delegated JSON carries both fields).
 - The fake core `crates/kca-fake`: `state.rs` (the view serialiser) and `control.rs` (`create_approval`) accept and emit `started_via` and `parent_task` (null by
   default).

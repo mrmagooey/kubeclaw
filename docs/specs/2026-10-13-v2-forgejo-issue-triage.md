@@ -1,4 +1,4 @@
-# Verdicts for issues #1-#10 (v2 @ 2e6c2b4d)
+# Verdicts for issues #1-#10 (v2)
 
 ## #1 Admin API has no machine credential
 Verdict: CONFIRMED (suggested-fix is a feature, not a bug)
@@ -70,7 +70,7 @@ Severity: low (dev experience)
 Effort: S-M
 Evidence: bin/kubeclaw-coordinator.rs:455-457 `kube::Client::try_default().await.context("building an in-cluster Kubernetes client")?`, then `K8sJobRunner::new(...)` (~460) and `K8sTokenReviewer::new(review_client)` (~740). jobs/mod.rs:27-30 `pub use fake::FakeJobRunner;` but grep of crates/coordinator/src/bin finds no use of it and no JOB_RUNNER setting. config.rs:169-181 requires KUBECLAW_NAMESPACE, KUBECLAW_RESTRICTED_DNS_IP, KUBECLAW_WORKSPACE_INIT_IMAGE (each `.map_err(... must be set)`). Error text says "in-cluster" though try_default also reads kubeconfig (correct per kube crate). No docs on a dev mode (grep docs/INSTALL.md for compose/kubeconfig: none).
 Fix: `KUBECLAW_JOB_RUNNER=fake|none` wiring FakeJobRunner and an unavailable TokenReviewer, relax the three required vars in that mode, fix error text.
-# Verdicts for issues 11-20 (v2 @ 2e6c2b4)
+# Verdicts for issues 11-20 (v2)
 
 ## #11 No health endpoint on broker / 3 of 4 coordinator listeners
 Verdict: CONFIRMED (minor: PROJECT-STATE.md:287 is the only prose mention of /healthz; INSTALL has none)
@@ -143,7 +143,7 @@ Severity: low
 Effort: S
 Evidence: schema requires `image` with pattern `^[^\s]+@sha256:[a-f0-9]{64}$`; migration 0018 enforces it in DB. Uses: store/registry.rs:806-815 (write) and registry_routes.rs:~765 (`image = %m.image` log). No coordinator code spawns a channel image (the only image consumers are tool jobs: jobs/k8s.rs:629 for tools). INSTALL.md:44-48 lists channel_manifest.image under "Tool images ... K8sJobRunner ... spawns as a Job", which is inaccurate for channels. Comment: only shape is validated, no registry lookup anywhere, so a nonexistent digest is accepted (consistent with the regex-only check).
 Fix: make `image` optional for channel manifests (relax schema + a migration to drop the CHECK/NOT NULL), or document it as informational and fix INSTALL.md:44-48.
-# Verdicts for issues #21-#30 (v2 @ 2e6c2b4, read-only)
+# Verdicts for issues #21-#30 (v2, read-only)
 
 ## #21 Channel instance `config` required but read by nothing
 Verdict: CONFIRMED
@@ -233,7 +233,7 @@ Severity: low
 Effort: S (comment) / M-L (protocol change)
 Evidence: docs/channel-adapter-guide.md:~333-342 documents exactly the described behaviour ("one that was QUEUED (you had already seen its Start) ... ends with OutboundEnd duplicate_delivery after its Start (do not render it)"; and :~105-107 lists `duplicate_delivery` as not rendered). channel.proto:132 `message OutboundStart { string turn_id = 1; string conversation_ref = 2; }` has no comment saying Start means accepted-or-queued, not running. Docs partly cover the issue (the behaviour), but not the proto comment or the "no running signal" gap.
 Fix: add proto comment on OutboundStart ("sent on acceptance, including queued; not a running signal") - the cheap, minimum fix; larger change (OutboundDiscard / Running frame) is a protocol addition.
-# Verdicts for issues 31-40 (v2 @ 2e6c2b4, read-only)
+# Verdicts for issues 31-40 (v2, read-only)
 
 ## #31 Admin API has no consistent resource key or identity vocabulary
 Verdict: CONFIRMED
@@ -348,7 +348,7 @@ Evidence:
 - `external_ref`: issue's cited INSTALL lines are roughly right but the term itself is not used; INSTALL documents the reference syntax (`vault:<mount>/<path>#<field>`, INSTALL.md:1481; `k8s:<name>#<key>` ~1455 via `secret register --ref`) and that `file` backend cannot hold managed secrets / services (~1380, ~1575: "`file` cannot hold managed secrets"). So prose coverage exists for the CLI; the HTTP JSON field name/shape is the undocumented part. PARTIAL on that sub-claim.
 - channel-tokens `principal`/`workload`: channel_token_routes.rs:47-49 `workload: String, principal: String` plain strings; no existence validation in the struct; shown only as CLI placeholders (INSTALL.md:~417-421 `<instance-name>`). Confirmed.
 Fix: Add docs/ADMIN-API.md (or generated OpenAPI) listing routes/bodies/errors/grants/session TTL, plus a "no CORS: use a same-origin proxy" note; validate `principal`/`workload` against instances or document them.
-# Verdicts for issues #41-#49 (v2 @ 2e6c2b4d)
+# Verdicts for issues #41-#49 (v2)
 
 All nine are documentation/contract gaps; none is security-relevant in the code sense (see #43, #47 for adjacent notes).
 

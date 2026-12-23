@@ -43,7 +43,7 @@
 # identical stamped header.
 #
 # Task 6 (range_egress.rs e2e) fix: `range-probe`'s `scheme: http` was
-# missing when this entry was first added (5822281). `scheme` defaults to
+# missing when this entry was first added. `scheme` defaults to
 # `https` (`CatalogEntry::scheme`, catalog.rs) for backward compatibility
 # with pre-scheme catalogs, so an omitted `scheme` on a Range entry is not
 # "unspecified" -- it is "dial TLS". With it omitted here, every request

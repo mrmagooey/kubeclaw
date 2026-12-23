@@ -12,7 +12,7 @@ self-tests in bin/kubeclaw-coordinator.rs and in channel/mod.rs with behavioural
 
 Constraints: no behaviour change (a refactor cycle), existing patterns, YAGNI, tests at three levels, host build limits.
 
-## 2. Facts (from the structural map, base `d1616b2c`)
+## 2. Facts (from the structural map)
 
 - `crates/coordinator/src/jobs/k8s.rs`: 10,941 lines; production 1-3483, then 12 nested `#[cfg(test)] mod *_tests`
   (7,458 lines, 68%). Concerns in order: egress helpers, pod-exit classification, env and name resolution, Job/Pod spec

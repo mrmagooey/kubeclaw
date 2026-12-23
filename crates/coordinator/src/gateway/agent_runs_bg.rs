@@ -76,7 +76,7 @@ pub(crate) fn view_json(child: &ChildRun) -> Map<String, Value> {
     m
 }
 
-/// The answer of a start: the run object with no result yet (202 for a new run, 200 for a replay, which shows the CURRENT state).
+/// The answer of a new start: the run object with no result yet (202). A replay (200) answers the full view, result included.
 fn run_response(child: &ChildRun, status: StatusCode) -> Response {
     let mut view = view_json(child);
     view.insert("result".to_string(), Value::Null);
@@ -124,7 +124,12 @@ async fn answer(
 ) -> Result<Response, Reason> {
     match outcome {
         BackgroundRunOutcome::Started(child) => Ok(run_response(&child, StatusCode::ACCEPTED)),
-        BackgroundRunOutcome::Replayed(child) => Ok(run_response(&child, StatusCode::OK)),
+        // A replay shows the CURRENT state with its result, as a GET does: the run may have ended since the first answer (a worker
+        // that restarted and replays its key must not read a finished run as one with no result).
+        BackgroundRunOutcome::Replayed(child) => {
+            let view = run_view(state, &child, true).await?;
+            Ok((StatusCode::OK, Json(view)).into_response())
+        }
         // The policy check wrote the deny row, so there is no second one; otherwise the gateway writes it.
         BackgroundRunOutcome::NotAvailable {
             text,
@@ -610,7 +615,7 @@ async fn cancel(
 }
 
 impl GatewayState {
-    /// Test hook (the production values are `MAX_RUN_WAITERS` and `MAX_RUN_WAITERS_PER_CAPABILITY`).
+    /// Test hook (the production values come from `GatewayConfig::pools.run_waiters`).
     #[doc(hidden)]
     pub fn with_agent_run_waiters(mut self, total: usize, per_capability: usize) -> Self {
         self.agent_run_waiters = super::permits::AgentRunWaiters::new(total, per_capability);

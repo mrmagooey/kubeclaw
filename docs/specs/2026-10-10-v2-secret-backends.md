@@ -3,7 +3,7 @@
 STATUS: APPROVED — design decided with the user in conversation (U1–U10), remaining
 questions self-answered via auto-develop; coherence review round 1 rejected (1 blocker,
 majors), round 2 approved with minors (all folded in below), 2026-10-10.
-Base: `v2` @ `4a9eb62f`. Branch `feat/secret-backends`.
+Base: `v2`. Branch `feat/secret-backends`.
 
 Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md` (§5.3 `SecretStore`:
 "Vault/ESO slot in behind the trait"; the broker is the only egress and the only holder

@@ -1181,7 +1181,7 @@ again to refresh before it runs out (it answers 409 `task_not_running` once the 
 passed). The gateway checks the TASK on every call, so the task delegation stops working the moment the task is
 cancelled, completed or timed out (401 `task_ended`), whatever its own expiry. It also stops when your
 SERVICE principal is disabled (403 `principal_disabled`) or rotated (401 `token_revoked`): the delegation is
-tied to the service token's epoch, so `rotate` ends your outstanding task delegations at once. It also stops
+tied to the service token's epoch, so `rotate` ends your outstanding task delegations at once. This ends your reads and writes through the task routes, not your runs: a background run you started keeps running and completes, so cancel it (or its parent task) to stop it. It also stops
 when the task's user is disabled (403 `principal_disabled`). Everything else
 is as in a turn: the user must hold the grants (`invoke llm:messages` ...), your manifest must declare the
 target in `uses`, quota is the user's (`llm_call` and the channel's), and one task may make at most 256
@@ -2735,7 +2735,7 @@ Declare the profile in `uses.agents` ([section 1](#1-declare-uses)) and `uses.ta
 
 `task` is 1 to 16000 characters without a NUL, `attachments` (optional) is at most 10 unique handles of the conversation, `deadline_seconds` (optional, only with `background: true`) is 30 to 86400. A `background` that is not the JSON boolean `true` or `false`, an unknown key, or a `deadline_seconds` in a foreground body is `400 invalid_request_error` and no task row is written. Optional header `Idempotency-Key` (1 to 128 visible ASCII characters).
 
-`202` with the run object, `Cache-Control: no-store`. The run id is the id of the child task. A replay of the same key answers `200` with the CURRENT state of the same run:
+`202` with the run object, `Cache-Control: no-store`. The run id is the id of the child task. A replay of the same key answers `200` with the CURRENT state of the same run, as a `GET` would show it, including `result` and `result_source` when the run has ended since the first answer:
 
 ```json
 {"id": "4f1c2a7e-0b6d-4c1a-9a53-2d8f7e9b1c34", "kind": "agent_run", "user": {"id": "..."},
@@ -2758,7 +2758,7 @@ Declare the profile in `uses.agents` ([section 1](#1-declare-uses)) and `uses.ta
 | `GET /v1/agent-runs?status=&limit=&cursor=` | `200` `{"items": [run objects without result], "next_cursor": string or null}`, newest first, `limit` 1 to 500 (default 100); only the runs of your task |
 | `POST /v1/agent-runs/<id>/cancel` | `202` with the run object when this call cancelled it, `200` and the unchanged object when its task had already ended; no body |
 
-`result` and `result_source` are `null` until the run is terminal. Then `result` is the report text (at most 16000 characters, the framing header removed) and `result_source` is `"task"`, or `result` is `null` and `result_source` is `"pruned"` when retention has cleared the text (an undeliverable task's result is pruned like any other, INSTALL "Retention"). A run that ended before it reported has no text: `null` and `null`. An id that is unknown, belongs to another task or to another user is `404 not_found_error` with one text. These routes spend no budget. `wait` takes a waiter permit (32 per coordinator replica, 8 per capability per replica); none free is `429 concurrency_cap` with `Retry-After: 1`. Use a client timeout of at least `wait` plus 10 seconds (the SDK does).
+`result` and `result_source` are `null` until the run is terminal. Then `result` is the report text (at most 16000 characters, the framing header removed; a longer report is cut at that length with no flag in the run object, so ask the run to keep its report short) and `result_source` is `"task"`, or `result` is `null` and `result_source` is `"pruned"` when retention has cleared the text (an undeliverable task's result is pruned like any other, INSTALL "Retention"). A run that ended before it reported has no text: `null` and `null`. An id that is unknown, belongs to another task or to another user is `404 not_found_error` with one text. These routes spend no budget. `wait` takes a waiter permit (32 per coordinator replica, 8 per capability per replica); none free is `429 concurrency_cap` with `Retry-After: 1`. Use a client timeout of at least `wait` plus 10 seconds (the SDK does).
 
 ### The order of the checks on a start
 
@@ -2766,8 +2766,9 @@ Declare the profile in `uses.agents` ([section 1](#1-declare-uses)) and `uses.ta
 2. A valid body (`400`), then a Task-mode token and `via` `capability:<name>` (else `403 wrong_kind`), no nesting.
 3. Your LIVE manifest lists the profile in `uses.agents` (and `uses.attachments` with attachments), else `403 not_declared`; no launcher, `503 agent_runs_unavailable`; then the `Idempotency-Key` is validated (`400`), then the launcher takes over.
 4. The per-user start lock, then the idempotency lookup: **a replay returns the existing run of your own task without authorizing again** (it is a read of your own run); a new start continues.
-5. The user holds `invoke tool:kubeclaw/run_agent` and `invoke agent:<profile>` (and `tool:kubeclaw/read_attachment`), under the channel ceiling, each audited with `via` `capability:<name>` (`403 agent profile not available`, `attachment not available`); the `agent_run` and `task_create` quotas (`403 quota exceeded for agent_run; retry after <n>s`). A refusal after the quota check keeps the quota token spent (risk 517).
-6. One transaction locks the user, conversation and your task row, then checks: the task is still running (`409 task_not_running`), at least 30 seconds are left (`409 task_deadline_too_close`), fewer than `KUBECLAW_AGENT_MAX_PER_TASK` children are running (`429 too_many_runs`), the task's nested-call budget has a unit (`429 task_budget_exceeded`), then the per-user cap of 20 running background tasks and the global cap `KUBECLAW_AGENT_MAX_BACKGROUND` (`429 capacity_reached`, text `capacity_reached: too many running background tasks (limit 20)` or `capacity_reached: too many subagents are running; try later`, with `Retry-After: 5`, audited with the code `capacity_reached`; amended in final review). A refusal inside the transaction writes no row, burns no `Idempotency-Key` and charges no nested-call unit, so the same key works when the cause clears; the `agent_run` and `task_create` quota tokens consumed before the transaction STAY spent.
+5. A read-only pre-check of your task, BEFORE any user-grant check, quota token or tool listing, answers the same refusals the transaction would: `409 task_not_running`, `409 task_deadline_too_close`, `429 too_many_runs`, `429 task_budget_exceeded`, in that order. It also applies the chain limit: a task created by a follow-up turn deeper than `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` cannot start a run (`403`, `subagent chain limit reached`), and a run started under it carries the task's chain depth. These refusals spend no quota token and write no authorization row (the gateway writes the one deny row).
+6. The user holds `invoke tool:kubeclaw/run_agent` and `invoke agent:<profile>` (and `tool:kubeclaw/read_attachment`), under the channel ceiling, each audited with `via` `capability:<name>` (`403 agent profile not available`, `attachment not available`); the `agent_run` and `task_create` quotas (`403 quota exceeded for agent_run; retry after <n>s`). A refusal after the quota check keeps the quota token spent (risk 517).
+7. One transaction, the authoritative re-check, locks the user, conversation and your task row, then checks again: the task is still running (`409 task_not_running`), at least 30 seconds are left (`409 task_deadline_too_close`), fewer than `KUBECLAW_AGENT_MAX_PER_TASK` children are running (`429 too_many_runs`), the task's nested-call budget has a unit (`429 task_budget_exceeded`), then the per-user cap of 20 running background tasks and the global cap `KUBECLAW_AGENT_MAX_BACKGROUND` (`429 capacity_reached`, text `capacity_reached: too many running background tasks (limit 20)` or `capacity_reached: too many subagents are running; try later`, with `Retry-After: 5`, audited with the code `capacity_reached`; amended in final review). A refusal inside the transaction writes no row, burns no `Idempotency-Key` and charges no nested-call unit, so the same key works when the cause clears; it reaches here only for a change after the pre-check read or for the capacity caps, and then the `agent_run` and `task_create` quota tokens consumed before the transaction stay spent.
 
 Every refusal after the principal is known writes a deny row with `via` `capability:<name>`; the exceptions are the 429 of the route and waiter permit pools (`concurrency_cap` from a permit), which are not audited. A capacity refusal (the per-user or global cap) IS audited, with the code `capacity_reached`.
 
@@ -2789,18 +2790,18 @@ Every refusal after the principal is known writes a deny row with `via` `capabil
 | 409 | `idempotency_key_used` | start | the key's run no longer exists; use a new key |
 | 409 | `request_in_progress` | start | another start of this user held the start lock for 10 seconds; retry with the same key |
 | 429 | `task_budget_exceeded` | start | the task's nested-call budget is used up (`KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK`); PERMANENT for this task |
-| 429 | `too_many_runs` | start | the task already has `KUBECLAW_AGENT_MAX_PER_TASK` running children; clears when one ends; no `Retry-After` |
+| 429 | `too_many_runs` | start | the task already has `KUBECLAW_AGENT_MAX_PER_TASK` running children; clears when one ends; `Retry-After: 5` |
 | 429 | `concurrency_cap` | all | a route permit pool or the waiter permits is full (`Retry-After: 1`, not audited) |
 | 429 | `capacity_reached` | start | the user's cap of 20 running background tasks or the global `KUBECLAW_AGENT_MAX_BACKGROUND`; the message is `capacity_reached: too many running background tasks (limit 20)` or `capacity_reached: too many subagents are running; try later`; `Retry-After: 5`; audited with the code `capacity_reached`; clears when a run ends. Children share the user's cap of 20 with the user's model-started background tasks |
 | 503 | `start_busy` | start | every start slot is held by other users' starts; retry (`Retry-After: 1`) |
 | 503 | `database_busy` | start | a deadlock or lock failure in the start transaction; nothing was written; retry (`Retry-After: 1`) |
 | 503 | `agent_runs_unavailable` | start | no launcher in this coordinator |
 
-Errors use the gateway's Anthropic-shaped body (`{"type": "error", "error": {"type", "message"}}`, the code is the text before the first `:`). **Retry guidance:** `429 task_budget_exceeded` is permanent; `429 too_many_runs` clears when a run ends and carries no `Retry-After`, so back off yourself (the SDK defaults `retry_after` to 1 second); `429 capacity_reached` clears when a run ends and carries `Retry-After: 5`; `429 concurrency_cap` (a permit pool) clears quickly and carries `Retry-After: 1`; the SDK clamps any `Retry-After` to 60 seconds; `503 start_busy` and `database_busy` carry `Retry-After: 1`; `503 start_busy`, `503 database_busy` and `409 request_in_progress` are transient and safe to retry with the same key (a refused start burns no key, so retry with the SAME key); `401 task_ended` and `409 task_not_running` are final. **Each refused start keeps the quota tokens (`agent_run`, `task_create`) it consumed, so every retry costs quota: cap your retries** (the example makes 5 attempts).
+Errors use the gateway's Anthropic-shaped body (`{"type": "error", "error": {"type", "message"}}`, the code is the text before the first `:`). **Retry guidance:** `429 task_budget_exceeded` is permanent; `429 too_many_runs` clears when a run ends and carries `Retry-After: 5`; `429 capacity_reached` clears when a run ends and carries `Retry-After: 5`; `429 concurrency_cap` (a permit pool) clears quickly and carries `Retry-After: 1`; the SDK clamps any `Retry-After` to 60 seconds; `503 start_busy` and `database_busy` carry `Retry-After: 1`; `503 start_busy`, `503 database_busy` and `409 request_in_progress` are transient and safe to retry with the same key (a refused start burns no key, so retry with the SAME key); `401 task_ended` and `409 task_not_running` are final. **A start refused for capacity or a quota can keep the quota tokens (`agent_run`, `task_create`) it consumed, so retries can cost quota: cap your retries** (the example makes 5 attempts).
 
 ### Idempotency
 
-Send `Idempotency-Key` on every start. The run id is derived from your capability, the user, your task, the profile and the key (not the task text, which a replay does not compare), so a restarted engine that repeats the call with the same key finds its run instead of starting a second one (`200` with the current state). Without a key every start is a new run. A key is never burned by a refusal: a start refused by `too_many_runs`, `task_deadline_too_close`, a user cap or a database error rolls back and writes nothing, so the same key succeeds later. `idempotency_key_used` appears only when the id exists as a task without its run row; use a new key.
+Send `Idempotency-Key` on every start. The run id is derived from your capability, the user, your task, the profile and the key (not the task text, which a replay does not compare), so a restarted engine that repeats the call with the same key finds its run instead of starting a second one (`200` with the current state). Without a key every start is a new run. A key is never burned by a refusal: a start refused by `too_many_runs`, `task_deadline_too_close`, a user cap or a database error rolls back and writes nothing, so the same key succeeds later. The child task and its run row are written in one database transaction, so a coordinator crash or a dropped connection in the middle of a start leaves neither: your retry with the same key simply starts the run (`202`), or finds the run if the first attempt had committed (`200`). `idempotency_key_used` is rare: it appears only when the id exists as a task without its run row (a start from before this guarantee that died half-way; the coordinator cancels such a task when the key is retried, freeing its slot); use a new key.
 
 ### Deadline
 
@@ -2825,9 +2826,10 @@ What the opt-in does:
 - A tool call of the run that needs approval (`requires_approval`, `approval_tools`, an egress profile that needs approval, a guard `ask`) PARKS the run: its status becomes `waiting`, the run has no lease and costs no worker, and the user is told in the parent task's conversation (a notice that names your capability and the tool, never your task's `external_id`). The user decides on `/v1/approvals`, with a reply in the channel or in kc-approval-ui, or a delegate with `approvals_decide` decides. Approved, the run resumes and the call runs; denied or expired, the model sees the refusal and carries on or ends. You cannot approve, deny or read the arguments: the engine sees only the status and the id.
 - The run object shows `status: "waiting"` and `pending_approval_id` (a uuid) only while the run is parked on a request. `pending_approval_id` is `null` otherwise, and in particular it is never set for a refused park (below).
 - `GET /v1/agent-runs/<id>?wait=N` is a transition-wait: it returns when the run becomes terminal or when it moves INTO `waiting`. A wait that starts on a run that is already `waiting` does not return at once; it holds until the run is terminal, resumes and parks AGAIN, or `N` seconds pass. A park that is decided within one poll interval (1 second) is not seen as a transition; read the run with `GET` for its current state.
-- Denial memory is scoped to the PARENT TASK. A denied call is refused again, without asking the user again, for every sibling run under the same parent task. The key is the tool for a statically gated tool (one denial blocks that tool for every sibling for the life of the parent task) and the tool plus the exact arguments for a call-keyed ask. An approved call that resumes is not re-checked against a sibling's denial, though a changed arguments digest parks again. A denial is remembered per parent task, not per capability, and not after the task ends.
+- Denial memory is scoped to the PARENT TASK. A denied call is refused again, without asking the user again, for every sibling run under the same parent task. The key is the tool for a statically gated tool (one denial blocks that tool for every sibling for the life of the parent task) and the tool plus the exact arguments for a call-keyed ask. An approved call that resumes is not re-checked against a sibling's denial, though a changed arguments digest parks again. A denial is remembered per parent task, not per capability, and not after the task ends. The memory can also shorten: if retention prunes resolved requests or ended child tasks, or an erasure clears a request's run link while the parent lives, a denied call can ask again.
 - Limits: `KUBECLAW_CAPABILITY_PARKED_PER_TASK` (default 1) pending requests per parent task, `KUBECLAW_CAPABILITY_PARKED_PER_USER` (default 3) per user across all capability runs, and `KUBECLAW_CAPABILITY_PARKS_PER_HOUR` (default 10) requests raised for a user in the last hour. A park over a limit does not wait: the model is told "Approval requests are limited right now. Try again later or finish without this call." and the same call is answered the same way for the rest of that run's execution, even if a slot frees. The refusal is written to the audit log (reason `approval_backlog`) and counted in a metric, but no approval request is stored for it, so nobody sees it as a question. Only when a park loses a race to another run at the very last moment is a `refused` request stored, and that one is visible to operators only.
 - A backlog or repeat refusal text is a tool result the run's model reads and acts on; it is not an error of the run and the run does not fail because of it.
+- If the operator turned on arguments in the approval notice (`KUBECLAW_APPROVAL_NOTICE_ARGUMENTS`), the notice shows the call's arguments, and arguments your engine steers appear inside a message that kubeclaw wrote. Treat every argument you can influence as text the user will read under kubeclaw's name, and expect the operator to leave the setting off.
 
 ### The `tools` ceiling in `uses.agents`
 
@@ -2839,7 +2841,7 @@ A `uses.agents` entry is either a profile name or an object:
 
 `uses.agents.profile` is the profile name; `uses.agents.tools` is 1 to 64 unique patterns, each an exact tool name, `*` (everything), `<capability>__*` (every tool of one capability) or `kubeclaw/run_agent`. Built-in tools other than `kubeclaw/run_agent` cannot be named (the manifest is refused), so narrow built-ins through the profile instead; `kubeclaw/run_agent` is accepted but has no effect in a capability-started run's ceiling, because those runs never nest. `uses.agents.approvals` is an optional boolean, default `false`; it is valid only in the object form, and an object entry needs `tools` or `approvals` (or both). A profile may appear once, in either form; at most 20 entries. The ceiling is applied to the run's tools after the profile, the user's grants and the channel ceiling have narrowed them: it only narrows, never widens, and a pattern that matches no tool is not an error. It applies to EVERY run of that profile your capability starts, foreground ones included.
 
-Reach is evaluated at start: the live manifest decides. A running child is not stopped when you edit or remove the entry, change the profile or the user's grants (kill switches: cancel the parent, remove `uses.tasks`, disable the user, or cancel the run). An older coordinator replica refuses an object entry, so roll every replica before using the object form (INSTALL "Operating subagents").
+Reach is evaluated at start: the live manifest decides. A running child is not stopped when you edit or remove the entry, change the profile or the user's grants (kill switches: cancel the parent, remove `uses.tasks`, disable the user, or cancel the run; disabling or rotating your service principal ends your reads of the run but not the run). An older coordinator replica refuses an object entry, so roll every replica before using the object form (INSTALL "Operating subagents").
 
 ### What guards and the operator see
 
@@ -2865,11 +2867,13 @@ You have an agent engine with its own run lifecycle (a planner that spawns worke
 4. **Read every child result BEFORE completing the parent.** Completing cancels the running children and the token is then refused (`401 task_ended`).
 5. **Refresh the delegation with `TaskDelegation` and treat `TaskEnded` as final**: the task is over, its children are cancelled, stop without retrying.
 6. **Cancel your children when you abort** (`AgentRuns::cancel`); completing or failing the parent also cancels them, but your own abort path may keep running.
-7. **Honour `Retry-After` where it is sent and back off where it is not**: it comes with `concurrency_cap`, `capacity_reached` (5), `start_busy` and `database_busy`, and the SDK clamps it to 60 seconds. `task_budget_exceeded` is permanent; `too_many_runs` (no `Retry-After`, the SDK defaults to 1 second) and `capacity_reached` clear when a run ends; `start_busy`, `database_busy` and `request_in_progress` are transient; bound your retries, because each refused start keeps the quota tokens it spent.
-8. **Use `wait`, not a hot poll**: `get(.., Some(MAX_RUN_WAIT))` holds the request up to 25 seconds; there are 32 waiter permits per gateway.
+7. **Honour `Retry-After` where it is sent and back off where it is not**: it comes with `concurrency_cap`, `capacity_reached` (5), `too_many_runs` (5), `start_busy` and `database_busy`, and the SDK clamps it to 60 seconds. `task_budget_exceeded` is permanent; `too_many_runs` and `capacity_reached` clear when a run ends; `start_busy`, `database_busy` and `request_in_progress` are transient; bound your retries, because a start refused for capacity or a quota keeps the quota tokens it spent (a refusal decided from your task's own state does not).
+8. **Use `wait`, not a hot poll**: `get(.., Some(MAX_RUN_WAIT))` holds the request up to 25 seconds. The long polls are capped per gateway replica: 32 in total and 8 per capability by default (operators change them with `KUBECLAW_GATEWAY_MAX_RUN_WAITERS` and `KUBECLAW_GATEWAY_MAX_RUN_WAITERS_PER_CAPABILITY`), so an engine that serves several users at once can meet `429 concurrency_cap` on a waited `GET`. That is not an error of the run: sleep `Retry-After` (`GatewayError::RateLimited`) and ask again, fall back to a `GET` without `wait` (it takes no waiter permit) after a few refusals and keep polling that way until the run ends or the task does. Never give up on a 429. On any other error, cancel your runs and fail the parent task (`isError: true`) before you exit: a worker that just returns leaves the parent running with nobody to complete it until its deadline.
 9. **GET the run first; if it is `waiting`, tell the user and then wait** (a wait that starts on a waiting run blocks until it changes or times out). A parked run is not stuck and not failed: it waits for the user, up to the approval's expiry. The engine cannot approve, deny or read the arguments; only the user decides (or a delegate, or an operator's deny).
 10. **Remember that a backlog or repeat refusal text is the model's, not an error of the run**: do not retry the run or treat its `completed` result as a fault because the model reported "Approval requests are limited right now".
 11. Read results as untrusted model output; a result may be `pruned` (`result_source`), and a run's `status` may be `timed_out`, `cancelled` or `failed` with no text.
+12. **Read the result from a `GET`, not from the start answer.** A replayed start answers the current view (with its result when the run has ended), but a worker that restarts after its run finished should not depend on it: when the start answer is already `terminal`, read the run once more with a plain `GET` before completing the parent, and complete only with the text you read.
+13. **Percent-encode the task's external id** when you build the `/v1/tasks/<external_id>/complete` URL (the example uses `Url::path_segments_mut`).
 
 ### Worked example
 
@@ -2880,6 +2884,10 @@ The compiled example is `crates/capability-sdk/examples/background_runs.rs` (run
 const START_ATTEMPTS: u32 = 5;
 /// The longest pause between two attempts, whatever `Retry-After` says.
 const MAX_PAUSE: Duration = Duration::from_secs(30);
+/// Consecutive 429s of a long poll before the worker reads without `wait`.
+const WAITER_RETRIES: u32 = 3;
+/// The pause after a read without `wait` that found the run still going.
+const PLAIN_POLL: Duration = Duration::from_secs(2);
 
 /// Starts the run, retrying a bounded number of times. Retryable: a 429 (`concurrency_cap` of a permit pool clears within a
 /// second; `capacity_reached` and `too_many_runs` clear when a run ends), 503 `start_busy` / `database_busy` and 409
@@ -2920,17 +2928,81 @@ async fn start_with_retry(
     }
 }
 
-/// Long-polls the run until it is terminal. The gateway holds each request up to 25 seconds; a run that is still going when the
-/// poll returns is read again.
+/// Reads the run once (a long poll when `wait`). The gateway caps the long polls it holds (32 per replica and 8 per capability by
+/// default, `429 concurrency_cap`): several users of one engine can reach the per-capability cap, so a 429 is not an error of the
+/// run and this function never gives up on one. It sleeps `Retry-After` and asks again.
+///
+/// State machine: `limited` counts the 429s since the last answer. Below `WAITER_RETRIES` the read is a long poll. From then on
+/// it is a plain read, which takes no waiter permit; a plain read that finds the run still going sleeps `PLAIN_POLL` and returns
+/// it, so the caller polls every `PLAIN_POLL` and tries a long poll again (an answer resets the count). The loop ends when the
+/// run is terminal or the parent ends (`TaskEnded`, final) or another error comes back.
+async fn read_run(
+    runs: &AgentRuns,
+    delegation: &TaskDelegation,
+    id: &str,
+    wait: bool,
+) -> Result<RunView, GatewayError> {
+    let mut limited = 0;
+    loop {
+        let long_poll = wait && limited < WAITER_RETRIES;
+        let wait_for = long_poll.then_some(MAX_RUN_WAIT);
+        match runs.get(delegation, id, wait_for).await {
+            Err(GatewayError::RateLimited { retry_after, .. }) => {
+                limited += 1;
+                tokio::time::sleep(retry_after.min(MAX_PAUSE)).await;
+            }
+            Ok(run) if !long_poll && !run.terminal => {
+                tokio::time::sleep(PLAIN_POLL).await;
+                return Ok(run);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Waits until the run is terminal and returns it WITH its result. A run that is already terminal when the start answers (a
+/// replayed key of a run that ended while the worker was down) is read once more with a plain GET, so the result never
+/// depends on the start answer. (The example also logs a run that parks on an approval; omitted here.)
 async fn wait_for_run(
     runs: &AgentRuns,
     delegation: &TaskDelegation,
     mut run: RunView,
 ) -> Result<RunView, GatewayError> {
+    if run.terminal {
+        return read_run(runs, delegation, &run.id, false).await;
+    }
     while !run.terminal {
-        run = runs.get(delegation, &run.id, Some(MAX_RUN_WAIT)).await?;
+        run = read_run(runs, delegation, &run.id, true).await?;
     }
     Ok(run)
+}
+
+/// The URL that completes the task. The external id is percent-encoded as one path segment (an id may hold `/`, `?` or `#`).
+fn complete_url(gateway_url: &str, external_id: &str) -> anyhow::Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(gateway_url)?;
+    url.path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("the gateway URL cannot be a base"))?
+        .pop_if_empty()
+        .extend(["v1", "tasks", external_id, "complete"]);
+    Ok(url)
+}
+
+/// The give-up path for every error but `TaskEnded`: cancel the run (so it stops spending the user's quota) and fail the parent
+/// task, both best effort. A worker that just returns the error leaves the parent running with nobody to complete it, until its
+/// deadline.
+async fn abandon(
+    runs: &AgentRuns,
+    delegation: &TaskDelegation,
+    http: &reqwest::Client,
+    (gateway_url, service_token, external_id): (&str, &str, &str),
+    run_id: Option<&str>,
+    reason: &str,
+) {
+    if let Some(id) = run_id {
+        let _ = runs.cancel(delegation, id).await;
+    }
+    let text = format!("background run could not be awaited: {reason}");
+    let _ = complete_with(http, gateway_url, service_token, external_id, &text, true).await;
 }
 
 // ... in main, after building `delegation` and `runs`:
@@ -2943,12 +3015,59 @@ async fn wait_for_run(
         ..Default::default()
     };
 
+    // Held outside the async block so the give-up path can cancel the run whatever failed after the start.
+    let mut run_id: Option<String> = None;
     let outcome = async {
         let started = start_with_retry(&runs, &delegation, &request).await?;
+        run_id = Some(started.id.clone());
         wait_for_run(&runs, &delegation, started).await
     }
     .await;
+    let endpoint = (&*gateway_url, &*service_token, &*external_id);
+
+    match outcome {
+        Ok(run) => {
+            println!(
+                "run {} ended {} after {} model calls",
+                run.id, run.status, run.model_calls
+            );
+            if let Err(e) =
+                complete_task(&http, &gateway_url, &service_token, &external_id, &run).await
+            {
+                // Completing failed (the gateway is unreachable, or refused): stop the run and try to fail the parent instead.
+                let reason = format!("completing the task failed: {e}");
+                abandon(
+                    &runs,
+                    &delegation,
+                    &http,
+                    endpoint,
+                    run_id.as_deref(),
+                    &reason,
+                )
+                .await;
+                return Err(e);
+            }
+        }
+        // The parent task is over (cancelled or past its deadline): its runs were cancelled with it and nothing can be completed.
+        Err(GatewayError::TaskEnded) => {
+            println!("the task ended before the run finished; stopping")
+        }
+        Err(e) => {
+            abandon(
+                &runs,
+                &delegation,
+                &http,
+                endpoint,
+                run_id.as_deref(),
+                &e.to_string(),
+            )
+            .await;
+            return Err(e.into());
+        }
+    }
 ```
+
+If the gateway is unreachable, the example can neither complete nor cancel, and the parent ends at its deadline.
 
 ## 5r. Capability manifest reference
 

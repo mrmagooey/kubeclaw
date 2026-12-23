@@ -662,6 +662,10 @@ impl GatewayState {
         }
         let pre_auth = Arc::new(Semaphore::new(config.max_pre_auth));
         let pools = permits::PoolSet::new(&config.pools);
+        let agent_run_waiters = permits::AgentRunWaiters::new(
+            config.pools.run_waiters.total,
+            config.pools.run_waiters.per_caller,
+        );
         Ok(GatewayState {
             pool,
             policy,
@@ -701,10 +705,7 @@ impl GatewayState {
                 agent_runs::MAX_AGENT_RUN_REQUESTS,
                 agent_runs::MAX_AGENT_RUN_REQUESTS_PER_CAPABILITY,
             ),
-            agent_run_waiters: permits::AgentRunWaiters::new(
-                permits::MAX_RUN_WAITERS,
-                permits::MAX_RUN_WAITERS_PER_CAPABILITY,
-            ),
+            agent_run_waiters,
             activity: std::sync::OnceLock::new(),
             output_rules: std::sync::OnceLock::new(),
             forwarder: std::sync::OnceLock::new(),
@@ -1948,6 +1949,41 @@ mod tests {
         .unwrap();
         assert_eq!(o.max_pre_auth, 1024);
         assert_eq!(got(&o), [(5, 5), (1, 1), (1024, 8), (16, 2), (8, 8)]);
+    }
+
+    #[test]
+    fn run_waiter_caps_default_override_and_reject_bad_values() {
+        let d = with_env(&[]).unwrap();
+        assert_eq!(
+            (d.pools.run_waiters.total, d.pools.run_waiters.per_caller),
+            (32, 8)
+        );
+        let o = with_env(&[
+            ("KUBECLAW_GATEWAY_MAX_RUN_WAITERS", "1024"),
+            ("KUBECLAW_GATEWAY_MAX_RUN_WAITERS_PER_CAPABILITY", "100"),
+        ])
+        .unwrap();
+        assert_eq!(
+            (o.pools.run_waiters.total, o.pools.run_waiters.per_caller),
+            (1024, 100)
+        );
+        for k in [
+            "KUBECLAW_GATEWAY_MAX_RUN_WAITERS",
+            "KUBECLAW_GATEWAY_MAX_RUN_WAITERS_PER_CAPABILITY",
+        ] {
+            for v in ["lots", "0", "1025", "-1", "", "1.5"] {
+                let r = GatewayConfig::from_lookup(|n| (n == k).then(|| v.to_string()));
+                assert!(r.is_err(), "{k}={v:?} must be refused");
+            }
+        }
+        let e = with_env(&[("KUBECLAW_GATEWAY_MAX_RUN_WAITERS_PER_CAPABILITY", "33")])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("must not exceed"), "{e}");
+        assert!(
+            with_env(&[("KUBECLAW_GATEWAY_MAX_RUN_WAITERS", "4")]).is_err(),
+            "the default per-capability cap 8 exceeds a total of 4"
+        );
     }
 
     #[test]

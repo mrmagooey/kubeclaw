@@ -1,7 +1,7 @@
 # v2 `on_task_complete`: out-of-band notification when a task ends
 
 Date 2026-10-28. Branch `feat/task-complete-hook` off v2 after the attachment-handles merge (cycle 3 of 4 in the scenario-gaps programme).
-Code citations are against v2 @ 7bd0ac37 unless marked "attachment-handles".
+Code citations are against v2 unless marked "attachment-handles".
 
 ## 1. Context and goal
 

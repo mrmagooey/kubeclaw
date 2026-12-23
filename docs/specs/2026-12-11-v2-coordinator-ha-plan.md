@@ -2,7 +2,7 @@
 
 # V2 coordinator high availability: plan
 
-Status: plan, 2026-12-11. Nothing here is built. Written against `main` cc2038f8 (branch `plan/coordinator-ha`). Code was read, not run: no build, no test and no cluster was used. Every claim about current behaviour cites `file:line`; section 9 lists what could not be verified.
+Status: plan, 2026-12-11. Nothing here is built. Written against `main` (branch `plan/coordinator-ha`). Code was read, not run: no build, no test and no cluster was used. Every claim about current behaviour cites `file:line`; section 9 lists what could not be verified.
 
 **User request (verbatim):** "Task a fable subagent to make a plan so that kubeclaw coordinator can be run with multiple replicas in a high availability mode."
 
@@ -352,5 +352,5 @@ These were not confirmed by reading code or by running anything. Each is assigne
 - Whether an agent run's gateway token can be mapped to its owner from the claims alone (`gateway/mod.rs:1088` suggests a run id is available). (HA5)
 - How foreground Jobs are labelled today, and so how cheaply an owner label can be added. (HA3)
 - Whether the approval UI and other SSE clients treat event ids as opaque. (HA8)
-- Line numbers for comment-heavy YAML were taken from `grep -n` on the files at cc2038f8; ranges are approximate to within a few lines.
+- Line numbers for comment-heavy YAML were taken from `grep -n` on the files at the base; ranges are approximate to within a few lines.
 - No measurement exists for failover time, forwarding latency or the extra database connections. The numbers in this plan are derived from constants in the code.

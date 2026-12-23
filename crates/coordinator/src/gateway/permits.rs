@@ -96,6 +96,8 @@ pub struct PoolConfig {
     pub mcp_nested: PoolLimits,
     pub other: PoolLimits,
     pub egress: PoolLimits,
+    /// Open long-polls of `GET /v1/agent-runs/:id?wait=`: `total` in the gateway, `per_caller` for one capability.
+    pub run_waiters: PoolLimits,
 }
 
 impl Default for PoolConfig {
@@ -107,6 +109,7 @@ impl Default for PoolConfig {
             mcp_nested: l(16, 8),
             other: l(16, 8),
             egress: l(8, 8),
+            run_waiters: l(MAX_RUN_WAITERS, MAX_RUN_WAITERS_PER_CAPABILITY),
         }
     }
 }
@@ -125,6 +128,7 @@ impl PoolConfig {
             mcp_nested: l,
             other: l,
             egress: l,
+            run_waiters: l,
         }
     }
 
@@ -169,6 +173,15 @@ impl PoolConfig {
                 l.total
             );
         }
+        let w = &mut cfg.run_waiters;
+        w.total = bounded(RUN_WAITERS_ENV, get, w.total)?;
+        w.per_caller = bounded(RUN_WAITERS_PER_CAPABILITY_ENV, get, w.per_caller)?;
+        anyhow::ensure!(
+            w.per_caller <= w.total,
+            "{RUN_WAITERS_PER_CAPABILITY_ENV}={} must not exceed {RUN_WAITERS_ENV}={}",
+            w.per_caller,
+            w.total
+        );
         Ok(cfg)
     }
 }
@@ -244,9 +257,12 @@ impl ViaCounter {
     }
 }
 
-/// Long-polls of `GET /v1/agent-runs/:id?wait=` open in the gateway, in total.
+/// The settings of the two waiter caps (`1..=1024`, digits only; a per-capability cap above the total is a startup error).
+pub const RUN_WAITERS_ENV: &str = "KUBECLAW_GATEWAY_MAX_RUN_WAITERS";
+pub const RUN_WAITERS_PER_CAPABILITY_ENV: &str = "KUBECLAW_GATEWAY_MAX_RUN_WAITERS_PER_CAPABILITY";
+/// Default of long-polls of `GET /v1/agent-runs/:id?wait=` open in the gateway, in total.
 pub const MAX_RUN_WAITERS: usize = 32;
-/// Long-polls open for one capability (`via`).
+/// Default of long-polls open for one capability (`via`).
 pub const MAX_RUN_WAITERS_PER_CAPABILITY: usize = 8;
 
 /// The waiter permits of the background-run read route: a total and a per-capability count, try-acquire only. A waiter holds one for
@@ -389,6 +405,7 @@ mod tests {
             mcp_nested: l,
             other: l,
             egress: l,
+            run_waiters: l,
         })
     }
 

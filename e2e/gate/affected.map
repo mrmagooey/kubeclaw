@@ -417,6 +417,7 @@ crates/store/src/access_grant.rs ha_cross
 # parent link and cascade of migration 0120, the SDK `gateway` feature the test drives).
 crates/store/migrations/0120_capability_background_runs.sql @full
 crates/store/migrations/0121* @full
+crates/store/migrations/0122* @full
 crates/coordinator/src/gateway/agent_runs.rs capability_background_runs
 crates/coordinator/src/gateway/agent_runs_bg.rs capability_background_runs
 crates/coordinator/src/gateway/* capability_background_runs

@@ -1,7 +1,7 @@
 # KubeClaw v2 — background tasks, capability-reported (interface gap G5b)
 
 STATUS: APPROVED — auto-develop round 3 (rounds 1-2 rejected, round 3
-approved, 2026-10-06). Base: `v2` @ `e4849b4b`. Roadmap:
+approved, 2026-10-06). Base: `v2`. Roadmap:
 `docs/plans/2026-10-04-v2-interface-gaps-roadmap.md` (G5 is split: G5a turn
 control is MERGED; **G5b = this spec**; **G5c** = background registry tool
 Jobs feeding the same table, not started).
@@ -37,7 +37,7 @@ turn (jobs/mod.rs:97); there is no task handle whose completion delivers a
 follow-up turn."* Scenarios: a multi-hour security evaluation driven over
 Slack; async agent tasks.
 
-What is missing at `v2 @ e4849b4b`, with evidence:
+What is missing at `v2`, with evidence:
 
 1. **Long work has no home.** A capability `tools/call` is bounded by
    `CAPABILITY_CALL_TIMEOUT` = 30 s (`capability/mod.rs`); a whole turn by the

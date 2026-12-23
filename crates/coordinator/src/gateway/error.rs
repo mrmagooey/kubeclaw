@@ -105,7 +105,7 @@ pub enum Reason {
     IdempotencyKeyUsed,
     /// Background runs: another start by this user held the start lock for the whole wait.
     RequestInProgress,
-    /// Background runs: the parent already has the maximum number of running background runs.
+    /// Background runs: the parent already has the maximum number of running background runs; `Retry-After: 5`.
     TooManyRuns,
     /// Background runs: the user's running-task cap or the global background cap is reached; `Retry-After: 5`. The operation renders it
     /// with [`Reason::render_with_message`] (`capacity_reached: ` plus the dynamic sentence); the fixed text is only the fallback.
@@ -535,7 +535,7 @@ impl Reason {
             resp.headers_mut()
                 .insert(RETRY_AFTER, HeaderValue::from(retry_after_secs));
         }
-        if matches!(self, Reason::OutputBusy | Reason::CapacityReached) {
+        if matches!(self, Reason::OutputBusy | Reason::CapacityReached | Reason::TooManyRuns) {
             resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from(5u64));
         }
         if matches!(self, Reason::ConcurrencyCap | Reason::StartBusy | Reason::DatabaseBusy) {
@@ -568,6 +568,22 @@ mod tests {
             let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             let message = v["error"]["message"].as_str().unwrap();
             assert!(message.starts_with("capacity_reached: "), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn too_many_runs_is_a_coded_429_with_retry_after_five_in_both_shapes() {
+        for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
+            let resp = Reason::TooManyRuns.render(shape);
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(resp.headers().get(RETRY_AFTER).unwrap(), "5");
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                v["error"]["message"],
+                "too_many_runs: this task already has the maximum number of running background runs"
+            );
+            assert_eq!(Reason::TooManyRuns.code(), "too_many_runs");
         }
     }
 
@@ -1188,6 +1204,7 @@ mod tests {
                         | Reason::TaskProgressRateLimited { .. }
                         | Reason::OutputBusy
                         | Reason::CapacityReached
+                        | Reason::TooManyRuns
                         | Reason::StartBusy
                         | Reason::DatabaseBusy
                         | Reason::ConcurrencyCap
@@ -1387,14 +1404,6 @@ mod tests {
                 "invalid_request_error",
                 "request_in_progress",
                 "request_in_progress: another start by this user is still running; retry",
-                false,
-            ),
-            (
-                Reason::TooManyRuns,
-                S::TOO_MANY_REQUESTS,
-                "rate_limit_error",
-                "too_many_runs",
-                "too_many_runs: this task already has the maximum number of running background runs",
                 false,
             ),
             (

@@ -1,8 +1,8 @@
 # v2 typed tool failures: `OutboundEnd.tool_failures`
 
 Status: approved (auto-develop; design coherence review passed in round 2 after revisions R1-R8, all folded in below).
-Cycle 2 of the second scenario-gap programme (`docs/scenario-gaps.md`, gap 2). Date 2026-10-30. Drafted at `v2` @ `c24c8c20`;
-implemented on `v2` @ `4ab57c78`, which includes gap 1 (`kubeclaw.on_tool_call`), so its refusals are classified here.
+Cycle 2 of the second scenario-gap programme (`docs/scenario-gaps.md`, gap 2). Date 2026-10-30. Drafted at `v2`;
+implemented on `v2`, which includes gap 1 (`kubeclaw.on_tool_call`), so its refusals are classified here.
 
 ## 1. Problem
 
@@ -66,7 +66,7 @@ Non-goals:
 
 ### 4.1 Proto (`crates/proto/proto/kubeclaw/channel/v1/channel.proto`)
 
-Field numbers verified free at `c24c8c20` and again at `4ab57c78`: `OutboundEnd` uses 1-7 (next is **8**), `Features` uses 1-9 (next is **10**);
+Field numbers verified free at the original base and again after gap 1 merged: `OutboundEnd` uses 1-7 (next is **8**), `Features` uses 1-9 (next is **10**);
 neither message has a `reserved` range. Nothing was renumbered.
 
 ```proto

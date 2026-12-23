@@ -4,7 +4,7 @@ Status: approved direction (user, 2026-10-20: "Yes, design and build the first t
 "Instance plus deployment default"; text access "Opt-in via hook_config"; design approved in chat,
 then "deliver using auto-develop"). Two independent coherence reviews; the second found it coherent.
 Decision log with rationale: session scratchpad `sp-decisions.md` (rows D1-D28, revisions R1-R9).
-Base: `v2` @ c5dc6f09. Branch: `feat/system-prompt-turn-pre-args`.
+Base: `v2`. Branch: `feat/system-prompt-turn-pre-args`.
 
 ## 1. Problem
 

@@ -1,7 +1,7 @@
 # v2 writable scratch for every tool Job
 
 Status: approved decisions S1-S14 (auto-develop, three coherence-review rounds); design for implementation.
-Date 2026-10-25. Branch `feat/tool-scratch` off v2 @ 2bff5e29. Item 1 of the tool-pod programme (items 2-5: standard
+Date 2026-10-25. Branch `feat/tool-scratch` off v2. Item 1 of the tool-pod programme (items 2-5: standard
 `HTTPS_PROXY` for `public` entries, `tcp` entries for tools, operator egress profiles, small pod-spec options).
 
 ## 1. Problem

@@ -1,7 +1,7 @@
 # KubeClaw v2 — Attachments (blob path)
 
 STATUS: PROPOSED (2026-09-27)
-Base: `v2` @ `2d8c14c`. Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md` (§6.5, §3.1, §6.3). This spec implements §6.5 and amends it where recorded below.
+Base: `v2`. Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md` (§6.5, §3.1, §6.3). This spec implements §6.5 and amends it where recorded below.
 
 ## 1. Why
 
