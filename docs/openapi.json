@@ -3622,7 +3622,7 @@
                         "tools": {
                           "items": {
                             "maxLength": 128,
-                            "pattern": "^(\\*|kubeclaw/run_agent|[A-Za-z0-9_-]{1,125}__\\*|[A-Za-z0-9_-]{1,128})$",
+                            "pattern": "^(\\*|kubeclaw/run_agent|kubeclaw/sandbox_exec|[A-Za-z0-9_-]{1,125}__\\*|[A-Za-z0-9_-]{1,128})$",
                             "type": "string"
                           },
                           "maxItems": 64,

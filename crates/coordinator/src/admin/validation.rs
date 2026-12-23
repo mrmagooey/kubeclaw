@@ -1410,7 +1410,7 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
                     }
                     _ => errs.push((
                         "tools",
-                        "every tools item must be \"*\", a tool name, \"<capability>__<tool>\", \"<capability>__*\" \"kubeclaw/run_agent\" or \"kubeclaw/sandbox_exec\": 1 to 128 characters of A-Z, a-z, 0-9, _ and -".to_string(),
+                        "every tools item must be \"*\", a tool name, \"<capability>__<tool>\", \"<capability>__*\", \"kubeclaw/run_agent\" or \"kubeclaw/sandbox_exec\": 1 to 128 characters of A-Z, a-z, 0-9, _ and -".to_string(),
                     )),
                 }
             }
@@ -4336,8 +4336,9 @@ mod agent_profile_tests {
     }
 
     #[test]
-    fn the_run_agent_opt_in_is_the_only_accepted_built_in() {
+    fn only_the_run_agent_and_sandbox_exec_built_ins_are_accepted() {
         assert!(agent_tool_item_ok("kubeclaw/run_agent"));
+        assert!(agent_tool_item_ok("kubeclaw/sandbox_exec"));
         for bad in ["kubeclaw/start_agent", "kubeclaw/run_agent2", "kubeclaw/", "other/run_agent", "a/b"] {
             assert!(!agent_tool_item_ok(bad), "{bad}");
         }
@@ -4359,7 +4360,7 @@ mod agent_profile_tests {
     }
 
     #[test]
-    fn tool_warnings_exempt_run_agent_only() {
+    fn tool_warnings_exempt_the_run_agent_and_sandbox_exec_built_ins_only() {
         let tools: Vec<String> = ["kubeclaw/run_agent", "kubeclaw/start_agent", "kubeclaw/run_agent2"].iter().map(|s| s.to_string()).collect();
         let w = agent_profile_tool_warnings(&tools, &[], &[]);
         assert_eq!(w.len(), 2, "{w:?}");

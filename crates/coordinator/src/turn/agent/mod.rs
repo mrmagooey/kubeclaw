@@ -257,6 +257,7 @@ pub(crate) fn user_present(ctx: &TurnContext) -> bool {
 /// N3: an `Agent` source is kept only when `rules.nest` and only the foreground one (`run_agent`; `start_agent` is never available in a run).
 /// Unless `rules.approval_reachable`, also minus every statically approval-gated tool and every tool whose egress gate requires approval.
 /// `approval_reachable` is true for a run (foreground or background) whose parent turn has a user present (`user_present`); a
+/// capability-started background run whose operator opted in (`approvals: true`) is reachable too and keeps gated tools; a foreground
 /// capability-started run and a run under a scheduled or task-result parent keep the stripped list. A background run re-evaluates it at
 /// a restart with `true` and keeps only the names stored at admission, so a restart only narrows.
 pub fn effective_tools(parent_visible: &[VisibleTool], jobs: &dyn JobRunner, profile: &AgentProfile, rules: EffectiveRules) -> Vec<String> {
