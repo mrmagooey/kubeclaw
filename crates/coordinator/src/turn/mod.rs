@@ -2304,7 +2304,7 @@ async fn admit_sandbox(
     let mut narrowed = snapshot.only(&entry.name);
     let mut pre = None;
     if entry.approval == sandbox::Approval::FirstUse && entry.warm.is_some() {
-        match kubeclaw_store::warm_sandbox::peek(&deps.pool, &entry.name, ctx.principal.0, ctx.conversation.0).await {
+        match kubeclaw_store::warm_sandbox::peek(&deps.pool, &entry.name, ctx.principal.0, ctx.conversation.0, None).await {
             Ok(Some(row)) if row.fingerprint == entry.fingerprint() && row.approved_commands.iter().any(|c| c == &prepared.argv[0]) => {
                 pre = Some(row.id);
                 if let Some(e) = narrowed.entries.get_mut(&entry.name) {

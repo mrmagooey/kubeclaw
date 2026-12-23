@@ -447,6 +447,7 @@ async fn start_row_upserts_the_scope_with_a_null_task() {
         .unwrap();
     let caps = Caps {
         per_principal: 10,
+        task_per_principal: 10,
         total: 50,
     };
     let start = || async {
@@ -459,6 +460,7 @@ async fn start_row_upserts_the_scope_with_a_null_task() {
                 sandbox: "box",
                 principal: user,
                 conversation_id: conv,
+                task_id: None,
                 pod_name: &pod,
                 fingerprint: "f",
                 lifetime: Duration::from_secs(3600),

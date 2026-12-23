@@ -131,7 +131,6 @@ pub(super) async fn dispatch(
             crate::task::background_text::TOOL_COULD_NOT_BE_RUN,
         )
     };
-
     let mut attempts = 0u32;
     let (row, hb, started) = loop {
         let claim = match store::claim(
@@ -139,6 +138,7 @@ pub(super) async fn dispatch(
             &entry.name,
             principal,
             conversation,
+            None,
             &fingerprint,
             me,
             lease,
@@ -475,12 +475,14 @@ async fn start(
         sandbox: &entry.name,
         principal: ctx.principal.0,
         conversation_id: ctx.conversation.0,
+        task_id: None,
         pod_name: &name,
         fingerprint,
         lifetime,
     };
     let caps = Caps {
         per_principal: settings.per_principal,
+        task_per_principal: settings.per_principal,
         total: settings.total,
     };
     let row = match store::start_row(&deps.pool, &new, caps, me, lease).await {
@@ -495,6 +497,16 @@ async fn start(
                 failure::FailureCode::ToolUnavailable,
                 CONVERSATION_GONE,
             )
+        }
+        Err(StartError::TaskEnded | StartError::VolumeBusy(_)) => {
+            return refused(
+                "refused",
+                failure::FailureCode::ToolUnavailable,
+                crate::task::background_text::TOOL_COULD_NOT_BE_RUN,
+            )
+        }
+        Err(StartError::Busy) => {
+            return refused("busy", failure::FailureCode::ToolUnavailable, BUSY)
         }
         Err(StartError::Db(e)) => {
             tracing::error!(error = ?e, sandbox = %entry.name, "starting a warm sandbox row failed");

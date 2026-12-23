@@ -37,10 +37,12 @@ pub struct WarmRow {
     pub expires_at: DateTime<Utc>,
     pub generation: i32,
     pub approved_commands: Vec<String>,
+    /// The task of a task-scoped pod; `None` for a conversation pod.
+    pub task_id: Option<Uuid>,
 }
 
 const COLUMNS: &str = "id, sandbox, principal, conversation_id, pod_name, fingerprint, state, owner_instance, lease_until, stop_reason, \
-    created_at, last_used_at, expires_at, generation, approved_commands";
+    created_at, last_used_at, expires_at, generation, approved_commands, task_id";
 
 /// A row a sweep or lapse moved to `stopping`.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -54,10 +56,13 @@ fn secs(d: Duration) -> f64 {
     d.as_secs_f64()
 }
 
-/// The operator caps (`KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL`, `KUBECLAW_SANDBOX_WARM_TOTAL`). Both count every row, `stopping` included.
+/// The operator caps (`KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL`, `KUBECLAW_SANDBOX_WARM_TASK_PER_PRINCIPAL`,
+/// `KUBECLAW_SANDBOX_WARM_TOTAL`). All count every row, `stopping` included; `per_principal` counts conversation rows, `task_per_principal`
+/// task rows, `total` both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Caps {
     pub per_principal: u32,
+    pub task_per_principal: u32,
     pub total: u32,
 }
 
@@ -74,6 +79,12 @@ pub enum StartError {
     Exists,
     /// The conversation was erased or the principal is disabled or erased: no row is created.
     Gone,
+    /// The task is not running (ended, cancelled or never existed): no row is created.
+    TaskEnded,
+    /// A deadlock or serialization failure: retryable.
+    Busy,
+    /// A volume the start needed is held or leased by another sandbox.
+    VolumeBusy(Uuid),
     Db(anyhow::Error),
 }
 
@@ -88,6 +99,9 @@ impl std::fmt::Display for StartError {
             }
             StartError::Exists => write!(f, "a warm sandbox already exists for this scope"),
             StartError::Gone => write!(f, "the conversation or the principal is gone"),
+            StartError::TaskEnded => write!(f, "the task has ended"),
+            StartError::Busy => write!(f, "the database was busy"),
+            StartError::VolumeBusy(id) => write!(f, "volume {id} is in use"),
             StartError::Db(e) => write!(f, "{e:#}"),
         }
     }
@@ -100,8 +114,13 @@ impl From<sqlx::Error> for StartError {
         let live_idx = e.as_database_error().is_some_and(|d| {
             d.code().as_deref() == Some("23505") && d.constraint() == Some(LIVE_INDEX)
         });
+        let retryable = e
+            .as_database_error()
+            .is_some_and(|d| matches!(d.code().as_deref(), Some("40P01" | "40001")));
         if live_idx {
             StartError::Exists
+        } else if retryable {
+            StartError::Busy
         } else {
             StartError::Db(e.into())
         }
@@ -115,6 +134,8 @@ pub struct NewWarm<'a> {
     pub sandbox: &'a str,
     pub principal: Uuid,
     pub conversation_id: Uuid,
+    /// The task of a task-scoped pod (it must be running); `None` for a conversation pod.
+    pub task_id: Option<Uuid>,
     pub pod_name: &'a str,
     pub fingerprint: &'a str,
     /// The effective lifetime, `min(max_seconds, ceiling)`; `expires_at = now() + lifetime`.
@@ -151,35 +172,55 @@ pub async fn start_row(
     if conv.is_none() {
         return Err(StartError::Gone);
     }
+    if let Some(task) = n.task_id {
+        // A start racing the task end: the task end paths lock the task row, so a running status seen under SHARE cannot change until
+        // this transaction ends. An ended or missing task creates no row.
+        let task_status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM task WHERE id = $1 FOR SHARE")
+                .bind(task)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if task_status.as_deref() != Some("running") {
+            return Err(StartError::TaskEnded);
+        }
+    }
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(CAP_LOCK_KEY)
         .execute(&mut *tx)
         .await?;
-    let (mine, total): (i64, i64) =
-        sqlx::query_as("SELECT count(*) FILTER (WHERE principal = $1), count(*) FROM warm_sandbox")
-            .bind(n.principal)
-            .fetch_one(&mut *tx)
-            .await?;
-    if mine >= i64::from(caps.per_principal) {
+    let (mine, total): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE principal = $1 AND (task_id IS NOT NULL) = $2), count(*) FROM warm_sandbox",
+    )
+    .bind(n.principal)
+    .bind(n.task_id.is_some())
+    .fetch_one(&mut *tx)
+    .await?;
+    let cap = if n.task_id.is_some() {
+        caps.task_per_principal
+    } else {
+        caps.per_principal
+    };
+    if mine >= i64::from(cap) {
         return Err(StartError::CapExceeded(CapKind::PerPrincipal));
     }
     if total >= i64::from(caps.total) {
         return Err(StartError::CapExceeded(CapKind::Total));
     }
     let generation: i32 = sqlx::query_scalar(
-        "INSERT INTO warm_sandbox_scope (sandbox, principal, conversation_id, task_id, generation) VALUES ($1, $2, $3, NULL, 1) \
+        "INSERT INTO warm_sandbox_scope (sandbox, principal, conversation_id, task_id, generation) VALUES ($1, $2, $3, $4, 1) \
          ON CONFLICT (sandbox, principal, conversation_id, task_id) DO UPDATE SET generation = warm_sandbox_scope.generation + 1, touched_at = now() \
          RETURNING generation",
     )
     .bind(n.sandbox)
     .bind(n.principal)
     .bind(n.conversation_id)
+    .bind(n.task_id)
     .fetch_one(&mut *tx)
     .await?;
     let row: WarmRow = sqlx::query_as(&format!(
         "INSERT INTO warm_sandbox (id, sandbox, principal, conversation_id, pod_name, fingerprint, state, owner_instance, lease_until, \
-            expires_at, generation) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'starting', $7, now() + make_interval(secs => $8), now() + make_interval(secs => $9), $10) \
+            expires_at, generation, task_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'starting', $7, now() + make_interval(secs => $8), now() + make_interval(secs => $9), $10, $11) \
          RETURNING {COLUMNS}"
     ))
     .bind(n.id)
@@ -192,6 +233,7 @@ pub async fn start_row(
     .bind(secs(lease))
     .bind(secs(n.lifetime))
     .bind(generation)
+    .bind(n.task_id)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -237,22 +279,26 @@ pub enum Claim {
 /// Callers claim BEFORE `start_row`: `None` (or a stopped `Mismatch`) is what sends them to start a pod. `Mismatch` returns the row
 /// still `ready`; the caller then calls `mark_stopping(id, "changed")`, and a `false` from that call is success too (another caller
 /// racing on the same row stopped it first).
+#[allow(clippy::too_many_arguments)] // the task joins the key of the existing seven
 pub async fn claim(
     pool: &PgPool,
     sandbox: &str,
     principal: Uuid,
     conversation_id: Uuid,
+    task_id: Option<Uuid>,
     fingerprint: &str,
     owner: Uuid,
     lease: Duration,
 ) -> anyhow::Result<Claim> {
     let mut tx = pool.begin().await?;
     let row: Option<WarmRow> = sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM warm_sandbox WHERE sandbox = $1 AND principal = $2 AND conversation_id = $3 AND state <> 'stopping' FOR NO KEY UPDATE"
+        "SELECT {COLUMNS} FROM warm_sandbox WHERE sandbox = $1 AND principal = $2 AND conversation_id = $3 \
+            AND task_id IS NOT DISTINCT FROM $4 AND state <> 'stopping' FOR NO KEY UPDATE"
     ))
     .bind(sandbox)
     .bind(principal)
     .bind(conversation_id)
+    .bind(task_id)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(row) = row else {
@@ -283,13 +329,16 @@ pub async fn peek(
     sandbox: &str,
     principal: Uuid,
     conversation_id: Uuid,
+    task_id: Option<Uuid>,
 ) -> anyhow::Result<Option<WarmRow>> {
     Ok(sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM warm_sandbox WHERE sandbox = $1 AND principal = $2 AND conversation_id = $3 AND state <> 'stopping'"
+        "SELECT {COLUMNS} FROM warm_sandbox WHERE sandbox = $1 AND principal = $2 AND conversation_id = $3 \
+            AND task_id IS NOT DISTINCT FROM $4 AND state <> 'stopping'"
     ))
     .bind(sandbox)
     .bind(principal)
     .bind(conversation_id)
+    .bind(task_id)
     .fetch_optional(pool)
     .await?)
 }
@@ -371,16 +420,16 @@ pub async fn lapse_leases(pool: &PgPool) -> anyhow::Result<Vec<Stopped>> {
 }
 
 /// Sweep step 2: `ready` rows idle past the manifest's `idle_seconds` (900 without a manifest) -> `stopping` (`idle`); `ready` rows past
-/// `expires_at` or older than `ceiling` -> `stopping` (`expired`). Returns each as `Stopped`.
+/// `expires_at` or older than `ceiling` (conversation rows only; a task row has its own lifetime) -> `stopping` (`expired`). Returns each as `Stopped`.
 pub async fn stop_idle_and_expired(
     pool: &PgPool,
     ceiling: Duration,
 ) -> anyhow::Result<Vec<Stopped>> {
     Ok(sqlx::query_as(
         "UPDATE warm_sandbox w SET state = 'stopping', owner_instance = NULL, lease_until = NULL, \
-            stop_reason = CASE WHEN w.expires_at < now() OR w.created_at + make_interval(secs => $1) < now() THEN 'expired' ELSE 'idle' END \
+            stop_reason = CASE WHEN w.expires_at < now() OR (w.task_id IS NULL AND w.created_at + make_interval(secs => $1) < now()) THEN 'expired' ELSE 'idle' END \
          WHERE w.state = 'ready' AND ( \
-               w.expires_at < now() OR w.created_at + make_interval(secs => $1) < now() \
+               w.expires_at < now() OR (w.task_id IS NULL AND w.created_at + make_interval(secs => $1) < now()) \
             OR w.last_used_at + make_interval(secs => COALESCE((SELECT CASE WHEN jsonb_typeof(m.warm->'idle_seconds') = 'number' THEN (m.warm->>'idle_seconds')::float8 END FROM sandbox_manifest m WHERE m.name = w.sandbox), $2)) < now()) \
          RETURNING w.id, w.sandbox, w.stop_reason AS reason",
     )
@@ -502,7 +551,8 @@ pub async fn erase_principal(
 pub async fn drop_stale_scopes(pool: &PgPool, age: Duration) -> anyhow::Result<u64> {
     let res = sqlx::query(
         "DELETE FROM warm_sandbox_scope s WHERE s.touched_at < now() - make_interval(secs => $1) \
-         AND NOT EXISTS (SELECT 1 FROM warm_sandbox w WHERE w.sandbox = s.sandbox AND w.principal = s.principal AND w.conversation_id = s.conversation_id)",
+         AND NOT EXISTS (SELECT 1 FROM warm_sandbox w WHERE w.sandbox = s.sandbox AND w.principal = s.principal AND w.conversation_id = s.conversation_id \
+                AND w.task_id IS NOT DISTINCT FROM s.task_id)",
     )
     .bind(secs(age))
     .execute(pool)

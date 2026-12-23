@@ -13,10 +13,12 @@ const LEASE: Duration = Duration::from_secs(60);
 const LIFE: Duration = Duration::from_secs(3600);
 const CAPS: Caps = Caps {
     per_principal: 10,
+    task_per_principal: 10,
     total: 50,
 };
 const TWO: Caps = Caps {
     per_principal: 2,
+    task_per_principal: 2,
     total: 50,
 };
 
@@ -83,6 +85,7 @@ async fn start_with(
             sandbox,
             principal,
             conversation_id: conv,
+            task_id: None,
             pod_name: &pod,
             fingerprint: "fp1",
             lifetime: LIFE,
@@ -106,7 +109,7 @@ async fn ready(w: &World, conv: Uuid) -> WarmRow {
 }
 
 async fn claim(w: &World, conv: Uuid) -> Claim {
-    warm::claim(&w.pool, "box", w.user, conv, "fp1", w.me, LEASE)
+    warm::claim(&w.pool, "box", w.user, conv, None, "fp1", w.me, LEASE)
         .await
         .unwrap()
 }
@@ -161,6 +164,7 @@ async fn caps_count_every_row_including_stopping() {
     let other = insert_user(&w.pool, "bob", None, "active").await;
     let total = Caps {
         per_principal: 10,
+        task_per_principal: 10,
         total: 2,
     };
     assert!(matches!(
@@ -174,6 +178,7 @@ async fn caps_count_every_row_including_stopping() {
         Uuid::new_v4(),
         Caps {
             per_principal: 10,
+            task_per_principal: 10,
             total: 3
         }
     )
@@ -204,12 +209,14 @@ async fn concurrent_starts_cannot_exceed_the_caps() {
                     sandbox: "box",
                     principal: user,
                     conversation_id: conv,
+                    task_id: None,
                     pod_name: &pod,
                     fingerprint: "f",
                     lifetime: LIFE,
                 },
                 Caps {
                     per_principal: 3,
+                    task_per_principal: 3,
                     total: 50,
                 },
                 Uuid::new_v4(),
@@ -250,12 +257,14 @@ async fn concurrent_starts_cannot_exceed_the_caps() {
                     sandbox: "box",
                     principal: p,
                     conversation_id: conv,
+                    task_id: None,
                     pod_name: &pod,
                     fingerprint: "f",
                     lifetime: LIFE,
                 },
                 Caps {
                     per_principal: 10,
+                    task_per_principal: 10,
                     total: 8,
                 },
                 Uuid::new_v4(),
@@ -309,7 +318,7 @@ async fn claim_flips_ready_to_busy_and_reports_busy_none_and_mismatch() {
         "still busy after mark_busy"
     );
     assert!(warm::release(&w.pool, r.id, w.me, None).await.unwrap());
-    let mismatch = warm::claim(&w.pool, "box", w.user, conv, "other", w.me, LEASE)
+    let mismatch = warm::claim(&w.pool, "box", w.user, conv, None, "other", w.me, LEASE)
         .await
         .unwrap();
     assert!(
@@ -329,14 +338,14 @@ async fn claim_flips_ready_to_busy_and_reports_busy_none_and_mismatch() {
     assert!(matches!(claim(&w, conv).await, Claim::Busy(b) if b.state == "busy"));
     // peek is a plain read
     assert_eq!(
-        warm::peek(&w.pool, "box", w.user, conv)
+        warm::peek(&w.pool, "box", w.user, conv, None)
             .await
             .unwrap()
             .unwrap()
             .id,
         r.id
     );
-    assert!(warm::peek(&w.pool, "box", w.user, Uuid::new_v4())
+    assert!(warm::peek(&w.pool, "box", w.user, Uuid::new_v4(), None)
         .await
         .unwrap()
         .is_none());
@@ -348,7 +357,7 @@ async fn claim_flips_ready_to_busy_and_reports_busy_none_and_mismatch() {
         let pool = w.pool.clone();
         let user = w.user;
         tasks.push(tokio::spawn(async move {
-            warm::claim(&pool, "box", user, conv2, "fp1", Uuid::new_v4(), LEASE)
+            warm::claim(&pool, "box", user, conv2, None, "fp1", Uuid::new_v4(), LEASE)
                 .await
                 .unwrap()
         }));
@@ -607,6 +616,7 @@ async fn sweep_queries() {
         Uuid::new_v4(),
         Caps {
             per_principal: 10,
+            task_per_principal: 10,
             total: 50,
         },
     )
@@ -771,6 +781,7 @@ async fn concurrent_starts_of_one_scope_create_exactly_one_row() {
                     sandbox: "box",
                     principal: user,
                     conversation_id: conv,
+                    task_id: None,
                     pod_name: &pod,
                     fingerprint: "f",
                     lifetime: LIFE,
@@ -824,6 +835,7 @@ async fn start_refuses_an_erased_conversation_or_a_disabled_principal() {
             sandbox: "box",
             principal: w.user,
             conversation_id: conv,
+            task_id: None,
             pod_name: "p",
             fingerprint: "f",
             lifetime: LIFE,
@@ -870,6 +882,7 @@ async fn a_start_racing_a_conversation_erase_leaves_no_live_row() {
                     sandbox: "box",
                     principal: user,
                     conversation_id: conv,
+                    task_id: None,
                     pod_name: "p",
                     fingerprint: "f",
                     lifetime: LIFE,
