@@ -26,7 +26,9 @@
 
 use super::api::{RACE_PAUSE, RACE_READS};
 use super::launcher::TurnAgentLauncher;
-use super::{admit_for_capability_task, profile_snapshot, CapabilityTaskAdmit, CapabilityTaskStart};
+use super::{
+    admit_for_capability_task, profile_snapshot, CapabilityTaskAdmit, CapabilityTaskStart,
+};
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::turn::{TurnContext, TurnDeps, TurnKind};
 use kubeclaw_store::agent_run::{
