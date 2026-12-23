@@ -418,6 +418,7 @@ crates/store/src/access_grant.rs ha_cross
 crates/store/migrations/0120_capability_background_runs.sql @full
 crates/store/migrations/0121* @full
 crates/store/migrations/0122* @full
+crates/store/migrations/0123_task_workspaces.sql @full
 crates/coordinator/src/gateway/agent_runs.rs capability_background_runs
 crates/coordinator/src/gateway/agent_runs_bg.rs capability_background_runs
 crates/coordinator/src/gateway/* capability_background_runs

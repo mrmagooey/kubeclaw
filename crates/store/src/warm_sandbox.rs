@@ -167,8 +167,8 @@ pub async fn start_row(
         return Err(StartError::CapExceeded(CapKind::Total));
     }
     let generation: i32 = sqlx::query_scalar(
-        "INSERT INTO warm_sandbox_scope (sandbox, principal, conversation_id, generation) VALUES ($1, $2, $3, 1) \
-         ON CONFLICT (sandbox, principal, conversation_id) DO UPDATE SET generation = warm_sandbox_scope.generation + 1, touched_at = now() \
+        "INSERT INTO warm_sandbox_scope (sandbox, principal, conversation_id, task_id, generation) VALUES ($1, $2, $3, NULL, 1) \
+         ON CONFLICT (sandbox, principal, conversation_id, task_id) DO UPDATE SET generation = warm_sandbox_scope.generation + 1, touched_at = now() \
          RETURNING generation",
     )
     .bind(n.sandbox)
