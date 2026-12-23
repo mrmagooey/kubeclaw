@@ -409,7 +409,7 @@ the broker URL plus `/kubeclaw-gateway` as `gateway_url`. Example `examples/back
 
 `KUBECLAW_AGENT_MAX_PER_TASK`: default 4, ASCII digits only within `1..=20`; anything else aborts startup. Parsed by `config.rs` `parse_agent_max_per_task` beside
 `parse_agent_max_background`, carried in `AgentRunLimits` (`turn/control.rs`, `DEFAULT_AGENT_MAX_PER_TASK`), listed in the env-reference test array (`config.rs`
-~line 1721), the chart values and `docs/INSTALL.md` (variable table and "Operating subagents"). No other new variable: the waiter caps (32/8) are constants beside
+~line 1721), the chart values and `docs/INSTALL.md` (variable table and "Operating subagents"). No other new variable at first build; the waiter caps (32/8) were constants beside
 `MAX_AGENT_RUN_REQUESTS`.
 
 ## 6. Error table (gateway routes)
@@ -572,7 +572,7 @@ Resume after a coordinator restart is covered at the integration level (7.3); ge
 - Reach is an operator decision (risk 312 applies unchanged): listing a profile gives the capability a run with that profile's tool set; the optional `tools` ceiling narrows it.
 - Children are not joinable and not visible to the model; a user cannot cancel one from chat, only by cancelling the parent task or through the admin API.
 - Approvals inside these runs have their own accepted limits and residual risks (docs/specs/2026-12-22-v2-capability-run-approvals.md section 13; PROJECT-STATE risks 520 to 530).
-- `wait` is a 1 s DB poll (as the admin API); 32 waiters gateway-wide, 8 per capability.
+- `wait` is a 1 s DB poll (as the admin API); 32 waiters gateway-wide, 8 per capability by default (`KUBECLAW_GATEWAY_MAX_RUN_WAITERS`, `KUBECLAW_GATEWAY_MAX_RUN_WAITERS_PER_CAPABILITY`).
 - Delivery of a child is `undeliverable` (reason `caller`), so a retention pass prunes its result like any undeliverable task (`result_pruned_at`; view `pruned`).
 - Single database truth: any replica can serve the routes; the start lock is a session advisory lock on one pinned connection per start (the API's cost and limits apply: the gate bounds
   pinned connections).

@@ -615,7 +615,7 @@ async fn cancel(
 }
 
 impl GatewayState {
-    /// Test hook (the production values are `MAX_RUN_WAITERS` and `MAX_RUN_WAITERS_PER_CAPABILITY`).
+    /// Test hook (the production values come from `GatewayConfig::pools.run_waiters`).
     #[doc(hidden)]
     pub fn with_agent_run_waiters(mut self, total: usize, per_capability: usize) -> Self {
         self.agent_run_waiters = super::permits::AgentRunWaiters::new(total, per_capability);
