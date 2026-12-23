@@ -3778,3 +3778,89 @@ async fn the_waiter_permit_is_released_on_the_early_return() {
     assert_eq!(status, 200);
     assert_eq!(h.state.agent_run_waiters_open(), 0);
 }
+
+// ------------------------------------------------------------------------------------------------ nested Task tokens
+
+/// The Task token `mint_child` makes for a callee capability: the caller's task, `sub` and mode at depth 2, the callee's `via`.
+fn nested_task_token(w: &W, h: &Http, callee: &str) -> String {
+    let own = DelegationClaims {
+        agent_run: None,
+        guard_hops: None,
+        sub: w.parent.principal.0.to_string(),
+        via: format!("capability:{callee}"),
+        mode: DelegationMode::Task,
+        turn_id: None,
+        channel_instance: Some(w.parent.channel_instance.clone()),
+        conversation_ref: Some(w.parent.conversation_ref.clone()),
+        depth: 2,
+        epoch: Some(0),
+        task_id: Some(w.parent.id.0.to_string()),
+    };
+    h.ring
+        .mint_delegation(&own, Duration::from_secs(120))
+        .unwrap()
+}
+
+async fn run_snapshot(w: &W) -> Vec<(Uuid, String, i32)> {
+    sqlx::query_as("SELECT id, status, execution FROM agent_run ORDER BY id")
+        .fetch_all(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn nested_task_token_of_another_capability_is_wrong_kind_everywhere() {
+    let (w, h) = http_world().await;
+    let id = child(&w, "scan").await;
+    bucket(&w, "agent_run", 5).await;
+    bucket(&w, "task_create", 5).await;
+    let nested = nested_task_token(&w, &h, "other");
+    let before = (
+        run_snapshot(&w).await,
+        task_state(&w, id).await,
+        agent_tasks(&w.pool).await,
+    );
+    let denies_before = denies(&w).await.len();
+    let (status, v) = h.post(&nested, None, &bg_body()).await;
+    assert_eq!(
+        (status, code(&v).as_str()),
+        (403, "wrong_kind"),
+        "start: {v}"
+    );
+    for (method, path) in [
+        ("GET", run_path(id)),
+        ("GET", format!("{}?wait=1", run_path(id))),
+        ("GET", "/v1/agent-runs".to_string()),
+        ("POST", format!("{}/cancel", run_path(id))),
+    ] {
+        let (status, _, v) = call(&h, method, &path, &nested, None).await;
+        assert_eq!(
+            (status, code(&v).as_str()),
+            (403, "wrong_kind"),
+            "{method} {path}: {v}"
+        );
+    }
+    let after = (
+        run_snapshot(&w).await,
+        task_state(&w, id).await,
+        agent_tasks(&w.pool).await,
+    );
+    assert_eq!(before, after, "no run, task or count changed");
+    assert_eq!(tokens(&w, "agent_run").await, 5.0, "no quota spent");
+    assert_eq!(tokens(&w, "task_create").await, 5.0, "no quota spent");
+    assert_eq!(
+        denies(&w).await.len(),
+        denies_before + 5,
+        "each refusal is audited"
+    );
+    // The twin: the capability's own depth-1 token still reads, lists, cancels and starts.
+    let (status, _, v) = get_run(&w, &h, &run_path(id)).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        call(&h, "GET", "/v1/agent-runs", &h.token(&w), None)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(h.start(&w, None).await.0, 202);
+}

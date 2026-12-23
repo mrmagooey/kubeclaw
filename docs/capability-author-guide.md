@@ -2723,7 +2723,7 @@ Errors use the gateway's Anthropic-shaped body (`{"type": "error", "error": {"ty
 
 ## Background runs (Task token)
 
-A capability that serves a task ([5g](#5g-background-tasks)) can hand parts of it to agent runs that execute in the background. Each run is a child of your task. The coordinator runs it (on any replica, with the stored transcript and resume of [5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)), and you read its result over the gateway. This replaces an engine's own lifecycle for sub-steps: you keep the plan, KubeClaw keeps the runs, the deadlines, the cancellation, the audit and the admin view. The worked example is [Porting an agent framework](#porting-an-agent-framework).
+A capability that serves a task ([5g](#5g-background-tasks)) can hand parts of it to agent runs that execute in the background. Each run is a child of your task. The coordinator runs it (on any replica, with the stored transcript and resume of [5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)), and you read its result over the gateway. This replaces an engine's own lifecycle for sub-steps: you keep the plan, KubeClaw keeps the runs, the deadlines, the cancellation, the audit and the admin view. The worked example is [Porting an agent framework](#porting-an-agent-framework). These routes accept only your own depth-1 Task token for your own task: the child token that a call through `/mcp` hands to a callee capability keeps your task and user but is refused `wrong_kind`.
 
 ### Start: `POST /v1/agent-runs` with `background: true`
 

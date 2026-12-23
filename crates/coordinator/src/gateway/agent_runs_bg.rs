@@ -252,6 +252,25 @@ struct Caller {
     via: String,
 }
 
+/// Whether a Task token is the capability's OWN token for its live task: depth 1 and `via` equal to the task's own party. A nested child
+/// token (depth > 1, minted for a callee capability) keeps the caller's task and `sub` but carries the callee's `via`; it must not act
+/// on the caller's runs. A task that is not live is not the token's own.
+pub(super) async fn is_own_task_token(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+) -> Result<bool, Reason> {
+    let Some(task_id) = task_id_of(claims) else {
+        return Ok(false);
+    };
+    let live = kubeclaw_store::task::running_task(&state.pool, task_id)
+        .await
+        .map_err(super::internal("gateway background run task read failed"))?;
+    Ok(live.is_some_and(|task| {
+        claims.depth == 1
+            && claims.via == kubeclaw_store::task::via_label(&task.source, &task.capability)
+    }))
+}
+
 /// The shared prologue (spec 5.6): pre-auth permit, authentication, the `Other` permit, session admission (an ended parent is
 /// `task_ended`), then the mode: a Task token of a capability, else `wrong_kind` (audited). The route permit is returned for the caller
 /// to hold or to drop (a wait drops it).
@@ -261,7 +280,9 @@ async fn admit(state: &GatewayState, headers: &HeaderMap) -> Result<(Caller, Rou
     let route = state.take_route(Pool::Other, &claims)?;
     drop(pre_auth);
     let (principal, _channel) = admit_session(state, &claims, RESOURCE, false).await?;
-    let task_ok = claims.mode == DelegationMode::Task && claims.via.starts_with("capability:");
+    let task_ok = claims.mode == DelegationMode::Task
+        && claims.via.starts_with("capability:")
+        && is_own_task_token(state, &claims).await?;
     let parent = task_id_of(&claims).filter(|_| task_ok);
     let Some(parent) = parent else {
         return Err(refuse(
