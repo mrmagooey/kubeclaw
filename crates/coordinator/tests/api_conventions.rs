@@ -2675,6 +2675,7 @@ const OPERATOR_EXTRA: &[&str] = &[
     "result_preview",
     "started_by",
     "started_via",
+    "parent_task",
 ];
 const OPERATOR_FULL_EXTRA: &[&str] = &[
     "profile_snapshot",

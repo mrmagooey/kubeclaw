@@ -328,11 +328,9 @@ fn reference_policies_are_not_in_the_base_kustomization() {
     for f in ["interactive-channel-ingress", "netpol-probe", "reference/"] {
         assert!(!k.contains(f), "base must not include {f}");
     }
-    for overlay in ["production"] {
-        let rendered = kustomize(&format!("deploy/overlays/{overlay}"));
-        assert!(!rendered.contains("kubeclaw-interactive-channel-ingress"));
-        assert!(!rendered.contains("kubeclaw-netpol-probe"));
-    }
+    let rendered = kustomize("deploy/overlays/production");
+    assert!(!rendered.contains("kubeclaw-interactive-channel-ingress"));
+    assert!(!rendered.contains("kubeclaw-netpol-probe"));
 }
 
 // ---- single-namespace component (deploy/components/single-namespace) ----
