@@ -3126,6 +3126,13 @@
             },
             "type": "array"
           },
+          "tool_timeouts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "propertyNames": {},
+            "type": "object"
+          },
           "tools": {
             "additionalProperties": false,
             "properties": {
@@ -3524,6 +3531,18 @@
             "type": "array",
             "uniqueItems": true
           },
+          "tool_timeouts": {
+            "additionalProperties": {
+              "maximum": 3600,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "maxProperties": 256,
+            "propertyNames": {
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            },
+            "type": "object"
+          },
           "tools": {
             "additionalProperties": false,
             "properties": {
@@ -3879,6 +3898,13 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "tool_timeouts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "propertyNames": {},
+            "type": "object"
           },
           "tools": {
             "additionalProperties": false,

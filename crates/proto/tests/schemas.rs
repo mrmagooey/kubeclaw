@@ -2576,3 +2576,37 @@ fn warm_scope_accepts_conversation_and_task_only() {
         assert!(validate(SchemaKind::ManifestSandbox, &sandbox(json!({"scope": bad}))).is_err(), "{bad}");
     }
 }
+
+// ---------- capability `tool_timeouts` ----------
+
+#[test]
+fn manifest_schema_accepts_tool_timeouts_within_bounds() {
+    for ok in [json!({"slow": 1}), json!({"slow": 3600}), json!({"a": 5, "b_c-d": 600}), json!({})] {
+        let mut m = capability_with(json!({}));
+        m["tool_timeouts"] = ok.clone();
+        assert!(validate(SchemaKind::ManifestCapability, &m).is_ok(), "tool_timeouts {ok}");
+    }
+}
+
+#[test]
+fn manifest_schema_rejects_bad_tool_timeouts() {
+    let too_many: serde_json::Map<String, serde_json::Value> = (0..257).map(|i| (format!("t{i}"), json!(5))).collect();
+    let exactly_max: serde_json::Map<String, serde_json::Value> = (0..256).map(|i| (format!("t{i}"), json!(5))).collect();
+    let mut ok = capability_with(json!({}));
+    ok["tool_timeouts"] = json!(exactly_max);
+    assert!(validate(SchemaKind::ManifestCapability, &ok).is_ok(), "256 entries is the bound");
+    for (why, bad) in [
+        ("zero", json!({"slow": 0})),
+        ("above 3600", json!({"slow": 3601})),
+        ("a float", json!({"slow": 1.5})),
+        ("a key with a space", json!({"a b": 5})),
+        ("a key of 65 characters", json!({"a".repeat(65): 5})),
+        ("257 entries", json!(too_many)),
+        ("a string value", json!({"slow": "5"})),
+        ("not an object", json!([5])),
+    ] {
+        let mut m = capability_with(json!({}));
+        m["tool_timeouts"] = bad;
+        assert!(validate(SchemaKind::ManifestCapability, &m).is_err(), "must refuse: {why}");
+    }
+}

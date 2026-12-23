@@ -1,0 +1,182 @@
+//! Long-running capability tools (docs/specs/2026-12-24-v2-long-running-tools.md): the admin surface (manifest `tool_timeouts`
+//! on PUT and GET). A real admin REST server and a real Postgres. Fixture helpers follow `tests/admin_registry_warnings.rs`.
+
+use argon2::password_hash::rand_core::OsRng;
+use argon2::password_hash::{PasswordHasher, SaltString};
+use argon2::Argon2;
+use kubeclaw_broker::{Catalog, KeyRing};
+use kubeclaw_coordinator::{admin_router, AdminState, ConnectionRegistry, LocalAuthenticator};
+use kubeclaw_policy::SqlPolicyEngine;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use std::sync::Arc;
+use uuid::Uuid;
+
+const REAL_DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+async fn spawn(pool: PgPool) -> std::net::SocketAddr {
+    let state = Arc::new(AdminState::new(
+        Arc::new(LocalAuthenticator::new(pool.clone())),
+        Arc::new(SqlPolicyEngine::new(pool.clone())),
+        pool,
+        Arc::new(Catalog {
+            entries: Vec::new(),
+        }),
+        Arc::new(ConnectionRegistry::new()),
+        KeyRing::generate("k1"),
+        Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+        kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
+        kubeclaw_coordinator::admin::AgentLimits::default_for_tests(),
+    ));
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+async fn admin_token(
+    pool: &PgPool,
+    addr: std::net::SocketAddr,
+    client: &reqwest::Client,
+) -> String {
+    let salt = SaltString::generate(&mut OsRng);
+    let hash = Argon2::default()
+        .hash_password(b"admin password 123", &salt)
+        .unwrap()
+        .to_string();
+    let id: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, status, password_hash) VALUES ('admin', 'active', $1) RETURNING id"#,
+    )
+    .bind(&hash)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let role = Uuid::new_v4();
+    sqlx::query("INSERT INTO role (id, name) VALUES ($1, 'r')")
+        .bind(role)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'admin', 'admin:*')",
+    )
+    .bind(role)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+    )
+    .bind(role)
+    .bind(id.to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+    client
+        .post(format!("http://{addr}/v1/session"))
+        .json(&json!({ "type": "local", "username": "admin", "password": "admin password 123" }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn capability(name: &str) -> Value {
+    json!({
+        "name": name,
+        "image": format!("ghcr.io/kubeclaw/{name}@sha256:{REAL_DIGEST}"),
+        "endpoint": "https://capability-echo:8443/mcp",
+        "credentials": [],
+        "hooks": []
+    })
+}
+
+async fn put(client: &reqwest::Client, url: &str, token: &str, body: &Value) -> (u16, Value) {
+    let r = client
+        .put(url)
+        .bearer_auth(token)
+        .json(body)
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    let text = r.text().await.unwrap();
+    (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+async fn get(client: &reqwest::Client, url: &str, token: &str) -> Value {
+    let r = client.get(url).bearer_auth(token).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    r.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn put_manifest_with_tool_timeouts_round_trips_and_warns() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    let addr = spawn(pool.clone()).await;
+    let client = reqwest::Client::new();
+    let token = admin_token(&pool, addr, &client).await;
+    let url = format!("http://{addr}/admin/registry/capabilities/slowcap");
+
+    let mut m = capability("slowcap");
+    m["tools"] = json!({"allow": ["slow", "fast"]});
+    m["tool_timeouts"] = json!({"slow": 900, "fast": 30});
+    let (s, b) = put(&client, &url, &token, &m).await;
+    assert_eq!(s, 201, "{b}");
+    assert_eq!(
+        b["warnings"],
+        json!(["tool_timeouts.slow is 900 s, above the operator ceiling 120 s; calls are limited to 120 s"]),
+        "30 s is below the ceiling and warns nothing"
+    );
+    let got = get(&client, &url, &token).await;
+    assert_eq!(got["tool_timeouts"], json!({"slow": 900, "fast": 30}));
+
+    let mut plain = capability("plaincap");
+    plain["tools"] = json!({"allow": ["a"]});
+    let plain_url = format!("http://{addr}/admin/registry/capabilities/plaincap");
+    let (s, b) = put(&client, &plain_url, &token, &plain).await;
+    assert_eq!(s, 201, "{b}");
+    assert!(b.get("warnings").is_none(), "no timeouts, no warning: {b}");
+    let got = get(&client, &plain_url, &token).await;
+    assert!(
+        got.get("tool_timeouts").is_none(),
+        "an empty set is omitted: {got}"
+    );
+}
+
+#[tokio::test]
+async fn put_refuses_a_timeout_for_a_tool_allow_omits() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    let addr = spawn(pool.clone()).await;
+    let client = reqwest::Client::new();
+    let token = admin_token(&pool, addr, &client).await;
+    let url = format!("http://{addr}/admin/registry/capabilities/slowcap");
+
+    let mut m = capability("slowcap");
+    m["tools"] = json!({"allow": ["a"]});
+    m["tool_timeouts"] = json!({"zz": 5, "b": 5, "a": 5});
+    let (s, b) = put(&client, &url, &token, &m).await;
+    assert_eq!(s, 400, "{b}");
+    assert_eq!(
+        b["error"]["code"].as_str().or(b["code"].as_str()),
+        Some("invalid_manifest"),
+        "{b}"
+    );
+    assert!(
+        b.to_string()
+            .contains("tool_timeouts names b, which tools.allow does not list"),
+        "{b}"
+    );
+    assert!(
+        b.to_string().contains("\"tool_timeouts\""),
+        "field named: {b}"
+    );
+}

@@ -657,6 +657,46 @@ pub fn tools_errors(manifest: &CapabilityManifest) -> Option<String> {
         .map(|name| format!("tools.descriptions names {name}, which tools.allow does not list"))
 }
 
+/// Admin PUT check for `tool_timeouts` (docs/specs/2026-12-24-v2-long-running-tools.md section 7): with an `allow` present, the
+/// FIRST key (in name order) that `allow` omits is the error; with no `allow` there is nothing to check against.
+pub fn tool_timeouts_errors(manifest: &CapabilityManifest) -> Option<String> {
+    let allow = manifest.tools.as_ref()?.allow.as_ref()?;
+    manifest
+        .tool_timeouts
+        .keys()
+        .find(|n| !allow.contains(n))
+        .map(|name| format!("tool_timeouts names {name}, which tools.allow does not list"))
+}
+
+/// Warnings for `tool_timeouts`, per name in name order: a value above the operator `ceiling_secs` (stored as submitted, clamped
+/// at dispatch) and a name the stored `surface` does not contain (none when the surface is absent or partial, as
+/// `tools_surface_warnings`); then, once, the upstream-routed note when any timeout is declared.
+pub fn tool_timeouts_warnings(
+    manifest: &CapabilityManifest,
+    ceiling_secs: u64,
+    surface: Option<&crate::capability::tool_policy::ToolSurface>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let known_surface = surface.filter(|s| !s.partial);
+    for (name, value) in &manifest.tool_timeouts {
+        if u64::from(*value) > ceiling_secs {
+            out.push(format!(
+                "tool_timeouts.{name} is {value} s, above the operator ceiling {ceiling_secs} s; calls are limited to {ceiling_secs} s"
+            ));
+        }
+        if known_surface.is_some_and(|s| !s.contains(name)) {
+            out.push(format!("tool_timeouts.{name} names a tool the last listing does not contain"));
+        }
+    }
+    if manifest.upstream.is_some() && !manifest.tool_timeouts.is_empty() {
+        out.push(
+            "tool_timeouts on an upstream capability: the broker cuts a call that sends no data for 60 s; send progress notifications at least that often"
+                .to_string(),
+        );
+    }
+    out
+}
+
 /// Always-on warnings (no surface needed): an `approval_tools` or `parallel_tools` item that `allow` excludes can never apply.
 pub fn tools_allow_warnings(manifest: &CapabilityManifest) -> Vec<String> {
     let Some(allow) = manifest.tools.as_ref().and_then(|p| p.allow.as_ref()) else { return Vec::new() };
@@ -4178,6 +4218,65 @@ mod workload_tests {
         let m2 = tools_manifest(Some(&["rich"]), &[("rich", &real)], &[], &[], &[]);
         assert!(tools_surface_warnings(m2.tools.as_ref(), Some(&s)).is_empty());
         assert!(tools_surface_warnings(None, Some(&s)).is_empty());
+    }
+
+    fn with_timeouts(allow: Option<&[&str]>, timeouts: &[(&str, u32)]) -> CapabilityManifest {
+        let mut m = tools_manifest(allow, &[], &[], &[], &[]);
+        m.tool_timeouts = timeouts.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        m
+    }
+
+    #[test]
+    fn tool_timeouts_errors_name_the_first_key_allow_omits() {
+        let m = with_timeouts(Some(&["a"]), &[("b", 5), ("a", 5), ("c", 5)]);
+        assert_eq!(tool_timeouts_errors(&m).unwrap(), "tool_timeouts names b, which tools.allow does not list");
+        let m = with_timeouts(Some(&["a", "b"]), &[("b", 5), ("a", 5)]);
+        assert_eq!(tool_timeouts_errors(&m), None, "positive control: all listed");
+        let m = with_timeouts(None, &[("anything", 5)]);
+        assert_eq!(tool_timeouts_errors(&m), None, "no allow: nothing to check against");
+        let mut m = with_timeouts(None, &[("anything", 5)]);
+        m.tools = None;
+        assert_eq!(tool_timeouts_errors(&m), None, "no tools member at all");
+        let m = with_timeouts(Some(&["a"]), &[]);
+        assert_eq!(tool_timeouts_errors(&m), None, "empty");
+        let m = with_timeouts(Some(&[]), &[("a", 5)]);
+        assert_eq!(tool_timeouts_errors(&m).unwrap(), "tool_timeouts names a, which tools.allow does not list", "allow: [] lists nothing");
+    }
+
+    #[test]
+    fn tool_timeouts_warning_texts() {
+        let real = "b".repeat(64);
+        let m = with_timeouts(None, &[("slow", 500), ("fast", 120), ("gone", 60)]);
+        let s = surface(false, &[("slow", &real, "admitted", None), ("fast", &real, "admitted", None)]);
+        assert_eq!(
+            tool_timeouts_warnings(&m, 120, Some(&s)),
+            vec![
+                "tool_timeouts.gone names a tool the last listing does not contain".to_string(),
+                "tool_timeouts.slow is 500 s, above the operator ceiling 120 s; calls are limited to 120 s".to_string(),
+            ],
+            "name order per name: the over-ceiling and the missing-tool warnings; 120 is not above a 120 ceiling"
+        );
+        assert_eq!(
+            tool_timeouts_warnings(&m, 600, None),
+            Vec::<String>::new(),
+            "value under the ceiling and no surface: nothing"
+        );
+        assert_eq!(tool_timeouts_warnings(&m, 120, None).len(), 1, "no surface: only the ceiling warning");
+        let partial = surface(true, &[]);
+        assert_eq!(tool_timeouts_warnings(&m, 600, Some(&partial)), Vec::<String>::new(), "a partial surface proves nothing");
+        let none = with_timeouts(None, &[]);
+        assert!(tool_timeouts_warnings(&none, 120, Some(&s)).is_empty());
+    }
+
+    #[test]
+    fn tool_timeouts_upstream_warning_appears_once_and_only_with_timeouts() {
+        let up = "tool_timeouts on an upstream capability: the broker cuts a call that sends no data for 60 s; send progress notifications at least that often";
+        let mut m = with_timeouts(None, &[("a", 300), ("b", 300)]);
+        m.upstream = Some(kubeclaw_store::registry::Upstream { credential: "gh".to_string() });
+        assert_eq!(tool_timeouts_warnings(&m, 3600, None), vec![up.to_string()]);
+        let mut empty = with_timeouts(None, &[]);
+        empty.upstream = m.upstream.clone();
+        assert!(tool_timeouts_warnings(&empty, 3600, None).is_empty(), "nothing declared, nothing to warn about");
     }
 }
 

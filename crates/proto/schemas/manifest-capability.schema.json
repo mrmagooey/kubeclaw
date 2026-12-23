@@ -33,6 +33,11 @@
       "uniqueItems": true,
       "items": { "type": "string", "pattern": "^(\\*|[A-Za-z0-9_-]{1,64})$" }
     },
+    "tool_timeouts": {
+      "type": "object", "maxProperties": 256,
+      "propertyNames": { "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+      "additionalProperties": { "type": "integer", "minimum": 1, "maximum": 3600 }
+    },
     "upstream": {
       "type": "object", "additionalProperties": false,
       "required": ["credential"],

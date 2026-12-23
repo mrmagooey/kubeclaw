@@ -3104,6 +3104,7 @@ the checks on `PUT /admin/registry/capabilities/<name>` (`kubeclaw-admin registr
 | `upstream` | object `{credential}` | no | none | Registers a third-party MCP server the coordinator reaches through the broker (section 5k-1). |
 | `upstream.credential` | string, 1 to 63 characters | yes, inside `upstream` | | The catalog `Host` entry that stamps the credential; its host, port and scheme must equal `endpoint`'s. `upstream` cannot be combined with `hooks`, `user_credentials`, `credentials`, `uses`, `identity_claims` or `workload`. |
 | `tools` | object | no | none (every tool the server lists) | The tool surface policy for a fronted server (section 5k-2): `allow` (up to 256 unique tool names), `pins` (tool name to the 64-hex SHA-256 of its definition, up to 256) and `descriptions` (tool name to replacement description, 1 to 2048 characters, up to 256). With `allow` present, `pins` and `descriptions` may name only listed tools. |
+| `tool_timeouts` | object, tool name to whole seconds `1..=3600`, up to 256 entries | no | `{}` (every call keeps the 120 s default) | Per-tool `tools/call` timeout. A key must be a name `tools.allow` lists when `allow` is present. A value above the operator ceiling (`KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS`, default 120) is stored and clamped at call time, and a PUT warns. |
 
 #### `hook_config` entry
 
