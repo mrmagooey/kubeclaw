@@ -179,8 +179,25 @@ async fn existing_rows_survive_0123() {
     assert_eq!(scopes.len(), 2);
     assert!(scopes.iter().all(|(id, t, _)| !id.is_nil() && t.is_none()));
     assert_eq!(scopes.iter().map(|s| s.2).collect::<Vec<_>>(), vec![3, 1]);
-    let vols: Vec<(String, String, Option<Uuid>, Option<Uuid>, bool, bool)> = sqlx::query_as(
-        "SELECT class, state, task_id, holder_warm_id, owner_instance IS NOT NULL, lease_until IS NOT NULL \
+    #[derive(Debug, PartialEq, sqlx::FromRow)]
+    struct Survivor {
+        class: String,
+        state: String,
+        task_id: Option<Uuid>,
+        holder_warm_id: Option<Uuid>,
+        owned: bool,
+        leased: bool,
+    }
+    let survivor = |class: &str, state: &str, held: bool| Survivor {
+        class: class.into(),
+        state: state.into(),
+        task_id: None,
+        holder_warm_id: None,
+        owned: held,
+        leased: held,
+    };
+    let vols: Vec<Survivor> = sqlx::query_as(
+        "SELECT class, state, task_id, holder_warm_id, owner_instance IS NOT NULL AS owned, lease_until IS NOT NULL AS leased \
          FROM managed_volume ORDER BY pvc_name",
     )
     .fetch_all(&pool)
@@ -189,9 +206,9 @@ async fn existing_rows_survive_0123() {
     assert_eq!(
         vols,
         vec![
-            ("cc".into(), "ready".into(), None, None, false, false),
-            ("pc".into(), "ready".into(), None, None, false, false),
-            ("cc".into(), "busy".into(), None, None, true, true),
+            survivor("cc", "ready", false),
+            survivor("pc", "ready", false),
+            survivor("cc", "busy", true),
         ]
     );
     let dep: (String, Option<String>, Option<i32>, i32) = sqlx::query_as(
