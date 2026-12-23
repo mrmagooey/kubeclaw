@@ -584,6 +584,12 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
     drop(stop);
 }
 
+/// The capability a run was started by, for the parked-approval notice: only a `capability:<name>` via whose name passes the
+/// capability-name check; anything else (a model-started or API run, a malformed value) is `None` and the notice is unchanged.
+fn capability_of(started_via: Option<&str>) -> Option<&str> {
+    started_via?.strip_prefix("capability:").filter(|name| crate::agent_names::valid_capability_name(name))
+}
+
 /// The predicate of `park_run`'s sibling-denial check: a stored denial matches when its `ApprovalKey` equals this request's.
 fn sibling_matcher(request: &kubeclaw_store::approval_request::NewParkedApproval) -> impl Fn(&str, &Value) -> bool + Sync {
     let tool = request.tool.clone();
@@ -647,6 +653,7 @@ async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, 
                     code: &code,
                     expires_at: request.expires_at,
                     max_args_bytes: deps.turn_control.approval_max_args_bytes(),
+                    started_by_capability: capability_of(row.started_via.as_deref()),
                 },
             );
             kubeclaw_store::approval_notice::ParkNotice { text, code_hash: crate::turn::approval::code_hash(&code), channel_approve }
@@ -1174,5 +1181,15 @@ mod tests {
             let gate = CapabilityGate::for_run(started_by_capability(&cap), run, principal, limits).expect("a capability run is checked");
             assert_eq!((gate.run, gate.principal, gate.limits), (run, principal, limits));
         }
+    }
+
+    #[test]
+    fn capability_of_rejects_other_prefixes_and_invalid_names() {
+        assert_eq!(capability_of(Some("capability:digester")), Some("digester"));
+        for bad in [None, Some("api"), Some("capability:"), Some("capability:Bad Name"), Some("capability:a`b")] {
+            assert_eq!(capability_of(bad), None, "{bad:?}");
+        }
+        let long = format!("capability:{}", "a".repeat(100));
+        assert_eq!(capability_of(Some(&long)), None);
     }
 }

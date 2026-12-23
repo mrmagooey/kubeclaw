@@ -179,6 +179,8 @@ pub struct ParkedNoticeInput<'a> {
     pub code: &'a str,
     pub expires_at: DateTime<Utc>,
     pub max_args_bytes: usize,
+    /// The capability that started the run (a validated name), or `None` for a model-started run.
+    pub started_by_capability: Option<&'a str>,
 }
 
 /// A name for interpolation between backticks: backticks and control (Cc) and format (Cf) characters are dropped, so a name can neither close
@@ -201,17 +203,18 @@ pub fn render_parked_notice(settings: &ParkedNoticeSettings, n: &ParkedNoticeInp
         inline_code(n.profile),
         inline_code(n.tool)
     );
+    let by = n.started_by_capability.map(|c| format!(" It was started by capability `{}`.", inline_code(c))).unwrap_or_default();
     if settings.arguments && n.canonical_args.len() <= n.max_args_bytes {
         let review = link.map(|l| format!(" You can also review it in the approval UI: {l}.")).unwrap_or_default();
         let text = format!(
-            "{head} with these arguments:\n{}\n(arguments fingerprint `{fingerprint}`).{review} To allow it, reply: /approve {}. To refuse it, reply: /deny {}. {expiry}",
+            "{head} with these arguments:\n{}\n(arguments fingerprint `{fingerprint}`).{by}{review} To allow it, reply: /approve {}. To refuse it, reply: /deny {}. {expiry}",
             n.canonical_args, n.code, n.code
         );
         return (text, true);
     }
     let ui = link.map(|l| format!(": {l}")).unwrap_or_default();
     let text = format!(
-        "{head} (arguments fingerprint `{fingerprint}`). Review and approve it in the approval UI{ui}. To refuse it here, reply: /deny {}. {expiry}",
+        "{head} (arguments fingerprint `{fingerprint}`).{by} Review and approve it in the approval UI{ui}. To refuse it here, reply: /deny {}. {expiry}",
         n.code
     );
     (text, false)
@@ -1999,5 +2002,62 @@ mod tests {
     fn operator_denied_refusal_text_and_reason() {
         assert_eq!(Refusal::OperatorDenied.reason(), "operator_denied");
         assert_eq!(Refusal::OperatorDenied.text(), "An operator declined this tool call.");
+    }
+
+    fn notice_input<'a>(args: &'a str, cap: Option<&'a str>) -> ParkedNoticeInput<'a> {
+        ParkedNoticeInput {
+            approval_id: Uuid::nil(),
+            tool: "mail__send",
+            profile: "p",
+            canonical_args: args,
+            arguments_sha256: "0123456789abcdef0123",
+            code: "AB2CD3",
+            expires_at: chrono::DateTime::parse_from_rfc3339("2026-11-25T13:45:00Z").unwrap().into(),
+            max_args_bytes: 4000,
+            started_by_capability: cap,
+        }
+    }
+
+    #[test]
+    fn render_parked_notice_default_variant_with_and_without_the_capability() {
+        let settings = ParkedNoticeSettings { enabled: true, arguments: false, ui_url: Some("https://ui.example.com/kca".into()) };
+        let (old, approve) = render_parked_notice(&settings, &notice_input("{}", None));
+        assert!(!approve);
+        assert_eq!(
+            old,
+            "kubeclaw: A background task (profile `p`) is waiting for your approval to call `mail__send` (arguments fingerprint `0123456789ab`). \
+             Review and approve it in the approval UI: https://ui.example.com/kca#approval=00000000-0000-0000-0000-000000000000. \
+             To refuse it here, reply: /deny AB2CD3. Expires at 2026-11-25 13:45 UTC."
+        );
+        let (new, approve) = render_parked_notice(&settings, &notice_input("{}", Some("digest`er")));
+        assert!(!approve);
+        assert_eq!(
+            new,
+            "kubeclaw: A background task (profile `p`) is waiting for your approval to call `mail__send` (arguments fingerprint `0123456789ab`). \
+             It was started by capability `digester`. \
+             Review and approve it in the approval UI: https://ui.example.com/kca#approval=00000000-0000-0000-0000-000000000000. \
+             To refuse it here, reply: /deny AB2CD3. Expires at 2026-11-25 13:45 UTC."
+        );
+    }
+
+    #[test]
+    fn render_parked_notice_arguments_variant_with_and_without_the_capability() {
+        let settings = ParkedNoticeSettings { enabled: true, arguments: true, ui_url: Some("https://ui.example.com/kca".into()) };
+        let (old, approve) = render_parked_notice(&settings, &notice_input("{\"a\":1}", None));
+        assert!(approve);
+        assert_eq!(
+            old,
+            "kubeclaw: A background task (profile `p`) is waiting for your approval to call `mail__send` with these arguments:\n{\"a\":1}\n\
+             (arguments fingerprint `0123456789ab`). You can also review it in the approval UI: https://ui.example.com/kca#approval=00000000-0000-0000-0000-000000000000. \
+             To allow it, reply: /approve AB2CD3. To refuse it, reply: /deny AB2CD3. Expires at 2026-11-25 13:45 UTC."
+        );
+        let (new, approve) = render_parked_notice(&settings, &notice_input("{\"a\":1}", Some("digester")));
+        assert!(approve);
+        assert_eq!(
+            new,
+            "kubeclaw: A background task (profile `p`) is waiting for your approval to call `mail__send` with these arguments:\n{\"a\":1}\n\
+             (arguments fingerprint `0123456789ab`). It was started by capability `digester`. You can also review it in the approval UI: https://ui.example.com/kca#approval=00000000-0000-0000-0000-000000000000. \
+             To allow it, reply: /approve AB2CD3. To refuse it, reply: /deny AB2CD3. Expires at 2026-11-25 13:45 UTC."
+        );
     }
 }

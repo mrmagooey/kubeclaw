@@ -547,6 +547,7 @@ fn oversized_arguments_fall_back_to_the_deny_only_text() {
         code: "AB2CD3",
         expires_at: chrono::DateTime::parse_from_rfc3339("2026-11-25T13:45:00Z").unwrap().into(),
         max_args_bytes: max,
+        started_by_capability: None,
     };
     let (t, approve) = kubeclaw_coordinator::turn::approval::render_parked_notice(&settings, &input(&big, 4000));
     assert!(!approve && !t.contains("/approve") && !t.contains("xxxx") && t.contains("/deny AB2CD3"), "{t}");
