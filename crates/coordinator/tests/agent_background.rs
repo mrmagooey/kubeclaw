@@ -1085,14 +1085,17 @@ async fn a_duplicate_in_flight_registration_is_handed_back() {
     start_runs(&w).await; // the claim finds the task already in flight
     // T14: the refusal ends nothing (ending the row would fail the new claim): the claim is handed back, so the row is `pending`
     // with no owner and no lease, its execution and resume count unchanged, and its task stays `running`.
+    // The hand-back is a detached spawn: wait (bounded) for it instead of reading right after the pass.
+    eventually("the duplicate claim is handed back", || async { the_run(&w.pool).await.status == "pending" }).await;
     let before: (i32, i32) = sqlx::query_as("SELECT execution, resume_count FROM agent_run WHERE task_id IS NOT NULL").fetch_one(&w.pool).await.unwrap();
-    assert_eq!(the_run(&w.pool).await.status, "pending");
     let (owner, lease): (Option<uuid::Uuid>, Option<chrono::DateTime<chrono::Utc>>) =
         sqlx::query_as("SELECT owner_instance, lease_until FROM agent_run WHERE task_id IS NOT NULL").fetch_one(&w.pool).await.unwrap();
     assert!((owner, lease) == (None, None), "handed back without owner or lease");
     assert_eq!(task_status(&w.pool, task_id.0).await, "running");
     assert!(w.router.run_requests().is_empty(), "the duplicate never ran");
     start_runs(&w).await; // still held: handed back again, nothing changes
+    // Settle: the second hand-back is detached too (it ends with the row `pending` again, as it already is).
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let after: (i32, i32) = sqlx::query_as("SELECT execution, resume_count FROM agent_run WHERE task_id IS NOT NULL").fetch_one(&w.pool).await.unwrap();
     assert_eq!(after, before, "repeated refusals burn no resume and move no execution");
     assert_eq!(the_run(&w.pool).await.status, "pending");

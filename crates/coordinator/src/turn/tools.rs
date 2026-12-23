@@ -836,6 +836,20 @@ pub async fn visible_registry_tools_among(
     volume_asked: &mut HashMap<String, bool>,
     among: &(dyn Fn(&str) -> bool + Sync),
 ) -> anyhow::Result<Vec<VisibleTool>> {
+    visible_registry_tools_scoped(pool, policy, ctx, ctx.scope_task(), volumes_usable, volume_asked, among).await
+}
+
+/// [`visible_registry_tools_among`] for tools that will run under `scope_task` (an admission listing of a background run passes the task
+/// the run will have; every other listing passes the context's own).
+pub(crate) async fn visible_registry_tools_scoped(
+    pool: &sqlx::PgPool,
+    policy: &dyn PolicyEngine,
+    ctx: &TurnContext,
+    scope_task: Option<uuid::Uuid>,
+    volumes_usable: bool,
+    volume_asked: &mut HashMap<String, bool>,
+    among: &(dyn Fn(&str) -> bool + Sync),
+) -> anyhow::Result<Vec<VisibleTool>> {
     let mut visible = Vec::new();
     let manifests = load_all_tool_manifests(pool).await?;
     let task_classes: std::collections::HashSet<String> = if manifests.iter().any(|m| !m.volumes.is_empty()) {
@@ -848,7 +862,7 @@ pub async fn visible_registry_tools_among(
             continue;
         }
         if authorize_tool(policy, ctx, &row.name, None).await?
-            && super::volume::listed(policy, ctx, &row.volumes, volumes_usable, volume_asked, &task_classes).await?
+            && super::volume::listed(policy, ctx, scope_task, &row.volumes, volumes_usable, volume_asked, &task_classes).await?
         {
             visible.push(VisibleTool {
                 name: row.name.clone(),
@@ -918,7 +932,8 @@ async fn visible_tool_list_inner(
     let volumes_usable = sandbox.is_some_and(|o| o.volumes);
     let mut volume_asked = HashMap::new();
 
-    visible.extend(visible_registry_tools(pool, policy, ctx, volumes_usable, &mut volume_asked).await?);
+    let scope_task = ctx.scope_task().or(sandbox.and_then(|o| o.scope_task));
+    visible.extend(visible_registry_tools_scoped(pool, policy, ctx, scope_task, volumes_usable, &mut volume_asked, &|_| true).await?);
 
     for b in builtins {
         if b.offered_in(ctx) && authorize_tool(policy, ctx, b.name(), None).await? {

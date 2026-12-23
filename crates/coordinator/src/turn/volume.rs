@@ -91,10 +91,12 @@ pub fn hides_task_classes(
 
 /// The listing's rule for one tool or sandbox: no volumes, or volumes usable here and `invoke volume:<class>` for every declared class,
 /// and no task class outside a background run. `asked` caches the decisions of this listing, so a class shared by several tools is asked
-/// (and audited) once. `task_classes` is every task-scoped class, read once per listing.
+/// (and audited) once. `task_classes` is every task-scoped class, read once per listing. `scope_task` is the task the listed tools will run
+/// under (the context's, or the one an admission listing passes for a background run that does not exist yet).
 pub async fn listed(
     policy: &dyn PolicyEngine,
     ctx: &TurnContext,
+    scope_task: Option<Uuid>,
     decls: &[VolumeDecl],
     usable: bool,
     asked: &mut HashMap<String, bool>,
@@ -103,7 +105,7 @@ pub async fn listed(
     if decls.is_empty() {
         return Ok(true);
     }
-    if !usable || hides_task_classes(ctx.scope_task(), decls, task_classes) {
+    if !usable || hides_task_classes(scope_task, decls, task_classes) {
         return Ok(false);
     }
     let mut all = true;

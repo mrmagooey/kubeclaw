@@ -694,11 +694,20 @@ pub enum AdmitOrigin<'a> {
     /// A capability starting a BACKGROUND run under its own task (`POST /v1/agent-runs` with `background: true`, spec 5.1): like `Api` for the
     /// slotless parts (no turn slot, no end signal, approvals only when the manifest opts in (`approvals`), headroom read-only before the quota) but without the API's per-user cap,
     /// authorizing `tool:kubeclaw/run_agent` first and with `via` on every authorization. `ctx` is the parent task's context.
-    CapabilityTask { via: &'a str, run_id: Uuid, ceiling: Option<&'a [String]>, approvals: bool },
+    /// `scope_task`: the capability's task (the run's parent), the task the run's task-scoped resources belong to.
+    CapabilityTask { via: &'a str, run_id: Uuid, ceiling: Option<&'a [String]>, approvals: bool, scope_task: Uuid },
 }
 
 impl<'a> AdmitOrigin<'a> {
     /// The `uses.agents` tool ceiling a capability origin carries.
+    /// The scope task of a background run: the capability's task for a capability's run, `own` (the run's own task id) otherwise.
+    fn scope_task_or(&self, own: Uuid) -> Uuid {
+        match *self {
+            AdmitOrigin::CapabilityTask { scope_task, .. } => scope_task,
+            _ => own,
+        }
+    }
+
     fn ceiling(&self) -> Option<&'a [String]> {
         match *self {
             AdmitOrigin::Capability { ceiling, .. } | AdmitOrigin::CapabilityTask { ceiling, .. } => ceiling,
@@ -860,22 +869,29 @@ fn refusal_text(r: &PreDispatchRefusal) -> String {
     r.1["content"][0]["text"].as_str().unwrap_or("agent profile not available").to_string()
 }
 
+/// What a capability's background start tells admission (`AdmitOrigin::CapabilityTask`).
+pub(super) struct CapabilityTaskStart<'a> {
+    pub via: &'a str,
+    pub run_id: Uuid,
+    pub ceiling: Option<&'a [String]>,
+    pub approvals: bool,
+    pub scope_task: Uuid,
+}
+
 /// The capability-task origin of the admission core (see `AdmitOrigin::CapabilityTask`). `ctx` is the parent task's context
 /// (`TurnKind::Scheduled`, `started_via` = `via`); `arguments` is `{profile, task, deadline_seconds?, attachments?}`.
 pub(super) async fn admit_for_capability_task(
     deps: &TurnDeps,
     ctx: &TurnContext,
-    via: &str,
-    run_id: Uuid,
-    ceiling: Option<&[String]>,
-    approvals: bool,
+    start: CapabilityTaskStart<'_>,
     arguments: &Value,
 ) -> anyhow::Result<CapabilityTaskAdmit> {
+    let CapabilityTaskStart { via, run_id, ceiling, approvals, scope_task } = start;
     match via.strip_prefix("capability:") {
         Some(name) if valid_capability_name(name) => {}
         _ => anyhow::bail!("admit_for_capability_task was handed a malformed via {via:?}; expected capability:<name>"),
     }
-    Ok(match admit_core(deps, ctx, None, AdmitOrigin::CapabilityTask { via, run_id, ceiling, approvals }, "", arguments).await? {
+    Ok(match admit_core(deps, ctx, None, AdmitOrigin::CapabilityTask { via, run_id, ceiling, approvals, scope_task }, "", arguments).await? {
         Ok((admission, _, _)) => CapabilityTaskAdmit::Admitted(Box::new(admission)),
         Err(CoreRefusal::Refused(r)) => CapabilityTaskAdmit::Refused(refusal_text(&r)),
         Err(CoreRefusal::Denied(r)) => CapabilityTaskAdmit::Denied(refusal_text(&r)),
@@ -925,7 +941,7 @@ pub(crate) fn callable_registry_names(listed: &[VisibleTool], jobs: &dyn JobRunn
 /// The listing of a direct tool call, or `None` when the caller may not use `tool` here ([`tool_callable`]). (`api:tool_calls` itself was
 /// authorized by the start.)
 async fn tool_call_listing(deps: &TurnDeps, ctx: &TurnContext, tool: &str, approvals: bool, profile: &AgentProfile) -> anyhow::Result<Option<Vec<VisibleTool>>> {
-    let listed = list_for(deps, ctx, approvals).await?;
+    let listed = list_for(deps, ctx, approvals, None).await?;
     Ok(tool_callable(&listed, deps.jobs.as_ref(), tool, approvals, profile).then_some(listed))
 }
 
@@ -937,8 +953,24 @@ pub(crate) fn mode_allowed(profile: &AgentProfile, mode: AgentToolMode) -> bool 
     }
 }
 
+/// A model-started background run lists under the parent's visible tools, which hide the task-scoped ones (the parent is no background
+/// run): adds to `effective` the tools the run's own scope task shows, when the install has any task-scoped sandbox or volume class.
+async fn add_task_scoped(deps: &TurnDeps, ctx: &TurnContext, profile: &AgentProfile, approval_reachable: bool, scope: Uuid, visible: &[VisibleTool], effective: &mut Vec<String>) -> anyhow::Result<()> {
+    if !crate::turn::sandbox::any_task_scoped(&deps.pool).await? {
+        return Ok(());
+    }
+    let fresh = list_for(deps, ctx, approval_reachable, Some(scope)).await?;
+    for name in effective_tools(&fresh, deps.jobs.as_ref(), profile, EffectiveRules { approval_reachable, nest: false }) {
+        if !visible.iter().any(|v| v.name == name) {
+            effective.push(name);
+        }
+    }
+    Ok(())
+}
+
 /// The tools `ctx` is offered, listed fresh (a listing authorizes and audits every tool).
-async fn list_for(deps: &TurnDeps, ctx: &TurnContext, approval_reachable: bool) -> anyhow::Result<Vec<VisibleTool>> {
+/// `scope_task`: the task a BACKGROUND run being admitted will have (its tools are listed as that run will see them), `None` otherwise.
+async fn list_for(deps: &TurnDeps, ctx: &TurnContext, approval_reachable: bool, scope_task: Option<Uuid>) -> anyhow::Result<Vec<VisibleTool>> {
     Ok(crate::turn::tools::visible_tool_list_detached(
         &deps.pool,
         deps.policy.as_ref(),
@@ -948,7 +980,7 @@ async fn list_for(deps: &TurnDeps, ctx: &TurnContext, approval_reachable: bool) 
         deps.keyring.as_ref(),
         deps.capability_token_ttl,
         &deps.health,
-        Some(crate::turn::sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable, jobs: deps.jobs.as_ref(), volumes: crate::turn::volume::available(deps) }),
+        Some(crate::turn::sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable, jobs: deps.jobs.as_ref(), volumes: crate::turn::volume::available(deps), scope_task }),
     )
     .await?
     .tools)
@@ -1099,12 +1131,16 @@ async fn admit_core(
         Some(d) => d.approvals,
         None => audit_via.is_none() && user_present(ctx),
     };
+    // The task a background run will have (its own id; its parent task for a capability's): admission lists the run's tools as the run will
+    // see them, so a task-scoped sandbox or volume tool is offered to it. Foreground runs and live turns have none.
+    let run_id = api.map_or_else(Uuid::new_v4, |d| d.run_id);
+    let scope_task = (mode == AgentToolMode::Background).then_some(origin.scope_task_or(run_id));
     let listed: Vec<VisibleTool> = match (given_visible, direct_listed) {
         (Some(_), _) => Vec::new(),
         // A direct tool call listed above, for the same context.
         (None, Some(listed)) => listed,
         // Fresh for this context, as a background run lists; narrowed by the profile just below.
-        (None, None) => list_for(deps, ctx, approval_reachable).await?,
+        (None, None) => list_for(deps, ctx, approval_reachable, scope_task).await?,
     };
     let visible: &[VisibleTool] = given_visible.unwrap_or(&listed);
     // N3: the child may itself nest only when its own depth is below the maximum (so never at the default maximum of 1).
@@ -1115,7 +1151,9 @@ async fn admit_core(
     if let Some(ceiling) = origin.ceiling() {
         effective = apply_ceiling(visible, effective, ceiling);
     }
-    let run_id = api.map_or_else(Uuid::new_v4, |d| d.run_id);
+    if let (AdmitOrigin::Model { .. }, Some(scope)) = (&origin, scope_task) {
+        add_task_scoped(deps, ctx, &profile, approval_reachable, scope, visible, &mut effective).await?;
+    }
     let deadline = (mode == AgentToolMode::Background).then(|| background_deadline(args.deadline_seconds, profile.default_deadline_seconds, limits.max_deadline_seconds));
     let mut guard = None;
     let owner = deps.background.instance_id();

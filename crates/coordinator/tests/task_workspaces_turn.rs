@@ -250,6 +250,7 @@ async fn listing(
             approval_reachable: reachable,
             jobs: w.jobs.as_ref(),
             volumes: volume::available(&w.deps),
+            scope_task: None,
         },
     )
     .await
@@ -1028,14 +1029,16 @@ async fn a_capability_child_runs_sandbox_pod_belongs_to_the_parent_task() {
         }
         other => panic!("the child did not start: {other:?}"),
     };
-    // Admission lists the tools under the parent task's context, which has no scope task, so it never selects a task sandbox for the
-    // run: the stored list is set by hand to look at the run's own execution context, which is what this test is about.
-    sqlx::query("UPDATE agent_run SET effective_tools = $2 WHERE id = $1")
+    let tools: Value = sqlx::query_scalar("SELECT effective_tools FROM agent_run WHERE id = $1")
         .bind(run)
-        .bind(json!([SANDBOX_EXEC_TOOL]))
-        .execute(&w.pool)
+        .fetch_one(&w.pool)
         .await
         .unwrap();
+    assert_eq!(
+        tools,
+        json!([SANDBOX_EXEC_TOOL]),
+        "admission offered the run the task sandbox"
+    );
     cbr::run_pending(&w).await;
     let rows: Vec<(Option<Uuid>, String)> =
         sqlx::query_as("SELECT task_id, state FROM warm_sandbox WHERE sandbox = 'tp-child'")
@@ -1076,4 +1079,128 @@ async fn a_first_use_task_pod_pre_approves_its_own_tasks_commands_only() {
         .unwrap();
     assert_eq!(asked, 0);
     assert_eq!(w.jobs.warm_starts(), 0, "the seeded pod ran the call");
+}
+
+/// A world whose model starts a `general` run (a profile naming the sandbox tool) and that holds the task sandbox `name`.
+async fn agent_world(script: Vec<Vec<StreamEvent>>, name: &str) -> W {
+    let w = world_with(script, warm_settings()).await;
+    add_sandbox(&w, name, task_warm(), vec![]).await;
+    for r in [
+        "tool:kubeclaw/start_agent",
+        "tool:kubeclaw/run_agent",
+        "agent:general",
+    ] {
+        grant_both(&w.pool, &w.alice, CHAN, r).await;
+    }
+    let mut profile = common::cbr_world::general();
+    profile.tools = vec![SANDBOX_EXEC_TOOL.to_string()];
+    kubeclaw_store::agent_profile::put(&w.pool, &profile)
+        .await
+        .unwrap();
+    w
+}
+
+fn tool_use(id: &str, name: &str, args: Value) -> Vec<StreamEvent> {
+    vec![
+        StreamEvent::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: args,
+        },
+        StreamEvent::End {
+            stop_reason: "tool_use".into(),
+        },
+    ]
+}
+
+async fn run_effective_tools(w: &W) -> Vec<Value> {
+    sqlx::query_scalar("SELECT effective_tools FROM agent_run ORDER BY created_at")
+        .fetch_all(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_model_started_background_run_is_offered_the_task_sandbox_and_its_pod_belongs_to_its_own_task(
+) {
+    let reply = |t: &str| {
+        vec![
+            StreamEvent::TextDelta(t.into()),
+            StreamEvent::End {
+                stop_reason: "end_turn".into(),
+            },
+        ]
+    };
+    let w = agent_world(
+        vec![
+            tool_use(
+                "s1",
+                "kubeclaw/start_agent",
+                json!({"profile": "general", "task": "scan"}),
+            ),
+            reply("started"),
+            tool_use(
+                "r1",
+                SANDBOX_EXEC_TOOL,
+                json!({"sandbox": "tp-model", "argv": ["/bin/echo", "x"]}),
+            ),
+            reply("REPORT"),
+            reply("follow-up"),
+            reply("follow-up"),
+        ],
+        "tp-model",
+    )
+    .await;
+    run_in(&w, ctx_of(&w, None).await).await;
+    assert_eq!(run_effective_tools(&w).await, [json!([SANDBOX_EXEC_TOOL])]);
+    kubeclaw_coordinator::task::agent_pass(&w.deps).await;
+    tokio::time::timeout(HANG, w.deps.background.wait_agents_idle())
+        .await
+        .expect("the run drains");
+    let run: Uuid = sqlx::query_scalar("SELECT id FROM agent_run")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    let rows: Vec<Option<Uuid>> =
+        sqlx::query_scalar("SELECT task_id FROM warm_sandbox WHERE sandbox = 'tp-model'")
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        [Some(run)],
+        "a model-started run's task is its own id"
+    );
+}
+
+#[tokio::test]
+async fn a_foreground_run_is_not_offered_the_task_sandbox() {
+    let reply = |t: &str| {
+        vec![
+            StreamEvent::TextDelta(t.into()),
+            StreamEvent::End {
+                stop_reason: "end_turn".into(),
+            },
+        ]
+    };
+    let w = agent_world(
+        vec![
+            tool_use(
+                "s1",
+                "kubeclaw/run_agent",
+                json!({"profile": "general", "task": "scan"}),
+            ),
+            reply("REPORT"),
+            reply("done"),
+        ],
+        "tp-fg",
+    )
+    .await;
+    run_in(&w, ctx_of(&w, None).await).await;
+    assert_eq!(
+        run_effective_tools(&w).await,
+        [json!([])],
+        "a foreground run has no scope task"
+    );
+    assert_eq!(w.jobs.warm_starts(), 0);
 }

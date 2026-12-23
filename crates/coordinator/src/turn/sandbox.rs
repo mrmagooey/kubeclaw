@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use kubeclaw_policy::PolicyEngine;
 use kubeclaw_store::registry::RunAs;
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 use super::tools::{authorize_sandbox, ToolArgsCheck, ToolSource, VisibleTool};
 use super::TurnContext;
@@ -592,6 +593,9 @@ pub struct SandboxOffer<'a> {
     /// Managed volumes are usable here (`volume::available`): `KUBECLAW_VOLUMES` and the runner's probe. Tools and sandboxes declaring
     /// volumes are offered only when it is true (V13).
     pub volumes: bool,
+    /// The task the listed tools will run under when `ctx` has none yet: an admission listing of a BACKGROUND run passes the run's scope
+    /// task (the parent task of a capability's run, the run's own id otherwise), so the run is offered what it will be allowed to call.
+    pub scope_task: Option<Uuid>,
 }
 
 fn input_schema(names: &[String]) -> Value {
@@ -665,6 +669,15 @@ fn description(entries: &BTreeMap<String, SandboxEntry>, scopes: &BTreeMap<Strin
     out
 }
 
+/// Whether any sandbox or volume class is task-scoped: when none is, a listing under a scope task shows nothing more than one without.
+pub async fn any_task_scoped(pool: &sqlx::PgPool) -> anyhow::Result<bool> {
+    let rows = kubeclaw_store::sandbox::list(pool).await?;
+    if rows.iter().any(|r| r.warm.as_ref().and_then(|w| w.get("scope")).and_then(Value::as_str) == Some("task")) {
+        return Ok(true);
+    }
+    Ok(!kubeclaw_store::volume::task_class_names(pool).await?.is_empty())
+}
+
 /// [`task_refusal`] for `entry`: a sandbox that is not task-scoped is never refused by it.
 pub fn task_refusal_for(entry: &SandboxEntry, ctx: &TurnContext) -> Option<&'static str> {
     entry.task_scoped().then(|| task_refusal(ctx)).flatten()
@@ -683,8 +696,8 @@ pub fn task_refusal(ctx: &TurnContext) -> Option<&'static str> {
 
 /// Whether the listing skips this stored sandbox for `ctx` before asking the policy anything: a task-scoped warm sandbox, or one declaring
 /// a task class, outside a background run. A warm switch that is off makes the sandbox per call (it keeps only its volumes' rule).
-fn hidden_from(ctx: &TurnContext, row: &kubeclaw_store::sandbox::SandboxManifest, warm: bool, task_classes: &HashSet<String>) -> bool {
-    if ctx.scope_task().is_some() {
+fn hidden_from(scope_task: Option<Uuid>, row: &kubeclaw_store::sandbox::SandboxManifest, warm: bool, task_classes: &HashSet<String>) -> bool {
+    if scope_task.is_some() {
         return false;
     }
     super::volume::hides_task_classes(None, &row.volumes, task_classes)
@@ -736,12 +749,13 @@ async fn offer_inner(
             tracing::warn!("sandbox listing stopped after {MAX_AUTHORIZATION_CHECKS} checks");
             break;
         }
-        if hidden_from(ctx, &row, offer.warm, &task_classes) {
+        let scope_task = ctx.scope_task().or(offer.scope_task);
+        if hidden_from(scope_task, &row, offer.warm, &task_classes) {
             continue;
         }
         checks += 1;
         if authorize_sandbox(policy, ctx, &row.name, None).await?
-            && super::volume::listed(policy, ctx, &row.volumes, offer.volumes, &mut volume_asked, &task_classes).await?
+            && super::volume::listed(policy, ctx, scope_task, &row.volumes, offer.volumes, &mut volume_asked, &task_classes).await?
         {
             granted.push(row);
         }
