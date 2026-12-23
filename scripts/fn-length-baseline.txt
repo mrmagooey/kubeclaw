@@ -37,4 +37,4 @@ crates/coordinator/src/turn/mod.rs::dispatch_external_tool_call 414
 crates/coordinator/src/turn/tools.rs::visible_capability_tools 213
 crates/store/src/conversation.rs::erase_attempt 390
 crates/store/src/fixture.rs::seed_e2e_fixture 210
-crates/store/src/principal_erase.rs::erase_principal_rows_once 214
+crates/store/src/principal_erase.rs::erase_principal_rows_once 211
