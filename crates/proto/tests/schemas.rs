@@ -1108,6 +1108,9 @@ fn uses_agents_accepts_object_form() {
     let obj = |tools: serde_json::Value| json!({"profile": "general", "tools": tools});
     assert!(cap(json!([obj(json!(["echo__*", "http_get"]))])).is_ok());
     assert!(cap(json!(["a", obj(json!(["*", "kubeclaw/run_agent"]))])).is_ok(), "mixed");
+    assert!(cap(json!([obj(json!(["kubeclaw/sandbox_exec"]))])).is_ok(), "the sandbox tool by its exact name");
+    assert!(cap(json!([obj(json!(["kubeclaw/start_agent"]))])).is_err(), "no other kubeclaw/ name");
+    assert!(cap(json!([obj(json!(["kubeclaw/sandbox_exec2"]))])).is_err());
     assert!(cap(json!([obj(json!([]))])).is_err(), "empty tools");
     let sixty_four: Vec<String> = (0..64).map(|i| format!("t{i}")).collect();
     assert!(cap(json!([obj(json!(sixty_four))])).is_ok(), "64 is the limit");
