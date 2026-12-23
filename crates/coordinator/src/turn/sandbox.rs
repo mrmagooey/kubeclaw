@@ -633,8 +633,10 @@ fn human_seconds(s: u64) -> String {
 /// W10: what a sandbox says about its state, per sandbox.
 fn state_sentence(e: &SandboxEntry) -> String {
     let mut out = match e.warm {
-        // A task volume at /work says it itself (volume.rs); the pod's own files are then not the ones that persist.
-        Some(w) if w.scope == WarmScope::Task && e.volumes.iter().any(|v| v.path == "/work") => String::new(),
+        // A task volume at /work: the pod's own files are not the ones that persist (the volume's own sentence is folded in here).
+        Some(w) if w.scope == WarmScope::Task && e.volumes.iter().any(|v| v.path == "/work") => {
+            "Processes do not persist between calls; files in /work persist for this task.".to_string()
+        }
         Some(w) => format!(
             "Files in /work persist between calls in this {} (up to {} idle, {} total); processes do not.",
             if w.scope == WarmScope::Task { "task" } else { "conversation" },
@@ -653,6 +655,12 @@ fn state_sentence(e: &SandboxEntry) -> String {
     out
 }
 
+/// The declarations whose own sentence the description adds: a warm task sandbox's `/work` volume is already in its state sentence.
+fn sentence_decls(e: &SandboxEntry) -> Vec<kubeclaw_store::volume::VolumeDecl> {
+    let folded = e.warm.is_some_and(|w| w.scope == WarmScope::Task);
+    e.volumes.iter().filter(|v| !(folded && v.path == "/work")).cloned().collect()
+}
+
 fn description(entries: &BTreeMap<String, SandboxEntry>, scopes: &BTreeMap<String, String>) -> String {
     let mut out = String::from(
         "Run a command in one of the sandboxes below. Each sandbox says whether files in /work persist between calls; only standard output \
@@ -663,7 +671,7 @@ fn description(entries: &BTreeMap<String, SandboxEntry>, scopes: &BTreeMap<Strin
             Commands::Any => "any program in the image (absolute paths)".to_string(),
             Commands::Allowlist(allow) => format!("allowed commands: {}", list_commands(allow)),
         };
-        let tail = format!("{}{}", state_sentence(e), super::volume::sentences(&e.volumes, scopes));
+        let tail = format!("{}{}", state_sentence(e), super::volume::sentences(&sentence_decls(e), scopes));
         out.push_str(&format!("- {} (network: {}): {} -- {} {}\n", e.name, e.network.as_str(), e.description, commands, tail.trim()));
     }
     out

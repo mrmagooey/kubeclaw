@@ -12,9 +12,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use common::{done, grant_both, insert_channel, insert_user, result_text, rich_deps, turn_ctx};
 use kubeclaw_coordinator::capability::CallResult;
+use kubeclaw_coordinator::config::BackgroundConfig;
 use kubeclaw_coordinator::jobs::{FakeJobRunner, JobRunner, ToolInvocation};
-use kubeclaw_coordinator::jobs::{WarmExecError, WarmPhase, WarmPodSpec, WorkSource};
+use kubeclaw_coordinator::jobs::{VolumeMount, WarmExecError, WarmPhase, WarmPodSpec, WorkSource};
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
+use kubeclaw_coordinator::task::background::BackgroundJobs;
 use kubeclaw_coordinator::task::warm_sweep::sweep_once;
 use kubeclaw_coordinator::turn::control::{ManagedVolumes, SandboxWarm, TurnControl};
 use kubeclaw_coordinator::turn::sandbox::{self, SandboxOffer, SANDBOX_EXEC_TOOL};
@@ -83,6 +85,15 @@ async fn world() -> W {
 }
 
 async fn world_with(script: Vec<Vec<StreamEvent>>, warm: SandboxWarm) -> W {
+    world_leased(script, warm, None).await
+}
+
+/// [`world_with`] whose background runs (and so every per-call volume lease) last `lease` instead of the default.
+async fn world_leased(
+    script: Vec<Vec<StreamEvent>>,
+    warm: SandboxWarm,
+    lease: Option<Duration>,
+) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let alice = insert_user(&pool, "alice").await;
     insert_channel(&pool, CHAN).await;
@@ -91,10 +102,17 @@ async fn world_with(script: Vec<Vec<StreamEvent>>, warm: SandboxWarm) -> W {
     let cap = FakeCapability::new(vec![], HashMap::<String, CallResult>::new());
     let mut d = rich_deps(pool.clone(), llm.clone(), Arc::new(cap), Arc::new(Sink));
     d.jobs = jobs.clone();
+    if let Some(agent_run_lease) = lease {
+        d.background = Arc::new(BackgroundJobs::new(BackgroundConfig {
+            agent_run_lease,
+            ..Default::default()
+        }));
+    }
     d.turn_control = Arc::new(
         TurnControl::default()
             .with_sandbox_exec(true)
             .with_sandbox_warm(warm)
+            .with_warm_start_wait(Duration::from_secs(2))
             .with_volumes(ManagedVolumes {
                 enabled: true,
                 caps: Caps {
@@ -208,18 +226,27 @@ async fn add_tool_with(w: &W, name: &str, volumes: &[VolumeDecl], grant_volumes:
 
 /// A running task of alice on conversation `c1`; the conversation's id is returned with it.
 async fn running_task(w: &W) -> Uuid {
-    let conv = turn_ctx(&w.pool, w.alice, CHAN, "c1").await.conversation.0;
+    running_task_of(w, w.alice, "c1").await
+}
+
+/// A running task of `principal` on the conversation `reference`.
+async fn running_task_of(w: &W, principal: PrincipalId, reference: &str) -> Uuid {
+    let conv = turn_ctx(&w.pool, principal, CHAN, reference)
+        .await
+        .conversation
+        .0;
     let id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, conversation_ref, \
          conversation_id, origin_turn_id, description, deadline_at) \
-         VALUES ($1, 'capability', 'echo', $2, $2, $3, $4, 'c1', $5, 't0', 'a task', now() + interval '2 hours')",
+         VALUES ($1, 'capability', 'echo', $2, $2, $3, $4, $6, $5, 't0', 'a task', now() + interval '2 hours')",
     )
     .bind(id)
     .bind(format!("ext-{id}"))
-    .bind(w.alice.0)
+    .bind(principal.0)
     .bind(CHAN)
     .bind(conv)
+    .bind(reference)
     .execute(&w.pool)
     .await
     .unwrap();
@@ -1370,4 +1397,745 @@ async fn a_task_volume_class_the_user_lacks_hides_its_sandbox_and_its_tool_from_
             .contains(&json!(SANDBOX_EXEC_TOOL)),
         "twin: with the class granted the sandbox is offered: {tools:?}"
     );
+}
+
+// ---------- volumes on task pods ----------
+
+const NOTE_KEPT: &str =
+    "(a new sandbox was started; earlier processes are gone; files in /work are kept)";
+const NOTE_GONE: &str = "(a new sandbox was started; earlier files in /work are gone)";
+
+/// A task sandbox mounting the task class `class` at `path`, both registered and granted.
+async fn task_box(w: &W, name: &str, class: &str, path: &str) {
+    put_task_class(w, class).await;
+    add_sandbox(w, name, task_warm(), vec![decl(class, path)]).await;
+}
+
+async fn the_volume(w: &W, class: &str) -> VolumeRow {
+    let all = rows(w, class).await;
+    assert_eq!(all.len(), 1, "{all:?}");
+    all.into_iter().next().unwrap()
+}
+
+/// The id of the newest warm row of `sandbox`.
+async fn warm_id_of(w: &W, sandbox: &str) -> Uuid {
+    sqlx::query_scalar(
+        "SELECT id FROM warm_sandbox WHERE sandbox = $1 ORDER BY created_at DESC, id LIMIT 1",
+    )
+    .bind(sandbox)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap()
+}
+
+/// The volume is `ready` with no holder and no lease.
+async fn assert_released(w: &W, id: Uuid, what: &str) {
+    let v = vol::get_instance(&w.pool, id).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            v.state.as_str(),
+            v.holder_warm_id,
+            v.owner_instance,
+            v.lease_until
+        ),
+        ("ready", None, None, None),
+        "{what}"
+    );
+}
+
+async fn backdate(w: &W, sandbox: &str) {
+    sqlx::query(
+        "UPDATE warm_sandbox SET last_used_at = now() - interval '2 hours' WHERE sandbox = $1",
+    )
+    .bind(sandbox)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_first_call_creates_provisions_and_holds_the_task_volume_and_mounts_it_at_work() {
+    let lease = Duration::from_millis(900);
+    let w = world_leased(script(&[("c1", "tv-first")]), warm_settings(), Some(lease)).await;
+    task_box(&w, "tv-first", "tv_first", "/work").await;
+    let task = running_task(&w).await;
+    let (desc, _) = listing(&w, &ctx_of(&w, Some(task)).await, true, true)
+        .await
+        .unwrap();
+    assert!(
+        desc.contains(
+            "Processes do not persist between calls; files in /work persist for this task."
+        ),
+        "{desc}"
+    );
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    assert_eq!(seen(&w, "c1"), "/bin/echo x");
+    let pods = w.jobs.warm_pod_names();
+    assert_eq!(pods.len(), 1);
+    let spec = w.jobs.warm_pod_spec(&pods[0]).unwrap();
+    let v = the_volume(&w, "tv_first").await;
+    assert_eq!(spec.work, WorkSource::Pvc);
+    assert_eq!(
+        spec.mounts,
+        vec![VolumeMount {
+            claim: v.pvc_name.clone(),
+            path: "/work".into(),
+            read_only: false,
+            volume_id: Some(v.id)
+        }]
+    );
+    assert_eq!(spec.warm_id, warm_id_of(&w, "tv-first").await);
+    assert_eq!(
+        (
+            v.state.as_str(),
+            v.holder_warm_id,
+            v.owner_instance,
+            v.lease_until
+        ),
+        ("busy", Some(spec.warm_id), None, None)
+    );
+    assert!(v.provisioned_at.is_some());
+    assert_eq!(w.jobs.pvc_names(), vec![v.pvc_name.clone()]);
+    // The per-call heartbeat is stopped: nothing renews a lease on the held volume.
+    tokio::time::sleep(lease * 3).await;
+    let later = vol::get_instance(&w.pool, v.id).await.unwrap().unwrap();
+    assert_eq!((later.owner_instance, later.lease_until), (None, None));
+}
+
+#[tokio::test]
+async fn deployment_volumes_mount_read_only_and_unleased_on_a_task_pod() {
+    let w = world_with(script(&[("c1", "tv-dep")]), warm_settings()).await;
+    put_task_class(&w, "tv_dep_task").await;
+    let mut dep = task_class("tv_dep_ref");
+    dep.scope = "deployment".into();
+    dep.size_mib = None;
+    dep.claim = Some("tv-ref-data".into());
+    vol::put_class(&w.pool, &dep).await.unwrap();
+    add_sandbox(
+        &w,
+        "tv-dep",
+        task_warm(),
+        vec![decl("tv_dep_ref", "/ref"), decl("tv_dep_task", "/work")],
+    )
+    .await;
+    let task = running_task(&w).await;
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    assert_eq!(seen(&w, "c1"), "/bin/echo x");
+    let spec = w.jobs.warm_pod_spec(&w.jobs.warm_pod_names()[0]).unwrap();
+    let v = the_volume(&w, "tv_dep_task").await;
+    assert_eq!(
+        spec.mounts,
+        vec![
+            VolumeMount {
+                claim: "tv-ref-data".into(),
+                path: "/ref".into(),
+                read_only: true,
+                volume_id: None
+            },
+            VolumeMount {
+                claim: v.pvc_name.clone(),
+                path: "/work".into(),
+                read_only: false,
+                volume_id: Some(v.id)
+            },
+        ],
+        "declaration order; the deployment claim read-only and unlabelled"
+    );
+    assert!(rows(&w, "tv_dep_ref").await.is_empty(), "no row, no lease");
+    assert_eq!(w.jobs.pvc_names().len(), 1, "no PVC for a deployment claim");
+}
+
+#[tokio::test]
+async fn an_idle_reap_keeps_the_volume_and_the_next_call_starts_a_new_pod_with_the_volume_aware_note(
+) {
+    let w = world_with(
+        script(&[
+            ("c1", "tv-note"),
+            ("c2", "tv-note"),
+            ("c3", "tv-note-b"),
+            ("c4", "tv-note-b"),
+        ]),
+        warm_settings(),
+    )
+    .await;
+    task_box(&w, "tv-note", "tv_note", "/work").await;
+    task_box(&w, "tv-note-b", "tv_note_b", "/data").await;
+    let task = running_task(&w).await;
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    let first = the_volume(&w, "tv_note").await;
+    backdate(&w, "tv-note").await;
+    sweep_once(&w.deps).await.unwrap();
+    assert!(
+        warm_rows(&w, "tv-note").await.is_empty(),
+        "the pod is reaped"
+    );
+    assert!(w.jobs.warm_pod_names().is_empty());
+    assert_released(&w, first.id, "the idle reap releases the hold").await;
+
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    assert_eq!(seen(&w, "c2"), format!("{NOTE_KEPT}\n/bin/echo x"));
+    assert_eq!(warm_rows(&w, "tv-note").await[0].2, 2);
+    assert_eq!(the_volume(&w, "tv_note").await.id, first.id, "the same row");
+    assert_eq!(w.jobs.pvc_names().len(), 1, "no second PVC");
+
+    // A volume that is not at /work keeps /work fresh: the old note.
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    backdate(&w, "tv-note-b").await;
+    sweep_once(&w.deps).await.unwrap();
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    assert_eq!(seen(&w, "c4"), format!("{NOTE_GONE}\n/bin/echo x"));
+}
+
+#[tokio::test]
+async fn the_start_reaps_a_stopping_holder_inline_and_creates_no_pod_while_the_hold_is_unreleased()
+{
+    let w = world_with(
+        script(&[("c1", "tv-stop"), ("c2", "tv-stop"), ("c3", "tv-stop")]),
+        warm_settings(),
+    )
+    .await;
+    task_box(&w, "tv-stop", "tv_stop", "/work").await;
+    let task = running_task(&w).await;
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    let v = the_volume(&w, "tv_stop").await;
+    let holder = warm_id_of(&w, "tv-stop").await;
+    assert!(store::mark_stopping(&w.pool, holder, "idle").await.unwrap());
+
+    // The old pod still mounts the volume: nothing is started while the hold is unreleased.
+    w.jobs.set_pods_with_volume(v.id, 1);
+    let started = std::time::Instant::now();
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    assert_eq!(seen(&w, "c2"), "the sandbox could not be started");
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "the start waited"
+    );
+    assert_eq!(w.jobs.warm_starts(), 1, "no second pod");
+    assert_eq!(
+        vol::get_instance(&w.pool, v.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .holder_warm_id,
+        Some(holder)
+    );
+
+    // The pod terminates: the start reaps the holder inline and goes on.
+    w.jobs.set_pods_with_volume_clearing(v.id, 1, 1);
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    assert_eq!(seen(&w, "c3"), format!("{NOTE_KEPT}\n/bin/echo x"));
+    assert_eq!(w.jobs.warm_starts(), 2);
+    let new = warm_id_of(&w, "tv-stop").await;
+    assert_ne!(new, holder);
+    assert_eq!(
+        vol::get_instance(&w.pool, v.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .holder_warm_id,
+        Some(new)
+    );
+}
+
+#[tokio::test]
+async fn a_live_holder_of_another_sandbox_fails_fast_volume_in_use_by_sandbox_name() {
+    let w = world_with(
+        script(&[("c1", "tv-use-a"), ("c2", "tv-use-b")]),
+        warm_settings(),
+    )
+    .await;
+    put_task_class(&w, "tv_use").await;
+    put_task_class(&w, "tv_use_other").await;
+    add_sandbox(&w, "tv-use-a", task_warm(), vec![decl("tv_use", "/work")]).await;
+    add_sandbox(
+        &w,
+        "tv-use-b",
+        task_warm(),
+        vec![decl("tv_use_other", "/other"), decl("tv_use", "/work")],
+    )
+    .await;
+    let task = running_task(&w).await;
+    // The other class already has a row (leased and released by an earlier per-call use).
+    drop(
+        prepare(
+            &w,
+            &ctx_of(&w, Some(task)).await,
+            &[decl("tv_use_other", "/o")],
+        )
+        .await
+        .map_err(|e| e.text)
+        .unwrap(),
+    );
+    let other = the_volume(&w, "tv_use_other").await;
+    wait_state(&w, other.id, "ready").await;
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    assert_eq!(seen(&w, "c1"), "/bin/echo x");
+
+    let started = std::time::Instant::now();
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    assert_eq!(seen(&w, "c2"), "volume in use by sandbox tv-use-a");
+    assert!(started.elapsed() < Duration::from_secs(1), "no wait");
+    assert!(warm_rows(&w, "tv-use-b").await.is_empty(), "no row");
+    assert_eq!(w.jobs.warm_starts(), 1, "no pod");
+    wait_state(&w, other.id, "ready").await;
+    assert_released(&w, other.id, "the other volume of the refused start").await;
+    let held = the_volume(&w, "tv_use").await;
+    assert_eq!(held.holder_warm_id, Some(warm_id_of(&w, "tv-use-a").await));
+}
+
+#[tokio::test]
+async fn a_live_holder_of_the_same_key_loops_back_to_claim_instead_of_failing() {
+    let w = world_with(script(&[("c1", "tv-same")]), warm_settings()).await;
+    task_box(&w, "tv-same", "tv_same", "/work").await;
+    let task = running_task(&w).await;
+    // The volume is leased per call by someone else when the call starts.
+    let held = prepare(
+        &w,
+        &ctx_of(&w, Some(task)).await,
+        &[decl("tv_same", "/work")],
+    )
+    .await
+    .map_err(|e| e.text)
+    .unwrap()
+    .unwrap();
+    let v = the_volume(&w, "tv_same").await;
+    let run = spawn_run(&w, ctx_of(&w, Some(task)).await);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!run.is_finished(), "the call waits for the lease");
+
+    // A sibling of the same key wins the start: its pod holds the volume.
+    let manifest = kubeclaw_store::sandbox::get(&w.pool, "tv-same")
+        .await
+        .unwrap()
+        .unwrap();
+    let entry = sandbox::SandboxEntry::from_manifest(&manifest)
+        .unwrap()
+        .with_warm_switch(true);
+    let conv = turn_ctx(&w.pool, w.alice, CHAN, "c1").await.conversation.0;
+    let (id, other, lease) = (Uuid::new_v4(), Uuid::new_v4(), Duration::from_secs(3600));
+    let pod = format!("kc-warm-{}", &id.simple().to_string()[..12]);
+    let fingerprint = entry.fingerprint();
+    store::start_row_with_holds(
+        &w.pool,
+        &store::NewWarm {
+            id,
+            sandbox: "tv-same",
+            principal: w.alice.0,
+            conversation_id: conv,
+            task_id: Some(task),
+            pod_name: &pod,
+            fingerprint: &fingerprint,
+            lifetime: lease,
+        },
+        store::Caps {
+            per_principal: 10,
+            task_per_principal: 10,
+            total: 100,
+        },
+        other,
+        lease,
+        &store::Holds {
+            volumes: &held.ids(),
+            owner: held.owner(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut held = held;
+    held.handed_over();
+    drop(held);
+    w.jobs.insert_warm_pod(
+        WarmPodSpec {
+            pod_name: pod.clone(),
+            warm_id: id,
+            tool: entry.job_row("/", 60),
+            lifetime: lease,
+            work: WorkSource::Pvc,
+            mounts: vec![VolumeMount {
+                claim: v.pvc_name.clone(),
+                path: "/work".into(),
+                read_only: false,
+                volume_id: Some(v.id),
+            }],
+        },
+        WarmPhase::Running,
+        chrono::Utc::now(),
+    );
+    assert!(store::mark_busy(&w.pool, id, other, lease).await.unwrap());
+    assert!(store::release(&w.pool, id, other, None).await.unwrap());
+
+    finish(run).await;
+    assert_eq!(seen(&w, "c1"), "/bin/echo x");
+    assert_eq!(
+        w.jobs.warm_starts(),
+        0,
+        "the call claimed the sibling's pod"
+    );
+    assert_eq!(w.jobs.warm_exec_log()[0].0, pod);
+}
+
+#[tokio::test]
+async fn every_stop_path_releases_the_hold() {
+    let names = [
+        "a-idle",
+        "b-4xx",
+        "c-unknown",
+        "d-lapse",
+        "e-end",
+        "f-fp",
+        "g-missing",
+    ];
+    // The model calls, in order: the lapse case drives the store directly, and the fingerprint case calls twice.
+    let order = [
+        "a-idle",
+        "b-4xx",
+        "c-unknown",
+        "e-end",
+        "f-fp",
+        "f-fp",
+        "g-missing",
+    ];
+    let calls: Vec<(String, String)> = order
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (format!("c{}", i + 1), format!("tv-stop-{n}")))
+        .collect();
+    let pairs: Vec<(&str, &str)> = calls
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let w = world_with(script(&pairs), warm_settings()).await;
+    for n in names {
+        task_box(
+            &w,
+            &format!("tv-stop-{n}"),
+            &format!("tv_stop_{}", n[2..].replace('-', "_")),
+            "/work",
+        )
+        .await;
+    }
+    let class = |n: &str| format!("tv_stop_{}", n[2..].replace('-', "_"));
+    let task = running_task(&w).await;
+
+    // (a) the idle reap.
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    let v = the_volume(&w, &class("a-idle")).await;
+    backdate(&w, "tv-stop-a-idle").await;
+    sweep_once(&w.deps).await.unwrap();
+    assert_released(&w, v.id, "idle reap").await;
+
+    // (b) a definitive refusal of the pod start.
+    w.jobs.set_warm_start_forbidden(true);
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    w.jobs.set_warm_start_forbidden(false);
+    let v = the_volume(&w, &class("b-4xx")).await;
+    assert!(warm_rows(&w, "tv-stop-b-4xx").await.is_empty());
+    assert_released(&w, v.id, "a refused start").await;
+
+    // (c) a start failure that may have left a pod.
+    w.jobs.set_warm_start_fails(true);
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    w.jobs.set_warm_start_fails(false);
+    let v = the_volume(&w, &class("c-unknown")).await;
+    assert!(warm_rows(&w, "tv-stop-c-unknown").await.is_empty());
+    assert_released(&w, v.id, "a failed start").await;
+
+    // (d) the lease of a `starting` row that already holds lapses (the coordinator died between the conversion and the pod).
+    let ctx = ctx_of(&w, Some(task)).await;
+    let held = prepare(&w, &ctx, &[decl(&class("d-lapse"), "/work")])
+        .await
+        .map_err(|e| e.text)
+        .unwrap()
+        .unwrap();
+    let v = the_volume(&w, &class("d-lapse")).await;
+    let id = Uuid::new_v4();
+    let fingerprint = "fp";
+    store::start_row_with_holds(
+        &w.pool,
+        &store::NewWarm {
+            id,
+            sandbox: "tv-stop-d-lapse",
+            principal: w.alice.0,
+            conversation_id: ctx.conversation.0,
+            task_id: Some(task),
+            pod_name: "kc-warm-lapse",
+            fingerprint,
+            lifetime: Duration::from_secs(3600),
+        },
+        store::Caps {
+            per_principal: 10,
+            task_per_principal: 10,
+            total: 100,
+        },
+        Uuid::new_v4(),
+        Duration::from_millis(1),
+        &store::Holds {
+            volumes: &held.ids(),
+            owner: held.owner(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut held = held;
+    held.handed_over();
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sweep_once(&w.deps).await.unwrap();
+    assert!(warm_rows(&w, "tv-stop-d-lapse").await.is_empty());
+    assert_released(&w, v.id, "a lapsed starting row").await;
+
+    // (e) the task ends.
+    let ending = running_task(&w).await;
+    run_in(&w, ctx_of(&w, Some(ending)).await).await;
+    let v = the_volume(&w, &class("e-end")).await;
+    end_task(&w, ending).await;
+    assert_eq!(store::stop_task_ended(&w.pool).await.unwrap().len(), 1);
+    sweep_once(&w.deps).await.unwrap();
+    assert!(warm_rows(&w, "tv-stop-e-end").await.is_empty());
+    assert_released(&w, v.id, "task end").await;
+
+    // (f) the fingerprint changes: the old row is reaped and the new pod holds the volume.
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    let v = the_volume(&w, &class("f-fp")).await;
+    let old = warm_id_of(&w, "tv-stop-f-fp").await;
+    let changed = Some(json!({"idle_seconds": 600, "max_seconds": 3600, "scope": "task"}));
+    add_sandbox(
+        &w,
+        "tv-stop-f-fp",
+        changed,
+        vec![decl(&class("f-fp"), "/work")],
+    )
+    .await;
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    let new = warm_id_of(&w, "tv-stop-f-fp").await;
+    assert_ne!(new, old);
+    assert_eq!(warm_rows(&w, "tv-stop-f-fp").await.len(), 1);
+    let held = vol::get_instance(&w.pool, v.id).await.unwrap().unwrap();
+    assert_eq!(
+        held.holder_warm_id,
+        Some(new),
+        "the old hold was released and the new pod holds it"
+    );
+
+    // (g) the pod vanished: the sweep marks the row failed and reaps it.
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    let v = the_volume(&w, &class("g-missing")).await;
+    let pod = warm_rows(&w, "tv-stop-g-missing").await[0].4.clone();
+    sqlx::query("UPDATE warm_sandbox SET created_at = now() - interval '5 minutes' WHERE sandbox = 'tv-stop-g-missing'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.jobs.warm_delete(&pod).await.unwrap();
+    sweep_once(&w.deps).await.unwrap();
+    assert!(warm_rows(&w, "tv-stop-g-missing").await.is_empty());
+    assert_released(&w, v.id, "a failed row").await;
+}
+
+#[tokio::test]
+async fn the_reap_waits_while_pods_with_volume_is_non_zero_and_checks_twice_one_second_apart() {
+    let w = world_with(
+        script(&[("c1", "tv-reap"), ("c2", "tv-reap-plain")]),
+        warm_settings(),
+    )
+    .await;
+    task_box(&w, "tv-reap", "tv_reap", "/work").await;
+    add_sandbox(&w, "tv-reap-plain", task_warm(), vec![]).await;
+    let task = running_task(&w).await;
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    let v = the_volume(&w, "tv_reap").await;
+    let id = warm_id_of(&w, "tv-reap").await;
+    assert!(store::mark_stopping(&w.pool, id, "idle").await.unwrap());
+    w.jobs.set_pods_with_volume_clearing(v.id, 1, 1);
+
+    sweep_once(&w.deps).await.unwrap();
+    assert_eq!(
+        warm_rows(&w, "tv-reap").await[0].1,
+        "stopping",
+        "the pod still mounts the volume"
+    );
+    assert_eq!(
+        vol::get_instance(&w.pool, v.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .holder_warm_id,
+        Some(id)
+    );
+    let started = std::time::Instant::now();
+    sweep_once(&w.deps).await.unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "two zero answers one second apart"
+    );
+    assert!(warm_rows(&w, "tv-reap").await.is_empty());
+    assert_released(&w, v.id, "after the second zero").await;
+
+    // A row without holds keeps the single pod check.
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    let plain = warm_id_of(&w, "tv-reap-plain").await;
+    assert!(store::mark_stopping(&w.pool, plain, "idle").await.unwrap());
+    let started = std::time::Instant::now();
+    sweep_once(&w.deps).await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(warm_rows(&w, "tv-reap-plain").await.is_empty());
+}
+
+#[tokio::test]
+async fn key_isolation_across_users_conversations_tasks_and_sandboxes() {
+    let w = world_with(
+        script(&[
+            ("c1", "tv-iso"),
+            ("c2", "tv-iso"),
+            ("c3", "tv-iso"),
+            ("c4", "tv-iso"),
+            ("c5", "tv-iso-2"),
+        ]),
+        warm_settings(),
+    )
+    .await;
+    task_box(&w, "tv-iso", "tv_iso", "/work").await;
+    add_sandbox(&w, "tv-iso-2", task_warm(), vec![decl("tv_iso", "/work")]).await;
+    let bob = insert_user(&w.pool, "bob").await;
+    for r in ["sandbox:tv-iso", "volume:tv_iso"] {
+        grant_both(&w.pool, &bob, CHAN, r).await;
+    }
+    let (t1, t2) = (running_task(&w).await, running_task(&w).await);
+    let t3 = running_task_of(&w, w.alice, "c2").await;
+    let t4 = running_task_of(&w, bob, "c1").await;
+    let agent = |ctx: TurnContext, task: Uuid| TurnContext {
+        kind: TurnKind::AgentRun {
+            run: Uuid::new_v4(),
+            user_present: true,
+            depth: 0,
+            nest: false,
+            scope_task: Some(task),
+        },
+        native_identity: Some("native".into()),
+        ..ctx
+    };
+    run_in(&w, ctx_of(&w, Some(t1)).await).await;
+    run_in(&w, ctx_of(&w, Some(t2)).await).await;
+    run_in(&w, agent(turn_ctx(&w.pool, w.alice, CHAN, "c2").await, t3)).await;
+    run_in(&w, agent(turn_ctx(&w.pool, bob, CHAN, "c1").await, t4)).await;
+    for id in ["c1", "c2", "c3", "c4"] {
+        assert_eq!(seen(&w, id), "/bin/echo x");
+    }
+    let facts = warm_rows(&w, "tv-iso").await;
+    assert_eq!(facts.len(), 4, "{facts:?}");
+    let vols = rows(&w, "tv_iso").await;
+    assert_eq!(vols.len(), 4, "one volume per user, conversation and task");
+    let mut held: Vec<Option<Uuid>> = vols.iter().map(|v| v.holder_warm_id).collect();
+    held.sort();
+    held.dedup();
+    assert_eq!(held.len(), 4, "every volume has its own holder");
+    let mut tasks: Vec<_> = vols.iter().map(|v| v.task_id).collect();
+    tasks.sort();
+    tasks.dedup();
+    assert_eq!(tasks.len(), 4);
+    assert_eq!(w.jobs.pvc_names().len(), 4);
+
+    // Another sandbox of the same task never shares the pod or the volume.
+    run_in(&w, ctx_of(&w, Some(t1)).await).await;
+    assert_eq!(seen(&w, "c5"), "volume in use by sandbox tv-iso");
+    assert!(warm_rows(&w, "tv-iso-2").await.is_empty());
+    assert_eq!(rows(&w, "tv_iso").await.len(), 4);
+}
+
+#[tokio::test]
+async fn three_tasks_at_default_caps_each_get_a_pod_and_a_volume() {
+    let settings = SandboxWarm {
+        per_principal: 2,
+        ..warm_settings()
+    };
+    let w = world_with(
+        script(&[
+            ("c1", "tv-conv-a"),
+            ("c2", "tv-conv-b"),
+            ("c3", "tv-cap"),
+            ("c4", "tv-cap"),
+            ("c5", "tv-cap"),
+        ]),
+        settings,
+    )
+    .await;
+    for (name, class) in [("tv-conv-a", "tv_cv_a"), ("tv-conv-b", "tv_cv_b")] {
+        let mut c = task_class(class);
+        c.scope = "conversation".into();
+        c.idle_days = Some(30);
+        vol::put_class(&w.pool, &c).await.unwrap();
+        add_sandbox(&w, name, conversation_warm(), vec![]).await;
+        grant_both(&w.pool, &w.alice, CHAN, &format!("volume:{class}")).await;
+        drop(
+            prepare(&w, &ctx_of(&w, None).await, &[decl(class, "/v")])
+                .await
+                .map_err(|e| e.text)
+                .unwrap(),
+        );
+    }
+    task_box(&w, "tv-cap", "tv_cap", "/work").await;
+    run_in(&w, ctx_of(&w, None).await).await;
+    run_in(&w, ctx_of(&w, None).await).await;
+    assert_eq!(w.jobs.warm_starts(), 2, "two conversation pods");
+    let tasks = [
+        running_task(&w).await,
+        running_task_of(&w, w.alice, "c2").await,
+        running_task_of(&w, w.alice, "c3").await,
+    ];
+    for (i, t) in tasks.into_iter().enumerate() {
+        let mut ctx = ctx_of(&w, Some(t)).await;
+        ctx.conversation = turn_ctx(&w.pool, w.alice, CHAN, &format!("c{}", i + 1))
+            .await
+            .conversation;
+        run_in(&w, ctx).await;
+        assert_eq!(seen(&w, &format!("c{}", i + 3)), "/bin/echo x");
+    }
+    assert_eq!(rows(&w, "tv_cap").await.len(), 3);
+    assert_eq!(warm_rows(&w, "tv-cap").await.len(), 3);
+    assert_eq!(w.jobs.warm_starts(), 5);
+}
+
+#[tokio::test]
+async fn a_class_rescoped_away_from_task_and_deployment_fails_closed_at_start() {
+    let w = world_with(
+        script(&[("c1", "tv-rescope-a"), ("c2", "tv-rescope-b")]),
+        warm_settings(),
+    )
+    .await;
+    for (name, class, scope) in [
+        ("tv-rescope-a", "tv_rs_a", "conversation"),
+        ("tv-rescope-b", "tv_rs_b", "principal"),
+    ] {
+        task_box(&w, name, class, "/work").await;
+        // No instance exists yet, so the class may change scope after the sandbox was registered.
+        let mut c = task_class(class);
+        c.scope = scope.into();
+        c.idle_days = Some(30);
+        vol::put_class(&w.pool, &c).await.unwrap();
+    }
+    let task = running_task(&w).await;
+    for id in ["c1", "c2"] {
+        run_in(&w, ctx_of(&w, Some(task)).await).await;
+        assert_eq!(seen(&w, id), "the tool could not be run");
+    }
+    assert_eq!(w.jobs.warm_starts(), 0);
+    assert!(w.jobs.pvc_names().is_empty());
+    assert!(rows(&w, "tv_rs_a").await.is_empty() && rows(&w, "tv_rs_b").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_start_after_the_task_ended_creates_no_pvc_for_a_sandbox_with_volumes() {
+    let w = world_with(script(&[("c1", "tv-ended")]), warm_settings()).await;
+    task_box(&w, "tv-ended", "tv_ended", "/work").await;
+    let task = running_task(&w).await;
+    end_task(&w, task).await;
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    assert_eq!(seen(&w, "c1"), "the task has ended");
+    assert!(warm_rows(&w, "tv-ended").await.is_empty());
+    assert!(rows(&w, "tv_ended").await.is_empty());
+    assert!(w.jobs.pvc_names().is_empty());
+    assert_eq!(w.jobs.warm_starts(), 0);
 }

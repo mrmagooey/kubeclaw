@@ -289,6 +289,26 @@ impl Held {
         &self.mounts
     }
 
+    /// The owner token of this call's leases (what `Holds::owner` converts).
+    pub fn owner(&self) -> Uuid {
+        self.me
+    }
+
+    /// The ids of the held rows, ascending.
+    pub fn ids(&self) -> Vec<Uuid> {
+        let mut ids: Vec<Uuid> = self.rows.iter().map(|r| r.id).collect();
+        ids.sort();
+        ids
+    }
+
+    /// The rows now belong to a warm pod's hold: stops the heartbeats and forgets the rows, releasing nothing (the conversion cleared the
+    /// lease; the pod's row releases the hold when it is deleted).
+    pub fn handed_over(&mut self) {
+        for r in self.rows.drain(..) {
+            r.beat.abort();
+        }
+    }
+
     /// The text of the failure of a call whose volume was removed.
     pub fn removed_text(class: &str) -> String {
         format!("the volume '{class}' was removed during the call")
@@ -369,7 +389,13 @@ pub async fn prepare(
     if decls.is_empty() {
         return Ok(None);
     }
-    let mut held = acquire(deps, ctx, decls, call_timeout).await?;
+    let deadline = Instant::now() + BUSY_WAIT_MAX.min(call_timeout);
+    let mut held = match acquire(deps, ctx, decls, deadline, false).await {
+        Ok(held) => held,
+        Err(PodVolumeStop::Refused(refusal)) => return Err(refusal),
+        // Only a call that asks for a pod's volumes is told who holds one.
+        Err(PodVolumeStop::HeldBy(_, class)) => return Err(busy_refusal(&class)),
+    };
     // One renewal on every held row right before the Job: a volume erased since it was taken is refused here, before anything is created.
     for r in &held.rows {
         match store::heartbeat(&deps.pool, r.id, held.me, held.lease).await {
@@ -387,6 +413,91 @@ pub async fn prepare(
         job_id,
     ));
     Ok(Some(held))
+}
+
+/// What stopped the acquisition of a pod's volumes.
+#[derive(Debug)]
+pub enum PodVolumeStop {
+    Refused(Refusal),
+    /// A warm pod (its row id) holds the volume of this class: the caller decides (reap it, share its pod, or refuse).
+    HeldBy(Uuid, String),
+}
+
+impl From<Refusal> for PodVolumeStop {
+    fn from(r: Refusal) -> Self {
+        PodVolumeStop::Refused(r)
+    }
+}
+
+/// The volumes a starting warm pod takes: each under this call's lease (the pod's start converts them into holds), and their mounts in
+/// declaration order. Deployment mounts are read-only with no volume id.
+pub struct PodVolumes {
+    pub held: Held,
+    pub mounts: Vec<VolumeMount>,
+}
+
+/// The acquisition of a task pod's volumes (`decls` are task and deployment classes only; any other scope fails closed, since a class
+/// can be re-scoped while it has no instances). A volume a warm pod already holds is `HeldBy`, never waited for here; a volume leased
+/// by a call is waited for until `deadline`.
+pub(super) async fn prepare_for_pod(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    decls: &[VolumeDecl],
+    deadline: Instant,
+) -> Result<PodVolumes, PodVolumeStop> {
+    let mut held = acquire(deps, ctx, decls, deadline, true).await?;
+    let mounts = std::mem::take(&mut held.mounts);
+    Ok(PodVolumes { held, mounts })
+}
+
+/// A pod mounts task and deployment volumes only.
+fn pod_scope_refusal(class: &VolumeClass) -> Result<(), Refusal> {
+    match class.scope.as_str() {
+        "task" | "deployment" => Ok(()),
+        _ => Err(Refusal::unavailable(
+            crate::task::background_text::TOOL_COULD_NOT_BE_RUN,
+        )),
+    }
+}
+
+/// The warm row that holds the volume, if any (a failed read counts as none: the caller polls again).
+async fn holder_of(deps: &TurnDeps, id: Uuid) -> Option<Uuid> {
+    match store::get_instance(&deps.pool, id).await {
+        Ok(row) => row.and_then(|r| r.holder_warm_id),
+        Err(e) => {
+            tracing::warn!(volume = %id, error = ?e, "reading a busy managed volume failed");
+            None
+        }
+    }
+}
+
+/// How far apart the two zero answers of [`volumes_clear`] are.
+pub(crate) const CLEAR_GAP: Duration = Duration::from_secs(1);
+
+/// Whether no pod mounts any of `ids`: `pods_with_volume` answers 0 for every id, twice, at least [`CLEAR_GAP`] apart (a pod that is
+/// terminating still counts, and a ReadWriteOnce volume must not be attached to a second node meanwhile). A failed or slow answer is
+/// "not clear"; the caller retries later. Shared by every path that releases a hold.
+pub(crate) async fn volumes_clear(jobs: &dyn JobRunner, ids: &[Uuid]) -> bool {
+    if ids.is_empty() {
+        return true;
+    }
+    for round in 0..2 {
+        if round > 0 {
+            tokio::time::sleep(CLEAR_GAP).await;
+        }
+        for id in ids {
+            match tokio::time::timeout(K8S_CALL, jobs.pods_with_volume(*id)).await {
+                Ok(Ok(0)) => {}
+                Ok(Ok(_)) => return false,
+                Ok(Err(e)) => {
+                    tracing::warn!(volume = %id, error = ?e, "counting the pods of a managed volume failed");
+                    return false;
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+    true
 }
 
 /// A store failure while acquiring: logged, and the model sees which volume (never the cause).
@@ -450,17 +561,18 @@ async fn acquire(
     deps: &TurnDeps,
     ctx: &TurnContext,
     decls: &[VolumeDecl],
-    call_timeout: Duration,
-) -> Result<Held, Refusal> {
+    deadline: Instant,
+    pod: bool,
+) -> Result<Held, PodVolumeStop> {
     if !available(deps) {
-        return Err(Refusal::unavailable(NOT_ENABLED));
+        return Err(Refusal::unavailable(NOT_ENABLED).into());
     }
     let names = store::declared_classes(decls);
     if names.len() != decls.len() {
         // The admin route refuses distinct-class violations; a hand-edited row fails closed.
-        return Err(Refusal::unavailable(
-            crate::task::background_text::TOOL_COULD_NOT_BE_RUN,
-        ));
+        return Err(
+            Refusal::unavailable(crate::task::background_text::TOOL_COULD_NOT_BE_RUN).into(),
+        );
     }
     let classes: HashMap<String, VolumeClass> = store::classes_named(&deps.pool, &names)
         .await
@@ -471,16 +583,16 @@ async fn acquire(
     let principal = ctx.principal.0;
     for d in decls {
         let Some(class) = classes.get(&d.class) else {
-            return Err(Refusal::unavailable(format!(
-                "the volume '{}' no longer exists",
-                d.class
-            )));
+            return Err(
+                Refusal::unavailable(format!("the volume '{}' no longer exists", d.class)).into(),
+            );
         };
+        if pod {
+            pod_scope_refusal(class)?;
+        }
         scope_refusal(deps, ctx, class).await?;
     }
 
-    // One deadline for every wait of this call.
-    let deadline = Instant::now() + BUSY_WAIT_MAX.min(call_timeout);
     let mut taken: HashMap<usize, VolumeRow> = HashMap::new();
     let mut held = Held::new(deps);
     'rounds: for round in 0..MAX_ROUNDS {
@@ -502,9 +614,12 @@ async fn acquire(
         order.sort_by_key(|(i, r)| (r.is_none(), r.as_ref().map(|r| r.id), *i));
         for (i, first) in order {
             let class = &classes[&decls[i].class];
-            match take(deps, ctx, &mut held, class, first, deadline).await? {
+            match take(deps, ctx, &mut held, class, first, deadline, pod).await? {
                 Taken::Row(row) => {
                     taken.insert(i, row);
+                }
+                Taken::HeldBy(warm_id) => {
+                    return Err(PodVolumeStop::HeldBy(warm_id, class.name.clone()));
                 }
                 Taken::BackOff => {
                     // Release what this call holds (no Job exists, so no barrier), pause, and start over with a fresh order.
@@ -524,7 +639,8 @@ async fn acquire(
                     return Err(Refusal::unavailable(format!(
                         "the volume '{}' has no claim",
                         d.class
-                    )));
+                    ))
+                    .into());
                 };
                 held.mounts.push(VolumeMount {
                     claim: claim.clone(),
@@ -545,13 +661,15 @@ async fn acquire(
         return Ok(held);
     }
     record_busy(&names[0]);
-    Err(busy_refusal(&names[0]))
+    Err(busy_refusal(&names[0]).into())
 }
 
 enum Taken {
     Row(VolumeRow),
     /// Waiting would break the ascending-id order while this call holds a higher id: release, back off and start over.
     BackOff,
+    /// A warm pod (this row id) holds the volume for its life; only a pod's own acquisition (`pod`) is told.
+    HeldBy(Uuid),
 }
 
 /// Takes the lease of the scope's volume for this call: an existing `ready` row is acquired, a busy one waited for, a missing one created
@@ -564,6 +682,7 @@ async fn take(
     class: &VolumeClass,
     first: Option<VolumeRow>,
     deadline: Instant,
+    pod: bool,
 ) -> Result<Taken, Refusal> {
     let principal = ctx.principal.0;
     let key = row_key(ctx, &class.scope);
@@ -612,12 +731,20 @@ async fn take(
                 continue;
             }
             Acquire::Busy => {
+                if pod {
+                    if let Some(warm) = holder_of(deps, existing.id).await {
+                        return Ok(Taken::HeldBy(warm));
+                    }
+                }
                 if held.highest_id().is_some_and(|h| existing.id < h) {
                     return Ok(Taken::BackOff);
                 }
                 loop {
                     match store::get_instance(&deps.pool, existing.id).await {
                         Ok(Some(r)) if r.state == "ready" => break,
+                        Ok(Some(r)) if pod && r.holder_warm_id.is_some() => {
+                            return Ok(Taken::HeldBy(r.holder_warm_id.unwrap_or_default()))
+                        }
                         Ok(Some(r)) if r.state == "erasing" => {
                             return Err(being_deleted(&class.name))
                         }

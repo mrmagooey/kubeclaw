@@ -50,6 +50,7 @@ pub mod volume;
 pub mod volume_metrics;
 pub(crate) mod warm;
 mod warm_task;
+mod warm_volumes;
 mod schedule;
 pub mod system_prompt;
 pub mod tools;
@@ -2507,10 +2508,6 @@ async fn dispatch_sandbox(
     };
     // W5-W11: a warm sandbox (only while warm sandboxes are switched on: `with_warm_switch`) runs in its conversation's pod.
     if entry.warm.is_some() {
-        // A warm sandbox mounts no volumes yet (the admin route refuses a conversation-scoped pair; a hand-edited row fails closed).
-        if !entry.volumes.is_empty() {
-            return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, crate::task::background_text::TOOL_COULD_NOT_BE_RUN);
-        }
         return warm::dispatch(deps, ctx, entry, &prepared, pre).await;
     }
     // D0 and the named services, only where the Job may carry credentials at all (`network: none` has none).
