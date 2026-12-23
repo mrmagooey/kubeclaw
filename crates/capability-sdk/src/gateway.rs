@@ -396,6 +396,9 @@ pub struct RunView {
     /// Where the result came from.
     #[serde(default)]
     pub result_source: Option<String>,
+    /// The approval a `waiting` run is parked on (the user decides it; the engine never can). `None` unless `status` is `waiting`.
+    #[serde(default)]
+    pub pending_approval_id: Option<String>,
     /// Fields this SDK version does not know.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -497,7 +500,9 @@ impl AgentRuns {
     }
 
     /// Reads a run. `wait`: `None` or zero returns at once; otherwise the gateway holds the request up to that long (clamped to
-    /// 25 s) until the run is terminal, so check [`RunView::terminal`] and ask again when it is not.
+    /// 25 s) and returns when the run is terminal or when it enters `waiting` (a run parked on an approval). Check
+    /// [`RunView::status`] and [`RunView::terminal`], and ask again when the run is neither. A run that is already `waiting`
+    /// when the request arrives is not an early return: the wait holds until it moves on or the time is up.
     pub async fn get(
         &self,
         delegation: &TaskDelegation,
