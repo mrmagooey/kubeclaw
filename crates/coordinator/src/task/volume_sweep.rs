@@ -32,6 +32,10 @@ pub struct VolumeSweepReport {
     pub returned: usize,
     /// Rows moved to `erasing` for idleness.
     pub idled: usize,
+    /// Rows of ended tasks moved to `erasing` (their PVCs are deleted by the erasing step).
+    pub task_ended: usize,
+    /// Holds of a missing warm row cleared by the backstop.
+    pub holds_cleared: usize,
     /// Rows dropped after their PVC was confirmed gone.
     pub rows_deleted: usize,
     /// PVC deletes that failed (the row stays `erasing`).
@@ -46,6 +50,8 @@ impl VolumeSweepReport {
     fn quiet(&self) -> bool {
         self.returned == 0
             && self.idled == 0
+            && self.task_ended == 0
+            && self.holds_cleared == 0
             && self.rows_deleted == 0
             && self.delete_failures == 0
             && self.orphans_deleted == 0
@@ -160,6 +166,38 @@ fn warn_held() {
     tracing::warn!("orphan PVC deletion is held after a restore; list candidates with 'kubeclaw-admin volume orphans list'");
 }
 
+/// Task-end step (database only, no Kubernetes): `ready` volumes of ended tasks, past their class's retention, go `erasing`. A volume
+/// created after an earlier pass (a start that raced the task end) is caught by the next one. Recorded by a log line per row; the
+/// metric is counted when the PVC is gone, and no `authz_audit` row is written (a sweep makes no authorization decision).
+async fn task_ended(pool: &sqlx::PgPool) -> usize {
+    let Some(rows) = note("task_ended", store::stop_task_ended(pool).await) else {
+        return 0;
+    };
+    for row in &rows {
+        tracing::info!(volume = %row.id, class = %row.class, reason = "task_ended", "the volume of an ended task is being erased");
+    }
+    rows.len()
+}
+
+/// The hold backstop: a hold whose warm row no longer exists is cleared once no pod mounts the volume (two checks at least a second
+/// apart). Needs Kubernetes. Returns how many holds were cleared.
+async fn clear_orphan_holds(pool: &sqlx::PgPool, jobs: &dyn crate::jobs::JobRunner) -> usize {
+    let Some(held) = note("holds", store::orphan_holds(pool).await) else {
+        return 0;
+    };
+    let mut cleared = 0;
+    for row in held {
+        if !volume::volumes_clear(jobs, &[row.id]).await {
+            continue;
+        }
+        if let Some(true) = note("clear_hold", store::clear_orphan_hold(pool, row.id).await) {
+            tracing::info!(volume = %row.id, class = %row.class, "a managed volume hold without a warm sandbox row was cleared");
+            cleared += 1;
+        }
+    }
+    cleared
+}
+
 /// One unguarded sweep (tests call it directly). Every step logs and continues, each bounded by its own timeout and row cap, and the
 /// per-row Kubernetes work of a step runs a few rows at a time.
 pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<VolumeSweepReport> {
@@ -176,6 +214,7 @@ pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<VolumeSweepRepor
     );
     let (returned, rows_deleted, delete_failures, orphans_deleted) =
         (&returned, &rows_deleted, &delete_failures, &orphans_deleted);
+    let mut holds_cleared = 0;
 
     // The gauge first: a slow or cut-off step must not leave it stale.
     let live = u64::try_from(store::count_live(pool).await?).unwrap_or(0);
@@ -219,8 +258,19 @@ pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<VolumeSweepRepor
         .await;
     }
 
+    // (a2) The hold backstop (needs Kubernetes: it counts pods).
+    if k8s_ok {
+        bounded("holds", async {
+            holds_cleared = clear_orphan_holds(pool, jobs).await
+        })
+        .await;
+    }
+
     // (b) Idle.
     let idled = note("idle", store::stop_idle(pool).await).map_or(0, |rows| rows.len());
+
+    // (b2) Ended tasks: database only, so it runs with `KUBECLAW_VOLUMES` off and without a runner.
+    let task_ended = task_ended(pool).await;
 
     // (c) Erasing rows: delete the PVC (the pvc-protection finalizer holds it while a pod still uses it), drop the row once it is gone.
     if k8s_ok {
@@ -333,6 +383,8 @@ pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<VolumeSweepRepor
     Ok(VolumeSweepReport {
         returned: returned.load(SeqCst),
         idled,
+        task_ended,
+        holds_cleared,
         rows_deleted: rows_deleted.load(SeqCst),
         delete_failures: delete_failures.load(SeqCst),
         orphans_deleted: orphans_deleted.load(SeqCst),

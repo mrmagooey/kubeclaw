@@ -63,6 +63,8 @@ fn install_documents_the_component_the_accepted_risk_and_the_switches() {
             "`kubeclaw_sandbox_warm_starts_total{sandbox}`",
             "`kubeclaw_sandbox_warm_stops_total{sandbox,reason}`",
             "`kubeclaw_sandbox_warm_active`",
+            "`task_ended`, `volume_erased`",
+            "stops the task's pods within one sweep (30 s)",
             "`kubeclaw-exec serve`",
             "See PROJECT-STATE risks 362-368.",
         ],

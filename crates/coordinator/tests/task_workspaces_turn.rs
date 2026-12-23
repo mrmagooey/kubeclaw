@@ -13,10 +13,12 @@ use async_trait::async_trait;
 use common::{done, grant_both, insert_channel, insert_user, result_text, rich_deps, turn_ctx};
 use kubeclaw_coordinator::capability::CallResult;
 use kubeclaw_coordinator::config::BackgroundConfig;
+use kubeclaw_coordinator::fake_sync::Gate;
 use kubeclaw_coordinator::jobs::{FakeJobRunner, JobRunner, ToolInvocation};
 use kubeclaw_coordinator::jobs::{VolumeMount, WarmExecError, WarmPhase, WarmPodSpec, WorkSource};
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
 use kubeclaw_coordinator::task::background::BackgroundJobs;
+use kubeclaw_coordinator::task::volume_sweep;
 use kubeclaw_coordinator::task::warm_sweep::sweep_once;
 use kubeclaw_coordinator::turn::control::{ManagedVolumes, SandboxWarm, TurnControl};
 use kubeclaw_coordinator::turn::sandbox::{self, SandboxOffer, SANDBOX_EXEC_TOOL};
@@ -2239,4 +2241,393 @@ async fn a_start_refused_while_volumes_are_held_leaves_them_ready_with_no_lease_
     assert_released(&w, v.id, "a refused start").await;
     assert!(warm_rows(&w, "tv-cap-b").await.is_empty());
     assert_eq!(w.jobs.warm_starts(), 1);
+}
+
+// ---------- the sweeps: task end, the hold backstop, the erase paths ----------
+
+async fn audit_rows(w: &W) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+async fn scope_rows(w: &W, task: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM warm_sandbox_scope WHERE task_id = $1")
+        .bind(task)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+/// The same world's database and runner behind deps with the given switches (the sweeps read them from `TurnControl`).
+fn deps_with(w: &W, warm: SandboxWarm, volumes_enabled: bool) -> Arc<TurnDeps> {
+    let cap = FakeCapability::new(vec![], HashMap::<String, CallResult>::new());
+    let mut d = rich_deps(w.pool.clone(), w.llm.clone(), Arc::new(cap), Arc::new(Sink));
+    d.jobs = w.jobs.clone();
+    d.turn_control = Arc::new(
+        TurnControl::default()
+            .with_sandbox_exec(true)
+            .with_sandbox_warm(warm)
+            .with_volumes(ManagedVolumes {
+                enabled: volumes_enabled,
+                caps: Caps {
+                    per_principal: 10,
+                    principal_mib: 1_000_000,
+                    total: 100,
+                },
+            }),
+    );
+    Arc::new(d)
+}
+
+#[tokio::test]
+async fn the_task_end_step_stops_reaps_and_releases() {
+    let w = world_with(script(&[("c1", "te-one")]), warm_settings()).await;
+    task_box(&w, "te-one", "te_one", "/work").await;
+    let task = running_task(&w).await;
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    let v = the_volume(&w, "te_one").await;
+    assert_eq!(scope_rows(&w, task).await, 1);
+    let audit = audit_rows(&w).await;
+    let (stops, deleted) = (
+        sandbox::warm_stops("te-one", "task_ended"),
+        volume::deleted("te_one", "task_ended"),
+    );
+
+    end_task(&w, task).await;
+    sweep_once(&w.deps).await.unwrap();
+    assert!(warm_rows(&w, "te-one").await.is_empty(), "the row is gone");
+    assert!(w.jobs.warm_pod_names().is_empty(), "the pod is gone");
+    assert_eq!(sandbox::warm_stops("te-one", "task_ended"), stops + 1);
+    assert_eq!(scope_rows(&w, task).await, 0, "the scope row is dropped");
+    let held = vol::get_instance(&w.pool, v.id).await.unwrap().unwrap();
+    assert_eq!((held.state.as_str(), held.holder_warm_id), ("ready", None));
+
+    let report = volume_sweep::sweep_once(&w.deps).await.unwrap();
+    assert_eq!(
+        (report.task_ended, report.rows_deleted),
+        (1, 1),
+        "{report:?}"
+    );
+    assert!(rows(&w, "te_one").await.is_empty());
+    assert!(w.jobs.pvc_names().is_empty(), "the PVC is deleted");
+    assert_eq!(volume::deleted("te_one", "task_ended"), deleted + 1);
+    assert_eq!(audit_rows(&w).await, audit, "no authz_audit row");
+}
+
+#[tokio::test]
+async fn task_end_steps_run_with_warm_and_volumes_off_and_without_a_runner() {
+    let w = world_with(script(&[("c1", "to-one")]), warm_settings()).await;
+    task_box(&w, "to-one", "to_one", "/work").await;
+    let task = running_task(&w).await;
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    let v = the_volume(&w, "to_one").await;
+    end_task(&w, task).await;
+
+    let off = deps_with(
+        &w,
+        SandboxWarm {
+            enabled: false,
+            ..warm_settings()
+        },
+        false,
+    );
+    w.jobs.set_warm_available(false);
+    w.jobs.set_volume_available(false);
+    sweep_once(&off).await.unwrap();
+    let r = warm_rows(&w, "to-one").await;
+    assert_eq!(r.len(), 1, "not reaped without a runner: {r:?}");
+    assert_eq!(
+        (r[0].1.as_str(), r[0].3.as_deref()),
+        ("stopping", Some("task_ended")),
+        "the database step ran"
+    );
+    assert_eq!(
+        scope_rows(&w, task).await,
+        1,
+        "a stopping row keeps its scope"
+    );
+    assert_eq!(w.jobs.warm_pod_names().len(), 1);
+    volume_sweep::sweep_once(&off).await.unwrap();
+    let held = vol::get_instance(&w.pool, v.id).await.unwrap().unwrap();
+    assert_eq!(
+        (held.state.as_str(), held.holder_warm_id.is_some()),
+        ("busy", true),
+        "the hold persists and nothing is erased early"
+    );
+    assert_eq!(w.jobs.pvc_names().len(), 1);
+
+    w.jobs.set_warm_available(true);
+    w.jobs.set_volume_available(true);
+    sweep_once(&off).await.unwrap();
+    assert!(warm_rows(&w, "to-one").await.is_empty());
+    assert_eq!(scope_rows(&w, task).await, 0);
+    assert_released(&w, v.id, "after the reap").await;
+    volume_sweep::sweep_once(&off).await.unwrap();
+    assert!(rows(&w, "to_one").await.is_empty());
+    assert!(w.jobs.pvc_names().is_empty());
+}
+
+#[tokio::test]
+async fn the_volume_task_end_step_is_database_only() {
+    let w = world().await;
+    put_task_class(&w, "dbonly").await;
+    let task = running_task(&w).await;
+    drop(
+        prepare(
+            &w,
+            &ctx_of(&w, Some(task)).await,
+            &[decl("dbonly", "/data")],
+        )
+        .await
+        .map_err(|e| e.text)
+        .unwrap()
+        .unwrap(),
+    );
+    let v = the_volume(&w, "dbonly").await;
+    wait_state(&w, v.id, "ready").await;
+    end_task(&w, task).await;
+    w.jobs.set_volume_available(false);
+    let report = volume_sweep::sweep_once(&w.deps).await.unwrap();
+    assert_eq!(report.task_ended, 1);
+    let v = vol::get_instance(&w.pool, v.id).await.unwrap().unwrap();
+    assert_eq!(v.stop_reason.as_deref(), Some("task_ended"));
+    assert_eq!(v.state, "erasing", "marked erasing, PVC not touched");
+    assert_eq!(w.jobs.pvc_names().len(), 1);
+    w.jobs.set_volume_available(true);
+    volume_sweep::sweep_once(&w.deps).await.unwrap();
+    assert!(rows(&w, "dbonly").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_ready_volume_of_an_ended_task_created_after_an_earlier_pass_is_caught_by_a_later_one() {
+    let w = world().await;
+    put_task_class(&w, "late").await;
+    let (ended, running) = (running_task(&w).await, running_task(&w).await);
+    end_task(&w, ended).await;
+    let first = volume_sweep::sweep_once(&w.deps).await.unwrap();
+    assert_eq!(first.task_ended, 0);
+    // A start that raced the task end created the volume after that pass (the start itself was refused).
+    drop(
+        prepare(
+            &w,
+            &ctx_of(&w, Some(running)).await,
+            &[decl("late", "/data")],
+        )
+        .await
+        .map_err(|e| e.text)
+        .unwrap()
+        .unwrap(),
+    );
+    let v = the_volume(&w, "late").await;
+    wait_state(&w, v.id, "ready").await;
+    sqlx::query("UPDATE managed_volume SET task_id = $2 WHERE id = $1")
+        .bind(v.id)
+        .bind(ended)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let second = volume_sweep::sweep_once(&w.deps).await.unwrap();
+    assert_eq!(
+        (second.task_ended, second.rows_deleted),
+        (1, 1),
+        "{second:?}"
+    );
+    assert!(rows(&w, "late").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_retained_volume_is_erased_only_after_retain_seconds() {
+    let w = world().await;
+    let mut class = task_class("retained");
+    class.retain_seconds = 3600;
+    vol::put_class(&w.pool, &class).await.unwrap();
+    let task = running_task(&w).await;
+    drop(
+        prepare(
+            &w,
+            &ctx_of(&w, Some(task)).await,
+            &[decl("retained", "/data")],
+        )
+        .await
+        .map_err(|e| e.text)
+        .unwrap()
+        .unwrap(),
+    );
+    let v = the_volume(&w, "retained").await;
+    wait_state(&w, v.id, "ready").await;
+    end_task(&w, task).await;
+    let report = volume_sweep::sweep_once(&w.deps).await.unwrap();
+    assert_eq!(report.task_ended, 0, "retained for an hour");
+    assert_eq!(rows(&w, "retained").await.len(), 1);
+    sqlx::query("UPDATE task SET ended_at = now() - interval '2 hours' WHERE id = $1")
+        .bind(task)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let report = volume_sweep::sweep_once(&w.deps).await.unwrap();
+    assert_eq!(
+        (report.task_ended, report.rows_deleted),
+        (1, 1),
+        "{report:?}"
+    );
+    assert!(rows(&w, "retained").await.is_empty());
+}
+
+#[tokio::test]
+async fn an_in_flight_call_at_task_end_discards_its_output() {
+    let w = world_with(script(&[("c1", "fl-one")]), warm_settings()).await;
+    task_box(&w, "fl-one", "fl_one", "/work").await;
+    let task = running_task(&w).await;
+    let gate = Arc::new(Gate::new());
+    w.jobs.set_warm_exec_gate(Some(gate.clone()));
+    let run = spawn_run(&w, ctx_of(&w, Some(task)).await);
+    tokio::time::timeout(HANG, async {
+        while w.jobs.warm_execs() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    end_task(&w, task).await;
+    sweep_once(&w.deps).await.unwrap();
+    assert!(w.jobs.warm_pod_names().is_empty(), "the pod was deleted");
+    gate.open();
+    finish(run).await;
+    assert_eq!(seen(&w, "c1"), "the sandbox connection failed");
+}
+
+#[tokio::test]
+async fn the_hold_backstop_clears_a_hold_whose_warm_row_is_missing() {
+    let w = world_with(script(&[("c1", "hb-one")]), warm_settings()).await;
+    task_box(&w, "hb-one", "hb_one", "/work").await;
+    let task = running_task(&w).await;
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    let v = the_volume(&w, "hb_one").await;
+    let id = warm_id_of(&w, "hb-one").await;
+    let pod = warm_rows(&w, "hb-one").await[0].4.clone();
+    sqlx::query("DELETE FROM warm_sandbox WHERE id = $1")
+        .bind(id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+
+    // The row is gone but the pod is not: the hold stays while the pod mounts the volume.
+    let report = volume_sweep::sweep_once(&w.deps).await.unwrap();
+    assert_eq!(report.holds_cleared, 0, "a pod still mounts the volume");
+    let held = vol::get_instance(&w.pool, v.id).await.unwrap().unwrap();
+    assert_eq!(held.holder_warm_id, Some(id));
+
+    w.jobs.warm_delete(&pod).await.unwrap();
+    let started = std::time::Instant::now();
+    let report = volume_sweep::sweep_once(&w.deps).await.unwrap();
+    assert_eq!(report.holds_cleared, 1, "{report:?}");
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "two zero answers"
+    );
+    assert_released(&w, v.id, "the backstop").await;
+}
+
+/// A background run in conversation `reference` scoped to `task`.
+async fn bg_in(w: &W, task: Uuid, reference: &str) -> TurnContext {
+    let mut ctx = ctx_of(w, Some(task)).await;
+    let other = turn_ctx(&w.pool, w.alice, CHAN, reference).await;
+    ctx.conversation = other.conversation;
+    ctx.conversation_ref = other.conversation_ref;
+    ctx
+}
+
+/// The only warm row of `sandbox` is `stopping` for `reason` and its volume is `erasing`; the next warm sweep removes the pod and
+/// releases the hold (the volume stays `erasing`).
+async fn assert_holder_stopped(w: &W, sandbox: &str, v: &VolumeRow, reason: &str) {
+    let r = warm_rows(w, sandbox).await;
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(
+        (r[0].1.as_str(), r[0].3.as_deref()),
+        ("stopping", Some(reason))
+    );
+    let now = vol::get_instance(&w.pool, v.id).await.unwrap().unwrap();
+    assert_eq!(now.state, "erasing");
+    sweep_once(&w.deps).await.unwrap();
+    assert!(warm_rows(w, sandbox).await.is_empty());
+    let now = vol::get_instance(&w.pool, v.id).await.unwrap().unwrap();
+    assert_eq!((now.state.as_str(), now.holder_warm_id), ("erasing", None));
+}
+
+#[tokio::test]
+async fn erase_paths_stop_the_holder_pod() {
+    let w = world_with(
+        script(&[
+            ("c1", "ep-class"),
+            ("c2", "ep-class"),
+            ("c3", "ep-one"),
+            ("c4", "ep-one"),
+            ("c5", "ep-conv"),
+            ("c6", "ep-prin"),
+        ]),
+        warm_settings(),
+    )
+    .await;
+    for (b, c) in [
+        ("ep-class", "ep_class"),
+        ("ep-one", "ep_one"),
+        ("ep-conv", "ep_conv"),
+        ("ep-prin", "ep_prin"),
+    ] {
+        task_box(&w, b, c, "/work").await;
+    }
+    let task = running_task(&w).await;
+    let task2 = running_task_of(&w, w.alice, "c2").await;
+
+    // A class erase.
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    let v = the_volume(&w, "ep_class").await;
+    assert_eq!(
+        vol::mark_class_erasing(&w.pool, "ep_class", "operator")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_holder_stopped(&w, "ep-class", &v, "volume_erased").await;
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    let r = warm_rows(&w, "ep-class").await;
+    assert_eq!(
+        (r.len(), r[0].2),
+        (1, 2),
+        "a new pod, generation + 1: {r:?}"
+    );
+    let all = rows(&w, "ep_class").await;
+    assert_eq!(all.len(), 2, "a NEW volume: {all:?}");
+    assert_eq!(all.iter().filter(|x| x.state == "erasing").count(), 1);
+
+    // A single-volume erase.
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    let v = the_volume(&w, "ep_one").await;
+    assert!(vol::mark_erasing(&w.pool, v.id, "operator").await.unwrap());
+    assert_holder_stopped(&w, "ep-one", &v, "volume_erased").await;
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    assert_eq!(warm_rows(&w, "ep-one").await[0].2, 2);
+    assert_eq!(rows(&w, "ep_one").await.len(), 2, "a NEW volume");
+
+    // A conversation erase (the store half of the erase transaction).
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    let v = the_volume(&w, "ep_conv").await;
+    let mut tx = w.pool.begin().await.unwrap();
+    let conv = v.conversation_id.expect("a conversation");
+    store::erase_conversation(&mut tx, conv).await.unwrap();
+    vol::erase_conversation(&mut tx, conv).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_holder_stopped(&w, "ep-conv", &v, "erased").await;
+
+    // A principal erase, on a second conversation so the rows above are not what it finds.
+    run_in(&w, bg_in(&w, task2, "c2").await).await;
+    let v = the_volume(&w, "ep_prin").await;
+    let mut tx = w.pool.begin().await.unwrap();
+    store::erase_principal(&mut tx, w.alice.0).await.unwrap();
+    vol::erase_principal(&mut tx, w.alice.0).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_holder_stopped(&w, "ep-prin", &v, "erased").await;
 }

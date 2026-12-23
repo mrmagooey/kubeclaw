@@ -853,7 +853,7 @@ static WARM_WAITS: Mutex<BTreeMap<&'static str, (u64, f64)>> = Mutex::new(BTreeM
 static WARM_ACTIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The `reason` label values of `kubeclaw_sandbox_warm_stops_total` (W12); anything else counts as `other`.
-const STOP_REASONS: [&str; 10] = ["idle", "expired", "changed", "failed", "erased", "lease", "network", "principal", "orphan", "disabled"];
+const STOP_REASONS: [&str; 12] = ["idle", "expired", "changed", "failed", "erased", "lease", "network", "principal", "orphan", "disabled", "task_ended", "volume_erased"];
 
 /// `kubeclaw_sandbox_warm_starts_total{sandbox}`: a warm pod was created for a sandbox.
 pub fn record_warm_start(sandbox: &str) {
@@ -1335,6 +1335,15 @@ mod tests {
         let text = render();
         assert!(text.contains("kubeclaw_sandbox_warm_stops_total{sandbox=\"unit_w\",reason=\"idle\"} 1"), "{text}");
         assert!(text.contains("# TYPE kubeclaw_sandbox_warm_active gauge\nkubeclaw_sandbox_warm_active "), "{text}");
+    }
+
+    #[test]
+    fn warm_stops_count_the_task_and_volume_reasons() {
+        record_warm_stop("unit_reasons", "task_ended");
+        record_warm_stop("unit_reasons", "volume_erased");
+        assert_eq!(warm_stops("unit_reasons", "task_ended"), 1);
+        assert_eq!(warm_stops("unit_reasons", "volume_erased"), 1);
+        assert_eq!(warm_stops("unit_reasons", "other"), 0);
     }
 
     #[test]

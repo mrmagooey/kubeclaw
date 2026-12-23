@@ -12,7 +12,7 @@ static ACTIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 static ORPHAN_SWEEP_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The `reason` label values of `kubeclaw_volume_deleted_total`; anything else (`unprovisioned`, `create_failed`) counts as `other`.
-const DELETE_REASONS: [&str; 4] = ["idle", "erased", "operator", "orphan"];
+const DELETE_REASONS: [&str; 5] = ["idle", "erased", "operator", "orphan", "task_ended"];
 
 fn bump<K: Ord>(m: &Mutex<BTreeMap<K, u64>>, k: K) {
     *m.lock()
@@ -113,7 +113,7 @@ pub fn render() -> String {
             esc(class)
         ));
     }
-    family(&mut out, "kubeclaw_volume_deleted_total", "Managed volumes removed after their PVC was gone, by class and reason (idle, erased, operator, orphan, other).", "counter");
+    family(&mut out, "kubeclaw_volume_deleted_total", "Managed volumes removed after their PVC was gone, by class and reason (idle, erased, operator, orphan, task_ended, other).", "counter");
     for ((class, reason), n) in DELETED.lock().unwrap_or_else(|p| p.into_inner()).iter() {
         out.push_str(&format!(
             "kubeclaw_volume_deleted_total{{class=\"{}\",reason=\"{reason}\"}} {n}\n",
@@ -166,4 +166,20 @@ pub fn render() -> String {
         u64::from(orphan_sweep_held())
     ));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_deletes_count_the_task_ended_reason() {
+        record_deleted("unit_reasons", "task_ended");
+        record_deleted("unit_reasons", "not-a-reason");
+        assert_eq!(deleted("unit_reasons", "task_ended"), 1);
+        assert_eq!(deleted("unit_reasons", "other"), 1);
+        assert!(render().contains(
+            "kubeclaw_volume_deleted_total{class=\"unit_reasons\",reason=\"task_ended\"} 1"
+        ));
+    }
 }

@@ -75,6 +75,10 @@ fn install_documents_the_component_the_accepted_risk_and_the_switches() {
             "`kubeclaw_volume_delete_failures_total{class}`",
             "`kubeclaw_volume_active`",
             "`volumes_pending`",
+            "`idle`, `erased`, `operator`, `orphan`, `task_ended`",
+            "**Task scope.**",
+            "`retain_seconds`",
+            "within about two minutes of the task's end",
             "See PROJECT-STATE risks 369-374.",
         ],
     );

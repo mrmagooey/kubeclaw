@@ -93,6 +93,22 @@ async fn reap_stopping(deps: &Arc<TurnDeps>, report: &mut WarmSweepReport) -> an
     Ok(())
 }
 
+/// The database-only steps of a task's end: its rows go `stopping` (`task_ended`) and its scope rows are dropped. They need no runner and
+/// no switch, so they run before the early return; the pods are deleted (and the holds released) by the reap, which needs the runner.
+async fn task_end_steps(pool: &sqlx::PgPool, report: &mut WarmSweepReport) {
+    note(report, "task_ended", store::stop_task_ended(pool).await);
+    drop_task_scopes(pool).await;
+}
+
+async fn drop_task_scopes(pool: &sqlx::PgPool) {
+    match store::drop_task_scopes(pool).await {
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(error = ?e, "dropping the scope rows of ended tasks failed; the rest continues")
+        }
+    }
+}
+
 /// One unguarded sweep (tests call it directly). Only the reads that decide what to do are fatal; every other step logs and continues.
 pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<WarmSweepReport> {
     let pool = &deps.pool;
@@ -102,6 +118,7 @@ pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<WarmSweepReport>
 
     // Rows that stop for a reason of their own.
     note(&mut report, "lapse", store::lapse_leases(pool).await);
+    task_end_steps(pool, &mut report).await;
     if !deps.turn_control.sandbox_warm() {
         note(
             &mut report,
@@ -135,6 +152,8 @@ pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<WarmSweepReport>
     if let Err(e) = reap_stopping(deps, &mut report).await {
         tracing::warn!(error = ?e, "reaping the stopping warm sandboxes failed; the rest continues");
     }
+    // The rows of an ended task are gone now, and with them what kept their scope rows.
+    drop_task_scopes(pool).await;
 
     // Pods are listed BEFORE the rows are read: a pod whose row is missing from the later read really has none (the row is inserted first).
     let pods: Option<Vec<WarmPod>> = match tokio::time::timeout(k8s, deps.jobs.warm_pods()).await {
