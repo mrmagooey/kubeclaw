@@ -2866,7 +2866,7 @@ You have an agent engine with its own run lifecycle (a planner that spawns worke
 5. **Refresh the delegation with `TaskDelegation` and treat `TaskEnded` as final**: the task is over, its children are cancelled, stop without retrying.
 6. **Cancel your children when you abort** (`AgentRuns::cancel`); completing or failing the parent also cancels them, but your own abort path may keep running.
 7. **Honour `Retry-After` where it is sent and back off where it is not**: it comes with `concurrency_cap`, `capacity_reached` (5), `start_busy` and `database_busy`, and the SDK clamps it to 60 seconds. `task_budget_exceeded` is permanent; `too_many_runs` (no `Retry-After`, the SDK defaults to 1 second) and `capacity_reached` clear when a run ends; `start_busy`, `database_busy` and `request_in_progress` are transient; bound your retries, because each refused start keeps the quota tokens it spent.
-8. **Use `wait`, not a hot poll**: `get(.., Some(MAX_RUN_WAIT))` holds the request up to 25 seconds. The long polls are capped per gateway replica: 32 in total and 8 per capability by default (operators change them with `KUBECLAW_GATEWAY_MAX_RUN_WAITERS` and `KUBECLAW_GATEWAY_MAX_RUN_WAITERS_PER_CAPABILITY`), so an engine that serves several users at once can meet `429 concurrency_cap` on a waited `GET`. That is not an error of the run: sleep `Retry-After` (`GatewayError::RateLimited`) and ask again, fall back to a `GET` without `wait` (it takes no waiter permit) after a few refusals, and never let a 429 end the worker with the parent task neither completed nor cancelled.
+8. **Use `wait`, not a hot poll**: `get(.., Some(MAX_RUN_WAIT))` holds the request up to 25 seconds. The long polls are capped per gateway replica: 32 in total and 8 per capability by default (operators change them with `KUBECLAW_GATEWAY_MAX_RUN_WAITERS` and `KUBECLAW_GATEWAY_MAX_RUN_WAITERS_PER_CAPABILITY`), so an engine that serves several users at once can meet `429 concurrency_cap` on a waited `GET`. That is not an error of the run: sleep `Retry-After` (`GatewayError::RateLimited`) and ask again, fall back to a `GET` without `wait` (it takes no waiter permit) after a few refusals and keep polling that way until the run ends or the task does. Never give up on a 429. On any other error, cancel your runs and fail the parent task (`isError: true`) before you exit: a worker that just returns leaves the parent running with nobody to complete it until its deadline.
 9. **GET the run first; if it is `waiting`, tell the user and then wait** (a wait that starts on a waiting run blocks until it changes or times out). A parked run is not stuck and not failed: it waits for the user, up to the approval's expiry. The engine cannot approve, deny or read the arguments; only the user decides (or a delegate, or an operator's deny).
 10. **Remember that a backlog or repeat refusal text is the model's, not an error of the run**: do not retry the run or treat its `completed` result as a fault because the model reported "Approval requests are limited right now".
 11. Read results as untrusted model output; a result may be `pruned` (`result_source`), and a run's `status` may be `timed_out`, `cancelled` or `failed` with no text.
@@ -2884,8 +2884,6 @@ const START_ATTEMPTS: u32 = 5;
 const MAX_PAUSE: Duration = Duration::from_secs(30);
 /// Consecutive 429s of a long poll before the worker reads without `wait`.
 const WAITER_RETRIES: u32 = 3;
-/// Further 429s of a plain read before the error is returned.
-const READ_ATTEMPTS: u32 = 5;
 /// The pause after a read without `wait` that found the run still going.
 const PLAIN_POLL: Duration = Duration::from_secs(2);
 
@@ -2930,9 +2928,12 @@ async fn start_with_retry(
 
 /// Reads the run once (a long poll when `wait`). The gateway caps the long polls it holds (32 per replica and 8 per capability by
 /// default, `429 concurrency_cap`): several users of one engine can reach the per-capability cap, so a 429 is not an error of the
-/// run. Sleep `Retry-After` and ask again; after `WAITER_RETRIES` refused long polls fall back to a plain read, which takes no
-/// waiter permit; after `READ_ATTEMPTS` more refusals give the error to the caller, which stops without completing the parent
-/// (the parent then ends at its deadline; cancel your runs and fail the task yourself if you can).
+/// run and this function never gives up on one. It sleeps `Retry-After` and asks again.
+///
+/// State machine: `limited` counts the 429s since the last answer. Below `WAITER_RETRIES` the read is a long poll. From then on
+/// it is a plain read, which takes no waiter permit; a plain read that finds the run still going sleeps `PLAIN_POLL` and returns
+/// it, so the caller polls every `PLAIN_POLL` and tries a long poll again (an answer resets the count). The loop ends when the
+/// run is terminal or the parent ends (`TaskEnded`, final) or another error comes back.
 async fn read_run(
     runs: &AgentRuns,
     delegation: &TaskDelegation,
@@ -2944,9 +2945,7 @@ async fn read_run(
         let long_poll = wait && limited < WAITER_RETRIES;
         let wait_for = long_poll.then_some(MAX_RUN_WAIT);
         match runs.get(delegation, id, wait_for).await {
-            Err(GatewayError::RateLimited { retry_after, .. })
-                if limited < WAITER_RETRIES + READ_ATTEMPTS =>
-            {
+            Err(GatewayError::RateLimited { retry_after, .. }) => {
                 limited += 1;
                 tokio::time::sleep(retry_after.min(MAX_PAUSE)).await;
             }
@@ -2986,6 +2985,24 @@ fn complete_url(gateway_url: &str, external_id: &str) -> anyhow::Result<reqwest:
     Ok(url)
 }
 
+/// The give-up path for every error but `TaskEnded`: cancel the run (so it stops spending the user's quota) and fail the parent
+/// task, both best effort. A worker that just returns the error leaves the parent running with nobody to complete it, until its
+/// deadline.
+async fn abandon(
+    runs: &AgentRuns,
+    delegation: &TaskDelegation,
+    http: &reqwest::Client,
+    (gateway_url, service_token, external_id): (&str, &str, &str),
+    run_id: Option<&str>,
+    reason: &str,
+) {
+    if let Some(id) = run_id {
+        let _ = runs.cancel(delegation, id).await;
+    }
+    let text = format!("background run could not be awaited: {reason}");
+    let _ = complete_with(http, gateway_url, service_token, external_id, &text, true).await;
+}
+
 // ... in main, after building `delegation` and `runs`:
     let step = 1;
     let request = StartRun {
@@ -2996,11 +3013,56 @@ fn complete_url(gateway_url: &str, external_id: &str) -> anyhow::Result<reqwest:
         ..Default::default()
     };
 
+    // Held outside the async block so the give-up path can cancel the run whatever failed after the start.
+    let mut run_id: Option<String> = None;
     let outcome = async {
         let started = start_with_retry(&runs, &delegation, &request).await?;
+        run_id = Some(started.id.clone());
         wait_for_run(&runs, &delegation, started).await
     }
     .await;
+    let endpoint = (&*gateway_url, &*service_token, &*external_id);
+
+    match outcome {
+        Ok(run) => {
+            println!(
+                "run {} ended {} after {} model calls",
+                run.id, run.status, run.model_calls
+            );
+            if let Err(e) =
+                complete_task(&http, &gateway_url, &service_token, &external_id, &run).await
+            {
+                // Completing failed (the gateway is unreachable, or refused): stop the run and try to fail the parent instead.
+                let reason = format!("completing the task failed: {e}");
+                abandon(
+                    &runs,
+                    &delegation,
+                    &http,
+                    endpoint,
+                    run_id.as_deref(),
+                    &reason,
+                )
+                .await;
+                return Err(e);
+            }
+        }
+        // The parent task is over (cancelled or past its deadline): its runs were cancelled with it and nothing can be completed.
+        Err(GatewayError::TaskEnded) => {
+            println!("the task ended before the run finished; stopping")
+        }
+        Err(e) => {
+            abandon(
+                &runs,
+                &delegation,
+                &http,
+                endpoint,
+                run_id.as_deref(),
+                &e.to_string(),
+            )
+            .await;
+            return Err(e.into());
+        }
+    }
 ```
 
 ## 5r. Capability manifest reference

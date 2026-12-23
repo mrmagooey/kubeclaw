@@ -282,9 +282,13 @@ impl TaskDelegation {
         Ok(token)
     }
 
-    /// Drops the cached delegation: the gateway refused it with a 401, so the next [`token`](Self::token) mints a new one.
-    fn invalidate(&self) {
-        *lock(&self.cached) = None;
+    /// Drops the cached delegation when it is `token`, the one the gateway refused with a 401, so the next [`token`](Self::token)
+    /// mints a new one. A delegation another call refreshed in the meantime is kept.
+    fn invalidate(&self, token: &str) {
+        let mut cached = lock(&self.cached);
+        if cached.as_ref().is_some_and(|c| c.token == token) {
+            *cached = None;
+        }
     }
 
     /// The task's deadline from the last delegation response (RFC 3339), if one was minted.
@@ -474,11 +478,11 @@ impl AgentRuns {
     async fn send<T: DeserializeOwned>(
         &self,
         delegation: &TaskDelegation,
-        req: reqwest::RequestBuilder,
+        (req, token): (reqwest::RequestBuilder, String),
     ) -> Result<(u16, T), GatewayError> {
         let result = send_json(req).await;
         if matches!(result, Err(GatewayError::Refused { status: 401, .. })) {
-            delegation.invalidate();
+            delegation.invalidate(&token);
         }
         result
     }
@@ -487,9 +491,9 @@ impl AgentRuns {
         &self,
         delegation: &TaskDelegation,
         req: reqwest::RequestBuilder,
-    ) -> Result<reqwest::RequestBuilder, GatewayError> {
+    ) -> Result<(reqwest::RequestBuilder, String), GatewayError> {
         let token = delegation.token().await?;
-        Ok(req.header(DELEGATION_HEADER, secret_header(&token)?))
+        Ok((req.header(DELEGATION_HEADER, secret_header(&token)?), token))
     }
 
     /// Starts a background run (`POST /v1/agent-runs` with `background: true`). 202 is a new run; 200 is the replay of an earlier
@@ -578,5 +582,29 @@ impl AgentRuns {
             run,
             already_ended: status == 200,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalidate_keeps_a_delegation_refreshed_since_the_refused_one() {
+        let d = TaskDelegation::new(reqwest::Client::new(), "http://x", "svc", "job-1");
+        let cached = |token: &str| Cached {
+            token: token.into(),
+            minted_at: Instant::now(),
+            ttl: Duration::from_secs(900),
+        };
+        *lock(&d.cached) = Some(cached("new"));
+        d.invalidate("old");
+        assert_eq!(
+            d.fresh_token().as_deref(),
+            Some("new"),
+            "a newer token stays"
+        );
+        d.invalidate("new");
+        assert!(d.fresh_token().is_none(), "the refused token is dropped");
     }
 }
