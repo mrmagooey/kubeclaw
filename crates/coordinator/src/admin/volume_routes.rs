@@ -665,6 +665,20 @@ pub async fn list_instances_route(
     Ok(Json(Page::from_probe(items, page.limit, |v| ts_id_key(v.created_at, v.id))))
 }
 
+/// A store erase that lost the race with a starting pod on every attempt is the retryable busy answer (`503` with `Retry-After`; the
+/// repeat finds the holder and stops it); anything else is internal.
+fn erase_error(e: anyhow::Error) -> AdminError {
+    if e.downcast_ref::<volume::HolderRace>().is_none() {
+        return AdminError::internal();
+    }
+    AdminError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "start_busy",
+        "a sandbox was starting on the volume; try again",
+    )
+    .with_retry_after(2)
+}
+
 /// `DELETE /admin/volumes/:name/instances`: every live instance -> `erasing` (`operator`). The PVCs are deleted by the sweep.
 pub async fn delete_instances_route(
     State(state): State<Arc<AdminState>>,
@@ -675,7 +689,7 @@ pub async fn delete_instances_route(
     require_class(&state, &name).await?;
     let rows = volume::mark_class_erasing(&state.pool, &name, "operator")
         .await
-        .map_err(|_| AdminError::internal())?;
+        .map_err(erase_error)?;
     tracing::info!(admin = %principal.0, kind = "volume", name = %name, action = "delete_instances", marked = rows.len(), "admin volume instances erase");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -696,7 +710,7 @@ pub async fn delete_instance_route(
     };
     volume::mark_erasing(&state.pool, row.id, "operator")
         .await
-        .map_err(|_| AdminError::internal())?;
+        .map_err(erase_error)?;
     tracing::info!(admin = %principal.0, kind = "volume", name = %name, instance = %id, action = "delete_instance", "admin volume instance erase");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -737,14 +751,24 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
             .no_content(204)
             .errors(&["volume_in_use", "volume_has_instances"]),
         doc("GET", "/admin/volumes/:name/instances", "List the instances of a class.", "volumes").paged().ok(200, page(r("VolumeInstance"))),
-        doc("DELETE", "/admin/volumes/:name/instances", "Mark every live instance of the class erasing (204; the coordinator deletes the PVCs).", "volumes").no_content(204),
-        doc("DELETE", "/admin/volumes/:name/instances/:id", "Mark one instance erasing.", "volumes").no_content(204),
+        doc("DELETE", "/admin/volumes/:name/instances", "Mark every live instance of the class erasing (204; the coordinator deletes the PVCs).", "volumes").no_content(204).errors(&["start_busy"]),
+        doc("DELETE", "/admin/volumes/:name/instances/:id", "Mark one instance erasing.", "volumes").no_content(204).errors(&["start_busy"]),
     ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_holder_race_is_a_retryable_503_and_other_errors_stay_internal() {
+        let busy = erase_error(volume::HolderRace.into());
+        assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.code, "start_busy");
+        assert_eq!(busy.retry_after_secs, Some(2));
+        let other = erase_error(anyhow::anyhow!("boom"));
+        assert_eq!(other.status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
     fn d(class: &str, path: &str) -> VolumeDecl {
         VolumeDecl {

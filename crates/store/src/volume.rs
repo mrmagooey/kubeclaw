@@ -873,13 +873,25 @@ pub async fn abandon(pool: &PgPool, id: Uuid, owner: Uuid) -> anyhow::Result<boo
 /// Any non-erasing state -> `erasing` with `reason`; owner and lease are cleared, so a later conditional heartbeat or release returns
 /// false. The pod that holds the volume, if any, is stopped first (`volume_erased`). False = already erasing or gone.
 pub async fn mark_erasing(pool: &PgPool, id: Uuid, reason: &str) -> anyhow::Result<bool> {
+    mark_erasing_attempts(pool, id, reason, HOLDER_RETRIES).await
+}
+
+/// [`mark_erasing`] with an explicit attempt budget; tests use 1 to see [`HolderRace`] after a single lost race.
+#[doc(hidden)]
+pub async fn mark_erasing_attempts(
+    pool: &PgPool,
+    id: Uuid,
+    reason: &str,
+    attempts: usize,
+) -> anyhow::Result<bool> {
     let target = EraseTarget {
         filter: "id = $1 AND state <> 'erasing'",
         set: "state = 'erasing', stop_reason = $2, owner_instance = NULL, lease_until = NULL",
         binds: &[Bind::Id(id), Bind::Text(reason)],
         warm_reason: "volume_erased",
     };
-    Ok(erase_on_pool(pool, &target).await?.len() == 1)
+    let mut conn = pool.acquire().await?;
+    Ok(erase_rows_n(&mut conn, &target, attempts).await?.len() == 1)
 }
 
 /// Every non-erasing instance of a class -> `erasing` (`reason`, the operator's "delete all"), stopping their holders first. Returns the
@@ -1076,12 +1088,22 @@ async fn erase_on_pool(pool: &PgPool, target: &EraseTarget<'_>) -> anyhow::Resul
 /// Moves the target volume rows to `erasing` after stopping the pods that hold them. Lock order (a warm row before any volume row, no
 /// statement touching both tables): a plain read of the holders, the warm rows `stopping` (locked ascending), then the volume rows
 /// locked ascending and updated. A holder the update returns that the read did not see rolls the attempt back (a savepoint inside a
-/// caller's transaction) and starts over, at most [`HOLDER_RETRIES`] times.
+/// caller's transaction) and starts over, at most [`HOLDER_RETRIES`] times. The retries are immediate, with no backoff, on purpose: a
+/// lost race means a pod just took a hold, the next read sees it, and sleeping would only lengthen the window inside a caller's
+/// transaction.
 async fn erase_rows(
     conn: &mut PgConnection,
     target: &EraseTarget<'_>,
 ) -> anyhow::Result<Vec<VolumeRow>> {
-    for _ in 0..HOLDER_RETRIES {
+    erase_rows_n(conn, target, HOLDER_RETRIES).await
+}
+
+async fn erase_rows_n(
+    conn: &mut PgConnection,
+    target: &EraseTarget<'_>,
+    attempts: usize,
+) -> anyhow::Result<Vec<VolumeRow>> {
+    for _ in 0..attempts {
         if let Some(rows) = erase_attempt(conn, target).await? {
             return Ok(rows);
         }

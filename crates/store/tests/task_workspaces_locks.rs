@@ -190,21 +190,23 @@ async fn mark_class_erasing_against_the_reap_neither_deadlocks_nor_leaks_a_hold(
 async fn a_conversion_in_the_erase_window_never_leaves_an_erasing_volume_with_a_live_holder() {
     let w = world().await;
     let t = running_task(&w).await;
+    let mut start_won = 0;
     bounded(async {
         for _ in 0..ROUNDS {
             let v = leased_volume(&w, t, w.me).await;
             let ids = [v.id];
-            let (erased, started) = tokio::join!(
-                vol::mark_class_erasing(&w.pool, "scratch", "operator"),
-                start_holding(&w, t, &ids, w.me)
+            let (started, erased) = tokio::join!(
+                start_holding(&w, t, &ids, w.me),
+                vol::mark_class_erasing(&w.pool, "scratch", "operator")
             );
             erased.expect("mark_class_erasing failed (deadlock?)");
             // The start either won the volume (and was then stopped) or found it erasing/busy.
-            if let Err(e) = started {
-                assert!(
+            match started {
+                Ok(_) => start_won += 1,
+                Err(e) => assert!(
                     matches!(e, warm::StartError::VolumeBusy(_) | warm::StartError::Busy),
                     "unexpected start error: {e}"
-                );
+                ),
             }
             assert_eq!(erasing_with_live_holder(&w).await, 0);
             // Reap whatever stopped, then clear the erased rows for the next round.
@@ -219,6 +221,185 @@ async fn a_conversion_in_the_erase_window_never_leaves_an_erasing_volume_with_a_
                 .await
                 .unwrap();
         }
+    })
+    .await;
+    // The start is polled first, so it must win some rounds (and then be stopped by the erase); a run where it never wins would
+    // not have exercised the conversion-in-the-window case at all. The deterministic versions follow.
+    assert!(start_won >= 1, "the start never won a round");
+}
+
+// ---------- deterministic interleave: a hold appears between the holder read and the volume update ----------
+
+/// Waits until some statement of this database is blocked on a lock.
+async fn wait_for_lock_wait(w: &World) {
+    for _ in 0..200 {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        if n > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("no statement ever blocked on a lock");
+}
+
+/// On transaction `tx` (connection B): a `ready` warm row of the task, then the volume held by it. Owner and lease stay NULL (the CHECK
+/// shape of a hold).
+async fn hold_on(tx: &mut sqlx::PgConnection, w: &World, task: Uuid, volume: Uuid) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO warm_sandbox_scope (sandbox, principal, conversation_id, task_id, generation) VALUES ('box', $1, $2, $3, 1) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(w.user)
+    .bind(w.conv)
+    .bind(task)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO warm_sandbox (id, sandbox, principal, conversation_id, pod_name, fingerprint, state, expires_at, generation, task_id) \
+         VALUES ($1, 'box', $2, $3, $4, 'fp1', 'ready', now() + interval '1 hour', 1, $5)",
+    )
+    .bind(id)
+    .bind(w.user)
+    .bind(w.conv)
+    .bind(format!("warm-{id}"))
+    .bind(task)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE managed_volume SET holder_warm_id = $2, owner_instance = NULL, lease_until = NULL WHERE id = $1",
+    )
+    .bind(volume)
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    id
+}
+
+/// A provisioned, un-held, `busy` task volume (the per-call lease of a pod that is about to start).
+async fn busy_volume(w: &World, task: Uuid) -> vol::VolumeRow {
+    leased_volume(w, task, w.me).await
+}
+
+async fn warm_state(w: &World, id: Uuid) -> (String, Option<String>) {
+    sqlx::query_as("SELECT state, stop_reason FROM warm_sandbox WHERE id = $1")
+        .bind(id)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_hold_taken_between_the_read_and_the_update_is_stopped_on_the_retry() {
+    let w = world().await;
+    let t = running_task(&w).await;
+    let v = busy_volume(&w, t).await;
+    bounded(async {
+        let mut b = w.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM managed_volume WHERE id = $1 FOR UPDATE")
+            .bind(v.id)
+            .fetch_all(&mut *b)
+            .await
+            .unwrap();
+        let pool = w.pool.clone();
+        let erase = tokio::spawn(async move { vol::mark_erasing(&pool, v.id, "operator").await });
+        wait_for_lock_wait(&w).await;
+        let holder = hold_on(&mut b, &w, t, v.id).await;
+        b.commit().await.unwrap();
+
+        assert!(erase.await.unwrap().expect("the retry must succeed"));
+        assert_eq!(
+            warm_state(&w, holder).await,
+            ("stopping".into(), Some("volume_erased".into()))
+        );
+        let after = vol::get_instance(&w.pool, v.id).await.unwrap().unwrap();
+        assert_eq!(after.state, "erasing");
+        assert_eq!(after.holder_warm_id, Some(holder));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_same_race_inside_a_callers_transaction_rolls_back_to_a_savepoint_and_retries() {
+    let w = world().await;
+    let t = running_task(&w).await;
+    let v = busy_volume(&w, t).await;
+    bounded(async {
+        let mut b = w.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM managed_volume WHERE id = $1 FOR UPDATE")
+            .bind(v.id)
+            .fetch_all(&mut *b)
+            .await
+            .unwrap();
+        let pool = w.pool.clone();
+        let conv = w.conv;
+        let erase = tokio::spawn(async move {
+            let mut tx = pool.begin().await.unwrap();
+            // Work of the caller before the erase stays in its transaction across the savepoint rollback.
+            sqlx::query("SELECT 1").execute(&mut *tx).await.unwrap();
+            let pvcs = vol::erase_conversation(&mut tx, conv).await?;
+            tx.commit().await?;
+            anyhow::Ok(pvcs)
+        });
+        wait_for_lock_wait(&w).await;
+        let holder = hold_on(&mut b, &w, t, v.id).await;
+        b.commit().await.unwrap();
+
+        let pvcs = erase.await.unwrap().expect("the retry must succeed");
+        assert_eq!(pvcs, vec![v.pvc_name.clone()]);
+        assert_eq!(
+            warm_state(&w, holder).await,
+            ("stopping".into(), Some("erased".into()))
+        );
+        let after = vol::get_instance(&w.pool, v.id).await.unwrap().unwrap();
+        assert_eq!(
+            (after.state.as_str(), after.holder_warm_id),
+            ("erasing", Some(holder))
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_lost_race_with_no_attempts_left_is_holder_race_and_changes_nothing() {
+    let w = world().await;
+    let t = running_task(&w).await;
+    let v = busy_volume(&w, t).await;
+    bounded(async {
+        let mut b = w.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM managed_volume WHERE id = $1 FOR UPDATE")
+            .bind(v.id)
+            .fetch_all(&mut *b)
+            .await
+            .unwrap();
+        let pool = w.pool.clone();
+        let erase =
+            tokio::spawn(
+                async move { vol::mark_erasing_attempts(&pool, v.id, "operator", 1).await },
+            );
+        wait_for_lock_wait(&w).await;
+        let holder = hold_on(&mut b, &w, t, v.id).await;
+        b.commit().await.unwrap();
+
+        let err = erase
+            .await
+            .unwrap()
+            .expect_err("one attempt cannot win the race");
+        assert!(err.downcast_ref::<vol::HolderRace>().is_some(), "{err:#}");
+        let after = vol::get_instance(&w.pool, v.id).await.unwrap().unwrap();
+        assert_eq!(
+            (after.state.as_str(), after.holder_warm_id),
+            ("busy", Some(holder))
+        );
+        assert_eq!(warm_state(&w, holder).await.0, "ready");
     })
     .await;
 }

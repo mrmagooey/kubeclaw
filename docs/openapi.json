@@ -11347,7 +11347,8 @@
             "enum": [
               "deployment",
               "principal",
-              "conversation"
+              "conversation",
+              "task"
             ],
             "type": "string"
           },
@@ -34881,7 +34882,8 @@
                     "enum": [
                       "deployment",
                       "principal",
-                      "conversation"
+                      "conversation",
+                      "task"
                     ],
                     "type": "string"
                   },
@@ -35202,7 +35204,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `service_unavailable`, `start_busy` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "504": {
             "content": {
@@ -35560,7 +35562,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `service_unavailable`, `start_busy` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "504": {
             "content": {
