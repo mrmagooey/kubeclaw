@@ -858,47 +858,44 @@ pub async fn mark_provisioned(pool: &PgPool, id: Uuid, owner: Uuid) -> anyhow::R
 }
 
 /// The creator could not create the PVC: conditional on id and owner, `busy` -> `erasing` (`create_failed`; the sweep deletes by name in
-/// case the PVC half exists). False = the row was erased or lapsed meanwhile.
+/// case the PVC half exists). False = the row was erased or lapsed meanwhile. A held row has no owner, so a holder is never stopped here;
+/// the path is shared with the other erasers anyway.
 pub async fn abandon(pool: &PgPool, id: Uuid, owner: Uuid) -> anyhow::Result<bool> {
-    let res = sqlx::query(
-        "UPDATE managed_volume SET state = 'erasing', stop_reason = 'create_failed', owner_instance = NULL, lease_until = NULL \
-         WHERE id = $1 AND owner_instance = $2 AND state = 'busy'",
-    )
-    .bind(id)
-    .bind(owner)
-    .execute(pool)
-    .await?;
-    Ok(res.rows_affected() == 1)
+    let target = EraseTarget {
+        filter: "id = $1 AND owner_instance = $2 AND state = 'busy'",
+        set: "state = 'erasing', stop_reason = 'create_failed', owner_instance = NULL, lease_until = NULL",
+        binds: &[Bind::Id(id), Bind::Id(owner)],
+        warm_reason: "volume_erased",
+    };
+    Ok(erase_on_pool(pool, &target).await?.len() == 1)
 }
 
 /// Any non-erasing state -> `erasing` with `reason`; owner and lease are cleared, so a later conditional heartbeat or release returns
-/// false. False = already erasing or gone.
+/// false. The pod that holds the volume, if any, is stopped first (`volume_erased`). False = already erasing or gone.
 pub async fn mark_erasing(pool: &PgPool, id: Uuid, reason: &str) -> anyhow::Result<bool> {
-    let res = sqlx::query(
-        "UPDATE managed_volume SET state = 'erasing', stop_reason = $2, owner_instance = NULL, lease_until = NULL \
-         WHERE id = $1 AND state <> 'erasing'",
-    )
-    .bind(id)
-    .bind(reason)
-    .execute(pool)
-    .await?;
-    Ok(res.rows_affected() == 1)
+    let target = EraseTarget {
+        filter: "id = $1 AND state <> 'erasing'",
+        set: "state = 'erasing', stop_reason = $2, owner_instance = NULL, lease_until = NULL",
+        binds: &[Bind::Id(id), Bind::Text(reason)],
+        warm_reason: "volume_erased",
+    };
+    Ok(erase_on_pool(pool, &target).await?.len() == 1)
 }
 
-/// Every non-erasing instance of a class -> `erasing` (`reason`, the operator's "delete all"). Returns the rows moved.
+/// Every non-erasing instance of a class -> `erasing` (`reason`, the operator's "delete all"), stopping their holders first. Returns the
+/// rows moved.
 pub async fn mark_class_erasing(
     pool: &PgPool,
     class: &str,
     reason: &str,
 ) -> anyhow::Result<Vec<VolumeRow>> {
-    Ok(sqlx::query_as(&format!(
-        "UPDATE managed_volume SET state = 'erasing', stop_reason = $2, owner_instance = NULL, lease_until = NULL \
-         WHERE class = $1 AND state <> 'erasing' RETURNING {COLUMNS}"
-    ))
-    .bind(class)
-    .bind(reason)
-    .fetch_all(pool)
-    .await?)
+    let target = EraseTarget {
+        filter: "class = $1 AND state <> 'erasing'",
+        set: "state = 'erasing', stop_reason = $2, owner_instance = NULL, lease_until = NULL",
+        binds: &[Bind::Text(class), Bind::Text(reason)],
+        warm_reason: "volume_erased",
+    };
+    erase_on_pool(pool, &target).await
 }
 
 /// Sweep: `ready` rows whose `last_used_at` is older than their class's `idle_days` -> `erasing` (`idle`). Returns the rows moved.
@@ -988,21 +985,21 @@ pub async fn count_live(pool: &PgPool) -> anyhow::Result<i64> {
     )
 }
 
-/// Erase of a conversation (V10), inside the erase transaction: a plain, idempotent `UPDATE` of its rows to `erasing` (`erased`; an
-/// already erasing row keeps its reason and is returned again), no waiting. Returns the PVC names, which stay pending until the sweep
+/// Erase of a conversation (V10), inside the erase transaction: an idempotent move of its rows to `erasing` (`erased`; an already
+/// erasing row keeps its reason and is returned again), no waiting. The pod that holds one of the volumes is stopped first (`erased`;
+/// a holder already stopping keeps its reason), after the caller's warm erase. Returns the PVC names, which stay pending until the sweep
 /// confirms them gone. Owner and lease are cleared so a busy call's heartbeat finds no row and cancels.
 pub async fn erase_conversation(
     tx: &mut PgConnection,
     conversation_id: Uuid,
 ) -> anyhow::Result<Vec<String>> {
-    Ok(sqlx::query_scalar(
-        "UPDATE managed_volume SET stop_reason = CASE WHEN state = 'erasing' THEN stop_reason ELSE 'erased' END, state = 'erasing', \
-            owner_instance = NULL, lease_until = NULL \
-         WHERE conversation_id = $1 RETURNING pvc_name",
-    )
-    .bind(conversation_id)
-    .fetch_all(&mut *tx)
-    .await?)
+    let target = EraseTarget {
+        filter: "conversation_id = $1",
+        set: ERASED_SET,
+        binds: &[Bind::Id(conversation_id)],
+        warm_reason: "erased",
+    };
+    Ok(pvc_names_of(erase_rows(tx, &target).await?))
 }
 
 /// Erase of a principal, as [`erase_conversation`] for every row of the principal (rows of conversations erased earlier included).
@@ -1010,14 +1007,157 @@ pub async fn erase_principal(
     tx: &mut PgConnection,
     principal: Uuid,
 ) -> anyhow::Result<Vec<String>> {
-    Ok(sqlx::query_scalar(
-        "UPDATE managed_volume SET stop_reason = CASE WHEN state = 'erasing' THEN stop_reason ELSE 'erased' END, state = 'erasing', \
-            owner_instance = NULL, lease_until = NULL \
-         WHERE principal = $1 RETURNING pvc_name",
+    let target = EraseTarget {
+        filter: "principal = $1",
+        set: ERASED_SET,
+        binds: &[Bind::Id(principal)],
+        warm_reason: "erased",
+    };
+    Ok(pvc_names_of(erase_rows(tx, &target).await?))
+}
+
+const ERASED_SET: &str = "stop_reason = CASE WHEN state = 'erasing' THEN stop_reason ELSE 'erased' END, state = 'erasing', \
+    owner_instance = NULL, lease_until = NULL";
+
+fn pvc_names_of(rows: Vec<VolumeRow>) -> Vec<String> {
+    rows.into_iter().map(|r| r.pvc_name).collect()
+}
+
+// ---------- erasing volumes: the holder pod stops first ----------
+
+/// How many times an erase path starts over when a pod took a hold between its holder read and its volume update.
+pub const HOLDER_RETRIES: usize = 3;
+
+/// A hold appeared (a pod started on the volume) in the window between reading the holders and updating the volume, on every one of
+/// [`HOLDER_RETRIES`] attempts. Retryable by the caller.
+#[derive(Debug)]
+pub struct HolderRace;
+
+impl std::fmt::Display for HolderRace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a volume gained a holder while it was being erased")
+    }
+}
+
+impl std::error::Error for HolderRace {}
+
+enum Bind<'a> {
+    Id(Uuid),
+    Text(&'a str),
+}
+
+/// The volume rows an erase path moves: `filter` is the `WHERE` of the target rows and `set` the `SET` list (both use `binds` as `$1..`);
+/// `warm_reason` is the stop reason of a holder that is not already stopping.
+struct EraseTarget<'a> {
+    filter: &'a str,
+    set: &'a str,
+    binds: &'a [Bind<'a>],
+    warm_reason: &'a str,
+}
+
+macro_rules! bind_all {
+    ($q:expr, $binds:expr) => {{
+        let mut q = $q;
+        for b in $binds {
+            q = match b {
+                Bind::Id(id) => q.bind(*id),
+                Bind::Text(t) => q.bind(*t),
+            };
+        }
+        q
+    }};
+}
+
+async fn erase_on_pool(pool: &PgPool, target: &EraseTarget<'_>) -> anyhow::Result<Vec<VolumeRow>> {
+    let mut conn = pool.acquire().await?;
+    erase_rows(&mut conn, target).await
+}
+
+/// Moves the target volume rows to `erasing` after stopping the pods that hold them. Lock order (a warm row before any volume row, no
+/// statement touching both tables): a plain read of the holders, the warm rows `stopping` (locked ascending), then the volume rows
+/// locked ascending and updated. A holder the update returns that the read did not see rolls the attempt back (a savepoint inside a
+/// caller's transaction) and starts over, at most [`HOLDER_RETRIES`] times.
+async fn erase_rows(
+    conn: &mut PgConnection,
+    target: &EraseTarget<'_>,
+) -> anyhow::Result<Vec<VolumeRow>> {
+    for _ in 0..HOLDER_RETRIES {
+        if let Some(rows) = erase_attempt(conn, target).await? {
+            return Ok(rows);
+        }
+    }
+    Err(HolderRace.into())
+}
+
+async fn erase_attempt(
+    conn: &mut PgConnection,
+    target: &EraseTarget<'_>,
+) -> anyhow::Result<Option<Vec<VolumeRow>>> {
+    use sqlx::Connection;
+    let mut tx = conn.begin().await?;
+    let holders = holders_of(&mut tx, target).await?;
+    stop_holders(&mut tx, &holders, target.warm_reason).await?;
+    let rows = update_volumes(&mut tx, target).await?;
+    if rows
+        .iter()
+        .filter_map(|r| r.holder_warm_id)
+        .any(|h| !holders.contains(&h))
+    {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    tx.commit().await?;
+    Ok(Some(rows))
+}
+
+/// Step 1, unlocked: the warm rows that hold the target volumes.
+async fn holders_of(tx: &mut PgConnection, target: &EraseTarget<'_>) -> anyhow::Result<Vec<Uuid>> {
+    let sql = format!(
+        "SELECT DISTINCT holder_warm_id FROM managed_volume WHERE holder_warm_id IS NOT NULL AND {}",
+        target.filter
+    );
+    let q = bind_all!(sqlx::query_scalar::<_, Uuid>(&sql), target.binds);
+    Ok(q.fetch_all(&mut *tx).await?)
+}
+
+/// Step 2: lock the holders ascending, then move those not already stopping to `stopping` (a holder already stopping keeps its reason).
+async fn stop_holders(tx: &mut PgConnection, holders: &[Uuid], reason: &str) -> anyhow::Result<()> {
+    if holders.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("SELECT id FROM warm_sandbox WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+        .bind(holders)
+        .fetch_all(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE warm_sandbox SET state = 'stopping', stop_reason = $2, owner_instance = NULL, lease_until = NULL \
+         WHERE id = ANY($1) AND state <> 'stopping'",
     )
-    .bind(principal)
-    .fetch_all(&mut *tx)
-    .await?)
+    .bind(holders)
+    .bind(reason)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// Step 3: lock the target volume rows ascending, then move them.
+async fn update_volumes(
+    tx: &mut PgConnection,
+    target: &EraseTarget<'_>,
+) -> anyhow::Result<Vec<VolumeRow>> {
+    let lock = format!(
+        "SELECT id FROM managed_volume WHERE {} ORDER BY id FOR UPDATE",
+        target.filter
+    );
+    bind_all!(sqlx::query_scalar::<_, Uuid>(&lock), target.binds)
+        .fetch_all(&mut *tx)
+        .await?;
+    let sql = format!(
+        "UPDATE managed_volume SET {} WHERE {} RETURNING {COLUMNS}",
+        target.set, target.filter
+    );
+    let q = bind_all!(sqlx::query_as::<_, VolumeRow>(&sql), target.binds);
+    Ok(q.fetch_all(&mut *tx).await?)
 }
 
 /// The newest `kubeclaw_restore` row (the marker `restore.sh` writes; migration 0094, docs/specs/2026-12-01-v2-data-governance.md 9.1).

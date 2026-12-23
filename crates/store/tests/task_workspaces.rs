@@ -854,3 +854,150 @@ async fn a_hold_blocks_per_call_acquire_the_lapse_sweep_and_the_idle_step() {
     assert!(!vol::release(&w.pool, v.id, row.id).await.unwrap());
     assert_eq!(volume(&w, v.id).await.holder_warm_id, Some(row.id));
 }
+
+// ---------- erase paths stop the holder (lock order: warm row before volume row) ----------
+
+/// One task volume of `class`, held by a fresh warm row; returns both.
+async fn held_volume(w: &World, class: &str) -> (vol::VolumeRow, WarmRow) {
+    // Its own task: a task has one warm row per sandbox and one volume per class.
+    let task = running_task(w).await;
+    let v = leased_task_volume(w, class, task).await;
+    let row = start_holding(w, task, &[v.id], w.me).await.unwrap();
+    (v, row)
+}
+
+async fn warm_row(w: &World, id: Uuid) -> WarmRow {
+    warm::get(&w.pool, id).await.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn mark_erasing_stops_the_holder_first() {
+    let w = world().await;
+    put(&w, &class("scratch", "task")).await;
+    let (v, row) = held_volume(&w, "scratch").await;
+
+    assert!(vol::mark_erasing(&w.pool, v.id, "operator").await.unwrap());
+    let stopped = warm_row(&w, row.id).await;
+    assert_eq!(stopped.state, "stopping");
+    assert_eq!(stopped.stop_reason.as_deref(), Some("volume_erased"));
+    assert_eq!(stopped.owner_instance, None);
+    assert_eq!(stopped.lease_until, None);
+    let erased = volume(&w, v.id).await;
+    assert_eq!(erased.state, "erasing");
+    assert_eq!(erased.stop_reason.as_deref(), Some("operator"));
+    assert_eq!(erased.holder_warm_id, Some(row.id));
+
+    // The reap deletes the warm row, which keeps the volume erasing and clears the hold.
+    assert!(warm::delete_row(&w.pool, row.id).await.unwrap());
+    let after = volume(&w, v.id).await;
+    assert_eq!(
+        (after.state.as_str(), after.holder_warm_id),
+        ("erasing", None)
+    );
+}
+
+#[tokio::test]
+async fn mark_erasing_of_an_unheld_volume_touches_no_warm_row() {
+    let w = world().await;
+    put(&w, &class("scratch", "task")).await;
+    put(&w, &class("other", "task")).await;
+    let t = running_task(&w).await;
+    let (_, other) = held_volume(&w, "scratch").await;
+    let loose = leased_task_volume(&w, "other", t).await;
+
+    assert!(vol::mark_erasing(&w.pool, loose.id, "operator")
+        .await
+        .unwrap());
+    assert!(!vol::mark_erasing(&w.pool, loose.id, "operator")
+        .await
+        .unwrap());
+    assert_eq!(warm_row(&w, other.id).await.state, "starting");
+    assert!(!vol::mark_erasing(&w.pool, Uuid::new_v4(), "x")
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn mark_class_erasing_stops_every_holder_of_the_class() {
+    let w = world().await;
+    put(&w, &class("a", "task")).await;
+    put(&w, &class("b", "task")).await;
+    let (v1, r1) = held_volume(&w, "a").await;
+    let (v2, r2) = held_volume(&w, "a").await;
+    let (_, r3) = held_volume(&w, "b").await;
+
+    let moved = vol::mark_class_erasing(&w.pool, "a", "class_deleted")
+        .await
+        .unwrap();
+    let mut ids: Vec<Uuid> = moved.iter().map(|r| r.id).collect();
+    ids.sort();
+    let mut want = vec![v1.id, v2.id];
+    want.sort();
+    assert_eq!(ids, want);
+    for r in [&r1, &r2] {
+        let s = warm_row(&w, r.id).await;
+        assert_eq!(s.state, "stopping");
+        assert_eq!(s.stop_reason.as_deref(), Some("volume_erased"));
+    }
+    assert_eq!(warm_row(&w, r3.id).await.state, "starting");
+    assert_eq!(volume(&w, v1.id).await.state, "erasing");
+}
+
+#[tokio::test]
+async fn abandon_shares_the_path_and_never_sees_a_holder() {
+    let w = world().await;
+    put(&w, &class("scratch", "task")).await;
+    let (held, row) = held_volume(&w, "scratch").await;
+    // A held row has no owner: abandon by the former owner changes nothing and leaves the pod alone.
+    assert!(!vol::abandon(&w.pool, held.id, w.me).await.unwrap());
+    assert_eq!(volume(&w, held.id).await.state, "busy");
+    assert_eq!(warm_row(&w, row.id).await.state, "starting");
+
+    put(&w, &class("other", "task")).await;
+    let t = running_task(&w).await;
+    let loose = leased_task_volume(&w, "other", t).await;
+    assert!(!vol::abandon(&w.pool, loose.id, Uuid::new_v4())
+        .await
+        .unwrap());
+    assert!(vol::abandon(&w.pool, loose.id, w.me).await.unwrap());
+    let gone = volume(&w, loose.id).await;
+    assert_eq!(gone.state, "erasing");
+    assert_eq!(gone.stop_reason.as_deref(), Some("create_failed"));
+    assert_eq!(warm_row(&w, row.id).await.state, "starting");
+}
+
+#[tokio::test]
+async fn erase_conversation_and_erase_principal_stop_the_holder_of_every_volume_they_mark() {
+    let w = world().await;
+    put(&w, &class("a", "task")).await;
+    put(&w, &class("b", "task")).await;
+    let (va, ra) = held_volume(&w, "a").await;
+    let (vb, rb) = held_volume(&w, "b").await;
+    // One holder is already stopping for another reason: the reason is kept.
+    assert!(warm::mark_stopping(&w.pool, rb.id, "idle").await.unwrap());
+
+    let mut tx = w.pool.begin().await.unwrap();
+    let pvcs = vol::erase_conversation(&mut tx, w.conv).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(pvcs.len(), 2);
+    let a = warm_row(&w, ra.id).await;
+    assert_eq!(a.state, "stopping");
+    assert_eq!(a.stop_reason.as_deref(), Some("erased"));
+    let b = warm_row(&w, rb.id).await;
+    assert_eq!(b.stop_reason.as_deref(), Some("idle"));
+    assert_eq!(volume(&w, va.id).await.state, "erasing");
+    assert_eq!(volume(&w, vb.id).await.holder_warm_id, Some(rb.id));
+
+    // The principal path, after the warm erase in the same transaction.
+    let (vc, rc) = held_volume(&w, "a").await;
+    let mut tx = w.pool.begin().await.unwrap();
+    warm::erase_principal(&mut tx, w.user).await.unwrap();
+    let pvcs = vol::erase_principal(&mut tx, w.user).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(pvcs.len(), 3);
+    assert_eq!(
+        warm_row(&w, rc.id).await.stop_reason.as_deref(),
+        Some("erased")
+    );
+    assert_eq!(volume(&w, vc.id).await.state, "erasing");
+}
