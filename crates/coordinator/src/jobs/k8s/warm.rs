@@ -147,6 +147,20 @@ mod warm_tests {
         serde_json::to_value(p).unwrap()
     }
 
+    /// `/work` is mounted exactly once, from the volume named `work`, and the root filesystem stays read-only.
+    fn assert_one_work_mount(pod: &Value) {
+        let c = &pod["spec"]["containers"][0];
+        let work: Vec<&Value> = c["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["mountPath"] == "/work")
+            .collect();
+        assert_eq!(work.len(), 1, "{work:?}");
+        assert_eq!(work[0]["name"], "work");
+        assert_eq!(c["securityContext"]["readOnlyRootFilesystem"], true);
+    }
+
     #[test]
     fn a_warm_pod_with_a_work_mount_replaces_the_empty_dir_and_labels_the_volume_ids() {
         let mut s = spec(SandboxNetwork::None);
@@ -158,6 +172,7 @@ mod warm_tests {
         assert_eq!(work["persistentVolumeClaim"]["claimName"], crate::jobs::volume_pvc_name(uuid::Uuid::from_u128(0xab)));
         assert!(work.get("emptyDir").is_none());
         assert_eq!(vols.iter().filter(|v| v["name"] == "work").count(), 1);
+        assert_one_work_mount(&pod);
         let l = &pod["metadata"]["labels"];
         assert_eq!(l["kubeclaw.io/volumes"], "true");
         assert_eq!(l["kubeclaw.io/volume-id-0"], uuid::Uuid::from_u128(0xab).to_string());
@@ -176,6 +191,7 @@ mod warm_tests {
         assert_eq!(v["persistentVolumeClaim"], json!({"claimName": "operator-claim", "readOnly": true}));
         let work = vols.iter().find(|v| v["name"] == "work").unwrap();
         assert!(work.get("emptyDir").is_some(), "/work stays the emptyDir");
+        assert_one_work_mount(&pod);
         let labels = pod["metadata"]["labels"].as_object().unwrap();
         assert!(labels.keys().all(|k| !k.starts_with("kubeclaw.io/volume")), "{labels:?}");
     }

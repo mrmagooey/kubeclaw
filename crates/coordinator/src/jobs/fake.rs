@@ -169,6 +169,7 @@ struct Vols {
     inflight: Vec<(u64, Vec<uuid::Uuid>)>,
     next_inflight: u64,
     barriers: Vec<(String, Vec<uuid::Uuid>)>,
+    pod_counts: usize,
 }
 
 /// Removes a run's in-flight mounts when `run` returns or is dropped.
@@ -413,6 +414,10 @@ impl FakeJobRunner {
     /// Every `run` that carried mounts.
     pub fn volume_jobs(&self) -> Vec<RecordedMounts> {
         self.vols.lock().unwrap().jobs.clone()
+    }
+    /// How many times `pods_with_volume` was asked.
+    pub fn pods_with_volume_calls(&self) -> usize {
+        self.vols.lock().unwrap().pod_counts
     }
     /// The `(job name, ids)` of every `volume_release_barrier` call.
     pub fn volume_barriers(&self) -> Vec<(String, Vec<uuid::Uuid>)> {
@@ -849,6 +854,7 @@ impl JobRunner for FakeJobRunner {
 
     async fn pods_with_volume(&self, id: uuid::Uuid) -> anyhow::Result<usize> {
         let mut v = self.vols.lock().unwrap();
+        v.pod_counts += 1;
         let running = v.inflight.iter().filter(|(_, ids)| ids.contains(&id)).count() + self.warm_pods_mounting(id);
         let Some((n, left)) = v.pods.get_mut(&id) else { return Ok(running) };
         let answer = *n;

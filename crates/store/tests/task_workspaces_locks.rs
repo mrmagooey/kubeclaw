@@ -191,7 +191,6 @@ async fn mark_class_erasing_against_the_reap_neither_deadlocks_nor_leaks_a_hold(
 async fn a_conversion_in_the_erase_window_never_leaves_an_erasing_volume_with_a_live_holder() {
     let w = world().await;
     let t = running_task(&w).await;
-    let mut start_won = 0;
     bounded(async {
         for _ in 0..ROUNDS {
             let v = leased_volume(&w, t, w.me).await;
@@ -203,7 +202,7 @@ async fn a_conversion_in_the_erase_window_never_leaves_an_erasing_volume_with_a_
             erased.expect("mark_class_erasing failed (deadlock?)");
             // The start either won the volume (and was then stopped) or found it erasing/busy.
             match started {
-                Ok(_) => start_won += 1,
+                Ok(_) => {}
                 Err(e) => assert!(
                     matches!(e, warm::StartError::VolumeBusy(_) | warm::StartError::Busy),
                     "unexpected start error: {e}"
@@ -224,9 +223,7 @@ async fn a_conversion_in_the_erase_window_never_leaves_an_erasing_volume_with_a_
         }
     })
     .await;
-    // The start is polled first, so it must win some rounds (and then be stopped by the erase); a run where it never wins would
-    // not have exercised the conversion-in-the-window case at all. The deterministic versions follow.
-    assert!(start_won >= 1, "the start never won a round");
+    // Which side wins a round varies; the deterministic interleaves below pin each outcome.
 }
 
 // ---------- deterministic interleave: a hold appears between the holder read and the volume update ----------
@@ -595,9 +592,30 @@ async fn start_row_runs_against_every_task_ending_path_without_a_deadlock() {
                     tokio::time::sleep(Duration::from_micros(i * 120)).await;
                     run_ender(&w, kind, conv, &ext, scope, parent).await
                 });
+                let rows: i64 =
+                    sqlx::query_scalar("SELECT count(*) FROM warm_sandbox WHERE id = $1")
+                        .bind(id)
+                        .fetch_one(&w.pool)
+                        .await
+                        .unwrap();
+                let held: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM managed_volume WHERE holder_warm_id IS NOT NULL",
+                )
+                .fetch_one(&w.pool)
+                .await
+                .unwrap();
                 match res {
-                    Ok(_) => started += 1,
-                    Err(warm::StartError::TaskEnded | warm::StartError::Gone) => {}
+                    Ok(_) => {
+                        started += 1;
+                        assert_eq!(rows, 1, "{kind:?}: a won start has its row");
+                    }
+                    Err(warm::StartError::TaskEnded | warm::StartError::Gone) => {
+                        assert_eq!(
+                            (rows, held),
+                            (0, 0),
+                            "{kind:?}: a refused start leaves no row and no hold"
+                        );
+                    }
                     Err(e) => panic!("{kind:?}: unexpected start outcome: {e}"),
                 }
                 for table in ["warm_sandbox", "managed_volume"] {

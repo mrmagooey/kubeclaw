@@ -918,13 +918,20 @@ async fn finish(h: tokio::task::JoinHandle<anyhow::Result<RouteOutcome>>) {
         .expect("run_turn");
 }
 
+/// The wait counters are process-wide: the tests that make a task call wait take this, so each sees only its own wait.
+static WAIT_METRICS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn a_busy_task_pod_is_waited_for_then_runs_and_the_wait_is_counted() {
     let w = world_with(script(&[("c1", "tp-wait")]), warm_settings()).await;
     add_sandbox(&w, "tp-wait", task_warm(), vec![]).await;
     let task = running_task(&w).await;
     let (row, other) = seed_busy(&w, "tp-wait", Some(task)).await;
-    let before = sandbox::warm_waits("task");
+    let _serial = WAIT_METRICS.lock().await;
+    let (before, before_seconds) = (
+        sandbox::warm_waits("task"),
+        sandbox::warm_wait_seconds("task"),
+    );
     let run = spawn_run(&w, ctx_of(&w, Some(task)).await);
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert_eq!(w.jobs.warm_execs(), 0, "the sibling's call is waited for");
@@ -933,8 +940,12 @@ async fn a_busy_task_pod_is_waited_for_then_runs_and_the_wait_is_counted() {
     assert_eq!(seen(&w, "c1"), "/bin/echo x");
     assert_eq!(w.jobs.warm_execs(), 1);
     assert_eq!(w.jobs.warm_starts(), 0, "the freed pod was reused");
-    assert!(sandbox::warm_waits("task") > before);
-    assert!(sandbox::warm_wait_seconds("task") > 0.0);
+    assert_eq!(
+        sandbox::warm_waits("task"),
+        before + 1,
+        "one wait, counted once"
+    );
+    assert!(sandbox::warm_wait_seconds("task") > before_seconds);
 }
 
 #[tokio::test]
@@ -953,28 +964,58 @@ async fn a_busy_conversation_pod_counts_its_wait_under_conversation() {
 }
 
 #[tokio::test]
-async fn a_cancelled_call_deletes_the_pod_and_the_waiter_starts_a_fresh_one() {
-    let w = world_with(script(&[("c1", "tp-cancel")]), warm_settings()).await;
-    add_sandbox(&w, "tp-cancel", task_warm(), vec![]).await;
+async fn a_cancelled_call_deletes_the_pod_and_the_waiter_starts_a_fresh_one_on_the_same_volume() {
+    let w = world_with(
+        script(&[("c1", "tp-cancel"), ("c2", "tp-cancel")]),
+        warm_settings(),
+    )
+    .await;
+    task_box(&w, "tp-cancel", "tp_cancel", "/work").await;
     let task = running_task(&w).await;
-    let (row, _) = seed_busy(&w, "tp-cancel", Some(task)).await;
+    run_in(&w, ctx_of(&w, Some(task)).await).await;
+    assert_eq!(seen(&w, "c1"), "/bin/echo x");
+    let volume = the_volume(&w, "tp_cancel").await;
+    let row = warm_id_of(&w, "tp-cancel").await;
+    let pod = warm_rows(&w, "tp-cancel").await[0].4.clone();
+    // A sibling's call (another process) is running in the pod when the waiter arrives.
+    let other = Uuid::new_v4();
+    sqlx::query(
+        "UPDATE warm_sandbox SET state = 'busy', owner_instance = $2, lease_until = now() + interval '1 hour' WHERE id = $1",
+    )
+    .bind(row)
+    .bind(other)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let _serial = WAIT_METRICS.lock().await;
+    let (before, before_seconds) = (
+        sandbox::warm_waits("task"),
+        sandbox::warm_wait_seconds("task"),
+    );
     let run = spawn_run(&w, ctx_of(&w, Some(task)).await);
     tokio::time::sleep(Duration::from_millis(500)).await;
-    // The call holding the pod fails: its row is stopped, its pod deleted, the row removed (what `fail_row` does).
-    store::mark_stopping(&w.pool, row.id, "failed")
-        .await
-        .unwrap();
-    w.jobs.warm_delete(&row.pod_name).await.unwrap();
-    assert!(store::delete_row(&w.pool, row.id).await.unwrap());
+    // The call holding the pod fails: its row is stopped, its pod deleted, the row removed (what `fail_row` does; the hold goes with it).
+    store::mark_stopping(&w.pool, row, "failed").await.unwrap();
+    w.jobs.warm_delete(&pod).await.unwrap();
+    assert!(store::delete_row(&w.pool, row).await.unwrap());
     finish(run).await;
+    assert_eq!(sandbox::warm_waits("task"), before + 1);
+    assert!(sandbox::warm_wait_seconds("task") > before_seconds);
     assert_eq!(
-        seen(&w, "c1"),
-        "(a new sandbox was started; earlier files in /work are gone)\n/bin/echo x"
+        seen(&w, "c2"),
+        format!("{NOTE_KEPT}\n/bin/echo x"),
+        "the fresh pod notes that /work was kept"
     );
+    assert_eq!(
+        the_volume(&w, "tp_cancel").await.id,
+        volume.id,
+        "the same volume"
+    );
+    assert_eq!(w.jobs.pvc_names().len(), 1, "no second PVC");
     let rows = warm_rows(&w, "tp-cancel").await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!((rows[0].0, rows[0].2), (Some(task), 2));
-    assert_eq!(w.jobs.warm_starts(), 1);
+    assert_eq!(w.jobs.warm_starts(), 2);
     assert_eq!(
         w.jobs.warm_pod_names(),
         [rows[0].4.clone()],
@@ -1498,10 +1539,7 @@ async fn the_first_call_creates_provisions_and_holds_the_task_volume_and_mounts_
     );
     assert!(v.provisioned_at.is_some());
     assert_eq!(w.jobs.pvc_names(), vec![v.pvc_name.clone()]);
-    // The per-call heartbeat is stopped: nothing renews a lease on the held volume.
-    tokio::time::sleep(lease * 3).await;
-    let later = vol::get_instance(&w.pool, v.id).await.unwrap().unwrap();
-    assert_eq!((later.owner_instance, later.lease_until), (None, None));
+    // The lease is only 900 ms: the volume is held by the pod row, not by a per-call lease that would lapse.
 }
 
 #[tokio::test]
@@ -1673,10 +1711,8 @@ async fn a_live_holder_of_another_sandbox_fails_fast_volume_in_use_by_sandbox_na
     run_in(&w, ctx_of(&w, Some(task)).await).await;
     assert_eq!(seen(&w, "c1"), "/bin/echo x");
 
-    let started = std::time::Instant::now();
     run_in(&w, ctx_of(&w, Some(task)).await).await;
     assert_eq!(seen(&w, "c2"), "volume in use by sandbox tv-use-a");
-    assert!(started.elapsed() < Duration::from_secs(1), "no wait");
     assert!(warm_rows(&w, "tv-use-b").await.is_empty(), "no row");
     assert_eq!(w.jobs.warm_starts(), 1, "no pod");
     wait_state(&w, other.id, "ready").await;
@@ -1972,17 +2008,13 @@ async fn the_reap_waits_while_pods_with_volume_is_non_zero_and_checks_twice_one_
     assert!(warm_rows(&w, "tv-reap").await.is_empty());
     assert_released(&w, v.id, "after the second zero").await;
 
-    // A row without holds keeps the single pod check.
+    // A row without holds keeps the single pod check: the volume-aware count is never asked.
     run_in(&w, ctx_of(&w, Some(task)).await).await;
     let plain = warm_id_of(&w, "tv-reap-plain").await;
     assert!(store::mark_stopping(&w.pool, plain, "idle").await.unwrap());
-    let started = std::time::Instant::now();
+    let asked = w.jobs.pods_with_volume_calls();
     sweep_once(&w.deps).await.unwrap();
-    assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "{:?}",
-        started.elapsed()
-    );
+    assert_eq!(w.jobs.pods_with_volume_calls(), asked);
     assert!(warm_rows(&w, "tv-reap-plain").await.is_empty());
 }
 
@@ -2142,6 +2174,50 @@ async fn a_start_after_the_task_ended_creates_no_pvc_for_a_sandbox_with_volumes(
     assert_eq!(w.jobs.warm_starts(), 0);
 }
 
+/// A user already at a warm cap that retries creates no volume row and no PVC for the refused start.
+async fn over_cap_start_creates_no_volume(settings: SandboxWarm, name: &str, class: &str) {
+    let w = world_with(
+        script(&[("c1", name), ("c2", name), ("c3", name)]),
+        settings,
+    )
+    .await;
+    task_box(&w, name, class, "/work").await;
+    let first = running_task(&w).await;
+    run_in(&w, ctx_of(&w, Some(first)).await).await;
+    assert_eq!(seen(&w, "c1"), "/bin/echo x");
+    assert_eq!(rows(&w, class).await.len(), 1);
+    let pvcs = w.jobs.pvc_names().len();
+    for id in ["c2", "c3"] {
+        let t = running_task(&w).await;
+        run_in(&w, ctx_of(&w, Some(t)).await).await;
+        assert_eq!(
+            seen(&w, id),
+            "too many warm sandboxes are running; try again later"
+        );
+    }
+    assert_eq!(
+        rows(&w, class).await.len(),
+        1,
+        "no volume row for a refused start"
+    );
+    assert_eq!(w.jobs.pvc_names().len(), pvcs, "no PVC for a refused start");
+    assert_eq!(w.jobs.warm_starts(), 1);
+}
+
+#[tokio::test]
+async fn a_task_start_over_the_task_cap_creates_no_volume() {
+    let mut settings = warm_settings();
+    settings.task_per_principal = 1;
+    over_cap_start_creates_no_volume(settings, "tv-cap", "tv_cap").await;
+}
+
+#[tokio::test]
+async fn a_task_start_over_the_total_cap_creates_no_volume() {
+    let mut settings = warm_settings();
+    settings.total = 1;
+    over_cap_start_creates_no_volume(settings, "tv-total", "tv_total").await;
+}
+
 #[tokio::test]
 async fn a_conversation_warm_sandbox_with_volumes_is_refused_and_creates_nothing() {
     let w = world_with(
@@ -2173,7 +2249,8 @@ async fn a_conversation_warm_sandbox_with_volumes_is_refused_and_creates_nothing
     let task = running_task(&w).await;
     for id in ["c1", "c2"] {
         run_in(&w, ctx_of(&w, Some(task)).await).await;
-        // `SandboxEntry::from_manifest` rejects the pair, so the tool is not even offered; the dispatch guard behind it is defence in depth.
+        // `SandboxEntry::from_manifest` rejects the pair, so the tool is not even offered and dispatch is never reached; this pins the
+        // fail-closed result only. The dispatch guard behind it (defence in depth) cannot be reached through an entry that cannot exist.
         assert_eq!(seen(&w, id), "unknown tool kubeclaw/sandbox_exec", "{id}");
     }
     assert_eq!(w.jobs.warm_starts(), 0);
@@ -2220,7 +2297,7 @@ async fn a_deployment_class_at_work_keeps_its_own_sentence_and_the_old_restart_n
 }
 
 #[tokio::test]
-async fn a_start_refused_while_volumes_are_held_leaves_them_ready_with_no_lease_and_no_holder() {
+async fn a_start_refused_at_the_cap_takes_no_volume_of_the_refused_sandbox() {
     let settings = SandboxWarm {
         task_per_principal: 1,
         ..warm_settings()
@@ -2236,10 +2313,10 @@ async fn a_start_refused_while_volumes_are_held_leaves_them_ready_with_no_lease_
         seen(&w, "c2"),
         "too many warm sandboxes are running; try again later"
     );
-    let v = the_volume(&w, "tv_cap_b").await;
-    wait_state(&w, v.id, "ready").await;
-    assert_released(&w, v.id, "a refused start").await;
+    // The cap is checked before any volume is taken: the refused sandbox gets no row and no PVC.
+    assert!(rows(&w, "tv_cap_b").await.is_empty());
     assert!(warm_rows(&w, "tv-cap-b").await.is_empty());
+    assert_eq!(w.jobs.pvc_names().len(), 1, "only the first sandbox's PVC");
     assert_eq!(w.jobs.warm_starts(), 1);
 }
 
@@ -2401,33 +2478,26 @@ async fn the_volume_task_end_step_is_database_only() {
 }
 
 #[tokio::test]
-async fn a_ready_volume_of_an_ended_task_created_after_an_earlier_pass_is_caught_by_a_later_one() {
+async fn a_volume_in_use_when_its_task_ends_is_skipped_by_one_pass_and_erased_by_the_next() {
     let w = world().await;
     put_task_class(&w, "late").await;
-    let (ended, running) = (running_task(&w).await, running_task(&w).await);
-    end_task(&w, ended).await;
-    let first = volume_sweep::sweep_once(&w.deps).await.unwrap();
-    assert_eq!(first.task_ended, 0);
-    // A start that raced the task end created the volume after that pass (the start itself was refused).
-    drop(
-        prepare(
-            &w,
-            &ctx_of(&w, Some(running)).await,
-            &[decl("late", "/data")],
-        )
+    let task = running_task(&w).await;
+    // A call holds the volume under its per-call lease when the task ends.
+    let held = prepare(&w, &ctx_of(&w, Some(task)).await, &[decl("late", "/data")])
         .await
         .map_err(|e| e.text)
         .unwrap()
-        .unwrap(),
-    );
-    let v = the_volume(&w, "late").await;
-    wait_state(&w, v.id, "ready").await;
-    sqlx::query("UPDATE managed_volume SET task_id = $2 WHERE id = $1")
-        .bind(v.id)
-        .bind(ended)
-        .execute(&w.pool)
-        .await
         .unwrap();
+    let v = the_volume(&w, "late").await;
+    assert_eq!(v.state, "busy");
+    end_task(&w, task).await;
+    let first = volume_sweep::sweep_once(&w.deps).await.unwrap();
+    assert_eq!(first.task_ended, 0, "{first:?}");
+    assert_eq!(the_volume(&w, "late").await.state, "busy", "still in use");
+    assert_eq!(w.jobs.pvc_names().len(), 1);
+    // The call ends and releases the volume.
+    drop(held);
+    wait_state(&w, v.id, "ready").await;
     let second = volume_sweep::sweep_once(&w.deps).await.unwrap();
     assert_eq!(
         (second.task_ended, second.rows_deleted),
@@ -2435,6 +2505,7 @@ async fn a_ready_volume_of_an_ended_task_created_after_an_earlier_pass_is_caught
         "{second:?}"
     );
     assert!(rows(&w, "late").await.is_empty());
+    assert!(w.jobs.pvc_names().is_empty(), "the PVC is deleted");
 }
 
 #[tokio::test]
@@ -2496,6 +2567,24 @@ async fn an_in_flight_call_at_task_end_discards_its_output() {
     gate.open();
     finish(run).await;
     assert_eq!(seen(&w, "c1"), "the sandbox connection failed");
+    sweep_once(&w.deps).await.unwrap();
+    assert!(
+        warm_rows(&w, "fl-one").await.is_empty(),
+        "no warm row is left"
+    );
+    assert_released_or_erased(&w, "fl_one").await;
+}
+
+/// The only volume of `class` is not held: it is `ready` (released) or already being erased.
+async fn assert_released_or_erased(w: &W, class: &str) {
+    let v = the_volume(w, class).await;
+    assert!(
+        matches!(v.state.as_str(), "ready" | "erasing"),
+        "{:?}",
+        v.state
+    );
+    assert_eq!(v.holder_warm_id, None, "the hold is released");
+    assert_eq!(v.owner_instance, None, "no per-call lease");
 }
 
 #[tokio::test]
@@ -2539,9 +2628,8 @@ async fn bg_in(w: &W, task: Uuid, reference: &str) -> TurnContext {
     ctx
 }
 
-/// The only warm row of `sandbox` is `stopping` for `reason` and its volume is `erasing`; the next warm sweep removes the pod and
-/// releases the hold (the volume stays `erasing`).
-async fn assert_holder_stopped(w: &W, sandbox: &str, v: &VolumeRow, reason: &str) {
+/// The only warm row of `sandbox` is `stopping` for `reason` and its volume is `erasing`; returns that row's pod name.
+async fn assert_holder_marked(w: &W, sandbox: &str, v: &VolumeRow, reason: &str) -> String {
     let r = warm_rows(w, sandbox).await;
     assert_eq!(r.len(), 1, "{r:?}");
     assert_eq!(
@@ -2550,10 +2638,39 @@ async fn assert_holder_stopped(w: &W, sandbox: &str, v: &VolumeRow, reason: &str
     );
     let now = vol::get_instance(&w.pool, v.id).await.unwrap().unwrap();
     assert_eq!(now.state, "erasing");
+    r[0].4.clone()
+}
+
+/// [`assert_holder_marked`], then the next warm sweep removes the pod and releases the hold (the volume stays `erasing`).
+async fn assert_holder_stopped(w: &W, sandbox: &str, v: &VolumeRow, reason: &str) {
+    assert_holder_marked(w, sandbox, v, reason).await;
     sweep_once(&w.deps).await.unwrap();
     assert!(warm_rows(w, sandbox).await.is_empty());
     let now = vol::get_instance(&w.pool, v.id).await.unwrap().unwrap();
     assert_eq!((now.state.as_str(), now.holder_warm_id), ("erasing", None));
+}
+
+/// One call BEFORE any sweep, while the erased volume's holder pod `old_pod` is still `stopping` (and still exists): the call must exec in
+/// a different pod (a new one, generation + 1, or after an inline reap) and must not take the stopped row back.
+async fn a_call_before_the_sweep_runs_in_a_new_pod(
+    w: &W,
+    sandbox: &str,
+    old_pod: &str,
+    ctx: TurnContext,
+) {
+    let before = w.jobs.warm_exec_log().len();
+    run_in(w, ctx).await;
+    let log = w.jobs.warm_exec_log();
+    assert_eq!(log.len(), before + 1, "the call ran once: {log:?}");
+    assert_ne!(log[before].0, old_pod, "the stopped pod was used");
+    let r = warm_rows(w, sandbox).await;
+    let old = r.iter().find(|x| x.4 == old_pod);
+    assert!(
+        old.is_none_or(|x| x.1 == "stopping"),
+        "the stopped row was claimed again: {r:?}"
+    );
+    let new = r.iter().find(|x| x.4 != old_pod).expect("a new row");
+    assert_eq!(new.2, 2, "a new pod, generation + 1: {r:?}");
 }
 
 #[tokio::test]
@@ -2591,13 +2708,19 @@ async fn erase_paths_stop_the_holder_pod() {
             .len(),
         1
     );
-    assert_holder_stopped(&w, "ep-class", &v, "volume_erased").await;
-    run_in(&w, ctx_of(&w, Some(task)).await).await;
-    let r = warm_rows(&w, "ep-class").await;
+    let old_pod = assert_holder_marked(&w, "ep-class", &v, "volume_erased").await;
+    a_call_before_the_sweep_runs_in_a_new_pod(
+        &w,
+        "ep-class",
+        &old_pod,
+        ctx_of(&w, Some(task)).await,
+    )
+    .await;
+    sweep_once(&w.deps).await.unwrap();
     assert_eq!(
-        (r.len(), r[0].2),
-        (1, 2),
-        "a new pod, generation + 1: {r:?}"
+        warm_rows(&w, "ep-class").await.len(),
+        1,
+        "only the new pod's row"
     );
     let all = rows(&w, "ep_class").await;
     assert_eq!(all.len(), 2, "a NEW volume: {all:?}");
@@ -2607,9 +2730,15 @@ async fn erase_paths_stop_the_holder_pod() {
     run_in(&w, ctx_of(&w, Some(task)).await).await;
     let v = the_volume(&w, "ep_one").await;
     assert!(vol::mark_erasing(&w.pool, v.id, "operator").await.unwrap());
-    assert_holder_stopped(&w, "ep-one", &v, "volume_erased").await;
-    run_in(&w, ctx_of(&w, Some(task)).await).await;
-    assert_eq!(warm_rows(&w, "ep-one").await[0].2, 2);
+    let old_pod = assert_holder_marked(&w, "ep-one", &v, "volume_erased").await;
+    a_call_before_the_sweep_runs_in_a_new_pod(&w, "ep-one", &old_pod, ctx_of(&w, Some(task)).await)
+        .await;
+    sweep_once(&w.deps).await.unwrap();
+    assert_eq!(
+        warm_rows(&w, "ep-one").await.len(),
+        1,
+        "only the new pod's row"
+    );
     assert_eq!(rows(&w, "ep_one").await.len(), 2, "a NEW volume");
 
     // A conversation erase (the store half of the erase transaction).

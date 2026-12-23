@@ -676,7 +676,7 @@ async fn task_volumes_count_toward_the_per_user_caps() {
         Err(CreateError::CapExceeded(VolCapKind::PerPrincipal))
     ));
 
-    // The size cap counts the task volume's size: 64 MiB held, another 64 passes the 100 MiB cap.
+    // The size cap counts the task volume's size: 64 MiB held, another 64 exceeds the 100 MiB cap.
     let w2 = world().await;
     put(&w2, &class("a", "conversation")).await;
     put(&w2, &class("t", "task")).await;

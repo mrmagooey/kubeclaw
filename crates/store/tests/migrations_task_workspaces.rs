@@ -110,6 +110,20 @@ async fn existing_rows_survive_0123() {
     .execute(&pool)
     .await
     .unwrap();
+    sqlx::query(
+        "INSERT INTO warm_sandbox_scope (sandbox, principal, conversation_id, generation) VALUES ('other', $1, $2, 1)",
+    )
+    .bind(Uuid::nil())
+    .bind(conv)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_class (name, scope, claim) VALUES ('dep', 'deployment', 'operator-claim')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     for (name, scope) in [("pc", "principal"), ("cc", "conversation")] {
         sqlx::query(
             "INSERT INTO volume_class (name, scope, size_mib, idle_days) VALUES ($1, $2, 64, 30)",
@@ -129,6 +143,24 @@ async fn existing_rows_survive_0123() {
     .execute(&pool)
     .await
     .unwrap();
+    // A principal-scope volume, and a busy volume under a per-call lease.
+    sqlx::query(
+        "INSERT INTO managed_volume (id, class, scope, principal, pvc_name, size_mib, state) \
+         VALUES (gen_random_uuid(), 'pc', 'principal', $1, 'pvc-2', 64, 'ready')",
+    )
+    .bind(Uuid::nil())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO managed_volume (id, class, scope, principal, conversation_id, pvc_name, size_mib, state, owner_instance, lease_until) \
+         VALUES (gen_random_uuid(), 'cc', 'conversation', $1, $2, 'pvc-3', 64, 'busy', gen_random_uuid(), now() + interval '1 minute')",
+    )
+    .bind(Uuid::nil())
+    .bind(Uuid::new_v4())
+    .execute(&pool)
+    .await
+    .unwrap();
 
     migrate_to(&pool, 123).await;
 
@@ -138,23 +170,45 @@ async fn existing_rows_survive_0123() {
             .await
             .unwrap();
     assert_eq!((t, n), (None, 1));
-    let (id, t, g): (Uuid, Option<Uuid>, i32) =
-        sqlx::query_as("SELECT id, task_id, generation FROM warm_sandbox_scope")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert!(!id.is_nil() && t.is_none() && g == 3);
-    let (t, h): (Option<Uuid>, Option<Uuid>) =
-        sqlx::query_as("SELECT task_id, holder_warm_id FROM managed_volume")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!((t, h), (None, None));
+    let scopes: Vec<(Uuid, Option<Uuid>, i32)> = sqlx::query_as(
+        "SELECT id, task_id, generation FROM warm_sandbox_scope ORDER BY generation DESC",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(scopes.len(), 2);
+    assert!(scopes.iter().all(|(id, t, _)| !id.is_nil() && t.is_none()));
+    assert_eq!(scopes.iter().map(|s| s.2).collect::<Vec<_>>(), vec![3, 1]);
+    let vols: Vec<(String, String, Option<Uuid>, Option<Uuid>, bool, bool)> = sqlx::query_as(
+        "SELECT class, state, task_id, holder_warm_id, owner_instance IS NOT NULL, lease_until IS NOT NULL \
+         FROM managed_volume ORDER BY pvc_name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        vols,
+        vec![
+            ("cc".into(), "ready".into(), None, None, false, false),
+            ("pc".into(), "ready".into(), None, None, false, false),
+            ("cc".into(), "busy".into(), None, None, true, true),
+        ]
+    );
+    let dep: (String, Option<String>, Option<i32>, i32) = sqlx::query_as(
+        "SELECT scope, claim, size_mib, retain_seconds FROM volume_class WHERE name = 'dep'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        dep,
+        ("deployment".into(), Some("operator-claim".into()), None, 0)
+    );
     let r: Vec<i32> = sqlx::query_scalar("SELECT retain_seconds FROM volume_class")
         .fetch_all(&pool)
         .await
         .unwrap();
-    assert_eq!(r, vec![0, 0]);
+    assert_eq!(r, vec![0, 0, 0]);
 }
 
 /// A volume row's variable columns: scope, conversation, task, state, and whether it has an owner, a lease and a holder.
