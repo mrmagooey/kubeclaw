@@ -2310,7 +2310,9 @@
           "timeout",
           "turn_cancelled",
           "record_failed",
-          "coordinator_restart"
+          "coordinator_restart",
+          "repeat_declined",
+          "approval_backlog"
         ],
         "type": "string"
       },
@@ -2378,7 +2380,8 @@
           "approved",
           "denied",
           "expired",
-          "cancelled"
+          "cancelled",
+          "refused"
         ],
         "type": "string"
       },
@@ -13469,7 +13472,8 @@
                 "approved",
                 "denied",
                 "expired",
-                "cancelled"
+                "cancelled",
+                "refused"
               ],
               "type": "string"
             }
@@ -38828,7 +38832,8 @@
                 "approved",
                 "denied",
                 "expired",
-                "cancelled"
+                "cancelled",
+                "refused"
               ],
               "type": "string"
             }
@@ -40346,7 +40351,8 @@
                 "approved",
                 "denied",
                 "expired",
-                "cancelled"
+                "cancelled",
+                "refused"
               ],
               "type": "string"
             }

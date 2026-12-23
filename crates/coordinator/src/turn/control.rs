@@ -541,6 +541,12 @@ pub const DEFAULT_AGENT_MAX_RUN_DEPTH: u32 = 1;
 pub const MAX_AGENT_RUN_DEPTH: u32 = 1;
 /// `KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL` default and ceiling (docs/specs/2026-12-02-v2-agent-run-api.md section 5).
 pub const DEFAULT_AGENT_RUN_API_MAX_PER_PRINCIPAL: u32 = 5;
+/// Default of `KUBECLAW_CAPABILITY_PARKED_PER_TASK`: pending parked approvals of capability-started runs under one parent task.
+pub const DEFAULT_CAPABILITY_PARKED_PER_TASK: u32 = 1;
+/// Default of `KUBECLAW_CAPABILITY_PARKED_PER_USER`: pending parked approvals of capability-started runs of one user.
+pub const DEFAULT_CAPABILITY_PARKED_PER_USER: u32 = 3;
+/// Default of `KUBECLAW_CAPABILITY_PARKS_PER_HOUR`: parked approvals of capability-started runs one user may raise per hour.
+pub const DEFAULT_CAPABILITY_PARKS_PER_HOUR: u32 = 10;
 pub const MAX_AGENT_RUN_API_MAX_PER_PRINCIPAL: u32 = 20;
 
 /// What bounds subagent runs: `max_per_turn` counts `run_agent` and `start_agent` starts of one turn, `max_deadline_seconds` clamps a
@@ -563,6 +569,12 @@ pub struct AgentRunLimits {
     pub max_run_depth: u32,
     /// `KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL`: non-terminal API runs per user.
     pub api_max_per_principal: u32,
+    /// `KUBECLAW_CAPABILITY_PARKED_PER_TASK` (`1..=4`).
+    pub capability_parked_per_task: u32,
+    /// `KUBECLAW_CAPABILITY_PARKED_PER_USER` (`1..=20`).
+    pub capability_parked_per_user: u32,
+    /// `KUBECLAW_CAPABILITY_PARKS_PER_HOUR` (`1..=100`).
+    pub capability_parks_per_hour: u32,
     pub model_windows: std::collections::HashMap<String, u32>,
 }
 
@@ -571,6 +583,15 @@ impl AgentRunLimits {
     /// (`KUBECLAW_CONTEXT_WINDOW_TOKENS`).
     pub fn window_for(&self, model: &str, default: u32) -> u32 {
         self.model_windows.get(model).copied().unwrap_or(default)
+    }
+
+    /// The limits a capability-started run's park is checked against.
+    pub fn capability_park_limits(&self) -> kubeclaw_store::approval_request::CapabilityParkLimits {
+        kubeclaw_store::approval_request::CapabilityParkLimits {
+            per_task: i64::from(self.capability_parked_per_task),
+            per_user: i64::from(self.capability_parked_per_user),
+            per_hour: i64::from(self.capability_parks_per_hour),
+        }
     }
 }
 
@@ -585,6 +606,9 @@ impl Default for AgentRunLimits {
             max_chain_depth: DEFAULT_AGENT_MAX_CHAIN_DEPTH,
             max_run_depth: DEFAULT_AGENT_MAX_RUN_DEPTH,
             api_max_per_principal: DEFAULT_AGENT_RUN_API_MAX_PER_PRINCIPAL,
+            capability_parked_per_task: DEFAULT_CAPABILITY_PARKED_PER_TASK,
+            capability_parked_per_user: DEFAULT_CAPABILITY_PARKED_PER_USER,
+            capability_parks_per_hour: DEFAULT_CAPABILITY_PARKS_PER_HOUR,
             model_windows: std::collections::HashMap::new(),
         }
     }
@@ -683,6 +707,9 @@ impl TurnControl {
                 max_chain_depth: config.agent_max_chain_depth,
                 max_run_depth: config.agent_max_run_depth,
                 api_max_per_principal: config.agent_run_api_max_per_principal,
+                capability_parked_per_task: config.capability_parked_per_task,
+                capability_parked_per_user: config.capability_parked_per_user,
+                capability_parks_per_hour: config.capability_parks_per_hour,
                 model_windows: config.model_windows.clone(),
             })
     }
@@ -1590,10 +1617,19 @@ mod tests {
     }
 
     #[test]
+    fn capability_park_limits_maps_the_three_fields() {
+        let l = AgentRunLimits { capability_parked_per_task: 2, capability_parked_per_user: 7, capability_parks_per_hour: 40, ..Default::default() };
+        let p = l.capability_park_limits();
+        assert_eq!((p.per_task, p.per_user, p.per_hour), (2, 7, 40));
+        let d = AgentRunLimits::default().capability_park_limits();
+        assert_eq!((d.per_task, d.per_user, d.per_hour), (1, 3, 10));
+    }
+
+    #[test]
     fn agent_run_limits_default_and_builder() {
         let d = TurnControl::default();
-        assert_eq!(d.agent_run_limits(), &AgentRunLimits { max_per_turn: 8, max_deadline_seconds: 3600, max_background: 50, max_per_task: 4, allowed_models: vec![], max_chain_depth: 3, max_run_depth: 1, api_max_per_principal: 5, model_windows: Default::default() });
-        let l = AgentRunLimits { max_per_turn: 2, max_deadline_seconds: 60, max_background: 3, max_per_task: 2, allowed_models: vec!["m".into()], max_chain_depth: 1, max_run_depth: 0, api_max_per_principal: 2, model_windows: [("m".to_string(), 64_000)].into() };
+        assert_eq!(d.agent_run_limits(), &AgentRunLimits { max_per_turn: 8, max_deadline_seconds: 3600, max_background: 50, max_per_task: 4, allowed_models: vec![], max_chain_depth: 3, max_run_depth: 1, api_max_per_principal: 5, capability_parked_per_task: 1, capability_parked_per_user: 3, capability_parks_per_hour: 10, model_windows: Default::default() });
+        let l = AgentRunLimits { max_per_turn: 2, max_deadline_seconds: 60, max_background: 3, max_per_task: 2, allowed_models: vec!["m".into()], max_chain_depth: 1, max_run_depth: 0, api_max_per_principal: 2, capability_parked_per_task: 2, capability_parked_per_user: 4, capability_parks_per_hour: 20, model_windows: [("m".to_string(), 64_000)].into() };
         assert_eq!(TurnControl::default().with_agent_run_limits(l.clone()).agent_run_limits(), &l);
     }
 

@@ -637,7 +637,7 @@ async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, 
             );
             kubeclaw_store::approval_notice::ParkNotice { text, code_hash: crate::turn::approval::code_hash(&code), channel_approve }
         });
-        let result = tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, agent_run::park_run(&deps.pool, row.id, owner, row.execution, rows_from_seq, &batch, &outcome.counts, request.clone(), notice, stored.clone(), crate::turn::agent::MAX_RUN_APPROVALS, &sibling_match, &kubeclaw_store::approval_request::CapabilityParkLimits::default()))
+        let result = tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, agent_run::park_run(&deps.pool, row.id, owner, row.execution, rows_from_seq, &batch, &outcome.counts, request.clone(), notice, stored.clone(), crate::turn::agent::MAX_RUN_APPROVALS, &sibling_match, &deps.turn_control.agent_run_limits().capability_park_limits()))
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("the park transaction timed out")));
         if matches!(result, Ok(Park::CodeCollision)) {

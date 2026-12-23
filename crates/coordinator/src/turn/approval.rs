@@ -406,6 +406,7 @@ wire_enum! {
         Denied => "denied",
         Expired => "expired",
         Cancelled => "cancelled",
+        Refused => "refused",
     }
 }
 
@@ -420,6 +421,8 @@ wire_enum! {
         TurnCancelled => "turn_cancelled",
         RecordFailed => "record_failed",
         CoordinatorRestart => "coordinator_restart",
+        RepeatDeclined => "repeat_declined",
+        ApprovalBacklog => "approval_backlog",
     }
 }
 
@@ -973,6 +976,10 @@ pub enum Refusal {
     TooManyApprovals,
     /// P16: a resumed run's `parked_call` and its request row disagree (run, digest, principal or tool): fail closed.
     Inconsistent,
+    /// A capability run's call repeats one the user already declined for the same parent task: answered without a new prompt.
+    RepeatDeclined,
+    /// A capability run's park was refused by the per-task, per-user or hourly limit: no prompt was raised.
+    ApprovalBacklog,
 }
 
 impl Refusal {
@@ -988,6 +995,8 @@ impl Refusal {
             Refusal::CannotWait => "cannot_wait",
             Refusal::TooManyApprovals => "too_many_approvals",
             Refusal::Inconsistent => "inconsistent_record",
+            Refusal::RepeatDeclined => "repeat_declined",
+            Refusal::ApprovalBacklog => "approval_backlog",
         }
     }
 
@@ -1003,18 +1012,22 @@ impl Refusal {
             Refusal::CannotWait => "This tool needs approval, but this run cannot wait for one.",
             Refusal::TooManyApprovals => "This run has asked for approval too many times.",
             Refusal::Inconsistent => "The approval record for this tool call could not be verified, so the tool call was not run.",
+            Refusal::RepeatDeclined => "The user declined this tool call.",
+            Refusal::ApprovalBacklog => "Approval requests are limited right now. Try again later or finish without this call.",
         }
     }
 }
 
 impl Refusal {
-    /// The refusal a decided parked request stands for (P10, P16): `denied` by an operator, `denied` by the owner, or `expired`; any
+    /// The refusal a decided parked request stands for (P10, P16): `denied` by an operator, `denied` by the owner, `refused` (a limit or a repeat), or `expired`; any
     /// other state (a cancelled request) reads as expired, the one "it was never approved" text.
     pub fn of_decided(state: &str, resolution: Option<&str>) -> Refusal {
         match (state, resolution) {
             ("denied", Some("admin")) => Refusal::OperatorDenied,
             ("denied", Some("delegate")) => Refusal::DelegateDenied,
             ("denied", _) => Refusal::Declined,
+            ("refused", Some("repeat_declined")) => Refusal::RepeatDeclined,
+            ("refused", _) => Refusal::ApprovalBacklog,
             _ => Refusal::Expired,
         }
     }
@@ -1701,6 +1714,7 @@ mod tests {
             (ApprovalState::Denied, "denied"),
             (ApprovalState::Expired, "expired"),
             (ApprovalState::Cancelled, "cancelled"),
+            (ApprovalState::Refused, "refused"),
         ];
         for (s, text) in states {
             assert_eq!(s.as_str(), text);
@@ -1716,6 +1730,8 @@ mod tests {
             (Resolution::TurnCancelled, "turn_cancelled"),
             (Resolution::RecordFailed, "record_failed"),
             (Resolution::CoordinatorRestart, "coordinator_restart"),
+            (Resolution::RepeatDeclined, "repeat_declined"),
+            (Resolution::ApprovalBacklog, "approval_backlog"),
         ];
         for (s, text) in resolutions {
             assert_eq!(s.as_str(), text);
@@ -1723,6 +1739,53 @@ mod tests {
             assert_eq!(serde_json::to_value(s).unwrap(), serde_json::json!(text));
         }
         assert_eq!((ApprovalState::parse("Pending"), Resolution::parse("")), (None, None));
+    }
+
+    #[test]
+    fn refusal_reason_and_text_of_the_new_variants() {
+        assert_eq!(Refusal::RepeatDeclined.reason(), "repeat_declined");
+        assert_eq!(Refusal::RepeatDeclined.text(), "The user declined this tool call.");
+        assert_eq!(Refusal::ApprovalBacklog.reason(), "approval_backlog");
+        assert_eq!(
+            Refusal::ApprovalBacklog.text(),
+            "Approval requests are limited right now. Try again later or finish without this call."
+        );
+    }
+
+    #[test]
+    fn from_approval_refusal_maps_both_new_variants_to_approval_declined() {
+        use crate::turn::failure::{from_approval_refusal, FailureCode};
+        assert_eq!(from_approval_refusal(Refusal::RepeatDeclined), FailureCode::ApprovalDeclined);
+        assert_eq!(from_approval_refusal(Refusal::ApprovalBacklog), FailureCode::ApprovalDeclined);
+    }
+
+    #[test]
+    fn of_decided_refused_arms() {
+        assert_eq!(Refusal::of_decided("refused", Some("repeat_declined")), Refusal::RepeatDeclined);
+        assert_eq!(Refusal::of_decided("refused", Some("approval_backlog")), Refusal::ApprovalBacklog);
+        assert_eq!(Refusal::of_decided("refused", Some("x")), Refusal::ApprovalBacklog);
+        assert_eq!(Refusal::of_decided("refused", None), Refusal::ApprovalBacklog);
+        assert_eq!(Refusal::of_decided("denied", Some("admin")), Refusal::OperatorDenied);
+        assert_eq!(Refusal::of_decided("cancelled", None), Refusal::Expired);
+    }
+
+    /// The quoted values of the `IN (...)` list that follows `marker` in the migration.
+    fn check_list(sql: &str, marker: &str) -> std::collections::BTreeSet<String> {
+        let rest = &sql[sql.find(marker).unwrap_or_else(|| panic!("{marker} not found"))..];
+        let open = rest.find("IN (").expect("IN list") + 4;
+        let list = &rest[open..open + rest[open..].find(')').expect("closing paren")];
+        list.split(',').map(|v| v.trim().trim_matches('\'').to_string()).collect()
+    }
+
+    #[test]
+    fn state_and_resolution_lists_match_migration_0121() {
+        let sql = include_str!("../../../store/migrations/0121_capability_run_approvals.sql");
+        let states = check_list(sql, "ADD CONSTRAINT approval_request_state_check");
+        let resolutions = check_list(sql, "ADD CONSTRAINT approval_request_resolution_check");
+        let ours = |all: Vec<&str>| all.into_iter().map(String::from).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(states, ours(ApprovalState::ALL.iter().map(|s| s.as_str()).collect()));
+        assert_eq!(resolutions, ours(Resolution::ALL.iter().map(|s| s.as_str()).collect()));
+        assert_eq!(resolutions.len(), 10);
     }
 
     #[test]
