@@ -572,6 +572,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn too_many_runs_is_a_coded_429_with_retry_after_five_in_both_shapes() {
+        for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
+            let resp = Reason::TooManyRuns.render(shape);
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(resp.headers().get(RETRY_AFTER).unwrap(), "5");
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                v["error"]["message"],
+                "too_many_runs: this task already has the maximum number of running background runs"
+            );
+            assert_eq!(Reason::TooManyRuns.code(), "too_many_runs");
+        }
+    }
+
+    #[tokio::test]
     async fn concurrency_cap_carries_retry_after_one_in_both_shapes() {
         for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
             let resp = Reason::ConcurrencyCap.render(shape);
@@ -1188,6 +1204,7 @@ mod tests {
                         | Reason::TaskProgressRateLimited { .. }
                         | Reason::OutputBusy
                         | Reason::CapacityReached
+                        | Reason::TooManyRuns
                         | Reason::StartBusy
                         | Reason::DatabaseBusy
                         | Reason::ConcurrencyCap
@@ -1387,14 +1404,6 @@ mod tests {
                 "invalid_request_error",
                 "request_in_progress",
                 "request_in_progress: another start by this user is still running; retry",
-                false,
-            ),
-            (
-                Reason::TooManyRuns,
-                S::TOO_MANY_REQUESTS,
-                "rate_limit_error",
-                "too_many_runs",
-                "too_many_runs: this task already has the maximum number of running background runs",
                 false,
             ),
             (

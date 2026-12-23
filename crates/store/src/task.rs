@@ -665,6 +665,7 @@ struct ParentState {
     left_secs: f64,
     nested_calls: i32,
     chain_depth: i32,
+    principal: uuid::Uuid,
 }
 
 /// Where a child is started: the conversation and channel the parent must be in.
@@ -688,7 +689,7 @@ impl ParentState {
 }
 
 const PARENT_STATE_SQL: &str = "SELECT status, source, capability, channel_instance_id, conversation_ref, conversation_id, deadline_at, \
-                extract(epoch from deadline_at - now())::float8 AS left_secs, nested_calls, chain_depth \
+                extract(epoch from deadline_at - now())::float8 AS left_secs, nested_calls, chain_depth, principal \
          FROM task WHERE id = $1";
 
 /// A READ-ONLY look at the parent of a start, before anything is spent: the same refusals, in the same order, that [`lock_parent`] answers
@@ -708,11 +709,7 @@ pub async fn precheck_parent(
         .fetch_optional(pool)
         .await?;
     let place = ChildPlace { conversation_id, channel_instance, conversation_ref };
-    let owned: Option<uuid::Uuid> = sqlx::query_scalar("SELECT principal FROM task WHERE id = $1")
-        .bind(link.id.0)
-        .fetch_optional(pool)
-        .await?;
-    let Some(state) = state.filter(|s| owned == Some(principal.0) && s.is_the_running_parent(&place, link)) else {
+    let Some(state) = state.filter(|s| s.principal == principal.0 && s.is_the_running_parent(&place, link)) else {
         return Ok(Err(CreateOutcome::ParentNotRunning));
     };
     if !enough_time_left(state.left_secs, link.min_remaining_secs) {
