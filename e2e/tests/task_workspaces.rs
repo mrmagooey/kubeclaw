@@ -1,12 +1,13 @@
 // e2e/tests/task_workspaces.rs
 //
-// Task-scoped workspaces (docs/specs/2026-12-23-v2-task-workspaces.md): the sibling background runs of one capability (engine) task share a warm
+// Task-scoped workspaces (docs/specs/2026-12-23-v2-task-workspaces.md): the sibling background runs of one capability (engine) task (started one
+// after the other, never concurrently) share a warm
 // sandbox pod and a task volume at /work, nobody else sees them, and both are cleaned up when the task ends. The test process plays the engine
 // worker of `capability-echo` exactly as e2e/tests/capability_background_runs.rs does (a model turn calls `echo__slow_task` to create the
 // PARENT capability task, then the worker starts background agent runs under it through the gateway with the `svc:echo` token). The runs are
 // scripted by fake-llm: a run whose task text is `CALL_TOOL:kubeclaw/sandbox_exec:{...}` makes one sandbox call and ends with its result.
 //
-// Fixture: sandbox `box-task` (`network: none`, `approval: never`, allowlist touch/ls/cat, `warm {idle_seconds: 60, max_seconds: 600, scope:
+// Fixture: sandbox `box-task` (`network: none`, `approval: never`, allowlist touch/ls/cat, `warm {idle_seconds: 150, max_seconds: 600, scope:
 // task}`, volume class `e2e-task-work` at /work), the task class `e2e-task-work` (64 MiB, `retain_seconds: 0`), the agent profile `e2e_task_box`
 // (tools: exactly `kubeclaw/sandbox_exec`) and the echo capability's `uses.agents` entry for it (ceiling naming the tool, `approvals: true`:
 // a run is offered the sandbox tool only with the exact profile item, the opt-in and the user's sandbox grant). The sandbox is seeded straight
@@ -47,8 +48,10 @@ const KEPT_NOTE: &str =
     "(a new sandbox was started; earlier processes are gone; files in /work are kept)";
 /// A run that makes one sandbox call: the pod and PVC start inside the call, which can take a while on a cold node.
 const RUN_BUDGET: Duration = Duration::from_secs(240);
-/// 60 s idle + one 30 s warm sweep tick, plus slack for the pod delete on a loaded node.
-const IDLE_REAP_BUDGET: Duration = Duration::from_secs(240);
+/// 150 s idle + two 30 s warm sweep ticks, plus slack for the pod delete on a loaded node.
+const IDLE_REAP_BUDGET: Duration = Duration::from_secs(330);
+/// How often a test that waits longer than the idle window (150 s) touches its other task's pod so it is not idle-reaped.
+const KEEPALIVE_EVERY: Duration = Duration::from_secs(20);
 /// Task end: warm sweep (30 s) stops the pod, the volume sweep (60 s) erases the volume; two sweep intervals of each plus slack.
 const TASK_END_BUDGET: Duration = Duration::from_secs(360);
 
@@ -205,7 +208,7 @@ impl World {
         )?;
         let limits = json!({"timeout_seconds": 30, "cpu": "1", "memory": "512Mi", "output_max_bytes": 262144, "work_mib": 256});
         let commands = json!({"mode": "allowlist", "allow": ["/bin/touch", "/bin/ls", "/bin/cat"]});
-        let warm = json!({"idle_seconds": 60, "max_seconds": 600, "scope": "task"});
+        let warm = json!({"idle_seconds": 150, "max_seconds": 600, "scope": "task"});
         let volumes = json!([{"class": CLASS, "path": "/work"}]);
         let tag = psql_scalar(&format!(
             "INSERT INTO sandbox_manifest (name, image, description, commands, network, credentials, limits, approval, warm, volumes) \
@@ -371,6 +374,22 @@ impl Engine {
         }
     }
 
+    /// Keeps this task's pod warm while a long wait goes on: one `ls /work` run at most every `KEEPALIVE_EVERY`.
+    fn keep_warm(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        ext: &str,
+        last: &mut Instant,
+        n: &mut u32,
+    ) -> Result<()> {
+        if last.elapsed() >= KEEPALIVE_EVERY {
+            *n += 1;
+            self.sandbox_run(rt, &format!("{ext}:keep{n}"), &["ls", "/work"])?;
+            *last = Instant::now();
+        }
+        Ok(())
+    }
+
     /// One background run that makes a single sandbox call with `argv`; returns its result text once it completed without an error.
     fn sandbox_run(
         &self,
@@ -392,7 +411,7 @@ impl Engine {
         );
         let result = view.result.clone().unwrap_or_default();
         ensure!(
-            !result.contains("exit ") && !result.contains("not offered") && !result.contains("unknown tool") && !result.contains("available only in background runs"),
+            !result.contains("exit ") && !result.contains("the sandbox is busy") && !result.contains("the task has ended") && !result.contains("volume in use by sandbox") && !result.contains("not offered") && !result.contains("unknown tool") && !result.contains("available only in background runs"),
             "the sandbox call of run {key} ({argv:?}) failed (is the tool offered to the run?): {result:?}"
         );
         Ok(result)
@@ -521,8 +540,8 @@ fn result_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn sees_marker(result: &str) -> bool {
-    result_lines(result).iter().any(|l| l == "marker")
+fn has_file(result: &str, name: &str) -> bool {
+    result_lines(result).iter().any(|l| l == name)
 }
 
 // ---------- tests ----------
@@ -546,7 +565,7 @@ fn sibling_runs_share_a_pod_and_a_volume_and_a_second_task_does_not() -> Result<
     );
     let second = ea.sandbox_run(&rt, &format!("{}:ls", a.ext), &["ls", "/work"])?;
     ensure!(
-        sees_marker(&second),
+        has_file(&second, "marker"),
         "the sibling run should see the file the first run wrote: {second:?}"
     );
 
@@ -587,10 +606,15 @@ fn sibling_runs_share_a_pod_and_a_volume_and_a_second_task_does_not() -> Result<
     );
 
     // Task B (same user, same conversation, same sandbox) does not see the file and has its own pod and volume.
+    eb.sandbox_run(
+        &rt,
+        &format!("{}:touch", b.ext),
+        &["touch", "/work/marker-b"],
+    )?;
     let other = eb.sandbox_run(&rt, &format!("{}:ls", b.ext), &["ls", "/work"])?;
     ensure!(
-        !sees_marker(&other),
-        "task B must not see task A's file: {other:?}"
+        has_file(&other, "marker-b") && !has_file(&other, "marker"),
+        "task B should list its own file and not task A's: {other:?}"
     );
     let rows_b = task_rows(&b.id)?;
     let volumes_b = task_volumes(&b.id)?;
@@ -623,7 +647,7 @@ fn sibling_runs_share_a_pod_and_a_volume_and_a_second_task_does_not() -> Result<
     // ...and task A still sees its own file (B's call did not disturb it).
     let again = ea.sandbox_run(&rt, &format!("{}:ls2", a.ext), &["ls", "/work"])?;
     ensure!(
-        sees_marker(&again),
+        has_file(&again, "marker"),
         "task A should still see its file: {again:?}"
     );
 
@@ -665,7 +689,7 @@ fn an_idle_reap_keeps_the_pvc_and_the_next_call_gets_the_volume_aware_note() -> 
     );
     wait_until(
         "the hold to be released",
-        Duration::from_secs(60),
+        Duration::from_secs(120),
         Duration::from_secs(2),
         || {
             Ok(
@@ -685,7 +709,7 @@ fn an_idle_reap_keeps_the_pvc_and_the_next_call_gets_the_volume_aware_note() -> 
     // The next call starts a new pod on the same volume: the file is still there and the result says so.
     let next = engine.sandbox_run(&rt, &format!("{}:ls", p.ext), &["ls", "/work"])?;
     ensure!(
-        sees_marker(&next),
+        has_file(&next, "marker"),
         "the file written before the reap should still be there: {next:?}"
     );
     ensure!(
@@ -741,11 +765,14 @@ fn completing_a_task_deletes_its_pod_and_pvc_within_two_sweeps() -> Result<()> {
 
     // Task A ends: its pod goes (warm sweep), then its volume (volume sweep; retain 0), with no further call.
     w.complete(&a)?;
+    // The waits below outlast the idle window: keep task B's pod warm so only task A's end is what they observe.
+    let (mut last, mut n) = (Instant::now(), 0u32);
     wait_until(
         "task A's pod and PVC to be deleted",
         TASK_END_BUDGET,
         Duration::from_secs(3),
         || {
+            eb.keep_warm(&rt, &b.ext, &mut last, &mut n)?;
             Ok(if !pod_present(&pod_a)? && !pvc_present(&pvc_a)? {
                 Some(())
             } else {
@@ -767,6 +794,7 @@ fn completing_a_task_deletes_its_pod_and_pvc_within_two_sweeps() -> Result<()> {
         Duration::from_secs(120),
         Duration::from_secs(3),
         || {
+            eb.keep_warm(&rt, &b.ext, &mut last, &mut n)?;
             Ok(
                 if task_rows(&a.id)?.is_empty() && task_volumes(&a.id)?.is_empty() {
                     Some(())
@@ -790,7 +818,7 @@ fn completing_a_task_deletes_its_pod_and_pvc_within_two_sweeps() -> Result<()> {
     );
     let listing = eb.sandbox_run(&rt, &format!("{}:ls", b.ext), &["ls", "/work"])?;
     ensure!(
-        sees_marker(&listing),
+        has_file(&listing, "marker"),
         "task B should still see its file: {listing:?}"
     );
 

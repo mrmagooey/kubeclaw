@@ -422,11 +422,11 @@ crates/store/migrations/0123_task_workspaces.sql @full
 crates/coordinator/src/gateway/agent_runs.rs capability_background_runs
 crates/coordinator/src/gateway/agent_runs_bg.rs capability_background_runs
 crates/coordinator/src/gateway/* capability_background_runs
-crates/coordinator/src/turn/agent/capability_bg.rs capability_background_runs
+crates/coordinator/src/turn/agent/capability_bg.rs capability_background_runs task_workspaces
 crates/coordinator/src/turn/agent/mod.rs capability_background_runs
 crates/coordinator/src/task/agent.rs capability_background_runs
 crates/coordinator/src/task/delivery.rs capability_background_runs
-crates/store/src/task.rs capability_background_runs
+crates/store/src/task.rs capability_background_runs task_workspaces
 crates/store/src/agent_run.rs capability_background_runs
 crates/store/src/approval_request.rs capability_background_runs
 crates/store/src/registry.rs capability_background_runs
