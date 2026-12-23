@@ -49,6 +49,8 @@ pub mod speak;
 pub mod volume;
 pub mod volume_metrics;
 pub(crate) mod warm;
+mod warm_task;
+mod warm_volumes;
 mod schedule;
 pub mod system_prompt;
 pub mod tools;
@@ -98,7 +100,11 @@ pub enum TurnKind {
     /// `depth` is the run's OWN `agent_run.run_depth` (a top-level run is 0) and `nest` whether the run is offered `kubeclaw/run_agent`
     /// (docs/specs/2026-11-24-v2-nested-agent-runs.md N3): its profile names the tool, it is model-started and `depth` is below
     /// `KUBECLAW_AGENT_MAX_RUN_DEPTH`. `user_present` of a child is its parent's, so the root turn's user can still answer.
-    AgentRun { run: uuid::Uuid, user_present: bool, depth: i32, nest: bool },
+    ///
+    /// `scope_task` is the task the run's task-scoped resources (warm sandbox, volumes) belong to: a background run's parent task, else its
+    /// own task, resolved once when the run starts; `None` for a foreground run outside a task and when it could not be resolved (task
+    /// scoped resources are then refused). A foreground child inherits its parent's.
+    AgentRun { run: uuid::Uuid, user_present: bool, depth: i32, nest: bool, scope_task: Option<uuid::Uuid> },
 }
 
 impl TurnKind {
@@ -118,6 +124,14 @@ impl TurnContext {
     pub fn agent_run(&self) -> Option<uuid::Uuid> {
         match self.kind {
             TurnKind::AgentRun { run, .. } => Some(run),
+            _ => None,
+        }
+    }
+
+    /// The task this context's task-scoped resources belong to; `None` for every kind but an `AgentRun` that has one.
+    pub fn scope_task(&self) -> Option<uuid::Uuid> {
+        match self.kind {
+            TurnKind::AgentRun { scope_task, .. } => scope_task,
             _ => None,
         }
     }
@@ -2303,8 +2317,10 @@ async fn admit_sandbox(
     // per-call copy (and returned for dispatch, which fails closed unless it claims that very row).
     let mut narrowed = snapshot.only(&entry.name);
     let mut pre = None;
-    if entry.approval == sandbox::Approval::FirstUse && entry.warm.is_some() {
-        match kubeclaw_store::warm_sandbox::peek(&deps.pool, &entry.name, ctx.principal.0, ctx.conversation.0).await {
+    // A task pod is looked up under the scope task's key, so only a pod of this run's own task can pre-approve its calls.
+    if entry.approval == sandbox::Approval::FirstUse && entry.warm.is_some() && sandbox::task_refusal_for(entry, ctx).is_none() {
+        let scope_task = entry.task_scoped().then(|| ctx.scope_task()).flatten();
+        match kubeclaw_store::warm_sandbox::peek(&deps.pool, &entry.name, ctx.principal.0, ctx.conversation.0, scope_task).await {
             Ok(Some(row)) if row.fingerprint == entry.fingerprint() && row.approved_commands.iter().any(|c| c == &prepared.argv[0]) => {
                 pre = Some(row.id);
                 if let Some(e) = narrowed.entries.get_mut(&entry.name) {
@@ -2471,6 +2487,9 @@ async fn dispatch_sandbox(
     let Some(entry) = sandbox::named(&arguments).and_then(|n| snapshot.entries.get(n)) else {
         return refused("unknown", "refused", failure::FailureCode::InvalidCall, sandbox::NO_SUCH_SANDBOX);
     };
+    if let Some(text) = sandbox::task_refusal_for(entry, ctx) {
+        return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, text);
+    }
     match kubeclaw_store::sandbox::get(&deps.pool, &entry.name).await {
         // Deleted: the name is no longer a registered one, so it counts under `unknown`; changed: the name is still registered, so it is the label.
         Ok(None) => return refused("unknown", "refused", failure::FailureCode::ToolUnavailable, sandbox::NO_SUCH_SANDBOX),
@@ -2489,8 +2508,8 @@ async fn dispatch_sandbox(
     };
     // W5-W11: a warm sandbox (only while warm sandboxes are switched on: `with_warm_switch`) runs in its conversation's pod.
     if entry.warm.is_some() {
-        // V4: a warm sandbox mounts no volumes this cycle (the admin route refuses the pair; a hand-edited row fails closed).
-        if !entry.volumes.is_empty() {
+        // Only a task-scoped warm sandbox mounts volumes (the admin route refuses a conversation-scoped pair; a hand-edited row fails closed).
+        if !entry.volumes.is_empty() && !entry.task_scoped() {
             return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, crate::task::background_text::TOOL_COULD_NOT_BE_RUN);
         }
         return warm::dispatch(deps, ctx, entry, &prepared, pre).await;
@@ -6426,6 +6445,19 @@ mod claims_site_tests {
         }
     }
 
+    #[test]
+    fn every_other_turn_kind_has_no_scope_task() {
+        for kind in [TurnKind::Inbound, TurnKind::Scheduled, TurnKind::TaskResult] {
+            let mut c = ctx_for(uuid::Uuid::new_v4());
+            c.kind = kind;
+            assert_eq!(c.scope_task(), None, "{kind:?}");
+        }
+        let scope = uuid::Uuid::new_v4();
+        let mut run = ctx_for(uuid::Uuid::new_v4());
+        run.kind = TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: false, depth: 0, nest: false, scope_task: Some(scope) };
+        assert_eq!(run.scope_task(), Some(scope));
+    }
+
     fn ctx_for(principal: uuid::Uuid) -> TurnContext {
         TurnContext {
             started_via: None,
@@ -6522,7 +6554,7 @@ mod claims_site_tests {
         // An agent run: never, even under a user (its approvals route to the root gate).
         for user_present in [true, false] {
             let mut run = ctx_for(uuid::Uuid::new_v4());
-            run.kind = TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present, depth: 1, nest: false };
+            run.kind = TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present, depth: 1, nest: false, scope_task: None };
             assert!(approval_context_of(&run).is_none(), "agent run, user_present={user_present}");
         }
     }
@@ -6671,6 +6703,42 @@ mod claims_site_tests {
                 handle_exec_meta("t", is_exec, None, &mut r);
             }
         }
+    }
+
+    /// A task-scoped sandbox entry reaching dispatch in a live turn (no scope task) is refused with the exact text before anything starts:
+    /// no warm row, no pod.
+    #[tokio::test]
+    async fn dispatch_refuses_a_task_scoped_sandbox_outside_a_background_run() {
+        let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+        let (_off, on) = seed_users(&pool).await;
+        let ring = KeyRing::generate("k1");
+        let d = deps(&pool, &ring);
+        let ctx = ctx_for(on);
+        assert_eq!(ctx.scope_task(), None);
+        let manifest = kubeclaw_store::sandbox::SandboxManifest {
+            name: "box_task_unit".into(),
+            image: "registry.example/box@sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+            description: "d".into(),
+            commands: serde_json::json!({"mode": "allowlist", "allow": ["/bin/echo"]}),
+            network: "none".into(),
+            credentials: vec![],
+            runtime_class: None,
+            limits: serde_json::json!({"timeout_seconds": 60, "cpu": "1", "memory": "512Mi", "output_max_bytes": 262_144, "work_mib": 256}),
+            approval: "never".into(),
+            warm: Some(serde_json::json!({"idle_seconds": 900, "max_seconds": 3600, "scope": "task"})),
+            run_as: None,
+            volumes: vec![],
+        };
+        let entry = sandbox::SandboxEntry::from_manifest(&manifest).unwrap().with_warm_switch(true);
+        assert!(entry.task_scoped());
+        let snapshot = sandbox::SandboxSnapshot { entries: [(entry.name.clone(), entry)].into() };
+        let args = serde_json::json!({"sandbox": "box_task_unit", "argv": ["/bin/echo", "hi"]});
+        let out = dispatch_sandbox(&d, &ctx, &snapshot, args, None, "tu1").await.unwrap();
+        assert_eq!(out.failure, Some(failure::FailureCode::ToolUnavailable));
+        assert_eq!(out.result["isError"], true);
+        assert_eq!(out.result["content"][0]["text"], "available only in background runs");
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM warm_sandbox").fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 0, "no warm row");
     }
 
     /// P4: a turn that is not live fails closed, driven through the gate itself: no mutex to wait on, no prompt, no registry entry, no

@@ -48,6 +48,7 @@ fn class(name: &str, scope: &str, size: u32) -> VolumeClass {
         idle_days: Some(30),
         claim: None,
         description: String::new(),
+        retain_seconds: 0,
     }
 }
 
@@ -60,6 +61,7 @@ fn deployment(name: &str, claim: &str) -> VolumeClass {
         idle_days: None,
         claim: Some(claim.into()),
         description: "shared".into(),
+        retain_seconds: 0,
     }
 }
 
@@ -92,6 +94,7 @@ async fn create_with(
         class,
         principal,
         conversation,
+        None,
         caps,
         w.me,
         LEASE,
@@ -309,7 +312,7 @@ async fn size_and_storage_class_are_immutable_with_instances() {
         c
     );
     // an erasing instance still pins the size (its PVC exists)
-    let r = vol::get_instance_for(&w.pool, "scratch", w.user, None)
+    let r = vol::get_instance_for(&w.pool, "scratch", w.user, None, None)
         .await
         .unwrap()
         .unwrap();
@@ -585,7 +588,7 @@ async fn create_inserts_a_busy_owned_row_with_the_class_size_and_pvc_name() {
     create_with(&w, "scratch", bob, None, CAPS).await.unwrap();
     create_with(&w, "notes", bob, Some(c1), CAPS).await.unwrap();
     assert_eq!(
-        vol::get_instance_for(&w.pool, "notes", w.user, Some(c1))
+        vol::get_instance_for(&w.pool, "notes", w.user, Some(c1), None)
             .await
             .unwrap()
             .unwrap()
@@ -593,14 +596,14 @@ async fn create_inserts_a_busy_owned_row_with_the_class_size_and_pvc_name() {
         a.id
     );
     assert_eq!(
-        vol::get_instance_for(&w.pool, "scratch", w.user, None)
+        vol::get_instance_for(&w.pool, "scratch", w.user, None, None)
             .await
             .unwrap()
             .unwrap()
             .id,
         r.id
     );
-    assert!(vol::get_instance_for(&w.pool, "scratch", w.user, Some(c1))
+    assert!(vol::get_instance_for(&w.pool, "scratch", w.user, Some(c1), None)
         .await
         .unwrap()
         .is_none());
@@ -761,6 +764,7 @@ async fn concurrent_creates_cannot_pass_a_cap_together() {
                 &format!("k{i}"),
                 user,
                 None,
+                None,
                 caps,
                 me,
                 LEASE,
@@ -797,6 +801,7 @@ async fn concurrent_creates_cannot_pass_a_cap_together() {
                 "scratch",
                 user,
                 None,
+                None,
                 caps,
                 me,
                 LEASE,
@@ -828,6 +833,7 @@ async fn concurrent_creates_for_one_scope_yield_one_row() {
                 "scratch",
                 user,
                 None,
+                None,
                 CAPS,
                 me,
                 LEASE,
@@ -854,7 +860,7 @@ async fn a_new_row_may_be_created_while_the_old_one_is_erasing() {
         .await
         .unwrap());
     assert!(
-        vol::get_instance_for(&w.pool, "scratch", w.user, None)
+        vol::get_instance_for(&w.pool, "scratch", w.user, None, None)
             .await
             .unwrap()
             .is_none(),
@@ -1359,6 +1365,7 @@ async fn a_create_racing_a_conversation_erase_leaves_no_live_row() {
                 "notes",
                 user,
                 Some(conv_id),
+                None,
                 CAPS,
                 me,
                 LEASE,
@@ -1401,6 +1408,7 @@ async fn a_create_racing_a_principal_erase_leaves_no_live_row() {
                 Uuid::new_v4(),
                 "scratch",
                 user,
+                None,
                 None,
                 CAPS,
                 me,

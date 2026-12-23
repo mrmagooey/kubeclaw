@@ -145,11 +145,13 @@ pub struct SandboxJob {
 }
 
 /// W14: where a warm pod's `/work` volume comes from. A per-call sandbox's `/work` volume comes from `ToolInvocation::mounts` (a mount at
-/// `/work`); warm sandboxes refuse volumes this cycle, so there is deliberately no PVC variant here.
+/// `/work`); a warm pod's comes from `WarmPodSpec::mounts` the same way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkSource {
     /// A disk-backed emptyDir sized by the sandbox's `work_mib` (clamped to the operator scratch ceiling).
     EmptyDir,
+    /// `/work` is a managed volume: the pod carries a mount at `/work` in `WarmPodSpec::mounts` (and only then).
+    Pvc,
 }
 
 /// W3: what `JobRunner::warm_start` builds one warm sandbox pod from.
@@ -163,6 +165,9 @@ pub struct WarmPodSpec {
     /// The pod's `activeDeadlineSeconds`.
     pub lifetime: std::time::Duration,
     pub work: WorkSource,
+    /// The PVCs the pod mounts, as for a per-call Job (`ToolInvocation::mounts`): managed volumes are labelled on the pod
+    /// (`kubeclaw.io/volumes`, `kubeclaw.io/volume-id-<n>`), deployment claims are read-only. A mount at `/work` replaces the emptyDir.
+    pub mounts: Vec<VolumeMount>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

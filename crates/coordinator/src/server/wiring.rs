@@ -881,6 +881,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         .with_background_max_seconds(config.background.max_deadline_seconds)
         .with_tool_scratch_max_mib(config.background.scratch_max_mib)
         .with_sandbox_warm_max_seconds(config.sandbox_warm_max_seconds)
+        .with_sandbox_warm_task_max_seconds(config.sandbox_warm_task_max_seconds)
         .with_volume_max_mib(config.volume_max_mib)
         .with_conversation_retention_days(config.retention_conversation_days)
         .with_member_source(Arc::new(crate::activity::roster::RosterMembers::new(

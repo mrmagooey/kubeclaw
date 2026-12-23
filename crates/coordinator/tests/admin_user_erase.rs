@@ -940,8 +940,8 @@ async fn warm_row(pool: &PgPool, jobs: &kubeclaw_coordinator::jobs::FakeJobRunne
     let pod = format!("kc-warm-{}", &id.simple().to_string()[..12]);
     start_row(
         pool,
-        &NewWarm { id, sandbox: "box", principal, conversation_id: conv, pod_name: &pod, fingerprint: "fp", lifetime: Duration::from_secs(3600) },
-        Caps { per_principal: 5, total: 50 },
+        &NewWarm { id, sandbox: "box", principal, conversation_id: conv, task_id: None, pod_name: &pod, fingerprint: "fp", lifetime: Duration::from_secs(3600) },
+        Caps { per_principal: 5, task_per_principal: 5, total: 50 },
         Uuid::new_v4(),
         Duration::from_secs(60),
     )
@@ -963,7 +963,7 @@ async fn warm_row(pool: &PgPool, jobs: &kubeclaw_coordinator::jobs::FakeJobRunne
     })
     .unwrap();
     jobs.insert_warm_pod(
-        WarmPodSpec { pod_name: pod.clone(), warm_id: id, tool: entry.job_row("/", 60), lifetime: Duration::from_secs(3600), work: WorkSource::EmptyDir },
+        WarmPodSpec { pod_name: pod.clone(), warm_id: id, tool: entry.job_row("/", 60), lifetime: Duration::from_secs(3600), work: WorkSource::EmptyDir, mounts: Vec::new() },
         WarmPhase::Running,
         chrono::Utc::now(),
     );

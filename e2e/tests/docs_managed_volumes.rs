@@ -36,9 +36,15 @@ fn the_tool_author_guide_documents_managed_volumes() {
             "`reclaimPolicy`",
             "A background tool (`background`) refuses `volumes`",
             "a `parallel_safe` tool may mount only read-only volumes",
-            "a `warm` sandbox refuses `volumes`",
+            "a conversation-scoped `warm` sandbox refuses `volumes`",
             "Files in <path> persist across conversations.",
             "Files in <path> persist for this conversation.",
+            "Files in <path> persist for this task.",
+            "`task`: one PVC per user, conversation and background task",
+            "`retain_seconds`",
+            "`available only in background runs`",
+            "`the task has ended`",
+            "`volume in use by sandbox <name>`",
             "<path> is read-only shared data.",
             "Volumes add risks 369 to 374",
         ],
@@ -75,7 +81,12 @@ fn install_documents_the_component_the_accepted_risk_and_the_switches() {
             "`kubeclaw_volume_delete_failures_total{class}`",
             "`kubeclaw_volume_active`",
             "`volumes_pending`",
+            "`idle`, `erased`, `operator`, `orphan`, `task_ended`",
+            "**Task scope.**",
+            "`retain_seconds`",
+            "within about two minutes of the task's end",
             "See PROJECT-STATE risks 369-374.",
+            "### Upgrading to task-scoped workspaces (migration 0123)",
         ],
     );
 }
@@ -92,7 +103,7 @@ fn admin_api_and_changelog_mention_the_feature() {
             "The optional `volumes` list (default absent",
             "naming a class the stored manifest did not name needs `admin:volumes` besides `admin:tools`",
             "`volumes` (optional, absent when not set) has the shape and rules of a tool manifest's `volumes`",
-            "`volumes` together with `warm` is a `400` `invalid_sandbox`",
+            "`volumes` together with `warm` is a `400` `invalid_sandbox` (`field: volumes`) unless `warm.scope` is `task`",
         ],
     );
     assert_mentions("CHANGELOG.md", &read_norm("CHANGELOG.md"), &["Managed volumes", "`deploy/components/managed-volumes`", "`invoke volume:<class>`", "`KUBECLAW_VOLUMES`", "`0084`", "`volumes_pending`"]);

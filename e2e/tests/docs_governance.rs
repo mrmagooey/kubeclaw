@@ -13,13 +13,13 @@ fn project_state_has_risks_445_to_448_and_the_r2_status_row() {
         assert_risk_exists(n);
     }
     // 481-512: the RBAC review and the API programme's open items (scopes, conditional writes, transcript, CLI verbs, discovery gaps) the foreground Job cleanup risk, the run-scope risk, the gateway permit pools risk, the structured results risk, the nested approvals risk the service-mode guards risk, the open gateway review findings risk, the egress events risk the flow reader risk the coordinator HA residual risks (503 to 512) the capability background run risks (513 to 519) and the capability run approval risks (520 to 530).
-    for n in 481..=530 {
+    for n in 481..=542 {
         assert_risk_exists(n);
     }
     let raw = read_raw("docs/PROJECT-STATE.md");
     assert_eq!(
         highest_risk(&raw),
-        530,
+        542,
         "a new accepted risk changes the highest number: update this pin and docs_runtime_safety.rs"
     );
     assert_table_row(
@@ -83,4 +83,19 @@ fn project_state_records_risk_449_and_the_r3a_status_row_and_the_changelog_entry
         "PutInstanceConflict",
         "ratchet",
     ]);
+}
+
+#[test]
+fn the_task_scoped_workspace_risks_531_and_542_name_the_feature() {
+    let raw = read_raw("docs/PROJECT-STATE.md");
+    for n in [531u32, 542] {
+        let line = raw
+            .lines()
+            .find(|l| l.starts_with(&format!("{n}. **")))
+            .unwrap_or_else(|| panic!("docs/PROJECT-STATE.md has no risk {n}"));
+        assert!(
+            line.contains("task-scoped workspaces"),
+            "risk {n} must name the task-scoped workspaces feature: {line}"
+        );
+    }
 }

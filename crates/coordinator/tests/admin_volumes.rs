@@ -1147,7 +1147,7 @@ async fn sandbox_volume_rules() {
     w["warm"] = serde_json::json!({});
     let (s, v) = f.put_box(&f.token, &w).await;
     assert_eq!((s, v["field"].as_str()), (400, Some("volumes")), "{v}");
-    assert!(v["message"].as_str().unwrap().contains("warm"), "{v}");
+    assert!(v["message"].as_str().unwrap().contains("warm.scope is task"), "{v}");
     // a sandbox without volumes serialises exactly as before
     let (s, v) = f
         .put_box(&f.token, &box_json("plain", serde_json::json!([])))
@@ -1265,4 +1265,104 @@ async fn the_volume_second_check_writes_its_own_audit_row_after_the_primary_allo
         let rows = audit_of(&f.pool, "admin").await;
         assert_eq!(&rows[before..], [row(primary, "allow"), row("admin:volumes", "allow")], "{kind}");
     }
+}
+
+#[tokio::test]
+async fn task_class_validation() {
+    let f = Fixture::new().await;
+    let (s, v) = f
+        .put_class("tmp", &serde_json::json!({"name": "tmp", "scope": "task", "size_mib": 64, "retain_seconds": 3600}))
+        .await;
+    assert_eq!((s, v["scope"].as_str(), v["retain_seconds"].as_u64()), (201, Some("task"), Some(3600)), "{v}");
+    assert!(v.get("idle_days").is_none(), "a task class has no idle_days: {v}");
+    let (s, v) = f.put_class("plain", &serde_json::json!({"name": "plain", "scope": "task", "size_mib": 64, "storage_class": "fast"})).await;
+    assert_eq!(s, 201, "{v}");
+    assert!(v.get("retain_seconds").is_none(), "an absent retain_seconds stores 0 and is not echoed: {v}");
+    assert_eq!(f.get("/admin/volumes/plain").await.1.get("retain_seconds"), None);
+    let refused = |body: serde_json::Value, field: &'static str| {
+        let f = &f;
+        async move {
+            let name = body["name"].as_str().unwrap().to_string();
+            let (s, v) = f.put_class(&name, &body).await;
+            assert_eq!((s, v["code"].as_str(), v["field"].as_str()), (400, Some("invalid_volume"), Some(field)), "{body}: {v}");
+        }
+    };
+    refused(serde_json::json!({"name": "t1", "scope": "task", "size_mib": 64, "idle_days": 3}), "idle_days").await;
+    refused(serde_json::json!({"name": "t1", "scope": "task", "size_mib": 64, "claim": "c"}), "claim").await;
+    refused(serde_json::json!({"name": "t1", "scope": "task"}), "size_mib").await;
+    refused(serde_json::json!({"name": "t1", "scope": "task", "size_mib": 64, "retain_seconds": 86401}), "retain_seconds").await;
+    refused(serde_json::json!({"name": "t1", "scope": "task", "size_mib": 64, "retain_seconds": -1}), "retain_seconds").await;
+    refused(serde_json::json!({"name": "t1", "scope": "principal", "size_mib": 64, "retain_seconds": 5}), "retain_seconds").await;
+    refused(serde_json::json!({"name": "t1", "scope": "conversation", "size_mib": 64, "retain_seconds": 5}), "retain_seconds").await;
+    refused(serde_json::json!({"name": "t1", "scope": "deployment", "claim": "shared-ref", "retain_seconds": 5}), "retain_seconds").await;
+    let (s, v) = f.put_class("tmp", &serde_json::json!({"name": "tmp", "scope": "task", "size_mib": 64, "retain_seconds": 86400})).await;
+    assert_eq!((s, v["retain_seconds"].as_u64()), (200, Some(86400)), "{v}");
+
+    // With instances the scope stays immutable (409), retain_seconds does not.
+    let (_u, _id) = {
+        let user = seed_local_user(&f.pool, &format!("u-{}", Uuid::new_v4()), "pw pw pw pw 123").await.0;
+        let id = Uuid::new_v4();
+        let holder = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO managed_volume (id, class, scope, principal, conversation_id, task_id, holder_warm_id, pvc_name, size_mib, state) \
+             VALUES ($1, 'tmp', 'task', $2, $3, $4, $5, $6, 64, 'busy')",
+        )
+        .bind(id)
+        .bind(user)
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .bind(holder)
+        .bind(kubeclaw_store::volume::pvc_name(id))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        let (s, list) = f.get("/admin/volumes/tmp/instances").await;
+        assert_eq!(s, 200, "{list}");
+        let row = &list["items"][0];
+        assert_eq!((row["scope"].as_str(), row["task_id"].is_string(), row["holder_warm_id"].as_str()), (Some("task"), true, Some(holder.to_string().as_str())), "{row}");
+        (user, id)
+    };
+    let (s, v) = f.put_class("tmp", &serde_json::json!({"name": "tmp", "scope": "principal", "size_mib": 64})).await;
+    assert_eq!((s, v["code"].as_str()), (409, Some("volume_immutable")), "{v}");
+    let (s, v) = f.put_class("tmp", &serde_json::json!({"name": "tmp", "scope": "task", "size_mib": 64, "retain_seconds": 10})).await;
+    assert_eq!((s, v["retain_seconds"].as_u64()), (200, Some(10)), "{v}");
+
+    // Other scopes show null task fields.
+    f.seed_classes().await;
+    insert_user_and_instance(&f, "scratch", "ready", None).await;
+    let (_, list) = f.get("/admin/volumes/scratch/instances").await;
+    let row = &list["items"][0];
+    assert!(row["task_id"].is_null() && row["holder_warm_id"].is_null(), "{row}");
+}
+
+#[tokio::test]
+async fn a_task_warm_sandbox_may_declare_only_task_and_deployment_classes() {
+    let f = Fixture::new().await;
+    f.seed_classes().await;
+    let (s, v) = f.put_class("tmp", &serde_json::json!({"name": "tmp", "scope": "task", "size_mib": 64})).await;
+    assert_eq!(s, 201, "{v}");
+    let task_box = |name: &str, volumes: serde_json::Value| {
+        let mut b = box_json(name, volumes);
+        b["warm"] = serde_json::json!({"scope": "task"});
+        b
+    };
+    let (s, v) = f
+        .put_box(&f.token, &task_box("tw", serde_json::json!([{"class": "tmp", "path": "/work"}, {"class": "ref", "path": "/ref"}])))
+        .await;
+    assert_eq!(s, 201, "a task class at /work and a deployment class: {v}");
+    assert_eq!((v["volumes"][1]["read_only"].as_bool(), v["warm"]["scope"].as_str()), (Some(true), Some("task")), "{v}");
+    for (class, field) in [("scratch", "volumes[0].class"), ("notes", "volumes[0].class")] {
+        let (s, v) = f.put_box(&f.token, &task_box("tx", serde_json::json!([{"class": class, "path": "/x"}]))).await;
+        assert_eq!((s, v["field"].as_str()), (400, Some(field)), "{class}: {v}");
+        assert_eq!(f.get("/admin/sandboxes/tx").await.0, 404, "a refused PUT stores nothing");
+    }
+    // A conversation-scoped warm sandbox still refuses volumes, with the new message.
+    let mut conv = box_json("cw", serde_json::json!([{"class": "tmp", "path": "/work"}]));
+    conv["warm"] = serde_json::json!({"scope": "conversation"});
+    let (s, v) = f.put_box(&f.token, &conv).await;
+    assert_eq!((s, v["field"].as_str()), (400, Some("volumes")), "{v}");
+    assert_eq!(v["message"], "volumes can be combined with warm only when warm.scope is task");
+    // A plain (non-warm) sandbox may declare a task class.
+    let (s, v) = f.put_box(&f.token, &box_json("pl", serde_json::json!([{"class": "tmp", "path": "/work"}]))).await;
+    assert_eq!(s, 201, "{v}");
 }

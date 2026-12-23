@@ -304,6 +304,7 @@ mod tests {
             user_present: true,
             depth: 0,
             nest: false,
+            scope_task: None,
         };
         assert!(!t.offered_in(&ctx(run)));
     }

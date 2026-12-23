@@ -254,6 +254,7 @@ fn class(name: &str, scope: &str) -> VolumeClass {
         idle_days: (scope != "deployment").then_some(30),
         claim: None,
         description: String::new(),
+        retain_seconds: 0,
     }
 }
 
@@ -371,6 +372,7 @@ async fn seed_row(w: &W, class: &str, principal: PrincipalId, conv: Option<Uuid>
         class,
         principal.0,
         conv,
+        None,
         w.deps.turn_control.volume_caps(),
         me,
         Duration::from_secs(60),
@@ -598,6 +600,7 @@ async fn an_agent_run_context_uses_its_own_principal() {
         user_present: true,
         depth: 1,
         nest: false,
+        scope_task: None,
     };
     // The run's context carries its owner as the principal; the volume is keyed by it, never by a run id.
     let decls = vec![VolumeDecl {

@@ -60,6 +60,8 @@ pub const DEFAULT_WORK_MIB: u64 = 256;
 /// Defaults of a `warm` block (docs/specs/2026-11-26-v2-warm-sandboxes.md W1) and its lower bounds.
 pub use kubeclaw_store::warm_sandbox::DEFAULT_IDLE_SECONDS as DEFAULT_WARM_IDLE_SECONDS;
 pub const DEFAULT_WARM_MAX_SECONDS: u64 = 3600;
+/// The `max_seconds` of a task-scoped warm block that sets none and of a hand-edited task row: the task ceiling's default.
+pub const DEFAULT_WARM_TASK_MAX_SECONDS: u64 = 86_400;
 pub const MIN_WARM_IDLE_SECONDS: u64 = 60;
 pub const MIN_WARM_MAX_SECONDS: u64 = 300;
 
@@ -201,6 +203,7 @@ pub fn validate_sandbox(
     catalog: &kubeclaw_broker::Catalog,
     service_names: &std::collections::HashSet<String>,
     warm_ceiling: u64,
+    warm_task_ceiling: u64,
 ) -> Result<SandboxManifest, AdminError> {
     precheck_sandbox(body)?;
     let obj = body.as_object().expect("the schema requires an object");
@@ -225,10 +228,10 @@ pub fn validate_sandbox(
         .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
 
-    // warm (W1): ranges against the operator ceiling, defaults when the block is partial.
+    // warm (W1): ranges against the operator ceiling of its scope, defaults when the block is partial.
     let warm = match obj.get("warm") {
         None => None,
-        Some(w) => Some(validate_warm(w, warm_ceiling)?),
+        Some(w) => Some(validate_warm(w, warm_ceiling, warm_task_ceiling)?),
     };
     if warm.is_some() && !credentials.is_empty() {
         return Err(invalid("warm", "a warm sandbox may not hold credentials (no long-lived tokens); remove warm or credentials"));
@@ -364,16 +367,14 @@ pub fn validate_sandbox(
         None => None,
     };
 
-    // volumes (V4): shape, `/work` allowed exactly, and not with warm (consistent YAGNI line). Class existence and the read-only rule are
-    // checked with the classes loaded, in the route.
+    // volumes (V4): shape, `/work` allowed exactly, and with warm only for a task-scoped pod. Class existence, the read-only rule and the
+    // classes a task pod may hold are checked with the classes loaded, in the route.
     let volumes: Vec<kubeclaw_store::volume::VolumeDecl> = match obj.get("volumes") {
         Some(v) => serde_json::from_value(v.clone()).map_err(|_| invalid("volumes", "volumes does not match its expected shape"))?,
         None => Vec::new(),
     };
     if !volumes.is_empty() {
-        if warm.is_some() {
-            return Err(invalid("volumes", "volumes cannot be combined with warm in this release; remove one of them"));
-        }
+        check_volumes_with_warm(warm.as_ref())?;
         super::volume_routes::check_decls(&volumes, true).map_err(|(field, msg)| invalid(&field, msg))?;
     }
 
@@ -393,11 +394,51 @@ pub fn validate_sandbox(
     })
 }
 
-/// A `warm` block with its defaults applied: `idle_seconds` in `60..=max_seconds`, `max_seconds` in `300..=ceiling`. An unset
-/// `max_seconds` defaults to 3600 capped at the ceiling and an unset `idle_seconds` to 900 capped at `max_seconds`, so a partial block
-/// is never refused for a default.
-fn validate_warm(w: &serde_json::Value, ceiling: u64) -> Result<serde_json::Value, AdminError> {
+/// Whether a validated `warm` block is task-scoped (`validate_warm` writes `scope` only for a task block).
+fn is_task_warm(warm: Option<&serde_json::Value>) -> bool {
+    warm.is_some_and(|w| w.get("scope").is_some())
+}
+
+/// `volumes` with `warm` is accepted only for a task-scoped pod: a conversation pod would hold the volume for the conversation's life.
+fn check_volumes_with_warm(warm: Option<&serde_json::Value>) -> Result<(), AdminError> {
+    if warm.is_some() && !is_task_warm(warm) {
+        return Err(invalid("volumes", "volumes can be combined with warm only when warm.scope is task"));
+    }
+    Ok(())
+}
+
+/// A task-scoped warm pod holds its volumes for its life, so it may declare only `task` and `deployment` classes: a user-wide
+/// (`principal`) or conversation-wide volume must not be held hostage by a pod. Other sandboxes are unrestricted.
+pub fn check_warm_volume_classes(manifest: &SandboxManifest, classes: &[kubeclaw_store::volume::VolumeClass]) -> Result<(), AdminError> {
+    if !is_task_warm(manifest.warm.as_ref()) {
+        return Ok(());
+    }
+    for (i, d) in manifest.volumes.iter().enumerate() {
+        match classes.iter().find(|c| c.name == d.class) {
+            Some(c) if c.scope == "principal" || c.scope == "conversation" => {
+                return Err(invalid(
+                    &format!("volumes[{i}].class"),
+                    "a task-scoped warm sandbox may mount only task and deployment volume classes",
+                ))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// A `warm` block with its defaults applied. `scope` is `conversation` (default) or `task`; `max_seconds` is in `300..=ceiling` of the scope
+/// (the conversation or the task ceiling) and `idle_seconds` in `60..=max_seconds`. An unset `max_seconds` defaults to 3600 capped at the
+/// ceiling (the whole task ceiling for a task) and an unset `idle_seconds` to 900 capped at `max_seconds`, so a partial block is never
+/// refused for a default. Only a task block stores its `scope`.
+fn validate_warm(w: &serde_json::Value, conversation_ceiling: u64, task_ceiling: u64) -> Result<serde_json::Value, AdminError> {
     let obj = w.as_object().ok_or_else(|| invalid("warm", "warm must be an object"))?;
+    let task = match obj.get("scope").map(|v| v.as_str()) {
+        None | Some(Some("conversation")) => false,
+        Some(Some("task")) => true,
+        Some(_) => return Err(invalid("warm.scope", "warm.scope must be \"conversation\" or \"task\"")),
+    };
+    let ceiling = if task { task_ceiling } else { conversation_ceiling };
     let int = |key: &str| -> Result<Option<u64>, AdminError> {
         match obj.get(key) {
             None => Ok(None),
@@ -412,6 +453,7 @@ fn validate_warm(w: &serde_json::Value, ceiling: u64) -> Result<serde_json::Valu
             ))
         }
         Some(m) => m,
+        None if task => ceiling,
         None => DEFAULT_WARM_MAX_SECONDS.min(ceiling),
     };
     let idle = match int("idle_seconds")? {
@@ -424,7 +466,11 @@ fn validate_warm(w: &serde_json::Value, ceiling: u64) -> Result<serde_json::Valu
         Some(i) => i,
         None => DEFAULT_WARM_IDLE_SECONDS.min(max),
     };
-    Ok(serde_json::json!({ "idle_seconds": idle, "max_seconds": max }))
+    let mut out = serde_json::json!({ "idle_seconds": idle, "max_seconds": max });
+    if task {
+        out["scope"] = "task".into();
+    }
+    Ok(out)
 }
 
 /// Non-fatal findings of a registration (the PUT's `warnings`).
@@ -492,12 +538,19 @@ pub async fn put_sandbox_route(
     } else {
         Default::default()
     };
-    let mut manifest = validate_sandbox(&body, &state.catalog, &service_names, state.sandbox_warm_max_seconds)?;
+    let mut manifest = validate_sandbox(
+        &body,
+        &state.catalog,
+        &service_names,
+        state.sandbox_warm_max_seconds,
+        state.sandbox_warm_task_max_seconds,
+    )?;
     let mut scopes = Vec::new();
     if !manifest.volumes.is_empty() {
         let classes = super::volume_routes::load_classes(&state.pool, &manifest.volumes).await?;
         manifest.volumes = super::volume_routes::resolve_decls(&manifest.volumes, &classes, false)
             .map_err(|(field, msg)| invalid(&field, msg))?;
+        check_warm_volume_classes(&manifest, &classes)?;
         scopes = super::volume_routes::scopes_of(&classes);
     }
     if manifest.name != name {

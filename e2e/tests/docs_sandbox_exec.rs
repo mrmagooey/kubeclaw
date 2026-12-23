@@ -29,7 +29,7 @@ fn the_tool_author_guide_documents_sandboxes() {
             "LOST when the call ends",
             "may lower the sandbox's timeout, never raise it",
             "`KUBECLAW_SANDBOX_EXEC`",
-            "only in a turn where an approval is reachable",
+            "offered only where an approval is reachable",
             "`invoke sandbox:<name>`",
             "`tool:*`",
             "At most 16 sandboxes",
