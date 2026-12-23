@@ -4279,9 +4279,13 @@ async fn wait_started_on_waiting_returns_when_it_parks_again() {
     set_parked(&w, id, "running", None).await;
     tokio::time::sleep(Duration::from_millis(2500)).await;
     set_parked(&w, id, "waiting", Some(second)).await;
-    let ((status, _, v), _) = open.await.unwrap();
+    let ((status, _, v), took) = open.await.unwrap();
     assert_eq!(status, 200, "{v}");
     assert_eq!(v["pending_approval_id"], json!(second), "{v}");
+    assert!(
+        took >= Duration::from_millis(2400) && took < Duration::from_secs(12),
+        "returned on the second park, not at the deadline: {took:?}"
+    );
 }
 
 #[tokio::test]
@@ -4293,9 +4297,14 @@ async fn a_park_decided_inside_one_poll_is_missed_by_the_wait_and_get_shows_the_
     let open = spawn_get(&h, h.token(&w), format!("{}?wait=3", run_path(id)));
     wait_waiters(&h, 1).await;
     // waiting -> running -> waiting between two polls: the wait sees `waiting` both times and does not return early.
-    set_parked(&w, id, "running", None).await;
     let second = Uuid::new_v4();
-    set_parked(&w, id, "waiting", Some(second)).await;
+    // One statement: no poll can observe the intermediate `running`.
+    sqlx::query("UPDATE agent_run SET status = 'waiting', parked_call = $2 WHERE id = $1")
+        .bind(id)
+        .bind(json!({"approval_id": second.to_string()}))
+        .execute(&w.pool)
+        .await
+        .unwrap();
     let ((status, _, v), took) = open.await.unwrap();
     assert_eq!(status, 200, "{v}");
     assert!(took >= Duration::from_millis(2900), "the miss: {took:?}");
