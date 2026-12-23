@@ -1,6 +1,6 @@
 # v2 tool pod small items: declarable uid/gid and /dev/shm sizing
 
-Date 2026-10-27. Branch `feat/tool-pod-small` off v2 @ 835fb5e7. This is item 5 of 5 in the tool-pod programme. It follows item 1
+Date 2026-10-27. Branch `feat/tool-pod-small` off v2. This is item 5 of 5 in the tool-pod programme. It follows item 1
 (`docs/specs/2026-10-25-v2-tool-scratch.md`), item 2 (`docs/specs/2026-10-25-v2-https-proxy.md`), item 3
 (`docs/specs/2026-10-26-v2-tcp-entries.md`) and item 4 (`docs/specs/2026-10-26-v2-egress-profiles.md`).
 

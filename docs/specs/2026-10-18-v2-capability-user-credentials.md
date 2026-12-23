@@ -1,7 +1,7 @@
 # v2 per-user capability credentials (forgejo #118)
 
 Status: approved by the maintainer in chat (2026-10-17: "Fix the remaining open issues"; design choices: a 120 s per-call
-broker token, no pod binding). Branch `feat/capability-user-credentials` off `v2` @ a6c945ac (after the #109 merge).
+broker token, no pod binding). Branch `feat/capability-user-credentials` off `v2` (after the #109 merge).
 
 ## 1. Problem
 

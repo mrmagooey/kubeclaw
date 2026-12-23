@@ -1,8 +1,7 @@
 # KubeClaw v2 — rich results and routing fallback (interface gaps G3 + G8)
 
 STATUS: APPROVED — auto-develop round 2 (round 1 of the independent
-coherence review rejected, round 2 approved, 2026-10-05). Base: `v2` @
-`a14644c6`. Roadmap: `docs/plans/2026-10-04-v2-interface-gaps-roadmap.md`
+coherence review rejected, round 2 approved, 2026-10-05). Base: `v2`. Roadmap: `docs/plans/2026-10-04-v2-interface-gaps-roadmap.md`
 (G3; G8 is folded into this cycle).
 
 Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md` (trust

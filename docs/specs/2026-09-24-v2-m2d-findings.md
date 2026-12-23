@@ -1,6 +1,6 @@
 # KubeClaw v2 — M2d part 2: findings retention
 
-**Date:** 2026-09-24. **Branch:** `feat/v2-m2d-findings` (from `v2` @ `706afcd`).
+**Date:** 2026-09-24. **Branch:** `feat/v2-m2d-findings` (from `v2`).
 **Authority:** the architecture spec, plus context-window spec decision U3. This design passed two rounds of independent coherence review; round 1 rejected it with 3 concerns, and round 2 approved it with 3 refinements, all folded in below.
 
 ## 1. Why

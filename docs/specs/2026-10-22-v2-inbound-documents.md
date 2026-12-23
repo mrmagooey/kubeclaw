@@ -1,7 +1,7 @@
 # v2 inbound document attachments
 
 Status: approved (auto-develop; design coherence review passed in round 2). Roadmap item G5a of the interface-gaps programme.
-Date 2026-10-22. Base: v2 after the guard-hooks merge (`53ee4939`).
+Date 2026-10-22. Base: v2 after the guard-hooks merge.
 
 ## 1. Problem
 

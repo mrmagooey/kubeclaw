@@ -1,7 +1,7 @@
 # v2 tool-call guard: `kubeclaw.on_tool_call`
 
 Status: approved (auto-develop; design coherence review passed in round 1 with four in-design fixes applied). Cycle 1 of
-the second scenario-gap programme (`docs/scenario-gaps.md`, cross-cutting gap 1). Date 2026-10-30. Base: `v2` @ `c24c8c20`.
+the second scenario-gap programme (`docs/scenario-gaps.md`, cross-cutting gap 1). Date 2026-10-30. Base: `v2`.
 
 ## 1. Problem
 

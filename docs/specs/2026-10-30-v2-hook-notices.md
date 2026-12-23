@@ -1,8 +1,7 @@
 # v2 hook notices: `_meta["kubeclaw/notice"]`
 
 Status: approved (auto-develop; design coherence review passed after two rounds). Cycle 3 of the second scenario-gap
-programme (`docs/scenario-gaps.md`, cross-cutting gap 3). Date 2026-10-30. Base: `v2` @ `22265bbb` (drafted against
-`c24c8c20`; reconciled with gap 1 and gap 2, see the last section).
+programme (`docs/scenario-gaps.md`, cross-cutting gap 3). Date 2026-10-30. Base: `v2` (drafted; reconciled with gap 1 and gap 2, see the last section).
 
 ## 1. Problem
 
@@ -364,7 +363,7 @@ Per the project rule all three levels exist and pass.
 
 ## 9. Reconciliation with gaps 1 and 2
 
-Base moved from `c24c8c20` to `22265bbb` (gap 1 merge `4ab57c78`, gap 2 merge `22265bbb`).
+Base moved to the gap 2 merge (gap 1 merged, then gap 2).
 
 - Line numbers refreshed: `sanitize_user_message` 335->338, its callers 447/1615->481/1833, `run_tool_result_hooks` 897->1028,
   `call_tool_with_meta` 294->319, the tool-result hook calls 1303/2061->1438/2216 (callers named by function), because

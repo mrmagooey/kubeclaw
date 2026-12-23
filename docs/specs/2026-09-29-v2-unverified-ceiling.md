@@ -2,7 +2,7 @@
 
 STATUS: PROPOSED (2026-09-29)
 
-Base: `v2` @ `affaa4c6`. Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md` §4.2, §4.5, §9 risk 2.
+Base: `v2`. Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md` §4.2, §4.5, §9 risk 2.
 
 Research: `.superpowers/sdd/gap-closure/d4-ceiling-design-input.md`.
 

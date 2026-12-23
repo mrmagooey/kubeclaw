@@ -1,6 +1,6 @@
 # v2 tool-call rationale: the model states why it calls each tool
 
-Date 2026-11-21. Branch `feat/tool-rationale` off main a1d0f8ac. Companion UI change: kc-approval-ui branch `feat/rationale`.
+Date 2026-11-21. Branch `feat/tool-rationale` off main. Companion UI change: kc-approval-ui branch `feat/rationale`.
 
 ## 1. Request
 

@@ -2,7 +2,7 @@
 
 STATUS: PROPOSED (2026-10-01)
 
-Base: `v2` @ `fb59ddec`. Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md`
+Base: `v2`. Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md`
 (§4.5, §5). Decision log (binding, V1–V22 + assembled design, three coherence-review
 rounds, round 3 `coherent: true`):
 `.superpowers/sdd/gap-closure/verified-schemes-decision-log.md`. Research with

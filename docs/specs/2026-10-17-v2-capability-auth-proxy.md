@@ -1,6 +1,6 @@
 # v2 capability auth sidecar (forgejo #115)
 
-Status: approved (auto-develop; coherence review round 2 = coherent). Branch `feat/capability-auth-proxy` off `v2` @ `e662c9a0`.
+Status: approved (auto-develop; coherence review round 2 = coherent). Branch `feat/capability-auth-proxy` off `v2`.
 
 ## 1. Problem and decision
 

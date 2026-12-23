@@ -4,7 +4,7 @@
 
 Status: approved (auto-develop; design coherence review passed in round 2 after round-1 fixes to argument persistence, API
 key self-approval, the SSE list/subscribe race, row/audit ordering, the delivery/decision race, the object schema and
-feature scoping; round-2 state-machine rules folded into sections 4.3-4.6). Date 2026-11-20. Base: `main` @ `963e1000`.
+feature scoping; round-2 state-machine rules folded into sections 4.3-4.6). Date 2026-11-20. Base: `main`.
 Extends `2026-10-22-v2-tool-approval.md` and `2026-11-12-v2-tool-call-ask.md`; the text flow (`/approve <code>`,
 `/deny <code>`) is unchanged.
 

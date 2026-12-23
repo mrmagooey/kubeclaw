@@ -1,7 +1,7 @@
 # KubeClaw v2 — turn ordering, cancellation and deadline (interface gap G5a)
 
 STATUS: APPROVED — auto-develop round 2 (round 1 rejected, round 2 approved,
-2026-10-05). Base: `v2` @ `a0b34b78`. Roadmap:
+2026-10-05). Base: `v2`. Roadmap:
 `docs/plans/2026-10-04-v2-interface-gaps-roadmap.md` (G5, split into G5a = this
 spec and G5b = background tasks, not started).
 
@@ -27,7 +27,7 @@ task handle."* G5 is decomposed: **G5a (this cycle)** is turn ordering, turn
 cancellation and a turn deadline; **G5b (next cycle)** is background tasks with
 a handle whose completion delivers a follow-up turn.
 
-What is wrong at `v2 @ a0b34b78`, with evidence:
+What is wrong at `v2`, with evidence:
 
 1. **Two messages in one conversation run concurrently.**
    `channel/mod.rs` `handle_connection_body` (~l.322-335) `tokio::spawn`s

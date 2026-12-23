@@ -3,7 +3,7 @@
 STATUS: APPROVED — design decided via auto-develop (decision log D1–D9) and amended by a coherence
 review (A1–A7), 2026-10-14. All amendments are folded in below; where an amendment overrode a
 decision, only the amended form appears.
-Base: `v2` @ `072a8bb6`. Branch `feat/release-artifacts`.
+Base: `v2`. Branch `feat/release-artifacts`.
 
 Binding context: `docs/channel-adapter-guide.md` §17 "Consuming the contract" (lines 722–767, already
 merged: git dependency by `rev`, `default-features = false`, `tonic`/`prost` re-exports,
@@ -170,7 +170,7 @@ kubeclaw-proto = { git = "https://github.com/mrmagooey/kubeclaw.git", rev = "<sh
 ```
 
 runs `cargo fetch` twice: with `CARGO_NET_GIT_FETCH_WITH_CLI` **unset** and with it set to `true`.
-`<sha>` is a commit already on the forge (`072a8bb6`, the current `forgejo/v2`). The result decides
+`<sha>` is a commit already on the forge (the current `forgejo/v2`). The result decides
 §17's wording:
 
 | built-in git | `…WITH_CLI=true` | Guide §17 says |
@@ -246,7 +246,7 @@ cluster is needed or touched.
   achievable by documentation alone; the spec's fallback is the vendoring/binary path.
 - R7 x86_64 only; the image will not run on arm64 hosts without emulation. Documented, not solved.
 
-### 6.1 Gate result (2026-10-14, `scripts/verify-consumer.sh --rev 072a8bb6`)
+### 6.1 Gate result (2026-10-14, `scripts/verify-consumer.sh --rev <sha>`)
 
     builtin-git: PASS
     git-cli: PASS

@@ -5,7 +5,7 @@ reserved `Ack`, opt in through a Register flag, persist undelivered outbound end
 Postgres, redeliver on reconnect). This spec fixes the details. Revised after an
 independent spec review (double delivery, mixed sessions, erasure, sanitisation, #171,
 e2e driver).
-Base: `v2` @ 7065a1e2; rebased onto v2 after triage batches A and B merge, before its gate.
+Base: `v2`; rebased onto v2 after triage batches A and B merge, before its gate.
 Design input (code map with file:line): scratchpad `triage/c-design-input.md`.
 
 ## 1. Problem

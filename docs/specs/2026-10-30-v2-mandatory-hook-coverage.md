@@ -1,12 +1,10 @@
 # v2 mandatory hook coverage: `hook_config.<guard>.scope: granted | all`
 
 Status: approved design (auto-develop; coherence review passed after three rounds). Cycle 5 of the second scenario-gap
-programme (`docs/scenario-gaps.md`, cross-cutting gap 6; scenario 5). Date 2026-10-30. Base: `v2` @ `3f4ac549`.
+programme (`docs/scenario-gaps.md`, cross-cutting gap 6; scenario 5). Date 2026-10-30. Base: `v2`.
 File and line references below are to that tree.
 
-Reconciled 2026-11-07 against `v2` @ `3f4ac549`, after gaps 1 (`on_tool_call` guard, `4ab57c78`), 2 (typed failures,
-`22265bbb`), 3 (hook notices, `3852c67b`, `docs/specs/2026-10-30-v2-hook-notices.md`), 5a (task progress and output,
-`595bf441`, migration 0061) and 5b (task join, `3f4ac549`, migration 0062) merged. Changes, none touching the design's
+Reconciled 2026-11-07 against `v2`, after gaps 1 (`on_tool_call` guard), 2 (typed failures), 3 (hook notices, `docs/specs/2026-10-30-v2-hook-notices.md`), 5a (task progress and output, migration 0061) and 5b (task join, migration 0062) merged. Changes, none touching the design's
 decisions: (1) the permission is `admin:roles` (verb `admin`), not the draft's `admin:bindings`: no such grant exists, and
 `POST|DELETE /admin/bindings` are guarded by `admin:roles` (`binding_routes.rs:49`); the draft's phrase "the same call
 `create_binding_route` makes" already named that grant, so every `admin:bindings` of the draft (and of the approved decisions) reads `admin:roles` below; (2) all
@@ -166,7 +164,7 @@ resource name is introduced (the admin resource list in `ADMIN-API.md` is unchan
 ### 4.3 Every write path to `capability_manifest`
 
 Grepped across the whole worktree (`crates`, `deploy`, `scripts`, `reference`, `conformance`, `e2e`, migrations) for
-`INSERT INTO` / `UPDATE` / `DELETE FROM capability_manifest` at `3f4ac549`. The table is created by `0003_registry.sql` and
+`INSERT INTO` / `UPDATE` / `DELETE FROM capability_manifest` at the base. The table is created by `0003_registry.sql` and
 extended by `0018`, `0025`, `0026`, `0031`, `0046`, `0048` (`hook_config`), `0052`; no migration contains a data
 `UPDATE`/`INSERT` on it. There is no separate "install", "bootstrap", "enable" or "rotate" writer for capabilities: those
 words name other tables (see "do not touch the manifest" below). Production writers:
@@ -255,7 +253,7 @@ grants are neither used nor needed.
 #### 4.4a The anonymous principal (blocker-level requirement)
 
 `ANONYMOUS_PRINCIPAL` (`00000000-0000-0000-0000-000000000001`) holds no grants and cannot be bound, so it is exactly the principal
-`all` exists for; the guard must receive a working identity token for it. Traced in code at `3f4ac549`:
+`all` exists for; the guard must receive a working identity token for it. Traced in code at the base:
 - It is a real, active `user` row (`0010_anonymous_principal.sql`: username `anonymous`, status `active`, no email, no `kind`
   restriction).
 - `mint_workload_identity` has no grant or kind check. With an empty declaration nothing about the principal is read (the token
@@ -424,13 +422,13 @@ text:
 
 ### 4.11 Interactions with the merged gaps
 
-**Gap 1 (`on_tool_call`, `4ab57c78`).** `admit_tool_call` (`turn/mod.rs:818`) runs `hooks::run_tool_call_hooks` (`hooks.rs:1175`, call
+**Gap 1 (`on_tool_call`).** `admit_tool_call` (`turn/mod.rs:818`) runs `hooks::run_tool_call_hooks` (`hooks.rs:1175`, call
 site `turn/mod.rs:950`) after the quota (D15 there), the visibility and re-authorization checks and the argument schema check, before the
 egress gate and the approval prompt; an `all` `on_tool_call` guard runs at the same point with the same payload, the same
 `combine_tool_call` (`hooks.rs:839`) and the same audit reasons, and only the scope test and the delegation type differ. Gap 1's D6
 ("`/mcp` gateway calls are not guarded") is superseded for user-mode calls by §4.7 (a pointer is added to that spec, §6).
 
-**Gap 2 (typed tool failures, `22265bbb`).** A refused tool call, for any guard outcome (deny, closed failure, ambiguous), is the
+**Gap 2 (typed tool failures).** A refused tool call, for any guard outcome (deny, closed failure, ambiguous), is the
 existing `PreDispatchRefusal` with `FailureCode::NotPermitted` (`turn/mod.rs:951-955`; wire code `not_permitted`, text "this tool call is not
 permitted", `failure.rs`); an `all` guard changes nothing about that mapping. That includes the one new refusal cause here: a closed `all`
 guard whose service principal is missing or disabled (§4.4) refuses the call as `not_permitted` too (the typed code does not distinguish
@@ -438,7 +436,7 @@ guard whose service principal is missing or disabled (§4.4) refuses the call as
 record no typed failure of their own (a withheld result keeps the dispatch's failure code, if any), so an `all` scope adds none. On
 `/mcp` there is no turn and no End, hence no typed failure: the caller gets the `isError` result of §4.7 only.
 
-**Gap 3 (hook notices, `3852c67b`).** (1) The carve-out (D13, §4.6) is honoured: `notices_from` (`hooks.rs:408`) reads notices only
+**Gap 3 (hook notices).** (1) The carve-out (D13, §4.6) is honoured: `notices_from` (`hooks.rs:408`) reads notices only
 for `on_tool_result` and `on_turn_post`, so an `all` `on_turn_reply` (or `on_turn_pre`, `on_tool_call`) guard can neither emit nor review
 a notice, and no hook pass is added over notices. (2) An `all` `on_tool_result` guard CAN emit a notice, and now for every principal: it
 goes through the unchanged buffer (`trail.add_notices`, at most one per (hook, capability) per turn) to the guarded principal's own
@@ -465,7 +463,7 @@ runs after the End and is never reviewed by any guard, `all` included: documente
 - `on_turn_pre` and `on_turn_reply` `all` guards cover the follow-up turn itself (once per turn, not per member): the follow-up is a
   covered turn for a reply guard, so its reply is held and reviewed like any other.
 
-**Task join (`kubeclaw/join_tasks`, `3f4ac549`).** `join_tasks` is a builtin (`task/tools.rs:181`), so an `all` `on_tool_call` guard
+**Task join (`kubeclaw/join_tasks`).** `join_tasks` is a builtin (`task/tools.rs:181`), so an `all` `on_tool_call` guard
 sees its calls with `source: "builtin"`, `tool: "kubeclaw/join_tasks"` and the model's `arguments` (`task_ids`, `wait_seconds`) UNVALIDATED:
 `admit_tool_call` skips the schema check for builtins (`turn/mod.rs`: builtins validate their own arguments in `call`), so the guard must
 not assume a well-formed object. A deny refuses the call (no group is formed; each task then delivers on its own, and each result still
@@ -486,7 +484,7 @@ be adapter-only polish.
 
 ## 6. Docs to update
 
-Every sentence below is located at `3f4ac549`; wording pinned by a docs test is kept as a substring unless the row says the pin is
+Every sentence below is located at the base; wording pinned by a docs test is kept as a substring unless the row says the pin is
 edited (modified behaviour needs the existing tests updated).
 
 - `docs/INSTALL.md`: `### Guard hooks` (`:1021`) and `### Reply hooks` (`:1034`). "Scope and binding" at `:1025` and `:1039`: keep the
@@ -577,7 +575,7 @@ Per the repository rule, unit, integration and e2e levels all apply.
 ### 8.2 Integration (coordinator, in-process fake capability, real Postgres)
 
 In `crates/coordinator/tests/guard_hooks_turn.rs`, `tool_call_guard_turn.rs`, `capability_hooks.rs`, `principal_claims.rs`,
-`admin_registry.rs`, `capability_mcp.rs` / `gateway_pipeline.rs`, `task_join.rs` and `task_events.rs` (all exist at `3f4ac549`):
+`admin_registry.rs`, `capability_mcp.rs` / `gateway_pipeline.rs`, `task_join.rs` and `task_events.rs`:
 
 - **BLOCKER:** `an_all_scope_guard_with_declared_identity_claims_mints_for_the_anonymous_principal`
   (`principal_claims.rs`): `mint_workload_identity` with `ANONYMOUS_PRINCIPAL` and a declaration of username, email and

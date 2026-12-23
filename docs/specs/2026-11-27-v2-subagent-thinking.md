@@ -1,6 +1,6 @@
 # v2 subagent thinking: opt-in model thinking for subagent runs
 
-Status: r3 approved (auto-develop; r1: 1 blocking + 8 concerns, r2: 3 + 3 concerns addressed, r3 coherent with 4 minors folded in). Follows v2 thinking (merged 63511dd7), which never requests thinking for subagent runs.
+Status: r3 approved (auto-develop; r1: 1 blocking + 8 concerns, r2: 3 + 3 concerns addressed, r3 coherent with 4 minors folded in). Follows v2 thinking, which never requests thinking for subagent runs.
 
 ## 1. Request
 

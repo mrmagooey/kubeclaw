@@ -4,7 +4,7 @@
 > See `docs/PROJECT-STATE.md` §5f for the merged state and accepted risks
 > 64-66.
 
-**Branch:** `feat/v2-m2e-piece-b` (from `v2` @ `13881a7`).
+**Branch:** `feat/v2-m2e-piece-b` (from `v2`).
 **Authority:** `docs/specs/2026-09-24-v2-m2e-tunnel.md` §2 (piece B row). Designed via auto-develop; the decision log below passed an independent coherence review (coherent: true), whose two requested clarifications are folded in (§2 scope statement, B11's required CLI change, §5 operator action).
 
 ## 1. Why

@@ -1,7 +1,7 @@
 # KubeClaw v2 — third-party credentials for externally-deployed capabilities (interface gap G6b)
 
 STATUS: APPROVED — auto-develop round 2 (round 1 rejected, round 2 approved,
-2026-10-08). Base: `v2` @ `4dd8ae94` (G6a merged). Branch
+2026-10-08). Base: `v2` (G6a merged). Branch
 `feat/capability-credentials`. Roadmap: `docs/plans/2026-10-04-v2-interface-gaps-roadmap.md`
 (G6 row, split by G6a's spec and again by this one into G6b and G6c). Extends
 `docs/specs/2026-10-07-v2-workload-identity.md` (G6a): this spec adds ONE step
@@ -800,7 +800,7 @@ capability (the audit row is the explanation).
 None. Every point the approved decision log left open is a marked **(spec
 decision)** (SD1-SD13).
 
-## Appendix A. Code references verified against the worktree (`v2` @ `4dd8ae94`, read-only)
+## Appendix A. Code references verified against the worktree (`v2`, read-only)
 
 * `crates/coordinator/src/gateway/exchange.rs`: `run()` steps 0-11;
   `classify_mapping` / `Mapping::Active { capability, principal, epoch }`

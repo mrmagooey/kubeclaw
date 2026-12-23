@@ -1591,7 +1591,7 @@ async fn the_audit_line_names_principal_entry_and_destination_with_no_body() {
     );
 }
 
-/// R-G1-1 follow-up to b2d20734 (spec-compliance review of the
+/// R-G1-1 follow-up to the token-verification refactor (spec-compliance review of the
 /// verify_capability_token/strip_inbound_auth_headers refactor): a `Host`
 /// entry's token-verification denial (missing/invalid/expired/wrong-
 /// entry) must get the same audit line a `Range` entry's does -- every

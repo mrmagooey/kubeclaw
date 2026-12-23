@@ -1,7 +1,7 @@
 # v2 subagents: coordinator-run agent loops (`kubeclaw/run_agent`, `kubeclaw/start_agent`)
 
 Status: approved r6 (auto-develop; coherence review: round 1 rejected r2, round 2 rejected r3 on one blocking gap, round 3 approved r4; round-3 plan notes folded in as r5, see §10).
-Date 2026-11-21. Base: `main` @ `9135b48b`. Closes the remaining core half of `docs/scenario-gaps.md` scenario #3
+Date 2026-11-21. Base: `main`. Closes the remaining core half of `docs/scenario-gaps.md` scenario #3
 ("web search with subagents"). Builds on parallel tool calls (`2026-11-08-v2-parallel-tool-calls.md`), tool-call ask
 (`2026-11-12-v2-tool-call-ask.md`), background tasks (`2026-10-06-v2-background-tasks.md`), task join
 (`2026-10-30-v2-task-join.md`) and tool-call rationale (`2026-11-21-v2-tool-call-rationale.md`).

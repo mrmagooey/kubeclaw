@@ -1,7 +1,7 @@
 # Tool approval: `requires_approval`, `approval_tools` and `/approve`
 
 Status: approved (auto-develop; coherence review passed 2026-10-22 after 3 rounds). Cycle B of the interface-gaps
-programme. Branch `feat/tool-approval` off v2 @ 5c0591df.
+programme. Branch `feat/tool-approval` off v2.
 
 ## 1. Problem
 

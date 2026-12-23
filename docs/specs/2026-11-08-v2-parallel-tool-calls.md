@@ -2,7 +2,7 @@
 
 Status: approved (auto-develop; design coherence review passed in round 2 after seven round-1 revisions R1-R7 and three
 round-2 clarifications R1a, R2a, R3a). Cycle A of the November scenario-gap work (`docs/scenario-gaps.md`, scenario 3 "Web
-search with subagents", the "(medium) Tool calls in a turn run sequentially" item). Date 2026-11-08. Base: `v2` @ `4fadaa6d`.
+search with subagents", the "(medium) Tool calls in a turn run sequentially" item). Date 2026-11-08. Base: `v2`.
 This is the authoritative spec; it states the reconciled decisions only (later revisions are folded in, section 17 lists
 code facts that differed from the design and how they were resolved).
 
@@ -412,7 +412,7 @@ uuid-suffixed name and their own workspace and scratch volumes, so same-tool con
 
 ## 10. Data model and migration
 
-One file, `crates/store/migrations/0064_parallel_tool_calls.sql` (the latest at `4fadaa6d` is `0063_conversation_context.sql`),
+One file, `crates/store/migrations/0064_parallel_tool_calls.sql` (the latest at the base is `0063_conversation_context.sql`),
 mirroring `0052_tool_approval.sql`:
 
 ```sql
@@ -697,7 +697,7 @@ One file, `0064_parallel_tool_calls.sql` (section 10). The definitions there are
 
 The approved design assumed several things the code does not match; the spec's resolution follows the design's intent.
 
-| # | Design assumption | Code at `4fadaa6d` | Resolution here |
+| # | Design assumption | Code at the base | Resolution here |
 |---|---|---|---|
 | C1 | `parallel_eligible(&self, profile_requires_approval: bool)` | R5 needs `ImageMismatch` to be a barrier; a bool cannot say so. The egress gate is evaluated inside `admit_tool_call`, after the `on_tool_call` guards | `parallel_eligible(&self, &EgressGate)`; the gate is resolved at partition time too (pure) (section 6) |
 | C2 | The `load_all_tool_manifests` SELECT is at the 16-tuple limit, fold the new column | True, and the store's `ToolRow`/`TOOL_COLUMNS` (`get_tool`, `list_tools`) are at 16 too; the existing folds are `background` and `run_as` | Fold `requires_approval` and `parallel_safe` into one value in both readers (4.2) |
