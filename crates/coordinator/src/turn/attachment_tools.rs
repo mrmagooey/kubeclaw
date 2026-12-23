@@ -374,6 +374,7 @@ mod tests {
             hook_config: kubeclaw_store::hook_config::hook_config_from_db("capability", name, hook_config),
             approval_tools: vec![],
             parallel_tools: vec![],
+            tool_timeouts: Default::default(),
         }
     }
 

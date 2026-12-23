@@ -4673,6 +4673,7 @@ mod tests {
             uses: Default::default(),
             identity_claims: None,
             hook_config: [("kubeclaw.on_turn_reply".to_string(), cfg)].into(),
+            tool_timeouts: Default::default(),
         }
     }
 
@@ -4752,6 +4753,7 @@ mod tests {
             uses: Default::default(),
             identity_claims: None,
             hook_config: Default::default(),
+            tool_timeouts: Default::default(),
         };
         let planned = Planned {
             row,

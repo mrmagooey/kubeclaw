@@ -317,6 +317,7 @@ fn manifest(name: &str) -> kubeclaw_store::registry::CapabilityManifest {
         uses: Default::default(),
         identity_claims: None,
         workload: None,
+        tool_timeouts: Default::default(),
     }
 }
 

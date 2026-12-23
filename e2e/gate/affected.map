@@ -443,3 +443,5 @@ crates/store/src/conversation.rs capability_background_runs
 reference/fake-llm/* capability_background_runs
 crates/coordinator/src/turn/warm_*.rs warm_sandboxes managed_volumes task_workspaces
 crates/coordinator/src/jobs/* task_workspaces
+# docs/specs/2026-12-24-v2-long-running-tools.md: per-tool capability call timeouts (migration 0124).
+crates/store/migrations/0124* @full

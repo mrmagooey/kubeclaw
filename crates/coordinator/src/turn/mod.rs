@@ -7056,6 +7056,7 @@ mod claims_site_tests {
                 serde_json::from_value(serde_json::json!({"username": true})).unwrap(),
             ),
             hook_config: Default::default(),
+            tool_timeouts: Default::default(),
         };
         let refused = capability_call_identity(&d, &ring, &ctx_for(off), &capability, "echo")
             .await
@@ -7096,6 +7097,7 @@ mod claims_site_tests {
             uses: Default::default(),
             identity_claims: None,
             hook_config: Default::default(),
+            tool_timeouts: Default::default(),
         };
         let ok = deps(&pool, &ring);
         assert!(

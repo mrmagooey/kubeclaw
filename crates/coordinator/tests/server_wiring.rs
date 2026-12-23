@@ -58,6 +58,7 @@ fn manifest(name: &str, credentials: &[&str]) -> CapabilityManifest {
             namespace: NS.into(),
             service_account: SA.into(),
         }),
+        tool_timeouts: Default::default(),
     }
 }
 

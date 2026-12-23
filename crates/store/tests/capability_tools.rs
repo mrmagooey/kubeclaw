@@ -28,6 +28,7 @@ fn cap(tools: Option<ToolPolicy>) -> CapabilityManifest {
         hook_config: Default::default(),
         identity_claims: None,
         workload: None,
+        tool_timeouts: Default::default(),
     }
 }
 

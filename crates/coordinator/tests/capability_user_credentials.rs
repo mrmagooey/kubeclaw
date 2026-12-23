@@ -97,6 +97,7 @@ fn manifest(endpoint: &str, user_credentials: &[&str]) -> CapabilityManifest {
         uses: Default::default(),
         identity_claims: None,
         workload: None,
+        tool_timeouts: Default::default(),
     }
 }
 

@@ -37,6 +37,7 @@ fn cap(name: &str, workload: Option<WorkloadDecl>) -> CapabilityManifest {
         uses: Default::default(),
         identity_claims: None,
         workload,
+        tool_timeouts: Default::default(),
     }
 }
 

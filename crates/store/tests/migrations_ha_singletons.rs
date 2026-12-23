@@ -124,5 +124,6 @@ fn capability(name: &str) -> CapabilityManifest {
         uses: Default::default(),
         identity_claims: None,
         workload: None,
+        tool_timeouts: Default::default(),
     }
 }

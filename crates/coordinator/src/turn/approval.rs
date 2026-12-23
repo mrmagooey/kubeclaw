@@ -1645,6 +1645,7 @@ mod tests {
                 hook_config: Default::default(),
                 approval_tools: items.iter().map(|s| s.to_string()).collect(),
                 parallel_tools: Vec::new(),
+                tool_timeouts: Default::default(),
             },
             raw_tool_name: raw.to_string(),
         }

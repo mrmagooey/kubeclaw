@@ -2199,6 +2199,7 @@ mod tests {
             hook_config: Default::default(),
             identity_claims: None,
             workload: None,
+            tool_timeouts: Default::default(),
         }
     }
 
@@ -3473,6 +3474,7 @@ mod tests {
             uses: Default::default(),
             identity_claims: None,
             workload: None,
+            tool_timeouts: Default::default(),
         }
     }
 
@@ -4090,6 +4092,7 @@ mod workload_tests {
             uses: Default::default(),
             identity_claims: None,
             workload: None,
+            tool_timeouts: Default::default(),
         };
         m.tools = Some(kubeclaw_store::registry::ToolPolicy {
             allow: allow.map(|a| a.iter().map(|s| s.to_string()).collect()),

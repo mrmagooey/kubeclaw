@@ -1644,6 +1644,7 @@ mod tests {
                 hook_config: Default::default(),
                 approval_tools: vec![],
                 parallel_tools: vec![],
+                tool_timeouts: Default::default(),
             },
             raw_tool_name: name.into(),
         };
