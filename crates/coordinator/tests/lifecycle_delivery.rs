@@ -183,7 +183,11 @@ async fn delivered_with_the_right_arguments_a_lifecycle_token_and_one_audit_row(
         4,
         "exactly the four documented keys: {args}"
     );
-    assert!(body["params"].get("_meta").is_none(), "no _meta");
+    assert_eq!(
+        body["params"]["_meta"],
+        serde_json::json!({"progressToken": body["id"].clone()}),
+        "only the progress token in _meta, no kubeclaw/* key"
+    );
     assert!(
         headers.get("x-kubeclaw-delegation").is_none(),
         "no delegation"
@@ -374,7 +378,10 @@ async fn a_deleted_capability_is_given_up_without_a_request_and_audited() {
             .await
             .unwrap();
     assert!(gave_up.is_some());
-    assert!(kubeclaw_coordinator::outbox_metrics::gave_up_total("lifecycle") > before, "kubeclaw_outbox_gave_up_total{{outbox=lifecycle}} counts the give-up");
+    assert!(
+        kubeclaw_coordinator::outbox_metrics::gave_up_total("lifecycle") > before,
+        "kubeclaw_outbox_gave_up_total{{outbox=lifecycle}} counts the give-up"
+    );
     assert_eq!(err.as_deref(), Some("capability_unregistered"));
     let a = audits(&w.pool, u).await;
     assert_eq!(a.len(), 1);
