@@ -6,11 +6,8 @@ use super::background::background_tests::{
 };
 use super::*;
 use crate::jobs::{JobResult, SandboxNetwork};
-use crate::target_scope_metrics::{refused_count, ScopedRefusal};
+use crate::target_scope_metrics::{refused_count, ScopedRefusal, COUNTERS};
 use serde_json::{json, Value};
-
-/// The refusal counters are process-wide; tests that read them take turns.
-static COUNTERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn scoped(targets: Value) -> (kubeclaw_broker::ScopeClaim, uuid::Uuid) {
     let root = uuid::Uuid::new_v4();
@@ -416,4 +413,210 @@ async fn egress_for_scope_with_the_gate_off_still_refuses_with_the_typed_error()
         .unwrap();
     assert!(matches!(res, JobResult::Error { .. }));
     assert!(seen.lock().unwrap().is_empty());
+}
+
+// ---- warm pods ----
+
+fn warm_spec(t: &ToolManifestRow, scope: kubeclaw_broker::ScopeClaim) -> crate::jobs::WarmPodSpec {
+    crate::jobs::WarmPodSpec {
+        pod_name: "kc-warm-1".into(),
+        warm_id: uuid::Uuid::from_u128(7),
+        tool: t.clone(),
+        lifetime: std::time::Duration::from_secs(3600),
+        work: crate::jobs::WorkSource::EmptyDir,
+        mounts: Vec::new(),
+        scope,
+    }
+}
+
+/// An apiserver that accepts policies and pods; `policy_status` answers a policy POST.
+fn warm_api(policy_status: u16) -> (kube::Client, Seen) {
+    route_client(move |m, p, _| match (m, path_of(p)) {
+        ("POST", p) if p.ends_with("/networkpolicies") && policy_status == 201 => {
+            (201, "{}".to_string())
+        }
+        ("POST", p) if p.ends_with("/networkpolicies") => {
+            (policy_status, status_json(policy_status))
+        }
+        ("POST", p) if p.ends_with("/pods") => {
+            (201, json!({"metadata": {"name": "kc-warm-1"}}).to_string())
+        }
+        _ => (404, status_json(404)),
+    })
+}
+
+fn posted_pod(seen: &Seen) -> Option<Value> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .find(|(m, p, _)| m == "POST" && path_of(p).ends_with("/pods"))
+        .map(|(_, _, b)| serde_json::from_slice(b).unwrap())
+}
+
+/// A task-scoped warm pod carries `workload=true` and the task-scope label of the root (the dns label only for a cluster-dns profile),
+/// never the egress-profile label, and its policy is ensured before the pod is created.
+#[tokio::test]
+async fn a_scoped_task_warm_pod_carries_the_task_scope_label_and_not_the_profile_label() {
+    let t = sandbox_tool(SandboxNetwork::Profile);
+    let (claim, root) = cidr_scope();
+    let (client, seen) = warm_api(201);
+    let r = gated(egress_runner(
+        client,
+        &profiles_for(&t.sandbox.as_ref().unwrap().egress_name, &t.image),
+    ));
+    r.warm_start(&warm_spec(&t, claim)).await.unwrap();
+    assert_eq!(
+        order(&seen).first().map(String::as_str),
+        Some("POST networkpolicies"),
+        "{:?}",
+        order(&seen)
+    );
+    let pod = posted_pod(&seen).expect("the pod is created");
+    let labels = &pod["metadata"]["labels"];
+    assert_eq!(labels["kubeclaw.io/workload"], "true");
+    assert_eq!(labels["kubeclaw.io/task-scope"], root.to_string());
+    assert!(
+        labels.get("kubeclaw.io/egress-profile").is_none(),
+        "{labels}"
+    );
+    assert_eq!(labels["kubeclaw.io/warm"], "true");
+}
+
+/// An unscoped warm profile pod keeps the profile label, no task-scope label and no policy request.
+#[tokio::test]
+async fn an_unscoped_warm_profile_pod_keeps_its_labels() {
+    let t = sandbox_tool(SandboxNetwork::Profile);
+    let (client, seen) = warm_api(201);
+    let r = gated(egress_runner(
+        client,
+        &profiles_for(&t.sandbox.as_ref().unwrap().egress_name, &t.image),
+    ));
+    // unscoped: golden for the pre-scope warm pod labels
+    r.warm_start(&warm_spec(&t, kubeclaw_broker::ScopeClaim::Unscoped))
+        .await
+        .unwrap();
+    assert_eq!(order(&seen), vec!["POST pods"]);
+    let pod = posted_pod(&seen).unwrap();
+    let labels = &pod["metadata"]["labels"];
+    assert_eq!(labels["kubeclaw.io/workload"], "true");
+    assert!(labels["kubeclaw.io/egress-profile"].is_string(), "{labels}");
+    assert!(labels.get("kubeclaw.io/task-scope").is_none(), "{labels}");
+}
+
+/// A policy failure (a 500 or a 403 on the policy POST) starts no warm pod; the error maps to the fixed text and counts once.
+#[tokio::test]
+async fn a_policy_failure_starts_no_warm_pod() {
+    let _g = COUNTERS.lock().await;
+    let t = sandbox_tool(SandboxNetwork::Profile);
+    let (claim, _) = cidr_scope();
+    let profiles = profiles_for(&t.sandbox.as_ref().unwrap().egress_name, &t.image);
+    for status in [500, 403] {
+        let before = refused_count(ScopedRefusal::PolicyFailed);
+        let (client, seen) = warm_api(status);
+        let r = gated(egress_runner(client, &profiles));
+        let e = r
+            .warm_start(&warm_spec(&t, claim.clone()))
+            .await
+            .unwrap_err();
+        assert!(posted_pod(&seen).is_none(), "status={status}: no pod");
+        assert!(
+            !crate::jobs::k8s::warm_forbidden(&e),
+            "a policy 403 is not the warm-sandboxes 403: {e:#}"
+        );
+        assert_eq!(
+            crate::jobs::k8s::warm_scope_refusal(&e),
+            Some(crate::turn::SCOPE_POLICY_FAILED_REFUSAL)
+        );
+        assert_eq!(
+            refused_count(ScopedRefusal::PolicyFailed),
+            before + 1,
+            "status={status}"
+        );
+    }
+}
+
+/// A target inside a deny range starts no warm pod and sends no request at all.
+#[tokio::test]
+async fn a_denied_target_starts_no_warm_pod() {
+    let _g = COUNTERS.lock().await;
+    let t = sandbox_tool(SandboxNetwork::Profile);
+    let (claim, _) = scoped(json!([{"cidr": "169.254.169.0/24", "ports": [80]}]));
+    let before = refused_count(ScopedRefusal::TargetDenied);
+    let (client, seen) = warm_api(201);
+    let r = gated(egress_runner(
+        client,
+        &profiles_for(&t.sandbox.as_ref().unwrap().egress_name, &t.image),
+    ));
+    let e = r.warm_start(&warm_spec(&t, claim)).await.unwrap_err();
+    assert!(seen.lock().unwrap().is_empty(), "{:?}", order(&seen));
+    assert_eq!(
+        crate::jobs::k8s::warm_scope_refusal(&e),
+        Some(crate::turn::SCOPE_TARGET_DENIED_REFUSAL)
+    );
+    assert_eq!(refused_count(ScopedRefusal::TargetDenied), before + 1);
+}
+
+/// With the gate off, a scoped warm profile pod is refused by the runner too (the turn layer normally refuses first); nothing is
+/// sent, nothing is counted, and the error is not a scoped refusal of the network rules.
+#[tokio::test]
+async fn a_gate_off_scoped_warm_profile_start_creates_nothing() {
+    let t = sandbox_tool(SandboxNetwork::Profile);
+    let (claim, _) = cidr_scope();
+    let (client, seen) = warm_api(201);
+    let r = egress_runner(
+        client,
+        &profiles_for(&t.sandbox.as_ref().unwrap().egress_name, &t.image),
+    );
+    let e = r.warm_start(&warm_spec(&t, claim)).await.unwrap_err();
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(crate::jobs::k8s::warm_scope_refusal(&e).is_none(), "{e:#}");
+}
+
+/// A policy POST that never answers is cut by the call timeout and refused as a policy failure; nothing else is sent.
+#[tokio::test(start_paused = true)]
+async fn a_hanging_policy_post_is_a_policy_failure() {
+    let _g = COUNTERS.lock().await;
+    let t = tool();
+    let (claim, _) = cidr_scope();
+    let seen: Seen = Seen::default();
+    let seen_svc = seen.clone();
+    let svc = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+        let seen = seen_svc.clone();
+        async move {
+            seen.lock().unwrap().push((
+                req.method().to_string(),
+                req.uri().path().to_string(),
+                Default::default(),
+            ));
+            std::future::pending::<
+                Result<
+                    http::Response<http_body_util::Full<bytes::Bytes>>,
+                    std::convert::Infallible,
+                >,
+            >()
+            .await
+        }
+    });
+    let client = kube::Client::new(svc, "kubeclaw".to_string());
+    let r = gated(egress_runner(client, &profiles_for(&t.name, &t.image)));
+    let before = refused_count(ScopedRefusal::PolicyFailed);
+    let e = r.egress_for_scope(&t, &claim).await.unwrap_err();
+    assert!(
+        matches!(e, super::egress::EgressRefusal::PolicyFailed),
+        "{e}"
+    );
+    assert_eq!(order(&seen), vec!["POST networkpolicies"]);
+    // and the runner path maps it to the fixed text and counts it once
+    match r
+        .attempt(&t, &invocation(claim), &who(), &[], None, None)
+        .await
+        .unwrap()
+    {
+        JobResult::Error { stderr_tail, .. } => {
+            assert_eq!(stderr_tail, crate::turn::SCOPE_POLICY_FAILED_REFUSAL)
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(refused_count(ScopedRefusal::PolicyFailed), before + 1);
+    assert!(posted_job(&seen).is_none() && !touched_secrets(&seen));
 }

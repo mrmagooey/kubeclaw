@@ -204,10 +204,9 @@ impl JobRunner for K8sJobRunner {
         if sandbox_no_network(tool) && !self.sandbox_network_ready().await {
             anyhow::bail!("the sandbox network policy is not ready");
         }
-        // A warm pod is shared by design: a scoped run never reaches a warm profile pod (the turn gate refuses every `network: profile`
-        // sandbox call of a scoped run), so a pod is never started on a scoped call's behalf.
-        // unscoped: warm pod start (shared; never on a scoped call's behalf)
-        let egress = self.egress_for_scope(tool, &kubeclaw_broker::ScopeClaim::Unscoped).await.map_err(EgressRefusal::into_error)?.profile();
+        // The spec's claim decides the pod's egress: a task-scoped warm pod of a scoped run is labelled with the root's task scope and
+        // runs under its policy; every other warm pod is unscoped. A refusal (`TargetDenied`, `PolicyFailed`) starts no pod.
+        let egress = self.egress_for_scope(tool, &spec.scope).await.map_err(EgressRefusal::into_error)?;
         let pod = build_warm_pod(
             &self.namespace,
             spec,
@@ -711,6 +710,6 @@ pub use egress::EgressChoice;
 pub use spec::{build_job_spec, build_job_spec_with, build_warm_pod, BackgroundSpec};
 pub use scope_policy_ops::{policy_forbidden, render as render_policy_metrics};
 pub use warm::warm_forbidden;
-pub(crate) use egress::egress_gate_of;
+pub(crate) use egress::{egress_gate_of, warm_policy_failed, warm_scope_refusal};
 pub(crate) use exit::tool_job_failed;
 pub(crate) use warm::warm_exec_line;

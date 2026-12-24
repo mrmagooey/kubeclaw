@@ -168,6 +168,9 @@ pub struct WarmPodSpec {
     /// The PVCs the pod mounts, as for a per-call Job (`ToolInvocation::mounts`): managed volumes are labelled on the pod
     /// (`kubeclaw.io/volumes`, `kubeclaw.io/volume-id-<n>`), deployment claims are read-only. A mount at `/work` replaces the emptyDir.
     pub mounts: Vec<VolumeMount>,
+    /// Whose behalf the pod starts on: a task-scoped warm pod of a scoped run carries the root's task-scope label and runs under its
+    /// network policy (docs/specs/2026-12-24-v2-task-target-scope.md TS34); every other pod is `Unscoped`.
+    pub scope: kubeclaw_broker::ScopeClaim,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

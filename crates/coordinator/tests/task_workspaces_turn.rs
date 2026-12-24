@@ -894,6 +894,8 @@ async fn seed_busy(w: &W, sandbox: &str, task: Option<Uuid>) -> (store::WarmRow,
             lifetime: Duration::from_secs(3600),
             work: WorkSource::EmptyDir,
             mounts: Vec::new(),
+            // unscoped: warm pod spec fixture
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         },
         WarmPhase::Running,
         chrono::Utc::now(),
@@ -1796,6 +1798,8 @@ async fn a_live_holder_of_the_same_key_loops_back_to_claim_instead_of_failing() 
                 read_only: false,
                 volume_id: Some(v.id),
             }],
+            // unscoped: warm pod spec fixture
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         },
         WarmPhase::Running,
         chrono::Utc::now(),

@@ -165,6 +165,24 @@ pub(super) fn egress_refusal_result(
     sandbox_refused(job_name, tool, inv, refusal.into_error(), text)
 }
 
+/// The warm-start counterpart of `egress_refusal_result`: when `e` (from `warm_start`) is a scoped refusal of the task's network
+/// rules, counts `kubeclaw_scoped_calls_refused_total` once and returns the fixed model-visible text. No pod was created.
+pub(crate) fn warm_scope_refusal(e: &anyhow::Error) -> Option<&'static str> {
+    use crate::target_scope_metrics::{record_scoped_refusal, ScopedRefusal};
+    let (reason, text) = match e.chain().find_map(|c| c.downcast_ref::<EgressRefusal>())? {
+        EgressRefusal::TargetDenied => (ScopedRefusal::TargetDenied, crate::turn::SCOPE_TARGET_DENIED_REFUSAL),
+        EgressRefusal::PolicyFailed => (ScopedRefusal::PolicyFailed, crate::turn::SCOPE_POLICY_FAILED_REFUSAL),
+        _ => return None,
+    };
+    record_scoped_refusal(reason);
+    Some(text)
+}
+
+/// What `warm_start` returns when the task's network policy could not be applied (for the fake runner, which has no apiserver).
+pub(crate) fn warm_policy_failed() -> anyhow::Error {
+    anyhow::Error::new(EgressRefusal::PolicyFailed)
+}
+
 impl EgressRefusal {
     pub(crate) fn into_error(self) -> anyhow::Error {
         match self {

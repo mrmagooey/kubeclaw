@@ -2611,7 +2611,7 @@ async fn dispatch_sandbox(
         if !entry.volumes.is_empty() && !entry.task_scoped() {
             return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, crate::task::background_text::TOOL_COULD_NOT_BE_RUN);
         }
-        return warm::dispatch(deps, ctx, entry, &prepared, pre).await;
+        return warm::dispatch(deps, ctx, entry, &prepared, pre, scope).await;
     }
     // D0 and the named services, only where the Job may carry credentials at all (`network: none` has none).
     let mut grant = crate::jobs::ServiceGrant::default();

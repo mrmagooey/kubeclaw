@@ -586,7 +586,7 @@ pub fn build_warm_pod(
     workspace_init_image: &str,
     scratch_max_mib: u32,
     shm_max_mib: u32,
-    egress: Option<&crate::egress::Profile>,
+    egress: EgressChoice<'_>,
 ) -> anyhow::Result<Pod> {
     anyhow::ensure!(spec.tool.sandbox.is_some(), "a warm pod is built from a sandbox row");
     anyhow::ensure!(spec.lifetime >= Duration::from_secs(1), "a warm pod's lifetime must be at least 1 second");
@@ -622,7 +622,7 @@ pub fn build_warm_pod(
         scratch_max_mib,
         shm_max_mib,
         None,
-        egress.into(),
+        egress,
         &spec.work,
         true,
     )?;

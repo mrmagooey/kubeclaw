@@ -125,6 +125,7 @@ struct Warm {
     fail_start: bool,
     /// `warm_start` fails with a 403-shaped API error (the `warm-sandboxes` component is not installed).
     forbid_start: bool,
+    policy_failed_start: bool,
     fail_wait: bool,
     unavailable: bool,
     /// `warm_delete` marks the pod `deleting` and leaves it present ("stopping but not yet gone").
@@ -363,6 +364,10 @@ impl FakeJobRunner {
     /// `warm_start` fails with a 403 API error from now on (`k8s::warm_forbidden` is true for it).
     pub fn set_warm_start_forbidden(&self, forbidden: bool) {
         self.warm.lock().unwrap().forbid_start = forbidden;
+    }
+    /// `warm_start` fails as a scoped refusal of the task's network policy from now on (until reset): no pod is created.
+    pub fn set_warm_start_policy_failed(&self, fail: bool) {
+        self.warm.lock().unwrap().policy_failed_start = fail;
     }
     /// `warm_wait_running` fails from now on (until reset).
     pub fn set_warm_wait_fails(&self, fail: bool) {
@@ -825,6 +830,9 @@ impl JobRunner for FakeJobRunner {
                 reason: "Forbidden".into(),
                 code: 403,
             })));
+        }
+        if w.policy_failed_start {
+            return Err(crate::jobs::k8s::warm_policy_failed());
         }
         if w.fail_start {
             anyhow::bail!("FakeJobRunner: warm_start is scripted to fail");
@@ -1937,6 +1945,8 @@ mod tests {
             lifetime: std::time::Duration::from_secs(60),
             work: crate::jobs::WorkSource::Pvc,
             mounts: vec![VolumeMount { claim: crate::jobs::volume_pvc_name(id), path: "/work".into(), read_only: false, volume_id: Some(id) }],
+            // unscoped: warm pod spec fixture
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         };
         f.insert_warm_pod(s, WarmPhase::Running, chrono::Utc::now());
         assert_eq!(f.pods_with_volume(id).await.unwrap(), 1);

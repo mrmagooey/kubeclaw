@@ -363,6 +363,8 @@ async fn seed(w: &W, sb: &Sb, conv: Uuid, state: &str, approved: Option<&str>) -
             lifetime: Duration::from_secs(3600),
             work: WorkSource::EmptyDir,
             mounts: Vec::new(),
+            // unscoped: warm pod spec fixture
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         },
         WarmPhase::Running,
         chrono::Utc::now(),
@@ -557,6 +559,34 @@ async fn start_failures_stop_the_row_and_say_the_sandbox_could_not_be_started() 
         "pod and row reaped inline"
     );
     assert!(w.jobs.warm_pod_names().is_empty());
+}
+
+/// A warm start the task's network policy refused: the fixed refusal text, the row dropped at once with no pod and no delete (nothing
+/// was ever created), and the refusal counted.
+#[tokio::test]
+async fn a_policy_failed_warm_start_is_refused_with_the_fixed_text_and_leaves_no_row() {
+    let w = world(
+        vec![
+            batch(vec![call("c1", args("w_pf", json!(["/bin/cat"])))]),
+            done(),
+        ],
+        vec![warm_sb("w_pf", "never", &["/bin/cat"])],
+        Opts::default(),
+    )
+    .await;
+    w.jobs.set_warm_start_policy_failed(true);
+    run(&w).await;
+    assert_eq!(
+        seen(&w, "c1"),
+        (
+            "The task's network rules could not be applied, so the tool was not started.".to_string(),
+            true
+        )
+    );
+    assert!(rows(&w, "w_pf").await.is_empty(), "no pod ever existed: the row goes at once");
+    assert_eq!(w.jobs.warm_deletes(), 0, "there is no pod to delete");
+    assert!(w.jobs.warm_pod_names().is_empty());
+    assert_eq!(exec_total("w_pf", "refused"), 1);
 }
 
 // ---------- caps ----------
@@ -1194,6 +1224,8 @@ async fn orphan_pods_are_deleted_only_past_the_age_floor_and_pods_with_rows_neve
         lifetime: Duration::from_secs(60),
         work: WorkSource::EmptyDir,
         mounts: Vec::new(),
+        // unscoped: warm pod spec fixture
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     let now = chrono::Utc::now();
     w.jobs.insert_warm_pod(
@@ -1451,6 +1483,8 @@ async fn a_preapproved_call_whose_row_was_replaced_before_dispatch_fails_closed(
                     lifetime: Duration::from_secs(3600),
                     work: WorkSource::EmptyDir,
                     mounts: Vec::new(),
+                    // unscoped: warm pod spec fixture
+                    scope: kubeclaw_broker::ScopeClaim::Unscoped,
                 },
                 WarmPhase::Running,
                 chrono::Utc::now(),
@@ -1542,6 +1576,8 @@ async fn an_approved_call_that_dispatches_after_replacement_seeds_only_the_row_i
                     lifetime: Duration::from_secs(3600),
                     work: WorkSource::EmptyDir,
                     mounts: Vec::new(),
+                    // unscoped: warm pod spec fixture
+                    scope: kubeclaw_broker::ScopeClaim::Unscoped,
                 },
                 WarmPhase::Running,
                 chrono::Utc::now(),

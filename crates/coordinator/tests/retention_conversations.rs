@@ -480,6 +480,8 @@ async fn warm_row(pool: &PgPool, jobs: &FakeJobRunner, principal: Uuid, conv: Uu
             lifetime: Duration::from_secs(3600),
             work: WorkSource::EmptyDir,
             mounts: Vec::new(),
+            // unscoped: warm pod spec fixture
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         },
         WarmPhase::Running,
         chrono::Utc::now(),

@@ -87,6 +87,7 @@ pub(super) async fn dispatch(
     entry: &SandboxEntry,
     prepared: &Prepared,
     pre: Option<Uuid>,
+    scope: &kubeclaw_broker::ScopeClaim,
 ) -> anyhow::Result<DispatchResult> {
     let Some(warm) = entry.warm else {
         anyhow::bail!("the warm dispatch was handed a per-call sandbox");
@@ -185,7 +186,19 @@ pub(super) async fn dispatch(
                 if pre.is_some() {
                     return refuse("refused", failure::FailureCode::ToolUnavailable, REPLACED);
                 }
-                match start(deps, ctx, entry, warm, &fingerprint, settings, me, lease).await {
+                match start(
+                    deps,
+                    ctx,
+                    entry,
+                    warm,
+                    &fingerprint,
+                    settings,
+                    me,
+                    lease,
+                    scope,
+                )
+                .await
+                {
                     Start::Started(row, hb) => break (row, hb, true),
                     Start::Exists => {}
                     Start::Refused(r) => return Ok(r),
@@ -442,6 +455,7 @@ async fn start(
     settings: super::control::SandboxWarm,
     me: Uuid,
     lease: Duration,
+    scope: &kubeclaw_broker::ScopeClaim,
 ) -> Start {
     let refused = |outcome: &'static str, code: failure::FailureCode, text: &str| {
         sandbox::record(&entry.name, outcome);
@@ -510,9 +524,16 @@ async fn start(
         lifetime,
         work: warm_volumes::work_source(&mounts),
         mounts,
+        scope: scope.clone(),
     };
     let fail = |text: &'static str| start_failed(deps, entry, &row, text);
     if let Err(e) = deps.jobs.warm_start(&pod).await {
+        // The task's network rules were refused (denied target, policy not applied): no pod exists, so the row goes at once.
+        if let Some(text) = crate::jobs::k8s::warm_scope_refusal(&e) {
+            tracing::warn!(sandbox = %entry.name, error = ?e, "a scoped warm sandbox start was refused");
+            drop_row_without_pod(deps, &row).await;
+            return refused("refused", failure::FailureCode::ToolUnavailable, text);
+        }
         if crate::jobs::k8s::warm_forbidden(&e) {
             tracing::warn!(sandbox = %entry.name, "creating the warm sandbox pod was forbidden: the warm-sandboxes component is not installed");
             drop_row_without_pod(deps, &row).await;

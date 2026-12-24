@@ -1394,6 +1394,35 @@ mod calls {
         );
     }
 
+    /// A task-scoped warm sandbox of a scoped run starts its pod on the run's claim (root and scope), and an unscoped run's on none.
+    #[tokio::test]
+    async fn a_task_warm_pod_of_a_scoped_run_starts_on_the_runs_claim() {
+        let _m = REFUSALS.lock().await;
+        for scoped in [true, false] {
+            let name = if scoped { "sbtaskwarms" } else { "sbtaskwarmu" };
+            let w =
+                sandbox_world(vec![exec_call(name), reply("done")], sandbox_jobs(&[name])).await;
+            put_sandbox(&w, name, "broker", task_warm()).await;
+            if scoped {
+                scope_the_parent(&w, &scope_a()).await;
+            }
+            drive(&w, run_ctx_with(&w, true).await).await;
+            let pods = w.jobs.warm_pod_names();
+            assert_eq!(
+                pods.len(),
+                1,
+                "scoped={scoped}: {}",
+                result_text(&w.llm.requests()[1], "c1")
+            );
+            let spec = w.jobs.warm_pod_spec(&pods[0]).unwrap();
+            if scoped {
+                scoped_of(&spec.scope, w.parent.id.0, &scope_a());
+            } else {
+                assert!(matches!(spec.scope, ScopeClaim::Unscoped));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn per_call_sandbox_without_a_profile_runs_scoped() {
         let s = sandbox_call("sbbrokercall", "broker", None, true).await;
