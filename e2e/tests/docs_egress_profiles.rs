@@ -21,7 +21,7 @@ fn install_documents_the_file_the_policy_the_capabilities_the_update_procedure_a
             "{ \"profiles\": [",
             "exactly equal",
             "`kubeclaw.io/egress-profile`",
-            "never creates or edits a NetworkPolicy",
+            "never creates or edits a NetworkPolicy that selects a profile label",
             "`dns`: `restricted` (default) or `cluster`",
             "`ClusterFirst`",
             "`ping`",

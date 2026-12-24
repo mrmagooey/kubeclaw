@@ -2,6 +2,8 @@
 
 Date 2026-10-26. Branch `feat/egress-profiles` off v2. This is item 4 of 5 in the tool-pod programme. It follows item 2 (`docs/specs/2026-10-25-v2-https-proxy.md`) and item 3 (`docs/specs/2026-10-26-v2-tcp-entries.md`).
 
+Amended by `docs/specs/2026-12-24-v2-task-target-scope.md` (P2, "KubeClaw never creates or edits NetworkPolicies"): with `KUBECLAW_TASK_NETWORK_POLICIES` on, the coordinator writes `kc-task-*` policies for scoped tasks, and a scoped task's profile pods carry the task-scope label instead of the profile label.
+
 ## 1. Problem
 
 Every tool Job today reaches only broker:8443 and restricted-dns:53. This is set by the static `kubeclaw-workload-egress` policy, and the Job posture is hardcoded in `jobs/k8s.rs build_job_spec_with`. Items 2 and 3 carry HTTPS and TCP through the broker, but nothing carries the following:

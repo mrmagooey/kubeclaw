@@ -22,6 +22,7 @@
 #   * The CIDRs and ports inside an ipBlock are not checked: the coordinator's own deny list is the only control on where a scoped
 #     task may reach, and a compromised coordinator can still create a `kc-task-<root>` policy for a root it names, opening any
 #     destination to the pods that carry that root's label.
+#   * The ports of the dns policy are not checked either: a dns policy may allow any port to the cluster DNS pods.
 #   * It can delete any `kc-task-*` policy, including those of running tasks (the egress of those pods then closes: fail safe).
 #   * The binding below starts in Audit, so nothing is refused until you switch it to Deny.
 #

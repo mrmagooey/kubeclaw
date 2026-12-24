@@ -182,11 +182,11 @@ Validation order and the exact `target_scope_invalid` texts (each message is `ta
 - totals: `the scope has <n> request rules, at most 32 are allowed`; `target <i> repeats target <j>`; `the target scope is <n> bytes, at most 2048 are allowed`
 - with the gate on (TS33): `cidr target <cidr> lies inside a range the operator keeps out of task scopes` (it names the target, not a position: the check walks the canonical order)
 
-Deny ranges are applied in the launcher (it holds configuration); everything else is pure and runs in `validate_run_body` before any database work. A scope refused here is audited and answers 400 without touching the task.
+Deny ranges are applied in the gateway run handler, right after body validation (it holds the configuration); everything else is pure and runs in `validate_run_body` before any database work. A scope refused here is audited and answers 400 without touching the task.
 
 ### 6.2 The run start and the inheritance choke point (TS5 to TS9, TS27, TS29)
 
-`validate_run_body` removes `target_scope` from the map before it calls `parse_args` (so `run_agent` still refuses it as an unexpected argument), refuses it with `background: false`, parses it and puts the result in `RunBody.target_scope`. `agent_runs_bg::start` adds `scope_required` (the entry's `scoped`) and the scope to `BackgroundRunRequest`. The launcher validates deny ranges (gate on), then calls the store with `ParentLink.scope`:
+`validate_run_body` removes `target_scope` from the map before it calls `parse_args` (so `run_agent` still refuses it as an unexpected argument), refuses it with `background: false`, parses it and puts the result in `RunBody.target_scope`. `agent_runs_bg::start` adds `scope_required` (the entry's `scoped`) and the scope to `BackgroundRunRequest`. The gateway run handler validates deny ranges (gate on) right after body validation, and the launcher then calls the store with `ParentLink.scope`:
 
 ```rust
 pub enum ScopeStart<'a> { Inherit { required: bool }, Set(&'a TargetScope) }
@@ -335,8 +335,8 @@ Operator documentation: the deny ranges are required input (pod, service and nod
 
 | Variable | Default | Range | Parser | Config field | Read by |
 |---|---|---|---|---|---|
-| `KUBECLAW_TASK_NETWORK_POLICIES` | `false` | `true\|false` | `parse_true_false` | `task_network_policies: bool` | `TurnControl` (`egress_for_scope`, the launcher's deny-range check), the policy sweep, startup |
-| `KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS` | unset | comma-separated IPv4 or IPv6 CIDRs, at most 64, each a network address | `parse_cidr_list` | `task_network_policy_deny_cidrs: Vec<IpNet>` | the policy builder, the launcher |
+| `KUBECLAW_TASK_NETWORK_POLICIES` | `false` | `true\|false` | `parse_true_false` | `task_network_policies: bool` | `TurnControl` (`egress_for_scope`, the gateway run handler's deny-range check), the policy sweep, startup |
+| `KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS` | unset | comma-separated IPv4 or IPv6 CIDRs, at most 64, each a network address | `parse_cidr_list` | `task_network_policy_deny_cidrs: Vec<IpNet>` | the policy builder, the gateway run handler |
 
 Both appear in the env-name list of `config.rs` (the docs env test) and the debug output only where the neighbouring fields do. The deny list is parsed on every start (a malformed value is a startup error naming the variable) and used only with the gate on; the gate on with the list unset or empty is a startup error (`KUBECLAW_TASK_NETWORK_POLICIES=true needs KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS`). The built-in always-denied ranges are added to the parsed list. There is no variable for Part 1: the scope is set per run by the capability, enforced whenever a token carries it, and `scoped: true` is the operator's per-capability guarantee.
 

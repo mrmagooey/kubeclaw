@@ -137,10 +137,10 @@ fn changelog_state_risks_and_specs_record_the_feature() {
     let raw = read_raw(STATE);
     let highest = highest_risk(&raw);
     assert!(
-        highest >= 558,
+        highest >= 562,
         "PROJECT-STATE lost a risk: the highest is {highest}"
     );
-    for n in 550..=558 {
+    for n in 550..=562 {
         assert_risk_exists(n);
         let line = raw
             .lines()
@@ -163,8 +163,11 @@ fn changelog_state_risks_and_specs_record_the_feature() {
         &[
             "highest migration `0125`",
             "`0125_task_target_scope.sql`",
-            "highest accepted risk 558",
-            "risks 550 to 558",
+            "highest accepted risk 562",
+            "risks 550 to 562",
+            "`KUBECLAW_TASK_NETWORK_POLICIES`",
+            "`KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS`",
+            "`kc-task-<root>`",
             SPEC,
             "Tasks the capability's own turns created earlier stay unscoped and are not scoped retroactively",
             "refused permanently",
@@ -262,4 +265,150 @@ fn the_constants_the_docs_state_match_the_source() {
             "INSTALL lost the hygiene kind {kind}"
         );
     }
+}
+
+#[test]
+fn per_task_network_policies_are_documented() {
+    let install = read_norm(INSTALL);
+    let section = between(
+        &install,
+        "## Per-task network policies",
+        " ## Operating subagents",
+    );
+    assert_mentions(
+        "INSTALL Per-task network policies",
+        section,
+        &[
+            "KubeClaw writes `kc-task-*` policies",
+            "`KUBECLAW_TASK_NETWORK_POLICIES`",
+            "`KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS`",
+            "`KUBECLAW_TASK_NETWORK_POLICIES=true needs KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS`",
+            "`kc-task-<root>`",
+            "`kc-task-<root>-dns`",
+            "`kubeclaw.io/task-scope`",
+            "`kubeclaw.io/scope-hash`",
+            "`kubeclaw-coordinator-task-network-policies`",
+            "deploy/components/task-network-policies",
+            "deploy/reference/task-network-policy-admission.yaml",
+            "ACCEPTED RISK",
+            "`ipBlock`",
+            "`endPort`",
+            "`except`",
+            "only `kubeclaw.io/egress-profile`",
+            "`169.254.0.0/16`",
+            "`0.0.0.0/0`",
+            "The task's network rules could not be applied, so the tool was not started.",
+            "The task's target scope no longer fits the operator's network rules; the tool was not started.",
+            "cidr target 10.20.30.5/32 lies inside a range the operator keeps out of task scopes",
+            "`policy_failed`",
+            "`target_denied`",
+            "`kubeclaw_task_network_policy_ops_total{op,outcome}`",
+            "`kubeclaw_task_network_policies_active`",
+            "broker and `restricted-dns` only",
+            "fail safe",
+            "trusts the hash annotation",
+            "rolling restart",
+            "the sweep does nothing",
+            "never re-runs the deny and ensure checks",
+            "ports of the DNS policy are not checked",
+            "least-privilege",
+            "TCP only",
+            "canary",
+            "conversation warm sandbox",
+        ],
+    );
+    assert_mentions(
+        "INSTALL egress profile section",
+        &install,
+        &["never creates or edits a NetworkPolicy that selects a profile label"],
+    );
+    let metrics = read_norm(INSTALL);
+    for row in [
+        "| `kubeclaw_task_network_policy_ops_total{op,outcome}` | counter |",
+        "| `kubeclaw_task_network_policies_active` | gauge |",
+    ] {
+        assert!(metrics.contains(row), "INSTALL metric table lost {row}");
+    }
+    assert_mentions(
+        "INSTALL component list",
+        &install,
+        &["`task-network-policies` (RBAC only"],
+    );
+    assert_mentions(
+        "CHANGELOG [Unreleased]",
+        between(&read_norm("CHANGELOG.md"), "## [Unreleased]", " ## ["),
+        &[
+            "`KUBECLAW_TASK_NETWORK_POLICIES`",
+            "`KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS`",
+            "`kc-task-<root>`",
+            "`deploy/components/task-network-policies`",
+            "`kubeclaw_task_network_policy_ops_total{op,outcome}`",
+            "`kubeclaw_task_network_policies_active`",
+        ],
+    );
+    assert_mentions(
+        "egress profiles spec",
+        &read_norm("docs/specs/2026-10-26-v2-egress-profiles.md"),
+        &["Amended by `docs/specs/2026-12-24-v2-task-target-scope.md`"],
+    );
+    assert_mentions(
+        GUIDE,
+        &read_norm(GUIDE),
+        &["depends on the operator's per-task network policy gate"],
+    );
+    let state = read_norm(STATE);
+    assert_mentions(
+        STATE,
+        &state,
+        &[
+            "profile pods are allowed with a per-task policy",
+            "a conversation-scoped warm sandbox of network `profile` is refused in both states",
+        ],
+    );
+    let doctests = read_norm("docs/DOC-TESTS.md");
+    assert!(
+        doctests.contains("docs_task_target_scope.rs")
+            && doctests.contains("per-task network polic"),
+        "DOC-TESTS.md must list the per-task network policy pins"
+    );
+}
+
+#[test]
+fn the_policy_names_and_texts_the_docs_state_match_the_source() {
+    let scope = read_raw("crates/coordinator/src/turn/scope.rs");
+    for text in [
+        "The task's network rules could not be applied, so the tool was not started.",
+        "The task's target scope no longer fits the operator's network rules; the tool was not started.",
+    ] {
+        assert!(scope.contains(text), "turn/scope.rs changed ({text}): update the docs");
+    }
+    let ops = read_raw("crates/coordinator/src/jobs/k8s/scope_policy_ops.rs");
+    for name in [
+        "kubeclaw_task_network_policy_ops_total",
+        "kubeclaw_task_network_policies_active",
+    ] {
+        assert!(ops.contains(name), "{name} is gone: update the docs");
+    }
+    assert!(
+        read_raw("crates/coordinator/src/gateway/agent_runs.rs")
+            .contains("lies inside a range the operator keeps out of task scopes"),
+        "the start refusal text changed: update the docs"
+    );
+    let policy = read_raw("crates/coordinator/src/jobs/k8s/scope_policy.rs");
+    for needle in [
+        "pub const ANNOTATION_HASH: &str = \"kubeclaw.io/scope-hash\";",
+        "pub const LABEL_SCOPE: &str = \"kubeclaw.io/task-scope\";",
+        "pub const LABEL_SCOPE_POLICY: &str = \"kubeclaw.io/task-scope-policy\";",
+        "pub const LABEL_SCOPE_DNS: &str = \"kubeclaw.io/task-scope-dns\";",
+    ] {
+        assert!(
+            policy.contains(needle),
+            "scope_policy.rs changed ({needle}): update the docs"
+        );
+    }
+    let role = read_raw("deploy/components/task-network-policies/rbac.yaml");
+    assert!(
+        role.contains("kubeclaw-coordinator-task-network-policies"),
+        "the component's Role name changed: update the docs"
+    );
 }
