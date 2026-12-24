@@ -4,10 +4,11 @@
 // (docs/specs/2026-12-24-v2-task-target-scope.md section 11.3, the Part 1 cases).
 //
 //   * `scoped_run_in_scope_ok_and_out_of_scope_refused`: the echo capability's `start_scoped_run` tool starts a background run of a capability
-//     task with a `target_scope` naming the echo upstream only. The run's script calls two registered HTTP tools: `scope_get` (entry
-//     `echo-credentialed`, the upstream the scope names) and `scope_get_other` (entry `scope-other`, a second host). The first is answered, the
-//     second is refused by the broker with `out_of_scope`, which the egress events list for the run. A second run of the same task, started
-//     without a scope, inherits it.
+//     task with a `target_scope` naming the echo upstream only; its script calls `scope_get` (entry `echo-credentialed`, the upstream the scope
+//     names), which is answered. A second run of the same task, started without a scope, inherits it; its script calls `scope_get_other`
+//     (entry `scope-other`, a second host), which the broker refuses with `out_of_scope`, listed in the egress events for the run and carried
+//     as the fixed note in the run's result. Both facts are read from `agent_run.result_preview`, which outlives the run (the run's
+//     transcript is deleted when it ends). An unscoped turn calling `scope_get_other` is answered (the refusal comes from the scope).
 //   * `catalog_path_rules_refuse_with_path_not_allowed`: one catalog entry (`echo-rules`) allows only `GET /get` and `POST /post`. A GET of
 //     `/get` is answered; a GET of `/post` (a method the rule does not allow) and a GET of `/get%2Fx` (an encoded slash) are refused with
 //     `path_not_allowed`, in the egress events and in the broker's audit line, which never carries the path.
@@ -255,43 +256,6 @@ fn parse_start_answer(reply: &str) -> Result<(u16, Value)> {
     anyhow::bail!("no `<status> {{body}}` in the start answer: {reply}")
 }
 
-/// The stored tool results of a background run, `(tool name, text)` in order (the run's transcript, `agent_run_message`).
-fn run_tool_results(run_id: &str) -> Result<Vec<(String, String)>> {
-    let out = psql_scalar(&format!(
-        "SELECT coalesce(string_agg(role || E'\\t' || content::text, E'\\n' ORDER BY seq), '') FROM agent_run_message WHERE run_id = '{run_id}'"
-    ))?;
-    let mut names = std::collections::HashMap::new();
-    let mut results = Vec::new();
-    for line in out.lines().filter(|l| !l.trim().is_empty()) {
-        let (role, content) = line
-            .split_once('\t')
-            .context("a transcript row without a role")?;
-        let blocks: Value =
-            serde_json::from_str(content).context("transcript content is not JSON")?;
-        for b in blocks.as_array().cloned().unwrap_or_default() {
-            if role == "assistant" && b["type"] == "tool_use" {
-                names.insert(
-                    b["id"].as_str().unwrap_or_default().to_string(),
-                    b["name"].as_str().unwrap_or_default().to_string(),
-                );
-            } else if b["type"] == "tool_result" {
-                let text = match &b["content"] {
-                    Value::String(t) => t.clone(),
-                    Value::Array(parts) => parts
-                        .iter()
-                        .filter_map(|p| p["text"].as_str())
-                        .collect::<Vec<_>>()
-                        .join(""),
-                    other => other.to_string(),
-                };
-                let id = b["tool_use_id"].as_str().unwrap_or_default();
-                results.push((names.get(id).cloned().unwrap_or_default(), text));
-            }
-        }
-    }
-    Ok(results)
-}
-
 /// The stored tool-result texts of a conversation of this suite's channel.
 fn conversation_tool_results(conv: &str) -> Result<Vec<String>> {
     let out = psql_scalar(&format!(
@@ -364,20 +328,78 @@ fn run_events(admin: &AdminSession, run_id: &str, reason: &str) -> Result<Vec<Va
         .collect())
 }
 
-/// The scope of the run script: the in-scope tool first, then the other host's tool.
-fn two_call_script() -> String {
+/// A run script of one tool call (the model's final answer echoes that call's result).
+fn one_call_script(tool: &str, path: &str) -> String {
     format!(
         "CALL_TOOLS:{}",
-        json!([
-            {"name": IN_SCOPE_TOOL, "input": {"path": "/get"}},
-            {"name": OTHER_TOOL, "input": {"path": "/"}},
-        ])
+        json!([{"name": tool, "input": {"path": path}}])
     )
 }
 
-/// What a run of `two_call_script` must show: it completed, the in-scope call was answered with the upstream's body and has no egress
-/// event, and the other host's call was refused (event, and the fixed note in the stored result).
-fn check_two_call_run(w: &World, run_id: &str) -> Result<()> {
+/// The run's result text once it is stored. `agent_run.result_preview` is the guarded final answer; it is written after the run ends and
+/// survives `finish` (the transcript, `agent_run_message`, does not: `finish` deletes it). fake-llm answers `tool result received: <first tool
+/// result>`, so a one-call script puts that call's stored result, refusal note included, in the preview.
+fn run_result(run_id: &str) -> Result<String> {
+    let query = format!("SELECT result_preview FROM agent_run WHERE id = '{run_id}'");
+    wait_until(
+        &format!("the result text of run {run_id}"),
+        BUDGET,
+        Duration::from_millis(500),
+        || {
+            let text = psql_scalar(&query)?;
+            Ok((!text.trim().is_empty()).then_some(text))
+        },
+        || format!("{:?}", psql_scalar(&query)),
+    )
+}
+
+/// Every egress event (any reason) of `tool` attributed to the run.
+fn run_events_of_tool(admin: &AdminSession, run_id: &str, tool: &str) -> Result<Vec<Value>> {
+    let body: Value = reqwest::blocking::Client::new()
+        .get(format!("{}/admin/egress-events?tool={tool}", admin.addr))
+        .bearer_auth(&admin.token)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .context("GET /admin/egress-events")?
+        .error_for_status()?
+        .json()?;
+    Ok(body["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row["agent_run_id"] == run_id)
+        .collect())
+}
+
+/// A run of `one_call_script(IN_SCOPE_TOOL, ..)`: it completed, its call was answered with the upstream's body, and no egress event of any
+/// reason is attributed to the call.
+fn check_in_scope_run(w: &World, run_id: &str) -> Result<()> {
+    let status = wait_run_terminal(run_id)?;
+    ensure!(
+        status == "completed",
+        "run {run_id} ended {status}, not completed"
+    );
+    let result = run_result(run_id)?;
+    ensure!(
+        result.contains("\"headers\""),
+        "the in-scope call was not answered by the upstream: {result}"
+    );
+    ensure!(
+        !result.contains("refused"),
+        "the in-scope result carries a refusal: {result}"
+    );
+    let events = run_events_of_tool(&w.admin, run_id, IN_SCOPE_TOOL)?;
+    ensure!(
+        events.is_empty(),
+        "the in-scope call produced egress events: {events:?}"
+    );
+    Ok(())
+}
+
+/// A run of `one_call_script(OTHER_TOOL, ..)`: it completed, the broker refused the call out of scope (one event, listed for the run), and the
+/// run's result carries the fixed out-of-scope note.
+fn check_out_of_scope_run(w: &World, run_id: &str) -> Result<()> {
     let status = wait_run_terminal(run_id)?;
     ensure!(
         status == "completed",
@@ -407,55 +429,16 @@ fn check_two_call_run(w: &World, run_id: &str) -> Result<()> {
         "the refused entry: {}",
         events[0]
     );
-    // The in-scope call: no egress event of any reason is attributed to it.
-    let in_scope = run_events_of_tool(&w.admin, run_id, IN_SCOPE_TOOL)?;
+    let result = run_result(run_id)?;
     ensure!(
-        in_scope.is_empty(),
-        "the in-scope call produced egress events: {in_scope:?}"
-    );
-    let results = run_tool_results(run_id)?;
-    let text_of = |tool: &str| {
-        results
-            .iter()
-            .find(|(n, _)| n == tool)
-            .map(|(_, t)| t.clone())
-    };
-    let answered = text_of(IN_SCOPE_TOOL)
-        .with_context(|| format!("no stored result for {IN_SCOPE_TOOL}: {results:?}"))?;
-    ensure!(
-        answered.contains("\"headers\""),
-        "the in-scope call was not answered by the upstream: {answered}"
+        result.contains(OUT_OF_SCOPE_NOTE),
+        "the run's result lacks the out-of-scope note: {result}"
     );
     ensure!(
-        !answered.contains("refused"),
-        "the in-scope result carries a refusal: {answered}"
-    );
-    let refused = text_of(OTHER_TOOL)
-        .with_context(|| format!("no stored result for {OTHER_TOOL}: {results:?}"))?;
-    ensure!(
-        refused.contains(OUT_OF_SCOPE_NOTE),
-        "the refused call's stored result lacks the out-of-scope note: {refused}"
+        !result.contains("\"headers\""),
+        "the refused call carries an upstream body: {result}"
     );
     Ok(())
-}
-
-/// Every egress event (any reason) of `tool` attributed to the run.
-fn run_events_of_tool(admin: &AdminSession, run_id: &str, tool: &str) -> Result<Vec<Value>> {
-    let body: Value = reqwest::blocking::Client::new()
-        .get(format!("{}/admin/egress-events?tool={tool}", admin.addr))
-        .bearer_auth(&admin.token)
-        .timeout(Duration::from_secs(20))
-        .send()
-        .context("GET /admin/egress-events")?
-        .error_for_status()?
-        .json()?;
-    Ok(body["items"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|row| row["agent_run_id"] == run_id)
-        .collect())
 }
 
 #[test]
@@ -466,8 +449,12 @@ fn scoped_run_in_scope_ok_and_out_of_scope_refused() -> Result<()> {
     let scope = json!({"targets": [{"host": UPSTREAM_HOST, "ports": [8080]}]});
 
     // The first start sets the scope: 202, the run view echoes the canonical scope and the root.
-    let (status, view) =
-        w.start_run(&ext, &two_call_script(), Some(&scope), &format!("{ext}:0"))?;
+    let (status, view) = w.start_run(
+        &ext,
+        &one_call_script(IN_SCOPE_TOOL, "/get"),
+        Some(&scope),
+        &format!("{ext}:0"),
+    )?;
     ensure!(status == 202, "the scoped start: {status} {view}");
     let run_id = view["id"].as_str().context("no run id")?.to_string();
     ensure!(
@@ -486,7 +473,7 @@ fn scoped_run_in_scope_ok_and_out_of_scope_refused() -> Result<()> {
     );
 
     // The run completed; the in-scope call was answered, the other host's call was refused out of scope.
-    check_two_call_run(&w, &run_id)?;
+    check_in_scope_run(&w, &run_id)?;
 
     // Control without a scope: the same tool of the other host, called from an ordinary turn, is answered, so the refusal above comes from
     // the scope and not from the entry.
@@ -526,19 +513,28 @@ fn scoped_run_in_scope_ok_and_out_of_scope_refused() -> Result<()> {
     );
 
     // A second run of the same task without a scope inherits it (and is refused out of scope the same way).
-    let (status, second) = w.start_run(&ext, &two_call_script(), None, &format!("{ext}:1"))?;
+    let (status, second) = w.start_run(
+        &ext,
+        &one_call_script(OTHER_TOOL, "/"),
+        None,
+        &format!("{ext}:1"),
+    )?;
     ensure!(status == 202, "the second start: {status} {second}");
     ensure!(
         second["target_scope"] == view["target_scope"],
         "the second run inherits the scope: {second}"
     );
     let second_id = second["id"].as_str().context("no run id")?.to_string();
-    check_two_call_run(&w, &second_id)?;
+    check_out_of_scope_run(&w, &second_id)?;
 
     // A different scope on the same task is refused and writes nothing.
     let other = json!({"targets": [{"host": "other.example.test"}]});
-    let (status, refused) =
-        w.start_run(&ext, &two_call_script(), Some(&other), &format!("{ext}:2"))?;
+    let (status, refused) = w.start_run(
+        &ext,
+        &one_call_script(IN_SCOPE_TOOL, "/get"),
+        Some(&other),
+        &format!("{ext}:2"),
+    )?;
     ensure!(status == 409, "a different scope: {status} {refused}");
     ensure!(
         psql_scalar(&format!(
