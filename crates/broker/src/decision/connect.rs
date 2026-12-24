@@ -7,7 +7,7 @@ use axum::http::{header, HeaderValue, StatusCode};
 use kubeclaw_proto::TOKEN_HEADER;
 
 use super::address::{check, check_connect, AddrRefusal, AddressPolicy, DialFilter};
-use super::scope::{refuse_connect, Layer, ScopeRefusal, ScopeView};
+use super::scope::{gate_connect, refuse_connect, Layer, ScopeRefusal, ScopeView};
 use super::{
     Allow, AuditCtx, CapKind, CapSlot, DecisionCtx, Deny, RequestMeta, Route, Scheme, TimeoutClass,
     Verdict,
@@ -193,7 +193,9 @@ fn pc_denied(kind: ConnectKind, who: Who<'_>, entry: &str, hp: &str, dest: &str,
 }
 
 async fn public_run(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Result<Allow, Deny> {
-    let (host, port) = normalize_authority(&meta.target).ok_or_else(internal)?;
+    let Some((host, port)) = normalize_authority(&meta.target) else {
+        return Err(unparsed_authority(ctx, meta));
+    };
     let hp = format!("{host}:{port}");
     // T3/T10: a strict IPv4 literal can only be admitted by a tcp entry; every denial of one is kind=tcp.
     let literal = parse_ipv4_literal(&host);
@@ -206,14 +208,38 @@ async fn public_run(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Result<Allow, 
     let who = Who::of(&claims);
     let candidates = pc_candidates(ctx, &claims, &host, port, &hp, literal.is_some())?;
     let miss_kind = ConnectKind::denial(literal.is_some(), &candidates);
-    let (entry, addr) = match check_connect(ctx, &candidates, literal, &host, port).await {
+    // The scope's name and CIDR phase, before anything resolves. The canonical host it admits is the one resolved; the
+    // raw authority (normalised differently) is never dialled.
+    let view = ScopeView::of(&claims);
+    let admit = gate_connect(&view, &host, port, who, miss_kind)?;
+    let literal = parse_ipv4_literal(admit.host()).filter(|_| literal.is_some());
+    let filter = DialFilter::Scope(&admit);
+    let picked = check_connect(
+        ctx,
+        &candidates,
+        literal,
+        admit.host(),
+        admit.port(),
+        &filter,
+    )
+    .await;
+    let (entry, addr) = match picked {
         Ok(picked) => picked,
+        Err(AddrRefusal::Scope(refusal)) => {
+            return Err(refuse_connect(
+                who,
+                miss_kind,
+                "unknown",
+                &hp,
+                &refusal,
+                Layer::Scope,
+            ))
+        }
         Err(refusal) => {
             let reason = match refusal {
                 AddrRefusal::Resolution(_) => Reason::DnsFailed,
                 AddrRefusal::Denied { not_ipv4: true, .. } => Reason::NotIpv4,
-                AddrRefusal::Denied { .. } => Reason::DenyList,
-                AddrRefusal::Scope(_) => Reason::OutOfScope,
+                AddrRefusal::Denied { .. } | AddrRefusal::Scope(_) => Reason::DenyList,
             };
             pc_denied(miss_kind, who, "unknown", &hp, "-", reason);
             return Err(Deny::empty(StatusCode::FORBIDDEN, reason));
@@ -315,17 +341,6 @@ fn pc_authenticate(
         return Err(deny);
     };
     match ctx.0.keyring.verify(&token) {
-        // A CONNECT does not enforce a task scope yet: a scoped token never reaches an unscoped dial.
-        Ok(claims) if matches!(ScopeView::of(&claims), ScopeView::Scoped { .. }) => {
-            Err(refuse_connect(
-                Who::of(&claims),
-                denied_kind,
-                "unknown",
-                hp,
-                &ScopeRefusal::OutOfScope,
-                Layer::Scope,
-            ))
-        }
         Ok(claims) => Ok(claims),
         Err(e) => {
             crate::metrics::token_rejected(&e);
@@ -351,6 +366,25 @@ fn pc_authenticate(
             Err(Deny::empty(StatusCode::FORBIDDEN, Reason::InvalidToken))
         }
     }
+}
+
+/// An authority without a parseable port. An unscoped token keeps the old answer (an internal error); a scoped token's
+/// request is out of its scope, whatever the target says, so the CONNECT refuses like any other out-of-scope one.
+fn unparsed_authority(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Deny {
+    let scoped = connect_credential(&meta.headers)
+        .and_then(|token| ctx.0.keyring.verify(&token).ok())
+        .filter(|claims| matches!(ScopeView::of(claims), ScopeView::Scoped { .. }));
+    let Some(claims) = scoped else {
+        return internal();
+    };
+    refuse_connect(
+        Who::of(&claims),
+        ConnectKind::Public,
+        "unknown",
+        &crate::proxy::escape_for_audit_line(&meta.target),
+        &ScopeRefusal::OutOfScope,
+        Layer::Scope,
+    )
 }
 
 /// T3/T8: a strict IPv4 literal or a valid DNS name, then the public and tcp entries the token's credentials name and

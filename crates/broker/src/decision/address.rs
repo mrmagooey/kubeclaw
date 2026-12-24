@@ -68,6 +68,14 @@ pub(crate) async fn check(
     filter: &DialFilter<'_>,
 ) -> Result<Vec<SocketAddr>, AddrRefusal> {
     let survivors = policy_addrs(ctx, policy, host, port).await?;
+    narrow(filter, survivors)
+}
+
+/// Applies `filter` to a resolved list: with a scope filter the list that comes back is exactly the `DialList`.
+fn narrow(
+    filter: &DialFilter<'_>,
+    survivors: Vec<SocketAddr>,
+) -> Result<Vec<SocketAddr>, AddrRefusal> {
     match filter {
         DialFilter::None => Ok(survivors),
         DialFilter::Scope(admit) => {
@@ -225,6 +233,7 @@ pub(crate) async fn check_connect<'a>(
     literal: Option<Ipv4Addr>,
     host: &str,
     port: u16,
+    filter: &DialFilter<'_>,
 ) -> Result<(&'a crate::catalog::CatalogEntry, SocketAddr), AddrRefusal> {
     let addrs = match literal {
         Some(ip) => vec![SocketAddr::new(IpAddr::V4(ip), port)],
@@ -237,6 +246,9 @@ pub(crate) async fn check_connect<'a>(
             }
         },
     };
+    // The scope narrows the answer BEFORE the pick, so the picked address is always inside it; the pick itself is
+    // unchanged and only sees a shorter list.
+    let addrs = narrow(filter, addrs)?;
     crate::public::pick_connect_dial(&addrs, candidates, &ctx.0.internal_ranges, ctx.0.api_server)
         .map_err(|e| AddrRefusal::Denied {
             not_ipv4: e == crate::public::PickError::NotIpv4,

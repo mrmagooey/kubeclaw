@@ -442,6 +442,70 @@ pub(crate) fn gate_http<'a>(
     Ok(HttpGate { admit, rules_apply })
 }
 
+/// The gate of a dynamic `/s/` request (docs/specs/2026-12-24-v2-task-target-scope.md TS14, TS19): hygiene on the raw
+/// forwarded path when the scope has rules, then the scope's name, port and path rules for the descriptor's host and
+/// port. The rules read the serialised path as forwarded upstream (`path_prefix` included). A dynamic service has no
+/// catalog rules. Refusals are audited and counted here, before any secret read or resolution.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gate_dynamic<'a>(
+    view: &ScopeView<'a>,
+    method: &Method,
+    raw_path: &str,
+    serialised_path: &str,
+    host: &str,
+    port: u16,
+    who: Who<'_>,
+    entry: &str,
+    ids: DynamicIds<'_>,
+) -> Result<HttpGate<'a>, Deny> {
+    let method = method.as_str();
+    let dest = host_port(host, port);
+    let rules_apply = scope_has_rules(view);
+    let refuse_here = |refusal: &ScopeRefusal| {
+        refuse_dynamic(who, entry, ids, &dest, refusal, Layer::Scope, method)
+    };
+    if rules_apply {
+        if let Some(h) = requests::hygiene_refusal(raw_path) {
+            let rule = RuleRef {
+                layer: Layer::Scope,
+                rule: format!("hygiene:{h}"),
+            };
+            return Err(refuse_here(&ScopeRefusal::PathNotAllowed(rule)));
+        }
+    }
+    let admit = admit(
+        view,
+        DestKind::Http,
+        host,
+        port,
+        Some((method, serialised_path)),
+    )
+    .map_err(|refusal| refuse_here(&refusal))?;
+    Ok(HttpGate { admit, rules_apply })
+}
+
+/// The gate of a public or tcp CONNECT (TS14, TS16, TS19): the authority's host and port against the scope's name and
+/// CIDR targets; a target with `requests` and without `connect: true` is ineligible. The returned `Admit` carries the
+/// canonical host the caller must resolve and dial. A refusal is `Deny::empty` with the CONNECT audit line.
+pub(crate) fn gate_connect<'a>(
+    view: &ScopeView<'a>,
+    host: &str,
+    port: u16,
+    who: Who<'_>,
+    kind: ConnectKind,
+) -> Result<Admit<'a>, Deny> {
+    admit(view, DestKind::Connect, host, port, None).map_err(|refusal| {
+        refuse_connect(
+            who,
+            kind,
+            "unknown",
+            &host_port(host, port),
+            &refusal,
+            Layer::Scope,
+        )
+    })
+}
+
 /// The ONE function that refuses a request for the task target scope or for request rules (docs/specs/2026-12-24-v2-task-target-scope.md
 /// TS24, TS25, TS30): it writes the audit line through the route's own formatter (which also queues the egress event, `dest` being
 /// `host:port`), counts `kubeclaw_broker_scope_refusals_total{reason,layer}` and returns the 403 `Deny`. There is no parameter for a

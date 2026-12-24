@@ -357,3 +357,31 @@ async fn tunnel_cluster_is_tcp_and_deny_labels_name_the_tunnel_entry() {
     let v = super::super::decide(&ctx, m.clone()).await;
     assert_eq!(super::super::metrics_entry(&ctx, &m, &v), "none");
 }
+
+#[tokio::test]
+async fn scoped_token_refused_by_the_tunnel_route() {
+    let r = rig("t-sc", "db.t.test", GOOD);
+    let scope = crate::TargetScope::parse(
+        &serde_json::json!({"targets": [{"host": "db.t.test", "ports": [5432]}]}),
+    )
+    .unwrap();
+    // A scoped token that names the tunnel entry is still no tunnel token: `verify_tunnel` refuses its type.
+    let scoped = r
+        .ring
+        .mint(
+            "job-1",
+            "user:alice",
+            &creds(&["t-sc"]),
+            Duration::from_secs(60),
+            &crate::ScopeClaim::Scoped {
+                root: "3f2b6d1e-8a54-4c1f-9d57-0a1b2c3d4e5f".parse().unwrap(),
+                scope: Arc::new(scope),
+            },
+        )
+        .unwrap();
+    let d = deny(run(&r, meta("db.t.test:5432", Some(&scoped))).await);
+    assert_eq!(d.status, StatusCode::FORBIDDEN);
+    assert_eq!(d.body, DenyBody::Empty);
+    assert_eq!(d.reason, Reason::InvalidToken);
+    assert_eq!(r.state.tunnel_concurrency.tracked_keys(), 0);
+}

@@ -602,6 +602,8 @@ pub struct DynamicEgress {
     internal_ranges: Vec<ipnet::Ipv4Net>,
     api_server: Option<Ipv4Addr>,
     allow_private: Vec<ipnet::Ipv4Net>,
+    /// The extra trust roots the client was built with, kept to build the one-shot client of a scoped request.
+    extra_roots_pem: Option<Vec<u8>>,
 }
 
 impl DynamicEgress {
@@ -632,6 +634,7 @@ impl DynamicEgress {
             internal_ranges: internal_ranges.to_vec(),
             api_server,
             allow_private,
+            extra_roots_pem: extra_roots_pem.map(<[u8]>::to_vec),
         })
     }
 
@@ -646,6 +649,15 @@ impl DynamicEgress {
     /// The `PinnedResolver` installed in the client.
     pub(crate) fn pins(&self) -> &Arc<PinnedResolver> {
         &self.pins
+    }
+
+    /// A client for ONE scoped request: the same settings and roots as the shared client, its own pin board and no
+    /// connection pool. A scoped request's dial list was filtered by its task scope, so it must neither read a list pinned
+    /// by another request for the same host nor reuse a connection another request opened.
+    pub(crate) fn one_shot(&self) -> Option<(reqwest::Client, Arc<PinnedResolver>)> {
+        let pins = PinnedResolver::new();
+        let client = build_dynamic_client_with(pins.clone(), self.extra_roots_pem.as_deref(), false).ok()?;
+        Some((client, pins))
     }
 
     /// The service policy's `allow_private_cidrs` (empty without a policy).
@@ -730,8 +742,22 @@ pub(crate) async fn handle(
         );
     };
     // The client resolves nothing itself: it dials exactly the list the decision checked, for the whole request.
-    let _pin = dynamic.pins().pin(allow.dial_host(), &allow.dial);
-    match dynamic.client().request(method, url).headers(out_headers).body(body).send().await {
+    let one_shot = allow.is_scoped().then(|| dynamic.one_shot());
+    let (client, pins) = match &one_shot {
+        Some(Some((client, pins))) => (client, pins),
+        // A scoped request with no one-shot client fails closed; it never falls back to the shared pool.
+        Some(None) => {
+            line("error", Some(Reason::UpstreamError));
+            return opaque_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("dynamic service {svc_id}: no one-shot client for a scoped request"),
+                "upstream request failed",
+            );
+        }
+        None => (dynamic.client(), dynamic.pins()),
+    };
+    let _pin = pins.pin(allow.dial_host(), &allow.dial);
+    match client.request(method, url).headers(out_headers).body(body).send().await {
         Ok(resp) => {
             if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
                 line("denied", Some(Reason::UpstreamError));
@@ -1828,6 +1854,15 @@ mod resolver_tests {
             Arc::new(HostMapResolver(map)),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_one_shot_client_has_its_own_pin_board() {
+        let e = egress(&[("api.acme.test", vec!["93.184.216.34".parse::<IpAddr>().unwrap()])], Vec::new());
+        let (_, a) = e.one_shot().unwrap();
+        let (_, b) = e.one_shot().unwrap();
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, e.pins()));
     }
 
     fn v4(s: &str) -> IpAddr {
