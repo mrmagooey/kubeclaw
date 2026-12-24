@@ -1,6 +1,6 @@
 # v2 per-task target scope and egress path rules: an engagement's targets enforced at the broker and at layer 3, plus request rules on catalog entries
 
-Status: Part 1 built; Part 2 built behind `KUBECLAW_TASK_NETWORK_POLICIES` (off by default), with the cluster e2e not yet run (see "As built (Part 1)" at the end). Paths are relative to the repository root. It builds on `docs/specs/2026-12-19-v2-envoy-egress.md` (the shared decision module in `crates/broker/src/decision/`, which both data planes call), `docs/specs/2026-12-20-v2-egress-path-rules-draft.md` (the catalog rules this implements, sections 1 to 5), `docs/specs/2026-12-22-v2-capability-background-runs.md` (capability-started background runs under a parent task), `docs/specs/2026-10-26-v2-egress-profiles.md` (operator egress profiles, which this amends) and `docs/specs/2026-12-23-v2-task-workspaces.md` (task-scoped warm pods). The implementation is two parts, marked in every rule: Part 1 (scope storage, the start API, the token claim, broker enforcement on both planes, catalog path rules, guard payload and run view) and Part 2 (the per-task NetworkPolicy). Part 1 is safe on its own: until Part 2 exists, a scoped task refuses every pod that would carry an operator egress profile (TS28).
+Status: Part 1 built; Part 2 built behind `KUBECLAW_TASK_NETWORK_POLICIES` (off by default), with the cluster e2e written but not yet run (see "As built (Part 2)" at the end). Paths are relative to the repository root. It builds on `docs/specs/2026-12-19-v2-envoy-egress.md` (the shared decision module in `crates/broker/src/decision/`, which both data planes call), `docs/specs/2026-12-20-v2-egress-path-rules-draft.md` (the catalog rules this implements, sections 1 to 5), `docs/specs/2026-12-22-v2-capability-background-runs.md` (capability-started background runs under a parent task), `docs/specs/2026-10-26-v2-egress-profiles.md` (operator egress profiles, which this amends) and `docs/specs/2026-12-23-v2-task-workspaces.md` (task-scoped warm pods). The implementation is two parts, marked in every rule: Part 1 (scope storage, the start API, the token claim, broker enforcement on both planes, catalog path rules, guard payload and run view) and Part 2 (the per-task NetworkPolicy). Part 1 is safe on its own: with the gate off (the default), a scoped task refuses every pod that would carry an operator egress profile (TS28); with the gate on, Part 2 lets those pods start under the task's own policy, except a conversation-scoped warm sandbox of network `profile`, which stays refused in both states (TS28, TS34).
 
 ## 1. Context and request
 
@@ -458,3 +458,20 @@ Where the shipped Part 1 differs from, or settles, the text above:
 - A target's `requests` apply to a dynamic `/s/` call on the path as forwarded, including `path_prefix`.
 - A Public entry with catalog `requests` is path-mode only and is never offered to a CONNECT (section 6.6).
 - Hygiene also refuses a percent-encoded unreserved character (TS23, kind `encoded_unreserved`), in upper or lower hex.
+
+## As built (Part 2)
+
+Where the shipped Part 2 differs from, or settles, the text above:
+
+- The start-time deny check runs in the gateway run handler, right after the body validates, not in the launcher. It uses the same comparison as the call-time check, so a start never accepts a scope that a call would refuse.
+- Its 400 text names the offending `cidr` target, not a position: the comparison walks the canonical (sorted) order, which is not the order of the request.
+- `WarmPodSpec` carries the call's `ScopeClaim`, not a bare scope root.
+- A warm row is bound to the claim through the warm fingerprint, but only for pods of network `profile`: a `broker` or `none` warm pod holds no broker token and its egress ignores the claim, so it keeps the bare fingerprint and is reused across scoped and unscoped calls. An unscoped call always keeps the bare fingerprint.
+- The sweep reads the policy list from the API first and the running roots from the store second, so a policy it examines always belongs to a row the store read can see.
+- The sweep reads a root's scope from any running row that carries it (the root's own row or a copy), so a root whose own row ended while a copy still runs is judged against the current deny ranges all the same.
+- When the sweep finds a target of a still-running root inside a deny range, it stops that root's warm rows before it deletes the policy, and keeps the policy (retrying at the next sweep) if the stop fails, so a warm pod never outlives its policy by being reused.
+- Ensure treats a 409 on its uid-preconditioned delete as "changed under us" and converges on the next read, not as a failure.
+- Ensure refuses a `kc-task-*` object that is not ours (wrong labels or root), whatever its hash annotation says.
+- The RBAC verbs are exactly `get`, `list`, `create` and `delete` on `networkpolicies`; a changed policy is deleted and created, never updated.
+- The reference admission policy constrains more than names: the pod selector of a `kc-task-*` policy must hold only the task-scope label (plus the dns label for the dns policy), and the peers must be `ipBlock` only (egress) or the cluster DNS selector pair (dns). The CIDRs and ports inside an `ipBlock` are not checked there; the coordinator's deny list is the only control on them.
+- The cluster e2e (`e2e/tests/task_target_scope.rs`) is written but compile-only on the build host: it has never been run against a cluster. It turns the gate on in its own temporary overlay, with the deny list read from the broker's internal ranges, and skips without the host fixtures or a Cilium CNI; the shared e2e manifests keep the gate off and carry only the RBAC component.

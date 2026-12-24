@@ -27,7 +27,7 @@ e2e/manifests/fake-llm.yaml turn context findings websocket
 e2e/manifests/capability-*.yaml capability capability_conformance capability_credentials hook_extensions guard_hooks mandatory_hook_scope capability_tools
 e2e/manifests/vault.yaml secret_backends
 e2e/manifests/service-policy.yaml secret_backends
-e2e/manifests/egress-profiles.yaml egress egress_profiles
+e2e/manifests/egress-profiles.yaml egress egress_profiles task_target_scope
 e2e/manifests/broker-egress-patch.yaml egress egress_profiles capability_upstream
 e2e/manifests/upstream-mcp.yaml capability_upstream
 e2e/manifests/broker-catalog-patch.yaml capability_upstream llm_routing voice task_target_scope

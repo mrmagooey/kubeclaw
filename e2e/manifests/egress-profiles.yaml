@@ -19,6 +19,10 @@ data:
           "dns": "cluster"
         },
         {
+          "name": "e2e-scoped",
+          "tools": [{ "name": "scoped_get", "image": "tool-http-get:e2e" }]
+        },
+        {
           "name": "e2e-mismatch",
           "tools": [{ "name": "mismatch_get", "image": "tool-http-get:e2e-bound" }]
         }
@@ -65,3 +69,24 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+---
+# The profile of `scoped_get` (e2e/tests/task_target_scope.rs). Its operator policy selects ONLY the profile label and opens the neighbour
+# fixture 192.168.58.11:18080, so the test proves a scoped pod (which carries the task-scope label instead of this one) does not get it:
+# in a scoped run the per-task policy is the only rule that opens a direct connection.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: e2e-scoped-egress
+spec:
+  podSelector:
+    matchLabels:
+      kubeclaw.io/egress-profile: e2e-scoped
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 192.168.58.11/32
+      ports:
+        - protocol: TCP
+          port: 18080
