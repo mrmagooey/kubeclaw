@@ -214,13 +214,15 @@ impl K8sJobRunner {
                         return Err(e.into_anyhow());
                     }
                 };
-            if hash_of(&existing) == Some(hash) {
-                record("create", "exists");
-                return Ok(());
-            }
+            // A `kc-task-<root>` object that is not ours is refused whatever its annotation says: an equal hash on a foreign
+            // object proves nothing about its spec, and it must never count as "exists" (or be replaced).
             if !is_ours(&existing, root) {
                 record("replace", "error");
                 anyhow::bail!("network policy {name} exists and is not managed by kubeclaw for this task; leaving it alone");
+            }
+            if hash_of(&existing) == Some(hash) {
+                record("create", "exists");
+                return Ok(());
             }
             let params =
                 DeleteParams {
@@ -240,6 +242,8 @@ impl K8sJobRunner {
             {
                 Ok(_) => replaced = true,
                 Err(e) if e.code() == Some(404) => replaced = true,
+                // The uid precondition failed: another replica or the sweep replaced the object since the read. Look again.
+                Err(e) if e.code() == Some(409) => {}
                 Err(e) => {
                     record("replace", "error");
                     return Err(e.into_anyhow());
@@ -493,6 +497,68 @@ mod tests {
             serde_json::from_slice::<Value>(&del).unwrap()["preconditions"]["uid"],
             "u-1"
         );
+    }
+
+    #[tokio::test]
+    async fn a_delete_answering_409_means_changed_under_us_and_converges() {
+        let _g = serial().await;
+        let s = set(false);
+        let (name, _) = policy_names(ROOT);
+        let stale = np_json(&name, "stale", true, "egress");
+        let current = np_json(&name, &s.hash, true, "egress");
+        let gets = Arc::new(StdMutex::new(0));
+        let (client, seen) = route_client(move |m, p, _| match (m, path_of(p)) {
+            ("POST", _) => (409, status_json(409)),
+            ("GET", p) if p.ends_with(&name) => {
+                let mut n = gets.lock().unwrap();
+                *n += 1;
+                (
+                    200,
+                    if *n == 1 {
+                        stale.clone()
+                    } else {
+                        current.clone()
+                    },
+                )
+            }
+            ("DELETE", _) => (409, status_json(409)),
+            _ => (500, status_json(500)),
+        });
+        runner(client)
+            .ensure_policies_at(ROOT, &s, Instant::now())
+            .await
+            .unwrap();
+        let methods: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(m, ..)| m.clone())
+            .collect();
+        assert_eq!(methods, ["POST", "GET", "DELETE", "POST", "GET"]);
+    }
+
+    #[tokio::test]
+    async fn a_foreign_object_with_a_matching_hash_is_refused_not_exists() {
+        let _g = serial().await;
+        let s = set(false);
+        let (name, _) = policy_names(ROOT);
+        let foreign = np_json(&name, &s.hash, false, "egress");
+        let (client, seen) = route_client(move |m, p, _| match (m, path_of(p)) {
+            ("POST", _) => (409, status_json(409)),
+            ("GET", p) if p.ends_with(&name) => (200, foreign.clone()),
+            _ => (500, status_json(500)),
+        });
+        let r = runner(client);
+        assert!(r
+            .ensure_policies_at(ROOT, &s, Instant::now())
+            .await
+            .is_err());
+        assert!(!seen.lock().unwrap().iter().any(|(m, ..)| m == "DELETE"));
+        // Not cached as ensured.
+        assert!(r
+            .ensure_policies_at(ROOT, &s, Instant::now())
+            .await
+            .is_err());
     }
 
     #[tokio::test]
