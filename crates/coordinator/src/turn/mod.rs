@@ -2041,7 +2041,8 @@ fn scoped_profile_refusal(ctx: &TurnContext, name: &str, text: &str, reason: cra
 }
 
 /// P9 for a registry tool: whether its bound profile requires approval. A scoped call to a tool that has a profile (bound, or bound to
-/// another image) is refused `profile_pod` first (TS28: the pod's egress is the operator's, not the task's); an image mismatch fails closed.
+/// another image) is refused `profile_pod` first while the task network policies are off (TS28: the pod's egress is the operator's, not
+/// the task's; with them on the runner confines the pod); an image mismatch fails closed.
 fn registry_egress_gate(
     deps: &TurnDeps,
     ctx: &TurnContext,
@@ -2051,7 +2052,9 @@ fn registry_egress_gate(
 ) -> Result<bool, AdmitStop> {
     let gate = deps.jobs.egress_gate(manifest);
     if scope::is_scoped(scope) && !matches!(gate, crate::egress::EgressGate::Unbound) {
-        return Err(scoped_profile_refusal(ctx, name, scope::SCOPE_PROFILE_REFUSAL, crate::target_scope_metrics::ScopedRefusal::ProfilePod));
+        if let Some((text, reason)) = scope::profile_pod_refusal(deps, false) {
+            return Err(scoped_profile_refusal(ctx, name, text, reason));
+        }
     }
     match gate {
         crate::egress::EgressGate::Unbound => Ok(false),
@@ -2384,14 +2387,11 @@ async fn admit_sandbox(
     // docs/specs/2026-12-24-v2-task-target-scope.md TS28: a scoped run never reaches an operator-profile pod, per-call or warm, whatever
     // the binding says: the pod's egress is the operator's, not the task's. Refused before the binding check, any approval or any Job.
     if scope::is_scoped(scope) && entry.network == crate::jobs::SandboxNetwork::Profile {
-        use crate::target_scope_metrics::ScopedRefusal;
-        // A pod shared with other work (a conversation warm sandbox) is `conversation_pod`; every other profile sandbox is `profile_pod`.
-        let (text, reason) = if entry.warm.is_some() && !entry.task_scoped() {
-            (scope::SCOPE_SHARED_SANDBOX_REFUSAL, ScopedRefusal::ConversationPod)
-        } else {
-            (scope::SCOPE_PROFILE_REFUSAL, ScopedRefusal::ProfilePod)
-        };
-        return Err(scoped_profile_refusal(ctx, &entry.name, text, reason));
+        // A pod shared with other work (a conversation warm sandbox) is refused in both gate states; with the gate on every other profile
+        // sandbox runs under the task's policy (the runner ensures it or refuses).
+        if let Some((text, reason)) = scope::profile_pod_refusal(deps, entry.warm.is_some() && !entry.task_scoped()) {
+            return Err(scoped_profile_refusal(ctx, &entry.name, text, reason));
+        }
     }
     // P9 for a profile sandbox: the binding under `sandbox:<name>` must exist and match the image, before any prompt or Job.
     let mut profile_requires = entry.profile_requires_approval;
@@ -2419,7 +2419,7 @@ async fn admit_sandbox(
     if entry.approval == sandbox::Approval::FirstUse && entry.warm.is_some() && sandbox::task_refusal_for(entry, ctx).is_none() {
         let scope_task = entry.task_scoped().then(|| ctx.scope_task()).flatten();
         match kubeclaw_store::warm_sandbox::peek(&deps.pool, &entry.name, ctx.principal.0, ctx.conversation.0, scope_task).await {
-            Ok(Some(row)) if row.fingerprint == entry.fingerprint() && row.approved_commands.iter().any(|c| c == &prepared.argv[0]) => {
+            Ok(Some(row)) if row.fingerprint == scope::warm_fingerprint(entry.fingerprint(), scope) && row.approved_commands.iter().any(|c| c == &prepared.argv[0]) => {
                 pre = Some(row.id);
                 if let Some(e) = narrowed.entries.get_mut(&entry.name) {
                     e.preapproved_row = Some(row.id);

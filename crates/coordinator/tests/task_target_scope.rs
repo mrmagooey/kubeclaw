@@ -510,6 +510,14 @@ mod calls {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    /// The gate state of a test world, with the deny ranges the operator would set.
+    fn policies(enabled: bool) -> kubeclaw_coordinator::turn::control::TaskNetworkPolicies {
+        kubeclaw_coordinator::turn::control::TaskNetworkPolicies {
+            enabled,
+            deny: vec!["169.254.0.0/16".parse().unwrap()],
+        }
+    }
+
     /// The refusal counters are process-global: every test that reads one holds this.
     static REFUSALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -552,6 +560,16 @@ mod calls {
         jobs: Option<Arc<FakeJobRunner>>,
         hold_from: usize,
     ) -> W {
+        world_held_gated(events, jobs, hold_from, None).await
+    }
+
+    /// [`world_held`] with the per-task network policy gate set (`None` leaves the deployment default, off).
+    async fn world_held_gated(
+        events: Vec<Vec<kubeclaw_coordinator::llm::StreamEvent>>,
+        jobs: Option<Arc<FakeJobRunner>>,
+        hold_from: usize,
+        gate: Option<bool>,
+    ) -> W {
         let ping = McpTool {
             name: "ping".into(),
             description: "d".into(),
@@ -572,6 +590,7 @@ mod calls {
             cap: Some(cap),
             jobs,
             hold_from,
+            task_network_policies: gate.map(policies),
             ..Opts::default()
         })
         .await;
@@ -1199,7 +1218,17 @@ mod calls {
         events: Vec<Vec<kubeclaw_coordinator::llm::StreamEvent>>,
         jobs: Arc<FakeJobRunner>,
     ) -> W {
+        sandbox_world_gated(events, jobs, None).await
+    }
+
+    /// [`sandbox_world`] with the per-task network policy gate set (`None`: the default, off).
+    async fn sandbox_world_gated(
+        events: Vec<Vec<kubeclaw_coordinator::llm::StreamEvent>>,
+        jobs: Arc<FakeJobRunner>,
+        gate: Option<bool>,
+    ) -> W {
         world_opts(Opts {
+            task_network_policies: gate.map(policies),
             events,
             jobs: Some(jobs),
             sandbox_exec: true,
@@ -1274,8 +1303,25 @@ mod calls {
         scoped: bool,
         bind: bool,
     ) -> Seen {
+        sandbox_call_gated(name, network, warm, scoped, bind, None).await
+    }
+
+    /// [`sandbox_call_bound`] in a world whose per-task network policy gate is `gate`.
+    async fn sandbox_call_gated(
+        name: &str,
+        network: &str,
+        warm: Option<Value>,
+        scoped: bool,
+        bind: bool,
+        gate: Option<bool>,
+    ) -> Seen {
         let _m = REFUSALS.lock().await;
-        let w = sandbox_world(vec![exec_call(name), reply("done")], sandbox_jobs(&[name])).await;
+        let w = sandbox_world_gated(
+            vec![exec_call(name), reply("done")],
+            sandbox_jobs(&[name]),
+            gate,
+        )
+        .await;
         put_sandbox(&w, name, network, warm).await;
         if !bind {
             w.jobs.set_egress_profiles(Default::default());
@@ -1376,6 +1422,255 @@ mod calls {
             1.0,
             0.0,
         );
+    }
+
+    /// With the gate on, the turn layer lifts the profile refusal: a scoped registry tool with a profile reaches its Job on the run's claim.
+    #[tokio::test]
+    async fn gate_on_allows_a_scoped_registry_tool_with_a_profile() {
+        let _m = REFUSALS.lock().await;
+        let w = world_held_gated(
+            vec![tool_call("c1", "plain", json!({})), reply("done")],
+            None,
+            0,
+            Some(true),
+        )
+        .await;
+        w.jobs.set_egress_profiles(profiles(json!({"profiles": [{"name": "scan", "tools": [{"name": "plain", "image": format!("registry.example/plain@sha256:{}", "0".repeat(64))}]}]})));
+        scope_the_parent(&w, &scope_a()).await;
+        let before = refused("profile_pod");
+        drive(&w, run_ctx(&w).await).await;
+        let seen = w.jobs.scopes_for("plain");
+        assert_eq!(seen.len(), 1, "{}", result_text(&w.llm.requests()[1], "c1"));
+        scoped_of(&seen[0], w.parent.id.0, &scope_a());
+        assert_eq!(refused("profile_pod") - before, 0.0);
+    }
+
+    #[tokio::test]
+    async fn gate_on_allows_a_scoped_per_call_profile_sandbox() {
+        let s = sandbox_call_gated("sbprofcallon", "profile", None, true, true, Some(true)).await;
+        assert_eq!(
+            (s.jobs, s.profile_pod, s.conversation_pod),
+            (1, 0.0, 0.0),
+            "{}",
+            s.text
+        );
+    }
+
+    /// A task-scoped warm profile sandbox starts its pod on the run's claim; the pod's root is the claim's, not the task row's own id.
+    #[tokio::test]
+    async fn gate_on_allows_a_task_scoped_warm_profile_sandbox_and_the_pod_carries_the_root() {
+        let _m = REFUSALS.lock().await;
+        let name = "sbproftaskon";
+        let w = sandbox_world_gated(
+            vec![exec_call(name), reply("done")],
+            sandbox_jobs(&[name]),
+            Some(true),
+        )
+        .await;
+        put_sandbox(&w, name, "profile", task_warm()).await;
+        scope_the_parent(&w, &scope_a()).await;
+        let root = w.parent.id.0;
+        // A copy of the root's task row (a capability task started under the scoped run): its own id, the root's scope and root.
+        let copy = common::running_task(&w.pool, w.alice, "c1", "copy-1").await;
+        sqlx::query("ALTER TABLE task DISABLE TRIGGER task_target_scope_immutable")
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE task SET target_scope = $2, target_scope_root = $3 WHERE id = $1")
+            .bind(copy.id.0)
+            .bind(canonical(&scope_a()))
+            .bind(root)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        let mut ctx = run_ctx_with(&w, true).await;
+        if let TurnKind::AgentRun { scope_task, .. } = &mut ctx.kind {
+            *scope_task = Some(copy.id.0);
+        }
+        let before = refused("profile_pod");
+        drive(&w, ctx).await;
+        let pods = w.jobs.warm_pod_names();
+        assert_eq!(pods.len(), 1, "{}", result_text(&w.llm.requests()[1], "c1"));
+        scoped_of(
+            &w.jobs.warm_pod_spec(&pods[0]).unwrap().scope,
+            root,
+            &scope_a(),
+        );
+        assert_ne!(
+            root, copy.id.0,
+            "the pod carries the root's id, not the copy's"
+        );
+        assert_eq!(refused("profile_pod") - before, 0.0);
+    }
+
+    /// A conversation-scoped warm profile sandbox is shared with other work: refused whichever way the gate is set.
+    #[tokio::test]
+    async fn gate_on_still_refuses_a_conversation_warm_profile_sandbox_with_the_shared_text() {
+        assert_refused(
+            &sandbox_call_gated(
+                "sbprofconvon",
+                "profile",
+                conv_warm(),
+                true,
+                true,
+                Some(true),
+            )
+            .await,
+            SHARED_TEXT,
+            0.0,
+            1.0,
+        );
+    }
+
+    #[tokio::test]
+    async fn gate_off_explicit_still_refuses_a_conversation_warm_profile_sandbox_with_the_shared_text(
+    ) {
+        assert_refused(
+            &sandbox_call_gated(
+                "sbprofconvoff",
+                "profile",
+                conv_warm(),
+                true,
+                true,
+                Some(false),
+            )
+            .await,
+            SHARED_TEXT,
+            0.0,
+            1.0,
+        );
+    }
+
+    /// With the gate set explicitly off, a profile pod is refused exactly as before (a per-call and a task-scoped warm one).
+    #[tokio::test]
+    async fn gate_set_off_refuses_a_profile_pod() {
+        assert_refused(
+            &sandbox_call_gated("sbprofcalloff", "profile", None, true, true, Some(false)).await,
+            PROFILE_TEXT,
+            1.0,
+            0.0,
+        );
+        assert_refused(
+            &sandbox_call_gated(
+                "sbproftaskoff",
+                "profile",
+                task_warm(),
+                true,
+                true,
+                Some(false),
+            )
+            .await,
+            PROFILE_TEXT,
+            1.0,
+            0.0,
+        );
+    }
+
+    /// With the gate on, a warm start whose task policy cannot be applied leaves no pod and says so with the fixed text.
+    #[tokio::test]
+    async fn gate_on_a_warm_start_policy_failure_starts_no_pod() {
+        let _m = REFUSALS.lock().await;
+        let name = "sbproftaskfail";
+        let w = sandbox_world_gated(
+            vec![exec_call(name), reply("done")],
+            sandbox_jobs(&[name]),
+            Some(true),
+        )
+        .await;
+        put_sandbox(&w, name, "profile", task_warm()).await;
+        scope_the_parent(&w, &scope_a()).await;
+        w.jobs.set_warm_start_policy_failed(true);
+        let before = refused("policy_failed");
+        drive(&w, run_ctx_with(&w, true).await).await;
+        assert_eq!(
+            result_text(&w.llm.requests()[1], "c1"),
+            "The task's network rules could not be applied, so the tool was not started."
+        );
+        assert!(w.jobs.warm_pod_names().is_empty(), "no pod");
+        assert_eq!(refused("policy_failed") - before, 1.0);
+    }
+
+    #[tokio::test]
+    async fn an_unscoped_run_is_unchanged_with_the_gate_on() {
+        let s = sandbox_call_gated("sbprofunson", "profile", None, false, true, Some(true)).await;
+        assert_eq!(
+            (s.jobs, s.profile_pod, s.conversation_pod),
+            (1, 0.0, 0.0),
+            "{}",
+            s.text
+        );
+        let s = sandbox_call_gated(
+            "sbprofconvunson",
+            "profile",
+            conv_warm(),
+            false,
+            true,
+            Some(true),
+        )
+        .await;
+        assert!(s.warm_starts + s.warm_execs + s.jobs > 0, "{}", s.text);
+    }
+
+    /// A task-warm pod is bound to the claim it was started under: a pod started for an unscoped call (no task policy) never serves a
+    /// scoped call of the same task, and the scoped call's pod is not reused by an unscoped one.
+    #[tokio::test]
+    async fn a_scoped_call_never_runs_in_a_warm_pod_started_under_another_claim() {
+        let _m = REFUSALS.lock().await;
+        let name = "sbtaskclaim";
+        let w = sandbox_world_gated(
+            vec![
+                exec_call(name),
+                reply("done"),
+                exec_call(name),
+                reply("done"),
+                exec_call(name),
+                reply("done"),
+            ],
+            sandbox_jobs(&[name]),
+            Some(true),
+        )
+        .await;
+        put_sandbox(&w, name, "broker", task_warm()).await;
+        // First call: the task has no scope yet.
+        drive(&w, run_ctx_with(&w, true).await).await;
+        let first = w.jobs.warm_pod_names();
+        assert_eq!(
+            first.len(),
+            1,
+            "{}",
+            result_text(&w.llm.requests()[1], "c1")
+        );
+        assert!(matches!(
+            w.jobs.warm_pod_spec(&first[0]).unwrap().scope,
+            ScopeClaim::Unscoped
+        ));
+        // The task gets its scope; the same task's next call must not be served by the unscoped pod.
+        scope_the_parent(&w, &scope_a()).await;
+        drive(&w, run_ctx_with(&w, true).await).await;
+        let execs: Vec<String> = w
+            .jobs
+            .warm_exec_log()
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect::<Vec<_>>();
+        assert_eq!(execs.len(), 2, "two calls ran");
+        assert_ne!(execs[0], execs[1], "the scoped call ran in a new pod");
+        let second = &execs[1];
+        scoped_of(
+            &w.jobs.warm_pod_spec(second).unwrap().scope,
+            w.parent.id.0,
+            &scope_a(),
+        );
+        // The same claim again reuses its pod.
+        drive(&w, run_ctx_with(&w, true).await).await;
+        let execs = w
+            .jobs
+            .warm_exec_log()
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect::<Vec<_>>();
+        assert_eq!(execs.len(), 3);
+        assert_eq!(&execs[2], second, "the same claim reuses its pod");
     }
 
     #[tokio::test]

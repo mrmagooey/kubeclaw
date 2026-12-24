@@ -13,6 +13,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::sandbox::{self, Prepared, SandboxEntry};
+use super::scope;
 use super::warm_task;
 use super::warm_volumes::{self, Blocked};
 use super::{
@@ -121,7 +122,7 @@ pub(super) async fn dispatch(
     let lease = deps.background.agent_lease();
     let settings = deps.turn_control.sandbox_warm_settings();
     let argv0 = prepared.argv[0].as_str();
-    let fingerprint = entry.fingerprint();
+    let fingerprint = scope::warm_fingerprint(entry.fingerprint(), scope);
     let (principal, conversation) = (ctx.principal.0, ctx.conversation.0);
     let call_timeout = Duration::from_secs(u64::from(sandbox::job_timeout_seconds(prepared)));
     let scope_task = match warm_task::scope_task(entry, ctx) {

@@ -29,6 +29,37 @@ pub(crate) const SCOPE_PROFILE_REFUSAL: &str =
 pub(crate) const SCOPE_SHARED_SANDBOX_REFUSAL: &str =
     "This sandbox is shared with other work and cannot be used in a task with a target scope; it was not started.";
 
+/// What refuses a scoped call to an operator-profile pod at admission (docs/specs/2026-12-24-v2-task-target-scope.md TS28, 6.9): a pod
+/// shared with other work (a conversation warm sandbox) is refused in both gate states; any other profile pod is refused only while
+/// `KUBECLAW_TASK_NETWORK_POLICIES` is off (with it on, the runner confines the pod under the task's policy or refuses the call itself).
+pub(crate) fn profile_pod_refusal(
+    deps: &TurnDeps,
+    entry_is_conversation_warm: bool,
+) -> Option<(&'static str, crate::target_scope_metrics::ScopedRefusal)> {
+    use crate::target_scope_metrics::ScopedRefusal;
+    if entry_is_conversation_warm {
+        return Some((SCOPE_SHARED_SANDBOX_REFUSAL, ScopedRefusal::ConversationPod));
+    }
+    (!deps.turn_control.task_network_policies())
+        .then_some((SCOPE_PROFILE_REFUSAL, ScopedRefusal::ProfilePod))
+}
+
+/// The fingerprint a warm row is claimed and started under: the sandbox's own, plus the call's scope claim when it has one. A pod is
+/// started under one claim (its task policy and label), so a call under a different claim, scoped or not, finds a fingerprint mismatch,
+/// stops the old pod and starts its own; a scoped call is never served by a pod started under another claim. An unscoped call keeps the
+/// bare fingerprint, so rows that exist today still match.
+pub(crate) fn warm_fingerprint(entry_fingerprint: String, claim: &ScopeClaim) -> String {
+    match claim {
+        ScopeClaim::Unscoped => entry_fingerprint,
+        ScopeClaim::Scoped { root, scope } => {
+            format!(
+                "{entry_fingerprint}|scope:{root}:{}",
+                crate::jobs::k8s::scope_policy::scope_hash(scope, &[])
+            )
+        }
+    }
+}
+
 /// Whether a claim carries a target scope.
 pub(crate) fn is_scoped(claim: &ScopeClaim) -> bool {
     matches!(claim, ScopeClaim::Scoped { .. })
