@@ -10,12 +10,13 @@ use std::net::{IpAddr, SocketAddr};
 
 use uuid::Uuid;
 
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 
 use super::requests::{self, List, RuleVerdict};
 use super::verdict::{Deny, Route};
+use crate::catalog::CatalogEntry;
 use crate::connect::{audit_public_connect, audit_tunnel, ConnectKind};
-use crate::egress_report::{Reason, RefusalNote, Who};
+use crate::egress_report::{host_port, Reason, RefusalNote, Who};
 use crate::proxy::{audit_line, public_audit_line, PublicDecision};
 use crate::scope::{canonical_host, Target, TargetKind, TargetScope};
 use crate::token::Claims;
@@ -38,6 +39,12 @@ impl<'a> ScopeView<'a> {
                 scope: &t.scope,
             },
         }
+    }
+
+    /// The view for a request that may carry no token (an entry that needs none): no claims is unscoped, claims go
+    /// through `of`.
+    pub(crate) fn of_claims(claims: Option<&'a Claims>) -> ScopeView<'a> {
+        claims.map_or(ScopeView::Unscoped, ScopeView::of)
     }
 
     /// The scope root for an audit line; empty when unscoped.
@@ -101,6 +108,11 @@ impl<'a> Admit<'a> {
     /// The canonical host to resolve and dial (an IP literal in its canonical text).
     pub(crate) fn host(&self) -> &str {
         &self.host
+    }
+
+    /// The port that was admitted (and that every dialled address must carry).
+    pub(crate) fn port(&self) -> u16 {
+        self.port
     }
 
     pub(crate) fn name_matched(&self) -> bool {
@@ -342,6 +354,88 @@ pub(crate) fn filter_dial(
         Some((_, r)) => ScopeRefusal::PathNotAllowed(r.clone()),
         None => ScopeRefusal::OutOfScope,
     })
+}
+
+/// What an admitted HTTP request carries on to the address phase: the targets that admit it (the only way to a dial
+/// list is `filter_dial` on this) and whether any rule applied (the method-override headers are then removed).
+pub(crate) struct HttpGate<'a> {
+    pub admit: Admit<'a>,
+    pub rules_apply: bool,
+}
+
+/// Whether the scoped view has a target carrying request rules.
+fn scope_has_rules(view: &ScopeView<'_>) -> bool {
+    match view {
+        ScopeView::Unscoped => false,
+        ScopeView::Scoped { scope, .. } => scope.targets.iter().any(|t| t.requests.is_some()),
+    }
+}
+
+/// The name, port and path gate of an HTTP request, run before any secret read or resolution (TS14): hygiene when any
+/// rule applies, then the entry's catalog rules (layer `catalog`), then the scope's name, port and path rules (layer
+/// `scope`). `raw_path` is the path as the client sent it after entry removal; `serialised_path` the path as it will go
+/// on the wire (dot segments removed, no query), which is what the rules match. Every refusal goes through `refuse`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gate_http<'a>(
+    view: &ScopeView<'a>,
+    entry: &CatalogEntry,
+    method: &Method,
+    raw_path: &str,
+    serialised_path: &str,
+    host: &str,
+    port: u16,
+    who: Who<'_>,
+    route: Route,
+) -> Result<HttpGate<'a>, Deny> {
+    let method = method.as_str();
+    let dest = host_port(host, port);
+    let rules_apply = entry.has_rules() || scope_has_rules(view);
+    let refuse_here = |refusal: &ScopeRefusal, layer: Layer| {
+        refuse(who, route, &entry.id, &dest, refusal, layer, method)
+    };
+    if rules_apply {
+        if let Some(h) = requests::hygiene_refusal(raw_path) {
+            let layer = if entry.has_rules() {
+                Layer::Catalog
+            } else {
+                Layer::Scope
+            };
+            let rule = RuleRef {
+                layer,
+                rule: format!("hygiene:{h}"),
+            };
+            return Err(refuse_here(&ScopeRefusal::PathNotAllowed(rule), layer));
+        }
+    }
+    if let Some(rules) = &entry.requests {
+        let rule = match requests::evaluate(rules, method, serialised_path) {
+            RuleVerdict::Allow => None,
+            RuleVerdict::AllowMiss => Some("allow-miss".to_string()),
+            RuleVerdict::Deny { list, index } => Some(match list {
+                List::Deny => format!("deny:{index}"),
+                List::Allow => format!("allow:{index}"),
+            }),
+        };
+        if let Some(rule) = rule {
+            let rule = RuleRef {
+                layer: Layer::Catalog,
+                rule,
+            };
+            return Err(refuse_here(
+                &ScopeRefusal::PathNotAllowed(rule),
+                Layer::Catalog,
+            ));
+        }
+    }
+    let admit = admit(
+        view,
+        DestKind::Http,
+        host,
+        port,
+        Some((method, serialised_path)),
+    )
+    .map_err(|refusal| refuse_here(&refusal, Layer::Scope))?;
+    Ok(HttpGate { admit, rules_apply })
 }
 
 /// The ONE function that refuses a request for the task target scope or for request rules (docs/specs/2026-12-24-v2-task-target-scope.md

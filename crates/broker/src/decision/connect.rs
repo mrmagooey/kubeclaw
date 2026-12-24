@@ -6,7 +6,7 @@
 use axum::http::{header, HeaderValue, StatusCode};
 use kubeclaw_proto::TOKEN_HEADER;
 
-use super::address::{check, check_connect, AddrRefusal, AddressPolicy};
+use super::address::{check, check_connect, AddrRefusal, AddressPolicy, DialFilter};
 use super::{
     Allow, AuditCtx, CapKind, CapSlot, DecisionCtx, Deny, RequestMeta, Route, Scheme, TimeoutClass,
     Verdict,
@@ -121,7 +121,7 @@ async fn resolve(
     port: u16,
 ) -> Result<Vec<std::net::SocketAddr>, Deny> {
     let policy = AddressPolicy::Tunnel { exempt: false };
-    let refusal = match check(ctx, policy, host, port).await {
+    let refusal = match check(ctx, policy, host, port, &DialFilter::None).await {
         Ok(dial) => return Ok(dial),
         Err(refusal) => refusal,
     };
@@ -140,6 +140,8 @@ async fn resolve(
             let dest = addr.map_or_else(|| format!("{host}:{port}"), |a| a.to_string());
             (reason, dest)
         }
+        // Only a scope filter produces this and the tunnel route passes none.
+        AddrRefusal::Scope(_) => (Reason::OutOfScope, format!("{host}:{port}")),
     };
     denied(Who::of(claims), &entry.id, &dest, reason);
     Err(Deny::empty(StatusCode::FORBIDDEN, reason))
@@ -210,6 +212,7 @@ async fn public_run(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Result<Allow, 
                 AddrRefusal::Resolution(_) => Reason::DnsFailed,
                 AddrRefusal::Denied { not_ipv4: true, .. } => Reason::NotIpv4,
                 AddrRefusal::Denied { .. } => Reason::DenyList,
+                AddrRefusal::Scope(_) => Reason::OutOfScope,
             };
             pc_denied(miss_kind, who, "unknown", &hp, "-", reason);
             return Err(Deny::empty(StatusCode::FORBIDDEN, reason));

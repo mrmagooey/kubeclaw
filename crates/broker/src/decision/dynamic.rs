@@ -6,7 +6,7 @@ use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode};
 use uuid::Uuid;
 
-use super::address::{check, AddrRefusal, AddressPolicy};
+use super::address::{check, AddrRefusal, AddressPolicy, DialFilter};
 use super::headers::removal_list;
 use super::path::header_changes;
 use super::stamp::{stamp_dynamic, StampError};
@@ -459,7 +459,7 @@ async fn resolve(
     let policy = AddressPolicy::DynamicHttp {
         allow_private: dynamic.allow_private(),
     };
-    match check(ctx, policy, &desc.host, desc.port).await {
+    match check(ctx, policy, &desc.host, desc.port, &DialFilter::None).await {
         Ok(dial) => Ok(dial),
         Err(AddrRefusal::Resolution(e)) => {
             svc.audit("error", Reason::DnsFailed);
@@ -488,6 +488,16 @@ async fn resolve(
                     desc.id, desc.host
                 ),
                 reason,
+            ))
+        }
+        // Only a scope filter produces this and this route passes none yet: refuse like a denied destination.
+        Err(AddrRefusal::Scope(_)) => {
+            svc.denied(Reason::OutOfScope);
+            Err(coded(
+                StatusCode::FORBIDDEN,
+                CODE_DESTINATION_DENIED,
+                format!("dynamic service {}: destination outside scope", desc.id),
+                Reason::OutOfScope,
             ))
         }
     }

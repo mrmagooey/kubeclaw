@@ -1831,6 +1831,7 @@ mod resolver_tests {
         match resolve_filtered(e.address_inputs(), e.allow_private(), host, 1).await {
             Err(AddrRefusal::Denied { not_ipv4, .. }) => Some(not_ipv4),
             Err(AddrRefusal::Resolution(_)) => None,
+            Err(AddrRefusal::Scope(_)) => panic!("resolve_filtered applies no scope filter"),
             Ok(addrs) => panic!("{host} must not be reachable in this test: {addrs:?}"),
         }
     }

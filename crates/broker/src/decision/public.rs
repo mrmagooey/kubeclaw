@@ -4,15 +4,17 @@
 
 use axum::http::{header, StatusCode};
 
-use super::address::{check, AddrRefusal, AddressPolicy};
-use super::headers::removal_list;
+use super::address::{check, AddrRefusal, AddressPolicy, DialFilter};
+use super::headers::{removal_list, remove_method_overrides};
+use super::scope::{gate_http, refuse, Admit, Layer, ScopeView};
 use super::token::{verify_capability, TokenDeny};
 use super::{
     Allow, AuditCtx, DecisionCtx, Deny, Mode, RequestMeta, Route, Scheme, TimeoutClass, Verdict,
 };
 use crate::catalog::{parse_public_target, CatalogEntry, Destination, PublicError};
-use crate::egress_report::{Actor, Reason};
+use crate::egress_report::{host_port, Actor, Reason};
 use crate::proxy::{has_dotdot_segment, public_audit_line, PublicDecision};
+use crate::token::Claims;
 
 /// Decides a request whose path routed to the public entry `entry` (`upstream_path` is what follows the entry's
 /// prefix).
@@ -48,13 +50,32 @@ async fn run(
             Reason::NotAdmitted,
         ));
     }
-    let actor = authenticate(ctx, meta, entry)?;
+    let claims = authenticate(ctx, meta, entry)?;
+    let actor = claims.as_ref().map(Actor::of);
+    let view = ScopeView::of_claims(claims.as_ref());
     let target = destination(entry, &upstream_path, &actor)?;
     require_client(ctx, entry, &actor, &target)?;
     let query = meta.target.split_once('?').map(|(_, q)| q);
     let path_and_query = checked_url(entry, &actor, &target, query)?;
-    let dial = resolve(ctx, entry, &actor, &target).await?;
+    // The gate sees the canonical `<name>:<port>` of the path (443 when the path names no port) and the serialised
+    // path of the checked URL, before anything resolves.
+    let serialised_path = path_and_query.split('?').next().unwrap_or("");
+    let gate = gate_http(
+        &view,
+        entry,
+        &meta.method,
+        &target.path,
+        serialised_path,
+        &target.host,
+        target.port,
+        Actor::who(&actor),
+        Route::Public,
+    )?;
+    let dial = resolve(ctx, entry, &actor, &gate.admit, meta.method.as_str()).await?;
     let mut remove_headers = removal_list(&meta.headers, Mode::Path);
+    if gate.rules_apply {
+        remove_method_overrides(&meta.headers, &mut remove_headers);
+    }
     if !remove_headers.contains(&header::PROXY_AUTHORIZATION) {
         remove_headers.push(header::PROXY_AUTHORIZATION);
     }
@@ -88,9 +109,9 @@ fn authenticate(
     ctx: &DecisionCtx<'_>,
     meta: &RequestMeta,
     entry: &CatalogEntry,
-) -> Result<Option<Actor>, Deny> {
+) -> Result<Option<Claims>, Deny> {
     match verify_capability(&meta.headers, &ctx.0.keyring, &entry.id) {
-        Ok(claims) => Ok(Some(Actor::of(&claims))),
+        Ok(claims) => Ok(Some(claims)),
         Err(refusal) => {
             let TokenDeny { deny, actor } = *refusal;
             public_audit_line(
@@ -236,7 +257,8 @@ async fn resolve(
     ctx: &DecisionCtx<'_>,
     entry: &CatalogEntry,
     actor: &Option<Actor>,
-    target: &Target,
+    admit: &Admit<'_>,
+    method: &str,
 ) -> Result<Vec<std::net::SocketAddr>, Deny> {
     let Destination::Public { public } = &entry.destination else {
         return Err(Deny::text(
@@ -248,15 +270,27 @@ async fn resolve(
     let policy = AddressPolicy::PublicHttp {
         allow_private: &public.allow_private_cidrs,
     };
-    let host = target.host.as_str();
-    match check(ctx, policy, host, target.port).await {
+    // The canonical host the scope admitted is the one resolved, never the raw authority.
+    let host = admit.host();
+    let port = admit.port();
+    let filter = DialFilter::Scope(admit);
+    match check(ctx, policy, host, port, &filter).await {
         Ok(dial) => Ok(dial),
+        Err(AddrRefusal::Scope(refusal)) => Err(refuse(
+            Actor::who(actor),
+            Route::Public,
+            &entry.id,
+            &host_port(host, port),
+            &refusal,
+            Layer::Scope,
+            method,
+        )),
         Err(AddrRefusal::Resolution(e)) => {
             public_audit_line(
                 Actor::who(actor),
                 &entry.id,
                 host,
-                Some(target.port),
+                Some(port),
                 PublicDecision::Error,
                 None,
                 Some(Reason::DnsFailed),
@@ -281,7 +315,7 @@ async fn resolve(
                 Actor::who(actor),
                 &entry.id,
                 host,
-                Some(target.port),
+                Some(port),
                 PublicDecision::Denied,
                 None,
                 Some(reason),

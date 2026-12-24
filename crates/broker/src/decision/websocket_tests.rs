@@ -535,3 +535,89 @@ async fn ws_non_ascii_path_stays_as_received() {
     let a = allow(run(&r, meta("/w-raw/caf\u{e9}/%c3%a9?q=\u{e9}", Some(&t))).await);
     assert_eq!(a.path_and_query, "/caf\u{e9}/%c3%a9?q=\u{e9}");
 }
+
+// ---- the task target scope and catalog request rules ---------------------------------------------------------------
+
+const ROOT: &str = "3f2b6d1e-8a54-4c1f-9d57-0a1b2c3d4e5f";
+
+/// The scope counters and sinks are process-global: the tests that refuse hold this so a delta is theirs alone.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+    let guard = SERIAL.lock().await;
+    let _ = crate::proxy::LOG_LINES.get_or_init(Default::default);
+    if crate::egress_report::installed().is_none() {
+        crate::egress_report::install(crate::egress_report::Reporter::new(1024, 256));
+    }
+    guard
+}
+
+fn scoped_token(rig: &Rig, creds: &[&str], targets: serde_json::Value) -> String {
+    let creds: Vec<CredentialId> = creds
+        .iter()
+        .map(|c| CredentialId((*c).to_string()))
+        .collect();
+    let scope = crate::TargetScope::parse(&serde_json::json!({ "targets": targets })).unwrap();
+    rig.ring
+        .mint(
+            "job-1",
+            "user:alice",
+            &creds,
+            Duration::from_secs(60),
+            &crate::ScopeClaim::Scoped {
+                root: ROOT.parse().unwrap(),
+                scope: Arc::new(scope),
+            },
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn scope_websocket_handshake_is_path_matched() {
+    let _s = serial().await;
+    let r = rig(
+        vec![ws_entry("w-sc", "ws.t.test", "header".into(), true)],
+        good(),
+        false,
+    );
+    let t = scoped_token(
+        &r,
+        &["w-sc"],
+        serde_json::json!([{"host": "ws.t.test",
+            "requests": {"allow": [{"methods": ["GET"], "path": "/chat/**"}]}}]),
+    );
+    let a = allow(run(&r, meta("/w-sc/chat/room", Some(&t))).await);
+    assert_eq!(a.dial, vec!["93.184.216.34:443".parse().unwrap()]);
+    // A path outside the rules is refused before the secret is read and before a slot is taken.
+    let reads = r.store.reads();
+    let d = deny(run(&r, meta("/w-sc/admin/api/secret-token-123?q=x", Some(&t))).await);
+    assert_eq!(d.reason, Reason::PathNotAllowed);
+    assert!(matches!(
+        &d.body,
+        DenyBody::Text("request not allowed by the task target scope")
+    ));
+    assert_eq!(r.store.reads(), reads);
+    assert_eq!(
+        r.state.ws_concurrency.tracked_keys(),
+        1,
+        "the refusal took no slot"
+    );
+    let lines = audit_lines("w-sc");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].ends_with(&format!(
+        "reason=path_not_allowed scope_root={ROOT} layer=scope method=GET rule=allow-miss"
+    )));
+    assert!(!lines[0].contains("secret-token-123") && !lines[0].contains("q=x"));
+    // Another host is out of scope.
+    let other = scoped_token(&r, &["w-sc"], serde_json::json!([{"host": "else.test"}]));
+    let d = deny(run(&r, meta("/w-sc/chat", Some(&other))).await);
+    assert_eq!(d.reason, Reason::OutOfScope);
+    // A CIDR target filters the one pinned address.
+    let cidr = scoped_token(
+        &r,
+        &["w-sc"],
+        serde_json::json!([{"cidr": "198.51.100.0/24"}]),
+    );
+    let d = deny(run(&r, meta("/w-sc/chat", Some(&cidr))).await);
+    assert_eq!(d.reason, Reason::OutOfScope);
+}
