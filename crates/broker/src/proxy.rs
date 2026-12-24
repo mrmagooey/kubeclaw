@@ -524,8 +524,9 @@ pub(crate) fn audit_line(who: Who<'_>, entry_id: &str, dest: &str, decision: &st
     let dest_escaped = escape_for_audit_line(dest);
     let entry_escaped = escape_for_audit_line(entry_id);
     let reason_word = reason_word(reason);
+    let scope = who.scope_suffix();
     log_line(format!(
-        "kubeclaw-broker: audit principal={principal} workload={workload} entry={entry_escaped} dest={dest_escaped} decision={decision} reason={reason_word}"
+        "kubeclaw-broker: audit principal={principal} workload={workload} entry={entry_escaped} dest={dest_escaped} decision={decision} reason={reason_word}{scope}"
     ));
     if let Some(reason) = reason {
         crate::egress_report::report(entry_id, dest, reason, who);
@@ -575,9 +576,10 @@ pub(crate) fn public_audit_text(
     let port = port.map_or_else(|| "-".to_string(), |p| p.to_string());
     let status = status.map_or_else(|| "-".to_string(), |s| s.to_string());
     format!(
-        "kubeclaw-broker: audit principal={principal} workload={workload} entry={entry_id} kind=public host={host} port={port} decision={} status={status} reason={}",
+        "kubeclaw-broker: audit principal={principal} workload={workload} entry={entry_id} kind=public host={host} port={port} decision={} status={status} reason={}{}",
         decision.as_str(),
-        reason_word(reason)
+        reason_word(reason),
+        who.scope_suffix()
     )
 }
 
@@ -1132,7 +1134,7 @@ mod tests {
 
     #[test]
     fn public_audit_text_format_is_exact_and_has_no_slot_for_a_path_or_query() {
-        let allowed = public_audit_text(Who { principal: "user:alice", workload: "job-1", turn: "" }, "web-public", "api.example.org", Some(443), PublicDecision::Allowed, Some(200), None);
+        let allowed = public_audit_text(Who { principal: "user:alice", workload: "job-1", turn: "", scope_root: "", note: None }, "web-public", "api.example.org", Some(443), PublicDecision::Allowed, Some(200), None);
         assert_eq!(
             allowed,
             "kubeclaw-broker: audit principal=user:alice workload=job-1 entry=web-public kind=public host=api.example.org port=443 decision=allowed status=200 reason=-"
@@ -1166,7 +1168,7 @@ mod tests {
         // public lines are a separate function (F7).
         LOG_LINES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
         audit_line(Who::named("fmt-principal"), "fmt-entry", "10.0.0.1:80", "allowed", None);
-        audit_line(Who { principal: "fmt-p2", workload: "job-7", turn: "t1" }, "fmt-entry2", "10.0.0.1:80", "denied", Some(Reason::DenyList));
+        audit_line(Who { principal: "fmt-p2", workload: "job-7", turn: "t1", scope_root: "", note: None }, "fmt-entry2", "10.0.0.1:80", "denied", Some(Reason::DenyList));
         let logged = LOG_LINES.get().unwrap().lock().unwrap().join("\n");
         assert!(
             logged.contains("kubeclaw-broker: audit principal=fmt-principal workload=- entry=fmt-entry dest=10.0.0.1:80 decision=allowed reason=-"),
@@ -1179,9 +1181,29 @@ mod tests {
     }
 
     #[test]
+    fn scoped_audit_lines_end_with_scope_root() {
+        LOG_LINES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        let mut who = Who::named("scoped-p1");
+        who.scope_root = "7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11";
+        audit_line(who, "scoped-entry", "10.0.0.1:80", "allowed", None);
+        audit_line(who, "scoped-entry", "10.0.0.1:80", "denied", Some(Reason::DenyList));
+        let logged = LOG_LINES.get().unwrap().lock().unwrap().join("\n");
+        assert!(logged.contains("kubeclaw-broker: audit principal=scoped-p1 workload=- entry=scoped-entry dest=10.0.0.1:80 decision=allowed reason=- scope_root=7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11\n"), "{logged}");
+        assert!(logged.ends_with("decision=denied reason=deny_list scope_root=7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11") || logged.contains("decision=denied reason=deny_list scope_root=7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11"), "{logged}");
+        let public = public_audit_text(who, "web-public", "api.example.org", Some(443), PublicDecision::Allowed, Some(200), None);
+        assert_eq!(
+            public,
+            "kubeclaw-broker: audit principal=scoped-p1 workload=- entry=web-public kind=public host=api.example.org port=443 decision=allowed status=200 reason=- scope_root=7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11"
+        );
+        // An unscoped identity is byte-identical to the old line.
+        let plain = public_audit_text(Who::named("scoped-p1"), "web-public", "api.example.org", Some(443), PublicDecision::Allowed, Some(200), None);
+        assert!(plain.ends_with("status=200 reason=-"), "{plain}");
+    }
+
+    #[test]
     fn the_audit_line_carries_reason_and_workload() {
         LOG_LINES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
-        let who = Who { principal: "reason-p", workload: "wl evil\nentry=fake", turn: "" };
+        let who = Who { principal: "reason-p", workload: "wl evil\nentry=fake", turn: "", scope_root: "", note: None };
         audit_line(who, "reason-entry", "h.test:443", "denied", Some(Reason::NotAdmitted));
         let logged = LOG_LINES.get().unwrap().lock().unwrap().clone();
         let line = logged.iter().find(|l| l.contains("principal=reason-p ")).expect("line logged");

@@ -452,12 +452,13 @@ pub(crate) fn dynamic_audit_text(
         format!(" turn={}", escape_for_audit_line(tid))
     };
     format!(
-        "kubeclaw-broker: audit principal={} workload={} pri={} entry=svc:{svc} owner={owner} dest={} decision={decision} reason={}{turn}",
+        "kubeclaw-broker: audit principal={} workload={} pri={} entry=svc:{svc} owner={owner} dest={} decision={decision} reason={}{turn}{}",
         escape_for_audit_line(who.principal),
         escape_for_audit_line(who.workload),
         escape_for_audit_line(pri),
         escape_for_audit_line(dest),
         reason_word(reason),
+        who.scope_suffix(),
     )
 }
 
@@ -1698,7 +1699,7 @@ mod tests {
         let id = uid(9);
         let owner = uid(1);
         let with = dynamic_audit_text(
-            Who { principal: "sub", workload: "wl-1", turn: "turn-7f3a" },
+            Who { principal: "sub", workload: "wl-1", turn: "turn-7f3a", scope_root: "", note: None },
             &owner.to_string(),
             id,
             Some(owner),
@@ -1722,9 +1723,20 @@ mod tests {
             without.ends_with("decision=allowed reason=-"),
             "prefix matches in tests and e2e still hold: {without}"
         );
-        let evil = dynamic_audit_text(Who { principal: "sub", workload: "-", turn: "t 1\nentry=fake" }, "", id, None, "-", "allowed", None);
+        let evil = dynamic_audit_text(Who { principal: "sub", workload: "-", turn: "t 1\nentry=fake", scope_root: "", note: None }, "", id, None, "-", "allowed", None);
         assert!(!evil.contains('\n'), "{evil}");
         assert!(evil.ends_with("turn=t\\ 1\\nentry\\=fake"), "{evil}");
+    }
+
+    #[test]
+    fn scoped_dynamic_audit_text_ends_with_the_scope_root_after_the_turn() {
+        let id = uid(9);
+        let who = Who { principal: "sub", workload: "wl-1", turn: "turn-7f3a", scope_root: "7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11", note: None };
+        let line = dynamic_audit_text(who, "", id, None, "api.acme.test:443", "allowed", None);
+        assert_eq!(
+            line,
+            format!("kubeclaw-broker: audit principal=sub workload=wl-1 pri=- entry=svc:{id} owner=- dest=api.acme.test:443 decision=allowed reason=- turn=turn-7f3a scope_root=7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11")
+        );
     }
 
     #[test]

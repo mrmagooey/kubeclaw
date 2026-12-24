@@ -775,6 +775,7 @@ fn base_allow() -> Allow {
             principal: "p".into(),
             workload: "w".into(),
             turn: "t1".into(),
+            scope_root: String::new(),
         }),
         dial: vec!["93.184.216.34:443".parse().unwrap()],
         scheme: Scheme::Tls,

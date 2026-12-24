@@ -17720,6 +17720,8 @@
                 "not_ipv4",
                 "network_policy",
                 "unsupported_position",
+                "out_of_scope",
+                "path_not_allowed",
                 "other"
               ],
               "type": "string"

@@ -528,6 +528,25 @@ mod tests {
     }
 
     #[test]
+    fn ingest_accepts_the_scope_reasons_from_the_broker_only() {
+        let now = Utc::now();
+        let event = |reason: &str| {
+            serde_json::json!({
+                "entry": "web", "dest": "a.example:443", "reason": reason,
+                "at": now.to_rfc3339(), "count": 1
+            })
+        };
+        for reason in ["out_of_scope", "path_not_allowed"] {
+            let got = validate(event(reason), now, Source::Broker).expect(reason);
+            assert_eq!(got.reason, reason);
+            assert_eq!(
+                validate(event(reason), now, Source::Cni).unwrap_err(),
+                "reason"
+            );
+        }
+    }
+
+    #[test]
     fn each_source_takes_only_its_own_reasons() {
         for r in EgressReason::ALL {
             let cni = r == EgressReason::NetworkPolicy;

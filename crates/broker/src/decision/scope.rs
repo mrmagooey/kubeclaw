@@ -10,7 +10,13 @@ use std::net::{IpAddr, SocketAddr};
 
 use uuid::Uuid;
 
+use axum::http::StatusCode;
+
 use super::requests::{self, List, RuleVerdict};
+use super::verdict::{Deny, Route};
+use crate::connect::{audit_public_connect, audit_tunnel, ConnectKind};
+use crate::egress_report::{Reason, RefusalNote, Who};
+use crate::proxy::{audit_line, public_audit_line, PublicDecision};
 use crate::scope::{canonical_host, Target, TargetKind, TargetScope};
 use crate::token::Claims;
 
@@ -336,6 +342,189 @@ pub(crate) fn filter_dial(
         Some((_, r)) => ScopeRefusal::PathNotAllowed(r.clone()),
         None => ScopeRefusal::OutOfScope,
     })
+}
+
+/// The ONE function that refuses a request for the task target scope or for request rules (docs/specs/2026-12-24-v2-task-target-scope.md
+/// TS24, TS25, TS30): it writes the audit line through the route's own formatter (which also queues the egress event, `dest` being
+/// `host:port`), counts `kubeclaw_broker_scope_refusals_total{reason,layer}` and returns the 403 `Deny`. There is no parameter for a
+/// path or query, so none can reach a line, an event or a label; `method` is the only request-influenced field and is escaped when
+/// written. `layer` names whose rules refused a `PathNotAllowed`; an `OutOfScope` is always the scope's. A CONNECT route
+/// (`Tunnel`, `PublicConnect`) keeps its empty refusal body.
+pub(crate) fn refuse(
+    who: Who<'_>,
+    route: Route,
+    entry: &str,
+    dest: &str,
+    refusal: &ScopeRefusal,
+    layer: Layer,
+    method: &str,
+) -> Deny {
+    let site = Site {
+        route,
+        entry,
+        dest,
+        extra: Extra::None,
+    };
+    refuse_with(who, site, refusal, layer, method)
+}
+
+/// `refuse` for a CONNECT with the `kind=` of its audit line (`tcp` entries refuse like `public` ones).
+pub(crate) fn refuse_connect(
+    who: Who<'_>,
+    kind: ConnectKind,
+    entry: &str,
+    dest: &str,
+    refusal: &ScopeRefusal,
+    layer: Layer,
+) -> Deny {
+    let site = Site {
+        route: Route::PublicConnect,
+        entry,
+        dest,
+        extra: Extra::Connect(kind),
+    };
+    refuse_with(who, site, refusal, layer, "CONNECT")
+}
+
+/// The `pri` identity and owner a dynamic-service audit line names.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DynamicIds<'a> {
+    pub pri: &'a str,
+    pub owner: Option<uuid::Uuid>,
+}
+
+/// `refuse` for a dynamic-service request, whose audit line also names the `pri` identity and the owner.
+pub(crate) fn refuse_dynamic(
+    who: Who<'_>,
+    entry: &str,
+    dynamic: DynamicIds<'_>,
+    dest: &str,
+    refusal: &ScopeRefusal,
+    layer: Layer,
+    method: &str,
+) -> Deny {
+    let site = Site {
+        route: Route::Dynamic,
+        entry,
+        dest,
+        extra: Extra::Dynamic(dynamic),
+    };
+    refuse_with(who, site, refusal, layer, method)
+}
+
+/// What a route's own formatter needs beyond the common arguments.
+enum Extra<'a> {
+    None,
+    Connect(ConnectKind),
+    Dynamic(DynamicIds<'a>),
+}
+
+/// Where a refusal happened: the route (which picks the audit formatter), the entry and the attempted `host:port`.
+struct Site<'a> {
+    route: Route,
+    entry: &'a str,
+    dest: &'a str,
+    extra: Extra<'a>,
+}
+
+fn refuse_with(
+    who: Who<'_>,
+    site: Site<'_>,
+    refusal: &ScopeRefusal,
+    layer: Layer,
+    method: &str,
+) -> Deny {
+    let Site {
+        route,
+        entry,
+        dest,
+        extra,
+    } = site;
+    let (reason, layer, body, note) = match refusal {
+        ScopeRefusal::OutOfScope => (
+            Reason::OutOfScope,
+            Layer::Scope,
+            "destination outside the task target scope",
+            None,
+        ),
+        ScopeRefusal::PathNotAllowed(rule) => {
+            let (word, body) = match layer {
+                Layer::Scope => ("scope", "request not allowed by the task target scope"),
+                Layer::Catalog => ("catalog", "request not allowed by entry policy"),
+            };
+            let note = RefusalNote {
+                layer: word,
+                method: method.to_string(),
+                rule: rule.rule.clone(),
+            };
+            (Reason::PathNotAllowed, layer, body, Some(note))
+        }
+    };
+    let who = match &note {
+        Some(n) => who.with_note(n),
+        None => who,
+    };
+    write_refusal_line(who, route, entry, dest, reason, extra);
+    let layer_word = match layer {
+        Layer::Scope => "scope",
+        Layer::Catalog => "catalog",
+    };
+    crate::metrics::scope_refusal(reason.as_str(), layer_word);
+    match route {
+        Route::Tunnel | Route::PublicConnect => Deny::empty(StatusCode::FORBIDDEN, reason),
+        _ => Deny::text(StatusCode::FORBIDDEN, body, reason),
+    }
+}
+
+/// The audit line (and, through the formatter, the egress event) of a refusal, in the route's own format.
+fn write_refusal_line(
+    who: Who<'_>,
+    route: Route,
+    entry: &str,
+    dest: &str,
+    reason: Reason,
+    extra: Extra<'_>,
+) {
+    let denied = Some(reason);
+    match route {
+        Route::Static => audit_line(who, entry, dest, "denied", denied),
+        Route::Public => {
+            let (host, port) = split_dest(dest);
+            public_audit_line(who, entry, host, port, PublicDecision::Denied, None, denied);
+        }
+        Route::Dynamic => {
+            let svc = entry
+                .strip_prefix("svc:")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_default();
+            let (pri, owner) = match extra {
+                Extra::Dynamic(d) => (d.pri, d.owner),
+                _ => ("", None),
+            };
+            crate::dynamic::audit_who(who, pri, svc, owner, dest, "denied", denied);
+        }
+        Route::Tunnel => audit_tunnel("connect", who, entry, dest, "denied", denied),
+        Route::WebSocket => audit_tunnel("ws", who, entry, dest, "denied", denied),
+        Route::PublicConnect => {
+            let kind = match extra {
+                Extra::Connect(k) => k,
+                _ => ConnectKind::Public,
+            };
+            // The requested `host:port` is what an operator needs; no address was pinned, so `dest` is `-`.
+            audit_public_connect(kind, who, entry, dest, "-", "denied", denied);
+        }
+    }
+}
+
+/// `host:port` as host and port (an IPv6 literal unbracketed); no port when `dest` has none.
+fn split_dest(dest: &str) -> (&str, Option<u16>) {
+    match dest.rsplit_once(':') {
+        Some((host, port)) => match port.parse() {
+            Ok(p) => (host.trim_start_matches('[').trim_end_matches(']'), Some(p)),
+            Err(_) => (dest, None),
+        },
+        None => (dest, None),
+    }
 }
 
 #[cfg(test)]
@@ -809,5 +998,351 @@ mod tests {
                 "{p}"
             );
         }
+    }
+
+    // ---- the refusal funnel -------------------------------------------------------------------------------------
+
+    use crate::decision::Route;
+    use crate::egress_report::{Reason, Who};
+    use crate::metrics::render_all;
+
+    const SECRET_PATH: &str = "/bot123456:SECRET-TOKEN/sendMessage";
+    const SECRET_QUERY: &str = "key=SECRET-QUERY-VALUE";
+
+    /// The refusal counters are process-global: the tests that refuse hold this so a delta is theirs alone.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn init_sinks() -> std::sync::MutexGuard<'static, ()> {
+        let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = crate::proxy::LOG_LINES.get_or_init(Default::default);
+        if crate::egress_report::installed().is_none() {
+            crate::egress_report::install(crate::egress_report::Reporter::new(1024, 256));
+        }
+        guard
+    }
+
+    fn lines_with(needle: &str) -> Vec<String> {
+        crate::proxy::LOG_LINES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains(needle))
+            .cloned()
+            .collect()
+    }
+
+    fn events_for(entry: &str) -> Vec<crate::egress_report::Event> {
+        crate::egress_report::installed()
+            .unwrap()
+            .snapshot()
+            .into_iter()
+            .filter(|e| e.entry == entry)
+            .collect()
+    }
+
+    /// The value of one `kubeclaw_broker_scope_refusals_total` series now.
+    fn refusals(reason: &str, layer: &str) -> f64 {
+        let series = format!(
+            "kubeclaw_broker_scope_refusals_total{{reason=\"{reason}\",layer=\"{layer}\"}}"
+        );
+        render_all()
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{series} ")))
+            .map_or(0.0, |v| v.parse().unwrap())
+    }
+
+    fn scoped_who() -> Who<'static> {
+        let mut w = Who::named("user:alice");
+        w.scope_root = ROOT;
+        w
+    }
+
+    fn rule_ref(layer: Layer, rule: &str) -> ScopeRefusal {
+        ScopeRefusal::PathNotAllowed(RuleRef {
+            layer,
+            rule: rule.into(),
+        })
+    }
+
+    #[test]
+    fn refuse_out_of_scope_writes_line_event_metric_and_the_scope_body() {
+        let _serial = init_sinks();
+        let before = refusals("out_of_scope", "scope");
+        let d = refuse(
+            scoped_who(),
+            Route::Static,
+            "ent-oos-static",
+            "other.example.com:443",
+            &ScopeRefusal::OutOfScope,
+            Layer::Scope,
+            "GET",
+        );
+        assert_eq!(d.status, axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(d.reason, Reason::OutOfScope);
+        assert!(
+            matches!(
+                d.body,
+                crate::decision::DenyBody::Text("destination outside the task target scope")
+            ),
+            "{:?}",
+            d.body
+        );
+        let l = lines_with("entry=ent-oos-static ");
+        assert_eq!(
+            l,
+            vec![format!("kubeclaw-broker: audit principal=user:alice workload=- entry=ent-oos-static dest=other.example.com:443 decision=denied reason=out_of_scope scope_root={ROOT}")]
+        );
+        let e = events_for("ent-oos-static");
+        assert_eq!(
+            (e.len(), e[0].reason, e[0].dest.as_str()),
+            (1, "out_of_scope", "other.example.com:443")
+        );
+        assert_eq!(refusals("out_of_scope", "scope") - before, 1.0);
+    }
+
+    #[test]
+    fn path_not_allowed_line_carries_layer_method_rule_and_never_a_path() {
+        let _serial = init_sinks();
+        let mut who = scoped_who();
+        who.principal = "user:pna";
+        for (rule, layer, entry) in [
+            ("deny:2", Layer::Scope, "ent-pna-a"),
+            ("allow-miss", Layer::Catalog, "ent-pna-b"),
+            ("hygiene:encoded_separator", Layer::Scope, "ent-pna-c"),
+        ] {
+            let d = refuse(
+                who,
+                Route::Static,
+                entry,
+                "api.example.com:443",
+                &rule_ref(layer, rule),
+                layer,
+                "GE T",
+            );
+            assert_eq!(d.reason, Reason::PathNotAllowed);
+            let l = lines_with(&format!("entry={entry} "));
+            let layer_word = if layer == Layer::Scope {
+                "scope"
+            } else {
+                "catalog"
+            };
+            assert_eq!(
+                l,
+                vec![format!("kubeclaw-broker: audit principal=user:pna workload=- entry={entry} dest=api.example.com:443 decision=denied reason=path_not_allowed scope_root={ROOT} layer={layer_word} method=GE\\ T rule={rule}")]
+            );
+        }
+        assert!(matches!(
+            refuse(
+                who,
+                Route::Static,
+                "ent-pna-d",
+                "a.example.com:443",
+                &rule_ref(Layer::Catalog, "deny:0"),
+                Layer::Catalog,
+                "GET"
+            )
+            .body,
+            crate::decision::DenyBody::Text("request not allowed by entry policy")
+        ));
+        assert!(matches!(
+            refuse(
+                who,
+                Route::Static,
+                "ent-pna-e",
+                "a.example.com:443",
+                &rule_ref(Layer::Scope, "deny:0"),
+                Layer::Scope,
+                "GET"
+            )
+            .body,
+            crate::decision::DenyBody::Text("request not allowed by the task target scope")
+        ));
+    }
+
+    #[test]
+    fn refusal_audit_lines_never_carry_a_path() {
+        let _serial = init_sinks();
+        let who = scoped_who();
+        // A path and a query are never a parameter of `refuse`; the one request-influenced field is the method.
+        let routes = [
+            (Route::Static, "ent-nopath-static"),
+            (Route::Public, "ent-nopath-public"),
+            (Route::Dynamic, "svc:7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b22"),
+            (Route::Tunnel, "ent-nopath-tunnel"),
+            (Route::PublicConnect, "ent-nopath-pc"),
+            (Route::WebSocket, "ent-nopath-ws"),
+        ];
+        for (route, entry) in routes {
+            let _ = refuse(
+                who,
+                route,
+                entry,
+                "api.example.com:443",
+                &rule_ref(Layer::Scope, "deny:1"),
+                Layer::Scope,
+                "POST",
+            );
+            let _ = refuse(
+                who,
+                route,
+                entry,
+                "api.example.com:443",
+                &ScopeRefusal::OutOfScope,
+                Layer::Scope,
+                "POST",
+            );
+        }
+        let mut all = lines_with("scope_root=").join("\n");
+        for entry in [
+            "ent-nopath-static",
+            "ent-nopath-public",
+            "ent-nopath-tunnel",
+            "ent-nopath-pc",
+            "ent-nopath-ws",
+        ] {
+            for e in events_for(entry) {
+                all.push_str(&serde_json::to_string(&e).unwrap());
+            }
+        }
+        all.push_str(&render_all());
+        for needle in [SECRET_PATH, "SECRET-TOKEN", SECRET_QUERY, "sendMessage"] {
+            assert!(!all.contains(needle), "{needle} leaked: {all}");
+        }
+    }
+
+    #[test]
+    fn every_route_writes_its_own_formatter_with_the_scope_root() {
+        let _serial = init_sinks();
+        let who = scoped_who();
+        let oos = ScopeRefusal::OutOfScope;
+        let _ = refuse(
+            who,
+            Route::Public,
+            "ent-rt-public",
+            "api.example.com:8443",
+            &oos,
+            Layer::Scope,
+            "GET",
+        );
+        assert_eq!(
+            lines_with("entry=ent-rt-public "),
+            vec![format!("kubeclaw-broker: audit principal=user:alice workload=- entry=ent-rt-public kind=public host=api.example.com port=8443 decision=denied status=- reason=out_of_scope scope_root={ROOT}")]
+        );
+        let svc = "7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b33";
+        let _ = refuse(
+            who,
+            Route::Dynamic,
+            &format!("svc:{svc}"),
+            "svc.example.org:443",
+            &oos,
+            Layer::Scope,
+            "GET",
+        );
+        assert_eq!(
+            lines_with(&format!("entry=svc:{svc} ")),
+            vec![format!("kubeclaw-broker: audit principal=user:alice workload=- pri=- entry=svc:{svc} owner=- dest=svc.example.org:443 decision=denied reason=out_of_scope scope_root={ROOT}")]
+        );
+        let d = refuse(
+            who,
+            Route::PublicConnect,
+            "ent-rt-pc",
+            "api.example.com:443",
+            &oos,
+            Layer::Scope,
+            "CONNECT",
+        );
+        assert!(
+            matches!(d.body, crate::decision::DenyBody::Empty),
+            "a CONNECT refusal keeps its empty body"
+        );
+        assert_eq!(d.reason, Reason::OutOfScope);
+        assert_eq!(
+            lines_with("entry=ent-rt-pc "),
+            vec![format!("kubeclaw-broker: tunnel_audit event=connect kind=public principal=user:alice workload=- entry=ent-rt-pc host=api.example.com:443 dest=- decision=denied reason=out_of_scope scope_root={ROOT}")]
+        );
+        let d = refuse(
+            who,
+            Route::Tunnel,
+            "ent-rt-tunnel",
+            "10.0.0.1:22",
+            &oos,
+            Layer::Scope,
+            "CONNECT",
+        );
+        assert!(matches!(d.body, crate::decision::DenyBody::Empty));
+        assert_eq!(
+            lines_with("entry=ent-rt-tunnel "),
+            vec![format!("kubeclaw-broker: tunnel_audit event=connect principal=user:alice workload=- entry=ent-rt-tunnel dest=10.0.0.1:22 decision=denied reason=out_of_scope scope_root={ROOT}")]
+        );
+        let d = refuse(
+            who,
+            Route::WebSocket,
+            "ent-rt-ws",
+            "api.example.com:443",
+            &oos,
+            Layer::Scope,
+            "GET",
+        );
+        assert!(matches!(
+            d.body,
+            crate::decision::DenyBody::Text("destination outside the task target scope")
+        ));
+        assert_eq!(
+            lines_with("entry=ent-rt-ws "),
+            vec![format!("kubeclaw-broker: tunnel_audit event=ws principal=user:alice workload=- entry=ent-rt-ws dest=api.example.com:443 decision=denied reason=out_of_scope scope_root={ROOT}")]
+        );
+    }
+
+    #[test]
+    fn scope_refusals_are_counted_by_layer_and_reason() {
+        let _serial = init_sinks();
+        let keys = [
+            ("out_of_scope", "scope"),
+            ("path_not_allowed", "scope"),
+            ("path_not_allowed", "catalog"),
+        ];
+        let before: Vec<f64> = keys.iter().map(|(r, l)| refusals(r, l)).collect();
+        let who = scoped_who();
+        let _ = refuse(
+            who,
+            Route::Static,
+            "ent-cnt",
+            "a.example.com:443",
+            &ScopeRefusal::OutOfScope,
+            Layer::Scope,
+            "GET",
+        );
+        let _ = refuse(
+            who,
+            Route::Static,
+            "ent-cnt",
+            "a.example.com:443",
+            &rule_ref(Layer::Catalog, "allow-miss"),
+            Layer::Catalog,
+            "GET",
+        );
+        let _ = refuse(
+            who,
+            Route::Static,
+            "ent-cnt",
+            "a.example.com:443",
+            &rule_ref(Layer::Scope, "deny:0"),
+            Layer::Scope,
+            "GET",
+        );
+        let _ = refuse(
+            who,
+            Route::Static,
+            "ent-cnt",
+            "a.example.com:443",
+            &rule_ref(Layer::Scope, "deny:0"),
+            Layer::Scope,
+            "GET",
+        );
+        let after: Vec<f64> = keys.iter().map(|(r, l)| refusals(r, l)).collect();
+        let delta: Vec<f64> = after.iter().zip(&before).map(|(a, b)| a - b).collect();
+        assert_eq!(delta, [1.0, 2.0, 1.0]);
     }
 }
