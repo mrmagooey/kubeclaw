@@ -1317,13 +1317,15 @@ pub struct AgentLimits {
     pub max_output_tokens: u32,
     /// The parsed deployment thinking budget (`KUBECLAW_THINKING_BUDGET_TOKENS`); `None` = thinking off.
     pub thinking_budget_tokens: Option<u32>,
+    /// `KUBECLAW_AGENT_MAX_ITERATIONS` (`1..=100`): the ceiling of a profile's `max_iterations`.
+    pub max_iterations: u32,
 }
 
 impl AgentLimits {
     /// For test fixtures only (not compiled into a shipped binary). Placeholder values for `AdminState::new` (tests): model `coordinator-model`, no extra allowed models, 4096 tokens.
     #[cfg(any(test, feature = "test-fakes"))]
     pub fn default_for_tests() -> Self {
-        Self { coordinator_model: "coordinator-model".to_string(), allowed_models: Vec::new(), max_output_tokens: 4096, thinking_budget_tokens: None }
+        Self { coordinator_model: "coordinator-model".to_string(), allowed_models: Vec::new(), max_output_tokens: 4096, thinking_budget_tokens: None, max_iterations: 25 }
     }
 }
 
@@ -4286,7 +4288,7 @@ mod agent_profile_tests {
     use serde_json::json;
 
     fn limits() -> AgentLimits {
-        AgentLimits { coordinator_model: "m".into(), allowed_models: vec!["ok".into()], max_output_tokens: 100, thinking_budget_tokens: Some(2000) }
+        AgentLimits { coordinator_model: "m".into(), allowed_models: vec!["ok".into()], max_output_tokens: 100, thinking_budget_tokens: Some(2000), max_iterations: 25 }
     }
     fn fields(name: &str, body: serde_json::Value) -> Vec<&'static str> {
         agent_profile_errors(name, &body, &limits()).into_iter().map(|(f, _)| f).collect()
@@ -4402,7 +4404,7 @@ mod agent_profile_tests {
 
     #[test]
     fn inherited_thinking_warning_uses_the_runs_effective_max() {
-        let l = |dep: u32, b: Option<u32>| AgentLimits { coordinator_model: "m".into(), allowed_models: vec![], max_output_tokens: dep, thinking_budget_tokens: b };
+        let l = |dep: u32, b: Option<u32>| AgentLimits { coordinator_model: "m".into(), allowed_models: vec![], max_output_tokens: dep, thinking_budget_tokens: b, max_iterations: 25 };
         // Inherit, deployment budget 4000 vs effective max.
         assert_eq!(agent_profile_thinking_warnings(None, None, &l(8000, Some(4000))), Vec::<String>::new());
         assert_eq!(agent_profile_thinking_warnings(None, Some(4000), &l(8000, Some(4000))), vec![INHERITED_THINKING_WARNING.to_string()]);

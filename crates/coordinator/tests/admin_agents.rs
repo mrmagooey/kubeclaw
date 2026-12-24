@@ -257,6 +257,7 @@ async fn put_refuses_a_model_not_allowed() {
         allowed_models: vec!["allowed-model".into()],
         max_output_tokens: 4096,
         thinking_budget_tokens: None,
+        max_iterations: 25,
     })
     .await;
     let token = http_login(addr, "admin", "admin password 123").await;
@@ -513,6 +514,7 @@ async fn thinking_budget_is_validated_stored_viewed_and_warned() {
             allowed_models: vec![],
             max_output_tokens: 8192,
             thinking_budget_tokens: Some(4000),
+            max_iterations: 25,
         },
     )
     .await;

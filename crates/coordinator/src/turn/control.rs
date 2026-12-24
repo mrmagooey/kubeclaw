@@ -438,6 +438,8 @@ pub struct TurnControl {
     code_generator: fn() -> String,
     /// `KUBECLAW_TURN_TOOL_CONCURRENCY`: how many opted-in tool calls of one turn run at once (`1..=MAX_TURN_TOOL_CONCURRENCY`).
     tool_concurrency: usize,
+    /// `KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS`: the operator ceiling of a capability's per-tool call timeout.
+    capability_tool_timeout_max: Duration,
     /// `KUBECLAW_TOOL_RATIONALE`: whether tool definitions sent to the model carry `kubeclaw_rationale`.
     tool_rationale: bool,
     /// `KUBECLAW_SANDBOX_EXEC`: whether `kubeclaw/sandbox_exec` is offered (docs/specs/2026-11-26-v2-sandbox-exec.md S13).
@@ -538,6 +540,10 @@ pub const DEFAULT_AGENT_RUN_APPROVAL_SECONDS: u64 = 3600;
 pub const DEFAULT_AGENT_MAX_BACKGROUND: u32 = 50;
 /// Default of `KUBECLAW_AGENT_MAX_PER_TASK`: running capability-started background runs one task may have.
 pub const DEFAULT_AGENT_MAX_PER_TASK: u32 = 4;
+/// `KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS` default: the operator ceiling of a per-tool call timeout (the old fixed call timeout).
+pub const DEFAULT_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS: u64 = 120;
+/// `KUBECLAW_AGENT_MAX_ITERATIONS` default: the ceiling of a run's iteration limit.
+pub const DEFAULT_AGENT_MAX_ITERATIONS: u32 = 25;
 pub const DEFAULT_AGENT_MAX_CHAIN_DEPTH: u32 = 3;
 /// The ceiling of `KUBECLAW_AGENT_MAX_CHAIN_DEPTH`.
 pub const MAX_AGENT_CHAIN_DEPTH: u32 = 10;
@@ -569,6 +575,8 @@ pub struct AgentRunLimits {
     pub max_background: u32,
     /// `KUBECLAW_AGENT_MAX_PER_TASK`: running capability-started background runs one parent task may have.
     pub max_per_task: u32,
+    /// `KUBECLAW_AGENT_MAX_ITERATIONS` (`1..=100`): the ceiling of a run's iteration limit.
+    pub max_iterations: u32,
     pub allowed_models: Vec<String>,
     pub max_chain_depth: u32,
     /// `KUBECLAW_AGENT_MAX_RUN_DEPTH` (N2): a run is offered `run_agent` only while its `run_depth` is below this; `0` disables nesting.
@@ -608,6 +616,7 @@ impl Default for AgentRunLimits {
             max_deadline_seconds: DEFAULT_AGENT_MAX_DEADLINE_SECONDS,
             max_background: DEFAULT_AGENT_MAX_BACKGROUND,
             max_per_task: DEFAULT_AGENT_MAX_PER_TASK,
+            max_iterations: DEFAULT_AGENT_MAX_ITERATIONS,
             allowed_models: Vec::new(),
             max_chain_depth: DEFAULT_AGENT_MAX_CHAIN_DEPTH,
             max_run_depth: DEFAULT_AGENT_MAX_RUN_DEPTH,
@@ -648,6 +657,7 @@ impl TurnControl {
             parked_notices: super::approval::ParkedNoticeSettings::default(),
             code_generator: super::approval::generate_code,
             tool_concurrency: crate::config::DEFAULT_TURN_TOOL_CONCURRENCY,
+            capability_tool_timeout_max: Duration::from_secs(DEFAULT_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS),
             tool_rationale: true,
             sandbox_exec: false,
             sandbox_warm: SandboxWarm::default(),
@@ -685,6 +695,7 @@ impl TurnControl {
                 ui_url: config.approval_ui_url.clone(),
             })
             .with_tool_concurrency(config.turn_tool_concurrency)
+            .with_capability_tool_timeout_max(Duration::from_secs(config.capability_tool_timeout_max_seconds))
             .with_tool_rationale(config.tool_rationale)
             .with_activity(crate::activity::ActivityHub::new(crate::activity::ActivityConfig {
                 enabled: config.activity,
@@ -712,6 +723,7 @@ impl TurnControl {
                 max_deadline_seconds: config.agent_max_deadline_seconds,
                 max_background: config.agent_max_background,
                 max_per_task: config.agent_max_per_task,
+                max_iterations: config.agent_max_iterations,
                 allowed_models: config.profile_allowed_models(),
                 max_chain_depth: config.agent_max_chain_depth,
                 max_run_depth: config.agent_max_run_depth,
@@ -941,6 +953,16 @@ impl TurnControl {
 
     pub fn tool_concurrency(&self) -> usize {
         self.tool_concurrency
+    }
+
+    /// Sets the operator ceiling of a capability's per-tool call timeout (`KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS`).
+    pub fn with_capability_tool_timeout_max(mut self, d: Duration) -> Self {
+        self.capability_tool_timeout_max = d;
+        self
+    }
+
+    pub fn capability_tool_timeout_max(&self) -> Duration {
+        self.capability_tool_timeout_max
     }
 
     /// The pending tool-approval entries, one per conversation slot.
@@ -1658,9 +1680,33 @@ mod tests {
     #[test]
     fn agent_run_limits_default_and_builder() {
         let d = TurnControl::default();
-        assert_eq!(d.agent_run_limits(), &AgentRunLimits { max_per_turn: 8, max_deadline_seconds: 3600, max_background: 50, max_per_task: 4, allowed_models: vec![], max_chain_depth: 3, max_run_depth: 1, api_max_per_principal: 5, capability_parked_per_task: 1, capability_parked_per_user: 3, capability_parks_per_hour: 10, model_windows: Default::default() });
-        let l = AgentRunLimits { max_per_turn: 2, max_deadline_seconds: 60, max_background: 3, max_per_task: 2, allowed_models: vec!["m".into()], max_chain_depth: 1, max_run_depth: 0, api_max_per_principal: 2, capability_parked_per_task: 2, capability_parked_per_user: 4, capability_parks_per_hour: 20, model_windows: [("m".to_string(), 64_000)].into() };
+        assert_eq!(d.agent_run_limits(), &AgentRunLimits { max_per_turn: 8, max_deadline_seconds: 3600, max_background: 50, max_per_task: 4, max_iterations: 25, allowed_models: vec![], max_chain_depth: 3, max_run_depth: 1, api_max_per_principal: 5, capability_parked_per_task: 1, capability_parked_per_user: 3, capability_parks_per_hour: 10, model_windows: Default::default() });
+        let l = AgentRunLimits { max_per_turn: 2, max_deadline_seconds: 60, max_background: 3, max_per_task: 2, max_iterations: 10, allowed_models: vec!["m".into()], max_chain_depth: 1, max_run_depth: 0, api_max_per_principal: 2, capability_parked_per_task: 2, capability_parked_per_user: 4, capability_parks_per_hour: 20, model_windows: [("m".to_string(), 64_000)].into() };
         assert_eq!(TurnControl::default().with_agent_run_limits(l.clone()).agent_run_limits(), &l);
+    }
+
+    #[test]
+    fn capability_tool_timeout_max_defaults_to_120_and_comes_from_config() {
+        assert_eq!(TurnControl::default().capability_tool_timeout_max(), Duration::from_secs(120));
+        let config = crate::config::CoordinatorConfig::from_lookup(&|k| {
+            let v = match k {
+                "KUBECLAW_DATABASE_URL" => "postgres://u:p@postgres:5432/k",
+                "KUBECLAW_NAMESPACE" => "ns",
+                "KUBECLAW_CATALOG_PATH" => "/c.json",
+                "KUBECLAW_KEYRING_PATH" => "/k.json",
+                "KUBECLAW_BROKER_ANTHROPIC_BASE_URL" => "http://b/anthropic",
+                "KUBECLAW_RESTRICTED_DNS_IP" => "10.0.0.1",
+                "KUBECLAW_WORKSPACE_INIT_IMAGE" => "img",
+                "KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS" => "900",
+                "KUBECLAW_AGENT_MAX_ITERATIONS" => "40",
+                _ => return None,
+            };
+            Some(v.into())
+        })
+        .unwrap();
+        let control = TurnControl::from_config(&config);
+        assert_eq!(control.capability_tool_timeout_max(), Duration::from_secs(900));
+        assert_eq!(control.agent_run_limits().max_iterations, 40);
     }
 
     #[test]
