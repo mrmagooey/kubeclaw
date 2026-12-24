@@ -260,7 +260,8 @@ mod run_note {
     use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
     use sqlx::PgPool;
 
-    async fn running_task(pool: &PgPool) -> TaskId {
+    /// A running capability task that is not a run's own task.
+    async fn plain_task(pool: &PgPool) -> TaskId {
         let principal = PrincipalId(insert_user(pool, "alice", None, "active").await);
         insert_channel(pool, "chan-1", "none").await;
         let conv = load_or_create_conversation(pool, "chan-1", "c1")
@@ -288,6 +289,22 @@ mod run_note {
             CreateOutcome::Created(row) => row.id,
             other => panic!("expected Created, got {other:?}"),
         }
+    }
+
+    /// A running task that some `agent_run` row names, as a background run's own task is.
+    async fn running_task(pool: &PgPool) -> TaskId {
+        let id = plain_task(pool).await;
+        sqlx::query(
+            "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
+                                    parent_turn_id, parent_tool_use_id, task_id, profile_snapshot, task_text) \
+             SELECT t.id, 'general', 'background', t.principal, t.conversation_id, 'chan-1', 'c1', 'turn-1', 'tu-1', t.id, '{}', 'scan' \
+             FROM task t WHERE t.id = $1",
+        )
+        .bind(id.0)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
     }
 
     async fn row(pool: &PgPool, id: TaskId) -> task::TaskRow {
@@ -391,5 +408,58 @@ mod run_note {
         assert_eq!(after.status, TaskStatus::Running);
         assert_eq!(after.deadline_at, before.deadline_at);
         assert_eq!(after.progress_note.as_deref(), Some("x: progress 1"));
+    }
+
+    #[tokio::test]
+    async fn a_task_no_run_names_is_not_written() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let id = plain_task(&pool).await;
+        assert_eq!(
+            task::set_run_progress_note(&pool, id.0, "echo: progress 1")
+                .await
+                .unwrap(),
+            RunProgress::NotRunning,
+            "running and in time, but no run's task"
+        );
+        let r = row(&pool, id).await;
+        assert!(r.progress_note.is_none() && r.progress_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_nul_becomes_a_replacement_character() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let id = running_task(&pool).await;
+        task::set_run_progress_note(&pool, id.0, "echo: a\u{0}b")
+            .await
+            .unwrap();
+        assert_eq!(
+            row(&pool, id).await.progress_note.as_deref(),
+            Some("echo: a\u{fffd}b")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_note_the_table_refuses_is_an_error_and_writes_nothing() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let id = running_task(&pool).await;
+        let too_long = "x".repeat(201);
+        assert!(task::set_run_progress_note(&pool, id.0, &too_long)
+            .await
+            .is_err());
+        assert!(task::set_run_progress_note(&pool, id.0, "a\nb")
+            .await
+            .is_err());
+        let exact = "y".repeat(200);
+        assert_eq!(
+            task::set_run_progress_note(&pool, id.0, &exact)
+                .await
+                .unwrap(),
+            RunProgress::Recorded,
+            "200 characters is the limit"
+        );
+        assert_eq!(
+            row(&pool, id).await.progress_note.as_deref(),
+            Some(exact.as_str())
+        );
     }
 }

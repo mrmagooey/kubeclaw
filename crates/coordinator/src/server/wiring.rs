@@ -798,7 +798,9 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
             capability_roots,
         )
         // The broker base the gateway's `UpstreamClient` uses; an upstream capability is reached through it.
-        .with_broker(broker_bare_base_url.clone(), keyring.clone()),
+        .with_broker(broker_bare_base_url.clone(), keyring.clone())
+        // A background run's call reports its progress to the run's task; the gateway's client has no sink.
+        .with_progress_sink(Arc::new(crate::capability::progress::DbProgressSink { pool: pool.clone() })),
     );
 
     let VerifierSet { oidc, matrix, signed_webhook, channel_verifiers, oidc_authenticator } =

@@ -2113,8 +2113,8 @@ pub enum RunProgress {
 
 /// Stores a progress note on a background run's own task (docs/specs/2026-12-24-v2-long-running-tools.md LT18). ONE guarded
 /// `UPDATE`: still running, deadline in the future, previous note older than the interval (the database clock decides). No
-/// transaction and no row lock. Zero rows: one read tells a task that is not running (or missing, or past its deadline) from one
-/// that was rate limited. It never writes `status` and never moves `deadline_at`. A NUL in `note` becomes U+FFFD.
+/// transaction and no row lock. Only a task some `agent_run` row names (a run's own task) is written. Zero rows: one read tells a
+/// task that is not running (or missing, past its deadline, or no run's) from one that was rate limited. It never writes `status` and never moves `deadline_at`. A NUL in `note` becomes U+FFFD.
 pub async fn set_run_progress_note(
     pool: &PgPool,
     task_id: Uuid,
@@ -2124,6 +2124,7 @@ pub async fn set_run_progress_note(
     let updated = sqlx::query(
         "UPDATE task SET progress_note = $2, progress_at = now() \
          WHERE id = $1 AND status = 'running' AND deadline_at > now() \
+           AND EXISTS (SELECT 1 FROM agent_run WHERE task_id = task.id) \
            AND (progress_at IS NULL OR progress_at <= now() - $3::bigint * interval '1 second')",
     )
     .bind(task_id)
@@ -2136,7 +2137,8 @@ pub async fn set_run_progress_note(
         return Ok(RunProgress::Recorded);
     }
     let running: Option<bool> = sqlx::query_scalar(
-        "SELECT status = 'running' AND deadline_at > now() FROM task WHERE id = $1",
+        "SELECT status = 'running' AND deadline_at > now() FROM task \
+         WHERE id = $1 AND EXISTS (SELECT 1 FROM agent_run WHERE task_id = task.id)",
     )
     .bind(task_id)
     .fetch_optional(pool)

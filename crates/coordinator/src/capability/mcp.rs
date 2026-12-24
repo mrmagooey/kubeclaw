@@ -15,11 +15,14 @@ use super::{
     CapabilityClient, CapabilityError, ErrorClass, ListReport, McpTarget, McpTool, UserCredentialToken,
     USER_CREDENTIALS_HEADER,
 };
-use super::sse::{Body, ResponseBody};
+use super::metrics::{record_progress, ProgressOutcome};
+use super::progress::{ProgressRelay, ProgressSink};
+use super::sse::{Body, ResponseBody, SseMessage};
 use async_trait::async_trait;
 use kubeclaw_broker::{CredentialId, KeyRing};
 use kubeclaw_store::registry::Upstream;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// MCP protocol version this client speaks in `initialize`. Not
@@ -322,9 +325,10 @@ impl SensitiveHeaders<'_> {
 }
 
 /// What one request needs beyond its body: its own timeout (the client has no client-wide one).
-#[derive(Clone, Copy)]
 pub(crate) struct RequestOptions {
     pub timeout: Duration,
+    /// The relay of a `tools/call` of a background run: the progress its response streams goes to the run's task note.
+    pub progress: Option<ProgressRelay>,
 }
 
 pub struct HttpMcpClient {
@@ -339,6 +343,8 @@ pub struct HttpMcpClient {
     next_id: AtomicU64,
     /// The broker `upstream` capabilities are reached through; `None` for a client that only dials directly.
     broker: Option<BrokerHop>,
+    /// Where the progress of a background run's `tools/call` is written; `None` drops (and counts) it.
+    progress_sink: Option<Arc<dyn ProgressSink>>,
 }
 
 impl HttpMcpClient {
@@ -367,7 +373,14 @@ impl HttpMcpClient {
             default_timeout: timeout,
             next_id: AtomicU64::new(1),
             broker: None,
+            progress_sink: None,
         }
+    }
+
+    /// Gives the client the sink a background run's progress notes are written to (the coordinator's client only).
+    pub fn with_progress_sink(mut self, sink: Arc<dyn ProgressSink>) -> Self {
+        self.progress_sink = Some(sink);
+        self
     }
 
     /// Gives the client the broker an `upstream` capability is reached through (the base is the one the gateway's `UpstreamClient`
@@ -378,7 +391,7 @@ impl HttpMcpClient {
     }
 
     fn default_options(&self) -> RequestOptions {
-        RequestOptions { timeout: self.default_timeout }
+        RequestOptions { timeout: self.default_timeout, progress: None }
     }
 
     /// `send_with_id` with a freshly allocated request id.
@@ -427,7 +440,7 @@ impl HttpMcpClient {
         session_id: Option<&str>,
         protocol_version: Option<&str>,
         sensitive: SensitiveHeaders<'_>,
-        options: RequestOptions,
+        mut options: RequestOptions,
     ) -> anyhow::Result<(serde_json::Value, Option<String>)> {
         let endpoint = route.label();
         let body = serde_json::json!({
@@ -500,7 +513,7 @@ impl HttpMcpClient {
         // arrive, not after they have already been buffered -- checking the
         // length of a String you have already built does not bound anything.
         let declared_sse = content_type.contains("text/event-stream");
-        let body_read = read_body(resp, &endpoint, id, declared_sse, client_error).await;
+        let body_read = read_body(resp, &endpoint, id, declared_sse, client_error, options.progress.as_mut()).await;
 
         if client_error {
             // A 4xx is user-specific (spec 5.3): it is Http4xx by status ONLY. Any failure reading its body
@@ -794,18 +807,37 @@ fn decode_sse_response(body: &str, id: u64) -> anyhow::Result<serde_json::Value>
 /// Reads the response body chunk by chunk into a `ResponseBody` (size cap, mode, decoder). A transport error
 /// after the status line is a `Timeout` when the request timeout fired and `InvalidResponse` otherwise: the
 /// capability ANSWERED, so it is never `Connection` (a pre-response class that may advance the breaker).
-/// Progress messages the decoder yields are not consumed yet.
+/// The decoder's progress messages go to the call's relay while the body is still arriving; a call with no relay (a turn, a
+/// foreground run, the gateway, or a client without a sink) counts each one `dropped` and writes nothing. A held message that is
+/// due is written without waiting for the next chunk.
 async fn read_body(
     resp: reqwest::Response,
     endpoint: &str,
     id: u64,
     declared_sse: bool,
     force_plain: bool,
+    mut relay: Option<&mut ProgressRelay>,
 ) -> anyhow::Result<Body> {
     use futures::StreamExt;
     let mut body = ResponseBody::new(endpoint, id, declared_sse, force_plain);
     let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let flush_at = relay.as_deref().and_then(|r| r.flush_at());
+        let next = tokio::select! {
+            chunk = stream.next() => chunk,
+            _ = async {
+                match flush_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(r) = relay.as_deref_mut() {
+                    r.flush().await;
+                }
+                continue;
+            }
+        };
+        let Some(chunk) = next else { break };
         let chunk = chunk.map_err(|e| {
             let class = if e.is_timeout() { ErrorClass::Timeout } else { ErrorClass::InvalidResponse };
             CapabilityError::err(
@@ -814,12 +846,26 @@ async fn read_body(
                 format!("reading capability response body from {endpoint}: {e}"),
             )
         })?;
-        let _messages = body.push(&chunk)?;
+        for message in body.push(&chunk)? {
+            match relay.as_deref_mut() {
+                Some(r) => r.on_message(&message).await,
+                None if matches!(message, SseMessage::Progress { .. }) => {
+                    record_progress(ProgressOutcome::Dropped)
+                }
+                None => {}
+            }
+        }
     }
     body.finish()
 }
 
 impl HttpMcpClient {
+    /// The relay of a `tools/call` that belongs to a background run, when this client has a sink.
+    fn progress_relay(&self, call: &CallContext, tool: &str) -> Option<ProgressRelay> {
+        let sink = self.progress_sink.clone()?;
+        Some(ProgressRelay::new(sink, call.progress_task?, tool))
+    }
+
     async fn list_tools_route(&self, route: &Route, token: &str) -> anyhow::Result<Vec<McpTool>> {
         self.list_report_route(route, token).await.map(|r| r.tools)
     }
@@ -988,7 +1034,10 @@ impl HttpMcpClient {
                 session.id(),
                 Some(session.version()),
                 sensitive,
-                RequestOptions { timeout: call.call_timeout.unwrap_or(self.default_timeout) },
+                RequestOptions {
+                    timeout: call.call_timeout.unwrap_or(self.default_timeout),
+                    progress: self.progress_relay(call, tool),
+                },
             )
             .await;
         session.settle_cancel(&sent);

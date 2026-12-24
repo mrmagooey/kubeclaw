@@ -789,3 +789,451 @@ mod call_sites {
         );
     }
 }
+
+/// Progress a capability streams during a `tools/call` reaches the run's own task note, through a real `HttpMcpClient` and a streaming
+/// capability. The progress counters are process-wide, so every test here holds `SERIAL` and asserts deltas.
+mod progress {
+    use super::common::cbr_world::{self, Opts};
+    use super::common::{
+        self, grant_both, insert_channel, insert_user, rich_deps, seed_capability_with_uses,
+        RecordingSink,
+    };
+    use async_trait::async_trait;
+    use axum::body::{Body, Bytes};
+    use axum::extract::State;
+    use axum::http::{header, HeaderValue, Method, StatusCode};
+    use axum::response::{IntoResponse, Response};
+    use axum::Router;
+    use kubeclaw_coordinator::capability::progress::{DbProgressSink, ProgressSink, ProgressWrite};
+    use kubeclaw_coordinator::llm::FakeLlm;
+    use kubeclaw_coordinator::turn::control::{AgentRunLimits, TurnControl};
+    use kubeclaw_coordinator::turn::run_turn;
+    use kubeclaw_coordinator::HttpMcpClient;
+    use serde_json::{json, Value};
+    use sqlx::PgPool;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use uuid::Uuid;
+
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[derive(Clone)]
+    enum Ev {
+        /// A progress notification; `token_shift` moves its token away from the request id.
+        Progress {
+            message: Option<&'static str>,
+            progress: f64,
+            total: Option<f64>,
+            token_shift: u64,
+        },
+        Sleep(Duration),
+        Answer,
+    }
+
+    fn note(message: &'static str, progress: f64) -> Ev {
+        Ev::Progress {
+            message: Some(message),
+            progress,
+            total: None,
+            token_shift: 0,
+        }
+    }
+
+    fn frame(v: &Value) -> Bytes {
+        Bytes::from(format!("data: {v}\n\n"))
+    }
+
+    fn json_response(v: Value) -> Response {
+        ([(header::CONTENT_TYPE, "application/json")], v.to_string()).into_response()
+    }
+
+    async fn handle(State(script): State<Arc<Vec<Ev>>>, method: Method, body: Bytes) -> Response {
+        if method == Method::DELETE {
+            return StatusCode::OK.into_response();
+        }
+        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let id = v.get("id").cloned().unwrap_or(Value::Null);
+        match v.get("method").and_then(Value::as_str) {
+            Some("initialize") => {
+                let mut r = json_response(json!({"jsonrpc": "2.0", "id": id, "result": {
+                    "protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "stub", "version": "1"}}}));
+                r.headers_mut()
+                    .insert("mcp-session-id", HeaderValue::from_static("sess-1"));
+                r
+            }
+            Some(m) if m.starts_with("notifications/") => StatusCode::ACCEPTED.into_response(),
+            Some("tools/list") => {
+                json_response(json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [
+                {"name": "scan", "description": "scan tool", "inputSchema": {"type": "object"}}]}}))
+            }
+            Some("tools/call") => {
+                let token = v["params"]["_meta"]["progressToken"].as_u64().unwrap_or(0);
+                let stream = futures::stream::unfold(0usize, move |mut i| {
+                    let script = script.clone();
+                    let id = id.clone();
+                    async move {
+                        while i < script.len() {
+                            let ev = script[i].clone();
+                            i += 1;
+                            match ev {
+                                Ev::Sleep(d) => tokio::time::sleep(d).await,
+                                Ev::Progress {
+                                    message,
+                                    progress,
+                                    total,
+                                    token_shift,
+                                } => {
+                                    let mut params = json!({"progressToken": token + token_shift, "progress": progress});
+                                    if let Some(t) = total {
+                                        params["total"] = json!(t);
+                                    }
+                                    if let Some(m) = message {
+                                        params["message"] = json!(m);
+                                    }
+                                    let n = json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": params});
+                                    return Some((Ok::<_, std::io::Error>(frame(&n)), i));
+                                }
+                                Ev::Answer => {
+                                    let r = json!({"jsonrpc": "2.0", "id": id, "result": {
+                                        "content": [{"type": "text", "text": "scan-done"}], "isError": false}});
+                                    return Some((Ok(frame(&r)), i));
+                                }
+                            }
+                        }
+                        None
+                    }
+                });
+                let mut r = Response::new(Body::from_stream(stream));
+                r.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                );
+                r
+            }
+            _ => StatusCode::BAD_REQUEST.into_response(),
+        }
+    }
+
+    async fn stub(script: Vec<Ev>) -> String {
+        let app = Router::new().fallback(handle).with_state(Arc::new(script));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(l, app).await;
+        });
+        format!("http://{addr}/mcp")
+    }
+
+    /// The client is built before the world (which owns the pool): the sink finds the pool once it exists.
+    struct Deferred(Arc<tokio::sync::OnceCell<PgPool>>);
+
+    #[async_trait]
+    impl ProgressSink for Deferred {
+        async fn record(&self, task: Uuid, note: &str) -> ProgressWrite {
+            let pool = self.0.get().expect("the world exists").clone();
+            DbProgressSink { pool }.record(task, note).await
+        }
+    }
+
+    fn counter(outcome: &str) -> i64 {
+        let mut out = String::new();
+        kubeclaw_coordinator::capability::metrics::render(&mut out);
+        let prefix = format!("kubeclaw_capability_progress_total{{outcome=\"{outcome}\"}} ");
+        out.lines()
+            .find_map(|l| l.strip_prefix(&prefix))
+            .map_or(0, |n| n.trim().parse().unwrap())
+    }
+
+    struct Counts(i64, i64, i64);
+
+    impl Counts {
+        fn now() -> Self {
+            Counts(
+                counter("recorded"),
+                counter("debounced"),
+                counter("dropped"),
+            )
+        }
+        /// (recorded, debounced, dropped) since `self`.
+        fn since(&self) -> (i64, i64, i64) {
+            let n = Counts::now();
+            (n.0 - self.0, n.1 - self.1, n.2 - self.2)
+        }
+    }
+
+    struct Scan {
+        w: cbr_world::W,
+        run: Uuid,
+        took: Duration,
+    }
+
+    /// A background run whose model calls `echo__scan` once against a capability that plays `script`.
+    async fn scan_run(script: Vec<Ev>, client_timeout: Duration) -> Scan {
+        let endpoint = stub(script).await;
+        let cell = Arc::new(tokio::sync::OnceCell::new());
+        let client = Arc::new(
+            HttpMcpClient::new(client_timeout).with_progress_sink(Arc::new(Deferred(cell.clone()))),
+        );
+        let w = cbr_world::world_opts(Opts {
+            events: vec![
+                common::tool_call("c1", "echo__scan", json!({})),
+                cbr_world::reply("REPORT"),
+            ],
+            limits: Some(AgentRunLimits::default()),
+            client: Some(client),
+            ..Opts::default()
+        })
+        .await;
+        cell.set(w.pool.clone()).unwrap();
+        sqlx::query("UPDATE capability_manifest SET endpoint = $1 WHERE name = 'echo'")
+            .bind(&endpoint)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        let mut request = cbr_world::request(&w, "go");
+        request.deadline_seconds = Some(30);
+        let run = cbr_world::started(cbr_world::start(&w, request).await)
+            .run
+            .row
+            .id;
+        let started = Instant::now();
+        cbr_world::run_pending(&w).await;
+        Scan {
+            w,
+            run,
+            took: started.elapsed(),
+        }
+    }
+
+    async fn stored_note(w: &cbr_world::W, run: Uuid) -> Option<String> {
+        sqlx::query_scalar("SELECT progress_note FROM task WHERE id = $1")
+            .bind(run)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap()
+    }
+
+    fn tool_result(w: &cbr_world::W) -> String {
+        w.llm
+            .requests()
+            .last()
+            .map(|r| common::result_text(r, "c1"))
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn progress_reaches_the_run_task_note() {
+        let _s = SERIAL.lock().await;
+        let s = scan_run(
+            vec![
+                note("step 1", 1.0),
+                note("step 2", 2.0),
+                note("step 3", 3.0),
+                Ev::Answer,
+            ],
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            stored_note(&s.w, s.run).await.as_deref(),
+            Some("scan: step 1")
+        );
+        let at: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT progress_at FROM task WHERE id = $1")
+                .bind(s.run)
+                .fetch_one(&s.w.pool)
+                .await
+                .unwrap();
+        assert!(at.is_some());
+        let h = cbr_world::serve(&s.w, |st| st, true).await;
+        let (status, _, v) = cbr_world::get_run(&s.w, &h, &cbr_world::run_path(s.run)).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["progress"]["note"], "scan: step 1", "{v}");
+        assert!(v["progress"]["at"].is_string(), "{v}");
+        let seen = tool_result(&s.w);
+        assert!(seen.contains("scan-done"), "the run got the answer: {seen}");
+        assert!(
+            !seen.contains("step"),
+            "the model never sees progress: {seen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_run_without_approvals_still_records_progress() {
+        let _s = SERIAL.lock().await;
+        let s = scan_run(vec![note("only", 1.0), Ev::Answer], Duration::from_secs(5)).await;
+        let approvals = cbr_world::count(&s.w.pool, "SELECT count(*) FROM approval_request").await;
+        assert_eq!(approvals, 0, "no approval was involved");
+        assert_eq!(
+            stored_note(&s.w, s.run).await.as_deref(),
+            Some("scan: only")
+        );
+    }
+
+    #[tokio::test]
+    async fn progress_is_debounced_to_one_write_per_window() {
+        let _s = SERIAL.lock().await;
+        let before = Counts::now();
+        let s = scan_run(
+            vec![note("a", 1.0), note("b", 2.0), note("c", 3.0), Ev::Answer],
+            Duration::from_secs(5),
+        )
+        .await;
+        let (recorded, debounced, dropped) = before.since();
+        assert_eq!(recorded, 1, "the first is written at once");
+        assert_eq!(
+            debounced, 2,
+            "b is replaced by c, and c is held at call end"
+        );
+        assert_eq!(dropped, 0);
+        assert_eq!(stored_note(&s.w, s.run).await.as_deref(), Some("scan: a"));
+    }
+
+    #[tokio::test]
+    async fn progress_for_another_token_is_ignored() {
+        let _s = SERIAL.lock().await;
+        let before = Counts::now();
+        let other = Ev::Progress {
+            message: Some("foreign"),
+            progress: 1.0,
+            total: None,
+            token_shift: 1000,
+        };
+        let s = scan_run(vec![other, Ev::Answer], Duration::from_secs(5)).await;
+        assert_eq!(before.since(), (0, 0, 0), "not even counted");
+        assert_eq!(stored_note(&s.w, s.run).await, None);
+    }
+
+    #[tokio::test]
+    async fn progress_note_is_cleared_of_control_characters() {
+        let _s = SERIAL.lock().await;
+        let s = scan_run(
+            vec![note("a\nb\u{85}c\u{2028}d", 1.0), Ev::Answer],
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            stored_note(&s.w, s.run).await.as_deref(),
+            Some("scan: a b c d")
+        );
+    }
+
+    #[tokio::test]
+    async fn progress_without_a_message_uses_the_numbers() {
+        let _s = SERIAL.lock().await;
+        let n = Ev::Progress {
+            message: None,
+            progress: 3.0,
+            total: Some(10.0),
+            token_shift: 0,
+        };
+        let s = scan_run(vec![n, Ev::Answer], Duration::from_secs(5)).await;
+        assert_eq!(
+            stored_note(&s.w, s.run).await.as_deref(),
+            Some("scan: 3 of 10")
+        );
+    }
+
+    #[tokio::test]
+    async fn progress_does_not_extend_the_timeout() {
+        let _s = SERIAL.lock().await;
+        // Progress every 100 ms for 6 s and no answer; the call's timeout is the client's 1 s.
+        let mut script = Vec::new();
+        for i in 0..60 {
+            script.push(note("tick", i as f64));
+            script.push(Ev::Sleep(Duration::from_millis(100)));
+        }
+        let s = scan_run(script, Duration::from_secs(1)).await;
+        assert_eq!(
+            tool_result(&s.w),
+            "capability tool echo__scan failed: timeout"
+        );
+        assert!(
+            s.took < Duration::from_secs(4),
+            "cut at the call timeout, not at the end of the stream: {:?}",
+            s.took
+        );
+    }
+
+    #[tokio::test]
+    async fn foreground_run_and_turn_drop_progress_and_count_it() {
+        let _s = SERIAL.lock().await;
+        let endpoint = stub(vec![note("alpha", 1.0), note("beta", 2.0), Ev::Answer]).await;
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let principal = insert_user(&pool, "alice").await;
+        insert_channel(&pool, "chan-1").await;
+        seed_capability_with_uses(&pool, "echo", &endpoint, json!({"llm": true})).await;
+        grant_both(&pool, &principal, "chan-1", "capability:echo").await;
+        let cell = Arc::new(tokio::sync::OnceCell::new());
+        cell.set(pool.clone()).unwrap();
+        let client = Arc::new(
+            HttpMcpClient::new(Duration::from_secs(5)).with_progress_sink(Arc::new(Deferred(cell))),
+        );
+        let llm = Arc::new(FakeLlm::scripted(vec![
+            common::tool_call("c1", "echo__scan", json!({})),
+            common::done(),
+        ]));
+        let mut deps = rich_deps(
+            pool.clone(),
+            llm.clone(),
+            client,
+            Arc::new(RecordingSink::default()),
+        );
+        deps.turn_control = Arc::new(TurnControl::new(Duration::from_secs(30)));
+        let ctx = common::turn_ctx(&pool, principal, "chan-1", "thread-1").await;
+        let before = Counts::now();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(20),
+            run_turn(&deps, ctx, Some("go".into()), Vec::new()),
+        )
+        .await
+        .expect("the turn ends");
+        assert_eq!(
+            before.since(),
+            (0, 0, 2),
+            "two progress messages dropped, nothing written"
+        );
+        let seen = llm
+            .requests()
+            .last()
+            .map(|r| common::result_text(r, "c1"))
+            .unwrap_or_default();
+        assert!(
+            seen.contains("scan-done") && !seen.contains("alpha"),
+            "{seen}"
+        );
+        let notes: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM task WHERE progress_note IS NOT NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(notes, 0);
+    }
+
+    #[tokio::test]
+    async fn the_db_sink_maps_store_outcomes() {
+        let w = cbr_world::world(vec![]).await;
+        let run = cbr_world::child(&w, "scan").await;
+        let sink = DbProgressSink {
+            pool: w.pool.clone(),
+        };
+        // A note the table refuses (201 characters) is a failure, not a panic or a silent success.
+        assert_eq!(
+            sink.record(run, &"x".repeat(201)).await,
+            ProgressWrite::Failed
+        );
+        assert_eq!(
+            sink.record(run, "scan: 1 of 2").await,
+            ProgressWrite::Recorded
+        );
+        assert_eq!(
+            sink.record(run, "scan: 2 of 2").await,
+            ProgressWrite::RateLimited
+        );
+        assert_eq!(
+            sink.record(Uuid::new_v4(), "scan: 1").await,
+            ProgressWrite::NotRunning
+        );
+    }
+}
