@@ -275,7 +275,7 @@ Admin- and engine-visible
 - `docs/INSTALL.md`: both variables in both variable tables (the one that lists `KUBECLAW_BACKGROUND_JOB_MAX_SECONDS` twice); the subagent section's "up to 25 iterations each" cost sentence; a "Long-running tools" paragraph (capacity: a long call holds a gateway or turn slot for its duration, in-line tools hold the run's inner permit; the drain and failover limits; old replicas cut at 120 s); "Upgrading to per-tool call timeouts (migration 0124)"; the metrics.
 - `docs/ADMIN-API.md`: the capability manifest field table (`tool_timeouts`) and the agent profile section (`max_iterations`, `effective_max_iterations`).
 - `docs/PROJECT-STATE.md`: the risks of section 12, numbered from the next free number (find it with `grep -n '^5[0-9][0-9]\. ' docs/PROJECT-STATE.md`; another change takes numbers first, so re-check before writing), the status row and "Current numbers" (migration 0124, two variables). Move the highest-risk pins together: `e2e/tests/docs_governance.rs`, `e2e/tests/docs_runtime_safety.rs` and the "unexpected risk" pin in `e2e/tests/install_render.rs`.
-- `CHANGELOG.md` `[Unreleased]`: Added (`tool_timeouts`, progress, in-line background tools, the two variables, the metrics); Changed (a timed-out call now cancels the call; `_meta.progressToken` on every `tools/call`); Operator change (migration 0124, rolling upgrade note).
+- `CHANGELOG.md` `[Unreleased]`: Added (`tool_timeouts`, progress, in-line background tools, the two variables, the metrics); Changed (a timed-out call now cancels the call; `_meta.progressToken` on every `tools/call`); Operator change (migration 0124, full stop in active mode).
 - Stale text: the comment on `HttpMcpClient::new`; the `SessionGuard` doc comment; `delegation_ttl` doc ("the call timeout + 5 s").
 - Doc pins: `e2e/tests/docs_issues_91_117.rs` pins "no per-capability setting" and must change with the guide; a new `e2e/tests/docs_long_running_tools.rs` pins the new statements and is added to `docs/DOC-TESTS.md`; `docs_env_reference`, `docs_derived`, `docs_admin_api` and `docs_openapi` are run, and `docs/openapi.json` regenerated.
 
@@ -315,7 +315,7 @@ Coordinator (`crates/coordinator/tests/long_running_tools.rs`):
 ## 12. Rollout, residual risks and implementation order
 
 Rollout
-- Migration 0124 is additive (a defaulted column, a widened CHECK): a rolling upgrade is safe. Until every replica runs the new version an old replica still cuts every call at 120 s and ignores `tool_timeouts`; do not register a manifest with `tool_timeouts` (an old replica refuses it) or raise the variables until the roll is done. Do not PUT capability manifests through an old replica after the new one wrote `tool_timeouts`: its PUT keeps the column but its GET does not show it.
+- Migration 0124 is additive (a defaulted column, a widened CHECK), but a release that carries a migration is a full stop in active (HA) mode (`release_gate.rs`: a new replica waits while a live peer runs another schema): scale to 0, apply, scale up. A coordinator older than this release that is still running (a stalled roll, or a rollback) cuts every call at 120 s and ignores `tool_timeouts`; do not register a manifest with `tool_timeouts` (an old replica refuses it) or raise the variables until the roll is done. Do not PUT capability manifests through an old replica after the new one wrote `tool_timeouts`: its PUT keeps the column but its GET does not show it.
 - Defaults change nothing but LT28's two wire facts.
 
 Residual risks (numbered after the highest existing risk, see section 10)
