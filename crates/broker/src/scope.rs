@@ -73,6 +73,11 @@ impl PortSet {
         self.0.iter().any(|&(a, b)| a <= p && p <= b)
     }
 
+    /// The merged, sorted, inclusive `(first, last)` port ranges.
+    pub fn ranges(&self) -> &[(u16, u16)] {
+        &self.0
+    }
+
     fn merged(mut ranges: Vec<(u16, u16)>) -> PortSet {
         ranges.sort_unstable();
         let mut out: Vec<(u16, u16)> = Vec::with_capacity(ranges.len());
@@ -921,6 +926,16 @@ mod tests {
         assert!(!h.targets[0].admits_name("app.example.com", 443));
         let c = ok(one(json!({"cidr": "10.0.0.0/8"})));
         assert!(!c.targets[0].admits_name("10.0.0.1", 80));
+    }
+
+    #[test]
+    fn port_set_ranges_are_merged_and_sorted() {
+        let s =
+            ok(json!({"targets": [{"cidr": "10.0.0.0/24", "ports": [22, "8000-8100", 23, 8101]}]}));
+        let TargetKind::Cidr(_) = &s.targets[0].kind else {
+            panic!("cidr")
+        };
+        assert_eq!(s.targets[0].ports.ranges(), &[(22, 23), (8000, 8101)]);
     }
 
     #[test]

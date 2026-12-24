@@ -145,6 +145,12 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_VOLUMES` (`true|false`, default `false`, docs/specs/2026-11-26-v2-managed-volumes.md V13): whether tools and sandboxes declaring `volumes`
     /// are offered and may mount managed volumes. The volume admin routes work either way (operators can prepare).
     pub volumes: bool,
+    /// `KUBECLAW_TASK_NETWORK_POLICIES` (`true|false`, default `false`, docs/specs/2026-12-24-v2-task-target-scope.md TS32): whether a scoped task's
+    /// `network: profile` pods run under a coordinator-written per-task NetworkPolicy instead of being refused. Needs the deny list.
+    pub task_network_policies: bool,
+    /// `KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS` (comma-separated CIDRs, at most 64 entries) plus the built-in always-denied ranges, sorted and
+    /// deduplicated: the ranges a per-task policy never allows (TS33). Parsed with the gate off too.
+    pub task_network_policy_deny_cidrs: Vec<ipnet::IpNet>,
     /// `KUBECLAW_VOLUME_MAX_MIB` (default 10240, `64..=1048576`, V3): the ceiling of a volume class's `size_mib`.
     pub volume_max_mib: u64,
     /// `KUBECLAW_VOLUME_PER_PRINCIPAL` (default 10, `1..=100`, V8): volume rows per principal, erasing ones included.
@@ -411,6 +417,8 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("sandbox_warm_task_per_principal", &self.sandbox_warm_task_per_principal)
             .field("sandbox_warm_total", &self.sandbox_warm_total)
             .field("volumes", &self.volumes)
+            .field("task_network_policies", &self.task_network_policies)
+            .field("task_network_policy_deny_cidrs", &self.task_network_policy_deny_cidrs)
             .field("volume_max_mib", &self.volume_max_mib)
             .field("volume_per_principal", &self.volume_per_principal)
             .field("volume_principal_max_mib", &self.volume_principal_max_mib)
@@ -691,12 +699,8 @@ impl CoordinatorConfig {
         let oidc_clock_skew_secs = parse_oidc_clock_skew(lookup("KUBECLAW_OIDC_CLOCK_SKEW_SECS").as_deref())?;
         let hook_notice_tick_secs =
             parse_hook_notice_tick(lookup("KUBECLAW_HOOK_NOTICE_TICK_SECS").as_deref())?;
-        let retention_audit_days = parse_retention_days("KUBECLAW_RETENTION_AUDIT_DAYS", lookup("KUBECLAW_RETENTION_AUDIT_DAYS").as_deref(), 0, 7, 3650)?;
-        let retention_outbox_days = parse_retention_days("KUBECLAW_RETENTION_OUTBOX_DAYS", lookup("KUBECLAW_RETENTION_OUTBOX_DAYS").as_deref(), 30, 1, 3650)?;
-        let retention_task_result_days = parse_retention_days("KUBECLAW_RETENTION_TASK_RESULT_DAYS", lookup("KUBECLAW_RETENTION_TASK_RESULT_DAYS").as_deref(), 0, 1, 3650)?;
-        let retention_agent_run_days = parse_retention_days("KUBECLAW_RETENTION_AGENT_RUN_DAYS", lookup("KUBECLAW_RETENTION_AGENT_RUN_DAYS").as_deref(), 0, 1, 3650)?;
-        let retention_turn_days = parse_retention_days("KUBECLAW_RETENTION_TURN_DAYS", lookup("KUBECLAW_RETENTION_TURN_DAYS").as_deref(), 30, 1, 3650)?;
-        let retention_usage_days = parse_retention_days("KUBECLAW_RETENTION_USAGE_DAYS", lookup("KUBECLAW_RETENTION_USAGE_DAYS").as_deref(), 90, 1, 3650)?;
+        let [retention_audit_days, retention_outbox_days, retention_task_result_days, retention_agent_run_days, retention_turn_days, retention_usage_days] =
+            parse_retention_windows(lookup)?;
         let retention_usage_daily_days = parse_retention_usage_daily_days(lookup("KUBECLAW_RETENTION_USAGE_DAILY_DAYS").as_deref())?;
         let retention_conversation_days = parse_retention_days("KUBECLAW_RETENTION_CONVERSATION_DAYS", lookup("KUBECLAW_RETENTION_CONVERSATION_DAYS").as_deref(), 0, 1, 3650)?;
         let model_prices = parse_model_prices(lookup("KUBECLAW_MODEL_PRICES").as_deref())?;
@@ -755,6 +759,7 @@ impl CoordinatorConfig {
             parse_warm_pod_caps(lookup)?;
         let volumes = parse_true_false("KUBECLAW_VOLUMES", lookup("KUBECLAW_VOLUMES").as_deref(), false)?;
         let (volume_max_mib, volume_per_principal, volume_principal_max_mib, volume_total) = parse_volume_limits(lookup)?;
+        let (task_network_policies, task_network_policy_deny_cidrs) = parse_task_network_policy(lookup)?;
         let approval_ui_url = parse_approval_ui_url(lookup("KUBECLAW_APPROVAL_UI_URL").as_deref())?;
         let db_max_connections = parse_db_max_connections(lookup("KUBECLAW_DB_MAX_CONNECTIONS").as_deref())?;
         let agent_max_per_turn = parse_agent_max_per_turn(lookup("KUBECLAW_AGENT_MAX_PER_TURN").as_deref())?;
@@ -811,6 +816,8 @@ impl CoordinatorConfig {
             sandbox_warm_task_per_principal,
             sandbox_warm_total,
             volumes,
+            task_network_policies,
+            task_network_policy_deny_cidrs,
             volume_max_mib,
             volume_per_principal,
             volume_principal_max_mib,
@@ -1732,6 +1739,77 @@ pub fn parse_true_false(var: &str, raw: Option<&std::ffi::OsStr>, default: bool)
     }
 }
 
+/// The most entries `KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS` may hold (before the built-in ranges are added).
+pub const MAX_TASK_NETWORK_POLICY_DENY_CIDRS: usize = 64;
+
+/// The ranges a per-task NetworkPolicy never allows whatever the operator lists (TS33): link-local (cloud metadata), loopback, "this network" (`0.0.0.0/8`) and the IPv6 equivalents
+/// (including the IPv6 cloud metadata address).
+const BUILTIN_DENY_CIDRS: [&str; 6] = ["169.254.0.0/16", "127.0.0.0/8", "0.0.0.0/8", "::1/128", "fe80::/10", "fd00:ec2::254/128"];
+
+/// The built-in always-denied ranges, sorted.
+pub fn builtin_deny_cidrs() -> Vec<ipnet::IpNet> {
+    merge_deny_cidrs(Vec::new())
+}
+
+/// `listed` plus the built-in ranges, sorted and deduplicated.
+pub fn merge_deny_cidrs(listed: Vec<ipnet::IpNet>) -> Vec<ipnet::IpNet> {
+    let mut all = listed;
+    all.extend(BUILTIN_DENY_CIDRS.iter().map(|c| c.parse::<ipnet::IpNet>().expect("built-in deny range is valid")));
+    all.sort();
+    all.dedup();
+    all
+}
+
+/// Parses a comma-separated CIDR list variable: unset or empty = no entries; otherwise at most 64 entries, each an IPv4 or IPv6 network address
+/// (no host bits set; surrounding spaces are ignored). An empty entry (a stray comma), a malformed one, host bits or too many is a startup
+/// error naming the variable.
+pub fn parse_cidr_list(var: &str, raw: Option<&std::ffi::OsStr>) -> anyhow::Result<Vec<ipnet::IpNet>> {
+    let Some(raw) = raw else { return Ok(Vec::new()) };
+    let Some(raw) = raw.to_str() else { anyhow::bail!("{var} must be UTF-8") };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for (i, entry) in raw.split(',').enumerate() {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            anyhow::bail!("{var} entry {} is empty", i + 1);
+        }
+        let net: ipnet::IpNet = entry.parse().map_err(|_| anyhow::anyhow!("{var} entry {} is not a CIDR (for example 10.0.0.0/8)", i + 1))?;
+        if net.addr() != net.network() {
+            anyhow::bail!("{var} entry {} has host bits set; write the network address ({})", i + 1, net.trunc());
+        }
+        out.push(net);
+    }
+    if out.len() > MAX_TASK_NETWORK_POLICY_DENY_CIDRS {
+        anyhow::bail!("{var} may list at most {MAX_TASK_NETWORK_POLICY_DENY_CIDRS} CIDRs");
+    }
+    Ok(out)
+}
+
+/// The six retention windows that share `parse_retention_days`, in the order audit, outbox, task result, agent run, turn, usage.
+fn parse_retention_windows(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<[u32; 6]> {
+    let r_audit_days = parse_retention_days("KUBECLAW_RETENTION_AUDIT_DAYS", lookup("KUBECLAW_RETENTION_AUDIT_DAYS").as_deref(), 0, 7, 3650)?;
+    let r_outbox_days = parse_retention_days("KUBECLAW_RETENTION_OUTBOX_DAYS", lookup("KUBECLAW_RETENTION_OUTBOX_DAYS").as_deref(), 30, 1, 3650)?;
+    let r_task_result_days = parse_retention_days("KUBECLAW_RETENTION_TASK_RESULT_DAYS", lookup("KUBECLAW_RETENTION_TASK_RESULT_DAYS").as_deref(), 0, 1, 3650)?;
+    let r_agent_run_days = parse_retention_days("KUBECLAW_RETENTION_AGENT_RUN_DAYS", lookup("KUBECLAW_RETENTION_AGENT_RUN_DAYS").as_deref(), 0, 1, 3650)?;
+    let r_turn_days = parse_retention_days("KUBECLAW_RETENTION_TURN_DAYS", lookup("KUBECLAW_RETENTION_TURN_DAYS").as_deref(), 30, 1, 3650)?;
+    let r_usage_days = parse_retention_days("KUBECLAW_RETENTION_USAGE_DAYS", lookup("KUBECLAW_RETENTION_USAGE_DAYS").as_deref(), 90, 1, 3650)?;
+    Ok([r_audit_days, r_outbox_days, r_task_result_days, r_agent_run_days, r_turn_days, r_usage_days])
+}
+
+/// `KUBECLAW_TASK_NETWORK_POLICIES` and `KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS` (TS32, TS33): the gate and the deny list with the built-in ranges
+/// merged in. The list is parsed with the gate off too (a malformed value is always an error); the gate on with no listed range is a startup error.
+fn parse_task_network_policy(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<(bool, Vec<ipnet::IpNet>)> {
+    const DENY: &str = "KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS";
+    let gate = parse_true_false("KUBECLAW_TASK_NETWORK_POLICIES", lookup("KUBECLAW_TASK_NETWORK_POLICIES").as_deref(), false)?;
+    let listed = parse_cidr_list(DENY, lookup(DENY).as_deref())?;
+    if gate && listed.is_empty() {
+        anyhow::bail!("KUBECLAW_TASK_NETWORK_POLICIES=true needs {DENY}");
+    }
+    Ok((gate, merge_deny_cidrs(listed)))
+}
+
 /// Parses `KUBECLAW_APPROVAL_UI_URL` (docs/specs/2026-11-25-v2-parked-approval-notices.md A6): unset = no link; otherwise an `https` URL with a
 /// host, no userinfo, no query, no fragment and no whitespace or control character (a path is allowed; one trailing `/` is dropped so the
 /// link is `<url>#approval=<id>`). Anything else is a startup error naming the variable (fail closed).
@@ -1826,6 +1904,8 @@ mod tests {
         "KUBECLAW_SANDBOX_WARM_TASK_PER_PRINCIPAL",
         "KUBECLAW_SANDBOX_WARM_TOTAL",
         "KUBECLAW_VOLUMES",
+        "KUBECLAW_TASK_NETWORK_POLICIES",
+        "KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS",
         "KUBECLAW_VOLUME_MAX_MIB",
         "KUBECLAW_VOLUME_PER_PRINCIPAL",
         "KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB",
@@ -2308,6 +2388,101 @@ mod tests {
         clear_all();
     }
 
+    /// Sets the variables `from_env` needs so a test can vary the task network policy ones alone.
+    fn set_required_env() {
+        for (k, v) in [
+            ("KUBECLAW_DATABASE_URL", "postgres://u:p@postgres:5432/k"),
+            ("KUBECLAW_NAMESPACE", "ns"),
+            ("KUBECLAW_CATALOG_PATH", "/c.json"),
+            ("KUBECLAW_KEYRING_PATH", "/k.json"),
+            ("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", "http://b/anthropic"),
+            ("KUBECLAW_RESTRICTED_DNS_IP", "10.0.0.1"),
+            ("KUBECLAW_WORKSPACE_INIT_IMAGE", "img"),
+        ] {
+            std::env::set_var(k, v);
+        }
+    }
+
+    fn net(s: &str) -> ipnet::IpNet {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn task_network_policy_defaults_and_bounds() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_required_env();
+        let c = CoordinatorConfig::from_env().unwrap();
+        assert!(!c.task_network_policies);
+        assert_eq!(c.task_network_policy_deny_cidrs, builtin_deny_cidrs(), "unset: only the built-in ranges");
+        std::env::set_var("KUBECLAW_TASK_NETWORK_POLICIES", "1");
+        let err = CoordinatorConfig::from_env().unwrap_err().to_string();
+        assert!(err.contains("KUBECLAW_TASK_NETWORK_POLICIES"), "{err}");
+        std::env::set_var("KUBECLAW_TASK_NETWORK_POLICIES", "false");
+        assert!(!CoordinatorConfig::from_env().unwrap().task_network_policies);
+        std::env::set_var("KUBECLAW_TASK_NETWORK_POLICIES", "true");
+        std::env::set_var("KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS", "10.0.0.0/8");
+        assert!(CoordinatorConfig::from_env().unwrap().task_network_policies);
+        clear_all();
+    }
+
+    #[test]
+    fn deny_cidrs_reject_host_bits_empty_entries_and_more_than_64() {
+        const VAR: &str = "KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS";
+        let parse = |s: &str| parse_cidr_list(VAR, Some(std::ffi::OsStr::new(s)));
+        assert_eq!(parse("10.0.0.0/8, fd00::/8").unwrap(), vec![net("10.0.0.0/8"), net("fd00::/8")]);
+        assert!(parse("").unwrap().is_empty());
+        for bad in ["10.0.0.1/8", "fd00::1/8", "10.0.0.0/8,,172.16.0.0/12", "10.0.0.0/8,", ",10.0.0.0/8", "10.0.0.0", "nonsense", "10.0.0.0/33"] {
+            let err = parse(bad).unwrap_err().to_string();
+            assert!(err.contains(VAR), "{bad}: {err}");
+        }
+        let many = |n: usize| (0..n).map(|i| format!("10.{i}.0.0/16")).collect::<Vec<_>>().join(",");
+        assert_eq!(parse(&many(64)).unwrap().len(), 64);
+        let err = parse(&many(65)).unwrap_err().to_string();
+        assert!(err.contains(VAR) && err.contains("64"), "{err}");
+    }
+
+    #[test]
+    fn gate_on_without_deny_cidrs_is_a_startup_error() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_required_env();
+        std::env::set_var("KUBECLAW_TASK_NETWORK_POLICIES", "true");
+        let want = "KUBECLAW_TASK_NETWORK_POLICIES=true needs KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS";
+        assert_eq!(CoordinatorConfig::from_env().unwrap_err().to_string(), want, "unset");
+        std::env::set_var("KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS", "");
+        assert_eq!(CoordinatorConfig::from_env().unwrap_err().to_string(), want, "empty");
+        clear_all();
+    }
+
+    #[test]
+    fn deny_list_is_parsed_even_with_the_gate_off_and_a_malformed_value_is_an_error() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_required_env();
+        std::env::set_var("KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS", "10.0.0.0/8");
+        let c = CoordinatorConfig::from_env().unwrap();
+        assert!(!c.task_network_policies && c.task_network_policy_deny_cidrs.contains(&net("10.0.0.0/8")));
+        std::env::set_var("KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS", "10.0.0.1/8");
+        let err = CoordinatorConfig::from_env().unwrap_err().to_string();
+        assert!(err.contains("KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS"), "{err}");
+        clear_all();
+    }
+
+    #[test]
+    fn builtin_deny_ranges_are_added_sorted_and_deduplicated() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_required_env();
+        std::env::set_var("KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS", "127.0.0.0/8,10.0.0.0/8");
+        let got = CoordinatorConfig::from_env().unwrap().task_network_policy_deny_cidrs;
+        let mut want = vec![net("169.254.0.0/16"), net("127.0.0.0/8"), net("::1/128"), net("fe80::/10"), net("0.0.0.0/8"), net("fd00:ec2::254/128"), net("10.0.0.0/8")];
+        want.sort();
+        assert_eq!(got, want);
+        assert_eq!(got.len(), 7, "127.0.0.0/8 appears once");
+        clear_all();
+    }
+
     #[test]
     fn debug_redacts_the_database_url_but_still_prints_other_fields() {
         let config = CoordinatorConfig {
@@ -2350,6 +2525,8 @@ mod tests {
             sandbox_warm_task_per_principal: 4,
             sandbox_warm_total: 50,
             volumes: false,
+            task_network_policies: false,
+            task_network_policy_deny_cidrs: builtin_deny_cidrs(),
             volume_max_mib: DEFAULT_VOLUME_MAX_MIB,
             volume_per_principal: 10,
             volume_principal_max_mib: 20_480,

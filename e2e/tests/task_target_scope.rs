@@ -13,8 +13,21 @@
 //     `/get` is answered; a GET of `/post` (a method the rule does not allow) and a GET of `/get%2Fx` (an encoded slash) are refused with
 //     `path_not_allowed`, in the egress events and in the broker's audit line, which never carries the path.
 //
+//   * `raw_connect_from_a_scoped_profile_pod_stays_in_scope` (Part 2, needs the gate and a CNI that enforces `ipBlock`): with
+//     `KUBECLAW_TASK_NETWORK_POLICIES=true` (the test applies a temporary overlay layer, then restores the profile's overlay), a scoped run
+//     whose scope holds a `cidr` target calls a profile-bound tool. The pod is labelled with the task scope, not the profile, so the
+//     coordinator's `kc-task-<root>` policy is the only rule that opens its direct connections: a direct request inside the `cidr` is answered,
+//     a direct request outside it (to an HTTP neighbour that an unscoped profile call does reach) fails at the connect, and a broker call to the in-scope host
+//     still works, from the same scoped profile pod.
+//   * `policy_removed_after_the_task_ends`: `kc-task-<root>` exists while the task runs and is gone within one sweep interval after the task is
+//     cancelled.
+//
 // The test process plays the model's user through a channel-http adapter. fake-llm scripts the model: `CALL_TOOL:<name>:<json>` makes a turn call a
 // tool, and a run's task text is its script (`CALL_TOOLS:[..]`).
+//
+// The gate cases (Part 2) take the deny list from the broker Deployment's `KUBECLAW_INTERNAL_RANGES` (the cluster's pod and service ranges),
+// so the fixture target stays outside it. They need the host fixture `range-target-ext` and skip, saying so, on a fixture-less profile or a CNI
+// other than Cilium. Compiled only here; never run against a cluster from the host that wrote them.
 //
 // Requires a cluster from `cd e2e && ./cluster-up.sh` (or cluster-refresh.sh) with the images rebuilt from this branch (migration 0125, the
 // coordinator, the broker, capability-echo's `start_scoped_run`) and the catalog patch applied (entries `echo-rules` and `scope-other`; the
@@ -42,6 +55,9 @@ const IMAGE: &str = "tool-http-get:e2e";
 const IN_SCOPE_TOOL: &str = "scope_get";
 const OTHER_TOOL: &str = "scope_get_other";
 const RULES_TOOL: &str = "rules_get";
+/// The tool bound to the operator profile `e2e-scoped` (e2e/manifests/egress-profiles.yaml): its pod runs under a coordinator-written
+/// per-task policy when the run is scoped and the gate is on.
+const PROFILE_TOOL: &str = "scoped_get";
 const PROFILE: &str = "general";
 /// The host of the echo upstream: the one target of the scope.
 const UPSTREAM_HOST: &str = "echo-upstream.kubeclaw-e2e.svc.cluster.local";
@@ -53,6 +69,15 @@ const PATH_NOTE: &str = "request not allowed by path rules";
 /// Every parent external id of this suite starts with this (the cleanup keys on it).
 const EXT_PREFIX: &str = "tts-";
 const BUDGET: Duration = Duration::from_secs(120);
+/// The plain-HTTP host fixture inside the scope's `cidr` (`cluster-up.sh`: range-target-ext, go-httpbin on 18080).
+const FIXTURE_IP: &str = "192.168.58.10";
+const FIXTURE_PORT: u16 = 18080;
+/// The HTTP neighbour outside the scope: the in-cluster echo-upstream Service at its pinned ClusterIP (e2e/manifests/echo-upstream.yaml),
+/// port 8080. It is a real HTTP listener, so a failed request to it can only come from the network. Only the profile-labelled operator
+/// policy `e2e-scoped-egress` opens it (by pod selector), never the scope's `cidr` policy.
+const NEIGHBOUR_URL: &str = "http://10.96.0.60:8080/get";
+/// One sweep interval (`task::scope_policy_sweep::EVERY`) plus slack for the leader tick and the API round trip.
+const SWEEP_WAIT: Duration = Duration::from_secs(30 + 60);
 
 /// Removes this suite's tasks, tools and conversations, pass or fail. Children first (they reference the parent), then parents, then
 /// conversations (deleting a conversation cancels its running tasks through a trigger, which a cleanup should not leave behind).
@@ -70,11 +95,22 @@ impl Cleanup {
         ]) {
             eprintln!("task_target_scope cleanup failed (delete secret): {e:#}");
         }
+        if let Err(e) = kubectl(&[
+            "-n",
+            NAMESPACE,
+            "delete",
+            "networkpolicy",
+            "-l",
+            "kubeclaw.io/task-scope",
+            "--ignore-not-found",
+        ]) {
+            eprintln!("task_target_scope cleanup failed (delete networkpolicies): {e:#}");
+        }
         for sql in [
             format!("DELETE FROM task WHERE source = 'agent' AND parent_task_id IN (SELECT id FROM task WHERE external_id LIKE '{EXT_PREFIX}%')"),
             format!("DELETE FROM task WHERE external_id LIKE '{EXT_PREFIX}%'"),
             format!("DELETE FROM conversation WHERE channel_instance_id = '{CHANNEL}'"),
-            format!("DELETE FROM tool_manifest WHERE name IN ('{IN_SCOPE_TOOL}', '{OTHER_TOOL}', '{RULES_TOOL}')"),
+            format!("DELETE FROM tool_manifest WHERE name IN ('{IN_SCOPE_TOOL}', '{OTHER_TOOL}', '{RULES_TOOL}', '{PROFILE_TOOL}')"),
         ] {
             if let Err(e) = psql_scalar(&sql) {
                 eprintln!("task_target_scope cleanup failed ({sql}): {e:#}");
@@ -98,19 +134,162 @@ impl Drop for TempFile {
 }
 
 /// The seeded cluster state of one test. Field order is drop order: the adapter stops before its port-forward, the cleanup runs last.
+/// The profile's overlay with the gate switched on, applied for one test and re-applied without it on drop (the shared manifests keep the
+/// gate off). The deny list is the broker's `KUBECLAW_INTERNAL_RANGES`, read live.
+struct GateOverlay {
+    overlay: &'static str,
+}
+
+impl GateOverlay {
+    fn apply() -> Result<GateOverlay> {
+        let overlay = ensure_overlay_matches_live_mode()?;
+        let ranges = internal_ranges()?;
+        let guard = GateOverlay { overlay };
+        let id = format!("task-scope-gate-{}", std::process::id());
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(&id);
+        std::fs::create_dir_all(&dir)?;
+        let rel = overlay
+            .strip_prefix("e2e/")
+            .context("the profile overlay lives under e2e/")?;
+        let patch = ["KUBECLAW_TASK_NETWORK_POLICIES", "KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS"]
+            .iter()
+            .zip(["true", ranges.as_str()])
+            .map(|(name, value)| {
+                format!("      - op: add\n        path: /spec/template/spec/containers/0/env/-\n        value:\n          name: {name}\n          value: \"{value}\"\n")
+            })
+            .collect::<String>();
+        std::fs::write(
+            dir.join("kustomization.yaml"),
+            format!(
+                "resources:\n  - ../../{rel}\npatches:\n  - target:\n      kind: Deployment\n      name: coordinator\n    patch: |-\n{patch}"
+            ),
+        )?;
+        let rendered = render_overlay(&format!("e2e/target/{id}"));
+        let _ = std::fs::remove_file(dir.join("kustomization.yaml"));
+        let _ = std::fs::remove_dir(&dir);
+        let rendered = rendered?;
+        ensure!(
+            rendered.contains("KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS"),
+            "the render lacks the gate patch"
+        );
+        apply_rendered(&rendered)?;
+        wait_coordinator()?;
+        Ok(guard)
+    }
+}
+
+impl Drop for GateOverlay {
+    fn drop(&mut self) {
+        let restored = render_overlay(self.overlay)
+            .and_then(|y| apply_rendered(&y))
+            .and_then(|()| wait_coordinator());
+        if let Err(e) = restored {
+            // Later tests would run against a coordinator that still has the gate on: fail loudly. A second panic during unwinding aborts,
+            // so while a test is already failing the message goes to stderr instead.
+            let msg = format!("task_target_scope: RESTORE FAILED, the coordinator still runs with the gate on: {e:#}");
+            if std::thread::panicking() {
+                eprintln!("{msg}");
+            } else {
+                panic!("{msg}");
+            }
+        }
+    }
+}
+
+fn wait_coordinator() -> Result<()> {
+    wait_for_rollout_stable(
+        "coordinator",
+        "app=coordinator",
+        Duration::from_secs(180),
+        Duration::from_secs(90),
+    )
+}
+
+/// The cluster's pod and service ranges as the harness gives the broker (`KUBECLAW_INTERNAL_RANGES` on its Deployment).
+fn internal_ranges() -> Result<String> {
+    let out = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "deployment/broker",
+        "-o",
+        "jsonpath={.spec.template.spec.containers[0].env[?(@.name==\"KUBECLAW_INTERNAL_RANGES\")].value}",
+    ])?;
+    let ranges = out.trim().to_string();
+    ensure!(
+        !ranges.is_empty(),
+        "HARNESS_BROKEN: the broker Deployment carries no KUBECLAW_INTERNAL_RANGES"
+    );
+    Ok(ranges)
+}
+
+/// Why the CIDR cases cannot run here, or `None`. They need the host fixture on the fixture subnet and a CNI that enforces `ipBlock`.
+/// The CNI detector (a `cilium` DaemonSet in kube-system) is new here: egress_cni.rs has none. A profile that declares no fixtures
+/// (`KUBECLAW_E2E_HOST_FIXTURES=0`) or runs another CNI skips, saying so; when the variable is unset and the cluster has Cilium the
+/// fixture is expected, and its absence is a hard failure, so the cases cannot stay silently skipped.
+fn cidr_skip_reason() -> Result<Option<String>> {
+    let fixtures = std::env::var("KUBECLAW_E2E_HOST_FIXTURES").ok();
+    if fixtures.as_deref() == Some("0") {
+        return Ok(Some(
+            "this profile has no host fixtures (range-target-ext)".into(),
+        ));
+    }
+    if kubectl(&[
+        "-n",
+        "kube-system",
+        "get",
+        "daemonset",
+        "cilium",
+        "-o",
+        "name",
+    ])
+    .is_err()
+    {
+        return Ok(Some(
+            "the cluster CNI is not Cilium, so ipBlock egress is not known to be enforced".into(),
+        ));
+    }
+    let up = std::process::Command::new("docker")
+        .args(["inspect", "-f", "{{.State.Running}}", "range-target-ext"])
+        .output()
+        .context("HARNESS_BROKEN: docker inspect range-target-ext (is docker on PATH?)")?;
+    ensure!(
+        String::from_utf8_lossy(&up.stdout).trim() == "true",
+        "HARNESS_BROKEN: Cilium cluster, host fixtures not disabled (KUBECLAW_E2E_HOST_FIXTURES={fixtures:?}), but range-target-ext is not running"
+    );
+    Ok(None)
+}
+
 struct World {
     adapter: ChannelHttpProcess,
     admin: AdminSession,
     _credential: TempFile,
     _coord_pf: PortForward,
     _cleanup: Cleanup,
+    _gate: Option<GateOverlay>,
     _serial: std::sync::MutexGuard<'static, ()>,
 }
 
 impl World {
     fn new() -> Result<World> {
+        World::build(false)
+    }
+
+    /// A world whose coordinator runs with the per-task network policy gate on.
+    fn new_gated() -> Result<World> {
+        World::build(true)
+    }
+
+    fn build(gated: bool) -> Result<World> {
         let serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let _ring = shared_ring();
+        let gate = if gated {
+            Some(GateOverlay::apply()?)
+        } else {
+            None
+        };
         ensure_control_plane()?;
         Cleanup::sweep();
         let cleanup = Cleanup;
@@ -119,9 +298,10 @@ impl World {
         let tools = format!("{IN_SCOPE_TOOL}:{IMAGE}:echo-credentialed");
         let other = format!("{OTHER_TOOL}:{IMAGE}:scope-other");
         let rules = format!("{RULES_TOOL}:{IMAGE}:echo-rules");
+        let profile_tool = format!("{PROFILE_TOOL}:{IMAGE}:echo-passthrough");
         let uses = format!(
             "echo:{}",
-            json!({"tasks": true, "agents": [{"profile": PROFILE, "tools": [IN_SCOPE_TOOL, OTHER_TOOL]}]})
+            json!({"tasks": true, "agents": [{"profile": PROFILE, "tools": [IN_SCOPE_TOOL, OTHER_TOOL, PROFILE_TOOL]}]})
         );
         let credential = seed_e2e_fixture_with_capability_and(
             CHANNEL,
@@ -133,6 +313,7 @@ impl World {
                 &format!("tool:{IN_SCOPE_TOOL}"),
                 &format!("tool:{OTHER_TOOL}"),
                 &format!("tool:{RULES_TOOL}"),
+                &format!("tool:{PROFILE_TOOL}"),
             ],
             &[("echo", ECHO_ENDPOINT, &[])],
             &[
@@ -150,6 +331,10 @@ impl World {
                 &rules,
                 "--grant-tool",
                 RULES_TOOL,
+                "--register-tool",
+                &profile_tool,
+                "--grant-tool",
+                PROFILE_TOOL,
             ],
         )?;
         let credential_file = write_temp_credential("tts", &credential);
@@ -184,6 +369,7 @@ impl World {
             _credential: credential_guard,
             _coord_pf: coord_pf,
             _cleanup: cleanup,
+            _gate: gate,
             _serial: serial,
         })
     }
@@ -657,5 +843,168 @@ fn catalog_path_rules_refuse_with_path_not_allowed() -> Result<()> {
             "an audit line carries a path: {lines:?}"
         );
     }
+    Ok(())
+}
+
+/// The scope of the gate cases: the echo upstream by host (the broker baseline) and the fixture's address by `cidr` (the direct path).
+fn cidr_scope() -> Value {
+    json!({"targets": [
+        {"host": UPSTREAM_HOST, "ports": [8080]},
+        {"cidr": format!("{FIXTURE_IP}/32"), "ports": [FIXTURE_PORT]},
+    ]})
+}
+
+/// A run script of one profile-tool call to `url` (a direct request: the tool pod connects itself).
+fn direct_call_script(url: &str) -> String {
+    format!(
+        "CALL_TOOLS:{}",
+        json!([{"name": PROFILE_TOOL, "input": {"url": url}}])
+    )
+}
+
+/// Starts a run of `script` on the task `ext` and waits for it to end; returns its id and its result text.
+fn run_to_result(
+    w: &World,
+    ext: &str,
+    script: &str,
+    scope: Option<&Value>,
+    n: u32,
+) -> Result<(String, String)> {
+    let (status, view) = w.start_run(ext, script, scope, &format!("{ext}:{n}"))?;
+    ensure!(status == 202, "start {n}: {status} {view}");
+    let id = view["id"].as_str().context("no run id")?.to_string();
+    let end = wait_run_terminal(&id)?;
+    ensure!(end == "completed", "run {id} ended {end}, not completed");
+    let result = run_result(&id)?;
+    Ok((id, result))
+}
+
+/// The per-task policy of the root, or `None`.
+fn task_policy(root: &str) -> Result<Option<String>> {
+    let out = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "networkpolicy",
+        &format!("kc-task-{root}"),
+        "--ignore-not-found",
+        "-o",
+        "name",
+    ])?;
+    Ok((!out.trim().is_empty()).then(|| out.trim().to_string()))
+}
+
+#[test]
+fn raw_connect_from_a_scoped_profile_pod_stays_in_scope() -> Result<()> {
+    if let Some(why) = cidr_skip_reason()? {
+        eprintln!("SKIPPED raw_connect_from_a_scoped_profile_pod_stays_in_scope: {why}");
+        return Ok(());
+    }
+    let w = World::new_gated()?;
+    let ext = unique(&format!("{EXT_PREFIX}cidr"));
+    let parent = w.start_parent(&ext)?;
+    let scope = cidr_scope();
+
+    // A direct request inside the cidr: the scoped pod's only way out is the per-task policy, and it is answered.
+    let (_, inside) = run_to_result(
+        &w,
+        &ext,
+        &direct_call_script(&format!("http://{FIXTURE_IP}:{FIXTURE_PORT}/get")),
+        Some(&scope),
+        0,
+    )?;
+    ensure!(
+        inside.contains("\"headers\""),
+        "the direct request inside the cidr was not answered: {inside}"
+    );
+    ensure!(
+        task_policy(&parent)?.is_some(),
+        "no per-task policy exists for the root while its pod ran"
+    );
+
+    // Positive control: the same tool, unscoped (an ordinary turn), is a profile-labelled pod, and the operator's e2e-scoped-egress policy
+    // opens the neighbour to it. So the refusal below comes from the per-task policy, not from the neighbour or the tool.
+    let conv = unique("tts-conv");
+    let reply = w.adapter.say(
+        NATIVE_USER,
+        &conv,
+        &format!("CALL_TOOL:{PROFILE_TOOL}:{}", json!({"url": NEIGHBOUR_URL})),
+        &unique("tts-key"),
+    )?;
+    let stored = conversation_tool_results(&conv)?.join("\n");
+    ensure!(
+        reply.contains("\"headers\"") || stored.contains("\"headers\""),
+        "the unscoped profile call did not reach the neighbour (the control is broken): {reply} / {stored}"
+    );
+
+    // A direct request outside the cidr, from the scoped pod, never connects: the pod carries the task-scope label and not the profile
+    // label, so the operator policy above does not apply. The failure must be the transport's (a dropped SYN times out, a reset is a
+    // connect error or a refusal), the way egress_profiles.rs asserts it; any other failure would also lack the body.
+    let (_, outside) = run_to_result(&w, &ext, &direct_call_script(NEIGHBOUR_URL), None, 1)?;
+    ensure!(
+        !outside.contains("\"headers\""),
+        "the scoped pod reached the neighbour outside its cidr: {outside}"
+    );
+    ensure!(
+        outside.contains("request failed"),
+        "the call did not fail in the tool's request: {outside}"
+    );
+    ensure!(
+        outside.contains("timed out")
+            || outside.contains("client error (Connect)")
+            || outside.contains("refused"),
+        "expected a connect timeout or refusal, got: {outside}"
+    );
+    ensure!(
+        !outside.contains("dns error"),
+        "the neighbour is an IP; a resolver error is the wrong failure: {outside}"
+    );
+
+    // The scoped, task-scope-labelled profile pod still reaches the broker (a path call, in scope): the per-task policy narrows the pod's
+    // direct connections only, never the base rule that lets a workload talk to the broker.
+    let (_, via_broker) = run_to_result(&w, &ext, &one_call_script(PROFILE_TOOL, "/get"), None, 3)?;
+    ensure!(
+        via_broker.contains("\"headers\"") && !via_broker.contains("refused"),
+        "the scoped profile pod did not reach the broker: {via_broker}"
+    );
+
+    // The broker baseline still works in the same scoped task.
+    let (baseline, _) = run_to_result(&w, &ext, &one_call_script(IN_SCOPE_TOOL, "/get"), None, 2)?;
+    check_in_scope_run(&w, &baseline)?;
+    Ok(())
+}
+
+#[test]
+fn policy_removed_after_the_task_ends() -> Result<()> {
+    let w = World::new_gated()?;
+    let ext = unique(&format!("{EXT_PREFIX}sweep"));
+    let parent = w.start_parent(&ext)?;
+    ensure!(
+        task_policy(&parent)?.is_none(),
+        "a policy exists before any scoped call"
+    );
+
+    // The first scoped profile call makes the coordinator write the policy; whether the request itself is answered does not matter here.
+    run_to_result(
+        &w,
+        &ext,
+        &direct_call_script(&format!("http://{FIXTURE_IP}:{FIXTURE_PORT}/get")),
+        Some(&cidr_scope()),
+        0,
+    )?;
+    ensure!(
+        task_policy(&parent)?.is_some(),
+        "the per-task policy is missing while the root task runs"
+    );
+
+    // Cancel the root: the next sweep (every 30 s) deletes the policy.
+    w.admin.json(&["task", "cancel", &parent])?;
+    wait_until(
+        &format!("the policy kc-task-{parent} to be removed"),
+        SWEEP_WAIT,
+        Duration::from_secs(2),
+        || Ok(task_policy(&parent)?.is_none().then_some(())),
+        || format!("{:?}", task_policy(&parent)),
+    )?;
     Ok(())
 }

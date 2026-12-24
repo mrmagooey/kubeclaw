@@ -143,12 +143,10 @@ impl K8sJobRunner {
             Ok(envs) => envs,
             Err(e) => return Ok(tool_job_failed(&job_name_for_log, tool, inv, e)),
         };
-        let egress = match self.egress_for(tool, &inv.scope) {
-            Ok(p) => p,
-            Err(e) if tool.sandbox.is_some() => {
-                return Ok(sandbox_refused(&job_name_for_log, tool, inv, e, crate::jobs::SANDBOX_REFUSED))
-            }
-            Err(e) => return Ok(tool_job_failed(&job_name_for_log, tool, inv, e)),
+        // Ensures the task's network policies before any Secret or Job exists; a refusal here starts nothing.
+        let egress = match self.egress_for_scope(tool, &inv.scope).await {
+            Ok(c) => c,
+            Err(r) => return Ok(egress_refusal_result(&job_name_for_log, tool, inv, r)),
         };
 
         // Mint naming exactly the manifest's declared credentials (Step 2's
@@ -201,7 +199,7 @@ impl K8sJobRunner {
             egress,
         )?;
         // P11: logged at spawn decision, before the Job is created.
-        if let Some(p) = egress {
+        if let Some(p) = egress.profile() {
             tracing::info!("{}", crate::egress::spawn_line(&p.name, &tool.name, &tool.image, &job_name_for_log));
         }
         let job_name = job_spec

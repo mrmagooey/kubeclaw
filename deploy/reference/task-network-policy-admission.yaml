@@ -1,0 +1,101 @@
+# Reference ValidatingAdmissionPolicy for deploy/components/task-network-policies (docs/specs/2026-12-24-v2-task-target-scope.md
+# section 6.9). A TEMPLATE: not referenced by any kustomization, and cluster-scoped, so a cluster admin applies it.
+#
+# The problem it narrows: Kubernetes RBAC cannot restrict `create` by object name. With the component the coordinator ServiceAccount may
+# create any NetworkPolicy in its namespace, for example one that allows all egress to every workload pod.
+#
+# What it enforces, for requests made by the coordinator ServiceAccount only (every other user is untouched):
+#   * DELETE: the object's name starts with `kc-task-`. Nothing else is checked on a delete.
+#   * CREATE and UPDATE:
+#       - the name is `kc-task-<root>` (label kubeclaw.io/task-scope-policy=egress) or `kc-task-<root>-dns` (label ...=dns), where
+#         <root> is the value of the label kubeclaw.io/task-scope, and the label app.kubernetes.io/managed-by=kubeclaw is present;
+#       - the policy selects only that task's pods: spec.podSelector.matchLabels holds kubeclaw.io/task-scope equal to the label (and,
+#         for the dns policy, kubeclaw.io/task-scope-dns=cluster) and no other key; matchExpressions is absent, so the selector cannot be
+#         empty or widened;
+#       - spec.policyTypes is exactly [Egress];
+#       - egress policy: every rule has a non-empty `to` made only of `ipBlock` peers (no pod or namespace selector, which an
+#         empty peer would turn into "every pod");
+#       - dns policy: every rule has a non-empty `to` made only of a namespaceSelector plus podSelector peer for the cluster DNS
+#         (kube-system, k8s-app=kube-dns), no ipBlock.
+#
+# What it does not enforce (residual risk):
+#   * The CIDRs and ports inside an ipBlock are not checked: the coordinator's own deny list is the only control on where a scoped
+#     task may reach, and a compromised coordinator can still create a `kc-task-<root>` policy for a root it names, opening any
+#     destination to the pods that carry that root's label.
+#   * The ports of the dns policy are not checked either: a dns policy may allow any port to the cluster DNS pods.
+#   * It can delete any `kc-task-*` policy, including those of running tasks (the egress of those pods then closes: fail safe).
+#   * The binding below starts in Audit, so nothing is refused until you switch it to Deny. The CEL expressions have not been evaluated
+#     against a real API server: stay in Audit and check the audit log before you switch to Deny.
+#
+# Edit before applying: the namespace (`kubeclaw`) and the ServiceAccount username (`system:serviceaccount:<namespace>:coordinator`),
+# and the binding's `validationActions` (start with `Audit`, then `Deny`). Needs Kubernetes 1.30 or newer (ValidatingAdmissionPolicy is GA).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kubeclaw-task-network-policies
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["networking.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["networkpolicies"]
+  matchConditions:
+    - name: coordinator-only
+      expression: "request.userInfo.username == 'system:serviceaccount:kubeclaw:coordinator'"
+  variables:
+    - name: meta
+      expression: "(request.operation == 'DELETE' ? oldObject : object).metadata"
+    - name: scope
+      expression: "has(object.metadata.labels) && 'kubeclaw.io/task-scope' in object.metadata.labels ? object.metadata.labels['kubeclaw.io/task-scope'] : ''"
+    - name: kind
+      expression: "has(object.metadata.labels) && 'kubeclaw.io/task-scope-policy' in object.metadata.labels ? object.metadata.labels['kubeclaw.io/task-scope-policy'] : ''"
+  validations:
+    - expression: "variables.meta.name.startsWith('kc-task-')"
+      message: "the coordinator may only write NetworkPolicies named kc-task-*"
+    - expression: >-
+        request.operation == 'DELETE' ||
+        (variables.scope != '' &&
+         has(object.metadata.labels) &&
+         object.metadata.labels['app.kubernetes.io/managed-by'] == 'kubeclaw' &&
+         ((variables.kind == 'egress' && object.metadata.name == 'kc-task-' + variables.scope) ||
+          (variables.kind == 'dns' && object.metadata.name == 'kc-task-' + variables.scope + '-dns')))
+      message: "a task NetworkPolicy is named kc-task-<root>[-dns] and carries the managed-by, task-scope and task-scope-policy labels"
+    - expression: >-
+        request.operation == 'DELETE' ||
+        (!has(object.spec.podSelector.matchExpressions) &&
+         has(object.spec.podSelector.matchLabels) &&
+         object.spec.podSelector.matchLabels['kubeclaw.io/task-scope'] == variables.scope &&
+         (variables.kind == 'egress'
+            ? object.spec.podSelector.matchLabels.size() == 1
+            : (object.spec.podSelector.matchLabels.size() == 2 &&
+               object.spec.podSelector.matchLabels['kubeclaw.io/task-scope-dns'] == 'cluster')))
+      message: "a task NetworkPolicy selects only the pods of its own task (matchLabels task-scope, plus task-scope-dns for the dns policy)"
+    - expression: >-
+        request.operation == 'DELETE' ||
+        (has(object.spec.policyTypes) && object.spec.policyTypes == ['Egress'])
+      message: "a task NetworkPolicy is egress only"
+    - expression: >-
+        request.operation == 'DELETE' ||
+        (variables.kind == 'egress' && has(object.spec.egress) &&
+         object.spec.egress.all(r, has(r.to) && r.to.size() > 0 &&
+           r.to.all(p, has(p.ipBlock) && !has(p.podSelector) && !has(p.namespaceSelector)))) ||
+        (variables.kind == 'dns' && has(object.spec.egress) &&
+         object.spec.egress.all(r, has(r.to) && r.to.size() > 0 &&
+           r.to.all(p, !has(p.ipBlock) && has(p.podSelector) && has(p.namespaceSelector) &&
+             p.namespaceSelector.matchLabels == {'kubernetes.io/metadata.name': 'kube-system'} &&
+             p.podSelector.matchLabels == {'k8s-app': 'kube-dns'})))
+      message: "task egress peers are ipBlock only, or the cluster DNS pods for the dns policy"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kubeclaw-task-network-policies
+spec:
+  policyName: kubeclaw-task-network-policies
+  validationActions: ["Audit"]            # switch to ["Deny"] once the audit log shows only kc-task-* writes
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: kubeclaw

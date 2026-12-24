@@ -534,6 +534,22 @@ pub async fn stop_task_ended(pool: &PgPool) -> anyhow::Result<Vec<Stopped>> {
     .await?)
 }
 
+/// Live task rows whose task carries the target scope rooted at `root` -> `stopping` (`scope_policy`). The policy sweep calls it
+/// after it deleted the root's network policy while a task of the root still runs (a target the operator's deny ranges no longer
+/// allow): the next call of the task then starts a pod again and is refused at the start check, instead of reusing a pod that never
+/// re-runs it. Database-only; the reap that follows deletes the pods. A conversation row is never touched.
+pub async fn stop_scope_root(pool: &PgPool, root: Uuid) -> anyhow::Result<Vec<Stopped>> {
+    Ok(sqlx::query_as(
+        "UPDATE warm_sandbox w SET state = 'stopping', stop_reason = 'scope_policy', owner_instance = NULL, lease_until = NULL \
+         WHERE w.task_id IS NOT NULL AND w.state <> 'stopping' \
+           AND EXISTS (SELECT 1 FROM task t WHERE t.id = w.task_id AND t.target_scope_root = $1) \
+         RETURNING w.id, w.sandbox, w.stop_reason AS reason",
+    )
+    .bind(root)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Deletes the `warm_sandbox_scope` rows of task keys whose task is not running (or gone), so they do not wait for the 30-day
 /// sweep. A scope row a live warm row still refers to is kept. Returns how many.
 pub async fn drop_task_scopes(pool: &PgPool) -> anyhow::Result<u64> {

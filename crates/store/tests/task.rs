@@ -3028,3 +3028,96 @@ async fn a_missing_task_has_no_scope_task() {
     let w = world().await;
     assert_eq!(task::scope_task_of(&w.pool, TaskId(uuid::Uuid::new_v4())).await.unwrap(), None);
 }
+
+/// Gives the running task `id` a target scope rooted at itself (the way the store sets it on the first scoped run).
+async fn scope_root_of_self(w: &World, id: TaskId) {
+    sqlx::query("UPDATE task SET target_scope = $2, target_scope_root = id WHERE id = $1")
+        .bind(id.0)
+        .bind(json!({"targets": [{"cidr": "10.20.30.0/24", "ports": [22]}]}))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+async fn copy_of_root(w: &World, root: TaskId) -> TaskId {
+    let id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
+         conversation_ref, conversation_id, origin_turn_id, description, deadline_at, parent_task_id, target_scope, target_scope_root) \
+         SELECT $1, 'agent', 'general', $2, $2, $3, 'chan-1', 'c1', $4, 'turn-1', 'run', now() + interval '1 hour', NULL, target_scope, target_scope_root \
+         FROM task WHERE id = $5",
+    )
+    .bind(id)
+    .bind(format!("agent:{id}"))
+    .bind(w.principal.0)
+    .bind(w.conv.0)
+    .bind(root.0)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    TaskId(id)
+}
+
+async fn end_with(w: &World, id: TaskId, status: &str) {
+    let sql = match status {
+        "completed" => "UPDATE task SET status = 'completed', ended_at = now(), result_preview = 'ok', result_is_error = false, delivery_status = 'pending' WHERE id = $1",
+        "cancelled" => "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'test' WHERE id = $1",
+        other => panic!("unsupported status {other}"),
+    };
+    sqlx::query(sql).bind(id.0).execute(&w.pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn roots_with_running_tasks_names_a_root_while_its_own_row_runs() {
+    let w = world().await;
+    let root = insert_agent_task(&w, None).await;
+    scope_root_of_self(&w, root).await;
+    let got = task::roots_with_running_tasks(&w.pool, &[root.0]).await.unwrap();
+    assert_eq!(got, [root.0].into_iter().collect());
+    end_with(&w, root, "completed").await;
+    assert!(task::roots_with_running_tasks(&w.pool, &[root.0]).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn roots_with_running_tasks_counts_a_running_copy_after_the_root_row_ended() {
+    let w = world().await;
+    let root = insert_agent_task(&w, None).await;
+    scope_root_of_self(&w, root).await;
+    let copy = copy_of_root(&w, root).await;
+    end_with(&w, root, "completed").await;
+    let got = task::roots_with_running_tasks(&w.pool, &[root.0]).await.unwrap();
+    assert_eq!(got, [root.0].into_iter().collect(), "a running copy keeps the root");
+    end_with(&w, copy, "cancelled").await;
+    assert!(task::roots_with_running_tasks(&w.pool, &[root.0]).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn roots_with_running_tasks_answers_only_for_the_roots_asked_and_ignores_unscoped_and_missing() {
+    let w = world().await;
+    let (a, b, c) = (insert_agent_task(&w, None).await, insert_agent_task(&w, None).await, insert_agent_task(&w, None).await);
+    scope_root_of_self(&w, a).await;
+    scope_root_of_self(&w, b).await;
+    // `c` runs with no scope at all; `a` is not asked for.
+    let missing = uuid::Uuid::new_v4();
+    let got = task::roots_with_running_tasks(&w.pool, &[b.0, c.0, missing]).await.unwrap();
+    assert_eq!(got, [b.0].into_iter().collect());
+    assert!(task::roots_with_running_tasks(&w.pool, &[]).await.unwrap().is_empty());
+    // Cancelled and timed-out rows do not count either.
+    end_with(&w, b, "cancelled").await;
+    assert!(task::roots_with_running_tasks(&w.pool, &[a.0, b.0]).await.unwrap() == [a.0].into_iter().collect());
+}
+
+#[tokio::test]
+async fn running_scope_of_root_reads_a_running_copy_when_the_root_row_is_gone() {
+    let w = world().await;
+    let root = insert_agent_task(&w, None).await;
+    scope_root_of_self(&w, root).await;
+    let want = json!({"targets": [{"cidr": "10.20.30.0/24", "ports": [22]}]});
+    assert_eq!(task::running_scope_of_root(&w.pool, root.0).await.unwrap(), Some(want.clone()));
+    let copy = copy_of_root(&w, root).await;
+    sqlx::query("DELETE FROM task WHERE id = $1").bind(root.0).execute(&w.pool).await.unwrap();
+    assert_eq!(task::running_scope_of_root(&w.pool, root.0).await.unwrap(), Some(want));
+    end_with(&w, copy, "cancelled").await;
+    assert_eq!(task::running_scope_of_root(&w.pool, root.0).await.unwrap(), None);
+    assert_eq!(task::running_scope_of_root(&w.pool, uuid::Uuid::new_v4()).await.unwrap(), None);
+}

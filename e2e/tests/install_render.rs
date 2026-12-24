@@ -1510,8 +1510,8 @@ fn docs_project_state_records_conversation_deletion_and_accepted_risks_264_to_27
         );
     }
     assert!(
-        !doc.lines().any(|l| l.starts_with("559. **")),
-        "unexpected risk 559: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs, 362-368 in docs_warm_sandboxes.rs, 369-374 in docs_managed_volumes.rs, 375-380 in docs_channel_output.rs, 381-385 in docs_thinking.rs, 386-389 in docs_subagent_thinking.rs, 390-394 in docs_activity.rs, 395-397 in docs_activity_roster.rs, 398-404 in docs_tool_output_rules.rs, 405-410 in docs_usage_budgets.rs, 411-420 in docs_turn_resume.rs, 421-428 in docs_data_governance.rs, 429-433 in docs_ecosystem.rs, 434-440 in docs_agent_run_api.rs, 441-444 in docs_runtime_safety.rs, 445-448 in docs_governance.rs, 449 in docs_governance.rs, 450, 451-452 in docs_ecosystem.rs, 453-461 in docs_multi_llm.rs, 462-468 in docs_multi_install.rs, 469-475 in docs_voice.rs, 476-480 in docs_scenario_review.rs, 481-549 in docs_governance.rs, 550-558 in docs_task_target_scope.rs)"
+        !doc.lines().any(|l| l.starts_with("563. **")),
+        "unexpected risk 563: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs, 362-368 in docs_warm_sandboxes.rs, 369-374 in docs_managed_volumes.rs, 375-380 in docs_channel_output.rs, 381-385 in docs_thinking.rs, 386-389 in docs_subagent_thinking.rs, 390-394 in docs_activity.rs, 395-397 in docs_activity_roster.rs, 398-404 in docs_tool_output_rules.rs, 405-410 in docs_usage_budgets.rs, 411-420 in docs_turn_resume.rs, 421-428 in docs_data_governance.rs, 429-433 in docs_ecosystem.rs, 434-440 in docs_agent_run_api.rs, 441-444 in docs_runtime_safety.rs, 445-448 in docs_governance.rs, 449 in docs_governance.rs, 450, 451-452 in docs_ecosystem.rs, 453-461 in docs_multi_llm.rs, 462-468 in docs_multi_install.rs, 469-475 in docs_voice.rs, 476-480 in docs_scenario_review.rs, 481-549 in docs_governance.rs, 550-562 in docs_task_target_scope.rs)"
     );
 }
 
@@ -2065,6 +2065,192 @@ fn warm_sandboxes_component_adds_exactly_one_namespaced_role_and_binding_with_an
             );
         }
     }
+}
+
+// ---- per-task network policies: the opt-in RBAC component (deploy/components/task-network-policies) ----
+
+#[test]
+fn task_network_policies_component_adds_exactly_one_namespaced_role_and_binding_with_and_without_single_namespace(
+) {
+    for (name, components) in [
+        ("tnp", vec!["task-network-policies"]),
+        (
+            "tnp-single-ns",
+            vec!["task-network-policies", "single-namespace"],
+        ),
+    ] {
+        let base = render_warm_overlay(&format!("{name}-base"), &components[1..]);
+        let rendered = render_warm_overlay(name, &components);
+        let docs = render_docs(&rendered);
+        let role = doc_of(&docs, "Role", "kubeclaw-coordinator-task-network-policies")
+            .expect("the task-network-policies Role");
+        assert!(role.contains("namespace: warm-ns"), "{role}");
+        for needle in [
+            "- networkpolicies\n",
+            "- networking.k8s.io\n",
+            "- get\n",
+            "- list\n",
+            "- create\n",
+            "- delete",
+        ] {
+            assert!(role.contains(needle), "role lacks {needle:?}: {role}");
+        }
+        for forbidden in [
+            "secrets",
+            "pods",
+            "- '*'",
+            "- patch",
+            "- update",
+            "- watch",
+            "- deletecollection",
+        ] {
+            assert!(
+                !role.contains(forbidden),
+                "role must not carry {forbidden:?}: {role}"
+            );
+        }
+        // Exactly one rule, exactly the four verbs.
+        let value: Value = serde_yaml::from_str(role).expect("role yaml");
+        let rules = value["rules"].as_sequence().expect("rules");
+        assert_eq!(rules.len(), 1, "{role}");
+        assert_eq!(
+            rules[0]["resources"],
+            serde_yaml::from_str::<Value>("[networkpolicies]").unwrap(),
+            "{role}"
+        );
+        assert_eq!(
+            rules[0]["apiGroups"],
+            serde_yaml::from_str::<Value>("[networking.k8s.io]").unwrap(),
+            "{role}"
+        );
+        let verbs: Vec<&str> = rules[0]["verbs"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(verbs, ["get", "list", "create", "delete"], "{role}");
+        let binding = doc_of(
+            &docs,
+            "RoleBinding",
+            "kubeclaw-coordinator-task-network-policies",
+        )
+        .expect("the task-network-policies RoleBinding");
+        assert!(
+            binding.contains("name: coordinator\n") && binding.contains("namespace: warm-ns"),
+            "{binding}"
+        );
+        assert_eq!(
+            rendered
+                .matches("kubeclaw-coordinator-task-network-policies")
+                .count(),
+            3,
+            "Role + RoleBinding names and roleRef"
+        );
+        assert!(
+            !base.contains("task-network-policies"),
+            "a render without the component carries no task policy RBAC"
+        );
+        assert_eq!(render_docs(&rendered).len(), render_docs(&base).len() + 2);
+        if components.contains(&"single-namespace") {
+            assert!(
+                !rendered.contains("\nkind: ClusterRole\n"),
+                "the component must not bring cluster-scoped RBAC"
+            );
+        }
+    }
+}
+
+#[test]
+fn deployer_role_may_read_the_task_policy_role_by_name() {
+    let docs = yaml_docs(&kustomize("deploy/reference/deployer"));
+    let role = find(&docs, "Role", "kubeclaw-deployer");
+    let rules = role["rules"].as_sequence().unwrap();
+    let read = rules
+        .iter()
+        .find(|r| r["resources"][0] == "roles")
+        .expect("the roles/rolebindings read rule");
+    let names: Vec<&str> = read["resourceNames"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"kubeclaw-coordinator-task-network-policies"),
+        "{names:?}"
+    );
+    let verbs: Vec<&str> = read["verbs"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(verbs, ["get"]);
+    // The deployer only ever reads the Role: its networkpolicies rule is the one the overlay itself needs
+    // (no delete) and no rule names the task policy objects.
+    for rule in rules
+        .iter()
+        .filter(|r| r["resources"][0] == "networkpolicies")
+    {
+        let verbs: Vec<&str> = rule["verbs"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(verbs, ["get", "list", "create", "patch"]);
+        assert!(rule.get("resourceNames").is_none());
+    }
+}
+
+#[test]
+fn the_task_policy_admission_reference_is_audit_by_default_and_in_no_kustomization() {
+    let text = std::fs::read_to_string(
+        repo_root().join("deploy/reference/task-network-policy-admission.yaml"),
+    )
+    .expect("read the reference");
+    let docs = yaml_docs(&text);
+    let kinds: Vec<&str> = docs.iter().map(|d| d["kind"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "ValidatingAdmissionPolicy",
+            "ValidatingAdmissionPolicyBinding"
+        ]
+    );
+    assert_eq!(
+        docs[1]["spec"]["validationActions"],
+        serde_yaml::from_str::<Value>("[Audit]").unwrap(),
+        "the shipped reference starts in Audit"
+    );
+    // It is a template: no kustomization under deploy/ or e2e/ may list it.
+    fn walk(dir: &std::path::Path, hits: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).expect("read dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|n| n == "target") {
+                    continue;
+                }
+                walk(&path, hits);
+            } else if path.file_name().is_some_and(|n| n == "kustomization.yaml")
+                && std::fs::read_to_string(&path)
+                    .unwrap_or_default()
+                    .lines()
+                    .any(|l| {
+                        !l.trim_start().starts_with('#')
+                            && l.contains("task-network-policy-admission")
+                    })
+            {
+                hits.push(path.display().to_string());
+            }
+        }
+    }
+    let mut hits = Vec::new();
+    for root in ["deploy", "e2e"] {
+        walk(&repo_root().join(root), &mut hits);
+    }
+    assert!(hits.is_empty(), "referenced by a kustomization: {hits:?}");
 }
 
 // ---- v2 managed volumes: the opt-in RBAC component (deploy/components/managed-volumes) ----

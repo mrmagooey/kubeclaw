@@ -1387,8 +1387,14 @@ fn the_task_target_scope_token_is_selected_by_its_paths() {
         "crates/coordinator/src/turn/mod.rs",
         "crates/coordinator/src/gateway/agent_runs_bg.rs",
         "crates/coordinator/src/jobs/k8s/mod.rs",
+        "crates/coordinator/src/jobs/fake.rs",
         "crates/coordinator/src/task/agent.rs",
         "crates/store/src/task.rs",
+        "crates/store/src/warm_sandbox.rs",
+        "crates/coordinator/src/task/scope_policy_sweep.rs",
+        "deploy/components/task-network-policies/rbac.yaml",
+        "e2e/manifests/egress-profiles.yaml",
+        "e2e/manifests/kustomization.yaml",
         "crates/proto/schemas/target_scope.json",
         "reference/capability-echo/src/main.rs",
         "e2e/manifests/capability-echo.yaml",
@@ -1403,6 +1409,9 @@ fn the_task_target_scope_token_is_selected_by_its_paths() {
         let s = parse(&gate(&["--tier", "affected", "HEAD"], Some(p)));
         assert!(s.cluster.iter().any(|c| c == "cred_positions"), "{p} lost the broker fallback set: {:?}", s.cluster);
     }
+    // the component's manifests also select the install render check
+    let s = parse(&gate(&["--tier", "affected", "HEAD"], Some("deploy/components/task-network-policies/rbac.yaml")));
+    assert!(s.no_cluster.iter().any(|c| c == "install_render"), "{:?}", s.no_cluster);
     // the migration is a full stop
     let s = parse(&gate(&["--tier", "affected", "HEAD"], Some("crates/store/migrations/0125_task_target_scope.sql")));
     assert!(s.cluster.iter().any(|c| c == "task_target_scope"));

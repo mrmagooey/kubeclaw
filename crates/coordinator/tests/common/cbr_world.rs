@@ -121,6 +121,8 @@ pub struct Opts {
     pub max_jobs: Option<i64>,
     /// Installs these tool output rules (`TurnControl::with_output_rules`).
     pub output_rules: Option<Arc<kubeclaw_coordinator::output_rules::OutputRules>>,
+    /// Switches the per-task network policy gate on or off with these ranges (`TurnControl::with_task_network_policies`).
+    pub task_network_policies: Option<kubeclaw_coordinator::turn::control::TaskNetworkPolicies>,
 }
 
 /// Holds model requests from number `hold_from` on; counts every request.
@@ -234,6 +236,7 @@ pub async fn world_opts(opts: Opts) -> W {
         || opts.sandbox_warm.is_some()
         || opts.tool_timeout_max.is_some()
         || opts.output_rules.is_some()
+        || opts.task_network_policies.is_some()
     {
         let mut control =
             TurnControl::new(Duration::from_secs(60)).with_sandbox_exec(opts.sandbox_exec);
@@ -245,6 +248,9 @@ pub async fn world_opts(opts: Opts) -> W {
         }
         if let Some(max) = opts.tool_timeout_max {
             control = control.with_capability_tool_timeout_max(max);
+        }
+        if let Some(policies) = opts.task_network_policies {
+            control = control.with_task_network_policies(policies);
         }
         if let Some(rules) = opts.output_rules {
             control = control.with_output_rules(rules);

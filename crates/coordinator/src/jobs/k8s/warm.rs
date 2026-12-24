@@ -85,6 +85,8 @@ mod warm_tests {
             lifetime: Duration::from_secs(3600),
             work: WorkSource::EmptyDir,
             mounts: Vec::new(),
+            // unscoped: warm pod spec fixture
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -128,7 +130,7 @@ mod warm_tests {
             crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
             crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
             None,
-            None,
+            EgressChoice::None,
         )
         .unwrap();
         serde_json::to_value(j).unwrap()
@@ -142,7 +144,7 @@ mod warm_tests {
             "img:init",
             crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
             crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
-            None,
+            EgressChoice::None,
         )
         .unwrap();
         serde_json::to_value(p).unwrap()
@@ -206,7 +208,7 @@ mod warm_tests {
 
     #[test]
     fn work_source_pvc_requires_a_work_mount_and_the_reverse() {
-        let build = |s: &WarmPodSpec| build_warm_pod("ns", s, "d", "i", 256, 64, None);
+        let build = |s: &WarmPodSpec| build_warm_pod("ns", s, "d", "i", 256, 64, EgressChoice::None);
         let mut s = spec(SandboxNetwork::None);
         s.work = WorkSource::Pvc;
         assert!(build(&s).is_err(), "Pvc without a /work mount");
@@ -303,7 +305,7 @@ mod warm_tests {
     fn a_non_sandbox_row_is_refused_and_the_per_call_job_keeps_its_shape() {
         let mut s = spec(SandboxNetwork::None);
         s.tool.sandbox = None;
-        assert!(build_warm_pod("ns", &s, "d", "i", 256, 64, None).is_err());
+        assert!(build_warm_pod("ns", &s, "d", "i", 256, 64, EgressChoice::None).is_err());
         for network in [SandboxNetwork::None, SandboxNetwork::Broker, SandboxNetwork::Profile] {
             let t = sandbox_row(network, None);
             let job = per_call_job(&t);
@@ -553,7 +555,7 @@ mod warm_tests {
     fn a_warm_pod_needs_a_lifetime_of_at_least_a_second() {
         let mut s = spec(SandboxNetwork::None);
         s.lifetime = Duration::from_millis(900);
-        assert!(build_warm_pod("ns", &s, "d", "i", 256, 64, None).is_err());
+        assert!(build_warm_pod("ns", &s, "d", "i", 256, 64, EgressChoice::None).is_err());
         s.lifetime = Duration::from_secs(1);
         assert_eq!(warm_pod(&s)["spec"]["activeDeadlineSeconds"], 1);
     }

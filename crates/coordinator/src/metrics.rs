@@ -29,6 +29,7 @@ pub fn render_all() -> String {
     crate::self_erase::render(&mut out);
     crate::capability::metrics::render(&mut out);
     crate::target_scope_metrics::render(&mut out);
+    crate::jobs::k8s::render_policy_metrics(&mut out);
     crate::usage::render(&mut out);
     crate::turn::metrics::render(&mut out);
     crate::gateway::metrics::render(&mut out);
@@ -136,6 +137,8 @@ mod tests {
             ("kubeclaw_gateway_not_owner_total", "counter"),
             ("kubeclaw_admin_forwarded_total", "counter"),
             ("kubeclaw_peer_reachable", "gauge"),
+            ("kubeclaw_task_network_policy_ops_total", "counter"),
+            ("kubeclaw_task_network_policies_active", "gauge"),
         ] {
             assert!(text.contains(&format!("# HELP {name} ")), "{name}: {text}");
             assert!(text.contains(&format!("# TYPE {name} {kind}\n")), "{name}: {text}");

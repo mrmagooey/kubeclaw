@@ -576,6 +576,11 @@ impl GatewayState {
         let _ = self.turn_control.set(turn_control);
     }
 
+    /// The turn control of this process, once wired (`None` before, and in tests that never set it).
+    pub(crate) fn turn_control(&self) -> Option<&Arc<crate::turn::control::TurnControl>> {
+        self.turn_control.get()
+    }
+
     /// The approval registry of this process, as the peer live-approval route reads it.
     pub(crate) fn approvals(&self) -> Option<&crate::turn::approval::ApprovalRegistry> {
         self.turn_control.get().map(|t| t.approvals())

@@ -228,6 +228,18 @@ async fn read_run_body(
     }
 }
 
+/// With the per-task network policy gate on, the text refusing a body scope that has a `cidr` target equal to or inside a deny range
+/// (TS33); `None` with the gate off, without a scope, or when no turn control is wired. The comparison is the runner's own
+/// (`scope_policy::check_targets`), so a start never accepts what the call would refuse. The text names the target, not a position: the
+/// check walks the canonical (sorted) order, which is not the order of the request.
+fn scope_in_deny_range(state: &GatewayState, body: &RunBody) -> Option<String> {
+    let control = state.turn_control().filter(|c| c.task_network_policies())?;
+    let scope = body.target_scope.as_ref()?;
+    crate::jobs::k8s::scope_policy::check_targets(scope, control.task_network_policy_deny())
+        .err()
+        .map(|inside| format!("cidr target {} lies inside a range the operator keeps out of task scopes", inside.target))
+}
+
 /// A `target_scope` that does not validate: its deny row, then the 400 `target_scope_invalid: <why>` (the validator's text, used verbatim).
 async fn invalid_scope(
     state: &GatewayState,
@@ -291,6 +303,9 @@ async fn run(state: &Arc<GatewayState>, headers: HeaderMap, body: Body) -> Resul
         Ok(b) => b,
         Err(resp) => return Ok(*resp),
     };
+    if let Some(why) = scope_in_deny_range(state, &body) {
+        return Ok(invalid_scope(state, principal, &via, agent_run, &why).await);
+    }
     // 4. Mode, then nesting: a token minted inside a run carries `agent_run`.
     if let Err(resp) = check_kind(state, &claims, principal, body.background).await {
         return Ok(*resp);

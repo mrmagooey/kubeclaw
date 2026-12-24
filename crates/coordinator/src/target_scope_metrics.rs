@@ -119,6 +119,26 @@ pub fn render(out: &mut String) {
     REFUSED.render(out);
 }
 
+/// The refusal counters are process-wide: every test that asserts on them, or that makes a scoped refusal the counters would see,
+/// holds this for its whole body.
+#[cfg(test)]
+pub(crate) static COUNTERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The current count of a refusal reason, read back from the rendered family.
+#[cfg(test)]
+pub(crate) fn refused_count(reason: ScopedRefusal) -> u64 {
+    let mut out = String::new();
+    render(&mut out);
+    let prefix = format!(
+        "kubeclaw_scoped_calls_refused_total{{reason=\"{}\"}} ",
+        reason.label()
+    );
+    out.lines()
+        .find_map(|l| l.strip_prefix(&prefix))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -15,12 +15,56 @@ pub(crate) const SCOPE_LOOKUP_REFUSAL: &str =
 pub(crate) const SCOPE_MINT_REFUSAL: &str =
     "The task's credentials are too large to issue, so the call was not started.";
 
+/// The model-visible text of a call refused because its task's network policies could not be ensured (TS36).
+pub(crate) const SCOPE_POLICY_FAILED_REFUSAL: &str =
+    "The task's network rules could not be applied, so the tool was not started.";
+/// The model-visible text of a call refused because a target of its scope is inside the operator's deny ranges (TS33).
+pub(crate) const SCOPE_TARGET_DENIED_REFUSAL: &str =
+    "The task's target scope no longer fits the operator's network rules; the tool was not started.";
+
 /// The model-visible text of a call refused because it needs network access outside the broker (an operator egress profile pod).
 pub(crate) const SCOPE_PROFILE_REFUSAL: &str =
     "This tool needs network access outside the broker, which a task with a target scope may not have on this install; it was not started.";
 /// The model-visible text of a call refused because its sandbox pod is shared with other work.
 pub(crate) const SCOPE_SHARED_SANDBOX_REFUSAL: &str =
     "This sandbox is shared with other work and cannot be used in a task with a target scope; it was not started.";
+
+/// What refuses a scoped call to an operator-profile pod at admission (docs/specs/2026-12-24-v2-task-target-scope.md TS28, 6.9): a pod
+/// shared with other work (a conversation warm sandbox) is refused in both gate states; any other profile pod is refused only while
+/// `KUBECLAW_TASK_NETWORK_POLICIES` is off (with it on, the runner confines the pod under the task's policy or refuses the call itself).
+pub(crate) fn profile_pod_refusal(
+    deps: &TurnDeps,
+    entry_is_conversation_warm: bool,
+) -> Option<(&'static str, crate::target_scope_metrics::ScopedRefusal)> {
+    use crate::target_scope_metrics::ScopedRefusal;
+    if entry_is_conversation_warm {
+        return Some((SCOPE_SHARED_SANDBOX_REFUSAL, ScopedRefusal::ConversationPod));
+    }
+    (!deps.turn_control.task_network_policies())
+        .then_some((SCOPE_PROFILE_REFUSAL, ScopedRefusal::ProfilePod))
+}
+
+/// The fingerprint a warm row is claimed and started under: the sandbox's own, plus the call's scope claim when the pod's egress depends
+/// on it. Only a `profile` pod does: it starts under the task policy and label of one claim, so a call under a different claim, scoped or
+/// not, finds a fingerprint mismatch, stops the old pod and starts its own, and a scoped call is never served by a pod started under
+/// another claim. A `broker` or `none` pod holds no claim-bound credential (no token is mounted, and each exec carries only its own
+/// command) and its egress ignores the claim, so it keeps the bare fingerprint and is reused across scoped and unscoped calls. An
+/// unscoped call always keeps the bare fingerprint, so rows that exist today still match.
+pub(crate) fn warm_fingerprint(
+    entry_fingerprint: String,
+    claim: &ScopeClaim,
+    profile_pod: bool,
+) -> String {
+    match claim {
+        ScopeClaim::Scoped { root, scope } if profile_pod => {
+            format!(
+                "{entry_fingerprint}|scope:{root}:{}",
+                crate::jobs::k8s::scope_policy::scope_hash(scope, &[])
+            )
+        }
+        _ => entry_fingerprint,
+    }
+}
 
 /// Whether a claim carries a target scope.
 pub(crate) fn is_scoped(claim: &ScopeClaim) -> bool {

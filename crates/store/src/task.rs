@@ -928,6 +928,30 @@ pub async fn target_scope_lookup(pool: &PgPool, id: TaskId) -> anyhow::Result<Op
     }))
 }
 
+/// Which of `roots` have a task row that is still running with that `target_scope_root` (the root's own row or any copy that inherited
+/// its scope). The policy sweep keeps the per-task policies of exactly these (docs/specs/2026-12-24-v2-task-target-scope.md TS38). Uses
+/// `task_target_scope_root_idx`.
+pub async fn roots_with_running_tasks(pool: &PgPool, roots: &[uuid::Uuid]) -> anyhow::Result<std::collections::HashSet<uuid::Uuid>> {
+    if roots.is_empty() {
+        return Ok(Default::default());
+    }
+    let rows: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT DISTINCT target_scope_root FROM task WHERE target_scope_root = ANY($1) AND status = 'running'")
+        .bind(roots)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// The canonical scope carried by any running task row of `root` (the root's own row or a copy that inherited it), `None` when no row of
+/// the root runs. The policy sweep rebuilds a root's policies from it, so a root row that ended or was purged while a copy runs does not
+/// hide the scope.
+pub async fn running_scope_of_root(pool: &PgPool, root: uuid::Uuid) -> anyhow::Result<Option<serde_json::Value>> {
+    Ok(sqlx::query_scalar("SELECT target_scope FROM task WHERE target_scope_root = $1 AND status = 'running' AND target_scope IS NOT NULL LIMIT 1")
+        .bind(root)
+        .fetch_optional(pool)
+        .await?)
+}
+
 /// D1: the largest `chain_depth` among the given task rows (any source), `None` when none of them exists. A follow-up turn's depth is
 /// one more than this.
 pub async fn max_chain_depth(pool: &PgPool, ids: &[TaskId]) -> anyhow::Result<Option<i32>> {
