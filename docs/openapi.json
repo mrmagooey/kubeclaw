@@ -1266,6 +1266,9 @@
           "description": {
             "type": "string"
           },
+          "effective_max_iterations": {
+            "type": "integer"
+          },
           "max_iterations": {
             "type": "integer"
           },
@@ -1333,6 +1336,7 @@
           "model",
           "tools",
           "max_iterations",
+          "effective_max_iterations",
           "max_output_tokens",
           "timeout_secs",
           "default_deadline_secs",
@@ -1350,6 +1354,9 @@
           },
           "description": {
             "type": "string"
+          },
+          "effective_max_iterations": {
+            "type": "integer"
           },
           "max_iterations": {
             "type": "integer"
@@ -1424,6 +1431,7 @@
           "model",
           "tools",
           "max_iterations",
+          "effective_max_iterations",
           "max_output_tokens",
           "timeout_secs",
           "default_deadline_secs",

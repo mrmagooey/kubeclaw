@@ -197,6 +197,7 @@ async fn put_refuses_bad_fields_by_name() {
         ("p", "tools", with("tools", json!([""]))),
         ("p", "tools", with("tools", json!(["dup", "dup"]))),
         ("p", "max_iterations", with("max_iterations", json!(0))),
+        // The default operator ceiling (`KUBECLAW_AGENT_MAX_ITERATIONS`) is 25.
         ("p", "max_iterations", with("max_iterations", json!(26))),
         ("p", "max_iterations", with("max_iterations", json!("3"))),
         ("p", "max_output_tokens", with("max_output_tokens", json!(0))),
@@ -268,6 +269,29 @@ async fn put_refuses_a_model_not_allowed() {
     hi["max_output_tokens"] = json!(4097);
     let r = a.client.put(format!("http://{addr}/admin/agent-profiles/hi")).bearer_auth(&token).json(&hi).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 400);
+}
+
+#[tokio::test]
+async fn put_follows_the_operator_iteration_ceiling() {
+    let a = admin_with(PROFILES).await;
+    let addr = spawn_admin_server_with_limits(&a, AgentLimits {
+        coordinator_model: "coordinator-model".into(),
+        allowed_models: vec![],
+        max_output_tokens: 4096,
+        thinking_budget_tokens: None,
+        max_iterations: 100,
+    })
+    .await;
+    let token = http_login(addr, "admin", "admin password 123").await;
+    let put_n = |n: i64| {
+        let mut b = profile();
+        b["max_iterations"] = json!(n);
+        let url = format!("http://{addr}/admin/agent-profiles/lim");
+        let (client, token) = (a.client.clone(), token.clone());
+        async move { client.put(url).bearer_auth(token).json(&b).send().await.unwrap() }
+    };
+    assert_eq!(put_n(100).await.status().as_u16(), 201, "accepted up to the raised ceiling");
+    assert_eq!(put_n(101).await.status().as_u16(), 400);
 }
 
 /// A second admin server on the same database with other limits (the `admin` login of `a` works against it too).

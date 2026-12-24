@@ -221,6 +221,21 @@ pub(crate) fn is_error_status(status: RunStatus) -> bool {
     matches!(status, RunStatus::TimedOut | RunStatus::Cancelled | RunStatus::Failed)
 }
 
+/// A run's model-call limit: the profile's `max_iterations` held to `1..=ceiling` (`KUBECLAW_AGENT_MAX_ITERATIONS`).
+/// Conversation turns keep `MAX_TURN_ITERATIONS`.
+pub(crate) fn run_iteration_limit(profile: u32, ceiling: u32) -> usize {
+    usize::try_from(profile.clamp(1, ceiling.max(1))).unwrap_or(1)
+}
+
+/// [`run_iteration_limit`] for a run, with one WARN per execution when the stored value exceeds a lowered ceiling.
+fn iteration_limit_for(adm: &AgentAdmission, ceiling: u32) -> usize {
+    let stored = u32::try_from(adm.profile.max_iterations).unwrap_or(1);
+    if stored > ceiling {
+        tracing::warn!(profile = %adm.profile.name, run = %adm.run_id, stored, ceiling, "the profile's max_iterations is above the operator ceiling; the run is limited to the ceiling");
+    }
+    run_iteration_limit(stored, ceiling)
+}
+
 fn clip(text: &str) -> String {
     if text.chars().count() <= MAX_RESULT_CHARS {
         return text.to_string();
@@ -693,7 +708,7 @@ async fn drive(
         }
         None => {}
     }
-    let max_iterations = usize::try_from(adm.profile.max_iterations).unwrap_or(1).clamp(1, crate::turn::MAX_TURN_ITERATIONS);
+    let max_iterations = iteration_limit_for(adm, deps.turn_control.agent_run_limits().max_iterations);
     // The per-model window applies only to a model the profile names; otherwise the run sizes by the coordinator window, as the parent does.
     let window = adm.profile.model.as_deref().map_or(deps.context_window_tokens, |m| {
         deps.turn_control.agent_run_limits().window_for(m, deps.context_window_tokens)
@@ -1414,6 +1429,16 @@ async fn end_with_report(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn run_iteration_limit_table() {
+        assert_eq!(super::run_iteration_limit(10, 25), 10);
+        assert_eq!(super::run_iteration_limit(40, 50), 40);
+        assert_eq!(super::run_iteration_limit(40, 25), 25);
+        assert_eq!(super::run_iteration_limit(100, 100), 100);
+        assert_eq!(super::run_iteration_limit(0, 25), 1);
+        assert_eq!(super::run_iteration_limit(1, 1), 1);
+    }
+
     use super::*;
     use crate::turn::tool_result_block;
 

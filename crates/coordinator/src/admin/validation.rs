@@ -1467,7 +1467,7 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
             _ => errs.push((field, format!("{field} must be an integer from {lo} to {hi}"))),
         },
     };
-    int_field("max_iterations", 1, 25, &mut errs);
+    int_field("max_iterations", 1, i64::from(limits.max_iterations), &mut errs);
     int_field("timeout_secs", 10, 600, &mut errs);
     int_field("default_deadline_secs", 30, 86400, &mut errs);
     match obj.get("max_output_tokens") {
@@ -4304,6 +4304,21 @@ mod agent_profile_tests {
             "max_iterations": 25, "max_output_tokens": 100, "timeout_secs": 10, "default_deadline_secs": 86400, "modes": "both"});
         assert!(fields("p", full).is_empty());
         assert!(fields("a_b1", good()).is_empty());
+    }
+
+    #[test]
+    fn profile_max_iterations_bound_follows_the_ceiling() {
+        let with = |n: i64, ceiling: u32| {
+            let mut b = good();
+            b["max_iterations"] = json!(n);
+            agent_profile_errors("p", &b, &AgentLimits { max_iterations: ceiling, ..limits() })
+        };
+        assert_eq!(with(26, 25), vec![("max_iterations", "max_iterations must be an integer from 1 to 25".to_string())]);
+        assert!(with(25, 25).is_empty());
+        assert!(with(100, 100).is_empty());
+        assert_eq!(with(101, 100), vec![("max_iterations", "max_iterations must be an integer from 1 to 100".to_string())]);
+        assert_eq!(with(51, 50)[0].1, "max_iterations must be an integer from 1 to 50");
+        assert!(with(0, 25)[0].1.ends_with("from 1 to 25"));
     }
 
     #[test]

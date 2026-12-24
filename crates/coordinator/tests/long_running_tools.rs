@@ -1838,3 +1838,147 @@ mod inline {
         );
     }
 }
+
+mod iterations {
+    use super::common::cbr_world::{self, Opts};
+    use super::common::{self, shared_log_buf};
+    use super::{admin_token, get, put, spawn};
+    use kubeclaw_coordinator::turn::control::AgentRunLimits;
+    use kubeclaw_coordinator::turn::run_turn;
+    use kubeclaw_store::agent_profile::{self, AgentProfile};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    async fn world(max_iterations: i32, ceiling: u32, tool_calls: usize) -> cbr_world::W {
+        let mut events: Vec<_> = (0..tool_calls)
+            .map(|i| common::tool_call(&format!("c{i}"), "plain", json!({})))
+            .collect();
+        events.push(cbr_world::reply("REPORT"));
+        let w = cbr_world::world_opts(Opts {
+            events,
+            limits: Some(AgentRunLimits {
+                max_iterations: ceiling,
+                ..AgentRunLimits::default()
+            }),
+            ..Opts::default()
+        })
+        .await;
+        let profile = AgentProfile {
+            max_iterations,
+            ..cbr_world::general()
+        };
+        agent_profile::put(&w.pool, &profile).await.unwrap();
+        w
+    }
+
+    async fn start(w: &cbr_world::W) -> Uuid {
+        let mut request = cbr_world::request(w, "go");
+        request.deadline_seconds = Some(1800);
+        cbr_world::started(cbr_world::start(w, request).await)
+            .run
+            .row
+            .id
+    }
+
+    async fn status(w: &cbr_world::W) -> String {
+        sqlx::query_scalar("SELECT status FROM agent_run")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn iteration_ceiling_raises_a_runs_limit() {
+        let w = world(40, 50, 45).await;
+        start(&w).await;
+        cbr_world::run_pending(&w).await;
+        let requests = w.llm.requests();
+        assert_eq!(
+            requests.len(),
+            41,
+            "40 model calls with tools, one report call"
+        );
+        assert!(!requests[0].tools.is_empty());
+        assert!(
+            requests[40].tools.is_empty(),
+            "the report call offers no tools"
+        );
+        assert_eq!(status(&w).await, "max_iterations");
+    }
+
+    #[tokio::test]
+    async fn profile_above_a_lowered_ceiling_is_clamped_with_one_warn() {
+        let log = shared_log_buf();
+        let w = world(40, 25, 45).await;
+        let run = start(&w).await;
+        cbr_world::run_pending(&w).await;
+        assert_eq!(
+            w.llm.requests().len(),
+            26,
+            "25 iterations then the report call"
+        );
+        assert_eq!(status(&w).await, "max_iterations");
+        let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        let warns = text
+            .lines()
+            .filter(|l| l.contains("above the operator ceiling") && l.contains(&run.to_string()))
+            .count();
+        assert_eq!(warns, 1, "one WARN for the run");
+    }
+
+    #[tokio::test]
+    async fn profile_put_refuses_above_the_ceiling_and_the_view_shows_effective_max_iterations() {
+        let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+        let addr = spawn(pool.clone()).await;
+        let client = reqwest::Client::new();
+        let token = admin_token(&pool, addr, &client).await;
+        let url = format!("http://{addr}/admin/agent-profiles/p");
+        let body = |n: i64| json!({"description": "d", "system_prompt": "s", "tools": ["*"], "max_iterations": n});
+        let (s, b) = put(&client, &url, &token, &body(26)).await;
+        assert_eq!(s, 400, "{b}");
+        assert!(
+            b.to_string()
+                .contains("max_iterations must be an integer from 1 to 25"),
+            "{b}"
+        );
+        let (s, b) = put(&client, &url, &token, &body(25)).await;
+        assert_eq!(s, 201, "{b}");
+        assert_eq!(b["effective_max_iterations"], 25);
+        // A profile stored above the ceiling (a lowered ceiling) shows what a run would use.
+        let high = AgentProfile {
+            name: "p".into(),
+            max_iterations: 40,
+            ..cbr_world::general()
+        };
+        agent_profile::put(&pool, &high).await.unwrap();
+        let got = get(&client, &url, &token).await;
+        assert_eq!(got["max_iterations"], 40);
+        assert_eq!(got["effective_max_iterations"], 25);
+        let low = AgentProfile {
+            max_iterations: 7,
+            ..high
+        };
+        agent_profile::put(&pool, &low).await.unwrap();
+        assert_eq!(
+            get(&client, &url, &token).await["effective_max_iterations"],
+            7
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_turn_cap_stays_25() {
+        let w = world(10, 100, 30).await;
+        let ctx = common::turn_ctx(&w.pool, w.alice, "chan-1", "thread-cap").await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            run_turn(&w.deps, ctx, Some("go".into()), Vec::new()),
+        )
+        .await
+        .expect("the turn ends");
+        assert_eq!(
+            w.llm.requests().len(),
+            kubeclaw_coordinator::turn::MAX_TURN_ITERATIONS,
+            "a conversation turn stops at its own cap while the run ceiling is 100"
+        );
+    }
+}
