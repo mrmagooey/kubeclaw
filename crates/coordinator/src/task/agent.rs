@@ -87,16 +87,31 @@ pub(crate) fn background_context(row: &RunRow, nest: bool, scope_task: Option<Uu
 }
 
 /// The task the run's task-scoped resources belong to (the parent task of a child run, else its own task), resolved once per execution.
-/// A store error or a vanished task is logged and gives `None`: the run's task-scoped resources are refused later (fail closed).
+/// A store error or a vanished task is logged and gives `None`.
+///
+/// A failure here ENDS the run (the caller fails it): the run's task may carry a target scope that its calls must then keep, and a
+/// context without a scope task reads as unscoped (docs/specs/2026-12-24-v2-task-target-scope.md TS11), so continuing would fail open.
 async fn resolve_scope_task(deps: &TurnDeps, run: Uuid, task_id: TaskId) -> Option<Uuid> {
     match task::scope_task_of(&deps.pool, task_id).await {
         Ok(Some(scope)) => Some(scope),
         Ok(None) => {
-            tracing::warn!(run = %run, task = %task_id.0, "a background run's task is gone: its task-scoped resources are refused");
+            tracing::warn!(run = %run, task = %task_id.0, "a background run's task is gone: the run is ended");
             None
         }
         Err(error) => {
-            tracing::error!(?error, run = %run, task = %task_id.0, "resolving a background run's scope task failed: its task-scoped resources are refused");
+            tracing::error!(?error, run = %run, task = %task_id.0, "resolving a background run's scope task failed: the run is ended");
+            None
+        }
+    }
+}
+
+/// The run's turn context, or `None` after ending the run as failed: a run whose scope task cannot be resolved must not go on (see
+/// [`resolve_scope_task`]).
+async fn run_context_or_end(deps: &TurnDeps, row: &RunRow, nest: bool, (owner, task_id): (Uuid, TaskId), guard: &mut RunRowGuard) -> Option<TurnContext> {
+    match resolve_scope_task(deps, row.id, task_id).await {
+        Some(scope_task) => Some(background_context(row, nest, Some(scope_task))),
+        None => {
+            end_failed(deps, row.id, owner, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
             None
         }
     }
@@ -419,7 +434,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
     };
     // R24: only a model-started run nests (a capability's has `started_via`, an API run has neither and must not satisfy the old test).
     let nest = nests(&profile.tools, row.started_by == "model", row.run_depth, deps.turn_control.agent_run_limits().max_run_depth);
-    let ctx = background_context(&row, nest, resolve_scope_task(deps, row.id, task_id).await);
+    let Some(ctx) = run_context_or_end(deps, &row, nest, (owner, task_id), guard).await else { return };
     let _live = match deps.live_turns.register(&ctx.turn_id.0, ctx.principal, run_live_depth(&row), deps.turn_control.tool_concurrency()) {
         Ok(g) => g,
         Err(_) => {

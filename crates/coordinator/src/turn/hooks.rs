@@ -1243,7 +1243,7 @@ pub(crate) struct GuardSubject<'a> {
     pub granted_delegation:
         &'a (dyn Fn(&kubeclaw_store::capability::CapabilityRow, u8) -> anyhow::Result<Option<String>> + Sync),
     /// Turn-only parts (`on_turn_pre` user credentials read the deps and the context): `None` on `/mcp`.
-    pub turn: Option<(&'a TurnDeps, &'a TurnContext)>,
+    pub turn: Option<(&'a TurnDeps, &'a TurnContext, &'a kubeclaw_broker::ScopeClaim)>,
 }
 
 impl GuardSubject<'_> {
@@ -1302,7 +1302,7 @@ pub async fn run_hooks(
     kind: HookKind,
     payload: serde_json::Value,
 ) -> anyhow::Result<Vec<HookRecord>> {
-    run_phase(deps, ctx, kind, Payload::Fixed(payload)).await
+    run_phase(deps, ctx, kind, Payload::Fixed(payload), None).await
 }
 
 /// Where a guarded tool result came from (the `source` argument of `on_tool_result`).
@@ -1432,6 +1432,7 @@ pub async fn run_tool_result_hooks(
             tool_use_id: call.tool_use_id,
             authz,
         },
+        None,
     )
     .await?;
     let notices = notices_from(&records, HookKind::OnToolResult);
@@ -1512,12 +1513,14 @@ pub async fn run_tool_call_hooks(
     call: &ToolCallRequest<'_>,
     authz: &GuardAuthz,
     rewrite_ok: &(dyn Fn(&serde_json::Value) -> Result<(), String> + Sync),
+    scope: &kubeclaw_broker::ScopeClaim,
 ) -> anyhow::Result<ToolCallOutcome> {
     let records = run_phase(
         deps,
         ctx,
         HookKind::OnToolCall,
         Payload::ToolCall { args: tool_call_args(call, ctx.kind, ctx.started_via.as_deref()), tool_use_id: Some(call.tool_use_id), authz },
+        Some(scope),
     )
     .await?;
     let (outcome, audits) = combine_tool_call(&records, rewrite_ok);
@@ -1614,6 +1617,7 @@ pub async fn run_attachment_hooks(
         ctx,
         HookKind::OnAttachment,
         Payload::Attachments(attachments),
+        None,
     )
     .await
 }
@@ -1633,6 +1637,7 @@ pub async fn run_turn_pre_hooks(
         ctx,
         HookKind::OnTurnPre,
         Payload::TurnPre { args, text },
+        None,
     )
     .await?;
     let (outcome, audits) = combine_turn_pre(&records);
@@ -1700,6 +1705,7 @@ pub async fn run_turn_post_hooks(
             reply,
             metadata,
         },
+        None,
     )
     .await
 }
@@ -1871,6 +1877,7 @@ pub async fn run_turn_reply_hooks_rich(
         ctx,
         HookKind::OnTurnReply,
         Payload::TurnReply { args, text, plan, rich },
+        None,
     )
     .await?;
     let (verdict, audits) = combine_reply_for(&records, has_rich);
@@ -2014,17 +2021,35 @@ where
 
 /// The turn's guard phase: a thin wrapper that builds the [`GuardEnv`] and [`GuardSubject`] from the turn and runs
 /// [`run_phase_in`].
+///
+/// `scope` is the call's claim for `on_tool_call` (read once at admission); every other phase passes `None` and reads it here, so a
+/// guard of a scoped run never gets an unscoped delegation. A scope that cannot be read ends the phase with an error.
 async fn run_phase(
     deps: &TurnDeps,
     ctx: &TurnContext,
     kind: HookKind,
     source: Payload<'_>,
+    scope: Option<&kubeclaw_broker::ScopeClaim>,
 ) -> anyhow::Result<Vec<HookRecord>> {
     // Same binding constraint as `tools::visible_tool_list`: no keyring
     // means this coordinator cannot mint an identity token, so no
     // capability -- and thus no hook -- is ever called anonymously.
     let Some(env) = GuardEnv::from_turn(deps) else {
         return Ok(Vec::new());
+    };
+    let looked_up;
+    let scope = match scope {
+        Some(s) => s,
+        None => match super::scope::scope_claim_for(deps, ctx).await {
+            super::scope::ScopeLookup::Claim(claim) => {
+                looked_up = claim;
+                &looked_up
+            }
+            super::scope::ScopeLookup::Failed => {
+                crate::target_scope_metrics::record_scoped_refusal(crate::target_scope_metrics::ScopedRefusal::LookupFailed);
+                anyhow::bail!("the task's target scope could not be read for the guard phase");
+            }
+        },
     };
     let granted = |row: &kubeclaw_store::capability::CapabilityRow, hops: u8| {
         super::delegation::turn_delegation(
@@ -2035,8 +2060,7 @@ async fn run_phase(
             &row.uses,
             Some(hops),
             crate::capability::delegation_ttl(),
-            // scope: supplied by the call
-            &kubeclaw_broker::ScopeClaim::Unscoped,
+            scope,
         )
     };
     let (audit_id, audit_via) = turn_audit_keys(ctx);
@@ -2051,7 +2075,7 @@ async fn run_phase(
         agent_run: ctx.agent_run(),
         skip_capability: None,
         granted_delegation: &granted,
-        turn: Some((deps, ctx)),
+        turn: Some((deps, ctx, scope)),
     };
     run_phase_in(&env, &subject, kind, source).await
 }
@@ -2282,8 +2306,8 @@ async fn run_phase_in(
         // credentials -- availability of a hook never depends on a user's keys. Nothing from the refusal text, the token or its
         // claims is logged.
         let user_creds = match subject.turn {
-            Some((deps, ctx)) if kind == HookKind::OnTurnPre && !is_all && !row.user_credentials.is_empty() && ctx.origin.direct => {
-                match super::capability_user_credentials(deps, keyring, ctx, &row, declared).await {
+            Some((deps, ctx, scope)) if kind == HookKind::OnTurnPre && !is_all && !row.user_credentials.is_empty() && ctx.origin.direct => {
+                match super::capability_user_credentials(deps, keyring, ctx, &row, declared, scope).await {
                     Ok(c) => c,
                     Err(_refusal) => {
                         tracing::debug!(capability = %row.name, "on_turn_pre user credentials unavailable; calling without");

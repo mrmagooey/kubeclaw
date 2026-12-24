@@ -497,3 +497,533 @@ async fn the_launcher_maps_the_three_store_outcomes() {
         BackgroundRunOutcome::TargetScopeTooLate
     ));
 }
+
+// ---- the per-call scope claim and the scope-capable mint sites ----------------------------------------------------------------
+
+mod calls {
+    use super::*;
+    use common::{grant_both, insert_background_tool, result_text, tool_call};
+    use kubeclaw_broker::{ScopeClaim, ServicePosition, SvcDescriptor, SvcSecret};
+    use kubeclaw_coordinator::capability::McpTool;
+    use kubeclaw_coordinator::turn::{run_turn, TurnContext, TurnKind};
+    use kubeclaw_coordinator::{CallResult, FakeCapability, FakeJobRunner, JobResult};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    /// The refusal counters are process-global: every test that reads one holds this.
+    static REFUSALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    const GUARD_URL: &str = "http://guard.test/mcp";
+    const LOOKUP_TEXT: &str =
+        "This task's target scope could not be checked, so the call was not started.";
+    const MINT_TEXT: &str =
+        "The task's credentials are too large to issue, so the call was not started.";
+
+    fn refused(reason: &str) -> f64 {
+        let line = format!("kubeclaw_scoped_calls_refused_total{{reason=\"{reason}\"}} ");
+        kubeclaw_coordinator::metrics::render_all()
+            .lines()
+            .find_map(|l| l.strip_prefix(line.as_str()))
+            .unwrap_or_else(|| panic!("the family renders {reason}"))
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    fn ok_result() -> CallResult {
+        CallResult {
+            content: json!([{"type": "text", "text": "ok"}]),
+            is_error: false,
+            structured_content: None,
+        }
+    }
+
+    /// A world whose model script is `events`, with tool `plain` (declaring `uses`) and a capability tool `echo__ping`.
+    async fn world_for(
+        events: Vec<Vec<kubeclaw_coordinator::llm::StreamEvent>>,
+        jobs: Option<Arc<FakeJobRunner>>,
+    ) -> W {
+        world_held(events, jobs, 0).await
+    }
+
+    /// [`world_for`] whose model requests number `hold_from` and later wait for the gate.
+    async fn world_held(
+        events: Vec<Vec<kubeclaw_coordinator::llm::StreamEvent>>,
+        jobs: Option<Arc<FakeJobRunner>>,
+        hold_from: usize,
+    ) -> W {
+        let ping = McpTool {
+            name: "ping".into(),
+            description: "d".into(),
+            input_schema: json!({"type": "object"}),
+            title: None,
+            output_schema: None,
+            annotations: None,
+        };
+        let cap = FakeCapability::new(
+            vec![ping],
+            HashMap::from([("ping".to_string(), ok_result())]),
+        )
+        .with_endpoint_answer(GUARD_URL, "kubeclaw.on_tool_call", ok_result(), None);
+        let w = world_opts(Opts {
+            events,
+            cap: Some(cap),
+            jobs,
+            hold_from,
+            ..Opts::default()
+        })
+        .await;
+        common::seed_capability(&w.pool, "guard", GUARD_URL, &["kubeclaw.on_tool_call"]).await;
+        grant_both(&w.pool, &w.alice, "chan-1", "capability:guard").await;
+        sqlx::query(
+            "UPDATE tool_manifest SET uses = '{\"llm\": true}'::jsonb WHERE name = 'plain'",
+        )
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        grant_both(&w.pool, &w.alice, "chan-1", "capability:echo").await;
+        w
+    }
+
+    /// Binds `scope` to the world's parent task (the root of the engagement).
+    async fn scope_the_parent(w: &W, scope: &Value) {
+        sqlx::query("UPDATE task SET target_scope = $2, target_scope_root = id WHERE id = $1")
+            .bind(w.parent.id.0)
+            .bind(canonical(scope))
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+
+    /// The context of a background run of the parent's engagement.
+    async fn run_ctx(w: &W) -> TurnContext {
+        let mut ctx = common::turn_ctx(&w.pool, w.alice, "chan-1", "c1").await;
+        ctx.kind = TurnKind::AgentRun {
+            run: Uuid::new_v4(),
+            user_present: false,
+            depth: 0,
+            nest: false,
+            scope_task: Some(w.parent.id.0),
+        };
+        ctx
+    }
+
+    async fn drive(w: &W, ctx: TurnContext) {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            run_turn(&w.deps, ctx, Some("go".into()), Vec::new()),
+        )
+        .await
+        .expect("the turn must not hang")
+        .expect("the turn itself must not error");
+    }
+
+    fn scoped_of(claim: &ScopeClaim, root: Uuid, scope: &Value) {
+        match claim {
+            ScopeClaim::Scoped { root: r, scope: s } => {
+                assert_eq!(*r, root);
+                assert_eq!(s.canonical_json(), canonical(scope));
+            }
+            ScopeClaim::Unscoped => panic!("expected a scoped claim"),
+        }
+    }
+
+    fn delegation_scope(w: &W, token: &str) -> ScopeClaim {
+        w.deps
+            .keyring
+            .as_ref()
+            .unwrap()
+            .verify_delegation(token)
+            .expect("the delegation verifies")
+            .scope
+    }
+
+    #[tokio::test]
+    async fn foreground_job_token_is_scoped() {
+        let w = world_for(
+            vec![tool_call("c1", "plain", json!({})), reply("done")],
+            None,
+        )
+        .await;
+        scope_the_parent(&w, &scope_a()).await;
+        drive(&w, run_ctx(&w).await).await;
+        let seen = w.jobs.scopes_for("plain");
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        scoped_of(&seen[0], w.parent.id.0, &scope_a());
+        // The tool's delegation is the scoped type with the same root and targets.
+        let token = w
+            .jobs
+            .delegations_for("plain")
+            .remove(0)
+            .expect("a `uses` tool gets a delegation");
+        scoped_of(&delegation_scope(&w, &token), w.parent.id.0, &scope_a());
+    }
+
+    #[tokio::test]
+    async fn background_job_token_is_scoped() {
+        let w = world_for(vec![tool_call("c1", "bg", json!({})), reply("done")], None).await;
+        insert_background_tool(&w.pool, "bg", 600, json!({"llm": true})).await;
+        grant_both(&w.pool, &w.alice, "chan-1", "tool:bg").await;
+        scope_the_parent(&w, &scope_a()).await;
+        drive(&w, run_ctx(&w).await).await;
+        let started = w.jobs.started();
+        assert_eq!(started.len(), 1, "{started:?}");
+        scoped_of(&started[0].inv.scope, w.parent.id.0, &scope_a());
+        let token = started[0]
+            .delegation
+            .clone()
+            .expect("a `uses` tool gets a delegation");
+        scoped_of(&delegation_scope(&w, &token), w.parent.id.0, &scope_a());
+    }
+
+    #[tokio::test]
+    async fn turn_delegation_is_scoped() {
+        let w = world_for(
+            vec![tool_call("c1", "echo__ping", json!({})), reply("done")],
+            None,
+        )
+        .await;
+        scope_the_parent(&w, &scope_a()).await;
+        drive(&w, run_ctx(&w).await).await;
+        let tokens: Vec<String> = w.cap.delegations().into_iter().flatten().collect();
+        assert!(
+            !tokens.is_empty(),
+            "the capability call carried a delegation"
+        );
+        for token in &tokens {
+            scoped_of(&delegation_scope(&w, token), w.parent.id.0, &scope_a());
+        }
+    }
+
+    #[tokio::test]
+    async fn unscoped_runs_and_turns_mint_the_old_types() {
+        // An unscoped run (scope_task names an unscoped task) and an ordinary turn: no scope anywhere.
+        for as_run in [true, false] {
+            let w = world_for(
+                vec![
+                    tool_call("c1", "plain", json!({})),
+                    tool_call("c2", "echo__ping", json!({})),
+                    reply("done"),
+                ],
+                None,
+            )
+            .await;
+            let mut ctx = run_ctx(&w).await;
+            if !as_run {
+                ctx.kind = TurnKind::Inbound;
+            }
+            drive(&w, ctx).await;
+            assert_eq!(w.jobs.scopes_for("plain"), vec![ScopeClaim::Unscoped]);
+            let token = w
+                .jobs
+                .delegations_for("plain")
+                .remove(0)
+                .expect("delegation");
+            assert_eq!(delegation_scope(&w, &token), ScopeClaim::Unscoped);
+            let caps: Vec<String> = w.cap.delegations().into_iter().flatten().collect();
+            assert!(!caps.is_empty());
+            for token in caps {
+                assert_eq!(delegation_scope(&w, &token), ScopeClaim::Unscoped);
+            }
+        }
+    }
+
+    /// Runs `ctx` with the model held at its first request, lets `sabotage` change the database, then lets the model answer.
+    async fn drive_sabotaged(
+        w: &W,
+        ctx: TurnContext,
+        sabotage: impl std::future::Future<Output = ()>,
+    ) {
+        let run = run_turn(&w.deps, ctx, Some("go".into()), Vec::new());
+        let mut run = Box::pin(tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            run,
+        ));
+        tokio::select! {
+            _ = &mut run => panic!("the turn ended while the model was held"),
+            _ = w.gate.wait_entered(1) => {}
+        }
+        sabotage.await;
+        w.gate.release();
+        run.await
+            .expect("the turn must not hang")
+            .expect("the turn itself must not error");
+    }
+
+    /// The hook payloads the guard saw for calls of `tool`.
+    fn guard_saw(w: &W, tool: &str) -> usize {
+        w.cap
+            .arguments()
+            .into_iter()
+            .filter(|(endpoint, a)| endpoint == GUARD_URL && a["tool"] == tool)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn scope_lookup_failure_refuses_the_call_before_the_guards() {
+        let _m = REFUSALS.lock().await;
+        let w = world_held(
+            vec![
+                tool_call("c1", "plain", json!({})),
+                tool_call("c2", "echo__ping", json!({})),
+                reply("done"),
+            ],
+            None,
+            1,
+        )
+        .await;
+        scope_the_parent(&w, &scope_a()).await;
+        // The scope becomes unreadable after the run started: a stored scope that does not parse (the trigger is off only to plant it).
+        let pool = w.pool.clone();
+        let parent = w.parent.id.0;
+        let before = refused("lookup_failed");
+        drive_sabotaged(&w, run_ctx(&w).await, async move {
+            sqlx::query("ALTER TABLE task DISABLE TRIGGER task_target_scope_immutable").execute(&pool).await.unwrap();
+            sqlx::query("UPDATE task SET target_scope = '{\"targets\": [{\"host\": \"not a host\"}]}'::jsonb WHERE id = $1")
+                .bind(parent)
+                .execute(&pool)
+                .await
+                .unwrap();
+        })
+        .await;
+        let requests = w.llm.requests();
+        assert_eq!(result_text(&requests[1], "c1"), LOOKUP_TEXT);
+        assert_eq!(result_text(&requests[2], "c2"), LOOKUP_TEXT);
+        assert!(w.jobs.scopes_for("plain").is_empty(), "no Job was run");
+        assert_eq!(
+            guard_saw(&w, "plain") + guard_saw(&w, "echo__ping"),
+            0,
+            "the guard never saw a refused call"
+        );
+        assert!(
+            w.cap
+                .calls()
+                .iter()
+                .all(|(_, _, tool)| tool.is_empty() || tool.starts_with("kubeclaw.")),
+            "{:?}",
+            w.cap.calls()
+        );
+        // Both calls count; the later guard phases of the run read the same unreadable scope and count too.
+        assert!(refused("lookup_failed") - before >= 2.0);
+    }
+
+    #[tokio::test]
+    async fn a_vanished_scope_task_refuses_the_call() {
+        let _m = REFUSALS.lock().await;
+        let w = world_held(
+            vec![tool_call("c1", "plain", json!({})), reply("done")],
+            None,
+            1,
+        )
+        .await;
+        // The context names a scope task of its own; its row is removed after the run started.
+        let other = common::running_task(&w.pool, w.alice, "c1", "other-1")
+            .await
+            .id
+            .0;
+        let mut ctx = run_ctx(&w).await;
+        ctx.kind = TurnKind::AgentRun {
+            run: Uuid::new_v4(),
+            user_present: false,
+            depth: 0,
+            nest: false,
+            scope_task: Some(other),
+        };
+        let pool = w.pool.clone();
+        drive_sabotaged(&w, ctx, async move {
+            sqlx::query("DELETE FROM task WHERE id = $1")
+                .bind(other)
+                .execute(&pool)
+                .await
+                .unwrap();
+        })
+        .await;
+        assert!(w.jobs.scopes_for("plain").is_empty());
+        assert_eq!(result_text(&w.llm.requests()[1], "c1"), LOOKUP_TEXT);
+    }
+
+    fn descriptor(n: u128, pad: usize) -> SvcDescriptor {
+        SvcDescriptor {
+            id: Uuid::from_u128(n),
+            owner: None,
+            host: format!("{}.example.com", "d".repeat(pad)),
+            port: 443,
+            path_prefix: String::new(),
+            position: ServicePosition::Bearer,
+            secret: SvcSecret::Managed {
+                key: "shared-key".into(),
+            },
+            template: false,
+        }
+    }
+
+    /// The broker's real over-the-ceiling error for a scoped broker token with sixteen long service descriptors.
+    fn real_oversize_error(claim: &ScopeClaim) -> String {
+        let ring = kubeclaw_broker::KeyRing::generate("k1");
+        let mint = |pad: usize| {
+            let svc: Vec<SvcDescriptor> = (1..=16u128).map(|n| descriptor(n, pad)).collect();
+            ring.mint_with_services(
+                "w",
+                "u",
+                &[],
+                "",
+                &svc,
+                std::time::Duration::from_secs(60),
+                claim,
+            )
+        };
+        let mut pad = 1;
+        loop {
+            match mint(pad) {
+                Ok(_) => pad += 20,
+                Err(e) => return e.to_string(),
+            }
+            assert!(pad < 4000, "the ceiling was never reached");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mint_over_the_ceiling_refuses_the_call_never_downgrades() {
+        let _m = REFUSALS.lock().await;
+        let claim = ScopeClaim::Scoped {
+            root: Uuid::new_v4(),
+            scope: Arc::new(TargetScope::parse(&scope_a()).unwrap()),
+        };
+        let error = real_oversize_error(&claim);
+        assert!(error.contains("scoped token too large"), "{error}");
+        let ok =
+            JobResult::Ok(json!({"content": [{"type": "text", "text": "ok"}], "isError": false}));
+        let jobs = Arc::new(
+            FakeJobRunner::new(HashMap::from([("plain".to_string(), ok)]))
+                .with_run_error("plain", &error),
+        );
+        let w = world_for(
+            vec![tool_call("c1", "plain", json!({})), reply("done")],
+            Some(jobs),
+        )
+        .await;
+        scope_the_parent(&w, &scope_a()).await;
+        let before = refused("mint_oversize");
+        drive(&w, run_ctx(&w).await).await;
+        assert_eq!(result_text(&w.llm.requests()[1], "c1"), MINT_TEXT);
+        assert_eq!(
+            w.jobs.scopes_for("plain").len(),
+            1,
+            "exactly one attempt, with the scoped claim: never a retry unscoped"
+        );
+        assert_eq!(refused("mint_oversize") - before, 1.0);
+    }
+
+    #[tokio::test]
+    async fn user_credentials_token_is_scoped() {
+        use kubeclaw_coordinator::secrets::resolve::TurnOrigin;
+        use kubeclaw_store::registry::{put_capability, CapabilityManifest};
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let alice = common::insert_user(&pool, "alice").await;
+        common::insert_channel(&pool, "chan-1").await;
+        let tmpl = Uuid::new_v4();
+        common::seed_service(
+            &pool,
+            &common::SeedService {
+                id: tmpl,
+                name: "github",
+                owner: None,
+                scope: "per_user",
+                status: "active",
+                shared_secret: None,
+            },
+        )
+        .await;
+        common::seed_user_secret(&pool, alice.0, &tmpl.to_string()).await;
+        put_capability(
+            &pool,
+            &CapabilityManifest {
+                upstream: None,
+                tools: None,
+                approval_tools: Vec::new(),
+                parallel_tools: Vec::new(),
+                name: "gh".into(),
+                image: format!("registry.example/gh@sha256:{}", "0".repeat(64)),
+                endpoint: "http://gh.test/mcp".into(),
+                credentials: vec![],
+                user_credentials: vec!["github".into()],
+                hooks: vec![],
+                hook_config: Default::default(),
+                uses: Default::default(),
+                identity_claims: None,
+                workload: None,
+                tool_timeouts: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        common::grant_both(&pool, &alice, "chan-1", "capability:gh").await;
+        common::grant_both(&pool, &alice, "chan-1", "credential:github").await;
+        let lookup = McpTool {
+            name: "lookup".into(),
+            description: "d".into(),
+            input_schema: json!({"type": "object"}),
+            title: None,
+            output_schema: None,
+            annotations: None,
+        };
+        let cap = Arc::new(FakeCapability::new(
+            vec![lookup],
+            HashMap::from([("lookup".to_string(), ok_result())]),
+        ));
+        let llm = Arc::new(kubeclaw_coordinator::llm::FakeLlm::scripted(vec![
+            tool_call("c1", "gh__lookup", json!({})),
+            common::done(),
+        ]));
+        let mut deps = common::rich_deps(
+            pool.clone(),
+            llm,
+            cap.clone(),
+            Arc::new(common::RecordingSink::default()),
+        );
+        deps.services = Arc::new(kubeclaw_coordinator::ServiceContext {
+            broker_base_url: "http://broker.test:8443".into(),
+            ..Default::default()
+        });
+        let task = common::running_task(&pool, alice, "thread-1", "t-1").await;
+        sqlx::query("UPDATE task SET target_scope = $2, target_scope_root = id WHERE id = $1")
+            .bind(task.id.0)
+            .bind(canonical(&scope_a()))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut ctx = common::turn_ctx(&pool, alice, "chan-1", "thread-1").await;
+        ctx.origin = TurnOrigin::direct();
+        ctx.kind = TurnKind::AgentRun {
+            run: Uuid::new_v4(),
+            user_present: false,
+            depth: 0,
+            nest: false,
+            scope_task: Some(task.id.0),
+        };
+        run_turn(&deps, ctx, Some("go".into()), Vec::new())
+            .await
+            .unwrap();
+        let tokens: Vec<String> = cap
+            .user_credential_tokens_for_tests()
+            .into_iter()
+            .filter_map(|(_, t)| t)
+            .collect();
+        assert_eq!(
+            tokens.len(),
+            1,
+            "the call carried its user-credentials token"
+        );
+        let claims = deps
+            .keyring
+            .as_ref()
+            .unwrap()
+            .verify(&tokens[0])
+            .expect("verifies");
+        let tsc = claims
+            .tsc
+            .expect("a scoped call's user-credentials token is the scoped type");
+        assert_eq!(tsc.root, task.id.0.to_string());
+        assert_eq!(tsc.scope.canonical_json(), canonical(&scope_a()));
+    }
+}

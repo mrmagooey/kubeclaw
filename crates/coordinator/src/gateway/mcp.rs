@@ -1329,6 +1329,10 @@ async fn callee_credentials(
         Err(e) => {
             // The turn loop's per-call posture: a result the caller can recover from.
             tracing::error!(error = ?e, capability = ?y, "minting a child delegation failed");
+            if crate::turn::scope_mint_oversize(&e) {
+                crate::target_scope_metrics::record_scoped_refusal(crate::target_scope_metrics::ScopedRefusal::MintOversize);
+                return Err(Early::Result(is_error_result(crate::turn::SCOPE_MINT_REFUSAL)));
+            }
             Err(Early::Result(is_error_result("capability call failed: delegation unavailable")))
         }
     }

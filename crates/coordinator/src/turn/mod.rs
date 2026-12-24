@@ -45,6 +45,8 @@ pub mod read_message;
 pub mod reply_rich;
 pub mod rich;
 pub mod sandbox;
+mod scope;
+pub(crate) use scope::{is_mint_oversize as scope_mint_oversize, SCOPE_MINT_REFUSAL};
 pub mod speak;
 pub mod volume;
 pub mod volume_metrics;
@@ -1925,6 +1927,9 @@ struct Admitted<'a> {
     /// W9: the warm row whose approved-command list let this `first_use` sandbox call skip the gate (also recorded on the narrowed entry
     /// the gate saw). Dispatch fails closed unless it claims exactly that row.
     sandbox_pre: Option<uuid::Uuid>,
+    /// The call's target scope, read once at admission (docs/specs/2026-12-24-v2-task-target-scope.md TS11); every mint of the call
+    /// carries it.
+    scope: kubeclaw_broker::ScopeClaim,
 }
 
 /// Everything from the `TASK_RESULT_TOOL` check through the approval gate. `Ok(Err((kind, value)))` is a pre-dispatch refusal:
@@ -1975,6 +1980,57 @@ async fn admit_tool_call<'a>(
     outcome
 }
 
+/// The tool-invocation quota of one call: consumed here; `Some` is the refusal when the quota is exceeded or the sender is anonymous.
+async fn tool_quota_refusal(deps: &TurnDeps, ctx: &TurnContext) -> anyhow::Result<Option<AdmitStop>> {
+    match quota::check_and_consume(
+        &deps.pool,
+        &ctx.principal,
+        Some(&ctx.channel_instance),
+        QuotaKind::ToolInvocation,
+    )
+    .await?
+    {
+        QuotaDecision::Allow => {}
+        QuotaDecision::Exceeded { retry_after_secs } => {
+            return Ok(Some(AdmitStop::Refused((
+                metrics::RefusalKind::Platform,
+                serde_json::json!({
+                    "content": [{"type": "text", "text": format!("quota exceeded for tool_invocation; retry after {retry_after_secs}s")}],
+                    "isError": true,
+                }),
+                failure::FailureCode::QuotaExceeded,
+                None,
+            ))));
+        }
+        // fu-11: never render this as a numeric retry-after -- see
+        // `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc comment.
+        QuotaDecision::AnonymousDenied => {
+            tracing::warn!(reason = ANONYMOUS_NO_BUCKET_REASON, turn_id = %ctx.turn_id.0, instance_id = %ctx.channel_instance, "tool call refused: anonymous sender with no tool_invocation bucket");
+            return Ok(Some(AdmitStop::Refused((
+                metrics::RefusalKind::Platform,
+                serde_json::json!({
+                    "content": [{"type": "text", "text": quota::ANONYMOUS_DENIED_MESSAGE}],
+                    "isError": true,
+                }),
+                failure::FailureCode::QuotaExceeded,
+                None,
+            ))));
+        }
+    }
+    Ok(None)
+}
+
+/// The call's target scope. A scope that cannot be read refuses the call; it is never downgraded to an unscoped one.
+async fn admit_scope(deps: &TurnDeps, ctx: &TurnContext) -> Result<kubeclaw_broker::ScopeClaim, AdmitStop> {
+    match scope::scope_claim_for(deps, ctx).await {
+        scope::ScopeLookup::Claim(claim) => Ok(claim),
+        scope::ScopeLookup::Failed => {
+            crate::target_scope_metrics::record_scoped_refusal(crate::target_scope_metrics::ScopedRefusal::LookupFailed);
+            Err(AdmitStop::Refused((metrics::RefusalKind::Platform, error_result(scope::SCOPE_LOOKUP_REFUSAL), failure::FailureCode::ToolUnavailable, None)))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn admit_tool_call_steps<'a>(
     deps: &TurnDeps,
@@ -2002,40 +2058,8 @@ async fn admit_tool_call_steps<'a>(
             None,
         ))));
     }
-    match quota::check_and_consume(
-        &deps.pool,
-        &ctx.principal,
-        Some(&ctx.channel_instance),
-        QuotaKind::ToolInvocation,
-    )
-    .await?
-    {
-        QuotaDecision::Allow => {}
-        QuotaDecision::Exceeded { retry_after_secs } => {
-            return Ok(Err(AdmitStop::Refused((
-                metrics::RefusalKind::Platform,
-                serde_json::json!({
-                    "content": [{"type": "text", "text": format!("quota exceeded for tool_invocation; retry after {retry_after_secs}s")}],
-                    "isError": true,
-                }),
-                failure::FailureCode::QuotaExceeded,
-                None,
-            ))));
-        }
-        // fu-11: never render this as a numeric retry-after -- see
-        // `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc comment.
-        QuotaDecision::AnonymousDenied => {
-            tracing::warn!(reason = ANONYMOUS_NO_BUCKET_REASON, turn_id = %ctx.turn_id.0, instance_id = %ctx.channel_instance, "tool call refused: anonymous sender with no tool_invocation bucket");
-            return Ok(Err(AdmitStop::Refused((
-                metrics::RefusalKind::Platform,
-                serde_json::json!({
-                    "content": [{"type": "text", "text": quota::ANONYMOUS_DENIED_MESSAGE}],
-                    "isError": true,
-                }),
-                failure::FailureCode::QuotaExceeded,
-                None,
-            ))));
-        }
+    if let Some(stop) = tool_quota_refusal(deps, ctx).await? {
+        return Ok(Err(stop));
     }
 
     let Some(tool) = visible.iter().find(|t| t.name == name) else {
@@ -2141,6 +2165,12 @@ async fn admit_tool_call_steps<'a>(
         }
     }
 
+    // The call's target scope is read ONCE, here, before the agent admission takes a run row and before any guard runs.
+    let scope = match admit_scope(deps, ctx).await {
+        Ok(claim) => claim,
+        Err(stop) => return Ok(Err(stop)),
+    };
+
     // Subagent tools: validate the arguments, authorize the profile and take the per-turn slot, the quota and (foreground) the run row.
     // Before the guards, so the guard still sees the call; a guard's rewrite of these arguments is refused (below), so the arguments
     // the profile was authorized with are the ones dispatch uses.
@@ -2178,7 +2208,7 @@ async fn admit_tool_call_steps<'a>(
                 .map_err(|_| "the rewritten arguments do not satisfy the tool's input schema".to_string())
         };
         let request = hooks::ToolCallRequest { tool: name, source, capability, raw_tool, tool_use_id, arguments: &arguments };
-        let outcome = hooks::run_tool_call_hooks(deps, ctx, &request, guard_authz, &rewrite_ok).await?;
+        let outcome = hooks::run_tool_call_hooks(deps, ctx, &request, guard_authz, &rewrite_ok, &scope).await?;
         (outcome.verdict, outcome.asked_by)
     };
     let (verdict, asked_by) = verdict;
@@ -2295,7 +2325,7 @@ async fn admit_tool_call_steps<'a>(
             GateOutcome::Parked => return Ok(Err(AdmitStop::Parked)),
         }
     }
-    Ok(Ok(Admitted { tool, arguments, rewritten_by, agent: admission_slot.take(), sandbox_pre }))
+    Ok(Ok(Admitted { tool, arguments, rewritten_by, agent: admission_slot.take(), sandbox_pre, scope }))
 }
 
 /// The model-visible refusal text of the approval gate. A sandbox call's canonical string carries its stdin and settings, so the generic
@@ -2511,6 +2541,7 @@ async fn dispatch_sandbox(
     arguments: serde_json::Value,
     pre: Option<uuid::Uuid>,
     tool_use_id: &str,
+    scope: &kubeclaw_broker::ScopeClaim,
 ) -> anyhow::Result<DispatchResult> {
     let refused = |label: &str, outcome: &'static str, code: failure::FailureCode, text: &str| {
         sandbox::record(label, outcome);
@@ -2583,8 +2614,7 @@ async fn dispatch_sandbox(
         arguments: serde_json::Value::Null,
         turn_id: ctx.turn_id.0.clone(),
         workspace: format!("/workspace/{}", ctx.turn_id.0),
-        // scope: supplied by the call
-        scope: kubeclaw_broker::ScopeClaim::Unscoped,
+        scope: scope.clone(),
     };
     // V4-V7: the sandbox's managed volumes are taken (leases, heartbeats) just before the Job; `held` releases them behind the release
     // barrier when this call ends, however it ends. A `/work` volume replaces the emptyDir through its mount.
@@ -2611,6 +2641,10 @@ async fn dispatch_sandbox(
         Ok(result) => result,
         Err(e) => {
             tracing::error!(error = ?e, sandbox = %entry.name, "sandbox Job run failed");
+            if scope::is_mint_oversize(&e) {
+                sandbox::record(&entry.name, "refused");
+                return Ok(scope_mint_refusal());
+            }
             return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, crate::task::background_text::TOOL_COULD_NOT_BE_RUN);
         }
     };
@@ -2642,6 +2676,7 @@ async fn dispatch_tool_call(
     rich: &mut rich::TurnRichState,
     sandbox_pre: Option<uuid::Uuid>,
     bounds: CallBounds,
+    scope: &kubeclaw_broker::ScopeClaim,
 ) -> anyhow::Result<DispatchResult> {
     match &tool.source {
         ToolSource::Builtin(b) => {
@@ -2674,7 +2709,7 @@ async fn dispatch_tool_call(
             }
         }
         ToolSource::Registry(_) | ToolSource::Capability { .. } | ToolSource::Sandbox(_) => {
-            dispatch_external_tool_call(deps, ctx, tool, name, arguments, meta, tool_use_id, owned_blobs, resolved, window, sandbox_pre, bounds).await
+            dispatch_external_tool_call(deps, ctx, tool, name, arguments, meta, tool_use_id, owned_blobs, resolved, window, sandbox_pre, bounds, scope).await
         }
         // The execute closures route an admitted agent call to `agent` before it gets here (P4).
         ToolSource::Agent { .. } => anyhow::bail!("dispatch_tool_call was handed the agent tool {name}"),
@@ -2741,7 +2776,7 @@ fn capability_call_timeout(deps: &TurnDeps, capability: &kubeclaw_store::capabil
 
 /// Spec §4.6: the delegation of a registry tool with a non-empty `uses` (its TTL covers the Job's full lifetime, `timeout_seconds`
 /// plus the slack). A mint failure is this call's model-visible refusal, with a fixed message. No keyring: a tool simply gets none.
-fn registry_delegation(deps: &TurnDeps, ctx: &TurnContext, manifest: &crate::jobs::ToolManifestRow) -> Result<Option<String>, DispatchResult> {
+fn registry_delegation(deps: &TurnDeps, ctx: &TurnContext, manifest: &crate::jobs::ToolManifestRow, scope: &kubeclaw_broker::ScopeClaim) -> Result<Option<String>, DispatchResult> {
     let Some(keyring) = deps.keyring.as_ref() else { return Ok(None) };
     delegation::turn_delegation(
         keyring,
@@ -2750,11 +2785,13 @@ fn registry_delegation(deps: &TurnDeps, ctx: &TurnContext, manifest: &crate::job
         &manifest.uses, None,
         std::time::Duration::from_secs(manifest.timeout_seconds as u64)
             + crate::jobs::k8s::TIMEOUT_SLACK,
-        // scope: supplied by the call
-        &kubeclaw_broker::ScopeClaim::Unscoped,
+        scope,
     )
     .map_err(|e| {
         tracing::error!(error = ?e, tool = %manifest.name, "minting tool delegation token failed");
+        if scope::is_mint_oversize(&e) {
+            return scope_mint_refusal();
+        }
         DispatchResult::failed(
             failure::FailureCode::InternalError,
             error_result(&format!("tool {} could not be run: delegation unavailable for this turn", manifest.name)),
@@ -2820,11 +2857,12 @@ async fn dispatch_external_tool_call(
     window: u32,
     sandbox_pre: Option<uuid::Uuid>,
     bounds: CallBounds,
+    scope: &kubeclaw_broker::ScopeClaim,
 ) -> anyhow::Result<DispatchResult> {
     match &tool.source {
         ToolSource::Builtin(_) => anyhow::bail!("dispatch_external_tool_call was handed the built-in tool {name}"),
         ToolSource::Agent { .. } => anyhow::bail!("dispatch_external_tool_call was handed the agent tool {name}"),
-        ToolSource::Sandbox(snapshot) => dispatch_sandbox(deps, ctx, snapshot, arguments, sandbox_pre, tool_use_id).await,
+        ToolSource::Sandbox(snapshot) => dispatch_sandbox(deps, ctx, snapshot, arguments, sandbox_pre, tool_use_id, scope).await,
         ToolSource::Registry(manifest) => {
             // A background run runs a tool that declares `background` in-line: the foreground path below, with a clone whose timeout is
             // the in-line one (docs/specs/2026-12-24-v2-long-running-tools.md LT21, LT22). Every refusal comes before any Job or lease.
@@ -2911,8 +2949,7 @@ async fn dispatch_external_tool_call(
                 arguments,
                 turn_id: ctx.turn_id.0.clone(),
                 workspace: format!("/workspace/{}", ctx.turn_id.0),
-                // scope: supplied by the call
-                scope: kubeclaw_broker::ScopeClaim::Unscoped,
+                scope: scope.clone(),
             };
             // G5c: a tool that declares `background` NEVER runs inside the turn. Every gate above already ran (tool_invocation
             // quota, tool:<name>, D0 credentials, workspace caps). The row, the caps, the tokens and the detached supervisor are
@@ -2932,7 +2969,7 @@ async fn dispatch_external_tool_call(
             // Spec §4.6: a tool with a non-empty `uses` gets a delegation
             // (TTL covers the Job's full lifetime). A mint failure fails only
             // this call, model-visibly, with a fixed message.
-            let delegation = match registry_delegation(deps, ctx, manifest) {
+            let delegation = match registry_delegation(deps, ctx, manifest, scope) {
                 Ok(d) => d,
                 Err(refused) => return Ok(refused),
             };
@@ -2998,6 +3035,9 @@ async fn dispatch_external_tool_call(
                 Ok(result) => result,
                 Err(e) => {
                     tracing::error!(error = ?e, tool = name, "tool Job run failed");
+                    if scope::is_mint_oversize(&e) {
+                        return Ok(scope_mint_refusal());
+                    }
                     return Ok(DispatchResult::failed(
                         failure::FailureCode::ToolUnavailable,
                         error_result(crate::task::background_text::TOOL_COULD_NOT_BE_RUN),
@@ -3081,9 +3121,7 @@ async fn dispatch_external_tool_call(
             let user_creds = if upstream {
                 None
             } else {
-                // scope: supplied by the call
-                let scope = kubeclaw_broker::ScopeClaim::Unscoped;
-                match capability_user_credentials_coded(deps, keyring, ctx, capability, name, &scope).await {
+                match capability_user_credentials_coded(deps, keyring, ctx, capability, name, scope).await {
                     Ok(u) => u,
                     Err((code, failed)) => return Ok(DispatchResult::failed(code, failed)),
                 }
@@ -3106,9 +3144,7 @@ async fn dispatch_external_tool_call(
             let delegation = if upstream {
                 None
             } else {
-                // scope: supplied by the call
-                let scope = kubeclaw_broker::ScopeClaim::Unscoped;
-                match capability_call_delegation(deps, keyring, ctx, capability, name, effective, &scope) {
+                match capability_call_delegation(deps, keyring, ctx, capability, name, effective, scope) {
                     Ok(d) => d,
                     Err(failed) => return Ok(failed),
                 }
@@ -3296,7 +3332,7 @@ async fn execute_call<'a>(
     prepared: Prepared<'a>,
     dispatched: &std::sync::atomic::AtomicBool,
 ) -> CallDone {
-    execute_with(env, prepared, dispatched, |tool, arguments, call, admission, sandbox_pre| async move {
+    execute_with(env, prepared, dispatched, |tool, arguments, call, admission, sandbox_pre, scope| async move {
         if let ToolSource::Agent { mode } = &tool.source {
             return agent_arm(env, tool, *mode, admission).await;
         }
@@ -3315,6 +3351,7 @@ async fn execute_call<'a>(
             rich,
             sandbox_pre,
             CallBounds::of(&env),
+            &scope,
         )
         .await
     })
@@ -3341,7 +3378,7 @@ fn agent_arm<'a>(
 /// Phase 2 for a registry or capability call: the same body as `execute_call`, but it takes no `&mut` turn state, so it can sit inside
 /// the parallel segment's stream. A built-in reaching it is an internal error (a built-in is never eligible).
 async fn execute_external<'a>(env: CallEnv<'a>, prepared: Prepared<'a>, dispatched: &std::sync::atomic::AtomicBool) -> CallDone {
-    execute_with(env, prepared, dispatched, |tool, arguments, call, admission, sandbox_pre| async move {
+    execute_with(env, prepared, dispatched, |tool, arguments, call, admission, sandbox_pre, scope| async move {
         if let ToolSource::Agent { mode } = &tool.source {
             return agent_arm(env, tool, *mode, admission).await;
         }
@@ -3358,6 +3395,7 @@ async fn execute_external<'a>(env: CallEnv<'a>, prepared: Prepared<'a>, dispatch
             env.window,
             sandbox_pre,
             CallBounds::of(&env),
+            &scope,
         )
         .await
     })
@@ -3373,12 +3411,12 @@ async fn execute_with<'a, F, Fut>(
     dispatch: F,
 ) -> CallDone
 where
-    F: FnOnce(&'a VisibleTool, serde_json::Value, CallRef<'a>, Option<agent::AgentAdmission>, Option<uuid::Uuid>) -> Fut,
+    F: FnOnce(&'a VisibleTool, serde_json::Value, CallRef<'a>, Option<agent::AgentAdmission>, Option<uuid::Uuid>, kubeclaw_broker::ScopeClaim) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<DispatchResult>>,
 {
     match prepared {
         Prepared::Admitted { call, admitted, tool_source, started } => {
-            let Admitted { tool, arguments, rewritten_by, agent, sandbox_pre } = admitted;
+            let Admitted { tool, arguments, rewritten_by, agent, sandbox_pre, scope } = admitted;
             // D8: an inner call holds one permit of its turn's inner semaphore from after admission until its execution (dispatch and
             // result guard) completes. `settle` never waits on a permit, so a finished sibling parked in the stream cannot deadlock.
             // `started` was taken at admission, so `duration_ms` includes the wait for an inner permit.
@@ -3404,7 +3442,7 @@ where
                 let visible_name = failure::sanitize_tool_name(call.name);
                 activity.started(env.deps, env.ctx, env.call_base, call.idx, &visible_name, &arguments).await;
             }
-            let dispatch_result = dispatch(tool, arguments, call, agent, sandbox_pre).await;
+            let dispatch_result = dispatch(tool, arguments, call, agent, sandbox_pre, scope).await;
             finish_call(
                 env,
                 call,
@@ -3993,9 +4031,9 @@ async fn capability_user_credentials(
     ctx: &TurnContext,
     capability: &kubeclaw_store::capability::CapabilityRow,
     tool: &str,
+    scope: &kubeclaw_broker::ScopeClaim,
 ) -> Result<Option<CapabilityUserCredentials>, serde_json::Value> {
-    // scope: supplied by the call
-    capability_user_credentials_coded(deps, keyring, ctx, capability, tool, &kubeclaw_broker::ScopeClaim::Unscoped)
+    capability_user_credentials_coded(deps, keyring, ctx, capability, tool, scope)
         .await
         .map_err(|(_, refusal)| refusal)
 }
@@ -4076,6 +4114,10 @@ async fn capability_user_credentials_coded(
         )
         .map_err(|e| {
             tracing::error!(error = ?e, capability = %capability.name, "minting user-credential token failed");
+            if scope::is_mint_oversize(&e) {
+                crate::target_scope_metrics::record_scoped_refusal(crate::target_scope_metrics::ScopedRefusal::MintOversize);
+                return (F::ToolUnavailable, refusal(scope::SCOPE_MINT_REFUSAL.to_string()));
+            }
             unavailable()
         })?;
     Ok(Some(CapabilityUserCredentials {
@@ -4083,6 +4125,12 @@ async fn capability_user_credentials_coded(
         services,
         names: resolved.into_iter().map(|(n, _)| n).collect(),
     }))
+}
+
+/// The refusal of a call whose scoped credentials do not fit the token ceiling: never retried with an unscoped token.
+fn scope_mint_refusal() -> DispatchResult {
+    crate::target_scope_metrics::record_scoped_refusal(crate::target_scope_metrics::ScopedRefusal::MintOversize);
+    DispatchResult::failed(failure::FailureCode::ToolUnavailable, error_result(scope::SCOPE_MINT_REFUSAL))
 }
 
 /// The delegation of one capability tool call (its TTL is the call's effective timeout). A mint failure is this call's model-visible
@@ -4108,6 +4156,9 @@ fn capability_call_delegation(
     )
     .map_err(|e| {
         tracing::error!(error = ?e, capability = %capability.name, "minting delegation token failed");
+        if scope::is_mint_oversize(&e) {
+            return scope_mint_refusal();
+        }
         DispatchResult::failed(
             failure::FailureCode::InternalError,
             error_result(&format!("capability tool {name} could not be called: delegation unavailable for this turn")),
@@ -6898,7 +6949,7 @@ mod claims_site_tests {
         assert!(entry.task_scoped());
         let snapshot = sandbox::SandboxSnapshot { entries: [(entry.name.clone(), entry)].into() };
         let args = serde_json::json!({"sandbox": "box_task_unit", "argv": ["/bin/echo", "hi"]});
-        let out = dispatch_sandbox(&d, &ctx, &snapshot, args, None, "tu1").await.unwrap();
+        let out = dispatch_sandbox(&d, &ctx, &snapshot, args, None, "tu1", &kubeclaw_broker::ScopeClaim::Unscoped).await.unwrap();
         assert_eq!(out.failure, Some(failure::FailureCode::ToolUnavailable));
         assert_eq!(out.result["isError"], true);
         assert_eq!(out.result["content"][0]["text"], "available only in background runs");

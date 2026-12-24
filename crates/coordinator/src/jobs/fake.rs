@@ -237,6 +237,8 @@ pub struct FakeJobRunner {
     fed: Mutex<Vec<(String, serde_json::Value)>>,
     /// (tool name, delegation) recorded on every call.
     delegations: Mutex<Vec<(String, Option<String>)>>,
+    /// (tool name, the call's target scope claim) recorded on every call.
+    scopes: Mutex<Vec<(String, kubeclaw_broker::ScopeClaim)>>,
     /// (tool name, identity) recorded on every call.
     identities: Mutex<Vec<(String, Option<String>)>>,
     /// (tool name, grant) of every `run_with_services` call.
@@ -253,6 +255,8 @@ pub struct FakeJobRunner {
     waits: HashMap<String, Arc<Gate>>,
     /// Per tool name: the gate opens right after `run` answered.
     opens: HashMap<String, Arc<Gate>>,
+    /// Per tool name: `run` records the call, then fails with this error text (a runner whose mint or create failed).
+    run_errors: HashMap<String, String>,
     /// Per tool name: `run` stays in flight this long (after its rendezvous and gate) before it answers.
     holds: HashMap<String, std::time::Duration>,
     /// Warm sandbox pods (W3/W4).
@@ -459,6 +463,8 @@ impl FakeJobRunner {
             received_changed: tokio::sync::Notify::new(),
             fed: Mutex::new(Vec::new()),
             delegations: Mutex::new(Vec::new()),
+            scopes: Mutex::new(Vec::new()),
+            run_errors: HashMap::new(),
             identities: Mutex::new(Vec::new()),
             grants: Mutex::new(Vec::new()),
             egress: Mutex::new(Default::default()),
@@ -477,6 +483,12 @@ impl FakeJobRunner {
             dropped: Mutex::new(Vec::new()),
             workload_probe: Mutex::new(None),
         }
+    }
+
+    /// `run` of `tool` records the call, then fails with `message` (a runner whose mint or create failed).
+    pub fn with_run_error(mut self, tool: &str, message: &str) -> Self {
+        self.run_errors.insert(tool.to_string(), message.to_string());
+        self
     }
 
     /// `run` of `tool` stays in flight for `hold` before it answers: calls that wrongly overlap then do so inside the window a
@@ -618,6 +630,11 @@ impl FakeJobRunner {
             .filter(|(name, _)| name == tool_name)
             .map(|(_, d)| d.clone())
             .collect()
+    }
+
+    /// The target scope claims this runner was handed for `tool_name`, in call order.
+    pub fn scopes_for(&self, tool_name: &str) -> Vec<kubeclaw_broker::ScopeClaim> {
+        self.scopes.lock().unwrap().iter().filter(|(name, _)| name == tool_name).map(|(_, s)| s.clone()).collect()
     }
 
     /// The identity tokens this runner was handed for `tool_name`, in call order.
@@ -1016,6 +1033,10 @@ impl JobRunner for FakeJobRunner {
             .lock()
             .unwrap()
             .push((tool.name.clone(), delegation.map(str::to_string)));
+        self.scopes.lock().unwrap().push((tool.name.clone(), inv.scope.clone()));
+        if let Some(message) = self.run_errors.get(&tool.name) {
+            return Err(anyhow::anyhow!(message.clone()));
+        }
         self.received
             .lock()
             .unwrap()

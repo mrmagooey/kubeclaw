@@ -911,15 +911,21 @@ async fn apply_scope_start(
 /// The scope task `id` carries: `(root, canonical value as stored)`, `None` when the row is unscoped or missing. The value is jsonb
 /// as stored: re-canonicalise before it is shown, hashed or put in a token.
 pub async fn target_scope_of(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<(uuid::Uuid, serde_json::Value)>> {
+    Ok(target_scope_lookup(pool, id).await?.flatten())
+}
+
+/// [`target_scope_of`] that tells a missing row (`None`) from an unscoped one (`Some(None)`): a call that needs the answer to be
+/// certain refuses on the first.
+pub async fn target_scope_lookup(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<Option<(uuid::Uuid, serde_json::Value)>>> {
     let row: Option<(Option<uuid::Uuid>, Option<serde_json::Value>)> =
         sqlx::query_as("SELECT target_scope_root, target_scope FROM task WHERE id = $1")
             .bind(id.0)
             .fetch_optional(pool)
             .await?;
-    Ok(match row {
-        Some((Some(root), Some(scope))) => Some((root, scope)),
+    Ok(row.map(|r| match r {
+        (Some(root), Some(scope)) => Some((root, scope)),
         _ => None,
-    })
+    }))
 }
 
 /// D1: the largest `chain_depth` among the given task rows (any source), `None` when none of them exists. A follow-up turn's depth is

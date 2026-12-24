@@ -9,6 +9,56 @@ static STARTS: CounterVec = CounterVec::new(
     &["outcome"],
 );
 
+static REFUSED: CounterVec = CounterVec::new(
+    "kubeclaw_scoped_calls_refused_total",
+    "Tool calls of a task with a target scope refused before they started, by reason.",
+    &["reason"],
+);
+
+/// Why a scoped task's call was refused before it started (Part 1 records the first four).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopedRefusal {
+    /// The task's scope could not be read.
+    LookupFailed,
+    /// A sandbox or tool that needs a profile pod.
+    ProfilePod,
+    /// A sandbox shared with other work.
+    ConversationPod,
+    /// The call's token would exceed the scoped token ceiling.
+    MintOversize,
+    /// The per-task network policy could not be ensured.
+    PolicyFailed,
+    /// The per-task network policy refused the target.
+    TargetDenied,
+}
+
+const REFUSALS: [ScopedRefusal; 6] = [
+    ScopedRefusal::LookupFailed,
+    ScopedRefusal::ProfilePod,
+    ScopedRefusal::ConversationPod,
+    ScopedRefusal::MintOversize,
+    ScopedRefusal::PolicyFailed,
+    ScopedRefusal::TargetDenied,
+];
+
+impl ScopedRefusal {
+    fn label(self) -> &'static str {
+        match self {
+            Self::LookupFailed => "lookup_failed",
+            Self::ProfilePod => "profile_pod",
+            Self::ConversationPod => "conversation_pod",
+            Self::MintOversize => "mint_oversize",
+            Self::PolicyFailed => "policy_failed",
+            Self::TargetDenied => "target_denied",
+        }
+    }
+}
+
+/// Counts one scoped call refused before it started.
+pub fn record_scoped_refusal(reason: ScopedRefusal) {
+    REFUSED.add(&[reason.label()], 1);
+}
+
 /// How a start decided its task's target scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartOutcome {
@@ -63,6 +113,10 @@ pub fn render(out: &mut String) {
         STARTS.with(&[outcome.label()]);
     }
     STARTS.render(out);
+    for reason in REFUSALS {
+        REFUSED.with(&[reason.label()]);
+    }
+    REFUSED.render(out);
 }
 
 #[cfg(test)]
@@ -82,5 +136,19 @@ mod tests {
             assert!(out.contains(&line), "{line}: {out}");
         }
         assert_eq!(ALL.len(), 7);
+    }
+
+    #[test]
+    fn refused_metric_family_renders_all_six_reasons() {
+        record_scoped_refusal(ScopedRefusal::MintOversize);
+        let mut out = String::new();
+        render(&mut out);
+        for r in REFUSALS {
+            let line = format!(
+                "kubeclaw_scoped_calls_refused_total{{reason=\"{}\"}} ",
+                r.label()
+            );
+            assert!(out.contains(&line), "{line}: {out}");
+        }
     }
 }

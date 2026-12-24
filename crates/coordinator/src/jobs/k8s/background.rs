@@ -100,6 +100,11 @@ impl K8sJobRunner {
                 &inv.scope,
             ) {
                 Ok(t) => Some(t),
+                Err(e) if crate::turn::scope_mint_oversize(&e) => {
+                    tracing::error!(job = %name, tool = %tool.name, error = ?e, "a scoped background token is over the ceiling: the Job is not started");
+                    crate::target_scope_metrics::record_scoped_refusal(crate::target_scope_metrics::ScopedRefusal::MintOversize);
+                    return Ok(StartOutcome::Failed(JobResult::Error { exit_code: 1, stderr_tail: crate::turn::SCOPE_MINT_REFUSAL.to_string() }));
+                }
                 Err(e) => return fail(e),
             }
         };

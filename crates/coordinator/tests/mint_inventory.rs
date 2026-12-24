@@ -309,9 +309,9 @@ fn tool_invocation_deserialises_unscoped() {
     assert!(out.get("scope").is_none(), "{out}");
 }
 
-/// Every production line that names `ScopeClaim::Unscoped` says why: `// unscoped: <class>` for the sites that are never scoped, or
-/// `// scope: supplied by the call` for the placeholder a scope-capable site's caller passes until the real claim is read. The one
-/// other place is the invocation decoder's default.
+/// Every production line that names `ScopeClaim::Unscoped` says why with `// unscoped: <class>`; the placeholder
+/// `// scope: supplied by the call` no longer exists (the six scope-capable sites take the call's claim). The one other place is the
+/// invocation decoder's default.
 #[test]
 fn only_the_invocation_decoder_names_unscoped_by_default() {
     let root = src_root();
@@ -336,9 +336,13 @@ fn only_the_invocation_decoder_names_unscoped_by_default() {
             {
                 continue;
             }
-            let near = |s: &&str| {
-                s.contains("// unscoped:") || s.contains("// scope: supplied by the call")
-            };
+            let near = |s: &&str| s.contains("// unscoped:");
+            assert!(
+                !l.contains("scope: supplied by the call")
+                    && !(i > 0 && lines[i - 1].contains("scope: supplied by the call")),
+                "a placeholder is left at {rel}:{}",
+                i + 1
+            );
             let marked = near(l) || (i > 0 && near(&lines[i - 1]));
             if rel == "jobs/mod.rs"
                 && lines[i.saturating_sub(3)..=i]
