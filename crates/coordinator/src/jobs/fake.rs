@@ -280,6 +280,9 @@ pub struct FakeJobRunner {
     /// listing, an admission and a dispatch).
     ready_hook: Mutex<Option<ReadyHook>>,
     ready_calls: std::sync::atomic::AtomicUsize,
+    /// Test hook: awaited at the start of every `task_policies` call, before the list is read (to change the world between the
+    /// policy sweep's list and its store read).
+    policy_list_hook: Mutex<Option<PolicyListHook>>,
     /// (tool name, the Job id the call carried, whether its `egress_workload` row existed when `run` was entered). The second is checked only
     /// when `probe_egress_workloads` gave this fake a pool.
     job_ids: Mutex<Vec<RecordedJobId>>,
@@ -295,6 +298,9 @@ type RecordedJobId = (String, Option<uuid::Uuid>, Option<bool>);
 
 /// The type of the `sandbox_network_ready` test hook.
 pub type ReadyHook = Arc<dyn Fn(usize) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+/// The type of the `task_policies` test hook.
+pub type PolicyListHook = Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
 /// A 403-shaped API error, as the API server answers a verb the coordinator's Role does not grant.
 fn forbidden_error(message: &str) -> anyhow::Error {
@@ -327,6 +333,10 @@ impl FakeJobRunner {
     pub fn set_sandbox_ready_hook(&self, hook: Option<ReadyHook>) {
         self.ready_calls.store(0, std::sync::atomic::Ordering::SeqCst);
         *self.ready_hook.lock().unwrap() = hook;
+    }
+    /// Installs (or removes) the hook awaited at the start of every `task_policies` call.
+    pub fn set_policy_list_hook(&self, hook: Option<PolicyListHook>) {
+        *self.policy_list_hook.lock().unwrap() = hook;
     }
     /// Scripts the next `warm_exec` result (consumed in order; once the queue is empty the default echoes the spec's argv).
     pub fn script_warm_exec(&self, r: Result<Vec<u8>, WarmExecError>) {
@@ -530,6 +540,7 @@ impl FakeJobRunner {
             policies: Mutex::new(Policies::default()),
             vols: Mutex::new(Vols::default()),
             ready_hook: Mutex::new(None),
+            policy_list_hook: Mutex::new(None),
             ready_calls: std::sync::atomic::AtomicUsize::new(0),
             job_ids: Mutex::new(Vec::new()),
             timeouts: Mutex::new(Vec::new()),
@@ -777,6 +788,10 @@ impl JobRunner for FakeJobRunner {
     }
 
     async fn task_policies(&self) -> anyhow::Result<Vec<crate::jobs::TaskPolicy>> {
+        let hook = self.policy_list_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook().await;
+        }
         use crate::jobs::k8s::scope_policy as sp;
         use crate::jobs::{TaskPolicy, TaskPolicyKind};
         let mut p = self.policies.lock().unwrap();

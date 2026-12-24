@@ -1385,3 +1385,49 @@ async fn stop_task_ended_stops_a_starting_row_with_a_null_lease() {
     assert_eq!(stopped[0].id, null_lease.id);
     assert_eq!(warm_row(&w, live_lease.id).await.state, "starting");
 }
+
+#[tokio::test]
+async fn stop_scope_root_stops_live_rows_of_that_roots_tasks_only() {
+    let w = world().await;
+    let (root, other, unscoped) = (
+        running_task(&w).await,
+        running_task(&w).await,
+        running_task(&w).await,
+    );
+    for t in [root, other] {
+        sqlx::query("UPDATE task SET target_scope = '{\"targets\": [{\"cidr\": \"10.20.30.0/24\"}]}'::jsonb, target_scope_root = id WHERE id = $1")
+            .bind(t)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    let mut rows = Vec::new();
+    for (name, task) in [
+        ("root", Some(root)),
+        ("other", Some(other)),
+        ("unscoped", Some(unscoped)),
+        ("conv", None),
+    ] {
+        let r = start_in(&w, name, task, CAPS).await.unwrap();
+        make_ready(&w, &r).await;
+        rows.push((name, r.id));
+    }
+    let id_of = |n: &str| rows.iter().find(|(name, _)| *name == n).unwrap().1;
+    let stopped = warm::stop_scope_root(&w.pool, root).await.unwrap();
+    assert_eq!(
+        stopped.iter().map(|s| s.id).collect::<Vec<_>>(),
+        vec![id_of("root")]
+    );
+    assert_eq!(stopped[0].reason, "scope_policy");
+    assert_eq!(warm_row(&w, id_of("root")).await.state, "stopping");
+    for n in ["other", "unscoped", "conv"] {
+        assert_ne!(warm_row(&w, id_of(n)).await.state, "stopping", "{n}");
+    }
+    assert!(
+        warm::stop_scope_root(&w.pool, root)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a stopping row is not stopped twice"
+    );
+}

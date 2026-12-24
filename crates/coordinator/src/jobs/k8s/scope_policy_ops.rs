@@ -52,8 +52,6 @@ pub fn render(out: &mut String) {
 }
 
 /// Sets `kubeclaw_task_network_policies_active` (the sweep, after its list).
-// The sweep is the only caller and does not exist yet.
-#[allow(dead_code)]
 pub(crate) fn set_active(n: usize) {
     ACTIVE.set(n as f64);
 }

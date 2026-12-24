@@ -690,6 +690,8 @@ mod foreground;
 mod probe;
 #[cfg(test)]
 mod scope_egress_tests;
+#[cfg(test)]
+mod scope_sweep_tests;
 pub mod scope_policy;
 mod scope_policy_ops;
 mod spec;
@@ -709,6 +711,7 @@ pub use env::tool_job_name;
 pub use egress::EgressChoice;
 pub use spec::{build_job_spec, build_job_spec_with, build_warm_pod, BackgroundSpec};
 pub use scope_policy_ops::{policy_forbidden, render as render_policy_metrics};
+pub(crate) use scope_policy_ops::set_active as set_policies_active;
 pub use warm::warm_forbidden;
 pub(crate) use egress::{egress_gate_of, warm_policy_failed, warm_scope_refusal};
 pub(crate) use exit::tool_job_failed;

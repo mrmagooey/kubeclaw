@@ -132,7 +132,7 @@ crates/store/src/sandbox.rs sandbox_exec warm_sandboxes managed_volumes
 deploy/components/warm-sandboxes/* warm_sandboxes install_render
 crates/coordinator/src/turn/warm.rs warm_sandboxes task_workspaces
 crates/coordinator/src/task/warm_sweep.rs warm_sandboxes task_workspaces
-crates/store/src/warm_sandbox.rs warm_sandboxes task_workspaces
+crates/store/src/warm_sandbox.rs warm_sandboxes task_workspaces task_target_scope
 deploy/components/managed-volumes/* managed_volumes install_render
 deploy/components/postgres-backup/* postgres_backup install_render sweep_hold
 deploy/reference/postgres-restore-job.yaml postgres_backup install_render
@@ -141,6 +141,8 @@ crates/store/src/volume.rs managed_volumes task_workspaces
 crates/coordinator/src/admin/volume_routes.rs managed_volumes task_workspaces
 crates/coordinator/src/turn/volume*.rs managed_volumes task_workspaces
 crates/coordinator/src/task/volume_sweep.rs managed_volumes task_workspaces
+crates/coordinator/src/task/scope_policy_sweep.rs task_target_scope
+crates/store/src/task.rs task_target_scope
 e2e/manifests/kustomization.yaml warm_sandboxes sandbox_exec managed_volumes
 crates/coordinator/src/config.rs warm_sandboxes managed_volumes
 crates/coordinator/src/metrics.rs warm_sandboxes managed_volumes task_workspaces

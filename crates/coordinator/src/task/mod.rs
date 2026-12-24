@@ -13,6 +13,7 @@ pub mod store_result;
 pub mod supervision;
 pub mod sweep;
 pub mod tools;
+pub mod scope_policy_sweep;
 pub mod volume_sweep;
 pub mod warm_sweep;
 
@@ -261,6 +262,8 @@ pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) -> crate::s
     warm_sweep::tick(deps).await;
     // Managed volume sweep (V11): the same shape (leader only), at most every 60 s.
     volume_sweep::tick(deps).await;
+    // Per-task NetworkPolicy sweep (TS38): the same shape, only with the gate on.
+    scope_policy_sweep::tick(deps).await;
     result
 }
 
