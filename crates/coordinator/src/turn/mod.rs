@@ -2664,6 +2664,7 @@ fn capability_call_context(
         max_response_bytes: Some(context::response_budget_bytes(window, group_size)),
         agent_run_id: ctx.agent_run().map(|r| r.to_string()),
         user_services: user_creds.map(|u| u.services.clone()).unwrap_or_default(),
+        ..CallContext::default()
     }
 }
 

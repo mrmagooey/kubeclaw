@@ -85,6 +85,7 @@ async fn a_call_through_the_broker_decodes_sse_and_suppresses_kubeclaw_meta_head
         max_response_bytes: Some(1000),
         agent_run_id: None,
         user_services: [("svc".to_string(), "http://b/s/1".to_string())].into(),
+        ..Default::default()
     };
     let user = UserCredentialToken::new("utok".into());
     let out = c.call_tool_at(&target, "", "search", json!({"q": "x"}), Some("deleg"), Some(&user), &ctx).await.unwrap();

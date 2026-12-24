@@ -158,7 +158,32 @@ pub const CAPABILITY_CALL_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// TTL of a delegation token minted for one capability/hook call
 /// (spec §4.6): the call timeout + 5 s, so it outlives exactly the call.
 pub fn delegation_ttl() -> std::time::Duration {
-    CAPABILITY_CALL_TIMEOUT + std::time::Duration::from_secs(5)
+    delegation_ttl_for(CAPABILITY_CALL_TIMEOUT)
+}
+
+/// TTL of a delegation (or broker) token for a call allowed `call_timeout`: the timeout + 5 s.
+pub fn delegation_ttl_for(call_timeout: std::time::Duration) -> std::time::Duration {
+    call_timeout + std::time::Duration::from_secs(5)
+}
+
+/// How long one `tools/call` may take (docs/specs/2026-12-24-v2-long-running-tools.md LT7).
+/// `declared` is the manifest's per-tool value, `ceiling` the operator's maximum, `default` the client's default request
+/// timeout and `left` the time the surrounding turn, run or request still has. A call at or below `default` is never clamped;
+/// an extended one is cut to `left` but never below `default`.
+pub fn effective_call_timeout(
+    declared: Option<std::time::Duration>,
+    ceiling: std::time::Duration,
+    default: std::time::Duration,
+    left: Option<std::time::Duration>,
+) -> std::time::Duration {
+    let base = declared.map_or(default, |d| d.min(ceiling));
+    if base <= default {
+        return base;
+    }
+    match left {
+        Some(left) => base.min(left.max(default)),
+        None => base,
+    }
 }
 
 use kubeclaw_store::registry::Upstream;
@@ -320,6 +345,10 @@ pub struct CallContext {
     pub agent_run_id: Option<String>,
     /// Non-secret per-service broker URLs for the capability's `user_credentials` (never the token itself).
     pub user_services: std::collections::BTreeMap<String, String>,
+    /// How long this `tools/call` may take (`effective_call_timeout`); `None` is the client's default request timeout. Never sent.
+    pub call_timeout: Option<std::time::Duration>,
+    /// The background run whose own task note receives progress the capability streams for this call; `None` drops progress. Never sent.
+    pub progress_task: Option<uuid::Uuid>,
 }
 
 impl CallContext {
@@ -392,6 +421,12 @@ pub async fn within<T>(timeout: std::time::Duration, call: impl std::future::Fut
 
 #[async_trait]
 pub trait CapabilityClient: Send + Sync {
+    /// The request timeout a call gets when nothing longer is declared: the `default` of `effective_call_timeout`.
+    /// `HttpMcpClient` returns the timeout it was built with; fakes keep `CAPABILITY_CALL_TIMEOUT`.
+    fn default_call_timeout(&self) -> std::time::Duration {
+        CAPABILITY_CALL_TIMEOUT
+    }
+
     /// `initialize` then `tools/list`. Called once per turn per capability.
     async fn list_tools(&self, endpoint: &str, token: &str) -> anyhow::Result<Vec<McpTool>>;
 
@@ -872,6 +907,50 @@ mod tests {
     fn delegation_ttl_is_the_call_timeout_plus_five_seconds() {
         assert_eq!(CAPABILITY_CALL_TIMEOUT, Duration::from_secs(120));
         assert_eq!(delegation_ttl(), Duration::from_secs(125));
+    }
+
+    #[test]
+    fn delegation_ttl_for_is_the_timeout_plus_five() {
+        assert_eq!(delegation_ttl_for(Duration::from_secs(600)), Duration::from_secs(605));
+        assert_eq!(delegation_ttl_for(Duration::from_millis(300)), Duration::from_millis(5300));
+        assert_eq!(delegation_ttl_for(CAPABILITY_CALL_TIMEOUT), delegation_ttl());
+    }
+
+    #[test]
+    fn effective_call_timeout_table() {
+        let s = Duration::from_secs;
+        let ms = Duration::from_millis;
+        let t = |declared: Option<u64>, ceiling: u64, left: Option<u64>| {
+            effective_call_timeout(declared.map(s), s(ceiling), s(120), left.map(s))
+        };
+        assert_eq!(t(None, 300, None), s(120), "nothing declared keeps the default");
+        assert_eq!(t(Some(60), 300, None), s(60));
+        assert_eq!(t(Some(120), 300, None), s(120));
+        assert_eq!(t(Some(200), 300, None), s(200), "no time bound known");
+        assert_eq!(t(Some(200), 300, Some(50)), s(120), "a short `left` keeps the default, never below");
+        assert_eq!(t(Some(200), 300, Some(150)), s(150));
+        assert_eq!(t(Some(3600), 120, None), s(120));
+        assert_eq!(t(Some(200), 100, None), s(100), "a ceiling below the default shortens it");
+        assert_eq!(t(Some(200), 300, Some(0)), s(120));
+        assert_eq!(t(Some(60), 300, Some(5)), s(60), "a non-extended call is never clamped");
+        // scaled default
+        assert_eq!(effective_call_timeout(None, s(3), ms(300), None), ms(300));
+        assert_eq!(effective_call_timeout(Some(s(3)), s(10), ms(300), None), s(3));
+        assert_eq!(effective_call_timeout(Some(s(3)), s(10), ms(300), Some(s(1))), s(1));
+        assert_eq!(effective_call_timeout(Some(s(3)), s(10), ms(300), Some(ms(100))), ms(300));
+        assert_eq!(effective_call_timeout(Some(s(30)), s(10), ms(300), None), s(10));
+    }
+
+    #[test]
+    fn call_context_meta_excludes_timeout_and_progress_task() {
+        let plain = CallContext { turn_id: Some("t".into()), ..CallContext::default() };
+        let with = CallContext {
+            call_timeout: Some(Duration::from_secs(300)),
+            progress_task: Some(uuid::Uuid::new_v4()),
+            ..plain.clone()
+        };
+        assert_eq!(with.meta(), plain.meta());
+        assert_eq!(CallContext { call_timeout: Some(Duration::from_secs(1)), ..CallContext::default() }.meta(), None);
     }
 }
 

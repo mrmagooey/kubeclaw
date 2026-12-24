@@ -180,3 +180,80 @@ async fn put_refuses_a_timeout_for_a_tool_allow_omits() {
         "field named: {b}"
     );
 }
+
+/// Accepts `notifications/initialized` (202); a wiremock server would answer it 404 otherwise.
+async fn slow_tool_server(delay: std::time::Duration) -> wiremock::MockServer {
+    use wiremock::matchers::body_partial_json;
+    struct Answer(std::time::Duration);
+    impl wiremock::Respond for Answer {
+        fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let v: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let result = if v["method"] == "tools/call" {
+                json!({"content": [{"type": "text", "text": "done"}]})
+            } else {
+                json!({"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "s", "version": "1"}})
+            };
+            let d = if v["method"] == "tools/call" {
+                self.0
+            } else {
+                std::time::Duration::ZERO
+            };
+            wiremock::ResponseTemplate::new(200)
+                .set_delay(d)
+                .set_body_json(json!({"jsonrpc": "2.0", "id": v["id"], "result": result}))
+        }
+    }
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(body_partial_json(
+        json!({"method": "notifications/initialized"}),
+    ))
+    .respond_with(wiremock::ResponseTemplate::new(202))
+    .mount(&server)
+    .await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(Answer(delay))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn slow_tool_with_manifest_value_succeeds_past_the_default() {
+    use kubeclaw_coordinator::capability::CallContext;
+    use kubeclaw_coordinator::{CapabilityClient, HttpMcpClient};
+    let server = slow_tool_server(std::time::Duration::from_secs(1)).await;
+    let client = HttpMcpClient::new(std::time::Duration::from_millis(300));
+    let call = CallContext {
+        call_timeout: Some(std::time::Duration::from_secs(3)),
+        ..CallContext::default()
+    };
+    let out = client
+        .call_tool(&server.uri(), "t", "slow", json!({}), None, &call)
+        .await
+        .unwrap();
+    assert_eq!(out.content[0]["text"], "done");
+}
+
+#[tokio::test]
+async fn without_a_manifest_value_the_same_tool_times_out() {
+    use kubeclaw_coordinator::capability::{classify, CallContext, ErrorClass};
+    use kubeclaw_coordinator::{CapabilityClient, HttpMcpClient};
+    let server = slow_tool_server(std::time::Duration::from_secs(1)).await;
+    let client = HttpMcpClient::new(std::time::Duration::from_millis(300));
+    let err = client
+        .call_tool(
+            &server.uri(),
+            "t",
+            "slow",
+            json!({}),
+            None,
+            &CallContext::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        classify(&err).map(|c| c.0),
+        Some(ErrorClass::Timeout),
+        "{err:#}"
+    );
+}

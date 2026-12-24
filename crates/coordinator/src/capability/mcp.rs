@@ -11,7 +11,7 @@
 //! keeping this small is what makes that switch cheap.
 
 use super::{
-    broker_url, classify_status, delegation_ttl, CallContext, CallOutcome, CallResult,
+    broker_url, classify_status, delegation_ttl, delegation_ttl_for, CallContext, CallOutcome, CallResult,
     CapabilityClient, CapabilityError, ErrorClass, ListReport, McpTarget, McpTool, UserCredentialToken,
     MAX_RESPONSE_BYTES, USER_CREDENTIALS_HEADER,
 };
@@ -79,12 +79,13 @@ impl From<&McpTarget> for Route {
 
 /// Applies the request credential. Direct: the identity bearer, byte for byte as before. Broker: a broker token for the entry,
 /// minted NOW (one per HTTP request, never cached), in the broker's token header and marked sensitive; no `Authorization`. Minting
-/// failure or a missing hop is an error before any I/O.
+/// failure or a missing hop is an error before any I/O. The broker token lives `ttl` (`delegation_ttl_for` of the request's timeout).
 fn authorize(
     req: reqwest::RequestBuilder,
     route: &Route,
     token: &str,
     hop: Option<&BrokerHop>,
+    ttl: Duration,
 ) -> anyhow::Result<reqwest::RequestBuilder> {
     let Some(entry) = &route.entry else {
         return Ok(req.header("Authorization", format!("Bearer {token}")));
@@ -98,7 +99,7 @@ fn authorize(
     })?;
     let minted = hop
         .keyring
-        .mint("coordinator", "coordinator", &[CredentialId(entry.clone())], delegation_ttl())
+        .mint("coordinator", "coordinator", &[CredentialId(entry.clone())], ttl)
         .map_err(|e| {
             CapabilityError::err(
                 ErrorClass::Unclassified,
@@ -202,7 +203,7 @@ impl Drop for SessionGuard {
                     .header(MCP_PROTOCOL_VERSION_HEADER, &version)
                     .timeout(CANCEL_NOTIFY_TIMEOUT)
                     .json(&cancel_body(request_id));
-                match authorize(req, &route, &token, hop.as_ref()) {
+                match authorize(req, &route, &token, hop.as_ref(), delegation_ttl()) {
                     Ok(mut req) => {
                         if let Some(sid) = &session {
                             req = req.header(MCP_SESSION_HEADER, sid);
@@ -221,7 +222,7 @@ impl Drop for SessionGuard {
                 .header(MCP_SESSION_HEADER, session)
                 .header(MCP_PROTOCOL_VERSION_HEADER, &version)
                 .timeout(CANCEL_NOTIFY_TIMEOUT);
-            let sent = match authorize(req, &route, &token, hop.as_ref()) {
+            let sent = match authorize(req, &route, &token, hop.as_ref(), delegation_ttl()) {
                 Ok(req) => req.send().await,
                 Err(e) => {
                     tracing::debug!(error = %e, "capability session DELETE not sent");
@@ -293,8 +294,17 @@ impl SensitiveHeaders<'_> {
     }
 }
 
+/// What one request needs beyond its body: its own timeout (the client has no client-wide one).
+#[derive(Clone, Copy)]
+pub(crate) struct RequestOptions {
+    pub timeout: Duration,
+}
+
 pub struct HttpMcpClient {
     http: reqwest::Client,
+    /// The request timeout of every request that does not carry its own: `initialize`, `initialized`, `tools/list` and a
+    /// `tools/call` whose `CallContext.call_timeout` is `None`.
+    default_timeout: Duration,
     /// JSON-RPC request ids, monotonically increasing across every request
     /// this client instance ever sends. Only has to be unique per request
     /// on the wire; an SSE answer is matched back to its request by this id
@@ -305,13 +315,10 @@ pub struct HttpMcpClient {
 }
 
 impl HttpMcpClient {
-    /// `timeout` bounds every single request this client makes — the same
-    /// construction and the same reasoning as `AnthropicProvider`'s
-    /// `REQUEST_TIMEOUT` (`llm/anthropic.rs`): without a request timeout, a
-    /// capability that accepts the connection and then stalls hangs the
-    /// turn loop forever. Unlike the LLM call, a capability's tool call has
-    /// no legitimate reason to run for minutes, so callers should pass
-    /// something tool-Job-sized, not LLM-sized.
+    /// `timeout` is the DEFAULT request timeout: every request without its own gets it (same reasoning as `AnthropicProvider`'s
+    /// `REQUEST_TIMEOUT` in `llm/anthropic.rs`: without one, a capability that accepts the connection and stalls hangs the turn
+    /// loop forever). The underlying client has no timeout of its own: each request sets one, and a `tools/call` may carry a longer
+    /// one (`CallContext.call_timeout`, from the manifest's `tool_timeouts`).
     pub fn new(timeout: Duration) -> Self {
         Self::with_extra_roots(timeout, Vec::new())
     }
@@ -322,15 +329,15 @@ impl HttpMcpClient {
     /// coordinator, with its identity bearer and `x-kubeclaw-delegation` header, to another host.
     pub fn with_extra_roots(timeout: Duration, roots: Vec<reqwest::Certificate>) -> Self {
         let mut builder = reqwest::Client::builder()
-            .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none());
         for root in roots {
             builder = builder.add_root_certificate(root);
         }
         HttpMcpClient {
             http: builder.build().expect(
-                "reqwest client with only a timeout, a redirect policy and root certificates set cannot fail to build",
+                "reqwest client with only a redirect policy and root certificates set cannot fail to build",
             ),
+            default_timeout: timeout,
             next_id: AtomicU64::new(1),
             broker: None,
         }
@@ -341,6 +348,10 @@ impl HttpMcpClient {
     pub fn with_broker(mut self, broker_base: String, keyring: KeyRing) -> Self {
         self.broker = Some(BrokerHop { base: broker_base.trim_end_matches('/').to_string(), keyring });
         self
+    }
+
+    fn default_options(&self) -> RequestOptions {
+        RequestOptions { timeout: self.default_timeout }
     }
 
     /// `send_with_id` with a freshly allocated request id.
@@ -354,6 +365,7 @@ impl HttpMcpClient {
         session_id: Option<&str>,
         protocol_version: Option<&str>,
         sensitive: SensitiveHeaders<'_>,
+        options: RequestOptions,
     ) -> anyhow::Result<(serde_json::Value, Option<String>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.send_with_id(
@@ -365,6 +377,7 @@ impl HttpMcpClient {
             session_id,
             protocol_version,
             sensitive,
+            options,
         )
         .await
     }
@@ -387,6 +400,7 @@ impl HttpMcpClient {
         session_id: Option<&str>,
         protocol_version: Option<&str>,
         sensitive: SensitiveHeaders<'_>,
+        options: RequestOptions,
     ) -> anyhow::Result<(serde_json::Value, Option<String>)> {
         let endpoint = route.label();
         let body = serde_json::json!({
@@ -396,7 +410,13 @@ impl HttpMcpClient {
             "params": params,
         });
 
-        let mut req = authorize(self.http.post(&route.url), route, token, self.broker.as_ref())?
+        let mut req = authorize(
+            self.http.post(&route.url).timeout(options.timeout),
+            route,
+            token,
+            self.broker.as_ref(),
+            delegation_ttl_for(options.timeout),
+        )?
             // Streamable HTTP requires the client to accept either wire
             // shape; the server picks which one it answers with.
             .header("Accept", "application/json, text/event-stream")
@@ -586,6 +606,7 @@ impl HttpMcpClient {
                 None,
                 None,
                 SensitiveHeaders::default(),
+                self.default_options(),
             )
             .await?;
         let guard = SessionGuard {
@@ -647,9 +668,15 @@ impl HttpMcpClient {
         body: &serde_json::Value,
     ) -> anyhow::Result<reqwest::StatusCode> {
         let endpoint = route.label();
-        let mut req = authorize(self.http.post(&route.url), route, token, self.broker.as_ref())?
-            .header("Accept", "application/json, text/event-stream")
-            .json(body);
+        let mut req = authorize(
+            self.http.post(&route.url).timeout(self.default_timeout),
+            route,
+            token,
+            self.broker.as_ref(),
+            delegation_ttl_for(self.default_timeout),
+        )?
+        .header("Accept", "application/json, text/event-stream")
+        .json(body);
         if let Some(sid) = session_id {
             req = req.header(MCP_SESSION_HEADER, sid);
         }
@@ -832,6 +859,7 @@ impl HttpMcpClient {
                     session.id(),
                     Some(session.version()),
                     SensitiveHeaders::default(),
+                    self.default_options(),
                 )
                 .await
             } else {
@@ -850,6 +878,7 @@ impl HttpMcpClient {
                         session.id(),
                         Some(session.version()),
                         SensitiveHeaders::default(),
+                        self.default_options(),
                     ),
                 )
                 .await
@@ -969,6 +998,7 @@ impl HttpMcpClient {
                 session.id(),
                 Some(session.version()),
                 sensitive,
+                RequestOptions { timeout: call.call_timeout.unwrap_or(self.default_timeout) },
             )
             .await;
         session.disarm_cancel();
@@ -998,6 +1028,10 @@ impl HttpMcpClient {
 
 #[async_trait]
 impl CapabilityClient for HttpMcpClient {
+    fn default_call_timeout(&self) -> Duration {
+        self.default_timeout
+    }
+
     fn target_for(&self, endpoint: &str, upstream: Option<&Upstream>) -> anyhow::Result<McpTarget> {
         let Some(up) = upstream else {
             return Ok(McpTarget::direct(endpoint));
@@ -1160,7 +1194,7 @@ mod tests {
     fn authorize_sends_the_identity_bearer_direct_and_a_sensitive_broker_token_via_the_hop() {
         use kubeclaw_broker::KeyRing;
         let build = |route: &Route, hop: Option<&BrokerHop>| {
-            authorize(reqwest::Client::new().post("http://x/"), route, "idtok", hop).map(|r| r.build().unwrap())
+            authorize(reqwest::Client::new().post("http://x/"), route, "idtok", hop, delegation_ttl()).map(|r| r.build().unwrap())
         };
         let direct = build(&Route::direct("http://x/"), None).unwrap();
         assert_eq!(direct.headers().get("authorization").unwrap(), "Bearer idtok");
@@ -1182,6 +1216,80 @@ mod tests {
         let err = build(&route, None).unwrap_err();
         assert_eq!(crate::capability::classify(&err), Some((ErrorClass::Unclassified, None)));
         assert!(!ErrorClass::Unclassified.before_response(), "a local configuration failure never advances the breaker from a call site");
+    }
+
+    #[test]
+    fn authorize_mints_the_broker_token_for_the_request_timeout() {
+        use kubeclaw_broker::KeyRing;
+        let ring = KeyRing::generate("k1");
+        let hop = BrokerHop { base: "http://broker".into(), keyring: ring.clone() };
+        let route = Route { url: "http://broker/e/mcp".into(), entry: Some("e".into()) };
+        let ttl = |t: Duration| {
+            let req = authorize(reqwest::Client::new().post("http://x/"), &route, "", Some(&hop), delegation_ttl_for(t))
+                .unwrap()
+                .build()
+                .unwrap();
+            let claims = ring.verify(req.headers().get(kubeclaw_proto::TOKEN_HEADER).unwrap().to_str().unwrap()).unwrap();
+            claims.exp - chrono::Utc::now().timestamp()
+        };
+        let long = ttl(Duration::from_secs(1000));
+        assert!((1004..=1006).contains(&long), "a 1000 s call mints a 1005 s token: {long}");
+        let default = ttl(crate::capability::CAPABILITY_CALL_TIMEOUT);
+        assert!((124..=126).contains(&default), "{default}");
+    }
+
+    /// Answers `method` after `delay` with an empty result under the request's own id.
+    struct Slow(Duration);
+    impl wiremock::Respond for Slow {
+        fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let id = serde_json::from_slice::<serde_json::Value>(&req.body).map(|v| v["id"].clone()).unwrap_or_default();
+            wiremock::ResponseTemplate::new(200)
+                .set_delay(self.0)
+                .set_body_json(serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {"content": [], "tools": []}}))
+        }
+    }
+
+    #[tokio::test]
+    async fn request_timeout_is_per_request() {
+        use wiremock::matchers::body_partial_json;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(body_partial_json(serde_json::json!({"method": "notifications/initialized"})))
+            .respond_with(wiremock::ResponseTemplate::new(202))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(body_partial_json(serde_json::json!({"method": "tools/call"})))
+            .respond_with(Slow(Duration::from_secs(1)))
+            .mount(&server)
+            .await;
+        let slow_init = wiremock::MockServer::start().await;
+        wiremock::Mock::given(body_partial_json(serde_json::json!({"method": "initialize"})))
+            .respond_with(Slow(Duration::from_secs(1)))
+            .mount(&slow_init)
+            .await;
+        wiremock::Mock::given(body_partial_json(serde_json::json!({"method": "initialize"})))
+            .respond_with(Slow(Duration::ZERO))
+            .mount(&server)
+            .await;
+
+        let client = HttpMcpClient::new(Duration::from_millis(300));
+        let err = client.list_tools(&slow_init.uri(), "t").await.unwrap_err();
+        assert_eq!(crate::capability::classify(&err).map(|c| c.0), Some(ErrorClass::Timeout), "{err:#}");
+
+        let call = CallContext { call_timeout: Some(Duration::from_secs(3)), ..CallContext::default() };
+        client
+            .call_tool(&server.uri(), "t", "slow", serde_json::json!({}), None, &call)
+            .await
+            .expect("a 1 s answer fits a 3 s call timeout on a client whose default is 300 ms");
+        let err = client
+            .call_tool(&server.uri(), "t", "slow", serde_json::json!({}), None, &CallContext::default())
+            .await
+            .unwrap_err();
+        assert_eq!(crate::capability::classify(&err).map(|c| c.0), Some(ErrorClass::Timeout), "{err:#}");
+    }
+
+    #[test]
+    fn default_call_timeout_is_the_client_default() {
+        assert_eq!(HttpMcpClient::new(Duration::from_millis(300)).default_call_timeout(), Duration::from_millis(300));
     }
 
     #[test]

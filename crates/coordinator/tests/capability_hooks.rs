@@ -507,7 +507,8 @@ async fn a_hook_call_carries_the_turn_id_only() {
             tool_use_id: None,
             max_response_bytes: None,
             agent_run_id: None,
-            user_services: Default::default()
+            user_services: Default::default(),
+            ..Default::default()
         }
     );
 }

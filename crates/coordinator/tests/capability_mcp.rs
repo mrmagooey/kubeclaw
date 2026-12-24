@@ -335,6 +335,7 @@ async fn tools_call_carries_exactly_the_given_meta_keys() {
         max_response_bytes: Some(4096),
         agent_run_id: None,
         user_services: Default::default(),
+        ..Default::default()
     };
     client
         .call_tool(
@@ -514,6 +515,7 @@ async fn call_tool_with_meta_sends_the_same_meta() {
         max_response_bytes: Some(4096),
         agent_run_id: None,
         user_services: Default::default(),
+        ..Default::default()
     };
     client
         .call_tool_with_meta(
