@@ -1429,6 +1429,32 @@ async fn set_run_created(w: &World, id: Uuid, secs_ago: i64) {
 }
 
 #[tokio::test]
+async fn child_run_carries_the_child_tasks_progress_note() {
+    let w = world().await;
+    let (parent, kids) = parent_with_children(&w, 1).await;
+    let p = w.principal.0;
+    let id = run_for(&w, &kids[0], Some("capability:echo")).await;
+    let own = agent_run::child_run_owned(&w.pool, id, parent.id.0, p)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(own.progress_note.is_none() && own.progress_at.is_none());
+    task::set_run_progress_note(&w.pool, kids[0].id.0, "echo: 2 of 5")
+        .await
+        .unwrap();
+    let own = agent_run::child_run_owned(&w.pool, id, parent.id.0, p)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(own.progress_note.as_deref(), Some("echo: 2 of 5"));
+    assert!(own.progress_at.is_some());
+    let listed = agent_run::list_child_runs(&w.pool, parent.id.0, p, None, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(listed[0].progress_note.as_deref(), Some("echo: 2 of 5"));
+}
+
+#[tokio::test]
 async fn list_child_runs_keyset_and_status() {
     let w = world().await;
     let (parent, kids) = parent_with_children(&w, 3).await;

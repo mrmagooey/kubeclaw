@@ -250,3 +250,146 @@ fn tool_timeouts_from_db_is_lenient() {
         BTreeMap::from([("ok".to_string(), 1), ("also".to_string(), 3600)])
     );
 }
+
+// ---- the run's own task note (docs/specs/2026-12-24-v2-long-running-tools.md LT18) ----
+
+mod run_note {
+    use kubeclaw_store::conversation::load_or_create_conversation;
+    use kubeclaw_store::task::{self, CreateOutcome, NewTask, RunProgress, TaskId, TaskStatus};
+    use kubeclaw_store::PrincipalId;
+    use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
+    use sqlx::PgPool;
+
+    async fn running_task(pool: &PgPool) -> TaskId {
+        let principal = PrincipalId(insert_user(pool, "alice", None, "active").await);
+        insert_channel(pool, "chan-1", "none").await;
+        let conv = load_or_create_conversation(pool, "chan-1", "c1")
+            .await
+            .unwrap();
+        let new = NewTask {
+            chain_depth: 0,
+            source: "capability",
+            id: None,
+            global_cap: None,
+            capability: "echo",
+            external_id: "run-1",
+            principal,
+            channel_instance: "chan-1",
+            conversation_ref: "c1",
+            conversation_id: conv.0,
+            origin_turn_id: "turn-1",
+            description: "a run",
+            deadline_seconds: 3600,
+            refuse: None,
+            origin_tool: None,
+            parent: None,
+        };
+        match task::create_task(pool, &new).await.unwrap() {
+            CreateOutcome::Created(row) => row.id,
+            other => panic!("expected Created, got {other:?}"),
+        }
+    }
+
+    async fn row(pool: &PgPool, id: TaskId) -> task::TaskRow {
+        task::get_task(pool, id).await.unwrap().expect("row")
+    }
+
+    async fn age_note(pool: &PgPool, id: TaskId, secs: i64) {
+        sqlx::query(
+            "UPDATE task SET progress_at = now() - $2::bigint * interval '1 second' WHERE id = $1",
+        )
+        .bind(id.0)
+        .bind(secs)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_run_progress_note_records_then_rate_limits() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let id = running_task(&pool).await;
+        assert_eq!(
+            task::set_run_progress_note(&pool, id.0, "scan: 1 of 3")
+                .await
+                .unwrap(),
+            RunProgress::Recorded
+        );
+        assert_eq!(
+            task::set_run_progress_note(&pool, id.0, "scan: 2 of 3")
+                .await
+                .unwrap(),
+            RunProgress::RateLimited
+        );
+        let r = row(&pool, id).await;
+        assert_eq!(r.progress_note.as_deref(), Some("scan: 1 of 3"));
+        assert!(r.progress_at.is_some());
+        age_note(&pool, id, 11).await;
+        assert_eq!(
+            task::set_run_progress_note(&pool, id.0, "scan: 3 of 3")
+                .await
+                .unwrap(),
+            RunProgress::Recorded
+        );
+        assert_eq!(
+            row(&pool, id).await.progress_note.as_deref(),
+            Some("scan: 3 of 3")
+        );
+    }
+
+    #[tokio::test]
+    async fn set_run_progress_note_not_running_cases() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let id = running_task(&pool).await;
+        // Past its deadline, with a fresh note: never RateLimited.
+        sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second', progress_at = now() WHERE id = $1")
+            .bind(id.0)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            task::set_run_progress_note(&pool, id.0, "late")
+                .await
+                .unwrap(),
+            RunProgress::NotRunning
+        );
+        // An ended task.
+        sqlx::query("UPDATE task SET deadline_at = now() + interval '1 hour' WHERE id = $1")
+            .bind(id.0)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let owner = row(&pool, id).await.principal;
+        task::cancel_task_as(&pool, id, owner, "test")
+            .await
+            .unwrap();
+        assert_eq!(
+            task::set_run_progress_note(&pool, id.0, "done")
+                .await
+                .unwrap(),
+            RunProgress::NotRunning
+        );
+        // No row at all.
+        assert_eq!(
+            task::set_run_progress_note(&pool, uuid::Uuid::new_v4(), "none")
+                .await
+                .unwrap(),
+            RunProgress::NotRunning
+        );
+        assert!(row(&pool, id).await.progress_note.is_none());
+    }
+
+    #[tokio::test]
+    async fn set_run_progress_note_never_changes_status_or_deadline() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let id = running_task(&pool).await;
+        let before = row(&pool, id).await;
+        task::set_run_progress_note(&pool, id.0, "x: progress 1")
+            .await
+            .unwrap();
+        let after = row(&pool, id).await;
+        assert_eq!(after.status, TaskStatus::Running);
+        assert_eq!(after.deadline_at, before.deadline_at);
+        assert_eq!(after.progress_note.as_deref(), Some("x: progress 1"));
+    }
+}
