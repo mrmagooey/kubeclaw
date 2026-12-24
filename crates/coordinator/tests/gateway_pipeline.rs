@@ -2184,7 +2184,7 @@ async fn start_mcp_full(
     task_poll: Option<Duration>,
     scan_budget: Option<Duration>,
 ) -> (Gw, Arc<Recorder>) {
-    let opts = McpOpts { deadline, max_in_flight, health, task_poll, scan_budget, clock_allowed: None };
+    let opts = McpOpts { deadline, max_in_flight, health, task_poll, scan_budget, clock_allowed: None, tool_max: None };
     start_mcp_clock(config, rec, opts).await
 }
 
@@ -2197,11 +2197,13 @@ struct McpOpts {
     scan_budget: Option<Duration>,
     /// The live-turn lease clock's allowed time (default 40 s).
     clock_allowed: Option<Duration>,
+    /// The operator ceiling on a tool's declared timeout (default 120 s).
+    tool_max: Option<Duration>,
 }
 
 /// `start_mcp_full` with the live-turn lease clock's allowed time overridable.
 async fn start_mcp_clock(config: GatewayConfig, rec: Recorder, opts: McpOpts) -> (Gw, Arc<Recorder>) {
-    let McpOpts { deadline, max_in_flight, health, task_poll, scan_budget, clock_allowed } = opts;
+    let McpOpts { deadline, max_in_flight, health, task_poll, scan_budget, clock_allowed, tool_max } = opts;
     let rec = Arc::new(rec);
     install_log_capture();
     // The mock is also the broker URL (was an unreachable 127.0.0.1:1) so a gateway LLM call works in the /mcp fixture; tests that
@@ -2226,6 +2228,10 @@ async fn start_mcp_clock(config: GatewayConfig, rec: Recorder, opts: McpOpts) ->
     .with_capabilities(rec.clone());
     let state = match deadline {
         Some(d) => state.with_mcp_deadline(d),
+        None => state,
+    };
+    let state = match tool_max {
+        Some(d) => state.with_capability_tool_timeout_max(d),
         None => state,
     };
     let state = match max_in_flight {
@@ -8986,7 +8992,7 @@ async fn the_service_window_runs_before_the_quota_which_still_applies() {
 #[tokio::test]
 async fn a_stale_clock_makes_admission_refuse_a_gateway_turn_call() {
     let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
-    let (gw, rec) = start_mcp_clock(cfg(), rec, McpOpts { deadline: None, max_in_flight: None, health: None, task_poll: None, scan_budget: None, clock_allowed: Some(Duration::from_millis(200)) }).await;
+    let (gw, rec) = start_mcp_clock(cfg(), rec, McpOpts { deadline: None, max_in_flight: None, health: None, task_poll: None, scan_budget: None, clock_allowed: Some(Duration::from_millis(200)), tool_max: None }).await;
     let (user, tok) = tool_world(&gw).await;
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
     gw.live.lease_clock().confirm(tokio::time::Instant::now());
@@ -9014,8 +9020,14 @@ async fn a_stale_clock_makes_admission_refuse_a_gateway_turn_call() {
 /// A gateway with a 300 ms client default and a 3 s request deadline, whose callee `echo` answers after `delay`; `declared` is the
 /// seconds of `tool_timeouts.x` (none: nothing declared).
 async fn nested_timeout_world(delay: Duration, declared: Option<u32>) -> (Gw, Arc<Recorder>, String) {
+    nested_world_max(delay, declared, None).await
+}
+
+/// `nested_timeout_world` with the operator ceiling set to `max`.
+async fn nested_world_max(delay: Duration, declared: Option<u32>, max: Option<Duration>) -> (Gw, Arc<Recorder>, String) {
     let rec = Recorder { generic: true, call_delay: delay, default_timeout: Some(Duration::from_millis(300)), ..Default::default() };
-    let (gw, rec) = start_mcp_with(cfg(), rec, Some(Duration::from_secs(3)), None).await;
+    let opts = McpOpts { deadline: Some(Duration::from_secs(3)), max_in_flight: None, health: None, task_poll: None, scan_budget: None, clock_allowed: None, tool_max: max };
+    let (gw, rec) = start_mcp_clock(cfg(), rec, opts).await;
     let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
     if let Some(s) = declared {
         sqlx::query("UPDATE capability_manifest SET tool_timeouts = $1 WHERE name = 'echo'")
@@ -9030,11 +9042,11 @@ async fn nested_timeout_world(delay: Duration, declared: Option<u32>) -> (Gw, Ar
 /// LT9: a tool that declares a longer timeout than the request deadline lengthens the deadline and is not cut by the client.
 #[tokio::test]
 async fn gateway_nested_extended_call_stretches_the_deadline() {
-    let (gw, rec, tok) = nested_timeout_world(Duration::from_millis(2600), Some(4)).await;
+    let (gw, rec, tok) = nested_timeout_world(Duration::from_millis(3800), Some(8)).await;
     let (s, v) = call(&gw, &tok, "echo__x").await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["result"]["isError"], json!(false), "the call outlived the base deadline and the client default: {v}");
-    assert_eq!(rec.calls()[0].call_ctx.call_timeout, Some(Duration::from_secs(4)), "the per-request timeout travels with the call");
+    assert_eq!(rec.calls()[0].call_ctx.call_timeout, Some(Duration::from_secs(8)), "the per-request timeout travels with the call");
 }
 
 /// LT9: the same slow answer without a declared value keeps the old bound.
@@ -9061,4 +9073,14 @@ async fn gateway_nested_extended_call_counts_the_timeout() {
     assert!(v.to_string().contains("the capability did not answer in time"), "{v}");
     assert_eq!(metric_value(ext) - e0, 1.0);
     assert_eq!(metric_value(plain) - p0, 0.0);
+}
+
+/// LT7/LT9: a declared value above the operator ceiling is clamped at the gateway (and the clamped call is not an extended one).
+#[tokio::test]
+async fn gateway_nested_call_clamps_a_declared_value_to_the_ceiling() {
+    let (gw, rec, tok) = nested_world_max(Duration::from_millis(100), Some(3000), Some(Duration::from_secs(5))).await;
+    let (s, v) = call(&gw, &tok, "echo__x").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["isError"], json!(false), "{v}");
+    assert_eq!(rec.calls()[0].call_ctx.call_timeout, Some(Duration::from_secs(5)), "clamped to the ceiling, not the declared 3000 s");
 }
