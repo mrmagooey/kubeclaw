@@ -124,9 +124,9 @@ impl fmt::Display for Hygiene {
     }
 }
 
-/// The TS23 refusals over the raw path (the part before `?`): `%2f`, `%5c`, `%2e`, `%00` or `%25` in any hex case, a
-/// any `%XX` that decodes to an unreserved character, a backslash, an empty segment other than the final one, more than 64 segments. Run when any rule applies, so the
-/// rule's reading and the upstream's cannot differ.
+/// The TS23 refusals over the raw path (the part before `?`): `%2f`, `%5c`, `%2e`, `%00` or `%25` in any hex case,
+/// any `%XX` that decodes to an unreserved character, a backslash, an empty segment other than the final one, or more
+/// than 64 segments. Run when any rule applies, so the rule's reading and the upstream's cannot differ.
 pub(crate) fn hygiene_refusal(raw_path: &str) -> Option<Hygiene> {
     let path = raw_path.split('?').next().unwrap_or("");
     if has_encoded_separator(path) {
