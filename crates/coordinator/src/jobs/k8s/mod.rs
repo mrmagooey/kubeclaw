@@ -674,6 +674,7 @@ mod env;
 mod exit;
 mod foreground;
 mod probe;
+pub(crate) mod scope_policy;
 mod spec;
 mod volumes;
 mod warm;

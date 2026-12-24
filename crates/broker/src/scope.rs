@@ -930,8 +930,11 @@ mod tests {
 
     #[test]
     fn port_set_ranges_are_merged_and_sorted() {
-        let s = ok(json!({"targets": [{"cidr": "10.0.0.0/24", "ports": [22, "8000-8100", 23, 8101]}]}));
-        let TargetKind::Cidr(_) = &s.targets[0].kind else { panic!("cidr") };
+        let s =
+            ok(json!({"targets": [{"cidr": "10.0.0.0/24", "ports": [22, "8000-8100", 23, 8101]}]}));
+        let TargetKind::Cidr(_) = &s.targets[0].kind else {
+            panic!("cidr")
+        };
         assert_eq!(s.targets[0].ports.ranges(), &[(22, 23), (8000, 8101)]);
     }
 
