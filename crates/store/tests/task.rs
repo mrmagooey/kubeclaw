@@ -3044,7 +3044,7 @@ async fn copy_of_root(w: &World, root: TaskId) -> TaskId {
     sqlx::query(
         "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
          conversation_ref, conversation_id, origin_turn_id, description, deadline_at, parent_task_id, target_scope, target_scope_root) \
-         SELECT $1, 'agent', 'general', $2, $2, $3, 'chan-1', 'c1', $4, 'turn-1', 'run', now() + interval '1 hour', $5, target_scope, target_scope_root \
+         SELECT $1, 'agent', 'general', $2, $2, $3, 'chan-1', 'c1', $4, 'turn-1', 'run', now() + interval '1 hour', NULL, target_scope, target_scope_root \
          FROM task WHERE id = $5",
     )
     .bind(id)
@@ -3105,4 +3105,19 @@ async fn roots_with_running_tasks_answers_only_for_the_roots_asked_and_ignores_u
     // Cancelled and timed-out rows do not count either.
     end_with(&w, b, "cancelled").await;
     assert!(task::roots_with_running_tasks(&w.pool, &[a.0, b.0]).await.unwrap() == [a.0].into_iter().collect());
+}
+
+#[tokio::test]
+async fn running_scope_of_root_reads_a_running_copy_when_the_root_row_is_gone() {
+    let w = world().await;
+    let root = insert_agent_task(&w, None).await;
+    scope_root_of_self(&w, root).await;
+    let want = json!({"targets": [{"cidr": "10.20.30.0/24", "ports": [22]}]});
+    assert_eq!(task::running_scope_of_root(&w.pool, root.0).await.unwrap(), Some(want.clone()));
+    let copy = copy_of_root(&w, root).await;
+    sqlx::query("DELETE FROM task WHERE id = $1").bind(root.0).execute(&w.pool).await.unwrap();
+    assert_eq!(task::running_scope_of_root(&w.pool, root.0).await.unwrap(), Some(want));
+    end_with(&w, copy, "cancelled").await;
+    assert_eq!(task::running_scope_of_root(&w.pool, root.0).await.unwrap(), None);
+    assert_eq!(task::running_scope_of_root(&w.pool, uuid::Uuid::new_v4()).await.unwrap(), None);
 }

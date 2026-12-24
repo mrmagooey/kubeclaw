@@ -679,3 +679,65 @@ async fn the_active_gauge_counts_what_is_left() {
         .expect("the gauge renders");
     assert_eq!(line.trim(), "2");
 }
+
+#[tokio::test]
+async fn a_failed_warm_stop_skips_the_delete_and_the_next_sweep_retries_both() {
+    let w = world().await;
+    let root = running_root(&w).await;
+    ensure(&w, root, false).await;
+    let deps = deps_with(
+        &w.pool,
+        &w.fake,
+        LeaderGate::always(),
+        true,
+        deny(&["169.254.0.0/16", "10.20.30.0/24"]),
+    );
+    let before = ops(&w).len();
+    sqlx::query("ALTER TABLE warm_sandbox RENAME TO warm_sandbox_away")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let report = scope_policy_sweep::sweep_once(&deps).await.unwrap();
+    assert_eq!((report.deleted, report.kept), (0, 1));
+    assert_eq!(
+        names(&w).await.len(),
+        1,
+        "the stop failed, so nothing was deleted"
+    );
+    assert!(ops(&w).split_off(before).is_empty(), "{:?}", ops(&w));
+    sqlx::query("ALTER TABLE warm_sandbox_away RENAME TO warm_sandbox")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let report = scope_policy_sweep::sweep_once(&deps).await.unwrap();
+    assert_eq!(report.deleted, 1);
+    assert!(names(&w).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_root_row_purged_while_a_copy_runs_is_still_judged_against_the_current_deny_list() {
+    let w = world().await;
+    let root = running_root(&w).await;
+    let _copy = running_copy(&w, root).await;
+    ensure(&w, root, false).await;
+    sqlx::query("DELETE FROM task WHERE id = $1")
+        .bind(root)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let deps = deps_with(
+        &w.pool,
+        &w.fake,
+        LeaderGate::always(),
+        true,
+        deny(&["169.254.0.0/16", "10.20.30.128/25"]),
+    );
+    let report = scope_policy_sweep::sweep_once(&deps).await.unwrap();
+    assert_eq!(
+        (report.replaced, report.kept, report.deleted),
+        (1, 0, 0),
+        "replaced from the copy's scope, not kept blind"
+    );
+    let want = set_for(root, false, &["169.254.0.0/16", "10.20.30.128/25"]);
+    assert_eq!(w.fake.policy_hash(&policy_names(root).0), Some(want.hash));
+}

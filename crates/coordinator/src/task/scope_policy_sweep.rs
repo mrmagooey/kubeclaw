@@ -4,8 +4,8 @@
 //! policy whose hash no longer matches the scope and the current deny ranges.
 //!
 //! It never creates a policy. The one exception is the same-named replacement (delete, then create) of an existing policy whose root is
-//! still running; a target the current deny ranges no longer allow deletes instead, and the root's warm rows stop so the next call of the
-//! task starts a pod again and is refused at the start check. Pods only ever lose access in the gap: a missing policy leaves a pod with the
+//! still running; a target the current deny ranges no longer allow deletes instead, after the root's warm rows stop (so the next call of
+//! the task starts a pod again and is refused at the start check). Pods only ever lose access in the gap: a missing policy leaves a pod with the
 //! broker alone.
 //!
 //! ORDER. The API list is read FIRST, the running roots second. A task starting between the two reads has its row (running) before its
@@ -18,7 +18,6 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use kubeclaw_broker::TargetScope;
-use kubeclaw_store::task::TaskId;
 use kubeclaw_store::{task as task_store, warm_sandbox};
 use uuid::Uuid;
 
@@ -50,7 +49,7 @@ pub async fn tick(deps: &Arc<TurnDeps>) {
     if !deps.turn_control.task_network_policies() {
         return;
     }
-    // Leader duty (HA-D7): a follower returns before the timer is consumed, so it sweeps at once when it is promoted.
+    // Leader duty: a follower returns before the timer is consumed, so it sweeps at once when it is promoted.
     if !deps.background.singletons().gate().is_leader()
         || !deps.background.scope_policy_sweep_due(EVERY)
     {
@@ -183,9 +182,11 @@ async fn delete(jobs: &dyn JobRunner, name: &str) -> bool {
     }
 }
 
-/// The scope the root's own row carries (copies inherit it). A missing or unreadable one cannot be rebuilt: the policy is kept.
+/// The scope of a running root, read from any running row that carries it (the root's own row or a copy): a root row that ended or was
+/// purged while a copy still runs is judged against the current deny ranges all the same. None (nothing running, or unreadable): the
+/// policy is kept.
 async fn scope_of(pool: &sqlx::PgPool, root: Uuid) -> Option<TargetScope> {
-    let (_, value) = match task_store::target_scope_of(pool, TaskId(root)).await {
+    let value = match task_store::running_scope_of_root(pool, root).await {
         Ok(Some(v)) => v,
         Ok(None) => return None,
         Err(e) => {
@@ -217,11 +218,14 @@ async fn judge_running(
         Ok(set) => set,
         Err(denied) => {
             tracing::info!(%root, policy = %p.name, %denied, "a target is now inside a deny range; the task network policy is deleted");
-            if !delete(jobs, &p.name).await {
+            // The warm rows stop BEFORE the delete: if that fails nothing is deleted and the next sweep retries both, so a row never
+            // outlives the policy it was admitted under.
+            if let Err(e) = warm_sandbox::stop_scope_root(pool, root).await {
+                tracing::warn!(%root, error = ?e, "stopping the warm rows of a root whose target is now denied failed; the policy is kept until the next sweep");
                 return Change::Kept;
             }
-            if let Err(e) = warm_sandbox::stop_scope_root(pool, root).await {
-                tracing::warn!(%root, error = ?e, "stopping the warm rows of a root whose policy was deleted failed");
+            if !delete(jobs, &p.name).await {
+                return Change::Kept;
             }
             return Change::Deleted;
         }

@@ -280,19 +280,31 @@ pub(super) async fn dispatch(
     }
     drop(hb);
 
+    Ok(finish(deps, entry, &row, &spec, value, started).await)
+}
+
+/// The result of a call that ran: recorded, shaped into the tool result, with the restart note of a replacement pod.
+async fn finish(
+    deps: &TurnDeps,
+    entry: &SandboxEntry,
+    row: &WarmRow,
+    spec: &Value,
+    value: Value,
+    started: bool,
+) -> DispatchResult {
     let mut result = JobResult::Ok(value);
     sandbox::record(&entry.name, sandbox::result_outcome(&result));
     let row_name = format!("sandbox-{}", entry.name);
-    handle_exec_meta(&row_name, true, Some(&spec), &mut result);
+    handle_exec_meta(&row_name, true, Some(spec), &mut result);
     let failure = failure::from_job_result(&result);
     let mut content = job_result_to_content(result);
     if started && row.generation > 1 {
         prefix_note(
             &mut content,
-            warm_volumes::restart_note(&deps.pool, entry, &row).await,
+            warm_volumes::restart_note(&deps.pool, entry, row).await,
         );
     }
-    Ok(DispatchResult::of(content, failure))
+    DispatchResult::of(content, failure)
 }
 
 /// W11: an exec failure of any kind stops the row and deletes the pod; the call is never retried.

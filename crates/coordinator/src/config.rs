@@ -699,12 +699,8 @@ impl CoordinatorConfig {
         let oidc_clock_skew_secs = parse_oidc_clock_skew(lookup("KUBECLAW_OIDC_CLOCK_SKEW_SECS").as_deref())?;
         let hook_notice_tick_secs =
             parse_hook_notice_tick(lookup("KUBECLAW_HOOK_NOTICE_TICK_SECS").as_deref())?;
-        let retention_audit_days = parse_retention_days("KUBECLAW_RETENTION_AUDIT_DAYS", lookup("KUBECLAW_RETENTION_AUDIT_DAYS").as_deref(), 0, 7, 3650)?;
-        let retention_outbox_days = parse_retention_days("KUBECLAW_RETENTION_OUTBOX_DAYS", lookup("KUBECLAW_RETENTION_OUTBOX_DAYS").as_deref(), 30, 1, 3650)?;
-        let retention_task_result_days = parse_retention_days("KUBECLAW_RETENTION_TASK_RESULT_DAYS", lookup("KUBECLAW_RETENTION_TASK_RESULT_DAYS").as_deref(), 0, 1, 3650)?;
-        let retention_agent_run_days = parse_retention_days("KUBECLAW_RETENTION_AGENT_RUN_DAYS", lookup("KUBECLAW_RETENTION_AGENT_RUN_DAYS").as_deref(), 0, 1, 3650)?;
-        let retention_turn_days = parse_retention_days("KUBECLAW_RETENTION_TURN_DAYS", lookup("KUBECLAW_RETENTION_TURN_DAYS").as_deref(), 30, 1, 3650)?;
-        let retention_usage_days = parse_retention_days("KUBECLAW_RETENTION_USAGE_DAYS", lookup("KUBECLAW_RETENTION_USAGE_DAYS").as_deref(), 90, 1, 3650)?;
+        let [retention_audit_days, retention_outbox_days, retention_task_result_days, retention_agent_run_days, retention_turn_days, retention_usage_days] =
+            parse_retention_windows(lookup)?;
         let retention_usage_daily_days = parse_retention_usage_daily_days(lookup("KUBECLAW_RETENTION_USAGE_DAILY_DAYS").as_deref())?;
         let retention_conversation_days = parse_retention_days("KUBECLAW_RETENTION_CONVERSATION_DAYS", lookup("KUBECLAW_RETENTION_CONVERSATION_DAYS").as_deref(), 0, 1, 3650)?;
         let model_prices = parse_model_prices(lookup("KUBECLAW_MODEL_PRICES").as_deref())?;
@@ -1788,6 +1784,17 @@ pub fn parse_cidr_list(var: &str, raw: Option<&std::ffi::OsStr>) -> anyhow::Resu
         anyhow::bail!("{var} may list at most {MAX_TASK_NETWORK_POLICY_DENY_CIDRS} CIDRs");
     }
     Ok(out)
+}
+
+/// The six retention windows that share `parse_retention_days`, in the order audit, outbox, task result, agent run, turn, usage.
+fn parse_retention_windows(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<[u32; 6]> {
+    let r_audit_days = parse_retention_days("KUBECLAW_RETENTION_AUDIT_DAYS", lookup("KUBECLAW_RETENTION_AUDIT_DAYS").as_deref(), 0, 7, 3650)?;
+    let r_outbox_days = parse_retention_days("KUBECLAW_RETENTION_OUTBOX_DAYS", lookup("KUBECLAW_RETENTION_OUTBOX_DAYS").as_deref(), 30, 1, 3650)?;
+    let r_task_result_days = parse_retention_days("KUBECLAW_RETENTION_TASK_RESULT_DAYS", lookup("KUBECLAW_RETENTION_TASK_RESULT_DAYS").as_deref(), 0, 1, 3650)?;
+    let r_agent_run_days = parse_retention_days("KUBECLAW_RETENTION_AGENT_RUN_DAYS", lookup("KUBECLAW_RETENTION_AGENT_RUN_DAYS").as_deref(), 0, 1, 3650)?;
+    let r_turn_days = parse_retention_days("KUBECLAW_RETENTION_TURN_DAYS", lookup("KUBECLAW_RETENTION_TURN_DAYS").as_deref(), 30, 1, 3650)?;
+    let r_usage_days = parse_retention_days("KUBECLAW_RETENTION_USAGE_DAYS", lookup("KUBECLAW_RETENTION_USAGE_DAYS").as_deref(), 90, 1, 3650)?;
+    Ok([r_audit_days, r_outbox_days, r_task_result_days, r_agent_run_days, r_turn_days, r_usage_days])
 }
 
 /// `KUBECLAW_TASK_NETWORK_POLICIES` and `KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS` (TS32, TS33): the gate and the deny list with the built-in ranges
