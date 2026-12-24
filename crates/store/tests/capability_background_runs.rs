@@ -1363,6 +1363,34 @@ async fn capability_run_state_free_existing_burned() {
 }
 
 #[tokio::test]
+async fn child_run_reads_the_childs_target_scope() {
+    let w = world().await;
+    let (parent, kids) = parent_with_children(&w, 2).await;
+    let p = w.principal.0;
+    let plain = run_for(&w, &kids[0], Some("capability:echo")).await;
+    let scoped = run_for(&w, &kids[1], Some("capability:echo")).await;
+    let scope = serde_json::json!({"targets": [{"host": "a.example.com", "ports": [80, 443]}]});
+    sqlx::query("UPDATE task SET target_scope = $2, target_scope_root = id WHERE id = $1")
+        .bind(kids[1].id.0)
+        .bind(&scope)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let get = |id| agent_run::child_run_owned(&w.pool, id, parent.id.0, p);
+    assert_eq!(get(plain).await.unwrap().unwrap().target_scope, None);
+    assert_eq!(
+        get(scoped).await.unwrap().unwrap().target_scope,
+        Some((kids[1].id.0, scope.clone()))
+    );
+    let listed = agent_run::list_child_runs(&w.pool, parent.id.0, p, None, None, 10)
+        .await
+        .unwrap();
+    let of = |id| listed.iter().find(|c| c.run.row.id == id).unwrap().target_scope.clone();
+    assert_eq!(of(plain), None);
+    assert_eq!(of(scoped), Some((kids[1].id.0, scope)));
+}
+
+#[tokio::test]
 async fn child_run_owned_matrix() {
     let w = world().await;
     let (parent, kids) = parent_with_children(&w, 1).await;

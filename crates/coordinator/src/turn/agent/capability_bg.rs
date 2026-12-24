@@ -390,6 +390,7 @@ impl TurnAgentLauncher {
                     pending_approval_id: None,
                     progress_note: None,
                     progress_at: None,
+                    target_scope: None,
                 }
             }
         }

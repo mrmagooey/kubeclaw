@@ -3206,6 +3206,11 @@
                           "required": [
                             "approvals"
                           ]
+                        },
+                        {
+                          "required": [
+                            "scoped"
+                          ]
                         }
                       ],
                       "properties": {
@@ -3214,6 +3219,9 @@
                         },
                         "profile": {
                           "type": "string"
+                        },
+                        "scoped": {
+                          "type": "boolean"
                         },
                         "tools": {
                           "items": {
@@ -3635,6 +3643,11 @@
                           "required": [
                             "approvals"
                           ]
+                        },
+                        {
+                          "required": [
+                            "scoped"
+                          ]
                         }
                       ],
                       "properties": {
@@ -3645,6 +3658,9 @@
                           "maxLength": 61,
                           "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$",
                           "type": "string"
+                        },
+                        "scoped": {
+                          "type": "boolean"
                         },
                         "tools": {
                           "items": {
@@ -3979,6 +3995,11 @@
                           "required": [
                             "approvals"
                           ]
+                        },
+                        {
+                          "required": [
+                            "scoped"
+                          ]
                         }
                       ],
                       "properties": {
@@ -3987,6 +4008,9 @@
                         },
                         "profile": {
                           "type": "string"
+                        },
+                        "scoped": {
+                          "type": "boolean"
                         },
                         "tools": {
                           "items": {

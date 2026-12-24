@@ -62,9 +62,9 @@ pub struct Uses {
     pub capabilities: Vec<String>,
 }
 
-/// One `uses.agents` entry: a bare profile name, or `{profile, tools?, approvals?}`. `tools` is a ceiling that narrows the tools
+/// One `uses.agents` entry: a bare profile name, or `{profile, tools?, approvals?, scoped?}`. `tools` is a ceiling that narrows the tools
 /// of capability-started runs (it never widens the profile); `approvals: true` lets a background run the capability starts park
-/// on an approval. The string form re-serialises byte-identically.
+/// on an approval; `scoped: true` makes a target scope mandatory for those runs. The string form re-serialises byte-identically.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AgentUse {
@@ -81,6 +81,9 @@ pub struct ScopedAgentUse {
     pub tools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub approvals: bool,
+    /// `scoped: true`: every run this capability starts needs a target scope on its task (a run without one is refused).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scoped: bool,
 }
 
 impl AgentUse {
@@ -104,6 +107,14 @@ impl AgentUse {
         match self {
             AgentUse::Name(_) => false,
             AgentUse::Scoped(s) => s.approvals,
+        }
+    }
+
+    /// Whether the operator requires a target scope for every background run the capability starts.
+    pub fn scoped(&self) -> bool {
+        match self {
+            AgentUse::Name(_) => false,
+            AgentUse::Scoped(s) => s.scoped,
         }
     }
 }

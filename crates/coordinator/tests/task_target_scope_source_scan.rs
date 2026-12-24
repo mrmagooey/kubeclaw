@@ -66,7 +66,18 @@ fn scope_from_none_only_for_the_api_key_start() {
                 f.display()
             );
             let none = lit.contains("scope_from: None");
-            seen.push((f.file_name().unwrap().to_string_lossy().into_owned(), none));
+            let name = f.file_name().unwrap().to_string_lossy().into_owned();
+            // The exact expression each constructor passes: the locked parent for a capability-started run, the call's scope task for
+            // the model-started ones, nothing only for the API-key start. A different expression is a different scope source.
+            let want = match name.as_str() {
+                "capability_bg.rs" => "scope_from: Some(parent.id.0),",
+                "api.rs" => "scope_from: None,",
+                "create.rs" | "background.rs" | "mod.rs" => "scope_from: ctx.scope_task(),",
+                other => panic!("an unexpected NewTask constructor in {other}"),
+            };
+            assert_eq!(lit.matches("scope_from:").count(), 1, "{name}");
+            assert!(lit.contains(want), "{name} must pass exactly `{want}`");
+            seen.push((name, none));
         }
     }
     assert_eq!(seen.len(), 5, "the five production constructors: {seen:?}");
@@ -81,7 +92,7 @@ fn the_copy_never_reads_the_parent_link() {
     let src = std::fs::read_to_string(store).unwrap();
     let lines: Vec<_> = src
         .lines()
-        .filter(|l| l.contains("SELECT target_scope"))
+        .filter(|l| l.contains("(SELECT target_scope FROM"))
         .collect();
     assert_eq!(lines.len(), 1, "the one copy subselect: {lines:?}");
     assert!(lines[0].contains("$19::uuid"), "{}", lines[0]);

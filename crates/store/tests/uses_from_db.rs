@@ -201,7 +201,7 @@ fn agent_use_object_form_and_mixed_list() {
     let (uses, log) = decode(json.clone());
     assert!(!log.contains("malformed uses JSONB"), "{log}");
     assert_eq!(uses.agents[0], AgentUse::Name("general".into()));
-    let scoped = AgentUse::Scoped(ScopedAgentUse { profile: "research_agent".into(), tools: Some(vec!["echo__*".into(), "http_get".into()]), approvals: false });
+    let scoped = AgentUse::Scoped(ScopedAgentUse { profile: "research_agent".into(), tools: Some(vec!["echo__*".into(), "http_get".into()]), approvals: false, scoped: false });
     assert_eq!(uses.agents[1], scoped);
     assert_eq!(uses.agents[0].profile(), "general");
     assert_eq!(uses.agents[0].ceiling(), None);
@@ -270,4 +270,31 @@ fn ceiling_and_approvals_accessors() {
     let got: Vec<(Option<Vec<String>>, bool)> = uses.agents.iter().map(|a| (a.ceiling().map(<[String]>::to_vec), a.approvals())).collect();
     let x = || Some(vec!["x".to_string()]);
     assert_eq!(got, vec![(None, false), (x(), false), (None, true), (x(), true)]);
+}
+
+#[test]
+fn uses_agents_scoped_round_trips_and_old_decoder_refuses() {
+    let json = serde_json::json!({"llm": false, "agents": [{"profile": "recon", "scoped": true}, {"profile": "x", "tools": ["a"], "scoped": true, "approvals": true}], "capabilities": []});
+    let (uses, log) = decode(json.clone());
+    assert!(!log.contains("malformed uses JSONB"), "{log}");
+    assert!(uses.agents[0].scoped() && uses.agents[1].scoped());
+    assert!(!uses.agents[0].approvals());
+    assert!(!AgentUse::from("plain").scoped());
+    assert_eq!(serde_json::to_value(&uses).unwrap(), json);
+    let off = serde_json::json!({"agents": [{"profile": "p", "tools": ["a"], "scoped": false}]});
+    assert!(!decode(off).0.agents[0].scoped());
+    assert_eq!(serde_json::to_value(AgentUse::Scoped(ScopedAgentUse { profile: "p".into(), tools: Some(vec!["a".into()]), approvals: false, scoped: false })).unwrap(), serde_json::json!({"profile": "p", "tools": ["a"]}), "false is not serialised");
+
+    // A frozen copy of the previous object form: a manifest using `scoped` is refused by an old decoder, never half-read.
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct OldScopedAgentUse {
+        profile: String,
+        #[serde(default)]
+        tools: Option<Vec<String>>,
+        #[serde(default)]
+        approvals: bool,
+    }
+    assert!(serde_json::from_value::<OldScopedAgentUse>(serde_json::json!({"profile": "recon", "scoped": true})).is_err());
 }

@@ -34,7 +34,7 @@ means nothing is declared):
 - `attachments`: boolean, allows `GET /v1/attachments/:handle` (section 5e).
 - `tasks`: boolean, capabilities only (a tool manifest cannot): lets you report and complete
   **background tasks** (section 5g). Removing it later cancels your running tasks on the next sweep.
-- `agents`: capabilities only: up to 20 agent profile names (validated like profile names, no duplicates). Each entry is a profile name or an object `{"profile": "<name>", "tools": [..], "approvals": true}` where `tools` (1 to 64 patterns, optional) narrow what runs of that profile may call and `approvals: true` (optional, background runs only; the operator sets it) lets those runs park on an approval the user decides (section 5q, "Approvals inside background runs"). Lets you start subagent runs through `POST /v1/agent-runs` for exactly those profiles: foreground runs from a live turn, and background runs under a task of yours with a Task-mode delegation (section 5q). `uses.agents.profile`, `uses.agents.tools` and `uses.agents.approvals` are the members of the object form. Listing a profile hands this capability that profile's whole tool set (section 5q, "Reach"). An older coordinator replica refuses a manifest that carries it (INSTALL "Operating subagents", rollout).
+- `agents`: capabilities only: up to 20 agent profile names (validated like profile names, no duplicates). Each entry is a profile name or an object `{"profile": "<name>", "tools": [..], "approvals": true, "scoped": true}` where `tools` (1 to 64 patterns, optional) narrow what runs of that profile may call and `approvals: true` (optional, background runs only; the operator sets it) lets those runs park on an approval the user decides (section 5q, "Approvals inside background runs"). Lets you start subagent runs through `POST /v1/agent-runs` for exactly those profiles: foreground runs from a live turn, and background runs under a task of yours with a Task-mode delegation (section 5q). `scoped: true` (optional; the operator sets it) makes a target scope mandatory: a background run of that profile is refused with `400 target_scope_required` while the task has none. An object entry must set `tools`, `approvals: true`, `scoped: true` or a combination. `uses.agents.profile`, `uses.agents.tools`, `uses.agents.approvals` and `uses.agents.scoped` are the members of the object form. Listing a profile hands this capability that profile's whole tool set (section 5q, "Reach"). An older coordinator replica refuses a manifest that carries it (INSTALL "Operating subagents", rollout).
 - `capabilities`: at most 32 unique names matching `^[a-z0-9_]+$`; each must be registered
   at `put` time, must not be your own name and must not be a reserved name
   (`kubeclaw`, `kubeclaw_*`, `kubeclaw-*`). Section 5a describes the call path.
@@ -2831,6 +2831,8 @@ Every refusal after the principal is known writes a deny row with `via` `capabil
 | 401 | `no_token`, `invalid_token` | all | no or bad delegation; refresh it |
 | 401 | `task_ended` | all | your task has ended: final, stop (the token is refused once the parent ends) |
 | 403 | `wrong_kind` | all | a Turn token with `background: true` (`background runs need a task delegation`), a Task token without it, a service token |
+| 400 | `target_scope_invalid` | start | the target scope is not valid; the message names the first problem; fix the scope |
+| 400 | `target_scope_required` | start | your `uses.agents` entry is `scoped: true` and the task has no target scope; send one |
 | 403 | `not_declared` | start | the profile is not in your live `uses.agents` |
 | 403 | `agent profile not available`, `attachment not available`, `quota exceeded for agent_run; retry after <n>s` | start | the user, channel, profile or quota refuses |
 | 403 | `principal_disabled`, `bad_token` | all | the user is disabled; inconsistent claims |
@@ -2838,6 +2840,8 @@ Every refusal after the principal is known writes a deny row with `via` `capabil
 | 408 / 413 | `request_timeout`, `request_too_large` | start, cancel | body not received in time; over 64 KiB |
 | 409 | `task_not_running` | start | the parent ended or changed (final, do not retry) |
 | 409 | `task_deadline_too_close` | start | under 30 seconds left on your task; nothing was started |
+| 409 | `target_scope_conflict` | start | the task already has a different target scope; send the same scope or none |
+| 409 | `target_scope_too_late` | start | the task already started a run without a target scope, so one cannot be added now |
 | 409 | `idempotency_key_used` | start | the key's run no longer exists; use a new key |
 | 409 | `request_in_progress` | start | another start of this user held the start lock for 10 seconds; retry with the same key |
 | 429 | `task_budget_exceeded` | start | the task's nested-call budget is used up (`KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK`); PERMANENT for this task |
@@ -3192,7 +3196,7 @@ through verbatim.
 | 408 `request_timeout` | the body was not fully received within 30 s |
 | 413 `request_too_large` | body over 4 MiB (a `Content-Length` over the cap is refused up front, on `/v1/messages` and `/mcp` alike; any other body-read error is 400); the token exchange (`/v1/service-token`) caps its body at 16 KiB instead |
 | 429 `rate_limit_error` | quota exhausted (honour `retry-after`), the turn's (or, in task mode, the task's: `task_budget_exceeded`) nested-call budget used up, or the gateway's concurrency cap (`concurrency_cap`, with `Retry-After: 1`: the pre-auth pool, the route pool of the request or your own per-`via` share of it is full; `/mcp` calls made at delegation depth 2 or more use a separate nested pool, so a busy entry pool does not block a nested hop; see "Concurrency pools" in `docs/INSTALL.md`); on the token exchange, `exchange_rate_limited` (honour `retry-after`, [section 5h](#5h-deploying-your-capability-with-its-own-chart)) |
-| 409 / 429 / 503 (background agent runs) | `task_deadline_too_close`, `idempotency_key_used`, `request_in_progress`, `too_many_runs`, `capacity_reached`, `start_busy`, `database_busy`: see the table in [5q](#background-runs-task-token) |
+| 409 / 429 / 503 (background agent runs) | `task_deadline_too_close`, `idempotency_key_used`, `request_in_progress`, `too_many_runs`, `capacity_reached`, `start_busy`, `database_busy`, `target_scope_invalid`, `target_scope_required`, `target_scope_conflict`, `target_scope_too_late`: see the table in [5q](#background-runs-task-token) |
 | 409 `invalid_request_error` | `task_not_running`: the task you are completing or delegating for is cancelled, timed out or past its deadline (final, [section 5g](#5g-background-tasks)) |
 | 503 `api_error` | `token_review_unavailable`: the cluster could not verify your ServiceAccount token (token exchange only, [section 5h](#5h-deploying-your-capability-with-its-own-chart)); retry with backoff |
 | 500 / 502 `api_error` | internal failure / upstream or broker transport failure |

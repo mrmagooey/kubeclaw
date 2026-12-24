@@ -1123,6 +1123,11 @@ fn uses_agents_accepts_object_form() {
     assert!(cap(json!([{"profile": "general", "tools": ["a"], "approvals": true}])).is_ok());
     assert!(cap(json!([{"profile": "general", "approvals": false}])).is_ok(), "the key is present; validation refuses it");
     assert!(cap(json!([{"profile": "general", "approvals": "yes"}])).is_err());
+    assert!(cap(json!([{"profile": "general", "scoped": true}])).is_ok());
+    assert!(cap(json!([{"profile": "general", "tools": ["a"], "approvals": true, "scoped": true}])).is_ok());
+    assert!(cap(json!([{"profile": "general", "scoped": false}])).is_ok(), "the key is present; validation refuses it");
+    assert!(cap(json!([{"profile": "general", "scoped": "yes"}])).is_err());
+    assert!(cap(json!([{"profile": "general", "tools": ["a"], "scoped": null}])).is_err());
     assert!(cap(json!([{"profile": "general", "tools": ["a"], "approvals": null}])).is_err());
     assert!(cap(json!([{"tools": ["a"]}])).is_err());
     assert!(cap(json!([obj(json!(["a b"]))])).is_err(), "bad item");

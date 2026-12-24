@@ -100,8 +100,8 @@ pub fn uses_name_errors(own_name: &str, uses: &Uses) -> Vec<String> {
         }
         if let Some(tools) = entry.ceiling() {
             agent_ceiling_errors(tools, &mut errs);
-        } else if matches!(entry, kubeclaw_store::registry::AgentUse::Scoped(_)) && !entry.approvals() {
-            errs.push("uses.agents object entries must set tools, approvals: true or both".to_string());
+        } else if matches!(entry, kubeclaw_store::registry::AgentUse::Scoped(_)) && !entry.approvals() && !entry.scoped() {
+            errs.push("uses.agents object entries must set tools, approvals: true, scoped: true or a combination".to_string());
         }
     }
     errs
@@ -2601,7 +2601,7 @@ mod tests {
     #[test]
     fn uses_agents_object_form_errors() {
         let with = |agents: Vec<AgentUse>| Uses { agents, ..Uses::default() };
-        let scoped = |p: &str, t: &[&str]| AgentUse::Scoped(ScopedAgentUse { profile: p.into(), tools: Some(t.iter().map(|s| s.to_string()).collect()), approvals: false });
+        let scoped = |p: &str, t: &[&str]| AgentUse::Scoped(ScopedAgentUse { profile: p.into(), tools: Some(t.iter().map(|s| s.to_string()).collect()), approvals: false, scoped: false });
         assert!(uses_name_errors("c", &with(vec![AgentUse::from("a"), scoped("b", &["echo__*", "*", "kubeclaw/run_agent", "nomatch"])])).is_empty(), "positive control; a no-match item is fine");
         let dup = uses_name_errors("c", &with(vec![AgentUse::from("a"), scoped("a", &["t"])]));
         assert_eq!(dup, vec!["uses.agents names an entry more than once".to_string()]);
@@ -2621,12 +2621,24 @@ mod tests {
     }
 
     #[test]
+    fn uses_name_errors_accepts_scoped_as_a_third_form() {
+        let with = |agents: Vec<AgentUse>| Uses { agents, ..Uses::default() };
+        let entry = |tools: Option<Vec<String>>, approvals: bool, scoped: bool| AgentUse::Scoped(ScopedAgentUse { profile: "a".into(), tools, approvals, scoped });
+        assert!(uses_name_errors("c", &with(vec![entry(None, false, true)])).is_empty());
+        assert!(uses_name_errors("c", &with(vec![entry(Some(vec!["t".into()]), true, true)])).is_empty());
+        let msg = "uses.agents object entries must set tools, approvals: true, scoped: true or a combination".to_string();
+        assert_eq!(uses_name_errors("c", &with(vec![entry(None, false, false)])), vec![msg]);
+    }
+
+    #[test]
     fn uses_agents_object_matrix() {
         let with = |agents: Vec<AgentUse>| Uses { agents, ..Uses::default() };
         let entry = |p: &str, tools: Option<&[&str]>, approvals: bool| {
-            AgentUse::Scoped(ScopedAgentUse { profile: p.into(), tools: tools.map(|t| t.iter().map(|s| s.to_string()).collect()), approvals })
+            AgentUse::Scoped(ScopedAgentUse { profile: p.into(), tools: tools.map(|t| t.iter().map(|s| s.to_string()).collect()), approvals, scoped: false })
         };
-        let neither = "uses.agents object entries must set tools, approvals: true or both".to_string();
+        let scoped_only = |p: &str| AgentUse::Scoped(ScopedAgentUse { profile: p.into(), tools: None, approvals: false, scoped: true });
+        assert!(uses_name_errors("c", &with(vec![scoped_only("a")])).is_empty(), "scoped: true alone is a complete object entry");
+        let neither = "uses.agents object entries must set tools, approvals: true, scoped: true or a combination".to_string();
         assert_eq!(uses_name_errors("c", &with(vec![entry("a", None, false)])), vec![neither.clone()], "neither key");
         assert_eq!(uses_name_errors("c", &with(vec![entry("a", None, false), entry("b", None, true)])), vec![neither], "approvals: false alone, with a clean twin");
         let count_msg = "uses.agents tools must hold 1 to 64 distinct tool patterns".to_string();
