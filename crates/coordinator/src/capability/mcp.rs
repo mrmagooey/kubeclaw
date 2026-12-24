@@ -13,8 +13,9 @@
 use super::{
     broker_url, classify, classify_status, delegation_ttl, delegation_ttl_for, CallContext, CallOutcome, CallResult,
     CapabilityClient, CapabilityError, ErrorClass, ListReport, McpTarget, McpTool, UserCredentialToken,
-    MAX_RESPONSE_BYTES, USER_CREDENTIALS_HEADER,
+    USER_CREDENTIALS_HEADER,
 };
+use super::sse::{Body, ResponseBody};
 use async_trait::async_trait;
 use kubeclaw_broker::{CredentialId, KeyRing};
 use kubeclaw_store::registry::Upstream;
@@ -498,41 +499,8 @@ impl HttpMcpClient {
         // Streamed rather than `resp.text()` so the cap is enforced as bytes
         // arrive, not after they have already been buffered -- checking the
         // length of a String you have already built does not bound anything.
-        let body_read: anyhow::Result<String> = async {
-            let mut body_bytes: Vec<u8> = Vec::new();
-            use futures::StreamExt;
-            let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|e| {
-                    // The status line already arrived: the capability ANSWERED, so this is never `Connection` (a
-                    // pre-response class that may advance the breaker from a call site, Correction C4).
-                    let class = if e.is_timeout() {
-                        ErrorClass::Timeout
-                    } else {
-                        ErrorClass::InvalidResponse
-                    };
-                    CapabilityError::err(
-                        class,
-                        None,
-                        format!("reading capability response body from {endpoint}: {e}"),
-                    )
-                })?;
-                if body_bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                    return Err(invalid(format!(
-                        "capability response from {endpoint} exceeded \
-                         {MAX_RESPONSE_BYTES} bytes; aborting to bound memory (the limit is \
-                         {MAX_RESPONSE_BYTES} bytes: request less or paginate)"
-                    )));
-                }
-                body_bytes.extend_from_slice(&chunk);
-            }
-            String::from_utf8(body_bytes).map_err(|e| {
-                invalid(format!(
-                    "capability response from {endpoint} was not valid UTF-8: {e}"
-                ))
-            })
-        }
-        .await;
+        let declared_sse = content_type.contains("text/event-stream");
+        let body_read = read_body(resp, &endpoint, id, declared_sse, client_error).await;
 
         if client_error {
             // A 4xx is user-specific (spec 5.3): it is Http4xx by status ONLY. Any failure reading its body
@@ -540,7 +508,10 @@ impl HttpMcpClient {
             // that advances the breaker, or one user's 4xx could hide a capability from everyone.
             let rpc_message = body_read
                 .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|b| match b {
+                    Body::Plain(t) => serde_json::from_str::<serde_json::Value>(&t).ok(),
+                    Body::Sse(_) => None,
+                })
                 .and_then(|v| rpc_error_message(&v));
             return Err(match rpc_message {
                 Some(m) => CapabilityError::err_with_rpc_message(
@@ -557,37 +528,27 @@ impl HttpMcpClient {
             });
         }
 
-        // Prefer the declared content-type, but a real SSE body is also
-        // unambiguous by its own shape (`data:`/`event:` lines, never a
-        // bare '{'), so fall back to sniffing it. This is not just
-        // defensiveness: `wiremock::ResponseTemplate::set_body_string`
-        // unconditionally stamps `Content-Type: text/plain` at response
-        // generation time, even after an explicit `insert_header("content-
-        // type", "text/event-stream")` earlier in the same builder chain —
-        // so a test server emitting SSE cannot always be trusted to carry
-        // the header a real capability would. Body-shape is the ground
-        // truth either way.
-        let body_text = body_read?;
-        let trimmed = body_text.trim_start();
-        let looks_like_sse = content_type.contains("text/event-stream")
-            || trimmed.starts_with("data:")
-            || trimmed.starts_with("event:");
-        let envelope: serde_json::Value = if looks_like_sse {
-            decode_sse_response(&body_text, id).map_err(|e| invalid(e.to_string()))?
-        } else {
-            let envelope: serde_json::Value = serde_json::from_str(&body_text).map_err(|e| {
-                invalid(format!(
-                    "capability response at {endpoint} is not valid JSON: {e}"
-                ))
-            })?;
-            // The SSE path matches by id; a plain JSON answer must be for THIS request too. JSON-RPC lets a
-            // server answer a request it could not parse with `id: null` and an `error`; that stays allowed.
-            if !id_matches(&envelope, id) && !null_id_error(&envelope) {
-                return Err(invalid(format!(
-                    "capability response at {endpoint} answers a different request (expected id {id})"
-                )));
+        // The mode (event stream or plain JSON) was decided while reading: by the declared content type, else by the
+        // body's own shape (`data:`/`event:` lines, never a bare '{'). That is not just defensiveness:
+        // `wiremock::ResponseTemplate::set_body_string` stamps `Content-Type: text/plain` even after an explicit
+        // `insert_header`, so a test server emitting SSE cannot always carry the header a real capability would.
+        let envelope: serde_json::Value = match body_read? {
+            Body::Sse(answer) => answer,
+            Body::Plain(body_text) => {
+                let envelope: serde_json::Value = serde_json::from_str(&body_text).map_err(|e| {
+                    invalid(format!(
+                        "capability response at {endpoint} is not valid JSON: {e}"
+                    ))
+                })?;
+                // The SSE path matches by id; a plain JSON answer must be for THIS request too. JSON-RPC lets a
+                // server answer a request it could not parse with `id: null` and an `error`; that stays allowed.
+                if !id_matches(&envelope, id) && !null_id_error(&envelope) {
+                    return Err(invalid(format!(
+                        "capability response at {endpoint} answers a different request (expected id {id})"
+                    )));
             }
             envelope
+            }
         };
 
         if let Some(message) = rpc_error_message(&envelope) {
@@ -778,7 +739,7 @@ fn rpc_error_message(envelope: &serde_json::Value) -> Option<String> {
     })
 }
 
-fn invalid(message: String) -> anyhow::Error {
+pub(super) fn invalid(message: String) -> anyhow::Error {
     CapabilityError::err(ErrorClass::InvalidResponse, None, message)
 }
 
@@ -797,7 +758,7 @@ fn task_ended_body(external_id: &str, status: &str) -> serde_json::Value {
 
 /// Whether `msg`'s `id` is request `id`. This client sends integer ids; a response id is accepted as the same
 /// integer written as a JSON number (`7`, `7.0`) or as the decimal string `"7"`. Anything else mismatches.
-fn id_matches(msg: &serde_json::Value, id: u64) -> bool {
+pub(super) fn id_matches(msg: &serde_json::Value, id: u64) -> bool {
     match msg.get("id") {
         Some(serde_json::Value::Number(n)) => {
             n.as_u64() == Some(id) || n.as_f64().is_some_and(|f| f == id as f64)
@@ -809,11 +770,11 @@ fn id_matches(msg: &serde_json::Value, id: u64) -> bool {
 
 /// JSON-RPC answers a request it could not parse with `id: null` and an `error`. Accepted on both the plain JSON
 /// and the SSE path (a client sends one request per POST, so it can only be the answer to ours).
-fn null_id_error(msg: &serde_json::Value) -> bool {
+pub(super) fn null_id_error(msg: &serde_json::Value) -> bool {
     msg.get("id").is_some_and(|v| v.is_null()) && msg.get("error").is_some()
 }
 
-/// Walks the SSE events of a response body and returns the JSON-RPC message that answers request `id`: the
+/// One-shot decode of a whole buffered body (tests; the client decodes with `SseDecoder` as bytes arrive). Walks the SSE events of a response body and returns the JSON-RPC message that answers request `id`: the
 /// first one whose `id` matches (`id_matches`, or a null-id error) and that carries `result` or `error`. A
 /// streamable-HTTP POST response may legally precede its answer with server notifications
 /// (`notifications/progress`, logs) and server-to-client requests; every message carrying a `method` is skipped,
@@ -823,37 +784,39 @@ fn null_id_error(msg: &serde_json::Value) -> bool {
 /// event carrying only an `id`) dispatches nothing. Deliberately does not implement resumability
 /// (`Last-Event-ID`). A malformed data payload is an error, never skipped; a stream that ends without a
 /// matching message is an error, not an empty result.
+#[cfg(test)]
 fn decode_sse_response(body: &str, id: u64) -> anyhow::Result<serde_json::Value> {
-    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
-    let mut data = String::new();
-    let mut has_data = false;
-    // One extra empty line flushes a final event the server did not terminate.
-    for line in normalized.lines().chain(std::iter::once("")) {
-        if line.is_empty() {
-            if has_data && !data.trim().is_empty() {
-                let msg: serde_json::Value = serde_json::from_str(data.trim())
-                    .map_err(|e| anyhow::anyhow!("malformed SSE data line {data:?}: {e}"))?;
-                let answers = msg.get("method").is_none()
-                    && (id_matches(&msg, id) || null_id_error(&msg))
-                    && (msg.get("result").is_some() || msg.get("error").is_some());
-                if answers {
-                    return Ok(msg);
-                }
-            }
-            data.clear();
-            has_data = false;
-            continue;
-        }
-        let (field, value) = line.split_once(':').unwrap_or((line, ""));
-        if field == "data" {
-            if has_data {
-                data.push('\n');
-            }
-            data.push_str(value.strip_prefix(' ').unwrap_or(value));
-            has_data = true;
-        }
+    let mut decoder = super::sse::SseDecoder::new(id);
+    decoder.feed(body.as_bytes())?;
+    decoder.finish()
+}
+
+/// Reads the response body chunk by chunk into a `ResponseBody` (size cap, mode, decoder). A transport error
+/// after the status line is a `Timeout` when the request timeout fired and `InvalidResponse` otherwise: the
+/// capability ANSWERED, so it is never `Connection` (a pre-response class that may advance the breaker).
+/// Progress messages the decoder yields are not consumed yet.
+async fn read_body(
+    resp: reqwest::Response,
+    endpoint: &str,
+    id: u64,
+    declared_sse: bool,
+    force_plain: bool,
+) -> anyhow::Result<Body> {
+    use futures::StreamExt;
+    let mut body = ResponseBody::new(endpoint, id, declared_sse, force_plain);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| {
+            let class = if e.is_timeout() { ErrorClass::Timeout } else { ErrorClass::InvalidResponse };
+            CapabilityError::err(
+                class,
+                None,
+                format!("reading capability response body from {endpoint}: {e}"),
+            )
+        })?;
+        let _messages = body.push(&chunk)?;
     }
-    anyhow::bail!("SSE stream ended without a JSON-RPC response object for request {id}")
+    body.finish()
 }
 
 impl HttpMcpClient {
@@ -1155,6 +1118,7 @@ impl CapabilityClient for HttpMcpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capability::MAX_RESPONSE_BYTES;
 
     #[test]
     fn output_schema_over_64_kib_is_dropped() {
@@ -1424,6 +1388,125 @@ mod tests {
     fn the_progress_token_survives_the_upstream_meta_strip() {
         let meta = serde_json::json!({"kubeclaw/turn_id": "t", "progressToken": 5});
         assert_eq!(strip_kubeclaw_meta(meta), Some(serde_json::json!({"progressToken": 5})));
+    }
+
+    /// Answers every request with a plain JSON body of `pad` extra bytes (in the result) under the request's id.
+    struct Padded(usize);
+    impl wiremock::Respond for Padded {
+        fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let id = serde_json::from_slice::<serde_json::Value>(&req.body).map(|v| v["id"].clone()).unwrap_or_default();
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": {"content": [{"type": "text", "text": "y".repeat(self.0)}], "tools": []}
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_json_body_is_still_buffered_and_capped() {
+        use wiremock::matchers::body_partial_json;
+        for (pad, ok) in [(1000, true), (MAX_RESPONSE_BYTES + 1, false)] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(body_partial_json(serde_json::json!({"method": "notifications/initialized"})))
+                .respond_with(wiremock::ResponseTemplate::new(202))
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(body_partial_json(serde_json::json!({"method": "initialize"})))
+                .respond_with(Slow(Duration::ZERO))
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(body_partial_json(serde_json::json!({"method": "tools/call"})))
+                .respond_with(Padded(pad))
+                .mount(&server)
+                .await;
+            let client = HttpMcpClient::new(Duration::from_secs(10));
+            let got = client
+                .call_tool(&server.uri(), "t", "x", serde_json::json!({}), None, &CallContext::default())
+                .await;
+            if ok {
+                got.expect("a plain body under the cap is parsed whole");
+            } else {
+                let err = got.expect_err("a plain body over the cap fails");
+                assert!(err.to_string().contains("exceeded"), "{err}");
+            }
+        }
+    }
+
+    /// A raw HTTP server: `initialize` and the rest answer at once; `tools/call` sends an event-stream header and
+    /// one progress notification, then stalls. Returns the address and the bodies of every request it saw.
+    async fn stalling_stream_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let body = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        let text = String::from_utf8_lossy(&buf).to_string();
+                        if let Some(at) = text.find("\r\n\r\n") {
+                            let len = text[..at]
+                                .to_lowercase()
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                                .unwrap_or(0);
+                            if text.len() >= at + 4 + len {
+                                break text[at + 4..at + 4 + len].to_string();
+                            }
+                        }
+                    };
+                    log.lock().unwrap().push(body.clone());
+                    let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                    let id = v["id"].clone();
+                    if v["method"] == "tools/call" {
+                        let note = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":1,\"progress\":1}}\n\n";
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{note}\r\n",
+                            note.len()
+                        );
+                        sock.write_all(head.as_bytes()).await.unwrap();
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    } else if v["method"] == "initialize" {
+                        let b = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {}}).to_string();
+                        let r = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{b}", b.len());
+                        sock.write_all(r.as_bytes()).await.unwrap();
+                    } else {
+                        sock.write_all(b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n").await.unwrap();
+                    }
+                });
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn a_timeout_mid_stream_is_a_timeout_and_still_arms_the_cancel() {
+        let (url, seen) = stalling_stream_server().await;
+        let client = HttpMcpClient::new(Duration::from_secs(5));
+        let call = CallContext { call_timeout: Some(Duration::from_millis(600)), ..CallContext::default() };
+        let started = std::time::Instant::now();
+        let err = client
+            .call_tool(&url, "t", "x", serde_json::json!({}), None, &call)
+            .await
+            .expect_err("the stream never ends");
+        assert!(started.elapsed() < Duration::from_secs(5), "cut at the call timeout");
+        assert_eq!(classify(&err).map(|c| c.0), Some(ErrorClass::Timeout), "{err}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let bodies = seen.lock().unwrap().clone();
+        assert!(
+            bodies.iter().any(|b| b.contains("notifications/cancelled") && b.contains("tool call timed out")),
+            "the cancel is sent with the timeout reason: {bodies:?}"
+        );
     }
 
     fn sse(events: &[&str]) -> String {

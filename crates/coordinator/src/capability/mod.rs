@@ -146,6 +146,7 @@ pub mod health;
 pub mod mcp;
 pub mod metrics;
 pub mod probe;
+pub(crate) mod sse;
 pub mod structured;
 pub mod tool_policy;
 
