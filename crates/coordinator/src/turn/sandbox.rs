@@ -946,7 +946,15 @@ pub fn result_outcome(result: &crate::jobs::JobResult) -> &'static str {
     use crate::jobs::JobResult;
     match result {
         JobResult::Timeout => "timeout",
-        JobResult::Error { stderr_tail, .. } if stderr_tail == crate::jobs::SANDBOX_REFUSED || stderr_tail == crate::jobs::SANDBOX_POLICY_MISSING => {
+        JobResult::Error { stderr_tail, .. }
+            if [
+                crate::jobs::SANDBOX_REFUSED,
+                crate::jobs::SANDBOX_POLICY_MISSING,
+                super::SCOPE_POLICY_FAILED_REFUSAL,
+                super::SCOPE_TARGET_DENIED_REFUSAL,
+            ]
+            .contains(&stderr_tail.as_str()) =>
+        {
             "refused"
         }
         JobResult::Error { .. } => "nonzero",

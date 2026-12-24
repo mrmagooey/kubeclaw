@@ -128,7 +128,7 @@ mod warm_tests {
             crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
             crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
             None,
-            None,
+            EgressChoice::None,
         )
         .unwrap();
         serde_json::to_value(j).unwrap()

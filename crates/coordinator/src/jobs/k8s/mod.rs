@@ -207,7 +207,7 @@ impl JobRunner for K8sJobRunner {
         // A warm pod is shared by design: a scoped run never reaches a warm profile pod (the turn gate refuses every `network: profile`
         // sandbox call of a scoped run), so a pod is never started on a scoped call's behalf.
         // unscoped: warm pod start (shared; never on a scoped call's behalf)
-        let egress = self.egress_for(tool, &kubeclaw_broker::ScopeClaim::Unscoped)?;
+        let egress = self.egress_for_scope(tool, &kubeclaw_broker::ScopeClaim::Unscoped).await.map_err(EgressRefusal::into_error)?.profile();
         let pod = build_warm_pod(
             &self.namespace,
             spec,
@@ -689,6 +689,8 @@ mod env;
 mod exit;
 mod foreground;
 mod probe;
+#[cfg(test)]
+mod scope_egress_tests;
 pub mod scope_policy;
 mod scope_policy_ops;
 mod spec;
@@ -705,6 +707,7 @@ use volumes::*;
 use warm::*;
 
 pub use env::tool_job_name;
+pub use egress::EgressChoice;
 pub use spec::{build_job_spec, build_job_spec_with, build_warm_pod, BackgroundSpec};
 pub use scope_policy_ops::{policy_forbidden, render as render_policy_metrics};
 pub use warm::warm_forbidden;

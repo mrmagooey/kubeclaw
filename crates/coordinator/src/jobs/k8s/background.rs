@@ -68,12 +68,10 @@ impl K8sJobRunner {
             Ok(e) => e,
             Err(e) => return fail(e),
         };
-        let egress = match self.egress_for(tool, &inv.scope) {
-            Ok(p) => p,
-            Err(e) if tool.sandbox.is_some() => {
-                return Ok(StartOutcome::Failed(sandbox_refused(&name, tool, inv, e, crate::jobs::SANDBOX_REFUSED)))
-            }
-            Err(e) => return fail(e),
+        // Ensures the task's network policies before any Secret or Job exists; a refusal here starts nothing.
+        let egress = match self.egress_for_scope(tool, &inv.scope).await {
+            Ok(c) => c,
+            Err(r) => return Ok(StartOutcome::Failed(egress_refusal_result(&name, tool, inv, r))),
         };
         // S6: never reached by a sandbox in practice (a sandbox call is never a background Job), but a `none` row mints nothing.
         let no_token = sandbox_no_network(tool);
@@ -139,7 +137,7 @@ impl K8sJobRunner {
             Err(e) => return fail(e),
         };
         // P11: logged at spawn decision, before the Job is created.
-        if let Some(p) = egress {
+        if let Some(p) = egress.profile() {
             tracing::info!("{}", crate::egress::spawn_line(&p.name, &tool.name, &tool.image, &name));
         }
         let jobs: Api<K8sJob> = Api::namespaced(self.client.clone(), &self.namespace);
@@ -257,7 +255,7 @@ pub(super) mod background_tests {
         TaskId(uuid::Uuid::parse_str(TASK).unwrap())
     }
 
-    fn tool() -> ToolManifestRow {
+    pub(in crate::jobs::k8s) fn tool() -> ToolManifestRow {
         ToolManifestRow {
             sandbox: None,
             volumes: Vec::new(),
@@ -283,7 +281,7 @@ pub(super) mod background_tests {
         }
     }
 
-    fn inv() -> ToolInvocation {
+    pub(in crate::jobs::k8s) fn inv() -> ToolInvocation {
         ToolInvocation {
             exec_spec: None,
             mounts: Vec::new(),
@@ -313,7 +311,7 @@ pub(super) mod background_tests {
             crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
             crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
             None,
-            None,
+            EgressChoice::None,
         )
         .unwrap();
         serde_json::to_value(job).unwrap()
@@ -454,13 +452,13 @@ pub(super) mod background_tests {
             .with_broker_proxy(proxy.map(str::to_string))
     }
 
-    fn egress_runner(client: kube::Client, profiles: &str) -> K8sJobRunner {
+    pub(in crate::jobs::k8s) fn egress_runner(client: kube::Client, profiles: &str) -> K8sJobRunner {
         proxy_runner(client, None).with_egress_profiles(std::sync::Arc::new(
             crate::egress::EgressProfiles::parse(profiles).unwrap(),
         ))
     }
 
-    fn profiles_for(name: &str, image: &str) -> String {
+    pub(in crate::jobs::k8s) fn profiles_for(name: &str, image: &str) -> String {
         json!({"profiles": [{
             "name": "scan", "tools": [{"name": name, "image": image}],
             "dns": "cluster", "ping": true, "capabilities": ["NET_RAW"]
@@ -1244,7 +1242,7 @@ pub(super) mod background_tests {
         v
     }
 
-    fn start_req() -> BackgroundStart {
+    pub(in crate::jobs::k8s) fn start_req() -> BackgroundStart {
         BackgroundStart {
             services: Default::default(),
             task: tid(),
@@ -1658,7 +1656,7 @@ pub(super) mod background_tests {
 
     // ----- S6/S18: sandbox Jobs through the runner -----
 
-    fn sandbox_tool(network: crate::jobs::SandboxNetwork) -> ToolManifestRow {
+    pub(in crate::jobs::k8s) fn sandbox_tool(network: crate::jobs::SandboxNetwork) -> ToolManifestRow {
         let mut t = tool();
         t.name = "sandbox-box".into();
         t.background_deadline_seconds = None;
@@ -1695,14 +1693,14 @@ pub(super) mod background_tests {
         })
     }
 
-    fn posted_job(seen: &Seen) -> Option<Value> {
+    pub(in crate::jobs::k8s) fn posted_job(seen: &Seen) -> Option<Value> {
         let seen = seen.lock().unwrap();
         seen.iter()
             .find(|(m, p, _)| m == "POST" && path_of(p).ends_with("/jobs"))
             .map(|(_, _, b)| serde_json::from_slice(b).unwrap())
     }
 
-    fn touched_secrets(seen: &Seen) -> bool {
+    pub(in crate::jobs::k8s) fn touched_secrets(seen: &Seen) -> bool {
         seen.lock().unwrap().iter().any(|(_, p, _)| path_of(p).contains("/secrets"))
     }
 
@@ -1792,7 +1790,7 @@ pub(super) mod background_tests {
             }
             assert!(seen.lock().unwrap().is_empty(), "nothing was sent to the apiserver");
             // The operator-facing cause is the clear one (logged at ERROR by tool_job_failed).
-            let e = r.egress_for(&t, &kubeclaw_broker::ScopeClaim::Unscoped).unwrap_err().to_string();
+            let e = r.egress_for_scope(&t, &kubeclaw_broker::ScopeClaim::Unscoped).await.unwrap_err().to_string();
             assert!(e.contains("sandbox 'box' has network: profile but no egress profile binds 'sandbox:box'"), "{e}");
         }
     }
@@ -1812,17 +1810,17 @@ pub(super) mod background_tests {
         for (t, profiles) in [(&sb, &bound_sb), (&reg, &bound_reg)] {
             let (client, _seen) = created_api();
             let r = egress_runner(client, profiles);
-            let e = r.egress_for(t, &scoped).unwrap_err();
-            assert!(e.downcast_ref::<super::egress::ScopedProfilePod>().is_some(), "{e}");
+            let e = r.egress_for_scope(t, &scoped).await.unwrap_err();
+            assert!(matches!(e, super::super::egress::EgressRefusal::GateOff(_)), "{e}");
             assert!(e.to_string().contains("target scope"), "{e}");
-            assert!(r.egress_for(t, &unscoped).unwrap().is_some(), "unscoped is untouched");
+            assert!(r.egress_for_scope(t, &unscoped).await.unwrap().profile().is_some(), "unscoped is untouched");
         }
         // a profile-less tool and a broker sandbox are unaffected by a scope
         let (client, _seen) = created_api();
         let r = runner(client);
-        assert!(r.egress_for(&reg, &scoped).unwrap().is_none());
+        assert!(r.egress_for_scope(&reg, &scoped).await.unwrap().profile().is_none());
         let b = sandbox_tool(crate::jobs::SandboxNetwork::Broker);
-        assert!(r.egress_for(&b, &scoped).unwrap().is_none());
+        assert!(r.egress_for_scope(&b, &scoped).await.unwrap().profile().is_none());
     }
 
     /// Both runner paths refuse a scoped invocation of a profile sandbox themselves (the turn gate is the first lock): no Job, no Secret.
@@ -1865,7 +1863,7 @@ pub(super) mod background_tests {
             let (client, seen) = created_api();
             let t = sandbox_tool(network);
             let r = egress_runner(client, &profiles_for("box", &t.image));
-            assert!(r.egress_for(&t, &kubeclaw_broker::ScopeClaim::Unscoped).unwrap().is_none());
+            assert!(r.egress_for_scope(&t, &kubeclaw_broker::ScopeClaim::Unscoped).await.unwrap().profile().is_none());
             assert_eq!(JobRunner::egress_gate(&r, &t), crate::egress::EgressGate::Unbound);
             let _ = r.attempt(&t, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await;
             let job = posted_job(&seen).expect("a Job was created");

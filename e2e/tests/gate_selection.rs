@@ -1387,6 +1387,7 @@ fn the_task_target_scope_token_is_selected_by_its_paths() {
         "crates/coordinator/src/turn/mod.rs",
         "crates/coordinator/src/gateway/agent_runs_bg.rs",
         "crates/coordinator/src/jobs/k8s/mod.rs",
+        "crates/coordinator/src/jobs/fake.rs",
         "crates/coordinator/src/task/agent.rs",
         "crates/store/src/task.rs",
         "crates/proto/schemas/target_scope.json",

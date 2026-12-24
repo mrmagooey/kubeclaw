@@ -136,7 +136,7 @@ fn build_job_json(
     // H12/T11: `Some("host:port")` when the caller decided to inject the proxy env (see `proxy_for`).
     broker_proxy: Option<&str>,
     // P6: the operator's egress profile for this tool, already resolved (None = today's spec, byte for byte).
-    egress: Option<&crate::egress::Profile>,
+    egress: EgressChoice<'_>,
     // W14: where a sandbox's `/work` comes from.
     work: &crate::jobs::WorkSource,
     // W3: a warm pod carries no token (no credentials with warm, no long-lived tokens), whatever the network mode.
@@ -160,7 +160,7 @@ fn build_job_json(
     // ... and no gateway or service env either, whatever the caller resolved.
     let no_envs = BTreeMap::new();
     let base_url_envs = if no_token { &no_envs } else { base_url_envs };
-    let egress = if tool.sandbox.as_ref().is_some_and(|s| s.network != crate::jobs::SandboxNetwork::Profile) { None } else { egress };
+    let egress = if tool.sandbox.as_ref().is_some_and(|s| s.network != crate::jobs::SandboxNetwork::Profile) { EgressChoice::None } else { egress };
 
     let mut volumes = if no_token { Vec::new() } else { vec![serde_json::json!({
         "name": "token",
@@ -432,7 +432,7 @@ fn build_job_json(
         // No `*_SERVICE_HOST`/`*_PORT` env of the broker, gateway or any other Service in the namespace.
         pod_spec["enableServiceLinks"] = serde_json::json!(false);
     }
-    if let Some(p) = egress {
+    if let Some(p) = egress.profile() {
         apply_egress_profile(&mut pod_spec, p);
     }
 
@@ -469,10 +469,7 @@ fn build_job_json(
     for (k, v) in &mount_labels {
         job_json["spec"]["template"]["metadata"]["labels"][k.as_str()] = serde_json::json!(v);
     }
-    if let Some(p) = egress {
-        job_json["spec"]["template"]["metadata"]["labels"]["kubeclaw.io/egress-profile"] =
-            serde_json::json!(p.name);
-    }
+    apply_egress_labels(&mut job_json, &egress);
     if let Some(sb) = &tool.sandbox {
         // S6/S18: a registry tool could be named `sandbox-x`, so the source label is the discriminator. The base
         // `kubeclaw-sandbox-deny` policy selects `kubeclaw.io/sandbox: "none"`; such a pod must NOT carry the workload label.
@@ -552,7 +549,7 @@ pub fn build_job_spec_with(
     scratch_max_mib: u32,
     shm_max_mib: u32,
     broker_proxy: Option<&str>,
-    egress: Option<&crate::egress::Profile>,
+    egress: EgressChoice<'_>,
 ) -> anyhow::Result<k8s_openapi::api::batch::v1::Job> {
     let json = build_job_json(
         namespace,
@@ -625,7 +622,7 @@ pub fn build_warm_pod(
         scratch_max_mib,
         shm_max_mib,
         None,
-        egress,
+        egress.into(),
         &spec.work,
         true,
     )?;
@@ -683,7 +680,7 @@ pub fn build_job_spec(
         crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
         crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
         None,
-        None,
+        EgressChoice::None,
     )
 }
 
@@ -1370,7 +1367,7 @@ mod spec_tests {
             ceiling,
             crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
             None,
-            None,
+            EgressChoice::None,
         )
         .unwrap();
         serde_json::to_value(job).unwrap()
@@ -1397,7 +1394,7 @@ mod spec_tests {
         let job = build_job_spec_with(
             "ns", "job-1", &t, &inv, "kubeclaw-tool-token-job-1", envs, "10.96.0.53", "kubeclaw-coordinator:e2e",
             WorkspaceSizing::None, false, false, bg, crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
-            crate::config::DEFAULT_TOOL_SHM_MAX_MIB, proxy, None,
+            crate::config::DEFAULT_TOOL_SHM_MAX_MIB, proxy, EgressChoice::None,
         )
         .unwrap();
         serde_json::to_value(job).unwrap()
@@ -1431,7 +1428,7 @@ mod spec_tests {
         let job = build_job_spec_with(
             "ns", "job-1", t, &inv, "kubeclaw-tool-token-job-1", &BTreeMap::new(), "10.96.0.53",
             "kubeclaw-coordinator:e2e", attachments.into(), false, false, bg,
-            crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, crate::config::DEFAULT_TOOL_SHM_MAX_MIB, None, egress,
+            crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, crate::config::DEFAULT_TOOL_SHM_MAX_MIB, None, egress.into(),
         )
         .unwrap();
         serde_json::to_value(job).unwrap()
@@ -1560,6 +1557,63 @@ mod spec_tests {
                 pod(&bound)["initContainers"][0]["securityContext"]["allowPrivilegeEscalation"], false
             );
         }
+    }
+
+    /// `spec_with_egress` for any `EgressChoice`.
+    fn spec_with_choice(choice: EgressChoice<'_>) -> serde_json::Value {
+        let t = tool();
+        let inv = ToolInvocation {
+            exec_spec: None,
+            mounts: Vec::new(),
+            job_id: None,
+            tool: t.name.clone(),
+            arguments: serde_json::json!({}),
+            turn_id: "turn-1".into(),
+            workspace: "/workspace/turn-1".into(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
+        };
+        let job = build_job_spec_with(
+            "ns", "job-1", &t, &inv, "kubeclaw-tool-token-job-1", &BTreeMap::new(), "10.96.0.53",
+            "kubeclaw-coordinator:e2e", None.into(), false, false, None,
+            crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, crate::config::DEFAULT_TOOL_SHM_MAX_MIB, None, choice,
+        )
+        .unwrap();
+        serde_json::to_value(job).unwrap()
+    }
+
+    /// A scoped pod keeps `kubeclaw.io/workload: "true"` (the base policy that selects it confines the pod while its per-task policy
+    /// is missing), carries the task-scope label (and the dns label only for a cluster-dns profile) and never the egress-profile label.
+    /// Every other field is the profiled spec's.
+    #[test]
+    fn a_scoped_pod_has_the_workload_and_task_scope_labels_and_not_the_profile_label() {
+        let root = uuid::Uuid::from_u128(0x77);
+        for (extra, dns) in [(serde_json::json!({"dns": "cluster"}), true), (serde_json::json!({"dns": "restricted"}), false)] {
+            let p = profile(extra);
+            let spec = spec_with_choice(EgressChoice::Scoped { profile: &p, root });
+            let mut want = serde_json::json!({
+                "kubeclaw.io/workload": "true", "kubeclaw.io/tier": "t3", "kubeclaw.io/tool": tool().name,
+                "kubeclaw.io/task-scope": root.to_string()
+            });
+            if dns {
+                want["kubeclaw.io/task-scope-dns"] = "cluster".into();
+            }
+            assert_eq!(spec["spec"]["template"]["metadata"]["labels"], want, "dns={dns}");
+            assert!(spec["metadata"]["labels"].get("kubeclaw.io/egress-profile").is_none(), "dns={dns}");
+            // the pod-level changes are the profile's, exactly as for an unscoped profile pod
+            let unscoped = spec_with_choice(EgressChoice::Profile(&p));
+            assert_eq!(spec["spec"]["template"]["spec"], unscoped["spec"]["template"]["spec"], "dns={dns}");
+        }
+    }
+
+    /// Unscoped (no profile), unscoped with a profile and a profile-less scoped call all keep today's labels.
+    #[test]
+    fn none_and_unscoped_profile_pods_keep_their_labels() {
+        let base = serde_json::json!({"kubeclaw.io/workload": "true", "kubeclaw.io/tier": "t3", "kubeclaw.io/tool": tool().name});
+        assert_eq!(spec_with_choice(EgressChoice::None)["spec"]["template"]["metadata"]["labels"], base);
+        let p = profile(serde_json::json!({}));
+        let mut with_profile = base.clone();
+        with_profile["kubeclaw.io/egress-profile"] = "p1".into();
+        assert_eq!(spec_with_choice(EgressChoice::Profile(&p))["spec"]["template"]["metadata"]["labels"], with_profile);
     }
 
     /// Applying exactly the documented edits to the unprofiled spec yields the profiled spec: nothing else moves.
@@ -1744,7 +1798,7 @@ mod spec_tests {
         let job = build_job_spec_with(
             "ns", "job-1", t, &inv, "kubeclaw-tool-token-job-1", &BTreeMap::new(), "10.96.0.53",
             "kubeclaw-coordinator:e2e", WorkspaceSizing::None, false, false, None,
-            crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, shm_ceiling, None, None,
+            crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, shm_ceiling, None, EgressChoice::None,
         )
         .unwrap();
         serde_json::to_value(job).unwrap()
@@ -2224,7 +2278,7 @@ mod spec_tests {
             as_json(
                 &build_job_spec_with(
                     "kubeclaw", "job-1", &tool(), inv, "tok", &BTreeMap::new(), "10.96.0.53", "img", WorkspaceSizing::None, false, false, bg,
-                    crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, crate::config::DEFAULT_TOOL_SHM_MAX_MIB, None, None,
+                    crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, crate::config::DEFAULT_TOOL_SHM_MAX_MIB, None, EgressChoice::None,
                 )
                 .unwrap(),
             )
@@ -2255,7 +2309,7 @@ mod spec_tests {
         let bg = BackgroundSpec { task_id: "t".into(), deadline_seconds: 100 };
         let job = build_job_spec_with(
             "kubeclaw", "job-1", &tool(), &invocation(), "job-1-token", &BTreeMap::new(),
-            "10.96.0.53", "kubeclaw-coordinator:e2e", WorkspaceSizing::None, false, false, Some(&bg), 256, 128, None, None,
+            "10.96.0.53", "kubeclaw-coordinator:e2e", WorkspaceSizing::None, false, false, Some(&bg), 256, 128, None, EgressChoice::None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -2284,7 +2338,7 @@ mod spec_tests {
         let job = build_job_spec_with(
             "kubeclaw", "job-1", &t, &invocation(), "job-1-token", &BTreeMap::new(),
             "10.96.0.53", "kubeclaw-coordinator:e2e", WorkspaceSizing::Sized { bytes: 0, unpack: false }, false, false,
-            None, 256, 128, None, None,
+            None, 256, 128, None, EgressChoice::None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -2295,7 +2349,7 @@ mod spec_tests {
         // Zero-byte attachments (Some(0), unpack): the init container and the 1 MiB limit, exactly as before.
         let job = build_job_spec_with(
             "kubeclaw", "job-1", &t, &invocation(), "job-1-token", &BTreeMap::new(),
-            "10.96.0.53", "kubeclaw-coordinator:e2e", WorkspaceSizing::Sized { bytes: 0, unpack: true }, false, false, None, 256, 128, None, None,
+            "10.96.0.53", "kubeclaw-coordinator:e2e", WorkspaceSizing::Sized { bytes: 0, unpack: true }, false, false, None, 256, 128, None, EgressChoice::None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -3183,7 +3237,7 @@ pub(super) mod sandbox_tests {
             crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
             crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
             proxy,
-            egress,
+            egress.into(),
         )
         .unwrap();
         serde_json::to_value(j).unwrap()
@@ -3204,7 +3258,7 @@ pub(super) mod sandbox_tests {
         let build = |t: &ToolManifestRow, i: &ToolInvocation| {
             let j = build_job_spec_with(
                 "ns", "job-1", t, i, "tok", &BTreeMap::new(), "10.96.0.53", "img", WorkspaceSizing::None, false, false, None,
-                crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, crate::config::DEFAULT_TOOL_SHM_MAX_MIB, None, None,
+                crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, crate::config::DEFAULT_TOOL_SHM_MAX_MIB, None, EgressChoice::None,
             )
             .unwrap();
             serde_json::to_value(j).unwrap()
@@ -3368,7 +3422,7 @@ pub(super) mod sandbox_tests {
         let limit = |t: &ToolManifestRow, ceiling: u32| {
             let j = build_job_spec_with(
                 "ns", "job-1", t, &inv(), "tok", &BTreeMap::new(), "10.96.0.53", "img", WorkspaceSizing::None, false, false, None,
-                ceiling, crate::config::DEFAULT_TOOL_SHM_MAX_MIB, None, None,
+                ceiling, crate::config::DEFAULT_TOOL_SHM_MAX_MIB, None, EgressChoice::None,
             )
             .unwrap();
             let v = serde_json::to_value(j).unwrap();
@@ -3484,13 +3538,13 @@ pub(super) mod sandbox_tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         let t = gateway_none_row();
-        let j = build_job_spec_with("ns", "job-1", &t, &inv(), "tok", &envs, "10.96.0.53", "img", WorkspaceSizing::None, true, true, None, 256, 64, Some("b:1"), None).unwrap();
+        let j = build_job_spec_with("ns", "job-1", &t, &inv(), "tok", &envs, "10.96.0.53", "img", WorkspaceSizing::None, true, true, None, 256, 64, Some("b:1"), EgressChoice::None).unwrap();
         let s = serde_json::to_string(&j).unwrap();
         assert!(!s.contains("KUBECLAW_") && !s.contains("WEB_BASE_URL"), "{s}");
         // A broker row keeps them.
         let mut b = t.clone();
         b.sandbox.as_mut().unwrap().network = SandboxNetwork::Broker;
-        let j = build_job_spec_with("ns", "job-1", &b, &inv(), "tok", &envs, "10.96.0.53", "img", WorkspaceSizing::None, false, false, None, 256, 64, None, None).unwrap();
+        let j = build_job_spec_with("ns", "job-1", &b, &inv(), "tok", &envs, "10.96.0.53", "img", WorkspaceSizing::None, false, false, None, 256, 64, None, EgressChoice::None).unwrap();
         assert!(serde_json::to_string(&j).unwrap().contains("KUBECLAW_GATEWAY_URL"));
     }
 
