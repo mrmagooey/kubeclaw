@@ -40,6 +40,7 @@ async fn world() -> World {
 
 async fn capability_task(w: &World, ext: &str) -> TaskRow {
     let nt = NewTask {
+        scope_from: None,
         chain_depth: 0,
         source: "capability",
         id: None,
@@ -467,6 +468,7 @@ async fn start_child_on(
 ) -> anyhow::Result<CreateOutcome> {
     let ext = format!("agent:{id}");
     let nt = NewTask {
+        scope_from: None,
         chain_depth: 0,
         source: "agent",
         id: Some(id),
@@ -740,6 +742,7 @@ async fn race(w: &World, parent: &TaskRow, max_children: i64, max_nested: i32) -
             let id = Uuid::new_v4();
             let ext = format!("agent:{id}");
             let nt = NewTask {
+                scope_from: None,
                 chain_depth: 0,
                 source: "agent",
                 id: Some(id),
@@ -1764,6 +1767,7 @@ fn atomic_task<'a>(
     max_children: i64,
 ) -> NewTask<'a> {
     NewTask {
+        scope_from: None,
         chain_depth: 0,
         source: "agent",
         id: Some(id),

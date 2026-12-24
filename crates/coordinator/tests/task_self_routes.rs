@@ -80,6 +80,7 @@ async fn new_job_for(gw: &Gw, tool: &str, principal: Uuid, instance: &str) -> Ta
     match task::create_task(
         &gw.pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "job",
             id: Some(id),

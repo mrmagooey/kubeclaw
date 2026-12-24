@@ -321,6 +321,7 @@ impl TurnAgentLauncher {
                 refuse: None,
                 origin_tool: None,
                 parent: Some(parent_link(req, parent, limits)?),
+                scope_from: Some(parent.id.0),
             },
             // class X (W47): started through the gateway, no owning turn, so no fence; the run row goes in the same transaction
             new_run,

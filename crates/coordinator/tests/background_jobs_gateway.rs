@@ -90,6 +90,7 @@ async fn new_job(gw: &Gw, tool: &str) -> TaskId {
     match task::create_task(
         &gw.pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "job",
             id: Some(id),
@@ -392,6 +393,7 @@ async fn a_same_named_capability_neither_admits_nor_refuses_a_job_task_token() {
     let CreateOutcome::Created(cap_row) = task::create_task(
         &gw.pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "capability",
             id: None,
@@ -528,6 +530,7 @@ async fn a_job_delegation_cannot_complete_or_mint_anything_and_the_row_is_left_b
     task::create_task(
         &gw.pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "capability",
             id: None,

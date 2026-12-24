@@ -141,6 +141,7 @@ async fn finished(w: &World, channel: &str, ext: &str, text: &str, is_error: boo
     let id = match task::create_task(
         &w.pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "capability",
             id: None,
@@ -896,6 +897,7 @@ async fn a_row_whose_task_is_not_terminal_gives_up_defensively() {
     let running = match task::create_task(
         &w.pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "capability",
             id: None,
@@ -1426,6 +1428,7 @@ async fn a_job_completed_by_its_output_sends_the_replacement_text_to_an_include_
     let CreateOutcome::Created(row) = task::create_task(
         &w.pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "job",
             id: Some(id),

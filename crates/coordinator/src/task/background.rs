@@ -1233,6 +1233,7 @@ async fn start_inner(
             refuse,
             origin_tool: None,
             parent: None,
+            scope_from: ctx.scope_task(),
         },
         fence.as_ref(),
         Some(deps.background.instance_id()),

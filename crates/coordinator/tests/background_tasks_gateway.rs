@@ -1413,6 +1413,7 @@ async fn progress_on_an_unknown_foreign_or_job_id_is_the_same_empty_404_and_one_
     let created = task::create_task(
         &gw.pool,
         &task::NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "job",
             id: Some(job_id),

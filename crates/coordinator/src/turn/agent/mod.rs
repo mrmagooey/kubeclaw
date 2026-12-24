@@ -1525,6 +1525,7 @@ pub(super) async fn dispatch_background(
             refuse,
             origin_tool: Some(START_AGENT_TOOL),
             parent: None,
+            scope_from: ctx.scope_task(),
         },
         fence.as_ref(),
     )

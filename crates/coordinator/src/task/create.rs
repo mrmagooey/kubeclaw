@@ -171,6 +171,7 @@ async fn run(
             refuse,
             origin_tool: Some(origin_tool),
             parent: None,
+            scope_from: ctx.scope_task(),
         },
         fence.as_ref(),
     )

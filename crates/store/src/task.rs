@@ -404,6 +404,10 @@ pub struct NewTask<'a> {
     /// `Some` for a background agent run started by a capability under its own running task (spec 5.2): the start is then atomic with
     /// the parent's state, deadline, child count and nested-call budget. `None` for everything else.
     pub parent: Option<ParentLink<'a>>,
+    /// The task whose target scope and scope root this task copies (docs/specs/2026-12-24-v2-task-target-scope.md TS8): the INSERT
+    /// reads both columns of that row, so `None` or an unscoped or missing row leaves the task unscoped. Mandatory, no default: every
+    /// constructor decides. `None` only for a start by an API key.
+    pub scope_from: Option<uuid::Uuid>,
 }
 
 /// The parent a child task is started under, and the limits the start enforces atomically (lock order in [`lock_parent`]).
@@ -584,14 +588,15 @@ async fn create_task_inner(
     let inserted: Option<TaskRowRaw> = sqlx::query_as(&format!(
         "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
             conversation_ref, conversation_id, origin_turn_id, description, deadline_at, \
-            status, ended_at, cancelled_by, cancel_reason, job_reaped_at, origin_tool, chain_depth, supervisor_instance, parent_task_id) \
+            status, ended_at, cancelled_by, cancel_reason, job_reaped_at, origin_tool, chain_depth, supervisor_instance, parent_task_id, target_scope, target_scope_root) \
          VALUES (COALESCE($12::uuid, gen_random_uuid()), $13::text, $1, $2, $11, $3, $4, $5, $6, $7, $8, \
             LEAST(now() + $9::bigint * interval '1 second', $18::timestamptz), \
             CASE WHEN $10::text IS NULL THEN 'running' ELSE 'cancelled' END, \
             CASE WHEN $10::text IS NULL THEN NULL ELSE now() END, \
             CASE WHEN $10::text IS NULL THEN NULL ELSE 'system:' || $10::text END, \
             $10::text, \
-            CASE WHEN $13::text = 'job' AND $10::text IS NOT NULL THEN now() END, $14::text, $15::int, $16::uuid, $17::uuid) \
+            CASE WHEN $13::text = 'job' AND $10::text IS NOT NULL THEN now() END, $14::text, $15::int, $16::uuid, $17::uuid, \
+            (SELECT target_scope FROM task WHERE id = $19::uuid), (SELECT target_scope_root FROM task WHERE id = $19::uuid)) \
          ON CONFLICT (source, capability, external_key) DO NOTHING \
          RETURNING {COLS}"
     ))
@@ -613,6 +618,7 @@ async fn create_task_inner(
     .bind(supervisor)
     .bind(new.parent.as_ref().map(|p| p.id.0))
     .bind(parent_deadline)
+    .bind(new.scope_from)
     .fetch_optional(&mut *tx)
     .await?;
     let outcome = match inserted {

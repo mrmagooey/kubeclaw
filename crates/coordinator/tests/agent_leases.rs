@@ -794,6 +794,7 @@ async fn background_run_with(w: &World, owner: Uuid, name: &str, status: RunStat
     let store_task::CreateOutcome::Created(task) = store_task::create_task(
         &w.pool,
         &store_task::NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "agent",
             id: Some(run),

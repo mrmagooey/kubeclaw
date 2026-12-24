@@ -137,6 +137,7 @@ async fn event_row(pool: &PgPool, task_id: Uuid, user: Uuid, cap: &str, state: &
 
 async fn running_task(w: &World, ext: &str) -> Uuid {
     let nt = NewTask {
+        scope_from: None,
         chain_depth: 0,
         source: "capability",
         id: None,

@@ -190,6 +190,7 @@ async fn cap_task(gw: &Gw, ext: &str, origin: Option<&str>) -> TaskRow {
     match create_task(
         &gw.pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "capability",
             id: None,
@@ -490,6 +491,7 @@ async fn ended_run_with_open_task(pool: &PgPool, principal: PrincipalId, name: &
     let task::CreateOutcome::Created(created) = task::create_task(
         pool,
         &task::NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "agent",
             id: Some(run),

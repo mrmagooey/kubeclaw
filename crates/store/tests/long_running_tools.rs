@@ -342,6 +342,7 @@ mod run_note {
             .await
             .unwrap();
         let new = NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "capability",
             id: None,
