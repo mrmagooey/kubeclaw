@@ -445,3 +445,11 @@ crates/coordinator/src/turn/warm_*.rs warm_sandboxes managed_volumes task_worksp
 crates/coordinator/src/jobs/* task_workspaces
 # docs/specs/2026-12-24-v2-long-running-tools.md: per-tool capability call timeouts (migration 0124).
 crates/store/migrations/0124* @full
+crates/coordinator/src/capability/* long_running_tools
+crates/coordinator/src/turn/mod.rs long_running_tools
+crates/coordinator/src/turn/agent/* long_running_tools
+crates/coordinator/src/gateway/mcp.rs long_running_tools
+crates/store/src/registry.rs long_running_tools
+crates/store/src/task.rs long_running_tools
+reference/capability-echo/* long_running_tools
+e2e/manifests/capability-echo.yaml long_running_tools

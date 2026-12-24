@@ -136,6 +136,11 @@ patches:
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value:
+          name: KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS
+          value: "300"
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
           name: KUBECLAW_DEFAULT_SYSTEM_PROMPT
           value: e2e-default
       - op: add
