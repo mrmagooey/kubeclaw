@@ -85,6 +85,8 @@ pub struct K8sJobRunner {
     volume_probe: std::sync::Arc<AccessProbe>,
     /// `KUBECLAW_TASK_NETWORK_POLICIES` and the deny ranges (TS32, TS33); off by default.
     task_policies: TaskPolicyConfig,
+    /// TS35: which `(root, hash, dns)` this process ensured within the last 60 s.
+    policy_cache: scope_policy_ops::EnsureCache,
 }
 
 impl K8sJobRunner {
@@ -112,6 +114,7 @@ impl K8sJobRunner {
             warm_probe: Default::default(),
             volume_probe: Default::default(),
             task_policies: TaskPolicyConfig::default(),
+            policy_cache: Default::default(),
         }
     }
 
@@ -349,6 +352,18 @@ impl JobRunner for K8sJobRunner {
 
     fn warm_available(&self) -> bool {
         self.warm_probe.available(&self.client, &self.namespace, "pods", Some("exec"))
+    }
+
+    async fn task_policy_ensure(&self, root: uuid::Uuid, set: &scope_policy::PolicySet) -> anyhow::Result<()> {
+        self.ensure_policies_at(root, set, std::time::Instant::now()).await
+    }
+
+    async fn task_policies(&self) -> anyhow::Result<Vec<crate::jobs::TaskPolicy>> {
+        self.list_policies().await
+    }
+
+    async fn task_policy_delete(&self, name: &str) -> anyhow::Result<()> {
+        self.delete_policy(name).await
     }
 
     async fn volume_create(&self, spec: &crate::jobs::VolumeSpec) -> anyhow::Result<()> {
@@ -674,7 +689,8 @@ mod env;
 mod exit;
 mod foreground;
 mod probe;
-pub(crate) mod scope_policy;
+pub mod scope_policy;
+mod scope_policy_ops;
 mod spec;
 mod volumes;
 mod warm;
@@ -690,6 +706,7 @@ use warm::*;
 
 pub use env::tool_job_name;
 pub use spec::{build_job_spec, build_job_spec_with, build_warm_pod, BackgroundSpec};
+pub use scope_policy_ops::{policy_forbidden, render as render_policy_metrics};
 pub use warm::warm_forbidden;
 pub(crate) use egress::egress_gate_of;
 pub(crate) use exit::tool_job_failed;

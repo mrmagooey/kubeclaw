@@ -3,9 +3,6 @@
 //! objects and their hash out. No API calls and no clock: the same inputs always build the
 //! same objects, so the ensure step can compare hashes instead of objects.
 
-// The runner and the sweep call this module; until they do, only the unit tests use it.
-#![allow(dead_code)]
-
 use ipnet::IpNet;
 use k8s_openapi::api::networking::v1::{
     IPBlock, NetworkPolicy, NetworkPolicyEgressRule, NetworkPolicyPeer, NetworkPolicyPort,
@@ -69,6 +66,18 @@ impl PolicySet {
     }
 }
 
+/// The inverse of `policy_names`: the root and whether it is the dns policy, for exactly `kc-task-<uuid>` and
+/// `kc-task-<uuid>-dns` with a canonical (lowercase, hyphenated) uuid; anything else is `None`.
+pub fn parse_policy_name(name: &str) -> Option<(Uuid, bool)> {
+    let rest = name.strip_prefix("kc-task-")?;
+    let (id, dns) = match rest.strip_suffix("-dns") {
+        Some(id) => (id, true),
+        None => (rest, false),
+    };
+    let root = Uuid::parse_str(id).ok()?;
+    (root.to_string() == id).then_some((root, dns))
+}
+
 /// `(kc-task-<root>, kc-task-<root>-dns)`.
 pub fn policy_names(root: Uuid) -> (String, String) {
     let main = format!("kc-task-{root}");
@@ -86,8 +95,9 @@ pub fn pod_labels(root: Uuid, dns_cluster: bool) -> Vec<(&'static str, String)> 
     labels
 }
 
+/// The deny ranges as network addresses, sorted and deduplicated. `build` computes this once and hands it to the helpers.
 fn sorted_deny(deny: &[IpNet]) -> Vec<IpNet> {
-    let mut v = deny.to_vec();
+    let mut v: Vec<IpNet> = deny.iter().map(IpNet::trunc).collect();
     v.sort();
     v.dedup();
     v
@@ -96,10 +106,14 @@ fn sorted_deny(deny: &[IpNet]) -> Vec<IpNet> {
 /// SHA-256 hex of the canonical scope, the sorted and deduplicated deny ranges and the format
 /// version (TS35).
 pub fn scope_hash(scope: &TargetScope, deny: &[IpNet]) -> String {
+    hash_sorted(scope, &sorted_deny(deny))
+}
+
+fn hash_sorted(scope: &TargetScope, sorted: &[IpNet]) -> String {
     let mut h = Sha256::new();
     h.update(format!("kubeclaw-task-scope-policy/v{FORMAT_VERSION}\n"));
     h.update(scope.canonical_string().as_bytes());
-    for d in sorted_deny(deny) {
+    for d in sorted {
         h.update(format!("\n{d}"));
     }
     hex::encode(h.finalize())
@@ -109,15 +123,19 @@ pub fn scope_hash(scope: &TargetScope, deny: &[IpNet]) -> String {
 /// refusal: it is not strictly inside the target, so the call would dial the part outside it.
 /// Whatever is not inside is handled by `build` as an `except`.
 pub fn check_targets(scope: &TargetScope, deny: &[IpNet]) -> Result<(), TargetInsideDeny> {
+    check_sorted(scope, &sorted_deny(deny))
+}
+
+fn check_sorted(scope: &TargetScope, sorted: &[IpNet]) -> Result<(), TargetInsideDeny> {
     for (i, t) in scope.targets.iter().enumerate() {
         let TargetKind::Cidr(net) = &t.kind else {
             continue;
         };
-        if let Some(d) = sorted_deny(deny).into_iter().find(|d| d.contains(net)) {
+        if let Some(d) = sorted.iter().find(|d| d.contains(net)) {
             return Err(TargetInsideDeny {
                 index: i + 1,
                 target: *net,
-                deny: d,
+                deny: *d,
             });
         }
     }
@@ -157,10 +175,10 @@ fn tcp_ports(ports: &PortSet) -> Vec<NetworkPolicyPort> {
 }
 
 /// The deny ranges strictly inside `target`, same family, sorted.
-fn excepts(target: &IpNet, deny: &[IpNet]) -> Vec<String> {
-    sorted_deny(deny)
-        .into_iter()
-        .filter(|d| d.prefix_len() > target.prefix_len() && target.contains(d))
+fn excepts(target: &IpNet, sorted: &[IpNet]) -> Vec<String> {
+    sorted
+        .iter()
+        .filter(|d| d.prefix_len() > target.prefix_len() && target.contains(*d))
         .map(|d| d.to_string())
         .collect()
 }
@@ -168,7 +186,7 @@ fn excepts(target: &IpNet, deny: &[IpNet]) -> Vec<String> {
 fn egress_policy(
     root: Uuid,
     scope: &TargetScope,
-    deny: &[IpNet],
+    sorted: &[IpNet],
     hash: &str,
 ) -> Option<NetworkPolicy> {
     let rules: Vec<NetworkPolicyEgressRule> = scope
@@ -179,7 +197,7 @@ fn egress_policy(
             _ => None,
         })
         .map(|(net, ports)| {
-            let except = excepts(net, deny);
+            let except = excepts(net, sorted);
             NetworkPolicyEgressRule {
                 to: Some(vec![NetworkPolicyPeer {
                     ip_block: Some(IPBlock {
@@ -262,10 +280,11 @@ pub fn build(
     deny: &[IpNet],
     dns_cluster: bool,
 ) -> Result<PolicySet, TargetInsideDeny> {
-    check_targets(scope, deny)?;
-    let hash = scope_hash(scope, deny);
+    let sorted = sorted_deny(deny);
+    check_sorted(scope, &sorted)?;
+    let hash = hash_sorted(scope, &sorted);
     Ok(PolicySet {
-        egress: egress_policy(root, scope, deny, &hash),
+        egress: egress_policy(root, scope, &sorted, &hash),
         dns: dns_cluster.then(|| dns_policy(root, &hash)),
         hash,
     })
@@ -568,5 +587,36 @@ mod tests {
             .is_none());
         let host_only = scope(json!([{"host": "example.com"}]));
         assert!(built(&host_only, &[], false).egress.is_none());
+    }
+
+    #[test]
+    fn a_deny_range_with_host_bits_is_treated_as_its_network() {
+        let s = scope(json!([{"cidr": "10.20.30.0/24"}]));
+        let loose = nets(&["10.20.30.7/24"]);
+        assert_eq!(
+            scope_hash(&s, &loose),
+            scope_hash(&s, &nets(&["10.20.30.0/24"]))
+        );
+        assert!(check_targets(&s, &loose).is_err());
+    }
+
+    #[test]
+    fn policy_names_round_trip_and_nothing_else_parses() {
+        let (main, dns) = policy_names(ROOT);
+        assert_eq!(parse_policy_name(&main), Some((ROOT, false)));
+        assert_eq!(parse_policy_name(&dns), Some((ROOT, true)));
+        for bad in [
+            "kubeclaw-sandbox-deny",
+            "kc-task-",
+            "kc-task-not-a-uuid",
+            "kc-task--dns",
+            &format!("{main}-extra"),
+            &format!("{}x", main),
+            &main.to_uppercase(),
+            &format!("kc-task-{}", ROOT.simple()),
+            &format!("other-{ROOT}"),
+        ] {
+            assert_eq!(parse_policy_name(bad), None, "{bad}");
+        }
     }
 }

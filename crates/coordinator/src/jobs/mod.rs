@@ -216,6 +216,24 @@ impl std::fmt::Display for WarmExecError {
 impl std::error::Error for WarmExecError {}
 
 pub(crate) const WARM_NOT_AVAILABLE: &str = "warm sandboxes are not available";
+pub(crate) const TASK_POLICIES_NOT_AVAILABLE: &str = "per-task network policies are not available";
+
+/// Which of a root's two policies an object is (`kubeclaw.io/task-scope-policy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskPolicyKind {
+    Egress,
+    Dns,
+    Unknown,
+}
+
+/// One per-task NetworkPolicy as the namespace holds it (TS37, TS38). `root` is `None` when the task-scope label is not a uuid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskPolicy {
+    pub name: String,
+    pub root: Option<uuid::Uuid>,
+    pub kind: TaskPolicyKind,
+    pub hash: Option<String>,
+}
 /// The pod label selector of warm sandbox pods (W6).
 pub const WARM_POD_SELECTOR: &str = "kubeclaw.io/source=sandbox,kubeclaw.io/warm=true";
 
@@ -593,6 +611,22 @@ pub trait JobRunner: Send + Sync {
     /// Whether warm operations can work here (K8s: the startup `create pods/exec` probe).
     fn warm_available(&self) -> bool {
         false
+    }
+
+    /// TS35: makes the namespace hold exactly `set`'s policies for `root` (create; on a 409 compare the hash annotation and
+    /// replace a different one). Returns `Ok` only when the policies exist with this hash; any failure, a 403 included
+    /// (`k8s::policy_forbidden`), is an `Err` and the caller must not start the pod. A set with no policy makes no call.
+    async fn task_policy_ensure(&self, _root: uuid::Uuid, _set: &k8s::scope_policy::PolicySet) -> anyhow::Result<()> {
+        anyhow::bail!(TASK_POLICIES_NOT_AVAILABLE)
+    }
+    /// The per-task policies in the namespace (labelled `managed-by=kubeclaw` and `task-scope`).
+    async fn task_policies(&self) -> anyhow::Result<Vec<TaskPolicy>> {
+        anyhow::bail!(TASK_POLICIES_NOT_AVAILABLE)
+    }
+    /// Deletes one per-task policy. Refuses a name that is not `kc-task-<uuid>` or `kc-task-<uuid>-dns` and leaves an object
+    /// that lacks the `managed-by` or task-scope label alone; a 404 is `Ok`.
+    async fn task_policy_delete(&self, _name: &str) -> anyhow::Result<()> {
+        anyhow::bail!(TASK_POLICIES_NOT_AVAILABLE)
     }
 
     /// V12: create the managed PVC (ownerless; labels `kubeclaw.io/volume`, `-id`, `-class`; RWO). A 409 adopts the existing PVC
