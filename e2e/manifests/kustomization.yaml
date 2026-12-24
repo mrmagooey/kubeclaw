@@ -20,8 +20,9 @@ components:
   - ../../deploy/components/warm-sandboxes
   # docs/specs/2026-11-26-v2-managed-volumes.md V13: the Role for the coordinator's PVCs (persistentvolumeclaims create/get/list/delete). Only e2e/tests/managed_volumes.rs registers a volume class.
   - ../../deploy/components/managed-volumes
-  # docs/specs/2026-12-24-v2-task-target-scope.md section 6.9: the Role for per-task NetworkPolicies (get/list/create/delete). Inert here: the gate
-  # KUBECLAW_TASK_NETWORK_POLICIES stays off in these shared manifests; only the task_target_scope overlay turns it on.
+  # docs/specs/2026-12-24-v2-task-target-scope.md section 6.9: the Role for per-task NetworkPolicies
+  # (get/list/create/delete). Inert here: the gate KUBECLAW_TASK_NETWORK_POLICIES stays off in these
+  # shared manifests; only the task_target_scope overlay turns it on.
   - ../../deploy/components/task-network-policies
 patches:
   - target:

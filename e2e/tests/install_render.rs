@@ -2113,6 +2113,16 @@ fn task_network_policies_component_adds_exactly_one_namespaced_role_and_binding_
         let value: Value = serde_yaml::from_str(role).expect("role yaml");
         let rules = value["rules"].as_sequence().expect("rules");
         assert_eq!(rules.len(), 1, "{role}");
+        assert_eq!(
+            rules[0]["resources"],
+            serde_yaml::from_str::<Value>("[networkpolicies]").unwrap(),
+            "{role}"
+        );
+        assert_eq!(
+            rules[0]["apiGroups"],
+            serde_yaml::from_str::<Value>("[networking.k8s.io]").unwrap(),
+            "{role}"
+        );
         let verbs: Vec<&str> = rules[0]["verbs"]
             .as_sequence()
             .unwrap()
@@ -2192,6 +2202,55 @@ fn deployer_role_may_read_the_task_policy_role_by_name() {
         assert_eq!(verbs, ["get", "list", "create", "patch"]);
         assert!(rule.get("resourceNames").is_none());
     }
+}
+
+#[test]
+fn the_task_policy_admission_reference_is_audit_by_default_and_in_no_kustomization() {
+    let text = std::fs::read_to_string(
+        repo_root().join("deploy/reference/task-network-policy-admission.yaml"),
+    )
+    .expect("read the reference");
+    let docs = yaml_docs(&text);
+    let kinds: Vec<&str> = docs.iter().map(|d| d["kind"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "ValidatingAdmissionPolicy",
+            "ValidatingAdmissionPolicyBinding"
+        ]
+    );
+    assert_eq!(
+        docs[1]["spec"]["validationActions"],
+        serde_yaml::from_str::<Value>("[Audit]").unwrap(),
+        "the shipped reference starts in Audit"
+    );
+    // It is a template: no kustomization under deploy/ or e2e/ may list it.
+    fn walk(dir: &std::path::Path, hits: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).expect("read dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|n| n == "target") {
+                    continue;
+                }
+                walk(&path, hits);
+            } else if path.file_name().is_some_and(|n| n == "kustomization.yaml")
+                && std::fs::read_to_string(&path)
+                    .unwrap_or_default()
+                    .lines()
+                    .any(|l| {
+                        !l.trim_start().starts_with('#')
+                            && l.contains("task-network-policy-admission")
+                    })
+            {
+                hits.push(path.display().to_string());
+            }
+        }
+    }
+    let mut hits = Vec::new();
+    for root in ["deploy", "e2e"] {
+        walk(&repo_root().join(root), &mut hits);
+    }
+    assert!(hits.is_empty(), "referenced by a kustomization: {hits:?}");
 }
 
 // ---- v2 managed volumes: the opt-in RBAC component (deploy/components/managed-volumes) ----

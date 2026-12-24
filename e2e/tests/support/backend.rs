@@ -7,10 +7,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::json;
 
 use super::device::DeviceEnv;
-use super::{
-    kubectl, kubectl_apply_in, psql_scalar, restart_deployment_and_wait_stable, unique,
-    wait_for_rollout_stable, NAMESPACE,
-};
+use super::{kubectl, kubectl_apply_in, psql_scalar, restart_deployment_and_wait_stable, unique, wait_for_rollout_stable, NAMESPACE};
 
 /// The test binaries (exe file stems) that own the backend state. Their `ensure_control_plane` does NOT heal: they set what they need.
 pub const BACKEND_OWNER_BINARIES: &[&str] = &["secret_backends", "capability_user_credentials"];
@@ -21,9 +18,7 @@ pub const POLICY_JSON: &str = r#"{"host_patterns":["*.acme.test"],"ports":[8443]
 /// `secret_backends-0123456789abcdef` -> `secret_backends`: cargo appends `-<16 hex digits>` to a test binary's file name.
 pub fn exe_stem_of(file_name: &str) -> &str {
     match file_name.rsplit_once('-') {
-        Some((stem, hash)) if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => {
-            stem
-        }
+        Some((stem, hash)) if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => stem,
         _ => file_name,
     }
 }
@@ -39,11 +34,7 @@ pub fn should_heal(exe_stem: &str) -> bool {
 
 pub fn current_exe_stem() -> String {
     let exe = std::env::current_exe().ok();
-    let name = exe
-        .as_deref()
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let name = exe.as_deref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     exe_stem_of(&name).to_string()
 }
 
@@ -73,40 +64,17 @@ pub fn ensure_backend(name: &str, after_restart: &dyn Fn() -> Result<()>) -> Res
         return Ok(());
     }
     for d in ["broker", "coordinator"] {
-        kubectl(&[
-            "-n",
-            NAMESPACE,
-            "set",
-            "env",
-            &format!("deployment/{d}"),
-            &format!("KUBECLAW_SECRET_BACKEND={name}"),
-        ])?;
+        kubectl(&["-n", NAMESPACE, "set", "env", &format!("deployment/{d}"), &format!("KUBECLAW_SECRET_BACKEND={name}")])?;
     }
     for d in ["broker", "coordinator"] {
-        wait_for_rollout_stable(
-            d,
-            &format!("app={d}"),
-            Duration::from_secs(180),
-            Duration::from_secs(90),
-        )
-        .with_context(|| format!("switching {d} to the {name} backend"))?;
+        wait_for_rollout_stable(d, &format!("app={d}"), Duration::from_secs(180), Duration::from_secs(90))
+            .with_context(|| format!("switching {d} to the {name} backend"))?;
     }
     after_restart()
 }
 
 pub fn policy_present() -> Result<bool> {
-    Ok(!kubectl(&[
-        "-n",
-        NAMESPACE,
-        "get",
-        "configmap",
-        POLICY_CM,
-        "--ignore-not-found",
-        "-o",
-        "name",
-    ])?
-    .trim()
-    .is_empty())
+    Ok(!kubectl(&["-n", NAMESPACE, "get", "configmap", POLICY_CM, "--ignore-not-found", "-o", "name"])?.trim().is_empty())
 }
 
 /// The policy file is read at start: creating or deleting the ConfigMap takes effect after both processes restart.
@@ -136,11 +104,7 @@ pub fn await_vehicle(dev: &DeviceEnv, native_identity: &str) -> Result<()> {
         let _ = dev.vehicle.post_inbound(&json!({
             "native_identity": native_identity, "conversation_ref": conv, "text": "warm-up", "kind": "direct", "message_id": unique("w")
         }));
-        if dev
-            .vehicle
-            .wait_reply(&conv, after, Duration::from_secs(10))
-            .is_ok()
-        {
+        if dev.vehicle.wait_reply(&conv, after, Duration::from_secs(10)).is_ok() {
             return Ok(());
         }
     }

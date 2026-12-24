@@ -144,7 +144,7 @@ crates/coordinator/src/turn/volume*.rs managed_volumes task_workspaces
 crates/coordinator/src/task/volume_sweep.rs managed_volumes task_workspaces
 crates/coordinator/src/task/scope_policy_sweep.rs task_target_scope
 crates/store/src/task.rs task_target_scope
-e2e/manifests/kustomization.yaml warm_sandboxes sandbox_exec managed_volumes
+e2e/manifests/kustomization.yaml warm_sandboxes sandbox_exec managed_volumes install_render task_target_scope
 crates/coordinator/src/config.rs warm_sandboxes managed_volumes
 crates/coordinator/src/metrics.rs warm_sandboxes managed_volumes task_workspaces
 crates/coordinator/src/task/mod.rs warm_sandboxes managed_volumes
