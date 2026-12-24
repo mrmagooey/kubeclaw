@@ -17,7 +17,10 @@ use crate::fixtures::{
 };
 use crate::plane::{wait_audit, wait_event_matching, DataPlane, PlaneHandle};
 use crate::runner::{Area, Case, Scope};
-use crate::upstream::{spawn_http, spawn_tcp_echo, spawn_tls, spawn_ws_echo, Reply, Upstream};
+use crate::upstream::{
+    spawn_http, spawn_http_at, spawn_tcp_echo, spawn_tls, spawn_tls_at, spawn_ws_echo, Reply,
+    Upstream,
+};
 
 macro_rules! case {
     ($name:ident) => {
@@ -36,6 +39,19 @@ pub fn cases() -> Vec<Case> {
         case!(scope_port_refused),
         case!(scope_cidr_literal_range_entry),
         case!(scope_cidr_resolved_list_filtered),
+        case!(scope_public_mixed_answer_filtered),
+        case!(scope_dynamic_mixed_answer_filtered),
+        case!(scope_pool_is_not_shared_with_unscoped_requests),
+        case!(scope_ipv4_mapped_answer_is_checked_as_ipv4),
+        case!(scope_wildcard_never_matches_the_apex),
+        case!(scope_path_rules_on_a_range_entry),
+        case!(catalog_and_scope_rules_scope_refuses_first),
+        case!(scope_port_refused_public_path),
+        case!(scope_port_refused_dynamic),
+        case!(scope_port_refused_connect),
+        case!(hygiene_refused_on_websocket),
+        case!(hygiene_refused_on_public_path),
+        case!(hygiene_refused_on_dynamic),
         case!(scope_path_rules_allow_and_deny),
         case!(scope_public_path_name_and_rules),
         case!(scope_connect_needs_the_flag),
@@ -318,28 +334,120 @@ fn scope_cidr_literal_range_entry(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     .boxed()
 }
 
+/// Another non-loopback IPv4 address of this host (a bridge, a second interface), if there is one.
+fn other_local_ip() -> Option<Ipv4Addr> {
+    static OTHER: std::sync::OnceLock<Option<Ipv4Addr>> = std::sync::OnceLock::new();
+    *OTHER.get_or_init(|| {
+        let out = std::process::Command::new("ip")
+            .args(["-4", "-o", "addr", "show"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let words: Vec<&str> = text.split_whitespace().collect();
+        words
+            .windows(2)
+            .filter(|w| w[0] == "inet")
+            .filter_map(|w| w[1].split('/').next()?.parse::<Ipv4Addr>().ok())
+            .find(|ip| !ip.is_loopback() && *ip != local_ip())
+    })
+}
+
+/// Two upstreams of ONE port on two addresses of this host: `inside` on `local_ip()` and `outside` on another address,
+/// so a connection counted by `outside` proves the broker dialled an address it should not. Without a second address
+/// there is no outside upstream (the case then proves less and says so on stderr).
+struct Mixed {
+    inside: Upstream,
+    outside: Option<Upstream>,
+    /// The address a mixed answer lists beside `local_ip()`.
+    outside_ip: IpAddr,
+}
+
+async fn mixed(case: &str, pki: Option<&Pki>) -> Mixed {
+    let Some(other) = other_local_ip() else {
+        eprintln!("{case}: no second local address, the outside dial is not observed");
+        let inside = match pki {
+            Some(p) => spawn_tls(Reply::Ok, p).await,
+            None => spawn_http(Reply::Ok).await,
+        };
+        return Mixed {
+            inside,
+            outside: None,
+            outside_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
+        };
+    };
+    let (outside, inside) = match pki {
+        Some(p) => {
+            let o = spawn_tls_at(Reply::Ok, p, other, 0).await;
+            let i = spawn_tls_at(Reply::Ok, p, local_ip(), o.port()).await;
+            (o, i)
+        }
+        None => {
+            let o = spawn_http_at(Reply::Ok, other, 0).await;
+            let i = spawn_http_at(Reply::Ok, local_ip(), o.port()).await;
+            (o, i)
+        }
+    };
+    Mixed {
+        inside,
+        outside: Some(outside),
+        outside_ip: IpAddr::V4(other),
+    }
+}
+
+impl Mixed {
+    /// The outside upstream saw no connection at all (checked after the dial had time to land).
+    async fn assert_outside_untouched(&self, what: &str) {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        if let Some(o) = &self.outside {
+            assert_eq!(
+                o.connections(),
+                0,
+                "{what}: the outside address was dialled"
+            );
+        }
+    }
+}
+
+/// `entry`'s `allow_private_cidrs` also opens `ip` (a private or shared address is closed to a public entry otherwise).
+fn open_address(e: &mut CatalogEntry, ip: IpAddr) {
+    if let (Destination::Public { public }, IpAddr::V4(v4)) = (&mut e.destination, ip) {
+        if kubeclaw_broker::dynamic::private_shared_space()
+            .iter()
+            .any(|n| n.contains(&v4))
+        {
+            public
+                .allow_private_cidrs
+                .push(format!("{v4}/32").parse().unwrap());
+        }
+    }
+}
+
 /// A name the scope admits only through a `cidr` target is dialled on the resolved addresses inside it alone: the
-/// answer `[198.51.100.7, <this host>]` is filtered to this host, and a scope whose cidr holds neither is out of scope.
+/// answer `[<outside address>, <this host>]` is filtered to this host and the outside address gets no connection, and a
+/// scope whose cidr holds neither is out of scope.
 fn scope_cidr_resolved_list_filtered(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     async move {
         let name = "scope_cidr_resolved_list_filtered";
-        let mut s = static_setup(name, None).await;
+        let m = mixed(name, None).await;
         let id = format!("multi-{}", slug(name));
-        s.fx.entries
-            .push(named_entry(&id, "multi.scope.test", &s.up, None));
-        s.fx.resolver.set(
-            "multi.scope.test",
-            &[IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), local()],
-        );
-        let port = s.up.port();
+        let up = &m.inside;
+        let mut fx = Fixtures::new();
+        fx.secrets.put_file("up-secret", "token", "s3cret-scope");
+        fx.entries
+            .push(named_entry(&id, "multi.scope.test", up, None));
+        fx.resolver
+            .set("multi.scope.test", &[m.outside_ip, local()]);
+        let port = up.port();
         let inside = scoped_claim(json!([{"cidr": format!("{}/32", local_ip()), "ports": [port]}]));
         let neither = scoped_claim(json!([{"cidr": "192.0.2.0/24", "ports": [port]}]));
         let (t_in, t_none) = (
-            s.fx.mint_scoped("job-1", "user:alice", &[&id], &inside),
-            s.fx.mint_scoped("job-1", "user:alice", &[&id], &neither),
+            fx.mint_scoped("job-1", "user:alice", &[&id], &inside),
+            fx.mint_scoped("job-1", "user:alice", &[&id], &neither),
         );
-        let handle = plane.start(s.fx).await.expect("plane starts");
+        let handle = plane.start(fx).await.expect("plane starts");
         allowed(&handle, get(&id, "/x", &t_in), "filtered list").await;
+        assert_eq!(up.hits(), 1, "the in-scope address was not dialled");
+        m.assert_outside_untouched("filtered list").await;
         refused(
             &handle,
             &id,
@@ -348,6 +456,303 @@ fn scope_cidr_resolved_list_filtered(plane: &dyn DataPlane) -> BoxFuture<'_, ()>
             "out_of_scope",
             &scope_tail(&neither),
             "empty filtered list",
+        )
+        .await;
+        m.assert_outside_untouched("empty filtered list").await;
+        assert_eq!(up.hits(), 1);
+    }
+    .boxed()
+}
+
+/// The same filtering on the public one-shot client (a TLS upstream).
+fn scope_public_mixed_answer_filtered(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let name = "scope_public_mixed_answer_filtered";
+        let pki = Pki::new(&[PUB_HOST], &[]);
+        let m = mixed(name, Some(&pki)).await;
+        let port = m.inside.port();
+        let mut fx = Fixtures::new();
+        fx.ca_pem = Some(pki.ca_pem.clone());
+        fx.resolver.set(PUB_HOST, &[m.outside_ip, local()]);
+        let id = format!("pub-{}", slug(name));
+        let mut e = public_entry(&id, &[PUB_HOST], &[port], true);
+        open_address(&mut e, m.outside_ip);
+        fx.entries.push(e);
+        let claim = scoped_claim(json!([{"cidr": format!("{}/32", local_ip()), "ports": [port]}]));
+        let token = fx.mint_scoped("job-1", "user:alice", &[&id], &claim);
+        let handle = plane.start(fx).await.expect("plane starts");
+        allowed(
+            &handle,
+            get(&id, &format!("/{PUB_HOST}:{port}/v1/ping"), &token),
+            "filtered list",
+        )
+        .await;
+        assert_eq!(m.inside.hits(), 1, "the in-scope address was not dialled");
+        m.assert_outside_untouched("public filtered list").await;
+    }
+    .boxed()
+}
+
+/// The same filtering on the dynamic one-shot client (a TLS upstream).
+fn scope_dynamic_mixed_answer_filtered(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let name = "scope_dynamic_mixed_answer_filtered";
+        let host = super::dynamic::HOST;
+        let pki = Pki::new(&[host], &[]);
+        let m = mixed(name, Some(&pki)).await;
+        let port = m.inside.port();
+        let mut fx = Fixtures::new();
+        fx.ca_pem = Some(pki.ca_pem.clone());
+        fx.resolver.set(host, &[m.outside_ip, local()]);
+        let mut policy = crate::fixtures::dynamic_policy(port);
+        if let IpAddr::V4(v4) = m.outside_ip {
+            if kubeclaw_broker::dynamic::private_shared_space()
+                .iter()
+                .any(|n| n.contains(&v4))
+            {
+                policy
+                    .allow_private_cidrs
+                    .push(format!("{v4}/32").parse().unwrap());
+            }
+        }
+        fx.service_policy = Some(policy);
+        let (owner, svc) = (Uuid::new_v4(), Uuid::new_v4());
+        let desc = descriptor(owner, svc, host, port, ServicePosition::Bearer);
+        fx.secrets.put_managed(
+            managed_locator(owner, svc),
+            "sk-user-key",
+            Some(kubeclaw_broker::HostBinding {
+                host: host.to_string(),
+                port,
+            }),
+        );
+        let claim = scoped_claim(json!([{"cidr": format!("{}/32", local_ip()), "ports": [port]}]));
+        let token = fx.user_token_scoped(owner, &[desc], "turn-1", &claim);
+        let handle = plane.start(fx).await.expect("plane starts");
+        allowed(
+            &handle,
+            RawReq::get(&format!("/s/{svc}/v1/x")).token(&token),
+            "filtered list",
+        )
+        .await;
+        assert_eq!(m.inside.hits(), 1, "the in-scope address was not dialled");
+        m.assert_outside_untouched("dynamic filtered list").await;
+    }
+    .boxed()
+}
+
+/// A scoped request never rides a pooled connection of an unscoped one, and the other way round: three back-to-back
+/// requests to one entry with different answers land on the address each was allowed, and the scoped one opens a fresh
+/// dial to its in-scope address only.
+fn scope_pool_is_not_shared_with_unscoped_requests(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let name = "scope_pool_is_not_shared_with_unscoped_requests";
+        let m = mixed(name, None).await;
+        let Some(outside) = &m.outside else {
+            eprintln!("{name}: skipped, it needs a second local address");
+            return;
+        };
+        let inside = &m.inside;
+        let id = format!("pool-{}", slug(name));
+        let mut fx = Fixtures::new();
+        fx.secrets.put_file("up-secret", "token", "s3cret-scope");
+        fx.entries
+            .push(named_entry(&id, "pool.scope.test", inside, None));
+        fx.resolver.set("pool.scope.test", &[m.outside_ip]);
+        let claim = scoped_claim(json!([{
+            "cidr": format!("{}/32", local_ip()), "ports": [inside.port()]
+        }]));
+        let scoped = fx.mint_scoped("job-1", "user:alice", &[&id], &claim);
+        let plain = fx.token("job-1", "user:alice", &[&id]);
+        let resolver = fx.resolver.clone();
+        let handle = plane.start(fx).await.expect("plane starts");
+        allowed(&handle, get(&id, "/x", &plain), "unscoped, outside answer").await;
+        assert_eq!((inside.hits(), outside.hits()), (0, 1));
+        let outside_conns = outside.connections();
+        resolver.set("pool.scope.test", &[m.outside_ip, local()]);
+        allowed(&handle, get(&id, "/x", &scoped), "scoped").await;
+        assert_eq!(
+            (inside.hits(), outside.hits()),
+            (1, 1),
+            "the scoped request reused a pooled connection"
+        );
+        assert_eq!(
+            outside.connections(),
+            outside_conns,
+            "the scoped request dialled the outside address"
+        );
+        allowed(&handle, get(&id, "/x", &plain), "unscoped again").await;
+        assert_eq!(
+            (inside.hits(), outside.hits()),
+            (1, 2),
+            "the unscoped request reused the scoped connection"
+        );
+    }
+    .boxed()
+}
+
+/// An IPv4-mapped IPv6 answer is never admitted by a `::/32` target and never dialled: the broker's address policy
+/// refuses a non-IPv4 answer outright (`not_ipv4`, before the scope's address filter), whatever the scope says, so
+/// the mapped form cannot be used to reach an IPv4 address through a v6 target.
+fn scope_ipv4_mapped_answer_is_checked_as_ipv4(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let name = "scope_ipv4_mapped_answer_is_checked_as_ipv4";
+        let mut s = static_setup(name, None).await;
+        let id = format!("map-{}", slug(name));
+        s.fx.entries
+            .push(named_entry(&id, "mapped.scope.test", &s.up, None));
+        s.fx.resolver.set(
+            "mapped.scope.test",
+            &[IpAddr::V6(local_ip().to_ipv6_mapped())],
+        );
+        let port = s.up.port();
+        let v6 = scoped_claim(json!([{"cidr": "::/32", "ports": [port]}]));
+        let v4 = scoped_claim(json!([{"cidr": format!("{}/32", local_ip()), "ports": [port]}]));
+        let (t6, t4) = (
+            s.fx.mint_scoped("job-1", "user:alice", &[&id], &v6),
+            s.fx.mint_scoped("job-1", "user:alice", &[&id], &v4),
+        );
+        let handle = plane.start(s.fx).await.expect("plane starts");
+        for (what, token) in [("::/32 target", &t6), ("its IPv4 cidr", &t4)] {
+            let resp = status_of(&handle, get(&id, "/x", token)).await;
+            assert_eq!(resp.status, 403, "{what}: {}", resp.text());
+            assert_eq!(resp.text(), "destination not allowed", "{what}");
+        }
+        assert_eq!(s.up.hits(), 0, "a mapped address was dialled");
+        assert!(
+            wait_audit(handle.obs.as_ref(), &id, "reason=not_ipv4")
+                .await
+                .is_some(),
+            "{:#?}",
+            handle.obs.audit_lines(&id)
+        );
+    }
+    .boxed()
+}
+
+/// `*.t.test` admits `a.t.test` and `b.a.t.test` and never the apex `t.test`.
+fn scope_wildcard_never_matches_the_apex(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let name = "scope_wildcard_never_matches_the_apex";
+        let mut s = static_setup(name, None).await;
+        let port = s.up.port();
+        let mut ids = Vec::new();
+        for (i, host) in ["a.t.test", "b.a.t.test", "t.test"].iter().enumerate() {
+            let id = format!("w{i}-{}", slug(name));
+            s.fx.entries.push(named_entry(&id, host, &s.up, None));
+            s.fx.resolver.set(host, &[local()]);
+            ids.push(id);
+        }
+        let claim = scoped_claim(json!([{"host": "*.t.test", "ports": [port]}]));
+        let creds: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let token = s.fx.mint_scoped("job-1", "user:alice", &creds, &claim);
+        let handle = plane.start(s.fx).await.expect("plane starts");
+        allowed(&handle, get(&ids[0], "/x", &token), "a.t.test").await;
+        allowed(&handle, get(&ids[1], "/x", &token), "b.a.t.test").await;
+        refused(
+            &handle,
+            &ids[2],
+            get(&ids[2], "/x", &token),
+            OUT_BODY,
+            "out_of_scope",
+            &scope_tail(&claim),
+            "the apex",
+        )
+        .await;
+        assert_eq!(s.up.hits(), 2);
+    }
+    .boxed()
+}
+
+/// A scope target's `requests` apply to a `Range` entry too (a Range entry has no catalog rules of its own).
+fn scope_path_rules_on_a_range_entry(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let name = "scope_path_rules_on_a_range_entry";
+        let id = format!("rng-{}", slug(name));
+        let up = spawn_http(Reply::Ok).await;
+        let mut fx = Fixtures::new();
+        fx.secrets.put_file("up-secret", "token", "s3cret-range");
+        fx.entries
+            .push(range_entry(&id, &up, CredentialPosition::Header));
+        let claim = scoped_claim(json!([with_rules(
+            json!({"cidr": format!("{}/32", local_ip()), "ports": [up.port()]}),
+            api_rules()
+        )]));
+        let token = fx.mint_scoped("job-1", "user:alice", &[&id], &claim);
+        let handle = plane.start(fx).await.expect("plane starts");
+        let at = |tail: &str| format!("/{}:{}{tail}", local_ip(), up.port());
+        allowed(&handle, get(&id, &at("/v1/items"), &token), "allowed path").await;
+        for (what, path, rule) in [
+            ("deny rule", "/v1/admin/x", "deny:0"),
+            ("allow miss", "/other", "allow-miss"),
+        ] {
+            refused(
+                &handle,
+                &id,
+                get(&id, &at(path), &token),
+                SCOPE_BODY,
+                "path_not_allowed",
+                &rule_tail(&claim, "GET", rule),
+                what,
+            )
+            .await;
+        }
+        assert_eq!(up.hits(), 1, "a refused request was dialled");
+    }
+    .boxed()
+}
+
+/// An entry with catalog rules under a scope with rules: the scope's rules are read first (scope layer), the entry's
+/// next (catalog layer), and a request both refuse is the scope's.
+fn catalog_and_scope_rules_scope_refuses_first(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let name = "catalog_and_scope_rules_scope_refuses_first";
+        let s = static_setup(
+            name,
+            Some(json!({"deny": [
+                {"methods": ["*"], "path": "/v1/blocked"},
+                {"methods": ["*"], "path": "/v1/admin/**"}
+            ]})),
+        )
+        .await;
+        let claim = scoped_claim(json!([with_rules(
+            host_target(NAME, s.up.port()),
+            api_rules()
+        )]));
+        let token = s.fx.mint_scoped("job-1", "user:alice", &[&s.id], &claim);
+        let handle = plane.start(s.fx).await.expect("plane starts");
+        allowed(&handle, get(&s.id, "/v1/items", &token), "both allow").await;
+        refused(
+            &handle,
+            &s.id,
+            get(&s.id, "/v1/blocked", &token),
+            CATALOG_BODY,
+            "path_not_allowed",
+            &format!(
+                " scope_root={} layer=catalog method=GET rule=deny:1",
+                root_of(&claim)
+            ),
+            "only the catalog refuses",
+        )
+        .await;
+        refused(
+            &handle,
+            &s.id,
+            get(&s.id, "/other", &token),
+            SCOPE_BODY,
+            "path_not_allowed",
+            &rule_tail(&claim, "GET", "allow-miss"),
+            "only the scope refuses",
+        )
+        .await;
+        refused(
+            &handle,
+            &s.id,
+            get(&s.id, "/v1/admin/x", &token),
+            SCOPE_BODY,
+            "path_not_allowed",
+            &rule_tail(&claim, "GET", "deny:0"),
+            "both refuse: the scope's layer",
         )
         .await;
         assert_eq!(s.up.hits(), 1);
@@ -1221,6 +1626,250 @@ fn unscoped_token_unchanged(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
         assert!(!line.contains("scope_root"), "{line}");
         let lines = handle.obs.audit_lines(&s.id);
         assert_eq!(lines.len(), 1, "{lines:#?}");
+    }
+    .boxed()
+}
+
+// ------------------------------------------------------------------------------------------------ ports, hygiene
+
+/// One open public entry for `api.pub.test` in front of a TLS upstream, and the upstream.
+async fn public_rig(case: &str) -> (Fixtures, String, Upstream) {
+    let pki = Pki::new(&[PUB_HOST], &[]);
+    let up = spawn_tls(Reply::Ok, &pki).await;
+    let mut fx = Fixtures::new();
+    fx.ca_pem = Some(pki.ca_pem.clone());
+    fx.resolver.set(PUB_HOST, &[local()]);
+    let id = format!("pub-{}", slug(case));
+    fx.entries
+        .push(public_entry(&id, &[PUB_HOST], &[up.port()], true));
+    (fx, id, up)
+}
+
+/// A port outside the target's `ports` is out of scope on the public path form.
+fn scope_port_refused_public_path(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let (fx, id, up) = public_rig("scope_port_refused_public_path").await;
+        let port = up.port();
+        let ok = scoped_claim(json!([host_target(PUB_HOST, port)]));
+        let wrong = scoped_claim(json!([host_target(PUB_HOST, closed_neighbour(port))]));
+        let (t_ok, t_wrong) = (
+            fx.mint_scoped("job-1", "user:alice", &[&id], &ok),
+            fx.mint_scoped("job-1", "user:alice", &[&id], &wrong),
+        );
+        let handle = plane.start(fx).await.expect("plane starts");
+        let path = format!("/{PUB_HOST}:{port}/v1/ping");
+        allowed(&handle, get(&id, &path, &t_ok), "listed port").await;
+        refused(
+            &handle,
+            &id,
+            get(&id, &path, &t_wrong),
+            OUT_BODY,
+            "out_of_scope",
+            &scope_tail(&wrong),
+            "unlisted port",
+        )
+        .await;
+        assert_eq!(up.hits(), 1, "an out-of-scope port was dialled");
+    }
+    .boxed()
+}
+
+/// A port outside the target's `ports` is out of scope for a dynamic service.
+fn scope_port_refused_dynamic(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let s = super::dynamic::setup(Reply::Ok, ServicePosition::Bearer, "").await;
+        let port = s.up.port();
+        let ok = scoped_claim(json!([host_target(super::dynamic::HOST, port)]));
+        let wrong = scoped_claim(json!([host_target(
+            super::dynamic::HOST,
+            closed_neighbour(port)
+        )]));
+        let descs = [s.desc.clone()];
+        let t_ok = s.fx.user_token_scoped(s.owner, &descs, "turn-1", &ok);
+        let t_wrong = s.fx.user_token_scoped(s.owner, &descs, "turn-1", &wrong);
+        let handle = plane.start(s.fx).await.expect("plane starts");
+        let at = |t: &str| RawReq::get(&format!("/s/{}/v1/x", s.svc)).token(t);
+        allowed(&handle, at(&t_ok), "listed port").await;
+        refused(
+            &handle,
+            &format!("svc:{}", s.svc),
+            at(&t_wrong),
+            OUT_BODY,
+            "out_of_scope",
+            &dynamic_tail(&scope_tail(&wrong)),
+            "unlisted port",
+        )
+        .await;
+        assert_eq!(s.up.hits(), 1, "an out-of-scope port was dialled");
+    }
+    .boxed()
+}
+
+/// A port outside the target's `ports` is out of scope for a public CONNECT (an empty 403).
+fn scope_port_refused_connect(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let name = "scope_port_refused_connect";
+        let up = spawn_tcp_echo().await;
+        let mut fx = Fixtures::new();
+        let id = format!("pub-{}", slug(name));
+        fx.entries
+            .push(public_entry(&id, &[PUB_HOST], &[up.port()], true));
+        fx.resolver.set(PUB_HOST, &[local()]);
+        let port = up.port();
+        let ok = scoped_claim(json!([host_target(PUB_HOST, port)]));
+        let wrong = scoped_claim(json!([host_target(PUB_HOST, closed_neighbour(port))]));
+        let (t_ok, t_wrong) = (
+            fx.mint_scoped("job-1", "user:alice", &[&id], &ok),
+            fx.mint_scoped("job-1", "user:alice", &[&id], &wrong),
+        );
+        let handle = plane.start(fx).await.expect("plane starts");
+        let authority = format!("{PUB_HOST}:{port}");
+        let mut reply = connect_via(handle.workload, &authority, &[(TOKEN, &t_ok)])
+            .await
+            .expect("connect");
+        assert_eq!(reply.status, 200, "listed port");
+        echo(&mut reply.stream).await;
+        let reply = connect_via(handle.workload, &authority, &[(TOKEN, &t_wrong)])
+            .await
+            .expect("connect");
+        assert_eq!(reply.status, 403, "unlisted port");
+        super::connect::assert_empty_body(reply, "unlisted port").await;
+        let line = connect_refusal_line(&handle, &wrong, "unlisted port").await;
+        assert!(line.contains("reason=out_of_scope"), "{line}");
+        assert_eq!(up.hits(), 1, "an out-of-scope port was dialled");
+    }
+    .boxed()
+}
+
+fn allow_all() -> Value {
+    json!({"allow": [{"methods": ["*"], "path": "/**"}]})
+}
+
+/// A path the rule and the upstream could read differently is refused before the rule runs, on a WebSocket handshake.
+fn hygiene_refused_on_websocket(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let name = "hygiene_refused_on_websocket";
+        let up = spawn_ws_echo(None).await;
+        let mut fx = Fixtures::new();
+        fx.secrets.put_file("up-secret", "token", "s3cret-ws");
+        let id = format!("ws-{}", slug(name));
+        let mut e = ws_entry(&id, &up, Some("up-secret"));
+        e.destination = Destination::Host {
+            host: NAME.to_string(),
+            port: up.port(),
+        };
+        fx.entries.push(e);
+        fx.resolver.set(NAME, &[local()]);
+        let claim = scoped_claim(json!([with_rules(
+            host_target(NAME, up.port()),
+            allow_all()
+        )]));
+        let token = fx.mint_scoped("job-1", "user:alice", &[&id], &claim);
+        let handle = plane.start(fx).await.expect("plane starts");
+        let w = handle.workload;
+        let (resp, stream) = ws_handshake(w, &format!("/{id}/chat"), &[(TOKEN, &token)])
+            .await
+            .expect("handshake");
+        assert_eq!(resp.status, 101, "control: {}", resp.text());
+        drop(stream);
+        let hits = up.hits();
+        for (path, kind) in [
+            ("/chat%2Fx", "encoded_separator"),
+            ("/chat%5cx", "encoded_separator"),
+            ("/chat\\x", "backslash"),
+            ("/chat//x", "empty_segment"),
+        ] {
+            let (resp, stream) = ws_handshake(w, &format!("/{id}{path}"), &[(TOKEN, &token)])
+                .await
+                .expect("handshake");
+            assert!(stream.is_none(), "{path}: upgraded");
+            assert_eq!(
+                (resp.status, resp.text().as_str()),
+                (403, SCOPE_BODY),
+                "{path}"
+            );
+            let rule = format!("hygiene:{kind}");
+            assert_audit_refusal(
+                &handle,
+                &id,
+                "path_not_allowed",
+                &rule_tail(&claim, "GET", &rule),
+                path,
+            )
+            .await;
+        }
+        assert_eq!(up.hits(), hits, "a refused handshake reached the upstream");
+    }
+    .boxed()
+}
+
+/// The same hygiene refusals on the public path form.
+fn hygiene_refused_on_public_path(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let (fx, id, up) = public_rig("hygiene_refused_on_public_path").await;
+        let port = up.port();
+        let claim = scoped_claim(json!([with_rules(
+            host_target(PUB_HOST, port),
+            allow_all()
+        )]));
+        let token = fx.mint_scoped("job-1", "user:alice", &[&id], &claim);
+        let handle = plane.start(fx).await.expect("plane starts");
+        let at = |tail: &str| format!("/{PUB_HOST}:{port}{tail}");
+        allowed(&handle, get(&id, &at("/v1/x"), &token), "control").await;
+        for (path, kind) in [
+            ("/v1%2Fadmin", "encoded_separator"),
+            ("/v1%252f", "encoded_separator"),
+            ("/v1//admin", "empty_segment"),
+        ] {
+            refused(
+                &handle,
+                &id,
+                get(&id, &at(path), &token),
+                SCOPE_BODY,
+                "path_not_allowed",
+                &rule_tail(&claim, "GET", &format!("hygiene:{kind}")),
+                path,
+            )
+            .await;
+        }
+        assert_eq!(up.hits(), 1, "a refused path was dialled");
+    }
+    .boxed()
+}
+
+/// The same hygiene refusals on a dynamic service, before the secret is read.
+fn hygiene_refused_on_dynamic(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let s = super::dynamic::setup(Reply::Ok, ServicePosition::Bearer, "").await;
+        let port = s.up.port();
+        let claim = scoped_claim(json!([with_rules(
+            host_target(super::dynamic::HOST, port),
+            allow_all()
+        )]));
+        let token =
+            s.fx.user_token_scoped(s.owner, std::slice::from_ref(&s.desc), "turn-1", &claim);
+        let secrets = s.fx.secrets.clone();
+        let handle = plane.start(s.fx).await.expect("plane starts");
+        let at = |tail: &str| RawReq::get(&format!("/s/{}{tail}", s.svc)).token(&token);
+        allowed(&handle, at("/v1/x"), "control").await;
+        let reads = secrets.reads();
+        for (path, kind) in [
+            ("/v1%2Fadmin", "encoded_separator"),
+            ("/v1//admin", "empty_segment"),
+        ] {
+            refused(
+                &handle,
+                &format!("svc:{}", s.svc),
+                at(path),
+                SCOPE_BODY,
+                "path_not_allowed",
+                &dynamic_tail(&rule_tail(&claim, "GET", &format!("hygiene:{kind}"))),
+                path,
+            )
+            .await;
+        }
+        assert_eq!(secrets.reads(), reads, "a refusal read a secret");
+        assert_eq!(s.up.hits(), 1, "a refused path was dialled");
     }
     .boxed()
 }

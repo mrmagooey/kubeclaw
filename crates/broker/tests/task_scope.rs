@@ -144,6 +144,21 @@ fn local_ip() -> Ipv4Addr {
     })
 }
 
+/// Another non-loopback IPv4 address of this host, if it has one.
+fn other_local_ip() -> Option<Ipv4Addr> {
+    let out = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words
+        .windows(2)
+        .filter(|w| w[0] == "inet")
+        .filter_map(|w| w[1].split('/').next()?.parse::<Ipv4Addr>().ok())
+        .find(|ip| !ip.is_loopback() && *ip != local_ip())
+}
+
 fn local() -> IpAddr {
     IpAddr::V4(local_ip())
 }
@@ -152,7 +167,14 @@ fn local() -> IpAddr {
 
 /// An HTTP upstream counting its hits; replies `up-ok`.
 async fn spawn_http() -> (u16, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    spawn_http_at("0.0.0.0".parse().unwrap(), 0).await
+}
+
+/// `spawn_http` bound to one address and port (0: any).
+async fn spawn_http_at(ip: Ipv4Addr, port: u16) -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind(SocketAddr::new(ip.into(), port))
+        .await
+        .unwrap();
     let port = listener.local_addr().unwrap().port();
     let hits = Arc::new(AtomicUsize::new(0));
     let h = hits.clone();
@@ -553,12 +575,25 @@ async fn connect_to_a_target_with_rules_needs_the_connect_flag() {
 }
 
 /// The address check runs on what the broker resolved for this request: a name whose answer moves outside the scope's
-/// `cidr` between two requests is dialled the first time and never the second.
+/// `cidr` between two requests is dialled the first time and never the second, and a mixed answer is filtered to the
+/// address inside the scope. A second upstream of the same port on another address of this host counts every request
+/// that reaches it: it must stay at zero.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rebinding_resolver_is_never_dialled_outside_the_scope() {
     let _serial = serial().await;
     init();
-    let (port, hits) = spawn_http().await;
+    let other = other_local_ip();
+    let (outside_port, outside_hits) = match other {
+        Some(ip) => spawn_http_at(ip, 0).await,
+        None => (0, Arc::new(AtomicUsize::new(0))),
+    };
+    let (port, hits) = if other.is_some() {
+        spawn_http_at(local_ip(), outside_port).await
+    } else {
+        eprintln!("no second local address: the outside dial is not observed");
+        spawn_http().await
+    };
+    let outside_ip = other.unwrap_or(Ipv4Addr::new(198, 51, 100, 7));
     let id = "ts-rebind";
     let map = Arc::new(Map::default());
     map.set(NAME, &[local()]);
@@ -574,13 +609,24 @@ async fn a_rebinding_resolver_is_never_dialled_outside_the_scope() {
     put_secret("ts-rebind-secret");
 
     assert_eq!(get(addr, &format!("/{id}/x"), &tok).await.status, 200);
-    map.set(NAME, &[IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))]);
+    map.set(NAME, &[IpAddr::V4(outside_ip)]);
     let r = get(addr, &format!("/{id}/x"), &tok).await;
     assert_eq!((r.status, r.body.as_str()), (403, OUT_BODY));
+    assert_eq!(
+        outside_hits.load(Ordering::SeqCst),
+        0,
+        "the rebound answer was dialled"
+    );
     // A mixed answer is filtered to the address inside the scope, so the outside one is not dialled either.
-    map.set(NAME, &[IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), local()]);
+    map.set(NAME, &[IpAddr::V4(outside_ip), local()]);
     assert_eq!(get(addr, &format!("/{id}/x"), &tok).await.status, 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        outside_hits.load(Ordering::SeqCst),
+        0,
+        "the outside address of a mixed answer was dialled"
+    );
 }
 
 /// The documented limit: an entry that needs no credential needs no token, so a task's scope cannot bind a call to it
