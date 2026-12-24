@@ -243,6 +243,16 @@ pub struct ToolInvocation {
     /// call lets the runner draw a random one. Never serialized.
     #[serde(skip)]
     pub job_id: Option<uuid::Uuid>,
+    /// docs/specs/2026-12-24-v2-task-target-scope.md TS10/6.3: the task's target scope for this call, read once per call by the turn
+    /// layer. Selects the scoped token types at the mints of the Job. Never serialized, so the tool's stdin is unchanged; a decoded
+    /// invocation is `Unscoped` (the one place a deserialiser names it, `unscoped_claim`).
+    #[serde(skip, default = "unscoped_claim")]
+    pub scope: kubeclaw_broker::ScopeClaim,
+}
+
+/// The decoder default of `ToolInvocation::scope`: an invocation read from JSON never carries a scope.
+fn unscoped_claim() -> kubeclaw_broker::ScopeClaim {
+    kubeclaw_broker::ScopeClaim::Unscoped
 }
 
 /// V12: one PVC mounted into a tool Job. `volume_id` is `Some` for a managed (leased) volume, `None` for a deployment claim
@@ -865,7 +875,7 @@ mod tests {
         let tool = manifest("web_search", vec!["brave_search"]);
         let creds = credential_ids(&tool, &Catalog::default()).unwrap();
         let token = ring
-            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
+            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped)
             .expect("mint should succeed");
         let claims = ring.verify(&token).expect("freshly minted token verifies");
         assert_eq!(claims.creds, vec!["brave_search".to_string()]);
@@ -877,7 +887,7 @@ mod tests {
         let tool = manifest("multi", vec!["brave_search", "internal_rag"]);
         let creds = credential_ids(&tool, &Catalog::default()).unwrap();
         let token = ring
-            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
+            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped)
             .unwrap();
         let claims = ring.verify(&token).unwrap();
         let mut got = claims.creds.clone();
@@ -897,7 +907,7 @@ mod tests {
         let tool = manifest("no_creds_tool", vec![]);
         let creds = credential_ids(&tool, &Catalog::default()).unwrap();
         let token = ring
-            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
+            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped)
             .unwrap();
         let claims = ring.verify(&token).unwrap();
         assert!(claims.creds.is_empty());
@@ -997,7 +1007,7 @@ mod tests {
             .expect("a public entry is a usable credential");
         assert_eq!(creds, vec![CredentialId("web-public".to_string())]);
         let token = ring
-            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
+            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped)
             .unwrap();
         assert_eq!(
             ring.verify(&token).unwrap().creds,
@@ -1018,7 +1028,7 @@ mod tests {
         let creds = credential_ids(&tool, &Catalog::default())
             .expect("an ordinary credential must still resolve");
         let token = ring
-            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
+            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped)
             .unwrap();
         assert_eq!(
             ring.verify(&token).unwrap().creds,

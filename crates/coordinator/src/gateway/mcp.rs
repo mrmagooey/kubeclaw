@@ -115,6 +115,8 @@ fn mint_child(
             depth: child_depth,
             epoch: claims.epoch,
             task_id: claims.task_id.clone(),
+            // A nested call stays in its parent's scope.
+            scope: claims.scope.clone(),
         },
         ttl,
     )
@@ -1620,6 +1622,7 @@ mod tests {
             depth: 1,
             epoch: Some(0),
             task_id: None,
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -1713,6 +1716,7 @@ mod tests {
             depth: 1,
             epoch: None,
             task_id: None,
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -1738,6 +1742,28 @@ mod tests {
         assert!(mint_child(&st, &c, "b", 2, &past, None).is_err());
     }
 
+    #[tokio::test]
+    async fn mint_child_inherits_the_parents_scope() {
+        use kubeclaw_broker::{ScopeClaim, TargetScope};
+        let st = state();
+        let scope = TargetScope::parse(&serde_json::json!({"targets": [{"host": "api.example.com"}]})).unwrap();
+        let root = uuid::Uuid::new_v4();
+        let scoped = ScopeClaim::Scoped { root, scope: std::sync::Arc::new(scope.clone()) };
+        let scoped_parent = DelegationClaims { scope: scoped.clone(), ..turn_claims(uuid::Uuid::new_v4(), Some("c")) };
+        let parent = st.keyring.mint_delegation(&scoped_parent, Duration::from_secs(90)).unwrap();
+        let child = mint_child(&st, &scoped_parent, "b", 2, &parent, None).unwrap();
+        let v = st.keyring.verify_delegation(&child).unwrap();
+        assert_eq!(v.scope, scoped, "the child carries the parent's root and targets");
+        // A scoped lineage never turns unscoped through a second hop.
+        let grandchild = mint_child(&st, &v, "c", 3, &child, None).unwrap();
+        assert_eq!(st.keyring.verify_delegation(&grandchild).unwrap().scope, scoped);
+        // An unscoped (service) parent stays unscoped.
+        let unscoped = parent_claims();
+        let up = st.keyring.mint_delegation(&unscoped, Duration::from_secs(90)).unwrap();
+        let uc = mint_child(&st, &unscoped, "b", 2, &up, None).unwrap();
+        assert_eq!(st.keyring.verify_delegation(&uc).unwrap().scope, ScopeClaim::Unscoped);
+    }
+
     #[test]
     fn gateway_guard_ids_name_the_audit_row_and_the_callers_own_guard() {
         let turn = DelegationClaims {
@@ -1752,6 +1778,7 @@ mod tests {
             depth: 1,
             epoch: None,
             task_id: None,
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         };
         let ids = gateway_guard_ids(&turn);
         assert_eq!(

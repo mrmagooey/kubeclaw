@@ -761,6 +761,7 @@ async fn gateway_refuses_task_mode_claims_for_agent_tasks() {
                     depth: 1,
                     epoch: Some(0),
                     task_id: Some(task.to_string()),
+                    scope: kubeclaw_broker::ScopeClaim::Unscoped,
                 },
                 Duration::from_secs(120),
             )

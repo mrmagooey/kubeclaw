@@ -23,7 +23,7 @@ crates/coordinator/src/channel/mod.rs::verify_inbound 210
 # reason: egress visibility E1 (V7) adds KUBECLAW_EGRESS_EVENT_RETENTION_DAYS; E2 (V8) adds KUBECLAW_EGRESS_TAG_GRACE_MS
 crates/coordinator/src/config.rs::CoordinatorConfig::from_lookup 218
 crates/coordinator/src/gateway/error.rs::Reason::parts 206
-crates/coordinator/src/gateway/exchange.rs::run 235
+crates/coordinator/src/gateway/exchange.rs::run 220
 crates/coordinator/src/jobs/exec_template.rs::validate 243
 crates/coordinator/src/jobs/k8s/spec.rs::build_job_json 406
 crates/coordinator/src/llm/anthropic.rs::decode_sse_event 217
@@ -33,7 +33,7 @@ crates/coordinator/src/turn/body.rs::run_turn_body 350
 crates/coordinator/src/turn/hooks.rs::run_phase_in 409
 crates/coordinator/src/turn/mod.rs::admit_tool_call_steps 321
 # reason: egress visibility E1 (V6) registers the tool Job's id before dispatch
-crates/coordinator/src/turn/mod.rs::dispatch_external_tool_call 404
+crates/coordinator/src/turn/mod.rs::dispatch_external_tool_call 396
 crates/coordinator/src/turn/tools.rs::visible_capability_tools 213
 crates/store/src/conversation.rs::erase_attempt 390
 crates/store/src/fixture.rs::seed_e2e_fixture 210

@@ -1159,7 +1159,9 @@ async fn start_inner(
     // 1. Tokens BEFORE the row (SD2): a mint failure is a tool error with no row, no cap slot and no follow-up.
     let delegation = match deps.keyring.as_ref() {
         Some(keyring) => {
-            match delegation::job_task_delegation(keyring, ctx, task_id, name, &manifest.uses, manifest.background_reporting, ttl)
+            // scope: supplied by the call
+            let scope = kubeclaw_broker::ScopeClaim::Unscoped;
+            match delegation::job_task_delegation(keyring, ctx, task_id, name, &manifest.uses, manifest.background_reporting, ttl, &scope)
             {
                 Ok(d) => d,
                 Err(e) => {

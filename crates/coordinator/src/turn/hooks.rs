@@ -2035,6 +2035,8 @@ async fn run_phase(
             &row.uses,
             Some(hops),
             crate::capability::delegation_ttl(),
+            // scope: supplied by the call
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
     };
     let (audit_id, audit_via) = turn_audit_keys(ctx);

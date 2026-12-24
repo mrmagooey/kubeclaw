@@ -561,6 +561,7 @@ async fn a_conversation_scoped_volume_without_a_conversation_is_refused() {
         exec_spec: None,
         mounts: vec![],
         job_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     let err =
         match volume::prepare(&w.deps, &ctx, &decls, "t", &mut inv, Duration::from_secs(5)).await {
@@ -616,6 +617,7 @@ async fn an_agent_run_context_uses_its_own_principal() {
         exec_spec: None,
         mounts: vec![],
         job_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     let held = volume::prepare(&w.deps, &ctx, &decls, "t", &mut inv, Duration::from_secs(5))
         .await
@@ -1753,6 +1755,7 @@ async fn calls_that_create_two_volumes_in_opposite_orders_both_succeed() {
                     exec_spec: None,
                     mounts: vec![],
                     job_id: None,
+                    scope: kubeclaw_broker::ScopeClaim::Unscoped,
                 };
                 let held =
                     volume::prepare(&deps, &ctx, &ds, "t", &mut inv, Duration::from_secs(20))
@@ -1795,6 +1798,7 @@ async fn a_declaration_naming_a_class_twice_is_refused() {
         exec_spec: None,
         mounts: vec![],
         job_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     assert!(
         volume::prepare(&w.deps, &ctx, &decls, "t", &mut inv, Duration::from_secs(5))
@@ -1827,6 +1831,7 @@ async fn six_queued_calls_on_one_volume_all_succeed_within_the_deadline() {
                 exec_spec: None,
                 mounts: vec![],
                 job_id: None,
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             };
             let held = volume::prepare(&deps, &ctx, &decls, "t", &mut inv, Duration::from_secs(30))
                 .await

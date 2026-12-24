@@ -66,6 +66,8 @@ fn mint(
                 depth: 1,
                 epoch: Some(epoch),
                 task_id: None,
+                // unscoped: service mode
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             },
             ttl,
         )

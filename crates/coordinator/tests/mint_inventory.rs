@@ -1,0 +1,362 @@
+//! The mint choke point of the task target scope (docs/specs/2026-12-24-v2-task-target-scope.md TS10, 6.3): every production `KeyRing`
+//! mint outside the broker crate is a row of the spec's inventory table, so a new mint site fails here until it is classified and
+//! passes a `ScopeClaim` on purpose. Production code only: everything from the file's inline `#[cfg(test)] mod` on is ignored, and
+//! comments and string literals are blanked before the call scan.
+use std::path::{Path, PathBuf};
+
+/// `(file under src/, enclosing fn, method)`, one row per production call. 21 sites of spec 6.3; site 13 is the `mint_tunnel` call
+/// that takes no claim.
+const SITES: &[(&str, &str, &str)] = &[
+    (
+        "jobs/k8s/foreground.rs",
+        "attempt_with",
+        "mint_with_services",
+    ),
+    ("jobs/k8s/background.rs", "start_bg", "mint_with_services"),
+    (
+        "turn/mod.rs",
+        "capability_user_credentials_coded",
+        "mint_user_credentials",
+    ),
+    ("turn/delegation.rs", "turn_delegation", "mint_delegation"),
+    (
+        "turn/delegation.rs",
+        "job_task_delegation",
+        "mint_delegation",
+    ),
+    ("gateway/mcp.rs", "mint_child", "mint_delegation"),
+    (
+        "turn/delegation.rs",
+        "service_delegation",
+        "mint_delegation",
+    ),
+    ("gateway/tasks.rs", "delegation_run", "mint_delegation"),
+    (
+        "gateway/exchange.rs",
+        "mint_broker_token",
+        "mint_with_services_until",
+    ),
+    ("gateway/exchange.rs", "run", "mint_delegation"),
+    ("admin/service_token_routes.rs", "mint", "mint_delegation"),
+    ("admin/channel_token_routes.rs", "mint_for_entries", "mint"),
+    (
+        "admin/channel_token_routes.rs",
+        "mint_for_entries",
+        "mint_tunnel",
+    ),
+    ("capability/mcp.rs", "authorize", "mint"),
+    ("auth/signed_webhook.rs", "verify", "mint"),
+    ("auth/matrix.rs", "verify", "mint"),
+    ("llm/upstream.rs", "forward", "mint"),
+    ("llm/openai_chat.rs", "mint_token", "mint"),
+    ("llm/audio.rs", "mint_token", "mint"),
+    ("llm/anthropic.rs", "mint_token", "mint"),
+    (
+        "bin/kubeclaw-coordinator.rs",
+        "run_mint_workload_token",
+        "mint",
+    ),
+];
+
+const METHODS: &[&str] = &[
+    "mint",
+    "mint_until",
+    "mint_with_services",
+    "mint_with_services_until",
+    "mint_user_credentials",
+    "mint_tunnel",
+    "mint_delegation",
+];
+
+fn src_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
+}
+
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    entries.sort();
+    for p in entries {
+        if p.is_dir() {
+            rust_files(&p, out);
+        } else if p.extension().is_some_and(|e| e == "rs") {
+            out.push(p);
+        }
+    }
+}
+
+/// The length of the char literal at the start of `b` (`'x'`, `'\x'`, `'\u{..}'`, `'"'`), or `None` when it is a lifetime or a label
+/// (`'a`, `'static`, `'outer:`), which has no closing quote right after one character.
+fn char_literal_len(b: &[char]) -> Option<usize> {
+    if b.first() != Some(&'\'') {
+        return None;
+    }
+    if b.get(1) == Some(&'\\') {
+        let close = b.iter().skip(3).position(|&c| c == '\'')?;
+        // An escape is short (`'\n'`, `'\x7f'`, `'\u{10ffff}'`); a longer gap is no char literal.
+        return (close + 4 <= 12).then_some(close + 4);
+    }
+    (b.get(2) == Some(&'\'') && b.get(1) != Some(&'\'')).then_some(3)
+}
+
+/// `src` with comments and string or char literals blanked (newlines kept).
+fn strip(src: &str) -> String {
+    let b: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let blank = |c: char| if c == '\n' { '\n' } else { ' ' };
+    let mut i = 0;
+    while i < b.len() {
+        let (c, next) = (b[i], b.get(i + 1).copied());
+        if c == '/' && next == Some('/') {
+            while i < b.len() && b[i] != '\n' {
+                out.push(' ');
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            let mut depth = 0;
+            while i < b.len() {
+                if b[i] == '/' && b.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    out.push_str("  ");
+                    i += 2;
+                } else if b[i] == '*' && b.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    out.push_str("  ");
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    out.push(blank(b[i]));
+                    i += 1;
+                }
+            }
+        } else if let Some(len) = char_literal_len(&b[i..]) {
+            for &ch in &b[i..i + len] {
+                out.push(blank(ch));
+            }
+            i += len;
+        } else if c == '"' {
+            out.push(' ');
+            i += 1;
+            while i < b.len() && b[i] != '"' {
+                if b[i] == '\\' {
+                    out.push(' ');
+                    i += 1;
+                }
+                if i < b.len() {
+                    out.push(blank(b[i]));
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            i += 1;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// `stripped` (the output of `strip`) with every inline `#[cfg(test)] mod name { .. }` block blanked (newlines kept, so line numbers
+/// hold). Production code after an early test module stays visible; a `#[cfg(test)]` on a declaration or an item is production-side
+/// and is left alone.
+fn without_test_modules(stripped: &str) -> String {
+    let mut b: Vec<char> = stripped.chars().collect();
+    let mut from = 0;
+    let marker: Vec<char> = "#[cfg(test)]".chars().collect();
+    while let Some(at) =
+        (from..b.len().saturating_sub(marker.len())).find(|&i| b[i..i + marker.len()] == marker[..])
+    {
+        let after: String = b[at + marker.len()..].iter().collect();
+        let rest = after.trim_start();
+        let skipped = after.len() - rest.len();
+        let opens = rest
+            .find(['{', ';'])
+            .filter(|&e| rest.as_bytes()[e] == b'{')
+            .filter(|&e| {
+                let head = rest[..e].trim();
+                let head = head.strip_prefix("pub").map_or(head, |h| {
+                    let h = h.trim_start();
+                    h.strip_prefix('(')
+                        .and_then(|p| p.split_once(')'))
+                        .map_or(h, |(_, t)| t)
+                        .trim_start()
+                });
+                head.strip_prefix("mod ").is_some_and(|n| {
+                    !n.trim().is_empty()
+                        && n.trim().chars().all(|c| c.is_alphanumeric() || c == '_')
+                })
+            });
+        let Some(brace_off) = opens else {
+            from = at + 1;
+            continue;
+        };
+        // `after` is ASCII-blanked code, so char and byte offsets agree up to the brace.
+        let open = at + marker.len() + skipped + brace_off;
+        let mut depth = 0;
+        let mut end = open;
+        for (i, c) in b.iter().enumerate().skip(open) {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for c in &mut b[at..=end] {
+            if *c != '\n' {
+                *c = ' ';
+            }
+        }
+        from = end + 1;
+    }
+    b.into_iter().collect()
+}
+
+/// The name of the last `fn` declared before `at` in the stripped text.
+fn enclosing_fn(text: &str, at: usize) -> String {
+    let before = &text[..at];
+    let mut best = String::new();
+    let mut from = 0;
+    while let Some(p) = before[from..].find("fn ") {
+        let s = from + p;
+        let boundary = s == 0
+            || !before.as_bytes()[s - 1].is_ascii_alphanumeric()
+                && before.as_bytes()[s - 1] != b'_';
+        if boundary {
+            best = before[s + 3..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+        }
+        from = s + 3;
+    }
+    best
+}
+
+/// Every production mint call as `(file, enclosing fn, method)`, with repeats.
+fn found_sites() -> Vec<(String, String, String)> {
+    let root = src_root();
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    let mut found = Vec::new();
+    for f in files {
+        let rel = f
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let src = std::fs::read_to_string(&f).unwrap();
+        let text = without_test_modules(&strip(&src));
+        for m in METHODS {
+            let needle = format!(".{m}(");
+            let mut from = 0;
+            while let Some(at) = text[from..].find(&needle) {
+                let pos = from + at;
+                found.push((rel.clone(), enclosing_fn(&text, pos), m.to_string()));
+                from = pos + needle.len();
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn mint_inventory_is_pinned() {
+    let found = found_sites();
+    let mut want: Vec<_> = SITES
+        .iter()
+        .map(|(f, n, m)| (f.to_string(), n.to_string(), m.to_string()))
+        .collect();
+    want.sort();
+    assert_eq!(
+        found, want,
+        "a production mint site changed: classify it in section 6.3 of docs/specs/2026-12-24-v2-task-target-scope.md and in SITES here, \
+         and pass its ScopeClaim on purpose"
+    );
+}
+
+#[test]
+fn the_scan_sees_production_sites_after_an_early_cfg_test_item() {
+    // A `#[cfg(test)]` on a declaration is production-side: only an inline `#[cfg(test)] mod x {` ends the production text.
+    let src = "#[cfg(test)]\nuse a::b;\n#[cfg(test)]\nmod early {\n fn t() { k.mint(b); }\n}\nfn prod() { k.mint(a); }\n";
+    let text = without_test_modules(&strip(src));
+    assert_eq!(text.matches(".mint(").count(), 1, "{text}");
+    assert_eq!(enclosing_fn(&text, text.find(".mint(").unwrap()), "prod");
+}
+
+#[test]
+fn tool_invocation_deserialises_unscoped() {
+    use kubeclaw_broker::ScopeClaim;
+    use kubeclaw_coordinator::jobs::ToolInvocation;
+    let inv: ToolInvocation = serde_json::from_value(serde_json::json!({
+        "tool": "t", "arguments": {}, "turn_id": "x", "workspace": "w"
+    }))
+    .unwrap();
+    assert_eq!(inv.scope, ScopeClaim::Unscoped);
+    let out = serde_json::to_value(&inv).unwrap();
+    assert!(out.get("scope").is_none(), "{out}");
+}
+
+/// Every production line that names `ScopeClaim::Unscoped` says why: `// unscoped: <class>` for the sites that are never scoped, or
+/// `// scope: supplied by the call` for the placeholder a scope-capable site's caller passes until the real claim is read. The one
+/// other place is the invocation decoder's default.
+#[test]
+fn only_the_invocation_decoder_names_unscoped_by_default() {
+    let root = src_root();
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    let mut unmarked = Vec::new();
+    let mut decoder = 0;
+    for f in files {
+        let rel = f
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let src = std::fs::read_to_string(&f).unwrap();
+        let masked = without_test_modules(&strip(&src));
+        let code: Vec<&str> = masked.lines().collect();
+        let lines: Vec<&str> = src.lines().collect();
+        for (i, l) in lines.iter().enumerate() {
+            if !code
+                .get(i)
+                .is_some_and(|c| c.contains("ScopeClaim::Unscoped"))
+            {
+                continue;
+            }
+            let near = |s: &&str| {
+                s.contains("// unscoped:") || s.contains("// scope: supplied by the call")
+            };
+            let marked = near(l) || (i > 0 && near(&lines[i - 1]));
+            if rel == "jobs/mod.rs"
+                && lines[i.saturating_sub(3)..=i]
+                    .iter()
+                    .any(|s| s.contains("fn unscoped_claim"))
+            {
+                decoder += 1;
+            } else if !marked {
+                unmarked.push(format!("{rel}:{}", i + 1));
+            }
+        }
+    }
+    assert_eq!(
+        decoder, 1,
+        "the decoder default is the one place that names Unscoped without a marker"
+    );
+    assert!(
+        unmarked.is_empty(),
+        "ScopeClaim::Unscoped without a class comment: {unmarked:?}"
+    );
+}

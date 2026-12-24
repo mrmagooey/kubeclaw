@@ -1128,6 +1128,7 @@ async fn gateway(fake: Arc<FakeCapability>, health: CapabilityHealth) -> Gw {
         depth: 1,
         epoch: Some(0),
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     let token = ring
         .mint_delegation(&claims, Duration::from_secs(120))

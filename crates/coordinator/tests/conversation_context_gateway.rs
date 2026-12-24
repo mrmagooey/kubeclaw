@@ -96,6 +96,7 @@ async fn world(stored_kind: Option<i16>) -> W {
         depth: 1,
         epoch: None,
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     });
     let service_token = mint(&DelegationClaims {
         agent_run: None,
@@ -109,6 +110,7 @@ async fn world(stored_kind: Option<i16>) -> W {
         depth: 1,
         epoch: Some(0),
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     });
     W { addr, ring, fake, turn_token, service_token, _g: g }
 }

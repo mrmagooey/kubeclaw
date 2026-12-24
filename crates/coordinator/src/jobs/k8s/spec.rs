@@ -606,6 +606,8 @@ pub fn build_warm_pod(
         exec_spec: None,
         mounts: spec.mounts.clone(),
         job_id: None,
+        // unscoped: warm sandbox pod spec (the pod mints nothing here)
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     let mut job = build_job_json(
         namespace,
@@ -780,6 +782,7 @@ mod spec_tests {
             arguments: serde_json::json!({ "path": "/status" }),
             turn_id: "turn-00000001".to_string(),
             workspace: "/workspace".to_string(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -801,6 +804,7 @@ mod spec_tests {
             arguments: serde_json::json!({}),
             turn_id: "turn-1".into(),
             workspace: "/workspace/turn-1".into(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         };
         let job = build_job_spec(
             "ns",
@@ -1348,6 +1352,7 @@ mod spec_tests {
             arguments: serde_json::json!({}),
             turn_id: "turn-1".into(),
             workspace: "/workspace/turn-1".into(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         };
         let job = build_job_spec_with(
             "ns",
@@ -1387,6 +1392,7 @@ mod spec_tests {
             arguments: serde_json::json!({}),
             turn_id: "turn-1".into(),
             workspace: "/workspace/turn-1".into(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         };
         let job = build_job_spec_with(
             "ns", "job-1", &t, &inv, "kubeclaw-tool-token-job-1", envs, "10.96.0.53", "kubeclaw-coordinator:e2e",
@@ -1420,6 +1426,7 @@ mod spec_tests {
             arguments: serde_json::json!({}),
             turn_id: "turn-1".into(),
             workspace: "/workspace/turn-1".into(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         };
         let job = build_job_spec_with(
             "ns", "job-1", t, &inv, "kubeclaw-tool-token-job-1", &BTreeMap::new(), "10.96.0.53",
@@ -1732,6 +1739,7 @@ mod spec_tests {
             arguments: serde_json::json!({}),
             turn_id: "turn-1".into(),
             workspace: "/workspace/turn-1".into(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         };
         let job = build_job_spec_with(
             "ns", "job-1", t, &inv, "kubeclaw-tool-token-job-1", &BTreeMap::new(), "10.96.0.53",
@@ -3154,6 +3162,7 @@ pub(super) mod sandbox_tests {
             arguments: json!({}),
             turn_id: "turn-1".into(),
             workspace: "/workspace/turn-1".into(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 

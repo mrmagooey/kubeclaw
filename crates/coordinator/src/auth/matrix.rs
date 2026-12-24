@@ -297,6 +297,8 @@ impl MatrixVerifier {
                     "coordinator",
                     &[CredentialId(MATRIX_VERIFY_CREDENTIAL.to_string())],
                     TOKEN_TTL,
+                    // unscoped: Matrix event verification
+                    &kubeclaw_broker::ScopeClaim::Unscoped,
                 )
                 .map_err(|e| {
                     MatrixVerifyError::Unavailable(format!("minting the broker token: {e}"))

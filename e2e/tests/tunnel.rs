@@ -693,6 +693,7 @@ fn a_tool_shaped_token_naming_the_same_entry_cannot_open_a_tunnel() -> Result<()
         "user:e2e-principal",
         &[CredentialId(CATALOG_ENTRY.to_string())],
         Duration::from_secs(60),
+        &kubeclaw_broker::ScopeClaim::Unscoped,
     )?;
 
     let before = count_denied_audit_lines(&broker_logs()?);

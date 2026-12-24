@@ -415,6 +415,7 @@ async fn agent_world(pool: &PgPool, w: &Wiring) -> AgentWorld {
         depth: 1,
         epoch: None,
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     AgentWorld {
         token: Box::new(move || {

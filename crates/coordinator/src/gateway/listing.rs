@@ -691,6 +691,7 @@ mod tests {
             depth: 1,
             epoch: Some(0),
             task_id: None,
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
     fn manifest(policy: Option<ToolPolicy>) -> registry::CapabilityManifest {

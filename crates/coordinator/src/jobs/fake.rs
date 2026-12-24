@@ -1194,6 +1194,7 @@ mod tests {
             arguments: serde_json::json!({}),
             turn_id: "turn-1".to_string(),
             workspace: "/workspace".to_string(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 

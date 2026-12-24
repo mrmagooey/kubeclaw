@@ -551,6 +551,7 @@ pub async fn turn_token(w: &W, h: &Http, via: &str, agent_run: Option<Uuid>) -> 
         depth: 1,
         epoch: None,
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     h.ring
         .mint_delegation(&claims, Duration::from_secs(120))

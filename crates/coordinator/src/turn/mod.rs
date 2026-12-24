@@ -2583,6 +2583,8 @@ async fn dispatch_sandbox(
         arguments: serde_json::Value::Null,
         turn_id: ctx.turn_id.0.clone(),
         workspace: format!("/workspace/{}", ctx.turn_id.0),
+        // scope: supplied by the call
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     // V4-V7: the sandbox's managed volumes are taken (leases, heartbeats) just before the Job; `held` releases them behind the release
     // barrier when this call ends, however it ends. A `/work` volume replaces the emptyDir through its mount.
@@ -2748,6 +2750,8 @@ fn registry_delegation(deps: &TurnDeps, ctx: &TurnContext, manifest: &crate::job
         &manifest.uses, None,
         std::time::Duration::from_secs(manifest.timeout_seconds as u64)
             + crate::jobs::k8s::TIMEOUT_SLACK,
+        // scope: supplied by the call
+        &kubeclaw_broker::ScopeClaim::Unscoped,
     )
     .map_err(|e| {
         tracing::error!(error = ?e, tool = %manifest.name, "minting tool delegation token failed");
@@ -2907,6 +2911,8 @@ async fn dispatch_external_tool_call(
                 arguments,
                 turn_id: ctx.turn_id.0.clone(),
                 workspace: format!("/workspace/{}", ctx.turn_id.0),
+                // scope: supplied by the call
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             };
             // G5c: a tool that declares `background` NEVER runs inside the turn. Every gate above already ran (tool_invocation
             // quota, tool:<name>, D0 credentials, workspace caps). The row, the caps, the tokens and the detached supervisor are
@@ -3075,7 +3081,9 @@ async fn dispatch_external_tool_call(
             let user_creds = if upstream {
                 None
             } else {
-                match capability_user_credentials_coded(deps, keyring, ctx, capability, name).await {
+                // scope: supplied by the call
+                let scope = kubeclaw_broker::ScopeClaim::Unscoped;
+                match capability_user_credentials_coded(deps, keyring, ctx, capability, name, &scope).await {
                     Ok(u) => u,
                     Err((code, failed)) => return Ok(DispatchResult::failed(code, failed)),
                 }
@@ -3098,23 +3106,11 @@ async fn dispatch_external_tool_call(
             let delegation = if upstream {
                 None
             } else {
-                match delegation::turn_delegation(
-                    keyring,
-                    ctx, deps.live_turns.epoch_or_zero(&ctx.turn_id.0),
-                    format!("capability:{}", capability.name),
-                    &capability.uses, None,
-                    crate::capability::delegation_ttl_for(effective),
-                ) {
+                // scope: supplied by the call
+                let scope = kubeclaw_broker::ScopeClaim::Unscoped;
+                match capability_call_delegation(deps, keyring, ctx, capability, name, effective, &scope) {
                     Ok(d) => d,
-                    Err(e) => {
-                        tracing::error!(error = ?e, capability = %capability.name, "minting delegation token failed");
-                        return Ok(DispatchResult::failed(
-                            failure::FailureCode::InternalError,
-                            error_result(&format!(
-                                "capability tool {name} could not be called: delegation unavailable for this turn"
-                            )),
-                        ));
-                    }
+                    Err(failed) => return Ok(failed),
                 }
             };
 
@@ -3998,7 +3994,8 @@ async fn capability_user_credentials(
     capability: &kubeclaw_store::capability::CapabilityRow,
     tool: &str,
 ) -> Result<Option<CapabilityUserCredentials>, serde_json::Value> {
-    capability_user_credentials_coded(deps, keyring, ctx, capability, tool)
+    // scope: supplied by the call
+    capability_user_credentials_coded(deps, keyring, ctx, capability, tool, &kubeclaw_broker::ScopeClaim::Unscoped)
         .await
         .map_err(|(_, refusal)| refusal)
 }
@@ -4011,6 +4008,7 @@ async fn capability_user_credentials_coded(
     ctx: &TurnContext,
     capability: &kubeclaw_store::capability::CapabilityRow,
     tool: &str,
+    scope: &kubeclaw_broker::ScopeClaim,
 ) -> Result<Option<CapabilityUserCredentials>, (failure::FailureCode, serde_json::Value)> {
     use failure::FailureCode as F;
     let refusal = |text: String| error_result(&text);
@@ -4074,6 +4072,7 @@ async fn capability_user_credentials_coded(
             &descriptors,
             &ctx.turn_id.0,
             kubeclaw_broker::USER_CREDENTIAL_TTL,
+            scope,
         )
         .map_err(|e| {
             tracing::error!(error = ?e, capability = %capability.name, "minting user-credential token failed");
@@ -4084,6 +4083,36 @@ async fn capability_user_credentials_coded(
         services,
         names: resolved.into_iter().map(|(n, _)| n).collect(),
     }))
+}
+
+/// The delegation of one capability tool call (its TTL is the call's effective timeout). A mint failure is this call's model-visible
+/// refusal, with a fixed message.
+fn capability_call_delegation(
+    deps: &TurnDeps,
+    keyring: &KeyRing,
+    ctx: &TurnContext,
+    capability: &kubeclaw_store::capability::CapabilityRow,
+    name: &str,
+    effective: std::time::Duration,
+    scope: &kubeclaw_broker::ScopeClaim,
+) -> Result<Option<String>, DispatchResult> {
+    delegation::turn_delegation(
+        keyring,
+        ctx,
+        deps.live_turns.epoch_or_zero(&ctx.turn_id.0),
+        format!("capability:{}", capability.name),
+        &capability.uses,
+        None,
+        crate::capability::delegation_ttl_for(effective),
+        scope,
+    )
+    .map_err(|e| {
+        tracing::error!(error = ?e, capability = %capability.name, "minting delegation token failed");
+        DispatchResult::failed(
+            failure::FailureCode::InternalError,
+            error_result(&format!("capability tool {name} could not be called: delegation unavailable for this turn")),
+        )
+    })
 }
 
 /// The identity token for one capability tool call, minted from the pinned

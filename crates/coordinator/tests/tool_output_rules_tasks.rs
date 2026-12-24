@@ -176,6 +176,7 @@ async fn gw_world(rules: Option<Arc<OutputRules>>) -> Gw {
                 depth: 1,
                 epoch: Some(0),
                 task_id: None,
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             },
             Duration::from_secs(3600),
         )

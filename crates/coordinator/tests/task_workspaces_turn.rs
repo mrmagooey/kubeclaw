@@ -337,6 +337,7 @@ fn invocation() -> ToolInvocation {
         exec_spec: None,
         mounts: vec![],
         job_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     }
 }
 

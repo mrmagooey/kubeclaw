@@ -1048,6 +1048,7 @@ mod workspace_failed_tests {
             arguments: serde_json::json!({}),
             turn_id: "turn-00000001".to_string(),
             workspace: "/workspace/turn-00000001".to_string(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -1122,6 +1123,7 @@ mod tool_job_failed_tests {
             arguments: serde_json::json!({}),
             turn_id: "turn-00000001".to_string(),
             workspace: "/workspace/turn-00000001".to_string(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 

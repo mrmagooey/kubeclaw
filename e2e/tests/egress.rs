@@ -249,7 +249,13 @@ fn mint(workload: &str, principal: &str, credentials: &[&str], ttl_secs: u64) ->
         .iter()
         .map(|c| CredentialId(c.to_string()))
         .collect();
-    keyring().mint(workload, principal, &creds, Duration::from_secs(ttl_secs))
+    keyring().mint(
+        workload,
+        principal,
+        &creds,
+        Duration::from_secs(ttl_secs),
+        &kubeclaw_broker::ScopeClaim::Unscoped,
+    )
 }
 
 // ---------- assertion 1: passthrough ----------

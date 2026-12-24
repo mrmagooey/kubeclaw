@@ -1074,6 +1074,7 @@ fn turn_delegation(w: &W, via: &str, turn: &str, conv: &str) -> String {
         depth: 1,
         epoch: None,
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     w.deps.keyring.as_ref().unwrap().mint_delegation(&claims, Duration::from_secs(60)).unwrap()
 }

@@ -93,6 +93,7 @@ fn claims(sub: Uuid, via: &str, mode: DelegationMode) -> DelegationClaims {
         depth: 1,
         epoch: None,
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     }
 }
 fn turn_token(gw: &Gw, sub: Uuid, via: &str, turn: &str, conv_ref: &str) -> String {

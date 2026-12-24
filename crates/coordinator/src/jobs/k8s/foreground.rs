@@ -174,6 +174,7 @@ impl K8sJobRunner {
                 &token_pri(principal, services),
                 &services.descriptors,
                 Duration::from_secs(tool.timeout_seconds as u64 + TIMEOUT_SLACK.as_secs()),
+                &inv.scope,
             )?)
         };
 
@@ -737,6 +738,7 @@ mod mock_apiserver_tests {
             arguments: serde_json::json!({}),
             turn_id: "turn-00000001".to_string(),
             workspace: "/workspace/turn-00000001".to_string(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -1723,6 +1725,7 @@ mod exec_tests {
             arguments: json!({"a": 1}),
             turn_id: "turn-1".into(),
             workspace: "/workspace/turn-1".into(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -1959,6 +1962,7 @@ mod job_then_secret_tests {
             arguments: json!({}),
             turn_id: "turn-00000001".into(),
             workspace: "/workspace/turn-00000001".into(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -2556,6 +2560,7 @@ mod foreground_cap_tests {
             arguments: json!({}),
             turn_id: "turn-00000001".to_string(),
             workspace: "/workspace/turn-00000001".to_string(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 

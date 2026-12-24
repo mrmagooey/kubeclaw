@@ -107,6 +107,7 @@ mod warm_tests {
             arguments: json!({}),
             turn_id: "turn-1".into(),
             workspace: "/workspace/turn-1".into(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 

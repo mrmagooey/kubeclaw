@@ -2384,6 +2384,7 @@ mod pipeline_unit_tests {
             depth: 1,
             epoch: Some(0),
             task_id: None,
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         };
         let target = Target::Capability("b".into());
         let principal = PrincipalId(user);
@@ -2436,6 +2437,7 @@ mod task_admission_tests {
             depth,
             epoch: Some(0),
             task_id: Some(uuid::Uuid::new_v4().to_string()),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 

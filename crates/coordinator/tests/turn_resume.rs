@@ -1343,6 +1343,7 @@ async fn a_token_minted_before_the_takeover_is_refused_by_the_gateway_after_the_
                     depth: 1,
                     epoch,
                     task_id: None,
+                    scope: kubeclaw_broker::ScopeClaim::Unscoped,
                 },
                 Duration::from_secs(120),
             )

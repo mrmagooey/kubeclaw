@@ -22,14 +22,19 @@ pub mod ticks;
 mod backend;
 #[allow(unused_imports)]
 pub use backend::{
-    await_vehicle, current_backend, current_exe_stem, ensure_backend, ensure_policy, exe_stem_of, heal_default_backend, is_backend_owner,
-    policy_present, should_heal, BACKEND_OWNER_BINARIES, POLICY_CM, POLICY_JSON,
+    await_vehicle, current_backend, current_exe_stem, ensure_backend, ensure_policy, exe_stem_of,
+    heal_default_backend, is_backend_owner, policy_present, should_heal, BACKEND_OWNER_BINARIES,
+    POLICY_CM, POLICY_JSON,
 };
 
 mod adoption;
 mod probe;
 #[allow(unused_imports)]
-pub use probe::{contain_script, exec_command, exec_tail, first_probe_in_process, parse_exec_output, probe, probe_exec, probe_exec_bounded, sweep_standing_probe_pods, wrap_script, yaml_dq, DONE_SENTINEL, ProbeSpec, PROBE_POD_LABEL};
+pub use probe::{
+    contain_script, exec_command, exec_tail, first_probe_in_process, parse_exec_output, probe,
+    probe_exec, probe_exec_bounded, sweep_standing_probe_pods, wrap_script, yaml_dq, ProbeSpec,
+    DONE_SENTINEL, PROBE_POD_LABEL,
+};
 mod seed_host;
 
 /// The e2e Postgres credentials, in one place: the in-cluster URL the seed argv builders carry and the loopback URL of a port-forward.
@@ -41,11 +46,12 @@ pub(crate) fn pg_url_host(local_port: u16) -> String {
     format!("postgres://{E2E_PG_CREDENTIALS}@127.0.0.1:{local_port}/kubeclaw")
 }
 #[allow(unused_imports)]
-pub use seed_host::{credential_from_logs, forward_needs_recreate, host_seed_argv};
-#[allow(unused_imports)]
 pub use adoption::{
-    adopt_needs_settle, keyring_adoption, rollout_settled, rollout_timeout_for, BringUpReason, KeyringDecision, RolloutStatus, KEYRING_MARKER,
+    adopt_needs_settle, keyring_adoption, rollout_settled, rollout_timeout_for, BringUpReason,
+    KeyringDecision, RolloutStatus, KEYRING_MARKER,
 };
+#[allow(unused_imports)]
+pub use seed_host::{credential_from_logs, forward_needs_recreate, host_seed_argv};
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -76,7 +82,9 @@ pub fn kube_context() -> String {
 /// profile turns its coordinator back into one single-mode replica with `Recreate` (R11b triage: egress_cni did, mid-gate).
 pub fn profile_overlay_dir() -> Result<&'static str> {
     overlay_dir_for(
-        std::env::var("KUBECLAW_E2E_COORDINATOR_REPLICAS").ok().as_deref(),
+        std::env::var("KUBECLAW_E2E_COORDINATOR_REPLICAS")
+            .ok()
+            .as_deref(),
         std::env::var("KUBECLAW_E2E_DATA_PLANE").ok().as_deref(),
     )
 }
@@ -91,14 +99,18 @@ pub fn overlay_dir_for(replicas: Option<&str>, data_plane: Option<&str>) -> Resu
     };
     let replicas = replicas.filter(|v| !v.is_empty()).unwrap_or("1");
     if envoy && replicas != "1" {
-        bail!("HARNESS_BROKEN: KUBECLAW_E2E_DATA_PLANE=envoy runs on the single-replica profile only");
+        bail!(
+            "HARNESS_BROKEN: KUBECLAW_E2E_DATA_PLANE=envoy runs on the single-replica profile only"
+        );
     }
     Ok(match replicas {
         "1" if envoy => "e2e/manifests-envoy",
         "1" => "e2e/manifests",
         "2" => "e2e/manifests-replicas",
         "3" => "e2e/manifests-ha",
-        other => bail!("HARNESS_BROKEN: KUBECLAW_E2E_COORDINATOR_REPLICAS={other:?} must be 1, 2 or 3"),
+        other => {
+            bail!("HARNESS_BROKEN: KUBECLAW_E2E_COORDINATOR_REPLICAS={other:?} must be 1, 2 or 3")
+        }
     })
 }
 
@@ -134,7 +146,11 @@ spec:
           volumeMounts: [ {{ name: token, mountPath: /var/run/kubeclaw, readOnly: true }} ]
       volumes: [ {{ name: token, secret: {{ secretName: {token_secret} }} }} ]
 "#,
-        script_indented = script.lines().map(|l| format!("              {l}")).collect::<Vec<_>>().join("\n"),
+        script_indented = script
+            .lines()
+            .map(|l| format!("              {l}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
     )
 }
 
@@ -154,7 +170,9 @@ pub const FIXTURE_SUBNET_PREFIX: &str = "192.168.58";
 /// harness-lib.sh's `harness_render_rewrite` for a profile whose `KUBECLAW_E2E_SUBNET` is `subnet` (`a.b.c.0/24`, unset = fixture): every
 /// `192.168.58.` becomes the profile's own prefix. harness_safety pins this against the shell function, same inputs, same output.
 pub fn rewrite_fixture_subnet(text: &str, subnet: Option<&str>) -> String {
-    let prefix = subnet.and_then(|s| s.strip_suffix(".0/24")).unwrap_or(FIXTURE_SUBNET_PREFIX);
+    let prefix = subnet
+        .and_then(|s| s.strip_suffix(".0/24"))
+        .unwrap_or(FIXTURE_SUBNET_PREFIX);
     if prefix == FIXTURE_SUBNET_PREFIX {
         text.to_string()
     } else {
@@ -166,11 +184,25 @@ pub fn rewrite_fixture_subnet(text: &str, subnet: Option<&str>) -> String {
 /// what `harness_apply_kustomization` applies. Every test that applies an overlay to the live cluster must go through this, never
 /// through a bare `kustomize()`: the unrewritten fixture addresses would be written into a shard profile.
 pub fn render_overlay(rel_dir: &str) -> Result<String> {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").canonicalize().context("repo root")?;
-    let out = kubectl_cmd().args(["kustomize", rel_dir]).current_dir(root).output().context("spawning kubectl kustomize")?;
-    ensure!(out.status.success(), "kubectl kustomize {rel_dir} failed: {}", String::from_utf8_lossy(&out.stderr));
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .canonicalize()
+        .context("repo root")?;
+    let out = kubectl_cmd()
+        .args(["kustomize", rel_dir])
+        .current_dir(root)
+        .output()
+        .context("spawning kubectl kustomize")?;
+    ensure!(
+        out.status.success(),
+        "kubectl kustomize {rel_dir} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let text = String::from_utf8(out.stdout)?;
-    Ok(rewrite_fixture_subnet(&text, std::env::var("KUBECLAW_E2E_SUBNET").ok().as_deref()))
+    Ok(rewrite_fixture_subnet(
+        &text,
+        std::env::var("KUBECLAW_E2E_SUBNET").ok().as_deref(),
+    ))
 }
 
 /// `kubectl apply -f -` of rendered objects, each in its own namespace.
@@ -182,9 +214,17 @@ pub fn apply_rendered(yaml: &str) -> Result<()> {
         .stderr(Stdio::piped())
         .spawn()
         .context("spawning kubectl apply")?;
-    child.stdin.take().expect("stdin was piped").write_all(yaml.as_bytes())?;
+    child
+        .stdin
+        .take()
+        .expect("stdin was piped")
+        .write_all(yaml.as_bytes())?;
     let out = child.wait_with_output()?;
-    ensure!(out.status.success(), "kubectl apply failed: {}", String::from_utf8_lossy(&out.stderr));
+    ensure!(
+        out.status.success(),
+        "kubectl apply failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     Ok(())
 }
 
@@ -229,7 +269,10 @@ pub fn ensure_overlay_matches_live_mode() -> Result<&'static str> {
     let replicas = f.next().unwrap_or("");
     let strategy = f.next().unwrap_or("");
     let (want_replicas, want_strategy) = overlay_shape_of(dir);
-    if mode != overlay_mode_of(dir) || replicas != want_replicas.to_string() || strategy != want_strategy {
+    if mode != overlay_mode_of(dir)
+        || replicas != want_replicas.to_string()
+        || strategy != want_strategy
+    {
         bail!(
             "HARNESS_BROKEN: the live coordinator runs mode `{mode}`, {replicas} replica(s), strategy `{strategy}` but the profile overlay \
              {dir} (KUBECLAW_E2E_COORDINATOR_REPLICAS={:?}) declares mode `{}`, {want_replicas} replica(s), `{want_strategy}`; \
@@ -283,7 +326,10 @@ fn record_port_forward_pid(pid: u32) {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
     let file = port_forward_pid_file();
     let Some(dir) = file.parent() else { return };
-    let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
+    let _ = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir);
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
     match std::fs::symlink_metadata(dir) {
@@ -323,7 +369,10 @@ pub const SIGNING_KID: &str = "e2e-kid-1";
 /// Renders a kustomization directory (repo-relative) with `kubectl kustomize`; needs no cluster. Shared by the
 /// cluster-free `install_render.rs` and the cluster test `install_e2e.rs::production_overlay_passes_a_server_side_dry_run`.
 pub fn kustomize(rel_path: &str) -> String {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").canonicalize().expect("repo root");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .canonicalize()
+        .expect("repo root");
     let out = kubectl_cmd()
         .args(["kustomize", rel_path])
         .current_dir(root)
@@ -593,7 +642,9 @@ pub fn bring_up_broker_and_coordinator() -> Result<KeyRing> {
             "-p",
             &patch,
         ])
-        .with_context(|| format!("failed to roll the {d} Deployment onto the freshly seeded signing key"))?;
+        .with_context(|| {
+            format!("failed to roll the {d} Deployment onto the freshly seeded signing key")
+        })?;
     }
 
     // Task 8 fix, found by actually running capability.rs repeatedly against
@@ -641,18 +692,43 @@ pub fn bring_up_broker_and_coordinator() -> Result<KeyRing> {
 /// (see above), so a running capability keeps the old key for a known kid and rejects every new token with `InvalidSignature` until
 /// it restarts: every later test file on the shard then sees `unknown tool echo__*`. Restart the ones that exist, after the new broker
 /// and coordinator are the only generation answering.
-const KEY_CACHING_CAPABILITIES: [&str; 4] = ["capability-echo", "capability-summarise", "capability-auth-proxy", "capability-external"];
+const KEY_CACHING_CAPABILITIES: [&str; 4] = [
+    "capability-echo",
+    "capability-summarise",
+    "capability-auth-proxy",
+    "capability-external",
+];
 
 fn restart_key_caching_capabilities() -> Result<()> {
     for d in KEY_CACHING_CAPABILITIES {
-        let present = kubectl(&["-n", NAMESPACE, "get", "deployment", d, "--ignore-not-found", "-o", "name"])?;
+        let present = kubectl(&[
+            "-n",
+            NAMESPACE,
+            "get",
+            "deployment",
+            d,
+            "--ignore-not-found",
+            "-o",
+            "name",
+        ])?;
         if present.trim().is_empty() {
             continue;
         }
-        kubectl(&["-n", NAMESPACE, "rollout", "restart", &format!("deployment/{d}")])
-            .with_context(|| format!("failed to restart {d} onto the new signing key"))?;
-        wait_for_rollout_stable(d, &format!("app={d}"), Duration::from_secs(120), Duration::from_secs(60))
-            .with_context(|| format!("{d} never became ready after the signing-key bring-up"))?;
+        kubectl(&[
+            "-n",
+            NAMESPACE,
+            "rollout",
+            "restart",
+            &format!("deployment/{d}"),
+        ])
+        .with_context(|| format!("failed to restart {d} onto the new signing key"))?;
+        wait_for_rollout_stable(
+            d,
+            &format!("app={d}"),
+            Duration::from_secs(120),
+            Duration::from_secs(60),
+        )
+        .with_context(|| format!("{d} never became ready after the signing-key bring-up"))?;
     }
     Ok(())
 }
@@ -667,11 +743,9 @@ fn restart_key_caching_capabilities() -> Result<()> {
 pub fn ensure_control_plane() -> Result<()> {
     use std::sync::OnceLock;
     static DONE: OnceLock<std::result::Result<(), String>> = OnceLock::new();
-    DONE.get_or_init(|| {
-        with_housekeeping(ensure_control_plane_inner).map_err(|e| format!("{e:#}"))
-    })
-    .clone()
-    .map_err(|e| anyhow::anyhow!("failed to bring up broker + coordinator: {e}"))
+    DONE.get_or_init(|| with_housekeeping(ensure_control_plane_inner).map_err(|e| format!("{e:#}")))
+        .clone()
+        .map_err(|e| anyhow::anyhow!("failed to bring up broker + coordinator: {e}"))
 }
 
 fn ensure_control_plane_inner() -> Result<()> {
@@ -762,13 +836,21 @@ pub fn wait_for_rollout_stable(
 
 /// `spec.replicas` of `deployment/<name>` (a missing field is Kubernetes' default, 1).
 fn deployment_spec_replicas(name: &str) -> Result<usize> {
-    let raw = kubectl(&["-n", NAMESPACE, "get", &format!("deployment/{name}"), "-o", "jsonpath={.spec.replicas}"])
-        .with_context(|| format!("reading deployment/{name} spec.replicas"))?;
+    let raw = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        &format!("deployment/{name}"),
+        "-o",
+        "jsonpath={.spec.replicas}",
+    ])
+    .with_context(|| format!("reading deployment/{name} spec.replicas"))?;
     let raw = raw.trim();
     if raw.is_empty() {
         return Ok(1);
     }
-    raw.parse().with_context(|| format!("deployment/{name} spec.replicas is not a number: {raw:?}"))
+    raw.parse()
+        .with_context(|| format!("deployment/{name} spec.replicas is not a number: {raw:?}"))
 }
 
 /// Restarts `deployment/<name>` and waits for the restart to be both ready
@@ -799,16 +881,31 @@ pub fn restart_deployment_and_wait_stable(name: &str, label_selector: &str) -> R
 fn wait_for_settled_pods(label_selector: &str, replicas: usize, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
-        let raw = kubectl(&["-n", NAMESPACE, "get", "pods", "-l", label_selector, "-o", "json"])?;
-        let v: serde_json::Value =
-            serde_json::from_str(&raw).with_context(|| format!("parsing the pods matching '{label_selector}'"))?;
+        let raw = kubectl(&[
+            "-n",
+            NAMESPACE,
+            "get",
+            "pods",
+            "-l",
+            label_selector,
+            "-o",
+            "json",
+        ])?;
+        let v: serde_json::Value = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing the pods matching '{label_selector}'"))?;
         let items = v["items"].as_array().cloned().unwrap_or_default();
-        let terminating = items.iter().filter(|p| !p["metadata"]["deletionTimestamp"].is_null()).count();
+        let terminating = items
+            .iter()
+            .filter(|p| !p["metadata"]["deletionTimestamp"].is_null())
+            .count();
         if rollout_settled(items.len(), terminating, replicas) {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            let names: Vec<&str> = items.iter().filter_map(|p| p["metadata"]["name"].as_str()).collect();
+            let names: Vec<&str> = items
+                .iter()
+                .filter_map(|p| p["metadata"]["name"].as_str())
+                .collect();
             bail!(
                 "the pods matching '{label_selector}' never settled for {replicas} replica(s) after {timeout:?}: {} pods, {terminating} \
                  terminating: {names:?}",
@@ -830,7 +927,13 @@ pub fn mint(
         .iter()
         .map(|c| CredentialId(c.to_string()))
         .collect();
-    keyring.mint(workload, principal, &creds, Duration::from_secs(ttl_secs))
+    keyring.mint(
+        workload,
+        principal,
+        &creds,
+        Duration::from_secs(ttl_secs),
+        &kubeclaw_broker::ScopeClaim::Unscoped,
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -913,11 +1016,19 @@ pub fn job_image(name: &str) -> Result<String> {
 /// every checkout, so the test reads the CA the running server uses whichever worktree it is built from.
 pub fn ergo_tls_dir() -> std::path::PathBuf {
     let var = |k: &str| std::env::var(k).ok();
-    ergo_tls_dir_from(var("KUBECLAW_E2E_ERGO_TLS_DIR").as_deref(), var("XDG_STATE_HOME").as_deref(), var("HOME").as_deref())
+    ergo_tls_dir_from(
+        var("KUBECLAW_E2E_ERGO_TLS_DIR").as_deref(),
+        var("XDG_STATE_HOME").as_deref(),
+        var("HOME").as_deref(),
+    )
 }
 
 /// `ergo_tls_dir` over explicit values (the override, `XDG_STATE_HOME`, `HOME`), for the harness_safety parity test.
-pub fn ergo_tls_dir_from(over: Option<&str>, xdg: Option<&str>, home: Option<&str>) -> std::path::PathBuf {
+pub fn ergo_tls_dir_from(
+    over: Option<&str>,
+    xdg: Option<&str>,
+    home: Option<&str>,
+) -> std::path::PathBuf {
     let set = |v: Option<&str>| v.filter(|s| !s.is_empty()).map(str::to_string);
     if let Some(d) = set(over) {
         return d.into();
@@ -1018,10 +1129,17 @@ pub const FOLLOWER_HEALTH_LAG: Duration = Duration::from_secs(10);
 
 /// `spec.replicas` of the coordinator Deployment.
 pub fn coordinator_replicas() -> Result<u32> {
-    kubectl(&["-n", NAMESPACE, "get", "deployment/coordinator", "-o", "jsonpath={.spec.replicas}"])?
-        .trim()
-        .parse()
-        .context("the coordinator Deployment's spec.replicas was not a number")
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "deployment/coordinator",
+        "-o",
+        "jsonpath={.spec.replicas}",
+    ])?
+    .trim()
+    .parse()
+    .context("the coordinator Deployment's spec.replicas was not a number")
 }
 
 /// Runs `attempt` until `stale` no longer holds for its answer, and returns that answer; the caller then asserts the exact answer it
@@ -1059,7 +1177,10 @@ pub fn settle_follower_health<T: std::fmt::Debug>(
 /// metrics listener over the network must probe that replica. One replica: that pod (or an error naming the values seen).
 pub fn coordinator_ip_counting(series: &str, min: f64) -> Result<String> {
     // A series that is absent reads 0.0, so a `min` of 0 or less would match any pod.
-    ensure!(min > 0.0, "coordinator_ip_counting needs min > 0 (an absent series reads 0): {min}");
+    ensure!(
+        min > 0.0,
+        "coordinator_ip_counting needs min > 0 (an absent series reads 0): {min}"
+    );
     // The counter is bumped at turn end, which can be just after the End frame reached the client: wait for it. The pod found may
     // have counted an earlier file's turn too; callers assert `>=` on a cumulative counter, as they did with one replica.
     let seen = std::cell::RefCell::new(Vec::new());
@@ -1092,7 +1213,10 @@ pub fn coordinator_ip_counting(series: &str, min: f64) -> Result<String> {
 /// `(pod, items)` entry per pod, in pod-name order. In active mode every replica lists every coordinator's live turns from rows
 /// (`/admin/turns`, HA R11 P2), so a test can compare the replicas' views one by one. Sessions live in Postgres: one token works on
 /// all of them.
-pub fn admin_list_per_coordinator(token: &str, path: &str) -> Result<Vec<(String, Vec<serde_json::Value>)>> {
+pub fn admin_list_per_coordinator(
+    token: &str,
+    path: &str,
+) -> Result<Vec<(String, Vec<serde_json::Value>)>> {
     let mut lists = Vec::new();
     for (name, _) in coordinator_pods()? {
         let pf = PortForward::start_target(NAMESPACE, &format!("pod/{name}"), 9002)?;
@@ -1341,7 +1465,6 @@ fn run_seed(args: &[String]) -> Result<String> {
     seed_host::run_seed_on_host(args)
 }
 
-
 /// Runs one `seed-e2e-fixture` Pod (named `pod_name`, with `args` as the
 /// `kubeclaw-coordinator` argv) and returns the printed channel credential.
 /// Shared by every `seed_e2e_fixture*` variant.
@@ -1441,7 +1564,11 @@ fn wait_for_terminal_phase(pod_name: &str, timeout: Duration) -> Result<String> 
                 "seed pod {pod_name} did not reach a terminal phase within {}s \
                  (last phase {last_phase:?}; container waiting: {})",
                 timeout.as_secs(),
-                if waiting.is_empty() { "<none>" } else { &waiting }
+                if waiting.is_empty() {
+                    "<none>"
+                } else {
+                    &waiting
+                }
             );
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -1568,7 +1695,12 @@ pub fn seed_e2e_fixture(
     grant_tools: &[&str],
     register_tools: &[(&str, &str, &str)],
 ) -> Result<String> {
-    run_seed(&seed_args(channel_instance_id, principal_username, grant_tools, register_tools))
+    run_seed(&seed_args(
+        channel_instance_id,
+        principal_username,
+        grant_tools,
+        register_tools,
+    ))
 }
 
 /// The canary: the identical fixture shape as `seed_e2e_fixture`, but through the one-shot Pod in the coordinator image, so the
@@ -1579,7 +1711,15 @@ pub fn seed_e2e_fixture_in_pod(
     grant_tools: &[&str],
     register_tools: &[(&str, &str, &str)],
 ) -> Result<String> {
-    run_seed_pod(&format!("seed-{channel_instance_id}"), &seed_args(channel_instance_id, principal_username, grant_tools, register_tools))
+    run_seed_pod(
+        &format!("seed-{channel_instance_id}"),
+        &seed_args(
+            channel_instance_id,
+            principal_username,
+            grant_tools,
+            register_tools,
+        ),
+    )
 }
 
 /// Like `seed_e2e_fixture`, but additionally marks every name in
@@ -1896,16 +2036,18 @@ impl PortForward {
         let local_port = free_port();
         let mut cmd = kubectl_cmd();
         cmd.args([
-                "port-forward",
-                "-n",
-                namespace,
-                target,
-                &format!("{local_port}:{remote_port}"),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            "port-forward",
+            "-n",
+            namespace,
+            target,
+            &format!("{local_port}:{remote_port}"),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
         close_inherited_fds_on_exec(&mut cmd);
-        let child = cmd.spawn().context("failed to spawn kubectl port-forward")?;
+        let child = cmd
+            .spawn()
+            .context("failed to spawn kubectl port-forward")?;
         record_port_forward_pid(child.id());
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -1935,7 +2077,12 @@ pub(crate) fn close_inherited_fds_on_exec(cmd: &mut Command) {
     // (ENOSYS) is ignored: the child then simply inherits the fds, as before.
     unsafe {
         cmd.pre_exec(|| {
-            libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, libc::c_uint::MAX, CLOSE_RANGE_CLOEXEC);
+            libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            );
             Ok(())
         });
     }
@@ -1981,7 +2128,12 @@ pub fn conformance_capability_binary() -> Result<std::path::PathBuf> {
     repo_root.pop(); // e2e/ -> repo root
     let status = Command::new(env!("CARGO"))
         .env("CC", "/usr/bin/x86_64-linux-gnu-gcc-14")
-        .args(["build", "-p", "kubeclaw-conformance-capability", "--manifest-path"])
+        .args([
+            "build",
+            "-p",
+            "kubeclaw-conformance-capability",
+            "--manifest-path",
+        ])
         .arg(repo_root.join("Cargo.toml"))
         .status()
         .context("failed to invoke `cargo build -p kubeclaw-conformance-capability`")?;
@@ -2388,7 +2540,12 @@ pub fn mint_channel_token_via_cli(
     let admin_addr = format!("http://127.0.0.1:{}", coordinator_pf.local_port);
     let admin_binary = admin_cli_binary()?;
 
-    let admin_token = admin_login_waiting_out_throttle(&admin_binary, &admin_addr, admin_username, admin_password)?;
+    let admin_token = admin_login_waiting_out_throttle(
+        &admin_binary,
+        &admin_addr,
+        admin_username,
+        admin_password,
+    )?;
 
     let out_path = std::env::temp_dir().join(format!(
         "kubeclaw-e2e-channel-token-{workload}-{}",
@@ -3063,9 +3220,17 @@ pub fn start_oidc_web_session(
 
 /// What the cluster says about one Deployment: its pod-template marker and its rollout status.
 fn deployment_state(name: &str) -> Result<(Option<String>, RolloutStatus)> {
-    let raw = kubectl(&["-n", NAMESPACE, "get", &format!("deployment/{name}"), "-o", "json"])
-        .with_context(|| format!("reading deployment/{name}"))?;
-    let v: serde_json::Value = serde_json::from_str(&raw).with_context(|| format!("parsing deployment/{name}"))?;
+    let raw = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        &format!("deployment/{name}"),
+        "-o",
+        "json",
+    ])
+    .with_context(|| format!("reading deployment/{name}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).with_context(|| format!("parsing deployment/{name}"))?;
     let n = |p: &serde_json::Value| p.as_i64().unwrap_or(0);
     let marker = v["spec"]["template"]["metadata"]["annotations"][KEYRING_MARKER]
         .as_str()
@@ -3086,20 +3251,34 @@ fn deployment_state(name: &str) -> Result<(Option<String>, RolloutStatus)> {
 fn read_signing_secret() -> Result<Option<(Option<String>, Option<KeyRing>)>> {
     use base64::Engine;
     let out = kubectl_cmd()
-        .args(["-n", NAMESPACE, "get", "secret", "broker-signing-key", "--ignore-not-found", "-o", "json"])
+        .args([
+            "-n",
+            NAMESPACE,
+            "get",
+            "secret",
+            "broker-signing-key",
+            "--ignore-not-found",
+            "-o",
+            "json",
+        ])
         .stdin(Stdio::null())
         .output()
         .context("failed to spawn kubectl get secret")?;
     if !out.status.success() {
-        bail!("kubectl get secret broker-signing-key failed ({})", out.status);
+        bail!(
+            "kubectl get secret broker-signing-key failed ({})",
+            out.status
+        );
     }
     if out.stdout.iter().all(u8::is_ascii_whitespace) {
         return Ok(None);
     }
     // Dropping the parse error's detail on purpose: it could quote Secret bytes.
-    let v: serde_json::Value =
-        serde_json::from_slice(&out.stdout).map_err(|_| anyhow::anyhow!("the Secret JSON did not parse"))?;
-    let marker = v["metadata"]["annotations"][KEYRING_MARKER].as_str().map(str::to_string);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|_| anyhow::anyhow!("the Secret JSON did not parse"))?;
+    let marker = v["metadata"]["annotations"][KEYRING_MARKER]
+        .as_str()
+        .map(str::to_string);
     let ring = v["data"]["keyring.json"]
         .as_str()
         .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
@@ -3109,15 +3288,26 @@ fn read_signing_secret() -> Result<Option<(Option<String>, Option<KeyRing>)>> {
 }
 
 /// On the adopt path: waits (via `wait_for_rollout_stable`) only when `adopt_needs_settle` says old pods linger.
-fn settle_if_pods_linger(name: &str, selector: &str, replicas: i64, rollout_timeout: Duration) -> Result<()> {
+fn settle_if_pods_linger(
+    name: &str,
+    selector: &str,
+    replicas: i64,
+    rollout_timeout: Duration,
+) -> Result<()> {
     let raw = kubectl(&["-n", NAMESPACE, "get", "pods", "-l", selector, "-o", "json"])
         .with_context(|| format!("listing the {name} pods"))?;
-    let v: serde_json::Value = serde_json::from_str(&raw).with_context(|| format!("parsing the {name} pod list"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).with_context(|| format!("parsing the {name} pod list"))?;
     let items = v["items"].as_array().cloned().unwrap_or_default();
-    let terminating = items.iter().filter(|p| !p["metadata"]["deletionTimestamp"].is_null()).count();
+    let terminating = items
+        .iter()
+        .filter(|p| !p["metadata"]["deletionTimestamp"].is_null())
+        .count();
     if adopt_needs_settle(items.len(), terminating, replicas) {
         wait_for_rollout_stable(name, selector, rollout_timeout, Duration::from_secs(60))
-            .with_context(|| format!("the {name} had lingering old pods that never finished terminating"))?;
+            .with_context(|| {
+                format!("the {name} had lingering old pods that never finished terminating")
+            })?;
     }
     Ok(())
 }
@@ -3140,8 +3330,18 @@ pub fn adopt_or_bring_up() -> Result<(KeyRing, KeyringDecision)> {
         match (decision, ring) {
             (KeyringDecision::Adopt, Some(ring)) => {
                 // A complete rollout can still have an old-key pod Terminating (status counts skip it): settle first, only if so.
-                settle_if_pods_linger("broker", "app=broker", b_roll.replicas, Duration::from_secs(120))?;
-                settle_if_pods_linger("coordinator", "app=coordinator", c_roll.replicas, Duration::from_secs(180))?;
+                settle_if_pods_linger(
+                    "broker",
+                    "app=broker",
+                    b_roll.replicas,
+                    Duration::from_secs(120),
+                )?;
+                settle_if_pods_linger(
+                    "coordinator",
+                    "app=coordinator",
+                    c_roll.replicas,
+                    Duration::from_secs(180),
+                )?;
                 relax_tool_image_check_for_local_images()?;
                 Ok((ring, decision))
             }
@@ -3223,7 +3423,10 @@ impl ChannelHttpProcess {
             .context("GET /unsolicited")?;
         let status = resp.status();
         let body = resp.text().context("reading the /unsolicited body")?;
-        ensure!(status.is_success(), "GET /unsolicited returned {status}: {body}");
+        ensure!(
+            status.is_success(),
+            "GET /unsolicited returned {status}: {body}"
+        );
         let v: serde_json::Value = serde_json::from_str(&body)
             .with_context(|| format!("GET /unsolicited body was not JSON: {body}"))?;
         v["ends"]
@@ -3234,7 +3437,13 @@ impl ChannelHttpProcess {
 
     /// POSTs one message and returns the HTTP status with the raw SSE body, never asserting on either
     /// (a refused message, e.g. `conversation_not_owned`, is data to the caller).
-    pub fn say_raw(&self, user: &str, conversation: &str, text: &str, idempotency_key: &str) -> Result<(u16, String)> {
+    pub fn say_raw(
+        &self,
+        user: &str,
+        conversation: &str,
+        text: &str,
+        idempotency_key: &str,
+    ) -> Result<(u16, String)> {
         let resp = self.post(user, conversation, text, idempotency_key)?;
         let status = resp.status().as_u16();
         Ok((status, resp.text().context("reading the SSE body")?))
@@ -3301,7 +3510,14 @@ pub fn turn_control_configured(session: &AdminSession) -> Result<()> {
 /// Fails fast with the instruction when the cluster predates G5c: the coordinator lacks `KUBECLAW_BACKGROUND_JOBS_MAX=4` (the
 /// overlay is applied only at cluster-up), its Role cannot `patch` jobs, or `tool-slow:e2e` was never built.
 pub fn background_jobs_configured(_session: &AdminSession) -> Result<()> {
-    let env = kubectl(&["-n", NAMESPACE, "get", "deployment/coordinator", "-o", "jsonpath={.spec.template.spec.containers[0].env[*].name}"])?;
+    let env = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "deployment/coordinator",
+        "-o",
+        "jsonpath={.spec.template.spec.containers[0].env[*].name}",
+    ])?;
     let max = kubectl(&["-n", NAMESPACE, "get", "deployment/coordinator", "-o", "jsonpath={.spec.template.spec.containers[0].env[?(@.name==\"KUBECLAW_BACKGROUND_JOBS_MAX\")].value}"])?;
     ensure!(
         max.trim() == "4",
@@ -3312,13 +3528,30 @@ pub fn background_jobs_configured(_session: &AdminSession) -> Result<()> {
         "PRECONDITION: the coordinator has no KUBECLAW_BACKGROUND_JOBS_MAX: this cluster predates G5c -- rebuild and re-apply with `cd e2e && ./cluster-up.sh` (`kubectl apply -k e2e/manifests`) (env names seen: {env})"
     );
     // `kubectl auth can-i` exits 1 for "no": an Err here is the same finding.
-    let can = kubectl(&["-n", NAMESPACE, "auth", "can-i", "patch", "jobs.batch", &format!("--as=system:serviceaccount:{NAMESPACE}:coordinator")]).unwrap_or_default();
+    let can = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "auth",
+        "can-i",
+        "patch",
+        "jobs.batch",
+        &format!("--as=system:serviceaccount:{NAMESPACE}:coordinator"),
+    ])
+    .unwrap_or_default();
     ensure!(
         can.trim() == "yes",
         "PRECONDITION: the coordinator ServiceAccount cannot patch jobs (answered {can:?}): re-apply with `cd e2e && ./cluster-up.sh` (`kubectl apply -k e2e/manifests`)"
     );
     let inspect = Command::new("timeout")
-        .args(["60", "minikube", "-p", &kube_context(), "ssh", "--", "docker image inspect tool-slow:e2e --format ok"])
+        .args([
+            "60",
+            "minikube",
+            "-p",
+            &kube_context(),
+            "ssh",
+            "--",
+            "docker image inspect tool-slow:e2e --format ok",
+        ])
         .output()
         .context("running `minikube ssh` to look for tool-slow:e2e")?;
     ensure!(
@@ -3330,7 +3563,9 @@ pub fn background_jobs_configured(_session: &AdminSession) -> Result<()> {
 
 /// The `idTokens: "<n>m|s"` lifetime in a Dex config (e2e/manifests/dex.yaml); `None` when absent or unparsable.
 pub fn parse_dex_lifetime(dex_yaml: &str) -> Option<Duration> {
-    let line = dex_yaml.lines().find(|l| l.trim_start().starts_with("idTokens:"))?;
+    let line = dex_yaml
+        .lines()
+        .find(|l| l.trim_start().starts_with("idTokens:"))?;
     let v = line.split_once(':')?.1.trim().trim_matches('"');
     let (n, unit) = v.split_at(v.len().checked_sub(1)?);
     let n: u64 = n.parse().ok()?;
@@ -3576,34 +3811,65 @@ impl AdminSession {
 
 /// `POST http://127.0.0.1:<broker_local_port>/kubeclaw-gateway/v1/service-token` with `{"token": <sa_token>}` through a
 /// port-forward to the BROKER (workloads reach the gateway only through its passthrough route). Status and parsed body.
-pub fn exchange_via_broker(broker_local_port: u16, sa_token: &str) -> Result<(u16, serde_json::Value)> {
+pub fn exchange_via_broker(
+    broker_local_port: u16,
+    sa_token: &str,
+) -> Result<(u16, serde_json::Value)> {
     let resp = reqwest::blocking::Client::new()
-        .post(format!("http://127.0.0.1:{broker_local_port}/kubeclaw-gateway/v1/service-token"))
+        .post(format!(
+            "http://127.0.0.1:{broker_local_port}/kubeclaw-gateway/v1/service-token"
+        ))
         .json(&serde_json::json!({ "token": sa_token }))
         .timeout(Duration::from_secs(30))
         .send()
         .context("POST /v1/service-token through the broker's kubeclaw-gateway route")?;
     let status = resp.status().as_u16();
     let text = resp.text().context("reading the exchange response body")?;
-    Ok((status, serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)))
+    Ok((
+        status,
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
+    ))
 }
 
 /// Fails fast with the instruction when the cluster predates G6a (the overlay and the images are applied only at
 /// cluster-up): the coordinator's `system:auth-delegator` binding, the `coordinator-egress` capability-namespace peer,
 /// the exchange route on the DEPLOYED coordinator image and the `capability-external:e2e` image.
 pub fn workload_identity_configured() -> Result<()> {
-    let can = kubectl(&["auth", "can-i", "create", "tokenreviews.authentication.k8s.io", &format!("--as=system:serviceaccount:{NAMESPACE}:coordinator")]).unwrap_or_default();
+    let can = kubectl(&[
+        "auth",
+        "can-i",
+        "create",
+        "tokenreviews.authentication.k8s.io",
+        &format!("--as=system:serviceaccount:{NAMESPACE}:coordinator"),
+    ])
+    .unwrap_or_default();
     ensure!(
         can.trim() == "yes",
         "PRECONDITION: the coordinator ServiceAccount cannot create tokenreviews (answered {can:?}): re-apply with `cd e2e && ./cluster-up.sh` (`kubectl apply -k e2e/manifests`)"
     );
-    let egress = kubectl(&["-n", NAMESPACE, "get", "networkpolicy", "coordinator-egress", "-o", "json"])?;
+    let egress = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "networkpolicy",
+        "coordinator-egress",
+        "-o",
+        "json",
+    ])?;
     ensure!(
         egress.contains("kubeclaw.io/capability-namespace"),
         "PRECONDITION: coordinator-egress has no capability-namespace peer: this cluster predates G6a -- `cd e2e && ./cluster-up.sh`"
     );
     let inspect = Command::new("timeout")
-        .args(["60", "minikube", "-p", &kube_context(), "ssh", "--", "docker image inspect capability-external:e2e --format ok"])
+        .args([
+            "60",
+            "minikube",
+            "-p",
+            &kube_context(),
+            "ssh",
+            "--",
+            "docker image inspect capability-external:e2e --format ok",
+        ])
         .output()
         .context("running `minikube ssh` to look for capability-external:e2e")?;
     ensure!(
@@ -3612,10 +3878,13 @@ pub fn workload_identity_configured() -> Result<()> {
     );
     // The deployed coordinator serves the route: GET through the broker is the gateway's 405, a stale image's is a 404.
     let pf = PortForward::start("broker", 8443)?;
-    let status = reqwest::blocking::get(format!("http://127.0.0.1:{}/kubeclaw-gateway/v1/service-token", pf.local_port))
-        .context("GET /v1/service-token through the broker")?
-        .status()
-        .as_u16();
+    let status = reqwest::blocking::get(format!(
+        "http://127.0.0.1:{}/kubeclaw-gateway/v1/service-token",
+        pf.local_port
+    ))
+    .context("GET /v1/service-token through the broker")?
+    .status()
+    .as_u16();
     ensure!(
         status == 405,
         "PRECONDITION: GET /kubeclaw-gateway/v1/service-token answered {status}, want 405: the deployed coordinator image predates G6a -- `cd e2e && ./cluster-up.sh`"
@@ -3676,7 +3945,16 @@ pub fn assert_absent_from_postgres(needle: &str) -> Result<()> {
         !needle.is_empty() && !needle.contains('\''),
         "the needle must be non-empty and free of single quotes"
     );
-    let pod = kubectl(&["get", "pod", "-n", NAMESPACE, "-l", "app=postgres", "-o", "jsonpath={.items[0].metadata.name}"])?;
+    let pod = kubectl(&[
+        "get",
+        "pod",
+        "-n",
+        NAMESPACE,
+        "-l",
+        "app=postgres",
+        "-o",
+        "jsonpath={.items[0].metadata.name}",
+    ])?;
     let pod = pod.trim().to_string();
     ensure!(!pod.is_empty(), "no postgres pod found in {NAMESPACE}");
     let script = format!(
@@ -3691,8 +3969,14 @@ pub fn assert_absent_from_postgres(needle: &str) -> Result<()> {
             .with_context(|| format!("pg_dump probe produced no {name} line: {out:?}"))
     };
     let (size, count) = (field("SIZE=")?, field("COUNT=")?);
-    ensure!(size > 10_000, "the pg_dump is only {size} bytes; the absence check would be vacuous");
-    ensure!(count == 0, "the value occurs {count} time(s) in a pg_dump of the e2e database");
+    ensure!(
+        size > 10_000,
+        "the pg_dump is only {size} bytes; the absence check would be vacuous"
+    );
+    ensure!(
+        count == 0,
+        "the value occurs {count} time(s) in a pg_dump of the e2e database"
+    );
     Ok(())
 }
 
@@ -3700,7 +3984,10 @@ pub fn assert_absent_from_postgres(needle: &str) -> Result<()> {
 pub fn assert_absent_from_logs(needle: &str, deployments: &[&str]) -> Result<()> {
     for d in deployments {
         let logs = deployment_logs(d)?;
-        ensure!(!logs.trim().is_empty(), "deployment/{d} has an empty log; the absence check would be vacuous");
+        ensure!(
+            !logs.trim().is_empty(),
+            "deployment/{d} has an empty log; the absence check would be vacuous"
+        );
         ensure!(!logs.contains(needle), "deployment/{d} logged the value");
     }
     Ok(())
@@ -3747,7 +4034,8 @@ impl SseCollector {
                         }
                         data.push_str(v);
                     } else if line.is_empty() && !data.is_empty() {
-                        let value = serde_json::from_str(&data).unwrap_or(serde_json::Value::String(data.clone()));
+                        let value = serde_json::from_str(&data)
+                            .unwrap_or(serde_json::Value::String(data.clone()));
                         ev.lock().unwrap().push((std::mem::take(&mut name), value));
                         data.clear();
                     }
@@ -3755,7 +4043,11 @@ impl SseCollector {
             }
             cl.store(true, std::sync::atomic::Ordering::SeqCst);
         });
-        SseCollector { events, status, closed }
+        SseCollector {
+            events,
+            status,
+            closed,
+        }
     }
 
     /// Every event read so far, oldest first.
@@ -3773,7 +4065,12 @@ impl SseCollector {
     }
 
     /// Waits for the first event named `name` at index `skip` or later; returns its data and the index after it.
-    pub fn wait_event(&self, name: &str, skip: usize, budget: Duration) -> Result<(serde_json::Value, usize)> {
+    pub fn wait_event(
+        &self,
+        name: &str,
+        skip: usize,
+        budget: Duration,
+    ) -> Result<(serde_json::Value, usize)> {
         wait_until(
             &format!("an SSE event {name:?}"),
             budget,
@@ -3787,7 +4084,14 @@ impl SseCollector {
                     .find(|(_, (n, _))| n == name)
                     .map(|(i, (_, d))| (d, i + 1)))
             },
-            || format!("{:?} (closed: {}, status: {:?})", self.events(), self.is_closed(), self.status()),
+            || {
+                format!(
+                    "{:?} (closed: {}, status: {:?})",
+                    self.events(),
+                    self.is_closed(),
+                    self.status()
+                )
+            },
         )
     }
 }

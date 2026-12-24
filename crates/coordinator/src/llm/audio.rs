@@ -75,6 +75,8 @@ impl AudioClient {
             "coordinator",
             &[CredentialId(entry.to_string())],
             TOKEN_TTL,
+            // unscoped: speech and transcription provider call
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
     }
 

@@ -103,7 +103,14 @@ fn authorize(
     })?;
     let minted = hop
         .keyring
-        .mint("coordinator", "coordinator", &[CredentialId(entry.clone())], ttl)
+        .mint(
+            "coordinator",
+            "coordinator",
+            &[CredentialId(entry.clone())],
+            ttl,
+            // unscoped: capability behind the broker (the operator's destination, not a task target)
+            &kubeclaw_broker::ScopeClaim::Unscoped,
+        )
         .map_err(|e| {
             CapabilityError::err(
                 ErrorClass::Unclassified,

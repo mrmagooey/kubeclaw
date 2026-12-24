@@ -335,6 +335,7 @@ fn turn_claims(sub: Uuid, via: &str, turn: &str, channel: &str) -> DelegationCla
         depth: 1,
         epoch: None,
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     }
 }
 fn service_claims(sub: Uuid, via: &str, epoch: i32) -> DelegationClaims {
@@ -350,6 +351,7 @@ fn service_claims(sub: Uuid, via: &str, epoch: i32) -> DelegationClaims {
         depth: 1,
         epoch: Some(epoch),
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     }
 }
 fn mint(ring: &KeyRing, c: &DelegationClaims) -> String {
@@ -3791,7 +3793,7 @@ fn foreign_tokens(ring: &KeyRing) -> Vec<(&'static str, String)> {
     vec![
         (
             "broker",
-            ring.mint("capability:summarise", "p", &[], ttl).unwrap(),
+            ring.mint("capability:summarise", "p", &[], ttl, &kubeclaw_broker::ScopeClaim::Unscoped).unwrap(),
         ),
         (
             "identity",
@@ -6453,6 +6455,7 @@ fn task_claims(sub: Uuid, via: &str, task_id: &str, channel: &str) -> Delegation
         depth: 1,
         epoch: Some(0),
         task_id: Some(task_id.into()),
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     }
 }
 

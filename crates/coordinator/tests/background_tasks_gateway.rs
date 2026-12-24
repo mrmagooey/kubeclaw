@@ -87,6 +87,7 @@ fn svc_claims(svc: Uuid, capability: &str, epoch: i32) -> DelegationClaims {
         depth: 1,
         epoch: Some(epoch),
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     }
 }
 
@@ -430,6 +431,7 @@ async fn pre_lookup_refusals_never_write_into_a_task_trail_chosen_by_the_caller(
                 depth: 1,
                 epoch: None,
                 task_id: None,
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             },
             Duration::from_secs(60),
         )
@@ -537,6 +539,7 @@ async fn only_the_capabilitys_own_live_service_token_may_call_the_task_routes() 
                 depth: 1,
                 epoch: None,
                 task_id: None,
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             },
             Duration::from_secs(60),
         )
@@ -556,6 +559,7 @@ async fn only_the_capabilitys_own_live_service_token_may_call_the_task_routes() 
                 depth: 1,
                 epoch: Some(0),
                 task_id: Some(id.0.to_string()),
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             },
             Duration::from_secs(60),
         )
@@ -845,6 +849,7 @@ async fn a_wrong_kind_or_via_token_takes_no_completion_permit_and_forces_no_body
                 depth: 1,
                 epoch: None,
                 task_id: None,
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             },
             Duration::from_secs(60),
         )
@@ -1357,6 +1362,7 @@ async fn progress_with_a_turn_token_is_wrong_kind_without_uses_tasks_is_not_decl
                 depth: 1,
                 epoch: None,
                 task_id: None,
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             },
             Duration::from_secs(60),
         )
@@ -1674,6 +1680,7 @@ fn task_token(gw: &Gw, id: TaskId, epoch: i32) -> String {
                 depth: 1,
                 epoch: Some(epoch),
                 task_id: Some(id.0.to_string()),
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             },
             Duration::from_secs(300),
         )

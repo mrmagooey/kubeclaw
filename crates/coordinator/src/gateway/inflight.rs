@@ -211,6 +211,7 @@ mod tests {
             depth: 1,
             epoch: Some(0),
             task_id: task.map(str::to_string),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 

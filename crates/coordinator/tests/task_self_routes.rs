@@ -124,6 +124,7 @@ fn claims(gw: &Gw, tool: &str, id: TaskId) -> DelegationClaims {
         depth: 1,
         epoch: Some(0),
         task_id: Some(id.0.to_string()),
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     }
 }
 

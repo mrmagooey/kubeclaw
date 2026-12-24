@@ -1409,6 +1409,7 @@ pub fn task_token(
             depth: 1,
             epoch: Some(epoch),
             task_id: Some(parent.id.0.to_string()),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         },
         std::time::Duration::from_secs(120),
     )

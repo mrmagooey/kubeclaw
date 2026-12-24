@@ -65,6 +65,7 @@ mod tests {
             arguments: serde_json::json!({}),
             turn_id: "turn".into(),
             workspace: "/w".into(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         };
         let principal = PrincipalId(uuid::Uuid::new_v4());
         let r = DisabledJobRunner

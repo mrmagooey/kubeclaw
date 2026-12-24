@@ -97,6 +97,7 @@ impl K8sJobRunner {
                 &token_pri(&req.principal, &req.services),
                 &req.services.descriptors,
                 background_token_ttl(req.deadline_seconds),
+                &inv.scope,
             ) {
                 Ok(t) => Some(t),
                 Err(e) => return fail(e),
@@ -286,6 +287,7 @@ pub(super) mod background_tests {
             arguments: json!({}),
             turn_id: "turn-1".into(),
             workspace: "/workspace/turn-1".into(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -1634,7 +1636,7 @@ pub(super) mod background_tests {
                 "deadline {deadline}"
             );
             // `KeyRing::mint` applies no lower clamp: a 7-day + 60 s token mints and verifies as minted.
-            let tok = ring.mint(TASK, "user", &[], ttl).unwrap();
+            let tok = ring.mint(TASK, "user", &[], ttl, &kubeclaw_broker::ScopeClaim::Unscoped).unwrap();
             let remaining = ring.verify(&tok).expect("a multi-hour token verifies").exp
                 - chrono::Utc::now().timestamp();
             assert!(
