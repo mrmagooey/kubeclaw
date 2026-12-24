@@ -2737,6 +2737,50 @@ fn capability_call_timeout(deps: &TurnDeps, capability: &kubeclaw_store::capabil
     (effective, effective > default)
 }
 
+/// Spec §4.6: the delegation of a registry tool with a non-empty `uses` (its TTL covers the Job's full lifetime, `timeout_seconds`
+/// plus the slack). A mint failure is this call's model-visible refusal, with a fixed message. No keyring: a tool simply gets none.
+fn registry_delegation(deps: &TurnDeps, ctx: &TurnContext, manifest: &crate::jobs::ToolManifestRow) -> Result<Option<String>, DispatchResult> {
+    let Some(keyring) = deps.keyring.as_ref() else { return Ok(None) };
+    delegation::turn_delegation(
+        keyring,
+        ctx, deps.live_turns.epoch_or_zero(&ctx.turn_id.0),
+        format!("tool:{}", manifest.name),
+        &manifest.uses, None,
+        std::time::Duration::from_secs(manifest.timeout_seconds as u64)
+            + crate::jobs::k8s::TIMEOUT_SLACK,
+    )
+    .map_err(|e| {
+        tracing::error!(error = ?e, tool = %manifest.name, "minting tool delegation token failed");
+        DispatchResult::failed(
+            failure::FailureCode::InternalError,
+            error_result(&format!("tool {} could not be run: delegation unavailable for this turn", manifest.name)),
+        )
+    })
+}
+
+/// The in-line form of a registry tool called in a BACKGROUND run (`bounds.background_task`): a tool that declares `background` and no
+/// `background.reporting` runs as an ordinary foreground Job, so the returned clone has no `background_deadline_seconds` and its
+/// `timeout_seconds` is the in-line timeout (the deadline under the operator maximum, cut to the run time left). `Ok(None)` for every
+/// other call. `Err` is the refusal, decided before any Job, lease or task exists: a tool that mounts volumes (V4: the admin route refuses
+/// the pair, a hand-edited row fails closed), or fewer than 10 s of run time left.
+fn inline_registry_row(config: &crate::config::BackgroundConfig, manifest: &crate::jobs::ToolManifestRow, bounds: CallBounds) -> Result<Option<crate::jobs::ToolManifestRow>, DispatchResult> {
+    let Some(deadline) = manifest.background_deadline_seconds else { return Ok(None) };
+    if bounds.background_task.is_none() || manifest.background_reporting {
+        return Ok(None);
+    }
+    if !manifest.volumes.is_empty() {
+        return Err(DispatchResult::failed(failure::FailureCode::ToolUnavailable, error_result(crate::task::background_text::TOOL_COULD_NOT_BE_RUN)));
+    }
+    let effective = std::time::Duration::from_secs(config.effective_deadline(u32::try_from(deadline).unwrap_or(0)));
+    let left = bounds.call_deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
+    let seconds = agent::inline_timeout(effective, left)
+        .map_err(|_| DispatchResult::failed(failure::FailureCode::ToolUnavailable, error_result(agent::INLINE_REFUSAL)))?;
+    let mut row = manifest.clone();
+    row.timeout_seconds = i32::try_from(seconds).unwrap_or(i32::MAX);
+    row.background_deadline_seconds = None;
+    Ok(Some(row))
+}
+
 /// The failure code and model-visible text of a failed capability `tools/call` (the code only, never the transport detail, which may
 /// name the endpoint; the one exception is the capability's own JSON-RPC `error.message`, text it authored for the model). A call that
 /// hit its timeout is counted and gets `timeout_failure_text`.
@@ -2776,6 +2820,13 @@ async fn dispatch_external_tool_call(
         ToolSource::Agent { .. } => anyhow::bail!("dispatch_external_tool_call was handed the agent tool {name}"),
         ToolSource::Sandbox(snapshot) => dispatch_sandbox(deps, ctx, snapshot, arguments, sandbox_pre, tool_use_id).await,
         ToolSource::Registry(manifest) => {
+            // A background run runs a tool that declares `background` in-line: the foreground path below, with a clone whose timeout is
+            // the in-line one (docs/specs/2026-12-24-v2-long-running-tools.md LT21, LT22). Every refusal comes before any Job or lease.
+            let inline_row = match inline_registry_row(&deps.background.config, manifest, bounds) {
+                Ok(row) => row,
+                Err(refused) => return Ok(refused),
+            };
+            let manifest = inline_row.as_ref().unwrap_or(manifest);
             // D0 (spec §5): refuse BEFORE any Job is created. Every declared
             // credential is checked (so every decision is audited); any deny
             // fails only this tool call with an isError naming the ids.
@@ -2873,26 +2924,9 @@ async fn dispatch_external_tool_call(
             // Spec §4.6: a tool with a non-empty `uses` gets a delegation
             // (TTL covers the Job's full lifetime). A mint failure fails only
             // this call, model-visibly, with a fixed message.
-            let delegation = match deps.keyring.as_ref() {
-                Some(keyring) => match delegation::turn_delegation(
-                    keyring,
-                    ctx, deps.live_turns.epoch_or_zero(&ctx.turn_id.0),
-                    format!("tool:{}", manifest.name),
-                    &manifest.uses, None,
-                    std::time::Duration::from_secs(manifest.timeout_seconds as u64)
-                        + crate::jobs::k8s::TIMEOUT_SLACK,
-                ) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        tracing::error!(error = ?e, tool = name, "minting tool delegation token failed");
-                        return Ok(DispatchResult::failed(
-                            failure::FailureCode::InternalError,
-                            error_result(&format!("tool {name} could not be run: delegation unavailable for this turn")),
-                        ));
-                    }
-                },
-                // No keyring: this coordinator cannot sign one, so a tool simply gets none.
-                None => None,
+            let delegation = match registry_delegation(deps, ctx, manifest) {
+                Ok(d) => d,
+                Err(refused) => return Ok(refused),
             };
             // Spec §3.5: a tool that declares `identity_claims` gets an identity file.
             // A mint failure (over budget, disabled principal, lookup failure) fails
@@ -7784,6 +7818,49 @@ mod ending_outcome_tests {
 
 #[cfg(test)]
 mod tests {
+    fn bg_row(volumes: bool, reporting: bool) -> crate::jobs::ToolManifestRow {
+        serde_json::from_value(serde_json::json!({
+            "name": "t", "image": format!("registry.example/t@sha256:{}", "0".repeat(64)), "description": "d",
+            "args_json_schema": {}, "credentials": [], "resources": {}, "timeout_seconds": 30, "needs_workspace": false,
+            "background_deadline_seconds": 100, "background_reporting": reporting,
+            "volumes": if volumes { serde_json::json!([{"class": "c", "path": "/data"}]) } else { serde_json::json!([]) },
+        }))
+        .unwrap()
+    }
+
+    fn bounds(background: bool, left_secs: Option<u64>) -> super::CallBounds {
+        super::CallBounds {
+            call_deadline: left_secs.map(|s| tokio::time::Instant::now() + std::time::Duration::from_secs(s)),
+            background_task: background.then(uuid::Uuid::new_v4),
+        }
+    }
+
+    fn text(r: &super::DispatchResult) -> String {
+        r.result["content"][0]["text"].as_str().unwrap_or_default().to_string()
+    }
+
+    #[tokio::test]
+    async fn inline_registry_row_is_decided_before_any_job() {
+        use super::inline_registry_row;
+        let config = crate::config::BackgroundConfig::default();
+        // A qualifying tool in a background run: a clone that is no background tool and carries the in-line timeout.
+        let row = inline_registry_row(&config, &bg_row(false, false), bounds(true, Some(3000))).ok().flatten().expect("in-line");
+        assert_eq!((row.timeout_seconds, row.background_deadline_seconds), (100, None));
+        let cut = inline_registry_row(&config, &bg_row(false, false), bounds(true, Some(40))).ok().flatten().expect("in-line");
+        assert!((39..=40).contains(&cut.timeout_seconds), "{}", cut.timeout_seconds);
+        // Twins: a foreground run or turn (no background task), a reporting tool and a plain tool keep their path.
+        assert!(inline_registry_row(&config, &bg_row(false, false), bounds(false, Some(3000))).ok().unwrap().is_none());
+        assert!(inline_registry_row(&config, &bg_row(false, true), bounds(true, Some(3000))).ok().unwrap().is_none());
+        let mut plain = bg_row(false, false);
+        plain.background_deadline_seconds = None;
+        assert!(inline_registry_row(&config, &plain, bounds(true, Some(3000))).ok().unwrap().is_none());
+        // Refusals: a tool that mounts volumes stays refused; under 10 s left is the fixed text.
+        let Err(r) = inline_registry_row(&config, &bg_row(true, false), bounds(true, Some(3000))) else { panic!("refused") };
+        assert_eq!((r.failure, text(&r)), (Some(super::failure::FailureCode::ToolUnavailable), "the tool could not be run".to_string()));
+        let Err(r) = inline_registry_row(&config, &bg_row(false, false), bounds(true, Some(9))) else { panic!("refused") };
+        assert_eq!((r.failure, text(&r)), (Some(super::failure::FailureCode::ToolUnavailable), super::agent::INLINE_REFUSAL.to_string()));
+    }
+
     #[test]
     fn timeout_failure_text_default_is_unchanged_and_extended_names_the_seconds() {
         use super::timeout_failure_text;

@@ -184,6 +184,21 @@ impl Drop for InFlightMounts<'_> {
     }
 }
 
+/// Records a `run` future that was dropped before it answered: the real runner deletes the Job when its future is dropped.
+struct DropRecord<'a> {
+    dropped: &'a Mutex<Vec<String>>,
+    tool: &'a str,
+    answered: bool,
+}
+
+impl Drop for DropRecord<'_> {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.dropped.lock().unwrap().push(self.tool.to_string());
+        }
+    }
+}
+
 /// A valid executor result line: the argv of the v1 spec echoed as text, exit 0 (the shape `crates/exec` prints).
 pub fn echo_exec_result(spec: &[u8]) -> Vec<u8> {
     let argv = serde_json::from_slice::<serde_json::Value>(spec)
@@ -251,6 +266,10 @@ pub struct FakeJobRunner {
     /// (tool name, the Job id the call carried, whether its `egress_workload` row existed when `run` was entered). The second is checked only
     /// when `probe_egress_workloads` gave this fake a pool.
     job_ids: Mutex<Vec<RecordedJobId>>,
+    /// (tool name, `timeout_seconds` of the manifest row the call ran with) of every `run`.
+    timeouts: Mutex<Vec<(String, i32)>>,
+    /// The tool name of every `run` future dropped before it answered (a cancelled call: the real runner deletes the Job then).
+    dropped: Mutex<Vec<String>>,
     workload_probe: Mutex<Option<sqlx::PgPool>>,
 }
 
@@ -268,6 +287,14 @@ impl FakeJobRunner {
     /// (job id, whether its egress workload row existed at dispatch; `None` unless probing) of every call to `tool_name`, in call order.
     pub fn job_ids_for(&self, tool_name: &str) -> Vec<(Option<uuid::Uuid>, Option<bool>)> {
         self.job_ids.lock().unwrap().iter().filter(|(n, ..)| n == tool_name).map(|(_, j, r)| (*j, *r)).collect()
+    }
+    /// The `timeout_seconds` of the manifest row of every call to `tool_name`, in call order (the Job's deadline derives from it).
+    pub fn timeouts_for(&self, tool_name: &str) -> Vec<i32> {
+        self.timeouts.lock().unwrap().iter().filter(|(n, _)| n == tool_name).map(|(_, t)| *t).collect()
+    }
+    /// How many calls to `tool_name` were dropped before they answered (a cancelled call).
+    pub fn dropped_for(&self, tool_name: &str) -> usize {
+        self.dropped.lock().unwrap().iter().filter(|n| *n == tool_name).count()
     }
     /// Installs (or removes) the `sandbox_network_ready` hook; the call counter restarts at zero.
     pub fn set_sandbox_ready_hook(&self, hook: Option<ReadyHook>) {
@@ -446,6 +473,8 @@ impl FakeJobRunner {
             ready_hook: Mutex::new(None),
             ready_calls: std::sync::atomic::AtomicUsize::new(0),
             job_ids: Mutex::new(Vec::new()),
+            timeouts: Mutex::new(Vec::new()),
+            dropped: Mutex::new(Vec::new()),
             workload_probe: Mutex::new(None),
         }
     }
@@ -944,6 +973,8 @@ impl JobRunner for FakeJobRunner {
             _ => None,
         };
         self.job_ids.lock().unwrap().push((tool.name.clone(), inv.job_id, registered));
+        self.timeouts.lock().unwrap().push((tool.name.clone(), tool.timeout_seconds));
+        let mut answered = DropRecord { dropped: &self.dropped, tool: &tool.name, answered: false };
         let document = match (&tool.exec, &inv.exec_spec) {
             (Some(_), Some(spec)) => spec.clone(),
             (Some(_), None) => anyhow::bail!("a command-template tool was dispatched without its executor spec"),
@@ -1009,6 +1040,7 @@ impl JobRunner for FakeJobRunner {
         for entry in in_flight {
             entry.finish();
         }
+        answered.answered = true;
         answer
     }
 

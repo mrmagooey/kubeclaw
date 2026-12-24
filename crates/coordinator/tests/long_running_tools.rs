@@ -1072,16 +1072,62 @@ mod progress {
         );
     }
 
+    /// A capability-started run without `approvals: true` (so it can park nothing): the progress note is written AND a registry
+    /// background tool runs in-line, in the same run.
     #[tokio::test]
-    async fn background_run_without_approvals_still_records_progress() {
+    async fn background_run_without_approvals_still_records_progress_and_runs_inline_tools() {
         let _s = SERIAL.lock().await;
-        let s = scan_run(vec![note("only", 1.0), Ev::Answer], Duration::from_secs(5)).await;
-        let approvals = cbr_world::count(&s.w.pool, "SELECT count(*) FROM approval_request").await;
+        let endpoint = stub(vec![note("only", 1.0), Ev::Answer]).await;
+        let cell = Arc::new(tokio::sync::OnceCell::new());
+        let client = Arc::new(
+            HttpMcpClient::new(Duration::from_secs(5))
+                .with_progress_sink(Arc::new(Deferred(cell.clone()))),
+        );
+        let w = cbr_world::world_opts(Opts {
+            events: vec![
+                common::tool_call("c1", "echo__scan", json!({})),
+                common::tool_call("c2", "plain", json!({})),
+                cbr_world::reply("REPORT"),
+            ],
+            limits: Some(AgentRunLimits::default()),
+            client: Some(client),
+            ..Opts::default()
+        })
+        .await;
+        let _ = cell.set(w.pool.clone());
+        sqlx::query("UPDATE capability_manifest SET endpoint = $1 WHERE name = 'echo'")
+            .bind(&endpoint)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE tool_manifest SET background_deadline_seconds = 900 WHERE name = 'plain'",
+        )
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        let mut request = cbr_world::request(&w, "go");
+        request.deadline_seconds = Some(1800);
+        assert!(!request.approvals, "a capability start without approvals");
+        let run = cbr_world::started(cbr_world::start(&w, request).await)
+            .run
+            .row
+            .id;
+        cbr_world::run_pending(&w).await;
+        let approvals = cbr_world::count(&w.pool, "SELECT count(*) FROM approval_request").await;
         assert_eq!(approvals, 0, "no approval was involved");
         assert_eq!(
-            stored_note(&s.w, s.run).await.as_deref(),
-            Some("scan: only")
+            stored_note(&w, run).await.as_deref(),
+            Some("scan: only"),
+            "the progress half"
         );
+        assert_eq!(
+            w.jobs.timeouts_for("plain"),
+            [900],
+            "the in-line half: the Job ran"
+        );
+        let last = w.llm.requests().last().cloned().unwrap();
+        assert_eq!(common::result_text(&last, "c2"), "ok");
     }
 
     #[tokio::test]
@@ -1394,6 +1440,401 @@ mod progress {
         assert_eq!(
             sink.record(Uuid::new_v4(), "scan: 1").await,
             ProgressWrite::NotRunning
+        );
+    }
+}
+
+/// A background registry tool runs in-line in a background run, through the fake runner, which records the timeout of each call and
+/// whether its future was dropped (the real runner deletes the Job then).
+mod inline {
+    use super::common::cbr_world::{self, Opts};
+    use super::common::{self, grant_both, insert_background_tool, insert_tool};
+    use kubeclaw_coordinator::capability::health::CapabilityHealth;
+    use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
+    use kubeclaw_coordinator::turn::agent::{effective_tools, tool_call_profile, EffectiveRules};
+    use kubeclaw_coordinator::turn::control::AgentRunLimits;
+    use kubeclaw_coordinator::turn::run_turn;
+    use kubeclaw_coordinator::turn::tools::visible_tool_list;
+    use serde_json::json;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    const SUFFIX: &str =
+        " (runs in the background: returns a task id now; the result arrives later as a follow-up)";
+    const REFUSAL: &str = "This tool needs more run time than is left; it was not started.";
+
+    fn answer(text: &str) -> JobResult {
+        JobResult::Ok(json!({"content": [{"type": "text", "text": text}], "isError": false}))
+    }
+
+    fn jobs(extra: &[(&str, JobResult)]) -> Arc<FakeJobRunner> {
+        let mut canned = HashMap::from([("plain".to_string(), answer("ok"))]);
+        for (n, r) in extra {
+            canned.insert((*n).to_string(), r.clone());
+        }
+        Arc::new(FakeJobRunner::new(canned))
+    }
+
+    async fn bg_world(
+        events: Vec<Vec<kubeclaw_coordinator::llm::StreamEvent>>,
+        jobs: Arc<FakeJobRunner>,
+        poll: Option<Duration>,
+    ) -> cbr_world::W {
+        let w = cbr_world::world_opts(Opts {
+            events,
+            limits: Some(AgentRunLimits::default()),
+            jobs: Some(jobs),
+            poll,
+            ..Opts::default()
+        })
+        .await;
+        sqlx::query(
+            "UPDATE tool_manifest SET background_deadline_seconds = 900 WHERE name = 'plain'",
+        )
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        w
+    }
+
+    /// Starts a background run (`approvals` false) with `deadline` seconds and returns its id.
+    async fn start(w: &cbr_world::W, deadline: u64) -> Uuid {
+        let mut request = cbr_world::request(w, "go");
+        request.deadline_seconds = Some(deadline);
+        cbr_world::started(cbr_world::start(w, request).await)
+            .run
+            .row
+            .id
+    }
+
+    fn result(w: &cbr_world::W, id: &str) -> String {
+        common::result_text(w.llm.requests().last().unwrap(), id)
+    }
+
+    fn offered(w: &cbr_world::W) -> Vec<(String, String)> {
+        w.llm.requests()[0]
+            .tools
+            .iter()
+            .map(|t| (t.name.clone(), t.description.clone()))
+            .collect()
+    }
+
+    async fn task_rows(w: &cbr_world::W) -> i64 {
+        cbr_world::count(&w.pool, "SELECT count(*) FROM task").await
+    }
+
+    #[tokio::test]
+    async fn background_tool_runs_in_line_in_a_background_run() {
+        let w = bg_world(
+            vec![
+                common::tool_call("c1", "plain", json!({})),
+                cbr_world::reply("REPORT"),
+            ],
+            jobs(&[]),
+            None,
+        )
+        .await;
+        let run = start(&w, 1800).await;
+        let tasks = task_rows(&w).await;
+        cbr_world::run_pending(&w).await;
+        assert_eq!(result(&w, "c1"), "ok", "the run received the tool result");
+        assert_eq!(
+            w.jobs.timeouts_for("plain"),
+            [900],
+            "the Job ran with the manifest deadline, not the 30 s of the row"
+        );
+        assert!(
+            w.jobs.started().is_empty(),
+            "task::background::start was not called"
+        );
+        assert_eq!(task_rows(&w).await, tasks, "no task row was created");
+        let status: String = sqlx::query_scalar("SELECT status FROM task WHERE id = $1")
+            .bind(run)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "completed");
+        let plain = offered(&w)
+            .into_iter()
+            .find(|(n, _)| n == "plain")
+            .expect("the tool is offered to the run");
+        assert!(
+            !plain.1.contains("runs in the background") && !plain.1.ends_with(SUFFIX),
+            "{}",
+            plain.1
+        );
+    }
+
+    #[tokio::test]
+    async fn inline_tool_is_bounded_by_the_run_time_left() {
+        let w = bg_world(
+            vec![
+                common::tool_call("c1", "plain", json!({})),
+                cbr_world::reply("REPORT"),
+            ],
+            jobs(&[]),
+            None,
+        )
+        .await;
+        sqlx::query(
+            "UPDATE tool_manifest SET background_deadline_seconds = 3600 WHERE name = 'plain'",
+        )
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        start(&w, 60).await;
+        cbr_world::run_pending(&w).await;
+        let t = w.jobs.timeouts_for("plain");
+        assert_eq!(t.len(), 1);
+        assert!((50..=60).contains(&t[0]), "cut to the run time left: {t:?}");
+    }
+
+    #[tokio::test]
+    async fn reporting_background_tool_stays_excluded() {
+        let w = bg_world(
+            vec![
+                common::tool_call("c1", "plain", json!({})),
+                cbr_world::reply("REPORT"),
+            ],
+            jobs(&[]),
+            None,
+        )
+        .await;
+        sqlx::query("UPDATE tool_manifest SET background_reporting = true WHERE name = 'plain'")
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        start(&w, 1800).await;
+        cbr_world::run_pending(&w).await;
+        assert!(
+            offered(&w).iter().all(|(n, _)| n != "plain"),
+            "a reporting tool is not offered"
+        );
+        assert!(w.jobs.timeouts_for("plain").is_empty(), "no Job ran");
+        assert!(w.jobs.started().is_empty(), "no background Job started");
+    }
+
+    #[tokio::test]
+    async fn foreground_run_never_gets_a_background_tool() {
+        let w = bg_world(
+            vec![
+                common::tool_call(
+                    "p1",
+                    "kubeclaw/run_agent",
+                    json!({"profile": "general", "task": "scan"}),
+                ),
+                cbr_world::reply("REPORT"),
+                common::done(),
+            ],
+            jobs(&[]),
+            None,
+        )
+        .await;
+        for r in ["tool:kubeclaw/run_agent", "agent:general"] {
+            grant_both(&w.pool, &w.alice, "chan-1", r).await;
+        }
+        let llm = w.llm.clone();
+        let ctx = common::turn_ctx(&w.pool, w.alice, "chan-1", "thread-9").await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(20),
+            run_turn(&w.deps, ctx, Some("go".into()), Vec::new()),
+        )
+        .await
+        .expect("the turn ends");
+        let requests = llm.requests();
+        // The turn's own request offers the tool; the foreground run's request (the second) does not.
+        assert!(
+            requests[0].tools.iter().any(|t| t.name == "plain"),
+            "the turn is offered it as a background tool"
+        );
+        let child = requests
+            .iter()
+            .find(|r| r.tools.iter().all(|t| t.name != "kubeclaw/run_agent"))
+            .expect("the run's request");
+        assert!(
+            child.tools.iter().all(|t| t.name != "plain"),
+            "a foreground run is never offered a background tool"
+        );
+        assert!(w.jobs.timeouts_for("plain").is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_tool_call_never_gets_a_background_tool() {
+        let w = bg_world(vec![], jobs(&[]), None).await;
+        let ctx = common::turn_ctx(&w.pool, w.alice, "chan-1", "thread-9").await;
+        let listed = visible_tool_list(
+            &w.pool,
+            w.deps.policy.as_ref(),
+            &ctx,
+            &w.deps.builtins,
+            w.deps.capabilities.as_ref(),
+            w.deps.keyring.as_ref(),
+            Duration::from_secs(60),
+            &CapabilityHealth::disabled(),
+        )
+        .await
+        .expect("visible tools");
+        assert!(
+            listed.iter().any(|t| t.name == "plain"),
+            "the caller can see the tool"
+        );
+        let profile = tool_call_profile("plain");
+        for approvals in [false, true] {
+            let rules = EffectiveRules {
+                approval_reachable: approvals,
+                ..EffectiveRules::default()
+            };
+            assert!(
+                effective_tools(&listed, w.jobs.as_ref(), &profile, rules).is_empty(),
+                "a direct call is not offered it (approvals {approvals})"
+            );
+        }
+        let rules = EffectiveRules {
+            inline_background: true,
+            ..EffectiveRules::default()
+        };
+        assert_eq!(
+            effective_tools(&listed, w.jobs.as_ref(), &profile, rules),
+            ["plain"],
+            "twin: only the in-line flag brings it back"
+        );
+    }
+
+    #[tokio::test]
+    async fn inline_tool_with_little_run_time_is_refused_fixed_text() {
+        let w = bg_world(
+            vec![
+                common::tool_call("c1", "plain", json!({})),
+                cbr_world::reply("REPORT"),
+            ],
+            jobs(&[]),
+            None,
+        )
+        .await;
+        let run = start(&w, 1800).await;
+        // Only the run's own time bounds the call: 5 s are left when it begins.
+        sqlx::query("UPDATE task SET deadline_at = now() + interval '5 seconds' WHERE id = $1")
+            .bind(run)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        cbr_world::run_pending(&w).await;
+        assert_eq!(result(&w, "c1"), REFUSAL);
+        assert!(
+            w.jobs.timeouts_for("plain").is_empty(),
+            "the runner saw no Job"
+        );
+        assert!(w.jobs.started().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_restarted_run_keeps_only_the_names_stored_at_admission() {
+        let w = bg_world(
+            vec![
+                common::tool_call("c1", "late", json!({})),
+                cbr_world::reply("REPORT"),
+            ],
+            jobs(&[("late", answer("late-ok"))]),
+            None,
+        )
+        .await;
+        start(&w, 1800).await;
+        // Registered and granted after admission: the run's stored names do not list it.
+        insert_background_tool(&w.pool, "late", 600, json!([])).await;
+        grant_both(&w.pool, &w.alice, "chan-1", "tool:late").await;
+        cbr_world::run_pending(&w).await;
+        let names: Vec<String> = offered(&w).into_iter().map(|(n, _)| n).collect();
+        assert!(
+            names.contains(&"plain".to_string()) && !names.contains(&"late".to_string()),
+            "{names:?}"
+        );
+        assert!(w.jobs.timeouts_for("late").is_empty());
+    }
+
+    #[tokio::test]
+    async fn inline_tool_output_is_redacted_and_capped_like_a_foreground_tool() {
+        // The in-line call goes through the same runner and result handling as a foreground one: the same canned output, a
+        // timeout and an exit failure give the model the same text from the background tool (in-line) and from a plain tool.
+        for canned in [
+            JobResult::Ok(json!({"value": 1})),
+            JobResult::Timeout,
+            JobResult::Error {
+                exit_code: 3,
+                stderr_tail: "boom".into(),
+            },
+        ] {
+            let w = bg_world(
+                vec![
+                    common::tool_call("c1", "plain", json!({})),
+                    common::tool_call("c2", "twin", json!({})),
+                    cbr_world::reply("REPORT"),
+                ],
+                jobs(&[("plain", canned.clone()), ("twin", canned)]),
+                None,
+            )
+            .await;
+            insert_tool(&w.pool, "twin").await;
+            grant_both(&w.pool, &w.alice, "chan-1", "tool:twin").await;
+            start(&w, 1800).await;
+            cbr_world::run_pending(&w).await;
+            let reqs = w.llm.requests();
+            let inline = common::result_text(&reqs[1], "c1");
+            let foreground = common::result_text(&reqs[2], "c2");
+            assert_eq!(inline, foreground);
+            assert!(!inline.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn run_cancelled_mid_job_deletes_the_job() {
+        let held = Arc::new(
+            FakeJobRunner::new(HashMap::from([("plain".to_string(), answer("ok"))]))
+                .with_hold("plain", Duration::from_secs(120)),
+        );
+        let w = bg_world(
+            vec![
+                common::tool_call("c1", "plain", json!({})),
+                cbr_world::reply("REPORT"),
+            ],
+            held,
+            Some(Duration::from_millis(100)),
+        )
+        .await;
+        let run = start(&w, 1800).await;
+        let deps = w.deps.clone();
+        let pass = tokio::spawn(async move { kubeclaw_coordinator::task::agent_pass(&deps).await });
+        let started = std::time::Instant::now();
+        while w.jobs.timeouts_for("plain").is_empty() {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "the Job never started"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(w.jobs.dropped_for("plain"), 0, "still in flight");
+        kubeclaw_store::task::cancel_task_system(
+            &w.pool,
+            kubeclaw_store::task::TaskId(run),
+            "test",
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), pass)
+            .await
+            .expect("the run ends")
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            w.deps.background.wait_agents_idle(),
+        )
+        .await
+        .expect("idle");
+        assert_eq!(
+            w.jobs.dropped_for("plain"),
+            1,
+            "the call's future was dropped, which deletes the Job"
         );
     }
 }

@@ -36,6 +36,22 @@ pub fn set_summary_timeout_for_test(timeout: Option<std::time::Duration>) {
     SUMMARY_TIMEOUT_MILLIS.store(millis, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The tools as the model lists them. A background run waits for a background registry tool in-line, so its listing does not say the
+/// tool "runs in the background" (`inline`).
+fn run_tool_defs(visible: &[VisibleTool], inject_rationale: bool, inline: bool) -> Vec<ToolDef> {
+    visible
+        .iter()
+        .map(|t| {
+            let injected = if inject_rationale { rationale::inject(&t.input_schema) } else { None };
+            let description = match &t.source {
+                ToolSource::Registry(m) if inline && m.background_deadline_seconds.is_some() => super::inline_description(&t.description).to_string(),
+                _ => t.description.clone(),
+            };
+            ToolDef { name: t.name.clone(), description, input_schema: injected.unwrap_or_else(|| t.input_schema.clone()) }
+        })
+        .collect()
+}
+
 fn summary_timeout() -> std::time::Duration {
     match SUMMARY_TIMEOUT_MILLIS.load(std::sync::atomic::Ordering::Relaxed) {
         0 => RUN_SUMMARY_TIMEOUT,
@@ -701,13 +717,7 @@ async fn drive(
     let (own, siblings) = bg.as_deref_mut().map(|b| (std::mem::take(&mut b.declined), std::mem::take(&mut b.siblings))).unwrap_or_default();
     record_declined(approvals, &own, &siblings);
     let capability = CapabilityGate::for_run(bg.as_deref().is_some_and(|b| b.started_by_capability), adm.run_id, inner.principal.0, deps.turn_control.agent_run_limits().capability_park_limits());
-    let tool_defs: Vec<ToolDef> = visible
-        .iter()
-        .map(|t| {
-            let injected = if inject_rationale { rationale::inject(&t.input_schema) } else { None };
-            ToolDef { name: t.name.clone(), description: t.description.clone(), input_schema: injected.unwrap_or_else(|| t.input_schema.clone()) }
-        })
-        .collect();
+    let tool_defs = run_tool_defs(visible, inject_rationale, bg.is_some());
     // A run has no workspace inbound blobs: its passed media live in `state.media` (loaded by `task_row`), so `CallEnv` gets none here.
     let owned_blobs = Vec::new();
     let resolved = HashMap::new();

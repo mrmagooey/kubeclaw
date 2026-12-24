@@ -178,15 +178,7 @@ pub async fn startable_profiles(
     Ok(startable
         .into_iter()
         .map(|p| {
-            let tools = effective_tools(
-                &listed,
-                deps.jobs.as_ref(),
-                &p,
-                EffectiveRules {
-                    approval_reachable: false,
-                    nest: false,
-                },
-            );
+            let tools = effective_tools(&listed, deps.jobs.as_ref(), &p, EffectiveRules::default());
             ProfileOffer {
                 name: p.name,
                 description: p.description,

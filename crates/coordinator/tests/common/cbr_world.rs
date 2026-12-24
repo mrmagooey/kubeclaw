@@ -115,6 +115,8 @@ pub struct Opts {
     pub client: Option<Arc<dyn kubeclaw_coordinator::CapabilityClient>>,
     /// Sets the operator ceiling of a per-tool call timeout (`TurnControl::with_capability_tool_timeout_max`).
     pub tool_timeout_max: Option<Duration>,
+    /// Replaces the tool runner of the deployment (`plain_jobs` when `None`).
+    pub jobs: Option<Arc<FakeJobRunner>>,
 }
 
 /// Holds model requests from number `hold_from` on; counts every request.
@@ -221,7 +223,7 @@ pub async fn world_opts(opts: Opts) -> W {
     let client: Arc<dyn kubeclaw_coordinator::CapabilityClient> =
         opts.client.unwrap_or_else(|| cap.clone());
     let mut deps = rich_deps(pool.clone(), held, client, sink.clone());
-    let jobs = plain_jobs();
+    let jobs = opts.jobs.unwrap_or_else(plain_jobs);
     deps.jobs = jobs.clone();
     if opts.limits.is_some()
         || opts.sandbox_exec
