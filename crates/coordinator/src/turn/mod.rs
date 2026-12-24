@@ -2031,6 +2031,41 @@ async fn admit_scope(deps: &TurnDeps, ctx: &TurnContext) -> Result<kubeclaw_brok
     }
 }
 
+/// A scoped call that would run in an operator-profile pod: refused with `text` before any approval, task or Job, counted `profile_pod`.
+fn scoped_profile_refusal(ctx: &TurnContext, name: &str, text: &str) -> AdmitStop {
+    tracing::warn!(turn_id = %ctx.turn_id.0, tool = %name, "a task with a target scope may not use an egress profile pod: call refused");
+    crate::target_scope_metrics::record_scoped_refusal(crate::target_scope_metrics::ScopedRefusal::ProfilePod);
+    AdmitStop::Refused((metrics::RefusalKind::Policy, error_result(text), failure::FailureCode::NotPermitted, None))
+}
+
+/// P9 for a registry tool: whether its bound profile requires approval. A scoped call to a tool that has a profile (bound, or bound to
+/// another image) is refused `profile_pod` first (TS28: the pod's egress is the operator's, not the task's); an image mismatch fails closed.
+fn registry_egress_gate(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    name: &str,
+    manifest: &crate::jobs::ToolManifestRow,
+    scope: &kubeclaw_broker::ScopeClaim,
+) -> Result<bool, AdmitStop> {
+    let gate = deps.jobs.egress_gate(manifest);
+    if scope::is_scoped(scope) && !matches!(gate, crate::egress::EgressGate::Unbound) {
+        return Err(scoped_profile_refusal(ctx, name, scope::SCOPE_PROFILE_REFUSAL));
+    }
+    match gate {
+        crate::egress::EgressGate::Unbound => Ok(false),
+        crate::egress::EgressGate::Bound { requires_approval, .. } => Ok(requires_approval),
+        crate::egress::EgressGate::ImageMismatch { profile } => {
+            tracing::warn!(turn_id = %ctx.turn_id.0, tool = %name, profile = %profile, "egress profile image mismatch: tool call refused");
+            Err(AdmitStop::Refused((
+                metrics::RefusalKind::Policy,
+                error_result(&crate::egress::mismatch_message(name, &profile)),
+                failure::FailureCode::NotPermitted,
+                None,
+            )))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn admit_tool_call_steps<'a>(
     deps: &TurnDeps,
@@ -2207,7 +2242,7 @@ async fn admit_tool_call_steps<'a>(
                 .check(name, &tool.input_schema, new)
                 .map_err(|_| "the rewritten arguments do not satisfy the tool's input schema".to_string())
         };
-        let request = hooks::ToolCallRequest { tool: name, source, capability, raw_tool, tool_use_id, arguments: &arguments };
+        let request = hooks::ToolCallRequest { tool: name, source, capability, raw_tool, tool_use_id, arguments: &arguments, scope: Some(&scope) };
         let outcome = hooks::run_tool_call_hooks(deps, ctx, &request, guard_authz, &rewrite_ok, &scope).await?;
         (outcome.verdict, outcome.asked_by)
     };
@@ -2246,7 +2281,7 @@ async fn admit_tool_call_steps<'a>(
     let mut sandbox_gate: Option<(ToolSource, bool)> = None;
     let mut sandbox_pre: Option<uuid::Uuid> = None;
     if let ToolSource::Sandbox(snapshot) = &tool.source {
-        match admit_sandbox(deps, ctx, snapshot, &arguments).await {
+        match admit_sandbox(deps, ctx, snapshot, &arguments, &scope).await {
             Ok((canon, narrowed, requires, pre)) => {
                 exec_gate_canon_sandbox = Some(canon);
                 sandbox_gate = Some((narrowed, requires));
@@ -2283,23 +2318,9 @@ async fn admit_tool_call_steps<'a>(
     // no prompt, no task, no Job.
     let mut profile_requires_approval = false;
     if let ToolSource::Registry(manifest) = &tool.source {
-        match deps.jobs.egress_gate(manifest) {
-            crate::egress::EgressGate::Unbound => {}
-            crate::egress::EgressGate::Bound { requires_approval, .. } => {
-                profile_requires_approval = requires_approval;
-            }
-            crate::egress::EgressGate::ImageMismatch { profile } => {
-                tracing::warn!(
-                    turn_id = %ctx.turn_id.0, tool = %name, profile = %profile,
-                    "egress profile image mismatch: tool call refused"
-                );
-                return Ok(Err(AdmitStop::Refused((
-                    metrics::RefusalKind::Policy,
-                    error_result(&crate::egress::mismatch_message(name, &profile)),
-                    failure::FailureCode::NotPermitted,
-                    None,
-                ))));
-            }
+        match registry_egress_gate(deps, ctx, name, manifest, &scope) {
+            Ok(requires) => profile_requires_approval = requires,
+            Err(stop) => return Ok(Err(stop)),
         }
     }
     if let Some((_, requires)) = &sandbox_gate {
@@ -2346,6 +2367,7 @@ async fn admit_sandbox(
     ctx: &TurnContext,
     snapshot: &sandbox::SandboxSnapshot,
     arguments: &serde_json::Value,
+    scope: &kubeclaw_broker::ScopeClaim,
 ) -> Result<(String, ToolSource, bool, Option<uuid::Uuid>), AdmitStop> {
     let refused =
         |kind, text: &str, code| AdmitStop::Refused((kind, error_result(text), code, None));
@@ -2356,6 +2378,12 @@ async fn admit_sandbox(
     if entry.network == crate::jobs::SandboxNetwork::None && !deps.jobs.sandbox_network_ready().await {
         tracing::error!(turn_id = %ctx.turn_id.0, sandbox = %entry.name, "the sandbox network policy is missing or unreadable: the call is refused");
         return Err(refused(metrics::RefusalKind::Platform, sandbox::POLICY_MISSING, failure::FailureCode::ToolUnavailable));
+    }
+    // docs/specs/2026-12-24-v2-task-target-scope.md TS28: a scoped run never reaches an operator-profile pod, per-call or warm, whatever
+    // the binding says: the pod's egress is the operator's, not the task's. Refused before the binding check, any approval or any Job.
+    if scope::is_scoped(scope) && entry.network == crate::jobs::SandboxNetwork::Profile {
+        let text = if entry.warm.is_some() && !entry.task_scoped() { scope::SCOPE_SHARED_SANDBOX_REFUSAL } else { scope::SCOPE_PROFILE_REFUSAL };
+        return Err(scoped_profile_refusal(ctx, &entry.name, text));
     }
     // P9 for a profile sandbox: the binding under `sandbox:<name>` must exist and match the image, before any prompt or Job.
     let mut profile_requires = entry.profile_requires_approval;

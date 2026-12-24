@@ -616,10 +616,15 @@ mod calls {
 
     /// The context of a background run of the parent's engagement.
     async fn run_ctx(w: &W) -> TurnContext {
+        run_ctx_with(w, false).await
+    }
+
+    /// [`run_ctx`] of a run whose approvals are reachable (`user_present`), which is what offers `kubeclaw/sandbox_exec`.
+    async fn run_ctx_with(w: &W, user_present: bool) -> TurnContext {
         let mut ctx = common::turn_ctx(&w.pool, w.alice, "chan-1", "c1").await;
         ctx.kind = TurnKind::AgentRun {
             run: Uuid::new_v4(),
-            user_present: false,
+            user_present,
             depth: 0,
             nest: false,
             scope_task: Some(w.parent.id.0),
@@ -1165,5 +1170,232 @@ mod calls {
         );
         assert!(w.llm.requests().is_empty(), "no model call");
         assert!(w.jobs.scopes_for("plain").is_empty(), "no Job");
+    }
+
+    const PROFILE_TEXT: &str = "This tool needs network access outside the broker, which a task with a target scope may not have on this install; it was not started.";
+    const SHARED_TEXT: &str = "This sandbox is shared with other work and cannot be used in a task with a target scope; it was not started.";
+    const BOX_IMAGE: &str = "registry.example/box@sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
+    fn profiles(json: Value) -> Arc<kubeclaw_coordinator::egress::EgressProfiles> {
+        Arc::new(kubeclaw_coordinator::egress::EgressProfiles::parse(&json.to_string()).unwrap())
+    }
+
+    /// The row `sandbox-<name>` answers `ok`, the registry tool `plain` too.
+    fn sandbox_jobs(names: &[&str]) -> Arc<FakeJobRunner> {
+        let answer =
+            JobResult::Ok(json!({"content": [{"type": "text", "text": "ran"}], "isError": false}));
+        let mut canned = HashMap::from([("plain".to_string(), answer.clone())]);
+        for n in names {
+            canned.insert(format!("sandbox-{n}"), answer.clone());
+        }
+        Arc::new(FakeJobRunner::new(canned))
+    }
+
+    /// A world offering `kubeclaw/sandbox_exec` and warm sandboxes, the model script `events`.
+    async fn sandbox_world(
+        events: Vec<Vec<kubeclaw_coordinator::llm::StreamEvent>>,
+        jobs: Arc<FakeJobRunner>,
+    ) -> W {
+        world_opts(Opts {
+            events,
+            jobs: Some(jobs),
+            sandbox_exec: true,
+            sandbox_warm: Some(kubeclaw_coordinator::turn::control::SandboxWarm {
+                enabled: true,
+                max_seconds: 3600,
+                per_principal: 5,
+                total: 50,
+                task_max_seconds: 86400,
+                task_per_principal: 4,
+            }),
+            ..Opts::default()
+        })
+        .await
+    }
+
+    /// Registers sandbox `name` (`network`, optional `warm` block), granted to alice, and binds an egress profile to `sandbox:<name>`.
+    async fn put_sandbox(w: &W, name: &str, network: &str, warm: Option<Value>) {
+        kubeclaw_store::sandbox::put(
+            &w.pool,
+            &kubeclaw_store::sandbox::SandboxManifest {
+                name: name.into(),
+                image: BOX_IMAGE.into(),
+                description: format!("the {name} sandbox"),
+                commands: json!({"mode": "any"}),
+                network: network.into(),
+                credentials: vec![],
+                runtime_class: None,
+                limits: json!({"timeout_seconds": 60, "cpu": "1", "memory": "512Mi", "output_max_bytes": 262_144, "work_mib": 256}),
+                approval: "never".into(),
+                warm,
+                run_as: None,
+                volumes: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        grant_both(&w.pool, &w.alice, "chan-1", &format!("sandbox:{name}")).await;
+        if network == "profile" {
+            w.jobs.set_egress_profiles(profiles(json!({"profiles": [{"name": "scan", "tools": [{"name": format!("sandbox:{name}"), "image": BOX_IMAGE}]}]})));
+        }
+    }
+
+    fn exec_call(sandbox: &str) -> Vec<kubeclaw_coordinator::llm::StreamEvent> {
+        tool_call(
+            "c1",
+            kubeclaw_coordinator::turn::sandbox::SANDBOX_EXEC_TOOL,
+            json!({"sandbox": sandbox, "argv": ["/bin/echo", "x"]}),
+        )
+    }
+
+    /// Drives `exec_call(name)` in a run of the parent's engagement, scoped or not, and returns (model-visible result, Jobs run, profile_pod delta).
+    async fn sandbox_call(
+        name: &str,
+        network: &str,
+        warm: Option<Value>,
+        scoped: bool,
+    ) -> (String, usize, f64) {
+        let _m = REFUSALS.lock().await;
+        let w = sandbox_world(vec![exec_call(name), reply("done")], sandbox_jobs(&[name])).await;
+        put_sandbox(&w, name, network, warm).await;
+        if scoped {
+            scope_the_parent(&w, &scope_a()).await;
+        }
+        let before = refused("profile_pod");
+        drive(&w, run_ctx_with(&w, true).await).await;
+        let text = result_text(&w.llm.requests()[1], "c1");
+        (
+            text,
+            w.jobs.scopes_for(&format!("sandbox-{name}")).len(),
+            refused("profile_pod") - before,
+        )
+    }
+
+    fn conv_warm() -> Option<Value> {
+        Some(json!({"idle_seconds": 900, "max_seconds": 3600}))
+    }
+
+    fn task_warm() -> Option<Value> {
+        Some(json!({"idle_seconds": 900, "max_seconds": 3600, "scope": "task"}))
+    }
+
+    #[tokio::test]
+    async fn a_per_call_profile_sandbox_is_refused_in_a_scoped_run() {
+        let (text, jobs, delta) = sandbox_call("sbprofcall", "profile", None, true).await;
+        assert_eq!((text.as_str(), jobs, delta), (PROFILE_TEXT, 0, 1.0));
+        // control: the same call in an unscoped run is not touched
+        let (text, jobs, delta) = sandbox_call("sbprofcalluns", "profile", None, false).await;
+        assert_eq!((jobs, delta), (1, 0.0), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_conversation_warm_profile_sandbox_is_refused_in_a_scoped_run() {
+        let (text, jobs, delta) = sandbox_call("sbprofconv", "profile", conv_warm(), true).await;
+        assert_eq!((text.as_str(), jobs, delta), (SHARED_TEXT, 0, 1.0));
+    }
+
+    #[tokio::test]
+    async fn a_task_warm_profile_sandbox_is_refused_in_a_scoped_run() {
+        let (text, jobs, delta) = sandbox_call("sbproftask", "profile", task_warm(), true).await;
+        assert_eq!((text.as_str(), jobs, delta), (PROFILE_TEXT, 0, 1.0));
+    }
+
+    #[tokio::test]
+    async fn per_call_sandbox_without_a_profile_runs_scoped() {
+        let (text, jobs, delta) = sandbox_call("sbbrokercall", "broker", None, true).await;
+        assert_eq!((jobs, delta), (1, 0.0), "{text}");
+        let _m = REFUSALS.lock().await;
+        let w = sandbox_world(
+            vec![exec_call("sbbrokertok"), reply("done")],
+            sandbox_jobs(&["sbbrokertok"]),
+        )
+        .await;
+        put_sandbox(&w, "sbbrokertok", "broker", None).await;
+        scope_the_parent(&w, &scope_a()).await;
+        drive(&w, run_ctx_with(&w, true).await).await;
+        let seen = w.jobs.scopes_for("sandbox-sbbrokertok");
+        assert_eq!(seen.len(), 1);
+        scoped_of(&seen[0], w.parent.id.0, &scope_a());
+    }
+
+    #[tokio::test]
+    async fn profile_registry_tool_is_refused_in_a_scoped_run_and_allowed_unscoped() {
+        let _m = REFUSALS.lock().await;
+        let bind = |w: &W| {
+            w.jobs.set_egress_profiles(profiles(json!({"profiles": [{"name": "scan", "tools": [{"name": "plain", "image": format!("registry.example/plain@sha256:{}", "0".repeat(64))}]}]})));
+        };
+        let w = world_for(
+            vec![tool_call("c1", "plain", json!({})), reply("done")],
+            None,
+        )
+        .await;
+        bind(&w);
+        scope_the_parent(&w, &scope_a()).await;
+        let before = refused("profile_pod");
+        drive(&w, run_ctx(&w).await).await;
+        assert_eq!(result_text(&w.llm.requests()[1], "c1"), PROFILE_TEXT);
+        assert!(w.jobs.scopes_for("plain").is_empty(), "no Job");
+        assert_eq!(
+            guard_saw(&w, "plain"),
+            1,
+            "the guard saw the call once; the refusal follows the guards"
+        );
+        assert_eq!(refused("profile_pod") - before, 1.0);
+        // unscoped control
+        let w = world_for(
+            vec![tool_call("c1", "plain", json!({})), reply("done")],
+            None,
+        )
+        .await;
+        bind(&w);
+        let before = refused("profile_pod");
+        drive(&w, run_ctx(&w).await).await;
+        assert_eq!(
+            w.jobs.scopes_for("plain").len(),
+            1,
+            "an unscoped call to a profile tool runs"
+        );
+        assert_eq!(refused("profile_pod") - before, 0.0);
+    }
+
+    #[tokio::test]
+    async fn guard_payload_names_the_scope_in_a_scoped_run_and_not_otherwise() {
+        let w = world_for(
+            vec![tool_call("c1", "plain", json!({})), reply("done")],
+            None,
+        )
+        .await;
+        scope_the_parent(&w, &scope_a()).await;
+        drive(&w, run_ctx(&w).await).await;
+        let sent: Vec<Value> = w
+            .cap
+            .arguments()
+            .into_iter()
+            .filter(|(e, a)| e == GUARD_URL && a["tool"] == "plain" && a.get("is_error").is_none())
+            .map(|(_, a)| a)
+            .collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["task_id"], json!(w.parent.id.0.to_string()));
+        assert_eq!(sent[0]["target_scope"], canonical(&scope_a()));
+        kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnToolCallArgs, &sent[0]).unwrap();
+        let w = world_for(
+            vec![tool_call("c1", "plain", json!({})), reply("done")],
+            None,
+        )
+        .await;
+        drive(&w, run_ctx(&w).await).await;
+        let sent: Vec<Value> = w
+            .cap
+            .arguments()
+            .into_iter()
+            .filter(|(e, a)| e == GUARD_URL && a["tool"] == "plain" && a.get("is_error").is_none())
+            .map(|(_, a)| a)
+            .collect();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0].get("task_id").is_none() && sent[0].get("target_scope").is_none(),
+            "{}",
+            sent[0]
+        );
     }
 }

@@ -1474,6 +1474,9 @@ pub struct ToolCallRequest<'a> {
     pub tool_use_id: &'a str,
     /// The model's arguments, after the tool's input-schema validation.
     pub arguments: &'a serde_json::Value,
+    /// The call's target scope claim: `Some(Scoped)` adds `task_id` and `target_scope` to the payload (docs/specs/2026-12-24-v2-task-target-scope.md
+    /// TS26); `None` and `Some(Unscoped)` leave the payload as it always was.
+    pub scope: Option<&'a kubeclaw_broker::ScopeClaim>,
 }
 
 /// The `on_tool_call` arguments (pinned to `hook-on-tool-call-args.schema.json`).
@@ -1501,6 +1504,10 @@ pub fn tool_call_args_for(call: &ToolCallRequest<'_>, turn_kind: &str) -> serde_
     if let (Some(c), Some(r)) = (call.capability, call.raw_tool) {
         v["capability"] = serde_json::json!(c);
         v["raw_tool"] = serde_json::json!(r);
+    }
+    if let Some(kubeclaw_broker::ScopeClaim::Scoped { root, scope }) = call.scope {
+        v["task_id"] = serde_json::json!(root.to_string());
+        v["target_scope"] = scope.canonical_json();
     }
     v
 }
@@ -1540,6 +1547,7 @@ pub(crate) async fn run_gateway_tool_call_hooks(
     capability: &str,
     raw_tool: &str,
     arguments: &serde_json::Value,
+    scope: &kubeclaw_broker::ScopeClaim,
 ) -> anyhow::Result<ToolCallOutcome> {
     let request = ToolCallRequest {
         tool,
@@ -1548,6 +1556,7 @@ pub(crate) async fn run_gateway_tool_call_hooks(
         raw_tool: Some(raw_tool),
         tool_use_id: "",
         arguments,
+        scope: Some(scope),
     };
     // A fresh memo per call: there is no turn on /mcp, so a granted guard is authorized (and audited) once per guarded call.
     let authz = GuardAuthz::default();
@@ -5189,12 +5198,39 @@ mod tests {
         assert_eq!(v, ToolCallVerdict::Refused(TOOL_CALL_GUARDS_DISAGREE.into()));
     }
 
+    /// docs/specs/2026-12-24-v2-task-target-scope.md TS26: `task_id` and `target_scope` appear together, only for a scoped claim; an unscoped
+    /// request's payload is exactly what it was before.
+    #[test]
+    fn tool_call_args_carry_scope_only_when_scoped() {
+        use kubeclaw_proto::{validate, SchemaKind};
+        let args = serde_json::json!({"q": 1});
+        let root = uuid::Uuid::new_v4();
+        let scope = kubeclaw_broker::TargetScope::parse(&serde_json::json!({"targets": [{"host": "A.example.com"}]})).unwrap();
+        let scoped = kubeclaw_broker::ScopeClaim::Scoped { root, scope: std::sync::Arc::new(scope.clone()) };
+        let unscoped = kubeclaw_broker::ScopeClaim::Unscoped;
+        let req = |scope| ToolCallRequest { tool: "t", source: ToolCallSource::Registry, capability: None, raw_tool: None, tool_use_id: "c1", arguments: &args, scope };
+        let before = serde_json::json!({"tool": "t", "source": "registry", "turn_kind": "inbound", "arguments": {"q": 1}});
+        for claim in [None, Some(&unscoped)] {
+            let v = tool_call_args_for(&req(claim), "inbound");
+            assert_eq!(v, before, "an unscoped request's payload is the previous exact value");
+            assert_eq!(v.to_string(), before.to_string());
+        }
+        let v = tool_call_args_for(&req(Some(&scoped)), "inbound");
+        assert_eq!(v["task_id"], serde_json::json!(root.to_string()));
+        assert_eq!(v["target_scope"], scope.canonical_json());
+        validate(SchemaKind::HookOnToolCallArgs, &v).unwrap();
+        let mut stripped = v.clone();
+        stripped.as_object_mut().unwrap().remove("task_id");
+        stripped.as_object_mut().unwrap().remove("target_scope");
+        assert_eq!(stripped, before, "only the two members differ");
+    }
+
     /// G3: `agent_started_via` is present only when the context carries a starter, and both shapes validate against the pinned schemas.
     #[test]
     fn hook_payloads_carry_agent_started_via_only_when_set() {
         use kubeclaw_proto::{validate, SchemaKind};
         let args = serde_json::json!({"q": 1});
-        let call = ToolCallRequest { tool: "echo__say", source: ToolCallSource::Capability, capability: Some("echo"), raw_tool: Some("say"), tool_use_id: "c1", arguments: &args };
+        let call = ToolCallRequest { tool: "echo__say", source: ToolCallSource::Capability, capability: Some("echo"), raw_tool: Some("say"), tool_use_id: "c1", arguments: &args, scope: None };
         let kind = TurnKind::AgentRun { run: uuid::Uuid::nil(), user_present: false, depth: 0, nest: false, scope_task: None };
         let without = tool_call_args(&call, kind, None);
         assert!(without.get("agent_started_via").is_none(), "{without}");
@@ -5238,7 +5274,7 @@ mod tests {
         let hostile = serde_json::json!({"t": "a\u{202e}b\u{200b}c 😀 \u{0}", "deep": deep, "n": [1, 2.5, null, true]});
         let mk = |source, capability, raw_tool, kind| {
             tool_call_args(
-                &ToolCallRequest { tool: "mail__send", source, capability, raw_tool, tool_use_id: "c1", arguments: &hostile },
+                &ToolCallRequest { tool: "mail__send", source, capability, raw_tool, tool_use_id: "c1", arguments: &hostile, scope: None },
                 kind,
                 None,
             )
@@ -5383,7 +5419,7 @@ mod all_lists_hookkind {
             turn: None,
         };
         let args = serde_json::json!({});
-        run_gateway_tool_call_hooks(&env, &subject, "echo__echo", "echo", "echo", &args).await.unwrap();
+        run_gateway_tool_call_hooks(&env, &subject, "echo__echo", "echo", "echo", &args, &kubeclaw_broker::ScopeClaim::Unscoped).await.unwrap();
         fake
     }
 

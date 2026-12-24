@@ -143,7 +143,7 @@ impl K8sJobRunner {
             Ok(envs) => envs,
             Err(e) => return Ok(tool_job_failed(&job_name_for_log, tool, inv, e)),
         };
-        let egress = match self.egress_for(tool) {
+        let egress = match self.egress_for(tool, &inv.scope) {
             Ok(p) => p,
             Err(e) if tool.sandbox.is_some() => {
                 return Ok(sandbox_refused(&job_name_for_log, tool, inv, e, crate::jobs::SANDBOX_REFUSED))

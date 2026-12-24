@@ -2487,6 +2487,27 @@ fn on_tool_call_args_accept_turn_kind_gateway() {
 }
 
 #[test]
+fn on_tool_call_args_carry_the_target_scope_both_or_neither() {
+    let ok = |v: serde_json::Value| validate(SchemaKind::HookOnToolCallArgs, &v).is_ok();
+    let base = json!({"tool": "t", "source": "registry", "turn_kind": "agent_run", "arguments": {"a": 1}});
+    let with = |members: &[(&str, serde_json::Value)]| {
+        let mut v = base.clone();
+        for (k, val) in members {
+            v[*k] = val.clone();
+        }
+        v
+    };
+    let id = json!("6f1b3a52-0c0e-4a52-9b53-0d1d6a3f4e11");
+    let scope = json!({"targets": [{"host": "a.example.com", "ports": [80, 443]}]});
+    assert!(ok(base.clone()), "neither is valid");
+    assert!(ok(with(&[("task_id", id.clone()), ("target_scope", scope.clone())])), "both are valid");
+    assert!(!ok(with(&[("task_id", id.clone())])), "task_id alone");
+    assert!(!ok(with(&[("target_scope", scope.clone())])), "target_scope alone");
+    assert!(!ok(with(&[("task_id", json!(7)), ("target_scope", scope.clone())])), "task_id is a string");
+    assert!(!ok(with(&[("task_id", id), ("target_scope", json!("x"))])), "target_scope is an object");
+}
+
+#[test]
 fn on_tool_call_args_accept_the_documented_shapes_and_refuse_drift() {
     let ok = |v: serde_json::Value| validate(SchemaKind::HookOnToolCallArgs, &v).is_ok();
     let base = |source: &str| json!({"tool": "t", "source": source, "turn_kind": "inbound", "arguments": {"a": 1}});

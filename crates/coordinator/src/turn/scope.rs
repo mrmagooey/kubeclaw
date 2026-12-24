@@ -15,6 +15,18 @@ pub(crate) const SCOPE_LOOKUP_REFUSAL: &str =
 pub(crate) const SCOPE_MINT_REFUSAL: &str =
     "The task's credentials are too large to issue, so the call was not started.";
 
+/// The model-visible text of a call refused because it needs network access outside the broker (an operator egress profile pod).
+pub(crate) const SCOPE_PROFILE_REFUSAL: &str =
+    "This tool needs network access outside the broker, which a task with a target scope may not have on this install; it was not started.";
+/// The model-visible text of a call refused because its sandbox pod is shared with other work.
+pub(crate) const SCOPE_SHARED_SANDBOX_REFUSAL: &str =
+    "This sandbox is shared with other work and cannot be used in a task with a target scope; it was not started.";
+
+/// Whether a claim carries a target scope.
+pub(crate) fn is_scoped(claim: &ScopeClaim) -> bool {
+    matches!(claim, ScopeClaim::Scoped { .. })
+}
+
 /// What the lookup of a call's scope found.
 #[derive(Debug)]
 pub(crate) enum ScopeLookup {

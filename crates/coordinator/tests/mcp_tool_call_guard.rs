@@ -284,6 +284,31 @@ async fn an_mcp_call_under_a_turn_delegation_is_denied_by_an_on_tool_call_guard(
     assert_eq!((hook_ctx.turn_id.as_deref(), hook_ctx.tool_use_id.as_deref()), (Some("t1"), None), "no kubeclaw/tool_use_id on /mcp");
 }
 
+/// docs/specs/2026-12-24-v2-task-target-scope.md TS26: a nested `/mcp` call under a scoped delegation shows its guard the task id and the
+/// canonical scope; the same call under an unscoped one shows neither member.
+#[tokio::test]
+async fn an_mcp_guard_sees_the_scope_of_a_scoped_delegation_and_not_otherwise() {
+    let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", deny()), true).await;
+    let scope = kubeclaw_broker::TargetScope::parse(&json!({"targets": [{"host": "A.example.test"}]})).unwrap();
+    let root = Uuid::new_v4();
+    let scoped = DelegationClaims {
+        scope: kubeclaw_broker::ScopeClaim::Scoped { root, scope: Arc::new(scope.clone()) },
+        ..claims(w.user, DelegationMode::Turn)
+    };
+    let token = w.ring.mint_delegation(&scoped, Duration::from_secs(120)).unwrap();
+    let (status, v) = call(&w, &token, "echo__echo", json!({"text": "x"})).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(is_error(&v), "{v}");
+    let (_, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
+    assert!(is_error(&v), "{v}");
+    let sent = hook_args(&w, "ga");
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["task_id"], json!(root.to_string()));
+    assert_eq!(sent[0]["target_scope"], scope.canonical_json());
+    kubeclaw_proto::validate(SchemaKind::HookOnToolCallArgs, &sent[0]).expect("the scoped payload is pinned to the schema");
+    assert!(sent[1].get("task_id").is_none() && sent[1].get("target_scope").is_none(), "{}", sent[1]);
+}
+
 /// N1 step 14: a guard refusal is counted as `guard_refused`, and a guard that asks as `approval_required`.
 #[tokio::test]
 async fn a_guard_refusal_and_a_guard_ask_are_counted_in_the_tool_call_metric() {

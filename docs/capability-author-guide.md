@@ -2362,6 +2362,7 @@ Every field (built by `tool_call_args` and `tool_call_args_for`, `crates/coordin
 | `capability` | string | only when `source` is `"capability"` | The capability that serves the tool. |
 | `raw_tool` | string | only when `source` is `"capability"` | The tool's name as that capability lists it. |
 | `agent_started_via` | string `capability:<name>` | only inside a subagent run that a capability started | Who started the run; never present for a model-started run or an ordinary turn or a gateway call (`ctx.started_via`). `on_tool_result` carries it too. |
+| `task_id`, `target_scope` | UUID string, object | together, only for a call made inside a background task that has a target scope (also a nested `/mcp` call under its delegation) | The task that holds the scope and its canonical scope (`{"targets": [...]}`). Absent for every other call, so the payload of an unscoped call is unchanged. |
 
 A guard that checks `turn_kind` strictly must accept all five values.
 

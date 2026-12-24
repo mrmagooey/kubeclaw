@@ -68,7 +68,7 @@ impl K8sJobRunner {
             Ok(e) => e,
             Err(e) => return fail(e),
         };
-        let egress = match self.egress_for(tool) {
+        let egress = match self.egress_for(tool, &inv.scope) {
             Ok(p) => p,
             Err(e) if tool.sandbox.is_some() => {
                 return Ok(StartOutcome::Failed(sandbox_refused(&name, tool, inv, e, crate::jobs::SANDBOX_REFUSED)))
@@ -1792,9 +1792,37 @@ pub(super) mod background_tests {
             }
             assert!(seen.lock().unwrap().is_empty(), "nothing was sent to the apiserver");
             // The operator-facing cause is the clear one (logged at ERROR by tool_job_failed).
-            let e = r.egress_for(&t).unwrap_err().to_string();
+            let e = r.egress_for(&t, &kubeclaw_broker::ScopeClaim::Unscoped).unwrap_err().to_string();
             assert!(e.contains("sandbox 'box' has network: profile but no egress profile binds 'sandbox:box'"), "{e}");
         }
+    }
+
+    #[tokio::test]
+    async fn egress_for_scope_refuses_a_profile_pod_when_policies_are_off() {
+        let scoped = kubeclaw_broker::ScopeClaim::Scoped {
+            root: uuid::Uuid::new_v4(),
+            scope: std::sync::Arc::new(kubeclaw_broker::TargetScope::parse(&json!({"targets": [{"host": "a.example.test"}]})).unwrap()),
+        };
+        let unscoped = kubeclaw_broker::ScopeClaim::Unscoped;
+        // a bound sandbox, and a bound registry tool: both are refused for a scoped call with the typed error, and pass unscoped
+        let sb = sandbox_tool(crate::jobs::SandboxNetwork::Profile);
+        let bound_sb = profiles_for(&sb.sandbox.as_ref().unwrap().egress_name, &sb.image);
+        let reg = tool();
+        let bound_reg = profiles_for(&reg.name, &reg.image);
+        for (t, profiles) in [(&sb, &bound_sb), (&reg, &bound_reg)] {
+            let (client, _seen) = created_api();
+            let r = egress_runner(client, profiles);
+            let e = r.egress_for(t, &scoped).unwrap_err();
+            assert!(e.downcast_ref::<super::egress::ScopedProfilePod>().is_some(), "{e}");
+            assert!(e.to_string().contains("target scope"), "{e}");
+            assert!(r.egress_for(t, &unscoped).unwrap().is_some(), "unscoped is untouched");
+        }
+        // a profile-less tool and a broker sandbox are unaffected by a scope
+        let (client, _seen) = created_api();
+        let r = runner(client);
+        assert!(r.egress_for(&reg, &scoped).unwrap().is_none());
+        let b = sandbox_tool(crate::jobs::SandboxNetwork::Broker);
+        assert!(r.egress_for(&b, &scoped).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1803,7 +1831,7 @@ pub(super) mod background_tests {
             let (client, seen) = created_api();
             let t = sandbox_tool(network);
             let r = egress_runner(client, &profiles_for("box", &t.image));
-            assert!(r.egress_for(&t).unwrap().is_none());
+            assert!(r.egress_for(&t, &kubeclaw_broker::ScopeClaim::Unscoped).unwrap().is_none());
             assert_eq!(JobRunner::egress_gate(&r, &t), crate::egress::EgressGate::Unbound);
             let _ = r.attempt(&t, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await;
             let job = posted_job(&seen).expect("a Job was created");

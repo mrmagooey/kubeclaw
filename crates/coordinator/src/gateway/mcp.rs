@@ -665,7 +665,7 @@ async fn run_mcp_guards(
     // what they did not use, also when this future is dropped (a D7 cancel, a turn end).
     let longest = hooks::max_gateway_guard_budget(&env, &subject).await?;
     let _stretch = (!longest.is_zero()).then(|| stretch_deadline(longest));
-    hooks::run_gateway_tool_call_hooks(&env, &subject, name, capability, raw_tool, arguments).await
+    hooks::run_gateway_tool_call_hooks(&env, &subject, name, capability, raw_tool, arguments, &claims.scope).await
 }
 
 /// The `/mcp` refusal for a call a guard asked to hold for the user's approval (docs/specs/2026-11-12-v2-tool-call-ask.md 4.5): a

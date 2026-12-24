@@ -169,7 +169,9 @@ impl JobRunner for K8sJobRunner {
         if sandbox_no_network(tool) && !self.sandbox_network_ready().await {
             anyhow::bail!("the sandbox network policy is not ready");
         }
-        let egress = self.egress_for(tool)?;
+        // A warm pod is shared by design: a scoped run never reaches a warm profile pod (the turn gate refuses every `network: profile`
+        // sandbox call of a scoped run), so a pod is never started on a scoped call's behalf.
+        let egress = self.egress_for(tool, &kubeclaw_broker::ScopeClaim::Unscoped)?;
         let pod = build_warm_pod(
             &self.namespace,
             spec,
