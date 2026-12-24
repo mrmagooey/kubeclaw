@@ -70,9 +70,10 @@ spec:
         - protocol: TCP
           port: 53
 ---
-# The profile of `scoped_get` (e2e/tests/task_target_scope.rs). Its operator policy selects ONLY the profile label and opens the neighbour
-# fixture 192.168.58.11:18080, so the test proves a scoped pod (which carries the task-scope label instead of this one) does not get it:
-# in a scoped run the per-task policy is the only rule that opens a direct connection.
+# The profile of `scoped_get` (e2e/tests/task_target_scope.rs). Its operator policy selects ONLY the profile label and opens the in-cluster
+# echo-upstream pods (HTTP, 8080) by pod selector: an unscoped call of the tool reaches them (the test's positive control). A scoped pod
+# carries the task-scope label instead of this one, so the policy does not apply to it, and the per-task policy (an ipBlock to the host
+# fixture only) is the only rule that opens its direct connections: it cannot reach echo-upstream.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -85,8 +86,9 @@ spec:
     - Egress
   egress:
     - to:
-        - ipBlock:
-            cidr: 192.168.58.11/32
+        - podSelector:
+            matchLabels:
+              app: echo-upstream
       ports:
         - protocol: TCP
-          port: 18080
+          port: 8080

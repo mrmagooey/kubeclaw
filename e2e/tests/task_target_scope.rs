@@ -17,7 +17,8 @@
 //     `KUBECLAW_TASK_NETWORK_POLICIES=true` (the test applies a temporary overlay layer, then restores the profile's overlay), a scoped run
 //     whose scope holds a `cidr` target calls a profile-bound tool. The pod is labelled with the task scope, not the profile, so the
 //     coordinator's `kc-task-<root>` policy is the only rule that opens its direct connections: a direct request inside the `cidr` is answered,
-//     a direct request outside it fails at the connect, and a broker call to the in-scope host still works.
+//     a direct request outside it (to an HTTP neighbour that an unscoped profile call does reach) fails at the connect, and a broker call to the in-scope host
+//     still works, from the same scoped profile pod.
 //   * `policy_removed_after_the_task_ends`: `kc-task-<root>` exists while the task runs and is gone within one sweep interval after the task is
 //     cancelled.
 //
@@ -68,10 +69,13 @@ const PATH_NOTE: &str = "request not allowed by path rules";
 /// Every parent external id of this suite starts with this (the cleanup keys on it).
 const EXT_PREFIX: &str = "tts-";
 const BUDGET: Duration = Duration::from_secs(120);
-/// The plain-HTTP host fixture inside the scope's `cidr`, and one next to it outside the scope (`cluster-up.sh`: range-target-ext, tcp-echo-ext).
+/// The plain-HTTP host fixture inside the scope's `cidr` (`cluster-up.sh`: range-target-ext, go-httpbin on 18080).
 const FIXTURE_IP: &str = "192.168.58.10";
 const FIXTURE_PORT: u16 = 18080;
-const OUTSIDE_IP: &str = "192.168.58.11";
+/// The HTTP neighbour outside the scope: the in-cluster echo-upstream Service at its pinned ClusterIP (e2e/manifests/echo-upstream.yaml),
+/// port 8080. It is a real HTTP listener, so a failed request to it can only come from the network. Only the profile-labelled operator
+/// policy `e2e-scoped-egress` opens it (by pod selector), never the scope's `cidr` policy.
+const NEIGHBOUR_URL: &str = "http://10.96.0.60:8080/get";
 /// One sweep interval (`task::scope_policy_sweep::EVERY`) plus slack for the leader tick and the API round trip.
 const SWEEP_WAIT: Duration = Duration::from_secs(30 + 60);
 
@@ -90,6 +94,17 @@ impl Cleanup {
             "--ignore-not-found",
         ]) {
             eprintln!("task_target_scope cleanup failed (delete secret): {e:#}");
+        }
+        if let Err(e) = kubectl(&[
+            "-n",
+            NAMESPACE,
+            "delete",
+            "networkpolicy",
+            "-l",
+            "kubeclaw.io/task-scope",
+            "--ignore-not-found",
+        ]) {
+            eprintln!("task_target_scope cleanup failed (delete networkpolicies): {e:#}");
         }
         for sql in [
             format!("DELETE FROM task WHERE source = 'agent' AND parent_task_id IN (SELECT id FROM task WHERE external_id LIKE '{EXT_PREFIX}%')"),
@@ -203,10 +218,16 @@ fn internal_ranges() -> Result<String> {
     Ok(ranges)
 }
 
-/// Why the CIDR cases cannot run here, or `None`: they need the host fixtures on the fixture subnet and a CNI that enforces `ipBlock`.
-fn cidr_skip_reason() -> Option<String> {
-    if std::env::var("KUBECLAW_E2E_HOST_FIXTURES").ok().as_deref() == Some("0") {
-        return Some("this profile has no host fixtures (range-target-ext)".into());
+/// Why the CIDR cases cannot run here, or `None`. They need the host fixture on the fixture subnet and a CNI that enforces `ipBlock`.
+/// The CNI detector (a `cilium` DaemonSet in kube-system) is new here: egress_cni.rs has none. A profile that declares no fixtures
+/// (`KUBECLAW_E2E_HOST_FIXTURES=0`) or runs another CNI skips, saying so; when the variable is unset and the cluster has Cilium the
+/// fixture is expected, and its absence is a hard failure, so the cases cannot stay silently skipped.
+fn cidr_skip_reason() -> Result<Option<String>> {
+    let fixtures = std::env::var("KUBECLAW_E2E_HOST_FIXTURES").ok();
+    if fixtures.as_deref() == Some("0") {
+        return Ok(Some(
+            "this profile has no host fixtures (range-target-ext)".into(),
+        ));
     }
     if kubectl(&[
         "-n",
@@ -219,11 +240,19 @@ fn cidr_skip_reason() -> Option<String> {
     ])
     .is_err()
     {
-        return Some(
+        return Ok(Some(
             "the cluster CNI is not Cilium, so ipBlock egress is not known to be enforced".into(),
-        );
+        ));
     }
-    None
+    let up = std::process::Command::new("docker")
+        .args(["inspect", "-f", "{{.State.Running}}", "range-target-ext"])
+        .output()
+        .context("HARNESS_BROKEN: docker inspect range-target-ext (is docker on PATH?)")?;
+    ensure!(
+        String::from_utf8_lossy(&up.stdout).trim() == "true",
+        "HARNESS_BROKEN: Cilium cluster, host fixtures not disabled (KUBECLAW_E2E_HOST_FIXTURES={fixtures:?}), but range-target-ext is not running"
+    );
+    Ok(None)
 }
 
 struct World {
@@ -860,7 +889,7 @@ fn task_policy(root: &str) -> Result<Option<String>> {
 
 #[test]
 fn raw_connect_from_a_scoped_profile_pod_stays_in_scope() -> Result<()> {
-    if let Some(why) = cidr_skip_reason() {
+    if let Some(why) = cidr_skip_reason()? {
         eprintln!("SKIPPED raw_connect_from_a_scoped_profile_pod_stays_in_scope: {why}");
         return Ok(());
     }
@@ -886,17 +915,50 @@ fn raw_connect_from_a_scoped_profile_pod_stays_in_scope() -> Result<()> {
         "no per-task policy exists for the root while its pod ran"
     );
 
-    // A direct request outside the cidr (a neighbour on the same bridge) never connects.
-    let (_, outside) = run_to_result(
-        &w,
-        &ext,
-        &direct_call_script(&format!("http://{OUTSIDE_IP}:{FIXTURE_PORT}/get")),
-        None,
-        1,
+    // Positive control: the same tool, unscoped (an ordinary turn), is a profile-labelled pod, and the operator's e2e-scoped-egress policy
+    // opens the neighbour to it. So the refusal below comes from the per-task policy, not from the neighbour or the tool.
+    let conv = unique("tts-conv");
+    let reply = w.adapter.say(
+        NATIVE_USER,
+        &conv,
+        &format!("CALL_TOOL:{PROFILE_TOOL}:{}", json!({"url": NEIGHBOUR_URL})),
+        &unique("tts-key"),
     )?;
+    let stored = conversation_tool_results(&conv)?.join("\n");
     ensure!(
-        !outside.contains("\"headers\"") && outside.contains("request failed"),
-        "the direct request outside the cidr was not refused at the connect: {outside}"
+        reply.contains("\"headers\"") || stored.contains("\"headers\""),
+        "the unscoped profile call did not reach the neighbour (the control is broken): {reply} / {stored}"
+    );
+
+    // A direct request outside the cidr, from the scoped pod, never connects: the pod carries the task-scope label and not the profile
+    // label, so the operator policy above does not apply. The failure must be the transport's (a dropped SYN times out, a reset is a
+    // connect error or a refusal), the way egress_profiles.rs asserts it; any other failure would also lack the body.
+    let (_, outside) = run_to_result(&w, &ext, &direct_call_script(NEIGHBOUR_URL), None, 1)?;
+    ensure!(
+        !outside.contains("\"headers\""),
+        "the scoped pod reached the neighbour outside its cidr: {outside}"
+    );
+    ensure!(
+        outside.contains("request failed"),
+        "the call did not fail in the tool's request: {outside}"
+    );
+    ensure!(
+        outside.contains("timed out")
+            || outside.contains("client error (Connect)")
+            || outside.contains("refused"),
+        "expected a connect timeout or refusal, got: {outside}"
+    );
+    ensure!(
+        !outside.contains("dns error"),
+        "the neighbour is an IP; a resolver error is the wrong failure: {outside}"
+    );
+
+    // The scoped, task-scope-labelled profile pod still reaches the broker (a path call, in scope): the per-task policy narrows the pod's
+    // direct connections only, never the base rule that lets a workload talk to the broker.
+    let (_, via_broker) = run_to_result(&w, &ext, &one_call_script(PROFILE_TOOL, "/get"), None, 3)?;
+    ensure!(
+        via_broker.contains("\"headers\"") && !via_broker.contains("refused"),
+        "the scoped profile pod did not reach the broker: {via_broker}"
     );
 
     // The broker baseline still works in the same scoped task.
