@@ -1013,6 +1013,7 @@ mod tests {
                 "user:alice",
                 &[CredentialId("anthropic".into())],
                 std::time::Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let claims = verify_capability_token(&token_header_map(&token), &ring, "anthropic")
@@ -1049,6 +1050,7 @@ mod tests {
                 "user:alice",
                 &[CredentialId("anthropic".into())],
                 std::time::Duration::from_secs(0),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         // Give the clock a moment to pass `exp` (truncated to whole
@@ -1070,6 +1072,7 @@ mod tests {
                 "user:alice",
                 &[CredentialId("other-entry".into())],
                 std::time::Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let refusal = verify_capability_token(&token_header_map(&token), &ring, "anthropic")
@@ -1376,6 +1379,7 @@ mod verify_handler_tests {
                 "coordinator",
                 &[CredentialId("slack-verify".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let message = b"v0:1700000000:{\"ok\":true}";
@@ -1394,6 +1398,7 @@ mod verify_handler_tests {
                 "coordinator",
                 &[CredentialId("slack-verify".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let message = b"v0:1700000000:{\"ok\":true}";
@@ -1411,6 +1416,7 @@ mod verify_handler_tests {
                 "user:alice",
                 &[CredentialId("slack-verify".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let status = post_verify_status(&app, "slack-verify", &token, b"x", "00").await;
@@ -1428,6 +1434,7 @@ mod verify_handler_tests {
                 "coordinator",
                 &[CredentialId("slack-verify".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let message = b"x";
@@ -1445,6 +1452,7 @@ mod verify_handler_tests {
                 "coordinator",
                 &[CredentialId("some-other-entry".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let status = post_verify_status(&app, "slack-verify", &token, b"x", "00").await;
@@ -1498,6 +1506,7 @@ mod verify_handler_tests {
                 "coordinator",
                 &[CredentialId("not-a-verify-entry".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let status = post_verify_status(&app, "not-a-verify-entry", &token, b"x", "00").await;
@@ -1561,6 +1570,7 @@ mod verify_handler_tests {
                 "coordinator",
                 &[CredentialId("slack-verify".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
 
@@ -1624,6 +1634,7 @@ mod verify_handler_tests {
                 "coordinator",
                 &[CredentialId("slack-verify".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         // 3 MiB of JSON: under the proxy cap, over /verify's own (axum default 2 MiB) limit.
@@ -1687,6 +1698,7 @@ mod verify_handler_tests {
                 "coordinator",
                 &[CredentialId("slack-verify".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         // The `message` field itself (already base64 text) over the cap --
@@ -1721,6 +1733,7 @@ mod verify_handler_tests {
                 "coordinator",
                 &[CredentialId("slack-verify".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let status = get_via_ordinary_path(&app, "/slack-verify/anything", &token).await;
@@ -1740,6 +1753,7 @@ mod verify_handler_tests {
                 "coordinator",
                 &[CredentialId("slack-verify".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let message = b"v0:1700000000:{}";

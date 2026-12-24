@@ -71,6 +71,7 @@ async fn public_all_denied_403_and_dns_counter_unmoved() {
             "user:alice",
             &[CredentialId("p-denied".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let mut headers = HeaderMap::new();

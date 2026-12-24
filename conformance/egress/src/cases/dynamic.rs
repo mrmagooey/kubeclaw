@@ -342,6 +342,7 @@ fn dynamic_owner_mismatch_service_not_authorized(plane: &dyn DataPlane) -> BoxFu
         let forged =
             s.fx.keyring
                 .sign_claims_unchecked_for_tests(&Claims {
+                    tsc: None,
                     sub: stranger.to_string(),
                     workload: "job-1".to_string(),
                     creds: vec![],

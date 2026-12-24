@@ -132,7 +132,13 @@ fn rig(entries: Vec<CatalogEntry>, answers: &[(&str, &[&str])]) -> Rig {
 fn tok(rig: &Rig, sub: &str, ids: &[&str]) -> String {
     let creds: Vec<CredentialId> = ids.iter().map(|c| CredentialId((*c).to_string())).collect();
     rig.ring
-        .mint("job-1", sub, &creds, Duration::from_secs(60))
+        .mint(
+            "job-1",
+            sub,
+            &creds,
+            Duration::from_secs(60),
+            &crate::ScopeClaim::Unscoped,
+        )
         .unwrap()
 }
 

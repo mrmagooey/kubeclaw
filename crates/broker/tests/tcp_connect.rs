@@ -178,7 +178,7 @@ async fn spawn_broker(entries: Vec<CatalogEntry>, resolver: Arc<dyn Resolver>) -
 
 fn token(keyring: &KeyRing, who: &str, creds: &[&str]) -> String {
     let creds: Vec<CredentialId> = creds.iter().map(|c| CredentialId(c.to_string())).collect();
-    keyring.mint("job-1", who, &creds, Duration::from_secs(60)).unwrap()
+    keyring.mint("job-1", who, &creds, Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped).unwrap()
 }
 
 fn basic(token: &str) -> String {

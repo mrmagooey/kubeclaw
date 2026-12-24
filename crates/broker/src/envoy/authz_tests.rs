@@ -201,7 +201,13 @@ impl Rig {
             .map(|c| CredentialId((*c).to_string()))
             .collect();
         self.ring
-            .mint("job-1", sub, &creds, Duration::from_secs(60))
+            .mint(
+                "job-1",
+                sub,
+                &creds,
+                Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
+            )
             .unwrap()
     }
 

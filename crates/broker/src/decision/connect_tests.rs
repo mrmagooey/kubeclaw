@@ -211,6 +211,7 @@ async fn tunnel_broker_typ_token_403() {
             "user:alice",
             &creds(&["t-typ"]),
             Duration::from_secs(60),
+            &crate::ScopeClaim::Unscoped,
         )
         .unwrap();
     let d = deny(run(&r, meta("db.t.test:5432", Some(&broker))).await);

@@ -141,6 +141,7 @@ mod tests {
                 "p",
                 &[CredentialId("a".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let identity = ring

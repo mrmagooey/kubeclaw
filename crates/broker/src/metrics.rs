@@ -347,13 +347,13 @@ mod tests {
         use std::time::Duration;
         let ring = KeyRing::generate("k1");
         let other = KeyRing::generate("k1");
-        let tok = ring.mint("w", "s", &[], Duration::from_secs(60)).unwrap();
+        let tok = ring.mint("w", "s", &[], Duration::from_secs(60), &crate::ScopeClaim::Unscoped).unwrap();
         assert_eq!(rejection_reason(&other.verify(&tok).unwrap_err()), "bad_signature");
         assert_eq!(rejection_reason(&ring.verify("not-a-jwt").unwrap_err()), "malformed");
-        let unknown = KeyRing::generate("k2").mint("w", "s", &[], Duration::from_secs(60)).unwrap();
+        let unknown = KeyRing::generate("k2").mint("w", "s", &[], Duration::from_secs(60), &crate::ScopeClaim::Unscoped).unwrap();
         assert_eq!(rejection_reason(&ring.verify(&unknown).unwrap_err()), "unknown_key");
         assert_eq!(rejection_reason(&ring.verify_tunnel(&tok).unwrap_err()), "wrong_type");
-        let expired = ring.mint("w", "s", &[], Duration::ZERO).unwrap();
+        let expired = ring.mint("w", "s", &[], Duration::ZERO, &crate::ScopeClaim::Unscoped).unwrap();
         std::thread::sleep(Duration::from_millis(1100));
         assert_eq!(rejection_reason(&ring.verify(&expired).unwrap_err()), "expired");
         assert_eq!(rejection_reason(&anyhow::anyhow!("something else")), "other");

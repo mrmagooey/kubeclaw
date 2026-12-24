@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::catalog::CredentialId;
+use crate::scope::{ScopeClaim, TargetScope};
 use crate::secrets::{hex_lower, HostBinding};
 
 // The identity-token surface lives in `kubeclaw-capability-sdk` (docs/specs/2026-12-01-v2-extension-sdk.md section 7); every
@@ -28,6 +29,56 @@ pub use kubeclaw_capability_sdk::{
 pub const TYP_BROKER: &str = "broker";
 
 pub const TYP_TUNNEL: &str = "tunnel";
+
+/// A broker token minted for a task with a target scope: the `typ` an old verifier does not know, so it
+/// refuses the token instead of ignoring the scope (docs/specs/2026-12-24-v2-task-target-scope.md TS13).
+pub const TYP_BROKER_SCOPED: &str = "broker-scoped";
+/// The delegation twin of `TYP_BROKER_SCOPED`; valid only in Turn or Task mode.
+pub const TYP_DELEGATION_SCOPED: &str = "delegation-scoped";
+/// A scoped token or delegation longer than this (bytes of the signed compact token) is refused at mint, never
+/// shortened (docs/specs/2026-12-24-v2-task-target-scope.md TS12).
+pub const SCOPED_TOKEN_MAX_BYTES: usize = 16 * 1024;
+
+/// The scope a token carries (claim `tsc`): `{"root": "<uuid>", "targets": [...]}`, the canonical scope with the
+/// id of the task the scope is rooted at. `targets` is validated by `TargetScope`'s own deserialiser.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskScopeClaim {
+    pub root: String,
+    #[serde(flatten)]
+    pub scope: TargetScope,
+}
+
+impl TaskScopeClaim {
+    fn of(scope: &ScopeClaim) -> Option<TaskScopeClaim> {
+        match scope {
+            ScopeClaim::Unscoped => None,
+            ScopeClaim::Scoped { root, scope } => Some(TaskScopeClaim {
+                root: root.to_string(),
+                scope: (**scope).clone(),
+            }),
+        }
+    }
+
+    /// The decoded claim as a `ScopeClaim`; a root that is not a UUID is an error, never `Unscoped`.
+    fn into_scope(self) -> anyhow::Result<ScopeClaim> {
+        let root = Uuid::parse_str(&self.root)
+            .map_err(|_| anyhow::anyhow!("token scope root '{}' is not a task uuid", self.root))?;
+        Ok(ScopeClaim::Scoped {
+            root,
+            scope: std::sync::Arc::new(self.scope),
+        })
+    }
+}
+
+/// Refuses a signed scoped token above `max` bytes (the mint paths pass `SCOPED_TOKEN_MAX_BYTES`).
+fn check_scoped_len(token: &str, max: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        token.len() <= max,
+        "scoped token too large: {} bytes (maximum {max})",
+        token.len()
+    );
+    Ok(())
+}
 
 /// Gateway delegation tokens (docs/specs/2026-10-02-v2-capability-composition.md
 /// §4.1): coordinator-signed, audience-pinned to the workload gateway. A
@@ -78,6 +129,16 @@ pub struct Claims {
     /// it. Omitted from the wire when empty, so every existing token stays byte-identical.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tid: String,
+    /// The target scope of the task this token acts for. Present exactly on `typ: "broker-scoped"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tsc: Option<TaskScopeClaim>,
+}
+
+impl Claims {
+    /// The id of the scope root task; empty for an unscoped token.
+    pub fn scope_root(&self) -> &str {
+        self.tsc.as_ref().map_or("", |t| t.root.as_str())
+    }
 }
 
 fn is_zero_i64(v: &i64) -> bool {
@@ -300,6 +361,8 @@ struct DelegationTokenClaims {
     depth: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     epoch: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tsc: Option<TaskScopeClaim>,
     exp: i64,
 }
 
@@ -319,6 +382,9 @@ pub struct DelegationClaims {
     /// How many guard hops deep the holder runs: set on a guard's hook delegation (judged call's hops + 1) and copied
     /// unchanged by `mint_child`, so a guard's callees inherit the chain. `None` outside guard chains.
     pub guard_hops: Option<u8>,
+    /// The task's target scope; no `Default`, every mint site says which it means. A scoped delegation is minted
+    /// as `typ: "delegation-scoped"` and only in Turn or Task mode.
+    pub scope: ScopeClaim,
 }
 
 fn nonempty(v: &Option<String>) -> bool {
@@ -344,6 +410,9 @@ fn check_delegation_shape(c: &DelegationClaims) -> anyhow::Result<()> {
         if uuid::Uuid::parse_str(r).is_err() {
             anyhow::bail!("delegation agent_run must be a UUID");
         }
+    }
+    if matches!(c.scope, ScopeClaim::Scoped { .. }) && c.mode == DelegationMode::Service {
+        anyhow::bail!("a scoped delegation is valid only in turn or task mode");
     }
     match c.mode {
         DelegationMode::Turn => {
@@ -397,6 +466,14 @@ fn check_delegation_shape(c: &DelegationClaims) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The `typ` a broker token minted for `scope` carries.
+fn broker_typ(scope: &ScopeClaim) -> &'static str {
+    match scope {
+        ScopeClaim::Unscoped => TYP_BROKER,
+        ScopeClaim::Scoped { .. } => TYP_BROKER_SCOPED,
+    }
+}
+
 /// Ed25519 signing/verification keys, addressed by `kid`: the broker's key ring. A newtype over
 /// `kubeclaw_capability_sdk::KeyRing` (generate, JSON, load, rotate, the identity mints and the signing primitives live
 /// there and are reached through `Deref`/`DerefMut`) plus the broker's own mints and verifiers (broker, tunnel, service,
@@ -448,8 +525,15 @@ impl KeyRing {
         principal: &str,
         creds: &[CredentialId],
         ttl: Duration,
+        scope: &ScopeClaim,
     ) -> anyhow::Result<String> {
-        self.mint_until(workload, principal, creds, kubeclaw_capability_sdk::KeyRing::expiry_secs(ttl)?)
+        self.mint_until(
+            workload,
+            principal,
+            creds,
+            kubeclaw_capability_sdk::KeyRing::expiry_secs(ttl)?,
+            scope,
+        )
     }
 
     /// Like `mint`, but the caller states the absolute expiry (unix seconds). The G6b exchange hands it the SAME
@@ -462,19 +546,21 @@ impl KeyRing {
         principal: &str,
         creds: &[CredentialId],
         exp: i64,
+        scope: &ScopeClaim,
     ) -> anyhow::Result<String> {
         let claims = Claims {
             sub: principal.to_string(),
             workload: workload.to_string(),
             creds: creds.iter().map(|c| c.0.clone()).collect(),
             exp,
-            typ: TYP_BROKER.to_string(),
+            typ: broker_typ(scope).to_string(),
             pri: String::new(),
             svc: Vec::new(),
             svc_exp: 0,
             tid: String::new(),
+            tsc: TaskScopeClaim::of(scope),
         };
-        self.sign(&claims)
+        self.sign_claims_scoped(&claims)
     }
 
     /// Like `mint`, but also names the principal this token acts for and the dynamic services it may spend (spec 4.3).
@@ -484,6 +570,7 @@ impl KeyRing {
     /// The token lives the full `ttl`; only the descriptors are capped: `svc_exp = min(now + SERVICE_TOKEN_MAX_TTL,
     /// exp)` (zero when there are none), so a long-running job keeps its catalog credentials but its services stop
     /// within 15 minutes.
+    #[allow(clippy::too_many_arguments)]
     pub fn mint_with_services(
         &self,
         workload: &str,
@@ -492,6 +579,7 @@ impl KeyRing {
         pri: &str,
         svc: &[SvcDescriptor],
         ttl: Duration,
+        scope: &ScopeClaim,
     ) -> anyhow::Result<String> {
         let exp = kubeclaw_capability_sdk::KeyRing::expiry_secs(ttl)?;
         let svc_exp = if svc.is_empty() {
@@ -500,13 +588,14 @@ impl KeyRing {
             let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
             exp.min(now + SERVICE_TOKEN_MAX_TTL.as_secs() as i64)
         };
-        self.mint_services_signed(workload, principal, creds, pri, svc, exp, svc_exp, "")
+        self.mint_services_signed(workload, principal, creds, pri, svc, exp, svc_exp, "", scope)
     }
 
     /// `mint_with_services` with the caller stating the absolute expiry (the G6b exchange reports the same `exp`). With
     /// descriptors an `exp` more than `SERVICE_TOKEN_MAX_TTL` (+1 s) ahead is refused rather than clamped: the caller
     /// owns the sanity of a value it also reports to the client. The descriptors then live exactly as long as the
     /// token (`svc_exp = exp`).
+    #[allow(clippy::too_many_arguments)]
     pub fn mint_with_services_until(
         &self,
         workload: &str,
@@ -515,6 +604,7 @@ impl KeyRing {
         pri: &str,
         svc: &[SvcDescriptor],
         exp: i64,
+        scope: &ScopeClaim,
     ) -> anyhow::Result<String> {
         if !svc.is_empty() {
             let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
@@ -525,7 +615,7 @@ impl KeyRing {
             );
         }
         let svc_exp = if svc.is_empty() { 0 } else { exp };
-        self.mint_services_signed(workload, principal, creds, pri, svc, exp, svc_exp, "")
+        self.mint_services_signed(workload, principal, creds, pri, svc, exp, svc_exp, "", scope)
     }
 
     /// The per-call token of a capability's `user_credentials` (forgejo #118): `typ` broker, `sub = pri = <principal uuid>`,
@@ -541,6 +631,7 @@ impl KeyRing {
         svc: &[SvcDescriptor],
         turn_id: &str,
         ttl: Duration,
+        scope: &ScopeClaim,
     ) -> anyhow::Result<String> {
         anyhow::ensure!(
             ttl <= USER_CREDENTIAL_TTL,
@@ -563,7 +654,7 @@ impl KeyRing {
             "every descriptor in a user-credential token must be owned by its principal"
         );
         let exp = kubeclaw_capability_sdk::KeyRing::expiry_secs(ttl)?;
-        self.mint_services_signed(workload, pri, &[], pri, svc, exp, exp, turn_id)
+        self.mint_services_signed(workload, pri, &[], pri, svc, exp, exp, turn_id, scope)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -577,6 +668,7 @@ impl KeyRing {
         exp: i64,
         svc_exp: i64,
         tid: &str,
+        scope: &ScopeClaim,
     ) -> anyhow::Result<String> {
         check_service_descriptors(pri, svc)?;
         let claims = Claims {
@@ -584,13 +676,23 @@ impl KeyRing {
             workload: workload.to_string(),
             creds: creds.iter().map(|c| c.0.clone()).collect(),
             exp,
-            typ: TYP_BROKER.to_string(),
+            typ: broker_typ(scope).to_string(),
             pri: pri.to_string(),
             svc: svc.to_vec(),
             svc_exp,
             tid: tid.to_string(),
+            tsc: TaskScopeClaim::of(scope),
         };
-        self.sign(&claims)
+        self.sign_claims_scoped(&claims)
+    }
+
+    /// Signs broker claims; a token that carries a scope is refused above `SCOPED_TOKEN_MAX_BYTES`, never shortened.
+    fn sign_claims_scoped(&self, claims: &Claims) -> anyhow::Result<String> {
+        let token = self.sign(claims)?;
+        if claims.tsc.is_some() {
+            check_scoped_len(&token, SCOPED_TOKEN_MAX_BYTES)?;
+        }
+        Ok(token)
     }
 
     /// Signs ARBITRARY broker claims with no mint-side checks. Test-only (compiled only with the `test-support` feature, which no shipped binary enables): lets the broker's own verify-side defences
@@ -628,6 +730,7 @@ impl KeyRing {
             svc: Vec::new(),
             svc_exp: 0,
             tid: String::new(),
+            tsc: None,
         };
         self.sign(&claims)
     }
@@ -649,8 +752,20 @@ impl KeyRing {
         validation.leeway = 0;
 
         let mut data = jsonwebtoken::decode::<Claims>(token, &decoding_key, &validation)?;
-        if data.claims.typ != TYP_BROKER {
-            anyhow::bail!("token typ '{}' is not a broker token", data.claims.typ);
+        match data.claims.typ.as_str() {
+            TYP_BROKER => anyhow::ensure!(
+                data.claims.tsc.is_none(),
+                "a broker token must not carry a target scope"
+            ),
+            TYP_BROKER_SCOPED => {
+                let tsc = data.claims.tsc.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("a broker-scoped token must carry a target scope")
+                })?;
+                Uuid::parse_str(&tsc.root).map_err(|_| {
+                    anyhow::anyhow!("token scope root '{}' is not a task uuid", tsc.root)
+                })?;
+            }
+            other => anyhow::bail!("token typ '{other}' is not a broker token"),
         }
         if data.claims.svc.len() > MAX_SVC_DESCRIPTORS {
             anyhow::bail!(
@@ -689,6 +804,10 @@ impl KeyRing {
         if data.claims.typ != TYP_TUNNEL {
             anyhow::bail!("token typ '{}' is not a tunnel token", data.claims.typ);
         }
+        anyhow::ensure!(
+            data.claims.tsc.is_none(),
+            "a tunnel token must not carry a target scope"
+        );
         Ok(data.claims)
     }
 
@@ -697,8 +816,10 @@ impl KeyRing {
     pub fn mint_delegation(&self, c: &DelegationClaims, ttl: Duration) -> anyhow::Result<String> {
         check_delegation_shape(c)?;
         let exp = kubeclaw_capability_sdk::KeyRing::expiry_secs(ttl)?;
-        self.sign(&DelegationTokenClaims {
-            typ: TYP_DELEGATION.to_string(),
+        let tsc = TaskScopeClaim::of(&c.scope);
+        let typ = if tsc.is_some() { TYP_DELEGATION_SCOPED } else { TYP_DELEGATION };
+        let token = self.sign(&DelegationTokenClaims {
+            typ: typ.to_string(),
             aud: GATEWAY_AUDIENCE.to_string(),
             sub: c.sub.clone(),
             via: c.via.clone(),
@@ -711,8 +832,13 @@ impl KeyRing {
             guard_hops: c.guard_hops,
             depth: c.depth,
             epoch: c.epoch,
+            tsc,
             exp,
-        })
+        })?;
+        if matches!(c.scope, ScopeClaim::Scoped { .. }) {
+            check_scoped_len(&token, SCOPED_TOKEN_MAX_BYTES)?;
+        }
+        Ok(token)
     }
 
     /// Fail-closed on unknown `kid`, signature, expiry, `typ != "delegation"`,
@@ -737,9 +863,17 @@ impl KeyRing {
         let data =
             jsonwebtoken::decode::<DelegationTokenClaims>(token, &decoding_key, &validation)?;
         let w = data.claims;
-        if w.typ != TYP_DELEGATION {
-            anyhow::bail!("token typ '{}' is not a delegation token", w.typ);
-        }
+        let scope = match (w.typ.as_str(), w.tsc) {
+            (TYP_DELEGATION, None) => ScopeClaim::Unscoped,
+            (TYP_DELEGATION_SCOPED, Some(tsc)) => tsc.into_scope()?,
+            (TYP_DELEGATION, Some(_)) => {
+                anyhow::bail!("a delegation token must not carry a target scope")
+            }
+            (TYP_DELEGATION_SCOPED, None) => {
+                anyhow::bail!("a delegation-scoped token must carry a target scope")
+            }
+            (other, _) => anyhow::bail!("token typ '{other}' is not a delegation token"),
+        };
         let claims = DelegationClaims {
             sub: w.sub,
             via: w.via,
@@ -752,6 +886,7 @@ impl KeyRing {
             task_id: w.task_id,
             agent_run: w.agent_run,
             guard_hops: w.guard_hops,
+            scope,
         };
         check_delegation_shape(&claims)?;
         Ok((claims, w.exp))
@@ -964,6 +1099,7 @@ mod tests {
                 "user:alice",
                 &[CredentialId("anthropic".into())],
                 Duration::from_secs(60),
+                &ScopeClaim::Unscoped,
             )
             .expect("mint should succeed");
         let claims = ring
@@ -983,6 +1119,7 @@ mod tests {
                 "user:alice",
                 &[CredentialId("anthropic".into())],
                 Duration::from_secs(60),
+                &ScopeClaim::Unscoped,
             )
             .unwrap();
         ring.rotate("k2");
@@ -1004,6 +1141,7 @@ mod tests {
                 "user:alice",
                 &[CredentialId("anthropic".into())],
                 Duration::from_secs(60),
+                &ScopeClaim::Unscoped,
             )
             .unwrap();
         let err = ring_a
@@ -1021,6 +1159,7 @@ mod tests {
                 "user:alice",
                 &[CredentialId("anthropic".into())],
                 Duration::from_secs(0),
+                &ScopeClaim::Unscoped,
             )
             .unwrap();
         // exp is truncated to whole seconds and verify() uses zero leeway;
@@ -1039,6 +1178,7 @@ mod tests {
                 "user:alice",
                 &[CredentialId("anthropic".into())],
                 Duration::from_secs(60),
+                &ScopeClaim::Unscoped,
             )
             .unwrap();
 
@@ -1075,6 +1215,7 @@ mod tests {
                 "user:alice",
                 &[CredentialId("anthropic".into())],
                 Duration::from_secs(60),
+                &ScopeClaim::Unscoped,
             )
             .unwrap();
         let ring_b = KeyRing::from_json(&ring_a.to_json().unwrap()).unwrap();
@@ -1093,6 +1234,7 @@ mod tests {
                 "user:alice",
                 &[CredentialId("anthropic".into())],
                 Duration::from_secs(60),
+                &ScopeClaim::Unscoped,
             )
             .unwrap();
         ring.rotate("k2");
@@ -1114,6 +1256,7 @@ mod tests {
                 "user:alice",
                 &[CredentialId("anthropic".to_string())],
                 Duration::from_secs(60),
+                &ScopeClaim::Unscoped,
             )
             .unwrap();
         // Positive control: it IS a valid broker token.
@@ -1168,6 +1311,7 @@ mod tests {
         let exp = sdk_expiry_secs(Duration::from_secs(60)).unwrap();
         let forged = ring
             .sign(&Claims {
+                tsc: None,
                 typ: TYP_IDENTITY.to_string(),
                 pri: String::new(),
                 svc: Vec::new(),
@@ -1193,6 +1337,7 @@ mod tests {
                 "user:alice",
                 &[CredentialId("anthropic".to_string())],
                 Duration::from_secs(60),
+                &ScopeClaim::Unscoped,
             )
             .unwrap();
         assert!(ring.verify(&genuine).is_ok());
@@ -1225,6 +1370,7 @@ mod tests {
                 "user:alice",
                 &[CredentialId("anthropic".into())],
                 Duration::from_secs(60),
+                &ScopeClaim::Unscoped,
             )
             .unwrap();
         // Positive control: it IS a valid broker token.
@@ -1271,6 +1417,7 @@ mod tests {
         let exp = sdk_expiry_secs(Duration::from_secs(60)).unwrap();
         let forged = ring
             .sign(&Claims {
+                tsc: None,
                 sub: "channel:signal-1".to_string(),
                 workload: "channel-local-1".to_string(),
                 creds: vec!["tunnel-echo".to_string()],
@@ -1310,6 +1457,7 @@ mod tests {
                 "user:alice",
                 &[CredentialId("tunnel-echo".into())],
                 Duration::from_secs(60),
+                &ScopeClaim::Unscoped,
             )
             .unwrap();
         assert!(
@@ -1363,6 +1511,7 @@ mod tests {
                 "user:alice",
                 &[CredentialId("anthropic".into())],
                 huge,
+                &ScopeClaim::Unscoped,
             )
             .is_err(),
             "mint must reject a ttl that would overflow SystemTime, not panic"
@@ -1385,6 +1534,7 @@ mod tests {
                 "user:alice",
                 &[CredentialId("anthropic".into())],
                 Duration::from_secs(60),
+                &ScopeClaim::Unscoped,
             )
             .is_ok());
         assert!(ring
@@ -1399,6 +1549,7 @@ mod tests {
 
     fn turn_claims(via: &str) -> DelegationClaims {
         DelegationClaims {
+            scope: ScopeClaim::Unscoped,
             agent_run: None,
             guard_hops: None,
             sub: "11111111-1111-1111-1111-111111111111".to_string(),
@@ -1415,6 +1566,7 @@ mod tests {
 
     fn service_claims() -> DelegationClaims {
         DelegationClaims {
+            scope: ScopeClaim::Unscoped,
             agent_run: None,
             guard_hops: None,
             sub: "22222222-2222-2222-2222-222222222222".to_string(),
@@ -1878,6 +2030,7 @@ mod tests {
 
     fn forged_as_claims(ring: &KeyRing) -> String {
         ring.sign(&Claims {
+            tsc: None,
             sub: "p".into(),
             workload: "w".into(),
             creds: vec!["anthropic".into()],
@@ -1906,6 +2059,7 @@ mod tests {
                 "p",
                 &[CredentialId("anthropic".into())],
                 Duration::from_secs(60),
+                &ScopeClaim::Unscoped,
             )
             .unwrap();
         assert!(ring.verify(&broker).is_ok(), "positive control");
@@ -2134,6 +2288,7 @@ mod tests {
     }
     fn task_claims() -> DelegationClaims {
         DelegationClaims {
+            scope: ScopeClaim::Unscoped,
             agent_run: None,
             guard_hops: None,
             sub: "11111111-1111-1111-1111-111111111111".to_string(),
@@ -2308,11 +2463,13 @@ mod tests {
                 principal,
                 &[CredentialId("a".into()), CredentialId("b".into())],
                 exp,
+                &ScopeClaim::Unscoped,
             )
             .unwrap();
         assert_eq!(
             ring.verify(&token).unwrap(),
             Claims {
+                tsc: None,
                 sub: principal.into(),
                 workload: "capability:docs".into(),
                 creds: vec!["a".into(), "b".into()],
@@ -2333,7 +2490,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
-        let token = ring.mint("w", "p", &[], Duration::from_secs(60)).unwrap();
+        let token = ring.mint("w", "p", &[], Duration::from_secs(60), &ScopeClaim::Unscoped).unwrap();
         let exp = ring.verify(&token).unwrap().exp;
         assert!(
             (t0 + 59..=t0 + 61).contains(&exp),
@@ -2345,7 +2502,7 @@ mod tests {
     fn mint_until_a_past_exp_is_refused_by_verify_and_a_delegation_is_not_a_broker_token() {
         let ring = KeyRing::generate("k1");
         let past = ring
-            .mint_until("w", "p", &[CredentialId("a".into())], 1)
+            .mint_until("w", "p", &[CredentialId("a".into())], 1, &ScopeClaim::Unscoped)
             .unwrap();
         assert!(
             ring.verify(&past).is_err(),
@@ -2354,6 +2511,7 @@ mod tests {
         let delegation = ring
             .mint_delegation(
                 &DelegationClaims {
+                    scope: ScopeClaim::Unscoped,
                     agent_run: None,
                     guard_hops: None,
                     sub: "p".into(),
@@ -2373,7 +2531,7 @@ mod tests {
             ring.verify(&delegation).is_err(),
             "typ delegation is refused on the credential path"
         );
-        let ok = ring.mint_until("w", "p", &[], 4_000_000_000).unwrap();
+        let ok = ring.mint_until("w", "p", &[], 4_000_000_000, &ScopeClaim::Unscoped).unwrap();
         assert!(ring.verify(&ok).is_ok(), "positive control");
     }
 
@@ -2422,7 +2580,7 @@ mod tests {
     #[test]
     fn empty_pri_and_svc_are_omitted_from_the_wire_so_existing_tokens_do_not_grow() {
         let ring = KeyRing::generate("k1");
-        let token = ring.mint("w", "p", &[], Duration::from_secs(60)).unwrap();
+        let token = ring.mint("w", "p", &[], Duration::from_secs(60), &ScopeClaim::Unscoped).unwrap();
         let p = payload_json(&token);
         assert!(p.get("pri").is_none(), "{p}");
         assert!(p.get("svc").is_none(), "{p}");
@@ -2480,6 +2638,7 @@ mod tests {
                 &user.to_string(),
                 &svc,
                 Duration::from_secs(60),
+                &ScopeClaim::Unscoped,
             )
             .unwrap();
         let c = ring.verify(&token).unwrap();
@@ -2525,7 +2684,7 @@ mod tests {
                 &[],
                 &alice.to_string(),
                 &[tmpl(alice)],
-                Duration::from_secs(60)
+                Duration::from_secs(60), &ScopeClaim::Unscoped
             )
             .is_ok());
         assert!(ring
@@ -2535,7 +2694,7 @@ mod tests {
                 &[],
                 &alice.to_string(),
                 &[tmpl(bob)],
-                Duration::from_secs(60)
+                Duration::from_secs(60), &ScopeClaim::Unscoped
             )
             .is_err());
     }
@@ -2591,11 +2750,11 @@ mod tests {
         let ring = KeyRing::generate("k1");
         let sixteen: Vec<_> = (1..=16).map(svc_desc).collect();
         assert!(ring
-            .mint_with_services("w", "p", &[], "", &sixteen, Duration::from_secs(60))
+            .mint_with_services("w", "p", &[], "", &sixteen, Duration::from_secs(60), &ScopeClaim::Unscoped)
             .is_ok());
         let seventeen: Vec<_> = (1..=17).map(svc_desc).collect();
         let err = ring
-            .mint_with_services("w", "p", &[], "", &seventeen, Duration::from_secs(60))
+            .mint_with_services("w", "p", &[], "", &seventeen, Duration::from_secs(60), &ScopeClaim::Unscoped)
             .unwrap_err();
         assert!(err.to_string().contains("at most 16"), "{err}");
     }
@@ -2627,6 +2786,7 @@ mod tests {
                 &svc,
                 "turn-42",
                 USER_CREDENTIAL_TTL,
+                &ScopeClaim::Unscoped,
             )
             .unwrap();
         let c = ring.verify(&tok).unwrap();
@@ -2662,45 +2822,45 @@ mod tests {
         let ttl = USER_CREDENTIAL_TTL;
         assert_eq!(USER_CREDENTIAL_TTL, Duration::from_secs(120));
         assert!(
-            ring.mint_user_credentials(w, &p, &ok, "t", ttl + Duration::from_secs(1))
+            ring.mint_user_credentials(w, &p, &ok, "t", ttl + Duration::from_secs(1), &ScopeClaim::Unscoped)
                 .is_err(),
             "ttl above 120 s"
         );
         assert!(
-            ring.mint_user_credentials(w, &p, &[], "t", ttl).is_err(),
+            ring.mint_user_credentials(w, &p, &[], "t", ttl, &ScopeClaim::Unscoped).is_err(),
             "empty svc"
         );
         assert!(
-            ring.mint_user_credentials(w, "", &ok, "t", ttl).is_err(),
+            ring.mint_user_credentials(w, "", &ok, "t", ttl, &ScopeClaim::Unscoped).is_err(),
             "empty pri"
         );
         assert!(
-            ring.mint_user_credentials(w, "not-a-uuid", &ok, "t", ttl)
+            ring.mint_user_credentials(w, "not-a-uuid", &ok, "t", ttl, &ScopeClaim::Unscoped)
                 .is_err(),
             "pri not a uuid"
         );
         assert!(
-            ring.mint_user_credentials(w, &p, &ok, "", ttl).is_err(),
+            ring.mint_user_credentials(w, &p, &ok, "", ttl, &ScopeClaim::Unscoped).is_err(),
             "empty turn id"
         );
         assert!(
-            ring.mint_user_credentials(w, &p, &[owned_desc(1, other)], "t", ttl)
+            ring.mint_user_credentials(w, &p, &[owned_desc(1, other)], "t", ttl, &ScopeClaim::Unscoped)
                 .is_err(),
             "a descriptor owned by another user"
         );
         assert!(
-            ring.mint_user_credentials(w, &p, &[svc_desc(1)], "t", ttl)
+            ring.mint_user_credentials(w, &p, &[svc_desc(1)], "t", ttl, &ScopeClaim::Unscoped)
                 .is_err(),
             "an ownerless (shared) descriptor does not belong in a per-user token"
         );
         assert!(
-            ring.mint_user_credentials(w, &p, &[owned_desc(1, pri), owned_desc(1, pri)], "t", ttl)
+            ring.mint_user_credentials(w, &p, &[owned_desc(1, pri), owned_desc(1, pri)], "t", ttl, &ScopeClaim::Unscoped)
                 .is_err(),
             "duplicate descriptor ids"
         );
         let many: Vec<_> = (0..17u128).map(|n| owned_desc(n + 1, pri)).collect();
         assert!(
-            ring.mint_user_credentials(w, &p, &many, "t", ttl).is_err(),
+            ring.mint_user_credentials(w, &p, &many, "t", ttl, &ScopeClaim::Unscoped).is_err(),
             "more than 16"
         );
     }
@@ -2710,7 +2870,7 @@ mod tests {
         let ring = KeyRing::generate("k1");
         // The wire form of every pre-existing mint path has no `tid` member.
         let plain = ring
-            .mint_with_services("job-1", "u", &[], "", &[], Duration::from_secs(60))
+            .mint_with_services("job-1", "u", &[], "", &[], Duration::from_secs(60), &ScopeClaim::Unscoped)
             .unwrap();
         let payload = plain.split('.').nth(1).unwrap();
         let json: serde_json::Value =
@@ -2733,6 +2893,7 @@ mod tests {
                 &[owned_desc(1, pri)],
                 "turn-9",
                 USER_CREDENTIAL_TTL,
+                &ScopeClaim::Unscoped,
             )
             .unwrap();
         let payload = user.split('.').nth(1).unwrap();
@@ -2747,7 +2908,7 @@ mod tests {
         let svc = vec![svc_desc(1)];
         let creds = [CredentialId("anthropic".into())];
         let long = ring
-            .mint_with_services("job-1", "u", &creds, "", &svc, Duration::from_secs(3600))
+            .mint_with_services("job-1", "u", &creds, "", &svc, Duration::from_secs(3600), &ScopeClaim::Unscoped)
             .unwrap();
         let c = ring.verify(&long).unwrap();
         assert!(
@@ -2763,14 +2924,14 @@ mod tests {
         assert_eq!(c.svc, svc);
         assert_eq!(c.creds, vec!["anthropic".to_string()]);
         let short = ring
-            .mint_with_services("job-1", "u", &[], "", &svc, Duration::from_secs(60))
+            .mint_with_services("job-1", "u", &[], "", &svc, Duration::from_secs(60), &ScopeClaim::Unscoped)
             .unwrap();
         let c = ring.verify(&short).unwrap();
         assert!(c.exp <= unix_now() + 61);
         assert_eq!(c.svc_exp, c.exp, "a shorter ttl bounds the descriptors too");
         // Without descriptors there is no svc_exp at all, on the wire or in the claims.
         let plain = ring
-            .mint_with_services("job-1", "u", &[], "", &[], Duration::from_secs(3600))
+            .mint_with_services("job-1", "u", &[], "", &[], Duration::from_secs(3600), &ScopeClaim::Unscoped)
             .unwrap();
         let c = ring.verify(&plain).unwrap();
         assert!(c.exp > unix_now() + 3000);
@@ -2787,6 +2948,7 @@ mod tests {
     #[cfg(feature = "test-support")]
     fn forged_svc_claims(svc_exp: i64, exp: i64, svc: Vec<SvcDescriptor>) -> Claims {
         Claims {
+            tsc: None,
             sub: "u".into(),
             workload: "w".into(),
             creds: vec!["anthropic".into()],
@@ -2845,14 +3007,14 @@ mod tests {
         let ring = KeyRing::generate("k1");
         let svc = vec![svc_desc(1)];
         assert!(ring
-            .mint_with_services_until("w", "u", &[], "", &svc, unix_now() + 3600)
+            .mint_with_services_until("w", "u", &[], "", &svc, unix_now() + 3600, &ScopeClaim::Unscoped)
             .is_err());
         let ok = ring
-            .mint_with_services_until("w", "u", &[], "", &svc, unix_now() + 900)
+            .mint_with_services_until("w", "u", &[], "", &svc, unix_now() + 900, &ScopeClaim::Unscoped)
             .unwrap();
         assert_eq!(ring.verify(&ok).unwrap().svc, svc);
         assert!(
-            ring.mint_with_services_until("w", "u", &[], "", &[], unix_now() + 3600)
+            ring.mint_with_services_until("w", "u", &[], "", &[], unix_now() + 3600, &ScopeClaim::Unscoped)
                 .is_ok(),
             "no descriptors, no cap"
         );
@@ -2866,7 +3028,7 @@ mod tests {
                 &[],
                 &uuid::Uuid::from_u128(8).to_string(),
                 &[owned],
-                unix_now() + 60
+                unix_now() + 60, &ScopeClaim::Unscoped
             )
             .is_err());
     }
@@ -2888,6 +3050,7 @@ mod tests {
                 &alice.to_string(),
                 std::slice::from_ref(&owned_by_bob),
                 Duration::from_secs(60),
+                &ScopeClaim::Unscoped,
             )
             .unwrap_err();
         assert!(
@@ -2896,11 +3059,11 @@ mod tests {
         );
         // No principal at all + an owned descriptor is the same refusal.
         assert!(ring
-            .mint_with_services("w", "p", &[], "", &[owned_by_bob], Duration::from_secs(60))
+            .mint_with_services("w", "p", &[], "", &[owned_by_bob], Duration::from_secs(60), &ScopeClaim::Unscoped)
             .is_err());
         // A principal that is not a uuid is refused even with no descriptors.
         assert!(ring
-            .mint_with_services("w", "p", &[], "user:alice", &[], Duration::from_secs(60))
+            .mint_with_services("w", "p", &[], "user:alice", &[], Duration::from_secs(60), &ScopeClaim::Unscoped)
             .is_err());
         // Duplicate descriptor ids are ambiguous.
         assert!(ring
@@ -2910,7 +3073,7 @@ mod tests {
                 &[],
                 "",
                 &[svc_desc(1), svc_desc(1)],
-                Duration::from_secs(60)
+                Duration::from_secs(60), &ScopeClaim::Unscoped
             )
             .is_err());
     }
@@ -2920,6 +3083,7 @@ mod tests {
         let ring = KeyRing::generate("k1");
         let forged = ring
             .sign(&Claims {
+                tsc: None,
                 sub: "p".into(),
                 workload: "w".into(),
                 creds: vec![],
@@ -3107,6 +3271,7 @@ mod tests {
                 "p",
                 &[CredentialId("a".into())],
                 Duration::from_secs(60),
+                &ScopeClaim::Unscoped,
             )
             .unwrap();
         let tunnel = ring
@@ -3123,6 +3288,7 @@ mod tests {
         let delegation = ring
             .mint_delegation(
                 &DelegationClaims {
+                    scope: ScopeClaim::Unscoped,
                     agent_run: None,
                     guard_hops: None,
                     sub: "p".into(),
@@ -3327,7 +3493,7 @@ mod tests {
         let ring = KeyRing::generate("k1");
         let vr = ring.verifying_only();
         let broker = ring
-            .mint("w", "p", &[CredentialId("a".into())], Duration::from_secs(60))
+            .mint("w", "p", &[CredentialId("a".into())], Duration::from_secs(60), &ScopeClaim::Unscoped)
             .unwrap();
         let tunnel = ring
             .mint_tunnel("w", "p", &[CredentialId("a".into())], Duration::from_secs(60))
@@ -3338,6 +3504,7 @@ mod tests {
         let delegation = ring
             .mint_delegation(
                 &DelegationClaims {
+                    scope: ScopeClaim::Unscoped,
                     agent_run: None,
                     guard_hops: None,
                     sub: "p".into(),
@@ -3385,5 +3552,365 @@ mod tests {
                 .unwrap();
             assert!(vr.verify_egress_report(&t).is_err(), "{typ}/{aud}");
         }
+    }
+
+    // ---- target scope claims (docs/specs/2026-12-24-v2-task-target-scope.md TS13) ----
+
+    const SCOPE_ROOT: &str = "5d0c7a30-2b0a-4c8e-9a41-0d2f6a1b7c11";
+
+    fn scoped(hosts: &[&str]) -> ScopeClaim {
+        let targets: Vec<_> = hosts.iter().map(|h| serde_json::json!({ "host": h })).collect();
+        let scope = TargetScope::parse(&serde_json::json!({ "targets": targets })).unwrap();
+        ScopeClaim::Scoped {
+            root: Uuid::parse_str(SCOPE_ROOT).unwrap(),
+            scope: std::sync::Arc::new(scope),
+        }
+    }
+
+    fn tsc_json(hosts: &[&str]) -> serde_json::Value {
+        let ScopeClaim::Scoped { scope, .. } = scoped(hosts) else {
+            unreachable!()
+        };
+        let mut v = scope.canonical_json();
+        v["root"] = serde_json::json!(SCOPE_ROOT);
+        v
+    }
+
+    /// The `verify` this release replaced, frozen: an exact `typ == "broker"` check and nothing about `tsc`.
+    fn frozen_old_verify(ring: &KeyRing, token: &str) -> anyhow::Result<Claims> {
+        let key = ring.decoding_key(token)?;
+        let mut validation = Validation::new(Algorithm::EdDSA);
+        validation.leeway = 0;
+        let data = jsonwebtoken::decode::<Claims>(token, &key, &validation)?;
+        if data.claims.typ != "broker" {
+            anyhow::bail!("token typ '{}' is not a broker token", data.claims.typ);
+        }
+        Ok(data.claims)
+    }
+
+    fn base_claims(typ: &str, tsc: Option<serde_json::Value>) -> serde_json::Value {
+        let mut v = serde_json::json!({
+            "sub": "u", "workload": "w", "creds": ["c"], "exp": far_future(), "typ": typ,
+        });
+        if let Some(t) = tsc {
+            v["tsc"] = t;
+        }
+        v
+    }
+
+    #[test]
+    fn scoped_mint_uses_the_scoped_typ_and_unscoped_does_not() {
+        let ring = KeyRing::generate("k1");
+        let creds = [CredentialId("c".to_string())];
+        let ttl = Duration::from_secs(60);
+        let plain = ring.mint("w", "u", &creds, ttl, &ScopeClaim::Unscoped).unwrap();
+        let p = payload_json(&plain);
+        assert_eq!(p["typ"], "broker");
+        assert!(p.get("tsc").is_none(), "an unscoped token has no tsc member");
+        // the exact bytes of an unscoped claims value do not change
+        let c = Claims {
+            sub: "u".into(),
+            workload: "w".into(),
+            creds: vec!["c".into()],
+            exp: 1_900_000_000,
+            typ: TYP_BROKER.into(),
+            pri: String::new(),
+            svc: Vec::new(),
+            svc_exp: 0,
+            tid: String::new(),
+            tsc: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&c).unwrap(),
+            r#"{"sub":"u","workload":"w","creds":["c"],"exp":1900000000,"typ":"broker"}"#
+        );
+
+        let sc = scoped(&["api.example.com"]);
+        let tok = ring.mint("w", "u", &creds, ttl, &sc).unwrap();
+        let p = payload_json(&tok);
+        assert_eq!(p["typ"], "broker-scoped");
+        assert_eq!(p["tsc"], tsc_json(&["api.example.com"]));
+        let claims = ring.verify(&tok).unwrap();
+        assert_eq!(claims.typ, TYP_BROKER_SCOPED);
+        assert_eq!(claims.scope_root(), SCOPE_ROOT);
+        assert_eq!(ring.verify(&plain).unwrap().scope_root(), "");
+        // every broker mint takes the claim
+        let until = ring.mint_until("w", "u", &creds, far_future(), &sc).unwrap();
+        assert_eq!(payload_json(&until)["typ"], "broker-scoped");
+        let svc = [svc_desc(1)];
+        let ws = ring
+            .mint_with_services("w", "u", &creds, "", &svc, ttl, &sc)
+            .unwrap();
+        assert_eq!(payload_json(&ws)["typ"], "broker-scoped");
+        let wsu = ring
+            .mint_with_services_until("w", "u", &creds, "", &svc, far_future().min(sdk_expiry_secs(Duration::from_secs(300)).unwrap()), &sc)
+            .unwrap();
+        assert_eq!(payload_json(&wsu)["tsc"]["root"], SCOPE_ROOT);
+        let pri = "33333333-3333-3333-3333-333333333333";
+        let mut d = svc_desc(2);
+        d.owner = Some(Uuid::parse_str(pri).unwrap());
+        let uc = ring
+            .mint_user_credentials("w", pri, &[d.clone()], "t-1", Duration::from_secs(60), &sc)
+            .unwrap();
+        assert_eq!(payload_json(&uc)["typ"], "broker-scoped");
+        let uc = ring
+            .mint_user_credentials("w", pri, &[d], "t-1", Duration::from_secs(60), &ScopeClaim::Unscoped)
+            .unwrap();
+        assert_eq!(payload_json(&uc)["typ"], "broker");
+    }
+
+    #[test]
+    fn verify_requires_tsc_exactly_for_the_scoped_typ() {
+        let ring = KeyRing::generate("k1");
+        let ok = tsc_json(&["a.example.com"]);
+        let sign = |v: serde_json::Value| ring.sign(&v).unwrap();
+        assert!(ring.verify(&sign(base_claims("broker-scoped", Some(ok.clone())))).is_ok());
+        assert!(ring.verify(&sign(base_claims("broker", None))).is_ok());
+        // a plain broker token that carries tsc
+        assert!(ring.verify(&sign(base_claims("broker", Some(ok.clone())))).is_err());
+        // a scoped token without one
+        assert!(ring.verify(&sign(base_claims("broker-scoped", None))).is_err());
+        // a root that is not a uuid, a missing root
+        let mut bad_root = ok.clone();
+        bad_root["root"] = serde_json::json!("not-a-uuid");
+        assert!(ring.verify(&sign(base_claims("broker-scoped", Some(bad_root)))).is_err());
+        let mut no_root = ok.clone();
+        no_root.as_object_mut().unwrap().remove("root");
+        assert!(ring.verify(&sign(base_claims("broker-scoped", Some(no_root)))).is_err());
+        // targets that fail parse: empty, unknown member, a bad host, none at all
+        for bad in [
+            serde_json::json!({"root": SCOPE_ROOT, "targets": []}),
+            serde_json::json!({"root": SCOPE_ROOT, "targets": [{"host": "a.example.com", "bogus": 1}]}),
+            serde_json::json!({"root": SCOPE_ROOT, "targets": [{"host": "a b"}]}),
+            serde_json::json!({"root": SCOPE_ROOT}),
+            serde_json::json!({"root": SCOPE_ROOT, "targets": [{"host": "a.example.com"}], "extra": 1}),
+        ] {
+            assert!(
+                ring.verify(&sign(base_claims("broker-scoped", Some(bad.clone())))).is_err(),
+                "{bad}"
+            );
+        }
+        // a null tsc is not a scope
+        let mut n = base_claims("broker-scoped", None);
+        n["tsc"] = serde_json::Value::Null;
+        assert!(ring.verify(&sign(n)).is_err());
+    }
+
+    #[test]
+    fn an_old_verifier_refuses_the_scoped_typ() {
+        let ring = KeyRing::generate("k1");
+        let creds = [CredentialId("c".to_string())];
+        let sc = scoped(&["api.example.com"]);
+        let tok = ring.mint("w", "u", &creds, Duration::from_secs(60), &sc).unwrap();
+        let err = frozen_old_verify(&ring, &tok).unwrap_err().to_string();
+        assert!(err.contains("broker-scoped") && err.contains("not a broker token"), "{err}");
+        // the frozen verifier still accepts an unscoped token (control)
+        let plain = ring
+            .mint("w", "u", &creds, Duration::from_secs(60), &ScopeClaim::Unscoped)
+            .unwrap();
+        assert!(frozen_old_verify(&ring, &plain).is_ok());
+        // and an old delegation verifier (exact typ) refuses the scoped delegation
+        let mut c = turn_claims("capability:rag");
+        c.scope = sc;
+        let d = ring.mint_delegation(&c, Duration::from_secs(60)).unwrap();
+        assert_eq!(payload_json(&d)["typ"], "delegation-scoped");
+        assert_ne!(payload_json(&d)["typ"], TYP_DELEGATION);
+    }
+
+    #[test]
+    fn verify_tunnel_refuses_a_tsc() {
+        let ring = KeyRing::generate("k1");
+        let ok = ring.sign(&base_claims("tunnel", None)).unwrap();
+        assert!(ring.verify_tunnel(&ok).is_ok());
+        let with = ring
+            .sign(&base_claims("tunnel", Some(tsc_json(&["a.example.com"]))))
+            .unwrap();
+        assert!(ring.verify_tunnel(&with).is_err());
+        // a scoped broker token is not a tunnel token either
+        let sb = ring
+            .sign(&base_claims("broker-scoped", Some(tsc_json(&["a.example.com"]))))
+            .unwrap();
+        assert!(ring.verify_tunnel(&sb).is_err());
+    }
+
+    #[test]
+    fn mint_tunnel_cannot_carry_a_scope() {
+        // `mint_tunnel` has no scope parameter (a compile-level fact); its token has no tsc and `verify` refuses it.
+        let ring = KeyRing::generate("k1");
+        let t = ring
+            .mint_tunnel("w", "u", &[CredentialId("c".into())], Duration::from_secs(60))
+            .unwrap();
+        assert!(payload_json(&t).get("tsc").is_none());
+        assert!(ring.verify(&t).is_err());
+        assert!(ring.verify_tunnel(&t).unwrap().tsc.is_none());
+    }
+
+    #[test]
+    fn delegation_scoped_needs_turn_or_task_mode() {
+        let ring = KeyRing::generate("k1");
+        let ttl = Duration::from_secs(60);
+        let sc = scoped(&["api.example.com"]);
+        // mint: turn and task are fine, service is refused
+        let mut t = turn_claims("capability:rag");
+        t.scope = sc.clone();
+        assert!(ring.mint_delegation(&t, ttl).is_ok());
+        let mut k = task_claims();
+        k.scope = sc.clone();
+        assert!(ring.mint_delegation(&k, ttl).is_ok());
+        let mut s = service_claims();
+        s.scope = sc.clone();
+        let err = ring.mint_delegation(&s, ttl).unwrap_err().to_string();
+        assert!(err.contains("turn or task mode"), "{err}");
+        assert!(ring.mint_delegation(&service_claims(), ttl).is_ok());
+        // verify: forge each combination
+        let wire = |typ: &str, mode: &str, tsc: Option<serde_json::Value>| {
+            let mut v = serde_json::json!({
+                "typ": typ, "aud": GATEWAY_AUDIENCE, "sub": "11111111-1111-1111-1111-111111111111",
+                "via": "capability:rag", "mode": mode, "depth": 1, "exp": far_future(),
+            });
+            match mode {
+                "turn" => {
+                    v["turn_id"] = "t-1".into();
+                    v["channel_instance"] = "chan-1".into();
+                    v["conversation_ref"] = "conv-1".into();
+                }
+                "service" => v["epoch"] = 3.into(),
+                _ => {
+                    v["task_id"] = "22222222-2222-2222-2222-222222222222".into();
+                    v["channel_instance"] = "chan-1".into();
+                    v["conversation_ref"] = "conv-1".into();
+                    v["epoch"] = 0.into();
+                }
+            }
+            if let Some(t) = tsc {
+                v["tsc"] = t;
+            }
+            ring.sign(&v).unwrap()
+        };
+        let ok = tsc_json(&["api.example.com"]);
+        assert!(ring.verify_delegation(&wire("delegation-scoped", "turn", Some(ok.clone()))).is_ok());
+        assert!(ring.verify_delegation(&wire("delegation-scoped", "task", Some(ok.clone()))).is_ok());
+        assert!(ring.verify_delegation(&wire("delegation", "service", None)).is_ok());
+        assert!(ring.verify_delegation(&wire("delegation-scoped", "service", Some(ok.clone()))).is_err());
+        assert!(ring.verify_delegation(&wire("delegation", "turn", Some(ok.clone()))).is_err());
+        assert!(ring.verify_delegation(&wire("delegation-scoped", "turn", None)).is_err());
+        let mut bad_root = ok.clone();
+        bad_root["root"] = "nope".into();
+        assert!(ring.verify_delegation(&wire("delegation-scoped", "turn", Some(bad_root))).is_err());
+        let mut bad_targets = ok;
+        bad_targets["targets"] = serde_json::json!([]);
+        assert!(ring.verify_delegation(&wire("delegation-scoped", "turn", Some(bad_targets))).is_err());
+    }
+
+    #[test]
+    fn scoped_delegation_round_trips_its_claim() {
+        let ring = KeyRing::generate("k1");
+        let sc = scoped(&["api.example.com", "*.corp.example.net"]);
+        let mut c = turn_claims("capability:rag");
+        c.scope = sc.clone();
+        let tok = ring.mint_delegation(&c, Duration::from_secs(60)).unwrap();
+        let (back, _) = ring.verify_delegation_with_exp(&tok).unwrap();
+        assert_eq!(back, c);
+        assert_eq!(back.scope, sc);
+        let plain = ring
+            .mint_delegation(&turn_claims("capability:rag"), Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(ring.verify_delegation(&plain).unwrap().scope, ScopeClaim::Unscoped);
+        assert!(payload_json(&plain).get("tsc").is_none());
+    }
+
+    #[test]
+    fn a_scope_in_a_token_is_the_canonical_form_not_the_stored_text() {
+        // A scope built from a messy document is signed in canonical form (sorted, explicit default ports).
+        let messy = serde_json::json!({"targets": [{"host": "B.Example.com."}, {"host": "a.example.com", "ports": [443, 80, 80]}]});
+        let scope = TargetScope::parse(&messy).unwrap();
+        let ring = KeyRing::generate("k1");
+        let sc = ScopeClaim::Scoped {
+            root: Uuid::parse_str(SCOPE_ROOT).unwrap(),
+            scope: std::sync::Arc::new(scope.clone()),
+        };
+        let tok = ring
+            .mint("w", "u", &[CredentialId("c".into())], Duration::from_secs(60), &sc)
+            .unwrap();
+        let p = payload_json(&tok);
+        let mut want = scope.canonical_json();
+        want["root"] = SCOPE_ROOT.into();
+        assert_eq!(p["tsc"], want);
+        assert_ne!(p["tsc"]["targets"], messy["targets"]);
+        // and a token that carries a non-canonical scope verifies into the canonical value
+        let mut raw = base_claims("broker-scoped", Some(serde_json::json!({"root": SCOPE_ROOT, "targets": messy["targets"]})));
+        raw["exp"] = far_future().into();
+        let back = ring.verify(&ring.sign(&raw).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(back.tsc.unwrap().scope).unwrap(), scope.canonical_json());
+    }
+
+    #[test]
+    fn the_scoped_size_check_is_inclusive_at_the_limit() {
+        assert!(check_scoped_len(&"x".repeat(SCOPED_TOKEN_MAX_BYTES), SCOPED_TOKEN_MAX_BYTES).is_ok());
+        let err = check_scoped_len(&"x".repeat(SCOPED_TOKEN_MAX_BYTES + 1), SCOPED_TOKEN_MAX_BYTES)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("scoped token too large"), "{err}");
+        assert_eq!(SCOPED_TOKEN_MAX_BYTES, 16 * 1024);
+    }
+
+    /// The scope document that fills the 2 KiB ceiling as far as a few short targets can.
+    fn big_scope() -> ScopeClaim {
+        let targets: Vec<_> = (0..16)
+            .map(|i| serde_json::json!({"host": format!("{}{i}.example.com", "h".repeat(50))}))
+            .collect();
+        let scope = TargetScope::parse(&serde_json::json!({ "targets": targets })).unwrap();
+        assert!(scope.canonical_string().len() > 1000);
+        ScopeClaim::Scoped {
+            root: Uuid::parse_str(SCOPE_ROOT).unwrap(),
+            scope: std::sync::Arc::new(scope),
+        }
+    }
+
+    #[test]
+    fn scoped_token_over_16_kib_is_refused_at_mint() {
+        let ring = KeyRing::generate("k1");
+        let sc = big_scope();
+        let mint = |pad: usize, scope: &ScopeClaim| {
+            let svc: Vec<SvcDescriptor> = (1..=16u128)
+                .map(|n| {
+                    let mut d = svc_desc(n);
+                    d.host = format!("{}.example.com", "d".repeat(pad));
+                    d
+                })
+                .collect();
+            ring.mint_with_services("w", "u", &[], "", &svc, Duration::from_secs(60), scope)
+        };
+        // find the largest pad that still mints; the next one is refused with the named error
+        let mut pad = 0;
+        while mint(pad + 1, &sc).is_ok() {
+            pad += 1;
+            assert!(pad < 2000, "the ceiling was never reached");
+        }
+        let last = mint(pad, &sc).unwrap();
+        assert!(last.len() <= SCOPED_TOKEN_MAX_BYTES && last.len() + 400 > SCOPED_TOKEN_MAX_BYTES);
+        let err = mint(pad + 1, &sc).unwrap_err().to_string();
+        assert!(err.contains("scoped token too large"), "{err}");
+        // the same size unscoped is not limited by the scoped ceiling
+        assert!(mint(pad + 1, &ScopeClaim::Unscoped).is_ok());
+
+        // a delegation: the `via` string carries the padding
+        let dmint = |pad: usize, scope: &ScopeClaim| {
+            let mut c = turn_claims(&format!("capability:{}", "v".repeat(pad)));
+            c.scope = scope.clone();
+            ring.mint_delegation(&c, Duration::from_secs(60))
+        };
+        let mut pad = 0;
+        while dmint(pad + 100, &sc).is_ok() {
+            pad += 100;
+            assert!(pad < 40_000);
+        }
+        while dmint(pad + 1, &sc).is_ok() {
+            pad += 1;
+        }
+        assert!(dmint(pad, &sc).unwrap().len() <= SCOPED_TOKEN_MAX_BYTES);
+        let err = dmint(pad + 1, &sc).unwrap_err().to_string();
+        assert!(err.contains("scoped token too large"), "{err}");
+        assert!(dmint(pad + 1, &ScopeClaim::Unscoped).is_ok());
     }
 }

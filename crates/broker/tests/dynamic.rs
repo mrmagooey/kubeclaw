@@ -417,6 +417,7 @@ impl Fixture {
     ) -> String {
         self.keyring
             .sign_claims_unchecked_for_tests(&Claims {
+                tsc: None,
                 sub: "user:alice".to_string(),
                 workload: "job-1".to_string(),
                 creds,
@@ -1031,6 +1032,7 @@ async fn missing_invalid_or_unrelated_tokens_are_refused() {
             &f.owner.to_string(),
             std::slice::from_ref(&f.desc),
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let resp = send(f.broker, Method::GET, Some(&foreign), f.svc, "/x", |b| b).await;
@@ -1100,6 +1102,7 @@ async fn a_minted_user_credential_token_stamps_the_users_secret_and_the_audit_li
             std::slice::from_ref(&d),
             "turn-7f3a",
             USER_CREDENTIAL_TTL,
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let (status, v) = get_json(
@@ -1146,13 +1149,14 @@ async fn a_minted_user_credential_token_stamps_the_users_secret_and_the_audit_li
             &other.to_string(),
             std::slice::from_ref(&d),
             "turn-x",
-            USER_CREDENTIAL_TTL
+            USER_CREDENTIAL_TTL, &kubeclaw_broker::ScopeClaim::Unscoped
         )
         .is_err());
     // ... and, forged past the mint, by the broker exactly as today (owner != pri).
     let forged = f
         .keyring
         .sign_claims_unchecked_for_tests(&Claims {
+            tsc: None,
             sub: other.to_string(),
             workload: "capability:crm".to_string(),
             creds: vec![],

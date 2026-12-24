@@ -442,6 +442,7 @@ async fn a_valid_token_against_an_opted_in_entry_gets_101_and_echoes_a_frame() {
             "alice",
             &[CredentialId("ws-up".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
 
@@ -503,6 +504,7 @@ async fn the_workloads_own_forged_authorization_header_never_reaches_upstream() 
             "alice",
             &[CredentialId("ws-up".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
 
@@ -581,6 +583,7 @@ async fn a_websocket_query_position_sends_the_stamped_query_not_the_callers() {
             "alice",
             &[CredentialId("ws-query".into())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let (status, _) = ws_roundtrip(
@@ -620,6 +623,7 @@ async fn a_websocket_named_header_position_stamps_the_raw_secret_over_a_forged_v
             "alice",
             &[CredentialId("ws-namedhdr".into())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let mut stream = tokio::net::TcpStream::connect(broker).await.unwrap();
@@ -664,6 +668,7 @@ async fn an_idle_ws_pipe_is_torn_down_after_the_timeout() {
             "alice",
             &[CredentialId("ws-up".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
 
@@ -790,6 +795,7 @@ async fn the_per_entry_ws_concurrency_cap_refuses_the_n_plus_first() {
             "alice",
             &[CredentialId("ws-up".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
 
@@ -845,6 +851,7 @@ async fn a_body_bearing_handshake_is_refused_with_400_before_dialing() {
             "alice",
             &[CredentialId("ws-up".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
 
@@ -894,6 +901,7 @@ async fn the_101_response_never_leaks_upstream_supplied_extra_headers_or_the_cre
             "alice",
             &[CredentialId("ws-up".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
 
@@ -973,6 +981,7 @@ async fn a_non_101_relay_strips_hop_by_hop_and_ws_headers_while_an_ordinary_head
             "alice",
             &[CredentialId("ws-non-101".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
 
@@ -1063,6 +1072,7 @@ async fn a_dial_failure_after_stamping_never_leaks_the_credential_into_the_error
             "alice",
             &[CredentialId("ws-dial-fail".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
 
@@ -1108,6 +1118,7 @@ async fn ws_open_and_close_audit_lines_carry_the_required_fields() {
             "alice-ws-audit",
             &[CredentialId("ws-up".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     // `upstream.port()` is freshly, randomly assigned per test (this

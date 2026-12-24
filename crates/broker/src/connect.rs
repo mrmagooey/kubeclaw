@@ -1214,7 +1214,7 @@ mod tests {
 
     fn tok(keyring: &KeyRing, sub: &str, creds: &[&str]) -> String {
         let creds: Vec<CredentialId> = creds.iter().map(|c| CredentialId(c.to_string())).collect();
-        keyring.mint("job-1", sub, &creds, Duration::from_secs(60)).unwrap()
+        keyring.mint("job-1", sub, &creds, Duration::from_secs(60), &crate::ScopeClaim::Unscoped).unwrap()
     }
 
     fn basic_header(token: &str) -> String {

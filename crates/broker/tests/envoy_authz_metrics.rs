@@ -148,6 +148,7 @@ async fn one_denied_check_moves_the_request_counter_by_exactly_one() {
             "user:m",
             &creds(&["s-hdr", "s-body"]),
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let tunnel = ring
@@ -164,6 +165,7 @@ async fn one_denied_check_moves_the_request_counter_by_exactly_one() {
             "user:m",
             &creds(&["unrelated"]),
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
 

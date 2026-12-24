@@ -169,6 +169,7 @@ fn token(rig: &Rig, pri: &str, svc: Vec<SvcDescriptor>) -> String {
         .unwrap()
         .as_secs() as i64;
     let claims = Claims {
+        tsc: None,
         sub: "user:alice".to_string(),
         workload: "job-1".to_string(),
         creds: Vec::new(),

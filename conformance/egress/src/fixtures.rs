@@ -182,7 +182,13 @@ impl Fixtures {
 
     pub fn token(&self, workload: &str, principal: &str, creds_: &[&str]) -> String {
         self.keyring
-            .mint(workload, principal, &creds(creds_), Duration::from_secs(60))
+            .mint(
+                workload,
+                principal,
+                &creds(creds_),
+                Duration::from_secs(60),
+                &kubeclaw_broker::ScopeClaim::Unscoped,
+            )
             .unwrap()
     }
 
@@ -200,6 +206,7 @@ impl Fixtures {
                 descs,
                 turn,
                 Duration::from_secs(60),
+                &kubeclaw_broker::ScopeClaim::Unscoped,
             )
             .unwrap()
     }

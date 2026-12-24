@@ -1100,6 +1100,7 @@ mod tests {
         assert!(r.is_empty());
         push_to(&r, "web", "a.test:443", Reason::NotAdmitted, Who::ANON);
         let claims = Claims {
+            tsc: None,
             sub: "user:alice".into(),
             workload: "job-1".into(),
             creds: vec![],
@@ -1164,6 +1165,7 @@ mod tests {
                 "p",
                 &[crate::catalog::CredentialId("other".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let refusal = |token: Option<&str>| {
