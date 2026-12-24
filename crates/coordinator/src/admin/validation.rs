@@ -2542,6 +2542,7 @@ mod tests {
 
     fn entry(id: &str, envs: &[(&str, &str)]) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Host {
@@ -2797,6 +2798,7 @@ mod tests {
         Catalog {
             entries: vec![
                 CatalogEntry {
+                    requests: None,
                     websocket: false,
                     id: "tunnel-echo".to_string(),
                     destination: Destination::Tunnel {
@@ -2809,6 +2811,7 @@ mod tests {
                     credential_ref: None,
                 },
                 CatalogEntry {
+                    requests: None,
                     websocket: false,
                     id: "anthropic".to_string(),
                     destination: Destination::Host {
@@ -2831,6 +2834,7 @@ mod tests {
 
         let mut catalog = catalog_with_a_tunnel_and_a_host_entry();
         catalog.entries.push(CatalogEntry {
+            requests: None,
             websocket: false,
             id: "web-public".to_string(),
             destination: Destination::Public {
@@ -2886,6 +2890,7 @@ mod tests {
 
         let mut catalog = catalog_with_a_tunnel_and_a_host_entry();
         catalog.entries.push(CatalogEntry {
+            requests: None,
             websocket: false,
             id: "slack-verify".to_string(),
             destination: Destination::Verify {

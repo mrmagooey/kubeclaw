@@ -31,6 +31,7 @@ const CHAN: &str = "chan-a";
 fn brave_catalog() -> Catalog {
     Catalog {
         entries: vec![CatalogEntry {
+            requests: None,
             websocket: false,
             id: "brave".to_string(),
             destination: Destination::Host {

@@ -73,6 +73,7 @@ fn catalog_with(ids: &[&str]) -> Catalog {
         entries: ids
             .iter()
             .map(|id| CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: id.to_string(),
                 destination: Destination::Host {
@@ -97,6 +98,7 @@ fn catalog_with_a_tunnel_entry() -> Catalog {
     Catalog {
         entries: vec![
             CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "tunnel-echo".to_string(),
                 destination: Destination::Tunnel {
@@ -109,6 +111,7 @@ fn catalog_with_a_tunnel_entry() -> Catalog {
                 credential_ref: None,
             },
             CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "echo-passthrough".to_string(),
                 destination: Destination::Host {
@@ -135,6 +138,7 @@ fn catalog_with_a_verify_entry() -> Catalog {
     Catalog {
         entries: vec![
             CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "slack-verify".to_string(),
                 destination: Destination::Verify {
@@ -146,6 +150,7 @@ fn catalog_with_a_verify_entry() -> Catalog {
                 credential_ref: None,
             },
             CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "echo-passthrough".to_string(),
                 destination: Destination::Host {
@@ -1173,6 +1178,7 @@ async fn putting_a_capability_with_a_verify_credential_id_is_400_control_an_ordi
 fn catalog_with_a_public_entry() -> Catalog {
     let mut catalog = catalog_with_a_tunnel_entry();
     catalog.entries.push(CatalogEntry {
+        requests: None,
         websocket: false,
         id: "web-public".to_string(),
         destination: Destination::Public {
@@ -1502,6 +1508,7 @@ fn tunnel_catalog() -> Catalog {
     Catalog {
         entries: vec![
             CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "tunnel-echo".to_string(),
                 destination: Destination::Tunnel {
@@ -1514,6 +1521,7 @@ fn tunnel_catalog() -> Catalog {
                 credential_ref: None,
             },
             CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "anthropic".to_string(),
                 destination: Destination::Host {
@@ -1972,6 +1980,7 @@ async fn uses_refusals_each_with_a_positive_control() {
 #[tokio::test]
 async fn a_tool_using_llm_whose_credential_shares_an_env_key_with_the_gateway_entry_is_400() {
     let entry = |id: &str, envs: &[(&str, &str)]| CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Host {
@@ -2049,6 +2058,7 @@ async fn a_tool_using_llm_whose_credential_shares_an_env_key_with_the_gateway_en
 #[tokio::test]
 async fn a_tool_whose_credential_sets_a_reserved_job_env_is_400_whatever_it_uses() {
     let entry = |id: &str, key: &str| CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Host {

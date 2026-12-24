@@ -64,6 +64,7 @@ fn catalog_with(ids: &[&str]) -> Catalog {
         entries: ids
             .iter()
             .map(|id| CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: id.to_string(),
                 destination: Destination::Host {
@@ -83,6 +84,7 @@ fn catalog_with_a_tunnel_entry() -> Catalog {
     Catalog {
         entries: vec![
             CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "tunnel-echo".to_string(),
                 destination: Destination::Tunnel {
@@ -95,6 +97,7 @@ fn catalog_with_a_tunnel_entry() -> Catalog {
                 credential_ref: None,
             },
             CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "echo-passthrough".to_string(),
                 destination: Destination::Host {

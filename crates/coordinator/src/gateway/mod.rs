@@ -1672,6 +1672,7 @@ mod tests {
 
     fn entry(id: &str) -> kubeclaw_broker::CatalogEntry {
         kubeclaw_broker::CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: kubeclaw_broker::Destination::Host {
@@ -1787,6 +1788,7 @@ mod tests {
     #[test]
     fn a_public_entry_is_refused_as_a_model_provider_upstream_with_the_new_message() {
         let public = kubeclaw_broker::CatalogEntry {
+            requests: None,
             destination: kubeclaw_broker::Destination::Public {
                 public: kubeclaw_broker::PublicPolicy {
                     hosts: vec!["example.org".into()],

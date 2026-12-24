@@ -193,6 +193,7 @@ async fn seed_channel_manifest(
 
 fn tunnel_entry(id: &str) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Tunnel {
@@ -208,6 +209,7 @@ fn tunnel_entry(id: &str) -> CatalogEntry {
 
 fn host_entry(id: &str) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Host {
@@ -793,6 +795,7 @@ async fn mint_with_entries_omitted_mints_every_allowed_entry_control_a_subset_al
             entries: vec![
                 tunnel_entry("tunnel-echo"),
                 CatalogEntry {
+                    requests: None,
                     websocket: false,
                     id: "tunnel-postgres-ip".to_string(),
                     destination: Destination::Tunnel {

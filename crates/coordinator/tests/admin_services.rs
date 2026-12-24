@@ -27,6 +27,7 @@ struct World {
 fn catalog_with(id: &str) -> Catalog {
     Catalog {
         entries: vec![CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Host {

@@ -74,6 +74,7 @@ impl SecretStore for NoStore {
 
 fn entry(id: &str, destination: Destination) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination,

@@ -212,6 +212,7 @@ async fn spawn_broker(
 ) -> SocketAddr {
     let mut entries = vec![
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: "up".to_string(),
             destination: Destination::Host {
@@ -228,6 +229,7 @@ async fn spawn_broker(
             }),
         },
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: "open".to_string(),
             destination: Destination::Host {
@@ -263,6 +265,7 @@ async fn spawn_broker(
             },
         ));
         entries.push(CatalogEntry {
+            requests: None,
             websocket: false,
             id: "ranged".to_string(),
             destination: Destination::Range {
@@ -275,6 +278,7 @@ async fn spawn_broker(
             credential_ref: None,
         });
         entries.push(CatalogEntry {
+            requests: None,
             websocket: false,
             id: "ranged-credentialled".to_string(),
             destination: Destination::Range {
@@ -299,6 +303,7 @@ async fn spawn_broker(
             // test can confirm this still-security-relevant failure gets an
             // audit line (spec E11) even though it never dials upstream.
             CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "ranged-credentialled-bad-secret".to_string(),
                 destination: Destination::Range {
@@ -322,6 +327,7 @@ async fn spawn_broker(
         // before touching the filesystem. Exists only so a test can
         // confirm the resulting error never reaches the client.
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: "bad-secret".to_string(),
             destination: Destination::Host {
@@ -342,6 +348,7 @@ async fn spawn_broker(
         // An OAuth2 token-exchange-shaped route: the real client secret
         // is stamped as a form field, never held by the caller.
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: "oauth-body".to_string(),
             destination: Destination::Host {
@@ -364,6 +371,7 @@ async fn spawn_broker(
         // Same real secret, stamped as HTTP Basic instead of a form
         // field — the other shape an OAuth2 token exchange can ask for.
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: "oauth-basic".to_string(),
             destination: Destination::Host {
@@ -390,6 +398,7 @@ async fn spawn_broker(
         // failed upstream dial (502) -- see
         // `a_tunnel_entry_on_the_http_path_is_forbidden_and_never_dials`.
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: "tunnel-probe".to_string(),
             destination: Destination::Tunnel {
@@ -409,6 +418,7 @@ async fn spawn_broker(
         // `a_verify_entry_on_the_http_path_is_forbidden_and_never_dials`
         // and `a_verify_entry_accepts_a_correct_signature_over_real_http`.
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: "slack-verify".to_string(),
             destination: Destination::Verify {
@@ -432,6 +442,7 @@ async fn spawn_broker(
         // not the resolve-and-filter step -- see
         // `a_host_entry_resolving_to_a_denied_address_is_forbidden_with_an_audit_line`.
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: "denied-internal".to_string(),
             destination: Destination::Host {
@@ -452,6 +463,7 @@ async fn spawn_broker(
         // filters the answer -- this is the resolve-and-filter half of I10,
         // not the literal-IP check.
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: "denied-hostname".to_string(),
             destination: Destination::Host {
@@ -574,6 +586,7 @@ fn secret_ref_up() -> Option<SecretRef> {
 
 fn pos_host_entry(id: &str, port: u16, position: CredentialPosition) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Host {
@@ -589,6 +602,7 @@ fn pos_host_entry(id: &str, port: u16, position: CredentialPosition) -> CatalogE
 
 fn pos_range_entry(id: &str, port: u16, position: CredentialPosition) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         destination: Destination::Range {
             cidr: format!("{}/32", local_non_loopback_ipv4()),
             ports: vec![port],
@@ -2806,6 +2820,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "tunnel-echo".to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
@@ -2987,6 +3002,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "tunnel-echo".to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
@@ -3187,6 +3203,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "tunnel-mixed-dns".to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
@@ -3346,6 +3363,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: entry_id.to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
@@ -3619,6 +3637,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "tunnel-idle".to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
@@ -3739,6 +3758,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: MARKER_ENTRY.to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {

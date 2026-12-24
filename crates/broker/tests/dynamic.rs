@@ -239,6 +239,7 @@ async fn spawn_dynamic_broker(
     // One credentialled catalog entry so a catalog-credential request can be told apart from a service request.
     let catalog = Catalog {
         entries: vec![CatalogEntry {
+            requests: None,
             websocket: false,
             id: "up".to_string(),
             destination: Destination::Host {

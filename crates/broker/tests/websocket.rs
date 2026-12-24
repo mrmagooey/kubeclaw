@@ -268,6 +268,7 @@ async fn spawn_ws_broker_with_extra_entries(
 ) -> SocketAddr {
     let mut entries = vec![
         CatalogEntry {
+            requests: None,
             id: "ws-up".to_string(),
             destination: Destination::Host {
                 host: local_non_loopback_ipv4().to_string(),
@@ -284,6 +285,7 @@ async fn spawn_ws_broker_with_extra_entries(
             websocket: true,
         },
         CatalogEntry {
+            requests: None,
             id: "ws-not-opted-in".to_string(),
             destination: Destination::Host {
                 host: local_non_loopback_ipv4().to_string(),
@@ -532,6 +534,7 @@ async fn the_workloads_own_forged_authorization_header_never_reaches_upstream() 
 
 fn ws_pos_entries(upstream: SocketAddr) -> Vec<CatalogEntry> {
     let entry = |id: &str, position| CatalogEntry {
+        requests: None,
         id: id.to_string(),
         destination: Destination::Host {
             host: local_non_loopback_ipv4().to_string(),
@@ -711,6 +714,7 @@ async fn a_non_101_upstream_reply_is_relayed_not_treated_as_a_denial() {
     let dir = tempfile::tempdir().unwrap();
     let keyring = KeyRing::generate("k1");
     let extra_entry = CatalogEntry {
+        requests: None,
         id: "ws-non-101".to_string(),
         destination: Destination::Host {
             host: local_non_loopback_ipv4().to_string(),
@@ -951,6 +955,7 @@ async fn a_non_101_relay_strips_hop_by_hop_and_ws_headers_while_an_ordinary_head
     let dir = tempfile::tempdir().unwrap();
     let keyring = KeyRing::generate("k1");
     let extra_entry = CatalogEntry {
+        requests: None,
         id: "ws-non-101".to_string(),
         destination: Destination::Host {
             host: local_non_loopback_ipv4().to_string(),
@@ -1034,6 +1039,7 @@ async fn a_dial_failure_after_stamping_never_leaks_the_credential_into_the_error
     )
     .unwrap();
     let dial_fail_entry = CatalogEntry {
+        requests: None,
         id: "ws-dial-fail".to_string(),
         destination: Destination::Host {
             host: local_non_loopback_ipv4().to_string(),
@@ -1326,6 +1332,7 @@ async fn spawn_custom_ws_broker(
 async fn a_tunnel_shaped_entry_carrying_websocket_true_is_refused_by_the_runtime_recheck() {
     let (upstream, hits, _last_auth, _cert) = ws_echo_upstream().await;
     let entry = CatalogEntry {
+        requests: None,
         id: "ws-tunnel".to_string(),
         destination: Destination::Tunnel {
             tunnel_host: local_non_loopback_ipv4().to_string(),
@@ -1356,6 +1363,7 @@ async fn a_tunnel_shaped_entry_carrying_websocket_true_is_refused_by_the_runtime
 #[tokio::test]
 async fn a_range_shaped_entry_carrying_websocket_true_is_refused_by_the_runtime_recheck() {
     let entry = CatalogEntry {
+        requests: None,
         id: "ws-range".to_string(),
         destination: Destination::Range {
             cidr: "198.51.100.0/24".to_string(),
@@ -1391,6 +1399,7 @@ async fn a_range_shaped_entry_carrying_websocket_true_is_refused_by_the_runtime_
 #[tokio::test]
 async fn a_verify_shaped_entry_carrying_websocket_true_is_refused_by_the_runtime_recheck() {
     let entry = CatalogEntry {
+        requests: None,
         id: "ws-verify".to_string(),
         destination: Destination::Verify {
             algorithm: "hmac_sha256".to_string(),
@@ -1498,6 +1507,7 @@ async fn a_cluster_local_hostname_resolving_into_a_denied_range_still_upgrades()
     let denied_range: ipnet::Ipv4Net = format!("{}/32", local_non_loopback_ipv4()).parse().unwrap();
 
     let entry = CatalogEntry {
+        requests: None,
         id: "ws-cluster-local".to_string(),
         destination: Destination::Host {
             host: HOSTNAME.to_string(),
@@ -1550,6 +1560,7 @@ async fn a_non_cluster_local_hostname_resolving_into_the_same_denied_range_is_re
     let denied_range: ipnet::Ipv4Net = format!("{}/32", local_non_loopback_ipv4()).parse().unwrap();
 
     let entry = CatalogEntry {
+        requests: None,
         id: "ws-not-cluster-local".to_string(),
         destination: Destination::Host {
             host: "fake-llm.example.com".to_string(),

@@ -868,6 +868,7 @@ mod tests {
     fn find_tunnel_entry_never_matches_a_verify_entry() {
         let catalog = crate::catalog::Catalog {
             entries: vec![CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "slack-verify".to_string(),
                 destination: Destination::Verify {
@@ -1117,6 +1118,7 @@ mod tests {
 
     fn pub_entry<S: AsRef<str>>(id: &str, hosts: &[&str], any_public: bool, ports: &[u16], allow: &[S]) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Public {
@@ -1136,6 +1138,7 @@ mod tests {
 
     fn tcp_entry<S: AsRef<str>>(id: &str, hosts: &[&str], cidrs: &[S], ports: &[u16]) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Tcp {

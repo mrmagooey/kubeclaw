@@ -186,6 +186,7 @@ async fn spawn_plain_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
 
 fn entry(id: &str, hosts: &[&str], any_public: bool, ports: &[u16], allow: Vec<ipnet::Ipv4Net>) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Public {

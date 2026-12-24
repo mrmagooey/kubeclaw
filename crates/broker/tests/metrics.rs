@@ -41,6 +41,7 @@ fn rejections(reason: &str) -> f64 {
 
 fn host_entry(id: &str, host: String, port: u16, credential: bool) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Host { host, port },
@@ -179,6 +180,7 @@ async fn a_connect_tunnel_raises_then_lowers_the_active_gauge() {
     let keyring = KeyRing::generate("k1");
     let ip = local_non_loopback_ipv4().to_string();
     let entry = CatalogEntry {
+        requests: None,
         destination: Destination::Tunnel { tunnel_host: ip.clone(), tunnel_port: echo_port },
         ..host_entry("m-tunnel", ip.clone(), echo_port, false)
     };
@@ -236,6 +238,7 @@ async fn a_cap_refused_tcp_connect_counts_under_its_chosen_entry() {
         }
     });
     let entry = CatalogEntry {
+        requests: None,
         destination: Destination::Tcp {
             tcp: kubeclaw_broker::TcpPolicy {
                 hosts: Vec::new(),

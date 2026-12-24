@@ -837,6 +837,7 @@ mod mock_apiserver_tests {
 
     fn catalog_entry(id: &str, envs: &[(&str, &str)]) -> kubeclaw_broker::CatalogEntry {
         kubeclaw_broker::CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: kubeclaw_broker::Destination::Host {

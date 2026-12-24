@@ -320,6 +320,7 @@ mod tests {
 
     fn public_entry(id: &str, allow: &[&str]) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Public {
@@ -339,6 +340,7 @@ mod tests {
 
     fn host_entry(id: &str) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             destination: Destination::Host {
                 host: "example.com".into(),
                 port: 443,
@@ -521,6 +523,7 @@ mod connect_tests {
 
     fn pe(id: &str, hosts: &[&str], any_public: bool, ports: &[u16], allow: &[&str]) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Public {
@@ -540,6 +543,7 @@ mod connect_tests {
 
     fn host_entry(id: &str) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Host {
@@ -555,6 +559,7 @@ mod connect_tests {
 
     fn tunnel_entry(id: &str) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Tunnel {
@@ -823,6 +828,7 @@ mod connect_tests {
 
     fn te(id: &str, hosts: &[&str], cidrs: &[&str], ports: &[u16]) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Tcp {

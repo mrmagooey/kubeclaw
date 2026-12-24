@@ -916,6 +916,7 @@ mod tests {
     fn tunnel_catalog() -> kubeclaw_broker::Catalog {
         kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "tunnel-echo".to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
@@ -948,6 +949,7 @@ mod tests {
     fn verify_catalog() -> kubeclaw_broker::Catalog {
         kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "slack-verify".to_string(),
                 destination: kubeclaw_broker::Destination::Verify {
@@ -980,6 +982,7 @@ mod tests {
     fn public_catalog() -> kubeclaw_broker::Catalog {
         kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "web-public".to_string(),
                 destination: kubeclaw_broker::Destination::Public {

@@ -113,6 +113,7 @@ async fn spawn_tls_upstream(pki: &Pki) -> u16 {
 
 fn pub_entry(id: &str, hosts: &[&str], any_public: bool, port: u16, allow: Vec<ipnet::Ipv4Net>) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Public {
@@ -132,6 +133,7 @@ fn pub_entry(id: &str, hosts: &[&str], any_public: bool, port: u16, allow: Vec<i
 
 fn tunnel_entry(id: &str, host: &str, port: u16) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Tunnel { tunnel_host: host.to_string(), tunnel_port: port },

@@ -541,6 +541,7 @@ async fn row9_one_capability_health_handle_is_shared_by_admin_gateway_and_turns(
 
 fn host_entry(id: &str) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Host {
