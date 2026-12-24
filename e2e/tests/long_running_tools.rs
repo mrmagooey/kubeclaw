@@ -132,6 +132,9 @@ fn put_echo(addr: &str, token: &str, tool_timeouts: Option<Value>) -> Result<Vec
 
 /// The seeded cluster state of the test. Field order is drop order: the adapter stops before its port-forwards, the cleanup runs last.
 struct World {
+    // FIRST on purpose: fields drop in declaration order, and the restore PUT needs the admin port-forward (inside `_admin`) still open,
+    // on a pass and on a panic alike. Declared after `_admin` it would run against a closed forward and leave `tool_timeouts` on echo.
+    _restore: RestoreManifest,
     adapter: ChannelHttpProcess,
     _credential_file: std::path::PathBuf,
     _admin: AdminSession,
@@ -139,7 +142,6 @@ struct World {
     svc_echo: String,
     broker_pf: PortForward,
     _coord_pf: PortForward,
-    _restore: RestoreManifest,
     _cleanup: Cleanup,
     _serial: std::sync::MutexGuard<'static, ()>,
 }
@@ -203,13 +205,13 @@ impl World {
         );
         let svc_echo = mint_service_token(&admin, "echo")?;
         Ok(World {
+            _restore: restore,
             adapter,
             _credential_file: credential_file,
             _admin: admin,
             svc_echo,
             broker_pf: PortForward::start("broker", 8443)?,
             _coord_pf: coord_pf,
-            _restore: restore,
             _cleanup: cleanup,
             _serial: serial,
         })
@@ -407,6 +409,16 @@ fn slow_capability_tool_in_a_capability_started_run() -> Result<()> {
     ensure!(
         done.is_error != Some(true),
         "the run ended in error: {done:?}"
+    );
+    // A tool timeout is an isError tool result and the run still ends `completed`: the result must carry the tool's own answer.
+    let result = done.result.as_deref().unwrap_or("");
+    ensure!(
+        result.contains(&format!("slept {SLOW_SECONDS} s")),
+        "the run result does not carry the tool's answer: {result:?}"
+    );
+    ensure!(
+        !result.contains("timeout"),
+        "the run result mentions a timeout: {result:?}"
     );
     ensure!(
         started_at.elapsed() >= Duration::from_secs(SLOW_SECONDS),

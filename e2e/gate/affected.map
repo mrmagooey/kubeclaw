@@ -453,3 +453,4 @@ crates/store/src/registry.rs long_running_tools
 crates/store/src/task.rs long_running_tools
 reference/capability-echo/* long_running_tools
 e2e/manifests/capability-echo.yaml long_running_tools
+crates/coordinator/src/gateway/agent_runs_bg.rs long_running_tools
