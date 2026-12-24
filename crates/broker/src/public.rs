@@ -249,7 +249,8 @@ pub(crate) fn connect_credential(headers: &HeaderMap) -> Option<String> {
 /// T8: the catalog's `Public` and `Tcp` entries, in catalog order, whose id is in `creds` and which admit `host:port`
 /// by their OWN rule (`public_admits` / `tcp_admits`, the one definition each). A host that is neither a strict IPv4
 /// literal nor a DNS name (single label, trailing dot, `127.1`, `0x7f.1`, upper case) admits nothing. A literal is
-/// only ever admitted by a Tcp entry (a Public entry refuses it, even under `any_public`). `host` must be the
+/// only ever admitted by a Tcp entry (a Public entry refuses it, even under `any_public`). A Public entry that carries
+/// `requests` is never a candidate (path-mode only). `host` must be the
 /// `normalize_authority` output.
 pub(crate) fn connect_candidates<'a>(
     catalog: &'a ServableCatalog,
@@ -266,7 +267,10 @@ pub(crate) fn connect_candidates<'a>(
         .iter()
         .filter(|e| creds.iter().any(|c| c == &e.id))
         .filter(|e| match &e.destination {
-            Destination::Public { .. } => !literal && e.public_admits(host, port).is_ok(),
+            // A Public entry with `requests` is path-mode only: a CONNECT has no path for a rule to read.
+            Destination::Public { .. } => {
+                !literal && !e.has_rules() && e.public_admits(host, port).is_ok()
+            }
             Destination::Tcp { .. } => e.tcp_admits(host, port).is_ok(),
             _ => false,
         })

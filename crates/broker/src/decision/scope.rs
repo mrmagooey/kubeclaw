@@ -25,7 +25,11 @@ use crate::token::Claims;
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ScopeView<'a> {
     Unscoped,
-    Scoped { root: Uuid, scope: &'a TargetScope },
+    Scoped {
+        #[cfg_attr(not(test), allow(dead_code))]
+        root: Uuid,
+        scope: &'a TargetScope,
+    },
 }
 
 impl<'a> ScopeView<'a> {
@@ -48,6 +52,7 @@ impl<'a> ScopeView<'a> {
     }
 
     /// The scope root for an audit line; empty when unscoped.
+    #[cfg(test)]
     pub(crate) fn root_str(&self) -> String {
         match self {
             ScopeView::Unscoped => String::new(),
@@ -101,6 +106,7 @@ pub(crate) struct Admit<'a> {
     /// CIDR targets whose path rules denied, with the rule, so an empty filtered list can say `path_not_allowed`.
     cidr_denied: Vec<(&'a Target, RuleRef)>,
     /// The first rule denial seen, if any.
+    #[cfg_attr(not(test), allow(dead_code))]
     rule_denied: Option<RuleRef>,
 }
 
@@ -115,18 +121,17 @@ impl<'a> Admit<'a> {
         self.port
     }
 
+    #[cfg(test)]
     pub(crate) fn name_matched(&self) -> bool {
         self.name_matched
     }
 
+    #[cfg(test)]
     pub(crate) fn cidr(&self) -> &[&'a Target] {
         &self.cidr
     }
 
-    pub(crate) fn cidr_denied(&self) -> &[(&'a Target, RuleRef)] {
-        &self.cidr_denied
-    }
-
+    #[cfg(test)]
     pub(crate) fn rule_denied(&self) -> Option<&RuleRef> {
         self.rule_denied.as_ref()
     }
@@ -170,8 +175,6 @@ fn target_verdict(t: &Target, kind: DestKind, req: Req<'_>) -> Option<Result<(),
         RuleVerdict::AllowMiss => Err(rule("allow-miss")),
         RuleVerdict::Deny { list, index } => Err(rule(match list {
             List::Deny => format!("deny:{index}"),
-            // `evaluate` reports only deny-list hits as `Deny`; this arm is unreachable today and kept total.
-            List::Allow => format!("allow:{index}"),
         })),
     })
 }

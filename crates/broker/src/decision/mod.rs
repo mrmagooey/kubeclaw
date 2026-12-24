@@ -15,11 +15,7 @@ mod meta;
 mod path;
 mod pinned;
 mod public;
-// Consumed by the decision wiring that applies catalog and scope rules.
-#[allow(dead_code)]
 pub(crate) mod requests;
-// Consumed by the decision wiring that applies the task target scope.
-#[allow(dead_code)]
 pub(crate) mod scope;
 pub(crate) mod stamp;
 #[cfg(any(test, feature = "test-support"))]

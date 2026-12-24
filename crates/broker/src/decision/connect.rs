@@ -239,7 +239,9 @@ async fn public_run(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Result<Allow, 
             let reason = match refusal {
                 AddrRefusal::Resolution(_) => Reason::DnsFailed,
                 AddrRefusal::Denied { not_ipv4: true, .. } => Reason::NotIpv4,
-                AddrRefusal::Denied { .. } | AddrRefusal::Scope(_) => Reason::DenyList,
+                AddrRefusal::Denied { .. } => Reason::DenyList,
+                // The `Scope` arm above already took every scope refusal; kept total, and labelled as one.
+                AddrRefusal::Scope(_) => Reason::OutOfScope,
             };
             pc_denied(miss_kind, who, "unknown", &hp, "-", reason);
             return Err(Deny::empty(StatusCode::FORBIDDEN, reason));

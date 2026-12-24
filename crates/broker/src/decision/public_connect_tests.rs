@@ -768,3 +768,39 @@ async fn unscoped_connect_decisions_are_unchanged() {
         .iter()
         .all(|l| !l.contains("scope_root=")));
 }
+
+/// A catalog entry with `requests` is path-mode only: a CONNECT has no path, so it is never offered that entry. This
+/// holds for an unscoped token and a scoped one; a rule-less entry still tunnels.
+#[tokio::test]
+async fn a_public_entry_with_requests_is_not_reachable_by_connect() {
+    let _s = super::super::REFUSAL_SERIAL.lock().await;
+    let mut ruled = public("pc-ruled", &["ruled.pc.test"], &[]);
+    ruled.requests = Some(
+        crate::scope::RequestRules::parse(
+            &serde_json::json!({"deny": [{"methods": ["*"], "path": "/admin/**"}]}),
+            &crate::scope::RuleLimits::catalog(),
+            "test entry",
+        )
+        .unwrap(),
+    );
+    let r = rig(
+        vec![ruled, public("pc-plain", &["plain.pc.test"], &[])],
+        &[
+            ("ruled.pc.test", &["93.184.216.34"]),
+            ("plain.pc.test", &["93.184.216.35"]),
+        ],
+    );
+    let unscoped = tok(&r, "user:alice", &["pc-ruled", "pc-plain"]);
+    let d = deny(run(&r, "ruled.pc.test:443", &[token_header(&unscoped)]).await);
+    assert_eq!(d.status, StatusCode::FORBIDDEN);
+    assert_eq!(d.reason, Reason::NotAdmitted);
+    let a = allow(run(&r, "plain.pc.test:443", &[token_header(&unscoped)]).await);
+    assert_eq!(a.entry_id, "pc-plain");
+    let scoped = scoped_tok(
+        &r,
+        &["pc-ruled"],
+        serde_json::json!([{"host": "ruled.pc.test", "ports": [443]}]),
+    );
+    let d = deny(run(&r, "ruled.pc.test:443", &[token_header(&scoped)]).await);
+    assert_eq!(d.status, StatusCode::FORBIDDEN);
+}

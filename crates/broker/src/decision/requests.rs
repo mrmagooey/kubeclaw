@@ -20,7 +20,6 @@ pub(crate) const METHOD_OVERRIDE_HEADERS: [&str; 3] = [
 /// Which rule list a verdict names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum List {
-    Allow,
     Deny,
 }
 
@@ -108,6 +107,7 @@ pub(crate) enum Hygiene {
     EmptySegment,
     TooDeep,
     DotDot,
+    EncodedUnreserved,
 }
 
 impl fmt::Display for Hygiene {
@@ -119,17 +119,21 @@ impl fmt::Display for Hygiene {
             Hygiene::EmptySegment => "empty_segment",
             Hygiene::TooDeep => "too_deep",
             Hygiene::DotDot => "dot_dot",
+            Hygiene::EncodedUnreserved => "encoded_unreserved",
         })
     }
 }
 
 /// The TS23 refusals over the raw path (the part before `?`): `%2f`, `%5c`, `%2e`, `%00` or `%25` in any hex case, a
-/// backslash, an empty segment other than the final one, more than 64 segments. Run when any rule applies, so the
+/// any `%XX` that decodes to an unreserved character, a backslash, an empty segment other than the final one, more than 64 segments. Run when any rule applies, so the
 /// rule's reading and the upstream's cannot differ.
 pub(crate) fn hygiene_refusal(raw_path: &str) -> Option<Hygiene> {
     let path = raw_path.split('?').next().unwrap_or("");
     if has_encoded_separator(path) {
         return Some(Hygiene::EncodedSeparator);
+    }
+    if has_encoded_unreserved(path) {
+        return Some(Hygiene::EncodedUnreserved);
     }
     if path.contains('\\') {
         return Some(Hygiene::Backslash);
@@ -157,6 +161,22 @@ fn has_encoded_separator(path: &str) -> bool {
                 [b'2', b'f'] | [b'5', b'c'] | [b'2', b'e'] | [b'0', b'0'] | [b'2', b'5']
             )
     })
+}
+
+/// A `%XX` that decodes to an RFC 3986 unreserved character (ALPHA, DIGIT, `-`, `.`, `_`, `~`). An upstream that
+/// normalises it reads a different path than a rule does (`/%61dmin` is `/admin`), so it is refused rather than
+/// normalised.
+fn has_encoded_unreserved(path: &str) -> bool {
+    path.as_bytes().windows(3).any(|w| {
+        w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit() && {
+            let b = (hex(w[1]) << 4) | hex(w[2]);
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+        }
+    })
+}
+
+fn hex(c: u8) -> u8 {
+    (c as char).to_digit(16).unwrap_or(0) as u8
 }
 
 #[cfg(test)]
@@ -378,6 +398,14 @@ mod tests {
             ("/a%2Eb", Hygiene::EncodedSeparator),
             ("/a%00b", Hygiene::EncodedSeparator),
             ("/a%25b", Hygiene::EncodedSeparator),
+            ("/%61dmin", Hygiene::EncodedUnreserved),
+            ("/%41dmin", Hygiene::EncodedUnreserved),
+            ("/a%7e", Hygiene::EncodedUnreserved),
+            ("/a%7E", Hygiene::EncodedUnreserved),
+            ("/a%2d", Hygiene::EncodedUnreserved),
+            ("/a%5F", Hygiene::EncodedUnreserved),
+            ("/a%30", Hygiene::EncodedUnreserved),
+            ("/a%39", Hygiene::EncodedUnreserved),
             ("/a\\b", Hygiene::Backslash),
             ("//", Hygiene::EmptySegment),
             ("/a//b", Hygiene::EmptySegment),
@@ -391,7 +419,8 @@ mod tests {
             assert_eq!(hygiene_refusal(p), Some(kind), "{p}");
         }
         for ok in [
-            "/", "/a", "/a/", "/a/b/", "/a%2", "/a%20b", "/a%41", "/a.b", "/a..b", "/..a", "/.a",
+            "/", "/a", "/a/", "/a/b/", "/a%2", "/a%20b", "/a%20", "/a%7B", "/a%2g", "/a%3a",
+            "/a.b", "/a..b", "/..a", "/.a",
         ] {
             assert_eq!(hygiene_refusal(ok), None, "{ok}");
         }
@@ -414,6 +443,7 @@ mod tests {
         assert_eq!(Hygiene::Backslash.to_string(), "backslash");
         assert_eq!(Hygiene::EmptySegment.to_string(), "empty_segment");
         assert_eq!(Hygiene::TooDeep.to_string(), "too_deep");
+        assert_eq!(Hygiene::EncodedUnreserved.to_string(), "encoded_unreserved");
     }
 
     #[test]
