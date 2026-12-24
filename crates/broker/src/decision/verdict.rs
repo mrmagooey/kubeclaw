@@ -175,6 +175,14 @@ impl Allow {
         }
     }
 
+    /// Whether the decision was made for a task-scoped token. A scoped request never shares a pin board entry or a pooled
+    /// connection with any other request: its dial list was filtered by the scope and only that list may be dialled.
+    pub fn is_scoped(&self) -> bool {
+        self.actor
+            .as_ref()
+            .is_some_and(|a| !a.scope_root.is_empty())
+    }
+
     /// The host part of `authority` (the name the client resolves, the key of its pin).
     pub fn dial_host(&self) -> &str {
         self.authority

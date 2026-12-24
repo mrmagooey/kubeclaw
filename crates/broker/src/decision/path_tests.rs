@@ -939,11 +939,8 @@ async fn static_and_range_path_equals_what_the_url_parser_sends() {
 
 const ROOT: &str = "3f2b6d1e-8a54-4c1f-9d57-0a1b2c3d4e5f";
 
-/// The scope counters and sinks are process-global: the tests that refuse hold this so a delta is theirs alone.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
-    let guard = SERIAL.lock().await;
+    let guard = super::super::REFUSAL_SERIAL.lock().await;
     let _ = crate::proxy::LOG_LINES.get_or_init(Default::default);
     if crate::egress_report::installed().is_none() {
         crate::egress_report::install(crate::egress_report::Reporter::new(1024, 256));
@@ -1150,14 +1147,14 @@ async fn catalog_and_scope_rules_both_apply() {
         false,
     );
     let scope_rules = serde_json::json!([{"host": "api.test",
-        "requests": {"allow": [{"methods": ["GET"], "path": "/v1/**"}]}}]);
+        "requests": {"deny": [{"methods": ["POST"], "path": "/**"}]}}]);
     let t = scoped_token(&r, &["sc-both"], scope_rules);
     allow(run(&r, meta("/sc-both/v1/x", Some(&t), Some(b""))).await);
-    // The catalog layer alone refuses /admin (the scope allow list would also miss it, the catalog answers first).
     let (cat0, scope0) = (
         refusals("path_not_allowed", "catalog"),
         refusals("path_not_allowed", "scope"),
     );
+    // The catalog layer alone refuses a GET of /admin.
     let d = deny(run(&r, meta("/sc-both/admin/x", Some(&t), Some(b""))).await);
     assert_eq!(d.reason, Reason::PathNotAllowed);
     assert_eq!(text_of(&d), "request not allowed by entry policy");
@@ -1165,20 +1162,54 @@ async fn catalog_and_scope_rules_both_apply() {
     // The scope layer alone refuses a POST the catalog lets through.
     let d = deny(run(&r, meta_with(Method::POST, "/sc-both/v1/x", &t, &[])).await);
     assert_eq!(text_of(&d), "request not allowed by the task target scope");
-    assert_eq!(refusals("path_not_allowed", "scope") - scope0, 1.0);
+    // Both refuse a POST of /admin: the scope is read first (TS14).
+    let d = deny(run(&r, meta_with(Method::POST, "/sc-both/admin/x", &t, &[])).await);
+    assert_eq!(text_of(&d), "request not allowed by the task target scope");
+    assert_eq!(refusals("path_not_allowed", "scope") - scope0, 2.0);
     let lines = audit_lines("sc-both");
-    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines.len(), 3, "{lines:?}");
     assert!(lines[0].ends_with(&format!(
         "reason=path_not_allowed scope_root={ROOT} layer=catalog method=GET rule=deny:0"
     )));
     assert!(lines[1].ends_with(&format!(
-        "reason=path_not_allowed scope_root={ROOT} layer=scope method=POST rule=allow-miss"
+        "reason=path_not_allowed scope_root={ROOT} layer=scope method=POST rule=deny:0"
     )));
+    assert!(lines[2].contains("layer=scope method=POST rule=deny:0"));
     assert_eq!(
         r.store.reads(),
         1,
         "only the allowed request read the secret"
     );
+}
+
+#[tokio::test]
+async fn hygiene_on_an_entry_with_both_layers_reports_the_scope_layer() {
+    let _s = serial().await;
+    let catalog_rules = serde_json::json!({"deny": [{"methods": ["*"], "path": "/admin/**"}]});
+    let r = rig(
+        vec![with_requests(
+            host_entry("sc-hyg2", "api.test", 443, "header".into(), true),
+            catalog_rules,
+        )],
+        MapResolver::with("api.test", &["93.184.216.34"]),
+        false,
+    );
+    let with_rules = scoped_token(
+        &r,
+        &["sc-hyg2"],
+        serde_json::json!([{"host": "api.test",
+            "requests": {"deny": [{"methods": ["POST"], "path": "/**"}]}}]),
+    );
+    let d = deny(run(&r, meta("/sc-hyg2/a/../b", Some(&with_rules), Some(b""))).await);
+    // A `..` never reaches the matcher: the path route's own traversal check answers first.
+    assert_eq!(d.status, StatusCode::BAD_REQUEST);
+    let d = deny(run(&r, meta("/sc-hyg2/a%2fb", Some(&with_rules), Some(b""))).await);
+    assert_eq!(d.reason, Reason::PathNotAllowed);
+    assert_eq!(text_of(&d), "request not allowed by the task target scope");
+    // A scope without rules leaves the entry's rules as the only layer.
+    let plain = scoped_token(&r, &["sc-hyg2"], serde_json::json!([{"host": "api.test"}]));
+    let d = deny(run(&r, meta("/sc-hyg2/a%2fb", Some(&plain), Some(b""))).await);
+    assert_eq!(text_of(&d), "request not allowed by entry policy");
 }
 
 #[tokio::test]

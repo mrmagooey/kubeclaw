@@ -682,3 +682,44 @@ async fn dynamic_path_equals_what_the_url_parser_sends() {
         assert_eq!(a.path_and_query, sent, "{rest}");
     }
 }
+
+#[tokio::test]
+async fn dynamic_scoped_token_is_refused_until_the_route_enforces_scopes() {
+    let _s = super::super::REFUSAL_SERIAL.lock().await;
+    let r = rig(GOOD, None, Outcome::Value("sk-1", None));
+    let id = Uuid::new_v4();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let scope =
+        crate::TargetScope::parse(&serde_json::json!({"targets": [{"host": "api.acme.test"}]}))
+            .unwrap();
+    let claims = Claims {
+        tsc: Some(crate::token::TaskScopeClaim {
+            root: "3f2b6d1e-8a54-4c1f-9d57-0a1b2c3d4e5f".to_string(),
+            scope,
+        }),
+        sub: "user:alice".to_string(),
+        workload: "job-1".to_string(),
+        creds: Vec::new(),
+        exp: now + 300,
+        typ: crate::token::TYP_BROKER_SCOPED.to_string(),
+        pri: String::new(),
+        svc: vec![operator_desc(id, ServicePosition::Bearer)],
+        svc_exp: now + 300,
+        tid: String::new(),
+    };
+    let t = r.ring.sign_claims_unchecked_for_tests(&claims).unwrap();
+    let d = deny(run(&r, meta(&format!("/s/{id}/x"), Some(&t), Some(b"{}"))).await);
+    assert_eq!(d.status, StatusCode::FORBIDDEN);
+    assert_eq!(d.reason, Reason::OutOfScope);
+    assert_eq!(text_of(&d), "destination outside the task target scope");
+    assert_eq!(r.store.reads(), 0);
+    let lines = audit_lines(id);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("reason=out_of_scope scope_root="),
+        "{lines:?}"
+    );
+}

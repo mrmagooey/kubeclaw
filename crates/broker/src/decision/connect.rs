@@ -7,6 +7,7 @@ use axum::http::{header, HeaderValue, StatusCode};
 use kubeclaw_proto::TOKEN_HEADER;
 
 use super::address::{check, check_connect, AddrRefusal, AddressPolicy, DialFilter};
+use super::scope::{refuse_connect, Layer, ScopeRefusal, ScopeView};
 use super::{
     Allow, AuditCtx, CapKind, CapSlot, DecisionCtx, Deny, RequestMeta, Route, Scheme, TimeoutClass,
     Verdict,
@@ -314,6 +315,17 @@ fn pc_authenticate(
         return Err(deny);
     };
     match ctx.0.keyring.verify(&token) {
+        // A CONNECT does not enforce a task scope yet: a scoped token never reaches an unscoped dial.
+        Ok(claims) if matches!(ScopeView::of(&claims), ScopeView::Scoped { .. }) => {
+            Err(refuse_connect(
+                Who::of(&claims),
+                denied_kind,
+                "unknown",
+                hp,
+                &ScopeRefusal::OutOfScope,
+                Layer::Scope,
+            ))
+        }
         Ok(claims) => Ok(claims),
         Err(e) => {
             crate::metrics::token_rejected(&e);

@@ -113,6 +113,13 @@ pub fn hardened_client_builder_pinned(
     (builder, pins)
 }
 
+/// The client of one scoped static request: the hardened builder (the production static client is nothing more), its own
+/// pin board and no idle connections.
+fn one_shot_static_client() -> reqwest::Result<(reqwest::Client, Arc<crate::decision::PinnedResolver>)> {
+    let (builder, pins) = hardened_client_builder_pinned(&[], None);
+    Ok((builder.pool_max_idle_per_host(0).build()?, pins))
+}
+
 /// Everything a running broker needs to serve a request. Constructed once
 /// at startup and shared (via `Arc`) across every connection.
 pub struct AppState {
@@ -843,10 +850,24 @@ async fn send_static(
         Scheme::Tls | Scheme::Tcp => "https",
     };
     // The client resolves nothing itself: it dials exactly the list the decision checked, for the whole request.
-    let _pin = state.static_pins.pin(allow.dial_host(), &allow.dial);
+    // A scoped request gets its own one-shot client (own pin board, no pool): its list was filtered by the task scope and
+    // must not be replaced by another request's pin nor dialled through a connection another request opened.
+    let one_shot = allow.is_scoped().then(one_shot_static_client);
+    let (client, pins) = match &one_shot {
+        Some(Ok((client, pins))) => (client, pins),
+        Some(Err(e)) => {
+            audit_line(who, &allow.entry_id, &allow.audit.dest, "error", Some(Reason::UpstreamError));
+            return opaque_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("entry '{}': scoped client could not be built: {e}", allow.entry_id),
+                "upstream request failed",
+            );
+        }
+        None => (&state.http, &state.static_pins),
+    };
+    let _pin = pins.pin(allow.dial_host(), &allow.dial);
     let upstream_url = format!("{scheme}://{}{}", allow.authority, allow.path_and_query);
-    let upstream_req = state
-        .http
+    let upstream_req = client
         .request(method, upstream_url)
         .headers(out_headers)
         .body(body);
@@ -896,6 +917,131 @@ mod tests {
     use super::*;
     use crate::catalog::CredentialId;
     use axum::http::HeaderValue;
+
+    /// A tiny keep-alive HTTP/1.1 server that answers every request with `name` as the body and counts connections.
+    async fn answering(
+        addr: &str,
+        name: &'static str,
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = conns.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            return;
+                        }
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{name}",
+                            name.len()
+                        );
+                        if sock.write_all(reply.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (at, conns)
+    }
+
+    fn plain_allow(
+        port: u16,
+        dial: &[std::net::SocketAddr],
+        scope_root: &str,
+    ) -> crate::decision::Allow {
+        use crate::decision::{AuditCtx, Route, Scheme, TimeoutClass};
+        crate::decision::Allow {
+            route: Route::Static,
+            entry_id: "e".into(),
+            actor: Some(Actor {
+                principal: "p".into(),
+                workload: "w".into(),
+                turn: String::new(),
+                scope_root: scope_root.into(),
+            }),
+            dial: dial.to_vec(),
+            scheme: Scheme::Plain,
+            authority: format!("api.test:{port}"),
+            path_and_query: "/x".into(),
+            set_headers: vec![],
+            remove_headers: vec![],
+            body: None,
+            needs_body: false,
+            cap: None,
+            timeout: TimeoutClass::None,
+            audit: AuditCtx {
+                who: None,
+                entry_label: "e".into(),
+                dest: format!("api.test:{port}"),
+                kind: "static".into(),
+                dynamic: None,
+            },
+        }
+    }
+
+    async fn body_of(resp: Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_scoped_request_dials_only_its_own_filtered_list() {
+        let _ = LOG_LINES.get_or_init(Default::default);
+        let state = crate::decision::testkit::state(
+            vec![],
+            KeyRing::generate("k1"),
+            Arc::new(crate::connect::TokioResolver),
+            Arc::new(FileSecretStore {
+                base_dir: std::env::temp_dir(),
+            }),
+        );
+        let (inside, in_conns) = answering("127.0.0.1:0", "in").await;
+        let (outside, out_conns) = answering(&format!("127.0.0.2:{}", inside.port()), "out").await;
+        let port = inside.port();
+        // An earlier unscoped request to the same name opens (and pools) a connection to the outside address.
+        let first = send_static(
+            &state,
+            Method::GET,
+            HeaderMap::new(),
+            Bytes::new(),
+            plain_allow(port, &[outside], ""),
+        )
+        .await;
+        assert_eq!(body_of(first).await, "out");
+        // A concurrent unscoped request holds a later pin for the name that lists the outside address first.
+        let _other = state.static_pins.pin("api.test", &[outside, inside]);
+        let before_out = out_conns.load(std::sync::atomic::Ordering::SeqCst);
+        let scoped = send_static(
+            &state,
+            Method::GET,
+            HeaderMap::new(),
+            Bytes::new(),
+            plain_allow(port, &[inside], "3f2b6d1e-8a54-4c1f-9d57-0a1b2c3d4e5f"),
+        )
+        .await;
+        assert_eq!(
+            body_of(scoped).await,
+            "in",
+            "the scoped request reached the outside address"
+        );
+        assert_eq!(in_conns.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            out_conns.load(std::sync::atomic::Ordering::SeqCst),
+            before_out
+        );
+    }
 
     #[test]
     fn escape_for_audit_line_escapes_every_line_breaking_character() {

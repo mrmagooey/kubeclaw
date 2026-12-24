@@ -548,3 +548,50 @@ fn deny_status(v: &Verdict) -> StatusCode {
         Verdict::Allow(a) => panic!("expected a Deny, got {a:?}"),
     }
 }
+
+#[tokio::test]
+async fn pc_scoped_token_is_refused_until_the_connect_route_enforces_scopes() {
+    let _s = super::super::REFUSAL_SERIAL.lock().await;
+    let r = rig(
+        vec![
+            public("pc-sc", &["api.pc.test"], &[]),
+            tcp("pc-sct", &[], &["93.184.216.0/24"]),
+        ],
+        GOOD,
+    );
+    let scope = crate::TargetScope::parse(
+        &serde_json::json!({"targets": [{"host": "api.pc.test"}, {"cidr": "93.184.216.0/24", "ports": [22]}]}),
+    )
+    .unwrap();
+    let scoped = r
+        .ring
+        .mint(
+            "job-1",
+            "user:alice",
+            &[
+                CredentialId("pc-sc".to_string()),
+                CredentialId("pc-sct".to_string()),
+            ],
+            Duration::from_secs(60),
+            &crate::ScopeClaim::Scoped {
+                root: "3f2b6d1e-8a54-4c1f-9d57-0a1b2c3d4e5f".parse().unwrap(),
+                scope: Arc::new(scope),
+            },
+        )
+        .unwrap();
+    for authority in ["api.pc.test:443", "93.184.216.34:22"] {
+        let d = deny(run(&r, authority, &[token_header(&scoped)]).await);
+        assert_eq!(d.status, StatusCode::FORBIDDEN, "{authority}");
+        assert_eq!(d.body, DenyBody::Empty);
+        assert_eq!(d.reason, Reason::OutOfScope);
+        let lines: Vec<String> = lines_for(&format!(" host={authority} "))
+            .into_iter()
+            .filter(|l| l.contains("scope_root="))
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("reason=out_of_scope scope_root="),
+            "{lines:?}"
+        );
+    }
+}

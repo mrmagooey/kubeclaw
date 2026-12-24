@@ -33,6 +33,8 @@ struct EntryClient {
 
 pub struct PublicEgress {
     clients: HashMap<String, EntryClient>,
+    /// The extra trust roots every public client was built with, kept to build the one-shot client of a scoped request.
+    extra_roots_pem: Option<Vec<u8>>,
     lookup: Arc<dyn Resolver>,
     internal_ranges: Vec<ipnet::Ipv4Net>,
     api_server: Option<Ipv4Addr>,
@@ -69,6 +71,7 @@ impl PublicEgress {
         }
         Ok(PublicEgress {
             clients,
+            extra_roots_pem: extra_roots_pem.map(<[u8]>::to_vec),
             lookup,
             internal_ranges: internal_ranges.to_vec(),
             api_server,
@@ -84,6 +87,16 @@ impl PublicEgress {
     /// The `PinnedResolver` installed in `entry_id`'s client.
     pub(crate) fn pins(&self, entry_id: &str) -> Option<&Arc<PinnedResolver>> {
         self.clients.get(entry_id).map(|c| &c.pins)
+    }
+
+    /// A client for ONE scoped request to `entry_id`: the same settings and roots as the entry's client, its own pin board
+    /// and no connection pool. A scoped request's dial list was filtered by its task scope, so it must neither read a
+    /// list pinned by another request for the same host nor reuse a connection another request opened.
+    pub(crate) fn one_shot(&self, entry_id: &str) -> Option<(reqwest::Client, Arc<PinnedResolver>)> {
+        self.clients.get(entry_id)?;
+        let pins = PinnedResolver::new();
+        let client = crate::dynamic::build_dynamic_client_with(pins.clone(), self.extra_roots_pem.as_deref(), false).ok()?;
+        Some((client, pins))
     }
 
     /// What the public address policy reads: the lookup, internal ranges and API server this egress was built with.
@@ -119,10 +132,15 @@ pub(crate) async fn handle(
     let host = allow.dial_host();
     let port = allow.authority.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok());
     let public = state.public.as_ref();
-    let (Some(client), Some(pins)) = (
-        public.and_then(|p| p.client(id)),
-        public.and_then(|p| p.pins(id)),
-    ) else {
+    let one_shot = if allow.is_scoped() { public.and_then(|p| p.one_shot(id)) } else { None };
+    let shared = (public.and_then(|p| p.client(id)), public.and_then(|p| p.pins(id)));
+    let (client, pins) = match (&one_shot, shared, allow.is_scoped()) {
+        (Some((c, p)), _, true) => (Some(c), Some(p)),
+        // A scoped request with no one-shot client fails closed; it never falls back to the shared pool.
+        (None, _, true) => (None, None),
+        (_, (c, p), false) => (c, p),
+    };
+    let (Some(client), Some(pins)) = (client, pins) else {
         public_audit_line(who, id, host, port, PublicDecision::Error, None, Some(Reason::UpstreamError));
         return opaque_error(
             StatusCode::INTERNAL_SERVER_ERROR,

@@ -9,6 +9,7 @@ use uuid::Uuid;
 use super::address::{check, AddrRefusal, AddressPolicy, DialFilter};
 use super::headers::removal_list;
 use super::path::header_changes;
+use super::scope::{refuse_dynamic, DynamicIds, Layer, ScopeRefusal, ScopeView};
 use super::stamp::{stamp_dynamic, StampError};
 use super::{
     Allow, AuditCtx, DecisionCtx, Deny, DynamicAudit, Mode, RequestMeta, Route, Scheme,
@@ -19,7 +20,7 @@ use crate::dynamic::{
     DescriptorRefusal, DynamicEgress, CODE_BINDING_MISMATCH, CODE_DESTINATION_DENIED,
     CODE_SECRET_MISSING, CODE_SECRET_STORE_UNAVAILABLE, MAX_SVC_ON_VERIFY,
 };
-use crate::egress_report::{Actor, Reason};
+use crate::egress_report::{Actor, Reason, Who};
 use crate::proxy::has_dotdot_segment;
 use crate::secrets::SecretError;
 use crate::token::{Claims, ServicePosition, SvcDescriptor};
@@ -195,7 +196,7 @@ fn authenticate(ctx: &DecisionCtx<'_>, meta: &RequestMeta, svc_id: Uuid) -> Resu
             Reason::NoCredential,
         ));
     };
-    ctx.0.keyring.verify(token).map_err(|e| {
+    let claims = ctx.0.keyring.verify(token).map_err(|e| {
         crate::metrics::token_rejected(&e);
         Deny::opaque(
             StatusCode::UNAUTHORIZED,
@@ -203,7 +204,23 @@ fn authenticate(ctx: &DecisionCtx<'_>, meta: &RequestMeta, svc_id: Uuid) -> Resu
             "invalid token",
             Reason::InvalidToken,
         )
-    })
+    })?;
+    // The dynamic route does not enforce a task scope yet: a scoped token never reaches an unscoped dial.
+    if matches!(ScopeView::of(&claims), ScopeView::Scoped { .. }) {
+        return Err(refuse_dynamic(
+            Who::of(&claims),
+            &format!("svc:{svc_id}"),
+            DynamicIds {
+                pri: &claims.pri,
+                owner: None,
+            },
+            "-",
+            &ScopeRefusal::OutOfScope,
+            Layer::Scope,
+            meta.method.as_str(),
+        ));
+    }
+    Ok(claims)
 }
 
 /// The descriptor the token carries for `svc_id`. A refusal is audited with `dest=-` and no owner.

@@ -540,11 +540,8 @@ async fn ws_non_ascii_path_stays_as_received() {
 
 const ROOT: &str = "3f2b6d1e-8a54-4c1f-9d57-0a1b2c3d4e5f";
 
-/// The scope counters and sinks are process-global: the tests that refuse hold this so a delta is theirs alone.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
-    let guard = SERIAL.lock().await;
+    let guard = super::super::REFUSAL_SERIAL.lock().await;
     let _ = crate::proxy::LOG_LINES.get_or_init(Default::default);
     if crate::egress_report::installed().is_none() {
         crate::egress_report::install(crate::egress_report::Reporter::new(1024, 256));
@@ -620,4 +617,41 @@ async fn scope_websocket_handshake_is_path_matched() {
     );
     let d = deny(run(&r, meta("/w-sc/chat", Some(&cidr))).await);
     assert_eq!(d.reason, Reason::OutOfScope);
+}
+
+#[tokio::test]
+async fn ws_dot_dot_is_refused_for_scope_rules_and_catalog_rules() {
+    let _s = serial().await;
+    let mut e = ws_entry("w-dd", "ws.t.test", "header".into(), true);
+    e["requests"] = serde_json::json!({"deny": [{"methods": ["*"], "path": "/admin/**"}]});
+    let r = rig(vec![e], good(), false);
+    let scoped = scoped_token(
+        &r,
+        &["w-dd"],
+        serde_json::json!([{"host": "ws.t.test",
+            "requests": {"allow": [{"methods": ["GET"], "path": "/chat/**"}]}}]),
+    );
+    let plain = token_for(&r, &["w-dd"]);
+    let reads = r.store.reads();
+    for token in [&scoped, &plain] {
+        for path in [
+            "/w-dd/chat/../admin/x",
+            "/w-dd/chat/%2e%2e/admin/x",
+            "/w-dd/chat/%2E%2E/admin",
+            "/w-dd/chat/..",
+        ] {
+            let d = deny(run(&r, meta(path, Some(token))).await);
+            assert_eq!(d.status, StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(d.reason, Reason::NotAdmitted, "{path}");
+            assert!(matches!(
+                &d.body,
+                DenyBody::Text("path traversal is not allowed")
+            ));
+        }
+    }
+    assert_eq!(r.store.reads(), reads);
+    // The clean path still decides by the rules.
+    allow(run(&r, meta("/w-dd/chat/room", Some(&scoped))).await);
+    let d = deny(run(&r, meta("/w-dd/admin/x", Some(&plain))).await);
+    assert_eq!(d.reason, Reason::PathNotAllowed);
 }

@@ -44,6 +44,14 @@ async fn run(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Result<Allow, Deny> {
             Reason::NotAdmitted,
         ));
     };
+    // Same traversal refusal as the path and public routes: the matcher and the dialler must never read `..` differently.
+    if crate::proxy::has_dotdot_segment(&upstream_path) {
+        return Err(Deny::text(
+            StatusCode::BAD_REQUEST,
+            "path traversal is not allowed",
+            Reason::NotAdmitted,
+        ));
+    }
     let (host, port) = check_entry(entry, path)?;
     let dest = format!("{host}:{port}");
     let claims = authenticate(ctx, meta, entry, &dest)?;

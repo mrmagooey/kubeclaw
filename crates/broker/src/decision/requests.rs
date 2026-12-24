@@ -107,6 +107,7 @@ pub(crate) enum Hygiene {
     Backslash,
     EmptySegment,
     TooDeep,
+    DotDot,
 }
 
 impl fmt::Display for Hygiene {
@@ -117,6 +118,7 @@ impl fmt::Display for Hygiene {
             Hygiene::Backslash => "backslash",
             Hygiene::EmptySegment => "empty_segment",
             Hygiene::TooDeep => "too_deep",
+            Hygiene::DotDot => "dot_dot",
         })
     }
 }
@@ -133,6 +135,11 @@ pub(crate) fn hygiene_refusal(raw_path: &str) -> Option<Hygiene> {
         return Some(Hygiene::Backslash);
     }
     let segs = segments(path);
+    // A `..` segment is refused by every route's traversal check; refusing it here too keeps a rule from ever reading a
+    // path an upstream would resolve differently.
+    if segs.contains(&"..") {
+        return Some(Hygiene::DotDot);
+    }
     if segs[..segs.len() - 1].iter().any(|s| s.is_empty()) {
         return Some(Hygiene::EmptySegment);
     }
@@ -376,11 +383,16 @@ mod tests {
             ("/a//b", Hygiene::EmptySegment),
             ("//a", Hygiene::EmptySegment),
             ("/a//", Hygiene::EmptySegment),
+            ("/..", Hygiene::DotDot),
+            ("/a/..", Hygiene::DotDot),
+            ("/a/../b", Hygiene::DotDot),
         ];
         for (p, kind) in refused {
             assert_eq!(hygiene_refusal(p), Some(kind), "{p}");
         }
-        for ok in ["/", "/a", "/a/", "/a/b/", "/a%2", "/a%20b", "/a%41", "/a.b"] {
+        for ok in [
+            "/", "/a", "/a/", "/a/b/", "/a%2", "/a%20b", "/a%41", "/a.b", "/a..b", "/..a", "/.a",
+        ] {
             assert_eq!(hygiene_refusal(ok), None, "{ok}");
         }
         // The query never counts.

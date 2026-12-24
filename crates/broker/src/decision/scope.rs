@@ -395,10 +395,12 @@ pub(crate) fn gate_http<'a>(
     };
     if rules_apply {
         if let Some(h) = requests::hygiene_refusal(raw_path) {
-            let layer = if entry.has_rules() {
-                Layer::Catalog
-            } else {
+            // The scope's rules are read first (TS14), so a request refused before either layer ran is the scope's when
+            // the scope has rules, else the catalog's.
+            let layer = if scope_has_rules(view) {
                 Layer::Scope
+            } else {
+                Layer::Catalog
             };
             let rule = RuleRef {
                 layer,
@@ -407,14 +409,24 @@ pub(crate) fn gate_http<'a>(
             return Err(refuse_here(&ScopeRefusal::PathNotAllowed(rule), layer));
         }
     }
+    // The scope's name, port and path rules first (TS14), then the entry's own rules: a destination outside the scope is
+    // out of scope whatever the entry's rules say.
+    let admit = admit(
+        view,
+        DestKind::Http,
+        host,
+        port,
+        Some((method, serialised_path)),
+    )
+    .map_err(|refusal| refuse_here(&refusal, Layer::Scope))?;
     if let Some(rules) = &entry.requests {
         let rule = match requests::evaluate(rules, method, serialised_path) {
             RuleVerdict::Allow => None,
             RuleVerdict::AllowMiss => Some("allow-miss".to_string()),
-            RuleVerdict::Deny { list, index } => Some(match list {
-                List::Deny => format!("deny:{index}"),
-                List::Allow => format!("allow:{index}"),
-            }),
+            RuleVerdict::Deny { list, index } => {
+                debug_assert_eq!(list, List::Deny, "evaluate reports only deny hits");
+                Some(format!("deny:{index}"))
+            }
         };
         if let Some(rule) = rule {
             let rule = RuleRef {
@@ -427,14 +439,6 @@ pub(crate) fn gate_http<'a>(
             ));
         }
     }
-    let admit = admit(
-        view,
-        DestKind::Http,
-        host,
-        port,
-        Some((method, serialised_path)),
-    )
-    .map_err(|refusal| refuse_here(&refusal, Layer::Scope))?;
     Ok(HttpGate { admit, rules_apply })
 }
 
@@ -1103,11 +1107,9 @@ mod tests {
     const SECRET_PATH: &str = "/bot123456:SECRET-TOKEN/sendMessage";
     const SECRET_QUERY: &str = "key=SECRET-QUERY-VALUE";
 
-    /// The refusal counters are process-global: the tests that refuse hold this so a delta is theirs alone.
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn init_sinks() -> std::sync::MutexGuard<'static, ()> {
-        let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    /// Holds the shared refusal lock (the counters are process-global) so a delta is the test's alone.
+    fn init_sinks() -> tokio::sync::MutexGuard<'static, ()> {
+        let guard = crate::decision::REFUSAL_SERIAL.blocking_lock();
         let _ = crate::proxy::LOG_LINES.get_or_init(Default::default);
         if crate::egress_report::installed().is_none() {
             crate::egress_report::install(crate::egress_report::Reporter::new(1024, 256));

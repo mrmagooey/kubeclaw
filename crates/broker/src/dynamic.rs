@@ -541,6 +541,16 @@ pub(crate) fn build_dynamic_client<R: Resolve + 'static>(
     dns: Arc<R>,
     extra_roots_pem: Option<&[u8]>,
 ) -> anyhow::Result<reqwest::Client> {
+    build_dynamic_client_with(dns, extra_roots_pem, true)
+}
+
+/// [`build_dynamic_client`] with the connection pool on or off. A one-shot client (`pooled` false) keeps no idle
+/// connection, so a request made with it can only dial what its own pin board lists.
+pub(crate) fn build_dynamic_client_with<R: Resolve + 'static>(
+    dns: Arc<R>,
+    extra_roots_pem: Option<&[u8]>,
+    pooled: bool,
+) -> anyhow::Result<reqwest::Client> {
     let mut builder = crate::proxy::hardened_client_builder_pinned(&[], None)
         .0
         .dns_resolver(dns)
@@ -549,6 +559,9 @@ pub(crate) fn build_dynamic_client<R: Resolve + 'static>(
         // Upstreams are user-chosen: a server that accepts and then stalls must not hold a broker task forever. This bounds the
         // gap between reads, not the whole response, so a long stream that keeps sending is unaffected.
         .read_timeout(DYNAMIC_READ_TIMEOUT);
+    if !pooled {
+        builder = builder.pool_max_idle_per_host(0);
+    }
     if let Some(pem) = extra_roots_pem {
         let certs = reqwest::Certificate::from_pem_bundle(pem)
             .map_err(|e| anyhow::anyhow!("KUBECLAW_DYNAMIC_CA_BUNDLE is not a valid PEM bundle: {e}"))?;

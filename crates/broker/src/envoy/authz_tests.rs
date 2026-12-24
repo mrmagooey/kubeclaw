@@ -1389,6 +1389,7 @@ async fn adapter_level_400s_are_counted_as_the_rust_plane_counts_them() {
 #[tokio::test]
 async fn scoped_requests_decide_identically_through_the_adapter() {
     const ROOT: &str = "3f2b6d1e-8a54-4c1f-9d57-0a1b2c3d4e5f";
+    let _serial = crate::decision::REFUSAL_SERIAL.lock().await;
     init();
     let mut entry = host_entry(
         "s-adp-sc",

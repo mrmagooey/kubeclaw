@@ -543,11 +543,8 @@ async fn public_path_equals_what_the_url_parser_sends() {
 
 const ROOT: &str = "3f2b6d1e-8a54-4c1f-9d57-0a1b2c3d4e5f";
 
-/// The scope counters and sinks are process-global: the tests that refuse hold this so a delta is theirs alone.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
-    let guard = SERIAL.lock().await;
+    let guard = super::super::REFUSAL_SERIAL.lock().await;
     let _ = crate::proxy::LOG_LINES.get_or_init(Default::default);
     if crate::egress_report::installed().is_none() {
         crate::egress_report::install(crate::egress_report::Reporter::new(1024, 256));
@@ -637,7 +634,16 @@ async fn public_scope_and_catalog_rules_gate_the_serialised_path() {
     let d = deny(run(&r, meta("/p-rules/api.pub.test/v1/../admin/x", Some(&t))).await);
     // The traversal check answers first, as it always did.
     assert_eq!(d.status, StatusCode::BAD_REQUEST);
+    // The scope reads first: its allow list misses /admin.
     let d = deny(run(&r, meta("/p-rules/api.pub.test/admin/x", Some(&t))).await);
+    assert_eq!(text_of(&d), "request not allowed by the task target scope");
+    // Without scope rules the entry's own deny answers.
+    let open = scoped_token(
+        &r,
+        &["p-rules"],
+        serde_json::json!([{"host": "api.pub.test"}]),
+    );
+    let d = deny(run(&r, meta("/p-rules/api.pub.test/admin/x", Some(&open))).await);
     assert_eq!(text_of(&d), "request not allowed by entry policy");
     let d = deny(run(&r, meta("/p-rules/api.pub.test/other", Some(&t))).await);
     assert_eq!(text_of(&d), "request not allowed by the task target scope");
@@ -651,4 +657,19 @@ async fn public_scope_and_catalog_rules_gate_the_serialised_path() {
         .remove_headers
         .iter()
         .any(|n| n == "x-http-method-override"));
+}
+
+#[tokio::test]
+async fn a_scoped_public_request_gets_its_own_client_and_pin_board() {
+    let r = one_entry(
+        "p-oneshot",
+        MapResolver::with(&[("api.pub.test", &["93.184.216.34"])]),
+    );
+    let public = r.state.public.as_ref().unwrap();
+    let (_, one_a) = public.one_shot("p-oneshot").expect("a one-shot client");
+    let (_, one_b) = public.one_shot("p-oneshot").expect("a one-shot client");
+    let shared = public.pins("p-oneshot").unwrap();
+    assert!(!Arc::ptr_eq(&one_a, shared));
+    assert!(!Arc::ptr_eq(&one_a, &one_b));
+    assert!(public.one_shot("no-such-entry").is_none());
 }
