@@ -1549,7 +1549,10 @@ pub(super) async fn dispatch_background(
             | CreateOutcome::ParentDeadlineTooClose
             | CreateOutcome::TooManyChildren
             | CreateOutcome::TaskBudgetExceeded
-            | CreateOutcome::TaskLimit,
+            | CreateOutcome::TaskLimit
+            | CreateOutcome::TargetScopeRequired
+            | CreateOutcome::TargetScopeConflict
+            | CreateOutcome::TargetScopeTooLate,
         ) => return Ok(quota_refused(bg::AGENT_CAPACITY_TEXT)),
         // A fresh UUID cannot be Existing / InUse: an internal error, logged.
         Ok(CreateOutcome::Existing(_) | CreateOutcome::InUse) => {

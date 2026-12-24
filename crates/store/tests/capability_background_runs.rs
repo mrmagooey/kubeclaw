@@ -8,7 +8,8 @@ use kubeclaw_store::agent_run::{
 use kubeclaw_store::conversation::{load_or_create_conversation, ConversationId};
 use kubeclaw_store::principal_erase::erase_principal_rows;
 use kubeclaw_store::task::{
-    self, CreateOutcome, NewTask, ParentLink, ResultFiltered, TaskId, TaskRow, TaskStatus,
+    self, CreateOutcome, NewTask, ParentLink, ResultFiltered, ScopeStart, TaskId, TaskRow,
+    TaskStatus,
 };
 use kubeclaw_store::PrincipalId;
 use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
@@ -436,6 +437,7 @@ fn link(parent: &TaskRow, max_children: i64, max_nested_calls: i32) -> ParentLin
         max_children,
         max_nested_calls,
         min_remaining_secs: 30,
+        scope: ScopeStart::Inherit { required: false },
     }
 }
 
@@ -764,6 +766,7 @@ async fn race(w: &World, parent: &TaskRow, max_children: i64, max_nested: i32) -
                     max_children,
                     max_nested_calls: max_nested,
                     min_remaining_secs: 30,
+                    scope: ScopeStart::Inherit { required: false },
                 }),
             };
             let out = task::create_task_supervised(&pool, &nt, None, None)

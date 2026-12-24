@@ -1293,7 +1293,10 @@ async fn start_inner(
             | CreateOutcome::ParentDeadlineTooClose
             | CreateOutcome::TooManyChildren
             | CreateOutcome::TaskBudgetExceeded
-            | CreateOutcome::TaskLimit,
+            | CreateOutcome::TaskLimit
+            | CreateOutcome::TargetScopeRequired
+            | CreateOutcome::TargetScopeConflict
+            | CreateOutcome::TargetScopeTooLate,
         ) => tool_error(JOB_CAPACITY_TEXT),
         // A fresh UUID cannot be Existing / InUse: an internal error, logged.
         Ok(CreateOutcome::Existing(_) | CreateOutcome::InUse) => {

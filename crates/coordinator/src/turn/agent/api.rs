@@ -699,6 +699,9 @@ fn capacity_refusal(outcome: &CreateOutcome) -> ApiRefusal {
         | CreateOutcome::TooManyChildren
         | CreateOutcome::TaskBudgetExceeded
         | CreateOutcome::TaskLimit
+        | CreateOutcome::TargetScopeRequired
+        | CreateOutcome::TargetScopeConflict
+        | CreateOutcome::TargetScopeTooLate
         | CreateOutcome::Created(_)
         | CreateOutcome::Existing(_)
         | CreateOutcome::InUse

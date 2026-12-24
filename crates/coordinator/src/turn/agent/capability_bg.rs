@@ -35,7 +35,7 @@ use kubeclaw_store::agent_run::{
     self, ApiRun, ChildRun, ChildRunState, NewRun, RunStatus, StartLockTimeout, StartedBy,
 };
 use kubeclaw_store::conversation::ConversationId;
-use kubeclaw_store::task::{self, CreateOutcome, NewTask, ParentLink, TaskId, TaskRow};
+use kubeclaw_store::task::{self, CreateOutcome, NewTask, ParentLink, ScopeStart, TaskId, TaskRow};
 use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -408,6 +408,8 @@ fn parent_link<'a>(
         max_children: i64::from(limits.max_per_task),
         max_nested_calls: i32::try_from(req.max_nested_calls).unwrap_or(i32::MAX),
         min_remaining_secs: MIN_PARENT_REMAINING_SECS,
+        // The body's target_scope and the entry's `scoped` arrive with the start API; until then a start inherits.
+        scope: ScopeStart::Inherit { required: false },
     })
 }
 
@@ -531,6 +533,10 @@ fn refused_create(outcome: CreateOutcome) -> BackgroundRunOutcome {
         CreateOutcome::CapacityReached => {
             BackgroundRunOutcome::Capacity(crate::task::agent::AGENT_CAPACITY_TEXT.to_string())
         }
+        // The start API gives these their own outcomes; until it sends a scope none of them can occur, so they fail closed.
+        CreateOutcome::TargetScopeRequired
+        | CreateOutcome::TargetScopeConflict
+        | CreateOutcome::TargetScopeTooLate => BackgroundRunOutcome::Internal,
         // `Created` and `Existing` are decided by the caller; a born-cancelled row never comes back for a start with a parent.
         CreateOutcome::Created(_) | CreateOutcome::Existing(_) | CreateOutcome::Refused { .. } => {
             tracing::error!(

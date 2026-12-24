@@ -248,3 +248,381 @@ async fn a_started_child_keeps_the_root_not_its_parent_id() {
     );
     assert_ne!(grandchild.id.0, root.id.0);
 }
+
+// ---- the start under the parent lock ----
+
+use kubeclaw_store::task::ScopeStart;
+
+/// Start an agent child of `parent` through the store function, with `start` as the scope decision. The child copies from the parent.
+async fn start(
+    pool: &PgPool,
+    w: &World,
+    parent: &TaskRow,
+    start: ScopeStart<'_>,
+) -> anyhow::Result<CreateOutcome> {
+    let id = Uuid::new_v4();
+    let ext = format!("agent:{id}");
+    let nt = NewTask {
+        scope_from: Some(parent.id.0),
+        chain_depth: 0,
+        source: "agent",
+        id: Some(id),
+        global_cap: Some(100),
+        capability: "general",
+        external_id: &ext,
+        principal: w.principal,
+        channel_instance: "chan-1",
+        conversation_ref: "c1",
+        conversation_id: w.conv.0,
+        origin_turn_id: "turn-1",
+        description: "child",
+        deadline_seconds: 3600,
+        refuse: None,
+        origin_tool: Some(task::AGENT_ORIGIN_TOOL),
+        parent: Some(link_of(parent, start)),
+    };
+    task::create_task_supervised(pool, &nt, None, None).await
+}
+
+fn link_of<'a>(parent: &TaskRow, scope: ScopeStart<'a>) -> task::ParentLink<'a> {
+    task::ParentLink {
+        id: parent.id,
+        capability: "echo",
+        max_children: 8,
+        max_nested_calls: 8,
+        min_remaining_secs: 30,
+        scope,
+    }
+}
+
+async fn nested_calls(w: &World, id: Uuid) -> i32 {
+    sqlx::query_scalar("SELECT nested_calls FROM task WHERE id = $1")
+        .bind(id)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+async fn count(w: &World, sql: &str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(&w.pool).await.unwrap()
+}
+
+fn created_row(o: CreateOutcome) -> TaskRow {
+    match o {
+        CreateOutcome::Created(r) => r,
+        other => panic!("expected Created, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn first_scope_set_happens_under_the_parent_lock() {
+    let w = world().await;
+    let parent = created(&w, "k-parent", None).await;
+    let s = scope(2);
+    let child = created_row(
+        start(&w.pool, &w, &parent, ScopeStart::Set(&s))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        columns(&w.pool, parent.id.0).await,
+        (Some(s.clone()), Some(parent.id.0))
+    );
+    assert_eq!(
+        columns(&w.pool, child.id.0).await,
+        (Some(s.clone()), Some(parent.id.0))
+    );
+    assert_eq!(
+        task::target_scope_of(&w.pool, parent.id).await.unwrap(),
+        Some((parent.id.0, s))
+    );
+}
+
+#[tokio::test]
+async fn equal_scope_on_a_later_start_is_inherited_and_a_different_one_conflicts() {
+    let w = world().await;
+    let parent = created(&w, "k-parent", None).await;
+    let s = scope(2);
+    created_row(
+        start(&w.pool, &w, &parent, ScopeStart::Set(&s))
+            .await
+            .unwrap(),
+    );
+    // Same members, object members in another order: equal as values.
+    let reordered: Value = serde_json::from_str(&serde_json::to_string(&s).unwrap().replace(
+        r#"{"host":"h0.example.com","ports":[80,443]}"#,
+        r#"{"ports":[80,443],"host":"h0.example.com"}"#,
+    ))
+    .unwrap();
+    let c2 = created_row(
+        start(&w.pool, &w, &parent, ScopeStart::Set(&reordered))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(columns(&w.pool, c2.id.0).await.0, Some(s.clone()));
+    let c3 = created_row(
+        start(&w.pool, &w, &parent, ScopeStart::Inherit { required: true })
+            .await
+            .unwrap(),
+    );
+    assert_eq!(columns(&w.pool, c3.id.0).await.0, Some(s.clone()));
+    let other = scope(3);
+    let out = start(&w.pool, &w, &parent, ScopeStart::Set(&other))
+        .await
+        .unwrap();
+    assert!(matches!(out, CreateOutcome::TargetScopeConflict), "{out:?}");
+    assert_eq!(columns(&w.pool, parent.id.0).await.0, Some(s));
+}
+
+#[tokio::test]
+async fn scope_after_an_unscoped_run_is_too_late_even_when_that_run_ended() {
+    let w = world().await;
+    let parent = created(&w, "k-parent", None).await;
+    let c1 = created_row(
+        start(
+            &w.pool,
+            &w,
+            &parent,
+            ScopeStart::Inherit { required: false },
+        )
+        .await
+        .unwrap(),
+    );
+    task::cancel_task_system(&w.pool, c1.id, "test_reason")
+        .await
+        .unwrap();
+    let s = scope(1);
+    let out = start(&w.pool, &w, &parent, ScopeStart::Set(&s))
+        .await
+        .unwrap();
+    assert!(matches!(out, CreateOutcome::TargetScopeTooLate), "{out:?}");
+    assert_eq!(columns(&w.pool, parent.id.0).await, (None, None));
+}
+
+/// The spec counts "any agent child row". A job or capability task whose `scope_from` names the unscoped root has no `parent_task_id`
+/// and is not a child row, so it does not count; a run is the only way such a task comes to exist under the root, and that run is
+/// itself an agent child row, so the refusal is not weakened.
+#[tokio::test]
+async fn job_and_capability_tasks_created_under_the_root_do_not_count_for_too_late() {
+    let w = world().await;
+    let parent = created(&w, "k-parent", None).await;
+    let cap = created(&w, "k-cap", Some(parent.id.0)).await;
+    let job_id = Uuid::new_v4();
+    let ext = format!("job:{job_id}");
+    let mut njob = nt(&w, &ext, Some(parent.id.0));
+    njob.source = "job";
+    njob.id = Some(job_id);
+    njob.global_cap = Some(100);
+    let job = created_row(task::create_task(&w.pool, &njob).await.unwrap());
+    assert_eq!(columns(&w.pool, cap.id.0).await, (None, None));
+    assert_eq!(columns(&w.pool, job.id.0).await, (None, None));
+    let s = scope(1);
+    let out = start(&w.pool, &w, &parent, ScopeStart::Set(&s))
+        .await
+        .unwrap();
+    assert!(matches!(out, CreateOutcome::Created(_)), "{out:?}");
+    // The earlier copies stay unscoped: a scope is not applied retroactively.
+    assert_eq!(columns(&w.pool, cap.id.0).await, (None, None));
+    assert_eq!(columns(&w.pool, job.id.0).await, (None, None));
+}
+
+#[tokio::test]
+async fn scoped_entry_without_a_scope_is_refused_and_writes_nothing() {
+    let w = world().await;
+    let parent = created(&w, "k-parent", None).await;
+    let out = start(&w.pool, &w, &parent, ScopeStart::Inherit { required: true })
+        .await
+        .unwrap();
+    assert!(matches!(out, CreateOutcome::TargetScopeRequired), "{out:?}");
+    assert_eq!(count(&w, "SELECT count(*) FROM task").await, 1);
+    assert_eq!(nested_calls(&w, parent.id.0).await, 0);
+    assert_eq!(columns(&w.pool, parent.id.0).await, (None, None));
+}
+
+#[tokio::test]
+async fn a_refused_start_spends_no_nested_call_budget() {
+    let w = world().await;
+    let s = scope(1);
+    let other = scope(2);
+    // required
+    let p1 = created(&w, "k-p1", None).await;
+    let out = start(&w.pool, &w, &p1, ScopeStart::Inherit { required: true })
+        .await
+        .unwrap();
+    assert!(matches!(out, CreateOutcome::TargetScopeRequired));
+    // conflict
+    let p2 = created(&w, "k-p2", None).await;
+    created_row(start(&w.pool, &w, &p2, ScopeStart::Set(&s)).await.unwrap());
+    // too late
+    let p3 = created(&w, "k-p3", None).await;
+    created_row(
+        start(&w.pool, &w, &p3, ScopeStart::Inherit { required: false })
+            .await
+            .unwrap(),
+    );
+    let (n2, n3) = (
+        nested_calls(&w, p2.id.0).await,
+        nested_calls(&w, p3.id.0).await,
+    );
+    let rows = count(&w, "SELECT count(*) FROM task").await;
+    let runs = count(&w, "SELECT count(*) FROM agent_run").await;
+    let out = start(&w.pool, &w, &p2, ScopeStart::Set(&other))
+        .await
+        .unwrap();
+    assert!(matches!(out, CreateOutcome::TargetScopeConflict));
+    let out = start(&w.pool, &w, &p3, ScopeStart::Set(&s)).await.unwrap();
+    assert!(matches!(out, CreateOutcome::TargetScopeTooLate));
+    assert_eq!(nested_calls(&w, p1.id.0).await, 0);
+    assert_eq!(nested_calls(&w, p2.id.0).await, n2);
+    assert_eq!(nested_calls(&w, p3.id.0).await, n3);
+    assert_eq!(
+        count(&w, "SELECT count(*) FROM task").await,
+        rows,
+        "no child row"
+    );
+    assert_eq!(count(&w, "SELECT count(*) FROM agent_run").await, runs);
+    assert_eq!(columns(&w.pool, p3.id.0).await, (None, None));
+}
+
+async fn check(w: &World, parent: &TaskRow, s: ScopeStart<'_>) -> Option<CreateOutcome> {
+    let l = link_of(parent, s);
+    task::precheck_parent(&w.pool, w.principal, w.conv.0, "chan-1", "c1", &l)
+        .await
+        .unwrap()
+        .err()
+}
+
+#[tokio::test]
+async fn precheck_parent_mirrors_the_three_refusals() {
+    let w = world().await;
+    let s = scope(1);
+    let other = scope(2);
+    let unscoped = created(&w, "k-u", None).await;
+    assert!(matches!(
+        check(&w, &unscoped, ScopeStart::Inherit { required: true }).await,
+        Some(CreateOutcome::TargetScopeRequired)
+    ));
+    assert!(
+        check(&w, &unscoped, ScopeStart::Inherit { required: false })
+            .await
+            .is_none()
+    );
+    assert!(check(&w, &unscoped, ScopeStart::Set(&s)).await.is_none());
+    // read-only: nothing was set.
+    assert_eq!(columns(&w.pool, unscoped.id.0).await, (None, None));
+    created_row(
+        start(
+            &w.pool,
+            &w,
+            &unscoped,
+            ScopeStart::Inherit { required: false },
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(matches!(
+        check(&w, &unscoped, ScopeStart::Set(&s)).await,
+        Some(CreateOutcome::TargetScopeTooLate)
+    ));
+    let scoped = created(&w, "k-s", None).await;
+    created_row(
+        start(&w.pool, &w, &scoped, ScopeStart::Set(&s))
+            .await
+            .unwrap(),
+    );
+    assert!(matches!(
+        check(&w, &scoped, ScopeStart::Set(&other)).await,
+        Some(CreateOutcome::TargetScopeConflict)
+    ));
+    assert!(check(&w, &scoped, ScopeStart::Set(&s)).await.is_none());
+    assert!(check(&w, &scoped, ScopeStart::Inherit { required: true })
+        .await
+        .is_none());
+}
+
+#[tokio::test]
+async fn concurrent_first_starts_one_scoped_one_unscoped_end_consistently() {
+    for scoped_first in [true, false] {
+        let w = world().await;
+        let parent = created(&w, "k-parent", None).await;
+        let s = scope(1);
+        let scoped = start(&w.pool, &w, &parent, ScopeStart::Set(&s));
+        let plain = start(
+            &w.pool,
+            &w,
+            &parent,
+            ScopeStart::Inherit { required: false },
+        );
+        let (ra, rb) = if scoped_first {
+            tokio::join!(scoped, plain)
+        } else {
+            let (rb, ra) = tokio::join!(plain, scoped);
+            (ra, rb)
+        };
+        let (ra, rb) = (ra.unwrap(), rb.unwrap());
+        let parent_scope = columns(&w.pool, parent.id.0).await.0;
+        let kids: Vec<(Option<Value>,)> =
+            sqlx::query_as("SELECT target_scope FROM task WHERE parent_task_id = $1")
+                .bind(parent.id.0)
+                .fetch_all(&w.pool)
+                .await
+                .unwrap();
+        match (&ra, &rb) {
+            // The scoped start won: the unscoped start inherits it.
+            (CreateOutcome::Created(_), CreateOutcome::Created(_)) => {
+                assert_eq!(parent_scope, Some(s.clone()));
+                assert_eq!(kids.len(), 2);
+                assert!(kids.iter().all(|k| k.0 == Some(s.clone())), "{kids:?}");
+            }
+            // The unscoped start won: the scope arrives too late.
+            (CreateOutcome::TargetScopeTooLate, CreateOutcome::Created(_)) => {
+                assert_eq!(parent_scope, None);
+                assert_eq!(kids.len(), 1);
+                assert!(kids[0].0.is_none());
+            }
+            other => panic!("inconsistent end state {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_capability_task_started_under_a_scoped_run_keeps_the_root() {
+    let w = world().await;
+    let parent = created(&w, "k-parent", None).await;
+    let s = scope(2);
+    let child = created_row(
+        start(&w.pool, &w, &parent, ScopeStart::Set(&s))
+            .await
+            .unwrap(),
+    );
+    // A task a run creates names the run's task as the scope source: it keeps the root, not the run's id.
+    let grand = created(&w, "k-grand", Some(child.id.0)).await;
+    assert_eq!(
+        columns(&w.pool, grand.id.0).await,
+        (Some(s), Some(parent.id.0))
+    );
+}
+
+#[tokio::test]
+async fn target_scope_of_reads_root_and_value() {
+    let w = world().await;
+    let unscoped = created(&w, "k-u", None).await;
+    assert_eq!(
+        task::target_scope_of(&w.pool, unscoped.id).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        task::target_scope_of(&w.pool, task::TaskId(Uuid::new_v4()))
+            .await
+            .unwrap(),
+        None
+    );
+    let s = scope(2);
+    let root = created(&w, "k-r", None).await;
+    set_scope(&w.pool, root.id.0, &s).await.unwrap();
+    let child = created(&w, "k-c", Some(root.id.0)).await;
+    assert_eq!(
+        task::target_scope_of(&w.pool, child.id).await.unwrap(),
+        Some((root.id.0, s))
+    );
+}
