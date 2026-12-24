@@ -562,6 +562,28 @@ pub struct RunBody {
     pub attachments: Vec<String>,
     pub background: bool,
     pub deadline_seconds: Option<u64>,
+    /// The engagement's targets, canonical (docs/specs/2026-12-24-v2-task-target-scope.md TS5); only a background start may carry it.
+    pub target_scope: Option<kubeclaw_broker::TargetScope>,
+}
+
+/// The prefix of the text [`validate_run_body`] returns for a `target_scope` that does not validate: the gateway answers it as
+/// `Reason::TargetScopeInvalid` with the text after the prefix kept.
+pub const TARGET_SCOPE_INVALID_PREFIX: &str = "target_scope_invalid: ";
+
+/// The body's `target_scope` member, removed from `rest` so the shared argument parse never sees it.
+fn take_target_scope(
+    rest: &mut serde_json::Map<String, Value>,
+    background: bool,
+) -> Result<Option<kubeclaw_broker::TargetScope>, String> {
+    let Some(raw) = rest.remove("target_scope") else {
+        return Ok(None);
+    };
+    if !background {
+        return Err("target_scope needs background: true".to_string());
+    }
+    kubeclaw_broker::TargetScope::parse(&raw)
+        .map(Some)
+        .map_err(|e| format!("{TARGET_SCOPE_INVALID_PREFIX}{e}"))
 }
 
 /// Strict body of `POST /v1/agent-runs`: `background` must be a JSON bool (absent is false); `deadline_seconds` is only allowed with
@@ -582,6 +604,7 @@ pub fn validate_run_body(arguments: &Value) -> Result<RunBody, String> {
     }
     let mut rest = map.clone();
     rest.remove("background");
+    let target_scope = take_target_scope(&mut rest, background)?;
     let mode = if background { AgentToolMode::Background } else { AgentToolMode::Foreground };
     let args = parse_args(mode, &Value::Object(rest)).map_err(|(_, result, _, _)| {
         result["content"][0]["text"].as_str().unwrap_or("invalid arguments").to_string()
@@ -595,6 +618,7 @@ pub fn validate_run_body(arguments: &Value) -> Result<RunBody, String> {
         attachments: args.attachments,
         background,
         deadline_seconds: args.deadline_seconds,
+        target_scope,
     })
 }
 
@@ -1624,7 +1648,7 @@ mod tests {
         let ok = validate_run_body(&json!({"profile": "p", "task": "t", "background": true, "deadline_seconds": 30})).unwrap();
         assert_eq!(
             ok,
-            RunBody { profile: "p".into(), task: "t".into(), attachments: vec![], background: true, deadline_seconds: Some(30) }
+            RunBody { profile: "p".into(), task: "t".into(), attachments: vec![], background: true, deadline_seconds: Some(30), target_scope: None }
         );
         let fg = validate_run_body(&json!({"profile": "p", "task": "t"})).unwrap();
         assert!(!fg.background && fg.deadline_seconds.is_none());
@@ -1660,6 +1684,49 @@ mod tests {
         assert!(body_err(json!({"profile": "p", "task": "a\u{0}b", "background": true})).contains("NUL"));
         assert!(body_err(json!({"profile": "p", "background": true})).contains("task must be a string"));
         assert!(body_err(json!({"task": "t", "background": true})).contains("profile must be a string"));
+    }
+
+    #[test]
+    fn target_scope_body_table() {
+        let scope = json!({"targets": [{"host": "Api.Example.test."}]});
+        let ok = validate_run_body(&json!({"profile": "p", "task": "t", "background": true, "target_scope": scope})).unwrap();
+        let parsed = ok.target_scope.expect("a valid scope is parsed");
+        // Canonical: lower case, no trailing dot, explicit default ports.
+        assert_eq!(
+            parsed.canonical_json(),
+            json!({"targets": [{"host": "api.example.test", "ports": [80, 443]}]})
+        );
+        assert!(validate_run_body(&json!({"profile": "p", "task": "t", "background": true})).unwrap().target_scope.is_none());
+        // A foreground body, or a body saying `background: false`, refuses the member with the exact text.
+        for fg in [json!({}), json!({"background": false})] {
+            let mut v = json!({"profile": "p", "task": "t", "target_scope": scope});
+            v.as_object_mut().unwrap().extend(fg.as_object().unwrap().clone());
+            assert_eq!(body_err(v), "target_scope needs background: true");
+        }
+        // An invalid scope carries the validator's text behind the prefix, whatever the member's type.
+        for bad in [json!(null), json!("x"), json!({}), json!({"targets": []}), json!({"targets": [{"host": "a"}], "x": 1})] {
+            let e = body_err(json!({"profile": "p", "task": "t", "background": true, "target_scope": bad}));
+            assert!(e.starts_with(TARGET_SCOPE_INVALID_PREFIX), "{bad}: {e}");
+        }
+        assert_eq!(
+            body_err(json!({"profile": "p", "task": "t", "background": true, "target_scope": {"targets": []}})),
+            "target_scope_invalid: targets must be an array of 1 to 16 targets"
+        );
+    }
+
+    #[test]
+    fn model_and_api_starts_cannot_set_a_scope() {
+        let scope = json!({"targets": [{"host": "a.example.test"}]});
+        // The model's run_agent / start_agent arguments go through `parse_args` alone: the member is an unexpected argument.
+        for mode in [AgentToolMode::Foreground, AgentToolMode::Background] {
+            let err = parse_args(mode, &json!({"profile": "p", "task": "t", "target_scope": scope})).err().expect("refused");
+            assert!(err.1["content"][0]["text"].as_str().unwrap().contains("unexpected argument `target_scope`"), "{err:?}");
+        }
+        // The API-key start and the direct tool-call start refuse it too: their runs are never scoped.
+        let e = validate_api_start(&json!({"profile": "p", "task": "t", "target_scope": scope})).expect_err("refused");
+        assert!(e.contains("unexpected argument `target_scope`"), "{e}");
+        let e = validate_tool_call_start(&json!({"tool": "x", "target_scope": scope})).expect_err("refused");
+        assert!(e.contains("target_scope"), "{e}");
     }
 
     fn cap_tool(cap: &str, name: &str) -> VisibleTool {

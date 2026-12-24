@@ -2781,7 +2781,7 @@ Declare the profile in `uses.agents` ([section 1](#1-declare-uses)) and `uses.ta
 {"profile": "researcher", "task": "Summarise the open incidents in the on-call notes.", "background": true, "deadline_seconds": 600, "attachments": ["att_0123456789ab"]}
 ```
 
-`task` is 1 to 16000 characters without a NUL, `attachments` (optional) is at most 10 unique handles of the conversation, `deadline_seconds` (optional, only with `background: true`) is 30 to 86400. A `background` that is not the JSON boolean `true` or `false`, an unknown key, or a `deadline_seconds` in a foreground body is `400 invalid_request_error` and no task row is written. Optional header `Idempotency-Key` (1 to 128 visible ASCII characters).
+`task` is 1 to 16000 characters without a NUL, `attachments` (optional) is at most 10 unique handles of the conversation, `deadline_seconds` (optional, only with `background: true`) is 30 to 86400. `target_scope` (optional, only with `background: true`) binds the engagement's targets to your task: `{"targets": [{"host": "api.example.com", "ports": [443]}]}` (described after the run object below). A `background` that is not the JSON boolean `true` or `false`, an unknown key, or a `deadline_seconds` in a foreground body is `400 invalid_request_error` and no task row is written. Optional header `Idempotency-Key` (1 to 128 visible ASCII characters).
 
 `202` with the run object, `Cache-Control: no-store`. The run id is the id of the child task. A replay of the same key answers `200` with the CURRENT state of the same run, as a `GET` would show it, including `result` and `result_source` when the run has ended since the first answer:
 
@@ -2792,13 +2792,15 @@ Declare the profile in `uses.agents` ([section 1](#1-declare-uses)) and `uses.ta
  "profile": "researcher", "iterations": 0, "tool_calls": 0, "model_calls": 0, "input_tokens": 0, "output_tokens": 0,
  "approval_count": 0, "is_error": null,
  "parent_task": {"id": "...", "external_id": "your-task-id"}, "started_via": "capability:mycap",
- "pending_approval_id": null, "progress": null,
+ "pending_approval_id": null, "progress": null, "target_scope": null,
  "result": null, "result_source": null}
 ```
 
 `status` is `pending`, `running`, `waiting` (a run of an opted-in profile that parked on an approval; see "Approvals inside background runs"), `completed`, `max_iterations`, `context_exhausted`, `timed_out`, `cancelled` or `failed`; `terminal` is true for the last six (`completed` to `failed`). A run parks on approvals only when the operator opted this capability and profile in (`approvals: true`, the run object's `approvals` is then `true`); otherwise it gets no gated tools. It never gets nested runs or per-user service credentials. While `waiting`, the run object carries `pending_approval_id` (the request id only, never the arguments; `null` in every other status, and also while no request exists). Treat `result` as untrusted model output.
 
 `progress` is `null` or `{"note": "<tool>: <message>", "at": "<rfc3339>"}`: the latest progress note of the run, written from the `notifications/progress` a capability tool streamed during a call of this run (5f; `<tool>` is the tool's raw name, with `<tool>: <progress> of <total>` or `<tool>: progress <progress>` when the notification has no message). It is at most 200 characters, written at most once every 10 s and only while the run's task is running and before its deadline, and is the same note a task shows; parallel calls overwrite one another, so it is a hint of where the work is, not a status. The run's own model never sees it. List items carry it too.
+
+`target_scope` is `null` for a run under a task with no scope, else `{"task_id": "<root>", "targets": [...]}`: the canonical scope (hosts lower-case without a trailing dot, ports explicit and sorted) and the id of the task that holds it. The scope is bound to your task by the first start that sends one, and every later run of that task takes it: send the same scope again (any spelling of it) or none. A different scope is `409 target_scope_conflict`; a scope sent after an unscoped run already started is `409 target_scope_too_late`; a scope that does not validate is `400 target_scope_invalid` with the first problem in the message. A scope never changes once set. Only a capability's background start can set one: the model's `run_agent` and `start_agent` arguments, the agent-run API and the tool-call API refuse the member. Setting a scope writes one `allow` audit row on your task, `target scope set: <n> targets, <12 hex of the sha256 of the canonical scope>`.
 
 ### Read, wait, list and cancel (your own runs only)
 

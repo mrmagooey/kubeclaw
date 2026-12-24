@@ -1385,7 +1385,14 @@ async fn child_run_reads_the_childs_target_scope() {
     let listed = agent_run::list_child_runs(&w.pool, parent.id.0, p, None, None, 10)
         .await
         .unwrap();
-    let of = |id| listed.iter().find(|c| c.run.row.id == id).unwrap().target_scope.clone();
+    let of = |id| {
+        listed
+            .iter()
+            .find(|c| c.run.row.id == id)
+            .unwrap()
+            .target_scope
+            .clone()
+    };
     assert_eq!(of(plain), None);
     assert_eq!(of(scoped), Some((kids[1].id.0, scope)));
 }

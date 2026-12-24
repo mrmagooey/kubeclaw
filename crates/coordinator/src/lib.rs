@@ -50,6 +50,7 @@ pub mod server;
 pub mod singleton;
 pub mod singletons;
 pub mod supervise;
+pub mod target_scope_metrics;
 pub mod task;
 pub mod turn;
 pub mod usage;

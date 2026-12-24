@@ -74,7 +74,31 @@ pub(crate) fn view_json(child: &ChildRun) -> Map<String, Value> {
         json!(child.pending_approval_id),
     );
     m.insert("progress".to_string(), progress_json(child));
+    m.insert(
+        "target_scope".to_string(),
+        target_scope_json(child.target_scope.as_ref()),
+    );
     m
+}
+
+/// `{"task_id": <the scope root>, "targets": [...]}` for a run under a scope, else `null`. The stored value is re-canonicalised
+/// through the parser, never forwarded as read (jsonb reorders members). A stored value that no longer parses is a 500-class
+/// inconsistency: it is shown as `null` only after being logged, never as a half-read scope.
+fn target_scope_json(stored: Option<&(Uuid, Value)>) -> Value {
+    let Some((root, stored)) = stored else {
+        return Value::Null;
+    };
+    match kubeclaw_broker::TargetScope::parse(stored) {
+        Ok(scope) => {
+            let mut view = scope.canonical_json();
+            view["task_id"] = json!(root);
+            view
+        }
+        Err(error) => {
+            tracing::error!(%error, root = %root, "a stored target scope does not parse");
+            Value::Null
+        }
+    }
 }
 
 /// `{"note", "at"}` while the child task carries a progress note, else `null`
@@ -201,6 +225,15 @@ async fn answer(
         BackgroundRunOutcome::Unavailable => {
             unavailable(state, principal, via, resource, None).await
         }
+        BackgroundRunOutcome::TargetScopeRequired => {
+            refused(state, principal, via, resource, Reason::TargetScopeRequired).await
+        }
+        BackgroundRunOutcome::TargetScopeConflict => {
+            refused(state, principal, via, resource, Reason::TargetScopeConflict).await
+        }
+        BackgroundRunOutcome::TargetScopeTooLate => {
+            refused(state, principal, via, resource, Reason::TargetScopeTooLate).await
+        }
         BackgroundRunOutcome::Internal => Err(Reason::Internal),
     }
 }
@@ -230,6 +263,9 @@ pub(crate) async fn start(
     let approvals = uses
         .agent_entry(&body.profile)
         .is_some_and(kubeclaw_store::registry::AgentUse::approvals);
+    let scope_required = uses
+        .agent_entry(&body.profile)
+        .is_some_and(kubeclaw_store::registry::AgentUse::scoped);
     let outcome = launcher
         .start_background(BackgroundRunRequest {
             principal,
@@ -243,6 +279,8 @@ pub(crate) async fn start(
             ceiling,
             approvals,
             max_nested_calls: state.config.max_nested_calls_per_task,
+            target_scope: body.target_scope,
+            scope_required,
         })
         .await;
     answer(state, principal, &via, &resource, outcome).await
@@ -734,6 +772,24 @@ mod tests {
             armed = next;
         }
         None
+    }
+
+    #[test]
+    fn view_json_has_target_scope() {
+        assert_eq!(target_scope_json(None), Value::Null);
+        let root = Uuid::from_u128(7);
+        // A value as jsonb hands it back (members in any order, ports not canonical) is shown re-canonicalised.
+        let stored = json!({"targets": [{"ports": [443, 80], "host": "A.example.test"}]});
+        let view = target_scope_json(Some(&(root, stored)));
+        assert_eq!(
+            view,
+            json!({"task_id": root, "targets": [{"host": "a.example.test", "ports": [80, 443]}]})
+        );
+        // A stored value that no longer parses is never shown half-read.
+        assert_eq!(
+            target_scope_json(Some(&(root, json!({"targets": 1})))),
+            Value::Null
+        );
     }
 
     #[test]
