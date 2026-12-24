@@ -74,7 +74,7 @@ another's values, and a `_meta` a caller supplies on a nested `/mcp` call is nev
 | `kubeclaw/agent_run_id` | the subagent run (`kubeclaw/run_agent`) making this call; absent on every call of an ordinary turn | the turn loop |
 | `kubeclaw/max_response_bytes` | advisory size budget for your reply | the turn loop |
 
-A key whose value is unknown or empty is omitted, and `_meta` is absent when no key applies. The identity token
+A key whose value is unknown or empty is omitted. Every `tools/call` also carries `_meta.progressToken` (a JSON number equal to the request id), so a hook or lifecycle call carries only that token. The identity token
 (`x-kubeclaw-delegation`) is unchanged. Example request body (for a 200k-token window and a single call the budget is 100000):
 
 ```json
