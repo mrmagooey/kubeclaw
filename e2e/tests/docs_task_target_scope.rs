@@ -69,7 +69,8 @@ fn task_target_scopes_are_documented() {
             "`kubeclaw_broker_scope_refusals_total{reason,layer}`",
             "`kubeclaw_target_scope_starts_total{outcome}`",
             "`kubeclaw_scoped_calls_refused_total{reason}`",
-            "`%2f`, `%5c`, `%2e`, `%00` or `%25` in either hex case, a backslash, an empty segment other than the last (`//`)",
+            "`%2f`, `%5c`, `%2e`, `%00` or `%25` in either hex case, any other `%XX` that decodes to an unreserved character (a letter, a digit, `-`, `.`, `_` or `~`, so `/%61dmin` is refused rather than read as `/admin`), a backslash, an empty segment other than the last (`//`)",
+            "is never a CONNECT candidate, whatever the token",
             "`X-HTTP-Method-Override`, `X-HTTP-Method` and `X-Method-Override` are removed",
             "A Host entry without a `credential_ref` verifies no token",
             "Deny wins.",
@@ -240,6 +241,7 @@ fn the_constants_the_docs_state_match_the_source() {
         "empty_segment",
         "too_deep",
         "dot_dot",
+        "encoded_unreserved",
     ] {
         assert!(
             requests.contains(&format!("\"{kind}\"")),
@@ -253,6 +255,7 @@ fn the_constants_the_docs_state_match_the_source() {
         "`empty_segment`",
         "`too_deep`",
         "`dot_dot`",
+        "`encoded_unreserved`",
     ] {
         assert!(
             install.contains(kind),
