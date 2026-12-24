@@ -1399,8 +1399,10 @@ fn the_task_target_scope_token_is_selected_by_its_paths() {
         assert!(s.cluster.iter().any(|c| c == "task_target_scope"), "{p} did not select task_target_scope: {:?}", s.cluster);
     }
     // a broker file keeps the wide fallback set
-    let s = parse(&gate(&["--tier", "affected", "HEAD"], Some("crates/broker/src/token.rs")));
-    assert!(s.cluster.iter().any(|c| c == "cred_positions"), "token.rs lost the broker fallback set: {:?}", s.cluster);
+    for p in ["crates/broker/src/token.rs", "crates/broker/src/decision/mod.rs", "crates/broker/src/catalog.rs"] {
+        let s = parse(&gate(&["--tier", "affected", "HEAD"], Some(p)));
+        assert!(s.cluster.iter().any(|c| c == "cred_positions"), "{p} lost the broker fallback set: {:?}", s.cluster);
+    }
     // the migration is a full stop
     let s = parse(&gate(&["--tier", "affected", "HEAD"], Some("crates/store/migrations/0125_task_target_scope.sql")));
     assert!(s.cluster.iter().any(|c| c == "task_target_scope"));

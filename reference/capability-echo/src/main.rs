@@ -769,7 +769,29 @@ fn jsonrpc_error_code(id: Value, code: i64, message: &str) -> Value {
 
 /// Every `kubeclaw/on_*` hook entry is declared a second time under its dotted spelling (`kubeclaw.on_*`).
 fn tools_list_result() -> Value {
+    tools_list_with(test_tools_enabled())
+}
+
+/// `KUBECLAW_ECHO_TEST_TOOLS=1` turns on the tools that exist only for the e2e suite (`start_scoped_run`). Off by default: a normal install of
+/// this reference never lists them and refuses a call to them.
+fn test_tools_enabled() -> bool {
+    std::env::var("KUBECLAW_ECHO_TEST_TOOLS").is_ok_and(|v| v == "1")
+}
+
+/// The e2e-only tool definition.
+fn scoped_run_tool() -> Value {
+    json!({
+        "name": "start_scoped_run",
+        "description": "Test-only (listed only with KUBECLAW_ECHO_TEST_TOOLS=1). Starts a BACKGROUND subagent run of the capability task `external_id` through the workload gateway, with a `target_scope` and an optional `idempotency_key`, and returns the gateway's status and run view. It forwards `target_scope` unchanged and mints the task delegation itself from the capability's own service token (`KUBECLAW_ECHO_SERVICE_TOKEN`, read from the pod environment, never from arguments).",
+        "inputSchema": {"type":"object","properties":{"external_id":{"type":"string"},"profile":{"type":"string"},"task":{"type":"string"},"target_scope":{"type":"object"},"idempotency_key":{"type":"string"}},"required":["external_id","profile","task","target_scope"]}
+    })
+}
+
+fn tools_list_with(test_tools: bool) -> Value {
     let mut list = slash_tools_list();
+    if test_tools {
+        list["tools"].as_array_mut().unwrap().push(scoped_run_tool());
+    }
     let tools = list["tools"].as_array_mut().unwrap();
     let dotted: Vec<Value> = tools
         .iter()
@@ -830,11 +852,6 @@ fn slash_tools_list() -> Value {
                 "name": "delegate_run",
                 "description": "Starts a subagent run through the workload gateway's POST /v1/agent-runs using this call's delegation (the manifest must declare uses.agents listing the profile) and returns the run's report text. A vehicle for the interface: it forwards `profile` and `task` unchanged.",
                 "inputSchema": {"type":"object","properties":{"profile":{"type":"string"},"task":{"type":"string"}},"required":["profile","task"]}
-            },
-            {
-                "name": "start_scoped_run",
-                "description": "Starts a BACKGROUND subagent run of the capability task `external_id` through the workload gateway, with a `target_scope` and an optional `idempotency_key`, and returns the gateway's status and run view. Mints the task delegation itself from `service_token` (a vehicle: the model supplies it). It forwards `target_scope` unchanged; a call without one is refused here so a test can tell its own mistake from the gateway's.",
-                "inputSchema": {"type":"object","properties":{"external_id":{"type":"string"},"service_token":{"type":"string"},"profile":{"type":"string"},"task":{"type":"string"},"target_scope":{"type":"object"},"idempotency_key":{"type":"string"}},"required":["external_id","service_token","profile","task","target_scope"]}
             },
             {
                 "name": "fetch_attachment",
@@ -1342,15 +1359,16 @@ async fn delegate_run(state: &AppState, delegation: Option<String>, arguments: &
     })
 }
 
-/// `start_scoped_run`: mints the task delegation of `external_id` with `service_token`, then POSTs `{background: true, profile, task,
+/// `start_scoped_run`: mints the task delegation of `external_id` with the capability's own `service_token` (from the pod environment), then POSTs `{background: true, profile, task,
 /// target_scope}` (the scope exactly as given) to `POST /v1/agent-runs` with the optional `Idempotency-Key`. Returns `<status> <body>`; a
 /// gateway refusal is an `isError` result carrying the status and body, so a test reads the refusal's code.
-async fn start_scoped_run(state: &AppState, arguments: &Value) -> Value {
+async fn start_scoped_run(state: &AppState, service_token: Option<String>, arguments: &Value) -> Value {
     let text = |k: &str| arguments.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
-    let (Some(external_id), Some(service_token), Some(profile), Some(task)) =
-        (text("external_id"), text("service_token"), text("profile"), text("task"))
-    else {
-        return error_result("start_scoped_run needs string `external_id`, `service_token`, `profile` and `task`".into());
+    let (Some(external_id), Some(profile), Some(task)) = (text("external_id"), text("profile"), text("task")) else {
+        return error_result("start_scoped_run needs string `external_id`, `profile` and `task`".into());
+    };
+    let Some(service_token) = service_token.filter(|t| !t.is_empty()) else {
+        return error_result("start_scoped_run: this pod has no service token (KUBECLAW_ECHO_SERVICE_TOKEN)".into());
     };
     let Some(scope) = arguments.get("target_scope").filter(|s| s.is_object()) else {
         return error_result("start_scoped_run needs an object `target_scope`".into());
@@ -1358,7 +1376,7 @@ async fn start_scoped_run(state: &AppState, arguments: &Value) -> Value {
     let minted = state
         .http
         .post(format!("{}/v1/tasks/{external_id}/delegation", state.gateway_url))
-        .header("x-kubeclaw-delegation", service_token)
+        .header("x-kubeclaw-delegation", &service_token)
         .send()
         .await;
     let delegation = match minted {
@@ -1672,7 +1690,11 @@ async fn mcp_handler(
         } else if tool == "delegate_run" {
             delegate_run(&state, delegation, &arguments).await
         } else if tool == "start_scoped_run" {
-            start_scoped_run(&state, &arguments).await
+            if test_tools_enabled() {
+                start_scoped_run(&state, std::env::var("KUBECLAW_ECHO_SERVICE_TOKEN").ok(), &arguments).await
+            } else {
+                error_result("start_scoped_run is a test tool and is not enabled on this install".into())
+            }
         } else {
             chat(&state, delegation, &arguments).await
         };
@@ -2609,7 +2631,7 @@ mod tests {
     }
 
     fn scoped_args(scope: Option<Value>) -> Value {
-        let mut a = json!({"external_id": "ext-1", "service_token": "SVC", "profile": "general", "task": "go", "idempotency_key": "k1"});
+        let mut a = json!({"external_id": "ext-1", "profile": "general", "task": "go", "idempotency_key": "k1"});
         if let Some(s) = scope {
             a["target_scope"] = s;
         }
@@ -2635,7 +2657,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let r = start_scoped_run(&chat_state(&server.uri()), &scoped_args(Some(scope))).await;
+        let r = start_scoped_run(&chat_state(&server.uri()), Some("SVC".into()), &scoped_args(Some(scope))).await;
         assert_eq!(r["isError"], false, "{r}");
         assert!(r["content"][0]["text"].as_str().unwrap().starts_with("202 "), "{r}");
     }
@@ -2643,18 +2665,28 @@ mod tests {
     #[tokio::test]
     async fn start_scoped_run_rejects_a_missing_scope() {
         // No server: the refusal happens before any request.
-        let r = start_scoped_run(&chat_state("http://127.0.0.1:1"), &scoped_args(None)).await;
+        let r = start_scoped_run(&chat_state("http://127.0.0.1:1"), Some("SVC".into()), &scoped_args(None)).await;
         assert_eq!(r["isError"], true);
         assert!(r["content"][0]["text"].as_str().unwrap().contains("target_scope"), "{r}");
-        let r = start_scoped_run(&chat_state("http://127.0.0.1:1"), &scoped_args(Some(json!("not an object")))).await;
+        let r = start_scoped_run(&chat_state("http://127.0.0.1:1"), Some("SVC".into()), &scoped_args(Some(json!("not an object")))).await;
         assert_eq!(r["isError"], true);
     }
 
     #[test]
-    fn tools_list_includes_start_scoped_run() {
-        let tools = tools_list_result();
-        let tool = tools["tools"].as_array().unwrap().iter().find(|t| t["name"] == "start_scoped_run").expect("listed");
+    fn start_scoped_run_is_listed_only_with_the_test_tools_switch() {
+        let names = |l: Value| l["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert!(!names(tools_list_with(false)).contains(&"start_scoped_run".to_string()));
+        let on = tools_list_with(true);
+        let tool = on["tools"].as_array().unwrap().iter().find(|t| t["name"] == "start_scoped_run").expect("listed");
         assert!(tool["inputSchema"]["required"].as_array().unwrap().iter().any(|r| r == "target_scope"));
+        assert!(tool["inputSchema"]["properties"].get("service_token").is_none());
+    }
+
+    #[tokio::test]
+    async fn start_scoped_run_without_a_pod_token_is_refused_before_any_request() {
+        let r = start_scoped_run(&chat_state("http://127.0.0.1:1"), None, &scoped_args(Some(json!({"targets": []})))).await;
+        assert_eq!(r["isError"], true);
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("service token"), "{r}");
     }
 
     #[test]

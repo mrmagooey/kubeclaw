@@ -44,6 +44,11 @@ const RULES_TOOL: &str = "rules_get";
 const PROFILE: &str = "general";
 /// The host of the echo upstream: the one target of the scope.
 const UPSTREAM_HOST: &str = "echo-upstream.kubeclaw-e2e.svc.cluster.local";
+/// The Secret that hands the echo pod its own service token (read by `start_scoped_run` from the pod environment).
+const TOKEN_SECRET: &str = "echo-service-token";
+/// The fixed note the coordinator appends to a refused call's result (the phrases of `egress_tag`).
+const OUT_OF_SCOPE_NOTE: &str = "destination outside the task's target scope";
+const PATH_NOTE: &str = "request not allowed by path rules";
 /// Every parent external id of this suite starts with this (the cleanup keys on it).
 const EXT_PREFIX: &str = "tts-";
 const BUDGET: Duration = Duration::from_secs(120);
@@ -54,6 +59,16 @@ struct Cleanup;
 
 impl Cleanup {
     fn sweep() {
+        if let Err(e) = kubectl(&[
+            "-n",
+            NAMESPACE,
+            "delete",
+            "secret",
+            TOKEN_SECRET,
+            "--ignore-not-found",
+        ]) {
+            eprintln!("task_target_scope cleanup failed (delete secret): {e:#}");
+        }
         for sql in [
             format!("DELETE FROM task WHERE source = 'agent' AND parent_task_id IN (SELECT id FROM task WHERE external_id LIKE '{EXT_PREFIX}%')"),
             format!("DELETE FROM task WHERE external_id LIKE '{EXT_PREFIX}%'"),
@@ -85,8 +100,6 @@ impl Drop for TempFile {
 struct World {
     adapter: ChannelHttpProcess,
     admin: AdminSession,
-    /// `svc:echo`'s service token: the capability's identity, which the echo tool uses to mint the task delegation.
-    svc_echo: String,
     _credential: TempFile,
     _coord_pf: PortForward,
     _cleanup: Cleanup,
@@ -147,11 +160,26 @@ impl World {
             CHANNEL,
             &credential_file,
         )?;
+        // The echo pod reads its own service token from this Secret (an optional env source, read at start): create it, restart the pod.
         let svc_echo = mint_service_token(&admin, "echo")?;
+        kubectl_apply(&format!(
+            "apiVersion: v1\nkind: Secret\nmetadata:\n  name: {TOKEN_SECRET}\ntype: Opaque\nstringData:\n  token: \"{svc_echo}\"\n"
+        ))?;
+        kubectl(&[
+            "-n",
+            NAMESPACE,
+            "rollout",
+            "restart",
+            "deployment/capability-echo",
+        ])?;
+        ensure!(
+            wait_for_deployment("capability-echo", Duration::from_secs(180))
+                == RolloutOutcome::Ready,
+            "HARNESS_BROKEN: deployment/capability-echo did not become Ready after the restart"
+        );
         Ok(World {
             adapter,
             admin,
-            svc_echo,
             _credential: credential_guard,
             _coord_pf: coord_pf,
             _cleanup: cleanup,
@@ -191,7 +219,6 @@ impl World {
     ) -> Result<(u16, Value)> {
         let mut args = json!({
             "external_id": ext,
-            "service_token": self.svc_echo,
             "profile": PROFILE,
             "task": script,
             "idempotency_key": key,
@@ -209,22 +236,88 @@ impl World {
     }
 }
 
-/// The `<status> <json body>` the echo tool returns; a refusal comes back as an error result carrying the same text.
+/// The `<status> <json body>` the echo tool returns, found in the reply as three digits that start a word and are followed by ` {`.
 fn parse_start_answer(reply: &str) -> Result<(u16, Value)> {
-    let start = reply
-        .find(|c: char| c.is_ascii_digit())
-        .with_context(|| format!("no status in the start answer: {reply}"))?;
-    let rest = &reply[start..];
-    let (status, body) = rest
-        .split_once(' ')
-        .with_context(|| format!("malformed start answer: {reply}"))?;
-    let json_start = body.find('{').unwrap_or(body.len());
-    Ok((
-        status
-            .parse()
-            .with_context(|| format!("status of the start answer: {reply}"))?,
-        serde_json::from_str(&body[json_start..]).unwrap_or(Value::Null),
-    ))
+    let bytes = reply.as_bytes();
+    for at in 0..bytes.len().saturating_sub(5) {
+        let word_start = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
+        if word_start
+            && bytes[at..at + 3].iter().all(u8::is_ascii_digit)
+            && &bytes[at + 3..at + 5] == b" {"
+        {
+            let status: u16 = reply[at..at + 3].parse()?;
+            let mut stream =
+                serde_json::Deserializer::from_str(&reply[at + 4..]).into_iter::<Value>();
+            let body = stream.next().and_then(Result::ok).unwrap_or(Value::Null);
+            return Ok((status, body));
+        }
+    }
+    anyhow::bail!("no `<status> {{body}}` in the start answer: {reply}")
+}
+
+/// The stored tool results of a background run, `(tool name, text)` in order (the run's transcript, `agent_run_message`).
+fn run_tool_results(run_id: &str) -> Result<Vec<(String, String)>> {
+    let out = psql_scalar(&format!(
+        "SELECT coalesce(string_agg(role || E'\\t' || content::text, E'\\n' ORDER BY seq), '') FROM agent_run_message WHERE run_id = '{run_id}'"
+    ))?;
+    let mut names = std::collections::HashMap::new();
+    let mut results = Vec::new();
+    for line in out.lines().filter(|l| !l.trim().is_empty()) {
+        let (role, content) = line
+            .split_once('\t')
+            .context("a transcript row without a role")?;
+        let blocks: Value =
+            serde_json::from_str(content).context("transcript content is not JSON")?;
+        for b in blocks.as_array().cloned().unwrap_or_default() {
+            if role == "assistant" && b["type"] == "tool_use" {
+                names.insert(
+                    b["id"].as_str().unwrap_or_default().to_string(),
+                    b["name"].as_str().unwrap_or_default().to_string(),
+                );
+            } else if b["type"] == "tool_result" {
+                let text = match &b["content"] {
+                    Value::String(t) => t.clone(),
+                    Value::Array(parts) => parts
+                        .iter()
+                        .filter_map(|p| p["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(""),
+                    other => other.to_string(),
+                };
+                let id = b["tool_use_id"].as_str().unwrap_or_default();
+                results.push((names.get(id).cloned().unwrap_or_default(), text));
+            }
+        }
+    }
+    Ok(results)
+}
+
+/// The stored tool-result texts of a conversation of this suite's channel.
+fn conversation_tool_results(conv: &str) -> Result<Vec<String>> {
+    let out = psql_scalar(&format!(
+        "SELECT coalesce(string_agg(m.content::text, E'\\n' ORDER BY m.id), '') FROM message m JOIN conversation c ON c.id = m.conversation_id \
+         WHERE c.channel_instance_id = '{CHANNEL}' AND c.conversation_ref = '{conv}' AND m.role = 'tool'"
+    ))?;
+    let mut texts = Vec::new();
+    for line in out.lines().filter(|l| !l.trim().is_empty()) {
+        let blocks: Value =
+            serde_json::from_str(line).context("tool message content is not JSON")?;
+        for b in blocks.as_array().cloned().unwrap_or_default() {
+            if b["type"] != "tool_result" {
+                continue;
+            }
+            texts.push(match &b["content"] {
+                Value::String(t) => t.clone(),
+                Value::Array(parts) => parts
+                    .iter()
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(""),
+                other => other.to_string(),
+            });
+        }
+    }
+    Ok(texts)
 }
 
 /// Polls until `agent_run` `id` is terminal (not pending, running or waiting).
@@ -282,6 +375,89 @@ fn two_call_script() -> String {
     )
 }
 
+/// What a run of `two_call_script` must show: it completed, the in-scope call was answered with the upstream's body and has no egress
+/// event, and the other host's call was refused (event, and the fixed note in the stored result).
+fn check_two_call_run(w: &World, run_id: &str) -> Result<()> {
+    let status = wait_run_terminal(run_id)?;
+    ensure!(
+        status == "completed",
+        "run {run_id} ended {status}, not completed"
+    );
+    let events = wait_until(
+        "the out_of_scope egress event of the run",
+        BUDGET,
+        Duration::from_millis(500),
+        || {
+            let rows = run_events(&w.admin, run_id, "out_of_scope")?;
+            Ok((!rows.is_empty()).then_some(rows))
+        },
+        || format!("{:?}", run_events(&w.admin, run_id, "out_of_scope")),
+    )?;
+    ensure!(
+        events.len() == 1,
+        "exactly one out_of_scope row: {events:?}"
+    );
+    ensure!(
+        events[0]["tool"] == OTHER_TOOL,
+        "the refused tool: {}",
+        events[0]
+    );
+    ensure!(
+        events[0]["entry"] == "scope-other",
+        "the refused entry: {}",
+        events[0]
+    );
+    // The in-scope call: no egress event of any reason is attributed to it.
+    let in_scope = run_events_of_tool(&w.admin, run_id, IN_SCOPE_TOOL)?;
+    ensure!(
+        in_scope.is_empty(),
+        "the in-scope call produced egress events: {in_scope:?}"
+    );
+    let results = run_tool_results(run_id)?;
+    let text_of = |tool: &str| {
+        results
+            .iter()
+            .find(|(n, _)| n == tool)
+            .map(|(_, t)| t.clone())
+    };
+    let answered = text_of(IN_SCOPE_TOOL)
+        .with_context(|| format!("no stored result for {IN_SCOPE_TOOL}: {results:?}"))?;
+    ensure!(
+        answered.contains("\"headers\""),
+        "the in-scope call was not answered by the upstream: {answered}"
+    );
+    ensure!(
+        !answered.contains("refused"),
+        "the in-scope result carries a refusal: {answered}"
+    );
+    let refused = text_of(OTHER_TOOL)
+        .with_context(|| format!("no stored result for {OTHER_TOOL}: {results:?}"))?;
+    ensure!(
+        refused.contains(OUT_OF_SCOPE_NOTE),
+        "the refused call's stored result lacks the out-of-scope note: {refused}"
+    );
+    Ok(())
+}
+
+/// Every egress event (any reason) of `tool` attributed to the run.
+fn run_events_of_tool(admin: &AdminSession, run_id: &str, tool: &str) -> Result<Vec<Value>> {
+    let body: Value = reqwest::blocking::Client::new()
+        .get(format!("{}/admin/egress-events?tool={tool}", admin.addr))
+        .bearer_auth(&admin.token)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .context("GET /admin/egress-events")?
+        .error_for_status()?
+        .json()?;
+    Ok(body["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row["agent_run_id"] == run_id)
+        .collect())
+}
+
 #[test]
 fn scoped_run_in_scope_ok_and_out_of_scope_refused() -> Result<()> {
     let w = World::new()?;
@@ -309,36 +485,44 @@ fn scoped_run_in_scope_ok_and_out_of_scope_refused() -> Result<()> {
         "the scope is stored on the parent task"
     );
 
-    // The run ends; the broker refused the second host with `out_of_scope`, listed against this run.
-    wait_run_terminal(&run_id)?;
-    let events = wait_until(
-        "the out_of_scope egress event of the run",
-        BUDGET,
-        Duration::from_millis(500),
-        || {
-            let rows = run_events(&w.admin, &run_id, "out_of_scope")?;
-            Ok((!rows.is_empty()).then_some(rows))
-        },
-        || format!("{:?}", run_events(&w.admin, &run_id, "out_of_scope")),
+    // The run completed; the in-scope call was answered, the other host's call was refused out of scope.
+    check_two_call_run(&w, &run_id)?;
+
+    // Control without a scope: the same tool of the other host, called from an ordinary turn, is answered, so the refusal above comes from
+    // the scope and not from the entry.
+    let conv = unique("tts-conv");
+    let reply = w.adapter.say(
+        NATIVE_USER,
+        &conv,
+        &format!("CALL_TOOL:{OTHER_TOOL}:{}", json!({"path": "/"})),
+        &unique("tts-key"),
     )?;
+    let turn = psql_scalar(&format!(
+        "SELECT id FROM turn WHERE channel_instance_id = '{CHANNEL}' AND conversation_ref = '{conv}' ORDER BY created_at DESC LIMIT 1"
+    ))?;
+    let control = conversation_tool_results(&conv)?.join("\n");
     ensure!(
-        events.len() == 1,
-        "exactly one out_of_scope row: {events:?}"
+        !control.contains("outbound connections were refused")
+            && !reply.contains("outbound connections were refused"),
+        "the unscoped control was refused: {control} / {reply}"
     );
+    let control_events: Vec<Value> = reqwest::blocking::Client::new()
+        .get(format!(
+            "{}/admin/egress-events?turn={}",
+            w.admin.addr,
+            turn.trim()
+        ))
+        .bearer_auth(&w.admin.token)
+        .timeout(Duration::from_secs(20))
+        .send()?
+        .error_for_status()?
+        .json::<Value>()?["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     ensure!(
-        events[0]["tool"] == OTHER_TOOL,
-        "the refused tool: {}",
-        events[0]
-    );
-    ensure!(
-        events[0]["entry"] == "scope-other",
-        "the refused entry: {}",
-        events[0]
-    );
-    // The in-scope call was answered: no event names it.
-    ensure!(
-        run_events(&w.admin, &run_id, "path_not_allowed")?.is_empty(),
-        "the in-scope call produced a refusal"
+        control_events.is_empty(),
+        "the unscoped control produced egress events: {control_events:?}"
     );
 
     // A second run of the same task without a scope inherits it (and is refused out of scope the same way).
@@ -349,14 +533,7 @@ fn scoped_run_in_scope_ok_and_out_of_scope_refused() -> Result<()> {
         "the second run inherits the scope: {second}"
     );
     let second_id = second["id"].as_str().context("no run id")?.to_string();
-    wait_run_terminal(&second_id)?;
-    wait_until(
-        "the out_of_scope event of the second run",
-        BUDGET,
-        Duration::from_millis(500),
-        || Ok((!run_events(&w.admin, &second_id, "out_of_scope")?.is_empty()).then_some(())),
-        || format!("{:?}", run_events(&w.admin, &second_id, "out_of_scope")),
-    )?;
+    check_two_call_run(&w, &second_id)?;
 
     // A different scope on the same task is refused and writes nothing.
     let other = json!({"targets": [{"host": "other.example.test"}]});
@@ -384,7 +561,7 @@ fn path_audit_lines() -> Result<Vec<String>> {
 #[test]
 fn catalog_path_rules_refuse_with_path_not_allowed() -> Result<()> {
     let w = World::new()?;
-    let call = |path: &str| -> Result<(String, String)> {
+    let call = |path: &str| -> Result<(String, String, String)> {
         let conv = unique("tts-conv");
         let reply = w.adapter.say(
             NATIVE_USER,
@@ -395,7 +572,7 @@ fn catalog_path_rules_refuse_with_path_not_allowed() -> Result<()> {
         let turn = psql_scalar(&format!(
             "SELECT id FROM turn WHERE channel_instance_id = '{CHANNEL}' AND conversation_ref = '{conv}' ORDER BY created_at DESC LIMIT 1"
         ))?;
-        Ok((turn.trim().to_string(), reply))
+        Ok((turn.trim().to_string(), reply, conv))
     };
     let events = |turn: &str| -> Result<Vec<Value>> {
         let body: Value = reqwest::blocking::Client::new()
@@ -410,9 +587,12 @@ fn catalog_path_rules_refuse_with_path_not_allowed() -> Result<()> {
     };
 
     // Control: the allowed method and path is answered and leaves no event.
-    let (control_turn, reply) = call("/get")?;
+    let (control_turn, reply, control_conv) = call("/get")?;
     ensure!(
-        reply.contains("\"headers\""),
+        reply.contains("\"headers\"")
+            || conversation_tool_results(&control_conv)?
+                .iter()
+                .any(|t| t.contains("\"headers\"")),
         "the allowed request was not answered: {reply}"
     );
     ensure!(
@@ -423,10 +603,25 @@ fn catalog_path_rules_refuse_with_path_not_allowed() -> Result<()> {
     // A path the allow list has no GET rule for (a denied method), and an encoded slash.
     for (path, rule_prefix) in [("/post", "allow-miss"), ("/get%2Fx", "hygiene:")] {
         let before = path_audit_lines()?.len();
-        let (turn, reply) = call(path)?;
+        let (turn, reply, conv) = call(path)?;
         ensure!(
             !reply.contains("\"headers\""),
             "{path} was answered although the entry's rules refuse it: {reply}"
+        );
+        // The refusal marker: the stored result of the refused call carries the fixed note for a path-rule refusal.
+        let stored = wait_until(
+            &format!("the refusal note in the stored result for {path}"),
+            Duration::from_secs(30),
+            Duration::from_millis(500),
+            || {
+                let texts = conversation_tool_results(&conv)?;
+                Ok(texts.iter().any(|t| t.contains(PATH_NOTE)).then_some(texts))
+            },
+            || format!("{:?}", conversation_tool_results(&conv)),
+        )?;
+        ensure!(
+            stored.iter().all(|t| !t.contains("\"headers\"")),
+            "{path}: a stored result carries the upstream body: {stored:?}"
         );
         let rows = wait_until(
             &format!("the path_not_allowed event for {path}"),
