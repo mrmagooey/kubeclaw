@@ -9049,9 +9049,10 @@ async fn gateway_nested_extended_call_stretches_the_deadline() {
     assert_eq!(rec.calls()[0].call_ctx.call_timeout, Some(Duration::from_secs(8)), "the per-request timeout travels with the call");
 }
 
-/// LT9: the same slow answer without a declared value keeps the old bound.
+/// LT9: without a declared value the call keeps the client's default timeout (300 ms here, far below the 3 s request deadline), which
+/// cuts an answer that would have fit the request deadline; nothing is stretched.
 #[tokio::test]
-async fn gateway_nested_call_without_value_keeps_the_deadline() {
+async fn gateway_nested_call_without_value_keeps_the_client_default() {
     let (gw, rec, tok) = nested_timeout_world(Duration::from_millis(2600), None).await;
     let (s, v) = call(&gw, &tok, "echo__x").await;
     assert_eq!(s, 200, "{v}");

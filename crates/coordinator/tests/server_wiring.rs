@@ -131,6 +131,25 @@ async fn row1_the_gateway_uses_the_configured_token_reviewer_and_admin_knows_the
     );
 }
 
+/// The two environment ceilings of long-running tools reach every holder: the turn control, the gateway and the admin state read the call
+/// timeout maximum, and the run limits and the admin profile check read the iteration maximum.
+#[tokio::test]
+async fn the_call_timeout_and_iteration_ceilings_reach_every_holder() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let mut cfg = config();
+    cfg.capability_tool_timeout_max_seconds = 777;
+    cfg.agent_max_iterations = 41;
+    let w = wiring(pool, cfg, Catalog::default(), trusting())
+        .await
+        .unwrap();
+    let ceiling = Duration::from_secs(777);
+    assert_eq!(w.turn_control.capability_tool_timeout_max(), ceiling);
+    assert_eq!(w.gateway_state.capability_tool_timeout_max(), ceiling);
+    assert_eq!(w.admin_state.capability_tool_timeout_max_seconds, 777);
+    assert_eq!(w.turn_control.agent_run_limits().max_iterations, 41);
+    assert_eq!(w.admin_state.agent_limits.max_iterations, 41);
+}
+
 /// HA-D7: recovery's `ClaimPolicy` and the singleton duties use the one lock probe the wiring built (no second probe connection).
 #[tokio::test]
 async fn recovery_and_singletons_share_one_probe() {

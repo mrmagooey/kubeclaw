@@ -117,6 +117,10 @@ pub struct Opts {
     pub tool_timeout_max: Option<Duration>,
     /// Replaces the tool runner of the deployment (`plain_jobs` when `None`).
     pub jobs: Option<Arc<FakeJobRunner>>,
+    /// The deployment's cap on running background Jobs (`BackgroundConfig.max_jobs`).
+    pub max_jobs: Option<i64>,
+    /// Installs these tool output rules (`TurnControl::with_output_rules`).
+    pub output_rules: Option<Arc<kubeclaw_coordinator::output_rules::OutputRules>>,
 }
 
 /// Holds model requests from number `hold_from` on; counts every request.
@@ -229,6 +233,7 @@ pub async fn world_opts(opts: Opts) -> W {
         || opts.sandbox_exec
         || opts.sandbox_warm.is_some()
         || opts.tool_timeout_max.is_some()
+        || opts.output_rules.is_some()
     {
         let mut control =
             TurnControl::new(Duration::from_secs(60)).with_sandbox_exec(opts.sandbox_exec);
@@ -241,12 +246,17 @@ pub async fn world_opts(opts: Opts) -> W {
         if let Some(max) = opts.tool_timeout_max {
             control = control.with_capability_tool_timeout_max(max);
         }
+        if let Some(rules) = opts.output_rules {
+            control = control.with_output_rules(rules);
+        }
         deps.turn_control = Arc::new(control);
     }
-    if let Some(poll) = opts.poll {
+    if opts.poll.is_some() || opts.max_jobs.is_some() {
+        let defaults = BackgroundConfig::default();
         deps.background = Arc::new(BackgroundJobs::new(BackgroundConfig {
-            poll_interval: poll,
-            ..Default::default()
+            poll_interval: opts.poll.unwrap_or(defaults.poll_interval),
+            max_jobs: opts.max_jobs.unwrap_or(defaults.max_jobs),
+            ..defaults
         }));
     }
     let deps = Arc::new(deps);

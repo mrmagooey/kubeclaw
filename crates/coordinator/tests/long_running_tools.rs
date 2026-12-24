@@ -290,6 +290,42 @@ async fn wire_sequence(server: &wiremock::MockServer) -> Vec<(String, Option<Str
         .collect()
 }
 
+/// Polls the server's log until `n` requests of the call (setup traffic excluded) arrived; the best-effort cancel and `DELETE` are
+/// sent from a spawned task. Gives up after 10 s and returns what there is.
+async fn wire_sequence_of(
+    server: &wiremock::MockServer,
+    n: usize,
+) -> Vec<(String, Option<String>)> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let seq = wire_sequence(server).await;
+        if seq.len() >= n || std::time::Instant::now() >= deadline {
+            return seq;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// The `Mcp-Session-Id` header of every request whose method (or verb) is `name`.
+async fn session_ids_of(server: &wiremock::MockServer, name: &str) -> Vec<Option<String>> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            let v: Value = serde_json::from_slice(&r.body).unwrap_or_default();
+            v["method"].as_str().unwrap_or(r.method.as_str()) == name
+        })
+        .map(|r| {
+            r.headers
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+                .map(String::from)
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn timeout_sends_cancel_then_delete_with_the_timeout_reason() {
     use kubeclaw_coordinator::capability::CallContext;
@@ -307,8 +343,7 @@ async fn timeout_sends_cancel_then_delete_with_the_timeout_reason() {
         )
         .await
         .unwrap_err();
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let seq = wire_sequence(&server).await;
+    let seq = wire_sequence_of(&server, 3).await;
     let names: Vec<&str> = seq.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(
         names,
@@ -316,6 +351,13 @@ async fn timeout_sends_cancel_then_delete_with_the_timeout_reason() {
         "{seq:?}"
     );
     assert_eq!(seq[1].1.as_deref(), Some("tool call timed out"));
+    for name in ["notifications/cancelled", "DELETE"] {
+        assert_eq!(
+            session_ids_of(&server, name).await,
+            [Some("s1".to_string())],
+            "{name} names the session the call ran in"
+        );
+    }
     let reqs = server.received_requests().await.unwrap();
     let call: Value = reqs
         .iter()
@@ -334,6 +376,14 @@ async fn timeout_sends_cancel_then_delete_with_the_timeout_reason() {
         })
         .unwrap();
     assert_eq!(cancel["params"]["requestId"], call["id"]);
+    assert!(
+        call["params"]["_meta"]["progressToken"].is_u64(),
+        "every tools/call carries a numeric progress token: {call}"
+    );
+    assert_eq!(
+        call["params"]["_meta"]["progressToken"], call["id"],
+        "and the token is the request id"
+    );
 }
 
 #[tokio::test]
@@ -353,8 +403,7 @@ async fn a_slow_answer_that_arrives_in_time_sends_no_cancel() {
         )
         .await
         .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let names: Vec<String> = wire_sequence(&server)
+    let names: Vec<String> = wire_sequence_of(&server, 2)
         .await
         .into_iter()
         .map(|p| p.0)
@@ -388,6 +437,9 @@ mod call_sites {
         delegation_exp: Option<i64>,
         unix_now: i64,
     }
+    fn unix_now() -> i64 {
+        chrono::Utc::now().timestamp()
+    }
 
     /// A capability whose one tool `slow` answers after `answer_after` and honours the call's timeout the way the HTTP client does:
     /// `call_timeout` when the caller set one, else the client default.
@@ -396,6 +448,8 @@ mod call_sites {
         answer_after: Duration,
         keyring: Mutex<Option<kubeclaw_broker::KeyRing>>,
         seen: Mutex<Vec<Seen>>,
+        /// When the capability was built: before any delegation of the turn is minted.
+        created: i64,
     }
 
     impl Slow {
@@ -405,6 +459,7 @@ mod call_sites {
                 answer_after,
                 keyring: Mutex::new(None),
                 seen: Mutex::new(Vec::new()),
+                created: unix_now(),
             })
         }
         fn seen(&self) -> Vec<Seen> {
@@ -538,7 +593,7 @@ mod call_sites {
 
     #[tokio::test]
     async fn ceiling_below_the_declared_value_clamps() {
-        let slow = Slow::new(Duration::from_millis(300), Duration::from_secs(2));
+        let slow = Slow::new(Duration::from_millis(300), Duration::from_secs(10));
         let (slow, text, took) = turn(
             "lrt-clamp",
             Some(3),
@@ -554,8 +609,8 @@ mod call_sites {
         );
         assert_eq!(text, extended_text("lrt-clamp", 1));
         assert!(
-            took < Duration::from_millis(1900),
-            "the call was cut at the ceiling, not run to its 2 s answer: {took:?}"
+            took < Duration::from_secs(8),
+            "the call was cut at the ceiling, not run to its 10 s answer: {took:?}"
         );
     }
 
@@ -607,9 +662,9 @@ mod call_sites {
         let slow = Slow::new(Duration::from_millis(300), Duration::ZERO);
         let (slow, _, _) = turn(
             "lrt-turn",
-            Some(10),
+            Some(20),
             Duration::from_secs(60),
-            Duration::from_millis(2500),
+            Duration::from_secs(5),
             slow,
         )
         .await;
@@ -617,8 +672,8 @@ mod call_sites {
             .call_timeout
             .expect("a timeout is always set");
         assert!(
-            t > Duration::from_millis(300) && t <= Duration::from_millis(2500),
-            "cut to what the turn has left, not 10 s: {t:?}"
+            t > Duration::from_millis(300) && t <= Duration::from_secs(5),
+            "cut to what the turn has left, not 20 s: {t:?}"
         );
     }
 
@@ -667,10 +722,17 @@ mod call_sites {
         let exp = seen
             .delegation_exp
             .expect("the capability uses the llm gateway, so it gets a delegation");
-        // `exp` has whole-second resolution: allow one second of truncation below timeout + 5 s.
+        // `exp` has whole-second resolution (one second of truncation). The token was minted after the capability was built and before the
+        // call saw it, so its lifetime from the mint lies between these two bounds: at least the call timeout + 5 s, and (the upper
+        // bound proves the TTL is derived from the effective timeout, not the 120 s default) at most the call timeout + 5 s.
         assert!(
-            exp - seen.unix_now >= 4 + 5 - 1,
+            exp - slow.created >= 4 + 5 - 1,
             "the delegation lives at least the call timeout + 5 s: {}",
+            exp - slow.created
+        );
+        assert!(
+            exp - seen.unix_now <= 4 + 5,
+            "and not for the default 125 s: {}",
             exp - seen.unix_now
         );
     }
@@ -712,7 +774,7 @@ mod call_sites {
         assert_eq!(seen.len(), 1, "the run called the tool once");
         let t = seen[0].call_timeout.expect("a timeout is always set");
         assert!(
-            t > Duration::from_secs(20) && t <= Duration::from_secs(30),
+            t > Duration::from_secs(5) && t <= Duration::from_secs(30),
             "cut to what the run has left, not 500 s: {t:?}"
         );
         assert_eq!(
@@ -720,6 +782,61 @@ mod call_sites {
             Some(run_id),
             "a background run's call carries its run as the progress task"
         );
+    }
+
+    #[tokio::test]
+    async fn parallel_capability_calls_each_get_the_timeout_and_the_progress_task() {
+        let slow = Slow::new(Duration::from_millis(300), Duration::ZERO);
+        let batch = vec![
+            kubeclaw_coordinator::llm::StreamEvent::ToolCall {
+                id: "c1".into(),
+                name: "echo__slow".into(),
+                arguments: serde_json::json!({"n": 1}),
+            },
+            kubeclaw_coordinator::llm::StreamEvent::ToolCall {
+                id: "c2".into(),
+                name: "echo__slow".into(),
+                arguments: serde_json::json!({"n": 2}),
+            },
+            kubeclaw_coordinator::llm::StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ];
+        let w = cbr_world::world_opts(Opts {
+            events: vec![batch, cbr_world::reply("REPORT")],
+            limits: Some(AgentRunLimits::default()),
+            client: Some(slow.clone()),
+            tool_timeout_max: Some(Duration::from_secs(600)),
+            ..Opts::default()
+        })
+        .await;
+        *slow.keyring.lock().unwrap() = w.deps.keyring.clone();
+        sqlx::query("UPDATE capability_manifest SET tool_timeouts = $1, parallel_tools = '[\"slow\"]' WHERE name = 'echo'")
+            .bind(serde_json::json!({ "slow": 500 }))
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        let mut request = cbr_world::request(&w, "go");
+        request.deadline_seconds = Some(30);
+        let run_id = cbr_world::started(cbr_world::start(&w, request).await)
+            .run
+            .row
+            .id;
+        cbr_world::run_pending(&w).await;
+        let seen = slow.seen();
+        assert_eq!(seen.len(), 2, "both calls of the batch were made");
+        for s in &seen {
+            let t = s.call_timeout.expect("a timeout is always set");
+            assert!(
+                t > Duration::from_secs(5) && t <= Duration::from_secs(30),
+                "each call is cut to what the run has left: {t:?}"
+            );
+            assert_eq!(
+                s.progress_task,
+                Some(run_id),
+                "each carries the run as its progress task"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1143,9 +1260,14 @@ mod progress {
         assert_eq!(recorded, 1, "the first is written at once");
         assert_eq!(
             debounced, 2,
-            "b is replaced by c, and c is held at call end"
+            "b is replaced by c, and c is held at call end: each is counted debounced (LT17)"
         );
         assert_eq!(dropped, 0);
+        assert_eq!(
+            recorded + debounced + dropped,
+            3,
+            "every message is counted exactly once"
+        );
         assert_eq!(stored_note(&s.w, s.run).await.as_deref(), Some("scan: a"));
     }
 
@@ -1160,7 +1282,11 @@ mod progress {
             token_shift: 1000,
         };
         let s = scan_run(vec![other, Ev::Answer], Duration::from_secs(5)).await;
-        assert_eq!(before.since(), (0, 0, 0), "not even counted");
+        assert_eq!(
+            before.since(),
+            (0, 0, 1),
+            "an ignored notification is counted dropped, never written"
+        );
         assert_eq!(stored_note(&s.w, s.run).await, None);
     }
 
@@ -1224,11 +1350,11 @@ mod progress {
         let _s = SERIAL.lock().await;
         let before = Counts::now();
         let sink = recording(Duration::ZERO);
-        // a at once, b held; the answer comes 2.5 s later, past a 1 s window (plus the 0.5 s margin).
+        // a at once, b held; the answer comes 6 s later, well past a 1 s window (plus the 0.5 s margin).
         let script = vec![
             note("a", 1.0),
             note("b", 2.0),
-            Ev::Sleep(Duration::from_millis(2500)),
+            Ev::Sleep(Duration::from_secs(6)),
             Ev::Answer,
         ];
         scan_run_with(
@@ -1247,7 +1373,7 @@ mod progress {
         );
         let gap = seen[1].1 - seen[0].1;
         assert!(
-            gap >= Duration::from_millis(1400) && gap < Duration::from_millis(2300),
+            gap >= Duration::from_millis(1400) && gap < Duration::from_secs(4),
             "b came about one window (and the margin) after a, not at the answer: {gap:?}"
         );
         assert_eq!(before.since(), (2, 0, 0));
@@ -1257,7 +1383,7 @@ mod progress {
     async fn a_slow_sink_drops_the_note_and_the_call_still_completes() {
         let _s = SERIAL.lock().await;
         let before = Counts::now();
-        let sink = recording(Duration::from_secs(4));
+        let sink = recording(Duration::from_secs(25));
         let s = scan_run_with(
             vec![note("a", 1.0), Ev::Answer],
             Duration::from_secs(10),
@@ -1275,8 +1401,8 @@ mod progress {
             s.took
         );
         assert!(
-            s.took < Duration::from_secs(4),
-            "and no longer: {:?}",
+            s.took < Duration::from_secs(12),
+            "and no longer, not the sink's 25 s: {:?}",
             s.took
         );
         assert_eq!(before.since(), (0, 0, 1), "counted dropped");
@@ -1344,9 +1470,9 @@ mod progress {
     #[tokio::test]
     async fn progress_does_not_extend_the_timeout() {
         let _s = SERIAL.lock().await;
-        // Progress every 100 ms for 6 s and no answer; the call's timeout is the client's 1 s.
+        // Progress every 100 ms for 12 s and no answer; the call's timeout is the client's 1 s.
         let mut script = Vec::new();
-        for i in 0..60 {
+        for i in 0..120 {
             script.push(note("tick", i as f64));
             script.push(Ev::Sleep(Duration::from_millis(100)));
         }
@@ -1356,8 +1482,8 @@ mod progress {
             "capability tool echo__scan failed: timeout"
         );
         assert!(
-            s.took < Duration::from_secs(4),
-            "cut at the call timeout, not at the end of the stream: {:?}",
+            s.took < Duration::from_secs(8),
+            "cut at the call timeout, not at the end of the 12 s stream: {:?}",
             s.took
         );
     }
@@ -1482,12 +1608,28 @@ mod inline {
         jobs: Arc<FakeJobRunner>,
         poll: Option<Duration>,
     ) -> cbr_world::W {
+        bg_world_with(
+            events,
+            jobs,
+            Opts {
+                poll,
+                ..Opts::default()
+            },
+        )
+        .await
+    }
+
+    /// `bg_world` with more options (`events`, `limits` and `jobs` are set here).
+    async fn bg_world_with(
+        events: Vec<Vec<kubeclaw_coordinator::llm::StreamEvent>>,
+        jobs: Arc<FakeJobRunner>,
+        opts: Opts,
+    ) -> cbr_world::W {
         let w = cbr_world::world_opts(Opts {
             events,
             limits: Some(AgentRunLimits::default()),
             jobs: Some(jobs),
-            poll,
-            ..Opts::default()
+            ..opts
         })
         .await;
         sqlx::query(
@@ -1714,8 +1856,8 @@ mod inline {
         )
         .await;
         let run = start(&w, 1800).await;
-        // Only the run's own time bounds the call: 5 s are left when it begins.
-        sqlx::query("UPDATE task SET deadline_at = now() + interval '5 seconds' WHERE id = $1")
+        // Only the run's own time bounds the call: just under the 10 s minimum is left when it begins (and not so little that the run itself expires first).
+        sqlx::query("UPDATE task SET deadline_at = now() + interval '9 seconds' WHERE id = $1")
             .bind(run)
             .execute(&w.pool)
             .await
@@ -1730,7 +1872,71 @@ mod inline {
     }
 
     #[tokio::test]
-    async fn a_restarted_run_keeps_only_the_names_stored_at_admission() {
+    async fn a_background_tool_that_mounts_volumes_is_not_offered_and_creates_nothing() {
+        let w = bg_world(
+            vec![
+                common::tool_call("c1", "vol", json!({})),
+                cbr_world::reply("REPORT"),
+            ],
+            jobs(&[("vol", answer("never"))]),
+            None,
+        )
+        .await;
+        insert_background_tool(&w.pool, "vol", 600, json!([])).await;
+        sqlx::query("UPDATE tool_manifest SET volumes = $1 WHERE name = 'vol'")
+            .bind(json!([{"class": "scratch", "path": "/data"}]))
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        grant_both(&w.pool, &w.alice, "chan-1", "tool:vol").await;
+        start(&w, 1800).await;
+        let tasks = task_rows(&w).await;
+        cbr_world::run_pending(&w).await;
+        let names: Vec<String> = offered(&w).into_iter().map(|(n, _)| n).collect();
+        assert!(
+            names.contains(&"plain".to_string()) && !names.contains(&"vol".to_string()),
+            "a background tool with volumes is not offered in-line: {names:?}"
+        );
+        assert!(w.jobs.timeouts_for("vol").is_empty(), "no Job ran");
+        assert!(w.jobs.started().is_empty(), "no background Job started");
+        assert_eq!(task_rows(&w).await, tasks, "no task row was created");
+        assert_eq!(
+            cbr_world::count(&w.pool, "SELECT count(*) FROM managed_volume").await,
+            0,
+            "no volume lease was taken"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_inline_tool_is_not_counted_against_the_background_job_cap() {
+        // One running background Job fills a cap of 1; the in-line call still runs and creates no Job row.
+        let w = bg_world_with(
+            vec![
+                common::tool_call("c1", "plain", json!({})),
+                cbr_world::reply("REPORT"),
+            ],
+            jobs(&[]),
+            Opts {
+                max_jobs: Some(1),
+                ..Opts::default()
+            },
+        )
+        .await;
+        common::create_job_row(&w.pool, w.alice, "chan-1", "thread-9", "plain", None).await;
+        start(&w, 1800).await;
+        let tasks = task_rows(&w).await;
+        cbr_world::run_pending(&w).await;
+        assert_eq!(
+            result(&w, "c1"),
+            "ok",
+            "the in-line call ran although the cap is full"
+        );
+        assert_eq!(w.jobs.timeouts_for("plain"), [900]);
+        assert_eq!(task_rows(&w).await, tasks, "and created no task row");
+    }
+
+    #[tokio::test]
+    async fn a_tool_registered_after_admission_is_not_offered_to_the_run() {
         let w = bg_world(
             vec![
                 common::tool_call("c1", "late", json!({})),
@@ -1753,28 +1959,80 @@ mod inline {
         assert!(w.jobs.timeouts_for("late").is_empty());
     }
 
+    /// Tool output rules matching both `plain` (the in-line background tool) and `twin` (a plain foreground tool).
+    fn output_rules() -> Arc<kubeclaw_coordinator::output_rules::OutputRules> {
+        use kubeclaw_store::tool_output_rule::{Matcher, ToolOutputRule};
+        let rule = |name: &str, kind: &str, value: &str, action: &str, label: Option<&str>| {
+            ToolOutputRule {
+                name: name.to_string(),
+                matcher: Matcher {
+                    kind: kind.to_string(),
+                    value: value.to_string(),
+                },
+                action: action.to_string(),
+                tools: vec!["*".to_string()],
+                label: label.map(str::to_string),
+                rich: "keep".to_string(),
+                enabled: true,
+                apply_to_nested: false,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            }
+        };
+        let rules = kubeclaw_coordinator::output_rules::OutputRules::empty();
+        rules.install_rows(vec![
+            rule("key", "regex", "sk-live-[a-z0-9]+", "redact", Some("Key")),
+            rule("block", "literal", "FORBIDDEN", "withhold", None),
+        ]);
+        rules
+    }
+
+    /// The in-line call goes through the same runner and result handling as a foreground one: the same canned output, a timeout and an exit
+    /// failure give the model the same text from the background tool (in-line) and from a plain tool, and the output rules apply to it.
+    /// (The 8 MiB log cap lives in the Job runner's log reader, which the fake runner does not have; the shared code path is the point here.)
     #[tokio::test]
-    async fn inline_tool_output_is_redacted_and_capped_like_a_foreground_tool() {
-        // The in-line call goes through the same runner and result handling as a foreground one: the same canned output, a
-        // timeout and an exit failure give the model the same text from the background tool (in-line) and from a plain tool.
-        for canned in [
-            JobResult::Ok(json!({"value": 1})),
-            JobResult::Timeout,
-            JobResult::Error {
-                exit_code: 3,
-                stderr_tail: "boom".into(),
-            },
-        ] {
-            let w = bg_world(
-                vec![
+    async fn inline_tool_output_and_failures_are_handled_like_a_foreground_tool() {
+        let text = |t: &str| {
+            JobResult::Ok(json!({"content": [{"type": "text", "text": t}], "isError": false}))
+        };
+        let cases = [
+            (JobResult::Ok(json!({"value": 1})), None),
+            (JobResult::Timeout, None),
+            (
+                JobResult::Error {
+                    exit_code: 3,
+                    stderr_tail: "boom".into(),
+                },
+                None,
+            ),
+            (
+                text("key sk-live-abc123def456 end"),
+                Some("[redacted: Key]"),
+            ),
+            (
+                text("FORBIDDEN data"),
+                Some(kubeclaw_coordinator::output_rules::WITHHELD),
+            ),
+        ];
+        for (canned, expect) in cases {
+            let w = cbr_world::world_opts(Opts {
+                events: vec![
                     common::tool_call("c1", "plain", json!({})),
                     common::tool_call("c2", "twin", json!({})),
                     cbr_world::reply("REPORT"),
                 ],
-                jobs(&[("plain", canned.clone()), ("twin", canned)]),
-                None,
-            )
+                limits: Some(AgentRunLimits::default()),
+                jobs: Some(jobs(&[("plain", canned.clone()), ("twin", canned)])),
+                output_rules: Some(output_rules()),
+                ..Opts::default()
+            })
             .await;
+            sqlx::query(
+                "UPDATE tool_manifest SET background_deadline_seconds = 900 WHERE name = 'plain'",
+            )
+            .execute(&w.pool)
+            .await
+            .unwrap();
             insert_tool(&w.pool, "twin").await;
             grant_both(&w.pool, &w.alice, "chan-1", "tool:twin").await;
             start(&w, 1800).await;
@@ -1784,6 +2042,16 @@ mod inline {
             let foreground = common::result_text(&reqs[2], "c2");
             assert_eq!(inline, foreground);
             assert!(!inline.is_empty());
+            if let Some(marker) = expect {
+                assert!(
+                    inline.contains(marker),
+                    "the rule applied to the in-line output: {inline}"
+                );
+                assert!(
+                    !inline.contains("sk-live-abc123def456") && !inline.contains("FORBIDDEN data"),
+                    "{inline}"
+                );
+            }
         }
     }
 

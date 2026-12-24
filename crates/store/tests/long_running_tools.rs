@@ -161,6 +161,8 @@ async fn put_capability_round_trips_tool_timeouts_and_an_identical_re_put_is_unc
     )
     .await
     .unwrap();
+    // `tool_timeouts` is excluded from the changed set (docs/specs/2026-12-24-v2-long-running-tools.md LT25): a timeout change must not reset
+    // the capability's health, so the put below is stored but is not `manifest_changed`.
     let longer = a_capability("slowcap", &[("slow", 300)]);
     let out = put_capability(&pool, &longer).await.unwrap();
     assert!(matches!(
@@ -184,6 +186,29 @@ async fn put_capability_round_trips_tool_timeouts_and_an_identical_re_put_is_unc
             .await
             .unwrap();
     assert_eq!(status, "healthy");
+
+    // A put without `tool_timeouts` clears them (changed to empty): the column is `{}` and the read is empty.
+    let cleared = a_capability("slowcap", &[]);
+    let out = put_capability(&pool, &cleared).await.unwrap();
+    assert!(matches!(
+        out,
+        PutOutcome::Updated {
+            manifest_changed: false,
+            ..
+        }
+    ));
+    assert!(get_capability(&pool, "slowcap")
+        .await
+        .unwrap()
+        .unwrap()
+        .tool_timeouts
+        .is_empty());
+    let stored: serde_json::Value =
+        sqlx::query_scalar("SELECT tool_timeouts FROM capability_manifest WHERE name = 'slowcap'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, serde_json::json!({}));
 }
 
 #[tokio::test]
@@ -223,14 +248,52 @@ async fn an_old_shaped_upsert_leaves_tool_timeouts_untouched() {
     assert_eq!(read("fresh").await, serde_json::json!({}));
 }
 
+#[derive(Clone, Default)]
+struct CapturingWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturingWriter {
+    type Writer = CapturingWriter;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// `tool_timeouts_from_db("c", v)` under a capturing subscriber: the result and the log it wrote.
+fn decode(v: &serde_json::Value) -> (BTreeMap<String, u32>, String) {
+    let buf = CapturingWriter::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    let out = tracing::subscriber::with_default(subscriber, || tool_timeouts_from_db("c", v));
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    (out, log)
+}
+
+fn names_the_capability(log: &str) -> bool {
+    log.contains("capability=\"c\"") || log.contains("capability=c ")
+}
+
 #[test]
-fn tool_timeouts_from_db_is_lenient() {
+fn tool_timeouts_from_db_is_lenient_and_warns_naming_the_capability() {
     use serde_json::json;
     let long_key = "k".repeat(65);
     for not_object in [json!([]), json!("x"), json!(null), json!(5)] {
+        let (out, log) = decode(&not_object);
+        assert!(out.is_empty(), "{not_object}");
         assert!(
-            tool_timeouts_from_db("c", &not_object).is_empty(),
-            "{not_object}"
+            log.contains("WARN") && log.contains("is not an object") && names_the_capability(&log),
+            "{not_object}: {log}"
         );
     }
     for bad in [
@@ -242,13 +305,24 @@ fn tool_timeouts_from_db_is_lenient() {
         json!({"ok": 1.5}),
         json!({ long_key.clone(): 5 }),
     ] {
-        assert!(tool_timeouts_from_db("c", &bad).is_empty(), "{bad}");
+        let (out, log) = decode(&bad);
+        assert!(out.is_empty(), "{bad}");
+        assert!(
+            log.contains("WARN") && log.contains("entry is invalid") && names_the_capability(&log),
+            "{bad}: {log}"
+        );
     }
-    let kept = tool_timeouts_from_db("c", &json!({"ok": 1, "also": 3600, "bad": 0}));
+    let (kept, log) = decode(&json!({"ok": 1, "also": 3600, "bad": 0}));
     assert_eq!(
         kept,
         BTreeMap::from([("ok".to_string(), 1), ("also".to_string(), 3600)])
     );
+    assert!(
+        log.contains("bad"),
+        "only the invalid entry is named: {log}"
+    );
+    let (_, log) = decode(&json!({"ok": 1}));
+    assert!(log.is_empty(), "a valid value logs nothing: {log}");
 }
 
 // ---- the run's own task note (docs/specs/2026-12-24-v2-long-running-tools.md LT18) ----
@@ -341,6 +415,14 @@ mod run_note {
         let r = row(&pool, id).await;
         assert_eq!(r.progress_note.as_deref(), Some("scan: 1 of 3"));
         assert!(r.progress_at.is_some());
+        // The boundary: a note 9 s old still limits, one 11 s old does not.
+        age_note(&pool, id, 9).await;
+        assert_eq!(
+            task::set_run_progress_note(&pool, id.0, "scan: 2 of 3")
+                .await
+                .unwrap(),
+            RunProgress::RateLimited
+        );
         age_note(&pool, id, 11).await;
         assert_eq!(
             task::set_run_progress_note(&pool, id.0, "scan: 3 of 3")
