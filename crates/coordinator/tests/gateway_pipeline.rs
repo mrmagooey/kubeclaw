@@ -2037,6 +2037,8 @@ struct Recorder {
     call_delay: Duration,
     /// The result every `tools/call` answers with (default: one text block "called").
     call_result: Option<CallResult>,
+    /// The client's default request timeout (`default_call_timeout`); `None` keeps the trait's 120 s.
+    default_timeout: Option<Duration>,
 }
 /// Sets the flag when dropped: the fake's view of a cancelled `call_tool` future.
 struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
@@ -2101,6 +2103,9 @@ impl CapabilityClient for Recorder {
             None if self.generic => Ok(GENERIC_TOOLS.iter().map(|t| Self::tool(t)).collect()),
             None => Err(anyhow::anyhow!("unreachable")),
         }
+    }
+    fn default_call_timeout(&self) -> Duration {
+        self.default_timeout.unwrap_or(kubeclaw_coordinator::capability::CAPABILITY_CALL_TIMEOUT)
     }
     async fn call_tool(
         &self,
@@ -2876,6 +2881,7 @@ async fn a_nested_call_carries_the_delegations_turn_id_only() {
         assert_eq!(
             c.call_ctx,
             CallContext {
+                call_timeout: Some(Duration::from_secs(120)),
                 turn_id: Some("turn-77".into()),
                 tool_use_id: None,
                 max_response_bytes: None,
@@ -2904,7 +2910,7 @@ async fn a_nested_call_without_a_turn_id_carries_the_default_context() {
     assert_eq!(st, 200);
     let calls = rec.calls();
     assert_eq!(calls.len(), 1, "the call must reach the callee");
-    assert_eq!(calls[0].call_ctx, CallContext::default());
+    assert_eq!(calls[0].call_ctx, CallContext { call_timeout: Some(Duration::from_secs(120)), ..CallContext::default() });
 }
 
 /// §4.9 depth: a depth-3 token calling tools/call is refused BEFORE the callee is dialled.
@@ -6895,7 +6901,7 @@ async fn an_upstream_callee_is_listed_and_called_by_its_broker_target_with_nothi
     assert_eq!(s, 200, "{v}");
     let calls = rec.calls();
     let up = calls.iter().find(|c| c.endpoint == broker_url).expect("the upstream call");
-    assert_eq!((up.identity.as_str(), up.delegation.as_deref(), &up.call_ctx), ("", None, &kubeclaw_coordinator::CallContext::default()));
+    assert_eq!((up.identity.as_str(), up.delegation.as_deref(), &up.call_ctx), ("", None, &kubeclaw_coordinator::CallContext { call_timeout: Some(Duration::from_secs(120)), ..Default::default() }));
     let direct = calls.iter().find(|c| c.endpoint == ep("direct")).expect("the direct call");
     assert!(!direct.identity.is_empty() && direct.delegation.is_some(), "positive control: a Direct callee with uses gets identity and a child delegation");
 }
@@ -9001,4 +9007,58 @@ async fn a_stale_clock_makes_admission_refuse_a_gateway_turn_call() {
     let denies: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND verdict = 'deny' AND reason LIKE 'turn_ended%'")
         .bind(user).fetch_one(&gw.pool).await.unwrap();
     assert_eq!(denies, 1, "the new row is the turn_ended deny");
+}
+
+// ---- long-running tools: the nested call's own timeout ---------------------------------------------------------------------------------
+
+/// A gateway with a 300 ms client default and a 3 s request deadline, whose callee `echo` answers after `delay`; `declared` is the
+/// seconds of `tool_timeouts.x` (none: nothing declared).
+async fn nested_timeout_world(delay: Duration, declared: Option<u32>) -> (Gw, Arc<Recorder>, String) {
+    let rec = Recorder { generic: true, call_delay: delay, default_timeout: Some(Duration::from_millis(300)), ..Default::default() };
+    let (gw, rec) = start_mcp_with(cfg(), rec, Some(Duration::from_secs(3)), None).await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    if let Some(s) = declared {
+        sqlx::query("UPDATE capability_manifest SET tool_timeouts = $1 WHERE name = 'echo'")
+            .bind(json!({"x": s}))
+            .execute(&gw.pool)
+            .await
+            .unwrap();
+    }
+    (gw, rec, tok)
+}
+
+/// LT9: a tool that declares a longer timeout than the request deadline lengthens the deadline and is not cut by the client.
+#[tokio::test]
+async fn gateway_nested_extended_call_stretches_the_deadline() {
+    let (gw, rec, tok) = nested_timeout_world(Duration::from_millis(2600), Some(4)).await;
+    let (s, v) = call(&gw, &tok, "echo__x").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["isError"], json!(false), "the call outlived the base deadline and the client default: {v}");
+    assert_eq!(rec.calls()[0].call_ctx.call_timeout, Some(Duration::from_secs(4)), "the per-request timeout travels with the call");
+}
+
+/// LT9: the same slow answer without a declared value keeps the old bound.
+#[tokio::test]
+async fn gateway_nested_call_without_value_keeps_the_deadline() {
+    let (gw, rec, tok) = nested_timeout_world(Duration::from_millis(2600), None).await;
+    let (s, v) = call(&gw, &tok, "echo__x").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["isError"], json!(true), "{v}");
+    assert!(v.to_string().contains("the capability did not answer in time"), "{v}");
+    assert_eq!(rec.calls()[0].call_ctx.call_timeout, Some(Duration::from_millis(300)));
+}
+
+/// LT9: an extended call that does time out is counted `extended="true"`.
+#[tokio::test]
+async fn gateway_nested_extended_call_counts_the_timeout() {
+    let ext = r#"kubeclaw_capability_call_timeouts_total{capability="echo",extended="true"}"#;
+    let plain = r#"kubeclaw_capability_call_timeouts_total{capability="echo",extended="false"}"#;
+    let (gw, _rec, tok) = nested_timeout_world(Duration::from_secs(30), Some(1)).await;
+    // read after the world is up: it holds the log lock that serialises this binary's tests
+    let (e0, p0) = (metric_value(ext), metric_value(plain));
+    let (s, v) = call(&gw, &tok, "echo__x").await;
+    assert_eq!(s, 200, "{v}");
+    assert!(v.to_string().contains("the capability did not answer in time"), "{v}");
+    assert_eq!(metric_value(ext) - e0, 1.0);
+    assert_eq!(metric_value(plain) - p0, 0.0);
 }

@@ -15,7 +15,7 @@ use super::{
 use crate::capability::health::Source;
 use super::listing::{resolve_listed_tool, ListedTool, ResolveFailure};
 use crate::capability::structured;
-use crate::capability::{delegation_ttl, mcp::MCP_PROTOCOL_VERSION, CallContext, ErrorClass, McpTarget, McpTool, CAPABILITY_CALL_TIMEOUT};
+use crate::capability::{delegation_ttl, mcp::MCP_PROTOCOL_VERSION, CallContext, ErrorClass, McpTarget, McpTool};
 use crate::principal_claims::{
     mint_workload_identity, ClaimsContext, ClaimsMintError, WorkloadIdentityRequest,
 };
@@ -1332,18 +1332,39 @@ async fn callee_credentials(
     }
 }
 
-/// How long the dial may take: `min(CAPABILITY_CALL_TIMEOUT, remaining - 1 s)` of the request deadline. The guards (step 9) run after the
+/// How long the dial may take: `min(tool_timeout, remaining - 1 s)` of the request deadline (`tool_timeout` is the call's effective
+/// timeout, the client default unless the tool declares another one). The guards (step 9) run after the
 /// charge (step 8), so the 2 s floor is checked here, after the charge too: less left than that ends the call without a dial as a clean
 /// `isError` (`CODE_DEADLINE`) with the quota unit and nested budget it was charged staying spent. Outside a request deadline (`None`)
-/// the dial keeps the capability call timeout.
-async fn dial_timeout(state: &GatewayState, claims: &DelegationClaims, principal: PrincipalId, plan: &CallPlan) -> Result<Duration, Early> {
-    let Some(remaining) = deadline_remaining() else {
-        return Ok(CAPABILITY_CALL_TIMEOUT);
-    };
-    if remaining < DIAL_FLOOR {
-        return Err(tool_exit(state, claims, principal, plan, CODE_DEADLINE, TEXT_DEADLINE).await);
+/// the dial keeps `tool_timeout`.
+async fn dial_timeout(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+    principal: PrincipalId,
+    plan: &CallPlan,
+    tool_timeout: Duration,
+) -> Result<Duration, Early> {
+    match bounded_dial(tool_timeout, deadline_remaining()) {
+        Some(t) => Ok(t),
+        None => Err(tool_exit(state, claims, principal, plan, CODE_DEADLINE, TEXT_DEADLINE).await),
     }
-    Ok(CAPABILITY_CALL_TIMEOUT.min(remaining - Duration::from_secs(1)))
+}
+
+/// The dial time for a call allowed `tool_timeout` with `remaining` of the request deadline left; `None` when less than `DIAL_FLOOR` is left.
+fn bounded_dial(tool_timeout: Duration, remaining: Option<Duration>) -> Option<Duration> {
+    let Some(remaining) = remaining else {
+        return Some(tool_timeout);
+    };
+    (remaining >= DIAL_FLOOR).then(|| tool_timeout.min(remaining - Duration::from_secs(1)))
+}
+
+/// How long this nested `tools/call` may take and whether that is longer than the client's default. The request deadline is not
+/// consulted (`left` is `None`): an extended call stretches it (`stretch_deadline`) and `dial_timeout` bounds the dial by what is
+/// left afterwards (docs/specs/2026-12-24-v2-long-running-tools.md LT9).
+fn nested_call_timeout(state: &GatewayState, plan: &CallPlan) -> (Duration, Duration) {
+    let default = state.capabilities.default_call_timeout();
+    let declared = plan.cap.tool_timeouts.get(plan.raw.as_str()).map(|s| Duration::from_secs(u64::from(*s)));
+    (crate::capability::effective_call_timeout(declared, state.capability_tool_timeout_max, default, None), default)
 }
 
 /// Step 11: dials the callee with a FRESH identity token and, iff it declares `uses`, a child delegation.
@@ -1368,9 +1389,15 @@ async fn dial_call(
     let upstream = target.is_broker();
     let (identity, delegation) = callee_credentials(state, claims, headers, principal, plan, upstream).await?;
     // Only the delegation's own turn id is forwarded; the caller's `_meta` never is; an upstream callee gets no context at all.
-    let call = if upstream { CallContext::default() } else { CallContext { turn_id: claims.turn_id.clone(), ..Default::default() } };
+    let mut call = if upstream { CallContext::default() } else { CallContext { turn_id: claims.turn_id.clone(), ..Default::default() } };
+    // An extended call first lengthens the request deadline by what it needs beyond the default; the stretch is held to the end of the dial.
+    let (effective, default) = nested_call_timeout(state, plan);
+    let extended = effective > default;
+    let _stretch = extended.then(|| stretch_deadline(effective - default));
+    // The client's own per-request timeout must not cut the call before `within` does.
+    call.call_timeout = Some(effective);
     // C10 D5: the guards are done and the time they took is counted; what is left of the request deadline bounds the dial.
-    let timeout = dial_timeout(state, claims, principal, plan).await?;
+    let timeout = dial_timeout(state, claims, principal, plan, effective).await?;
     let epoch = state.health.epoch(y);
     let raw = plan.raw.as_str();
     // Direct keeps today's `call_tool` call EXACTLY (it drops `_meta`) under the per-call timeout; only a broker target uses the new surface.
@@ -1396,6 +1423,7 @@ async fn dial_call(
     state.health.record_outcome(y, epoch, Source::Call, &called); // spec 9.1 site 5
     // A dial that ran out of time after the charge is a clean isError (not a 504); the health observation above counts it as a failure.
     if called.as_ref().err().and_then(crate::capability::classify).is_some_and(|(class, _)| class == ErrorClass::Timeout) {
+        crate::capability::metrics::record_call_timeout(y, extended);
         return Err(tool_exit(state, claims, principal, plan, CODE_CALL_TIMED_OUT, TEXT_CALL_TIMED_OUT).await);
     }
     Ok(match called {
@@ -1592,6 +1620,17 @@ mod tests {
             epoch: Some(0),
             task_id: None,
         }
+    }
+
+    #[test]
+    fn dial_timeout_uses_the_tool_timeout_and_the_stretched_deadline() {
+        let s = Duration::from_secs;
+        assert_eq!(bounded_dial(s(120), Some(s(133))), Some(s(120)), "the default tool timeout under the base deadline: the old value");
+        assert_eq!(bounded_dial(s(250), Some(s(130) + s(133))), Some(s(250)), "an extended call after its stretch");
+        assert_eq!(bounded_dial(s(250), Some(s(10))), Some(s(9)), "the deadline bounds the dial");
+        assert_eq!(bounded_dial(s(120), Some(s(2))), Some(s(1)), "at the floor");
+        assert_eq!(bounded_dial(s(120), Some(Duration::from_millis(1999))), None, "below the floor: no dial");
+        assert_eq!(bounded_dial(s(250), None), Some(s(250)), "outside a request deadline");
     }
 
     #[test]
