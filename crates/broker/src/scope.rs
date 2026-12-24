@@ -166,7 +166,11 @@ impl RuleLimits {
 /// any of `/ \ ? # @ :` (and `%`, which a URL parser would decode) is refused
 /// before parsing; IPv6 is accepted only inside brackets.
 pub fn canonical_host(raw: &str) -> Option<String> {
-    if raw.is_empty() {
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_whitespace())
+    {
         return None;
     }
     if let Some(inner) = raw.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
@@ -191,7 +195,13 @@ pub fn canonical_host(raw: &str) -> Option<String> {
         v6 if v6.starts_with('[') => return canonical_host(v6),
         other => other.to_string(),
     };
-    (!out.is_empty() && out.len() <= MAX_HOST_BYTES).then_some(out)
+    // IDNA can map characters such as U+3002 to '.', so the OUTPUT is
+    // validated again: at most one trailing dot, then no empty label.
+    let out = out.strip_suffix('.').unwrap_or(&out);
+    if out.is_empty() || out.starts_with('.') || out.ends_with('.') || out.contains("..") {
+        return None;
+    }
+    (out.len() <= MAX_HOST_BYTES).then(|| out.to_string())
 }
 
 /// Canonical host and port; a missing port is `None` (a CONNECT without a
@@ -220,7 +230,7 @@ pub fn parse_authority(authority: &str) -> Option<(String, Option<u16>)> {
     let port = match port {
         None => None,
         Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
-            Some(p.parse::<u16>().ok()?)
+            Some(p.parse::<u16>().ok().filter(|&n| n != 0)?)
         }
         Some(_) => return None,
     };
@@ -289,7 +299,8 @@ impl TargetScope {
         Ok(scope)
     }
 
-    /// Targets sorted, ports explicit, members in a fixed order.
+    /// Targets sorted, ports explicit. Object keys come out alphabetical
+    /// (`serde_json` without `preserve_order`; pinned by a test).
     pub fn canonical_json(&self) -> Value {
         json!({"targets": self.targets.iter().map(Target::canonical_json).collect::<Vec<_>>()})
     }
@@ -384,7 +395,8 @@ impl Target {
         Value::Object(m)
     }
 
-    /// Whether this is a name target admitting `host` (canonical) on `port`
+    /// `host` MUST already be canonical (`canonical_host`); it is compared as
+    /// given. Whether this is a name target admitting `host` on `port`
     /// (TS15): equal, or for `*.suffix` a deeper name (never the apex).
     pub fn admits_name(&self, host: &str, port: u16) -> bool {
         let name_ok = match &self.kind {
@@ -417,10 +429,7 @@ fn parse_host_kind(h: &Value, i: usize) -> Result<TargetKind, ScopeError> {
     let Some(canon) = canonical_host(name) else {
         return bad(format!("target {i} {HOST_TEXT}"));
     };
-    if name.contains('*')
-        || canon.contains('*')
-        || !canon.contains('.') && !wild && canon.is_empty()
-    {
+    if name.contains('*') || canon.contains('*') {
         return bad(format!("target {i} {HOST_TEXT}"));
     }
     if wild {
@@ -447,6 +456,13 @@ fn parse_cidr(c: &Value, i: usize) -> Result<TargetKind, ScopeError> {
         return bad(format!(
             "target {i} cidr must be a network address (host bits zero)"
         ));
+    }
+    if let IpNet::V6(n) = net {
+        if n.addr().to_ipv4_mapped().is_some() {
+            return bad(format!(
+                "target {i} cidr must not be an IPv4-mapped IPv6 network; use the IPv4 network"
+            ));
+        }
     }
     let floor = if net.addr().is_ipv4() { 8 } else { 32 };
     if net.prefix_len() < floor {
@@ -528,6 +544,7 @@ impl RequestRules {
                     .cmp(&b.path)
                     .then_with(|| a.methods.list().cmp(&b.methods.list()))
             });
+            rules.dedup();
             Ok(Some(rules))
         };
         let allow = list("allow")?;
@@ -1005,6 +1022,204 @@ mod tests {
             "target 3 repeats target 1"
         );
         ok(json!({"targets": [{"host": "a.com"}, {"host": "a.com", "ports": [80]}]}));
+    }
+
+    fn host_inputs() -> Vec<String> {
+        let mut v: Vec<String> = [
+            "Example.COM",
+            "example.com.",
+            "example.com..",
+            "bücher.example",
+            "Bücher.Example",
+            "xn--bcher-kva.example",
+            "0x7f.1",
+            "2130706433",
+            "127.0.0.1",
+            "0177.0.0.1",
+            "[::ffff:127.0.0.1]",
+            "[::1]",
+            "[2001:DB8::1]",
+            "::1",
+            "",
+            ".",
+            "a.com:80",
+            "a@b.com",
+            "a.com/x",
+            "a.com\\@b",
+            "a.com。",
+            "a。。com",
+            "x。。a.com",
+            "０x7f.1",
+            "ａ.com",
+            "faß.de",
+            "ΣΑΣ.gr",
+            "a\u{200b}b.com",
+            "localhost",
+            "a.com\t",
+            " a.com",
+            "a.com\n",
+            "a\u{0}b.com",
+            "a\u{7f}.com",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        v.push(host_of_len(253));
+        v.push(host_of_len(254));
+        v
+    }
+
+    fn host_of_len(n: usize) -> String {
+        // labels of at most 63 bytes joined by dots, total exactly n bytes
+        let mut out = String::new();
+        while out.len() < n {
+            let room = n - out.len();
+            let take = room.min(63);
+            if !out.is_empty() {
+                out.push('.');
+                if room == 1 {
+                    out.push('a');
+                    break;
+                }
+            }
+            let take = take.min(n - out.len());
+            out.push_str(&"a".repeat(take));
+        }
+        out.truncate(n);
+        out
+    }
+
+    #[test]
+    fn host_canonicalisation_edge_rows() {
+        let c = |s: &str| canonical_host(s);
+        assert_eq!(c("a.com。").as_deref(), Some("a.com"));
+        assert_eq!(c("a。。com"), None);
+        assert_eq!(c("x。。a.com"), None);
+        assert_eq!(c("０x7f.1").as_deref(), Some("127.0.0.1"));
+        assert_eq!(c("ａ.com").as_deref(), Some("a.com"));
+        assert_eq!(
+            c("Bücher.Example").as_deref(),
+            Some("xn--bcher-kva.example")
+        );
+        assert_eq!(c("0177.0.0.1").as_deref(), Some("127.0.0.1"));
+        assert_eq!(c("localhost").as_deref(), Some("localhost"));
+        for ctl in [
+            "a.com\t",
+            " a.com",
+            "a.com\n",
+            "a\u{0}b.com",
+            "a\u{7f}.com",
+            "a b.com",
+            "a\u{a0}b.com",
+        ] {
+            assert_eq!(c(ctl), None, "{ctl:?}");
+        }
+        // ß and final sigma stay distinct from their folded forms (non-transitional IDNA).
+        let ss = c("faß.de").expect("ß host");
+        assert_ne!(ss, "fass.de");
+        assert!(c("ΣΑΣ.gr").is_some());
+        // A zero-width character never survives into the output.
+        if let Some(z) = c("a\u{200b}b.com") {
+            assert!(z.is_ascii() && !z.contains('\u{200b}'), "{z}");
+        }
+        // 253-byte boundary.
+        assert_eq!(host_of_len(253).len(), 253);
+        assert!(c(&host_of_len(253)).is_some());
+        assert!(c(&host_of_len(254)).is_none());
+    }
+
+    #[test]
+    fn canonical_host_is_idempotent_over_the_table() {
+        for raw in host_inputs() {
+            if let Some(c1) = canonical_host(&raw) {
+                // IPv6 comes back unbracketed; re-feed it bracketed.
+                let again = if c1.contains(':') {
+                    canonical_host(&format!("[{c1}]"))
+                } else {
+                    canonical_host(&c1)
+                };
+                assert_eq!(again.as_deref(), Some(c1.as_str()), "raw {raw:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn idna_dots_never_make_an_empty_label_that_a_wildcard_admits() {
+        let s = ok(one(json!({"host": "*.a.com"})));
+        let t = &s.targets[0];
+        for raw in ["x。。a.com", "x..a.com", ".a.com", "x.a.com。。"] {
+            match canonical_host(raw) {
+                None => {}
+                Some(h) => assert!(!t.admits_name(&h, 443) || !h.contains(".."), "{raw}"),
+            }
+        }
+        assert_eq!(canonical_host("x。。a.com"), None);
+        assert!(t.admits_name(&canonical_host("x。a.com").unwrap(), 443));
+    }
+
+    #[test]
+    fn a_trailing_dot_destination_matches_the_wildcard_through_canonical_host() {
+        let s = ok(one(json!({"host": "*.example.com"})));
+        let h = canonical_host("staging.example.com.").unwrap();
+        assert_eq!(h, "staging.example.com");
+        assert!(s.targets[0].admits_name(&h, 443));
+        assert!(!s.targets[0].admits_name(&canonical_host("example.com.").unwrap(), 443));
+        let s = ok(one(json!({"host": "localhost"})));
+        assert!(s.targets[0].admits_name("localhost", 80));
+    }
+
+    #[test]
+    fn authority_port_zero_and_overflow_are_refused() {
+        assert_eq!(parse_authority("a.com:0"), None);
+        assert_eq!(parse_authority("a.com:65536"), None);
+        assert_eq!(parse_authority("[::1]:0"), None);
+        assert_eq!(
+            parse_authority("a.com:65535"),
+            Some(("a.com".into(), Some(65535)))
+        );
+        assert_eq!(parse_authority("a.com:1"), Some(("a.com".into(), Some(1))));
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_cidrs_are_refused() {
+        let want = "target 1 cidr must not be an IPv4-mapped IPv6 network; use the IPv4 network";
+        for c in [
+            "::ffff:0:0/96",
+            "::ffff:10.0.0.0/104",
+            "::ffff:a00:0/104",
+            "::FFFF:0:0/112",
+        ] {
+            assert_eq!(err(one(json!({"cidr": c}))), want, "{c}");
+        }
+        ok(one(json!({"cidr": "2001:db8::/32"})));
+    }
+
+    #[test]
+    fn canonical_key_order_is_pinned() {
+        let s = ok(one(json!({"host": "a.com", "connect": true, "requests": {
+            "deny": [{"path": "/x", "methods": ["GET"]}], "allow": [{"path": "/a", "methods": ["*"]}]}})));
+        assert_eq!(
+            s.canonical_string(),
+            r#"{"targets":[{"connect":true,"host":"a.com","ports":[80,443],"requests":{"allow":[{"methods":["*"],"path":"/a"}],"deny":[{"methods":["GET"],"path":"/x"}]}}]}"#
+        );
+        // Guard: the canonical text depends on serde_json's default sorted maps.
+        let v: Value = serde_json::from_str(r#"{"b":1,"a":2}"#).unwrap();
+        assert_eq!(
+            v.to_string(),
+            r#"{"a":2,"b":1}"#,
+            "serde_json preserve_order must stay off"
+        );
+    }
+
+    #[test]
+    fn equal_rules_are_deduplicated_after_sorting() {
+        let a = ok(one(json!({"host": "a.com", "requests": {"allow": [
+            {"methods": ["GET", "GET"], "path": "/a"}, {"methods": ["GET"], "path": "/a"}]}})));
+        let b = ok(one(
+            json!({"host": "a.com", "requests": {"allow": [{"methods": ["GET"], "path": "/a"}]}}),
+        ));
+        assert_eq!(a, b);
+        assert_eq!(a.canonical_string(), b.canonical_string());
     }
 
     #[test]
