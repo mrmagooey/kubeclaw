@@ -200,6 +200,7 @@ async fn slow_tool_server(delay: std::time::Duration) -> wiremock::MockServer {
             };
             wiremock::ResponseTemplate::new(200)
                 .set_delay(d)
+                .insert_header("Mcp-Session-Id", "s1")
                 .set_body_json(json!({"jsonrpc": "2.0", "id": v["id"], "result": result}))
         }
     }
@@ -256,4 +257,104 @@ async fn without_a_manifest_value_the_same_tool_times_out() {
         Some(ErrorClass::Timeout),
         "{err:#}"
     );
+}
+
+/// Answers `tools/call` after `delay` and records every request in order (the mock's own log).
+async fn recording_server(delay: std::time::Duration) -> wiremock::MockServer {
+    let server = slow_tool_server(delay).await;
+    wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+        .respond_with(wiremock::ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// `(method or verb, params.reason)` of each request the server saw, in arrival order, minus the setup traffic.
+async fn wire_sequence(server: &wiremock::MockServer) -> Vec<(String, Option<String>)> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let v: Value = serde_json::from_slice(&r.body).unwrap_or_default();
+            let name = v["method"]
+                .as_str()
+                .map_or_else(|| r.method.to_string(), String::from);
+            (name, v["params"]["reason"].as_str().map(String::from))
+        })
+        .filter(|(n, _)| n != "initialize" && n != "notifications/initialized")
+        .collect()
+}
+
+#[tokio::test]
+async fn timeout_sends_cancel_then_delete_with_the_timeout_reason() {
+    use kubeclaw_coordinator::capability::CallContext;
+    use kubeclaw_coordinator::{CapabilityClient, HttpMcpClient};
+    let server = recording_server(std::time::Duration::from_secs(2)).await;
+    let client = HttpMcpClient::new(std::time::Duration::from_millis(300));
+    client
+        .call_tool(
+            &server.uri(),
+            "t",
+            "slow",
+            json!({}),
+            None,
+            &CallContext::default(),
+        )
+        .await
+        .unwrap_err();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let seq = wire_sequence(&server).await;
+    let names: Vec<&str> = seq.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        ["tools/call", "notifications/cancelled", "DELETE"],
+        "{seq:?}"
+    );
+    assert_eq!(seq[1].1.as_deref(), Some("tool call timed out"));
+    let reqs = server.received_requests().await.unwrap();
+    let call: Value = reqs
+        .iter()
+        .find_map(|r| {
+            serde_json::from_slice::<Value>(&r.body)
+                .ok()
+                .filter(|v| v["method"] == "tools/call")
+        })
+        .unwrap();
+    let cancel: Value = reqs
+        .iter()
+        .find_map(|r| {
+            serde_json::from_slice::<Value>(&r.body)
+                .ok()
+                .filter(|v| v["method"] == "notifications/cancelled")
+        })
+        .unwrap();
+    assert_eq!(cancel["params"]["requestId"], call["id"]);
+}
+
+#[tokio::test]
+async fn a_slow_answer_that_arrives_in_time_sends_no_cancel() {
+    use kubeclaw_coordinator::capability::CallContext;
+    use kubeclaw_coordinator::{CapabilityClient, HttpMcpClient};
+    let server = recording_server(std::time::Duration::from_millis(400)).await;
+    let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
+    client
+        .call_tool(
+            &server.uri(),
+            "t",
+            "slow",
+            json!({}),
+            None,
+            &CallContext::default(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let names: Vec<String> = wire_sequence(&server)
+        .await
+        .into_iter()
+        .map(|p| p.0)
+        .collect();
+    assert_eq!(names, ["tools/call", "DELETE"], "{names:?}");
 }

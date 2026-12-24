@@ -96,7 +96,11 @@ async fn a_call_through_the_broker_decodes_sse_and_suppresses_kubeclaw_meta_head
     let call = seen.iter().find(|s| s.rpc_method.as_deref() == Some("tools/call")).unwrap();
     assert_eq!(call.body["params"]["name"], "search");
     assert_eq!(call.body["params"]["arguments"], json!({"q": "x"}));
-    assert!(call.body["params"].get("_meta").is_none(), "no kubeclaw/* request _meta: {call:?}");
+    assert_eq!(
+        call.body["params"]["_meta"],
+        json!({"progressToken": call.body["id"]}),
+        "no kubeclaw/* request _meta, only the progress token: {call:?}"
+    );
     for s in &seen {
         assert_clean_broker_request(s, &ring, "mcp-static");
         assert!(s.header("x-kubeclaw-delegation").is_none() && s.header("x-kubeclaw-user-credentials").is_none(), "{s:?}");
@@ -122,7 +126,7 @@ async fn a_direct_call_is_unchanged_bearer_delegation_header_and_whole_meta() {
     assert_eq!(call.header("authorization"), Some("Bearer idtok"));
     assert_eq!(call.header("x-kubeclaw-delegation"), Some("deleg"));
     assert!(call.header("x-kubeclaw-token").is_none());
-    assert_eq!(call.body["params"]["_meta"], json!({"kubeclaw/turn_id": "t1"}));
+    assert_eq!(call.body["params"]["_meta"], json!({"kubeclaw/turn_id": "t1", "progressToken": call.body["id"]}));
 }
 
 #[tokio::test]

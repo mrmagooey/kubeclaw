@@ -144,6 +144,7 @@ pub(crate) fn classify_status(status: u16) -> ErrorClass {
 pub mod fake;
 pub mod health;
 pub mod mcp;
+pub mod metrics;
 pub mod probe;
 pub mod structured;
 pub mod tool_policy;

@@ -11,7 +11,7 @@
 //! keeping this small is what makes that switch cheap.
 
 use super::{
-    broker_url, classify_status, delegation_ttl, delegation_ttl_for, CallContext, CallOutcome, CallResult,
+    broker_url, classify, classify_status, delegation_ttl, delegation_ttl_for, CallContext, CallOutcome, CallResult,
     CapabilityClient, CapabilityError, ErrorClass, ListReport, McpTarget, McpTool, UserCredentialToken,
     MAX_RESPONSE_BYTES, USER_CREDENTIALS_HEADER,
 };
@@ -126,15 +126,29 @@ pub(crate) fn strip_kubeclaw_meta(meta: serde_json::Value) -> Option<serde_json:
     }
 }
 
+/// Sets `params._meta.progressToken` to the request id (a JSON number), creating `_meta` when absent
+/// (docs/specs/2026-12-24-v2-long-running-tools.md LT14). It is not a `kubeclaw/*` key, so an upstream route keeps it.
+fn insert_progress_token(params: &mut serde_json::Value, id: u64) {
+    if !matches!(params.get("_meta"), Some(serde_json::Value::Object(_))) {
+        params["_meta"] = serde_json::json!({});
+    }
+    params["_meta"]["progressToken"] = serde_json::Value::from(id);
+}
+
 /// A cancel notification is best-effort and must never hold anything up.
 const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Cancel reason when the call future is dropped (the turn was cancelled or hit its deadline).
+const CANCEL_REASON_TURN: &str = "turn cancelled";
+/// Cancel reason when the call's own timeout cut the request (docs/specs/2026-12-24-v2-long-running-tools.md LT12).
+const CANCEL_REASON_TIMEOUT: &str = "tool call timed out";
+
 /// The `notifications/cancelled` body for an in-flight `tools/call` (spec R11).
-fn cancel_body(request_id: u64) -> serde_json::Value {
+fn cancel_body(request_id: u64, reason: &str) -> serde_json::Value {
     serde_json::json!({
         "jsonrpc": "2.0",
         "method": "notifications/cancelled",
-        "params": { "requestId": request_id, "reason": "turn cancelled" },
+        "params": { "requestId": request_id, "reason": reason },
     })
 }
 
@@ -145,10 +159,11 @@ fn cancel_body(request_id: u64) -> serde_json::Value {
 /// operation's result; failures and 405 are only logged at debug.
 ///
 /// It also carries the cancel notice for an in-flight `tools/call` (spec R11): armed with `arm_cancel` while the
-/// request is out and disarmed the moment `send` returns, success or error (the `CAPABILITY_CALL_TIMEOUT` client timeout is an error,
-/// not a drop). If the guard is dropped while armed (the turn was cancelled or hit its deadline) the SAME spawned
-/// task sends `notifications/cancelled` and THEN the DELETE, so the server never sees the session end before the
-/// cancel that names it. A capability may ignore the notification; the connection is dropped either way. The
+/// request is out and settled by `settle_cancel` when `send` returns: a response or any error other than the
+/// call's own timeout disarms it; a `Timeout`-class error keeps it armed with the reason `tool call timed out`, so
+/// the capability is told its call was cut. If the guard is dropped while armed (the turn was cancelled or hit its
+/// deadline: reason `turn cancelled`, or a timeout) the SAME spawned task sends `notifications/cancelled` and THEN
+/// the DELETE, so the server never sees the session end before the cancel that names it. A capability may ignore the notification; the connection is dropped either way. The
 /// bearer is the one the call used (in memory only); the delegation header is NOT sent.
 struct SessionGuard {
     http: reqwest::Client,
@@ -158,7 +173,8 @@ struct SessionGuard {
     session_id: Option<String>,
     /// Negotiated `MCP-Protocol-Version` for every request after `initialize`.
     protocol_version: String,
-    cancel_request_id: Option<u64>,
+    /// The in-flight `tools/call` id and the reason to cancel it with if the guard drops armed.
+    cancel_request_id: Option<(u64, &'static str)>,
 }
 
 impl SessionGuard {
@@ -171,7 +187,17 @@ impl SessionGuard {
     }
 
     fn arm_cancel(&mut self, request_id: u64) {
-        self.cancel_request_id = Some(request_id);
+        self.cancel_request_id = Some((request_id, CANCEL_REASON_TURN));
+    }
+
+    /// After `send_with_id` returned `sent`: disarm, unless the request was cut by its timeout, which keeps the
+    /// cancel armed with its own reason.
+    fn settle_cancel<T>(&mut self, sent: &anyhow::Result<T>) {
+        let timed_out = sent.as_ref().err().and_then(classify).is_some_and(|(class, _)| class == ErrorClass::Timeout);
+        match (&mut self.cancel_request_id, timed_out) {
+            (Some((_, reason)), true) => *reason = CANCEL_REASON_TIMEOUT,
+            _ => self.disarm_cancel(),
+        }
     }
 
     fn disarm_cancel(&mut self) {
@@ -196,13 +222,13 @@ impl Drop for SessionGuard {
         let token = std::mem::take(&mut self.token);
         let version = std::mem::take(&mut self.protocol_version);
         handle.spawn(async move {
-            if let Some(request_id) = cancel {
+            if let Some((request_id, reason)) = cancel {
                 let req = http
                     .post(&route.url)
                     .header("Accept", "application/json, text/event-stream")
                     .header(MCP_PROTOCOL_VERSION_HEADER, &version)
                     .timeout(CANCEL_NOTIFY_TIMEOUT)
-                    .json(&cancel_body(request_id));
+                    .json(&cancel_body(request_id, reason));
                 match authorize(req, &route, &token, hop.as_ref(), delegation_ttl()) {
                     Ok(mut req) => {
                         if let Some(sid) = &session {
@@ -986,6 +1012,7 @@ impl HttpMcpClient {
             params["_meta"] = meta;
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        insert_progress_token(&mut params, id);
         // Armed only while the request is in flight (spec R11).
         session.arm_cancel(id);
         let sent = self
@@ -1001,7 +1028,7 @@ impl HttpMcpClient {
                 RequestOptions { timeout: call.call_timeout.unwrap_or(self.default_timeout) },
             )
             .await;
-        session.disarm_cancel();
+        session.settle_cancel(&sent);
         let (result, _session_id) = sent?;
 
         let content = result
@@ -1301,12 +1328,102 @@ mod tests {
 
     #[test]
     fn the_cancel_notification_is_a_json_rpc_notification_naming_the_request() {
-        let b = cancel_body(42);
+        let b = cancel_body(42, CANCEL_REASON_TURN);
         assert_eq!(b["jsonrpc"], "2.0");
         assert_eq!(b["method"], "notifications/cancelled");
         assert_eq!(b["params"]["requestId"], 42);
         assert_eq!(b["params"]["reason"], "turn cancelled");
         assert!(b.get("id").is_none(), "a notification has no id");
+        assert_eq!(cancel_body(7, CANCEL_REASON_TIMEOUT)["params"]["reason"], "tool call timed out");
+    }
+
+    fn guard() -> SessionGuard {
+        SessionGuard {
+            http: reqwest::Client::new(),
+            route: Route::direct("http://127.0.0.1:1/mcp"),
+            token: String::new(),
+            hop: None,
+            session_id: None,
+            protocol_version: String::new(),
+            cancel_request_id: None,
+        }
+    }
+
+    fn failure(class: ErrorClass, status: Option<u16>) -> anyhow::Result<()> {
+        Err(CapabilityError::err(class, status, "x"))
+    }
+
+    #[test]
+    fn timeout_arms_the_cancel_with_its_own_reason() {
+        let mut g = guard();
+        g.arm_cancel(9);
+        g.settle_cancel(&failure(ErrorClass::Timeout, None));
+        assert_eq!(g.cancel_request_id.take(), Some((9, "tool call timed out")));
+    }
+
+    #[test]
+    fn response_and_other_errors_disarm_the_cancel() {
+        let outcomes = [
+            Ok(()),
+            failure(ErrorClass::Http4xx, Some(404)),
+            failure(ErrorClass::InvalidResponse, None),
+            Err(anyhow::anyhow!("not a capability error")),
+        ];
+        for outcome in outcomes {
+            let mut g = guard();
+            g.arm_cancel(9);
+            g.settle_cancel(&outcome);
+            assert_eq!(g.cancel_request_id, None, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn the_drop_path_keeps_turn_cancelled() {
+        let mut g = guard();
+        g.arm_cancel(9);
+        assert_eq!(g.cancel_request_id.take(), Some((9, "turn cancelled")));
+    }
+
+    #[tokio::test]
+    async fn progress_token_is_sent_and_equals_the_request_id() {
+        use wiremock::matchers::body_partial_json;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(body_partial_json(serde_json::json!({"method": "notifications/initialized"})))
+            .respond_with(wiremock::ResponseTemplate::new(202))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(Slow(Duration::ZERO))
+            .mount(&server)
+            .await;
+        let client = HttpMcpClient::new(Duration::from_secs(5));
+        let kept = CallContext { turn_id: Some("t1".into()), ..CallContext::default() };
+        for call in [CallContext::default(), kept] {
+            client
+                .call_tool(&server.uri(), "t", "x", serde_json::json!({}), None, &call)
+                .await
+                .unwrap();
+        }
+        let calls: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
+            .filter(|v| v["method"] == "tools/call")
+            .collect();
+        assert_eq!(calls.len(), 2);
+        for c in &calls {
+            assert!(c["id"].is_u64());
+            assert_eq!(c["params"]["_meta"]["progressToken"], c["id"], "{c}");
+        }
+        assert!(calls[1]["params"]["_meta"].as_object().unwrap().len() > 1, "existing _meta kept: {}", calls[1]);
+    }
+
+    #[test]
+    fn the_progress_token_survives_the_upstream_meta_strip() {
+        let meta = serde_json::json!({"kubeclaw/turn_id": "t", "progressToken": 5});
+        assert_eq!(strip_kubeclaw_meta(meta), Some(serde_json::json!({"progressToken": 5})));
     }
 
     fn sse(events: &[&str]) -> String {
