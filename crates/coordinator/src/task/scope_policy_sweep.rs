@@ -11,9 +11,15 @@
 //! ORDER. The API list is read FIRST, the running roots second. A task starting between the two reads has its row (running) before its
 //! policy exists, so a policy that is in the list always belongs to a row the later store read can see; a policy created after the list is
 //! never examined. The reverse order would read "no running row" for a root whose first pod starts in between and delete its fresh policy.
+//!
+//! OWED. A replacement is a delete followed by a create, and either can be cut short (an API error, the pass budget). The sweep records
+//! the `(root, dns)` it is about to replace BEFORE the delete and clears it when the create succeeds; every pass starts by retrying the
+//! owed ones whose root still has a running task, and drops the rest. The set lives in the leader process: a leader change loses it,
+//! and the policy is then created again by the next pod start of the root (call-time ensure) -- the pods already running keep the broker
+//! alone until then.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::FutureExt;
@@ -37,8 +43,10 @@ pub const MAX_CHANGES: usize = 100;
 pub struct PolicySweepReport {
     /// Policies deleted: of a root with no running task, or of a root whose scope the deny ranges no longer allow.
     pub deleted: usize,
-    /// Policies deleted and created again because their hash differed.
+    /// Policies deleted and created again because their hash differed, plus owed policies created on a retry.
     pub replaced: usize,
+    /// Replacements whose create failed (the policy is owed and retried on the next pass).
+    pub errors: usize,
     /// Policies left as they were.
     pub kept: usize,
 }
@@ -88,16 +96,25 @@ pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<PolicySweepRepor
         deps.jobs.as_ref(),
         &deps.pool,
         deps.turn_control.task_network_policy_deny(),
+        deps.background.scope_policy_owed(),
     )
     .await
 }
+
+/// The roots whose replacement create has not finished: `(root, dns policy)`.
+pub type Owed = Mutex<HashSet<(Uuid, bool)>>;
 
 /// The sweep against a runner and a pool (the gate is the caller's). A list error changes nothing and is returned.
 pub(crate) async fn sweep_policies(
     jobs: &dyn JobRunner,
     pool: &sqlx::PgPool,
     deny: &[ipnet::IpNet],
+    owed: &Owed,
 ) -> anyhow::Result<PolicySweepReport> {
+    let mut report = PolicySweepReport::default();
+    let mut changes = 0;
+    // 0. Retry what an earlier pass owes, before anything else is judged.
+    retry_owed(jobs, pool, deny, owed, &mut report, &mut changes).await;
     // 1. The API list, FIRST (see the module comment).
     let listed = match jobs.task_policies().await {
         Ok(l) => l,
@@ -125,14 +142,12 @@ pub(crate) async fn sweep_policies(
     // 2. The running roots, AFTER the list.
     let running = task_store::roots_with_running_tasks(pool, &roots).await?;
 
-    let mut report = PolicySweepReport::default();
     let mut remaining = mine.len();
     let mut scopes: HashMap<Uuid, Option<TargetScope>> = HashMap::new();
     let mut by_root: BTreeMap<Uuid, Vec<TaskPolicy>> = BTreeMap::new();
     for (root, p) in mine {
         by_root.entry(root).or_default().push(p);
     }
-    let mut changes = 0;
     for (root, policies) in by_root {
         for p in policies {
             if changes >= MAX_CHANGES {
@@ -140,7 +155,7 @@ pub(crate) async fn sweep_policies(
                 continue;
             }
             let outcome = if running.contains(&root) {
-                judge_running(jobs, pool, deny, &mut scopes, root, &p).await
+                judge_running(jobs, pool, deny, owed, &mut scopes, root, &p).await
             } else {
                 if delete(jobs, &p.name).await {
                     Change::Deleted
@@ -159,6 +174,12 @@ pub(crate) async fn sweep_policies(
                     report.replaced += 1;
                     changes += 1;
                 }
+                Change::ReplaceFailed => {
+                    report.errors += 1;
+                    changes += 1;
+                    // The old policy is gone; the owed retry recreates it.
+                    remaining -= 1;
+                }
             }
         }
     }
@@ -170,6 +191,77 @@ enum Change {
     Kept,
     Deleted,
     Replaced,
+    /// Deleted, but the create that follows failed (or never ran): the root is owed a policy.
+    ReplaceFailed,
+}
+
+/// The one policy of a set that a replacement of kind `dns` creates (the egress policy by its rebuild, the DNS policy by its own: TS36).
+fn only_kind(set: PolicySet, dns: bool) -> PolicySet {
+    PolicySet {
+        egress: if dns { None } else { set.egress },
+        dns: if dns { set.dns } else { None },
+        hash: set.hash,
+    }
+}
+
+/// Retries the create of every owed `(root, dns)` whose root still runs; an owed entry whose root ended, whose scope is unreadable or
+/// whose target is now denied is dropped (nothing is owed to a root that may not have the policy). At most [`MAX_CHANGES`] per pass in
+/// total, the rest stay owed.
+async fn retry_owed(
+    jobs: &dyn JobRunner,
+    pool: &sqlx::PgPool,
+    deny: &[ipnet::IpNet],
+    owed: &Owed,
+    report: &mut PolicySweepReport,
+    changes: &mut usize,
+) {
+    let entries: Vec<(Uuid, bool)> = {
+        let mut v: Vec<_> = owed.lock().unwrap().iter().copied().collect();
+        v.sort();
+        v
+    };
+    if entries.is_empty() {
+        return;
+    }
+    let mut roots: Vec<Uuid> = entries.iter().map(|(r, _)| *r).collect();
+    roots.dedup();
+    let running = match task_store::roots_with_running_tasks(pool, &roots).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = ?e, "reading the running roots for owed task network policies failed; they stay owed");
+            return;
+        }
+    };
+    for (root, dns) in entries {
+        if !running.contains(&root) {
+            owed.lock().unwrap().remove(&(root, dns));
+            continue;
+        }
+        if *changes >= MAX_CHANGES {
+            break;
+        }
+        let Some(scope) = scope_of(pool, root).await else {
+            owed.lock().unwrap().remove(&(root, dns));
+            continue;
+        };
+        let Ok(set) = build(root, &scope, deny, dns) else {
+            // A denied target is never given a policy; the start check refuses the pods.
+            owed.lock().unwrap().remove(&(root, dns));
+            continue;
+        };
+        let only = only_kind(set, dns);
+        *changes += 1;
+        match jobs.task_policy_ensure(root, &only).await {
+            Ok(()) => {
+                owed.lock().unwrap().remove(&(root, dns));
+                report.replaced += 1;
+            }
+            Err(e) => {
+                report.errors += 1;
+                tracing::warn!(%root, error = ?e, "creating an owed task network policy failed; the next sweep tries again");
+            }
+        }
+    }
 }
 
 async fn delete(jobs: &dyn JobRunner, name: &str) -> bool {
@@ -203,6 +295,7 @@ async fn judge_running(
     jobs: &dyn JobRunner,
     pool: &sqlx::PgPool,
     deny: &[ipnet::IpNet],
+    owed: &Owed,
     scopes: &mut HashMap<Uuid, Option<TargetScope>>,
     root: Uuid,
     p: &TaskPolicy,
@@ -234,19 +327,24 @@ async fn judge_running(
         return Change::Kept;
     }
     // Only the policy that exists is replaced: the egress policy by its rebuild, the DNS policy by its own (TS36).
-    let only = PolicySet {
-        egress: if dns { None } else { set.egress },
-        dns: if dns { set.dns } else { None },
-        hash: set.hash,
-    };
+    let only = only_kind(set, dns);
     if only.egress.is_none() && only.dns.is_none() {
         return Change::Kept;
     }
+    // Owed from before the delete: a pass cut short between the delete and the create (the budget cancels the future) still owes it.
+    owed.lock().unwrap().insert((root, dns));
     if !delete(jobs, &p.name).await {
+        owed.lock().unwrap().remove(&(root, dns));
         return Change::Kept;
     }
-    if let Err(e) = jobs.task_policy_ensure(root, &only).await {
-        tracing::warn!(%root, policy = %p.name, error = ?e, "re-creating a task network policy failed; pods of the root have the broker only until the next start ensures it");
+    match jobs.task_policy_ensure(root, &only).await {
+        Ok(()) => {
+            owed.lock().unwrap().remove(&(root, dns));
+            Change::Replaced
+        }
+        Err(e) => {
+            tracing::warn!(%root, policy = %p.name, error = ?e, "re-creating a task network policy failed; it is retried on the next sweep, and pods of the root have the broker only until then");
+            Change::ReplaceFailed
+        }
     }
-    Change::Replaced
 }

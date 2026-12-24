@@ -80,6 +80,47 @@ enum Start {
     Refused(DispatchResult),
 }
 
+/// The refusals of a warm dispatch that need no claim, row or pod, in order: a conversation-shared profile pod is never used under a task
+/// scope, in either gate state (admission refuses it first, so this is unreachable today; it keeps a path that skips admission, such as a
+/// replayed call, from labelling a shared pod with one task's scope, and it counts the call because admission did not); warm sandboxes
+/// switched off; and the network readiness of cycle 2. Any other caller of `warm_start` must refuse the shared pod the same way.
+async fn early_refusal(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    entry: &SandboxEntry,
+    scope: &kubeclaw_broker::ScopeClaim,
+) -> Option<DispatchResult> {
+    let refuse = |code: failure::FailureCode, text: &str| {
+        sandbox::record(&entry.name, "refused");
+        Some(DispatchResult::failed(code, error_result(text)))
+    };
+    if scope::is_scoped(scope)
+        && entry.network == crate::jobs::SandboxNetwork::Profile
+        && !entry.task_scoped()
+    {
+        crate::target_scope_metrics::record_scoped_refusal(
+            crate::target_scope_metrics::ScopedRefusal::ConversationPod,
+        );
+        return refuse(
+            failure::FailureCode::NotPermitted,
+            scope::SCOPE_SHARED_SANDBOX_REFUSAL,
+        );
+    }
+    if !deps.jobs.warm_available() {
+        return refuse(failure::FailureCode::ToolUnavailable, NOT_ENABLED);
+    }
+    if entry.network == crate::jobs::SandboxNetwork::None
+        && !deps.jobs.sandbox_network_ready().await
+    {
+        tracing::error!(turn_id = %ctx.turn_id.0, sandbox = %entry.name, "the sandbox network policy is missing or unreadable: the call is refused");
+        return refuse(
+            failure::FailureCode::ToolUnavailable,
+            sandbox::POLICY_MISSING,
+        );
+    }
+    None
+}
+
 /// The warm dispatch of an admitted call (the sandbox row was re-checked and the call prepared by `dispatch_sandbox`). `pre` is the row id
 /// admission recorded when the `first_use` gate was skipped (W9).
 pub(super) async fn dispatch(
@@ -100,23 +141,8 @@ pub(super) async fn dispatch(
         sandbox::record(&entry.name, outcome);
         Ok(DispatchResult::failed(code, error_result(text)))
     };
-    if !deps.jobs.warm_available() {
-        return refuse(
-            "refused",
-            failure::FailureCode::ToolUnavailable,
-            NOT_ENABLED,
-        );
-    }
-    // The network readiness of cycle 2, before any claim or pod.
-    if entry.network == crate::jobs::SandboxNetwork::None
-        && !deps.jobs.sandbox_network_ready().await
-    {
-        tracing::error!(turn_id = %ctx.turn_id.0, sandbox = %entry.name, "the sandbox network policy is missing or unreadable: the call is refused");
-        return refuse(
-            "refused",
-            failure::FailureCode::ToolUnavailable,
-            sandbox::POLICY_MISSING,
-        );
+    if let Some(refusal) = early_refusal(deps, ctx, entry, scope).await {
+        return Ok(refusal);
     }
     let me = deps.background.instance_id();
     let lease = deps.background.agent_lease();
@@ -646,6 +672,112 @@ pub async fn delete_pods(jobs: &dyn crate::jobs::JobRunner, pods: &[String]) {
             Err(_) => {
                 tracing::warn!(pod = %pod, "deleting an erased warm sandbox pod timed out (the sweep retries)")
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+    use crate::target_scope_metrics::{refused_count, ScopedRefusal, COUNTERS};
+    use crate::turn::claims_site_tests::{ctx_for, deps};
+    use crate::turn::control::{TaskNetworkPolicies, TurnControl};
+    use kubeclaw_broker::{KeyRing, ScopeClaim, TargetScope};
+    use std::sync::Arc;
+
+    fn profile_entry(scope: &str) -> SandboxEntry {
+        let manifest = kubeclaw_store::sandbox::SandboxManifest {
+            name: "box".into(),
+            image: format!("registry.example/box@sha256:{}", "0".repeat(64)),
+            description: "a sandbox".into(),
+            commands: serde_json::json!({"mode": "any"}),
+            network: "profile".into(),
+            credentials: vec![],
+            runtime_class: None,
+            limits: serde_json::json!({"timeout_seconds": 60, "cpu": "1", "memory": "512Mi", "output_max_bytes": 262_144, "work_mib": 256}),
+            approval: "never".into(),
+            warm: Some(serde_json::json!({"scope": scope})),
+            run_as: None,
+            volumes: vec![],
+        };
+        SandboxEntry::from_manifest(&manifest)
+            .unwrap()
+            .with_warm_switch(true)
+    }
+
+    fn claim() -> ScopeClaim {
+        let scope = TargetScope::parse(
+            &serde_json::json!({"targets": [{"cidr": "10.20.30.0/24", "ports": [22]}]}),
+        )
+        .unwrap();
+        ScopeClaim::Scoped {
+            root: Uuid::new_v4(),
+            scope: Arc::new(scope),
+        }
+    }
+
+    fn prepared() -> Prepared {
+        Prepared {
+            argv: vec!["/bin/true".into()],
+            stdin: None,
+            cwd: "/work".into(),
+            timeout_seconds: 5,
+        }
+    }
+
+    /// The warm dispatch itself refuses a conversation-shared profile pod for a scoped claim, in both gate states, before any row or pod,
+    /// and counts it once (admission never ran in this test, as for a call that skipped it).
+    #[tokio::test]
+    async fn dispatch_refuses_a_conversation_warm_profile_pod_for_a_scoped_claim_in_both_gate_states(
+    ) {
+        let _g = COUNTERS.lock().await;
+        let pool = sqlx::PgPool::connect_lazy("postgres://unused@127.0.0.1:1/unused").unwrap();
+        let ring = KeyRing::generate("k1");
+        for gate in [false, true] {
+            let mut d = deps(&pool, &ring);
+            d.turn_control = Arc::new(
+                TurnControl::new(Duration::from_secs(60)).with_task_network_policies(
+                    TaskNetworkPolicies {
+                        enabled: gate,
+                        deny: vec![],
+                    },
+                ),
+            );
+            let fake = Arc::new(crate::jobs::FakeJobRunner::new(Default::default()));
+            d.jobs = fake.clone();
+            let ctx = ctx_for(Uuid::new_v4());
+            let before = refused_count(ScopedRefusal::ConversationPod);
+            let out = dispatch(
+                &d,
+                &ctx,
+                &profile_entry("conversation"),
+                &prepared(),
+                None,
+                &claim(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                out.failure,
+                Some(failure::FailureCode::NotPermitted),
+                "gate {gate}"
+            );
+            assert_eq!(
+                out.result["content"][0]["text"],
+                scope::SCOPE_SHARED_SANDBOX_REFUSAL,
+                "gate {gate}: {}",
+                out.result
+            );
+            assert_eq!(
+                refused_count(ScopedRefusal::ConversationPod) - before,
+                1,
+                "gate {gate}: counted once"
+            );
+            assert_eq!(
+                (fake.warm_starts(), fake.warm_execs()),
+                (0, 0),
+                "gate {gate}: no pod"
+            );
         }
     }
 }

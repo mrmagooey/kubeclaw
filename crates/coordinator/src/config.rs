@@ -1742,8 +1742,9 @@ pub fn parse_true_false(var: &str, raw: Option<&std::ffi::OsStr>, default: bool)
 /// The most entries `KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS` may hold (before the built-in ranges are added).
 pub const MAX_TASK_NETWORK_POLICY_DENY_CIDRS: usize = 64;
 
-/// The ranges a per-task NetworkPolicy never allows whatever the operator lists (TS33): link-local (cloud metadata), loopback and the IPv6 equivalents.
-const BUILTIN_DENY_CIDRS: [&str; 4] = ["169.254.0.0/16", "127.0.0.0/8", "::1/128", "fe80::/10"];
+/// The ranges a per-task NetworkPolicy never allows whatever the operator lists (TS33): link-local (cloud metadata), loopback, "this network" (`0.0.0.0/8`) and the IPv6 equivalents
+/// (including the IPv6 cloud metadata address).
+const BUILTIN_DENY_CIDRS: [&str; 6] = ["169.254.0.0/16", "127.0.0.0/8", "0.0.0.0/8", "::1/128", "fe80::/10", "fd00:ec2::254/128"];
 
 /// The built-in always-denied ranges, sorted.
 pub fn builtin_deny_cidrs() -> Vec<ipnet::IpNet> {
@@ -2475,10 +2476,10 @@ mod tests {
         set_required_env();
         std::env::set_var("KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS", "127.0.0.0/8,10.0.0.0/8");
         let got = CoordinatorConfig::from_env().unwrap().task_network_policy_deny_cidrs;
-        let mut want = vec![net("169.254.0.0/16"), net("127.0.0.0/8"), net("::1/128"), net("fe80::/10"), net("10.0.0.0/8")];
+        let mut want = vec![net("169.254.0.0/16"), net("127.0.0.0/8"), net("::1/128"), net("fe80::/10"), net("0.0.0.0/8"), net("fd00:ec2::254/128"), net("10.0.0.0/8")];
         want.sort();
         assert_eq!(got, want);
-        assert_eq!(got.len(), 5, "127.0.0.0/8 appears once");
+        assert_eq!(got.len(), 7, "127.0.0.0/8 appears once");
         clear_all();
     }
 

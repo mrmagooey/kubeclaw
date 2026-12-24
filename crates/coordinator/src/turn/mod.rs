@@ -6659,7 +6659,7 @@ mod claims_site_tests {
         }
     }
 
-    fn deps(pool: &sqlx::PgPool, ring: &KeyRing) -> TurnDeps {
+    pub(super) fn deps(pool: &sqlx::PgPool, ring: &KeyRing) -> TurnDeps {
         TurnDeps {
             services: Default::default(),
             usage: Default::default(),
@@ -6710,7 +6710,7 @@ mod claims_site_tests {
         assert_eq!(run.scope_task(), Some(scope));
     }
 
-    fn ctx_for(principal: uuid::Uuid) -> TurnContext {
+    pub(super) fn ctx_for(principal: uuid::Uuid) -> TurnContext {
         TurnContext {
             started_via: None,
             kind: TurnKind::Inbound,

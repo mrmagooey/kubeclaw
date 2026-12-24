@@ -3,8 +3,8 @@ kind: Role
 metadata:
   name: kubeclaw-coordinator-task-network-policies
 rules:
-  # The per-task egress and DNS policies (`kc-task-<root>`, `kc-task-<root>-dns`). get: compare the stored hash; list: the sweep and the
-  # startup count; create and delete: a changed policy is deleted then created.
+  # The per-task egress and DNS policies (`kc-task-<root>`, `kc-task-<root>-dns`). get: compare the stored hash; list: the sweep (which also
+  # reports how many policies exist); create and delete: a changed policy is deleted then created.
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
     verbs: ["get", "list", "create", "delete"]
