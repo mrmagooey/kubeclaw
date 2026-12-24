@@ -25,6 +25,7 @@ pub mod peer_token;
 pub mod position;
 pub mod proxy;
 pub mod public;
+pub mod scope;
 pub mod secrets;
 pub mod service_policy;
 pub mod shutdown;
@@ -43,6 +44,7 @@ pub use internal::{
 };
 pub use proxy::{build_router, AppState};
 pub use public::PublicEgress;
+pub use scope::{ScopeClaim, ScopeError, TargetScope};
 pub use secrets::{
     CachedSecretStore, ExternalRef, FileSecretStore, HostBinding, SecretBackendKind, SecretError,
     SecretLocator, SecretOwner, SecretStore, StoredSecret,
