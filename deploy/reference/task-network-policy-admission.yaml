@@ -1,0 +1,46 @@
+# Reference ValidatingAdmissionPolicy for deploy/components/task-network-policies (docs/specs/2026-12-24-v2-task-target-scope.md
+# section 6.9). A TEMPLATE: not referenced by any kustomization, and cluster-scoped, so a cluster admin applies it.
+#
+# ACCEPTED RISK it narrows: Kubernetes RBAC cannot restrict `create` by object name. With the component the coordinator
+# ServiceAccount may create any NetworkPolicy in its namespace, for example one that allows all egress to every workload pod. This policy
+# refuses a create, update or delete of a NetworkPolicy by that account unless the name starts with `kc-task-` and the object carries the
+# labels the coordinator always sets. Without it the Role's reach is the whole namespace's NetworkPolicies.
+#
+# Edit before applying: the namespace (`kubeclaw`) and the ServiceAccount username (`system:serviceaccount:<namespace>:coordinator`),
+# and the binding's `validationActions` (start with `Audit`, then `Deny`). Needs Kubernetes 1.30 or newer (ValidatingAdmissionPolicy is GA).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kubeclaw-task-network-policies
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["networking.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["networkpolicies"]
+  matchConditions:
+    - name: coordinator-only
+      expression: "request.userInfo.username == 'system:serviceaccount:kubeclaw:coordinator'"
+  validations:
+    - expression: "(request.operation == 'DELETE' ? oldObject : object).metadata.name.startsWith('kc-task-')"
+      message: "the coordinator may only write NetworkPolicies named kc-task-*"
+    - expression: >-
+        request.operation == 'DELETE' ||
+        (has(object.metadata.labels) &&
+         object.metadata.labels['app.kubernetes.io/managed-by'] == 'kubeclaw' &&
+         'kubeclaw.io/task-scope' in object.metadata.labels)
+      message: "a task NetworkPolicy carries the managed-by and task-scope labels"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kubeclaw-task-network-policies
+spec:
+  policyName: kubeclaw-task-network-policies
+  validationActions: ["Audit"]            # switch to ["Deny"] once the audit log shows only kc-task-* writes
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: kubeclaw

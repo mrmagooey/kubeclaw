@@ -134,6 +134,7 @@ crates/coordinator/src/turn/warm.rs warm_sandboxes task_workspaces
 crates/coordinator/src/task/warm_sweep.rs warm_sandboxes task_workspaces
 crates/store/src/warm_sandbox.rs warm_sandboxes task_workspaces task_target_scope
 deploy/components/managed-volumes/* managed_volumes install_render
+deploy/components/task-network-policies/* install_render task_target_scope
 deploy/components/postgres-backup/* postgres_backup install_render sweep_hold
 deploy/reference/postgres-restore-job.yaml postgres_backup install_render
 deploy/base/postgres.yaml postgres_backup install_render

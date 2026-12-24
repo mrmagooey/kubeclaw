@@ -2067,6 +2067,133 @@ fn warm_sandboxes_component_adds_exactly_one_namespaced_role_and_binding_with_an
     }
 }
 
+// ---- per-task network policies: the opt-in RBAC component (deploy/components/task-network-policies) ----
+
+#[test]
+fn task_network_policies_component_adds_exactly_one_namespaced_role_and_binding_with_and_without_single_namespace(
+) {
+    for (name, components) in [
+        ("tnp", vec!["task-network-policies"]),
+        (
+            "tnp-single-ns",
+            vec!["task-network-policies", "single-namespace"],
+        ),
+    ] {
+        let base = render_warm_overlay(&format!("{name}-base"), &components[1..]);
+        let rendered = render_warm_overlay(name, &components);
+        let docs = render_docs(&rendered);
+        let role = doc_of(&docs, "Role", "kubeclaw-coordinator-task-network-policies")
+            .expect("the task-network-policies Role");
+        assert!(role.contains("namespace: warm-ns"), "{role}");
+        for needle in [
+            "- networkpolicies\n",
+            "- networking.k8s.io\n",
+            "- get\n",
+            "- list\n",
+            "- create\n",
+            "- delete",
+        ] {
+            assert!(role.contains(needle), "role lacks {needle:?}: {role}");
+        }
+        for forbidden in [
+            "secrets",
+            "pods",
+            "- '*'",
+            "- patch",
+            "- update",
+            "- watch",
+            "- deletecollection",
+        ] {
+            assert!(
+                !role.contains(forbidden),
+                "role must not carry {forbidden:?}: {role}"
+            );
+        }
+        // Exactly one rule, exactly the four verbs.
+        let value: Value = serde_yaml::from_str(role).expect("role yaml");
+        let rules = value["rules"].as_sequence().expect("rules");
+        assert_eq!(rules.len(), 1, "{role}");
+        let verbs: Vec<&str> = rules[0]["verbs"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(verbs, ["get", "list", "create", "delete"], "{role}");
+        let binding = doc_of(
+            &docs,
+            "RoleBinding",
+            "kubeclaw-coordinator-task-network-policies",
+        )
+        .expect("the task-network-policies RoleBinding");
+        assert!(
+            binding.contains("name: coordinator\n") && binding.contains("namespace: warm-ns"),
+            "{binding}"
+        );
+        assert_eq!(
+            rendered
+                .matches("kubeclaw-coordinator-task-network-policies")
+                .count(),
+            3,
+            "Role + RoleBinding names and roleRef"
+        );
+        assert!(
+            !base.contains("task-network-policies"),
+            "a render without the component carries no task policy RBAC"
+        );
+        assert_eq!(render_docs(&rendered).len(), render_docs(&base).len() + 2);
+        if components.contains(&"single-namespace") {
+            assert!(
+                !rendered.contains("\nkind: ClusterRole\n"),
+                "the component must not bring cluster-scoped RBAC"
+            );
+        }
+    }
+}
+
+#[test]
+fn deployer_role_may_read_the_task_policy_role_by_name() {
+    let docs = yaml_docs(&kustomize("deploy/reference/deployer"));
+    let role = find(&docs, "Role", "kubeclaw-deployer");
+    let rules = role["rules"].as_sequence().unwrap();
+    let read = rules
+        .iter()
+        .find(|r| r["resources"][0] == "roles")
+        .expect("the roles/rolebindings read rule");
+    let names: Vec<&str> = read["resourceNames"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"kubeclaw-coordinator-task-network-policies"),
+        "{names:?}"
+    );
+    let verbs: Vec<&str> = read["verbs"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(verbs, ["get"]);
+    // The deployer only ever reads the Role: its networkpolicies rule is the one the overlay itself needs
+    // (no delete) and no rule names the task policy objects.
+    for rule in rules
+        .iter()
+        .filter(|r| r["resources"][0] == "networkpolicies")
+    {
+        let verbs: Vec<&str> = rule["verbs"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(verbs, ["get", "list", "create", "patch"]);
+        assert!(rule.get("resourceNames").is_none());
+    }
+}
+
 // ---- v2 managed volumes: the opt-in RBAC component (deploy/components/managed-volumes) ----
 
 #[test]

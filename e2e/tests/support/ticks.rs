@@ -23,7 +23,10 @@ pub const CAPABILITY_PROBE_INTERVAL_SECS: u64 = 10;
 pub const OVERLAY_TICK_SECS: &[(&str, u64)] = &[
     ("KUBECLAW_HOOK_NOTICE_TICK_SECS", HOOK_NOTICE_TICK_SECS),
     ("KUBECLAW_TASK_EVENT_TICK_SECS", TASK_EVENT_TICK_SECS),
-    ("KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS", CAPABILITY_PROBE_INTERVAL_SECS),
+    (
+        "KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS",
+        CAPABILITY_PROBE_INTERVAL_SECS,
+    ),
 ];
 
 pub const HOOK_NOTICE_TICK: Duration = Duration::from_secs(HOOK_NOTICE_TICK_SECS);
@@ -65,7 +68,10 @@ pub fn probe_ticks(n: u32) -> Duration {
 /// after an operation that can trip the breaker (a scale to zero, a rollout restart).
 pub fn wait_capability_reachable(admin: &super::AdminSession, name: &str) -> Result<()> {
     let status = || -> Result<serde_json::Value> {
-        Ok(admin.json(&["registry", "get", "capability", "--name", name])?["health"]["status"].clone())
+        Ok(
+            admin.json(&["registry", "get", "capability", "--name", name])?["health"]["status"]
+                .clone(),
+        )
     };
     super::wait_until(
         &format!("capability {name} to be reachable (health not `unreachable`)"),

@@ -44,7 +44,9 @@ const SEED_DEADLINE: Duration = Duration::from_secs(60);
 /// `coordinator_binary()` runs `cargo build` on every call; build once per test process.
 fn coordinator_binary_cached() -> Result<std::path::PathBuf> {
     static BIN: OnceLock<std::result::Result<std::path::PathBuf, String>> = OnceLock::new();
-    BIN.get_or_init(|| coordinator_binary().map_err(|e| format!("{e:#}"))).clone().map_err(|e| anyhow!(e))
+    BIN.get_or_init(|| coordinator_binary().map_err(|e| format!("{e:#}")))
+        .clone()
+        .map_err(|e| anyhow!(e))
 }
 
 static SEED_PF: Mutex<Option<PortForward>> = Mutex::new(None);
@@ -96,7 +98,10 @@ fn run_with_deadline(bin: &std::path::Path, argv: &[String]) -> Result<(bool, St
             String::from_utf8_lossy(&b).into_owned()
         })
     };
-    let (o, e) = (drain(Box::new(child.stdout.take().unwrap())), drain(Box::new(child.stderr.take().unwrap())));
+    let (o, e) = (
+        drain(Box::new(child.stdout.take().unwrap())),
+        drain(Box::new(child.stderr.take().unwrap())),
+    );
     let deadline = Instant::now() + SEED_DEADLINE;
     let mut timed_out = false;
     let status = loop {
@@ -111,9 +116,16 @@ fn run_with_deadline(bin: &std::path::Path, argv: &[String]) -> Result<(bool, St
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    let mut text = format!("{}{}", o.join().unwrap_or_default(), e.join().unwrap_or_default());
+    let mut text = format!(
+        "{}{}",
+        o.join().unwrap_or_default(),
+        e.join().unwrap_or_default()
+    );
     if timed_out {
-        text.push_str(&format!("\nseed-e2e-fixture timed out after {}s (connection timed out)", SEED_DEADLINE.as_secs()));
+        text.push_str(&format!(
+            "\nseed-e2e-fixture timed out after {}s (connection timed out)",
+            SEED_DEADLINE.as_secs()
+        ));
     }
     Ok((status.is_some_and(|s| s.success()), text))
 }
@@ -130,7 +142,8 @@ pub(super) fn run_seed_on_host(args: &[String]) -> Result<String> {
         if ok {
             return credential_from_logs(&text);
         }
-        let transient = is_transient_pg_connect_error(&text) || text.contains("(connection timed out)");
+        let transient =
+            is_transient_pg_connect_error(&text) || text.contains("(connection timed out)");
         if !transient {
             bail!(
                 "seed-e2e-fixture failed: {text}\nhint: the host binary is built from this worktree and runs no migrations; after a schema \

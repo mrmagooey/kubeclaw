@@ -1,7 +1,8 @@
 # Amended 2026-10-26: this is the only egress policy KubeClaw ships for tool Jobs, and it is still broker:8443 plus
 # restricted-dns:53. A tool image the operator binds to an egress profile (docs/specs/2026-10-26-v2-egress-profiles.md)
 # additionally carries the label kubeclaw.io/egress-profile=<profile>; what that label may reach is decided by
-# the operator's own NetworkPolicy, never generated here. Unbound tools are unchanged.
+# the operator's own NetworkPolicy, never generated here (the one exception is the coordinator's per-task `kc-task-*` policies, written only with
+# KUBECLAW_TASK_NETWORK_POLICIES=true and deploy/components/task-network-policies; they select pods by kubeclaw.io/task-scope, not by this label). Unbound tools are unchanged.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

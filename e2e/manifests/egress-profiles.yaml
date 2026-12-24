@@ -25,7 +25,7 @@ data:
       ]
     }
 ---
-# The operator's own rule (P2): KubeClaw never writes this. It is ADDITIVE to kubeclaw-workload-egress (broker:8443 and
+# The operator's own rule (P2): KubeClaw never writes this (the coordinator's per-task `kc-task-*` policies are a separate, opt-in feature). It is ADDITIVE to kubeclaw-workload-egress (broker:8443 and
 # restricted-dns), so a labelled pod can still reach the broker. Three clauses: the host fixture range-target-ext
 # (192.168.58.10:18080, plain HTTP, reachable only from this policy's pods), the in-cluster echo-upstream Service (the
 # cluster-DNS proof), and kube-dns (the resolver ClusterFirst uses).
