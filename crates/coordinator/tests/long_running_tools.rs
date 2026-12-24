@@ -970,11 +970,24 @@ mod progress {
 
     /// A background run whose model calls `echo__scan` once against a capability that plays `script`.
     async fn scan_run(script: Vec<Ev>, client_timeout: Duration) -> Scan {
+        scan_run_with(script, client_timeout, None, None).await
+    }
+
+    /// `scan_run` with its own sink (default: the database) and debounce window (default: 10 s).
+    async fn scan_run_with(
+        script: Vec<Ev>,
+        client_timeout: Duration,
+        sink: Option<Arc<dyn ProgressSink>>,
+        window: Option<Duration>,
+    ) -> Scan {
         let endpoint = stub(script).await;
         let cell = Arc::new(tokio::sync::OnceCell::new());
-        let client = Arc::new(
-            HttpMcpClient::new(client_timeout).with_progress_sink(Arc::new(Deferred(cell.clone()))),
-        );
+        let sink = sink.unwrap_or_else(|| Arc::new(Deferred(cell.clone())));
+        let mut client = HttpMcpClient::new(client_timeout).with_progress_sink(sink);
+        if let Some(window) = window {
+            client = client.with_progress_window(window);
+        }
+        let client = Arc::new(client);
         let w = cbr_world::world_opts(Opts {
             events: vec![
                 common::tool_call("c1", "echo__scan", json!({})),
@@ -985,7 +998,7 @@ mod progress {
             ..Opts::default()
         })
         .await;
-        cell.set(w.pool.clone()).unwrap();
+        let _ = cell.set(w.pool.clone());
         sqlx::query("UPDATE capability_manifest SET endpoint = $1 WHERE name = 'echo'")
             .bind(&endpoint)
             .execute(&w.pool)
@@ -1133,6 +1146,153 @@ mod progress {
             stored_note(&s.w, s.run).await.as_deref(),
             Some("scan: 3 of 10")
         );
+    }
+
+    /// Records every note with the time it arrived; optionally takes `delay` to answer.
+    struct Recording {
+        seen: std::sync::Mutex<Vec<(String, Instant)>>,
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl ProgressSink for Recording {
+        async fn record(&self, _task: Uuid, note: &str) -> ProgressWrite {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((note.to_string(), Instant::now()));
+            tokio::time::sleep(self.delay).await;
+            ProgressWrite::Recorded
+        }
+    }
+
+    fn recording(delay: Duration) -> Arc<Recording> {
+        Arc::new(Recording {
+            seen: Default::default(),
+            delay,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_held_note_is_written_while_the_call_runs_not_at_its_end() {
+        let _s = SERIAL.lock().await;
+        let before = Counts::now();
+        let sink = recording(Duration::ZERO);
+        // a at once, b held; the answer comes 2.5 s later, past a 1 s window (plus the 0.5 s margin).
+        let script = vec![
+            note("a", 1.0),
+            note("b", 2.0),
+            Ev::Sleep(Duration::from_millis(2500)),
+            Ev::Answer,
+        ];
+        scan_run_with(
+            script,
+            Duration::from_secs(10),
+            Some(sink.clone()),
+            Some(Duration::from_secs(1)),
+        )
+        .await;
+        let seen = sink.seen.lock().unwrap().clone();
+        let notes: Vec<&str> = seen.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            notes,
+            ["scan: a", "scan: b"],
+            "the latest held note was flushed before the call ended"
+        );
+        let gap = seen[1].1 - seen[0].1;
+        assert!(
+            gap >= Duration::from_millis(1400) && gap < Duration::from_millis(2300),
+            "b came about one window (and the margin) after a, not at the answer: {gap:?}"
+        );
+        assert_eq!(before.since(), (2, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_slow_sink_drops_the_note_and_the_call_still_completes() {
+        let _s = SERIAL.lock().await;
+        let before = Counts::now();
+        let sink = recording(Duration::from_secs(4));
+        let s = scan_run_with(
+            vec![note("a", 1.0), Ev::Answer],
+            Duration::from_secs(10),
+            Some(sink),
+            None,
+        )
+        .await;
+        assert!(
+            tool_result(&s.w).contains("scan-done"),
+            "the call completed"
+        );
+        assert!(
+            s.took >= Duration::from_secs(2),
+            "the write was waited for up to 2 s: {:?}",
+            s.took
+        );
+        assert!(
+            s.took < Duration::from_secs(4),
+            "and no longer: {:?}",
+            s.took
+        );
+        assert_eq!(before.since(), (0, 0, 1), "counted dropped");
+    }
+
+    #[tokio::test]
+    async fn a_foreground_agent_run_drops_progress_and_writes_no_note() {
+        let _s = SERIAL.lock().await;
+        let endpoint = stub(vec![note("alpha", 1.0), note("beta", 2.0), Ev::Answer]).await;
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let principal = insert_user(&pool, "alice").await;
+        insert_channel(&pool, "chan-1").await;
+        seed_capability_with_uses(&pool, "echo", &endpoint, json!({"llm": true})).await;
+        for r in [
+            "capability:echo",
+            "tool:kubeclaw/run_agent",
+            "agent:general",
+        ] {
+            grant_both(&pool, &principal, "chan-1", r).await;
+        }
+        let client = Arc::new(
+            HttpMcpClient::new(Duration::from_secs(5))
+                .with_progress_sink(Arc::new(DbProgressSink { pool: pool.clone() })),
+        );
+        let llm = Arc::new(FakeLlm::scripted(vec![
+            common::tool_call(
+                "p1",
+                "kubeclaw/run_agent",
+                json!({"profile": "general", "task": "scan"}),
+            ),
+            common::tool_call("r1", "echo__scan", json!({})),
+            common::done(),
+            common::done(),
+        ]));
+        let mut deps = rich_deps(
+            pool.clone(),
+            llm.clone(),
+            client,
+            Arc::new(RecordingSink::default()),
+        );
+        deps.turn_control = Arc::new(TurnControl::new(Duration::from_secs(30)));
+        let ctx = common::turn_ctx(&pool, principal, "chan-1", "thread-1").await;
+        let before = Counts::now();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(20),
+            run_turn(&deps, ctx, Some("go".into()), Vec::new()),
+        )
+        .await
+        .expect("the turn ends");
+        let runs: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM agent_run WHERE mode = 'foreground'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(runs, 1, "the foreground run ran and called the tool");
+        assert_eq!(before.since(), (0, 0, 2), "both progress messages dropped");
+        let notes: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM task WHERE progress_note IS NOT NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(notes, 0);
     }
 
     #[tokio::test]

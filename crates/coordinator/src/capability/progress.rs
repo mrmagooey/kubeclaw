@@ -15,7 +15,10 @@ use super::metrics::{record_progress, ProgressOutcome};
 use super::sse::SseMessage;
 
 /// At most one write per call in this window (the store enforces the same interval per task).
-const WINDOW: Duration = Duration::from_secs(10);
+pub(crate) const WINDOW: Duration = Duration::from_secs(10);
+/// Added to the window before a held message is written: the store measures its 10 s from its own, later, statement time, so a
+/// write at exactly `window` after the previous one would often be refused as rate limited.
+const MARGIN: Duration = Duration::from_millis(500);
 /// A write that takes longer is abandoned and counted `dropped`.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -99,24 +102,35 @@ pub fn progress_note(
 
 /// One write per window, the first at once, the latest held message at the window's end. Time is passed in.
 pub struct Debounce {
-    window: Duration,
+    gap: Duration,
     last: Option<Instant>,
     held: Option<String>,
 }
 
 impl Debounce {
-    pub fn new(window: Duration) -> Self {
+    /// A write is due `window + margin` after the previous one finished.
+    pub fn new(window: Duration, margin: Duration) -> Self {
         Self {
-            window,
+            gap: window + margin,
             last: None,
             held: None,
         }
     }
 
+    /// The previous write finished at `at` (the gap runs from here, not from when the write was offered).
+    pub fn written(&mut self, at: Instant) {
+        self.last = Some(at);
+    }
+
+    /// Keeps a message whose write was refused as rate limited, unless a newer one is held.
+    pub fn hold_again(&mut self, note: String) {
+        self.held.get_or_insert(note);
+    }
+
     /// A new note at `now`: `Some(note)` when it is to be written now; otherwise it is held and the second value says whether it
     /// replaced a held one (that one is lost: `debounced`).
     pub fn offer(&mut self, now: Instant, note: String) -> (Option<String>, bool) {
-        let due = self.last.is_none_or(|l| now >= l + self.window);
+        let due = self.last.is_none_or(|l| now >= l + self.gap);
         if due && self.held.is_none() {
             self.last = Some(now);
             return (Some(note), false);
@@ -127,7 +141,7 @@ impl Debounce {
     /// When the held message may be written, if one is held.
     pub fn flush_at(&self) -> Option<Instant> {
         self.held.as_ref()?;
-        self.last.map(|l| l + self.window)
+        self.last.map(|l| l + self.gap)
     }
 
     /// The held message when its window has ended at `now`.
@@ -151,15 +165,18 @@ pub struct ProgressRelay {
     task: Uuid,
     tool: String,
     debounce: Debounce,
+    /// The held message was already refused once as rate limited and put back.
+    retried: bool,
 }
 
 impl ProgressRelay {
-    pub fn new(sink: Arc<dyn ProgressSink>, task: Uuid, tool: &str) -> Self {
+    pub fn new(sink: Arc<dyn ProgressSink>, task: Uuid, tool: &str, window: Duration) -> Self {
         Self {
             sink,
             task,
             tool: tool.to_string(),
-            debounce: Debounce::new(WINDOW),
+            debounce: Debounce::new(window, MARGIN),
+            retried: false,
         }
     }
 
@@ -182,7 +199,7 @@ impl ProgressRelay {
             record_progress(ProgressOutcome::Debounced);
         }
         if let Some(note) = now {
-            self.write(&note).await;
+            self.write(note, false).await;
         }
     }
 
@@ -194,19 +211,37 @@ impl ProgressRelay {
     /// Writes the held message if its window has ended.
     pub async fn flush(&mut self) {
         if let Some(note) = self.debounce.take_due(Instant::now()) {
-            self.write(&note).await;
+            self.write(note, true).await;
         }
     }
 
-    async fn write(&self, note: &str) {
-        let written = tokio::time::timeout(WRITE_TIMEOUT, self.sink.record(self.task, note))
+    /// Writes `note` (under `WRITE_TIMEOUT`) and starts the next gap when the write returns. A flushed message the store refuses as
+    /// rate limited is put back once (the store's clock is a little behind ours); every other refusal is final.
+    async fn write(&mut self, note: String, flush: bool) {
+        let written = match tokio::time::timeout(WRITE_TIMEOUT, self.sink.record(self.task, &note))
             .await
-            .unwrap_or(ProgressWrite::Failed);
-        record_progress(match written {
-            ProgressWrite::Recorded => ProgressOutcome::Recorded,
+        {
+            Ok(w) => w,
+            Err(_) => {
+                tracing::warn!(task = %self.task, "writing a capability progress note took over {WRITE_TIMEOUT:?}; dropped");
+                ProgressWrite::Failed
+            }
+        };
+        self.debounce.written(Instant::now());
+        let outcome = match written {
+            ProgressWrite::Recorded => {
+                self.retried = false;
+                ProgressOutcome::Recorded
+            }
+            ProgressWrite::RateLimited if flush && !self.retried => {
+                self.retried = true;
+                self.debounce.hold_again(note);
+                return;
+            }
             ProgressWrite::RateLimited => ProgressOutcome::Debounced,
             ProgressWrite::NotRunning | ProgressWrite::Failed => ProgressOutcome::Dropped,
-        });
+        };
+        record_progress(outcome);
     }
 }
 
@@ -227,48 +262,69 @@ mod tests {
         base + Duration::from_secs(secs)
     }
 
+    const MARGIN_T: Duration = Duration::from_millis(500);
+
+    fn deb() -> Debounce {
+        Debounce::new(WINDOW, MARGIN_T)
+    }
+
     #[test]
     fn debounce_writes_first_then_once_per_window_last_wins() {
         let t0 = Instant::now();
-        let mut d = Debounce::new(WINDOW);
+        let mut d = deb();
         assert_eq!(d.offer(t0, "a".into()), (Some("a".into()), false));
+        d.written(t0);
         assert_eq!(d.offer(at(t0, 1), "b".into()), (None, false));
         assert_eq!(d.offer(at(t0, 2), "c".into()), (None, true), "c replaces b");
-        assert_eq!(d.take_due(at(t0, 9)), None);
+        assert_eq!(d.take_due(at(t0, 10)), None, "the margin has not passed");
         assert_eq!(
-            d.take_due(at(t0, 10)),
+            d.take_due(t0 + WINDOW + MARGIN_T),
             Some("c".into()),
-            "the last one wins"
-        );
-        assert_eq!(
-            d.offer(at(t0, 11), "d".into()),
-            (None, false),
-            "a new window started at the flush"
+            "the last one wins, not the first"
         );
     }
 
     #[test]
-    fn debounce_flushes_a_held_message_at_window_end() {
+    fn debounce_flushes_the_latest_held_message_after_window_and_margin() {
         let t0 = Instant::now();
-        let mut d = Debounce::new(WINDOW);
+        let mut d = deb();
         assert_eq!(d.flush_at(), None);
         d.offer(t0, "a".into());
+        d.written(t0);
         assert_eq!(d.flush_at(), None, "nothing held");
         d.offer(at(t0, 3), "b".into());
-        assert_eq!(d.flush_at(), Some(at(t0, 10)));
-        assert_eq!(d.take_due(at(t0, 10)), Some("b".into()));
+        d.offer(at(t0, 4), "c".into());
+        assert_eq!(d.flush_at(), Some(t0 + WINDOW + MARGIN_T));
+        assert_eq!(d.take_due(t0 + WINDOW + MARGIN_T), Some("c".into()));
         assert_eq!(d.flush_at(), None);
-        assert_eq!(d.offer(at(t0, 25), "c".into()), (Some("c".into()), false));
+        // The gap runs from when the write returned, not from when it was offered.
+        d.written(at(t0, 12));
+        assert_eq!(d.offer(at(t0, 22), "d".into()), (None, false));
+        assert_eq!(d.flush_at(), Some(at(t0, 12) + WINDOW + MARGIN_T));
+        d.take_due(at(t0, 23));
+        assert_eq!(d.offer(at(t0, 40), "e".into()), (Some("e".into()), false));
     }
 
     #[test]
     fn debounce_drops_a_held_message_at_call_end() {
         let t0 = Instant::now();
-        let mut d = Debounce::new(WINDOW);
+        let mut d = deb();
         d.offer(t0, "a".into());
         d.offer(at(t0, 1), "b".into());
         assert!(d.finish(), "the held one is dropped");
         assert!(!d.finish());
+    }
+
+    #[test]
+    fn a_refused_flush_is_put_back_unless_a_newer_one_is_held() {
+        let t0 = Instant::now();
+        let mut d = deb();
+        d.offer(t0, "a".into());
+        d.hold_again("a".into());
+        assert_eq!(d.take_due(at(t0, 11)), Some("a".into()));
+        d.hold_again("x".into());
+        d.hold_again("y".into());
+        assert_eq!(d.take_due(at(t0, 30)), Some("x".into()));
     }
 
     #[test]

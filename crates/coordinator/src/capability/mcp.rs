@@ -345,6 +345,8 @@ pub struct HttpMcpClient {
     broker: Option<BrokerHop>,
     /// Where the progress of a background run's `tools/call` is written; `None` drops (and counts) it.
     progress_sink: Option<Arc<dyn ProgressSink>>,
+    /// The debounce window of a call's progress writes (`progress::WINDOW`; tests shorten it).
+    progress_window: Duration,
 }
 
 impl HttpMcpClient {
@@ -374,7 +376,15 @@ impl HttpMcpClient {
             next_id: AtomicU64::new(1),
             broker: None,
             progress_sink: None,
+            progress_window: super::progress::WINDOW,
         }
+    }
+
+    /// Shortens the debounce window of progress writes. For tests; production keeps the default.
+    #[doc(hidden)]
+    pub fn with_progress_window(mut self, window: Duration) -> Self {
+        self.progress_window = window;
+        self
     }
 
     /// Gives the client the sink a background run's progress notes are written to (the coordinator's client only).
@@ -863,7 +873,7 @@ impl HttpMcpClient {
     /// The relay of a `tools/call` that belongs to a background run, when this client has a sink.
     fn progress_relay(&self, call: &CallContext, tool: &str) -> Option<ProgressRelay> {
         let sink = self.progress_sink.clone()?;
-        Some(ProgressRelay::new(sink, call.progress_task?, tool))
+        Some(ProgressRelay::new(sink, call.progress_task?, tool, self.progress_window))
     }
 
     async fn list_tools_route(&self, route: &Route, token: &str) -> anyhow::Result<Vec<McpTool>> {
