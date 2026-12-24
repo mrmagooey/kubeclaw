@@ -180,7 +180,7 @@ Validation order and the exact `target_scope_invalid` texts (each message is `ta
 - requests: `target <i> requests must be an object with allow and/or deny, each a non-empty list`; a rule that is not an object or has unknown members: `target <i> request rule <j> must be {methods, path}`; `target <i> request rule <j> methods must be 1 to 4 upper-case method tokens, or * alone`; `target <i> request rule <j> path must start with / and use at most 96 bytes of the allowed characters`; `target <i> request rule <j> path must not contain ., .. or empty segments` (only the final segment may be empty, a trailing slash); `target <i> request rule <j> may use * and ** only as whole path segments, ** at most twice`
 - connect: `target <i> connect must be a boolean` and `target <i> connect only applies to a target with requests`
 - totals: `the scope has <n> request rules, at most 32 are allowed`; `target <i> repeats target <j>`; `the target scope is <n> bytes, at most 2048 are allowed`
-- with the gate on (TS33): `target <i> cidr lies inside a range the operator keeps out of task scopes`
+- with the gate on (TS33): `cidr target <cidr> lies inside a range the operator keeps out of task scopes` (it names the target, not a position: the check walks the canonical order)
 
 Deny ranges are applied in the launcher (it holds configuration); everything else is pure and runs in `validate_run_body` before any database work. A scope refused here is audited and answers 400 without touching the task.
 

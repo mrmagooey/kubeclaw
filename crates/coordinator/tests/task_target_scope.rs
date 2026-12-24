@@ -350,6 +350,104 @@ async fn an_invalid_scope_is_400_before_any_start() {
     assert!(denied >= 1, "a deny row names the refusal");
 }
 
+/// A world and gateway whose per-task network policy gate is `enabled` with the single deny range `deny`.
+async fn deny_http(enabled: bool, deny: &str) -> (W, Http) {
+    let w = world_opts(Opts {
+        task_network_policies: Some(kubeclaw_coordinator::turn::control::TaskNetworkPolicies {
+            enabled,
+            deny: vec![deny.parse().unwrap()],
+        }),
+        ..Opts::default()
+    })
+    .await;
+    let control = w.deps.turn_control.clone();
+    let h = serve(
+        &w,
+        move |s| {
+            s.set_turn_control(control);
+            s
+        },
+        true,
+    )
+    .await;
+    (w, h)
+}
+
+fn cidr_scope(cidr: &str) -> Value {
+    json!({"targets": [{"host": "api.example.test"}, {"cidr": cidr}]})
+}
+
+const DENY_TEXT: &str = "target_scope_invalid: cidr target 10.1.0.0/16 lies inside a range the operator keeps out of task scopes";
+
+#[tokio::test]
+async fn gate_on_refuses_a_cidr_target_inside_a_deny_range_at_start() {
+    let _m = METRICS.lock().await;
+    // A wider deny range and an equal one both refuse; the text names the target, not a position.
+    for deny in ["10.0.0.0/8", "10.1.0.0/16"] {
+        let (w, h) = deny_http(true, deny).await;
+        let before = starts("invalid");
+        let (status, v) = h
+            .post(&h.token(&w), None, &body_with(&cidr_scope("10.1.0.0/16")))
+            .await;
+        assert_eq!(status, 400, "{deny}: {v}");
+        assert_eq!(v["error"]["message"], DENY_TEXT, "{deny}");
+        assert_eq!(starts("invalid") - before, 1.0);
+        assert!(denies(&w)
+            .await
+            .iter()
+            .any(|(_, r)| r == "target_scope_invalid"));
+    }
+}
+
+#[tokio::test]
+async fn gate_on_accepts_a_deny_range_strictly_inside_a_target() {
+    let _m = METRICS.lock().await;
+    let (w, h) = deny_http(true, "10.1.2.0/24").await;
+    let (status, v) = h
+        .post(&h.token(&w), None, &body_with(&cidr_scope("10.1.0.0/16")))
+        .await;
+    assert_eq!(status, 202, "{v}");
+}
+
+#[tokio::test]
+async fn gate_off_checks_no_deny_range() {
+    let _m = METRICS.lock().await;
+    let (w, h) = deny_http(false, "10.0.0.0/8").await;
+    let (status, v) = h
+        .post(&h.token(&w), None, &body_with(&cidr_scope("10.1.0.0/16")))
+        .await;
+    assert_eq!(status, 202, "{v}");
+}
+
+#[tokio::test]
+async fn the_refused_start_writes_no_row_and_spends_no_budget() {
+    let _m = METRICS.lock().await;
+    let (w, h) = deny_http(true, "10.0.0.0/8").await;
+    let nested = nested_calls(&w).await;
+    let (status, _) = h
+        .post(&h.token(&w), None, &body_with(&cidr_scope("10.1.0.0/16")))
+        .await;
+    assert_eq!(status, 400);
+    assert_eq!(
+        (
+            agent_tasks(&w.pool).await,
+            run_rows(&w.pool).await,
+            nested_calls(&w).await
+        ),
+        (0, 0, nested)
+    );
+    assert_eq!(stored(&w, w.parent.id.0).await, (None, None));
+    assert!(scope_rows(&w, w.parent.id.0).await.is_empty());
+}
+
+#[tokio::test]
+async fn inherit_without_a_body_scope_is_not_rechecked_at_start() {
+    let _m = METRICS.lock().await;
+    let (w, h) = deny_http(true, "10.0.0.0/8").await;
+    let (status, v) = h.post(&h.token(&w), None, &bg_body()).await;
+    assert_eq!(status, 202, "{v}");
+}
+
 #[tokio::test]
 async fn a_replay_with_another_body_returns_the_first_scope() {
     let _m = METRICS.lock().await;
