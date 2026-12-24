@@ -24,7 +24,8 @@
 #     destination to the pods that carry that root's label.
 #   * The ports of the dns policy are not checked either: a dns policy may allow any port to the cluster DNS pods.
 #   * It can delete any `kc-task-*` policy, including those of running tasks (the egress of those pods then closes: fail safe).
-#   * The binding below starts in Audit, so nothing is refused until you switch it to Deny.
+#   * The binding below starts in Audit, so nothing is refused until you switch it to Deny. The CEL expressions have not been evaluated
+#     against a real API server: stay in Audit and check the audit log before you switch to Deny.
 #
 # Edit before applying: the namespace (`kubeclaw`) and the ServiceAccount username (`system:serviceaccount:<namespace>:coordinator`),
 # and the binding's `validationActions` (start with `Audit`, then `Deny`). Needs Kubernetes 1.30 or newer (ValidatingAdmissionPolicy is GA).
