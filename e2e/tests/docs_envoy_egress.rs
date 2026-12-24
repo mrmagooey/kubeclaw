@@ -86,22 +86,22 @@ fn the_four_reason_lists_name_unsupported_position() {
     assert_mentions(
         "docs/INSTALL.md",
         &read_norm("docs/INSTALL.md"),
-        &["`tls_failed`, `not_ipv4`, `unsupported_position` (Envoy data plane only"],
+        &["`tls_failed`, `not_ipv4`, `unsupported_position` (Envoy data plane only: the entry's credential position reads the request body), `out_of_scope`", "`path_not_allowed` (a request rule of the entry or of the task target scope refused"],
     );
     assert_mentions(
         "docs/ADMIN-API.md",
         &read_norm("docs/ADMIN-API.md"),
-        &["`not_ipv4`, `unsupported_position` (Envoy data plane only) or `network_policy`"],
+        &["`not_ipv4`, `unsupported_position` (Envoy data plane only), `out_of_scope`", "`path_not_allowed` (a request rule of a catalog entry or of the task target scope refused the method or path) or `network_policy`"],
     );
     assert_mentions(
         "docs/channel-adapter-guide.md",
         &read_norm("docs/channel-adapter-guide.md"),
-        &["`not_ipv4`, `unsupported_position`, `network_policy`, `other`"],
+        &["`not_ipv4`, `unsupported_position`, `out_of_scope`, `path_not_allowed`, `network_policy`, `other`"],
     );
     assert_mentions(
         "channel.proto",
         &read_norm("crates/proto/proto/kubeclaw/channel/v1/channel.proto"),
-        &["`not_ipv4`, `unsupported_position`, `other`"],
+        &["`not_ipv4`, `unsupported_position`, `out_of_scope`, `path_not_allowed`, `other`"],
     );
 }
 

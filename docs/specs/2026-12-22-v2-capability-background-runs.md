@@ -1,6 +1,8 @@
 # v2 capability-started background agent runs (`POST /v1/agent-runs` with `background: true`, Task-mode tokens)
 
 Status: approved (auto-develop; coherent at round 3). Implemented and merged to `main`.
+
+Amended by `docs/specs/2026-12-24-v2-task-target-scope.md` (the start body and the run view): `target_scope` in the body and the view, four more start refusals, and `scoped` in `uses.agents`. Its egress-profile statement belongs to the second part of that spec and is not built yet.
 Builds on `docs/specs/2026-11-23-v2-gateway-agent-runs.md` (cited as "GW"), `docs/specs/2026-11-21-v2-subagents.md` (background runs, `start_agent`),
 `docs/specs/2026-12-02-v2-agent-run-api.md` (cited as "API": `Idempotency-Key`, `?wait=`, start lock, run view), `docs/specs/2026-11-24-v2-agent-run-transcripts.md`
 (lease and resume) and `docs/specs/2026-12-11-v2-coordinator-ha.md` (rows are the truth; any replica may serve). Closes the "no background runs started from the
