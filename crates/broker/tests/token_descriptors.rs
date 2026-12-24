@@ -33,6 +33,7 @@ fn a_token_with_sixteen_descriptors_verifies_through_the_public_verifying_ring()
             &user.to_string(),
             &svc,
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     // Everything a workload env var or k8s Secret value will have to carry.

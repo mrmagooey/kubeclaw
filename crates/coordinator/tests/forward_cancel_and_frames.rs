@@ -165,6 +165,7 @@ impl Scopes {
             depth: 1,
             epoch: (mode != DelegationMode::Turn).then_some(0),
             task_id: (mode == DelegationMode::Task).then(|| self.task.clone()),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -603,6 +604,7 @@ impl Frames {
             depth: 1,
             epoch: None,
             task_id: None,
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         };
         self.ring
             .mint_delegation(&claims, Duration::from_secs(120))

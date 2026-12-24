@@ -445,6 +445,7 @@ impl World {
             depth: 1,
             epoch: None,
             task_id: None,
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         })
     }
 

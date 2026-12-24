@@ -814,6 +814,7 @@ async fn the_peer_endpoint_refuses_a_missing_forged_expired_or_wrong_typ_token_b
                 depth: 1,
                 epoch: None,
                 task_id: None,
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             },
             Duration::from_secs(60),
         )

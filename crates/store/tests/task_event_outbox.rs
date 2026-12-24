@@ -48,6 +48,7 @@ async fn cap(pool: &PgPool, name: &str, hooks: &[&str], hook_config: serde_json:
 async fn new_task(w: &World, principal: PrincipalId, ext: &str) -> Uuid {
     let conv = load_or_create_conversation(&w.pool, "chan-1", "c1").await.unwrap();
     match task::create_task(&w.pool, &NewTask {
+        scope_from: None,
         chain_depth: 0,
         source: "capability", id: None, global_cap: None, capability: "echo", external_id: ext,
         principal, channel_instance: "chan-1", conversation_ref: "c1", conversation_id: conv.0,

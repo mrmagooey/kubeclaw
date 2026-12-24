@@ -436,6 +436,7 @@ async fn capability_task(w: &World, conv: Uuid) -> (Uuid, String) {
     let ext = format!("ext-{}", Uuid::new_v4());
     let conv_ref = conv.to_string();
     let nt = task::NewTask {
+        scope_from: None,
         chain_depth: 0,
         source: "capability",
         id: None,

@@ -2,6 +2,8 @@
 
 Status: design, 2026-12-19. Nothing here is built. Written against `main` (branch `programme/envoy-egress`). Code was read, not run, except the Envoy spike (section 5.1), which ran Envoy `distroless-v1.40.2` against a tonic decision service. Paths are relative to `crates/broker/src/` unless they start with `crates/`, `deploy/`, `docs/`, `conformance/`, `charts/` or `e2e/`. Decision ids: `D` = first design round, `R` = round-2 review resolutions, `M` = round-3 minors, `U` = user-facing summary rule. Where a later table changed an earlier decision, only the final decision is stated here.
 
+Amended by `docs/specs/2026-12-24-v2-task-target-scope.md` (the decision module and the reason set): the module gains the task target scope and request path rule steps, and `Reason` has 15 values.
+
 **User request (verbatim, "B" as agreed in the exchange before it, "B sounds good"):** "Deliver B using auto-develop". B:
 
 > Split the decision service from the data plane. Extract `authorize` (token, catalog, destination policy, secret lookup) as a library and a gRPC service that speaks Envoy's ext_authz protocol. The Rust broker becomes the default proxy that calls it in-process, and Envoy is a second proxy that calls it over gRPC. The conformance suite is required for both, and the KubeClaw-specific logic still lives in one place.

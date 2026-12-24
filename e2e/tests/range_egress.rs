@@ -60,6 +60,7 @@ fn mint(credentials: &[&str]) -> Result<String> {
         "e2e-principal",
         &creds,
         Duration::from_secs(60),
+        &kubeclaw_broker::ScopeClaim::Unscoped,
     )
 }
 

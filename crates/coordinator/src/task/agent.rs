@@ -87,16 +87,31 @@ pub(crate) fn background_context(row: &RunRow, nest: bool, scope_task: Option<Uu
 }
 
 /// The task the run's task-scoped resources belong to (the parent task of a child run, else its own task), resolved once per execution.
-/// A store error or a vanished task is logged and gives `None`: the run's task-scoped resources are refused later (fail closed).
+/// A store error or a vanished task is logged and gives `None`.
+///
+/// A failure here ENDS the run (the caller fails it): the run's task may carry a target scope that its calls must then keep, and a
+/// context without a scope task reads as unscoped (docs/specs/2026-12-24-v2-task-target-scope.md TS11), so continuing would fail open.
 async fn resolve_scope_task(deps: &TurnDeps, run: Uuid, task_id: TaskId) -> Option<Uuid> {
     match task::scope_task_of(&deps.pool, task_id).await {
         Ok(Some(scope)) => Some(scope),
         Ok(None) => {
-            tracing::warn!(run = %run, task = %task_id.0, "a background run's task is gone: its task-scoped resources are refused");
+            tracing::warn!(run = %run, task = %task_id.0, "a background run's task is gone: the run is ended");
             None
         }
         Err(error) => {
-            tracing::error!(?error, run = %run, task = %task_id.0, "resolving a background run's scope task failed: its task-scoped resources are refused");
+            tracing::error!(?error, run = %run, task = %task_id.0, "resolving a background run's scope task failed: the run is ended");
+            None
+        }
+    }
+}
+
+/// The run's turn context, or `None` after ending the run as failed: a run whose scope task cannot be resolved must not go on (see
+/// [`resolve_scope_task`]).
+async fn run_context_or_end(deps: &TurnDeps, row: &RunRow, nest: bool, (owner, task_id): (Uuid, TaskId), guard: &mut RunRowGuard) -> Option<TurnContext> {
+    match resolve_scope_task(deps, row.id, task_id).await {
+        Some(scope_task) => Some(background_context(row, nest, Some(scope_task))),
+        None => {
+            end_failed(deps, row.id, owner, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
             None
         }
     }
@@ -419,7 +434,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
     };
     // R24: only a model-started run nests (a capability's has `started_via`, an API run has neither and must not satisfy the old test).
     let nest = nests(&profile.tools, row.started_by == "model", row.run_depth, deps.turn_control.agent_run_limits().max_run_depth);
-    let ctx = background_context(&row, nest, resolve_scope_task(deps, row.id, task_id).await);
+    let Some(ctx) = run_context_or_end(deps, &row, nest, (owner, task_id), guard).await else { return };
     let _live = match deps.live_turns.register(&ctx.turn_id.0, ctx.principal, run_live_depth(&row), deps.turn_control.tool_concurrency()) {
         Ok(g) => g,
         Err(_) => {
@@ -1109,6 +1124,70 @@ mod tests {
         assert_eq!(background_context(&row, false, None).started_via.as_deref(), Some("capability:echo"));
         row.started_via = None;
         assert_eq!(background_context(&row, false, None).started_via, None);
+    }
+
+    struct NullSink;
+    #[async_trait::async_trait]
+    impl crate::turn::OutboundSink for NullSink {
+        fn bind_turn(&self, _t: &str, _i: &str) {}
+        async fn send_start(&self, _t: &str, _c: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_chunk(&self, _t: &str, _d: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_end(&self, _t: &str, _text: &str, _error: Option<String>, _rich: crate::turn::OutboundRich) -> anyhow::Result<crate::RouteOutcome> {
+            Ok(crate::RouteOutcome::Delivered)
+        }
+    }
+
+    fn deps_on(pool: &sqlx::PgPool) -> TurnDeps {
+        TurnDeps {
+            services: Default::default(),
+            usage: Default::default(),
+            egress_tag_grace: Default::default(),
+            background: Arc::new(crate::task::background::BackgroundJobs::new(crate::config::BackgroundConfig::default())),
+            pool: pool.clone(),
+            policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+            llm: Arc::new(crate::llm::FakeLlm::scripted(vec![])),
+            jobs: Arc::new(crate::jobs::FakeJobRunner::new(std::collections::HashMap::new())),
+            outbound: Arc::new(NullSink),
+            builtins: vec![],
+            capabilities: Arc::new(crate::capability::FakeCapability::new(vec![], std::collections::HashMap::new())),
+            keyring: None,
+            capability_token_ttl: std::time::Duration::from_secs(60),
+            identity_token_max_bytes: crate::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+            model: "m".into(),
+            context_window_tokens: 200_000,
+            max_output_tokens: 4096,
+            thinking_budget: None,
+            large_attachment_max_bytes: 5_242_880,
+            pending_attachments: Default::default(),
+            default_system_prompt: None,
+            live_turns: Default::default(),
+            turn_control: Default::default(),
+            oidc: None,
+            admin_oidc_audience: None,
+            matrix: None,
+            signed_webhook: None,
+            health: crate::capability::health::CapabilityHealth::disabled(),
+        }
+    }
+
+    /// A store error while the run's scope task is resolved ENDS the run: no context is built, so nothing of the run can go on
+    /// with an unscoped claim (docs/specs/2026-12-24-v2-task-target-scope.md TS11). The pool points at nothing: every read fails.
+    #[tokio::test]
+    async fn a_run_whose_scope_task_cannot_be_resolved_is_ended_not_continued() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(300))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let deps = deps_on(&pool);
+        let row = row_with_depth(0);
+        let (owner, task) = (Uuid::new_v4(), TaskId(Uuid::new_v4()));
+        let mut guard = RunRowGuard::new(&pool, row.id, owner, &row.profile, "background", "model", 0);
+        let ctx = run_context_or_end(&deps, &row, false, (owner, task), &mut guard).await;
+        assert!(ctx.is_none(), "an unresolvable scope task gives no context");
     }
 
     #[test]

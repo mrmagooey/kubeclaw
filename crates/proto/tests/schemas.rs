@@ -1123,6 +1123,11 @@ fn uses_agents_accepts_object_form() {
     assert!(cap(json!([{"profile": "general", "tools": ["a"], "approvals": true}])).is_ok());
     assert!(cap(json!([{"profile": "general", "approvals": false}])).is_ok(), "the key is present; validation refuses it");
     assert!(cap(json!([{"profile": "general", "approvals": "yes"}])).is_err());
+    assert!(cap(json!([{"profile": "general", "scoped": true}])).is_ok());
+    assert!(cap(json!([{"profile": "general", "tools": ["a"], "approvals": true, "scoped": true}])).is_ok());
+    assert!(cap(json!([{"profile": "general", "scoped": false}])).is_ok(), "the key is present; validation refuses it");
+    assert!(cap(json!([{"profile": "general", "scoped": "yes"}])).is_err());
+    assert!(cap(json!([{"profile": "general", "tools": ["a"], "scoped": null}])).is_err());
     assert!(cap(json!([{"profile": "general", "tools": ["a"], "approvals": null}])).is_err());
     assert!(cap(json!([{"tools": ["a"]}])).is_err());
     assert!(cap(json!([obj(json!(["a b"]))])).is_err(), "bad item");
@@ -2479,6 +2484,27 @@ fn on_tool_call_args_accept_turn_kind_gateway() {
     // the other hooks never run on /mcp, so their schemas do not gain the value
     let pre = json!({"turn_kind": "gateway", "first_turn": true});
     assert!(validate(SchemaKind::HookOnTurnPreArgs, &pre).is_err());
+}
+
+#[test]
+fn on_tool_call_args_carry_the_target_scope_both_or_neither() {
+    let ok = |v: serde_json::Value| validate(SchemaKind::HookOnToolCallArgs, &v).is_ok();
+    let base = json!({"tool": "t", "source": "registry", "turn_kind": "agent_run", "arguments": {"a": 1}});
+    let with = |members: &[(&str, serde_json::Value)]| {
+        let mut v = base.clone();
+        for (k, val) in members {
+            v[*k] = val.clone();
+        }
+        v
+    };
+    let id = json!("6f1b3a52-0c0e-4a52-9b53-0d1d6a3f4e11");
+    let scope = json!({"targets": [{"host": "a.example.com", "ports": [80, 443]}]});
+    assert!(ok(base.clone()), "neither is valid");
+    assert!(ok(with(&[("task_id", id.clone()), ("target_scope", scope.clone())])), "both are valid");
+    assert!(!ok(with(&[("task_id", id.clone())])), "task_id alone");
+    assert!(!ok(with(&[("target_scope", scope.clone())])), "target_scope alone");
+    assert!(!ok(with(&[("task_id", json!(7)), ("target_scope", scope.clone())])), "task_id is a string");
+    assert!(!ok(with(&[("task_id", id), ("target_scope", json!("x"))])), "target_scope is an object");
 }
 
 #[test]

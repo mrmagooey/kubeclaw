@@ -5,6 +5,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
+use super::scope::{filter_dial, Admit, ScopeRefusal};
 use super::DecisionCtx;
 use crate::connect::Resolver;
 
@@ -35,6 +36,13 @@ pub(crate) enum AddressPolicy<'a> {
     Tunnel { exempt: bool },
 }
 
+/// What narrows the resolved list after the policy's own filter: nothing, or the task target scope's address phase.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DialFilter<'a> {
+    None,
+    Scope(&'a Admit<'a>),
+}
+
 /// Why no address came back.
 #[derive(Debug)]
 pub(crate) enum AddrRefusal {
@@ -46,10 +54,42 @@ pub(crate) enum AddrRefusal {
         not_ipv4: bool,
         addr: Option<SocketAddr>,
     },
+    /// The resolved list left nothing inside the task target scope (or inside a CIDR target whose rules allow).
+    Scope(ScopeRefusal),
 }
 
-/// The addresses to dial for `host:port`, in answer order, each carrying `port`.
+/// The addresses to dial for `host:port`, in answer order, each carrying `port`, narrowed by `filter` on the RESOLVED,
+/// pinned list: with a scope filter the list that comes back is exactly the `DialList` and nothing else may be dialled.
 pub(crate) async fn check(
+    ctx: &DecisionCtx<'_>,
+    policy: AddressPolicy<'_>,
+    host: &str,
+    port: u16,
+    filter: &DialFilter<'_>,
+) -> Result<Vec<SocketAddr>, AddrRefusal> {
+    let survivors = policy_addrs(ctx, policy, host, port).await?;
+    narrow(filter, survivors)
+}
+
+/// Applies `filter` to a resolved list: with a scope filter the list that comes back is exactly the `DialList`.
+fn narrow(
+    filter: &DialFilter<'_>,
+    survivors: Vec<SocketAddr>,
+) -> Result<Vec<SocketAddr>, AddrRefusal> {
+    match filter {
+        DialFilter::None => Ok(survivors),
+        DialFilter::Scope(admit) => {
+            let list = filter_dial(admit, survivors).map_err(AddrRefusal::Scope)?;
+            // Nothing to dial is a refusal, never an empty pinned list.
+            if list.addrs().is_empty() {
+                return Err(AddrRefusal::Scope(ScopeRefusal::OutOfScope));
+            }
+            Ok(list.into_addrs())
+        }
+    }
+}
+
+async fn policy_addrs(
     ctx: &DecisionCtx<'_>,
     policy: AddressPolicy<'_>,
     host: &str,
@@ -193,6 +233,7 @@ pub(crate) async fn check_connect<'a>(
     literal: Option<Ipv4Addr>,
     host: &str,
     port: u16,
+    filter: &DialFilter<'_>,
 ) -> Result<(&'a crate::catalog::CatalogEntry, SocketAddr), AddrRefusal> {
     let addrs = match literal {
         Some(ip) => vec![SocketAddr::new(IpAddr::V4(ip), port)],
@@ -205,6 +246,9 @@ pub(crate) async fn check_connect<'a>(
             }
         },
     };
+    // The scope narrows the answer BEFORE the pick, so the picked address is always inside it; the pick itself is
+    // unchanged and only sees a shorter list.
+    let addrs = narrow(filter, addrs)?;
     crate::public::pick_connect_dial(&addrs, candidates, &ctx.0.internal_ranges, ctx.0.api_server)
         .map_err(|e| AddrRefusal::Denied {
             not_ipv4: e == crate::public::PickError::NotIpv4,
@@ -214,4 +258,136 @@ pub(crate) async fn check_connect<'a>(
 
 fn empty_answer() -> AddrRefusal {
     AddrRefusal::Resolution(io::Error::new(io::ErrorKind::NotFound, "empty answer"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decision::scope::{admit, DestKind, ScopeView};
+    use crate::decision::testkit;
+    use crate::scope::TargetScope;
+    use crate::secrets::{SecretError, SecretLocator, SecretStore, StoredSecret};
+    use crate::token::KeyRing;
+    use serde_json::json;
+
+    struct Fixed(Vec<IpAddr>);
+
+    #[async_trait::async_trait]
+    impl Resolver for Fixed {
+        async fn lookup(&self, _host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+            // A bare lookup answer carries the port it was asked for.
+            Ok(self.0.iter().map(|ip| SocketAddr::new(*ip, port)).collect())
+        }
+    }
+
+    struct NoStore;
+
+    #[async_trait::async_trait]
+    impl SecretStore for NoStore {
+        async fn get(&self, _r: &SecretLocator) -> Result<StoredSecret, SecretError> {
+            Err(SecretError::Denied)
+        }
+        async fn put(&self, _r: &SecretLocator, _v: &StoredSecret) -> Result<u64, SecretError> {
+            Err(SecretError::Denied)
+        }
+        async fn delete(&self, _r: &SecretLocator) -> Result<(), SecretError> {
+            Err(SecretError::Denied)
+        }
+    }
+
+    fn state(ips: &[&str]) -> Arc<crate::proxy::AppState> {
+        testkit::state(
+            vec![],
+            KeyRing::generate("k1"),
+            Arc::new(Fixed(ips.iter().map(|i| i.parse().unwrap()).collect())),
+            Arc::new(NoStore),
+        )
+    }
+
+    fn scope(targets: serde_json::Value) -> TargetScope {
+        TargetScope::parse(&json!({ "targets": targets })).unwrap()
+    }
+
+    async fn run(
+        ips: &[&str],
+        targets: serde_json::Value,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<SocketAddr>, AddrRefusal> {
+        let st = state(ips);
+        let ctx = DecisionCtx::new(&st);
+        let s = scope(targets);
+        let view = ScopeView::Scoped {
+            root: uuid::Uuid::nil(),
+            scope: &s,
+        };
+        let a = admit(&view, DestKind::Http, host, port, Some(("GET", "/"))).unwrap();
+        check(
+            &ctx,
+            AddressPolicy::StaticHttp,
+            a.host(),
+            a.port(),
+            &DialFilter::Scope(&a),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_scope_filter_keeps_only_the_addresses_inside_the_cidr_and_their_port() {
+        let got = run(
+            &["93.184.216.34", "8.8.8.8"],
+            json!([{"cidr": "93.184.216.0/24"}]),
+            "api.test",
+            443,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            got,
+            vec!["93.184.216.34:443".parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_target_leaves_the_policys_survivors_untouched() {
+        let got = run(
+            &["93.184.216.34", "8.8.8.8"],
+            json!([{"host": "api.test"}]),
+            "api.test",
+            443,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|a| a.port() == 443));
+    }
+
+    #[tokio::test]
+    async fn an_empty_scope_filtered_list_is_a_scope_refusal_never_an_empty_dial() {
+        let err = run(
+            &["8.8.8.8"],
+            json!([{"cidr": "93.184.216.0/24"}]),
+            "api.test",
+            443,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AddrRefusal::Scope(ScopeRefusal::OutOfScope)));
+    }
+
+    #[tokio::test]
+    async fn no_filter_changes_nothing() {
+        let st = state(&["93.184.216.34", "8.8.8.8"]);
+        let ctx = DecisionCtx::new(&st);
+        let got = check(
+            &ctx,
+            AddressPolicy::StaticHttp,
+            "api.test",
+            443,
+            &DialFilter::None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.len(), 2);
+    }
 }

@@ -197,6 +197,7 @@ async fn job(pool: &PgPool, p: PrincipalId, r: &str) -> Uuid {
     let out = create_task(
         pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "job",
             id: Some(id),

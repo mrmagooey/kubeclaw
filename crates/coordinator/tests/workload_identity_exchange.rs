@@ -770,6 +770,7 @@ async fn adding_workload_to_a_capability_with_a_minted_token_revokes_that_token_
                 depth: 1,
                 epoch: Some(w.epoch().await),
                 task_id: None,
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             },
             Duration::from_secs(3600),
         )

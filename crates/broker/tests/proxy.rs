@@ -212,6 +212,7 @@ async fn spawn_broker(
 ) -> SocketAddr {
     let mut entries = vec![
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: "up".to_string(),
             destination: Destination::Host {
@@ -228,6 +229,7 @@ async fn spawn_broker(
             }),
         },
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: "open".to_string(),
             destination: Destination::Host {
@@ -263,6 +265,7 @@ async fn spawn_broker(
             },
         ));
         entries.push(CatalogEntry {
+            requests: None,
             websocket: false,
             id: "ranged".to_string(),
             destination: Destination::Range {
@@ -275,6 +278,7 @@ async fn spawn_broker(
             credential_ref: None,
         });
         entries.push(CatalogEntry {
+            requests: None,
             websocket: false,
             id: "ranged-credentialled".to_string(),
             destination: Destination::Range {
@@ -299,6 +303,7 @@ async fn spawn_broker(
             // test can confirm this still-security-relevant failure gets an
             // audit line (spec E11) even though it never dials upstream.
             CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "ranged-credentialled-bad-secret".to_string(),
                 destination: Destination::Range {
@@ -322,6 +327,7 @@ async fn spawn_broker(
         // before touching the filesystem. Exists only so a test can
         // confirm the resulting error never reaches the client.
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: "bad-secret".to_string(),
             destination: Destination::Host {
@@ -342,6 +348,7 @@ async fn spawn_broker(
         // An OAuth2 token-exchange-shaped route: the real client secret
         // is stamped as a form field, never held by the caller.
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: "oauth-body".to_string(),
             destination: Destination::Host {
@@ -364,6 +371,7 @@ async fn spawn_broker(
         // Same real secret, stamped as HTTP Basic instead of a form
         // field — the other shape an OAuth2 token exchange can ask for.
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: "oauth-basic".to_string(),
             destination: Destination::Host {
@@ -390,6 +398,7 @@ async fn spawn_broker(
         // failed upstream dial (502) -- see
         // `a_tunnel_entry_on_the_http_path_is_forbidden_and_never_dials`.
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: "tunnel-probe".to_string(),
             destination: Destination::Tunnel {
@@ -409,6 +418,7 @@ async fn spawn_broker(
         // `a_verify_entry_on_the_http_path_is_forbidden_and_never_dials`
         // and `a_verify_entry_accepts_a_correct_signature_over_real_http`.
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: "slack-verify".to_string(),
             destination: Destination::Verify {
@@ -432,6 +442,7 @@ async fn spawn_broker(
         // not the resolve-and-filter step -- see
         // `a_host_entry_resolving_to_a_denied_address_is_forbidden_with_an_audit_line`.
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: "denied-internal".to_string(),
             destination: Destination::Host {
@@ -452,6 +463,7 @@ async fn spawn_broker(
         // filters the answer -- this is the resolve-and-filter half of I10,
         // not the literal-IP check.
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: "denied-hostname".to_string(),
             destination: Destination::Host {
@@ -574,6 +586,7 @@ fn secret_ref_up() -> Option<SecretRef> {
 
 fn pos_host_entry(id: &str, port: u16, position: CredentialPosition) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Host {
@@ -589,6 +602,7 @@ fn pos_host_entry(id: &str, port: u16, position: CredentialPosition) -> CatalogE
 
 fn pos_range_entry(id: &str, port: u16, position: CredentialPosition) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         destination: Destination::Range {
             cidr: format!("{}/32", local_non_loopback_ipv4()),
             ports: vec![port],
@@ -632,6 +646,7 @@ async fn post_form_through_broker(
             "user:alice",
             &[CredentialId(credential_id.to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let resp = reqwest::Client::new()
@@ -660,6 +675,7 @@ async fn credentialled_route_stamps_the_real_secret_and_discards_client_auth() {
             "user:alice",
             &[CredentialId("up".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
@@ -704,6 +720,7 @@ async fn query_string_is_forwarded_to_upstream_intact() {
             "user:alice",
             &[CredentialId("up".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
@@ -741,6 +758,7 @@ async fn percent_encoded_query_bytes_survive_verbatim() {
             "user:alice",
             &[CredentialId("up".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
@@ -777,6 +795,7 @@ async fn misconfigured_secret_ref_does_not_leak_into_the_client_response() {
             "user:alice",
             &[CredentialId("bad-secret".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
@@ -813,6 +832,7 @@ async fn token_without_the_requested_credential_is_forbidden() {
             "user:mallory",
             &[CredentialId("some-other-credential".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
@@ -861,6 +881,7 @@ async fn expired_token_on_a_credentialled_route_is_rejected() {
             "user:alice",
             &[CredentialId("up".to_string())],
             Duration::from_secs(0),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     // exp is truncated to whole seconds and verify() uses zero leeway; sleep
@@ -1012,6 +1033,7 @@ async fn path_traversal_is_rejected_without_dialing_upstream() {
             "user:alice",
             &[CredentialId("up".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
@@ -1277,6 +1299,7 @@ async fn range_request_with_a_token_naming_another_entry_is_forbidden() {
             "user:mallory",
             &[CredentialId("up".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let broker = spawn_broker(upstream, dir.path(), keyring, true).await;
@@ -1310,6 +1333,7 @@ async fn a_valid_range_token_is_allowed_and_stamps_nothing() {
             "user:alice",
             &[CredentialId("ranged".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let broker = spawn_broker(upstream, dir.path(), keyring, true).await;
@@ -1345,6 +1369,7 @@ async fn a_credentialled_range_entry_requires_a_token_and_stamps_the_secret() {
             "user:alice",
             &[CredentialId("ranged-credentialled".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let broker = spawn_broker(upstream, dir.path(), keyring, true).await;
@@ -1377,6 +1402,7 @@ async fn an_out_of_range_or_disallowed_port_destination_is_rejected_before_diali
             "user:alice",
             &[CredentialId("ranged".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let broker = spawn_broker(upstream, dir.path(), keyring.clone(), true).await;
@@ -1450,6 +1476,7 @@ async fn a_verify_entry_on_the_http_path_is_forbidden_and_never_dials() {
             "coordinator",
             &[CredentialId("slack-verify".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let resp = reqwest::Client::new()
@@ -1481,6 +1508,7 @@ async fn a_verify_entry_accepts_a_correct_signature_over_real_http() {
             "coordinator",
             &[CredentialId("slack-verify".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let message = b"v0:1700000000:{\"ok\":true}";
@@ -1550,6 +1578,7 @@ async fn the_audit_line_names_principal_entry_and_destination_with_no_body() {
             "user:alice",
             &[CredentialId("ranged".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let broker = spawn_broker(upstream, dir.path(), keyring, true).await;
@@ -1623,6 +1652,7 @@ async fn a_bad_token_on_a_host_entry_produces_a_denied_audit_line() {
             "user:mallory",
             &[CredentialId("some-other-credential".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let good_token = keyring
@@ -1631,6 +1661,7 @@ async fn a_bad_token_on_a_host_entry_produces_a_denied_audit_line() {
             "user:alice",
             &[CredentialId("up".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
@@ -1729,6 +1760,7 @@ async fn a_hostile_principal_cannot_forge_an_audit_record_or_field() {
             hostile_sub,
             &[CredentialId("ranged".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let broker = spawn_broker(upstream, dir.path(), keyring, true).await;
@@ -1884,6 +1916,7 @@ async fn a_range_request_denied_for_an_invalid_destination_is_audited() {
             "user:alice",
             &[CredentialId("ranged".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let broker = spawn_broker(upstream, dir.path(), keyring, true).await;
@@ -1957,6 +1990,7 @@ async fn a_credentialled_range_entry_with_a_failing_secret_lookup_is_denied_and_
             "user:alice",
             &[CredentialId("ranged-credentialled-bad-secret".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let broker = spawn_broker(upstream, dir.path(), keyring, true).await;
@@ -2026,6 +2060,7 @@ async fn a_credentialled_range_entry_with_a_working_secret_is_audited_as_allowed
             "user:alice",
             &[CredentialId("ranged-credentialled".to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let broker = spawn_broker(upstream, dir.path(), keyring, true).await;
@@ -2285,6 +2320,7 @@ async fn token_for(keyring: &KeyRing, id: &str) -> String {
             "user:alice",
             &[CredentialId(id.to_string())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap()
 }
@@ -2784,6 +2820,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "tunnel-echo".to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
@@ -2856,6 +2893,7 @@ mod connect_tests {
                 "channel:signal-1",
                 &[CredentialId("tunnel-echo".into())],
                 Duration::from_secs(60),
+                &kubeclaw_broker::ScopeClaim::Unscoped,
             )
             .unwrap();
         let (status, _sock) =
@@ -2964,6 +3002,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "tunnel-echo".to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
@@ -3164,6 +3203,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "tunnel-mixed-dns".to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
@@ -3323,6 +3363,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: entry_id.to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
@@ -3596,6 +3637,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "tunnel-idle".to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
@@ -3716,6 +3758,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: MARKER_ENTRY.to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
@@ -3837,7 +3880,7 @@ async fn a_mint_until_token_is_honoured_for_its_credentials_refused_for_others_a
     let mint = |creds: &[&str], exp: i64| {
         let creds: Vec<CredentialId> = creds.iter().map(|c| CredentialId(c.to_string())).collect();
         keyring
-            .mint_until("capability:docs", "svc-uuid", &creds, exp)
+            .mint_until("capability:docs", "svc-uuid", &creds, exp, &kubeclaw_broker::ScopeClaim::Unscoped)
             .unwrap()
     };
     let good = mint(&["up"], now + 60);

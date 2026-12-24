@@ -201,7 +201,13 @@ impl Rig {
             .map(|c| CredentialId((*c).to_string()))
             .collect();
         self.ring
-            .mint("job-1", sub, &creds, Duration::from_secs(60))
+            .mint(
+                "job-1",
+                sub,
+                &creds,
+                Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
+            )
             .unwrap()
     }
 
@@ -769,6 +775,7 @@ fn base_allow() -> Allow {
             principal: "p".into(),
             workload: "w".into(),
             turn: "t1".into(),
+            scope_root: String::new(),
         }),
         dial: vec!["93.184.216.34:443".parse().unwrap()],
         scheme: Scheme::Tls,
@@ -1372,5 +1379,101 @@ async fn adapter_level_400s_are_counted_as_the_rust_plane_counts_them() {
         counted("none", "bad_request"),
         before + 1.0,
         "a request line hyper refuses is not counted"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The task target scope and catalog rules: one decision, two planes
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn scoped_requests_decide_identically_through_the_adapter() {
+    const ROOT: &str = "3f2b6d1e-8a54-4c1f-9d57-0a1b2c3d4e5f";
+    let _serial = crate::decision::REFUSAL_SERIAL.lock().await;
+    init();
+    let mut entry = host_entry(
+        "s-adp-sc",
+        "api.test",
+        443,
+        "https",
+        serde_json::json!("header"),
+    );
+    entry["requests"] = serde_json::json!({"deny": [{"methods": ["*"], "path": "/admin/**"}]});
+    let catalog = Catalog::from_json(&serde_json::json!({ "entries": [entry] })).unwrap();
+    let ring = KeyRing::generate("k1");
+    let store = Arc::new(CountingStore(AtomicUsize::new(0)));
+    let mut answers: HashMap<String, Vec<IpAddr>> = HashMap::new();
+    answers.insert("api.test".into(), vec!["93.184.216.34".parse().unwrap()]);
+    let state = testkit::state_with_ranges(
+        catalog.entries,
+        &["10.96.0.0/12".parse().unwrap()],
+        ring.clone(),
+        Arc::new(MapResolver(Mutex::new(answers))),
+        store.clone(),
+    );
+    let book = Arc::new(SlotBook::new(Instant::now, Duration::from_secs(6)));
+    let svc = AuthzService::new(state.clone(), book.clone());
+    let mint = |targets: serde_json::Value| {
+        let scope = crate::TargetScope::parse(&serde_json::json!({ "targets": targets })).unwrap();
+        ring.mint(
+            "job-1",
+            "user:adp",
+            &[CredentialId("s-adp-sc".into())],
+            Duration::from_secs(60),
+            &crate::ScopeClaim::Scoped {
+                root: ROOT.parse().unwrap(),
+                scope: Arc::new(scope),
+            },
+        )
+        .unwrap()
+    };
+    let in_scope = mint(serde_json::json!([{"host": "api.test"}]));
+    let elsewhere = mint(serde_json::json!([{"host": "other.example.com"}]));
+    let lines = || audit_lines("entry=s-adp-sc ");
+    // Each request goes through `decide` and through the adapter; deny status and body, and the audit line, are equal.
+    for (path, token, expect_status) in [
+        ("/s-adp-sc/admin/x?q=1", &in_scope, 403u16),
+        ("/s-adp-sc/v1/x", &elsewhere, 403),
+    ] {
+        let headers = [("x-kubeclaw-token", token.as_bytes())];
+        let req = get(path, &headers);
+        let meta = to_request_meta(&req).unwrap();
+        let before = lines().len();
+        let direct =
+            crate::decision::decide(&crate::decision::DecisionCtx::new(&state), meta).await;
+        let crate::decision::Verdict::Deny(deny) = direct else {
+            panic!("expected a Deny for {path}");
+        };
+        let resp = svc.check(Request::new(req)).await.unwrap().into_inner();
+        let (status, body) = deny_status(&resp);
+        assert_eq!(status, deny.status.as_u16());
+        assert_eq!(status, expect_status);
+        let crate::decision::DenyBody::Text(text) = &deny.body else {
+            panic!("text body expected");
+        };
+        assert_eq!(&body, text);
+        let new = lines()[before..].to_vec();
+        assert_eq!(new.len(), 2, "{new:?}");
+        assert_eq!(new[0], new[1]);
+        assert!(new[0].contains(&format!("scope_root={ROOT}")));
+        assert!(!new[0].contains("q=1") && !new[0].contains("/x"));
+    }
+    // An allowed request carries the method-override header removals on the adapter response.
+    let headers = [
+        ("x-kubeclaw-token", in_scope.as_bytes()),
+        ("x-http-method-override", b"DELETE".as_slice()),
+    ];
+    let resp = svc
+        .check(Request::new(get("/s-adp-sc/v1/x", &headers)))
+        .await
+        .unwrap()
+        .into_inner();
+    let ok = ok_of(&resp);
+    assert!(
+        ok.headers_to_remove
+            .iter()
+            .any(|h| h == "x-http-method-override"),
+        "{:?}",
+        ok.headers_to_remove
     );
 }

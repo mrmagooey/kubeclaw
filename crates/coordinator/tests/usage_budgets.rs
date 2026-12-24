@@ -1079,6 +1079,7 @@ async fn turn_world(gw: &Gw) -> (Uuid, String) {
         depth: 1,
         epoch: None,
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     (
         u,
@@ -1106,6 +1107,7 @@ async fn service_token(gw: &Gw) -> (Uuid, String) {
         depth: 1,
         epoch: Some(0),
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     (
         svc,
@@ -1625,6 +1627,7 @@ async fn a_stream_cut_by_the_turn_ending_records_its_scanned_usage_exactly_once(
                 depth: 1,
                 epoch: None,
                 task_id: None,
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             },
             Duration::from_secs(120),
         )
@@ -1708,6 +1711,7 @@ async fn a_chat_stream_cut_by_the_turn_ending_records_its_scanned_usage_exactly_
         depth: 1,
         epoch: None,
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     let tok = gw
         .ring
@@ -2171,6 +2175,7 @@ async fn a_stream_holds_its_reservation_until_it_ends_and_a_turn_end_cut_release
                 depth: 1,
                 epoch: None,
                 task_id: None,
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             },
             Duration::from_secs(120),
         )
@@ -2401,6 +2406,7 @@ async fn a_non_streaming_call_cut_by_the_turn_ending_releases_its_reservation() 
                 depth: 1,
                 epoch: None,
                 task_id: None,
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             },
             Duration::from_secs(120),
         )

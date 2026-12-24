@@ -401,6 +401,7 @@ pub fn mint_turn_token(
         depth: 1,
         epoch: Some(epoch),
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     KeyRing::from_json(keyring_json)
         .unwrap()

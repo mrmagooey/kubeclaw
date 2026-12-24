@@ -404,6 +404,10 @@ pub struct NewTask<'a> {
     /// `Some` for a background agent run started by a capability under its own running task (spec 5.2): the start is then atomic with
     /// the parent's state, deadline, child count and nested-call budget. `None` for everything else.
     pub parent: Option<ParentLink<'a>>,
+    /// The task whose target scope and scope root this task copies (docs/specs/2026-12-24-v2-task-target-scope.md TS8): the INSERT
+    /// reads both columns of that row, so `None` or an unscoped or missing row leaves the task unscoped. Mandatory, no default: every
+    /// constructor decides. `None` only for a start by an API key.
+    pub scope_from: Option<uuid::Uuid>,
 }
 
 /// The parent a child task is started under, and the limits the start enforces atomically (lock order in [`lock_parent`]).
@@ -417,6 +421,21 @@ pub struct ParentLink<'a> {
     pub max_nested_calls: i32,
     /// The parent must have at least this many seconds left (30).
     pub min_remaining_secs: i64,
+    /// What the start does with the parent's target scope, decided under the parent row lock
+    /// (docs/specs/2026-12-24-v2-task-target-scope.md TS6).
+    pub scope: ScopeStart<'a>,
+}
+
+/// The target scope decision of a parent-linked start. `Set` carries the canonical scope as JSON: the store never sees the broker's
+/// types, and equality is `serde_json::Value` equality (jsonb reorders object members).
+#[derive(Debug, Clone, Copy)]
+pub enum ScopeStart<'a> {
+    /// The body carried no scope: a scoped parent is inherited; an unscoped one stays unscoped unless `required` (a `scoped: true`
+    /// entry), which refuses with [`CreateOutcome::TargetScopeRequired`].
+    Inherit { required: bool },
+    /// The body carried this canonical scope: set it on an unscoped parent that has no agent child row yet, accept it when equal to
+    /// the parent's, refuse a different one.
+    Set(&'a serde_json::Value),
 }
 
 /// The parent's remaining time suffices: exact, `left >= min`.
@@ -460,6 +479,12 @@ pub enum CreateOutcome {
     TaskBudgetExceeded,
     /// `parent` set: the user's running cap is reached; nothing was written (a born-cancelled row would burn the key).
     TaskLimit,
+    /// `parent` set: the entry needs a target scope and the parent has none; nothing was written or spent.
+    TargetScopeRequired,
+    /// `parent` set: the parent has a different target scope; nothing was written or spent.
+    TargetScopeConflict,
+    /// `parent` set: a scope was sent for an unscoped parent that already has an agent child row; nothing was written or spent.
+    TargetScopeTooLate,
 }
 
 /// The only `origin_tool` an agent task may carry unfiltered (D11): a constant, not a model-influenced name.
@@ -584,14 +609,15 @@ async fn create_task_inner(
     let inserted: Option<TaskRowRaw> = sqlx::query_as(&format!(
         "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
             conversation_ref, conversation_id, origin_turn_id, description, deadline_at, \
-            status, ended_at, cancelled_by, cancel_reason, job_reaped_at, origin_tool, chain_depth, supervisor_instance, parent_task_id) \
+            status, ended_at, cancelled_by, cancel_reason, job_reaped_at, origin_tool, chain_depth, supervisor_instance, parent_task_id, target_scope, target_scope_root) \
          VALUES (COALESCE($12::uuid, gen_random_uuid()), $13::text, $1, $2, $11, $3, $4, $5, $6, $7, $8, \
             LEAST(now() + $9::bigint * interval '1 second', $18::timestamptz), \
             CASE WHEN $10::text IS NULL THEN 'running' ELSE 'cancelled' END, \
             CASE WHEN $10::text IS NULL THEN NULL ELSE now() END, \
             CASE WHEN $10::text IS NULL THEN NULL ELSE 'system:' || $10::text END, \
             $10::text, \
-            CASE WHEN $13::text = 'job' AND $10::text IS NOT NULL THEN now() END, $14::text, $15::int, $16::uuid, $17::uuid) \
+            CASE WHEN $13::text = 'job' AND $10::text IS NOT NULL THEN now() END, $14::text, $15::int, $16::uuid, $17::uuid, \
+            (SELECT target_scope FROM task WHERE id = $19::uuid), (SELECT target_scope_root FROM task WHERE id = $19::uuid)) \
          ON CONFLICT (source, capability, external_key) DO NOTHING \
          RETURNING {COLS}"
     ))
@@ -613,6 +639,7 @@ async fn create_task_inner(
     .bind(supervisor)
     .bind(new.parent.as_ref().map(|p| p.id.0))
     .bind(parent_deadline)
+    .bind(new.scope_from)
     .fetch_optional(&mut *tx)
     .await?;
     let outcome = match inserted {
@@ -698,6 +725,7 @@ struct ParentState {
     nested_calls: i32,
     chain_depth: i32,
     principal: uuid::Uuid,
+    target_scope: Option<serde_json::Value>,
 }
 
 /// Where a child is started: the conversation and channel the parent must be in.
@@ -721,7 +749,7 @@ impl ParentState {
 }
 
 const PARENT_STATE_SQL: &str = "SELECT status, source, capability, channel_instance_id, conversation_ref, conversation_id, deadline_at, \
-                extract(epoch from deadline_at - now())::float8 AS left_secs, nested_calls, chain_depth, principal \
+                extract(epoch from deadline_at - now())::float8 AS left_secs, nested_calls, chain_depth, principal, target_scope \
          FROM task WHERE id = $1";
 
 /// A READ-ONLY look at the parent of a start, before anything is spent: the same refusals, in the same order, that [`lock_parent`] answers
@@ -746,6 +774,9 @@ pub async fn precheck_parent(
     };
     if !enough_time_left(state.left_secs, link.min_remaining_secs) {
         return Ok(Err(CreateOutcome::ParentDeadlineTooClose));
+    }
+    if let Some(refused) = scope_refusal(pool, &state, link).await? {
+        return Ok(Err(refused));
     }
     let kids: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE parent_task_id = $1 AND status = 'running'")
         .bind(link.id.0)
@@ -800,6 +831,10 @@ async fn lock_parent(
     if !enough_time_left(state.left_secs, link.min_remaining_secs) {
         return refused(CreateOutcome::ParentDeadlineTooClose);
     }
+    // (c2) the target scope, decided under the same lock (docs/specs/2026-12-24-v2-task-target-scope.md TS6): a refusal here has written and spent nothing.
+    if let Some(out) = apply_scope_start(tx, new, link, &state).await? {
+        return refused(out);
+    }
     // (d) the running children, exact because the parent row is locked.
     let kids: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM task WHERE parent_task_id = $1 AND status = 'running'",
@@ -822,6 +857,75 @@ async fn lock_parent(
         return refused(CreateOutcome::TaskBudgetExceeded);
     }
     Ok(Ok(state.deadline_at))
+}
+
+/// The start rule on the parent's row (docs/specs/2026-12-24-v2-task-target-scope.md TS6): `None` lets the start go on (scope absent, equal or settable). `has_agent_child` is
+/// only read for a `Set` on an unscoped parent.
+async fn scope_refusal(
+    ex: impl sqlx::PgExecutor<'_>,
+    state: &ParentState,
+    link: &ParentLink<'_>,
+) -> anyhow::Result<Option<CreateOutcome>> {
+    Ok(match (&state.target_scope, link.scope) {
+        (None, ScopeStart::Inherit { required: true }) => Some(CreateOutcome::TargetScopeRequired),
+        (None, ScopeStart::Set(_)) if has_agent_child(ex, link.id).await? => Some(CreateOutcome::TargetScopeTooLate),
+        (Some(have), ScopeStart::Set(sent)) if have != sent => Some(CreateOutcome::TargetScopeConflict),
+        _ => None,
+    })
+}
+
+/// Any agent child row of the task, ended or not (docs/specs/2026-12-24-v2-task-target-scope.md TS6). Job and capability tasks are not child rows (no `parent_task_id`).
+async fn has_agent_child(ex: impl sqlx::PgExecutor<'_>, id: TaskId) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM task WHERE parent_task_id = $1 AND source = 'agent')")
+        .bind(id.0)
+        .fetch_one(ex)
+        .await?)
+}
+
+/// The locked parent's scope step: refuse as [`scope_refusal`] says, else set the scope of an unscoped parent. The child insert
+/// then copies it in this transaction, which needs `scope_from` to name the parent.
+async fn apply_scope_start(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    new: &NewTask<'_>,
+    link: &ParentLink<'_>,
+    state: &ParentState,
+) -> anyhow::Result<Option<CreateOutcome>> {
+    if let Some(refused) = scope_refusal(&mut **tx, state, link).await? {
+        return Ok(Some(refused));
+    }
+    // The parent may be a scoped copy (a capability task a scoped run created): its root is an ancestor and the copy preserves it.
+    if state.target_scope.is_some() || matches!(link.scope, ScopeStart::Set(_)) {
+        anyhow::ensure!(new.scope_from == Some(link.id.0), "a start under a scoped parent copies the scope from the parent");
+    }
+    if let (None, ScopeStart::Set(scope)) = (&state.target_scope, link.scope) {
+        let set = sqlx::query("UPDATE task SET target_scope = $2, target_scope_root = id WHERE id = $1 AND target_scope IS NULL")
+            .bind(link.id.0)
+            .bind(scope)
+            .execute(&mut **tx)
+            .await?;
+        anyhow::ensure!(set.rows_affected() == 1, "the locked parent's scope was not set");
+    }
+    Ok(None)
+}
+
+/// The scope task `id` carries: `(root, canonical value as stored)`, `None` when the row is unscoped or missing. The value is jsonb
+/// as stored: re-canonicalise before it is shown, hashed or put in a token.
+pub async fn target_scope_of(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<(uuid::Uuid, serde_json::Value)>> {
+    Ok(target_scope_lookup(pool, id).await?.flatten())
+}
+
+/// [`target_scope_of`] that tells a missing row (`None`) from an unscoped one (`Some(None)`): a call that needs the answer to be
+/// certain refuses on the first.
+pub async fn target_scope_lookup(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<Option<(uuid::Uuid, serde_json::Value)>>> {
+    let row: Option<(Option<uuid::Uuid>, Option<serde_json::Value>)> =
+        sqlx::query_as("SELECT target_scope_root, target_scope FROM task WHERE id = $1")
+            .bind(id.0)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|r| match r {
+        (Some(root), Some(scope)) => Some((root, scope)),
+        _ => None,
+    }))
 }
 
 /// D1: the largest `chain_depth` among the given task rows (any source), `None` when none of them exists. A follow-up turn's depth is

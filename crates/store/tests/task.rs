@@ -35,6 +35,7 @@ async fn world() -> World {
 
 fn nt<'a>(w: &'a World, capability: &'a str, external_id: &'a str) -> NewTask<'a> {
     NewTask {
+        scope_from: None,
         chain_depth: 0,
         source: "capability",
         id: None,
@@ -209,6 +210,7 @@ async fn concurrent_creates_never_exceed_the_running_cap() {
         handles.push(tokio::spawn(async move {
             let id = format!("c-{i}");
             let new = NewTask {
+                scope_from: None,
                 chain_depth: 0,
                 source: "capability",
                 id: None,
@@ -1543,6 +1545,7 @@ fn jnt<'a>(
     refuse: Option<&'static str>,
 ) -> NewTask<'a> {
     NewTask {
+        scope_from: None,
         chain_depth: 0,
         source: "job",
         id: Some(id),
@@ -1829,6 +1832,7 @@ async fn concurrent_job_starts_across_principals_never_exceed_the_global_cap() {
                 let id = uuid::Uuid::new_v4();
                 let ext = task::job_external_id(id);
                 let new = NewTask {
+                    scope_from: None,
                     chain_depth: 0,
                     source: "job",
                     id: Some(id),
@@ -1887,6 +1891,7 @@ async fn a_job_create_and_a_capability_create_for_one_principal_never_deadlock()
                 let id = uuid::Uuid::new_v4();
                 let ext = task::job_external_id(id);
                 let new = NewTask {
+                    scope_from: None,
                     chain_depth: 0,
                     source: "job",
                     id: Some(id),
@@ -1910,6 +1915,7 @@ async fn a_job_create_and_a_capability_create_for_one_principal_never_deadlock()
             let c = tokio::spawn(async move {
                 let ext = format!("lock-{i}");
                 let new = NewTask {
+                    scope_from: None,
                     chain_depth: 0,
                     source: "capability",
                     id: None,
@@ -2468,6 +2474,7 @@ async fn agent_with(
     task::create_task(
         &w.pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "agent",
             id: Some(id),

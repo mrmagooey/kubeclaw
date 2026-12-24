@@ -84,6 +84,8 @@ impl UpstreamClient {
                 "coordinator",
                 &[CredentialId(route.entry_id.clone())],
                 TOKEN_TTL,
+                // unscoped: model provider call
+                &kubeclaw_broker::ScopeClaim::Unscoped,
             )
             .map_err(UpstreamError::Refused)?;
         let mut req = self

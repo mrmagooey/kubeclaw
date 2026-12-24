@@ -798,6 +798,7 @@ async fn a_workload_rotate_ignores_ttl_secs_and_a_legacy_rotate_still_validates_
 
 fn host_entry(id: &str) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Host {

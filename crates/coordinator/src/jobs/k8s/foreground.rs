@@ -143,7 +143,7 @@ impl K8sJobRunner {
             Ok(envs) => envs,
             Err(e) => return Ok(tool_job_failed(&job_name_for_log, tool, inv, e)),
         };
-        let egress = match self.egress_for(tool) {
+        let egress = match self.egress_for(tool, &inv.scope) {
             Ok(p) => p,
             Err(e) if tool.sandbox.is_some() => {
                 return Ok(sandbox_refused(&job_name_for_log, tool, inv, e, crate::jobs::SANDBOX_REFUSED))
@@ -174,6 +174,7 @@ impl K8sJobRunner {
                 &token_pri(principal, services),
                 &services.descriptors,
                 Duration::from_secs(tool.timeout_seconds as u64 + TIMEOUT_SLACK.as_secs()),
+                &inv.scope,
             )?)
         };
 
@@ -737,6 +738,7 @@ mod mock_apiserver_tests {
             arguments: serde_json::json!({}),
             turn_id: "turn-00000001".to_string(),
             workspace: "/workspace/turn-00000001".to_string(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -835,6 +837,7 @@ mod mock_apiserver_tests {
 
     fn catalog_entry(id: &str, envs: &[(&str, &str)]) -> kubeclaw_broker::CatalogEntry {
         kubeclaw_broker::CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: kubeclaw_broker::Destination::Host {
@@ -1723,6 +1726,7 @@ mod exec_tests {
             arguments: json!({"a": 1}),
             turn_id: "turn-1".into(),
             workspace: "/workspace/turn-1".into(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -1959,6 +1963,7 @@ mod job_then_secret_tests {
             arguments: json!({}),
             turn_id: "turn-00000001".into(),
             workspace: "/workspace/turn-00000001".into(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -2556,6 +2561,7 @@ mod foreground_cap_tests {
             arguments: json!({}),
             turn_id: "turn-00000001".to_string(),
             workspace: "/workspace/turn-00000001".to_string(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 

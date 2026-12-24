@@ -2,7 +2,7 @@
 //! (spec §4.6): only if the callee's live `uses` is non-empty, and always from
 //! the pinned `TurnContext`, never from model arguments.
 use super::TurnContext;
-use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing};
+use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing, ScopeClaim};
 use kubeclaw_store::registry::Uses;
 use kubeclaw_store::task::TaskId;
 use std::time::Duration;
@@ -10,6 +10,7 @@ use std::time::Duration;
 /// `epoch` is the turn's execution epoch (`LiveTurns::epoch`, 0 for a first execution and for a turn that is not live): the token carries it
 /// (absent when 0) and the gateway refuses a token whose epoch is not the live turn's, so a token of an attempt cut by a restart dies
 /// with it (S3-1).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn turn_delegation(
     keyring: &KeyRing,
     ctx: &TurnContext,
@@ -18,6 +19,7 @@ pub(crate) fn turn_delegation(
     uses: &Uses,
     guard_hops: Option<u8>,
     ttl: Duration,
+    scope: &ScopeClaim,
 ) -> anyhow::Result<Option<String>> {
     if uses.is_empty() {
         return Ok(None);
@@ -36,6 +38,7 @@ pub(crate) fn turn_delegation(
                 depth: 1,
                 epoch: (epoch > 0).then_some(epoch),
                 task_id: None,
+                scope: scope.clone(),
             },
             ttl,
         )
@@ -48,6 +51,7 @@ pub(crate) fn turn_delegation(
 /// + 60 s: the Job cannot refresh it, so it lives as long as the task; every request re-checks the row (spec §12).
 /// `reporting` (the manifest's `background.reporting`) mints for an empty `uses` too: the Job needs the token for the
 /// `tasks/self` routes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn job_task_delegation(
     keyring: &KeyRing,
     ctx: &TurnContext,
@@ -56,6 +60,7 @@ pub(crate) fn job_task_delegation(
     uses: &Uses,
     reporting: bool,
     ttl: Duration,
+    scope: &ScopeClaim,
 ) -> anyhow::Result<Option<String>> {
     if uses.is_empty() && !reporting {
         return Ok(None);
@@ -74,6 +79,7 @@ pub(crate) fn job_task_delegation(
                 depth: 1,
                 epoch: Some(0),
                 task_id: Some(task.0.to_string()),
+                scope: scope.clone(),
             },
             ttl,
         )
@@ -116,6 +122,8 @@ pub(crate) async fn service_delegation(
                 depth: 1,
                 epoch: Some(epoch),
                 task_id: None,
+                // unscoped: service mode
+                scope: ScopeClaim::Unscoped,
             },
             crate::capability::delegation_ttl(),
         )
@@ -155,6 +163,7 @@ mod tests {
             &Uses::default(),
             None,
             Duration::from_secs(35),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
         assert_eq!(none, None, "empty uses -> no token");
@@ -190,6 +199,7 @@ mod tests {
                 &uses,
                 None,
                 Duration::from_secs(35),
+                &kubeclaw_broker::ScopeClaim::Unscoped,
             )
             .unwrap()
             .expect("non-empty uses -> token");
@@ -209,7 +219,7 @@ mod tests {
         let ring = KeyRing::generate("k1");
         let uses = Uses { llm: true, ..Default::default() };
         let epoch_of = |e: i32| {
-            let tok = turn_delegation(&ring, &ctx(), e, "capability:x".into(), &uses, None, Duration::from_secs(35)).unwrap().unwrap();
+            let tok = turn_delegation(&ring, &ctx(), e, "capability:x".into(), &uses, None, Duration::from_secs(35), &kubeclaw_broker::ScopeClaim::Unscoped).unwrap().unwrap();
             ring.verify_delegation(&tok).unwrap().epoch
         };
         assert_eq!(epoch_of(0), None, "a first execution mints no epoch claim");
@@ -221,7 +231,7 @@ mod tests {
         let ring = KeyRing::generate("k1");
         let uses = Uses { llm: true, ..Default::default() };
         let mint = |ctx: &TurnContext| {
-            let tok = turn_delegation(&ring, ctx, 0, "capability:x".into(), &uses, None, Duration::from_secs(35)).unwrap().unwrap();
+            let tok = turn_delegation(&ring, ctx, 0, "capability:x".into(), &uses, None, Duration::from_secs(35), &kubeclaw_broker::ScopeClaim::Unscoped).unwrap().unwrap();
             ring.verify_delegation(&tok).unwrap().agent_run
         };
         let run = uuid::Uuid::new_v4();
@@ -246,7 +256,8 @@ mod tests {
                 "scan",
                 &Uses::default(),
                 false,
-                Duration::from_secs(60)
+                Duration::from_secs(60),
+                &kubeclaw_broker::ScopeClaim::Unscoped,
             )
             .unwrap(),
             None,
@@ -258,7 +269,7 @@ mod tests {
         };
         for deadline in [1u64, 86_400, 604_800] {
             let ttl = Duration::from_secs(deadline) + crate::config::BACKGROUND_TOKEN_SLACK;
-            let tok = job_task_delegation(&ring, &ctx, task, "scan", &uses, false, ttl)
+            let tok = job_task_delegation(&ring, &ctx, task, "scan", &uses, false, ttl, &kubeclaw_broker::ScopeClaim::Unscoped)
                 .unwrap()
                 .expect("non-empty uses -> token");
             let c = ring
@@ -288,7 +299,7 @@ mod tests {
         let mut bad = self::ctx();
         bad.conversation_ref = String::new();
         assert!(
-            job_task_delegation(&ring, &bad, task, "scan", &uses, false, Duration::from_secs(60)).is_err()
+            job_task_delegation(&ring, &bad, task, "scan", &uses, false, Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped).is_err()
         );
     }
 
@@ -299,8 +310,8 @@ mod tests {
         let ctx = ctx();
         let task = TaskId(uuid::Uuid::new_v4());
         let ttl = Duration::from_secs(3600) + crate::config::BACKGROUND_TOKEN_SLACK;
-        assert_eq!(job_task_delegation(&ring, &ctx, task, "scan", &Uses::default(), false, ttl).unwrap(), None);
-        let tok = job_task_delegation(&ring, &ctx, task, "scan", &Uses::default(), true, ttl)
+        assert_eq!(job_task_delegation(&ring, &ctx, task, "scan", &Uses::default(), false, ttl, &kubeclaw_broker::ScopeClaim::Unscoped).unwrap(), None);
+        let tok = job_task_delegation(&ring, &ctx, task, "scan", &Uses::default(), true, ttl, &kubeclaw_broker::ScopeClaim::Unscoped)
             .unwrap()
             .expect("reporting alone mints");
         let c = ring.verify_delegation(&tok).unwrap();

@@ -171,6 +171,10 @@
 # server that requires a static bearer; the broker stamps broker-credentials/mcp-static-token (patched in by
 # e2e/tests/capability_upstream.rs, which restarts the broker afterwards) as `Authorization: Bearer`. The coordinator loads this
 # catalog at start for PUT validation, so applying this entry needs a broker AND coordinator restart.
+# Task target scope (docs/specs/2026-12-24-v2-task-target-scope.md section 11.3): `echo-rules` is a credentialed Host entry over the echo
+# upstream with request rules (GET /get and POST /post only; every other method and path is `path_not_allowed`); `scope-other` is a
+# credentialed Host entry over a second host (fake-llm) that a scope naming only the echo upstream does not contain. Both carry a
+# credential because a Host entry without one never verifies a token, so a scope could not apply to it.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -185,6 +189,8 @@ data:
         { "id": "echo-pos-query", "host": "echo-upstream.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": { "type": "query", "param": "api_key" }, "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "demo-secret-token" } },
         { "id": "echo-pos-json", "host": "echo-upstream.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": { "type": "json_body", "field": "api_key" }, "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "demo-secret-token" } },
         { "id": "echo-pos-header", "host": "echo-upstream.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": { "type": "header", "name": "X-Subscription-Token" }, "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "demo-secret-token" } },
+        { "id": "echo-rules", "host": "echo-upstream.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": { "HTTP_GET_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/echo-rules" }, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "demo-secret-token" }, "requests": { "allow": [ { "methods": ["GET"], "path": "/get" }, { "methods": ["POST"], "path": "/post" } ] } },
+        { "id": "scope-other", "host": "fake-llm.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": { "HTTP_GET_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/scope-other" }, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-fake-key" } },
         { "id": "range-probe", "cidr": "192.168.58.0/24", "ports": [18080], "scheme": "http", "position": "header", "base_url_envs": { "HTTP_GET_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/range-probe" } },
         { "id": "anthropic", "host": "fake-llm.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": { "TOOL_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic" }, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-fake-key" } },
         { "id": "ws-echo", "host": "fake-llm.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-fake-key" }, "websocket": true },

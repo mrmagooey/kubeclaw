@@ -988,6 +988,7 @@ async fn a_running_follow_up_row_is_interrupted_never_rerun_and_its_task_stays_p
     let created = create_task(
         &pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "job",
             id: Some(task_id),

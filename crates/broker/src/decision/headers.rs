@@ -40,6 +40,17 @@ pub(crate) fn removal_list(headers: &HeaderMap, mode: Mode) -> Vec<HeaderName> {
     names
 }
 
+/// When a request rule applies, the method-override headers the client sent are removed from the forwarded request (an
+/// API could otherwise read a method the rule never saw). Appends only names the request carries and the list lacks.
+pub(crate) fn remove_method_overrides(headers: &HeaderMap, remove: &mut Vec<HeaderName>) {
+    for name in super::requests::METHOD_OVERRIDE_HEADERS {
+        let name = HeaderName::from_static(name);
+        if headers.contains_key(&name) && !remove.contains(&name) {
+            remove.push(name);
+        }
+    }
+}
+
 /// Client headers the plane routes on: removed so a workload cannot steer a request.
 const INTERNAL_ROUTING: [&str; 2] = ["x-kubeclaw-cluster", "x-kubeclaw-slot"];
 

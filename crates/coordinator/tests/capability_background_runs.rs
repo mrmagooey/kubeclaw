@@ -988,6 +988,7 @@ async fn service_token_and_tool_via_refused() {
         depth: 1,
         epoch: Some(0),
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     let token = h
         .ring
@@ -1035,6 +1036,7 @@ async fn token_claiming_agent_task_is_bad_token() {
         depth: 1,
         epoch: Some(0),
         task_id: Some(child.to_string()),
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     let token = h
         .ring
@@ -1062,6 +1064,7 @@ async fn agent_run_claim_refused() {
         depth: 1,
         epoch: Some(0),
         task_id: Some(w.parent.id.0.to_string()),
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     assert!(h
         .ring
@@ -2070,6 +2073,7 @@ async fn read_routes_refuse_turn_and_service_tokens() {
         depth: 1,
         epoch: Some(0),
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     let tokens = [
         turn_token(&w, &h, "capability:echo", None).await,
@@ -3941,6 +3945,7 @@ fn nested_task_token(w: &W, h: &Http, callee: &str) -> String {
         depth: 2,
         epoch: Some(0),
         task_id: Some(w.parent.id.0.to_string()),
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     h.ring
         .mint_delegation(&own, Duration::from_secs(120))

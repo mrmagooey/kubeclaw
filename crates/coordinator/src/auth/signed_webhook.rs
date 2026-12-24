@@ -322,6 +322,8 @@ impl SignedWebhookVerifier {
                 "coordinator",
                 &[CredentialId(entry_id.to_string())],
                 TOKEN_TTL,
+                // unscoped: signed-webhook /verify call
+                &kubeclaw_broker::ScopeClaim::Unscoped,
             )?;
             request = request.header(kubeclaw_proto::TOKEN_HEADER, token);
         }

@@ -1374,3 +1374,36 @@ fn the_long_running_tools_token_is_selected_by_its_paths() {
     let s = parse(&gate(&["--tier", "affected", "HEAD"], Some("crates/store/migrations/0124_capability_tool_timeouts.sql")));
     assert!(s.cluster.iter().any(|c| c == "long_running_tools"));
 }
+
+/// docs/specs/2026-12-24-v2-task-target-scope.md section 11.3: each path of the feature selects the target scope cluster file, and a broker
+/// path keeps the broker-wide set it had.
+#[test]
+fn the_task_target_scope_token_is_selected_by_its_paths() {
+    for p in [
+        "crates/broker/src/decision/mod.rs",
+        "crates/broker/src/token.rs",
+        "crates/broker/src/catalog.rs",
+        "conformance/egress/src/cases/scope.rs",
+        "crates/coordinator/src/turn/mod.rs",
+        "crates/coordinator/src/gateway/agent_runs_bg.rs",
+        "crates/coordinator/src/jobs/k8s/mod.rs",
+        "crates/coordinator/src/task/agent.rs",
+        "crates/store/src/task.rs",
+        "crates/proto/schemas/target_scope.json",
+        "reference/capability-echo/src/main.rs",
+        "e2e/manifests/capability-echo.yaml",
+        "e2e/manifests/broker-catalog-patch.yaml",
+        "e2e/tests/task_target_scope.rs",
+    ] {
+        let s = parse(&gate(&["--tier", "affected", "HEAD"], Some(p)));
+        assert!(s.cluster.iter().any(|c| c == "task_target_scope"), "{p} did not select task_target_scope: {:?}", s.cluster);
+    }
+    // a broker file keeps the wide fallback set
+    for p in ["crates/broker/src/token.rs", "crates/broker/src/decision/mod.rs", "crates/broker/src/catalog.rs"] {
+        let s = parse(&gate(&["--tier", "affected", "HEAD"], Some(p)));
+        assert!(s.cluster.iter().any(|c| c == "cred_positions"), "{p} lost the broker fallback set: {:?}", s.cluster);
+    }
+    // the migration is a full stop
+    let s = parse(&gate(&["--tier", "affected", "HEAD"], Some("crates/store/migrations/0125_task_target_scope.sql")));
+    assert!(s.cluster.iter().any(|c| c == "task_target_scope"));
+}

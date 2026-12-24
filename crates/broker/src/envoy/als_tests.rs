@@ -155,6 +155,7 @@ fn who_info(entry: &str, kind: Option<CapKind>, route: Route, n: u8) -> SlotInfo
         principal,
         workload: "job-9".into(),
         turn: None,
+        scope_root: String::new(),
         audit: super::super::slots::SlotAudit {
             dest: "10.1.2.3:5432".into(),
             kind: audit_kind.into(),
@@ -639,6 +640,55 @@ fn public_and_dynamic_lines_match_their_rust_formats() {
         )]
     );
     assert!(requests("dynamic", "ok") >= 1);
+}
+
+#[test]
+fn a_scoped_slot_carries_its_scope_root_onto_every_line_it_writes() {
+    const ROOT: &str = "7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11";
+    let r = rig();
+    let mut s = who_info("sc-static", None, Route::Static, 21);
+    s.scope_root = ROOT.into();
+    s.audit.dest = "api.test:443".into();
+    // The root survives the slot's wire form.
+    assert_eq!(SlotInfo::decode(&s.encode()).unwrap().scope_root, ROOT);
+    r.feed(1, &[ev(AccessLogType::DownstreamEnd, &s)]);
+    assert_eq!(
+        lines_with("entry=sc-static "),
+        vec![format!("kubeclaw-broker: audit principal=user:alice workload=job-9 entry=sc-static dest=api.test:443 decision=allowed reason=- scope_root={ROOT}")]
+    );
+    let mut p = who_info("sc-pub", None, Route::Public, 22);
+    p.scope_root = ROOT.into();
+    p.audit.dest = "api.pub.test".into();
+    r.feed(1, &[ev(AccessLogType::DownstreamEnd, &p)]);
+    assert!(
+        lines_with("entry=sc-pub ")[0].ends_with(&format!("status=200 reason=- scope_root={ROOT}")),
+        "{:?}",
+        lines_with("entry=sc-pub ")
+    );
+    let mut ws = who_info("sc-ws", Some(CapKind::WebSocket), Route::WebSocket, 23);
+    ws.scope_root = ROOT.into();
+    r.take(&ws, 8);
+    r.feed(
+        1,
+        &[ev(
+            AccessLogType::DownstreamTunnelSuccessfullyEstablished,
+            &ws,
+        )],
+    );
+    r.feed(
+        1,
+        &[log_entry(&Shape {
+            slot: Some(&ws.encode()),
+            sent: 5,
+            received: 6,
+            ..Default::default()
+        })],
+    );
+    let l = lines_with("entry=sc-ws ");
+    assert!(
+        !l.is_empty() && l.iter().all(|x| x.ends_with(&format!("scope_root={ROOT}"))),
+        "{l:?}"
+    );
 }
 
 #[test]

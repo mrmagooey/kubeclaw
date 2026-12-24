@@ -114,6 +114,7 @@ async fn finished_job(w: &World) -> TaskId {
     let created = task::create_task(
         &w.pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "job",
             id: Some(id),
@@ -345,6 +346,7 @@ async fn run_all(
     ));
     let ext = Uuid::new_v4().to_string();
     let new = NewTask {
+        scope_from: None,
         chain_depth: 0,
         source: "capability",
         id: None,

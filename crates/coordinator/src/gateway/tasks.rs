@@ -538,6 +538,8 @@ async fn delegation_run(
                 depth: 1,
                 epoch: Some(svc_epoch),
                 task_id: Some(live.id.0.to_string()),
+                // unscoped: the capability task's own delegation
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             },
             ttl,
         )

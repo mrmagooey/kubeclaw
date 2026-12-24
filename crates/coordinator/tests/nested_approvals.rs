@@ -295,6 +295,7 @@ fn token(n: &N, turn: &str, via: &str, ttl_secs: u64) -> String {
         depth: 1,
         epoch: None,
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     n.ring
         .mint_delegation(&claims, Duration::from_secs(ttl_secs))
@@ -868,6 +869,7 @@ async fn agent_run_nested_call_is_still_refused() {
         depth: 1,
         epoch: None,
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     let t = n
         .ring
@@ -909,6 +911,7 @@ async fn task_and_service_mode_still_refused() {
         depth: 1,
         epoch: Some(0),
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     let task_row = common::create_task_row(
         &n.w.pool,

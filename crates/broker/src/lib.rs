@@ -25,6 +25,7 @@ pub mod peer_token;
 pub mod position;
 pub mod proxy;
 pub mod public;
+pub mod scope;
 pub mod secrets;
 pub mod service_policy;
 pub mod shutdown;
@@ -43,6 +44,7 @@ pub use internal::{
 };
 pub use proxy::{build_router, AppState};
 pub use public::PublicEgress;
+pub use scope::{ScopeClaim, ScopeError, TargetScope};
 pub use secrets::{
     CachedSecretStore, ExternalRef, FileSecretStore, HostBinding, SecretBackendKind, SecretError,
     SecretLocator, SecretOwner, SecretStore, StoredSecret,
@@ -51,11 +53,12 @@ pub use service_policy::ServicePolicy;
 pub use token::{
     secret_admin_op_hash, within_token_budget, Claims, DelegationClaims, DelegationMode,
     GroupClaim, IdentityClaims, IdentityClaimsTooLarge, KeyRing, PrincipalClaims,
-    SecretAdminClaims, SecretAdminVerify, ServicePosition, SvcDescriptor, SvcSecret,
-    VerifyingKeyRing, BROKER_INTERNAL_AUDIENCE, GATEWAY_AUDIENCE, IDENTITY_CLAIMS_TOO_LARGE,
-    LIFECYCLE_PURPOSE, LIFECYCLE_SUBJECT, MAX_SVC_DESCRIPTORS, PROBE_PURPOSE, PROBE_SUBJECT,
-    SERVICE_TOKEN_MAX_TTL, TASK_EVENT_PURPOSE, TYP_BROKER, TYP_DELEGATION, TYP_IDENTITY,
-    TYP_SECRET_ADMIN, TYP_TUNNEL, USER_CREDENTIAL_TTL,
+    ScopedTokenTooLarge, SecretAdminClaims, SecretAdminVerify, ServicePosition, SvcDescriptor,
+    SvcSecret, TaskScopeClaim, VerifyingKeyRing, BROKER_INTERNAL_AUDIENCE, GATEWAY_AUDIENCE,
+    IDENTITY_CLAIMS_TOO_LARGE, LIFECYCLE_PURPOSE, LIFECYCLE_SUBJECT, MAX_SVC_DESCRIPTORS,
+    PROBE_PURPOSE, PROBE_SUBJECT, SCOPED_TOKEN_MAX_BYTES, SERVICE_TOKEN_MAX_TTL,
+    TASK_EVENT_PURPOSE, TYP_BROKER, TYP_BROKER_SCOPED, TYP_DELEGATION, TYP_DELEGATION_SCOPED,
+    TYP_IDENTITY, TYP_SECRET_ADMIN, TYP_TUNNEL, USER_CREDENTIAL_TTL,
 };
 pub use websocket::production_client_config;
 

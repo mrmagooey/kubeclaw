@@ -478,7 +478,13 @@ async fn p7_other_token_kinds_are_refused_on_8444() {
     let creds = [CredentialId("svc".to_string())];
     let broker = h
         .ring
-        .mint("w", "p", &creds, Duration::from_secs(60))
+        .mint(
+            "w",
+            "p",
+            &creds,
+            Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
+        )
         .unwrap();
     let tunnel = h
         .ring

@@ -531,6 +531,7 @@ fn forge_token_expiring(s: &Ssb, pri: &str, svc: Vec<SvcDescriptor>, exp: i64, s
         svc_exp,
         tid: String::new(),
         svc,
+        tsc: None,
     })
 }
 
@@ -1103,7 +1104,7 @@ fn k8s_09_p7_workloads_cannot_reach_8444_and_token_types_are_port_bound() -> Res
     let op = kubeclaw_broker::token::secret_admin_op_hash("PUT", None, "ssb-p7", None, Some(value));
 
     // a capability token on the internal port
-    let cap = s.ring.mint("ssb-p7", &s.uid_a, &[CredentialId("echo-credentialed".to_string())], Duration::from_secs(60))?;
+    let cap = s.ring.mint("ssb-p7", &s.uid_a, &[CredentialId("echo-credentialed".to_string())], Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped)?;
     let r = client.put(&url).header(INTERNAL_HEADER, &cap).json(&body).send()?;
     ensure!(r.status().as_u16() == 401, "8444 must refuse a capability token with 401 (got {})", r.status());
     // the wrong op

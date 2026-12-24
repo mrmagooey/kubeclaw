@@ -830,7 +830,7 @@ pub fn mint(
         .iter()
         .map(|c| CredentialId(c.to_string()))
         .collect();
-    keyring.mint(workload, principal, &creds, Duration::from_secs(ttl_secs))
+    keyring.mint(workload, principal, &creds, Duration::from_secs(ttl_secs), &kubeclaw_broker::ScopeClaim::Unscoped)
 }
 
 #[derive(Debug, PartialEq, Eq)]

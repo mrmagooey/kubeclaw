@@ -8,7 +8,8 @@ use kubeclaw_store::agent_run::{
 use kubeclaw_store::conversation::{load_or_create_conversation, ConversationId};
 use kubeclaw_store::principal_erase::erase_principal_rows;
 use kubeclaw_store::task::{
-    self, CreateOutcome, NewTask, ParentLink, ResultFiltered, TaskId, TaskRow, TaskStatus,
+    self, CreateOutcome, NewTask, ParentLink, ResultFiltered, ScopeStart, TaskId, TaskRow,
+    TaskStatus,
 };
 use kubeclaw_store::PrincipalId;
 use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
@@ -40,6 +41,7 @@ async fn world() -> World {
 
 async fn capability_task(w: &World, ext: &str) -> TaskRow {
     let nt = NewTask {
+        scope_from: None,
         chain_depth: 0,
         source: "capability",
         id: None,
@@ -435,6 +437,7 @@ fn link(parent: &TaskRow, max_children: i64, max_nested_calls: i32) -> ParentLin
         max_children,
         max_nested_calls,
         min_remaining_secs: 30,
+        scope: ScopeStart::Inherit { required: false },
     }
 }
 
@@ -467,6 +470,7 @@ async fn start_child_on(
 ) -> anyhow::Result<CreateOutcome> {
     let ext = format!("agent:{id}");
     let nt = NewTask {
+        scope_from: None,
         chain_depth: 0,
         source: "agent",
         id: Some(id),
@@ -740,6 +744,7 @@ async fn race(w: &World, parent: &TaskRow, max_children: i64, max_nested: i32) -
             let id = Uuid::new_v4();
             let ext = format!("agent:{id}");
             let nt = NewTask {
+                scope_from: None,
                 chain_depth: 0,
                 source: "agent",
                 id: Some(id),
@@ -761,6 +766,7 @@ async fn race(w: &World, parent: &TaskRow, max_children: i64, max_nested: i32) -
                     max_children,
                     max_nested_calls: max_nested,
                     min_remaining_secs: 30,
+                    scope: ScopeStart::Inherit { required: false },
                 }),
             };
             let out = task::create_task_supervised(&pool, &nt, None, None)
@@ -1357,6 +1363,41 @@ async fn capability_run_state_free_existing_burned() {
 }
 
 #[tokio::test]
+async fn child_run_reads_the_childs_target_scope() {
+    let w = world().await;
+    let (parent, kids) = parent_with_children(&w, 2).await;
+    let p = w.principal.0;
+    let plain = run_for(&w, &kids[0], Some("capability:echo")).await;
+    let scoped = run_for(&w, &kids[1], Some("capability:echo")).await;
+    let scope = serde_json::json!({"targets": [{"host": "a.example.com", "ports": [80, 443]}]});
+    sqlx::query("UPDATE task SET target_scope = $2, target_scope_root = id WHERE id = $1")
+        .bind(kids[1].id.0)
+        .bind(&scope)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let get = |id| agent_run::child_run_owned(&w.pool, id, parent.id.0, p);
+    assert_eq!(get(plain).await.unwrap().unwrap().target_scope, None);
+    assert_eq!(
+        get(scoped).await.unwrap().unwrap().target_scope,
+        Some((kids[1].id.0, scope.clone()))
+    );
+    let listed = agent_run::list_child_runs(&w.pool, parent.id.0, p, None, None, 10)
+        .await
+        .unwrap();
+    let of = |id| {
+        listed
+            .iter()
+            .find(|c| c.run.row.id == id)
+            .unwrap()
+            .target_scope
+            .clone()
+    };
+    assert_eq!(of(plain), None);
+    assert_eq!(of(scoped), Some((kids[1].id.0, scope)));
+}
+
+#[tokio::test]
 async fn child_run_owned_matrix() {
     let w = world().await;
     let (parent, kids) = parent_with_children(&w, 1).await;
@@ -1764,6 +1805,7 @@ fn atomic_task<'a>(
     max_children: i64,
 ) -> NewTask<'a> {
     NewTask {
+        scope_from: None,
         chain_depth: 0,
         source: "agent",
         id: Some(id),

@@ -16,6 +16,8 @@
 //!   a queue was full (oldest first); `kind` is `attributed` (the attempt had a workload) or `anonymous`; `rejected` counts events in a batch the
 //!   coordinator refused for good (a 4xx other than 408 and 429), which is dropped, not retried. The Envoy data plane's access-log consumer also
 //!   counts under `als_slot` (a slot value that failed to decode) and `als_adopt` (a re-adoption its gate refused).
+//! * `kubeclaw_broker_scope_refusals_total{reason,layer}`: requests refused by the task target scope or by an entry's request
+//!   rules; `reason` is `out_of_scope` or `path_not_allowed`, `layer` is `scope` or `catalog`. All four label sets render from the start.
 //!
 //! `outcome` is a closed set decided at ONE point per front door (the wrapper around the handler), from whether an
 //! upstream replied and the broker's own status:
@@ -67,6 +69,12 @@ static EGRESS_EVENTS_DROPPED: CounterVec = CounterVec::new(
     "kubeclaw_broker_egress_events_dropped_total",
     "Egress events the coordinator reporter dropped because its queue was full, by queue kind.",
     &["kind"],
+);
+
+static SCOPE_REFUSALS: CounterVec = CounterVec::new(
+    "kubeclaw_broker_scope_refusals_total",
+    "Requests refused by the task target scope or by an entry's request rules, by reason and layer.",
+    &["reason", "layer"],
 );
 
 /// The closed set of `outcome` label values.
@@ -163,6 +171,12 @@ pub(crate) fn egress_events_dropped(kind: &'static str, n: u64) {
     EGRESS_EVENTS_DROPPED.add(&[kind], n);
 }
 
+/// Counts one refusal of the task target scope funnel: `reason` is `out_of_scope` or `path_not_allowed`, `layer` is `scope`
+/// or `catalog`.
+pub(crate) fn scope_refusal(reason: &'static str, layer: &'static str) {
+    SCOPE_REFUSALS.inc(&[reason, layer]);
+}
+
 /// Counts a token refused with a fixed reason word.
 pub(crate) fn token_rejected_with(reason: &'static str) {
     TOKEN_REJECTIONS.inc(&[reason]);
@@ -255,6 +269,13 @@ pub fn render_all() -> String {
     TOKEN_REJECTIONS.render(&mut out);
     DNS_DENIED.render(&mut out);
     EGRESS_EVENTS_DROPPED.render(&mut out);
+    // Every label set exists from the start, so a rate query has a zero to start from.
+    for reason in ["out_of_scope", "path_not_allowed"] {
+        for layer in ["scope", "catalog"] {
+            let _ = SCOPE_REFUSALS.with(&[reason, layer]);
+        }
+    }
+    SCOPE_REFUSALS.render(&mut out);
     out
 }
 
@@ -296,6 +317,7 @@ mod tests {
             ("kubeclaw_broker_token_rejections_total", "counter"),
             ("kubeclaw_broker_dns_denied_total", "counter"),
             ("kubeclaw_broker_egress_events_dropped_total", "counter"),
+            ("kubeclaw_broker_scope_refusals_total", "counter"),
         ] {
             assert!(text.contains(&format!("# HELP {name} ")), "{name}: {text}");
             assert!(text.contains(&format!("# TYPE {name} {kind}\n")), "{name}: {text}");
@@ -305,6 +327,33 @@ mod tests {
         typed.sort_unstable();
         typed.dedup();
         assert_eq!(typed.len(), n, "a family is rendered twice: {text}");
+    }
+
+    #[test]
+    fn scope_refusals_family_renders_all_four_label_sets() {
+        let text = render_all();
+        assert!(text.contains("# TYPE kubeclaw_broker_scope_refusals_total counter\n"), "{text}");
+        for reason in ["out_of_scope", "path_not_allowed"] {
+            for layer in ["scope", "catalog"] {
+                let series = format!("kubeclaw_broker_scope_refusals_total{{reason=\"{reason}\",layer=\"{layer}\"}} ");
+                assert!(text.contains(&series), "{series}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn scope_refusal_counts_by_delta() {
+        let read = || {
+            render_all()
+                .lines()
+                .find_map(|l| l.strip_prefix("kubeclaw_broker_scope_refusals_total{reason=\"out_of_scope\",layer=\"catalog\"} "))
+                .map(|v| v.parse::<u64>().unwrap())
+                .unwrap()
+        };
+        let before = read();
+        scope_refusal("out_of_scope", "catalog");
+        scope_refusal("out_of_scope", "catalog");
+        assert_eq!(read() - before, 2);
     }
 
     #[test]
@@ -347,13 +396,13 @@ mod tests {
         use std::time::Duration;
         let ring = KeyRing::generate("k1");
         let other = KeyRing::generate("k1");
-        let tok = ring.mint("w", "s", &[], Duration::from_secs(60)).unwrap();
+        let tok = ring.mint("w", "s", &[], Duration::from_secs(60), &crate::ScopeClaim::Unscoped).unwrap();
         assert_eq!(rejection_reason(&other.verify(&tok).unwrap_err()), "bad_signature");
         assert_eq!(rejection_reason(&ring.verify("not-a-jwt").unwrap_err()), "malformed");
-        let unknown = KeyRing::generate("k2").mint("w", "s", &[], Duration::from_secs(60)).unwrap();
+        let unknown = KeyRing::generate("k2").mint("w", "s", &[], Duration::from_secs(60), &crate::ScopeClaim::Unscoped).unwrap();
         assert_eq!(rejection_reason(&ring.verify(&unknown).unwrap_err()), "unknown_key");
         assert_eq!(rejection_reason(&ring.verify_tunnel(&tok).unwrap_err()), "wrong_type");
-        let expired = ring.mint("w", "s", &[], Duration::ZERO).unwrap();
+        let expired = ring.mint("w", "s", &[], Duration::ZERO, &crate::ScopeClaim::Unscoped).unwrap();
         std::thread::sleep(Duration::from_millis(1100));
         assert_eq!(rejection_reason(&ring.verify(&expired).unwrap_err()), "expired");
         assert_eq!(rejection_reason(&anyhow::anyhow!("something else")), "other");

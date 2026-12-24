@@ -41,6 +41,7 @@ fn rejections(reason: &str) -> f64 {
 
 fn host_entry(id: &str, host: String, port: u16, credential: bool) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Host { host, port },
@@ -106,7 +107,7 @@ async fn rejected_tokens_count_by_reason_and_the_request_by_outcome() {
 
     // Signed by another ring: bad signature.
     let forged = KeyRing::generate("k1")
-        .mint("w", "user:mallory", &[CredentialId("m-cred".into())], Duration::from_secs(60))
+        .mint("w", "user:mallory", &[CredentialId("m-cred".into())], Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped)
         .unwrap();
     let (bad_sig, unauth) = (rejections("bad_signature"), requests("m-cred", "unauthenticated"));
     let r = client().get(&url).header("x-kubeclaw-token", forged).send().await.unwrap();
@@ -120,7 +121,7 @@ async fn rejected_tokens_count_by_reason_and_the_request_by_outcome() {
     assert_eq!(rejections("malformed"), malformed + 1.0);
 
     // Valid, but for another credential: not_authorized, outcome denied.
-    let other = keyring.mint("w", "user:alice", &[CredentialId("elsewhere".into())], Duration::from_secs(60)).unwrap();
+    let other = keyring.mint("w", "user:alice", &[CredentialId("elsewhere".into())], Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped).unwrap();
     let (na, denied) = (rejections("not_authorized"), requests("m-cred", "denied"));
     let r = client().get(&url).header("x-kubeclaw-token", other).send().await.unwrap();
     assert_eq!(r.status(), 403);
@@ -128,7 +129,7 @@ async fn rejected_tokens_count_by_reason_and_the_request_by_outcome() {
     assert_eq!(requests("m-cred", "denied"), denied + 1.0);
 
     // Expired.
-    let expired = keyring.mint("w", "user:alice", &[CredentialId("m-cred".into())], Duration::ZERO).unwrap();
+    let expired = keyring.mint("w", "user:alice", &[CredentialId("m-cred".into())], Duration::ZERO, &kubeclaw_broker::ScopeClaim::Unscoped).unwrap();
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let exp = rejections("expired");
     client().get(&url).header("x-kubeclaw-token", expired).send().await.unwrap();
@@ -179,6 +180,7 @@ async fn a_connect_tunnel_raises_then_lowers_the_active_gauge() {
     let keyring = KeyRing::generate("k1");
     let ip = local_non_loopback_ipv4().to_string();
     let entry = CatalogEntry {
+        requests: None,
         destination: Destination::Tunnel { tunnel_host: ip.clone(), tunnel_port: echo_port },
         ..host_entry("m-tunnel", ip.clone(), echo_port, false)
     };
@@ -209,7 +211,7 @@ async fn a_connect_tunnel_raises_then_lowers_the_active_gauge() {
     }
 
     // A refused CONNECT (wrong token type) counts the request but never raises the gauge.
-    let broker_tok = keyring.mint("probe", "channel:x", &[CredentialId("m-tunnel".into())], Duration::from_secs(60)).unwrap();
+    let broker_tok = keyring.mint("probe", "channel:x", &[CredentialId("m-tunnel".into())], Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped).unwrap();
     let wt = rejections("wrong_type");
     let mut sock = tokio::net::TcpStream::connect(broker).await.unwrap();
     sock.write_all(format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nx-kubeclaw-token: {broker_tok}\r\n\r\n").as_bytes())
@@ -236,6 +238,7 @@ async fn a_cap_refused_tcp_connect_counts_under_its_chosen_entry() {
         }
     });
     let entry = CatalogEntry {
+        requests: None,
         destination: Destination::Tcp {
             tcp: kubeclaw_broker::TcpPolicy {
                 hosts: Vec::new(),
@@ -249,7 +252,7 @@ async fn a_cap_refused_tcp_connect_counts_under_its_chosen_entry() {
     let ranges = ["10.96.0.0/12".parse().unwrap()];
     let catalog = kubeclaw_broker::Catalog { entries: vec![entry] }.into_servable(&ranges, None).unwrap();
     let broker = kubeclaw_broker::connect::spawn_test_broker(catalog, keyring.clone()).await;
-    let token = keyring.mint("probe", "channel:x", &[CredentialId("m-cap".into())], Duration::from_secs(60)).unwrap();
+    let token = keyring.mint("probe", "channel:x", &[CredentialId("m-cap".into())], Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped).unwrap();
     let authority = format!("{ip}:{port}");
     let request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nx-kubeclaw-token: {token}\r\n\r\n");
     let mut held = Vec::new();

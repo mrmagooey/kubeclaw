@@ -226,6 +226,8 @@ fn run_mint_workload_token(args: MintWorkloadTokenArgs) -> anyhow::Result<()> {
             &args.principal,
             &creds,
             std::time::Duration::from_secs(args.ttl_secs),
+            // unscoped: offline operator CLI
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .context("minting workload token")?;
     println!("TOKEN={token}");

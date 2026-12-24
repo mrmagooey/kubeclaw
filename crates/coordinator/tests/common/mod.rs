@@ -1057,6 +1057,7 @@ pub async fn create_task_row(
     match create_task(
         pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "capability",
             id: None,
@@ -1162,6 +1163,7 @@ pub async fn create_job_row(
     match create_task(
         pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "job",
             id: Some(id),
@@ -1407,6 +1409,7 @@ pub fn task_token(
             depth: 1,
             epoch: Some(epoch),
             task_id: Some(parent.id.0.to_string()),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         },
         std::time::Duration::from_secs(120),
     )

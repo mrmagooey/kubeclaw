@@ -299,8 +299,9 @@ pub(crate) fn audit_tunnel(
     let workload = escape_for_audit_line(who.workload);
     let dest_escaped = escape_for_audit_line(dest);
     let reason_word = reason_word(reason);
+    let scope = who.scope_suffix();
     emit(format!(
-        "kubeclaw-broker: tunnel_audit event={event} principal={principal} workload={workload} entry={entry_id} dest={dest_escaped} decision={decision} reason={reason_word}"
+        "kubeclaw-broker: tunnel_audit event={event} principal={principal} workload={workload} entry={entry_id} dest={dest_escaped} decision={decision} reason={reason_word}{scope}"
     ));
     if let Some(reason) = reason {
         crate::egress_report::report(entry_id, dest, reason, who);
@@ -332,8 +333,9 @@ pub(crate) fn audit_tunnel_close(
     let principal = escape_for_audit_line(who.principal);
     let workload = escape_for_audit_line(who.workload);
     let dest = escape_for_audit_line(dest);
+    let scope = who.scope_suffix();
     emit(format!(
-        "kubeclaw-broker: tunnel_audit event=close principal={principal} workload={workload} entry={entry_id} dest={dest} bytes_sent={bytes_sent} bytes_received={bytes_received} duration_ms={duration_ms} decision=closed reason=-"
+        "kubeclaw-broker: tunnel_audit event=close principal={principal} workload={workload} entry={entry_id} dest={dest} bytes_sent={bytes_sent} bytes_received={bytes_received} duration_ms={duration_ms} decision=closed reason=-{scope}"
     ));
 }
 
@@ -396,8 +398,9 @@ pub(crate) fn audit_public_connect(
     let (principal, workload) = (escape_for_audit_line(who.principal), escape_for_audit_line(who.workload));
     let (entry_escaped, host_escaped, dest) = (escape_for_audit_line(entry_id), escape_for_audit_line(host), escape_for_audit_line(dest));
     let reason_word = reason_word(reason);
+    let scope = who.scope_suffix();
     emit(format!(
-        "kubeclaw-broker: tunnel_audit event=connect kind={} principal={principal} workload={workload} entry={entry_escaped} host={host_escaped} dest={dest} decision={decision} reason={reason_word}",
+        "kubeclaw-broker: tunnel_audit event=connect kind={} principal={principal} workload={workload} entry={entry_escaped} host={host_escaped} dest={dest} decision={decision} reason={reason_word}{scope}",
         kind.as_str()
     ));
     if let Some(reason) = reason {
@@ -420,8 +423,9 @@ pub(crate) fn audit_public_close(
     let (principal, workload) = (escape_for_audit_line(who.principal), escape_for_audit_line(who.workload));
     let entry_id = escape_for_audit_line(entry_id);
     let (host, dest) = (escape_for_audit_line(host), escape_for_audit_line(dest));
+    let scope = who.scope_suffix();
     emit(format!(
-        "kubeclaw-broker: tunnel_audit event=close kind={} principal={principal} workload={workload} entry={entry_id} host={host} dest={dest} bytes_sent={bytes_sent} bytes_received={bytes_received} duration_ms={duration_ms} decision=closed reason=-",
+        "kubeclaw-broker: tunnel_audit event=close kind={} principal={principal} workload={workload} entry={entry_id} host={host} dest={dest} bytes_sent={bytes_sent} bytes_received={bytes_received} duration_ms={duration_ms} decision=closed reason=-{scope}",
         kind.as_str()
     ));
 }
@@ -868,6 +872,7 @@ mod tests {
     fn find_tunnel_entry_never_matches_a_verify_entry() {
         let catalog = crate::catalog::Catalog {
             entries: vec![CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "slack-verify".to_string(),
                 destination: Destination::Verify {
@@ -1117,6 +1122,7 @@ mod tests {
 
     fn pub_entry<S: AsRef<str>>(id: &str, hosts: &[&str], any_public: bool, ports: &[u16], allow: &[S]) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Public {
@@ -1136,6 +1142,7 @@ mod tests {
 
     fn tcp_entry<S: AsRef<str>>(id: &str, hosts: &[&str], cidrs: &[S], ports: &[u16]) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Tcp {
@@ -1214,7 +1221,7 @@ mod tests {
 
     fn tok(keyring: &KeyRing, sub: &str, creds: &[&str]) -> String {
         let creds: Vec<CredentialId> = creds.iter().map(|c| CredentialId(c.to_string())).collect();
-        keyring.mint("job-1", sub, &creds, Duration::from_secs(60)).unwrap()
+        keyring.mint("job-1", sub, &creds, Duration::from_secs(60), &crate::ScopeClaim::Unscoped).unwrap()
     }
 
     fn basic_header(token: &str) -> String {
@@ -1239,7 +1246,7 @@ mod tests {
         crate::proxy::LOG_LINES.get_or_init(|| Mutex::new(Vec::new()));
         audit_public_connect(ConnectKind::Public, Who::named("fmt-p1"), "fmt-e", "a.b.test:443", "1.2.3.4:443", "allowed", None);
         audit_public_connect(ConnectKind::Public, Who::ANON, "unknown", "fmt-evil\n.test:443", "-", "denied", Some(Reason::NoCredential));
-        audit_public_close(ConnectKind::Public, Who { principal: "fmt-p1", workload: "job-3", turn: "" }, "fmt-e", "a.b.test:443", "1.2.3.4:443", 3, 4, 5);
+        audit_public_close(ConnectKind::Public, Who { principal: "fmt-p1", workload: "job-3", turn: "", scope_root: "", note: None }, "fmt-e", "a.b.test:443", "1.2.3.4:443", 3, 4, 5);
         audit_public_connect(ConnectKind::Tcp, Who::named("fmt-p2"), "fmt-t", "10.1.2.3:22", "10.1.2.3:22", "allowed", None);
         audit_public_close(ConnectKind::Tcp, Who::named("fmt-p2"), "fmt-t", "10.1.2.3:22", "10.1.2.3:22", 6, 7, 8);
         let all = audit_lines_with("fmt-");
@@ -1248,6 +1255,26 @@ mod tests {
         assert!(all.contains(&"kubeclaw-broker: tunnel_audit event=close kind=public principal=fmt-p1 workload=job-3 entry=fmt-e host=a.b.test:443 dest=1.2.3.4:443 bytes_sent=3 bytes_received=4 duration_ms=5 decision=closed reason=-".to_string()), "{all:#?}");
         assert!(all.contains(&"kubeclaw-broker: tunnel_audit event=connect kind=tcp principal=fmt-p2 workload=- entry=fmt-t host=10.1.2.3:22 dest=10.1.2.3:22 decision=allowed reason=-".to_string()), "{all:#?}");
         assert!(all.contains(&"kubeclaw-broker: tunnel_audit event=close kind=tcp principal=fmt-p2 workload=- entry=fmt-t host=10.1.2.3:22 dest=10.1.2.3:22 bytes_sent=6 bytes_received=7 duration_ms=8 decision=closed reason=-".to_string()), "{all:#?}");
+    }
+
+    #[test]
+    fn scoped_tunnel_lines_end_with_scope_root() {
+        crate::proxy::LOG_LINES.get_or_init(|| Mutex::new(Vec::new()));
+        let mut who = Who::named("sfmt-p1");
+        who.scope_root = "7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11";
+        audit_tunnel("connect", who, "sfmt-t", "10.1.2.3:22", "allowed", None);
+        audit_tunnel_close(who, "sfmt-t", "10.1.2.3:22", 1, 2, 3);
+        audit_public_connect(ConnectKind::Public, who, "sfmt-e", "a.b.test:443", "1.2.3.4:443", "allowed", None);
+        audit_public_close(ConnectKind::Tcp, who, "sfmt-e2", "a.b.test:22", "1.2.3.4:22", 4, 5, 6);
+        let all = audit_lines_with("sfmt-");
+        for want in [
+            "kubeclaw-broker: tunnel_audit event=connect principal=sfmt-p1 workload=- entry=sfmt-t dest=10.1.2.3:22 decision=allowed reason=- scope_root=7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11",
+            "kubeclaw-broker: tunnel_audit event=close principal=sfmt-p1 workload=- entry=sfmt-t dest=10.1.2.3:22 bytes_sent=1 bytes_received=2 duration_ms=3 decision=closed reason=- scope_root=7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11",
+            "kubeclaw-broker: tunnel_audit event=connect kind=public principal=sfmt-p1 workload=- entry=sfmt-e host=a.b.test:443 dest=1.2.3.4:443 decision=allowed reason=- scope_root=7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11",
+            "kubeclaw-broker: tunnel_audit event=close kind=tcp principal=sfmt-p1 workload=- entry=sfmt-e2 host=a.b.test:22 dest=1.2.3.4:22 bytes_sent=4 bytes_received=5 duration_ms=6 decision=closed reason=- scope_root=7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11",
+        ] {
+            assert!(all.contains(&want.to_string()), "{want}: {all:#?}");
+        }
     }
 
     /// A refused CONNECT queues exactly one event, shaped for the coordinator, and an allowed one queues none.

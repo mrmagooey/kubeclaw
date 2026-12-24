@@ -202,6 +202,7 @@ impl W {
             depth: 1,
             epoch: None,
             task_id: None,
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -350,6 +351,7 @@ async fn only_turn_capability_tokens_start_runs() {
         depth: 1,
         epoch: Some(0),
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     // A Task token: a running task of `echo`, whose principal is the user.
     let task = common::create_task_row(&w.pool, w.principal, CHAN, CONV, "echo", "ext-1", None).await;
@@ -365,6 +367,7 @@ async fn only_turn_capability_tokens_start_runs() {
         depth: 1,
         epoch: Some(0),
         task_id: Some(task.id.0.to_string()),
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     // A tool Job's Turn-mode token.
     let tool = w.claims("tool:http_get");

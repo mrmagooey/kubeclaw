@@ -273,6 +273,7 @@ async fn a_delegation_token_cannot_post_egress_events() {
         depth: 1,
         epoch: None,
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     let delegation = gw
         .ring
@@ -285,6 +286,7 @@ async fn a_delegation_token_cannot_post_egress_events() {
             &Uuid::new_v4().to_string(),
             &[],
             Duration::from_secs(120),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let body = serde_json::to_vec(&json!({"events": [ev("a.example:443")]})).unwrap();
@@ -1256,6 +1258,7 @@ async fn with_the_reader_configured_a_delegation_token_and_a_wrong_audience_toke
         depth: 1,
         epoch: None,
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     let delegation = gw
         .ring

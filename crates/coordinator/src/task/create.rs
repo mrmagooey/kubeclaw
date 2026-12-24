@@ -171,6 +171,7 @@ async fn run(
             refuse,
             origin_tool: Some(origin_tool),
             parent: None,
+            scope_from: ctx.scope_task(),
         },
         fence.as_ref(),
     )
@@ -190,7 +191,10 @@ async fn run(
         | CreateOutcome::ParentDeadlineTooClose
         | CreateOutcome::TooManyChildren
         | CreateOutcome::TaskBudgetExceeded
-        | CreateOutcome::TaskLimit => Attach::Replace(TASK_LIMIT_TEXT),
+        | CreateOutcome::TaskLimit
+        | CreateOutcome::TargetScopeRequired
+        | CreateOutcome::TargetScopeConflict
+        | CreateOutcome::TargetScopeTooLate => Attach::Replace(TASK_LIMIT_TEXT),
         CreateOutcome::Refused { row, reason } => {
             audit_task(
                 &deps.pool,

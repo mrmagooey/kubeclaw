@@ -24,6 +24,7 @@ const BROKER: &str = "http://broker.test:8443";
 fn static_catalog() -> Catalog {
     Catalog {
         entries: vec![CatalogEntry {
+            requests: None,
             websocket: false,
             id: "a".to_string(),
             destination: Destination::Host {

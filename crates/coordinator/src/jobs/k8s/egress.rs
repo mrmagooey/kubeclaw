@@ -59,10 +59,39 @@ pub(crate) fn egress_gate_of(profiles: &crate::egress::EgressProfiles, tool: &To
     }
 }
 
+/// docs/specs/2026-12-24-v2-task-target-scope.md TS28: a call of a scoped task would run under an operator egress profile, whose pod
+/// the task's target scope cannot confine. The turn layer refuses first; this is the runner's own lock.
+#[derive(Debug)]
+pub(crate) struct ScopedProfilePod {
+    pub(crate) key: String,
+}
+
+impl std::fmt::Display for ScopedProfilePod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "'{}' resolves to an egress profile, which a task with a target scope may not use", self.key)
+    }
+}
+
+impl std::error::Error for ScopedProfilePod {}
+
 impl K8sJobRunner {
     /// P4/P9: the profile `tool`'s Job runs under. A bound name whose registered image differs is refused here too (the
-    /// tool-call gate refuses first; this is the second lock before anything is created).
-    pub(super) fn egress_for(&self, tool: &ToolManifestRow) -> anyhow::Result<Option<&crate::egress::Profile>> {
+    /// tool-call gate refuses first; this is the second lock before anything is created). A scoped call never gets a profile
+    /// (defence in depth under the turn check).
+    pub(super) fn egress_for(
+        &self,
+        tool: &ToolManifestRow,
+        scope: &kubeclaw_broker::ScopeClaim,
+    ) -> anyhow::Result<Option<&crate::egress::Profile>> {
+        let profile = self.egress_for_unscoped(tool)?;
+        if profile.is_some() && matches!(scope, kubeclaw_broker::ScopeClaim::Scoped { .. }) {
+            let key = egress_key(tool).unwrap_or_default().to_string();
+            return Err(ScopedProfilePod { key }.into());
+        }
+        Ok(profile)
+    }
+
+    fn egress_for_unscoped(&self, tool: &ToolManifestRow) -> anyhow::Result<Option<&crate::egress::Profile>> {
         // S6/S18: a sandbox row never applies a profile unless `network: profile`, which then REQUIRES a binding under
         // `sandbox:<name>`.
         let Some(key) = egress_key(tool) else { return Ok(None) };

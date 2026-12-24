@@ -69,7 +69,7 @@ pub fn append_note(text: &mut String, found: &DeniedSummary) {
 }
 
 /// The closed reason set and the fixed phrase of each (V9). `other` is the fold's reason and the reading of anything unknown.
-const PHRASES: [(&str, &str); 14] = [
+const PHRASES: [(&str, &str); 16] = [
     ("not_admitted", "destination not permitted for this tool"),
     ("invalid_token", "credential token rejected"),
     ("no_credential", "no credential available"),
@@ -86,6 +86,11 @@ const PHRASES: [(&str, &str); 14] = [
         "unsupported_position",
         "credential position not supported by this data plane",
     ),
+    (
+        "out_of_scope",
+        "destination outside the task's target scope",
+    ),
+    ("path_not_allowed", "request not allowed by path rules"),
     (OTHER, "other refusals"),
 ];
 
@@ -217,6 +222,28 @@ mod tests {
             assert_ne!(entry(r.as_str()).1, "other refusals", "{}", r.as_str());
             assert_eq!(entry(r.as_str()).0, r.as_str());
         }
+    }
+
+    #[test]
+    fn reason_phrase_table_names_both_new_reasons() {
+        assert_eq!(PHRASES.len(), 16);
+        assert_eq!(
+            entry("out_of_scope").1,
+            "destination outside the task's target scope"
+        );
+        assert_eq!(
+            entry("path_not_allowed").1,
+            "request not allowed by path rules"
+        );
+        let s = summary(vec![
+            item("a.test:443", "out_of_scope"),
+            item("b.test:443", "path_not_allowed"),
+        ]);
+        assert_eq!(reasons(&s), ["out_of_scope", "path_not_allowed"]);
+        assert_eq!(
+            note(&s),
+            "[network: outbound connections were refused (destination outside the task's target scope; request not allowed by path rules)]"
+        );
     }
 
     #[test]

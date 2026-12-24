@@ -266,6 +266,7 @@ fn claims(sub: Uuid, mode: DelegationMode) -> DelegationClaims {
         depth: 1,
         epoch: (!turn).then_some(0),
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     }
 }
 

@@ -234,6 +234,7 @@ fn a_gateway_call_sent_to_the_non_owner_pod_is_forwarded_to_the_owner() -> Resul
             task_id: None,
             agent_run: None,
             guard_hops: None,
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         },
         Duration::from_secs(120),
     )?;

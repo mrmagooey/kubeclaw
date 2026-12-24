@@ -415,6 +415,7 @@ async fn agent_world(pool: &PgPool, w: &Wiring) -> AgentWorld {
         depth: 1,
         epoch: None,
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     AgentWorld {
         token: Box::new(move || {
@@ -540,6 +541,7 @@ async fn row9_one_capability_health_handle_is_shared_by_admin_gateway_and_turns(
 
 fn host_entry(id: &str) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Host {

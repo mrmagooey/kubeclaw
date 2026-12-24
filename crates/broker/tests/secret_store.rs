@@ -129,6 +129,7 @@ async fn verify(
             "coordinator",
             &[CredentialId("v".into())],
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let message = b"v0:1700000000:body";

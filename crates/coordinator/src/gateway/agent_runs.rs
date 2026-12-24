@@ -221,7 +221,29 @@ async fn read_run_body(
     };
     match crate::turn::agent::validate_run_body(&arguments) {
         Ok(body) => Ok(body),
-        Err(text) => Err(refused(text).await),
+        Err(text) => match text.strip_prefix(crate::turn::agent::TARGET_SCOPE_INVALID_PREFIX) {
+            Some(why) => Err(Box::new(invalid_scope(state, principal, via, agent_run, why).await)),
+            None => Err(refused(text).await),
+        },
+    }
+}
+
+/// A `target_scope` that does not validate: its deny row, then the 400 `target_scope_invalid: <why>` (the validator's text, used verbatim).
+async fn invalid_scope(
+    state: &GatewayState,
+    principal: kubeclaw_store::PrincipalId,
+    via: &str,
+    agent_run: Option<uuid::Uuid>,
+    why: &str,
+) -> Response {
+    crate::target_scope_metrics::record_start(crate::target_scope_metrics::StartOutcome::Invalid);
+    let reason = refuse(state, principal, via, RESOURCE, Reason::TargetScopeInvalid, agent_run).await;
+    match reason {
+        Reason::TargetScopeInvalid => reason.render_with_message(
+            super::error::ErrorShape::Anthropic,
+            &format!("target_scope_invalid: {why}"),
+        ),
+        other => other.into_response(),
     }
 }
 

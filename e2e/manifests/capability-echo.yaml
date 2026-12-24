@@ -64,6 +64,17 @@ spec:
               value: "echo"
             - name: KUBECLAW_HTTP_BIND
               value: "0.0.0.0:8080"
+            # Test-only tools (start_scoped_run), listed only with this switch.
+            - name: KUBECLAW_ECHO_TEST_TOOLS
+              value: "1"
+            # The capability's own service token, which task_target_scope.rs creates as the Secret `echo-service-token`
+            # (key `token`) and then restarts this deployment; absent otherwise, and the tool then refuses.
+            - name: KUBECLAW_ECHO_SERVICE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: echo-service-token
+                  key: token
+                  optional: true
           # This pod does not bind its listener until it has fetched a key
           # set from the broker at least once (main.rs's
           # fetch_keys_at_startup) -- so a passing readiness/liveness probe

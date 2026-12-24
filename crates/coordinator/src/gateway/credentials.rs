@@ -305,6 +305,7 @@ mod tests {
 
     fn entry(id: &str, destination: Destination) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination,
@@ -356,6 +357,7 @@ mod tests {
 
     fn public_entry(id: &str) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Public {

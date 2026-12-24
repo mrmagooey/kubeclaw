@@ -303,6 +303,8 @@ pub fn request(w: &W, task: &str) -> BackgroundRunRequest {
         ceiling: None,
         approvals: false,
         max_nested_calls: 100,
+        target_scope: None,
+        scope_required: false,
     }
 }
 
@@ -551,6 +553,7 @@ pub async fn turn_token(w: &W, h: &Http, via: &str, agent_run: Option<Uuid>) -> 
         depth: 1,
         epoch: None,
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     h.ring
         .mint_delegation(&claims, Duration::from_secs(120))

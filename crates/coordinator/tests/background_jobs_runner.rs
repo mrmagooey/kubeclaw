@@ -167,6 +167,7 @@ fn fresh_mode(row: &TaskRow) -> Mode {
             arguments: json!({}),
             turn_id: "t".into(),
             workspace: "/workspace/t".into(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         },
         principal: row.principal,
         attachments: vec![],

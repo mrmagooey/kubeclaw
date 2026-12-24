@@ -1159,11 +1159,15 @@ async fn start_inner(
     // 1. Tokens BEFORE the row (SD2): a mint failure is a tool error with no row, no cap slot and no follow-up.
     let delegation = match deps.keyring.as_ref() {
         Some(keyring) => {
-            match delegation::job_task_delegation(keyring, ctx, task_id, name, &manifest.uses, manifest.background_reporting, ttl)
+            match delegation::job_task_delegation(keyring, ctx, task_id, name, &manifest.uses, manifest.background_reporting, ttl, &invocation.scope)
             {
                 Ok(d) => d,
                 Err(e) => {
                     tracing::error!(error = ?e, tool = ?name, "minting a background tool delegation failed");
+                    if crate::turn::scope_mint_oversize(&e) {
+                        crate::target_scope_metrics::record_scoped_refusal(crate::target_scope_metrics::ScopedRefusal::MintOversize);
+                        return tool_error(crate::turn::SCOPE_MINT_REFUSAL);
+                    }
                     *internal = true;
                     return tool_error(&format!(
                         "tool {name} could not be run: delegation unavailable for this turn"
@@ -1233,6 +1237,7 @@ async fn start_inner(
             refuse,
             origin_tool: None,
             parent: None,
+            scope_from: ctx.scope_task(),
         },
         fence.as_ref(),
         Some(deps.background.instance_id()),
@@ -1292,7 +1297,10 @@ async fn start_inner(
             | CreateOutcome::ParentDeadlineTooClose
             | CreateOutcome::TooManyChildren
             | CreateOutcome::TaskBudgetExceeded
-            | CreateOutcome::TaskLimit,
+            | CreateOutcome::TaskLimit
+            | CreateOutcome::TargetScopeRequired
+            | CreateOutcome::TargetScopeConflict
+            | CreateOutcome::TargetScopeTooLate,
         ) => tool_error(JOB_CAPACITY_TEXT),
         // A fresh UUID cannot be Existing / InUse: an internal error, logged.
         Ok(CreateOutcome::Existing(_) | CreateOutcome::InUse) => {

@@ -133,6 +133,7 @@ async fn a_bad_token_causes_no_lookup_and_no_connect() {
                 depth: 1,
                 epoch: None,
                 task_id: None,
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             },
             Duration::from_secs(60),
         )
@@ -171,6 +172,7 @@ async fn an_expired_wrong_mode_or_tampered_token_causes_no_lookup() {
         depth: 1,
         epoch: Some(0),
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     let r = messages(b.addr, &w.mint(&service), &[]).await;
     assert_ne!(r.status, 200);
@@ -197,6 +199,7 @@ async fn an_expired_wrong_mode_or_tampered_token_causes_no_lookup() {
                 depth: 1,
                 epoch: None,
                 task_id: None,
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             },
             Duration::ZERO,
         )
@@ -991,6 +994,7 @@ async fn single_mode_builds_no_forwarder_and_the_gateway_has_no_forward_layer() 
                 depth: 1,
                 epoch: None,
                 task_id: None,
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             },
             Duration::from_secs(60),
         )
@@ -1050,6 +1054,7 @@ async fn single_mode_builds_no_forwarder_and_the_gateway_has_no_forward_layer() 
                 depth: 1,
                 epoch: None,
                 task_id: None,
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             },
             Duration::from_secs(60),
         )

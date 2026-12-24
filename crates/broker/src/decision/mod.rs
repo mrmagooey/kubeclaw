@@ -15,6 +15,8 @@ mod meta;
 mod path;
 mod pinned;
 mod public;
+pub(crate) mod requests;
+pub(crate) mod scope;
 pub(crate) mod stamp;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testkit;
@@ -30,6 +32,11 @@ pub use verdict::{
     Allow, AuditCtx, CapKind, CapSlot, Deny, DenyBody, DynamicAudit, Route, Scheme, TimeoutClass,
     Verdict,
 };
+
+/// The refusal metrics are process-global: every test that refuses for the task scope or a request rule (or asserts an exact
+/// delta of those counters) holds this, whatever module it lives in.
+#[cfg(test)]
+pub(crate) static REFUSAL_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// What a decision reads: the broker state.
 pub struct DecisionCtx<'a>(pub &'a AppState);

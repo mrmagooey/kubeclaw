@@ -70,6 +70,7 @@ async fn lifecycle(w: &World, n: usize, age_days: i32) {
 
 async fn task_row(w: &World, ext: &str) -> Uuid {
     let nt = NewTask {
+        scope_from: None,
         chain_depth: 0,
         source: "capability",
         id: None,

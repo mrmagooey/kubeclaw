@@ -78,6 +78,7 @@ async fn spawn_banner_upstream() -> u16 {
 
 fn tcp_entry(id: &str, hosts: &[&str], cidrs: Vec<ipnet::Ipv4Net>, ports: &[u16]) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Tcp {
@@ -96,6 +97,7 @@ fn tcp_entry(id: &str, hosts: &[&str], cidrs: Vec<ipnet::Ipv4Net>, ports: &[u16]
 
 fn pub_entry(id: &str, hosts: &[&str], ports: &[u16], allow: Vec<ipnet::Ipv4Net>) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Public {
@@ -115,6 +117,7 @@ fn pub_entry(id: &str, hosts: &[&str], ports: &[u16], allow: Vec<ipnet::Ipv4Net>
 
 fn tunnel_entry(id: &str, host: &str, port: u16) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Tunnel {
@@ -178,7 +181,7 @@ async fn spawn_broker(entries: Vec<CatalogEntry>, resolver: Arc<dyn Resolver>) -
 
 fn token(keyring: &KeyRing, who: &str, creds: &[&str]) -> String {
     let creds: Vec<CredentialId> = creds.iter().map(|c| CredentialId(c.to_string())).collect();
-    keyring.mint("job-1", who, &creds, Duration::from_secs(60)).unwrap()
+    keyring.mint("job-1", who, &creds, Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped).unwrap()
 }
 
 fn basic(token: &str) -> String {
