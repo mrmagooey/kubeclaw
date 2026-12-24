@@ -641,6 +641,20 @@ fn parse_path(v: &Value, j: usize, limits: &RuleLimits, who: &str) -> Result<Str
     if !p.starts_with('/') || p.len() > limits.max_path_bytes || !p.chars().all(allowed) {
         return Err(text);
     }
+    // A dot or empty segment never matches a serialised request path (dots are removed, doubled slashes are
+    // refused), so such a rule would be dead without saying so. Only the final segment may be empty (trailing slash).
+    let segs: Vec<&str> = p.split('/').collect();
+    let last = segs.len() - 1;
+    if segs
+        .iter()
+        .enumerate()
+        .skip(1)
+        .any(|(i, s)| *s == "." || *s == ".." || (s.is_empty() && i != last))
+    {
+        return Err(ScopeError(format!(
+            "{who} request rule {j} path must not contain ., .. or empty segments"
+        )));
+    }
     let mut double = 0;
     for seg in p.split('/') {
         match seg {

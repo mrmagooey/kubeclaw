@@ -37,7 +37,11 @@ pub(crate) enum RuleVerdict {
 /// `path` is the serialised path after entry removal (dot segments gone); a query, if one is passed, is ignored.
 pub(crate) fn evaluate(rules: &RequestRules, method: &str, path: &str) -> RuleVerdict {
     let req = segments(path);
-    let hit = |rule: &Rule| method_matches(&rule.methods, method) && path_matches(&rule.path, &req);
+    // Methods are tokens in upper case in a rule; a request may arrive as `delete` or `Delete`, which an upstream
+    // can treat as DELETE, so compare case-insensitively (a deny rule must not be dodged by spelling).
+    let method = method.to_ascii_uppercase();
+    let hit =
+        |rule: &Rule| method_matches(&rule.methods, &method) && path_matches(&rule.path, &req);
     if let Some(deny) = &rules.deny {
         if let Some(index) = deny.iter().position(hit) {
             return RuleVerdict::Deny {
@@ -272,7 +276,10 @@ mod tests {
         assert!(passes(&r, "GET", "/a"));
         assert!(passes(&r, "POST", "/a"));
         assert!(!passes(&r, "HEAD", "/a"));
-        assert!(!passes(&r, "get", "/a"));
+        // Case-insensitive on the request side: a spelling cannot dodge a rule.
+        assert!(passes(&r, "get", "/a"));
+        assert!(passes(&r, "Post", "/a"));
+        assert!(!passes(&r, "head", "/a"));
         assert!(!passes(&r, "PUT", "/a"));
         let any = allow_only("/a");
         assert!(passes(&any, "PROPFIND", "/a"));
@@ -419,5 +426,46 @@ mod tests {
         assert!(passes(&r, "GET", path));
         // A raw dot segment is a literal segment to the matcher: the caller serialises first.
         assert!(!passes(&r, "GET", "/a/./c"));
+    }
+
+    #[test]
+    fn a_deny_is_not_dodged_by_method_spelling() {
+        let r = rules(json!({"deny": [{"methods": ["DELETE"], "path": "/x"}]}));
+        for m in ["DELETE", "delete", "Delete", "dElEtE"] {
+            assert!(
+                matches!(evaluate(&r, m, "/x"), RuleVerdict::Deny { .. }),
+                "{m}"
+            );
+        }
+        assert!(passes(&r, "GET", "/x"));
+        let a = rules(json!({"allow": [{"methods": ["GET"], "path": "/x"}]}));
+        assert_eq!(evaluate(&a, "HEAD", "/x"), RuleVerdict::AllowMiss);
+        assert_eq!(evaluate(&a, "head", "/x"), RuleVerdict::AllowMiss);
+    }
+
+    #[test]
+    fn path_parameters_are_part_of_the_segment_an_accepted_gap() {
+        // `/admin;x=1` is one segment `admin;x=1`: a deny on `/admin` does not match it. Some upstreams strip
+        // `;params` before routing; the spec accepts this gap (rules match the serialised path as written).
+        let r = rules(json!({"deny": [{"methods": ["*"], "path": "/admin"}]}));
+        assert!(passes(&r, "GET", "/admin;x=1"));
+        assert!(matches!(
+            evaluate(&r, "GET", "/admin"),
+            RuleVerdict::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn literal_encoded_dot_dot_is_refused_and_case_is_exact() {
+        assert_eq!(
+            hygiene_refusal("/a/%2e%2e/admin"),
+            Some(Hygiene::EncodedSeparator)
+        );
+        assert_eq!(
+            hygiene_refusal("/a/%2E%2E/admin"),
+            Some(Hygiene::EncodedSeparator)
+        );
+        let r = rules(json!({"deny": [{"methods": ["*"], "path": "/admin"}]}));
+        assert!(passes(&r, "GET", "/ADMIN"));
     }
 }

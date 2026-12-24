@@ -786,6 +786,19 @@ fn legible_catalog_entry_error(v: &serde_json::Value, pointer: &str) -> Option<S
     None
 }
 
+/// The `id` of the entry a schema pointer such as `/entries/3/requests` lies in, if it has one.
+fn entry_id_at<'a>(v: &'a serde_json::Value, pointer: &str) -> Option<&'a str> {
+    let mut parts = pointer.split('/').skip(1);
+    let (first, index) = (parts.next()?, parts.next()?);
+    if first != "entries" {
+        return None;
+    }
+    v.get("entries")?
+        .get(index.parse::<usize>().ok()?)?
+        .get("id")?
+        .as_str()
+}
+
 /// Parse every entry's `requests` block with the shared rule parser (path grammar, byte and count limits, methods), so
 /// a bad rule fails the load naming the entry. The schema has already fixed the block's shape and the entry kinds.
 fn validate_request_rules(v: &serde_json::Value) -> anyhow::Result<()> {
@@ -909,8 +922,12 @@ impl Catalog {
     /// see `into_servable` and the module doc for why.
     pub fn from_json(v: &serde_json::Value) -> anyhow::Result<Catalog> {
         if let Err(e) = kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::Catalog, v) {
-            let message = legible_catalog_entry_error(v, &e.pointer)
-                .unwrap_or_else(|| format!("catalog failed schema validation: {e}"));
+            let message = legible_catalog_entry_error(v, &e.pointer).unwrap_or_else(|| {
+                let named = entry_id_at(v, &e.pointer)
+                    .map(|id| format!(" (entry {id:?})"))
+                    .unwrap_or_default();
+                format!("catalog failed schema validation: {e}{named}")
+            });
             return Err(anyhow::anyhow!(message));
         }
         validate_request_rules(v)?;
@@ -3072,6 +3089,12 @@ mod tests {
                 "{bad}"
             );
         }
+        for bad in [json!({"allow": []}), json!({"deny": []})] {
+            let err = Catalog::from_json(&host_with_requests(bad))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("\"gh\""), "{err}");
+        }
         let too_many: Vec<_> = (0..65)
             .map(|i| json!({"methods": ["GET"], "path": format!("/p{i}")}))
             .collect();
@@ -3084,7 +3107,17 @@ mod tests {
 
     #[test]
     fn a_bad_rule_path_fails_the_load_with_the_entry_named() {
-        for path in ["no-slash", "/a*", "/a/**/b/**/c/**", "/a%2f"] {
+        for path in [
+            "no-slash",
+            "/a*",
+            "/a/**/b/**/c/**",
+            "/a%2f",
+            "/a/./b",
+            "/a/../b",
+            "/a//b",
+            "//a",
+            "/.",
+        ] {
             let bad = host_with_requests(json!({"deny": [{"methods": ["GET"], "path": path}]}));
             let err = Catalog::from_json(&bad).unwrap_err().to_string();
             assert!(err.contains("gh"), "{path}: {err}");
@@ -3099,9 +3132,16 @@ mod tests {
 
     #[test]
     fn a_catalog_without_requests_serialises_byte_identically() {
+        // Golden text of a catalog that predates the member: no `requests` key, same member order.
         let catalog = Catalog::from_json(&sample_catalog_json()).unwrap();
-        let text = serde_json::to_string(&catalog).unwrap();
-        assert!(!text.contains("requests"), "{text}");
+        let golden = concat!(
+            r#"{"entries":[{"id":"anthropic","host":"api.anthropic.com","port":443,"scheme":"https","#,
+            r#""position":"header","base_url_envs":{"ANTHROPIC_BASE_URL":"http://broker/anthropic"},"#,
+            r#""credential_ref":{"kind":"Secret","name":"anthropic-key","key":"api-key"},"websocket":false},"#,
+            r#"{"id":"web","host":"example.com","port":443,"scheme":"https","position":"header","#,
+            r#""base_url_envs":{},"credential_ref":null,"websocket":false}]}"#
+        );
+        assert_eq!(serde_json::to_string(&catalog).unwrap(), golden);
         // With rules the member round-trips in canonical form.
         let with = Catalog::from_json(&host_with_requests(rules_json())).unwrap();
         let back: Catalog = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
