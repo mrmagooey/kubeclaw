@@ -2031,10 +2031,10 @@ async fn admit_scope(deps: &TurnDeps, ctx: &TurnContext) -> Result<kubeclaw_brok
     }
 }
 
-/// A scoped call that would run in an operator-profile pod: refused with `text` before any approval, task or Job, counted `profile_pod`.
-fn scoped_profile_refusal(ctx: &TurnContext, name: &str, text: &str) -> AdmitStop {
+/// A scoped call that would run in an operator-profile pod: refused with `text` before any approval, task or Job, counted under `reason`.
+fn scoped_profile_refusal(ctx: &TurnContext, name: &str, text: &str, reason: crate::target_scope_metrics::ScopedRefusal) -> AdmitStop {
     tracing::warn!(turn_id = %ctx.turn_id.0, tool = %name, "a task with a target scope may not use an egress profile pod: call refused");
-    crate::target_scope_metrics::record_scoped_refusal(crate::target_scope_metrics::ScopedRefusal::ProfilePod);
+    crate::target_scope_metrics::record_scoped_refusal(reason);
     AdmitStop::Refused((metrics::RefusalKind::Policy, error_result(text), failure::FailureCode::NotPermitted, None))
 }
 
@@ -2049,7 +2049,7 @@ fn registry_egress_gate(
 ) -> Result<bool, AdmitStop> {
     let gate = deps.jobs.egress_gate(manifest);
     if scope::is_scoped(scope) && !matches!(gate, crate::egress::EgressGate::Unbound) {
-        return Err(scoped_profile_refusal(ctx, name, scope::SCOPE_PROFILE_REFUSAL));
+        return Err(scoped_profile_refusal(ctx, name, scope::SCOPE_PROFILE_REFUSAL, crate::target_scope_metrics::ScopedRefusal::ProfilePod));
     }
     match gate {
         crate::egress::EgressGate::Unbound => Ok(false),
@@ -2382,8 +2382,14 @@ async fn admit_sandbox(
     // docs/specs/2026-12-24-v2-task-target-scope.md TS28: a scoped run never reaches an operator-profile pod, per-call or warm, whatever
     // the binding says: the pod's egress is the operator's, not the task's. Refused before the binding check, any approval or any Job.
     if scope::is_scoped(scope) && entry.network == crate::jobs::SandboxNetwork::Profile {
-        let text = if entry.warm.is_some() && !entry.task_scoped() { scope::SCOPE_SHARED_SANDBOX_REFUSAL } else { scope::SCOPE_PROFILE_REFUSAL };
-        return Err(scoped_profile_refusal(ctx, &entry.name, text));
+        use crate::target_scope_metrics::ScopedRefusal;
+        // A pod shared with other work (a conversation warm sandbox) is `conversation_pod`; every other profile sandbox is `profile_pod`.
+        let (text, reason) = if entry.warm.is_some() && !entry.task_scoped() {
+            (scope::SCOPE_SHARED_SANDBOX_REFUSAL, ScopedRefusal::ConversationPod)
+        } else {
+            (scope::SCOPE_PROFILE_REFUSAL, ScopedRefusal::ProfilePod)
+        };
+        return Err(scoped_profile_refusal(ctx, &entry.name, text, reason));
     }
     // P9 for a profile sandbox: the binding under `sandbox:<name>` must exist and match the image, before any prompt or Job.
     let mut profile_requires = entry.profile_requires_approval;

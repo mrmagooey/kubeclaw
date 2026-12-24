@@ -1825,6 +1825,40 @@ pub(super) mod background_tests {
         assert!(r.egress_for(&b, &scoped).unwrap().is_none());
     }
 
+    /// Both runner paths refuse a scoped invocation of a profile sandbox themselves (the turn gate is the first lock): no Job, no Secret.
+    #[tokio::test]
+    async fn a_scoped_invocation_of_a_profile_sandbox_is_refused_by_both_runner_paths() {
+        let scoped = kubeclaw_broker::ScopeClaim::Scoped {
+            root: uuid::Uuid::new_v4(),
+            scope: std::sync::Arc::new(kubeclaw_broker::TargetScope::parse(&json!({"targets": [{"host": "a.example.test"}]})).unwrap()),
+        };
+        let t = sandbox_tool(crate::jobs::SandboxNetwork::Profile);
+        let bound = profiles_for(&t.sandbox.as_ref().unwrap().egress_name, &t.image);
+        let mut i = inv();
+        i.scope = scoped;
+        // foreground
+        let (client, seen) = created_api();
+        let r = egress_runner(client, &bound);
+        match r.attempt(&t, &i, &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap() {
+            JobResult::Error { stderr_tail, .. } => assert_eq!(stderr_tail, crate::jobs::SANDBOX_REFUSED),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(posted_job(&seen).is_none() && !touched_secrets(&seen), "foreground created nothing");
+        // background
+        let (client, seen) = created_api();
+        let r = egress_runner(client, &bound);
+        let mut req = start_req();
+        req.tool = t.clone();
+        req.inv = i.clone();
+        assert!(matches!(r.start_background(&req).await.unwrap(), StartOutcome::Failed(_)));
+        assert!(posted_job(&seen).is_none() && !touched_secrets(&seen), "background created nothing");
+        // control: the same runner and an unscoped invocation does create its Job
+        let (client, seen) = created_api();
+        let r = egress_runner(client, &bound);
+        let _ = r.attempt(&t, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await;
+        assert!(posted_job(&seen).is_some(), "unscoped control creates its Job");
+    }
+
     #[tokio::test]
     async fn none_and_broker_sandboxes_never_apply_a_profile_even_one_bound_to_their_row_or_tool_name() {
         for network in [crate::jobs::SandboxNetwork::Broker, crate::jobs::SandboxNetwork::None] {

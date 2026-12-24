@@ -1248,27 +1248,61 @@ mod calls {
         )
     }
 
-    /// Drives `exec_call(name)` in a run of the parent's engagement, scoped or not, and returns (model-visible result, Jobs run, profile_pod delta).
-    async fn sandbox_call(
+    /// What one sandbox call of a run of the parent's engagement did.
+    struct Seen {
+        text: String,
+        jobs: usize,
+        profile_pod: f64,
+        conversation_pod: f64,
+        warm_starts: usize,
+        warm_execs: usize,
+    }
+
+    /// Drives `exec_call(name)` in a run of the parent's engagement, scoped or not.
+    async fn sandbox_call(name: &str, network: &str, warm: Option<Value>, scoped: bool) -> Seen {
+        sandbox_call_bound(name, network, warm, scoped, true).await
+    }
+
+    /// [`sandbox_call`]; `bind` false leaves a profile sandbox without its egress binding (Unbound).
+    async fn sandbox_call_bound(
         name: &str,
         network: &str,
         warm: Option<Value>,
         scoped: bool,
-    ) -> (String, usize, f64) {
+        bind: bool,
+    ) -> Seen {
         let _m = REFUSALS.lock().await;
         let w = sandbox_world(vec![exec_call(name), reply("done")], sandbox_jobs(&[name])).await;
         put_sandbox(&w, name, network, warm).await;
+        if !bind {
+            w.jobs.set_egress_profiles(Default::default());
+        }
         if scoped {
             scope_the_parent(&w, &scope_a()).await;
         }
-        let before = refused("profile_pod");
+        let (p, c) = (refused("profile_pod"), refused("conversation_pod"));
         drive(&w, run_ctx_with(&w, true).await).await;
-        let text = result_text(&w.llm.requests()[1], "c1");
-        (
-            text,
-            w.jobs.scopes_for(&format!("sandbox-{name}")).len(),
-            refused("profile_pod") - before,
-        )
+        Seen {
+            text: result_text(&w.llm.requests()[1], "c1"),
+            jobs: w.jobs.scopes_for(&format!("sandbox-{name}")).len(),
+            profile_pod: refused("profile_pod") - p,
+            conversation_pod: refused("conversation_pod") - c,
+            warm_starts: w.jobs.warm_starts(),
+            warm_execs: w.jobs.warm_execs(),
+        }
+    }
+
+    fn assert_refused(s: &Seen, text: &str, profile_pod: f64, conversation_pod: f64) {
+        assert_eq!(s.text, text);
+        assert_eq!(
+            (s.jobs, s.warm_starts, s.warm_execs),
+            (0, 0, 0),
+            "nothing ran and no warm pod was started"
+        );
+        assert_eq!(
+            (s.profile_pod, s.conversation_pod),
+            (profile_pod, conversation_pod)
+        );
     }
 
     fn conv_warm() -> Option<Value> {
@@ -1281,29 +1315,86 @@ mod calls {
 
     #[tokio::test]
     async fn a_per_call_profile_sandbox_is_refused_in_a_scoped_run() {
-        let (text, jobs, delta) = sandbox_call("sbprofcall", "profile", None, true).await;
-        assert_eq!((text.as_str(), jobs, delta), (PROFILE_TEXT, 0, 1.0));
+        assert_refused(
+            &sandbox_call("sbprofcall", "profile", None, true).await,
+            PROFILE_TEXT,
+            1.0,
+            0.0,
+        );
         // control: the same call in an unscoped run is not touched
-        let (text, jobs, delta) = sandbox_call("sbprofcalluns", "profile", None, false).await;
-        assert_eq!((jobs, delta), (1, 0.0), "{text}");
+        let s = sandbox_call("sbprofcalluns", "profile", None, false).await;
+        assert_eq!(
+            (s.jobs, s.profile_pod, s.conversation_pod),
+            (1, 0.0, 0.0),
+            "{}",
+            s.text
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unbound_profile_sandbox_is_refused_in_a_scoped_run() {
+        // Refused by the scope, not by the missing binding: the text and the metric are the scope's.
+        assert_refused(
+            &sandbox_call_bound("sbprofunbound", "profile", None, true, false).await,
+            PROFILE_TEXT,
+            1.0,
+            0.0,
+        );
     }
 
     #[tokio::test]
     async fn a_conversation_warm_profile_sandbox_is_refused_in_a_scoped_run() {
-        let (text, jobs, delta) = sandbox_call("sbprofconv", "profile", conv_warm(), true).await;
-        assert_eq!((text.as_str(), jobs, delta), (SHARED_TEXT, 0, 1.0));
+        assert_refused(
+            &sandbox_call("sbprofconv", "profile", conv_warm(), true).await,
+            SHARED_TEXT,
+            0.0,
+            1.0,
+        );
+        // control: unscoped, the same warm profile sandbox is used
+        let s = sandbox_call("sbprofconvuns", "profile", conv_warm(), false).await;
+        assert_eq!(
+            (s.profile_pod, s.conversation_pod),
+            (0.0, 0.0),
+            "{}",
+            s.text
+        );
+        assert!(
+            s.warm_starts + s.warm_execs + s.jobs > 0,
+            "the unscoped call reached a pod: {}",
+            s.text
+        );
     }
 
     #[tokio::test]
     async fn a_task_warm_profile_sandbox_is_refused_in_a_scoped_run() {
-        let (text, jobs, delta) = sandbox_call("sbproftask", "profile", task_warm(), true).await;
-        assert_eq!((text.as_str(), jobs, delta), (PROFILE_TEXT, 0, 1.0));
+        assert_refused(
+            &sandbox_call("sbproftask", "profile", task_warm(), true).await,
+            PROFILE_TEXT,
+            1.0,
+            0.0,
+        );
+    }
+
+    #[tokio::test]
+    async fn a_broker_conversation_warm_sandbox_still_runs_in_a_scoped_run() {
+        let s = sandbox_call("sbbrokerwarm", "broker", conv_warm(), true).await;
+        assert_eq!(
+            (s.profile_pod, s.conversation_pod),
+            (0.0, 0.0),
+            "{}",
+            s.text
+        );
+        assert!(
+            s.warm_starts + s.warm_execs + s.jobs > 0,
+            "the call reached its pod: {}",
+            s.text
+        );
     }
 
     #[tokio::test]
     async fn per_call_sandbox_without_a_profile_runs_scoped() {
-        let (text, jobs, delta) = sandbox_call("sbbrokercall", "broker", None, true).await;
-        assert_eq!((jobs, delta), (1, 0.0), "{text}");
+        let s = sandbox_call("sbbrokercall", "broker", None, true).await;
+        assert_eq!((s.jobs, s.profile_pod), (1, 0.0), "{}", s.text);
         let _m = REFUSALS.lock().await;
         let w = sandbox_world(
             vec![exec_call("sbbrokertok"), reply("done")],
