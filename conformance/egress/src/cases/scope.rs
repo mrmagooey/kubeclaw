@@ -33,6 +33,20 @@ macro_rules! case {
     };
 }
 
+/// A case that needs a second non-loopback IPv4 address on the host (an outside upstream whose connections are counted).
+/// It lives in its own area and is run by the `*_scope_second_address` tests, which are ignored by default and fail when
+/// the host has no such address.
+macro_rules! observed {
+    ($name:ident) => {
+        Case {
+            name: stringify!($name),
+            area: Area::ScopeSecondAddress,
+            scope: Scope::All,
+            run: |p| $name(p).boxed(),
+        }
+    };
+}
+
 pub fn cases() -> Vec<Case> {
     vec![
         case!(scope_name_allowed_and_other_host_refused),
@@ -41,8 +55,12 @@ pub fn cases() -> Vec<Case> {
         case!(scope_cidr_resolved_list_filtered),
         case!(scope_public_mixed_answer_filtered),
         case!(scope_dynamic_mixed_answer_filtered),
-        case!(scope_pool_is_not_shared_with_unscoped_requests),
+        observed!(scope_cidr_resolved_list_filtered_observed),
+        observed!(scope_public_mixed_answer_filtered_observed),
+        observed!(scope_dynamic_mixed_answer_filtered_observed),
+        observed!(scope_pool_is_not_shared_with_unscoped_requests),
         case!(scope_ipv4_mapped_answer_is_checked_as_ipv4),
+        case!(scope_ipv4_mapped_answer_on_public_and_dynamic),
         case!(scope_wildcard_never_matches_the_apex),
         case!(scope_path_rules_on_a_range_entry),
         case!(catalog_and_scope_rules_scope_refuses_first),
@@ -362,9 +380,16 @@ struct Mixed {
     outside_ip: IpAddr,
 }
 
-async fn mixed(case: &str, pki: Option<&Pki>) -> Mixed {
-    let Some(other) = other_local_ip() else {
-        eprintln!("{case}: no second local address, the outside dial is not observed");
+async fn mixed(case: &str, pki: Option<&Pki>, observed: bool) -> Mixed {
+    let other = other_local_ip();
+    if observed {
+        assert!(
+            other.is_some(),
+            "{case} needs a second non-loopback IPv4 address on this host"
+        );
+    }
+    let Some(other) = other.filter(|_| observed) else {
+        // The outside address is unroutable: a dial to it hangs, so a request that completes quickly never dialled it.
         let inside = match pki {
             Some(p) => spawn_tls(Reply::Ok, p).await,
             None => spawn_http(Reply::Ok).await,
@@ -426,119 +451,161 @@ fn open_address(e: &mut CatalogEntry, ip: IpAddr) {
 /// answer `[<outside address>, <this host>]` is filtered to this host and the outside address gets no connection, and a
 /// scope whose cidr holds neither is out of scope.
 fn scope_cidr_resolved_list_filtered(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
-    async move {
-        let name = "scope_cidr_resolved_list_filtered";
-        let m = mixed(name, None).await;
-        let id = format!("multi-{}", slug(name));
-        let up = &m.inside;
-        let mut fx = Fixtures::new();
-        fx.secrets.put_file("up-secret", "token", "s3cret-scope");
-        fx.entries
-            .push(named_entry(&id, "multi.scope.test", up, None));
-        fx.resolver
-            .set("multi.scope.test", &[m.outside_ip, local()]);
-        let port = up.port();
-        let inside = scoped_claim(json!([{"cidr": format!("{}/32", local_ip()), "ports": [port]}]));
-        let neither = scoped_claim(json!([{"cidr": "192.0.2.0/24", "ports": [port]}]));
-        let (t_in, t_none) = (
-            fx.mint_scoped("job-1", "user:alice", &[&id], &inside),
-            fx.mint_scoped("job-1", "user:alice", &[&id], &neither),
-        );
-        let handle = plane.start(fx).await.expect("plane starts");
-        allowed(&handle, get(&id, "/x", &t_in), "filtered list").await;
-        assert_eq!(up.hits(), 1, "the in-scope address was not dialled");
-        m.assert_outside_untouched("filtered list").await;
-        refused(
-            &handle,
-            &id,
-            get(&id, "/x", &t_none),
-            OUT_BODY,
-            "out_of_scope",
-            &scope_tail(&neither),
-            "empty filtered list",
-        )
-        .await;
-        m.assert_outside_untouched("empty filtered list").await;
-        assert_eq!(up.hits(), 1);
-    }
-    .boxed()
+    async move { scope_cidr_resolved_list_filtered_run(plane, false).await }.boxed()
+}
+
+fn scope_cidr_resolved_list_filtered_observed(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move { scope_cidr_resolved_list_filtered_run(plane, true).await }.boxed()
+}
+
+async fn scope_cidr_resolved_list_filtered_run(plane: &dyn DataPlane, observed: bool) {
+    let name = if observed {
+        "scope_cidr_resolved_list_filtered_observed"
+    } else {
+        "scope_cidr_resolved_list_filtered"
+    };
+    let m = mixed(name, None, observed).await;
+    let id = format!("multi-{}", slug(name));
+    let up = &m.inside;
+    let mut fx = Fixtures::new();
+    fx.secrets.put_file("up-secret", "token", "s3cret-scope");
+    fx.entries
+        .push(named_entry(&id, "multi.scope.test", up, None));
+    fx.resolver
+        .set("multi.scope.test", &[m.outside_ip, local()]);
+    let port = up.port();
+    let inside = scoped_claim(json!([{"cidr": format!("{}/32", local_ip()), "ports": [port]}]));
+    let neither = scoped_claim(json!([{"cidr": "192.0.2.0/24", "ports": [port]}]));
+    let (t_in, t_none) = (
+        fx.mint_scoped("job-1", "user:alice", &[&id], &inside),
+        fx.mint_scoped("job-1", "user:alice", &[&id], &neither),
+    );
+    let handle = plane.start(fx).await.expect("plane starts");
+    let started = std::time::Instant::now();
+    allowed(&handle, get(&id, "/x", &t_in), "filtered list").await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "a dial waited on the outside address"
+    );
+    assert_eq!(up.hits(), 1, "the in-scope address was not dialled");
+    m.assert_outside_untouched("filtered list").await;
+    refused(
+        &handle,
+        &id,
+        get(&id, "/x", &t_none),
+        OUT_BODY,
+        "out_of_scope",
+        &scope_tail(&neither),
+        "empty filtered list",
+    )
+    .await;
+    m.assert_outside_untouched("empty filtered list").await;
+    assert_eq!(up.hits(), 1);
 }
 
 /// The same filtering on the public one-shot client (a TLS upstream).
 fn scope_public_mixed_answer_filtered(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
-    async move {
-        let name = "scope_public_mixed_answer_filtered";
-        let pki = Pki::new(&[PUB_HOST], &[]);
-        let m = mixed(name, Some(&pki)).await;
-        let port = m.inside.port();
-        let mut fx = Fixtures::new();
-        fx.ca_pem = Some(pki.ca_pem.clone());
-        fx.resolver.set(PUB_HOST, &[m.outside_ip, local()]);
-        let id = format!("pub-{}", slug(name));
-        let mut e = public_entry(&id, &[PUB_HOST], &[port], true);
-        open_address(&mut e, m.outside_ip);
-        fx.entries.push(e);
-        let claim = scoped_claim(json!([{"cidr": format!("{}/32", local_ip()), "ports": [port]}]));
-        let token = fx.mint_scoped("job-1", "user:alice", &[&id], &claim);
-        let handle = plane.start(fx).await.expect("plane starts");
-        allowed(
-            &handle,
-            get(&id, &format!("/{PUB_HOST}:{port}/v1/ping"), &token),
-            "filtered list",
-        )
-        .await;
-        assert_eq!(m.inside.hits(), 1, "the in-scope address was not dialled");
-        m.assert_outside_untouched("public filtered list").await;
-    }
-    .boxed()
+    async move { scope_public_mixed_answer_filtered_run(plane, false).await }.boxed()
+}
+
+fn scope_public_mixed_answer_filtered_observed(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move { scope_public_mixed_answer_filtered_run(plane, true).await }.boxed()
+}
+
+async fn scope_public_mixed_answer_filtered_run(plane: &dyn DataPlane, observed: bool) {
+    let name = if observed {
+        "scope_public_mixed_answer_filtered_observed"
+    } else {
+        "scope_public_mixed_answer_filtered"
+    };
+    let pki = Pki::new(&[PUB_HOST], &[]);
+    let m = mixed(name, Some(&pki), observed).await;
+    let port = m.inside.port();
+    let mut fx = Fixtures::new();
+    fx.ca_pem = Some(pki.ca_pem.clone());
+    fx.resolver.set(PUB_HOST, &[m.outside_ip, local()]);
+    let id = format!("pub-{}", slug(name));
+    let mut e = public_entry(&id, &[PUB_HOST], &[port], true);
+    open_address(&mut e, m.outside_ip);
+    fx.entries.push(e);
+    let claim = scoped_claim(json!([{"cidr": format!("{}/32", local_ip()), "ports": [port]}]));
+    let token = fx.mint_scoped("job-1", "user:alice", &[&id], &claim);
+    let handle = plane.start(fx).await.expect("plane starts");
+    let started = std::time::Instant::now();
+    allowed(
+        &handle,
+        get(&id, &format!("/{PUB_HOST}:{port}/v1/ping"), &token),
+        "filtered list",
+    )
+    .await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "a dial waited on the outside address"
+    );
+    assert_eq!(m.inside.hits(), 1, "the in-scope address was not dialled");
+    m.assert_outside_untouched("public filtered list").await;
 }
 
 /// The same filtering on the dynamic one-shot client (a TLS upstream).
 fn scope_dynamic_mixed_answer_filtered(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
-    async move {
-        let name = "scope_dynamic_mixed_answer_filtered";
-        let host = super::dynamic::HOST;
-        let pki = Pki::new(&[host], &[]);
-        let m = mixed(name, Some(&pki)).await;
-        let port = m.inside.port();
-        let mut fx = Fixtures::new();
-        fx.ca_pem = Some(pki.ca_pem.clone());
-        fx.resolver.set(host, &[m.outside_ip, local()]);
-        let mut policy = crate::fixtures::dynamic_policy(port);
-        if let IpAddr::V4(v4) = m.outside_ip {
-            if kubeclaw_broker::dynamic::private_shared_space()
-                .iter()
-                .any(|n| n.contains(&v4))
-            {
-                policy
-                    .allow_private_cidrs
-                    .push(format!("{v4}/32").parse().unwrap());
-            }
+    async move { scope_dynamic_mixed_answer_filtered_run(plane, false).await }.boxed()
+}
+
+fn scope_dynamic_mixed_answer_filtered_observed(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move { scope_dynamic_mixed_answer_filtered_run(plane, true).await }.boxed()
+}
+
+async fn scope_dynamic_mixed_answer_filtered_run(plane: &dyn DataPlane, observed: bool) {
+    let name = if observed {
+        "scope_dynamic_mixed_answer_filtered_observed"
+    } else {
+        "scope_dynamic_mixed_answer_filtered"
+    };
+    let host = super::dynamic::HOST;
+    let pki = Pki::new(&[host], &[]);
+    let m = mixed(name, Some(&pki), observed).await;
+    let port = m.inside.port();
+    let mut fx = Fixtures::new();
+    fx.ca_pem = Some(pki.ca_pem.clone());
+    fx.resolver.set(host, &[m.outside_ip, local()]);
+    let mut policy = crate::fixtures::dynamic_policy(port);
+    if let IpAddr::V4(v4) = m.outside_ip {
+        if kubeclaw_broker::dynamic::private_shared_space()
+            .iter()
+            .any(|n| n.contains(&v4))
+        {
+            policy
+                .allow_private_cidrs
+                .push(format!("{v4}/32").parse().unwrap());
         }
-        fx.service_policy = Some(policy);
-        let (owner, svc) = (Uuid::new_v4(), Uuid::new_v4());
-        let desc = descriptor(owner, svc, host, port, ServicePosition::Bearer);
-        fx.secrets.put_managed(
-            managed_locator(owner, svc),
-            "sk-user-key",
-            Some(kubeclaw_broker::HostBinding {
-                host: host.to_string(),
-                port,
-            }),
-        );
-        let claim = scoped_claim(json!([{"cidr": format!("{}/32", local_ip()), "ports": [port]}]));
-        let token = fx.user_token_scoped(owner, &[desc], "turn-1", &claim);
-        let handle = plane.start(fx).await.expect("plane starts");
-        allowed(
-            &handle,
-            RawReq::get(&format!("/s/{svc}/v1/x")).token(&token),
-            "filtered list",
-        )
-        .await;
-        assert_eq!(m.inside.hits(), 1, "the in-scope address was not dialled");
-        m.assert_outside_untouched("dynamic filtered list").await;
     }
-    .boxed()
+    fx.service_policy = Some(policy);
+    let (owner, svc) = (Uuid::new_v4(), Uuid::new_v4());
+    let desc = descriptor(owner, svc, host, port, ServicePosition::Bearer);
+    fx.secrets.put_managed(
+        managed_locator(owner, svc),
+        "sk-user-key",
+        Some(kubeclaw_broker::HostBinding {
+            host: host.to_string(),
+            port,
+        }),
+    );
+    let claim = scoped_claim(json!([{"cidr": format!("{}/32", local_ip()), "ports": [port]}]));
+    let token = fx.user_token_scoped(owner, &[desc], "turn-1", &claim);
+    let handle = plane.start(fx).await.expect("plane starts");
+    let started = std::time::Instant::now();
+    allowed(
+        &handle,
+        RawReq::get(&format!("/s/{svc}/v1/x")).token(&token),
+        "filtered list",
+    )
+    .await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "a dial waited on the outside address"
+    );
+    assert_eq!(m.inside.hits(), 1, "the in-scope address was not dialled");
+    m.assert_outside_untouched("dynamic filtered list").await;
 }
 
 /// A scoped request never rides a pooled connection of an unscoped one, and the other way round: three back-to-back
@@ -547,11 +614,11 @@ fn scope_dynamic_mixed_answer_filtered(plane: &dyn DataPlane) -> BoxFuture<'_, (
 fn scope_pool_is_not_shared_with_unscoped_requests(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     async move {
         let name = "scope_pool_is_not_shared_with_unscoped_requests";
-        let m = mixed(name, None).await;
-        let Some(outside) = &m.outside else {
-            eprintln!("{name}: skipped, it needs a second local address");
-            return;
-        };
+        let m = mixed(name, None, true).await;
+        let outside = m
+            .outside
+            .as_ref()
+            .expect("an observed rig has an outside upstream");
         let inside = &m.inside;
         let id = format!("pool-{}", slug(name));
         let mut fx = Fixtures::new();
@@ -625,6 +692,73 @@ fn scope_ipv4_mapped_answer_is_checked_as_ipv4(plane: &dyn DataPlane) -> BoxFutu
                 .is_some(),
             "{:#?}",
             handle.obs.audit_lines(&id)
+        );
+    }
+    .boxed()
+}
+
+/// The public and dynamic routes also never reach the scope's IPv4-mapped fold: their address policy refuses a mapped
+/// AAAA answer first (public: `not_ipv4`, 403 `destination not allowed`; dynamic: the coded 403 `destination_denied`),
+/// under a `::/32` target and under the IPv4 cidr alike, and nothing is dialled.
+fn scope_ipv4_mapped_answer_on_public_and_dynamic(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let mapped = IpAddr::V6(local_ip().to_ipv6_mapped());
+        let cidrs = |port: u16| {
+            [
+                scoped_claim(json!([{"cidr": "::/32", "ports": [port]}])),
+                scoped_claim(json!([{"cidr": format!("{}/32", local_ip()), "ports": [port]}])),
+            ]
+        };
+        let (fx, id, up) = public_rig("scope_ipv4_mapped_answer_on_public_and_dynamic").await;
+        fx.resolver.set(PUB_HOST, &[mapped]);
+        let port = up.port();
+        let claims = cidrs(port);
+        let tokens: Vec<String> = claims
+            .iter()
+            .map(|c| fx.mint_scoped("job-1", "user:alice", &[&id], c))
+            .collect();
+        let handle = plane.start(fx).await.expect("plane starts");
+        for (claim, token) in claims.iter().zip(&tokens) {
+            let path = format!("/{PUB_HOST}:{port}/v1/ping");
+            let resp = status_of(&handle, get(&id, &path, token)).await;
+            assert_eq!(resp.status, 403, "public: {}", resp.text());
+            assert_eq!(resp.text(), "destination not allowed", "public");
+            let needle = format!("reason=not_ipv4{}", scope_tail(claim));
+            assert!(
+                wait_audit(handle.obs.as_ref(), &id, &needle)
+                    .await
+                    .is_some(),
+                "public: {:#?}",
+                handle.obs.audit_lines(&id)
+            );
+        }
+        assert_eq!(up.connections(), 0, "a mapped address was dialled (public)");
+        drop(handle);
+
+        let s = super::dynamic::setup(Reply::Ok, ServicePosition::Bearer, "").await;
+        s.fx.resolver.set(super::dynamic::HOST, &[mapped]);
+        let claims = cidrs(s.up.port());
+        let tokens: Vec<String> = claims
+            .iter()
+            .map(|c| {
+                s.fx.user_token_scoped(s.owner, std::slice::from_ref(&s.desc), "turn-1", c)
+            })
+            .collect();
+        let handle = plane.start(s.fx).await.expect("plane starts");
+        for token in &tokens {
+            let resp = status_of(
+                &handle,
+                RawReq::get(&format!("/s/{}/v1/x", s.svc)).token(token),
+            )
+            .await;
+            assert_eq!(resp.status, 403, "dynamic: {}", resp.text());
+            let v: serde_json::Value = serde_json::from_slice(&resp.body).expect("coded JSON body");
+            assert_eq!(v["code"], "destination_denied", "{v}");
+        }
+        assert_eq!(
+            s.up.connections(),
+            0,
+            "a mapped address was dialled (dynamic)"
         );
     }
     .boxed()

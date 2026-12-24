@@ -72,6 +72,14 @@ async fn stub_fails_every_scope_case() {
     assert!(!r.failed.is_empty());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn stub_fails_every_scope_second_address_case() {
+    let _serial = serial().await;
+    let r = run_area(&AcceptAllPlane, Area::ScopeSecondAddress).await;
+    assert!(r.passed.is_empty(), "{:?}", r.passed);
+    assert!(!r.failed.is_empty());
+}
+
 /// The Envoy-only cases are skipped by `run_area` on any other plane, so each is run here directly: a plane that
 /// admits everything and exposes nothing must fail every one of them.
 #[tokio::test(flavor = "multi_thread")]
