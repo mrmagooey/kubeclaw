@@ -3789,6 +3789,48 @@ async fn get_and_list_show_the_id_while_waiting_and_null_after() {
 }
 
 #[tokio::test]
+async fn run_view_progress_is_null_without_a_note() {
+    let (w, h) = http_world().await;
+    let (status, _, started) = call_post(&h, &h.token(&w), &bg_body().to_string()).await;
+    assert_eq!(status, 202, "{started}");
+    assert!(
+        started.get("progress").is_some_and(|x| x.is_null()),
+        "{started}"
+    );
+    let id = child(&w, "scan").await;
+    let (_, _, v) = get_run(&w, &h, &run_path(id)).await;
+    assert!(v.get("progress").is_some_and(|x| x.is_null()), "{v}");
+    let (_, _, list) = get_run(&w, &h, "/v1/agent-runs").await;
+    assert!(
+        list["items"][0]
+            .get("progress")
+            .is_some_and(|x| x.is_null()),
+        "{list}"
+    );
+}
+
+#[tokio::test]
+async fn run_view_shows_the_runs_task_note_on_get_and_list() {
+    let (w, h) = http_world().await;
+    let id = child(&w, "scan").await;
+    let recorded = kubeclaw_store::task::set_run_progress_note(&w.pool, id, "echo: 2 of 5")
+        .await
+        .unwrap();
+    assert_eq!(recorded, kubeclaw_store::task::RunProgress::Recorded);
+    let (_, _, v) = get_run(&w, &h, &run_path(id)).await;
+    assert_eq!(v["progress"]["note"], "echo: 2 of 5", "{v}");
+    let at = v["progress"]["at"].as_str().expect("at is a string");
+    assert!(chrono::DateTime::parse_from_rfc3339(at).is_ok(), "{v}");
+    assert_eq!(
+        v["progress"].as_object().map(|o| o.len()),
+        Some(2),
+        "only note and at: {v}"
+    );
+    let (_, _, list) = get_run(&w, &h, "/v1/agent-runs").await;
+    assert_eq!(list["items"][0]["progress"], v["progress"], "{list}");
+}
+
+#[tokio::test]
 async fn wait_started_on_running_returns_when_the_run_parks() {
     let (w, h) = http_world().await;
     let id = child(&w, "scan").await;

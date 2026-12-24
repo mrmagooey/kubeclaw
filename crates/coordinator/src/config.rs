@@ -166,6 +166,10 @@ pub struct CoordinatorConfig {
     pub agent_max_background: u32,
     /// `KUBECLAW_AGENT_MAX_PER_TASK` (default 4, `1..=20`): running capability-started background runs one task may have.
     pub agent_max_per_task: u32,
+    /// `KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS` (default 120, `120..=3600`): the operator ceiling of a capability's per-tool call timeout.
+    pub capability_tool_timeout_max_seconds: u64,
+    /// `KUBECLAW_AGENT_MAX_ITERATIONS` (default 25, `1..=100`): the ceiling of a run's iteration limit (`max_iterations` of its profile).
+    pub agent_max_iterations: u32,
     /// `KUBECLAW_CAPABILITY_PARKED_PER_TASK` (default 1, `1..=4`): pending approvals of capability-started runs under one task.
     pub capability_parked_per_task: u32,
     /// `KUBECLAW_CAPABILITY_PARKED_PER_USER` (default 3, `1..=20`): pending approvals of capability-started runs of one user.
@@ -378,6 +382,8 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("agent_max_deadline_seconds", &self.agent_max_deadline_seconds)
             .field("agent_max_background", &self.agent_max_background)
             .field("agent_max_per_task", &self.agent_max_per_task)
+            .field("capability_tool_timeout_max_seconds", &self.capability_tool_timeout_max_seconds)
+            .field("agent_max_iterations", &self.agent_max_iterations)
             .field("capability_parked_per_task", &self.capability_parked_per_task)
             .field("capability_parked_per_user", &self.capability_parked_per_user)
             .field("capability_parks_per_hour", &self.capability_parks_per_hour)
@@ -754,7 +760,7 @@ impl CoordinatorConfig {
         let agent_max_per_turn = parse_agent_max_per_turn(lookup("KUBECLAW_AGENT_MAX_PER_TURN").as_deref())?;
         let agent_max_deadline_seconds =
             parse_agent_max_deadline_seconds(lookup("KUBECLAW_AGENT_MAX_DEADLINE_SECONDS").as_deref())?;
-        let (agent_max_background, agent_max_per_task) = parse_agent_run_caps(lookup)?;
+        let (agent_max_background, agent_max_per_task, capability_tool_timeout_max_seconds, agent_max_iterations) = parse_agent_run_caps(lookup)?;
         let (capability_parked_per_task, capability_parked_per_user, capability_parks_per_hour) = parse_capability_park_caps(lookup)?;
         let (agent_max_chain_depth, agent_max_run_depth) = parse_agent_depths(lookup)?;
         let agent_run_api = parse_true_false("KUBECLAW_AGENT_RUN_API", lookup("KUBECLAW_AGENT_RUN_API").as_deref(), false)?;
@@ -814,7 +820,7 @@ impl CoordinatorConfig {
             db_max_connections,
             agent_max_deadline_seconds,
             agent_max_background,
-            agent_max_per_task,
+            agent_max_per_task, capability_tool_timeout_max_seconds, agent_max_iterations,
             capability_parked_per_task,
             capability_parked_per_user,
             capability_parks_per_hour,
@@ -1448,6 +1454,29 @@ pub fn parse_agent_max_per_task(raw: Option<&std::ffi::OsStr>) -> anyhow::Result
     Ok(u32::try_from(n)?)
 }
 
+/// Parses `KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS`: unset = 120; otherwise ASCII digits only within `120..=3600`.
+pub fn parse_capability_tool_timeout_max(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u64> {
+    parse_bounded_seconds(
+        "KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS",
+        raw,
+        crate::turn::control::DEFAULT_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS,
+        120,
+        3600,
+    )
+}
+
+/// Parses `KUBECLAW_AGENT_MAX_ITERATIONS`: unset = 25; otherwise ASCII digits only within `1..=100`.
+pub fn parse_agent_max_iterations(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u32> {
+    let n = parse_bounded_seconds(
+        "KUBECLAW_AGENT_MAX_ITERATIONS",
+        raw,
+        crate::turn::control::DEFAULT_AGENT_MAX_ITERATIONS as u64,
+        1,
+        100,
+    )?;
+    Ok(u32::try_from(n)?)
+}
+
 /// Parses `KUBECLAW_AGENT_MAX_CHAIN_DEPTH`: unset = 3; otherwise ASCII digits only within `0..=10`.
 pub fn parse_agent_max_chain_depth(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u32> {
     let n = parse_bounded_seconds(
@@ -1484,11 +1513,14 @@ pub fn parse_agent_run_api_max_per_principal(raw: Option<&std::ffi::OsStr>) -> a
     Ok(u32::try_from(n)?)
 }
 
-/// The caps on background runs: `(KUBECLAW_AGENT_MAX_BACKGROUND, KUBECLAW_AGENT_MAX_PER_TASK)`.
-fn parse_agent_run_caps(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<(u32, u32)> {
+/// The caps on runs: `(KUBECLAW_AGENT_MAX_BACKGROUND, KUBECLAW_AGENT_MAX_PER_TASK, KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS,
+/// KUBECLAW_AGENT_MAX_ITERATIONS)`.
+fn parse_agent_run_caps(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<(u32, u32, u64, u32)> {
     Ok((
         parse_agent_max_background(lookup("KUBECLAW_AGENT_MAX_BACKGROUND").as_deref())?,
         parse_agent_max_per_task(lookup("KUBECLAW_AGENT_MAX_PER_TASK").as_deref())?,
+        parse_capability_tool_timeout_max(lookup("KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS").as_deref())?,
+        parse_agent_max_iterations(lookup("KUBECLAW_AGENT_MAX_ITERATIONS").as_deref())?,
     ))
 }
 
@@ -1804,6 +1836,8 @@ mod tests {
         "KUBECLAW_AGENT_MAX_DEADLINE_SECONDS",
         "KUBECLAW_AGENT_MAX_BACKGROUND",
         "KUBECLAW_AGENT_MAX_PER_TASK",
+        "KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS",
+        "KUBECLAW_AGENT_MAX_ITERATIONS",
         "KUBECLAW_CAPABILITY_PARKED_PER_TASK",
         "KUBECLAW_CAPABILITY_PARKED_PER_USER",
         "KUBECLAW_CAPABILITY_PARKS_PER_HOUR",
@@ -2326,6 +2360,8 @@ mod tests {
             agent_max_deadline_seconds: crate::turn::control::DEFAULT_AGENT_MAX_DEADLINE_SECONDS,
             agent_max_background: crate::turn::control::DEFAULT_AGENT_MAX_BACKGROUND,
             agent_max_per_task: crate::turn::control::DEFAULT_AGENT_MAX_PER_TASK,
+            capability_tool_timeout_max_seconds: crate::turn::control::DEFAULT_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS,
+            agent_max_iterations: crate::turn::control::DEFAULT_AGENT_MAX_ITERATIONS,
             capability_parked_per_task: crate::turn::control::DEFAULT_CAPABILITY_PARKED_PER_TASK,
             capability_parked_per_user: crate::turn::control::DEFAULT_CAPABILITY_PARKED_PER_USER,
             capability_parks_per_hour: crate::turn::control::DEFAULT_CAPABILITY_PARKS_PER_HOUR,
@@ -3215,6 +3251,37 @@ mod tests {
         for bad in ["0", "21", " 4", "+4", "4a", "\u{664}"] {
             let e = parse_agent_max_per_task(os(bad)).unwrap_err().to_string();
             assert!(e.contains("KUBECLAW_AGENT_MAX_PER_TASK"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn capability_tool_timeout_max_parser() {
+        let os = |s: &'static str| Some(std::ffi::OsStr::new(s));
+        assert_eq!(parse_capability_tool_timeout_max(None).unwrap(), 120);
+        assert_eq!(parse_capability_tool_timeout_max(os("120")).unwrap(), 120);
+        assert_eq!(parse_capability_tool_timeout_max(os("3600")).unwrap(), 3600);
+        for bad in ["119", "3601", "0", "+300", "-5", " 300", "300s", ""] {
+            let e = parse_capability_tool_timeout_max(os(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn agent_max_iterations_parser() {
+        let os = |s: &'static str| Some(std::ffi::OsStr::new(s));
+        assert_eq!(parse_agent_max_iterations(None).unwrap(), 25);
+        assert_eq!(parse_agent_max_iterations(os("1")).unwrap(), 1);
+        assert_eq!(parse_agent_max_iterations(os("100")).unwrap(), 100);
+        for bad in ["0", "101", "+5", "-5", " 5", "5s", ""] {
+            let e = parse_agent_max_iterations(os(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_AGENT_MAX_ITERATIONS"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn new_variables_are_in_the_env_name_list() {
+        for var in ["KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS", "KUBECLAW_AGENT_MAX_ITERATIONS"] {
+            assert!(ALL_VARS.contains(&var), "{var} missing from the env-name list");
         }
     }
 

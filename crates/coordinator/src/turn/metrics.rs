@@ -991,6 +991,7 @@ mod tests {
             uses: Default::default(),
             identity_claims: None,
             hook_config: Default::default(),
+            tool_timeouts: Default::default(),
         }
     }
 

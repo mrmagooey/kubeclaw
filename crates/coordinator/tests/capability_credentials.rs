@@ -100,6 +100,7 @@ fn manifest(
             namespace: namespace.into(),
             service_account: service_account.into(),
         }),
+        tool_timeouts: Default::default(),
     }
 }
 

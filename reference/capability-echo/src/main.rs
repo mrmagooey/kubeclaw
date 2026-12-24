@@ -45,6 +45,8 @@ const LIFECYCLE_HOOKS: [&str; 3] = [
     "kubeclaw/on_principal_erased",
 ];
 static LIFECYCLE_LOG: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+/// Every `notifications/cancelled` this vehicle received (`{request_id, reason}`), read back through `cancel_events`.
+static CANCEL_LOG: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 
 /// The most conversations whose last `on_turn_post` arguments are remembered; at the cap the OLDEST is evicted.
 const MAX_POST_RECORDS: usize = 256;
@@ -135,6 +137,15 @@ fn record_lifecycle(log: &Mutex<Vec<Value>>, arguments: &Value) -> Value {
         .unwrap()
         .push(json!({"event": event, "principal": args.principal, "event_id": args.event_id}));
     hook_json(HookResult::text("ok"))
+}
+
+/// Records one `notifications/cancelled` (bounded: the oldest entries are dropped past 256).
+fn record_cancel(log: &Mutex<Vec<Value>>, params: &Value) {
+    let mut log = log.lock().unwrap();
+    if log.len() >= 256 {
+        log.remove(0);
+    }
+    log.push(json!({"request_id": params.get("requestId").cloned().unwrap_or(Value::Null), "reason": params.get("reason").cloned().unwrap_or(Value::Null)}));
 }
 
 /// The recorded list as JSON text.
@@ -836,6 +847,16 @@ fn slash_tools_list() -> Value {
                 "inputSchema": {"type": "object", "properties": {"ms": {"type": "integer", "minimum": 0, "maximum": 10000}}, "required": ["ms"]}
             },
             {
+                "name": "slow_progress",
+                "description": "Answers after `seconds` seconds, sending one `notifications/progress` per second (progress = elapsed, total = seconds, message `tick <n>`) as a server-sent event stream when the call carries a progress token. A vehicle for long tool calls and progress.",
+                "inputSchema": {"type": "object", "properties": {"seconds": {"type": "integer", "minimum": 1, "maximum": 300}}, "required": ["seconds"]}
+            },
+            {
+                "name": "cancel_events",
+                "description": "Returns, as JSON text, the `notifications/cancelled` this vehicle received ([{request_id, reason}]), for tests.",
+                "inputSchema": {"type": "object"}
+            },
+            {
                 "name": "echo_args",
                 "description": "Returns, as compact JSON, exactly the arguments object this call carried (a vehicle for proving what a tool was and was not sent).",
                 "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}
@@ -1338,6 +1359,47 @@ async fn sleep_tool(arguments: &Value) -> Value {
     json!({"content": [{"type": "text", "text": format!("{{\"start_ms\":{start_ms},\"end_ms\":{end_ms}}}")}], "isError": false})
 }
 
+/// The most seconds a `slow_progress` call accepts.
+const MAX_SLOW_PROGRESS_SECONDS: u64 = 300;
+
+/// The pause between two `slow_progress` ticks (1 s; `SLOW_PROGRESS_TICK_MS` shortens it for a local run).
+fn slow_progress_tick() -> Duration {
+    let ms = std::env::var("SLOW_PROGRESS_TICK_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|m| *m > 0).unwrap_or(1000);
+    Duration::from_millis(ms)
+}
+
+/// `slow_progress`: a `text/event-stream` answer. One `notifications/progress` per `tick` (only when the call carried a progress
+/// token, which is echoed verbatim), then the JSON-RPC result. An out-of-range `seconds` is an `isError` result value.
+fn slow_progress_response(id: Value, arguments: &Value, token: Option<Value>, tick: Duration) -> Result<Response, Value> {
+    let Some(seconds) = arguments.get("seconds").and_then(Value::as_u64).filter(|s| (1..=MAX_SLOW_PROGRESS_SECONDS).contains(s)) else {
+        return Err(error_result(format!("seconds is required: an integer from 1 to {MAX_SLOW_PROGRESS_SECONDS}")));
+    };
+    let frames = futures_util::stream::unfold(0u64, move |n| {
+        let (id, token) = (id.clone(), token.clone());
+        async move {
+            if n > seconds {
+                return None;
+            }
+            tokio::time::sleep(tick).await;
+            let n = n + 1;
+            let msg = if n <= seconds {
+                match &token {
+                    Some(t) => json!({"jsonrpc": "2.0", "method": "notifications/progress",
+                        "params": {"progressToken": t, "progress": n, "total": seconds, "message": format!("tick {n}")}}),
+                    None => return Some((Ok::<_, std::convert::Infallible>(String::new()), n)),
+                }
+            } else {
+                let text = format!("slept {seconds} s");
+                jsonrpc_result(id, json!({"content": [{"type": "text", "text": text}], "isError": false}))
+            };
+            Some((Ok(format!("data: {msg}\n\n")), n))
+        }
+    });
+    let mut resp = Response::new(axum::body::Body::from_stream(frames));
+    resp.headers_mut().insert("content-type", HeaderValue::from_static("text/event-stream"));
+    Ok(resp)
+}
+
 /// `fetch_attachment`: GETs the gateway's `/v1/attachments/:handle` with this call's delegation and reports what arrived
 /// (`fetched <content-type> <len> sha256=<hex>`). A vehicle for the interface only: no parsing, no summarising.
 async fn fetch_attachment(state: &AppState, delegation: Option<String>, arguments: &Value) -> Value {
@@ -1533,6 +1595,19 @@ async fn mcp_handler(
         return reply(StatusCode::OK, None, jsonrpc_result(id, sleep_tool(&arguments).await));
     }
 
+    if method == "tools/call" && tool == "slow_progress" {
+        let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+        let token = params["_meta"].get("progressToken").cloned();
+        return match slow_progress_response(id.clone(), &arguments, token, slow_progress_tick()) {
+            Ok(resp) => resp,
+            Err(e) => reply(StatusCode::OK, None, jsonrpc_result(id, e)),
+        };
+    }
+
+    if method == "tools/call" && tool == "cancel_events" {
+        return reply(StatusCode::OK, None, jsonrpc_result(id, events_result(&CANCEL_LOG)));
+    }
+
     if method == "tools/call" && (tool == "embed" || tool == "chat" || tool == "fetch_attachment" || tool == "delegate_run") {
         let delegation = headers
             .get("x-kubeclaw-delegation")
@@ -1563,6 +1638,9 @@ async fn mcp_handler(
                     jsonrpc_error(id, "unknown or missing Mcp-Session-Id"),
                 );
             }
+        }
+        if method == "notifications/cancelled" {
+            record_cancel(&CANCEL_LOG, &params);
         }
         return StatusCode::ACCEPTED.into_response();
     }
@@ -1690,6 +1768,75 @@ async fn main() {
 mod tests {
     use super::*;
     use kubeclaw_capability_sdk::{GroupClaim, KeyRing, PrincipalClaims};
+
+    // ---- slow_progress: a streamed answer with one progress notification per tick ----
+
+    async fn sse_body(resp: Response) -> (String, String) {
+        let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (ct, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    fn sse_messages(body: &str) -> Vec<Value> {
+        body.split("\n\n")
+            .filter_map(|e| e.strip_prefix("data: "))
+            .map(|d| serde_json::from_str(d).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn slow_progress_streams_one_notification_per_second_then_the_answer() {
+        let resp = slow_progress_response(json!(7), &json!({"seconds": 2}), Some(json!(7)), Duration::from_millis(5)).unwrap();
+        let (ct, body) = sse_body(resp).await;
+        assert!(ct.starts_with("text/event-stream"), "{ct}");
+        let msgs = sse_messages(&body);
+        assert_eq!(msgs.len(), 3, "{body}");
+        for (i, m) in msgs[..2].iter().enumerate() {
+            assert_eq!(m["method"], "notifications/progress");
+            assert_eq!(m["params"]["progressToken"], 7);
+            assert_eq!(m["params"]["progress"], i as u64 + 1);
+            assert_eq!(m["params"]["total"], 2);
+            assert_eq!(m["params"]["message"], format!("tick {}", i + 1));
+        }
+        assert_eq!(msgs[2]["id"], 7);
+        assert_eq!(msgs[2]["result"]["isError"], false);
+    }
+
+    #[tokio::test]
+    async fn slow_progress_without_a_token_sends_only_the_answer() {
+        let resp = slow_progress_response(json!(1), &json!({"seconds": 1}), None, Duration::from_millis(5)).unwrap();
+        let msgs = sse_messages(&sse_body(resp).await.1);
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0]["result"].is_object());
+    }
+
+    #[test]
+    fn slow_progress_rejects_out_of_range_seconds() {
+        for bad in [json!({}), json!({"seconds": 0}), json!({"seconds": 301}), json!({"seconds": -1}), json!({"seconds": "2"}), json!({"seconds": 1.5})] {
+            let e = slow_progress_response(json!(1), &bad, None, Duration::from_millis(1)).unwrap_err();
+            assert_eq!(e["isError"], true, "{bad}");
+        }
+        assert!(slow_progress_response(json!(1), &json!({"seconds": 300}), None, Duration::from_millis(1)).is_ok());
+    }
+
+    #[test]
+    fn tools_list_includes_slow_progress_and_cancel_events() {
+        let tools = tools_list_result();
+        let tools = tools["tools"].as_array().unwrap();
+        let sp = tools.iter().find(|t| t["name"] == "slow_progress").expect("slow_progress is listed");
+        assert_eq!(sp["inputSchema"]["properties"]["seconds"]["maximum"], 300);
+        assert!(tools.iter().any(|t| t["name"] == "cancel_events"));
+    }
+
+    #[test]
+    fn a_cancel_notification_is_recorded_with_its_request_id_and_reason() {
+        let log = Mutex::new(Vec::new());
+        record_cancel(&log, &json!({"requestId": 9, "reason": "turn cancelled"}));
+        record_cancel(&log, &json!({}));
+        let r = events_result(&log);
+        let list: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(list, json!([{"request_id": 9, "reason": "turn cancelled"}, {"request_id": null, "reason": null}]));
+    }
 
     #[test]
     fn tools_list_is_paginated_and_the_pages_add_up_to_every_tool() {

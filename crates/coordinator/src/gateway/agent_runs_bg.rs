@@ -73,7 +73,20 @@ pub(crate) fn view_json(child: &ChildRun) -> Map<String, Value> {
         "pending_approval_id".to_string(),
         json!(child.pending_approval_id),
     );
+    m.insert("progress".to_string(), progress_json(child));
     m
+}
+
+/// `{"note", "at"}` while the child task carries a progress note, else `null`
+/// (docs/specs/2026-12-24-v2-long-running-tools.md LT19). Never shown to the run's own model.
+fn progress_json(child: &ChildRun) -> Value {
+    match (&child.progress_note, child.progress_at) {
+        (Some(note), Some(at)) => json!({
+            "note": note,
+            "at": crate::admin::timefmt::rfc3339(at),
+        }),
+        _ => Value::Null,
+    }
 }
 
 /// The answer of a new start: the run object with no result yet (202). A replay (200) answers the full view, result included.

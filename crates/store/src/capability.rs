@@ -32,6 +32,8 @@ pub struct CapabilityRow {
     /// Tool policy (docs/specs/2026-11-09-v2-capability-tools.md): `None` = every tool the server lists. A damaged stored value is
     /// `allow: Some([])` (see `tools_from_db`).
     pub tools: Option<crate::registry::ToolPolicy>,
+    /// Per-tool `tools/call` timeouts in seconds by raw tool name (docs/specs/2026-12-24-v2-long-running-tools.md LT2); read leniently.
+    pub tool_timeouts: std::collections::BTreeMap<String, u32>,
 }
 
 impl CapabilityRow {
@@ -100,7 +102,7 @@ impl CapabilityRow {
     }
 }
 
-/// (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools, parallel_tools, upstream, tools)
+/// (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools, parallel_tools, upstream, tools, tool_timeouts)
 type CapabilitySqlRow = (
     String,
     String,
@@ -113,10 +115,11 @@ type CapabilitySqlRow = (
     serde_json::Value,
     Option<serde_json::Value>,
     Option<serde_json::Value>,
+    serde_json::Value,
 );
 
 fn into_row(
-    (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools, parallel_tools, upstream, tools): CapabilitySqlRow,
+    (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools, parallel_tools, upstream, tools, tool_timeouts): CapabilitySqlRow,
 ) -> CapabilityRow {
     let uses = crate::registry::uses_from_db("capability", &name, uses);
     let identity_claims =
@@ -126,6 +129,7 @@ fn into_row(
     let parallel_tools = crate::registry::parallel_tools_from_db(&name, parallel_tools);
     let upstream = crate::registry::upstream_from_db(&name, upstream);
     let tools = crate::registry::tools_from_db(&name, tools);
+    let tool_timeouts = crate::registry::tool_timeouts_from_db(&name, &tool_timeouts);
     // An upstream capability is never a hook target (the admin route refuses the combination; a stored row is not re-validated),
     // so no hook caller can dial it directly with the KubeClaw identity token.
     let hooks = if upstream.is_some() { Vec::new() } else { hooks };
@@ -141,6 +145,7 @@ fn into_row(
         parallel_tools,
         upstream,
         tools,
+        tool_timeouts,
     }
 }
 
@@ -148,7 +153,7 @@ pub async fn load_all_capability_manifests(
     pool: &sqlx::PgPool,
 ) -> anyhow::Result<Vec<CapabilityRow>> {
     let rows: Vec<CapabilitySqlRow> = sqlx::query_as(
-        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools, parallel_tools, upstream, tools FROM capability_manifest",
+        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools, parallel_tools, upstream, tools, tool_timeouts FROM capability_manifest",
     )
     .fetch_all(pool)
     .await?;
@@ -161,7 +166,7 @@ pub async fn load_capability_manifest(
     name: &str,
 ) -> anyhow::Result<Option<CapabilityRow>> {
     let row: Option<CapabilitySqlRow> = sqlx::query_as(
-        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools, parallel_tools, upstream, tools FROM capability_manifest WHERE name = $1",
+        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools, parallel_tools, upstream, tools, tool_timeouts FROM capability_manifest WHERE name = $1",
     )
     .bind(name)
     .fetch_optional(pool)
@@ -207,6 +212,7 @@ mod tests {
             parallel_tools: Vec::new(),
             upstream: None,
             tools: None,
+            tool_timeouts: Default::default(),
         }
     }
 
@@ -226,6 +232,7 @@ mod tests {
             serde_json::json!([]),
             None,
             None,
+            serde_json::json!({}),
         ));
         assert_eq!(row.hook_scope(HookKind::OnTurnPre), HookScope::All);
         assert_eq!(row.hook_scope(HookKind::OnToolCall), HookScope::Granted, "a hook without an entry is granted");

@@ -736,6 +736,7 @@ fn build_gateway_state(
             broker_bare_base_url,
         )?
         .with_capabilities(deps.capabilities.clone())
+        .with_capability_tool_timeout_max(std::time::Duration::from_secs(config.capability_tool_timeout_max_seconds))
         .with_health(deps.health.clone())
         .with_catalog(Arc::new(catalog.clone()))
         .with_services(deps.services.clone())
@@ -797,7 +798,9 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
             capability_roots,
         )
         // The broker base the gateway's `UpstreamClient` uses; an upstream capability is reached through it.
-        .with_broker(broker_bare_base_url.clone(), keyring.clone()),
+        .with_broker(broker_bare_base_url.clone(), keyring.clone())
+        // A background run's call reports its progress to the run's task; the gateway's client has no sink.
+        .with_progress_sink(Arc::new(crate::capability::progress::DbProgressSink { pool: pool.clone() })),
     );
 
     let VerifierSet { oidc, matrix, signed_webhook, channel_verifiers, oidc_authenticator } =
@@ -873,6 +876,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
                 allowed_models: config.profile_allowed_models(),
                 max_output_tokens,
                 thinking_budget_tokens: thinking_budget,
+                max_iterations: config.agent_max_iterations,
             },
         )
         .with_signal_bus(signal_bus.clone(), config.signal_poll)
@@ -880,6 +884,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         .with_agent_run_api(Arc::downgrade(&(agent_launcher.clone() as Arc<dyn crate::turn::agent::api::ApiRunStarter>)))
         .with_background_max_seconds(config.background.max_deadline_seconds)
         .with_tool_scratch_max_mib(config.background.scratch_max_mib)
+        .with_capability_tool_timeout_max_seconds(config.capability_tool_timeout_max_seconds)
         .with_sandbox_warm_max_seconds(config.sandbox_warm_max_seconds)
         .with_sandbox_warm_task_max_seconds(config.sandbox_warm_task_max_seconds)
         .with_volume_max_mib(config.volume_max_mib)

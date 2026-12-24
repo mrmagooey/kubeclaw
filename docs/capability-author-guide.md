@@ -74,7 +74,7 @@ another's values, and a `_meta` a caller supplies on a nested `/mcp` call is nev
 | `kubeclaw/agent_run_id` | the subagent run (`kubeclaw/run_agent`) making this call; absent on every call of an ordinary turn | the turn loop |
 | `kubeclaw/max_response_bytes` | advisory size budget for your reply | the turn loop |
 
-A key whose value is unknown or empty is omitted, and `_meta` is absent when no key applies. The identity token
+A key whose value is unknown or empty is omitted. Every `tools/call` also carries `_meta.progressToken` (a JSON number equal to the request id), so a hook or lifecycle call carries only that token. The identity token
 (`x-kubeclaw-delegation`) is unchanged. Example request body (for a 200k-token window and a single call the budget is 100000):
 
 ```json
@@ -495,7 +495,12 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
 - Limits: each request has a 133 s deadline (504 `timeout_error`). Guard time
   does not use it up: while the `on_tool_call` guards run, the deadline is held
   open by the longest guard budget and keeps only the time the guards used. The
-  dial gets `min(120 s, time left - 1 s)`. Guards run after the charge, so when
+  dial gets `min(the tool's timeout, time left - 1 s)`, where the tool's timeout is the callee's `tool_timeouts` value for that tool under the
+  operator ceiling (`KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS`) and 120 s when it has none. A call to a tool with a longer timeout first
+  lengthens the request deadline by the difference (to the tool's timeout plus 13 s, held until the dial ends), so a caller's HTTP client must
+  wait at least the tool's timeout plus 13 s, or it gives up first. A nested callee's own delegation (when it declares `uses`) lives
+  only as long as the token of the call that reached the callee: a nested call that outlives its caller's token still runs, but the callee's
+  own gateway calls then fail with 401 for the rest of the call. Guards run after the charge, so when
   less than 2 s is left once they finish the call is not dialled and ends as an
   `isError` result `the call had no time left after its guards` (`deadline`),
   and a dial that does not answer in time ends as `the capability did not answer
@@ -972,7 +977,14 @@ turn's start) passes. Spec: `docs/specs/2026-10-05-v2-turn-control.md`.
   `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":<id of that request>,"reason":"turn cancelled"}}`,
   with the same bearer identity token and `Mcp-Session-Id` and no delegation header. It may arrive
   while your handler is still mid-call. You MAY stop the work. You are NOT guaranteed to receive it
-  (a timeout, a restart, a network failure), and you cannot rely on it to release resources.
+  (a restart, a network failure), and you cannot rely on it to release resources.
+- **A call that fails on the coordinator's side is cancelled too.** When the request was sent and the response then fails to read (over the size limit, not valid UTF-8, malformed event data, a broken stream), the same `notifications/cancelled` is sent with the reason `tool call failed`, then the `DELETE`.
+- **A call that runs out of time is cancelled the same way.** When a `tools/call` is cut by its own timeout (the 120 s default or a
+  `tool_timeouts` value, [section 5i](#5i-what-the-coordinator-sends-you)), the coordinator sends the same `notifications/cancelled` with the reason
+  `tool call timed out`, then the session `DELETE`. The notification is best effort and bounded by 2 s, like the others. The work you
+  had started may still have taken effect: the model is told the call may or may not have completed, so make a repeated call safe with an
+  idempotency key. `kubeclaw/tool_use_id` in `params._meta` identifies the model's call, and your own key or the call's arguments identify the work (a
+  model that is told the call may not have completed can ask again with a new call id).
 - **A coordinator failover looks like a restart.** An operator may run several coordinators (INSTALL, "Running several coordinators
   (active mode)"). When one stops or fails (a rolling update, a drain, a node loss, a Postgres restart), what you see is what a
   coordinator restart shows: your connection is dropped, a `notifications/cancelled` may or may not arrive, and the turn is resumed by
@@ -1000,6 +1012,33 @@ turn's start) passes. Spec: `docs/specs/2026-10-05-v2-turn-control.md`.
 - **Long work is not a turn.** A call that needs more than the turn deadline (a multi-hour scan, a
   re-index) belongs in your own deployment with service-mode gateway access (section 5), not in a long
   turn. A task with a handle whose completion delivers a follow-up turn is section 5g.
+- **A long tool call, and its progress.** A tool that takes minutes inside one call declares its time in `tool_timeouts` (section 5i; the
+  operator ceiling decides whether the declaration takes effect). For example, the manifest member `"tool_timeouts": {"scan_repo": 600}`
+  gives `scan_repo` 600 s, but only where the operator has also set `KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS=600` or more: the
+  ceiling defaults to 120, and the declaration is then clamped to 120 s without an error. Every `tools/call` carries
+  `params._meta.progressToken`, a JSON number equal to the JSON-RPC request id. To report progress, answer with a streamed response
+  (`text/event-stream`) and send `notifications/progress` events with that token before the final result: `progress` (a number), and
+  optionally `total` (a number) and `message` (a string; `null` counts as absent). A notification with another token, a missing or
+  non-numeric `progress`, or a `message` that is neither a string nor null is ignored without failing the call. Progress is kept only for a
+  call that a BACKGROUND agent run made (section 5q, "Porting an agent framework"): the coordinator writes `<tool>: <message>` (or
+  `<tool>: <progress> of <total>`, or `<tool>: progress <progress>`) as the run's own task note, with control characters turned into spaces
+  and the text cut to 200 characters, and at most once every 10 s per call (the latest message wins; one still held when the call ends is
+  lost). The engine reads it as the `progress` member of the run object (5q); the run's own model never sees it, but the note is text
+  your capability authored and a task view shows it (for a model-started run, the parent turn's `kubeclaw/list_tasks`), so a model can read
+  it: keep it plain status, never a secret or an instruction. In a conversation turn or a foreground run the notifications are read and dropped.
+  Progress never extends a timeout. The bytes of progress notifications do not count toward the 1 MiB response limit (5i); they have a budget
+  of their own (4 MiB per call, after which further notifications are ignored and the call goes on), and every other byte of the
+  response counts. The coordinator stops reading at the final result: do not send anything after it, as it is not read, and it may be cut
+  off when the connection is dropped. The broker's 60 s idle gap (5i) counts a progress notification as data.
+  A call that is cut mid-flight is not retried and its work may have finished, so plan for it. A drain, a failover or a lease self-stop of
+  the coordinator drops the call (you see the connection close, and `notifications/cancelled` if it can be sent), and the resumed turn or run
+  is told the call may or may not have completed. Make a repeated call safe with an idempotency key on `kubeclaw/tool_use_id`
+  (`params._meta`), or for work longer than the drain window (120 s by default) start it and return a handle the model polls. The
+  credentials of the call do not outlive it: the delegation token lives the tool's timeout plus 5 s, but the identity token (about 60 s)
+  and the per-user credential token (`x-kubeclaw-user-credentials`, 120 s) are minted when the call starts and are not extended, so an
+  extended call that verifies the identity token or spends the credential token late finds it expired: do the work that needs either
+  first, or keep what you derived from it. The conformance kit's own client waits at most 120 s for a request, so it cannot exercise a
+  declared long tool.
 
 ## 5f-1. Approval for sensitive tools (`approval_tools`)
 
@@ -1661,7 +1700,7 @@ thing.)
 - **`MCP-Protocol-Version` after `initialize`.** Every request after `initialize` carries `MCP-Protocol-Version`: the `protocolVersion`
   your `initialize` answer returned, or `2025-06-18` if it returned none. That covers `notifications/initialized`, `tools/list`,
   `tools/call`, hook calls, `notifications/cancelled` and the closing `DELETE`. `initialize` itself does not carry it.
-- **Lifecycle hook calls are the exception to the user headers.** `kubeclaw/on_principal_*` calls ([section 5m](#5m-principal-lifecycle-hooks)) carry the lifecycle identity token and NO `x-kubeclaw-delegation`, no `x-kubeclaw-user-credentials` and no request `_meta`.
+- **Lifecycle hook calls are the exception to the user headers.** `kubeclaw/on_principal_*` calls ([section 5m](#5m-principal-lifecycle-hooks)) carry the lifecycle identity token and NO `x-kubeclaw-delegation`, no `x-kubeclaw-user-credentials` and no `kubeclaw/*` request `_meta` (the request still carries `_meta.progressToken`, as every `tools/call` does).
 - **Attachments reach you through `kubeclaw/on_attachment`, or by handle.** A `tools/call` carries the model's arguments and nothing else about the user's attachments; to fetch an earlier one, declare `uses.attachments` and `GET /v1/attachments/:handle` ([section 5e](#5e-returning-content-what-the-model-and-the-user-each-see)).
 - **Redirects are never followed.** A 3xx from your endpoint is a failure, so serve the endpoint at the registered URL.
 - **A fresh session for every operation.** Each `tools/list`, `tools/call`, hook call and health probe does `initialize`, then
@@ -1681,13 +1720,20 @@ thing.)
   are kept. The same rule applies to the tools other capabilities see through `/mcp`.
 - **Arguments are checked against your `inputSchema`** before the call (section 2), so, unless your schema cannot be compiled (then it is not enforced), a call that reaches you has arguments
   matching it. Calls through `/mcp` are not checked.
-- **120 seconds per request, body included.** Every request to you (`initialize`, `tools/list` pages, `tools/call`) has a 120 s timeout
-  that covers reading the whole response body (`CAPABILITY_CALL_TIMEOUT`, `crates/coordinator/src/capability/mod.rs`). There is no
-  per-capability setting. When it passes, the call fails with a timeout error. A capability that calls an upstream through a dynamic or public broker entry is also cut off by the broker when that upstream sends nothing for 60 s (`DYNAMIC_READ_TIMEOUT`), even though the request timeout is 120 s.
-- **Cancellation is separate from the timeout.** `notifications/cancelled`, then the session `DELETE`, is sent only when the turn is
-  cancelled or hits its own deadline while a `tools/call` is out ([section 5f](#5f-cancellation-the-turn-deadline-and-long-work)).
-  Work that can take longer than 120 s belongs in a background task: return a handle and complete it later ([section 5g](#5g-background-tasks)).
-- **1 MiB per response.** A response body over 1 MiB (`MAX_RESPONSE_BYTES`, `capability/mod.rs`) is aborted and the call fails
+- **120 seconds per request, body included, unless you declare more for a tool.** Every request to you (`initialize`, `tools/list` pages, `tools/call`) has a 120 s timeout
+  that covers reading the whole response body (`CAPABILITY_CALL_TIMEOUT`, `crates/coordinator/src/capability/mod.rs`). That is the default, and the timeout of every
+  request except the `tools/call` of a tool your manifest gives a value in `tool_timeouts` (a top-level member next to `tools`, tool name to whole seconds `1..=3600`; a
+  value below 120 shortens that tool's calls). The value is the most the operator allows, never more: the operator ceiling `KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS`
+  (default 120, up to 3600) limits it, a stored value above the ceiling is clamped silently when the call is made and the PUT warns, and a ceiling left at 120
+  means no call runs longer than 120 s. A declared call is also cut short by the turn or run that made it: it never gets more than the time its turn or run has left
+  (but never less than 120 s), and a call that is not longer than 120 s is never shortened. When the call passes its timeout it fails with a timeout error; for a declared timeout the
+  model is told `timeout after <T> s; the call may or may not have completed. Check before repeating it.`, so make the work safe to repeat (see the `kubeclaw/tool_use_id`
+  advice in [section 5f](#5f-cancellation-the-turn-deadline-and-long-work)). Only a timeout of the `tools/call` request itself gets that text; a timeout of `initialize` keeps the short default text. A capability that calls an upstream through a dynamic or public broker entry is also cut off by the broker when that upstream sends nothing for 60 s (`DYNAMIC_READ_TIMEOUT`), whatever the tool's timeout: a long tool on an `upstream` capability must send `notifications/progress` at least that often, and a PUT that declares `tool_timeouts` on one warns. The reference sidecar `capability-auth-proxy` has the same shape: its `PROXY_TIMEOUT_SECS` (default 120) is the longest idle gap between response chunks, not a total.
+- **Cancellation is separate from the timeout, and a timeout cancels.** `notifications/cancelled`, then the session `DELETE`, is sent when the turn
+  is cancelled or hits its own deadline while a `tools/call` is out, and also when a `tools/call` is cut by its own timeout, with the reason
+  `tool call timed out` ([section 5f](#5f-cancellation-the-turn-deadline-and-long-work)). Work that can take longer than the tool's timeout is your choice: declare a long
+  tool (`tool_timeouts`, a call the model waits for inside its turn or run) or return a handle and complete the work later in a background task ([section 5g](#5g-background-tasks)).
+- **1 MiB per response.** A response body over 1 MiB (`MAX_RESPONSE_BYTES`, `capability/mod.rs`; the bytes of `notifications/progress` events do not count, see section 5f) is aborted, the coordinator sends `notifications/cancelled` with the reason `tool call failed`, and the call fails
   with an error ending `(the limit is 1048576 bytes: request less or paginate)`; base64 and JSON framing count. Truncate or
   page your own output instead of letting the call fail. The turn loop sends `kubeclaw/max_response_bytes` in `params._meta`
   ([section 2](#2-in-turn-in-a-capability)): at most 1 MiB, and advisory, since content above it will not reach the model in full.
@@ -2453,7 +2499,7 @@ a routing decision. Schema: `crates/proto/schemas/hook-on-task-complete-args.sch
 **The token.** `Authorization: Bearer <identity token>` as in [section 5b](#5b-verifying-the-identity-token) with `aud` = your capability name,
 `purpose` = `task_event`, `sub` = the task's principal (the user), `channel_instance` = the task's channel, and `conversation_ref` is empty. It carries
 the claims your manifest's `identity_claims` declares (section 5c), with the usual rule: on a channel that is not verified there is no `email`,
-`username` or `groups`, and `channel_verified` is `false`. There is no `x-kubeclaw-delegation`, no user-credential header and no request `_meta`; the
+`username` or `groups`, and `channel_verified` is `false`. There is no `x-kubeclaw-delegation`, no user-credential header and no `kubeclaw/*` request `_meta` (only `_meta.progressToken`, as on every `tools/call`); the
 token lives about 60 seconds. `verify_identity` accepts any purpose, so the fence is yours: any token with a `purpose` may call only the hook it
 is for (`probe`: nothing; `lifecycle`: the three lifecycle hooks of section 5m; `task_event`: this hook), the hook itself needs `purpose` =
 `task_event`, and a token with any other purpose may call nothing. Conformance check C18 tests it (section 5l). **This is a breaking change for
@@ -2588,9 +2634,11 @@ Plans: Free, Team, Enterprise (https://example.com/pricing).
 
 ### What runs inside a run
 
-The run's system prompt starts with `kubeclaw-subagent-v1` followed by the profile's prompt; the operator's instance prompt is not used. The loop is at most the profile's `max_iterations` (default 10, 1 to 25) model calls under `timeout_seconds` (foreground, default 300, 10 to 600; also bounded by what is left of the parent's turn) or the task's deadline (background). When the context window fills, the run first compacts: it asks its own model to summarise the older part of its transcript and continues with the summary, at most 3 times per run. Only when it cannot (the cap is reached, no safe cut exists, the summariser fails, or a compaction makes no progress) or when the iterations run out does it make ONE final call with no tools whose last user line is `kubeclaw-subagent-v1: context limit reached; report what you have found so far` (the same line for both endings), and end `context_exhausted` or `max_iterations` with that report, which is the fallback. A background run's transcript is stored in the database while it runs (and deleted when it ends) so it can be resumed; it is never shown to anyone.
+The run's system prompt starts with `kubeclaw-subagent-v1` followed by the profile's prompt; the operator's instance prompt is not used. The loop is at most the profile's `max_iterations` (default 10, 1 to 25 by default, up to `KUBECLAW_AGENT_MAX_ITERATIONS`, at most 100) model calls under `timeout_seconds` (foreground, default 300, 10 to 600; also bounded by what is left of the parent's turn) or the task's deadline (background). When the context window fills, the run first compacts: it asks its own model to summarise the older part of its transcript and continues with the summary, at most 3 times per run. Only when it cannot (the cap is reached, no safe cut exists, the summariser fails, or a compaction makes no progress) or when the iterations run out does it make ONE final call with no tools whose last user line is `kubeclaw-subagent-v1: context limit reached; report what you have found so far` (the same line for both endings), and end `context_exhausted` or `max_iterations` with that report, which is the fallback. A background run's transcript is stored in the database while it runs (and deleted when it ends) so it can be resumed; it is never shown to anyone.
 
-The run's tools are the parent's visible tools intersected with the profile's `tools` list (`"*"`, an exact model-visible name, or `<capability>__*`), minus every built-in except one (`kubeclaw/start_agent` is never available in a run; `kubeclaw/run_agent` is kept only for a model-started run whose profile `tools` names it explicitly and whose depth is below `KUBECLAW_AGENT_MAX_RUN_DEPTH`, default 1: such a run may start a foreground child, which takes the parent's identity and a subset of its tools; INSTALL "Nested subagent runs") and every background registry tool. Statically approval-gated tools (`requires_approval`, `approval_tools`) and tools whose egress gate needs approval stay in the list only for a model-started run whose parent turn had a user present (an inbound turn, not a capability-started run and not a scheduled or task-result turn); every other run drops them as before. It can therefore never reach a tool the user could not call. Inner calls follow the same parallel rules as the parent's ([5f-2](#5f-2-parallel-calls-parallel_tools)): the parallel-safe calls of one model reply run at once, bounded per turn by `KUBECLAW_TURN_TOOL_CONCURRENCY` (the foreground runs of one turn share the parent turn's limit; each background run has its own), and results keep call order. Images are off inside a run, and attachments are neither passed in nor produced.
+The run's tools are the parent's visible tools intersected with the profile's `tools` list (`"*"`, an exact model-visible name, or `<capability>__*`), minus every built-in except one (`kubeclaw/start_agent` is never available in a run; `kubeclaw/run_agent` is kept only for a model-started run whose profile `tools` names it explicitly and whose depth is below `KUBECLAW_AGENT_MAX_RUN_DEPTH`, default 1: such a run may start a foreground child, which takes the parent's identity and a subset of its tools; INSTALL "Nested subagent runs") and every background registry tool a run cannot run in-line (below). Statically approval-gated tools (`requires_approval`, `approval_tools`) and tools whose egress gate needs approval stay in the list only for a model-started run whose parent turn had a user present (an inbound turn, not a capability-started run and not a scheduled or task-result turn); every other run drops them as before. It can therefore never reach a tool the user could not call. Inner calls follow the same parallel rules as the parent's ([5f-2](#5f-2-parallel-calls-parallel_tools)): the parallel-safe calls of one model reply run at once, bounded per turn by `KUBECLAW_TURN_TOOL_CONCURRENCY` (the foreground runs of one turn share the parent turn's limit; each background run has its own), and results keep call order. Images are off inside a run, and attachments are neither passed in nor produced.
+
+**Background registry tools inside a run.** A foreground run is offered no registry tool that declares `background`, and neither is a direct tool call or discovery. A BACKGROUND run is offered one, and runs it in-line, unless it also declares `background.reporting` or `volumes` (such a tool is not offered at all). An in-line call is an ordinary foreground tool call: no task row is created, no task id is returned, and the call waits for the result, which the model gets as the tool result (the foreground output rules, the 8 MiB log cap and redaction apply). Its time limit is the smaller of the tool's effective deadline (its `background.deadline_seconds` under the operator's `KUBECLAW_BACKGROUND_JOB_MAX_SECONDS`) and the run time left. With less than 10 s of run time left the call is refused with `This tool needs more run time than is left; it was not started.` and nothing is started; a tool that declares `volumes` is not offered (a registration refuses the pair; a hand-edited row that has it stays refused at the call as well). In-line tools never run in parallel with other calls of a model reply. The tool's description loses the "runs in the background" suffix. The call is not counted against `KUBECLAW_BACKGROUND_JOBS_MAX`; it holds one of the run's inner-call permits (`KUBECLAW_TURN_TOOL_CONCURRENCY`, default 4) for the whole Job. A background registry tool that only appears in a model-started background run's own task scope is not offered in-line: the in-line rule applies to the tools the parent's listing already shows. A cancel, the run deadline or a graceful drain deletes the Job; a hard kill of the coordinator leaves it to its own deadline while the resumed run, told the call may not have completed, can start it again, so make such tools idempotent.
 
 Every per-call gate applies to every inner call unchanged: re-authorization against the user's grants and the channel ceiling, argument validation, `on_tool_call` and `on_tool_result` guards, quotas (`tool_invocation` per call), the Job sandbox and egress, and the rationale property. Approvals follow the same rule. In a model-started run with a user present, a gated tool and a guard `ask` ask that user: a foreground run through the parent turn's ordinary prompt, a background run by parking (the run waits, the owner decides on `/v1/approvals` or in kc-approval-ui; INSTALL "Approvals inside subagent runs", spec `docs/specs/2026-11-24-v2-agent-run-approvals.md`); the approval carries `agent_run: {id, profile, mode}` and `parked`. In a run started by a capability (`POST /v1/agent-runs`), or whose parent had no user, no approval is ever asked: gated tools are not offered and a guard `ask` is refused as for a scheduled turn (`no_user`). A capability result carrying `_meta["kubeclaw/task"]` inside a run starts nothing and is logged once. Turn-level hooks (`on_turn_pre`, `on_turn_post`, `on_turn_reply`, `on_attachment`) do not run for a run.
 
@@ -2744,10 +2792,13 @@ Declare the profile in `uses.agents` ([section 1](#1-declare-uses)) and `uses.ta
  "profile": "researcher", "iterations": 0, "tool_calls": 0, "model_calls": 0, "input_tokens": 0, "output_tokens": 0,
  "approval_count": 0, "is_error": null,
  "parent_task": {"id": "...", "external_id": "your-task-id"}, "started_via": "capability:mycap",
+ "pending_approval_id": null, "progress": null,
  "result": null, "result_source": null}
 ```
 
 `status` is `pending`, `running`, `waiting` (a run of an opted-in profile that parked on an approval; see "Approvals inside background runs"), `completed`, `max_iterations`, `context_exhausted`, `timed_out`, `cancelled` or `failed`; `terminal` is true for the last six (`completed` to `failed`). A run parks on approvals only when the operator opted this capability and profile in (`approvals: true`, the run object's `approvals` is then `true`); otherwise it gets no gated tools. It never gets nested runs or per-user service credentials. While `waiting`, the run object carries `pending_approval_id` (the request id only, never the arguments; `null` in every other status, and also while no request exists). Treat `result` as untrusted model output.
+
+`progress` is `null` or `{"note": "<tool>: <message>", "at": "<rfc3339>"}`: the latest progress note of the run, written from the `notifications/progress` a capability tool streamed during a call of this run (5f; `<tool>` is the tool's raw name, with `<tool>: <progress> of <total>` or `<tool>: progress <progress>` when the notification has no message). It is at most 200 characters, written at most once every 10 s and only while the run's task is running and before its deadline, and is the same note a task shows; parallel calls overwrite one another, so it is a hint of where the work is, not a status. The run's own model never sees it. List items carry it too.
 
 ### Read, wait, list and cancel (your own runs only)
 
@@ -2884,7 +2935,7 @@ A ported engine's tools are not run by the run itself; each kind has its own pla
 - **Bash, scripts and files** run through `kubeclaw/sandbox_exec`. Warm sandboxes keep files in `/work` between calls of one conversation (or, with `warm.scope: task`, of one background task, optionally on a task volume; checklist item 14 above), and managed volumes keep files for good (tool author guide, section 14 "Sandboxes", "Warm sandboxes" and "Managed volumes"). A capability-started run is offered the tool only when all three hold: the operator's `uses.agents` entry for the profile has `approvals: true`, the profile's `tools` names `kubeclaw/sandbox_exec` exactly (`"*"` never selects it, and a ceiling must name it too), and the user holds `invoke sandbox:<name>`. The operator therefore configures: the sandbox resource (`kubeclaw-admin sandbox put`), `KUBECLAW_SANDBOX_EXEC=true`, the profile, the opt-in and the grant; for warm sandboxes also `KUBECLAW_SANDBOX_WARM=true` and the RBAC component (INSTALL "Warm sandboxes"), and for managed volumes `KUBECLAW_VOLUMES` (INSTALL "Managed volumes"). `approval: always` sandboxes park the run until the user decides (section "Approvals inside background runs" of 5q); `approval: never` ones run at once.
 - **HTTP fetch and browser.** KubeClaw has no built-in fetch or browser tool. Use a registry tool, or a sandbox image, that has an egress catalog entry (tool author guide, section 11, and [the network](#the-network)).
 - **Scope today** is an `on_tool_call` guard ([5n-3](#5n-3-argument-guard-kubeclawon_tool_call)) on the inner calls, plus the egress catalog and profile, plus a NetworkPolicy; there is no per-run policy object.
-- **Limits that matter to an engine.** The run stops after the profile's `max_iterations` (1 to 25, default 10; status `max_iterations`) and at its deadline (`deadline_seconds`, default the profile's `default_deadline_secs`, 3600). A tool call is bounded by its manifest or sandbox `timeout_seconds`, and a sandbox call's output by the sandbox's own `limits.output_max_bytes`. A foreground tool Job's log is read up to `KUBECLAW_TOOL_OUTPUT_MAX_BYTES` (default 8 MiB; the background path keeps a fixed 8 MiB), and a longer log becomes the result `tool output too large`. Files a capability-started run produces are not returned ([Files](#files) in 5q): write what you need to the result text, or fetch it yourself in a later tool call.
+- **Limits that matter to an engine.** The run stops after the profile's `max_iterations` (default 10; at most `KUBECLAW_AGENT_MAX_ITERATIONS`, 25 unless the operator raised it, up to 100; a stored value above a lowered ceiling is clamped when the run executes; status `max_iterations`) and at its deadline (`deadline_seconds`, default the profile's `default_deadline_secs`, 3600). A tool call is bounded by its manifest or sandbox `timeout_seconds`; a capability tool call by its `tool_timeouts` value (120 s when it has none, [5i](#5i-what-the-coordinator-sends-you)), an extended one cut to the run time left (never below 120 s); a registry tool that declares `background` runs in-line in a background run, up to its effective deadline or the run time left ([5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)); and in a background run a capability call's `notifications/progress` become the run's `progress` member ([5q](#5q-starting-subagent-runs-post-v1agent-runs)), at most one note per 10 s. A sandbox call's output is bounded by the sandbox's own `limits.output_max_bytes`. A foreground tool Job's log is read up to `KUBECLAW_TOOL_OUTPUT_MAX_BYTES` (default 8 MiB; the background path keeps a fixed 8 MiB), and a longer log becomes the result `tool output too large`. Files a capability-started run produces are not returned ([Files](#files) in 5q): write what you need to the result text, or fetch it yourself in a later tool call.
 
 ### Worked example
 
@@ -3104,6 +3155,7 @@ the checks on `PUT /admin/registry/capabilities/<name>` (`kubeclaw-admin registr
 | `upstream` | object `{credential}` | no | none | Registers a third-party MCP server the coordinator reaches through the broker (section 5k-1). |
 | `upstream.credential` | string, 1 to 63 characters | yes, inside `upstream` | | The catalog `Host` entry that stamps the credential; its host, port and scheme must equal `endpoint`'s. `upstream` cannot be combined with `hooks`, `user_credentials`, `credentials`, `uses`, `identity_claims` or `workload`. |
 | `tools` | object | no | none (every tool the server lists) | The tool surface policy for a fronted server (section 5k-2): `allow` (up to 256 unique tool names), `pins` (tool name to the 64-hex SHA-256 of its definition, up to 256) and `descriptions` (tool name to replacement description, 1 to 2048 characters, up to 256). With `allow` present, `pins` and `descriptions` may name only listed tools. |
+| `tool_timeouts` | object, tool name to whole seconds `1..=3600`, up to 256 entries | no | `{}` (every call keeps the 120 s default) | Per-tool `tools/call` timeout. A key must be a name `tools.allow` lists when `allow` is present. A value above the operator ceiling (`KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS`, default 120) is stored and clamped at call time, and a PUT warns (section 5i). |
 
 #### `hook_config` entry
 
@@ -3144,7 +3196,7 @@ through verbatim.
 | 409 `invalid_request_error` | `task_not_running`: the task you are completing or delegating for is cancelled, timed out or past its deadline (final, [section 5g](#5g-background-tasks)) |
 | 503 `api_error` | `token_review_unavailable`: the cluster could not verify your ServiceAccount token (token exchange only, [section 5h](#5h-deploying-your-capability-with-its-own-chart)); retry with backoff |
 | 500 / 502 `api_error` | internal failure / upstream or broker transport failure |
-| 504 `timeout_error` | a `/mcp` request did not complete within its 133 s deadline, which covers the whole request after the 30 s body-read window |
+| 504 `timeout_error` | a `/mcp` request did not complete within its 133 s deadline (the tool's `tool_timeouts` value plus 13 s for a tool with a longer timeout), which covers the whole request after the 30 s body-read window |
 
 ## 7. Diagnosing a refusal
 
@@ -3182,7 +3234,7 @@ Common causes:
 | 403 `tool_pin_unverified` on `/mcp` | the tool is pinned and a fresh listing did not match it, could not be fetched or took over 4 s; no quota is spent (audit `--resource capability:<Y>`) |
 | 400 unknown or ambiguous `/mcp` tool name | the name matches no declared `<Y>__` prefix, or more than one. **Not audited**: there is no audit row to find |
 | `identity_claims_too_large` | the identity token would exceed `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES`: narrow the manifest's `identity_claims` filter (see [The budget](#the-budget)) |
-| 504 on `/mcp` | the callee was too slow; the whole-request deadline is 133 s |
+| 504 on `/mcp` | the callee was too slow; the whole-request deadline is 133 s, or the callee tool's `tool_timeouts` value plus 13 s when that is longer |
 | 403 `wrong_kind` on `/v1/tasks/...` | you presented a turn token or a task delegation: the task routes need your SERVICE token (audit `--resource task-probe:<your capability>`) |
 | 403 `not_declared` on `/v1/tasks/...` | set `uses.tasks: true` in the manifest and re-`put` it |
 | 404 with an empty body on `/v1/tasks/...` | unknown id or another capability's id; right after `tools/call` retry for 30 s ([section 5g](#5g-background-tasks)). The probe is audited under `task-probe:<your capability>` (at most one row per minute) |

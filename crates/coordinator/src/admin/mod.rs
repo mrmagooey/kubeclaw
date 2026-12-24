@@ -239,6 +239,8 @@ pub struct AdminState {
     pub background_max_seconds: u64,
     /// The operator ceiling `put_tool_route` warns `scratch_mib` against (`KUBECLAW_TOOL_SCRATCH_MAX_MIB`).
     pub tool_scratch_max_mib: u32,
+    /// The operator ceiling a capability's `tool_timeouts` warn against (`KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS`).
+    pub capability_tool_timeout_max_seconds: u64,
     /// The ceiling `warm.max_seconds` of a sandbox is validated against (`KUBECLAW_SANDBOX_WARM_MAX_SECONDS`).
     pub sandbox_warm_max_seconds: u64,
     /// The ceiling `warm.max_seconds` of a task-scoped sandbox is validated against (`KUBECLAW_SANDBOX_WARM_TASK_MAX_SECONDS`).
@@ -350,6 +352,7 @@ impl AdminState {
             loop_health: crate::supervise::LoopHealth::global(),
             background_max_seconds: crate::config::BackgroundConfig::default().max_deadline_seconds,
             tool_scratch_max_mib: crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
+            capability_tool_timeout_max_seconds: 120,
             sandbox_warm_max_seconds: crate::config::DEFAULT_SANDBOX_WARM_MAX_SECONDS,
             sandbox_warm_task_max_seconds: crate::config::DEFAULT_SANDBOX_WARM_TASK_MAX_SECONDS,
             volume_max_mib: crate::config::DEFAULT_VOLUME_MAX_MIB,
@@ -575,6 +578,12 @@ impl AdminState {
     /// The operator ceiling `put_tool_route` warns `scratch_mib` against (`KUBECLAW_TOOL_SCRATCH_MAX_MIB`).
     pub fn with_tool_scratch_max_mib(mut self, mib: u32) -> Self {
         self.tool_scratch_max_mib = mib;
+        self
+    }
+
+    /// The operator ceiling a capability's `tool_timeouts` warn against (`KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS`).
+    pub fn with_capability_tool_timeout_max_seconds(mut self, secs: u64) -> Self {
+        self.capability_tool_timeout_max_seconds = secs;
         self
     }
 

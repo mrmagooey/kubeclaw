@@ -2,6 +2,7 @@
 
 - **Date:** 2026-11-12
 - **Status:** approved (auto-develop coherence review, 2026-11-12)
+- **Amended by:** `docs/specs/2026-12-24-v2-long-running-tools.md`: 120 s remains the default and the timeout of every request except a declared tool's `tools/call`.
 - **Why:** a speech-to-text capability (`kubeclaw-capability-transcription`) needs up to about 2 minutes to transcribe a long
   voice note inside `kubeclaw.on_attachment`. The owner chose to raise the **global** capability call timeout rather than add a
   per-hook one, accepting that a hung capability can now hold any call (hook, tool call, gateway `/mcp` callee) for up to

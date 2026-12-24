@@ -1700,6 +1700,7 @@ mod loader_tests {
             uses: Uses::default(),
             identity_claims: None,
             workload: None,
+            tool_timeouts: Default::default(),
         };
         kubeclaw_store::registry::put_capability(&pool, &m).await.unwrap();
         let rows = kubeclaw_store::capability::load_all_capability_manifests(&pool).await.unwrap();
@@ -1756,6 +1757,7 @@ mod loader_tests {
             uses: Uses::default(),
             identity_claims: None,
             workload: None,
+            tool_timeouts: Default::default(),
         };
         kubeclaw_store::registry::put_capability(&pool, &m).await.unwrap();
         let rows = kubeclaw_store::capability::load_all_capability_manifests(&pool).await.unwrap();
@@ -1994,6 +1996,7 @@ mod parallel_eligible_tests {
                     hook_config: Default::default(),
                     approval_tools: approval.iter().map(|s| s.to_string()).collect(),
                     parallel_tools: parallel.iter().map(|s| s.to_string()).collect(),
+                    tool_timeouts: Default::default(),
                 },
                 raw_tool_name: raw.to_string(),
             },
@@ -2104,6 +2107,7 @@ mod unmatched_approval_tests {
             hook_config: Default::default(),
             approval_tools: items.iter().map(|s| s.to_string()).collect(),
             parallel_tools: Vec::new(),
+            tool_timeouts: Default::default(),
         }
     }
 

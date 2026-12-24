@@ -27,6 +27,7 @@ pub fn render_all() -> String {
     crate::outbox_metrics::render(&mut out);
     crate::retention::render(&mut out);
     crate::self_erase::render(&mut out);
+    crate::capability::metrics::render(&mut out);
     crate::usage::render(&mut out);
     crate::turn::metrics::render(&mut out);
     crate::gateway::metrics::render(&mut out);
@@ -123,6 +124,8 @@ mod tests {
             ("kubeclaw_usage_write_failures_total", "counter"),
             ("kubeclaw_budget_check_failures_total", "counter"),
             ("kubeclaw_llm_usage_unmeasured_total", "counter"),
+            ("kubeclaw_capability_call_timeouts_total", "counter"),
+            ("kubeclaw_capability_progress_total", "counter"),
             ("kubeclaw_gateway_requests_total", "counter"),
             ("kubeclaw_gateway_request_seconds", "histogram"),
             ("kubeclaw_gateway_in_flight", "gauge"),

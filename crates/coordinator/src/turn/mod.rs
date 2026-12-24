@@ -1633,6 +1633,38 @@ struct CallEnv<'a> {
     call_base: u32,
     /// The activity entry's publishing handle (`ActivityTap::disabled()` when the turn has none).
     tap: &'a ActivityTap,
+    /// The instant after which nothing of this turn or run is still wanted: the turn's deadline, or the run's. A capability call's
+    /// timeout is cut to what is left of it (`effective_call_timeout`).
+    call_deadline: Option<tokio::time::Instant>,
+    /// The run these calls belong to when it is a BACKGROUND execution (the id of its task row); `None` for a turn and a foreground run.
+    background_task: Option<uuid::Uuid>,
+}
+
+/// What bounds one external call: the time its turn or run has left and, for a background execution, the run it reports progress to.
+/// Built from the `CallEnv` of the call (`CallBounds::of`) and handed to both dispatch functions.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallBounds {
+    pub call_deadline: Option<tokio::time::Instant>,
+    pub background_task: Option<uuid::Uuid>,
+}
+
+impl CallBounds {
+    fn of(env: &CallEnv<'_>) -> Self {
+        CallBounds { call_deadline: env.call_deadline, background_task: env.background_task }
+    }
+}
+
+/// The model-visible text of a capability call that hit its timeout. The default timeout keeps its short text; a call that ran under
+/// a longer declared one says how long it was given and that its outcome is unknown (docs/specs/2026-12-24-v2-long-running-tools.md LT12).
+pub(crate) fn timeout_failure_text(tool: &str, effective: std::time::Duration, extended: bool) -> String {
+    if extended {
+        format!(
+            "capability tool {tool} failed: timeout after {} s; the call may or may not have completed. Check before repeating it.",
+            effective.as_secs()
+        )
+    } else {
+        format!("capability tool {tool} failed: timeout")
+    }
 }
 
 /// P15: what an approval inside a subagent run does when it is asked, computed per batch in `drive`.
@@ -2607,6 +2639,7 @@ async fn dispatch_tool_call(
     model: &str,
     rich: &mut rich::TurnRichState,
     sandbox_pre: Option<uuid::Uuid>,
+    bounds: CallBounds,
 ) -> anyhow::Result<DispatchResult> {
     match &tool.source {
         ToolSource::Builtin(b) => {
@@ -2639,7 +2672,7 @@ async fn dispatch_tool_call(
             }
         }
         ToolSource::Registry(_) | ToolSource::Capability { .. } | ToolSource::Sandbox(_) => {
-            dispatch_external_tool_call(deps, ctx, tool, name, arguments, meta, tool_use_id, owned_blobs, resolved, window, sandbox_pre).await
+            dispatch_external_tool_call(deps, ctx, tool, name, arguments, meta, tool_use_id, owned_blobs, resolved, window, sandbox_pre, bounds).await
         }
         // The execute closures route an admitted agent call to `agent` before it gets here (P4).
         ToolSource::Agent { .. } => anyhow::bail!("dispatch_tool_call was handed the agent tool {name}"),
@@ -2664,6 +2697,7 @@ fn capability_call_context(
         max_response_bytes: Some(context::response_budget_bytes(window, group_size)),
         agent_run_id: ctx.agent_run().map(|r| r.to_string()),
         user_services: user_creds.map(|u| u.services.clone()).unwrap_or_default(),
+        ..CallContext::default()
     }
 }
 
@@ -2690,6 +2724,81 @@ async fn capability_unavailable(deps: &TurnDeps, ctx: &TurnContext, capability: 
     )
 }
 
+/// How long one `tools/call` may take and whether that is longer than the client's default: the manifest's declared value under the
+/// operator ceiling, cut to what the turn or run has left (an extended call only). docs/specs/2026-12-24-v2-long-running-tools.md LT7.
+fn capability_call_timeout(deps: &TurnDeps, capability: &kubeclaw_store::capability::CapabilityRow, raw_tool_name: &str, bounds: CallBounds) -> (std::time::Duration, bool) {
+    let default = deps.capabilities.default_call_timeout();
+    let effective = crate::capability::effective_call_timeout(
+        capability.tool_timeouts.get(raw_tool_name).map(|s| std::time::Duration::from_secs(u64::from(*s))),
+        deps.turn_control.capability_tool_timeout_max(),
+        default,
+        bounds.call_deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now())),
+    );
+    (effective, effective > default)
+}
+
+/// Spec §4.6: the delegation of a registry tool with a non-empty `uses` (its TTL covers the Job's full lifetime, `timeout_seconds`
+/// plus the slack). A mint failure is this call's model-visible refusal, with a fixed message. No keyring: a tool simply gets none.
+fn registry_delegation(deps: &TurnDeps, ctx: &TurnContext, manifest: &crate::jobs::ToolManifestRow) -> Result<Option<String>, DispatchResult> {
+    let Some(keyring) = deps.keyring.as_ref() else { return Ok(None) };
+    delegation::turn_delegation(
+        keyring,
+        ctx, deps.live_turns.epoch_or_zero(&ctx.turn_id.0),
+        format!("tool:{}", manifest.name),
+        &manifest.uses, None,
+        std::time::Duration::from_secs(manifest.timeout_seconds as u64)
+            + crate::jobs::k8s::TIMEOUT_SLACK,
+    )
+    .map_err(|e| {
+        tracing::error!(error = ?e, tool = %manifest.name, "minting tool delegation token failed");
+        DispatchResult::failed(
+            failure::FailureCode::InternalError,
+            error_result(&format!("tool {} could not be run: delegation unavailable for this turn", manifest.name)),
+        )
+    })
+}
+
+/// The in-line form of a registry tool called in a BACKGROUND run (`bounds.background_task`): a tool that declares `background` and no
+/// `background.reporting` runs as an ordinary foreground Job, so the returned clone has no `background_deadline_seconds` and its
+/// `timeout_seconds` is the in-line timeout (the deadline under the operator maximum, cut to the run time left). `Ok(None)` for every
+/// other call. `Err` is the refusal, decided before any Job, lease or task exists: a tool that mounts volumes (V4: the admin route refuses
+/// the pair, a hand-edited row fails closed), or fewer than 10 s of run time left.
+fn inline_registry_row(config: &crate::config::BackgroundConfig, manifest: &crate::jobs::ToolManifestRow, bounds: CallBounds) -> Result<Option<crate::jobs::ToolManifestRow>, DispatchResult> {
+    let Some(deadline) = manifest.background_deadline_seconds else { return Ok(None) };
+    if bounds.background_task.is_none() || manifest.background_reporting {
+        return Ok(None);
+    }
+    if !manifest.volumes.is_empty() {
+        return Err(DispatchResult::failed(failure::FailureCode::ToolUnavailable, error_result(crate::task::background_text::TOOL_COULD_NOT_BE_RUN)));
+    }
+    let effective = std::time::Duration::from_secs(config.effective_deadline(u32::try_from(deadline).unwrap_or(0)));
+    let left = bounds.call_deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
+    let seconds = agent::inline_timeout(effective, left)
+        .map_err(|_| DispatchResult::failed(failure::FailureCode::ToolUnavailable, error_result(agent::INLINE_REFUSAL)))?;
+    let mut row = manifest.clone();
+    row.timeout_seconds = i32::try_from(seconds).unwrap_or(i32::MAX);
+    row.background_deadline_seconds = None;
+    Ok(Some(row))
+}
+
+/// The failure code and model-visible text of a failed capability `tools/call` (the code only, never the transport detail, which may
+/// name the endpoint; the one exception is the capability's own JSON-RPC `error.message`, text it authored for the model). A call that
+/// hit its timeout is counted and gets `timeout_failure_text`.
+fn capability_failure(e: &anyhow::Error, capability: &str, name: &str, effective: std::time::Duration, extended: bool) -> (failure::FailureCode, String) {
+    let (code, token) = failure::from_capability_error(e);
+    if matches!(crate::capability::classify(e), Some((crate::capability::ErrorClass::Timeout, _))) {
+        // Only a timeout of the `tools/call` request itself ran under the declared timeout; a session setup that timed out earlier did not.
+        let extended = extended && crate::capability::timed_out_in_call(e);
+        crate::capability::metrics::record_call_timeout(capability, extended);
+        return (code, timeout_failure_text(name, effective, extended));
+    }
+    let text = match crate::capability::rpc_message(e) {
+        Some(m) => format!("capability tool {name} failed: {token}: {}", clip_rpc_message(&m)),
+        None => format!("capability tool {name} failed: {token}"),
+    };
+    (code, text)
+}
+
 /// The registry and capability arms of the dispatch. They never touch the turn's `TurnRichState`, so this takes no `&mut`: the form the
 /// parallel segment's stream can hold (docs/specs/2026-11-08-v2-parallel-tool-calls.md D10). Returns the raw MCP result of a dispatched
 /// call and its typed classification. A built-in is not dispatched here.
@@ -2706,12 +2815,20 @@ async fn dispatch_external_tool_call(
     resolved: &HashMap<String, String>,
     window: u32,
     sandbox_pre: Option<uuid::Uuid>,
+    bounds: CallBounds,
 ) -> anyhow::Result<DispatchResult> {
     match &tool.source {
         ToolSource::Builtin(_) => anyhow::bail!("dispatch_external_tool_call was handed the built-in tool {name}"),
         ToolSource::Agent { .. } => anyhow::bail!("dispatch_external_tool_call was handed the agent tool {name}"),
         ToolSource::Sandbox(snapshot) => dispatch_sandbox(deps, ctx, snapshot, arguments, sandbox_pre, tool_use_id).await,
         ToolSource::Registry(manifest) => {
+            // A background run runs a tool that declares `background` in-line: the foreground path below, with a clone whose timeout is
+            // the in-line one (docs/specs/2026-12-24-v2-long-running-tools.md LT21, LT22). Every refusal comes before any Job or lease.
+            let inline_row = match inline_registry_row(&deps.background.config, manifest, bounds) {
+                Ok(row) => row,
+                Err(refused) => return Ok(refused),
+            };
+            let manifest = inline_row.as_ref().unwrap_or(manifest);
             // D0 (spec §5): refuse BEFORE any Job is created. Every declared
             // credential is checked (so every decision is audited); any deny
             // fails only this tool call with an isError naming the ids.
@@ -2809,26 +2926,9 @@ async fn dispatch_external_tool_call(
             // Spec §4.6: a tool with a non-empty `uses` gets a delegation
             // (TTL covers the Job's full lifetime). A mint failure fails only
             // this call, model-visibly, with a fixed message.
-            let delegation = match deps.keyring.as_ref() {
-                Some(keyring) => match delegation::turn_delegation(
-                    keyring,
-                    ctx, deps.live_turns.epoch_or_zero(&ctx.turn_id.0),
-                    format!("tool:{}", manifest.name),
-                    &manifest.uses, None,
-                    std::time::Duration::from_secs(manifest.timeout_seconds as u64)
-                        + crate::jobs::k8s::TIMEOUT_SLACK,
-                ) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        tracing::error!(error = ?e, tool = name, "minting tool delegation token failed");
-                        return Ok(DispatchResult::failed(
-                            failure::FailureCode::InternalError,
-                            error_result(&format!("tool {name} could not be run: delegation unavailable for this turn")),
-                        ));
-                    }
-                },
-                // No keyring: this coordinator cannot sign one, so a tool simply gets none.
-                None => None,
+            let delegation = match registry_delegation(deps, ctx, manifest) {
+                Ok(d) => d,
+                Err(refused) => return Ok(refused),
             };
             // Spec §3.5: a tool that declares `identity_claims` gets an identity file.
             // A mint failure (over budget, disabled principal, lookup failure) fails
@@ -2991,7 +3091,10 @@ async fn dispatch_external_tool_call(
                 }
             };
 
-            // A mint failure fails only this call, model-visibly, with a fixed message (no internals).
+            // How long this call may take (the approval wait is over and is not part of it; docs/specs/2026-12-24-v2-long-running-tools.md LT11).
+            let (effective, extended) = capability_call_timeout(deps, capability, raw_tool_name, bounds);
+
+            // A mint failure fails only this call, model-visibly, with a fixed message (no internals). The token outlives exactly the call.
             let delegation = if upstream {
                 None
             } else {
@@ -3000,7 +3103,7 @@ async fn dispatch_external_tool_call(
                     ctx, deps.live_turns.epoch_or_zero(&ctx.turn_id.0),
                     format!("capability:{}", capability.name),
                     &capability.uses, None,
-                    crate::capability::delegation_ttl(),
+                    crate::capability::delegation_ttl_for(effective),
                 ) {
                     Ok(d) => d,
                     Err(e) => {
@@ -3017,7 +3120,9 @@ async fn dispatch_external_tool_call(
 
             // A transport error becomes an `isError` result to the model, not a turn error. Fail open per architecture §7.2.
             let epoch = deps.health.epoch(&capability.name);
-            let call_ctx = capability_call_context(upstream, ctx, tool_use_id, window, meta.group_size, user_creds.as_ref());
+            let mut call_ctx = capability_call_context(upstream, ctx, tool_use_id, window, meta.group_size, user_creds.as_ref());
+            call_ctx.call_timeout = Some(effective);
+            call_ctx.progress_task = bounds.background_task;
             // Direct keeps today's `call_tool_with_meta` call EXACTLY; only a broker target uses the new surface (no delegation, no
             // user credentials: `None, None`).
             let called = match &target {
@@ -3095,13 +3200,7 @@ async fn dispatch_external_tool_call(
                 }
                 Err(e) => {
                     tracing::warn!(error = ?e, capability = %capability.name, tool = %raw_tool_name, "capability tool call failed");
-                    let (code, token) = failure::from_capability_error(&e);
-                    // The code only, never the transport detail (it may name the endpoint); the one exception is the
-                    // capability's own JSON-RPC `error.message`, text it authored for the model.
-                    let text = match crate::capability::rpc_message(&e) {
-                        Some(m) => format!("capability tool {name} failed: {token}: {}", clip_rpc_message(&m)),
-                        None => format!("capability tool {name} failed: {token}"),
-                    };
+                    let (code, text) = capability_failure(&e, &capability.name, name, effective, extended);
                     Ok(DispatchResult::failed(code, error_result(&text)))
                 }
             }
@@ -3219,6 +3318,7 @@ async fn execute_call<'a>(
             env.model,
             rich,
             sandbox_pre,
+            CallBounds::of(&env),
         )
         .await
     })
@@ -3261,6 +3361,7 @@ async fn execute_external<'a>(env: CallEnv<'a>, prepared: Prepared<'a>, dispatch
             env.resolved,
             env.window,
             sandbox_pre,
+            CallBounds::of(&env),
         )
         .await
     })
@@ -3659,6 +3760,41 @@ async fn settle(
         // P15: the parked call gets no result row; the park transaction stores the batch.
         CallDone::Parked => Ok(()),
     }
+}
+
+/// Which calls of a reply may overlap their siblings: none when the deployment runs one call at a time (`concurrency` 1).
+pub(crate) fn call_eligibility(deps: &TurnDeps, visible: &[VisibleTool], calls: &[ModelCall], concurrency: usize) -> Vec<bool> {
+    if concurrency > 1 {
+        schedule::eligibility(deps.jobs.as_ref(), visible, calls.iter().map(|c| c.name.as_str()))
+    } else {
+        vec![false; calls.len()]
+    }
+}
+
+/// The calls of one reply of a turn, as segments: a maximal run of opted-in calls is a parallel segment, every other call a serial one of
+/// its own (a run of one takes the plain serial path, spec 7). A call that fails ends the batch (`end_batch_on_failure`) with its error.
+async fn drive_turn_batch(
+    env: CallEnv<'_>,
+    calls: &[ModelCall],
+    ctxw: &mut LoadedContext,
+    rich: &mut rich::TurnRichState,
+    images_enabled: bool,
+) -> anyhow::Result<()> {
+    let dispatched: Vec<std::sync::atomic::AtomicBool> = calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+    let concurrency = env.deps.turn_control.tool_concurrency();
+    let eligible = call_eligibility(env.deps, env.visible, calls, concurrency);
+    for segment in schedule::partition_segments(&eligible) {
+        let range = segment.start..segment.end;
+        let driven = if segment.parallel && range.len() > 1 {
+            drive_parallel_segment(env, calls, range, concurrency, &dispatched, ctxw, rich, images_enabled).await
+        } else {
+            drive_serial_segment(env, calls, range, &dispatched, ctxw, rich, images_enabled).await
+        };
+        if let Err((idx, error)) = driven {
+            return Err(end_batch_on_failure(env, ctxw, calls, idx, error, &dispatched).await);
+        }
+    }
+    Ok(())
 }
 
 /// A serial segment: any non-eligible call, every built-in, every gated call, and every segment when the concurrency is 1. No stream:
@@ -7056,6 +7192,7 @@ mod claims_site_tests {
                 serde_json::from_value(serde_json::json!({"username": true})).unwrap(),
             ),
             hook_config: Default::default(),
+            tool_timeouts: Default::default(),
         };
         let refused = capability_call_identity(&d, &ring, &ctx_for(off), &capability, "echo")
             .await
@@ -7096,6 +7233,7 @@ mod claims_site_tests {
             uses: Default::default(),
             identity_claims: None,
             hook_config: Default::default(),
+            tool_timeouts: Default::default(),
         };
         let ok = deps(&pool, &ring);
         assert!(
@@ -7682,6 +7820,76 @@ mod ending_outcome_tests {
 
 #[cfg(test)]
 mod tests {
+    fn bg_row(volumes: bool, reporting: bool) -> crate::jobs::ToolManifestRow {
+        serde_json::from_value(serde_json::json!({
+            "name": "t", "image": format!("registry.example/t@sha256:{}", "0".repeat(64)), "description": "d",
+            "args_json_schema": {}, "credentials": [], "resources": {}, "timeout_seconds": 30, "needs_workspace": false,
+            "background_deadline_seconds": 100, "background_reporting": reporting,
+            "volumes": if volumes { serde_json::json!([{"class": "c", "path": "/data"}]) } else { serde_json::json!([]) },
+        }))
+        .unwrap()
+    }
+
+    fn bounds(background: bool, left_secs: Option<u64>) -> super::CallBounds {
+        super::CallBounds {
+            call_deadline: left_secs.map(|s| tokio::time::Instant::now() + std::time::Duration::from_secs(s)),
+            background_task: background.then(uuid::Uuid::new_v4),
+        }
+    }
+
+    fn text(r: &super::DispatchResult) -> String {
+        r.result["content"][0]["text"].as_str().unwrap_or_default().to_string()
+    }
+
+    #[tokio::test]
+    async fn inline_registry_row_is_decided_before_any_job() {
+        use super::inline_registry_row;
+        let config = crate::config::BackgroundConfig::default();
+        // A qualifying tool in a background run: a clone that is no background tool and carries the in-line timeout.
+        let row = inline_registry_row(&config, &bg_row(false, false), bounds(true, Some(3000))).ok().flatten().expect("in-line");
+        assert_eq!((row.timeout_seconds, row.background_deadline_seconds), (100, None));
+        let cut = inline_registry_row(&config, &bg_row(false, false), bounds(true, Some(40))).ok().flatten().expect("in-line");
+        assert!((39..=40).contains(&cut.timeout_seconds), "{}", cut.timeout_seconds);
+        // Twins: a foreground run or turn (no background task), a reporting tool and a plain tool keep their path.
+        assert!(inline_registry_row(&config, &bg_row(false, false), bounds(false, Some(3000))).ok().unwrap().is_none());
+        assert!(inline_registry_row(&config, &bg_row(false, true), bounds(true, Some(3000))).ok().unwrap().is_none());
+        let mut plain = bg_row(false, false);
+        plain.background_deadline_seconds = None;
+        assert!(inline_registry_row(&config, &plain, bounds(true, Some(3000))).ok().unwrap().is_none());
+        // Refusals: a tool that mounts volumes stays refused; under 10 s left is the fixed text.
+        let Err(r) = inline_registry_row(&config, &bg_row(true, false), bounds(true, Some(3000))) else { panic!("refused") };
+        assert_eq!((r.failure, text(&r)), (Some(super::failure::FailureCode::ToolUnavailable), "the tool could not be run".to_string()));
+        let Err(r) = inline_registry_row(&config, &bg_row(false, false), bounds(true, Some(9))) else { panic!("refused") };
+        assert_eq!((r.failure, text(&r)), (Some(super::failure::FailureCode::ToolUnavailable), super::agent::INLINE_REFUSAL.to_string()));
+    }
+
+    #[test]
+    fn timeout_failure_text_default_is_unchanged_and_extended_names_the_seconds() {
+        use super::timeout_failure_text;
+        use std::time::Duration;
+        assert_eq!(timeout_failure_text("echo__x", Duration::from_secs(120), false), "capability tool echo__x failed: timeout");
+        assert_eq!(
+            timeout_failure_text("echo__x", Duration::from_secs(200), true),
+            "capability tool echo__x failed: timeout after 200 s; the call may or may not have completed. Check before repeating it."
+        );
+    }
+
+    #[test]
+    fn only_a_timeout_in_the_call_phase_gets_the_extended_text_and_label() {
+        use crate::capability::{CapabilityError, ErrorClass};
+        use std::time::Duration;
+        let early = CapabilityError::err(ErrorClass::Timeout, None, "initialize timed out");
+        let (_, text) = super::capability_failure(&early, "p2early", "echo__x", Duration::from_secs(200), true);
+        assert_eq!(text, "capability tool echo__x failed: timeout", "an earlier phase keeps the default text");
+        let late = crate::capability::mark_call_phase(CapabilityError::err(ErrorClass::Timeout, None, "tools/call timed out"));
+        let (_, text) = super::capability_failure(&late, "p2late", "echo__x", Duration::from_secs(200), true);
+        assert!(text.contains("timeout after 200 s; the call may or may not have completed"), "{text}");
+        let mut out = String::new();
+        crate::capability::metrics::render(&mut out);
+        assert!(out.contains("kubeclaw_capability_call_timeouts_total{capability=\"p2early\",extended=\"false\"} 1"), "{out}");
+        assert!(out.contains("kubeclaw_capability_call_timeouts_total{capability=\"p2late\",extended=\"true\"} 1"), "{out}");
+    }
+
     #[test]
     fn an_unreachable_recheck_of_a_timed_out_write_is_noted_for_the_orphan_sweep_and_the_other_verdicts_are_not() {
         use super::{settle_timed_out, Step};

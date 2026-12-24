@@ -224,6 +224,7 @@ mod tests {
             uses: Default::default(),
             identity_claims: None,
             workload: None,
+            tool_timeouts: Default::default(),
         }
     }
 

@@ -923,6 +923,7 @@ async fn a_stored_over_cap_manifest_loads_but_must_be_trimmed_on_re_put() {
                 namespace: "acme-docs".into(),
                 service_account: "docs-index".into(),
             }),
+            tool_timeouts: Default::default(),
         },
     )
     .await

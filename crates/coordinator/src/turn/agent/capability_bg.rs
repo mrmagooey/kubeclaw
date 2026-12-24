@@ -387,6 +387,8 @@ impl TurnAgentLauncher {
                     parent_external_id: parent.external_id.clone(),
                     result_pruned: false,
                     pending_approval_id: None,
+                    progress_note: None,
+                    progress_at: None,
                 }
             }
         }

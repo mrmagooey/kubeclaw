@@ -131,6 +131,7 @@ fn a_capability(name: &str) -> CapabilityManifest {
         hook_config: Default::default(),
         identity_claims: None,
         workload: None,
+        tool_timeouts: Default::default(),
     }
 }
 
@@ -1111,6 +1112,7 @@ async fn identity_claims_round_trip_and_put_reports_the_previous_declaration() {
         uses: Default::default(),
         identity_claims: Some(serde_json::from_value(serde_json::json!({"groups": true})).unwrap()),
         workload: None,
+        tool_timeouts: Default::default(),
     };
     kubeclaw_store::registry::put_capability(&pool, &cap)
         .await

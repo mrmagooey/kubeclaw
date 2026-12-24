@@ -101,6 +101,7 @@ async fn world_with(credentials: &[&str], broker_origin: &str) -> W {
                 namespace: NS.into(),
                 service_account: SA.into(),
             }),
+            tool_timeouts: Default::default(),
         },
     )
     .await

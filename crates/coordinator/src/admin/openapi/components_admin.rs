@@ -211,6 +211,7 @@ fn agent_profile() -> Value {
         ("model", nullable(string())),
         ("tools", array(string())),
         ("max_iterations", integer()),
+        ("effective_max_iterations", integer()),
         ("max_output_tokens", nullable(integer())),
         ("timeout_secs", integer()),
         ("default_deadline_secs", integer()),

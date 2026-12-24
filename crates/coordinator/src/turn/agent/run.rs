@@ -9,7 +9,7 @@ use crate::llm::{CompletionRequest, Message, Role, StreamEvent, ToolDef};
 use crate::task::background::AGENT_ATTEMPT_TIMEOUT;
 use crate::turn::tools::{AgentToolMode, CallMeta, ToolSource, VisibleTool};
 use crate::turn::{
-    admit_call, execute_call, settle, CallRef, Prepared, schedule, context, end_batch_on_failure, drive_parallel_segment, drive_serial_segment, is_output_truncation, rationale, rich, approval, hooks, metrics,
+    admit_call, call_eligibility, execute_call, settle, CallRef, Prepared, schedule, context, end_batch_on_failure, drive_parallel_segment, drive_serial_segment, is_output_truncation, rationale, rich, approval, hooks, metrics,
     CallEnv, Disposition, ModelCall, ParkedCall, RunGate, Transcript, TurnContext, TurnDeps, TurnKind, TurnTrail, OUTPUT_LIMIT_MARKER,
 };
 use crate::turn::agent::{run_metrics, AgentAdmission};
@@ -34,6 +34,22 @@ static SUMMARY_TIMEOUT_MILLIS: std::sync::atomic::AtomicU64 = std::sync::atomic:
 pub fn set_summary_timeout_for_test(timeout: Option<std::time::Duration>) {
     let millis = timeout.map_or(0, |t| u64::try_from(t.as_millis()).unwrap_or(u64::MAX).max(1));
     SUMMARY_TIMEOUT_MILLIS.store(millis, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The tools as the model lists them. A background run waits for a background registry tool in-line, so its listing does not say the
+/// tool "runs in the background" (`inline`).
+fn run_tool_defs(visible: &[VisibleTool], inject_rationale: bool, inline: bool) -> Vec<ToolDef> {
+    visible
+        .iter()
+        .map(|t| {
+            let injected = if inject_rationale { rationale::inject(&t.input_schema) } else { None };
+            let description = match &t.source {
+                ToolSource::Registry(m) if inline && m.background_deadline_seconds.is_some() => super::inline_description(&t.description).to_string(),
+                _ => t.description.clone(),
+            };
+            ToolDef { name: t.name.clone(), description, input_schema: injected.unwrap_or_else(|| t.input_schema.clone()) }
+        })
+        .collect()
 }
 
 fn summary_timeout() -> std::time::Duration {
@@ -203,6 +219,21 @@ pub(crate) fn result_block_with(run: Uuid, profile: &str, o: &RunOutcome, line_f
 /// Whether a status makes the result an error (and which typed failure it carries).
 pub(crate) fn is_error_status(status: RunStatus) -> bool {
     matches!(status, RunStatus::TimedOut | RunStatus::Cancelled | RunStatus::Failed)
+}
+
+/// A run's model-call limit: the profile's `max_iterations` held to `1..=ceiling` (`KUBECLAW_AGENT_MAX_ITERATIONS`).
+/// Conversation turns keep `MAX_TURN_ITERATIONS`.
+pub(crate) fn run_iteration_limit(profile: u32, ceiling: u32) -> usize {
+    usize::try_from(profile.clamp(1, ceiling.max(1))).unwrap_or(1)
+}
+
+/// [`run_iteration_limit`] for a run, with one WARN per execution when the stored value exceeds a lowered ceiling.
+fn iteration_limit_for(adm: &AgentAdmission, ceiling: u32) -> usize {
+    let stored = u32::try_from(adm.profile.max_iterations).unwrap_or(1);
+    if stored > ceiling {
+        tracing::warn!(profile = %adm.profile.name, run = %adm.run_id, stored, ceiling, "the profile's max_iterations is above the operator ceiling; the run is limited to the ceiling");
+    }
+    run_iteration_limit(stored, ceiling)
 }
 
 fn clip(text: &str) -> String {
@@ -677,7 +708,7 @@ async fn drive(
         }
         None => {}
     }
-    let max_iterations = usize::try_from(adm.profile.max_iterations).unwrap_or(1).clamp(1, crate::turn::MAX_TURN_ITERATIONS);
+    let max_iterations = iteration_limit_for(adm, deps.turn_control.agent_run_limits().max_iterations);
     // The per-model window applies only to a model the profile names; otherwise the run sizes by the coordinator window, as the parent does.
     let window = adm.profile.model.as_deref().map_or(deps.context_window_tokens, |m| {
         deps.turn_control.agent_run_limits().window_for(m, deps.context_window_tokens)
@@ -701,13 +732,7 @@ async fn drive(
     let (own, siblings) = bg.as_deref_mut().map(|b| (std::mem::take(&mut b.declined), std::mem::take(&mut b.siblings))).unwrap_or_default();
     record_declined(approvals, &own, &siblings);
     let capability = CapabilityGate::for_run(bg.as_deref().is_some_and(|b| b.started_by_capability), adm.run_id, inner.principal.0, deps.turn_control.agent_run_limits().capability_park_limits());
-    let tool_defs: Vec<ToolDef> = visible
-        .iter()
-        .map(|t| {
-            let injected = if inject_rationale { rationale::inject(&t.input_schema) } else { None };
-            ToolDef { name: t.name.clone(), description: t.description.clone(), input_schema: injected.unwrap_or_else(|| t.input_schema.clone()) }
-        })
-        .collect();
+    let tool_defs = run_tool_defs(visible, inject_rationale, bg.is_some());
     // A run has no workspace inbound blobs: its passed media live in `state.media` (loaded by `task_row`), so `CallEnv` gets none here.
     let owned_blobs = Vec::new();
     let resolved = HashMap::new();
@@ -854,6 +879,8 @@ async fn drive(
             activity: None,
             call_base: 0,
             tap,
+            call_deadline: Some(deadline),
+            background_task: (mode == "background").then_some(adm.run_id),
         };
         let dispatched: Vec<std::sync::atomic::AtomicBool> = calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         // D8 (reverses Q12): the normal eligibility. A run's list holds no Builtin tool (an opted-in run may hold the foreground `run_agent`, which takes no permit, N4), and a statically gated tool (kept only in a
@@ -862,11 +889,7 @@ async fn drive(
         // turn's inner semaphore, so a call that waits for a decision never holds a permit; each inner dispatch holds one permit, which
         // bounds the turn.
         let concurrency = deps.turn_control.tool_concurrency();
-        let eligible = if concurrency > 1 {
-            schedule::eligibility(deps.jobs.as_ref(), visible, calls.iter().map(|c| c.name.as_str()))
-        } else {
-            vec![false; calls.len()]
-        };
+        let eligible = call_eligibility(deps, visible, &calls, concurrency);
         for segment in schedule::partition_segments(&eligible) {
             let range = segment.start..segment.end;
             let driven = if segment.parallel && range.len() > 1 {
@@ -1295,6 +1318,9 @@ async fn approved_step(s: &ParkedStep<'_>, state: &mut RunState, rich: &mut rich
         activity: None,
         call_base: 0,
         tap: s.tap,
+        // A parked call resumes only in a background execution; it recomputes what is left of the run (docs/specs/2026-12-24-v2-long-running-tools.md LT11).
+        call_deadline: Some(s.deadline),
+        background_task: Some(adm.run_id),
     };
     let failed = std::sync::atomic::AtomicBool::new(false);
     let dispatched = std::sync::atomic::AtomicBool::new(false);
@@ -1403,6 +1429,16 @@ async fn end_with_report(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn run_iteration_limit_table() {
+        assert_eq!(super::run_iteration_limit(10, 25), 10);
+        assert_eq!(super::run_iteration_limit(40, 50), 40);
+        assert_eq!(super::run_iteration_limit(40, 25), 25);
+        assert_eq!(super::run_iteration_limit(100, 100), 100);
+        assert_eq!(super::run_iteration_limit(0, 25), 1);
+        assert_eq!(super::run_iteration_limit(1, 1), 1);
+    }
+
     use super::*;
     use crate::turn::tool_result_block;
 

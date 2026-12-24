@@ -39,6 +39,7 @@ struct W {
 
 fn manifest(name: &str, ns: &str, sa: &str) -> CapabilityManifest {
     CapabilityManifest {
+        tool_timeouts: Default::default(),
         upstream: None,
         tools: None,
         approval_tools: Vec::new(),

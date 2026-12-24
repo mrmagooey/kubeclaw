@@ -11,14 +11,18 @@
 //! keeping this small is what makes that switch cheap.
 
 use super::{
-    broker_url, classify_status, delegation_ttl, CallContext, CallOutcome, CallResult,
+    broker_url, classify, classify_status, delegation_ttl, delegation_ttl_for, CallContext, CallOutcome, CallResult,
     CapabilityClient, CapabilityError, ErrorClass, ListReport, McpTarget, McpTool, UserCredentialToken,
-    MAX_RESPONSE_BYTES, USER_CREDENTIALS_HEADER,
+    USER_CREDENTIALS_HEADER,
 };
+use super::metrics::{record_progress, ProgressOutcome};
+use super::progress::{ProgressRelay, ProgressSink};
+use super::sse::{Body, ResponseBody, SseMessage};
 use async_trait::async_trait;
 use kubeclaw_broker::{CredentialId, KeyRing};
 use kubeclaw_store::registry::Upstream;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// MCP protocol version this client speaks in `initialize`. Not
@@ -79,12 +83,13 @@ impl From<&McpTarget> for Route {
 
 /// Applies the request credential. Direct: the identity bearer, byte for byte as before. Broker: a broker token for the entry,
 /// minted NOW (one per HTTP request, never cached), in the broker's token header and marked sensitive; no `Authorization`. Minting
-/// failure or a missing hop is an error before any I/O.
+/// failure or a missing hop is an error before any I/O. The broker token lives `ttl` (`delegation_ttl_for` of the request's timeout).
 fn authorize(
     req: reqwest::RequestBuilder,
     route: &Route,
     token: &str,
     hop: Option<&BrokerHop>,
+    ttl: Duration,
 ) -> anyhow::Result<reqwest::RequestBuilder> {
     let Some(entry) = &route.entry else {
         return Ok(req.header("Authorization", format!("Bearer {token}")));
@@ -98,7 +103,7 @@ fn authorize(
     })?;
     let minted = hop
         .keyring
-        .mint("coordinator", "coordinator", &[CredentialId(entry.clone())], delegation_ttl())
+        .mint("coordinator", "coordinator", &[CredentialId(entry.clone())], ttl)
         .map_err(|e| {
             CapabilityError::err(
                 ErrorClass::Unclassified,
@@ -125,15 +130,32 @@ pub(crate) fn strip_kubeclaw_meta(meta: serde_json::Value) -> Option<serde_json:
     }
 }
 
+/// Sets `params._meta.progressToken` to the request id (a JSON number), creating `_meta` when absent
+/// (docs/specs/2026-12-24-v2-long-running-tools.md LT14). It is not a `kubeclaw/*` key, so an upstream route keeps it.
+fn insert_progress_token(params: &mut serde_json::Value, id: u64) {
+    if !matches!(params.get("_meta"), Some(serde_json::Value::Object(_))) {
+        params["_meta"] = serde_json::json!({});
+    }
+    params["_meta"]["progressToken"] = serde_json::Value::from(id);
+}
+
 /// A cancel notification is best-effort and must never hold anything up.
 const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Cancel reason when the call future is dropped (the turn was cancelled or hit its deadline).
+const CANCEL_REASON_TURN: &str = "turn cancelled";
+/// Cancel reason when the call's own timeout cut the request (docs/specs/2026-12-24-v2-long-running-tools.md LT12).
+const CANCEL_REASON_TIMEOUT: &str = "tool call timed out";
+/// Cancel reason when the request was sent and the call then failed on this side (the body was too large, not valid UTF-8 or
+/// malformed, or the stream broke): the capability may still be running it (spec LT12).
+const CANCEL_REASON_FAILED: &str = "tool call failed";
+
 /// The `notifications/cancelled` body for an in-flight `tools/call` (spec R11).
-fn cancel_body(request_id: u64) -> serde_json::Value {
+fn cancel_body(request_id: u64, reason: &str) -> serde_json::Value {
     serde_json::json!({
         "jsonrpc": "2.0",
         "method": "notifications/cancelled",
-        "params": { "requestId": request_id, "reason": "turn cancelled" },
+        "params": { "requestId": request_id, "reason": reason },
     })
 }
 
@@ -144,10 +166,11 @@ fn cancel_body(request_id: u64) -> serde_json::Value {
 /// operation's result; failures and 405 are only logged at debug.
 ///
 /// It also carries the cancel notice for an in-flight `tools/call` (spec R11): armed with `arm_cancel` while the
-/// request is out and disarmed the moment `send` returns, success or error (the `CAPABILITY_CALL_TIMEOUT` client timeout is an error,
-/// not a drop). If the guard is dropped while armed (the turn was cancelled or hit its deadline) the SAME spawned
-/// task sends `notifications/cancelled` and THEN the DELETE, so the server never sees the session end before the
-/// cancel that names it. A capability may ignore the notification; the connection is dropped either way. The
+/// request is out and settled by `settle_cancel` when `send` returns: a response or any error other than the
+/// call's own timeout disarms it; a `Timeout`-class error keeps it armed with the reason `tool call timed out`, so
+/// the capability is told its call was cut. If the guard is dropped while armed (the turn was cancelled or hit its
+/// deadline: reason `turn cancelled`, or a timeout) the SAME spawned task sends `notifications/cancelled` and THEN
+/// the DELETE, so the server never sees the session end before the cancel that names it. A capability may ignore the notification; the connection is dropped either way. The
 /// bearer is the one the call used (in memory only); the delegation header is NOT sent.
 struct SessionGuard {
     http: reqwest::Client,
@@ -157,7 +180,8 @@ struct SessionGuard {
     session_id: Option<String>,
     /// Negotiated `MCP-Protocol-Version` for every request after `initialize`.
     protocol_version: String,
-    cancel_request_id: Option<u64>,
+    /// The in-flight `tools/call` id and the reason to cancel it with if the guard drops armed.
+    cancel_request_id: Option<(u64, &'static str)>,
 }
 
 impl SessionGuard {
@@ -170,7 +194,22 @@ impl SessionGuard {
     }
 
     fn arm_cancel(&mut self, request_id: u64) {
-        self.cancel_request_id = Some(request_id);
+        self.cancel_request_id = Some((request_id, CANCEL_REASON_TURN));
+    }
+
+    /// After `send_with_id` returned `sent`: disarm, unless the request was cut by its timeout or failed on this side after it was
+    /// sent (an `InvalidResponse`: oversize, UTF-8, malformed data, a broken stream); those keep the cancel armed with their own
+    /// reason. A response, an HTTP status or a JSON-RPC error means the capability is done with the call.
+    fn settle_cancel<T>(&mut self, sent: &anyhow::Result<T>) {
+        let reason = match sent.as_ref().err().and_then(classify).map(|(class, _)| class) {
+            Some(ErrorClass::Timeout) => Some(CANCEL_REASON_TIMEOUT),
+            Some(ErrorClass::InvalidResponse) => Some(CANCEL_REASON_FAILED),
+            _ => None,
+        };
+        match (&mut self.cancel_request_id, reason) {
+            (Some((_, armed)), Some(reason)) => *armed = reason,
+            _ => self.disarm_cancel(),
+        }
     }
 
     fn disarm_cancel(&mut self) {
@@ -195,14 +234,14 @@ impl Drop for SessionGuard {
         let token = std::mem::take(&mut self.token);
         let version = std::mem::take(&mut self.protocol_version);
         handle.spawn(async move {
-            if let Some(request_id) = cancel {
+            if let Some((request_id, reason)) = cancel {
                 let req = http
                     .post(&route.url)
                     .header("Accept", "application/json, text/event-stream")
                     .header(MCP_PROTOCOL_VERSION_HEADER, &version)
                     .timeout(CANCEL_NOTIFY_TIMEOUT)
-                    .json(&cancel_body(request_id));
-                match authorize(req, &route, &token, hop.as_ref()) {
+                    .json(&cancel_body(request_id, reason));
+                match authorize(req, &route, &token, hop.as_ref(), delegation_ttl()) {
                     Ok(mut req) => {
                         if let Some(sid) = &session {
                             req = req.header(MCP_SESSION_HEADER, sid);
@@ -221,7 +260,7 @@ impl Drop for SessionGuard {
                 .header(MCP_SESSION_HEADER, session)
                 .header(MCP_PROTOCOL_VERSION_HEADER, &version)
                 .timeout(CANCEL_NOTIFY_TIMEOUT);
-            let sent = match authorize(req, &route, &token, hop.as_ref()) {
+            let sent = match authorize(req, &route, &token, hop.as_ref(), delegation_ttl()) {
                 Ok(req) => req.send().await,
                 Err(e) => {
                     tracing::debug!(error = %e, "capability session DELETE not sent");
@@ -293,8 +332,18 @@ impl SensitiveHeaders<'_> {
     }
 }
 
+/// What one request needs beyond its body: its own timeout (the client has no client-wide one).
+pub(crate) struct RequestOptions {
+    pub timeout: Duration,
+    /// The relay of a `tools/call` of a background run: the progress its response streams goes to the run's task note.
+    pub progress: Option<ProgressRelay>,
+}
+
 pub struct HttpMcpClient {
     http: reqwest::Client,
+    /// The request timeout of every request that does not carry its own: `initialize`, `initialized`, `tools/list` and a
+    /// `tools/call` whose `CallContext.call_timeout` is `None`.
+    default_timeout: Duration,
     /// JSON-RPC request ids, monotonically increasing across every request
     /// this client instance ever sends. Only has to be unique per request
     /// on the wire; an SSE answer is matched back to its request by this id
@@ -302,16 +351,17 @@ pub struct HttpMcpClient {
     next_id: AtomicU64,
     /// The broker `upstream` capabilities are reached through; `None` for a client that only dials directly.
     broker: Option<BrokerHop>,
+    /// Where the progress of a background run's `tools/call` is written; `None` drops (and counts) it.
+    progress_sink: Option<Arc<dyn ProgressSink>>,
+    /// The debounce window of a call's progress writes (`progress::WINDOW`; tests shorten it).
+    progress_window: Duration,
 }
 
 impl HttpMcpClient {
-    /// `timeout` bounds every single request this client makes — the same
-    /// construction and the same reasoning as `AnthropicProvider`'s
-    /// `REQUEST_TIMEOUT` (`llm/anthropic.rs`): without a request timeout, a
-    /// capability that accepts the connection and then stalls hangs the
-    /// turn loop forever. Unlike the LLM call, a capability's tool call has
-    /// no legitimate reason to run for minutes, so callers should pass
-    /// something tool-Job-sized, not LLM-sized.
+    /// `timeout` is the DEFAULT request timeout: every request without its own gets it (same reasoning as `AnthropicProvider`'s
+    /// `REQUEST_TIMEOUT` in `llm/anthropic.rs`: without one, a capability that accepts the connection and stalls hangs the turn
+    /// loop forever). The underlying client has no timeout of its own: each request sets one, and a `tools/call` may carry a longer
+    /// one (`CallContext.call_timeout`, from the manifest's `tool_timeouts`).
     pub fn new(timeout: Duration) -> Self {
         Self::with_extra_roots(timeout, Vec::new())
     }
@@ -322,18 +372,33 @@ impl HttpMcpClient {
     /// coordinator, with its identity bearer and `x-kubeclaw-delegation` header, to another host.
     pub fn with_extra_roots(timeout: Duration, roots: Vec<reqwest::Certificate>) -> Self {
         let mut builder = reqwest::Client::builder()
-            .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none());
         for root in roots {
             builder = builder.add_root_certificate(root);
         }
         HttpMcpClient {
             http: builder.build().expect(
-                "reqwest client with only a timeout, a redirect policy and root certificates set cannot fail to build",
+                "reqwest client with only a redirect policy and root certificates set cannot fail to build",
             ),
+            default_timeout: timeout,
             next_id: AtomicU64::new(1),
             broker: None,
+            progress_sink: None,
+            progress_window: super::progress::WINDOW,
         }
+    }
+
+    /// Shortens the debounce window of progress writes. For tests; production keeps the default.
+    #[doc(hidden)]
+    pub fn with_progress_window(mut self, window: Duration) -> Self {
+        self.progress_window = window;
+        self
+    }
+
+    /// Gives the client the sink a background run's progress notes are written to (the coordinator's client only).
+    pub fn with_progress_sink(mut self, sink: Arc<dyn ProgressSink>) -> Self {
+        self.progress_sink = Some(sink);
+        self
     }
 
     /// Gives the client the broker an `upstream` capability is reached through (the base is the one the gateway's `UpstreamClient`
@@ -341,6 +406,10 @@ impl HttpMcpClient {
     pub fn with_broker(mut self, broker_base: String, keyring: KeyRing) -> Self {
         self.broker = Some(BrokerHop { base: broker_base.trim_end_matches('/').to_string(), keyring });
         self
+    }
+
+    fn default_options(&self) -> RequestOptions {
+        RequestOptions { timeout: self.default_timeout, progress: None }
     }
 
     /// `send_with_id` with a freshly allocated request id.
@@ -354,6 +423,7 @@ impl HttpMcpClient {
         session_id: Option<&str>,
         protocol_version: Option<&str>,
         sensitive: SensitiveHeaders<'_>,
+        options: RequestOptions,
     ) -> anyhow::Result<(serde_json::Value, Option<String>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.send_with_id(
@@ -365,6 +435,7 @@ impl HttpMcpClient {
             session_id,
             protocol_version,
             sensitive,
+            options,
         )
         .await
     }
@@ -387,6 +458,7 @@ impl HttpMcpClient {
         session_id: Option<&str>,
         protocol_version: Option<&str>,
         sensitive: SensitiveHeaders<'_>,
+        mut options: RequestOptions,
     ) -> anyhow::Result<(serde_json::Value, Option<String>)> {
         let endpoint = route.label();
         let body = serde_json::json!({
@@ -396,7 +468,13 @@ impl HttpMcpClient {
             "params": params,
         });
 
-        let mut req = authorize(self.http.post(&route.url), route, token, self.broker.as_ref())?
+        let mut req = authorize(
+            self.http.post(&route.url).timeout(options.timeout),
+            route,
+            token,
+            self.broker.as_ref(),
+            delegation_ttl_for(options.timeout),
+        )?
             // Streamable HTTP requires the client to accept either wire
             // shape; the server picks which one it answers with.
             .header("Accept", "application/json, text/event-stream")
@@ -452,41 +530,8 @@ impl HttpMcpClient {
         // Streamed rather than `resp.text()` so the cap is enforced as bytes
         // arrive, not after they have already been buffered -- checking the
         // length of a String you have already built does not bound anything.
-        let body_read: anyhow::Result<String> = async {
-            let mut body_bytes: Vec<u8> = Vec::new();
-            use futures::StreamExt;
-            let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|e| {
-                    // The status line already arrived: the capability ANSWERED, so this is never `Connection` (a
-                    // pre-response class that may advance the breaker from a call site, Correction C4).
-                    let class = if e.is_timeout() {
-                        ErrorClass::Timeout
-                    } else {
-                        ErrorClass::InvalidResponse
-                    };
-                    CapabilityError::err(
-                        class,
-                        None,
-                        format!("reading capability response body from {endpoint}: {e}"),
-                    )
-                })?;
-                if body_bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                    return Err(invalid(format!(
-                        "capability response from {endpoint} exceeded \
-                         {MAX_RESPONSE_BYTES} bytes; aborting to bound memory (the limit is \
-                         {MAX_RESPONSE_BYTES} bytes: request less or paginate)"
-                    )));
-                }
-                body_bytes.extend_from_slice(&chunk);
-            }
-            String::from_utf8(body_bytes).map_err(|e| {
-                invalid(format!(
-                    "capability response from {endpoint} was not valid UTF-8: {e}"
-                ))
-            })
-        }
-        .await;
+        let declared_sse = content_type.contains("text/event-stream");
+        let body_read = read_body(resp, &endpoint, id, declared_sse, client_error, options.progress.as_mut()).await;
 
         if client_error {
             // A 4xx is user-specific (spec 5.3): it is Http4xx by status ONLY. Any failure reading its body
@@ -494,7 +539,10 @@ impl HttpMcpClient {
             // that advances the breaker, or one user's 4xx could hide a capability from everyone.
             let rpc_message = body_read
                 .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|b| match b {
+                    Body::Plain(t) => serde_json::from_str::<serde_json::Value>(&t).ok(),
+                    Body::Sse(_) => None,
+                })
                 .and_then(|v| rpc_error_message(&v));
             return Err(match rpc_message {
                 Some(m) => CapabilityError::err_with_rpc_message(
@@ -511,37 +559,27 @@ impl HttpMcpClient {
             });
         }
 
-        // Prefer the declared content-type, but a real SSE body is also
-        // unambiguous by its own shape (`data:`/`event:` lines, never a
-        // bare '{'), so fall back to sniffing it. This is not just
-        // defensiveness: `wiremock::ResponseTemplate::set_body_string`
-        // unconditionally stamps `Content-Type: text/plain` at response
-        // generation time, even after an explicit `insert_header("content-
-        // type", "text/event-stream")` earlier in the same builder chain —
-        // so a test server emitting SSE cannot always be trusted to carry
-        // the header a real capability would. Body-shape is the ground
-        // truth either way.
-        let body_text = body_read?;
-        let trimmed = body_text.trim_start();
-        let looks_like_sse = content_type.contains("text/event-stream")
-            || trimmed.starts_with("data:")
-            || trimmed.starts_with("event:");
-        let envelope: serde_json::Value = if looks_like_sse {
-            decode_sse_response(&body_text, id).map_err(|e| invalid(e.to_string()))?
-        } else {
-            let envelope: serde_json::Value = serde_json::from_str(&body_text).map_err(|e| {
-                invalid(format!(
-                    "capability response at {endpoint} is not valid JSON: {e}"
-                ))
-            })?;
-            // The SSE path matches by id; a plain JSON answer must be for THIS request too. JSON-RPC lets a
-            // server answer a request it could not parse with `id: null` and an `error`; that stays allowed.
-            if !id_matches(&envelope, id) && !null_id_error(&envelope) {
-                return Err(invalid(format!(
-                    "capability response at {endpoint} answers a different request (expected id {id})"
-                )));
+        // The mode (event stream or plain JSON) was decided while reading: by the declared content type, else by the
+        // body's own shape (`data:`/`event:` lines, never a bare '{'). That is not just defensiveness:
+        // `wiremock::ResponseTemplate::set_body_string` stamps `Content-Type: text/plain` even after an explicit
+        // `insert_header`, so a test server emitting SSE cannot always carry the header a real capability would.
+        let envelope: serde_json::Value = match body_read? {
+            Body::Sse(answer) => answer,
+            Body::Plain(body_text) => {
+                let envelope: serde_json::Value = serde_json::from_str(&body_text).map_err(|e| {
+                    invalid(format!(
+                        "capability response at {endpoint} is not valid JSON: {e}"
+                    ))
+                })?;
+                // The SSE path matches by id; a plain JSON answer must be for THIS request too. JSON-RPC lets a
+                // server answer a request it could not parse with `id: null` and an `error`; that stays allowed.
+                if !id_matches(&envelope, id) && !null_id_error(&envelope) {
+                    return Err(invalid(format!(
+                        "capability response at {endpoint} answers a different request (expected id {id})"
+                    )));
             }
             envelope
+            }
         };
 
         if let Some(message) = rpc_error_message(&envelope) {
@@ -586,6 +624,7 @@ impl HttpMcpClient {
                 None,
                 None,
                 SensitiveHeaders::default(),
+                self.default_options(),
             )
             .await?;
         let guard = SessionGuard {
@@ -647,9 +686,15 @@ impl HttpMcpClient {
         body: &serde_json::Value,
     ) -> anyhow::Result<reqwest::StatusCode> {
         let endpoint = route.label();
-        let mut req = authorize(self.http.post(&route.url), route, token, self.broker.as_ref())?
-            .header("Accept", "application/json, text/event-stream")
-            .json(body);
+        let mut req = authorize(
+            self.http.post(&route.url).timeout(self.default_timeout),
+            route,
+            token,
+            self.broker.as_ref(),
+            delegation_ttl_for(self.default_timeout),
+        )?
+        .header("Accept", "application/json, text/event-stream")
+        .json(body);
         if let Some(sid) = session_id {
             req = req.header(MCP_SESSION_HEADER, sid);
         }
@@ -725,7 +770,7 @@ fn rpc_error_message(envelope: &serde_json::Value) -> Option<String> {
     })
 }
 
-fn invalid(message: String) -> anyhow::Error {
+pub(super) fn invalid(message: String) -> anyhow::Error {
     CapabilityError::err(ErrorClass::InvalidResponse, None, message)
 }
 
@@ -744,7 +789,7 @@ fn task_ended_body(external_id: &str, status: &str) -> serde_json::Value {
 
 /// Whether `msg`'s `id` is request `id`. This client sends integer ids; a response id is accepted as the same
 /// integer written as a JSON number (`7`, `7.0`) or as the decimal string `"7"`. Anything else mismatches.
-fn id_matches(msg: &serde_json::Value, id: u64) -> bool {
+pub(super) fn id_matches(msg: &serde_json::Value, id: u64) -> bool {
     match msg.get("id") {
         Some(serde_json::Value::Number(n)) => {
             n.as_u64() == Some(id) || n.as_f64().is_some_and(|f| f == id as f64)
@@ -756,11 +801,11 @@ fn id_matches(msg: &serde_json::Value, id: u64) -> bool {
 
 /// JSON-RPC answers a request it could not parse with `id: null` and an `error`. Accepted on both the plain JSON
 /// and the SSE path (a client sends one request per POST, so it can only be the answer to ours).
-fn null_id_error(msg: &serde_json::Value) -> bool {
+pub(super) fn null_id_error(msg: &serde_json::Value) -> bool {
     msg.get("id").is_some_and(|v| v.is_null()) && msg.get("error").is_some()
 }
 
-/// Walks the SSE events of a response body and returns the JSON-RPC message that answers request `id`: the
+/// One-shot decode of a whole buffered body (tests; the client decodes with `SseDecoder` as bytes arrive). Walks the SSE events of a response body and returns the JSON-RPC message that answers request `id`: the
 /// first one whose `id` matches (`id_matches`, or a null-id error) and that carries `result` or `error`. A
 /// streamable-HTTP POST response may legally precede its answer with server notifications
 /// (`notifications/progress`, logs) and server-to-client requests; every message carrying a `method` is skipped,
@@ -770,40 +815,79 @@ fn null_id_error(msg: &serde_json::Value) -> bool {
 /// event carrying only an `id`) dispatches nothing. Deliberately does not implement resumability
 /// (`Last-Event-ID`). A malformed data payload is an error, never skipped; a stream that ends without a
 /// matching message is an error, not an empty result.
+#[cfg(test)]
 fn decode_sse_response(body: &str, id: u64) -> anyhow::Result<serde_json::Value> {
-    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
-    let mut data = String::new();
-    let mut has_data = false;
-    // One extra empty line flushes a final event the server did not terminate.
-    for line in normalized.lines().chain(std::iter::once("")) {
-        if line.is_empty() {
-            if has_data && !data.trim().is_empty() {
-                let msg: serde_json::Value = serde_json::from_str(data.trim())
-                    .map_err(|e| anyhow::anyhow!("malformed SSE data line {data:?}: {e}"))?;
-                let answers = msg.get("method").is_none()
-                    && (id_matches(&msg, id) || null_id_error(&msg))
-                    && (msg.get("result").is_some() || msg.get("error").is_some());
-                if answers {
-                    return Ok(msg);
+    let mut decoder = super::sse::SseDecoder::new(id);
+    decoder.feed(body.as_bytes())?;
+    decoder.finish()
+}
+
+/// Reads the response body chunk by chunk into a `ResponseBody` (size cap, mode, decoder). A transport error
+/// after the status line is a `Timeout` when the request timeout fired and `InvalidResponse` otherwise: the
+/// capability ANSWERED, so it is never `Connection` (a pre-response class that may advance the breaker).
+/// The decoder's progress messages go to the call's relay while the body is still arriving; a call with no relay (a turn, a
+/// foreground run, the gateway, or a client without a sink) counts each one `dropped` and writes nothing. A held message that is
+/// due is written without waiting for the next chunk.
+async fn read_body(
+    resp: reqwest::Response,
+    endpoint: &str,
+    id: u64,
+    declared_sse: bool,
+    force_plain: bool,
+    mut relay: Option<&mut ProgressRelay>,
+) -> anyhow::Result<Body> {
+    use futures::StreamExt;
+    let mut body = ResponseBody::new(endpoint, id, declared_sse, force_plain);
+    let mut stream = resp.bytes_stream();
+    loop {
+        let flush_at = relay.as_deref().and_then(|r| r.flush_at());
+        let next = tokio::select! {
+            chunk = stream.next() => chunk,
+            _ = async {
+                match flush_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
                 }
+            } => {
+                if let Some(r) = relay.as_deref_mut() {
+                    r.flush().await;
+                }
+                continue;
             }
-            data.clear();
-            has_data = false;
-            continue;
+        };
+        let Some(chunk) = next else { break };
+        let chunk = chunk.map_err(|e| {
+            let class = if e.is_timeout() { ErrorClass::Timeout } else { ErrorClass::InvalidResponse };
+            CapabilityError::err(
+                class,
+                None,
+                format!("reading capability response body from {endpoint}: {e}"),
+            )
+        })?;
+        for message in body.push(&chunk)? {
+            match relay.as_deref_mut() {
+                Some(r) => r.on_message(&message).await,
+                None if matches!(message, SseMessage::Progress { .. } | SseMessage::IgnoredProgress { .. }) => {
+                    record_progress(ProgressOutcome::Dropped)
+                }
+                None => {}
+            }
         }
-        let (field, value) = line.split_once(':').unwrap_or((line, ""));
-        if field == "data" {
-            if has_data {
-                data.push('\n');
-            }
-            data.push_str(value.strip_prefix(' ').unwrap_or(value));
-            has_data = true;
+        // The answer ends the read: what the capability sends after it is not read, and the stream is dropped.
+        if body.answered() {
+            break;
         }
     }
-    anyhow::bail!("SSE stream ended without a JSON-RPC response object for request {id}")
+    body.finish()
 }
 
 impl HttpMcpClient {
+    /// The relay of a `tools/call` that belongs to a background run, when this client has a sink.
+    fn progress_relay(&self, call: &CallContext, tool: &str) -> Option<ProgressRelay> {
+        let sink = self.progress_sink.clone()?;
+        Some(ProgressRelay::new(sink, call.progress_task?, tool, self.progress_window))
+    }
+
     async fn list_tools_route(&self, route: &Route, token: &str) -> anyhow::Result<Vec<McpTool>> {
         self.list_report_route(route, token).await.map(|r| r.tools)
     }
@@ -832,6 +916,7 @@ impl HttpMcpClient {
                     session.id(),
                     Some(session.version()),
                     SensitiveHeaders::default(),
+                    self.default_options(),
                 )
                 .await
             } else {
@@ -850,6 +935,7 @@ impl HttpMcpClient {
                         session.id(),
                         Some(session.version()),
                         SensitiveHeaders::default(),
+                        self.default_options(),
                     ),
                 )
                 .await
@@ -957,6 +1043,7 @@ impl HttpMcpClient {
             params["_meta"] = meta;
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        insert_progress_token(&mut params, id);
         // Armed only while the request is in flight (spec R11).
         session.arm_cancel(id);
         let sent = self
@@ -969,9 +1056,14 @@ impl HttpMcpClient {
                 session.id(),
                 Some(session.version()),
                 sensitive,
+                RequestOptions {
+                    timeout: call.call_timeout.unwrap_or(self.default_timeout),
+                    progress: self.progress_relay(call, tool),
+                },
             )
-            .await;
-        session.disarm_cancel();
+            .await
+            .map_err(super::mark_call_phase);
+        session.settle_cancel(&sent);
         let (result, _session_id) = sent?;
 
         let content = result
@@ -998,6 +1090,10 @@ impl HttpMcpClient {
 
 #[async_trait]
 impl CapabilityClient for HttpMcpClient {
+    fn default_call_timeout(&self) -> Duration {
+        self.default_timeout
+    }
+
     fn target_for(&self, endpoint: &str, upstream: Option<&Upstream>) -> anyhow::Result<McpTarget> {
         let Some(up) = upstream else {
             return Ok(McpTarget::direct(endpoint));
@@ -1094,6 +1190,7 @@ impl CapabilityClient for HttpMcpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capability::MAX_RESPONSE_BYTES;
 
     #[test]
     fn output_schema_over_64_kib_is_dropped() {
@@ -1160,7 +1257,7 @@ mod tests {
     fn authorize_sends_the_identity_bearer_direct_and_a_sensitive_broker_token_via_the_hop() {
         use kubeclaw_broker::KeyRing;
         let build = |route: &Route, hop: Option<&BrokerHop>| {
-            authorize(reqwest::Client::new().post("http://x/"), route, "idtok", hop).map(|r| r.build().unwrap())
+            authorize(reqwest::Client::new().post("http://x/"), route, "idtok", hop, delegation_ttl()).map(|r| r.build().unwrap())
         };
         let direct = build(&Route::direct("http://x/"), None).unwrap();
         assert_eq!(direct.headers().get("authorization").unwrap(), "Bearer idtok");
@@ -1185,6 +1282,80 @@ mod tests {
     }
 
     #[test]
+    fn authorize_mints_the_broker_token_for_the_request_timeout() {
+        use kubeclaw_broker::KeyRing;
+        let ring = KeyRing::generate("k1");
+        let hop = BrokerHop { base: "http://broker".into(), keyring: ring.clone() };
+        let route = Route { url: "http://broker/e/mcp".into(), entry: Some("e".into()) };
+        let ttl = |t: Duration| {
+            let req = authorize(reqwest::Client::new().post("http://x/"), &route, "", Some(&hop), delegation_ttl_for(t))
+                .unwrap()
+                .build()
+                .unwrap();
+            let claims = ring.verify(req.headers().get(kubeclaw_proto::TOKEN_HEADER).unwrap().to_str().unwrap()).unwrap();
+            claims.exp - chrono::Utc::now().timestamp()
+        };
+        let long = ttl(Duration::from_secs(1000));
+        assert!((1004..=1006).contains(&long), "a 1000 s call mints a 1005 s token: {long}");
+        let default = ttl(crate::capability::CAPABILITY_CALL_TIMEOUT);
+        assert!((124..=126).contains(&default), "{default}");
+    }
+
+    /// Answers `method` after `delay` with an empty result under the request's own id.
+    struct Slow(Duration);
+    impl wiremock::Respond for Slow {
+        fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let id = serde_json::from_slice::<serde_json::Value>(&req.body).map(|v| v["id"].clone()).unwrap_or_default();
+            wiremock::ResponseTemplate::new(200)
+                .set_delay(self.0)
+                .set_body_json(serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {"content": [], "tools": []}}))
+        }
+    }
+
+    #[tokio::test]
+    async fn request_timeout_is_per_request() {
+        use wiremock::matchers::body_partial_json;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(body_partial_json(serde_json::json!({"method": "notifications/initialized"})))
+            .respond_with(wiremock::ResponseTemplate::new(202))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(body_partial_json(serde_json::json!({"method": "tools/call"})))
+            .respond_with(Slow(Duration::from_secs(1)))
+            .mount(&server)
+            .await;
+        let slow_init = wiremock::MockServer::start().await;
+        wiremock::Mock::given(body_partial_json(serde_json::json!({"method": "initialize"})))
+            .respond_with(Slow(Duration::from_secs(1)))
+            .mount(&slow_init)
+            .await;
+        wiremock::Mock::given(body_partial_json(serde_json::json!({"method": "initialize"})))
+            .respond_with(Slow(Duration::ZERO))
+            .mount(&server)
+            .await;
+
+        let client = HttpMcpClient::new(Duration::from_millis(300));
+        let err = client.list_tools(&slow_init.uri(), "t").await.unwrap_err();
+        assert_eq!(crate::capability::classify(&err).map(|c| c.0), Some(ErrorClass::Timeout), "{err:#}");
+
+        let call = CallContext { call_timeout: Some(Duration::from_secs(3)), ..CallContext::default() };
+        client
+            .call_tool(&server.uri(), "t", "slow", serde_json::json!({}), None, &call)
+            .await
+            .expect("a 1 s answer fits a 3 s call timeout on a client whose default is 300 ms");
+        let err = client
+            .call_tool(&server.uri(), "t", "slow", serde_json::json!({}), None, &CallContext::default())
+            .await
+            .unwrap_err();
+        assert_eq!(crate::capability::classify(&err).map(|c| c.0), Some(ErrorClass::Timeout), "{err:#}");
+    }
+
+    #[test]
+    fn default_call_timeout_is_the_client_default() {
+        assert_eq!(HttpMcpClient::new(Duration::from_millis(300)).default_call_timeout(), Duration::from_millis(300));
+    }
+
+    #[test]
     fn route_label_names_the_entry_only_for_a_broker_route() {
         assert_eq!(Route::direct("http://c/mcp").label(), "http://c/mcp");
         let r = Route { url: "http://b/e/mcp".into(), entry: Some("e".into()) };
@@ -1193,12 +1364,252 @@ mod tests {
 
     #[test]
     fn the_cancel_notification_is_a_json_rpc_notification_naming_the_request() {
-        let b = cancel_body(42);
+        let b = cancel_body(42, CANCEL_REASON_TURN);
         assert_eq!(b["jsonrpc"], "2.0");
         assert_eq!(b["method"], "notifications/cancelled");
         assert_eq!(b["params"]["requestId"], 42);
         assert_eq!(b["params"]["reason"], "turn cancelled");
         assert!(b.get("id").is_none(), "a notification has no id");
+        assert_eq!(cancel_body(7, CANCEL_REASON_TIMEOUT)["params"]["reason"], "tool call timed out");
+    }
+
+    fn guard() -> SessionGuard {
+        SessionGuard {
+            http: reqwest::Client::new(),
+            route: Route::direct("http://127.0.0.1:1/mcp"),
+            token: String::new(),
+            hop: None,
+            session_id: None,
+            protocol_version: String::new(),
+            cancel_request_id: None,
+        }
+    }
+
+    fn failure(class: ErrorClass, status: Option<u16>) -> anyhow::Result<()> {
+        Err(CapabilityError::err(class, status, "x"))
+    }
+
+    #[test]
+    fn timeout_arms_the_cancel_with_its_own_reason() {
+        let mut g = guard();
+        g.arm_cancel(9);
+        g.settle_cancel(&failure(ErrorClass::Timeout, None));
+        assert_eq!(g.cancel_request_id.take(), Some((9, "tool call timed out")));
+    }
+
+    #[test]
+    fn a_failure_while_the_body_streams_arms_the_cancel_with_the_failed_reason() {
+        let mut g = guard();
+        g.arm_cancel(9);
+        g.settle_cancel(&failure(ErrorClass::InvalidResponse, None));
+        assert_eq!(g.cancel_request_id.take(), Some((9, "tool call failed")));
+    }
+
+    #[test]
+    fn response_and_other_errors_disarm_the_cancel() {
+        let outcomes = [
+            Ok(()),
+            failure(ErrorClass::Http4xx, Some(404)),
+            failure(ErrorClass::Http5xx, Some(503)),
+            failure(ErrorClass::McpError, None),
+            Err(anyhow::anyhow!("not a capability error")),
+        ];
+        for outcome in outcomes {
+            let mut g = guard();
+            g.arm_cancel(9);
+            g.settle_cancel(&outcome);
+            assert_eq!(g.cancel_request_id, None, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn the_drop_path_keeps_turn_cancelled() {
+        let mut g = guard();
+        g.arm_cancel(9);
+        assert_eq!(g.cancel_request_id.take(), Some((9, "turn cancelled")));
+    }
+
+    #[tokio::test]
+    async fn progress_token_is_sent_and_equals_the_request_id() {
+        use wiremock::matchers::body_partial_json;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(body_partial_json(serde_json::json!({"method": "notifications/initialized"})))
+            .respond_with(wiremock::ResponseTemplate::new(202))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(Slow(Duration::ZERO))
+            .mount(&server)
+            .await;
+        let client = HttpMcpClient::new(Duration::from_secs(5));
+        let kept = CallContext { turn_id: Some("t1".into()), ..CallContext::default() };
+        for call in [CallContext::default(), kept] {
+            client
+                .call_tool(&server.uri(), "t", "x", serde_json::json!({}), None, &call)
+                .await
+                .unwrap();
+        }
+        let calls: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
+            .filter(|v| v["method"] == "tools/call")
+            .collect();
+        assert_eq!(calls.len(), 2);
+        for c in &calls {
+            assert!(c["id"].is_u64());
+            assert_eq!(c["params"]["_meta"]["progressToken"], c["id"], "{c}");
+        }
+        assert!(calls[1]["params"]["_meta"].as_object().unwrap().len() > 1, "existing _meta kept: {}", calls[1]);
+    }
+
+    #[test]
+    fn the_progress_token_survives_the_upstream_meta_strip() {
+        let meta = serde_json::json!({"kubeclaw/turn_id": "t", "progressToken": 5});
+        assert_eq!(strip_kubeclaw_meta(meta), Some(serde_json::json!({"progressToken": 5})));
+    }
+
+    /// Answers every request with a plain JSON body of `pad` extra bytes (in the result) under the request's id.
+    struct Padded(usize);
+    impl wiremock::Respond for Padded {
+        fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let id = serde_json::from_slice::<serde_json::Value>(&req.body).map(|v| v["id"].clone()).unwrap_or_default();
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": {"content": [{"type": "text", "text": "y".repeat(self.0)}], "tools": []}
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_json_body_is_still_buffered_and_capped() {
+        use wiremock::matchers::body_partial_json;
+        for (pad, ok) in [(1000, true), (MAX_RESPONSE_BYTES + 1, false)] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(body_partial_json(serde_json::json!({"method": "notifications/initialized"})))
+                .respond_with(wiremock::ResponseTemplate::new(202))
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(body_partial_json(serde_json::json!({"method": "initialize"})))
+                .respond_with(Slow(Duration::ZERO))
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(body_partial_json(serde_json::json!({"method": "tools/call"})))
+                .respond_with(Padded(pad))
+                .mount(&server)
+                .await;
+            let client = HttpMcpClient::new(Duration::from_secs(10));
+            let got = client
+                .call_tool(&server.uri(), "t", "x", serde_json::json!({}), None, &CallContext::default())
+                .await;
+            if ok {
+                got.expect("a plain body under the cap is parsed whole");
+            } else {
+                let err = got.expect_err("a plain body over the cap fails");
+                assert!(err.to_string().contains("exceeded"), "{err}");
+            }
+        }
+    }
+
+    /// A raw HTTP server: `initialize` and the rest answer at once; `tools/call` sends an event-stream header and
+    /// one progress notification, then stalls. Returns the address and the bodies of every request it saw.
+    async fn stalling_stream_server(answer: bool) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let body = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        let text = String::from_utf8_lossy(&buf).to_string();
+                        if let Some(at) = text.find("\r\n\r\n") {
+                            let len = text[..at]
+                                .to_lowercase()
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                                .unwrap_or(0);
+                            if text.len() >= at + 4 + len {
+                                break text[at + 4..at + 4 + len].to_string();
+                            }
+                        }
+                    };
+                    log.lock().unwrap().push(body.clone());
+                    let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                    let id = v["id"].clone();
+                    if v["method"] == "tools/call" {
+                        let note = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":1,\"progress\":1}}\n\n";
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{note}\r\n",
+                            note.len()
+                        );
+                        sock.write_all(head.as_bytes()).await.unwrap();
+                        if answer {
+                            let done = format!("data: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[]}}}}\n\n");
+                            let chunk = format!("{:x}\r\n{done}\r\n", done.len());
+                            sock.write_all(chunk.as_bytes()).await.unwrap();
+                        }
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    } else if v["method"] == "initialize" {
+                        let b = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {}}).to_string();
+                        let r = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{b}", b.len());
+                        sock.write_all(r.as_bytes()).await.unwrap();
+                    } else {
+                        sock.write_all(b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n").await.unwrap();
+                    }
+                });
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn the_answer_ends_the_read_even_when_the_stream_stays_open() {
+        let (url, seen) = stalling_stream_server(true).await;
+        let client = HttpMcpClient::new(Duration::from_secs(5));
+        let call = CallContext { call_timeout: Some(Duration::from_secs(20)), ..CallContext::default() };
+        let started = std::time::Instant::now();
+        let out = client
+            .call_tool(&url, "t", "x", serde_json::json!({}), None, &call)
+            .await
+            .expect("the answer is returned as soon as it is decoded");
+        assert!(!out.is_error);
+        assert!(started.elapsed() < Duration::from_secs(5), "returned at the answer, not at the end of the stream: {:?}", started.elapsed());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let bodies = seen.lock().unwrap().clone();
+        assert!(!bodies.iter().any(|b| b.contains("notifications/cancelled")), "an answered call is not cancelled: {bodies:?}");
+    }
+
+    #[tokio::test]
+    async fn a_timeout_mid_stream_is_a_timeout_and_still_arms_the_cancel() {
+        let (url, seen) = stalling_stream_server(false).await;
+        let client = HttpMcpClient::new(Duration::from_secs(5));
+        let call = CallContext { call_timeout: Some(Duration::from_millis(600)), ..CallContext::default() };
+        let started = std::time::Instant::now();
+        let err = client
+            .call_tool(&url, "t", "x", serde_json::json!({}), None, &call)
+            .await
+            .expect_err("the stream never ends");
+        assert!(started.elapsed() < Duration::from_secs(5), "cut at the call timeout");
+        assert_eq!(classify(&err).map(|c| c.0), Some(ErrorClass::Timeout), "{err}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let bodies = seen.lock().unwrap().clone();
+        assert!(
+            bodies.iter().any(|b| b.contains("notifications/cancelled") && b.contains("tool call timed out")),
+            "the cancel is sent with the timeout reason: {bodies:?}"
+        );
     }
 
     fn sse(events: &[&str]) -> String {

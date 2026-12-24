@@ -430,6 +430,28 @@ pub fn tools_from_db(capability: &str, value: Option<serde_json::Value>) -> Opti
     }
 }
 
+/// Reads `capability_manifest.tool_timeouts` leniently (docs/specs/2026-12-24-v2-long-running-tools.md LT2). A non-object is empty;
+/// an entry whose key is not `^[A-Za-z0-9_-]{1,64}$` or whose value is not an integer in `1..=3600` is skipped with a WARN naming the
+/// capability. A damaged value can only fall back to the default timeout, so leniency is safe.
+pub fn tool_timeouts_from_db(capability: &str, v: &serde_json::Value) -> std::collections::BTreeMap<String, u32> {
+    let Some(map) = v.as_object() else {
+        tracing::warn!(capability, "capability_manifest.tool_timeouts is not an object; ignored");
+        return Default::default();
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for (key, value) in map {
+        let key_ok = (1..=64).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let secs = value.as_u64().filter(|n| (1..=3600).contains(n));
+        match (key_ok, secs) {
+            (true, Some(n)) => {
+                out.insert(key.clone(), n as u32);
+            }
+            _ => tracing::warn!(capability, tool = %key, "capability_manifest.tool_timeouts entry is invalid; ignored"),
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CapabilityManifest {
     pub name: String,
@@ -466,6 +488,10 @@ pub struct CapabilityManifest {
     pub identity_claims: Option<IdentityClaimsDecl>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workload: Option<WorkloadDecl>,
+    /// Per-tool `tools/call` timeout in seconds, keyed by raw tool name (docs/specs/2026-12-24-v2-long-running-tools.md LT1, LT2).
+    /// Omitted from GET when empty. Validated at the admin route; read leniently everywhere else (`tool_timeouts_from_db`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tool_timeouts: std::collections::BTreeMap<String, u32>,
 }
 
 /// Where an externally-deployed capability runs (G6a): the namespace and ServiceAccount whose projected token the
@@ -965,6 +991,7 @@ pub async fn put_capability_with_principal(
     let old_workload = existing
         .as_ref()
         .and_then(|(_, _, _, ns, sa, _)| workload_from_columns(ns.clone(), sa.clone()));
+    // `tool_timeouts` is deliberately NOT compared: a timeout change must not reset the capability's health.
     // G6c SD12: did the manifest CHANGE? A SQL row comparison inside the transaction (under the advisory lock), so an
     // identical helm re-apply does NOT reset health. Casts keep the parameter types unambiguous.
     let changed: bool = if existing.is_some() {
@@ -994,8 +1021,8 @@ pub async fn put_capability_with_principal(
         false
     };
     let upserted = sqlx::query(
-        "INSERT INTO capability_manifest (name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools, parallel_tools, upstream, tools)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools, parallel_tools, upstream, tools, tool_timeouts)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, endpoint = EXCLUDED.endpoint,
             credentials = EXCLUDED.credentials, user_credentials = EXCLUDED.user_credentials, hooks = EXCLUDED.hooks,
@@ -1003,7 +1030,7 @@ pub async fn put_capability_with_principal(
             workload_namespace = EXCLUDED.workload_namespace,
             workload_service_account = EXCLUDED.workload_service_account,
             hook_config = EXCLUDED.hook_config, approval_tools = EXCLUDED.approval_tools,
-            parallel_tools = EXCLUDED.parallel_tools, upstream = EXCLUDED.upstream, tools = EXCLUDED.tools",
+            parallel_tools = EXCLUDED.parallel_tools, upstream = EXCLUDED.upstream, tools = EXCLUDED.tools, tool_timeouts = EXCLUDED.tool_timeouts",
     )
     .bind(&m.name)
     .bind(&m.image)
@@ -1020,6 +1047,7 @@ pub async fn put_capability_with_principal(
     .bind(serde_json::json!(m.parallel_tools))
     .bind(m.upstream.as_ref().map(serde_json::to_value).transpose()?)
     .bind(tools.as_ref().map(serde_json::to_value).transpose()?)
+    .bind(serde_json::to_value(&m.tool_timeouts)?)
     .execute(&mut *tx)
     .await;
     if let Err(e) = upserted {
@@ -1106,6 +1134,7 @@ type CapabilityRow = (
     serde_json::Value,
     Option<serde_json::Value>,
     Option<serde_json::Value>,
+    serde_json::Value,
 );
 
 fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
@@ -1125,7 +1154,9 @@ fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
         parallel_tools,
         upstream,
         tools,
+        tool_timeouts,
     ) = row;
+    let tool_timeouts = tool_timeouts_from_db(&name, &tool_timeouts);
     let uses = uses_from_db("capability", &name, uses);
     let identity_claims = identity_claims_from_db("capability", &name, identity_claims);
     let hook_config = crate::hook_config::hook_config_from_db("capability", &name, hook_config);
@@ -1148,6 +1179,7 @@ fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
         uses,
         identity_claims,
         workload: workload_from_columns(workload_namespace, workload_service_account),
+        tool_timeouts,
     }
 }
 
@@ -1179,7 +1211,7 @@ fn string_list_from_db(field: &'static str, capability: &str, value: serde_json:
         .collect()
 }
 
-const CAPABILITY_COLUMNS: &str = "name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools, parallel_tools, upstream, tools";
+const CAPABILITY_COLUMNS: &str = "name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools, parallel_tools, upstream, tools, tool_timeouts";
 
 /// One `capability_manifest` x `"user"` row of the exchange mapping (spec §7.7). `principal`/`status`/`token_epoch`
 /// are `None` when the capability's `svc:<name>` principal does not exist.

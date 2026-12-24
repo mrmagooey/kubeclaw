@@ -556,6 +556,8 @@ pub struct GatewayState {
     pub(crate) flow_reader: Option<String>,
     /// D12: the service-mode call rate window per (`sub`, `via`), in memory (single replica).
     pub(crate) service_window: service_window::ServiceWindow,
+    /// `KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS`: the operator ceiling of a capability's per-tool call timeout (default 120 s).
+    pub(crate) capability_tool_timeout_max: std::time::Duration,
 }
 
 impl GatewayState {
@@ -713,6 +715,7 @@ impl GatewayState {
             service_guards,
             flow_reader: crate::config::parse_flow_reader_service_account(std::env::var("KUBECLAW_FLOW_READER_SERVICE_ACCOUNT").ok().as_deref())?,
             service_window: service_window::ServiceWindow::new(exchange::system_clock()),
+            capability_tool_timeout_max: std::time::Duration::from_secs(120),
         })
     }
 
@@ -745,6 +748,17 @@ impl GatewayState {
     pub fn with_pending_attachments(mut self, pending: Arc<crate::turn::live::PendingAttachments>) -> Self {
         self.pending_attachments = pending;
         self
+    }
+
+    /// Sets the operator ceiling of a capability's per-tool call timeout (`KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS`).
+    pub fn with_capability_tool_timeout_max(mut self, d: std::time::Duration) -> Self {
+        self.capability_tool_timeout_max = d;
+        self
+    }
+
+    /// The operator ceiling of a capability's per-tool call timeout, as set by `with_capability_tool_timeout_max`.
+    pub fn capability_tool_timeout_max(&self) -> std::time::Duration {
+        self.capability_tool_timeout_max
     }
 
     /// The large-read semaphore (production: the SAME Arc as `BlobState.large_reads`, so both listeners share one bound).

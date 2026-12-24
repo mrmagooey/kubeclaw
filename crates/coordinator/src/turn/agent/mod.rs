@@ -225,6 +225,35 @@ pub struct EffectiveRules {
     pub approval_reachable: bool,
     /// The run is offered `run_agent` (`nests`): only then is a foreground `Agent` tool kept.
     pub nest: bool,
+    /// A BACKGROUND run is being admitted or restarted: a registry tool that declares `background` (without `background.reporting`) is kept,
+    /// because the run executes it in-line (docs/specs/2026-12-24-v2-long-running-tools.md LT20). One that mounts volumes is not kept (LT22; the
+    /// dispatch refuses it too, as a backstop). Never set for a foreground run, a direct
+    /// tool call or discovery.
+    pub inline_background: bool,
+}
+
+/// The run time a background run must have left to start an in-line background tool.
+pub(crate) const INLINE_MIN_RUN_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+/// The model-visible refusal of an in-line background tool called with too little run time left.
+pub(crate) const INLINE_REFUSAL: &str = "This tool needs more run time than is left; it was not started.";
+
+/// An in-line background tool was called with less than [`INLINE_MIN_RUN_TIME`] left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InlineRefusal;
+
+/// The timeout in seconds of an in-line background tool's Job: its effective deadline (the manifest value under the operator maximum) cut
+/// to the run time left, clamped to `i32::MAX`. `Err` when less than [`INLINE_MIN_RUN_TIME`] is left (docs/specs/2026-12-24-v2-long-running-tools.md LT21, LT22).
+pub(crate) fn inline_timeout(effective_deadline: std::time::Duration, run_left: Option<std::time::Duration>) -> Result<u32, InlineRefusal> {
+    if run_left.is_some_and(|left| left < INLINE_MIN_RUN_TIME) {
+        return Err(InlineRefusal);
+    }
+    let t = run_left.map_or(effective_deadline, |left| effective_deadline.min(left));
+    Ok(u32::try_from(t.as_secs().min(i32::MAX as u64)).unwrap_or(i32::MAX as u32))
+}
+
+/// The description of an in-line background tool: the listing's description without the "runs in the background" suffix.
+pub(crate) fn inline_description(description: &str) -> &str {
+    description.strip_suffix(super::tools::BACKGROUND_TOOL_SUFFIX).unwrap_or(description)
 }
 
 /// Whether one profile `tools` item selects a tool: exactly its name, `"*"`, or `"<cap>__*"` for a tool of capability `<cap>`.
@@ -253,7 +282,7 @@ pub(crate) fn user_present(ctx: &TurnContext) -> bool {
 }
 
 /// Q6, P2: the tools a run may call. The parent's visible tools (so a run never widens) minus every built-in and subagent tool, every
-/// background registry tool, and every tool whose egress gate is an image mismatch; then only those a `profile.tools` item selects.
+/// background registry tool (a background run keeps those it runs in-line, unless they mount volumes), and every tool whose egress gate is an image mismatch; then only those a `profile.tools` item selects.
 /// N3: an `Agent` source is kept only when `rules.nest` and only the foreground one (`run_agent`; `start_agent` is never available in a run).
 /// Unless `rules.approval_reachable`, also minus every statically approval-gated tool and every tool whose egress gate requires approval.
 /// `approval_reachable` is true for a run (foreground or background) whose parent turn has a user present (`user_present`); a
@@ -262,7 +291,7 @@ pub(crate) fn user_present(ctx: &TurnContext) -> bool {
 /// a restart with `true` and keeps only the names stored at admission, so a restart only narrows.
 pub fn effective_tools(parent_visible: &[VisibleTool], jobs: &dyn JobRunner, profile: &AgentProfile, rules: EffectiveRules) -> Vec<String> {
     use crate::egress::EgressGate;
-    let EffectiveRules { approval_reachable, nest } = rules;
+    let EffectiveRules { approval_reachable, nest, inline_background } = rules;
     parent_visible
         .iter()
         .filter(|t| {
@@ -275,7 +304,7 @@ pub fn effective_tools(parent_visible: &[VisibleTool], jobs: &dyn JobRunner, pro
                     None
                 }
                 ToolSource::Registry(manifest) => {
-                    if manifest.background_deadline_seconds.is_some() {
+                    if manifest.background_deadline_seconds.is_some() && !(inline_background && !manifest.background_reporting && manifest.volumes.is_empty()) {
                         return false;
                     }
                     None
@@ -922,7 +951,7 @@ async fn stored_profile(deps: &TurnDeps, ctx: &TurnContext, name: &str, audit_vi
 /// (`discovery::callable_tools`) both ask exactly this, so a tool is listed if and only if a start would not refuse it as unavailable.
 pub(crate) fn tool_callable(listed: &[VisibleTool], jobs: &dyn JobRunner, tool: &str, approvals: bool, profile: &AgentProfile) -> bool {
     let registry = listed.iter().any(|t| t.name == tool && matches!(t.source, ToolSource::Registry(_)));
-    registry && effective_tools(listed, jobs, profile, EffectiveRules { approval_reachable: approvals, nest: false }).iter().any(|t| t == tool)
+    registry && effective_tools(listed, jobs, profile, EffectiveRules { approval_reachable: approvals, ..EffectiveRules::default() }).iter().any(|t| t == tool)
 }
 
 /// The names of the registry tools of `listed` that [`tool_callable`] accepts, in ONE pass: `effective_tools` for a profile that selects
@@ -932,7 +961,7 @@ pub(crate) fn tool_callable(listed: &[VisibleTool], jobs: &dyn JobRunner, tool: 
 pub(crate) fn callable_registry_names(listed: &[VisibleTool], jobs: &dyn JobRunner, approvals: bool) -> std::collections::HashSet<String> {
     let all = tool_call_profile("*");
     let registry: std::collections::HashSet<&str> = listed.iter().filter(|t| matches!(t.source, ToolSource::Registry(_))).map(|t| t.name.as_str()).collect();
-    effective_tools(listed, jobs, &all, EffectiveRules { approval_reachable: approvals, nest: false })
+    effective_tools(listed, jobs, &all, EffectiveRules { approval_reachable: approvals, ..EffectiveRules::default() })
         .into_iter()
         .filter(|n| registry.contains(n.as_str()))
         .collect()
@@ -961,7 +990,7 @@ async fn add_task_scoped(deps: &TurnDeps, ctx: &TurnContext, profile: &AgentProf
     }
     // This repeats the authorization listing (its audit rows are written twice), and only when task-scoped resources exist.
     let fresh = list_for(deps, ctx, approval_reachable, Some(scope)).await?;
-    for name in effective_tools(&fresh, deps.jobs.as_ref(), profile, EffectiveRules { approval_reachable, nest: false }) {
+    for name in effective_tools(&fresh, deps.jobs.as_ref(), profile, EffectiveRules { approval_reachable, ..EffectiveRules::default() }) {
         if !visible.iter().any(|v| v.name == name) {
             effective.push(name);
         }
@@ -1148,7 +1177,7 @@ async fn admit_core(
     // Model-started: neither this run (`via`, the capability path) nor the turn it belongs to (`ctx.started_via`) was started by a capability.
     // The two differ (a capability's run has `via` under an ordinary turn context; a capability-started turn's own calls have `ctx.started_via`), so both stay.
     let nest = matches!(origin, AdmitOrigin::Model { .. }) && nests(&profile.tools, ctx.started_via.is_none(), run_depth, limits.max_run_depth);
-    let mut effective = effective_tools(visible, deps.jobs.as_ref(), &profile, EffectiveRules { approval_reachable, nest });
+    let mut effective = effective_tools(visible, deps.jobs.as_ref(), &profile, EffectiveRules { approval_reachable, nest, inline_background: mode == AgentToolMode::Background });
     if let Some(ceiling) = origin.ceiling() {
         effective = apply_ceiling(visible, effective, ceiling);
     }
@@ -1644,6 +1673,7 @@ mod tests {
                 hook_config: Default::default(),
                 approval_tools: vec![],
                 parallel_tools: vec![],
+                tool_timeouts: Default::default(),
             },
             raw_tool_name: name.into(),
         };
@@ -1933,5 +1963,71 @@ mod tests {
         assert!(!nests(&tools(&["*"]), true, 0, 1), "`*` selects no built-in");
         assert!(!nests(&tools(&[RUN_AGENT_TOOL]), true, 1, 1), "at the maximum depth");
         assert!(!nests(&tools(&[RUN_AGENT_TOOL]), true, 0, 0), "a maximum of 0 disables nesting");
+    }
+
+    fn registry_tool(name: &str, background: Option<i32>, reporting: bool) -> VisibleTool {
+        let row: crate::jobs::ToolManifestRow = serde_json::from_value(json!({
+            "name": name, "image": format!("registry.example/{name}@sha256:{}", "0".repeat(64)), "description": "d",
+            "args_json_schema": {}, "credentials": [], "resources": {}, "timeout_seconds": 30, "needs_workspace": false,
+            "background_deadline_seconds": background, "background_reporting": reporting,
+        }))
+        .unwrap();
+        VisibleTool {
+            name: name.to_string(),
+            description: "d".to_string(),
+            input_schema: json!({}),
+            source: ToolSource::Registry(row),
+            args_check: Default::default(),
+            output_check: Default::default(),
+            output_schema: None,
+        }
+    }
+
+    #[test]
+    fn effective_tools_keeps_inline_background_only_when_asked() {
+        let jobs = crate::jobs::FakeJobRunner::new(std::collections::HashMap::new());
+        let all = tool_call_profile("*");
+        let listed = [registry_tool("plain", None, false), registry_tool("bg", Some(60), false), registry_tool("rep", Some(60), true)];
+        let names = |inline_background| {
+            let mut v = effective_tools(&listed, &jobs, &all, EffectiveRules { inline_background, ..EffectiveRules::default() });
+            v.sort();
+            v
+        };
+        assert_eq!(names(false), ["plain"], "every background tool stays out unless asked");
+        assert_eq!(names(true), ["bg", "plain"], "a background tool without reporting is kept; a reporting one never");
+    }
+
+    #[test]
+    fn effective_tools_never_offers_a_background_tool_that_mounts_volumes_in_line() {
+        let jobs = crate::jobs::FakeJobRunner::new(std::collections::HashMap::new());
+        let all = tool_call_profile("*");
+        let mut with_volumes = registry_tool("bgvol", Some(60), false);
+        if let ToolSource::Registry(m) = &mut with_volumes.source {
+            m.volumes = vec![kubeclaw_store::volume::VolumeDecl { class: "scratch".into(), path: "/data".into(), read_only: None }];
+        }
+        let listed = [registry_tool("bg", Some(60), false), with_volumes];
+        let mut v = effective_tools(&listed, &jobs, &all, EffectiveRules { inline_background: true, ..EffectiveRules::default() });
+        v.sort();
+        assert_eq!(v, ["bg"], "a background tool with volumes is not offered in-line; the dispatch refusal stays as a backstop");
+    }
+
+    #[test]
+    fn inline_timeout_table() {
+        use std::time::Duration;
+        let s = Duration::from_secs;
+        assert_eq!(inline_timeout(s(100), None), Ok(100), "the manifest value under the operator maximum, no run bound");
+        assert_eq!(inline_timeout(s(3600), Some(s(5000))), Ok(3600), "the operator maximum is applied by the caller's effective deadline");
+        assert_eq!(inline_timeout(s(3600), Some(s(50))), Ok(50), "run time left bounds it");
+        assert_eq!(inline_timeout(s(u64::from(u32::MAX) + 10), None), Ok(i32::MAX as u32), "clamped to i32::MAX");
+        assert_eq!(inline_timeout(s(100), Some(s(9))), Err(InlineRefusal), "under 10 s left");
+        assert_eq!(inline_timeout(s(100), Some(Duration::from_millis(9999))), Err(InlineRefusal));
+        assert_eq!(inline_timeout(s(100), Some(s(10))), Ok(10), "exactly 10 s");
+    }
+
+    #[test]
+    fn inline_tool_description_has_no_background_suffix() {
+        let with = format!("does a thing{}", crate::turn::tools::BACKGROUND_TOOL_SUFFIX);
+        assert_eq!(inline_description(&with), "does a thing");
+        assert_eq!(inline_description("does a thing"), "does a thing", "a description without the suffix is untouched");
     }
 }

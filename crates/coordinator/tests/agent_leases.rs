@@ -906,6 +906,19 @@ async fn an_old_execution_in_the_same_process_is_fenced() {
     assert_eq!(resumes() - resumes_before, 1);
 }
 
+/// The run row once its detached hand-back has landed (`pending`, no owner), polled up to five seconds.
+async fn settled_handed_back(pool: &PgPool) -> serde_json::Value {
+    let mut row = row_json(pool).await;
+    for _ in 0..200 {
+        if row["status"] == "pending" && row["owner_instance"].is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        row = row_json(pool).await;
+    }
+    row
+}
+
 #[tokio::test]
 async fn a_reclaim_while_the_old_execution_lives_hands_the_claim_back() {
     let _s = SERIAL.lock().await;
@@ -916,7 +929,7 @@ async fn a_reclaim_while_the_old_execution_lives_hands_the_claim_back() {
     let ended_before: u64 = ["completed", "failed", "cancelled", "timed_out"].iter().map(|s| run_metrics::runs_total("general", "background", s)).sum();
     agent_pass(&w.a).await;
     // Recovery requeued the row (one resume) and the claim moved it to execution 1; the refused spawn handed the claim back and wrote nothing else.
-    let handed_back = row_json(&w.pool).await;
+    let handed_back = settled_handed_back(&w.pool).await;
     assert_eq!(
         (handed_back["status"].as_str(), handed_back["execution"].as_i64(), handed_back["resume_count"].as_i64(), handed_back["result_preview"].as_str()),
         (Some("pending"), Some(1), Some(1), Some(""))
@@ -926,6 +939,8 @@ async fn a_reclaim_while_the_old_execution_lives_hands_the_claim_back() {
     for _ in 0..3 {
         lapse_background_leases(&w.pool).await; // moot: a pending row has no lease to lapse
         agent_pass(&w.a).await;
+        // The hand-back is a detached write: wait for it, or the next lapse would hit the briefly re-claimed row and burn a real resume.
+        settled_handed_back(&w.pool).await;
     }
     assert_eq!(row_json(&w.pool).await, handed_back, "further passes change nothing");
     assert_eq!(w.router.run_requests.load(std::sync::atomic::Ordering::SeqCst), 1, "no second execution started");

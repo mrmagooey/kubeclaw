@@ -1342,3 +1342,35 @@ fn a_partial_rerun_with_the_wrong_count_leaves_an_explicit_record() {
     let (_, lines) = summary_of(&out);
     assert!(lines.iter().any(|l| l.contains("retry=partial-count-mismatch") && l.starts_with("REAL_FAIL turn ")), "{lines:?}");
 }
+
+/// docs/specs/2026-12-24-v2-long-running-tools.md section 11.3: each path of the feature selects the long-running-tools cluster file.
+#[test]
+fn the_long_running_tools_token_is_selected_by_its_paths() {
+    for p in [
+        "crates/coordinator/src/capability/mcp.rs",
+        "crates/coordinator/src/turn/mod.rs",
+        "crates/coordinator/src/turn/agent/run.rs",
+        "crates/coordinator/src/gateway/mcp.rs",
+        "crates/store/src/registry.rs",
+        "crates/store/src/task.rs",
+        "reference/capability-echo/src/main.rs",
+        "e2e/manifests/capability-echo.yaml",
+        "e2e/tests/long_running_tools.rs",
+        "crates/store/src/agent_run.rs",
+        "crates/store/src/capability.rs",
+        "crates/coordinator/src/gateway/mod.rs",
+        "crates/coordinator/src/server/wiring.rs",
+        "crates/coordinator/src/turn/body.rs",
+        "crates/coordinator/src/turn/control.rs",
+        "crates/coordinator/src/task/agent.rs",
+        "crates/coordinator/src/admin/registry_routes.rs",
+        "crates/coordinator/src/admin/validation.rs",
+        "crates/coordinator/src/admin/agent_routes.rs",
+    ] {
+        let s = parse(&gate(&["--tier", "affected", "HEAD"], Some(p)));
+        assert!(s.cluster.iter().any(|c| c == "long_running_tools"), "{p} did not select long_running_tools: {:?}", s.cluster);
+    }
+    // the migration is a full stop
+    let s = parse(&gate(&["--tier", "affected", "HEAD"], Some("crates/store/migrations/0124_capability_tool_timeouts.sql")));
+    assert!(s.cluster.iter().any(|c| c == "long_running_tools"));
+}

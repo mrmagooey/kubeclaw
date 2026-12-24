@@ -111,6 +111,16 @@ pub struct Opts {
     pub sandbox_exec: bool,
     /// Switches warm sandboxes on with these settings (`TurnControl::with_sandbox_warm`).
     pub sandbox_warm: Option<kubeclaw_coordinator::turn::control::SandboxWarm>,
+    /// Replaces the capability client of the deployment (`cap` stays the world's unused fake).
+    pub client: Option<Arc<dyn kubeclaw_coordinator::CapabilityClient>>,
+    /// Sets the operator ceiling of a per-tool call timeout (`TurnControl::with_capability_tool_timeout_max`).
+    pub tool_timeout_max: Option<Duration>,
+    /// Replaces the tool runner of the deployment (`plain_jobs` when `None`).
+    pub jobs: Option<Arc<FakeJobRunner>>,
+    /// The deployment's cap on running background Jobs (`BackgroundConfig.max_jobs`).
+    pub max_jobs: Option<i64>,
+    /// Installs these tool output rules (`TurnControl::with_output_rules`).
+    pub output_rules: Option<Arc<kubeclaw_coordinator::output_rules::OutputRules>>,
 }
 
 /// Holds model requests from number `hold_from` on; counts every request.
@@ -214,10 +224,17 @@ pub async fn world_opts(opts: Opts) -> W {
         opts.cap
             .unwrap_or_else(|| FakeCapability::new(vec![], HashMap::new())),
     );
-    let mut deps = rich_deps(pool.clone(), held, cap.clone(), sink.clone());
-    let jobs = plain_jobs();
+    let client: Arc<dyn kubeclaw_coordinator::CapabilityClient> =
+        opts.client.unwrap_or_else(|| cap.clone());
+    let mut deps = rich_deps(pool.clone(), held, client, sink.clone());
+    let jobs = opts.jobs.unwrap_or_else(plain_jobs);
     deps.jobs = jobs.clone();
-    if opts.limits.is_some() || opts.sandbox_exec || opts.sandbox_warm.is_some() {
+    if opts.limits.is_some()
+        || opts.sandbox_exec
+        || opts.sandbox_warm.is_some()
+        || opts.tool_timeout_max.is_some()
+        || opts.output_rules.is_some()
+    {
         let mut control =
             TurnControl::new(Duration::from_secs(60)).with_sandbox_exec(opts.sandbox_exec);
         if let Some(warm) = opts.sandbox_warm {
@@ -226,12 +243,20 @@ pub async fn world_opts(opts: Opts) -> W {
         if let Some(limits) = opts.limits {
             control = control.with_agent_run_limits(limits);
         }
+        if let Some(max) = opts.tool_timeout_max {
+            control = control.with_capability_tool_timeout_max(max);
+        }
+        if let Some(rules) = opts.output_rules {
+            control = control.with_output_rules(rules);
+        }
         deps.turn_control = Arc::new(control);
     }
-    if let Some(poll) = opts.poll {
+    if opts.poll.is_some() || opts.max_jobs.is_some() {
+        let defaults = BackgroundConfig::default();
         deps.background = Arc::new(BackgroundJobs::new(BackgroundConfig {
-            poll_interval: poll,
-            ..Default::default()
+            poll_interval: opts.poll.unwrap_or(defaults.poll_interval),
+            max_jobs: opts.max_jobs.unwrap_or(defaults.max_jobs),
+            ..defaults
         }));
     }
     let deps = Arc::new(deps);

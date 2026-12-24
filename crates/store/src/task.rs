@@ -2101,6 +2101,54 @@ pub async fn record_progress(
     })
 }
 
+/// The result of [`set_run_progress_note`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunProgress {
+    Recorded,
+    /// The previous note on this task is younger than `PROGRESS_MIN_INTERVAL_SECS`.
+    RateLimited,
+    /// Not `running`, past its deadline, or no such row.
+    NotRunning,
+}
+
+/// Stores a progress note on a background run's own task (docs/specs/2026-12-24-v2-long-running-tools.md LT18). ONE guarded
+/// `UPDATE`: still running, deadline in the future, previous note older than the interval (the database clock decides). No
+/// transaction and no row lock. Only a task some `agent_run` row names (a run's own task) is written. Zero rows: one read tells a
+/// task that is not running (or missing, past its deadline, or no run's) from one that was rate limited. It never writes `status` and never moves `deadline_at`. A NUL in `note` becomes U+FFFD.
+pub async fn set_run_progress_note(
+    pool: &PgPool,
+    task_id: Uuid,
+    note: &str,
+) -> anyhow::Result<RunProgress> {
+    let note = scrub_nul_str(note);
+    let updated = sqlx::query(
+        "UPDATE task SET progress_note = $2, progress_at = now() \
+         WHERE id = $1 AND status = 'running' AND deadline_at > now() \
+           AND EXISTS (SELECT 1 FROM agent_run WHERE task_id = task.id) \
+           AND (progress_at IS NULL OR progress_at <= now() - $3::bigint * interval '1 second')",
+    )
+    .bind(task_id)
+    .bind(note.as_ref())
+    .bind(PROGRESS_MIN_INTERVAL_SECS)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if updated == 1 {
+        return Ok(RunProgress::Recorded);
+    }
+    let running: Option<bool> = sqlx::query_scalar(
+        "SELECT status = 'running' AND deadline_at > now() FROM task \
+         WHERE id = $1 AND EXISTS (SELECT 1 FROM agent_run WHERE task_id = task.id)",
+    )
+    .bind(task_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(match running {
+        Some(true) => RunProgress::RateLimited,
+        _ => RunProgress::NotRunning,
+    })
+}
+
 /// The `running` tasks of a principal (`SELECT id FROM task WHERE principal = $1 AND status = 'running'`): the user-erase
 /// route cancels each.
 pub async fn running_task_ids_of_principal(

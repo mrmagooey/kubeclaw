@@ -365,7 +365,7 @@ async fn effective_tools_drop_builtins_gated_background_and_egress_gated() {
     }
 
     let all = profile("all", &["*"], AgentMode::Both);
-    let mut got = effective_tools(&v, w.jobs.as_ref(), &all, EffectiveRules { approval_reachable: false, nest: false });
+    let mut got = effective_tools(&v, w.jobs.as_ref(), &all, EffectiveRules { approval_reachable: false, ..EffectiveRules::default() });
     got.sort();
     assert_eq!(
         got,
@@ -376,20 +376,20 @@ async fn effective_tools_drop_builtins_gated_background_and_egress_gated() {
     );
 
     // Item forms: exact name, and `<cap>__*` for capability tools only.
-    assert_eq!(effective_tools(&v, w.jobs.as_ref(), &profile("one", &["plain"], AgentMode::Both), EffectiveRules { approval_reachable: false, nest: false }), ["plain"]);
-    assert_eq!(effective_tools(&v, w.jobs.as_ref(), &profile("cap", &["rag__*"], AgentMode::Both), EffectiveRules { approval_reachable: false, nest: false }), ["rag__search"]);
-    assert!(effective_tools(&v, w.jobs.as_ref(), &profile("none", &[], AgentMode::Both), EffectiveRules { approval_reachable: false, nest: false }).is_empty());
+    assert_eq!(effective_tools(&v, w.jobs.as_ref(), &profile("one", &["plain"], AgentMode::Both), EffectiveRules { approval_reachable: false, ..EffectiveRules::default() }), ["plain"]);
+    assert_eq!(effective_tools(&v, w.jobs.as_ref(), &profile("cap", &["rag__*"], AgentMode::Both), EffectiveRules { approval_reachable: false, ..EffectiveRules::default() }), ["rag__search"]);
+    assert!(effective_tools(&v, w.jobs.as_ref(), &profile("none", &[], AgentMode::Both), EffectiveRules { approval_reachable: false, ..EffectiveRules::default() }).is_empty());
     // A named exclusion is still an exclusion: naming a gated tool does not bring it back.
-    assert!(effective_tools(&v, w.jobs.as_ref(), &profile("named", &["gated", "bg", "kubeclaw/ping", RUN, "mismatch"], AgentMode::Both), EffectiveRules { approval_reachable: false, nest: false }).is_empty());
+    assert!(effective_tools(&v, w.jobs.as_ref(), &profile("named", &["gated", "bg", "kubeclaw/ping", RUN, "mismatch"], AgentMode::Both), EffectiveRules { approval_reachable: false, ..EffectiveRules::default() }).is_empty());
 
     // P2: where an approval is reachable (a foreground run under a user) the approval-gated tools stay: the flagged registry tool, the
     // capability tool in approval_tools and the strict-profile tool. Everything else is dropped as before: the built-in, both agent tools,
     // the background tool and the image-mismatch tool.
-    let mut got = effective_tools(&v, w.jobs.as_ref(), &all, EffectiveRules { approval_reachable: true, nest: false });
+    let mut got = effective_tools(&v, w.jobs.as_ref(), &all, EffectiveRules { approval_reachable: true, ..EffectiveRules::default() });
     got.sort();
     assert_eq!(got, ["bound_gated", "bound_ok", "gated", "plain", "rag__approve_me", "rag__search"]);
     assert_eq!(
-        effective_tools(&v, w.jobs.as_ref(), &profile("named", &["gated", "bg", "kubeclaw/ping", RUN, "mismatch"], AgentMode::Both), EffectiveRules { approval_reachable: true, nest: false }),
+        effective_tools(&v, w.jobs.as_ref(), &profile("named", &["gated", "bg", "kubeclaw/ping", RUN, "mismatch"], AgentMode::Both), EffectiveRules { approval_reachable: true, ..EffectiveRules::default() }),
         ["gated"],
         "a named built-in, agent, background or mismatched tool is still excluded"
     );

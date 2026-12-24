@@ -29,7 +29,8 @@ use super::access::Authed;
 use super::{AdminState};
 
 
-fn profile_view(p: &AgentProfile) -> Value {
+/// `effective_max_iterations` is read-only: the stored value held to the operator ceiling (the run's real limit).
+fn profile_view(p: &AgentProfile, ceiling: u32) -> Value {
     json!({
         "name": p.name,
         "description": p.description,
@@ -37,6 +38,7 @@ fn profile_view(p: &AgentProfile) -> Value {
         "model": p.model,
         "tools": p.tools,
         "max_iterations": p.max_iterations,
+        "effective_max_iterations": p.max_iterations.min(i32::try_from(ceiling).unwrap_or(i32::MAX)),
         "max_output_tokens": p.max_output_tokens,
         "timeout_secs": p.timeout_seconds,
         "default_deadline_secs": p.default_deadline_seconds,
@@ -138,7 +140,7 @@ pub async fn list_agent_profiles_route(
     let page = q.page().resolve()?;
     let rows = agent_profile::list(&state.pool).await.map_err(|_| AdminError::internal())?;
     let page = Page::from_all(rows, &page, |p| vec![p.name.clone()]);
-    Ok(Json(page.map(|p| profile_view(&p))))
+    Ok(Json(page.map(|p| profile_view(&p, state.agent_limits.max_iterations))))
 }
 
 /// `GET /admin/agent-profiles/:name`.
@@ -152,7 +154,7 @@ pub async fn get_agent_profile_route(
         .await
         .map_err(|_| AdminError::internal())?
         .ok_or_else(|| AdminError::not_found("no such agent profile"))?;
-    Ok(Json(profile_view(&p)))
+    Ok(Json(profile_view(&p, state.agent_limits.max_iterations)))
 }
 
 /// `PUT /admin/agent-profiles/:name`: 201 created, 200 updated; 400 naming the first offending field; 409
@@ -228,7 +230,7 @@ pub async fn put_agent_profile_route(
         .unwrap_or(profile);
     tracing::info!(admin = %principal.0, profile = %name, created = (status == StatusCode::CREATED), "admin agent profile put");
     state.usage.warn_profile_model(&state.pool, &name, stored.model.as_deref()).await;
-    let mut out = profile_view(&stored);
+    let mut out = profile_view(&stored, state.agent_limits.max_iterations);
     out["warnings"] = json!(warnings);
     Ok((status, Json(out)).into_response())
 }
