@@ -28,6 +28,7 @@ log sinks are process-global.
 | `Errors` | `cases/errors.rs` | statuses and bodies of every refusal, token reading, body and head limits, hop-by-hop |
 | `Headers` | `cases/headers.rs` | request-target forms, the exact upstream header set, internal-looking client headers, strips |
 | `Observability` | `cases/observe.rs` | audit line formats, egress events, metric deltas, no secret or token in any log, event or audit line |
+| `Scope` | `cases/scope.rs` | the task target scope and catalog request rules on every route (static, range, public path, dynamic, WebSocket, public and tcp CONNECT, tunnel): `out_of_scope` and `path_not_allowed` with the fixed bodies, the audit-line tail (`scope_root=`, `layer= method= rule=`), no path or query in any line, the hygiene refusals, method-override header removal |
 | `Errors` (codec) | `cases/codec.rs` | what the HTTP codec answers for malformed or odd request bytes before any handler (`errors_codec_*`) |
 | `Envoy` | `cases/envoy.rs` | Envoy-only (`Scope::Only(&["envoy"])`): client routing headers ignored, SAN per name, resolver before dial, stats listener, no stamped credential in logs or the access-log wire, Envoy's codec answers pinned |
 
@@ -46,8 +47,8 @@ The Rust-plane suite runs inside `scripts/ci.sh test-core` (it is a workspace me
 (`scripts/ci.sh conformance-envoy`, needs docker and the pre-pulled `envoyproxy/envoy:distroless-v1.40.2`) runs the same
 cases against the Envoy plane (`planes/envoy.rs`, tests `tests/envoy_plane.rs`, all `#[ignore]`): the decision service
 runs in the test process, Envoy in a `kc-n3-*` container on free loopback ports, and the plane is ready only when Envoy
-`/ready` is 200 and the gRPC port accepts. A missing docker fails the job, it never skips. The job runs the nine
-`envoy_plane_*` area tests (the eight areas and `Envoy`), `tests/envoy_carries.rs` (the synthesized trust anchors of an
+`/ready` is 200 and the gRPC port accepts. A missing docker fails the job, it never skips. The job runs the ten
+`envoy_plane_*` area tests (the nine areas and `Envoy`), `tests/envoy_carries.rs` (the synthesized trust anchors of an
 ECDSA and an RSA CA, the control route's access-log entry, Envoy's own 413, a handshake with a body) and the Envoy
 acceptance and config-lint tests of the broker crate.
 

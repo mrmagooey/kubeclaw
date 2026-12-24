@@ -85,6 +85,16 @@ async fn envoy_plane_observability() {
     assert!(!r.passed.is_empty());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs docker and the pinned Envoy image"]
+async fn envoy_plane_scope() {
+    docker_available().expect("docker and the pinned Envoy image");
+    let _serial = serial().await;
+    let r = run_area(&EnvoyPlane::new(), Area::Scope).await;
+    assert!(r.failed.is_empty(), "{:#?}", r.failed);
+    assert!(!r.passed.is_empty());
+}
+
 /// Two starts on one plane are independent: both serve, and dropping one leaves the other serving.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs docker and the pinned Envoy image"]
