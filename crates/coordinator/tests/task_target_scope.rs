@@ -510,6 +510,39 @@ mod calls {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    /// A running task started under the parent through the production inheritance (`NewTask.scope_from`): its own id, the parent's scope and root.
+    async fn copy_task(w: &W, ext: &str) -> kubeclaw_store::task::TaskRow {
+        use kubeclaw_store::task::{create_task, CreateOutcome, NewTask};
+        let out = create_task(
+            &w.pool,
+            &NewTask {
+                scope_from: Some(w.parent.id.0),
+                chain_depth: 0,
+                source: "capability",
+                id: None,
+                global_cap: None,
+                capability: "echo",
+                external_id: ext,
+                principal: w.alice,
+                channel_instance: "chan-1",
+                conversation_ref: "c1",
+                conversation_id: w.conv.0,
+                origin_turn_id: "turn-0",
+                description: ext,
+                deadline_seconds: 3600,
+                refuse: None,
+                origin_tool: None,
+                parent: None,
+            },
+        )
+        .await
+        .unwrap();
+        match out {
+            CreateOutcome::Created(r) => r,
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// The gate state of a test world, with the deny ranges the operator would set.
     fn policies(enabled: bool) -> kubeclaw_coordinator::turn::control::TaskNetworkPolicies {
         kubeclaw_coordinator::turn::control::TaskNetworkPolicies {
@@ -1471,18 +1504,15 @@ mod calls {
         scope_the_parent(&w, &scope_a()).await;
         let root = w.parent.id.0;
         // A copy of the root's task row (a capability task started under the scoped run): its own id, the root's scope and root.
-        let copy = common::running_task(&w.pool, w.alice, "c1", "copy-1").await;
-        sqlx::query("ALTER TABLE task DISABLE TRIGGER task_target_scope_immutable")
-            .execute(&w.pool)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE task SET target_scope = $2, target_scope_root = $3 WHERE id = $1")
-            .bind(copy.id.0)
-            .bind(canonical(&scope_a()))
-            .bind(root)
-            .execute(&w.pool)
-            .await
-            .unwrap();
+        let copy = copy_task(&w, "copy-1").await;
+        assert_eq!(
+            kubeclaw_store::task::target_scope_of(&w.pool, copy.id)
+                .await
+                .unwrap()
+                .map(|(r, _)| r),
+            Some(root),
+            "the copy inherited the root's scope"
+        );
         let mut ctx = run_ctx_with(&w, true).await;
         if let TurnKind::AgentRun { scope_task, .. } = &mut ctx.kind {
             *scope_task = Some(copy.id.0);
@@ -1630,7 +1660,7 @@ mod calls {
             Some(true),
         )
         .await;
-        put_sandbox(&w, name, "broker", task_warm()).await;
+        put_sandbox(&w, name, "profile", task_warm()).await;
         // First call: the task has no scope yet.
         drive(&w, run_ctx_with(&w, true).await).await;
         let first = w.jobs.warm_pod_names();
@@ -1671,6 +1701,113 @@ mod calls {
             .collect::<Vec<_>>();
         assert_eq!(execs.len(), 3);
         assert_eq!(&execs[2], second, "the same claim reuses its pod");
+    }
+
+    /// A broker pod holds no claim-bound credential and its egress ignores the claim: a conversation-warm broker sandbox is reused across
+    /// an unscoped and a scoped call, with no restart.
+    #[tokio::test]
+    async fn a_broker_conversation_warm_pod_is_reused_across_unscoped_and_scoped_calls() {
+        let _m = REFUSALS.lock().await;
+        let name = "sbbrokerreuse";
+        let w = sandbox_world_gated(
+            vec![
+                exec_call(name),
+                reply("done"),
+                exec_call(name),
+                reply("done"),
+                exec_call(name),
+                reply("done"),
+            ],
+            sandbox_jobs(&[name]),
+            Some(true),
+        )
+        .await;
+        put_sandbox(&w, name, "broker", conv_warm()).await;
+        drive(&w, run_ctx_with(&w, true).await).await;
+        scope_the_parent(&w, &scope_a()).await;
+        drive(&w, run_ctx_with(&w, true).await).await;
+        drive(&w, run_ctx_with(&w, true).await).await;
+        let pods: std::collections::BTreeSet<String> =
+            w.jobs.warm_exec_log().into_iter().map(|(p, _)| p).collect();
+        assert_eq!(
+            w.jobs.warm_exec_log().len(),
+            3,
+            "{}",
+            result_text(&w.llm.requests()[5], "c1")
+        );
+        assert_eq!(pods.len(), 1, "one pod served all three calls");
+        assert_eq!(
+            (w.jobs.warm_starts(), w.jobs.warm_deletes()),
+            (1, 0),
+            "no restart"
+        );
+    }
+
+    /// The admission pre-approval peek compares against the row's scoped fingerprint: a `first_use` command already approved on a scoped
+    /// task-warm profile row is found (no prompt, one audit row).
+    #[tokio::test]
+    async fn a_first_use_pre_approval_on_a_scoped_task_warm_profile_row_is_found() {
+        let _m = REFUSALS.lock().await;
+        let name = "sbfirstuse";
+        let w = sandbox_world_gated(
+            vec![
+                exec_call(name),
+                reply("done"),
+                exec_call(name),
+                reply("done"),
+            ],
+            sandbox_jobs(&[name]),
+            Some(true),
+        )
+        .await;
+        put_sandbox(&w, name, "profile", task_warm()).await;
+        scope_the_parent(&w, &scope_a()).await;
+        drive(&w, run_ctx_with(&w, true).await).await;
+        let (row, fp): (Uuid, String) = sqlx::query_as(
+            "SELECT id, fingerprint FROM warm_sandbox WHERE sandbox = $1 AND state <> 'stopping'",
+        )
+        .bind(name)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        let entry_fp = |m: &kubeclaw_store::sandbox::SandboxManifest| {
+            kubeclaw_coordinator::turn::sandbox::SandboxEntry::from_manifest(m)
+                .unwrap()
+                .with_warm_switch(true)
+                .fingerprint()
+        };
+        let mut m = kubeclaw_store::sandbox::get(&w.pool, name)
+            .await
+            .unwrap()
+            .unwrap();
+        let suffix = fp
+            .strip_prefix(entry_fp(&m).as_str())
+            .expect("the row carries the sandbox fingerprint")
+            .to_string();
+        assert!(suffix.starts_with("|scope:"), "{fp}");
+        // The sandbox becomes `first_use`; the live row follows (same pod) and has the command approved.
+        m.approval = "first_use".into();
+        m.commands = json!({"mode": "allowlist", "allow": ["/bin/echo"]});
+        kubeclaw_store::sandbox::put(&w.pool, &m).await.unwrap();
+        sqlx::query("UPDATE warm_sandbox SET fingerprint = $2, approved_commands = ARRAY['/bin/echo'] WHERE id = $1")
+            .bind(row)
+            .bind(format!("{}{suffix}", entry_fp(&m)))
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        drive(&w, run_ctx_with(&w, true).await).await;
+        assert_eq!(
+            result_text(&w.llm.requests()[3], "c1"),
+            "/bin/echo x",
+            "the command ran in the row without a prompt"
+        );
+        assert_eq!(w.jobs.warm_starts(), 1, "the row was reused");
+        let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE reason = 'sandbox.first_use_preapproved' AND resource = $1")
+            .bind(format!("sandbox:{name}"))
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+        assert_eq!(audited, 1);
     }
 
     #[tokio::test]

@@ -2419,7 +2419,7 @@ async fn admit_sandbox(
     if entry.approval == sandbox::Approval::FirstUse && entry.warm.is_some() && sandbox::task_refusal_for(entry, ctx).is_none() {
         let scope_task = entry.task_scoped().then(|| ctx.scope_task()).flatten();
         match kubeclaw_store::warm_sandbox::peek(&deps.pool, &entry.name, ctx.principal.0, ctx.conversation.0, scope_task).await {
-            Ok(Some(row)) if row.fingerprint == scope::warm_fingerprint(entry.fingerprint(), scope) && row.approved_commands.iter().any(|c| c == &prepared.argv[0]) => {
+            Ok(Some(row)) if row.fingerprint == scope::warm_fingerprint(entry.fingerprint(), scope, entry.network == crate::jobs::SandboxNetwork::Profile) && row.approved_commands.iter().any(|c| c == &prepared.argv[0]) => {
                 pre = Some(row.id);
                 if let Some(e) = narrowed.entries.get_mut(&entry.name) {
                     e.preapproved_row = Some(row.id);

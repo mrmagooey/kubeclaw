@@ -44,19 +44,25 @@ pub(crate) fn profile_pod_refusal(
         .then_some((SCOPE_PROFILE_REFUSAL, ScopedRefusal::ProfilePod))
 }
 
-/// The fingerprint a warm row is claimed and started under: the sandbox's own, plus the call's scope claim when it has one. A pod is
-/// started under one claim (its task policy and label), so a call under a different claim, scoped or not, finds a fingerprint mismatch,
-/// stops the old pod and starts its own; a scoped call is never served by a pod started under another claim. An unscoped call keeps the
-/// bare fingerprint, so rows that exist today still match.
-pub(crate) fn warm_fingerprint(entry_fingerprint: String, claim: &ScopeClaim) -> String {
+/// The fingerprint a warm row is claimed and started under: the sandbox's own, plus the call's scope claim when the pod's egress depends
+/// on it. Only a `profile` pod does: it starts under the task policy and label of one claim, so a call under a different claim, scoped or
+/// not, finds a fingerprint mismatch, stops the old pod and starts its own, and a scoped call is never served by a pod started under
+/// another claim. A `broker` or `none` pod holds no claim-bound credential (no token is mounted, and each exec carries only its own
+/// command) and its egress ignores the claim, so it keeps the bare fingerprint and is reused across scoped and unscoped calls. An
+/// unscoped call always keeps the bare fingerprint, so rows that exist today still match.
+pub(crate) fn warm_fingerprint(
+    entry_fingerprint: String,
+    claim: &ScopeClaim,
+    profile_pod: bool,
+) -> String {
     match claim {
-        ScopeClaim::Unscoped => entry_fingerprint,
-        ScopeClaim::Scoped { root, scope } => {
+        ScopeClaim::Scoped { root, scope } if profile_pod => {
             format!(
                 "{entry_fingerprint}|scope:{root}:{}",
                 crate::jobs::k8s::scope_policy::scope_hash(scope, &[])
             )
         }
+        _ => entry_fingerprint,
     }
 }
 
