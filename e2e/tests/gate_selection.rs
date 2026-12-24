@@ -1356,6 +1356,16 @@ fn the_long_running_tools_token_is_selected_by_its_paths() {
         "reference/capability-echo/src/main.rs",
         "e2e/manifests/capability-echo.yaml",
         "e2e/tests/long_running_tools.rs",
+        "crates/store/src/agent_run.rs",
+        "crates/store/src/capability.rs",
+        "crates/coordinator/src/gateway/mod.rs",
+        "crates/coordinator/src/server/wiring.rs",
+        "crates/coordinator/src/turn/body.rs",
+        "crates/coordinator/src/turn/control.rs",
+        "crates/coordinator/src/task/agent.rs",
+        "crates/coordinator/src/admin/registry_routes.rs",
+        "crates/coordinator/src/admin/validation.rs",
+        "crates/coordinator/src/admin/agent_routes.rs",
     ] {
         let s = parse(&gate(&["--tier", "affected", "HEAD"], Some(p)));
         assert!(s.cluster.iter().any(|c| c == "long_running_tools"), "{p} did not select long_running_tools: {:?}", s.cluster);

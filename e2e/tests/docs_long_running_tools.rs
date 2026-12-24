@@ -278,8 +278,6 @@ fn project_state_changelog_and_specs_record_the_feature() {
             "`KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS`",
             "`KUBECLAW_AGENT_MAX_ITERATIONS`",
             "highest accepted risk 549",
-            "Built; not merged to `main` yet.",
-            "the cluster e2e file and the full gate have not been run yet",
         ],
     );
     assert_changelog_mentions(&[

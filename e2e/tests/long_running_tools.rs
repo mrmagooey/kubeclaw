@@ -203,6 +203,12 @@ impl World {
             "the coordinator's KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS is below 200: the e2e overlay was not applied ({warnings:?}); \
              re-apply it with `cd e2e && ./cluster-up.sh`"
         );
+        // The precondition of the whole file: the listing the PUT was checked against contains `slow_progress` (the images carry the
+        // tool). Without it the warning below would appear and a slow call would still pass on a stale manifest.
+        ensure!(
+            !warnings.iter().any(|w| w.contains("names a tool the last listing does not contain")),
+            "the last tool listing of echo has no slow_progress: the capability-echo image was not rebuilt from this branch ({warnings:?})"
+        );
         let svc_echo = mint_service_token(&admin, "echo")?;
         Ok(World {
             _restore: restore,
