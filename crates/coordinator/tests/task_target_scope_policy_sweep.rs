@@ -262,6 +262,70 @@ async fn the_sweep_replaces_a_stale_hash_deleting_before_creating() {
     assert_eq!((report.replaced, report.deleted, report.kept), (0, 0, 2));
 }
 
+/// A leader whose deny list changed since the policies were made, so every policy of a running root needs replacing.
+fn changed_deny(w: &W) -> Arc<TurnDeps> {
+    deps_with(
+        &w.pool,
+        &w.fake,
+        LeaderGate::always(),
+        true,
+        deny(&["169.254.0.0/16", "10.20.30.128/25"]),
+    )
+}
+
+#[tokio::test]
+async fn a_replacement_whose_create_failed_is_created_on_the_next_pass() {
+    let w = world().await;
+    let root = running_root(&w).await;
+    ensure(&w, root, true).await;
+    let deps = changed_deny(&w);
+    w.fake.set_policy_ensure_fails(true);
+    let report = scope_policy_sweep::sweep_once(&deps).await.unwrap();
+    assert_eq!(
+        (report.replaced, report.errors),
+        (0, 2),
+        "a failed create is an error, not a replacement"
+    );
+    assert!(names(&w).await.is_empty(), "the old policies are gone");
+    // The API recovers: the next pass creates what is owed, without any pod start.
+    w.fake.set_policy_ensure_fails(false);
+    let report = scope_policy_sweep::sweep_once(&deps).await.unwrap();
+    assert_eq!((report.replaced, report.errors), (2, 0));
+    let new = set_for(root, true, &["169.254.0.0/16", "10.20.30.128/25"]);
+    let (main, dns) = policy_names(root);
+    assert_eq!(w.fake.policy_hash(&main), Some(new.hash.clone()));
+    assert_eq!(w.fake.policy_hash(&dns), Some(new.hash));
+    // Nothing is owed any more.
+    let before = ops(&w).len();
+    let report = scope_policy_sweep::sweep_once(&deps).await.unwrap();
+    assert_eq!((report.replaced, report.errors, report.kept), (0, 0, 2));
+    assert_eq!(ops(&w).len(), before);
+}
+
+#[tokio::test]
+async fn an_owed_policy_of_a_root_that_ended_is_dropped_not_created() {
+    let w = world().await;
+    let root = running_root(&w).await;
+    ensure(&w, root, false).await;
+    let deps = changed_deny(&w);
+    w.fake.set_policy_ensure_fails(true);
+    let report = scope_policy_sweep::sweep_once(&deps).await.unwrap();
+    assert_eq!((report.replaced, report.errors), (0, 1));
+    cancel(&w, root).await;
+    w.fake.set_policy_ensure_fails(false);
+    let before = ops(&w).len();
+    for _ in 0..2 {
+        scope_policy_sweep::sweep_once(&deps).await.unwrap();
+    }
+    assert!(names(&w).await.is_empty(), "no policy for an ended root");
+    assert_eq!(
+        ops(&w).len(),
+        before,
+        "no create call was made: {:?}",
+        ops(&w)
+    );
+}
+
 #[tokio::test]
 async fn a_replaced_dns_policy_stays_the_dns_policy_alone() {
     let w = world().await;

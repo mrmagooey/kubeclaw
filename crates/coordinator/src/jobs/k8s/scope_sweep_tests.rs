@@ -8,6 +8,11 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 fn np(name: &str, root: Uuid, managed: bool) -> Value {
+    np_labelled(name, root, managed)
+}
+
+/// An object named for one root (in `name`) whose task-scope label names `root`.
+fn np_labelled(name: &str, root: Uuid, managed: bool) -> Value {
     let mut labels = json!({LABEL_SCOPE: root.to_string(), LABEL_SCOPE_POLICY: "egress"});
     if managed {
         labels[LABEL_MANAGED_BY] = json!("kubeclaw");
@@ -52,6 +57,7 @@ fn deletes(seen: &Seen) -> Vec<String> {
 
 #[tokio::test]
 async fn the_sweep_deletes_a_managed_policy_and_leaves_an_unmanaged_one_with_a_task_name_alone() {
+    let _g = crate::target_scope_metrics::COUNTERS.lock().await;
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
     let (managed, foreign) = (Uuid::new_v4(), Uuid::new_v4());
     let (client, seen) = api(vec![
@@ -59,7 +65,9 @@ async fn the_sweep_deletes_a_managed_policy_and_leaves_an_unmanaged_one_with_a_t
         // Same name shape and task-scope label, but not labelled managed-by=kubeclaw: not ours, whoever made it.
         np(&format!("kc-task-{foreign}"), foreign, false),
     ]);
-    let report = sweep_policies(&runner(client), &pool, &[]).await.unwrap();
+    let report = sweep_policies(&runner(client), &pool, &[], &Default::default())
+        .await
+        .unwrap();
     assert_eq!(
         deletes(&seen),
         vec![format!("kc-task-{managed}")],
@@ -67,4 +75,23 @@ async fn the_sweep_deletes_a_managed_policy_and_leaves_an_unmanaged_one_with_a_t
     );
     // The sweep believes it deleted both (the runner answers Ok for an object it leaves alone); what matters is the wire.
     assert_eq!(report.deleted, 2);
+}
+
+/// Managed-by is present but the task-scope label disagrees with the root in the name: the sweep sends no DELETE for it, whatever the
+/// runner's own guard would say (the list ignores the selector, like a hostile or misconfigured server could).
+#[tokio::test]
+async fn the_sweep_never_deletes_a_managed_object_whose_scope_label_disagrees_with_its_name() {
+    let _g = crate::target_scope_metrics::COUNTERS.lock().await;
+    let (pool, _g2) = kubeclaw_test_support::fresh_db().await;
+    let (named, labelled) = (Uuid::new_v4(), Uuid::new_v4());
+    let (client, seen) = api(vec![np_labelled(
+        &format!("kc-task-{named}"),
+        labelled,
+        true,
+    )]);
+    let report = sweep_policies(&runner(client), &pool, &[], &Default::default())
+        .await
+        .unwrap();
+    assert!(deletes(&seen).is_empty(), "{:?}", deletes(&seen));
+    assert_eq!(report.deleted, 0);
 }

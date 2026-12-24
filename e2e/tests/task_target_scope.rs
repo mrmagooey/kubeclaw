@@ -186,7 +186,14 @@ impl Drop for GateOverlay {
             .and_then(|y| apply_rendered(&y))
             .and_then(|()| wait_coordinator());
         if let Err(e) = restored {
-            eprintln!("task_target_scope: RESTORE FAILED, the coordinator still runs with the gate on: {e:#}");
+            // Later tests would run against a coordinator that still has the gate on: fail loudly. A second panic during unwinding aborts,
+            // so while a test is already failing the message goes to stderr instead.
+            let msg = format!("task_target_scope: RESTORE FAILED, the coordinator still runs with the gate on: {e:#}");
+            if std::thread::panicking() {
+                eprintln!("{msg}");
+            } else {
+                panic!("{msg}");
+            }
         }
     }
 }

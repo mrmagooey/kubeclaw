@@ -351,10 +351,9 @@ mod tests {
 
     const ROOT: Uuid = Uuid::from_u128(0x77);
 
-    /// The counters are process-wide: tests that read them run one at a time.
+    /// The counters are process-wide: every lib test that makes a policy API call (or reads the counters) holds the one shared lock.
     async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
-        static L: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        L.lock().await
+        crate::target_scope_metrics::COUNTERS.lock().await
     }
 
     fn set(dns: bool) -> PolicySet {
@@ -370,7 +369,12 @@ mod tests {
     }
 
     fn np_json(name: &str, hash: &str, managed: bool, kind: &str) -> String {
-        let mut labels = json!({LABEL_SCOPE: ROOT.to_string(), LABEL_SCOPE_POLICY: kind});
+        np_json_for(name, hash, managed, kind, ROOT)
+    }
+
+    /// Like `np_json`, with the task-scope label naming `label_root` (which may differ from the root in the name).
+    fn np_json_for(name: &str, hash: &str, managed: bool, kind: &str, label_root: Uuid) -> String {
+        let mut labels = json!({LABEL_SCOPE: label_root.to_string(), LABEL_SCOPE_POLICY: kind});
         if managed {
             labels[LABEL_MANAGED_BY] = json!("kubeclaw");
         }
@@ -578,6 +582,26 @@ mod tests {
         assert!(!seen.lock().unwrap().iter().any(|(m, ..)| m == "DELETE"));
     }
 
+    /// Managed-by is present but the task-scope label names another root than the name: not ours either (the replace path).
+    #[tokio::test]
+    async fn a_managed_policy_labelled_for_another_root_is_never_replaced() {
+        let _g = serial().await;
+        let s = set(false);
+        let (name, _) = policy_names(ROOT);
+        let other = np_json_for(&name, "stale", true, "egress", Uuid::from_u128(0x78));
+        let (client, seen) = route_client(move |m, p, _| match (m, path_of(p)) {
+            ("POST", _) => (409, status_json(409)),
+            ("GET", p) if p.ends_with(&name) => (200, other.clone()),
+            _ => (500, status_json(500)),
+        });
+        let r = runner(client);
+        assert!(r
+            .ensure_policies_at(ROOT, &s, Instant::now())
+            .await
+            .is_err());
+        assert!(!seen.lock().unwrap().iter().any(|(m, ..)| m == "DELETE"));
+    }
+
     #[tokio::test]
     async fn a_403_on_create_is_policy_forbidden_and_never_cached() {
         let _g = serial().await;
@@ -774,6 +798,27 @@ mod tests {
         );
         // Right name, no managed-by label: read, never deleted.
         r.delete_policy(&format!("kc-task-{ROOT}")).await.unwrap();
+        let methods: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(m, ..)| m.clone())
+            .collect();
+        assert_eq!(methods, ["GET"]);
+    }
+
+    /// Managed-by is present but the task-scope label names another root than the name: read, never deleted.
+    #[tokio::test]
+    async fn delete_leaves_a_managed_object_labelled_for_another_root_alone() {
+        let _g = serial().await;
+        let (main, _) = policy_names(ROOT);
+        let body = np_json_for(&main, "h", true, "egress", Uuid::from_u128(0x78));
+        let (client, seen) = route_client(move |m, _, _| match m {
+            "GET" => (200, body.clone()),
+            _ => (500, status_json(500)),
+        });
+        let r = runner(client);
+        r.delete_policy(&main).await.unwrap();
         let methods: Vec<String> = seen
             .lock()
             .unwrap()

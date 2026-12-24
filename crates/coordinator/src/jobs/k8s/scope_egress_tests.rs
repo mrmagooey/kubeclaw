@@ -79,6 +79,7 @@ fn restricted_dns_profile(name: &str, image: &str) -> String {
 
 #[tokio::test]
 async fn scoped_profile_job_ensures_policies_before_the_secret_and_the_job() {
+    let _g = COUNTERS.lock().await;
     let t = sandbox_tool(SandboxNetwork::Profile);
     let (claim, root) = cidr_scope();
     let profiles = profiles_for(&t.sandbox.as_ref().unwrap().egress_name, &t.image);
@@ -138,6 +139,7 @@ async fn scoped_profile_job_ensures_policies_before_the_secret_and_the_job() {
 
 #[tokio::test]
 async fn scoped_profile_pod_has_the_task_scope_label_and_not_the_profile_label() {
+    let _g = COUNTERS.lock().await;
     // A registry tool with a restricted-dns profile: the task-scope label, no dns label, no profile label.
     let t = tool();
     let (claim, root) = cidr_scope();
@@ -170,6 +172,7 @@ async fn scoped_profile_pod_has_the_task_scope_label_and_not_the_profile_label()
 
 #[tokio::test]
 async fn cluster_dns_profile_adds_the_dns_label() {
+    let _g = COUNTERS.lock().await;
     let t = tool();
     let (claim, _) = cidr_scope();
     let (client, seen) = api(201);
@@ -185,6 +188,7 @@ async fn cluster_dns_profile_adds_the_dns_label() {
 /// Unscoped and gate-off pods are unchanged: the profile label, no task-scope labels.
 #[tokio::test]
 async fn unscoped_and_gate_off_pods_keep_today_s_labels() {
+    let _g = COUNTERS.lock().await;
     let t = tool();
     for gate_on in [false, true] {
         let (client, seen) = api(201);
@@ -207,6 +211,7 @@ async fn unscoped_and_gate_off_pods_keep_today_s_labels() {
 
 #[tokio::test]
 async fn broker_and_none_pods_are_unchanged_when_scoped() {
+    let _g = COUNTERS.lock().await;
     let (claim, _) = cidr_scope();
     for network in [SandboxNetwork::Broker, SandboxNetwork::None] {
         for gate_on in [false, true] {
@@ -245,6 +250,7 @@ async fn broker_and_none_pods_are_unchanged_when_scoped() {
 
 #[tokio::test]
 async fn a_host_only_scope_labels_the_pod_and_creates_no_main_policy() {
+    let _g = COUNTERS.lock().await;
     let t = tool();
     let (claim, root) = scoped(json!([{"host": "a.example.test"}]));
     let (client, seen) = api(201);
@@ -396,6 +402,7 @@ async fn a_target_inside_a_deny_range_refuses_with_the_no_longer_fits_text() {
 
 #[tokio::test]
 async fn egress_for_scope_with_the_gate_off_still_refuses_with_the_typed_error() {
+    let _g = COUNTERS.lock().await;
     let t = tool();
     let (claim, _) = cidr_scope();
     let (client, seen) = api(201);
@@ -457,6 +464,7 @@ fn posted_pod(seen: &Seen) -> Option<Value> {
 /// never the egress-profile label, and its policy is ensured before the pod is created.
 #[tokio::test]
 async fn a_scoped_task_warm_pod_carries_the_task_scope_label_and_not_the_profile_label() {
+    let _g = COUNTERS.lock().await;
     let t = sandbox_tool(SandboxNetwork::Profile);
     let (claim, root) = cidr_scope();
     let (client, seen) = warm_api(201);
@@ -485,6 +493,7 @@ async fn a_scoped_task_warm_pod_carries_the_task_scope_label_and_not_the_profile
 /// An unscoped warm profile pod keeps the profile label, no task-scope label and no policy request.
 #[tokio::test]
 async fn an_unscoped_warm_profile_pod_keeps_its_labels() {
+    let _g = COUNTERS.lock().await;
     let t = sandbox_tool(SandboxNetwork::Profile);
     let (client, seen) = warm_api(201);
     let r = gated(egress_runner(
@@ -560,6 +569,7 @@ async fn a_denied_target_starts_no_warm_pod() {
 /// sent, nothing is counted, and the error is not a scoped refusal of the network rules.
 #[tokio::test]
 async fn a_gate_off_scoped_warm_profile_start_creates_nothing() {
+    let _g = COUNTERS.lock().await;
     let t = sandbox_tool(SandboxNetwork::Profile);
     let (claim, _) = cidr_scope();
     let (client, seen) = warm_api(201);

@@ -1631,6 +1631,90 @@ mod calls {
         assert_eq!(refused("profile_pod") - before, 0.0);
     }
 
+    /// A pod started under the gate is not served once the gate is off: a second deployment over the same database and runner (the gate
+    /// switched off by a restart) refuses the call at admission, before the warm row is looked up, and touches neither pod nor row.
+    #[tokio::test]
+    async fn an_existing_warm_pod_is_refused_after_the_gate_is_switched_off() {
+        let _m = REFUSALS.lock().await;
+        let name = "sbprofgateflip";
+        let w = sandbox_world_gated(
+            vec![
+                exec_call(name),
+                reply("done"),
+                tool_call(
+                    "c2",
+                    kubeclaw_coordinator::turn::sandbox::SANDBOX_EXEC_TOOL,
+                    json!({"sandbox": name, "argv": ["/bin/echo", "x"]}),
+                ),
+                reply("done"),
+            ],
+            sandbox_jobs(&[name]),
+            Some(true),
+        )
+        .await;
+        put_sandbox(&w, name, "profile", task_warm()).await;
+        scope_the_parent(&w, &scope_a()).await;
+        drive(&w, run_ctx_with(&w, true).await).await;
+        assert_eq!(
+            w.jobs.warm_pod_names().len(),
+            1,
+            "{}",
+            result_text(&w.llm.requests()[1], "c1")
+        );
+        let rows = |w: &W| {
+            let pool = w.pool.clone();
+            async move {
+                sqlx::query_as::<_, (String,)>("SELECT state FROM warm_sandbox WHERE sandbox = $1")
+                    .bind("sbprofgateflip")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        let rows_before = rows(&w).await;
+        assert_eq!(rows_before.len(), 1);
+        // The same deployment with the gate off: same database, runner, model, capability client and background state.
+        let mut off = common::rich_deps(
+            w.pool.clone(),
+            w.deps.llm.clone(),
+            w.deps.capabilities.clone(),
+            w.deps.outbound.clone(),
+        );
+        off.jobs = w.jobs.clone();
+        off.background = w.deps.background.clone();
+        off.turn_control = Arc::new(
+            kubeclaw_coordinator::turn::control::TurnControl::new(std::time::Duration::from_secs(
+                60,
+            ))
+            .with_sandbox_exec(true)
+            .with_sandbox_warm(kubeclaw_coordinator::turn::control::SandboxWarm {
+                enabled: true,
+                max_seconds: 3600,
+                per_principal: 5,
+                total: 50,
+                task_max_seconds: 86400,
+                task_per_principal: 4,
+            })
+            .with_task_network_policies(policies(false)),
+        );
+        let execs = w.jobs.warm_execs();
+        let before = refused("profile_pod");
+        let ctx = run_ctx_with(&w, true).await;
+        run_turn(&off, ctx, Some("go".into()), Vec::new())
+            .await
+            .expect("the turn itself must not error");
+        assert_eq!(result_text(&w.llm.requests()[3], "c2"), PROFILE_TEXT);
+        assert_eq!(refused("profile_pod") - before, 1.0);
+        assert_eq!(w.jobs.warm_execs(), execs, "the existing pod ran nothing");
+        assert_eq!(w.jobs.warm_deletes(), 0, "the pod was not deleted");
+        assert_eq!(
+            w.jobs.warm_pod_names().len(),
+            1,
+            "and no second one started"
+        );
+        assert_eq!(rows(&w).await, rows_before, "the row is untouched");
+    }
+
     /// A conversation-scoped warm profile sandbox is shared with other work: refused whichever way the gate is set.
     #[tokio::test]
     async fn gate_on_still_refuses_a_conversation_warm_profile_sandbox_with_the_shared_text() {
