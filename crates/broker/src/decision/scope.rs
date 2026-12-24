@@ -76,20 +76,41 @@ pub(crate) enum ScopeRefusal {
 #[derive(Debug)]
 pub(crate) struct Admit<'a> {
     host: String,
+    /// The admitted port: a survivor on any other port is dropped by `filter_dial`.
+    port: u16,
+    /// An unscoped view: `filter_dial` returns the survivors untouched. Callers skip the scope phase for unscoped
+    /// tokens; this only keeps the type total.
+    passthrough: bool,
     /// A name target allows: the resolved addresses are not filtered.
-    pub name_matched: bool,
+    name_matched: bool,
     /// CIDR targets that allow (path rules applied): the resolved addresses must lie inside one.
-    pub cidr: Vec<&'a Target>,
+    cidr: Vec<&'a Target>,
     /// CIDR targets whose path rules denied, with the rule, so an empty filtered list can say `path_not_allowed`.
-    pub cidr_denied: Vec<(&'a Target, RuleRef)>,
+    cidr_denied: Vec<(&'a Target, RuleRef)>,
     /// The first rule denial seen, if any.
-    pub rule_denied: Option<RuleRef>,
+    rule_denied: Option<RuleRef>,
 }
 
-impl Admit<'_> {
+impl<'a> Admit<'a> {
     /// The canonical host to resolve and dial (an IP literal in its canonical text).
     pub(crate) fn host(&self) -> &str {
         &self.host
+    }
+
+    pub(crate) fn name_matched(&self) -> bool {
+        self.name_matched
+    }
+
+    pub(crate) fn cidr(&self) -> &[&'a Target] {
+        &self.cidr
+    }
+
+    pub(crate) fn cidr_denied(&self) -> &[(&'a Target, RuleRef)] {
+        &self.cidr_denied
+    }
+
+    pub(crate) fn rule_denied(&self) -> Option<&RuleRef> {
+        self.rule_denied.as_ref()
     }
 }
 
@@ -131,6 +152,7 @@ fn target_verdict(t: &Target, kind: DestKind, req: Req<'_>) -> Option<Result<(),
         RuleVerdict::AllowMiss => Err(rule("allow-miss")),
         RuleVerdict::Deny { list, index } => Err(rule(match list {
             List::Deny => format!("deny:{index}"),
+            // `evaluate` reports only deny-list hits as `Deny`; this arm is unreachable today and kept total.
             List::Allow => format!("allow:{index}"),
         })),
     })
@@ -170,7 +192,7 @@ pub(crate) fn admit<'a>(
     req: Req<'_>,
 ) -> Result<Admit<'a>, ScopeRefusal> {
     let ScopeView::Scoped { scope, .. } = view else {
-        return Ok(unscoped(host));
+        return Ok(unscoped(host, port));
     };
     let Some(canon) = canonical_host(host) else {
         return Err(ScopeRefusal::OutOfScope);
@@ -217,6 +239,8 @@ pub(crate) fn admit<'a>(
     }
     Ok(Admit {
         host: canon,
+        port,
+        passthrough: false,
         name_matched: name_ok,
         cidr,
         cidr_denied,
@@ -234,7 +258,7 @@ pub(crate) fn admit_ip<'a>(
 ) -> Result<Admit<'a>, ScopeRefusal> {
     let ip = fold(ip);
     let ScopeView::Scoped { scope, .. } = view else {
-        return Ok(unscoped(&ip.to_string()));
+        return Ok(unscoped(&ip.to_string(), port));
     };
     let (mut cidr, mut denied) = (vec![], vec![]);
     for t in scope
@@ -256,6 +280,8 @@ pub(crate) fn admit_ip<'a>(
     }
     Ok(Admit {
         host: ip.to_string(),
+        port,
+        passthrough: false,
         name_matched: false,
         cidr,
         cidr_denied: denied.clone(),
@@ -264,9 +290,11 @@ pub(crate) fn admit_ip<'a>(
 }
 
 /// An unscoped view admits everything and filters nothing; callers normally skip the scope phase entirely.
-fn unscoped<'a>(host: &str) -> Admit<'a> {
+fn unscoped<'a>(host: &str, port: u16) -> Admit<'a> {
     Admit {
         host: host.to_string(),
+        port,
+        passthrough: true,
         name_matched: true,
         cidr: vec![],
         cidr_denied: vec![],
@@ -281,8 +309,12 @@ pub(crate) fn filter_dial(
     admit: &Admit<'_>,
     survivors: Vec<SocketAddr>,
 ) -> Result<DialList, ScopeRefusal> {
+    if admit.passthrough {
+        return Ok(DialList(survivors));
+    }
     let folded: Vec<SocketAddr> = survivors
         .into_iter()
+        .filter(|a| a.port() == admit.port)
         .map(|a| SocketAddr::new(fold(a.ip()), a.port()))
         .collect();
     if admit.name_matched {
@@ -675,5 +707,107 @@ mod tests {
         // an unparsable root never downgrades to Unscoped
         c.tsc.as_mut().unwrap().root = "nope".into();
         assert!(matches!(ScopeView::of(&c), ScopeView::Scoped { .. }));
+        assert_eq!(ScopeView::of(&c).root_str(), Uuid::nil().to_string());
+    }
+
+    #[test]
+    fn a_wrong_port_survivor_is_dropped() {
+        let s = scope(json!([{"host": "a.example.com"}, {"cidr": "10.0.0.0/8"}]));
+        let a = ok(admit(&view(&s), DestKind::Http, "a.example.com", 443, None));
+        let got = filter_dial(&a, vec![sa("192.0.2.1:80"), sa("192.0.2.2:443")]).unwrap();
+        assert_eq!(got.addrs(), [sa("192.0.2.2:443")]);
+        let s = scope(json!([{"cidr": "10.0.0.0/8"}]));
+        let a = ok(admit(&view(&s), DestKind::Http, "x.example.net", 443, None));
+        assert!(matches!(
+            filter_dial(&a, vec![sa("10.0.0.1:80")]),
+            Err(ScopeRefusal::OutOfScope)
+        ));
+    }
+
+    #[test]
+    fn an_unscoped_admit_returns_survivors_untouched() {
+        let a = admit(
+            &ScopeView::Unscoped,
+            DestKind::Http,
+            "a.example.com",
+            443,
+            None,
+        )
+        .unwrap();
+        let input = vec![sa("[::ffff:10.0.0.1]:80"), sa("192.0.2.1:9")];
+        assert_eq!(filter_dial(&a, input.clone()).unwrap().into_addrs(), input);
+    }
+
+    #[test]
+    fn a_denying_name_target_and_an_allowing_cidr_target() {
+        let s = scope(json!([
+            {"host": "a.example.com", "requests": {"deny": [{"methods": ["*"], "path": "/x"}]}},
+            {"cidr": "10.0.0.0/8"}
+        ]));
+        let a = ok(admit(
+            &view(&s),
+            DestKind::Http,
+            "a.example.com",
+            443,
+            Some(("GET", "/x")),
+        ));
+        assert!(!a.name_matched());
+        assert_eq!(a.cidr().len(), 1);
+        assert_eq!(a.rule_denied().map(|r| r.rule.as_str()), Some("deny:0"));
+        let got = filter_dial(&a, vec![sa("10.0.0.1:443"), sa("192.0.2.1:443")]).unwrap();
+        assert_eq!(got.addrs(), [sa("10.0.0.1:443")]);
+        assert!(matches!(
+            filter_dial(&a, vec![sa("192.0.2.1:443")]),
+            Err(ScopeRefusal::OutOfScope)
+        ));
+    }
+
+    #[test]
+    fn connect_on_a_cidr_target_needs_connect_when_it_has_rules() {
+        let rules = json!({"allow": [{"methods": ["GET"], "path": "/**"}]});
+        let ip: IpAddr = "10.1.2.3".parse().unwrap();
+        let s = scope(json!([{"cidr": "10.1.0.0/16", "requests": rules}]));
+        assert!(matches!(
+            admit_ip(&view(&s), DestKind::Connect, ip, 443, None),
+            Err(ScopeRefusal::OutOfScope)
+        ));
+        assert!(matches!(
+            admit(&view(&s), DestKind::Connect, "x.example.net", 443, None),
+            Err(ScopeRefusal::OutOfScope)
+        ));
+        let s = scope(json!([{"cidr": "10.1.0.0/16", "requests": rules, "connect": true}]));
+        assert!(admit_ip(&view(&s), DestKind::Connect, ip, 443, None).is_ok());
+        assert!(admit(&view(&s), DestKind::Connect, "x.example.net", 443, None).is_ok());
+    }
+
+    #[test]
+    fn ipv6_literals_through_admit() {
+        let s = scope(json!([{"cidr": "2001:db8::/32"}, {"cidr": "10.0.0.0/8"}]));
+        let v = view(&s);
+        let a = ok(admit(&v, DestKind::Http, "[2001:db8::1]", 443, None));
+        assert_eq!(a.host(), "2001:db8::1");
+        assert!(admit(&v, DestKind::Http, "2001:db8::1", 443, None).is_err());
+        assert!(admit(&v, DestKind::Http, "[2001:4860::1]", 443, None).is_err());
+        let a = ok(admit(&v, DestKind::Http, "[::ffff:10.0.0.1]", 443, None));
+        assert_eq!(a.host(), "10.0.0.1");
+    }
+
+    #[test]
+    fn port_range_boundaries() {
+        let s = scope(json!([{"host": "a.example.com", "ports": ["8000-8100"]}]));
+        let v = view(&s);
+        for (p, want) in [
+            (7999, false),
+            (8000, true),
+            (8050, true),
+            (8100, true),
+            (8101, false),
+        ] {
+            assert_eq!(
+                admit(&v, DestKind::Http, "a.example.com", p, None).is_ok(),
+                want,
+                "{p}"
+            );
+        }
     }
 }
