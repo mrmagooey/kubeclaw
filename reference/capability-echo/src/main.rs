@@ -832,6 +832,11 @@ fn slash_tools_list() -> Value {
                 "inputSchema": {"type":"object","properties":{"profile":{"type":"string"},"task":{"type":"string"}},"required":["profile","task"]}
             },
             {
+                "name": "start_scoped_run",
+                "description": "Starts a BACKGROUND subagent run of the capability task `external_id` through the workload gateway, with a `target_scope` and an optional `idempotency_key`, and returns the gateway's status and run view. Mints the task delegation itself from `service_token` (a vehicle: the model supplies it). It forwards `target_scope` unchanged; a call without one is refused here so a test can tell its own mistake from the gateway's.",
+                "inputSchema": {"type":"object","properties":{"external_id":{"type":"string"},"service_token":{"type":"string"},"profile":{"type":"string"},"task":{"type":"string"},"target_scope":{"type":"object"},"idempotency_key":{"type":"string"}},"required":["external_id","service_token","profile","task","target_scope"]}
+            },
+            {
                 "name": "fetch_attachment",
                 "description": "Fetches an attachment of this conversation by handle through the workload gateway's GET /v1/attachments/:handle using this call's delegation (the manifest must declare uses.attachments); reports its type, length and sha256.",
                 "inputSchema": {"type":"object","properties":{"handle":{"type":"string"}},"required":["handle"]}
@@ -1337,6 +1342,52 @@ async fn delegate_run(state: &AppState, delegation: Option<String>, arguments: &
     })
 }
 
+/// `start_scoped_run`: mints the task delegation of `external_id` with `service_token`, then POSTs `{background: true, profile, task,
+/// target_scope}` (the scope exactly as given) to `POST /v1/agent-runs` with the optional `Idempotency-Key`. Returns `<status> <body>`; a
+/// gateway refusal is an `isError` result carrying the status and body, so a test reads the refusal's code.
+async fn start_scoped_run(state: &AppState, arguments: &Value) -> Value {
+    let text = |k: &str| arguments.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
+    let (Some(external_id), Some(service_token), Some(profile), Some(task)) =
+        (text("external_id"), text("service_token"), text("profile"), text("task"))
+    else {
+        return error_result("start_scoped_run needs string `external_id`, `service_token`, `profile` and `task`".into());
+    };
+    let Some(scope) = arguments.get("target_scope").filter(|s| s.is_object()) else {
+        return error_result("start_scoped_run needs an object `target_scope`".into());
+    };
+    let minted = state
+        .http
+        .post(format!("{}/v1/tasks/{external_id}/delegation", state.gateway_url))
+        .header("x-kubeclaw-delegation", service_token)
+        .send()
+        .await;
+    let delegation = match minted {
+        Ok(r) if r.status().is_success() => r.json::<Value>().await.ok().and_then(|v| v["delegation"].as_str().map(str::to_string)),
+        Ok(r) => return error_result(format!("task delegation refused: {}", r.status().as_u16())),
+        Err(e) => return error_result(format!("gateway unreachable: {e}")),
+    };
+    let Some(delegation) = delegation else {
+        return error_result("the task delegation answer carried no delegation".into());
+    };
+    let body = json!({"background": true, "profile": profile, "task": task, "target_scope": scope});
+    let mut request = state
+        .http
+        .post(format!("{}/v1/agent-runs", state.gateway_url))
+        .header("x-kubeclaw-delegation", delegation)
+        .json(&body);
+    if let Some(key) = text("idempotency_key") {
+        request = request.header("Idempotency-Key", key);
+    }
+    match request.send().await {
+        Ok(r) => {
+            let status = r.status();
+            let raw = r.text().await.unwrap_or_default();
+            json!({"content": [{"type": "text", "text": format!("{} {raw}", status.as_u16())}], "isError": !status.is_success()})
+        }
+        Err(e) => error_result(format!("gateway unreachable: {e}")),
+    }
+}
+
 /// The largest `ms` a `sleep` call accepts.
 const MAX_SLEEP_MS: u64 = 10_000;
 
@@ -1608,7 +1659,7 @@ async fn mcp_handler(
         return reply(StatusCode::OK, None, jsonrpc_result(id, events_result(&CANCEL_LOG)));
     }
 
-    if method == "tools/call" && (tool == "embed" || tool == "chat" || tool == "fetch_attachment" || tool == "delegate_run") {
+    if method == "tools/call" && (tool == "embed" || tool == "chat" || tool == "fetch_attachment" || tool == "delegate_run" || tool == "start_scoped_run") {
         let delegation = headers
             .get("x-kubeclaw-delegation")
             .and_then(|v| v.to_str().ok())
@@ -1620,6 +1671,8 @@ async fn mcp_handler(
             fetch_attachment(&state, delegation, &arguments).await
         } else if tool == "delegate_run" {
             delegate_run(&state, delegation, &arguments).await
+        } else if tool == "start_scoped_run" {
+            start_scoped_run(&state, &arguments).await
         } else {
             chat(&state, delegation, &arguments).await
         };
@@ -2553,6 +2606,55 @@ mod tests {
         let r = delegate_run(&chat_state(&refused.uri()), Some("T".into()), &json!({"profile": "general", "task": "go"})).await;
         assert_eq!(r["isError"], true);
         assert_eq!(r["content"][0]["text"], "gateway 403: permission_error: not permitted: the agent profile is not available");
+    }
+
+    fn scoped_args(scope: Option<Value>) -> Value {
+        let mut a = json!({"external_id": "ext-1", "service_token": "SVC", "profile": "general", "task": "go", "idempotency_key": "k1"});
+        if let Some(s) = scope {
+            a["target_scope"] = s;
+        }
+        a
+    }
+
+    #[tokio::test]
+    async fn start_scoped_run_passes_the_scope_through_unchanged() {
+        let server = wiremock::MockServer::start().await;
+        let scope = json!({"targets": [{"host": "a.example.test", "ports": [8080], "requests": {"deny": [{"methods": ["GET"], "path": "/x/**"}]}}]});
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/tasks/ext-1/delegation"))
+            .and(wiremock::matchers::header("x-kubeclaw-delegation", "SVC"))
+            .respond_with(ok_body(json!({"delegation": "DEL", "expires_in_seconds": 300})))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/agent-runs"))
+            .and(wiremock::matchers::header("x-kubeclaw-delegation", "DEL"))
+            .and(wiremock::matchers::header("idempotency-key", "k1"))
+            .and(wiremock::matchers::body_json(json!({"background": true, "profile": "general", "task": "go", "target_scope": scope})))
+            .respond_with(wiremock::ResponseTemplate::new(202).set_body_json(json!({"id": "r1", "status": "running"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let r = start_scoped_run(&chat_state(&server.uri()), &scoped_args(Some(scope))).await;
+        assert_eq!(r["isError"], false, "{r}");
+        assert!(r["content"][0]["text"].as_str().unwrap().starts_with("202 "), "{r}");
+    }
+
+    #[tokio::test]
+    async fn start_scoped_run_rejects_a_missing_scope() {
+        // No server: the refusal happens before any request.
+        let r = start_scoped_run(&chat_state("http://127.0.0.1:1"), &scoped_args(None)).await;
+        assert_eq!(r["isError"], true);
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("target_scope"), "{r}");
+        let r = start_scoped_run(&chat_state("http://127.0.0.1:1"), &scoped_args(Some(json!("not an object")))).await;
+        assert_eq!(r["isError"], true);
+    }
+
+    #[test]
+    fn tools_list_includes_start_scoped_run() {
+        let tools = tools_list_result();
+        let tool = tools["tools"].as_array().unwrap().iter().find(|t| t["name"] == "start_scoped_run").expect("listed");
+        assert!(tool["inputSchema"]["required"].as_array().unwrap().iter().any(|r| r == "target_scope"));
     }
 
     #[test]

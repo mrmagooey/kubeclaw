@@ -186,3 +186,4 @@
 240.00 capability_background_runs 5 estimate
 800.00 task_workspaces 3 estimate
 360.00 long_running_tools 1 estimate
+360.00 task_target_scope 2 estimate
