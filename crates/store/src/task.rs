@@ -726,7 +726,6 @@ struct ParentState {
     chain_depth: i32,
     principal: uuid::Uuid,
     target_scope: Option<serde_json::Value>,
-    target_scope_root: Option<uuid::Uuid>,
 }
 
 /// Where a child is started: the conversation and channel the parent must be in.
@@ -750,7 +749,7 @@ impl ParentState {
 }
 
 const PARENT_STATE_SQL: &str = "SELECT status, source, capability, channel_instance_id, conversation_ref, conversation_id, deadline_at, \
-                extract(epoch from deadline_at - now())::float8 AS left_secs, nested_calls, chain_depth, principal, target_scope, target_scope_root \
+                extract(epoch from deadline_at - now())::float8 AS left_secs, nested_calls, chain_depth, principal, target_scope \
          FROM task WHERE id = $1";
 
 /// A READ-ONLY look at the parent of a start, before anything is spent: the same refusals, in the same order, that [`lock_parent`] answers
@@ -894,11 +893,7 @@ async fn apply_scope_start(
     if let Some(refused) = scope_refusal(&mut **tx, state, link).await? {
         return Ok(Some(refused));
     }
-    // The parent of a capability-started run is the capability task: its own scope task and root.
-    anyhow::ensure!(
-        state.target_scope_root.is_none_or(|r| r == link.id.0),
-        "the parent of a capability run is its own scope root"
-    );
+    // The parent may be a scoped copy (a capability task a scoped run created): its root is an ancestor and the copy preserves it.
     if state.target_scope.is_some() || matches!(link.scope, ScopeStart::Set(_)) {
         anyhow::ensure!(new.scope_from == Some(link.id.0), "a start under a scoped parent copies the scope from the parent");
     }

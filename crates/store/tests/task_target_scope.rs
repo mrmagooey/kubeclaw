@@ -626,3 +626,48 @@ async fn target_scope_of_reads_root_and_value() {
         Some((root.id.0, s))
     );
 }
+
+#[tokio::test]
+async fn a_run_started_under_a_scoped_copy_parent_keeps_the_root() {
+    let w = world().await;
+    let root = created(&w, "k-root", None).await;
+    let s = scope(2);
+    created_row(
+        start(&w.pool, &w, &root, ScopeStart::Set(&s))
+            .await
+            .unwrap(),
+    );
+    // A capability task a scoped run created: a scoped copy whose root is the ancestor, not itself.
+    let copy = created(&w, "k-copy", Some(root.id.0)).await;
+    assert_eq!(
+        columns(&w.pool, copy.id.0).await,
+        (Some(s.clone()), Some(root.id.0))
+    );
+    let c1 = created_row(
+        start(&w.pool, &w, &copy, ScopeStart::Inherit { required: true })
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        columns(&w.pool, c1.id.0).await,
+        (Some(s.clone()), Some(root.id.0))
+    );
+    let c2 = created_row(
+        start(&w.pool, &w, &copy, ScopeStart::Set(&s))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        columns(&w.pool, c2.id.0).await,
+        (Some(s.clone()), Some(root.id.0))
+    );
+    let other = scope(3);
+    let out = start(&w.pool, &w, &copy, ScopeStart::Set(&other))
+        .await
+        .unwrap();
+    assert!(matches!(out, CreateOutcome::TargetScopeConflict), "{out:?}");
+    assert_eq!(
+        columns(&w.pool, copy.id.0).await,
+        (Some(s), Some(root.id.0))
+    );
+}
