@@ -146,6 +146,9 @@ const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
 const CANCEL_REASON_TURN: &str = "turn cancelled";
 /// Cancel reason when the call's own timeout cut the request (docs/specs/2026-12-24-v2-long-running-tools.md LT12).
 const CANCEL_REASON_TIMEOUT: &str = "tool call timed out";
+/// Cancel reason when the request was sent and the call then failed on this side (the body was too large, not valid UTF-8 or
+/// malformed, or the stream broke): the capability may still be running it (spec LT12).
+const CANCEL_REASON_FAILED: &str = "tool call failed";
 
 /// The `notifications/cancelled` body for an in-flight `tools/call` (spec R11).
 fn cancel_body(request_id: u64, reason: &str) -> serde_json::Value {
@@ -194,12 +197,17 @@ impl SessionGuard {
         self.cancel_request_id = Some((request_id, CANCEL_REASON_TURN));
     }
 
-    /// After `send_with_id` returned `sent`: disarm, unless the request was cut by its timeout, which keeps the
-    /// cancel armed with its own reason.
+    /// After `send_with_id` returned `sent`: disarm, unless the request was cut by its timeout or failed on this side after it was
+    /// sent (an `InvalidResponse`: oversize, UTF-8, malformed data, a broken stream); those keep the cancel armed with their own
+    /// reason. A response, an HTTP status or a JSON-RPC error means the capability is done with the call.
     fn settle_cancel<T>(&mut self, sent: &anyhow::Result<T>) {
-        let timed_out = sent.as_ref().err().and_then(classify).is_some_and(|(class, _)| class == ErrorClass::Timeout);
-        match (&mut self.cancel_request_id, timed_out) {
-            (Some((_, reason)), true) => *reason = CANCEL_REASON_TIMEOUT,
+        let reason = match sent.as_ref().err().and_then(classify).map(|(class, _)| class) {
+            Some(ErrorClass::Timeout) => Some(CANCEL_REASON_TIMEOUT),
+            Some(ErrorClass::InvalidResponse) => Some(CANCEL_REASON_FAILED),
+            _ => None,
+        };
+        match (&mut self.cancel_request_id, reason) {
+            (Some((_, armed)), Some(reason)) => *armed = reason,
             _ => self.disarm_cancel(),
         }
     }
@@ -859,11 +867,15 @@ async fn read_body(
         for message in body.push(&chunk)? {
             match relay.as_deref_mut() {
                 Some(r) => r.on_message(&message).await,
-                None if matches!(message, SseMessage::Progress { .. }) => {
+                None if matches!(message, SseMessage::Progress { .. } | SseMessage::IgnoredProgress { .. }) => {
                     record_progress(ProgressOutcome::Dropped)
                 }
                 None => {}
             }
+        }
+        // The answer ends the read: what the capability sends after it is not read, and the stream is dropped.
+        if body.answered() {
+            break;
         }
     }
     body.finish()
@@ -1049,7 +1061,8 @@ impl HttpMcpClient {
                     progress: self.progress_relay(call, tool),
                 },
             )
-            .await;
+            .await
+            .map_err(super::mark_call_phase);
         session.settle_cancel(&sent);
         let (result, _session_id) = sent?;
 
@@ -1385,11 +1398,20 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_while_the_body_streams_arms_the_cancel_with_the_failed_reason() {
+        let mut g = guard();
+        g.arm_cancel(9);
+        g.settle_cancel(&failure(ErrorClass::InvalidResponse, None));
+        assert_eq!(g.cancel_request_id.take(), Some((9, "tool call failed")));
+    }
+
+    #[test]
     fn response_and_other_errors_disarm_the_cancel() {
         let outcomes = [
             Ok(()),
             failure(ErrorClass::Http4xx, Some(404)),
-            failure(ErrorClass::InvalidResponse, None),
+            failure(ErrorClass::Http5xx, Some(503)),
+            failure(ErrorClass::McpError, None),
             Err(anyhow::anyhow!("not a capability error")),
         ];
         for outcome in outcomes {
@@ -1493,7 +1515,7 @@ mod tests {
 
     /// A raw HTTP server: `initialize` and the rest answer at once; `tools/call` sends an event-stream header and
     /// one progress notification, then stalls. Returns the address and the bodies of every request it saw.
-    async fn stalling_stream_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    async fn stalling_stream_server(answer: bool) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
@@ -1534,6 +1556,11 @@ mod tests {
                             note.len()
                         );
                         sock.write_all(head.as_bytes()).await.unwrap();
+                        if answer {
+                            let done = format!("data: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[]}}}}\n\n");
+                            let chunk = format!("{:x}\r\n{done}\r\n", done.len());
+                            sock.write_all(chunk.as_bytes()).await.unwrap();
+                        }
                         tokio::time::sleep(Duration::from_secs(30)).await;
                     } else if v["method"] == "initialize" {
                         let b = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {}}).to_string();
@@ -1549,8 +1576,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_answer_ends_the_read_even_when_the_stream_stays_open() {
+        let (url, seen) = stalling_stream_server(true).await;
+        let client = HttpMcpClient::new(Duration::from_secs(5));
+        let call = CallContext { call_timeout: Some(Duration::from_secs(20)), ..CallContext::default() };
+        let started = std::time::Instant::now();
+        let out = client
+            .call_tool(&url, "t", "x", serde_json::json!({}), None, &call)
+            .await
+            .expect("the answer is returned as soon as it is decoded");
+        assert!(!out.is_error);
+        assert!(started.elapsed() < Duration::from_secs(5), "returned at the answer, not at the end of the stream: {:?}", started.elapsed());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let bodies = seen.lock().unwrap().clone();
+        assert!(!bodies.iter().any(|b| b.contains("notifications/cancelled")), "an answered call is not cancelled: {bodies:?}");
+    }
+
+    #[tokio::test]
     async fn a_timeout_mid_stream_is_a_timeout_and_still_arms_the_cancel() {
-        let (url, seen) = stalling_stream_server().await;
+        let (url, seen) = stalling_stream_server(false).await;
         let client = HttpMcpClient::new(Duration::from_secs(5));
         let call = CallContext { call_timeout: Some(Duration::from_millis(600)), ..CallContext::default() };
         let started = std::time::Instant::now();

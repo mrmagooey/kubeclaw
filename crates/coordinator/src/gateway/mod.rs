@@ -756,6 +756,11 @@ impl GatewayState {
         self
     }
 
+    /// The operator ceiling of a capability's per-tool call timeout, as set by `with_capability_tool_timeout_max`.
+    pub fn capability_tool_timeout_max(&self) -> std::time::Duration {
+        self.capability_tool_timeout_max
+    }
+
     /// The large-read semaphore (production: the SAME Arc as `BlobState.large_reads`, so both listeners share one bound).
     pub fn with_large_reads(mut self, large_reads: Arc<Semaphore>) -> Self {
         self.large_reads = large_reads;

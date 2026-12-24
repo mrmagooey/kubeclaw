@@ -226,7 +226,8 @@ pub struct EffectiveRules {
     /// The run is offered `run_agent` (`nests`): only then is a foreground `Agent` tool kept.
     pub nest: bool,
     /// A BACKGROUND run is being admitted or restarted: a registry tool that declares `background` (without `background.reporting`) is kept,
-    /// because the run executes it in-line (docs/specs/2026-12-24-v2-long-running-tools.md LT20). Never set for a foreground run, a direct
+    /// because the run executes it in-line (docs/specs/2026-12-24-v2-long-running-tools.md LT20). One that mounts volumes is not kept (LT22; the
+    /// dispatch refuses it too, as a backstop). Never set for a foreground run, a direct
     /// tool call or discovery.
     pub inline_background: bool,
 }
@@ -281,7 +282,7 @@ pub(crate) fn user_present(ctx: &TurnContext) -> bool {
 }
 
 /// Q6, P2: the tools a run may call. The parent's visible tools (so a run never widens) minus every built-in and subagent tool, every
-/// background registry tool, and every tool whose egress gate is an image mismatch; then only those a `profile.tools` item selects.
+/// background registry tool (a background run keeps those it runs in-line, unless they mount volumes), and every tool whose egress gate is an image mismatch; then only those a `profile.tools` item selects.
 /// N3: an `Agent` source is kept only when `rules.nest` and only the foreground one (`run_agent`; `start_agent` is never available in a run).
 /// Unless `rules.approval_reachable`, also minus every statically approval-gated tool and every tool whose egress gate requires approval.
 /// `approval_reachable` is true for a run (foreground or background) whose parent turn has a user present (`user_present`); a
@@ -303,7 +304,7 @@ pub fn effective_tools(parent_visible: &[VisibleTool], jobs: &dyn JobRunner, pro
                     None
                 }
                 ToolSource::Registry(manifest) => {
-                    if manifest.background_deadline_seconds.is_some() && !(inline_background && !manifest.background_reporting) {
+                    if manifest.background_deadline_seconds.is_some() && !(inline_background && !manifest.background_reporting && manifest.volumes.is_empty()) {
                         return false;
                     }
                     None
@@ -1994,6 +1995,20 @@ mod tests {
         };
         assert_eq!(names(false), ["plain"], "every background tool stays out unless asked");
         assert_eq!(names(true), ["bg", "plain"], "a background tool without reporting is kept; a reporting one never");
+    }
+
+    #[test]
+    fn effective_tools_never_offers_a_background_tool_that_mounts_volumes_in_line() {
+        let jobs = crate::jobs::FakeJobRunner::new(std::collections::HashMap::new());
+        let all = tool_call_profile("*");
+        let mut with_volumes = registry_tool("bgvol", Some(60), false);
+        if let ToolSource::Registry(m) = &mut with_volumes.source {
+            m.volumes = vec![kubeclaw_store::volume::VolumeDecl { class: "scratch".into(), path: "/data".into(), read_only: None }];
+        }
+        let listed = [registry_tool("bg", Some(60), false), with_volumes];
+        let mut v = effective_tools(&listed, &jobs, &all, EffectiveRules { inline_background: true, ..EffectiveRules::default() });
+        v.sort();
+        assert_eq!(v, ["bg"], "a background tool with volumes is not offered in-line; the dispatch refusal stays as a backstop");
     }
 
     #[test]

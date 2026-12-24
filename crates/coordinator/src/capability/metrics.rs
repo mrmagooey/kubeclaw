@@ -69,13 +69,14 @@ mod tests {
             ),
             "{out}"
         );
-        assert!(
-            out.contains("kubeclaw_capability_progress_total{outcome=\"recorded\"} 1"),
-            "{out}"
-        );
-        assert!(
-            out.contains("kubeclaw_capability_progress_total{outcome=\"dropped\"} 0"),
-            "{out}"
-        );
+        // The counters are process-wide and other tests in this binary record progress too: the families and labels are asserted, not the totals.
+        for outcome in ["recorded", "debounced", "dropped"] {
+            assert!(
+                out.contains(&format!(
+                    "kubeclaw_capability_progress_total{{outcome=\"{outcome}\"}} "
+                )),
+                "{outcome}: {out}"
+            );
+        }
     }
 }

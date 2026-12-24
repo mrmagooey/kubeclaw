@@ -7,6 +7,10 @@
 //! event join with `\n`; a field line without a colon is a field with an empty value; comments and fields other than
 //! `data` are ignored; an event with empty data dispatches nothing; a final event without a blank line is flushed
 //! by `finish`. A `data` payload that is not JSON is an error, never skipped.
+//!
+//! Size accounting (docs/specs/2026-12-24-v2-long-running-tools.md LT15): the bytes of a `notifications/progress` event, well formed or
+//! not, do not count against `MAX_RESPONSE_BYTES`; they have a budget of their own, `MAX_PROGRESS_BYTES`, past which further progress is
+//! ignored (and counted dropped) without failing the call. Nothing of a progress event is retained.
 
 use super::mcp::{id_matches, null_id_error};
 use super::{CapabilityError, ErrorClass, MAX_RESPONSE_BYTES};
@@ -21,8 +25,15 @@ pub(crate) enum SseMessage {
         progress: f64,
         total: Option<f64>,
         message: Option<String>,
+        /// The size of the event on the wire.
+        bytes: usize,
     },
+    /// A `notifications/progress` that is not usable (another token, malformed, or past the progress budget): counted dropped.
+    IgnoredProgress { bytes: usize },
 }
+
+/// What a call's progress notifications may add up to on the wire before further ones are ignored.
+pub(crate) const MAX_PROGRESS_BYTES: usize = 4 * 1024 * 1024;
 
 /// The body was not valid UTF-8 (carried as the source of an `anyhow` error so the caller can name the endpoint).
 #[derive(Debug)]
@@ -46,6 +57,8 @@ pub(crate) struct SseDecoder {
     data: String,
     has_data: bool,
     answer: Option<serde_json::Value>,
+    /// The bytes of the current event so far (lines, blank line included).
+    event_bytes: usize,
 }
 
 impl SseDecoder {
@@ -58,7 +71,13 @@ impl SseDecoder {
             data: String::new(),
             has_data: false,
             answer: None,
+            event_bytes: 0,
         }
+    }
+
+    /// Whether the answer has been decoded: nothing after it is read.
+    pub fn answered(&self) -> bool {
+        self.answer.is_some()
     }
 
     /// Consumes the next chunk. Returns the messages it completed. After the answer, later bytes are still
@@ -70,6 +89,7 @@ impl SseDecoder {
             return Ok(out);
         }
         for ch in text.chars() {
+            self.event_bytes += ch.len_utf8();
             match ch {
                 '\n' if self.after_cr => self.after_cr = false,
                 '\n' | '\r' => {
@@ -146,10 +166,11 @@ impl SseDecoder {
                 std::mem::take(&mut self.data),
                 std::mem::take(&mut self.has_data),
             );
+            let bytes = std::mem::take(&mut self.event_bytes);
             if has_data && !data.trim().is_empty() {
                 let msg: serde_json::Value = serde_json::from_str(data.trim())
                     .map_err(|e| anyhow::anyhow!("malformed SSE data line {data:?}: {e}"))?;
-                self.dispatch(msg, out);
+                self.dispatch(msg, bytes, out);
             }
             return Ok(());
         }
@@ -164,10 +185,13 @@ impl SseDecoder {
         Ok(())
     }
 
-    fn dispatch(&mut self, msg: serde_json::Value, out: &mut Vec<SseMessage>) {
-        if msg.get("method").is_some() {
-            if let Some(progress) = progress_message(&msg, self.id) {
-                out.push(progress);
+    fn dispatch(&mut self, msg: serde_json::Value, bytes: usize, out: &mut Vec<SseMessage>) {
+        if let Some(method) = msg.get("method") {
+            if method.as_str() == Some("notifications/progress") {
+                out.push(
+                    progress_message(&msg, self.id, bytes)
+                        .unwrap_or(SseMessage::IgnoredProgress { bytes }),
+                );
             }
             return;
         }
@@ -180,11 +204,9 @@ impl SseDecoder {
     }
 }
 
-/// A well-formed `notifications/progress` for this request's token; anything else is `None` (ignored).
-fn progress_message(msg: &serde_json::Value, id: u64) -> Option<SseMessage> {
-    if msg.get("method")?.as_str()? != "notifications/progress" {
-        return None;
-    }
+/// A well-formed `notifications/progress` for this request's token; anything else is `None` (ignored). A `message` of `null` is an
+/// absent one.
+fn progress_message(msg: &serde_json::Value, id: u64, bytes: usize) -> Option<SseMessage> {
     let params = msg.get("params")?;
     let token = params.get("progressToken")?.as_number()?;
     if !(token.as_u64() == Some(id) || token.as_f64() == Some(id as f64)) {
@@ -193,13 +215,14 @@ fn progress_message(msg: &serde_json::Value, id: u64) -> Option<SseMessage> {
     let progress = params.get("progress")?.as_f64()?;
     let total = params.get("total").and_then(|t| t.as_f64());
     let message = match params.get("message") {
-        None => None,
+        None | Some(serde_json::Value::Null) => None,
         Some(m) => Some(m.as_str()?.to_string()),
     };
     Some(SseMessage::Progress {
         progress,
         total,
         message,
+        bytes,
     })
 }
 
@@ -216,12 +239,16 @@ enum Mode {
     Sse(SseDecoder),
 }
 
-/// Reads a response body chunk by chunk: counts EVERY byte against `MAX_RESPONSE_BYTES`, decides between an
-/// event stream and a plain body, and feeds the former to an `SseDecoder`.
+/// Reads a response body chunk by chunk: counts every byte except those of progress notifications against
+/// `MAX_RESPONSE_BYTES` (those have `MAX_PROGRESS_BYTES` of their own), decides between an event stream and a plain body, and feeds
+/// the former to an `SseDecoder`.
 pub(crate) struct ResponseBody {
     endpoint: String,
     id: u64,
+    /// Bytes counted against `MAX_RESPONSE_BYTES`: everything received less the progress events seen so far.
     seen: usize,
+    /// Bytes of progress events seen so far.
+    progress_bytes: usize,
     mode: Mode,
 }
 
@@ -239,34 +266,73 @@ impl ResponseBody {
             endpoint: endpoint.to_string(),
             id,
             seen: 0,
+            progress_bytes: 0,
             mode,
         }
     }
 
-    /// Counts and consumes one chunk; returns the stream messages it completed (empty for a plain body).
+    /// Whether the answer of an event stream has been decoded (the rest of the body need not be read).
+    pub fn answered(&self) -> bool {
+        matches!(&self.mode, Mode::Sse(d) if d.answered())
+    }
+
+    /// Counts and consumes one chunk; returns the stream messages it completed (empty for a plain body). The bytes of the progress
+    /// events it completed are taken back off the count, so the cap is checked after an event stream chunk is decoded (a chunk is
+    /// already in memory; the decoder keeps at most the one event it is reading).
     pub fn push(&mut self, chunk: &[u8]) -> anyhow::Result<Vec<SseMessage>> {
-        if self.seen + chunk.len() > MAX_RESPONSE_BYTES {
+        if !matches!(self.mode, Mode::Sse(_)) {
+            self.check_cap(self.seen + chunk.len())?;
+        }
+        self.seen += chunk.len();
+        let messages = match &mut self.mode {
+            Mode::Plain(buf) => {
+                buf.extend_from_slice(chunk);
+                Vec::new()
+            }
+            Mode::Sse(decoder) => decoder.feed(chunk).map_err(|e| self.wrap(e))?,
+            Mode::Undecided(buf) => {
+                buf.extend_from_slice(chunk);
+                match looks_like_sse(buf) {
+                    Some(sse) => self.decide(sse)?,
+                    None => Vec::new(),
+                }
+            }
+        };
+        let messages = self.account_progress(messages);
+        self.check_cap(self.seen)?;
+        Ok(messages)
+    }
+
+    /// Takes the bytes of the progress events off the response count and onto the progress budget; past the budget a progress message
+    /// becomes an ignored one.
+    fn account_progress(&mut self, messages: Vec<SseMessage>) -> Vec<SseMessage> {
+        messages
+            .into_iter()
+            .map(|m| match m {
+                SseMessage::Progress { bytes, .. } | SseMessage::IgnoredProgress { bytes } => {
+                    self.seen = self.seen.saturating_sub(bytes);
+                    self.progress_bytes = self.progress_bytes.saturating_add(bytes);
+                    match m {
+                        SseMessage::Progress { .. } if self.progress_bytes > MAX_PROGRESS_BYTES => {
+                            SseMessage::IgnoredProgress { bytes }
+                        }
+                        other => other,
+                    }
+                }
+                other => other,
+            })
+            .collect()
+    }
+
+    fn check_cap(&self, total: usize) -> anyhow::Result<()> {
+        if total > MAX_RESPONSE_BYTES {
             return Err(self.invalid(format!(
                 "capability response from {} exceeded {MAX_RESPONSE_BYTES} bytes; aborting to bound memory \
                  (the limit is {MAX_RESPONSE_BYTES} bytes: request less or paginate)",
                 self.endpoint
             )));
         }
-        self.seen += chunk.len();
-        match &mut self.mode {
-            Mode::Plain(buf) => {
-                buf.extend_from_slice(chunk);
-                Ok(Vec::new())
-            }
-            Mode::Sse(decoder) => decoder.feed(chunk).map_err(|e| self.wrap(e)),
-            Mode::Undecided(buf) => {
-                buf.extend_from_slice(chunk);
-                match looks_like_sse(buf) {
-                    Some(sse) => self.decide(sse),
-                    None => Ok(Vec::new()),
-                }
-            }
-        }
+        Ok(())
     }
 
     /// The end of the body: the answer of an event stream, or the buffered text of a plain body.
@@ -455,10 +521,18 @@ mod tests {
         assert!(matches!(msgs.as_slice(), [SseMessage::Answer(v)] if v["id"] == 7));
     }
 
-    #[test]
-    fn decoder_counts_notification_bytes_against_the_cap() {
-        let note = format!(
+    /// A `notifications/progress` for token 7 whose message is `pad` bytes long.
+    fn progress_event(pad: usize) -> String {
+        format!(
             "data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{\"progressToken\":7,\"progress\":1,\"message\":\"{}\"}}}}\n\n",
+            "x".repeat(pad)
+        )
+    }
+
+    #[test]
+    fn decoder_counts_other_notification_bytes_against_the_cap() {
+        let note = format!(
+            "data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{{\"data\":\"{}\"}}}}\n\n",
             "x".repeat(900)
         );
         let mut body = ResponseBody::new("cap", 7, true, false);
@@ -466,7 +540,7 @@ mod tests {
         let err = loop {
             match body.push(note.as_bytes()) {
                 Ok(msgs) => {
-                    assert_eq!(msgs.len(), 1);
+                    assert!(msgs.is_empty());
                     sent += note.len();
                     assert!(sent <= MAX_RESPONSE_BYTES, "cap not enforced");
                 }
@@ -486,6 +560,74 @@ mod tests {
     }
 
     #[test]
+    fn progress_notifications_do_not_count_against_the_response_cap() {
+        let note = progress_event(900);
+        let mut body = ResponseBody::new("cap", 7, true, false);
+        let mut fed = 0usize;
+        while fed <= MAX_RESPONSE_BYTES + 200_000 {
+            body.push(note.as_bytes())
+                .expect("progress is not counted against the cap");
+            fed += note.len();
+        }
+        body.push(format!("{RESP_7}\n\n").as_bytes()).unwrap();
+        assert!(matches!(body.finish().unwrap(), Body::Sse(v) if v["id"] == 7));
+    }
+
+    #[test]
+    fn progress_beyond_its_own_budget_is_ignored_and_never_fails_the_call() {
+        let note = progress_event(900);
+        let mut body = ResponseBody::new("cap", 7, true, false);
+        let mut fed = 0usize;
+        let mut late = Vec::new();
+        while fed <= 4 * 1024 * 1024 + 100_000 {
+            let msgs = body.push(note.as_bytes()).expect("never fails the call");
+            if fed > 4 * 1024 * 1024 {
+                late.extend(msgs);
+            }
+            fed += note.len();
+        }
+        assert!(!late.is_empty());
+        assert!(
+            late.iter()
+                .all(|m| !matches!(m, SseMessage::Progress { .. })),
+            "past the budget no progress is relayed"
+        );
+        body.push(format!("{RESP_7}\n\n").as_bytes()).unwrap();
+        assert!(body.finish().is_ok());
+    }
+
+    #[test]
+    fn ignored_progress_has_the_progress_budget_too_and_the_decoder_stops_at_the_answer() {
+        // A malformed notification is progress bytes, not response bytes.
+        let bad = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}\n\n";
+        let mut body = ResponseBody::new("cap", 7, true, false);
+        for _ in 0..(MAX_RESPONSE_BYTES / bad.len() + 10) {
+            let msgs = body
+                .push(bad.as_bytes())
+                .expect("not counted against the cap");
+            assert!(matches!(
+                msgs.as_slice(),
+                [SseMessage::IgnoredProgress { .. }]
+            ));
+        }
+        assert!(!body.answered());
+        let msgs = body.push(format!("{RESP_7}\n\n").as_bytes()).unwrap();
+        assert!(matches!(msgs.as_slice(), [SseMessage::Answer(_)]));
+        assert!(body.answered());
+    }
+
+    #[test]
+    fn a_null_progress_message_is_an_absent_one() {
+        let ev = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":7,\"progress\":2,\"message\":null}}\n\n";
+        let mut d = SseDecoder::new(7);
+        let msgs = d.feed(ev.as_bytes()).unwrap();
+        assert!(
+            matches!(msgs.as_slice(), [SseMessage::Progress { progress, message: None, .. }] if *progress == 2.0),
+            "{msgs:?}"
+        );
+    }
+
+    #[test]
     fn decoder_ignores_other_tokens_and_malformed_progress() {
         let note = |params: &str| {
             format!("data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{params}}}\n\n")
@@ -500,21 +642,23 @@ mod tests {
             r#"7"#,
         ] {
             let mut d = SseDecoder::new(7);
-            assert!(
-                d.feed(note(params).as_bytes()).unwrap().is_empty(),
-                "{params}"
+            let text = note(params);
+            assert_eq!(
+                d.feed(text.as_bytes()).unwrap(),
+                vec![SseMessage::IgnoredProgress { bytes: text.len() }],
+                "{params}: ignored, never failing, and reported so it is counted"
             );
         }
         let mut d = SseDecoder::new(7);
-        let msgs = d
-            .feed(note(r#"{"progressToken":7,"progress":2,"total":4,"message":"half"}"#).as_bytes())
-            .unwrap();
+        let text = note(r#"{"progressToken":7,"progress":2,"total":4,"message":"half"}"#);
+        let msgs = d.feed(text.as_bytes()).unwrap();
         assert_eq!(
             msgs,
             vec![SseMessage::Progress {
                 progress: 2.0,
                 total: Some(4.0),
-                message: Some("half".into())
+                message: Some("half".into()),
+                bytes: text.len()
             }]
         );
     }

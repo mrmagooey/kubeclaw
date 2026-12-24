@@ -2787,6 +2787,8 @@ fn inline_registry_row(config: &crate::config::BackgroundConfig, manifest: &crat
 fn capability_failure(e: &anyhow::Error, capability: &str, name: &str, effective: std::time::Duration, extended: bool) -> (failure::FailureCode, String) {
     let (code, token) = failure::from_capability_error(e);
     if matches!(crate::capability::classify(e), Some((crate::capability::ErrorClass::Timeout, _))) {
+        // Only a timeout of the `tools/call` request itself ran under the declared timeout; a session setup that timed out earlier did not.
+        let extended = extended && crate::capability::timed_out_in_call(e);
         crate::capability::metrics::record_call_timeout(capability, extended);
         return (code, timeout_failure_text(name, effective, extended));
     }
@@ -7870,6 +7872,22 @@ mod tests {
             timeout_failure_text("echo__x", Duration::from_secs(200), true),
             "capability tool echo__x failed: timeout after 200 s; the call may or may not have completed. Check before repeating it."
         );
+    }
+
+    #[test]
+    fn only_a_timeout_in_the_call_phase_gets_the_extended_text_and_label() {
+        use crate::capability::{CapabilityError, ErrorClass};
+        use std::time::Duration;
+        let early = CapabilityError::err(ErrorClass::Timeout, None, "initialize timed out");
+        let (_, text) = super::capability_failure(&early, "p2early", "echo__x", Duration::from_secs(200), true);
+        assert_eq!(text, "capability tool echo__x failed: timeout", "an earlier phase keeps the default text");
+        let late = crate::capability::mark_call_phase(CapabilityError::err(ErrorClass::Timeout, None, "tools/call timed out"));
+        let (_, text) = super::capability_failure(&late, "p2late", "echo__x", Duration::from_secs(200), true);
+        assert!(text.contains("timeout after 200 s; the call may or may not have completed"), "{text}");
+        let mut out = String::new();
+        crate::capability::metrics::render(&mut out);
+        assert!(out.contains("kubeclaw_capability_call_timeouts_total{capability=\"p2early\",extended=\"false\"} 1"), "{out}");
+        assert!(out.contains("kubeclaw_capability_call_timeouts_total{capability=\"p2late\",extended=\"true\"} 1"), "{out}");
     }
 
     #[test]

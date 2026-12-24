@@ -182,13 +182,18 @@ impl ProgressRelay {
 
     /// One decoded message of the call's response; only progress is of interest here.
     pub(crate) async fn on_message(&mut self, msg: &SseMessage) {
-        let SseMessage::Progress {
-            progress,
-            total,
-            message,
-        } = msg
-        else {
-            return;
+        let (progress, total, message) = match msg {
+            SseMessage::Progress {
+                progress,
+                total,
+                message,
+                ..
+            } => (progress, total, message),
+            SseMessage::IgnoredProgress { .. } => {
+                record_progress(ProgressOutcome::Dropped);
+                return;
+            }
+            SseMessage::Answer(_) => return,
         };
         let Some(note) = progress_note(&self.tool, *progress, *total, message.as_deref()) else {
             record_progress(ProgressOutcome::Dropped);
@@ -238,8 +243,15 @@ impl ProgressRelay {
                 self.debounce.hold_again(note);
                 return;
             }
-            ProgressWrite::RateLimited => ProgressOutcome::Debounced,
-            ProgressWrite::NotRunning | ProgressWrite::Failed => ProgressOutcome::Dropped,
+            // A refusal that is final also ends the retry: the next held message gets its own.
+            ProgressWrite::RateLimited => {
+                self.retried = false;
+                ProgressOutcome::Debounced
+            }
+            ProgressWrite::NotRunning | ProgressWrite::Failed => {
+                self.retried = false;
+                ProgressOutcome::Dropped
+            }
         };
         record_progress(outcome);
     }
@@ -379,5 +391,30 @@ mod tests {
         assert!(task::valid_description(&note), "{note:?}");
         let fallback = progress_note(&hostile, 1.0, Some(2.0), None).expect("a usable note");
         assert!(task::valid_description(&fallback), "{fallback:?}");
+    }
+
+    /// A sink that answers every write `RateLimited`.
+    struct Refusing;
+    #[async_trait]
+    impl ProgressSink for Refusing {
+        async fn record(&self, _task: Uuid, _note: &str) -> ProgressWrite {
+            ProgressWrite::RateLimited
+        }
+    }
+
+    #[tokio::test]
+    async fn a_final_refusal_resets_the_retry_so_the_next_held_note_gets_its_own() {
+        let mut relay = ProgressRelay::new(Arc::new(Refusing), Uuid::nil(), "scan", WINDOW);
+        let later = Instant::now() + Duration::from_secs(3600);
+        relay.write("a".into(), true).await;
+        assert!(relay.flush_at().is_some(), "the first refusal is put back");
+        assert_eq!(relay.debounce.take_due(later).as_deref(), Some("a"));
+        relay.write("a".into(), true).await;
+        assert!(relay.flush_at().is_none(), "the second refusal is final");
+        relay.write("b".into(), true).await;
+        assert!(
+            relay.flush_at().is_some(),
+            "a later note is retried once again"
+        );
     }
 }

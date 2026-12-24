@@ -80,6 +80,8 @@ pub struct CapabilityError {
     /// The capability's own JSON-RPC `error.message`, when it answered with one. Capability-authored text for the model
     /// (unlike `message`, which may name the endpoint); the only part of a failure the model sees besides the code.
     rpc_message: Option<String>,
+    /// The failure happened in the `tools/call` phase of a call (not in `initialize` or `notifications/initialized`).
+    call_phase: bool,
 }
 
 impl CapabilityError {
@@ -93,6 +95,7 @@ impl CapabilityError {
             status,
             message: message.into(),
             rpc_message: None,
+            call_phase: false,
         })
     }
 
@@ -108,8 +111,25 @@ impl CapabilityError {
             status,
             message: message.into(),
             rpc_message: Some(rpc_message.into()),
+            call_phase: false,
         })
     }
+}
+
+/// Marks a failure as one of the `tools/call` request itself. An error that is not a `CapabilityError` is returned unchanged.
+pub(crate) fn mark_call_phase(e: anyhow::Error) -> anyhow::Error {
+    match e.downcast::<CapabilityError>() {
+        Ok(mut c) => {
+            c.call_phase = true;
+            anyhow::Error::new(c)
+        }
+        Err(e) => e,
+    }
+}
+
+/// True for a `Timeout` that cut the `tools/call` request, as opposed to one of the session setup before it.
+pub fn timed_out_in_call(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<CapabilityError>().is_some_and(|c| c.class == ErrorClass::Timeout && c.call_phase)
 }
 
 /// The capability's own JSON-RPC `error.message`, if the failure carries one anywhere in its context chain.
@@ -414,11 +434,11 @@ pub fn truncation_text(omitted: u64) -> String {
 pub async fn within<T>(timeout: std::time::Duration, call: impl std::future::Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
     match tokio::time::timeout(timeout, call).await {
         Ok(r) => r,
-        Err(_) => Err(CapabilityError::err(
+        Err(_) => Err(mark_call_phase(CapabilityError::err(
             ErrorClass::Timeout,
             None,
             format!("capability call timed out after {} ms", timeout.as_millis()),
-        )),
+        ))),
     }
 }
 

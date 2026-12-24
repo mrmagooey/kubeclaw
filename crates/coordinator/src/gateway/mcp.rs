@@ -1423,7 +1423,8 @@ async fn dial_call(
     state.health.record_outcome(y, epoch, Source::Call, &called); // spec 9.1 site 5
     // A dial that ran out of time after the charge is a clean isError (not a 504); the health observation above counts it as a failure.
     if called.as_ref().err().and_then(crate::capability::classify).is_some_and(|(class, _)| class == ErrorClass::Timeout) {
-        crate::capability::metrics::record_call_timeout(y, extended);
+        let in_call = called.as_ref().err().is_some_and(crate::capability::timed_out_in_call);
+        crate::capability::metrics::record_call_timeout(y, extended && in_call);
         return Err(tool_exit(state, claims, principal, plan, CODE_CALL_TIMED_OUT, TEXT_CALL_TIMED_OUT).await);
     }
     Ok(match called {
