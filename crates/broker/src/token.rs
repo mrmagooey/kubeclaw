@@ -70,13 +70,26 @@ impl TaskScopeClaim {
     }
 }
 
-/// Refuses a signed scoped token above `max` bytes (the mint paths pass `SCOPED_TOKEN_MAX_BYTES`).
+/// The mint error of a signed scoped token above the ceiling. Callers `downcast_ref` to it; the text is pinned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScopedTokenTooLarge {
+    pub len: usize,
+    pub max: usize,
+}
+
+impl std::fmt::Display for ScopedTokenTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "scoped token too large: {} bytes (maximum {})", self.len, self.max)
+    }
+}
+
+impl std::error::Error for ScopedTokenTooLarge {}
+
+/// Refuses a signed scoped token above `max` bytes (the mint paths pass `SCOPED_TOKEN_MAX_BYTES`) with a [`ScopedTokenTooLarge`].
 fn check_scoped_len(token: &str, max: usize) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        token.len() <= max,
-        "scoped token too large: {} bytes (maximum {max})",
-        token.len()
-    );
+    if token.len() > max {
+        return Err(ScopedTokenTooLarge { len: token.len(), max }.into());
+    }
     Ok(())
 }
 
@@ -3851,6 +3864,11 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("scoped token too large"), "{err}");
+        let typed = check_scoped_len(&"x".repeat(SCOPED_TOKEN_MAX_BYTES + 1), SCOPED_TOKEN_MAX_BYTES).unwrap_err();
+        assert_eq!(
+            typed.downcast_ref::<ScopedTokenTooLarge>(),
+            Some(&ScopedTokenTooLarge { len: SCOPED_TOKEN_MAX_BYTES + 1, max: SCOPED_TOKEN_MAX_BYTES })
+        );
         assert_eq!(SCOPED_TOKEN_MAX_BYTES, 16 * 1024);
     }
 

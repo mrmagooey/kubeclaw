@@ -14,8 +14,6 @@ pub(crate) const SCOPE_LOOKUP_REFUSAL: &str =
 /// The model-visible text of a call refused because its scoped credentials do not fit the token ceiling.
 pub(crate) const SCOPE_MINT_REFUSAL: &str =
     "The task's credentials are too large to issue, so the call was not started.";
-/// The text a broker mint error carries when a scoped token is over the ceiling (`kubeclaw_broker` `check_scoped_len`).
-const OVERSIZE_MARK: &str = "scoped token too large";
 
 /// What the lookup of a call's scope found.
 #[derive(Debug)]
@@ -27,7 +25,9 @@ pub(crate) enum ScopeLookup {
 
 /// Whether a mint error is the scoped token ceiling (the call is refused with [`SCOPE_MINT_REFUSAL`], never retried unscoped).
 pub(crate) fn is_mint_oversize(error: &anyhow::Error) -> bool {
-    format!("{error:#}").contains(OVERSIZE_MARK)
+    error
+        .downcast_ref::<kubeclaw_broker::ScopedTokenTooLarge>()
+        .is_some()
 }
 
 /// The claim of a call of `ctx`: a context that is not a run, or a run without a scope task, is `Unscoped` and reads nothing; a run
@@ -198,9 +198,18 @@ mod tests {
 
     #[test]
     fn the_oversize_mint_error_is_recognised_through_context() {
-        let e = anyhow::anyhow!("scoped token too large: 20000 bytes (maximum 16384)")
-            .context("minting");
+        let e = anyhow::Error::new(kubeclaw_broker::ScopedTokenTooLarge {
+            len: 20000,
+            max: 16384,
+        })
+        .context("minting");
         assert!(is_mint_oversize(&e));
+        assert!(
+            !is_mint_oversize(&anyhow::anyhow!(
+                "scoped token too large: 20000 bytes (maximum 16384)"
+            )),
+            "the text alone is not the type"
+        );
         assert!(!is_mint_oversize(&anyhow::anyhow!("keyring failed")));
     }
 

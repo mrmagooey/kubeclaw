@@ -1126,6 +1126,70 @@ mod tests {
         assert_eq!(background_context(&row, false, None).started_via, None);
     }
 
+    struct NullSink;
+    #[async_trait::async_trait]
+    impl crate::turn::OutboundSink for NullSink {
+        fn bind_turn(&self, _t: &str, _i: &str) {}
+        async fn send_start(&self, _t: &str, _c: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_chunk(&self, _t: &str, _d: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_end(&self, _t: &str, _text: &str, _error: Option<String>, _rich: crate::turn::OutboundRich) -> anyhow::Result<crate::RouteOutcome> {
+            Ok(crate::RouteOutcome::Delivered)
+        }
+    }
+
+    fn deps_on(pool: &sqlx::PgPool) -> TurnDeps {
+        TurnDeps {
+            services: Default::default(),
+            usage: Default::default(),
+            egress_tag_grace: Default::default(),
+            background: Arc::new(crate::task::background::BackgroundJobs::new(crate::config::BackgroundConfig::default())),
+            pool: pool.clone(),
+            policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+            llm: Arc::new(crate::llm::FakeLlm::scripted(vec![])),
+            jobs: Arc::new(crate::jobs::FakeJobRunner::new(std::collections::HashMap::new())),
+            outbound: Arc::new(NullSink),
+            builtins: vec![],
+            capabilities: Arc::new(crate::capability::FakeCapability::new(vec![], std::collections::HashMap::new())),
+            keyring: None,
+            capability_token_ttl: std::time::Duration::from_secs(60),
+            identity_token_max_bytes: crate::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+            model: "m".into(),
+            context_window_tokens: 200_000,
+            max_output_tokens: 4096,
+            thinking_budget: None,
+            large_attachment_max_bytes: 5_242_880,
+            pending_attachments: Default::default(),
+            default_system_prompt: None,
+            live_turns: Default::default(),
+            turn_control: Default::default(),
+            oidc: None,
+            admin_oidc_audience: None,
+            matrix: None,
+            signed_webhook: None,
+            health: crate::capability::health::CapabilityHealth::disabled(),
+        }
+    }
+
+    /// A store error while the run's scope task is resolved ENDS the run: no context is built, so nothing of the run can go on
+    /// with an unscoped claim (docs/specs/2026-12-24-v2-task-target-scope.md TS11). The pool points at nothing: every read fails.
+    #[tokio::test]
+    async fn a_run_whose_scope_task_cannot_be_resolved_is_ended_not_continued() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(300))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let deps = deps_on(&pool);
+        let row = row_with_depth(0);
+        let (owner, task) = (Uuid::new_v4(), TaskId(Uuid::new_v4()));
+        let mut guard = RunRowGuard::new(&pool, row.id, owner, &row.profile, "background", "model", 0);
+        let ctx = run_context_or_end(&deps, &row, false, (owner, task), &mut guard).await;
+        assert!(ctx.is_none(), "an unresolvable scope task gives no context");
+    }
+
     #[test]
     fn background_context_carries_the_scope_task() {
         let row = row_with_depth(0);

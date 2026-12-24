@@ -564,7 +564,9 @@ mod calls {
             vec![ping],
             HashMap::from([("ping".to_string(), ok_result())]),
         )
-        .with_endpoint_answer(GUARD_URL, "kubeclaw.on_tool_call", ok_result(), None);
+        .with_endpoint_answer(GUARD_URL, "kubeclaw.on_tool_call", ok_result(), None)
+        .with_endpoint_answer(GUARD_URL, "kubeclaw.on_tool_result", ok_result(), None)
+        .with_endpoint_answer(GUARD_URL, "kubeclaw.on_turn_post", ok_result(), None);
         let w = world_opts(Opts {
             events,
             cap: Some(cap),
@@ -573,7 +575,24 @@ mod calls {
             ..Opts::default()
         })
         .await;
-        common::seed_capability(&w.pool, "guard", GUARD_URL, &["kubeclaw.on_tool_call"]).await;
+        common::seed_capability(
+            &w.pool,
+            "guard",
+            GUARD_URL,
+            &[
+                "kubeclaw.on_tool_call",
+                "kubeclaw.on_tool_result",
+                "kubeclaw.on_turn_post",
+            ],
+        )
+        .await;
+        // The guard declares `uses`, so each guard call carries a delegation.
+        sqlx::query(
+            "UPDATE capability_manifest SET uses = '{\"llm\": true}'::jsonb WHERE name = 'guard'",
+        )
+        .execute(&w.pool)
+        .await
+        .unwrap();
         grant_both(&w.pool, &w.alice, "chan-1", "capability:guard").await;
         sqlx::query(
             "UPDATE tool_manifest SET uses = '{\"llm\": true}'::jsonb WHERE name = 'plain'",
@@ -858,7 +877,7 @@ mod calls {
     }
 
     /// The broker's real over-the-ceiling error for a scoped broker token with sixteen long service descriptors.
-    fn real_oversize_error(claim: &ScopeClaim) -> String {
+    fn real_oversize_error(claim: &ScopeClaim) -> kubeclaw_broker::ScopedTokenTooLarge {
         let ring = kubeclaw_broker::KeyRing::generate("k1");
         let mint = |pad: usize| {
             let svc: Vec<SvcDescriptor> = (1..=16u128).map(|n| descriptor(n, pad)).collect();
@@ -876,7 +895,11 @@ mod calls {
         loop {
             match mint(pad) {
                 Ok(_) => pad += 20,
-                Err(e) => return e.to_string(),
+                Err(e) => {
+                    return *e
+                        .downcast_ref::<kubeclaw_broker::ScopedTokenTooLarge>()
+                        .expect("a typed error")
+                }
             }
             assert!(pad < 4000, "the ceiling was never reached");
         }
@@ -890,12 +913,17 @@ mod calls {
             scope: Arc::new(TargetScope::parse(&scope_a()).unwrap()),
         };
         let error = real_oversize_error(&claim);
-        assert!(error.contains("scoped token too large"), "{error}");
+        assert!(
+            error.to_string().contains("scoped token too large"),
+            "{error}"
+        );
         let ok =
             JobResult::Ok(json!({"content": [{"type": "text", "text": "ok"}], "isError": false}));
         let jobs = Arc::new(
             FakeJobRunner::new(HashMap::from([("plain".to_string(), ok)]))
-                .with_run_error("plain", &error),
+                .with_run_error("plain", move || {
+                    anyhow::Error::new(error).context("minting the job token")
+                }),
         );
         let w = world_for(
             vec![tool_call("c1", "plain", json!({})), reply("done")],
@@ -1025,5 +1053,117 @@ mod calls {
             .expect("a scoped call's user-credentials token is the scoped type");
         assert_eq!(tsc.root, task.id.0.to_string());
         assert_eq!(tsc.scope.canonical_json(), canonical(&scope_a()));
+    }
+
+    /// The delegations the guard was handed for hook `hook`, in call order.
+    fn guard_delegations(w: &W, hook: &str) -> Vec<String> {
+        w.cap
+            .calls_with_delegation()
+            .into_iter()
+            .filter(|((endpoint, _, tool), _)| endpoint == GUARD_URL && tool == hook)
+            .filter_map(|(_, d)| d)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn guard_delegations_are_scoped_in_the_call_and_result_phases() {
+        let w = world_for(
+            vec![tool_call("c1", "plain", json!({})), reply("done")],
+            None,
+        )
+        .await;
+        scope_the_parent(&w, &scope_a()).await;
+        drive(&w, run_ctx(&w).await).await;
+        // on_tool_call carries the claim read at admission; on_tool_result and on_turn_post look it up in `run_phase`.
+        for hook in [
+            "kubeclaw.on_tool_call",
+            "kubeclaw.on_tool_result",
+            "kubeclaw.on_turn_post",
+        ] {
+            let tokens = guard_delegations(&w, hook);
+            assert!(
+                !tokens.is_empty(),
+                "{hook}: the guard was called with a delegation"
+            );
+            for token in &tokens {
+                scoped_of(&delegation_scope(&w, token), w.parent.id.0, &scope_a());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_non_tool_call_phase_is_scoped_and_fails_closed() {
+        use kubeclaw_coordinator::turn::hooks::{run_hooks, HookKind};
+        let _m = REFUSALS.lock().await;
+        let w = world_for(vec![], None).await;
+        scope_the_parent(&w, &scope_a()).await;
+        let ctx = run_ctx(&w).await;
+        let ran = run_hooks(&w.deps, &ctx, HookKind::OnTurnPost, json!({}))
+            .await
+            .expect("a readable scope runs the phase");
+        assert!(!ran.is_empty(), "positive control: the guard was called");
+        let calls = guard_delegations(&w, "kubeclaw.on_turn_post");
+        assert_eq!(calls.len(), 1);
+        scoped_of(&delegation_scope(&w, &calls[0]), w.parent.id.0, &scope_a());
+        // The scope becomes unreadable: the phase errors and calls no guard.
+        sqlx::query("ALTER TABLE task DISABLE TRIGGER task_target_scope_immutable")
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE task SET target_scope = '{\"targets\": [{\"host\": \"not a host\"}]}'::jsonb WHERE id = $1")
+            .bind(w.parent.id.0)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        let calls_before = w.cap.calls().len();
+        let before = refused("lookup_failed");
+        let failed = run_hooks(&w.deps, &ctx, HookKind::OnTurnPost, json!({})).await;
+        assert!(
+            failed.is_err(),
+            "an unreadable scope ends the phase: {failed:?}"
+        );
+        assert_eq!(w.cap.calls().len(), calls_before, "no guard was called");
+        assert_eq!(refused("lookup_failed") - before, 1.0);
+    }
+
+    #[tokio::test]
+    async fn a_run_whose_task_vanishes_at_its_start_runs_nothing() {
+        let w = world_for(
+            vec![tool_call("c1", "plain", json!({})), reply("done")],
+            None,
+        )
+        .await;
+        let run = child(&w, "scan").await;
+        // The task row disappears between the claim and the scope resolution: the run keeps its task id (the foreign key is dropped for
+        // the test) and a trigger deletes the task when the run is claimed.
+        sqlx::query("ALTER TABLE agent_run DROP CONSTRAINT agent_run_task_id_fkey")
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE FUNCTION drop_task_on_claim() RETURNS trigger AS $$ BEGIN DELETE FROM task WHERE id = NEW.task_id; RETURN NEW; END $$ LANGUAGE plpgsql",
+        )
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        sqlx::query("CREATE TRIGGER drop_task_on_claim AFTER UPDATE ON agent_run FOR EACH ROW WHEN (OLD.status = 'pending' AND NEW.status = 'running') EXECUTE FUNCTION drop_task_on_claim()")
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        run_pending(&w).await;
+        let (status, text): (String, String) =
+            sqlx::query_as("SELECT status, result_preview FROM agent_run WHERE id = $1")
+                .bind(run)
+                .fetch_one(&w.pool)
+                .await
+                .unwrap();
+        // A vanished task ends the run as stopped (the task is already over); the unit test in `task/agent.rs` pins the store-error
+        // abort (`a_run_whose_scope_task_cannot_be_resolved_is_ended_not_continued`).
+        assert_eq!(
+            (status.as_str(), text.as_str()),
+            ("cancelled", "the task ended before the run finished")
+        );
+        assert!(w.llm.requests().is_empty(), "no model call");
+        assert!(w.jobs.scopes_for("plain").is_empty(), "no Job");
     }
 }

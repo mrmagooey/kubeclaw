@@ -256,7 +256,7 @@ pub struct FakeJobRunner {
     /// Per tool name: the gate opens right after `run` answered.
     opens: HashMap<String, Arc<Gate>>,
     /// Per tool name: `run` records the call, then fails with this error text (a runner whose mint or create failed).
-    run_errors: HashMap<String, String>,
+    run_errors: HashMap<String, Arc<dyn Fn() -> anyhow::Error + Send + Sync>>,
     /// Per tool name: `run` stays in flight this long (after its rendezvous and gate) before it answers.
     holds: HashMap<String, std::time::Duration>,
     /// Warm sandbox pods (W3/W4).
@@ -485,9 +485,9 @@ impl FakeJobRunner {
         }
     }
 
-    /// `run` of `tool` records the call, then fails with `message` (a runner whose mint or create failed).
-    pub fn with_run_error(mut self, tool: &str, message: &str) -> Self {
-        self.run_errors.insert(tool.to_string(), message.to_string());
+    /// `run` of `tool` records the call, then fails with the error `make` builds (a runner whose mint or create failed).
+    pub fn with_run_error(mut self, tool: &str, make: impl Fn() -> anyhow::Error + Send + Sync + 'static) -> Self {
+        self.run_errors.insert(tool.to_string(), Arc::new(make));
         self
     }
 
@@ -1034,8 +1034,8 @@ impl JobRunner for FakeJobRunner {
             .unwrap()
             .push((tool.name.clone(), delegation.map(str::to_string)));
         self.scopes.lock().unwrap().push((tool.name.clone(), inv.scope.clone()));
-        if let Some(message) = self.run_errors.get(&tool.name) {
-            return Err(anyhow::anyhow!(message.clone()));
+        if let Some(make) = self.run_errors.get(&tool.name) {
+            return Err(make());
         }
         self.received
             .lock()
