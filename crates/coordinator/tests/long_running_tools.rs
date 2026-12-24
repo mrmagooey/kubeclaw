@@ -1,5 +1,8 @@
 //! Long-running capability tools (docs/specs/2026-12-24-v2-long-running-tools.md): the admin surface (manifest `tool_timeouts`
 //! on PUT and GET). A real admin REST server and a real Postgres. Fixture helpers follow `tests/admin_registry_warnings.rs`.
+//! The turn and run call sites (the effective timeout, its bounds, the model texts and the timeout counter) follow below.
+
+mod common;
 
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHasher, SaltString};
@@ -357,4 +360,432 @@ async fn a_slow_answer_that_arrives_in_time_sends_no_cancel() {
         .map(|p| p.0)
         .collect();
     assert_eq!(names, ["tools/call", "DELETE"], "{names:?}");
+}
+
+// ------------------------------------------------------------------------------------------------ turn and run call sites
+
+mod call_sites {
+    use super::common::cbr_world::{self, Opts};
+    use super::common::{
+        self, grant_both, insert_channel, insert_user, rich_deps, seed_capability_with_uses,
+        RecordingSink,
+    };
+    use async_trait::async_trait;
+    use kubeclaw_coordinator::capability::{within, CallContext, CallResult};
+    use kubeclaw_coordinator::llm::FakeLlm;
+    use kubeclaw_coordinator::turn::control::{AgentRunLimits, TurnControl};
+    use kubeclaw_coordinator::turn::run_turn;
+    use kubeclaw_coordinator::{CapabilityClient, McpTool};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use uuid::Uuid;
+
+    /// What the capability saw of one `tools/call`.
+    #[derive(Clone, Debug)]
+    struct Seen {
+        call_timeout: Option<Duration>,
+        progress_task: Option<Uuid>,
+        delegation_exp: Option<i64>,
+        unix_now: i64,
+    }
+
+    /// A capability whose one tool `slow` answers after `answer_after` and honours the call's timeout the way the HTTP client does:
+    /// `call_timeout` when the caller set one, else the client default.
+    struct Slow {
+        default: Duration,
+        answer_after: Duration,
+        keyring: Mutex<Option<kubeclaw_broker::KeyRing>>,
+        seen: Mutex<Vec<Seen>>,
+    }
+
+    impl Slow {
+        fn new(default: Duration, answer_after: Duration) -> Arc<Self> {
+            Arc::new(Slow {
+                default,
+                answer_after,
+                keyring: Mutex::new(None),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+        fn seen(&self) -> Vec<Seen> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl CapabilityClient for Slow {
+        fn default_call_timeout(&self) -> Duration {
+            self.default
+        }
+        async fn list_tools(&self, _endpoint: &str, _token: &str) -> anyhow::Result<Vec<McpTool>> {
+            Ok(vec![common::tool("slow")])
+        }
+        async fn call_tool(
+            &self,
+            _endpoint: &str,
+            _token: &str,
+            _tool: &str,
+            _arguments: serde_json::Value,
+            delegation: Option<&str>,
+            call: &CallContext,
+        ) -> anyhow::Result<CallResult> {
+            let keyring = self.keyring.lock().unwrap().clone();
+            let delegation_exp = match (delegation, keyring) {
+                (Some(t), Some(k)) => Some(
+                    k.verify_delegation_with_exp(t)
+                        .expect("a valid delegation")
+                        .1,
+                ),
+                _ => None,
+            };
+            self.seen.lock().unwrap().push(Seen {
+                call_timeout: call.call_timeout,
+                progress_task: call.progress_task,
+                delegation_exp,
+                unix_now: chrono::Utc::now().timestamp(),
+            });
+            let after = self.answer_after;
+            within(call.call_timeout.unwrap_or(self.default), async move {
+                tokio::time::sleep(after).await;
+                Ok(CallResult {
+                    content: serde_json::json!([{"type": "text", "text": "slept"}]),
+                    is_error: false,
+                    structured_content: None,
+                })
+            })
+            .await
+        }
+    }
+
+    const PLAIN_TIMEOUT: &str = "capability tool {C}__slow failed: timeout";
+
+    fn extended_text(capability: &str, seconds: u64) -> String {
+        format!("capability tool {capability}__slow failed: timeout after {seconds} s; the call may or may not have completed. Check before repeating it.")
+    }
+
+    fn counter(capability: &str, extended: bool) -> i64 {
+        let mut out = String::new();
+        kubeclaw_coordinator::capability::metrics::render(&mut out);
+        let prefix = format!("kubeclaw_capability_call_timeouts_total{{capability=\"{capability}\",extended=\"{extended}\"}} ");
+        out.lines()
+            .find_map(|l| l.strip_prefix(&prefix))
+            .map_or(0, |n| n.trim().parse().unwrap())
+    }
+
+    /// One turn that calls `<capability>__slow` once. `declared` is the manifest's `tool_timeouts.slow` in seconds. Returns the capability,
+    /// the text the model got back and how long the turn took.
+    async fn turn(
+        capability: &str,
+        declared: Option<u32>,
+        ceiling: Duration,
+        max_turn: Duration,
+        slow: Arc<Slow>,
+    ) -> (Arc<Slow>, String, Duration) {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let principal = insert_user(&pool, "alice").await;
+        insert_channel(&pool, "chan-1").await;
+        seed_capability_with_uses(
+            &pool,
+            capability,
+            "http://slow.test/mcp",
+            serde_json::json!({"llm": true}),
+        )
+        .await;
+        if let Some(d) = declared {
+            sqlx::query("UPDATE capability_manifest SET tool_timeouts = $2 WHERE name = $1")
+                .bind(capability)
+                .bind(serde_json::json!({ "slow": d }))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        grant_both(
+            &pool,
+            &principal,
+            "chan-1",
+            &format!("capability:{capability}"),
+        )
+        .await;
+        let llm = Arc::new(FakeLlm::scripted(vec![
+            common::tool_call("c1", &format!("{capability}__slow"), serde_json::json!({})),
+            common::done(),
+        ]));
+        let mut deps = rich_deps(
+            pool.clone(),
+            llm.clone(),
+            slow.clone(),
+            Arc::new(RecordingSink::default()),
+        );
+        deps.turn_control =
+            Arc::new(TurnControl::new(max_turn).with_capability_tool_timeout_max(ceiling));
+        *slow.keyring.lock().unwrap() = deps.keyring.clone();
+        let ctx = common::turn_ctx(&pool, principal, "chan-1", "thread-1").await;
+        let started = Instant::now();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(20),
+            run_turn(&deps, ctx, Some("go".into()), Vec::new()),
+        )
+        .await
+        .expect("the turn ends");
+        let took = started.elapsed();
+        let text = llm
+            .requests()
+            .last()
+            .map(|r| common::result_text(r, "c1"))
+            .unwrap_or_default();
+        (slow, text, took)
+    }
+
+    #[tokio::test]
+    async fn ceiling_below_the_declared_value_clamps() {
+        let slow = Slow::new(Duration::from_millis(300), Duration::from_secs(2));
+        let (slow, text, took) = turn(
+            "lrt-clamp",
+            Some(3),
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+            slow,
+        )
+        .await;
+        assert_eq!(
+            slow.seen()[0].call_timeout,
+            Some(Duration::from_secs(1)),
+            "the ceiling wins over the declared 3 s"
+        );
+        assert_eq!(text, extended_text("lrt-clamp", 1));
+        assert!(
+            took < Duration::from_millis(1900),
+            "the call was cut at the ceiling, not run to its 2 s answer: {took:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn extended_timeout_text_and_counter() {
+        let before = counter("lrt-ext", true);
+        let slow = Slow::new(Duration::from_millis(300), Duration::from_secs(4));
+        let (_, text, _) = turn(
+            "lrt-ext",
+            Some(1),
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            slow,
+        )
+        .await;
+        assert_eq!(text, extended_text("lrt-ext", 1));
+        assert_eq!(
+            counter("lrt-ext", true) - before,
+            1,
+            "one extended timeout counted"
+        );
+        assert_eq!(counter("lrt-ext", false), 0, "and no default one");
+    }
+
+    #[tokio::test]
+    async fn default_timeout_text_is_unchanged() {
+        let before = counter("lrt-def", false);
+        let slow = Slow::new(Duration::from_millis(300), Duration::from_secs(2));
+        let (slow, text, _) = turn(
+            "lrt-def",
+            None,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            slow,
+        )
+        .await;
+        assert_eq!(text, PLAIN_TIMEOUT.replace("{C}", "lrt-def"));
+        assert_eq!(
+            slow.seen()[0].call_timeout,
+            Some(Duration::from_millis(300)),
+            "the client default, not clamped or lengthened"
+        );
+        assert_eq!(counter("lrt-def", false) - before, 1);
+        assert_eq!(counter("lrt-def", true), 0);
+    }
+
+    #[tokio::test]
+    async fn turn_clamps_an_extended_call_to_the_turn_deadline() {
+        let slow = Slow::new(Duration::from_millis(300), Duration::ZERO);
+        let (slow, _, _) = turn(
+            "lrt-turn",
+            Some(10),
+            Duration::from_secs(60),
+            Duration::from_millis(2500),
+            slow,
+        )
+        .await;
+        let t = slow.seen()[0]
+            .call_timeout
+            .expect("a timeout is always set");
+        assert!(
+            t > Duration::from_millis(300) && t <= Duration::from_millis(2500),
+            "cut to what the turn has left, not 10 s: {t:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_with_no_declared_value_is_not_clamped_by_the_turn_deadline() {
+        // The client default (2 s) is above what the 1.2 s turn has left: a default call is never shortened.
+        let slow = Slow::new(Duration::from_secs(2), Duration::ZERO);
+        let (slow, _, _) = turn(
+            "lrt-noclamp",
+            None,
+            Duration::from_secs(60),
+            Duration::from_millis(1200),
+            slow,
+        )
+        .await;
+        assert_eq!(slow.seen()[0].call_timeout, Some(Duration::from_secs(2)));
+    }
+
+    #[tokio::test]
+    async fn a_turn_call_carries_no_progress_task() {
+        let slow = Slow::new(Duration::from_millis(300), Duration::ZERO);
+        let (slow, _, _) = turn(
+            "lrt-fg",
+            Some(2),
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+            slow,
+        )
+        .await;
+        assert_eq!(slow.seen()[0].progress_task, None);
+    }
+
+    #[tokio::test]
+    async fn delegation_outlives_the_extended_call() {
+        let slow = Slow::new(Duration::from_millis(300), Duration::ZERO);
+        let (slow, _, _) = turn(
+            "lrt-del",
+            Some(4),
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+            slow,
+        )
+        .await;
+        let seen = slow.seen().remove(0);
+        assert_eq!(seen.call_timeout, Some(Duration::from_secs(4)));
+        let exp = seen
+            .delegation_exp
+            .expect("the capability uses the llm gateway, so it gets a delegation");
+        // `exp` has whole-second resolution: allow one second of truncation below timeout + 5 s.
+        assert!(
+            exp - seen.unix_now >= 4 + 5 - 1,
+            "the delegation lives at least the call timeout + 5 s: {}",
+            exp - seen.unix_now
+        );
+    }
+
+    /// A background run (deadline 30 s, the shortest allowed) whose model calls `echo__slow` once.
+    async fn background_run(declared: u32) -> (Arc<Slow>, Uuid) {
+        let slow = Slow::new(Duration::from_millis(300), Duration::ZERO);
+        let w = cbr_world::world_opts(Opts {
+            events: vec![
+                common::tool_call("c1", "echo__slow", serde_json::json!({})),
+                cbr_world::reply("REPORT"),
+            ],
+            limits: Some(AgentRunLimits::default()),
+            client: Some(slow.clone()),
+            tool_timeout_max: Some(Duration::from_secs(600)),
+            ..Opts::default()
+        })
+        .await;
+        *slow.keyring.lock().unwrap() = w.deps.keyring.clone();
+        sqlx::query("UPDATE capability_manifest SET tool_timeouts = $1 WHERE name = 'echo'")
+            .bind(serde_json::json!({ "slow": declared }))
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        let mut request = cbr_world::request(&w, "go");
+        request.deadline_seconds = Some(30);
+        let run_id = cbr_world::started(cbr_world::start(&w, request).await)
+            .run
+            .row
+            .id;
+        cbr_world::run_pending(&w).await;
+        (slow, run_id)
+    }
+
+    #[tokio::test]
+    async fn background_run_clamps_to_the_run_deadline() {
+        let (slow, run_id) = background_run(500).await;
+        let seen = slow.seen();
+        assert_eq!(seen.len(), 1, "the run called the tool once");
+        let t = seen[0].call_timeout.expect("a timeout is always set");
+        assert!(
+            t > Duration::from_secs(20) && t <= Duration::from_secs(30),
+            "cut to what the run has left, not 500 s: {t:?}"
+        );
+        assert_eq!(
+            seen[0].progress_task,
+            Some(run_id),
+            "a background run's call carries its run as the progress task"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resumed_parked_call_keeps_its_clamp_and_its_progress_task() {
+        let slow = Slow::new(Duration::from_millis(300), Duration::ZERO);
+        let aw = cbr_world::approvals_world(
+            Opts {
+                events: vec![
+                    common::tool_call("g1", "echo__slow", serde_json::json!({})),
+                    cbr_world::reply("REPORT"),
+                ],
+                limits: Some(AgentRunLimits {
+                    capability_parked_per_task: 4,
+                    capability_parked_per_user: 20,
+                    ..Default::default()
+                }),
+                client: Some(slow.clone()),
+                tool_timeout_max: Some(Duration::from_secs(600)),
+                ..Opts::default()
+            },
+            true,
+        )
+        .await;
+        let w = &aw.w;
+        *slow.keyring.lock().unwrap() = w.deps.keyring.clone();
+        sqlx::query("UPDATE capability_manifest SET tool_timeouts = '{\"slow\": 500}', approval_tools = '[\"slow\"]' WHERE name = 'echo'")
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        let body = serde_json::json!({"profile": "general", "task": "scan", "background": true, "deadline_seconds": 30});
+        let (status, v) = aw.h.post(&aw.h.token(w), None, &body).await;
+        assert_eq!(status, 202, "{v}");
+        let run: Uuid = v["id"].as_str().unwrap().parse().unwrap();
+        cbr_world::run_pending(w).await;
+        let (status, pending) = common::approvals_world::get_as_addr(
+            &aw.http,
+            aw.addr,
+            &aw.alice_token,
+            "/v1/approvals?status=pending",
+        )
+        .await;
+        assert_eq!(status, 200, "{pending}");
+        let item = &pending["items"][0];
+        assert!(slow.seen().is_empty(), "nothing ran before the decision");
+        let (status, decided) = common::approvals_world::decide_as_addr(
+            &aw.http,
+            aw.addr,
+            &aw.alice_token,
+            item["id"].as_str().unwrap(),
+            "approve",
+            item["arguments_sha256"].as_str().unwrap(),
+        )
+        .await;
+        assert_eq!(status, 200, "{decided}");
+        cbr_world::run_pending(w).await;
+        let seen = slow.seen();
+        assert_eq!(seen.len(), 1, "the approved call ran once");
+        let t = seen[0].call_timeout.expect("a timeout is always set");
+        assert!(
+            t > Duration::from_secs(10) && t <= Duration::from_secs(30),
+            "cut to what the run has left, not 500 s: {t:?}"
+        );
+        assert_eq!(
+            seen[0].progress_task,
+            Some(run),
+            "the resumed call reports to its run"
+        );
+    }
 }

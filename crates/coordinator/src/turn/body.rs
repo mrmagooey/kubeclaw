@@ -347,28 +347,11 @@ pub(super) async fn run_turn_body(
             activity: activity.as_ref(),
             call_base: u32::try_from(calls_so_far).unwrap_or(u32::MAX),
             tap,
+            call_deadline: Some(deadline),
+            background_task: None,
         };
         calls_so_far += tool_calls.len();
-        let dispatched: Vec<std::sync::atomic::AtomicBool> =
-            tool_calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-        let concurrency = deps.turn_control.tool_concurrency();
-        let eligible = if concurrency > 1 {
-            schedule::eligibility(deps.jobs.as_ref(), &visible, tool_calls.iter().map(|c| c.name.as_str()))
-        } else {
-            vec![false; tool_calls.len()]
-        };
-        for segment in schedule::partition_segments(&eligible) {
-            let range = segment.start..segment.end;
-            // a run of one behaves serially (spec 7): it takes the plain serial path
-            let driven = if segment.parallel && range.len() > 1 {
-                drive_parallel_segment(env, &tool_calls, range, concurrency, &dispatched, &mut ctxw, &mut turn_rich, images_enabled).await
-            } else {
-                drive_serial_segment(env, &tool_calls, range, &dispatched, &mut ctxw, &mut turn_rich, images_enabled).await
-            };
-            if let Err((idx, error)) = driven {
-                return Err(end_batch_on_failure(env, &mut ctxw, &tool_calls, idx, error, &dispatched).await);
-            }
-        }
+        drive_turn_batch(env, &tool_calls, &mut ctxw, &mut turn_rich, images_enabled).await?;
     }
 
     anyhow::bail!(

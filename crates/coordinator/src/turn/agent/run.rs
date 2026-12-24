@@ -9,7 +9,7 @@ use crate::llm::{CompletionRequest, Message, Role, StreamEvent, ToolDef};
 use crate::task::background::AGENT_ATTEMPT_TIMEOUT;
 use crate::turn::tools::{AgentToolMode, CallMeta, ToolSource, VisibleTool};
 use crate::turn::{
-    admit_call, execute_call, settle, CallRef, Prepared, schedule, context, end_batch_on_failure, drive_parallel_segment, drive_serial_segment, is_output_truncation, rationale, rich, approval, hooks, metrics,
+    admit_call, call_eligibility, execute_call, settle, CallRef, Prepared, schedule, context, end_batch_on_failure, drive_parallel_segment, drive_serial_segment, is_output_truncation, rationale, rich, approval, hooks, metrics,
     CallEnv, Disposition, ModelCall, ParkedCall, RunGate, Transcript, TurnContext, TurnDeps, TurnKind, TurnTrail, OUTPUT_LIMIT_MARKER,
 };
 use crate::turn::agent::{run_metrics, AgentAdmission};
@@ -854,6 +854,8 @@ async fn drive(
             activity: None,
             call_base: 0,
             tap,
+            call_deadline: Some(deadline),
+            background_task: (mode == "background").then_some(adm.run_id),
         };
         let dispatched: Vec<std::sync::atomic::AtomicBool> = calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         // D8 (reverses Q12): the normal eligibility. A run's list holds no Builtin tool (an opted-in run may hold the foreground `run_agent`, which takes no permit, N4), and a statically gated tool (kept only in a
@@ -862,11 +864,7 @@ async fn drive(
         // turn's inner semaphore, so a call that waits for a decision never holds a permit; each inner dispatch holds one permit, which
         // bounds the turn.
         let concurrency = deps.turn_control.tool_concurrency();
-        let eligible = if concurrency > 1 {
-            schedule::eligibility(deps.jobs.as_ref(), visible, calls.iter().map(|c| c.name.as_str()))
-        } else {
-            vec![false; calls.len()]
-        };
+        let eligible = call_eligibility(deps, visible, &calls, concurrency);
         for segment in schedule::partition_segments(&eligible) {
             let range = segment.start..segment.end;
             let driven = if segment.parallel && range.len() > 1 {
@@ -1295,6 +1293,9 @@ async fn approved_step(s: &ParkedStep<'_>, state: &mut RunState, rich: &mut rich
         activity: None,
         call_base: 0,
         tap: s.tap,
+        // A parked call resumes only in a background execution; it recomputes what is left of the run (docs/specs/2026-12-24-v2-long-running-tools.md LT11).
+        call_deadline: Some(s.deadline),
+        background_task: Some(adm.run_id),
     };
     let failed = std::sync::atomic::AtomicBool::new(false);
     let dispatched = std::sync::atomic::AtomicBool::new(false);
