@@ -1133,6 +1133,9 @@ mod calls {
 
     #[tokio::test]
     async fn a_run_whose_task_vanishes_at_its_start_runs_nothing() {
+        // `child` records a start in the process-global start counter, which other tests assert deltas of: hold the lock
+        // (every test in this file that starts a run through `child` or the start handler must).
+        let _m = super::METRICS.lock().await;
         let w = world_for(
             vec![tool_call("c1", "plain", json!({})), reply("done")],
             None,
