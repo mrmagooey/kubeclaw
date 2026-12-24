@@ -448,6 +448,8 @@ pub struct TurnControl {
     sandbox_warm: SandboxWarm,
     /// `KUBECLAW_VOLUMES` and the volume caps (docs/specs/2026-11-26-v2-managed-volumes.md V8, V13).
     volumes: ManagedVolumes,
+    /// `KUBECLAW_TASK_NETWORK_POLICIES` and the deny ranges (docs/specs/2026-12-24-v2-task-target-scope.md TS32, TS33).
+    task_network_policies: TaskNetworkPolicies,
     volume_barrier: Duration,
     /// How long a warm pod start waits for the pod to run (default 120 s).
     warm_start_wait: Duration,
@@ -530,6 +532,13 @@ impl Default for ManagedVolumes {
     fn default() -> Self {
         ManagedVolumes { enabled: false, caps: kubeclaw_store::volume::Caps { per_principal: 10, principal_mib: 20_480, total: 500 } }
     }
+}
+
+/// The `KUBECLAW_TASK_NETWORK_POLICIES` gate and the ranges a per-task policy never allows (TS32, TS33; built-ins included).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TaskNetworkPolicies {
+    pub enabled: bool,
+    pub deny: Vec<ipnet::IpNet>,
 }
 
 /// Defaults of the `KUBECLAW_AGENT_*` knobs.
@@ -662,6 +671,7 @@ impl TurnControl {
             sandbox_exec: false,
             sandbox_warm: SandboxWarm::default(),
             volumes: ManagedVolumes::default(),
+            task_network_policies: TaskNetworkPolicies::default(),
             volume_barrier: crate::turn::volume::BARRIER_TIMEOUT,
             warm_start_wait: Duration::from_secs(120),
             agent_run_limits: AgentRunLimits::default(),
@@ -717,6 +727,10 @@ impl TurnControl {
                     principal_mib: config.volume_principal_max_mib,
                     total: config.volume_total,
                 },
+            })
+            .with_task_network_policies(TaskNetworkPolicies {
+                enabled: config.task_network_policies,
+                deny: config.task_network_policy_deny_cidrs.clone(),
             })
             .with_agent_run_limits(AgentRunLimits {
                 max_per_turn: config.agent_max_per_turn,
@@ -857,6 +871,22 @@ impl TurnControl {
     pub fn with_volumes(mut self, volumes: ManagedVolumes) -> Self {
         self.volumes = volumes;
         self
+    }
+
+    /// Sets the per-task NetworkPolicy gate and deny ranges (`KUBECLAW_TASK_NETWORK_POLICIES`, `KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS`).
+    pub fn with_task_network_policies(mut self, policies: TaskNetworkPolicies) -> Self {
+        self.task_network_policies = policies;
+        self
+    }
+
+    /// `KUBECLAW_TASK_NETWORK_POLICIES`: whether a scoped task's profile pods run under a per-task NetworkPolicy instead of being refused (TS32).
+    pub fn task_network_policies(&self) -> bool {
+        self.task_network_policies.enabled
+    }
+
+    /// The ranges a per-task policy never allows: the operator's list and the built-in ones, sorted (TS33).
+    pub fn task_network_policy_deny(&self) -> &[ipnet::IpNet] {
+        &self.task_network_policies.deny
     }
 
     /// `KUBECLAW_VOLUMES`: whether tools and sandboxes declaring volumes may be offered and run (the runner's probe is checked too).
@@ -1569,6 +1599,16 @@ impl TurnControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_network_policies_are_off_with_no_deny_ranges_until_set() {
+        let control = TurnControl::new(Duration::from_secs(60));
+        assert!(!control.task_network_policies() && control.task_network_policy_deny().is_empty());
+        let deny: Vec<ipnet::IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
+        let control = control.with_task_network_policies(TaskNetworkPolicies { enabled: true, deny: deny.clone() });
+        assert!(control.task_network_policies());
+        assert_eq!(control.task_network_policy_deny(), deny.as_slice());
+    }
 
     #[test]
     fn sandbox_warm_defaults_carry_the_task_knobs() {

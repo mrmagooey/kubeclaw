@@ -47,6 +47,13 @@ use tokio::time::{sleep, timeout};
 pub(crate) const TIMEOUT_SLACK: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
+/// The per-task NetworkPolicy settings of the runner (TS32, TS33): the gate and the ranges a policy never allows (built-ins included).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskPolicyConfig {
+    pub enabled: bool,
+    pub deny: Vec<ipnet::IpNet>,
+}
+
 pub struct K8sJobRunner {
     client: kube::Client,
     namespace: String,
@@ -76,6 +83,8 @@ pub struct K8sJobRunner {
     warm_probe: std::sync::Arc<AccessProbe>,
     /// V13: the `create persistentvolumeclaims` probe's answer (same cache rules as `warm_probe`).
     volume_probe: std::sync::Arc<AccessProbe>,
+    /// `KUBECLAW_TASK_NETWORK_POLICIES` and the deny ranges (TS32, TS33); off by default.
+    task_policies: TaskPolicyConfig,
 }
 
 impl K8sJobRunner {
@@ -102,7 +111,30 @@ impl K8sJobRunner {
             sandbox_ready: ReadyCache::default(),
             warm_probe: Default::default(),
             volume_probe: Default::default(),
+            task_policies: TaskPolicyConfig::default(),
         }
+    }
+
+    /// Sets the per-task NetworkPolicy gate and deny ranges (`KUBECLAW_TASK_NETWORK_POLICIES`, `KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS`).
+    pub fn with_task_network_policies(mut self, cfg: TaskPolicyConfig) -> Self {
+        self.task_policies = cfg;
+        self
+    }
+
+    /// TS39: asks the API server (a `SelfSubjectAccessReview`) whether the coordinator may `create networkpolicies` in its namespace and logs the answer.
+    /// `main` calls this once at startup with the gate on. A denial is a warning, not a startup failure: scoped starts that need a policy are then refused
+    /// ("the task's network rules could not be applied"). A timeout or API error is logged by `probe_access` and returns `None`.
+    pub async fn probe_task_policies(&self) -> Option<bool> {
+        let answer = probe_access(self.client.clone(), &self.namespace, "networkpolicies", None).await;
+        match answer {
+            Some(true) => tracing::info!(namespace = %self.namespace, "the coordinator may create networkpolicies; per-task network policies are available"),
+            Some(false) => tracing::warn!(
+                namespace = %self.namespace,
+                "KUBECLAW_TASK_NETWORK_POLICIES is on but the coordinator may not create networkpolicies (is the task-network-policies component installed?); scoped tools that need a policy will be refused"
+            ),
+            None => {}
+        }
+        answer
     }
 
     /// W4: asks the API server (a `SelfSubjectAccessReview`, which needs no RBAC of its own) whether the coordinator may
