@@ -754,7 +754,7 @@ async fn drive(
             return (RunStatus::Failed, MODEL_FAILED_TEXT.to_string());
         }
     };
-    state.ctxw.messages.push(StoredMessage { id, role: StoreRole::User, content: task, prompt_tokens: None });
+    state.ctxw.messages.push(StoredMessage { id, role: StoreRole::User, content: task, prompt_tokens: None, sender_principal_id: None, sender_username: None });
     // T4: the task row is rebuilt at every start and never stored.
     state.seq.push(None);
     state.media = RunMedia { task_row_id: id, ..media };
@@ -844,7 +844,7 @@ async fn drive(
             }
         };
         let assistant_at = state.ctxw.messages.len();
-        state.ctxw.messages.push(StoredMessage { id, role: StoreRole::Assistant, content, prompt_tokens: got.measured });
+        state.ctxw.messages.push(StoredMessage { id, role: StoreRole::Assistant, content, prompt_tokens: got.measured, sender_principal_id: None, sender_username: None });
         if got.calls.is_empty() {
             // The run ends here and its row's end deletes the transcript: nothing to store.
             return (RunStatus::Completed, got.text);
@@ -1015,7 +1015,7 @@ async fn compact_run(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunState
     let folded = cut;
     state.ctxw.messages.drain(1..first + cut);
     state.seq.drain(1..first + cut);
-    state.ctxw.messages.insert(1, StoredMessage { id, role: StoreRole::User, content, prompt_tokens: None });
+    state.ctxw.messages.insert(1, StoredMessage { id, role: StoreRole::User, content, prompt_tokens: None, sender_principal_id: None, sender_username: None });
     state.seq.insert(1, None);
     debug_assert_eq!(state.ctxw.messages.len(), state.seq.len());
     // Every provider-measured prompt size described a prompt that no longer exists.
@@ -1116,7 +1116,7 @@ async fn load_resumed(
             tracing::error!(run = %adm.run_id, "could not load a resumed subagent run's summary; the run fails");
             return failed();
         };
-        state.ctxw.messages.push(StoredMessage { id, role: StoreRole::User, content, prompt_tokens: None });
+        state.ctxw.messages.push(StoredMessage { id, role: StoreRole::User, content, prompt_tokens: None, sender_principal_id: None, sender_username: None });
         state.seq.push(None);
         state.has_summary = true;
     }
@@ -1145,7 +1145,7 @@ async fn load_resumed(
                 state.last_text = text;
             }
         }
-        state.ctxw.messages.push(StoredMessage { id, role, content: r.content, prompt_tokens: r.prompt_tokens });
+        state.ctxw.messages.push(StoredMessage { id, role, content: r.content, prompt_tokens: r.prompt_tokens, sender_principal_id: None, sender_username: None });
         state.seq.push(Some(r.seq));
     }
     let answered: HashSet<&str> = state.ctxw.messages.iter().filter(|m| m.role == StoreRole::Tool).filter_map(|m| context::tool_result_id(&m.content)).collect();
@@ -1171,7 +1171,7 @@ async fn load_resumed(
             tracing::error!(run = %adm.run_id, "could not close an orphan tool_use of a resumed subagent run; the run fails");
             return failed();
         };
-        state.ctxw.messages.push(StoredMessage { id: row_id, role: StoreRole::Tool, content, prompt_tokens: None });
+        state.ctxw.messages.push(StoredMessage { id: row_id, role: StoreRole::Tool, content, prompt_tokens: None, sender_principal_id: None, sender_username: None });
     }
     publish(shared, state, trail);
     persist_from(deps, adm, state, shared, from, None).await?;
@@ -1283,7 +1283,7 @@ async fn parked_step(s: &ParkedStep<'_>, state: &mut RunState, rich: &mut rich::
         tracing::error!(run = %adm.run_id, "could not close a refused parked call; the run fails");
         return Ok(Some((RunStatus::Failed, RESUME_FAILED_TEXT.to_string())));
     };
-    state.ctxw.messages.push(StoredMessage { id: row_id, role: StoreRole::Tool, content, prompt_tokens: None });
+    state.ctxw.messages.push(StoredMessage { id: row_id, role: StoreRole::Tool, content, prompt_tokens: None, sender_principal_id: None, sender_username: None });
     publish(shared, state, trail);
     persist_from(deps, adm, state, shared, from, Some(p.approval_id)).await?;
     Ok(None)
@@ -1388,7 +1388,7 @@ async fn end_with_report(
     let Ok(id) = transcript.append(deps, "user", &line, None).await else {
         return (status, state.last_text.clone());
     };
-    state.ctxw.messages.push(StoredMessage { id, role: StoreRole::User, content: line, prompt_tokens: None });
+    state.ctxw.messages.push(StoredMessage { id, role: StoreRole::User, content: line, prompt_tokens: None, sender_principal_id: None, sender_username: None });
     state.seq.resize(state.ctxw.messages.len(), None);
     // Re-estimate before the call (no tools now), dropping the oldest pairs until it fits; none left means skip the call.
     let rendered = loop {
@@ -1446,7 +1446,7 @@ mod tests {
         (1..=m.len()).map(|i| Some(i32::try_from(i).unwrap())).collect()
     }
     fn row(id: i64, role: StoreRole, content: Value, tokens: Option<i32>) -> StoredMessage {
-        StoredMessage { id, role, content, prompt_tokens: tokens }
+        StoredMessage { id, role, content, prompt_tokens: tokens, sender_principal_id: None, sender_username: None }
     }
     fn assistant(id: i64, text: &str, tool: &str) -> StoredMessage {
         let mut blocks = vec![];

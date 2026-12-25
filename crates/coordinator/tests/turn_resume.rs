@@ -1152,6 +1152,7 @@ async fn an_attachment_turn_re_runs_its_hooks_discards_retained_text_and_charges
             content: &content,
             attachment_shas: std::slice::from_ref(&sha),
             native_identity: Some("alice-native"),
+            sender_principal: None,
             native_message_id: Some("native-1"),
             retained: &[kubeclaw_store::attachment::RetainedText {
                 ord: 0,

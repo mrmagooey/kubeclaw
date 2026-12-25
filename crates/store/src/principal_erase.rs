@@ -323,10 +323,17 @@ async fn erase_principal_rows_once(
 
 /// The last scrubs of an erase, with their counts: the delegate columns, the model rationale, then the egress rows (which take the ingest
 /// write lock, so no later egress event can be attributed to the user).
+/// The verified-sender column of the principal's messages; the rows stay, only the link to the principal goes.
+async fn scrub_sender_principal(tx: &mut sqlx::PgConnection, user: uuid::Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE message SET sender_principal_id = NULL WHERE sender_principal_id = $1").bind(user).execute(tx).await?;
+    Ok(())
+}
+
 async fn scrub_decisions_and_rationale(tx: &mut sqlx::PgConnection, user: uuid::Uuid, c: &mut PrincipalEraseCounts) -> Result<(), sqlx::Error> {
     c.delegate_decisions_cleared = clear_delegate_decisions(tx, user).await?;
     c.rationale_scrubbed = scrub_rationale(tx, user).await?;
     scrub_owner_subjects(tx, user).await?;
+    scrub_sender_principal(tx, user).await?;
     c.egress_rows_removed = crate::egress::erase_principal(tx, user).await?;
     Ok(())
 }

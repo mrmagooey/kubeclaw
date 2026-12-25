@@ -72,6 +72,10 @@ pub struct StoredMessage {
     pub role: Role,
     pub content: serde_json::Value,
     pub prompt_tokens: Option<i32>,
+    /// The verified sender of an inbound user row; `None` for system-written rows, rows from before the column, and anonymous senders.
+    pub sender_principal_id: Option<uuid::Uuid>,
+    /// The username of `sender_principal_id` when it is set and linked to a real (non-anonymous) principal.
+    pub sender_username: Option<String>,
 }
 
 /// What a turn actually prompts with: the latest summary (if any) plus
@@ -857,6 +861,7 @@ pub async fn append_user_message_with_attachments(
             content,
             attachment_shas,
             native_identity,
+            sender_principal: None,
             native_message_id: None,
             retained: &[],
         },
@@ -875,6 +880,9 @@ pub struct NewUserRow<'a> {
     /// The sha256 of each `kubeclaw_attachment` block, in block order (`ord`); empty for a plain-text row.
     pub attachment_shas: &'a [String],
     pub native_identity: Option<&'a str>,
+    /// The principal the channel layer resolved for the sender. Stored as NULL when absent or [`crate::ANONYMOUS_PRINCIPAL`]: the column
+    /// holds verified senders only, and the shared anonymous id must never read back as a verified identity.
+    pub sender_principal: Option<uuid::Uuid>,
     /// Stored only when [`valid_native_message_id`] (else NULL, the row is still stored); matched against `pending_retraction` only
     /// when `conversation_ref` is also [`valid_retraction_ref`] (an invalid ref can never have a pending row).
     pub native_message_id: Option<&'a str>,
@@ -944,13 +952,14 @@ pub async fn append_user_row_for_turn(pool: &PgPool, row: NewUserRow<'_>, turn: 
         }
     }
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO message (conversation_id, role, content, prompt_tokens, native_identity, native_message_id) \
-         VALUES ($1, 'user', $2, NULL, $3, $4) RETURNING id",
+        "INSERT INTO message (conversation_id, role, content, prompt_tokens, native_identity, native_message_id, sender_principal_id) \
+         VALUES ($1, 'user', $2, NULL, $3, $4, $5) RETURNING id",
     )
     .bind(conv)
     .bind(content)
     .bind(row.native_identity)
     .bind(native_id)
+    .bind(row.sender_principal.filter(|p| *p != crate::ANONYMOUS_PRINCIPAL))
     .fetch_one(&mut *tx)
     .await?;
     if !row.attachment_shas.is_empty() {
@@ -1104,21 +1113,14 @@ pub async fn load_context(pool: &PgPool, conv: ConversationId) -> anyhow::Result
     .fetch_optional(pool)
     .await?;
     let after = summary.as_ref().map_or(0, |s| s.1);
-    let rows: Vec<(i64, String, serde_json::Value, Option<i32>, bool)> = sqlx::query_as(
-        "SELECT id, role, content, prompt_tokens, retracted_at IS NOT NULL FROM message \
-         WHERE conversation_id = $1 AND id > $2 ORDER BY id",
-    )
+    let rows: Vec<StoredRow> = sqlx::query_as(&format!(
+        "SELECT {STORED_COLUMNS} FROM message m {STORED_JOIN} WHERE m.conversation_id = $1 AND m.id > $2 ORDER BY m.id"
+    ))
     .bind(conv.0)
     .bind(after)
     .fetch_all(pool)
     .await?;
-    let messages = rows
-        .into_iter()
-        .map(|(id, role, content, prompt_tokens, retracted)| {
-            let role = Role::from_db_str(&role)?;
-            Ok(StoredMessage { id, role, content: placeholder_if(retracted, role, content), prompt_tokens })
-        })
-        .collect::<anyhow::Result<_>>()?;
+    let messages = rows.into_iter().map(stored_message).collect::<anyhow::Result<_>>()?;
     Ok(LoadedContext {
         summary: summary.map(
             |(content, covers_through, inserted_after, retained_message_ids)| Summary {
@@ -1142,19 +1144,35 @@ pub async fn load_message(
     conv: ConversationId,
     message_id: i64,
 ) -> anyhow::Result<Option<StoredMessage>> {
-    let row: Option<(i64, String, serde_json::Value, Option<i32>, bool)> = sqlx::query_as(
-        "SELECT id, role, content, prompt_tokens, retracted_at IS NOT NULL FROM message \
-         WHERE id = $1 AND conversation_id = $2",
-    )
+    let row: Option<StoredRow> = sqlx::query_as(&format!(
+        "SELECT {STORED_COLUMNS} FROM message m {STORED_JOIN} WHERE m.id = $1 AND m.conversation_id = $2"
+    ))
     .bind(message_id)
     .bind(conv.0)
     .fetch_optional(pool)
     .await?;
-    row.map(|(id, role, content, prompt_tokens, retracted)| {
-        let role = Role::from_db_str(&role)?;
-        Ok(StoredMessage { id, role, content: placeholder_if(retracted, role, content), prompt_tokens })
+    row.map(stored_message).transpose()
+}
+
+type StoredRow = (i64, String, serde_json::Value, Option<i32>, bool, Option<uuid::Uuid>, Option<String>);
+
+const STORED_COLUMNS: &str = "m.id, m.role, m.content, m.prompt_tokens, m.retracted_at IS NOT NULL, m.sender_principal_id, u.username";
+
+/// The sender's username comes from the stored verified principal only, and never for the anonymous principal.
+const STORED_JOIN: &str = "LEFT JOIN \"user\" u ON u.id = m.sender_principal_id AND u.id <> '00000000-0000-0000-0000-000000000001'";
+
+fn stored_message((id, role, content, prompt_tokens, retracted, sender, username): StoredRow) -> anyhow::Result<StoredMessage> {
+    let role = Role::from_db_str(&role)?;
+    // The anonymous principal is never a verified sender, even if a row somehow holds it.
+    let sender_principal_id = sender.filter(|p| *p != crate::ANONYMOUS_PRINCIPAL);
+    Ok(StoredMessage {
+        id,
+        role,
+        content: placeholder_if(retracted, role, content),
+        prompt_tokens,
+        sender_principal_id,
+        sender_username: sender_principal_id.and(username),
     })
-    .transpose()
 }
 
 /// A tombstoned USER row reads as the placeholder (D8); every other row is returned as stored.

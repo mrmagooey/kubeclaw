@@ -450,6 +450,8 @@ crates/coordinator/src/jobs/* task_workspaces
 crates/store/migrations/0124* @full
 # docs/specs/2026-12-24-v2-task-target-scope.md: the target scope columns of task (migration 0125).
 crates/store/migrations/0125* @full
+# docs/specs/2026-12-24-v2-security-fixes.md: the verified sender of an inbound user message (migration 0126).
+crates/store/migrations/0126* @full
 crates/coordinator/src/capability/* long_running_tools
 crates/coordinator/src/turn/mod.rs long_running_tools
 crates/coordinator/src/turn/agent/* long_running_tools

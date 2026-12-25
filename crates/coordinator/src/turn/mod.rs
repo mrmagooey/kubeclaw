@@ -950,6 +950,8 @@ async fn persist_synthetic_error_results(
                 role: StoreRole::Tool,
                 content: synthetic_content,
                 prompt_tokens: None,
+                sender_principal_id: None,
+                sender_username: None,
             }),
             Err(persist_err) => {
                 tracing::error!(
@@ -3751,7 +3753,7 @@ async fn post_call(
     let tool_id = env.transcript.append(env.deps, "tool", &tool_content, None)
         .await
         .context("persisting a real tool_result")?;
-    ctxw.messages.push(StoredMessage { id: tool_id, role: StoreRole::Tool, content: tool_content, prompt_tokens: None });
+    ctxw.messages.push(StoredMessage { id: tool_id, role: StoreRole::Tool, content: tool_content, prompt_tokens: None, sender_principal_id: None, sender_username: None });
     Ok(())
 }
 
@@ -4583,6 +4585,12 @@ async fn compact(
     Ok(())
 }
 
+/// The principal recorded as the sender of the turn's user row: the resolved turn principal, and only for an inbound turn. A scheduled
+/// turn's user row is system-written (the prompt of a schedule), so it carries no sender. The anonymous principal is dropped by the store.
+fn sender_principal_for_row(ctx: &TurnContext) -> Option<uuid::Uuid> {
+    (ctx.kind == TurnKind::Inbound).then_some(ctx.principal.0)
+}
+
 /// Persists the turn's user row (bare string, or reference blocks bound to the attachments) and returns its id. Called only
 /// after `on_attachment` and `on_turn_pre` pass, so a refused message never reaches the history (guard-hooks spec 7.2).
 async fn persist_user_row(
@@ -4610,6 +4618,7 @@ async fn persist_user_row(
             content: &content,
             attachment_shas: &shas,
             native_identity: ctx.native_identity.as_deref(),
+            sender_principal: sender_principal_for_row(ctx),
             native_message_id: ctx.native_message_id.as_deref(),
             retained,
         },
@@ -6716,6 +6725,23 @@ mod claims_site_tests {
         assert_eq!(run.scope_task(), Some(scope));
     }
 
+    #[test]
+    fn only_an_inbound_turn_records_a_sender_and_it_is_the_resolved_principal() {
+        let me = uuid::Uuid::new_v4();
+        let mut c = ctx_for(me);
+        // The adapter-supplied identity names someone else; it never decides the recorded sender.
+        c.native_identity = Some(uuid::Uuid::new_v4().to_string());
+        assert_eq!(sender_principal_for_row(&c), Some(me));
+        for kind in [
+            TurnKind::Scheduled,
+            TurnKind::TaskResult,
+            TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: true, depth: 0, nest: false, scope_task: None },
+        ] {
+            c.kind = kind;
+            assert_eq!(sender_principal_for_row(&c), None, "{kind:?}");
+        }
+    }
+
     pub(super) fn ctx_for(principal: uuid::Uuid) -> TurnContext {
         TurnContext {
             started_via: None,
@@ -8219,7 +8245,7 @@ mod hook_splice_tests {
     use serde_json::json;
 
     fn row(id: i64, role: StoreRole, text: &str) -> StoredMessage {
-        StoredMessage { id, role, content: json!(text), prompt_tokens: None }
+        StoredMessage { id, role, content: json!(text), prompt_tokens: None, sender_principal_id: None, sender_username: None }
     }
 
     fn texts(prompt: &[Message]) -> Vec<String> {

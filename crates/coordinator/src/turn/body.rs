@@ -1057,6 +1057,8 @@ async fn persist_assistant_row(
         role: StoreRole::Assistant,
         content: full_content,
         prompt_tokens: measured,
+        sender_principal_id: None,
+        sender_username: None,
     });
     Ok(assistant_id)
 }
