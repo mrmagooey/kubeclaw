@@ -29,7 +29,7 @@ pub const PATTERN_NEST_LIMIT: u32 = 32;
 pub const MAX_PATTERN_BYTES: usize = 1_024;
 
 /// Every label `SubsetRefusal::reason` and `CompileError::reason` can produce (the metric label set).
-pub const ALL_REASONS: [&str; 13] = [
+pub const ALL_REASONS: [&str; 14] = [
     "too_large",
     "too_many_nodes",
     "too_deep",
@@ -42,8 +42,13 @@ pub const ALL_REASONS: [&str; 13] = [
     "too_many_patterns",
     "pattern_too_long",
     "pattern_unsupported",
+    REASON_PATTERN_DROPPED,
     "invalid",
 ];
+
+/// Metric reason for a schema that is validated except for `pattern` keywords the subset could not take (each is dropped
+/// from the inlined copy). Not a refusal: the schema still compiles.
+pub const REASON_PATTERN_DROPPED: &str = "pattern_dropped";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubsetRefusal {
@@ -118,11 +123,26 @@ const KNOWN_DRAFTS: [&str; 5] = [
 /// Reduces `schema` to its bounded form: every local `$ref` replaced by a copy of its target, `$defs` and
 /// `definitions` removed, all limits checked while building. See the module comment for why.
 pub fn inline_bounded(schema: &Value) -> Walk<Value> {
-    inline_bounded_counted(schema).map(|(v, _)| v)
+    inline_bounded_counted(schema).map(|i| i.value)
 }
 
-/// `inline_bounded`, also returning how many patterns (`pattern` values plus `patternProperties` keys) the inlined copy holds.
-pub fn inline_bounded_counted(schema: &Value) -> Walk<(Value, usize)> {
+/// A schema reduced to the bounded subset.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Inlined {
+    pub value: Value,
+    /// `pattern` values plus `patternProperties` keys the inlined copy holds.
+    pub patterns: usize,
+    /// `pattern` keywords left out of the copy, with the first one's cause (`None`: nothing was dropped).
+    pub dropped: Option<(usize, SubsetRefusal)>,
+}
+
+/// `inline_bounded`, also returning how many patterns the inlined copy holds and which `pattern` keywords were dropped.
+///
+/// A `pattern` keyword that the probe refuses (unsupported syntax, a repeat over `MAX_REPEAT`, a word boundary, the size or
+/// nest limit, too long) or that is beyond `MAX_PATTERNS` is dropped from the copy and the rest of the schema is kept: a
+/// dropped keyword accepts more, never less, so no valid instance is refused. `patternProperties` keys are not dropped
+/// (dropping one would change which properties `additionalProperties` sees), so a refused key still refuses the schema.
+pub fn inline_bounded_counted(schema: &Value) -> Walk<Inlined> {
     let source = serde_json::to_string(schema).map_or(usize::MAX, |s| s.len());
     if source > MAX_SOURCE_BYTES {
         return Err(SubsetRefusal::TooLarge);
@@ -132,6 +152,7 @@ pub fn inline_bounded_counted(schema: &Value) -> Walk<(Value, usize)> {
         nodes: 0,
         bytes: 0,
         patterns: 0,
+        dropped: None,
         // The root is being inlined from the start, so a reference back to it is a cycle.
         stack: vec![String::new()],
     };
@@ -144,7 +165,11 @@ pub fn inline_bounded_counted(schema: &Value) -> Walk<(Value, usize)> {
     if expanded > MAX_EXPANDED_BYTES {
         return Err(SubsetRefusal::TooLarge);
     }
-    Ok((out, w.patterns))
+    Ok(Inlined {
+        value: out,
+        patterns: w.patterns,
+        dropped: w.dropped,
+    })
 }
 
 struct Walker<'a> {
@@ -152,6 +177,7 @@ struct Walker<'a> {
     nodes: usize,
     bytes: usize,
     patterns: usize,
+    dropped: Option<(usize, SubsetRefusal)>,
     /// Canonical pointers of the targets being inlined right now.
     stack: Vec<String>,
 }
@@ -201,6 +227,8 @@ impl<'a> Walker<'a> {
             let key = k.as_str();
             let copied = if key == "$defs" || key == "definitions" {
                 continue;
+            } else if key == "pattern" && self.dropped_pattern(v) {
+                continue;
             } else if SINGLE.contains(&key) {
                 self.schema(v, depth + 1)?
             } else if key == "items" {
@@ -210,11 +238,6 @@ impl<'a> Walker<'a> {
             } else if MAPS.contains(&key) || key == "dependencies" {
                 self.map(key, v, depth)?
             } else {
-                if key == "pattern" {
-                    if let Value::String(p) = v {
-                        self.probe(p)?;
-                    }
-                }
                 self.add_bytes(v.to_string().len())?;
                 v.clone()
             };
@@ -265,6 +288,21 @@ impl<'a> Walker<'a> {
     fn data(&mut self, v: &Value) -> Walk<Value> {
         self.add_bytes(v.to_string().len())?;
         Ok(v.clone())
+    }
+
+    /// Probes a `pattern` keyword value; `true` when the keyword must be left out of the copy (the cause is recorded).
+    fn dropped_pattern(&mut self, v: &Value) -> bool {
+        let Value::String(p) = v else {
+            return false;
+        };
+        let before = self.patterns;
+        let Err(cause) = self.probe(p) else {
+            return false;
+        };
+        self.patterns = before;
+        let (n, first) = self.dropped.unwrap_or((0, cause));
+        self.dropped = Some((n + 1, first));
+        true
     }
 
     fn probe(&mut self, pattern: &str) -> Walk<()> {
@@ -477,6 +515,17 @@ mod tests {
     use crate::ArgsSchema;
     use serde_json::json;
 
+    /// What the walk made of a schema holding one `pattern`: whether the keyword was dropped, and why.
+    fn pattern_outcome(p: &str) -> Option<SubsetRefusal> {
+        let r = inline_bounded_counted(&json!({"type":"string","pattern": p})).expect("a pattern never refuses the schema");
+        assert_eq!(r.value.get("pattern").is_none(), r.dropped.is_some(), "{p}");
+        assert_eq!(r.patterns, usize::from(r.dropped.is_none()), "{p}");
+        r.dropped.map(|(n, why)| {
+            assert_eq!(n, 1);
+            why
+        })
+    }
+
     fn refusal(v: Value) -> SubsetRefusal {
         inline_bounded(&v).expect_err("schema must be refused")
     }
@@ -598,10 +647,10 @@ mod tests {
             SubsetRefusal::TooManyPatterns
         );
         let long = |n: usize| json!({"pattern": "a".repeat(n)});
-        assert!(inline_bounded(&long(MAX_PATTERN_BYTES)).is_ok());
+        assert_eq!(inline_bounded_counted(&long(MAX_PATTERN_BYTES)).unwrap().dropped, None);
         assert_eq!(
-            refusal(long(MAX_PATTERN_BYTES + 1)),
-            SubsetRefusal::PatternTooLong
+            inline_bounded_counted(&long(MAX_PATTERN_BYTES + 1)).unwrap().dropped,
+            Some((1, SubsetRefusal::PatternTooLong))
         );
     }
 
@@ -781,7 +830,7 @@ mod tests {
 
     #[test]
     fn pattern_table() {
-        let pat = |p: &str| inline_bounded(&json!({"properties":{"a":{"pattern":p}}}));
+        let pat = |p: &str| pattern_outcome(p).map_or(Ok(()), Err);
         // Lookaround and backreferences are outside the linear-time engine.
         for p in [
             "^(?=a)",
@@ -950,6 +999,7 @@ mod tests {
             PatternUnsupported,
         ];
         let mut names: Vec<&str> = all.iter().map(|r| r.reason()).collect();
+        names.push(REASON_PATTERN_DROPPED);
         names.push(crate::CompileError::Invalid(String::new()).reason());
         assert_eq!(names, ALL_REASONS);
         let unique: std::collections::BTreeSet<_> = names.iter().collect();
@@ -958,20 +1008,19 @@ mod tests {
 
     #[test]
     fn pattern_is_probed_raw_without_rewrites() {
-        let pat = |p: &str| inline_bounded(&json!({"pattern": p}));
-        // `[^]` is not valid for the regex engine; the validator reads it differently, so it is refused as written.
-        assert_eq!(pat("[^]"), Err(SubsetRefusal::PatternUnsupported));
+        let unsupported = Some(SubsetRefusal::PatternUnsupported);
+        // `[^]` is not valid for the regex engine; the validator reads it differently, so it is dropped as written.
+        assert_eq!(pattern_outcome("[^]"), unsupported);
         // A rewrite of `[^]` inside a class would have hidden this real lookahead from the probe.
-        assert_eq!(pat("[\\[^](?=x)]"), Err(SubsetRefusal::PatternUnsupported));
-        assert!(pat("^[a-z]+$").is_ok());
+        assert_eq!(pattern_outcome("[\\[^](?=x)]"), unsupported);
+        assert_eq!(pattern_outcome("^[a-z]+$"), None);
         // Record how the engine treats the common superfluous escape of a slash.
-        let slash = pat("^a\\/b$");
-        assert!(slash.is_ok(), "{slash:?}");
+        assert_eq!(pattern_outcome("^a\\/b$"), None);
     }
 
     #[test]
     fn costly_patterns_are_refused_by_the_probe_limits() {
-        let pat = |p: &str| inline_bounded(&json!({"pattern": p}));
+        let pat = |p: &str| pattern_outcome(p).map_or(Ok(()), Err);
         assert_eq!(
             pat("(.{100}){100}x"),
             Err(SubsetRefusal::PatternUnsupported)
@@ -1021,6 +1070,7 @@ mod tests {
             nodes: 0,
             bytes: 0,
             patterns: 0,
+            dropped: None,
             stack: vec![String::new()],
         };
         assert_eq!(w.schema(&s, 1), Err(SubsetRefusal::TooLarge));
@@ -1035,7 +1085,7 @@ mod tests {
 
     #[test]
     fn measured_worst_case_patterns_are_refused() {
-        let pat = |p: &str| inline_bounded(&json!({"pattern": p}));
+        let pat = |p: &str| pattern_outcome(p).map_or(Ok(()), Err);
         // Each of these was measured at seconds per MiB of input against the validator.
         for p in [
             "a[ab]{500}c",
@@ -1056,7 +1106,7 @@ mod tests {
 
     #[test]
     fn ordinary_patterns_stay_valid() {
-        let pat = |p: &str| inline_bounded(&json!({"pattern": p}));
+        let pat = |p: &str| pattern_outcome(p).map_or(Ok(()), Err);
         for p in [
             r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$",
             r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -1071,7 +1121,7 @@ mod tests {
 
     #[test]
     fn word_boundary_assertions_are_refused_by_parse_not_by_text() {
-        let pat = |p: &str| inline_bounded(&json!({"pattern": p}));
+        let pat = |p: &str| pattern_outcome(p).map_or(Ok(()), Err);
         for p in [r"\bfoo", r"foo\B", r"\<a", r"a\>", r"(?:x|\b)y", r"(a\b)+"] {
             assert_eq!(pat(p), Err(SubsetRefusal::PatternUnsupported), "{p}");
         }
@@ -1082,7 +1132,34 @@ mod tests {
     #[test]
     fn seventeen_patterns_are_too_many() {
         let pats = |n: usize| json!({"allOf": (0..n).map(|i| json!({"pattern": format!("^p{i}$")})).collect::<Vec<_>>()});
-        assert!(inline_bounded(&pats(16)).is_ok());
-        assert_eq!(refusal(pats(17)), SubsetRefusal::TooManyPatterns);
+        let sixteen = inline_bounded_counted(&pats(16)).unwrap();
+        assert_eq!((sixteen.patterns, sixteen.dropped), (16, None));
+        // The seventeenth `pattern` keyword is dropped, the other sixteen stay.
+        let seventeen = inline_bounded_counted(&pats(17)).unwrap();
+        assert_eq!(seventeen.patterns, 16);
+        assert_eq!(seventeen.dropped, Some((1, SubsetRefusal::TooManyPatterns)));
+        // A `patternProperties` key past the cap still refuses the schema (dropping it would change `additionalProperties`).
+        let mut s = pats(16);
+        s["patternProperties"] = json!({"^x": {}});
+        assert_eq!(refusal(s), SubsetRefusal::TooManyPatterns);
+    }
+
+    #[test]
+    fn a_refused_pattern_is_dropped_and_the_rest_of_the_schema_kept() {
+        let s = json!({"type":"object","required":["id"],"properties":{"id":{"type":"string","pattern":"^[0-9a-f]{128}$"}}});
+        let r = inline_bounded_counted(&s).unwrap();
+        assert_eq!(r.dropped, Some((1, SubsetRefusal::PatternUnsupported)));
+        assert_eq!(
+            r.value,
+            json!({"type":"object","required":["id"],"properties":{"id":{"type":"string"}}})
+        );
+        let long = json!({"pattern": "a".repeat(MAX_PATTERN_BYTES + 1)});
+        assert_eq!(inline_bounded_counted(&long).unwrap().dropped, Some((1, SubsetRefusal::PatternTooLong)));
+    }
+
+    #[test]
+    fn a_refused_pattern_properties_key_still_refuses_the_schema() {
+        let s = json!({"type":"object","patternProperties":{"^[a-z]{200}$":{"type":"string"}},"additionalProperties":false});
+        assert_eq!(refusal(s), SubsetRefusal::PatternUnsupported);
     }
 }

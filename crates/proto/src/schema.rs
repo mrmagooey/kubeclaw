@@ -302,7 +302,7 @@ impl std::error::Error for CompileError {}
 /// A compiled tool-argument schema (a registry tool's `args_json_schema` or a capability's MCP `inputSchema`), for
 /// checking model-produced `arguments` before dispatch. Compiled through `build_validator`, so a `$ref` to an
 /// external resource is refused at compile time, never fetched.
-pub struct ArgsSchema(jsonschema::Validator, usize);
+pub struct ArgsSchema(jsonschema::Validator, usize, usize);
 
 impl ArgsSchema {
     /// `Err` when `schema` is outside the validated subset or is not a compilable JSON Schema (the caller decides
@@ -316,15 +316,22 @@ impl ArgsSchema {
     /// validator is built from the inlined copy, never from `schema`, so no recursive or unbounded schema ever
     /// reaches the `jsonschema` library.
     pub fn compile_checked(schema: &Value) -> Result<Self, CompileError> {
-        let (inlined, patterns) = crate::schema_subset::inline_bounded_counted(schema).map_err(CompileError::Outside)?;
+        let inlined = crate::schema_subset::inline_bounded_counted(schema).map_err(CompileError::Outside)?;
+        let dropped = inlined.dropped.map_or(0, |(n, _)| n);
         // `format` stays annotation-only whatever `$schema` declares (draft-04/06/07 would otherwise assert it): a
         // loosely formed uri/email from the model must not be refused where a 2020-12 schema would accept it.
         jsonschema::options()
             .with_retriever(NoExternalResolution)
             .should_validate_formats(false)
-            .build(&inlined)
-            .map(|v| Self(v, patterns))
+            .build(&inlined.value)
+            .map(|v| Self(v, inlined.patterns, dropped))
             .map_err(|e| CompileError::Invalid(e.to_string()))
+    }
+
+    /// How many `pattern` keywords the subset could not take and left out of the validated copy (the rest of the schema is
+    /// still validated).
+    pub fn dropped_patterns(&self) -> usize {
+        self.2
     }
 
     /// Whether the schema holds any `pattern` or `patternProperties` (regular-expression work per validation).

@@ -11,7 +11,9 @@
 //! CPU per validation; typical schemas about a millisecond.
 
 use kubeclaw_metrics::CounterVec;
-use kubeclaw_proto::{schema_subset::ALL_REASONS, ArgsSchema, CompileError};
+use kubeclaw_proto::{
+    schema_subset::{ALL_REASONS, REASON_PATTERN_DROPPED}, ArgsSchema, CompileError,
+};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -137,7 +139,12 @@ pub fn compile_capability_schema(
     schema: &Value,
 ) -> Option<ArgsSchema> {
     let err = match ArgsSchema::compile_checked(schema) {
-        Ok(compiled) => return Some(compiled),
+        Ok(compiled) => {
+            if compiled.dropped_patterns() > 0 {
+                note_dropped_patterns(kind, capability, tool, schema, compiled.dropped_patterns());
+            }
+            return Some(compiled);
+        }
         Err(e) => e,
     };
     let reason = err.reason();
@@ -166,6 +173,30 @@ pub fn compile_capability_schema(
         }
     }
     None
+}
+
+/// A schema whose `pattern` keywords could not all be taken is still validated, without them: counts it and warns once.
+fn note_dropped_patterns(
+    kind: SchemaKind,
+    capability: &str,
+    tool: &str,
+    schema: &Value,
+    dropped: usize,
+) {
+    record_unvalidated(kind, REASON_PATTERN_DROPPED);
+    let site = SchemaSite {
+        kind,
+        capability,
+        tool,
+    };
+    if first_time(&site, schema, REASON_PATTERN_DROPPED) {
+        tracing::warn!(
+            capability,
+            tool = %log_name(tool),
+            dropped,
+            "tool schema has pattern keywords outside the validated subset; those patterns are not checked, the rest of the schema is"
+        );
+    }
 }
 
 /// Whether `instance` may be evaluated against `compiled`: always for a registry schema; for a capability schema, unless it holds patterns and the instance serializes
@@ -309,6 +340,45 @@ mod tests {
         compile_capability_schema(SchemaKind::Output, "c-kind", "t", &remote);
         assert_eq!(
             unvalidated_count(SchemaKind::Output, "remote_ref"),
+            before + 1
+        );
+    }
+
+    #[test]
+    fn a_refused_pattern_is_dropped_and_the_rest_is_validated() {
+        let _g = COUNTERS.lock().unwrap_or_else(|p| p.into_inner());
+        let s = json!({"type":"object","required":["id"],"properties":{"id":{"type":"string","pattern":"^[0-9a-f]{128}$"}}});
+        let before = unvalidated_count(SchemaKind::Input, REASON_PATTERN_DROPPED);
+        let c = compile_capability_schema(SchemaKind::Input, "c-drop", "t", &s)
+            .expect("the schema is still validated");
+        assert_eq!(
+            unvalidated_count(SchemaKind::Input, REASON_PATTERN_DROPPED),
+            before + 1
+        );
+        // The pattern is gone: a 200-character id is accepted; the other keywords still refuse.
+        assert!(c.is_valid(&json!({"id": "x".repeat(200)})));
+        assert!(!c.is_valid(&json!({})), "required still enforced");
+        assert!(!c.is_valid(&json!({"id": 5})), "type still enforced");
+        // Only a pattern that is dropped moves the counter; a kept one does not.
+        let kept = json!({"type":"object","properties":{"id":{"pattern":"^a"}}});
+        let before = unvalidated_count(SchemaKind::Input, REASON_PATTERN_DROPPED);
+        assert!(compile_capability_schema(SchemaKind::Input, "c-drop", "t2", &kept).is_some());
+        assert_eq!(
+            unvalidated_count(SchemaKind::Input, REASON_PATTERN_DROPPED),
+            before
+        );
+        // With every pattern dropped no regular-expression work remains, so the instance bound does not apply.
+        assert!(!c.has_patterns());
+    }
+
+    #[test]
+    fn a_refused_pattern_properties_key_still_leaves_the_schema_unvalidated() {
+        let _g = COUNTERS.lock().unwrap_or_else(|p| p.into_inner());
+        let s = json!({"type":"object","patternProperties":{"^[a-z]{200}$":{"type":"string"}},"additionalProperties":false});
+        let before = unvalidated_count(SchemaKind::Input, "pattern_unsupported");
+        assert!(compile_capability_schema(SchemaKind::Input, "c-drop", "t3", &s).is_none());
+        assert_eq!(
+            unvalidated_count(SchemaKind::Input, "pattern_unsupported"),
             before + 1
         );
     }
