@@ -1,5 +1,7 @@
 # Capability tool-surface control (`tools`: allow-list, pins, description overrides)
 
+Amended by `docs/specs/2026-12-24-v2-security-fixes.md` (schemas): a schema outside the bounded subset behaves like one that does not compile (accepted, not validated), and the 64 KiB cap applies to input schemas too.
+
 **Date:** 2026-11-09. **Base:** `v2` after the capability-upstream merge. **Scenarios:** `docs/scenarios.md` #10 (an admin
 registers a new MCP server). Closes `docs/scenario-gaps.md` #10 (no tool-surface change control).
 
