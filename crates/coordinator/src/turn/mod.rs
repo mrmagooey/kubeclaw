@@ -51,6 +51,7 @@ pub(crate) use scope::{
     is_mint_oversize as scope_mint_oversize, SCOPE_MINT_REFUSAL, SCOPE_POLICY_FAILED_REFUSAL, SCOPE_TARGET_DENIED_REFUSAL,
 };
 pub mod speak;
+pub mod speaker;
 pub mod volume;
 pub mod volume_metrics;
 pub(crate) mod warm;
@@ -952,6 +953,7 @@ async fn persist_synthetic_error_results(
                 prompt_tokens: None,
                 sender_principal_id: None,
                 sender_username: None,
+                sender_native_identity: None,
             }),
             Err(persist_err) => {
                 tracing::error!(
@@ -3753,7 +3755,7 @@ async fn post_call(
     let tool_id = env.transcript.append(env.deps, "tool", &tool_content, None)
         .await
         .context("persisting a real tool_result")?;
-    ctxw.messages.push(StoredMessage { id: tool_id, role: StoreRole::Tool, content: tool_content, prompt_tokens: None, sender_principal_id: None, sender_username: None });
+    ctxw.messages.push(StoredMessage { id: tool_id, role: StoreRole::Tool, content: tool_content, prompt_tokens: None, sender_principal_id: None, sender_username: None, sender_native_identity: None });
     Ok(())
 }
 
@@ -4414,6 +4416,7 @@ async fn build_prompt(
     model_documents: &HashMap<String, Vec<rich::ModelDocument>>,
     held_rows: &held::HeldRows,
     thinking_budget: Option<u32>,
+    speakers: Option<&speaker::Speakers>,
 ) -> anyhow::Result<(Vec<Message>, Option<u32>)> {
     let mut passes: u32 = 0;
     // The stored voice-note transcripts of `ctxw`'s rows: loaded once, and again only after a compaction reloads `ctxw`.
@@ -4432,7 +4435,8 @@ async fn build_prompt(
         // T4: thinking is asked for (and replayed) only while every assistant row of the current loop carries its own thinking block;
         // otherwise this call goes without it and the loop's blocks are stripped. Re-decided per pass: a compaction reloads `ctxw`.
         let call_budget = thinking_budget.filter(|_| context::loop_has_thinking(&ctxw.messages));
-        let (mut rendered, _elided) = context::render(&source_messages, window, call_budget.is_some());
+        let label = |row: &StoredMessage| speakers.and_then(|s| s.label(row));
+        let (mut rendered, _elided) = context::render_with(&source_messages, window, call_budget.is_some(), speakers.map(|_| &label as context::Labeller<'_>));
         // Spec §5.2: this turn's tool images, attached AFTER render, BEFORE estimate.
         context::attach_turn_media(
             &mut rendered,
@@ -4461,7 +4465,7 @@ async fn build_prompt(
             anyhow::bail!(context::IRREDUCIBLE_ERROR);
         }
         // A covered turn's unvetted text is stripped from what the summariser sees, and put back in memory after the reload.
-        compact(deps, ctx, &held::summary_source(ctxw, held_rows), window, e, &transcripts).await?;
+        compact(deps, ctx, &held::summary_source(ctxw, held_rows), window, e, &transcripts, speakers).await?;
         passes += 1;
         *ctxw = load_context(&deps.pool, ctx.conversation).await?;
         held::restore_held(&mut ctxw.messages, held_rows);
@@ -4484,12 +4488,15 @@ async fn compact(
     window: u32,
     estimate: u64,
     transcripts: &HashMap<String, String>,
+    speakers: Option<&speaker::Speakers>,
 ) -> anyhow::Result<()> {
     // A8: a summarization pass never re-sends real image bytes -- message
     // id `0` never matches a real row, so every reference block becomes
     // the historical placeholder.
     let placeholders = context::resolve_attachment_blocks_with(&ctxw.messages, 0, &HashMap::new(), &HashSet::new(), transcripts);
-    let (rendered, elided) = context::render(&placeholders, window, false);
+    // The summariser sees who said what, so a summary of a shared conversation keeps its speakers.
+    let label = |row: &StoredMessage| speakers.and_then(|s| s.label(row));
+    let (rendered, elided) = context::render_with(&placeholders, window, false, speakers.map(|_| &label as context::Labeller<'_>));
     // The previous summary is part of the summariser's input: count it (framed, as it is sent) against the front-chunk budget.
     let prev_summary_tokens = ctxw
         .summary
@@ -8245,7 +8252,7 @@ mod hook_splice_tests {
     use serde_json::json;
 
     fn row(id: i64, role: StoreRole, text: &str) -> StoredMessage {
-        StoredMessage { id, role, content: json!(text), prompt_tokens: None, sender_principal_id: None, sender_username: None }
+        StoredMessage { id, role, content: json!(text), prompt_tokens: None, sender_principal_id: None, sender_username: None, sender_native_identity: None }
     }
 
     fn texts(prompt: &[Message]) -> Vec<String> {

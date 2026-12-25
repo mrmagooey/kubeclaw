@@ -76,6 +76,8 @@ pub struct StoredMessage {
     pub sender_principal_id: Option<uuid::Uuid>,
     /// The username of `sender_principal_id` when it is set and linked to a real (non-anonymous) principal.
     pub sender_username: Option<String>,
+    /// The adapter-attested identity recorded on an inbound user row (unverified); `None` for system-written rows and rows without one.
+    pub sender_native_identity: Option<String>,
 }
 
 /// What a turn actually prompts with: the latest summary (if any) plus
@@ -1154,14 +1156,14 @@ pub async fn load_message(
     row.map(stored_message).transpose()
 }
 
-type StoredRow = (i64, String, serde_json::Value, Option<i32>, bool, Option<uuid::Uuid>, Option<String>);
+type StoredRow = (i64, String, serde_json::Value, Option<i32>, bool, Option<uuid::Uuid>, Option<String>, Option<String>);
 
-const STORED_COLUMNS: &str = "m.id, m.role, m.content, m.prompt_tokens, m.retracted_at IS NOT NULL, m.sender_principal_id, u.username";
+const STORED_COLUMNS: &str = "m.id, m.role, m.content, m.prompt_tokens, m.retracted_at IS NOT NULL, m.sender_principal_id, u.username, m.native_identity";
 
 /// The sender's username comes from the stored verified principal only, and never for the anonymous principal.
 const STORED_JOIN: &str = "LEFT JOIN \"user\" u ON u.id = m.sender_principal_id AND u.id <> '00000000-0000-0000-0000-000000000001'";
 
-fn stored_message((id, role, content, prompt_tokens, retracted, sender, username): StoredRow) -> anyhow::Result<StoredMessage> {
+fn stored_message((id, role, content, prompt_tokens, retracted, sender, username, native): StoredRow) -> anyhow::Result<StoredMessage> {
     let role = Role::from_db_str(&role)?;
     // The anonymous principal is never a verified sender, even if a row somehow holds it.
     let sender_principal_id = sender.filter(|p| *p != crate::ANONYMOUS_PRINCIPAL);
@@ -1172,6 +1174,7 @@ fn stored_message((id, role, content, prompt_tokens, retracted, sender, username
         prompt_tokens,
         sender_principal_id,
         sender_username: sender_principal_id.and(username),
+        sender_native_identity: native,
     })
 }
 

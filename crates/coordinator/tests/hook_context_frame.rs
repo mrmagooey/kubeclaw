@@ -155,7 +155,7 @@ fn test_ctx(
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         native_message_id: None,
-        origin: Default::default(),
+        origin: kubeclaw_coordinator::secrets::resolve::TurnOrigin { direct: true },
         conversation,
         principal,
         channel_instance: channel_instance.to_string(),
@@ -335,6 +335,13 @@ async fn world(
     .await;
     grant(&pool, &principal, "chan-a", "capability:rag").await;
     let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+        .await
+        .unwrap();
+    // A direct, owned conversation: its history renders without speaker labels (the labelled case has its own tests).
+    sqlx::query("UPDATE conversation SET owner_principal = $1 WHERE id = $2")
+        .bind(principal.0)
+        .bind(conv.0)
+        .execute(&pool)
         .await
         .unwrap();
     let mut results = HashMap::new();

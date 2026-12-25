@@ -134,4 +134,29 @@ async fn erasing_a_principal_clears_its_sender_column_and_only_its_own() {
     };
     assert_eq!(get(a), None);
     assert_eq!(get(b), Some(bob));
+    // Both readers drop the erased sender's id and username together; the other sender is untouched.
+    let name = |id| {
+        loaded
+            .messages
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap()
+            .sender_username
+            .clone()
+    };
+    assert_eq!(name(a), None);
+    assert_eq!(name(b).as_deref(), Some("bob"));
+    let one = kubeclaw_store::conversation::load_message(&pool, c, a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((one.sender_principal_id, one.sender_username), (None, None));
+    let two = kubeclaw_store::conversation::load_message(&pool, c, b)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (two.sender_principal_id, two.sender_username.as_deref()),
+        (Some(bob), Some("bob"))
+    );
 }

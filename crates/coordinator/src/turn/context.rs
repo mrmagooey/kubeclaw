@@ -503,6 +503,15 @@ fn tool_pairs(messages: &[StoredMessage]) -> Vec<(usize, usize)> {
 /// (Task 5) unions these, filtered to indices before its cut, into the
 /// running `conversation_summary.retained_message_ids`.
 pub fn render(messages: &[StoredMessage], window: u32, keep_thinking: bool) -> (Vec<Message>, Vec<Option<i64>>) {
+    render_with(messages, window, keep_thinking, None)
+}
+
+/// A function giving the speaker label of a stored row, or `None` for a row that carries none.
+pub type Labeller<'a> = &'a dyn Fn(&StoredMessage) -> Option<String>;
+
+/// [`render`] with speaker labels: a user row the labeller names is rendered with its label in front, as text or, for a block-array
+/// row, as a leading text block. The label is part of the row before it is capped, so the cap and [`estimate`] both count it.
+pub fn render_with(messages: &[StoredMessage], window: u32, keep_thinking: bool, labeller: Option<Labeller<'_>>) -> (Vec<Message>, Vec<Option<i64>>) {
     // Thinking blocks ride only the assistant rows of the current tool loop, and only for a call that has thinking enabled.
     let loop_from = loop_start(messages);
     let budget = render_budget_chars(window);
@@ -518,6 +527,14 @@ pub fn render(messages: &[StoredMessage], window: u32, keep_thinking: bool) -> (
         .enumerate()
         .map(|(i, m)| match m.role {
             StoreRole::User => {
+                let labelled;
+                let m = match labeller.and_then(|label| label(m)) {
+                    Some(l) => {
+                        labelled = StoredMessage { content: super::speaker::prefix_content(&l, &m.content), ..m.clone() };
+                        &labelled
+                    }
+                    None => m,
+                };
                 let (content, capped) = match m.content.as_str() {
                     Some(_) => {
                         let text = extract_text(m)
@@ -1162,6 +1179,7 @@ mod tests {
             prompt_tokens: None,
             sender_principal_id: None,
             sender_username: None,
+            sender_native_identity: None,
         }
     }
     fn asst_tools(id: i64, tool_ids: &[&str], prompt_tokens: Option<i32>) -> StoredMessage {
@@ -1176,6 +1194,7 @@ mod tests {
             prompt_tokens,
             sender_principal_id: None,
             sender_username: None,
+            sender_native_identity: None,
         }
     }
     fn asst_text(id: i64, text: &str, prompt_tokens: Option<i32>) -> StoredMessage {
@@ -1186,6 +1205,7 @@ mod tests {
             prompt_tokens,
             sender_principal_id: None,
             sender_username: None,
+            sender_native_identity: None,
         }
     }
     fn tool(id: i64, tool_use_id: &str, text: &str) -> StoredMessage {
@@ -1197,6 +1217,7 @@ mod tests {
             prompt_tokens: None,
             sender_principal_id: None,
             sender_username: None,
+            sender_native_identity: None,
         }
     }
     fn tool_text(m: &Message) -> String {
@@ -1283,6 +1304,7 @@ mod tests {
                 prompt_tokens: None,
                 sender_principal_id: None,
                 sender_username: None,
+                sender_native_identity: None,
             },
         ];
         let (rendered, elided) = render(&m, W, false);
@@ -1306,6 +1328,7 @@ mod tests {
                 prompt_tokens: None,
                 sender_principal_id: None,
                 sender_username: None,
+                sender_native_identity: None,
             },
         ];
         let (r, elided) = render(&m, W, false);
@@ -1412,6 +1435,7 @@ mod tests {
             prompt_tokens: None,
             sender_principal_id: None,
             sender_username: None,
+            sender_native_identity: None,
         }];
         let (r_ok, elided_ok) = render(&ok, W, false);
         assert_eq!(
@@ -1433,6 +1457,7 @@ mod tests {
             prompt_tokens: None,
             sender_principal_id: None,
             sender_username: None,
+            sender_native_identity: None,
         }];
         let (r_big, elided_big) = render(&big, W, false);
         let blocks = r_big[0].content.as_array().expect("array content");
@@ -1798,6 +1823,7 @@ mod tests {
                 prompt_tokens: None,
                 sender_principal_id: None,
                 sender_username: None,
+                sender_native_identity: None,
             },
         ];
         let (_, elided) = render(&m, W, false);
@@ -1821,6 +1847,7 @@ mod tests {
                 prompt_tokens: None,
                 sender_principal_id: None,
                 sender_username: None,
+                sender_native_identity: None,
             },
         ];
         let (_, elided) = render(&m, W, false);
@@ -1828,7 +1855,7 @@ mod tests {
     }
 
     fn asst_blocks(id: i64, blocks: serde_json::Value) -> StoredMessage {
-        StoredMessage { id, role: StoreRole::Assistant, content: blocks, prompt_tokens: None, sender_principal_id: None, sender_username: None }
+        StoredMessage { id, role: StoreRole::Assistant, content: blocks, prompt_tokens: None, sender_principal_id: None, sender_username: None, sender_native_identity: None }
     }
     fn think(sig: &str) -> serde_json::Value {
         serde_json::json!({"type": "thinking", "thinking": "hm", "signature": sig})
@@ -1913,6 +1940,7 @@ mod attachment_tests {
             prompt_tokens: None,
             sender_principal_id: None,
             sender_username: None,
+            sender_native_identity: None,
         };
         let out = resolve_attachment_blocks(&[m], 6, &HashMap::new(), &HashSet::new());
         out[0].content[0]["text"].as_str().unwrap().to_string()
@@ -2021,6 +2049,7 @@ mod attachment_tests {
             prompt_tokens: None,
             sender_principal_id: None,
             sender_username: None,
+            sender_native_identity: None,
         };
         let out = resolve_attachment_blocks(&[m], 6, &HashMap::new(), &HashSet::new());
         let text = out[0].content[0]["text"].as_str().unwrap();
@@ -2036,6 +2065,7 @@ mod attachment_tests {
             prompt_tokens: None,
             sender_principal_id: None,
             sender_username: None,
+            sender_native_identity: None,
         };
         let out = resolve_attachment_blocks(&[m], 6, &HashMap::new(), &HashSet::new());
         let text = out[0].content[0]["text"].as_str().unwrap();
@@ -2089,6 +2119,7 @@ mod attachment_tests {
             prompt_tokens: None,
             sender_principal_id: None,
             sender_username: None,
+            sender_native_identity: None,
         }
     }
 
@@ -2106,6 +2137,7 @@ mod attachment_tests {
             prompt_tokens: None,
             sender_principal_id: None,
             sender_username: None,
+            sender_native_identity: None,
         };
         let said = HashMap::from([("ef".to_string(), "second words".to_string()), ("ab".to_string(), "[unsupported audio format]".to_string())]);
         let out = resolve_attachment_blocks_with(&[msg(1), msg(2)], 2, &HashMap::new(), &HashSet::new(), &said);
@@ -2172,6 +2204,7 @@ mod attachment_tests {
             prompt_tokens: None,
             sender_principal_id: None,
             sender_username: None,
+            sender_native_identity: None,
         }];
         let out = resolve_attachment_blocks(&messages, 1, &HashMap::new(), &HashSet::new());
         assert_eq!(out[0].content, messages[0].content);
@@ -2341,6 +2374,7 @@ mod attachment_tests {
             prompt_tokens: None,
             sender_principal_id: None,
             sender_username: None,
+            sender_native_identity: None,
         };
         let (rendered, elided) = render(&[m], MIN_CONTEXT_WINDOW_TOKENS, false);
         assert_eq!(rendered[0].content[1], doc);

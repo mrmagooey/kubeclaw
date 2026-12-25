@@ -376,11 +376,23 @@ async fn below_the_threshold_nothing_is_folded_above_it_everything_old_is() {
     // threshold, so nothing is ever compacted.
     {
         let (alice, conv) = setup_conv(&pool, "chan-a").await;
+        // A direct, owned conversation: its history renders without speaker labels.
+        sqlx::query("UPDATE conversation SET owner_principal = $1 WHERE id = $2")
+            .bind(alice.0)
+            .bind(conv.0)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let direct = |turn: &str| {
+            let mut c = turn_ctx(conv, alice, "chan-a", turn);
+            c.origin.direct = true;
+            c
+        };
         let fake = Arc::new(FakeLlm::scripted(vec![reply("a", 1_000), reply("b", 10)]));
         let sink = Arc::new(RecordingSink::default());
         let deps = deps_with(&pool, fake.clone(), sink);
-        run(&deps, turn_ctx(conv, alice, "chan-a", "t-1"), "one").await;
-        run(&deps, turn_ctx(conv, alice, "chan-a", "t-2"), "two").await;
+        run(&deps, direct("t-1"), "one").await;
+        run(&deps, direct("t-2"), "two").await;
 
         assert_eq!(
             summary_count(&pool, conv).await,
