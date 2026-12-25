@@ -19,6 +19,10 @@ pub const MAX_EXPANDED_BYTES: usize = 65_536;
 pub const MAX_DEPTH: usize = 32;
 /// `pattern` values plus `patternProperties` keys in the inlined schema.
 pub const MAX_PATTERNS: usize = 64;
+/// Compiled-program size limit for one pattern, in bytes.
+pub const PATTERN_SIZE_LIMIT: usize = 256 * 1024;
+/// Group nesting limit for one pattern.
+pub const PATTERN_NEST_LIMIT: u32 = 32;
 /// Bytes in one pattern.
 pub const MAX_PATTERN_BYTES: usize = 1_024;
 
@@ -264,8 +268,12 @@ impl<'a> Walker<'a> {
         if self.patterns > MAX_PATTERNS {
             return Err(SubsetRefusal::TooManyPatterns);
         }
-        let translated = pattern.replace("\\/", "/").replace("[^]", "(?s:.)");
-        regex::Regex::new(&translated)
+        // The raw text, exactly as the validator will read it: any rewrite here would let the probe and the
+        // validator see different patterns. The limits keep a pattern the engine accepts from being costly to run.
+        regex::RegexBuilder::new(pattern)
+            .size_limit(PATTERN_SIZE_LIMIT)
+            .nest_limit(PATTERN_NEST_LIMIT)
+            .build()
             .map(|_| ())
             .map_err(|_| SubsetRefusal::PatternUnsupported)
     }
@@ -288,8 +296,16 @@ impl<'a> Walker<'a> {
         if self.stack.contains(&canonical) {
             return Err(SubsetRefusal::RecursiveRef);
         }
+        // Each hop costs one level and one node, so a chain of bare references is bounded like any other nesting.
+        if depth + 1 > MAX_DEPTH {
+            return Err(SubsetRefusal::TooDeep);
+        }
+        self.nodes += 1;
+        if self.nodes > MAX_NODES {
+            return Err(SubsetRefusal::TooManyNodes);
+        }
         self.stack.push(canonical);
-        let inlined = self.schema(target, depth);
+        let inlined = self.schema(target, depth + 1);
         self.stack.pop();
         inlined
     }
@@ -477,10 +493,10 @@ mod tests {
             json!({"$ref":"#/$defs/d0","$defs":defs})
         }
         let t = std::time::Instant::now();
-        // 64 definitions nest 64 deep once expanded, so the depth limit trips first; both refusals come back at once.
+        // 64 definitions nest far past the depth limit once expanded, so depth trips first; both refuse at once.
         assert_eq!(refusal(chain(64)), SubsetRefusal::TooDeep);
-        // Shallow enough for depth, exponential in nodes (2^25 leaves): the node count stops it.
-        assert_eq!(refusal(chain(25)), SubsetRefusal::TooManyNodes);
+        // Shallow enough for depth (two levels per definition), exponential in nodes: the node count stops it.
+        assert_eq!(refusal(chain(14)), SubsetRefusal::TooManyNodes);
         assert!(t.elapsed() < std::time::Duration::from_secs(1));
         // Wide rather than deep: one allOf fanning out past the cap.
         let wide = json!({"allOf": (0..=MAX_NODES).map(|_| json!({})).collect::<Vec<_>>()});
@@ -735,10 +751,9 @@ mod tests {
         ] {
             assert_eq!(pat(p), Err(SubsetRefusal::PatternUnsupported), "{p}");
         }
-        // The two translations.
-        assert!(pat("^[^]*$").is_ok());
-        assert!(pat("^a\\/b$").is_ok());
+        // Patterns are probed exactly as written.
         assert!(pat("^[a-z]{1,8}$").is_ok());
+        assert!(pat("^[a-z]+$").is_ok());
         // `patternProperties` keys are patterns too.
         let s = json!({"patternProperties":{"^(?=a)":{}}});
         assert_eq!(refusal(s), SubsetRefusal::PatternUnsupported);
@@ -897,5 +912,82 @@ mod tests {
         assert_eq!(names, ALL_REASONS);
         let unique: std::collections::BTreeSet<_> = names.iter().collect();
         assert_eq!(unique.len(), ALL_REASONS.len());
+    }
+
+    #[test]
+    fn pattern_is_probed_raw_without_rewrites() {
+        let pat = |p: &str| inline_bounded(&json!({"pattern": p}));
+        // `[^]` is not valid for the regex engine; the validator reads it differently, so it is refused as written.
+        assert_eq!(pat("[^]"), Err(SubsetRefusal::PatternUnsupported));
+        // A rewrite of `[^]` inside a class would have hidden this real lookahead from the probe.
+        assert_eq!(pat("[\\[^](?=x)]"), Err(SubsetRefusal::PatternUnsupported));
+        assert!(pat("^[a-z]+$").is_ok());
+        // Record how the engine treats the common superfluous escape of a slash.
+        let slash = pat("^a\\/b$");
+        assert!(slash.is_ok(), "{slash:?}");
+    }
+
+    #[test]
+    fn costly_patterns_are_refused_by_the_probe_limits() {
+        let pat = |p: &str| inline_bounded(&json!({"pattern": p}));
+        assert_eq!(
+            pat("(.{100}){100}x"),
+            Err(SubsetRefusal::PatternUnsupported)
+        );
+        let deep = format!("{}a{}", "(".repeat(40), ")".repeat(40));
+        assert_eq!(pat(&deep), Err(SubsetRefusal::PatternUnsupported));
+        assert!(pat("^(ab){1,10}$").is_ok());
+    }
+
+    #[test]
+    fn pure_ref_chain_is_too_deep_without_overflowing() {
+        let n = 2000;
+        let mut defs = Map::new();
+        for i in 0..n {
+            let body = if i + 1 < n {
+                json!({"$ref": format!("#/$defs/{}", i + 1)})
+            } else {
+                json!({"type":"string"})
+            };
+            defs.insert(i.to_string(), body);
+        }
+        let s = json!({"$ref":"#/$defs/0","$defs":defs});
+        let r = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || inline_bounded(&s))
+            .unwrap()
+            .join()
+            .expect("a ref chain must not overflow the stack");
+        assert_eq!(r, Err(SubsetRefusal::TooDeep));
+    }
+
+    #[test]
+    fn ref_only_fan_out_counts_hops_as_nodes() {
+        // Many references to one empty-ish definition: each hop is a node even though the target is tiny.
+        let uses: Vec<Value> = (0..600).map(|_| json!({"$ref":"#/$defs/e"})).collect();
+        let s = json!({"$defs":{"e":true},"allOf":uses});
+        assert_eq!(refusal(s), SubsetRefusal::TooManyNodes);
+    }
+
+    #[test]
+    fn expanded_bytes_guard_stops_the_walk_early() {
+        let big = "x".repeat(20_000);
+        let uses: Vec<Value> = (0..400).map(|_| json!({"$ref":"#/$defs/d"})).collect();
+        let s = json!({"$defs":{"d":{"description":big}},"allOf":uses});
+        let mut w = Walker {
+            root: &s,
+            nodes: 0,
+            bytes: 0,
+            patterns: 0,
+            stack: vec![String::new()],
+        };
+        assert_eq!(w.schema(&s, 1), Err(SubsetRefusal::TooLarge));
+        // Without the guard the walk would copy all 400 (8 MB); with it, it stops one copy past the cap.
+        assert!(
+            w.bytes <= MAX_EXPANDED_BYTES + 20_100,
+            "walked {} bytes",
+            w.bytes
+        );
+        assert!(w.nodes < 10, "built {} nodes", w.nodes);
     }
 }
