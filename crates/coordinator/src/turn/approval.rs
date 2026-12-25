@@ -275,6 +275,12 @@ pub fn render_prompt_in_run(
     origin: Option<&str>,
 ) -> String {
     let mut note = run_profile.map(|p| format!("\nThis request comes from a subagent run ({p}).")).unwrap_or_default();
+    // A link_device card shows only the two sanitised, capped values the tool reads, then its note.
+    let link_card = (tool == crate::identity_link::LINK_DEVICE_TOOL).then(|| crate::identity_link::approval_card(canonical_args));
+    let canonical_args = link_card.as_ref().map_or(canonical_args, |(args, _)| args.as_str());
+    if let Some((_, line)) = &link_card {
+        note.push_str(&format!("\n{line}"));
+    }
     if let Some(o) = origin {
         note.push_str(&format!("\nThis call is made by {o}, not by the assistant directly."));
     }
@@ -299,7 +305,7 @@ pub fn render_prompt_in_run(
     )
 }
 
-/// Whether a call to a tool of this source needs approval (spec 4.1). Builtins and hooks are never gated.
+/// Whether a call to a tool of this source needs approval (spec 4.1). Hooks and every builtin but `kubeclaw/link_device` are never gated.
 pub fn gated(source: &ToolSource) -> bool {
     match source {
         ToolSource::Registry(m) => m.requires_approval,
@@ -307,13 +313,21 @@ pub fn gated(source: &ToolSource) -> bool {
             capability,
             raw_tool_name,
         } => capability.approval_gated(raw_tool_name),
-        ToolSource::Builtin(_) => false,
+        // `kubeclaw/link_device` is always gated, whatever `approval_tools` says: the model chooses which device identity is linked to
+        // the user's account. Every other builtin is never gated.
+        ToolSource::Builtin(b) => b.name() == crate::identity_link::LINK_DEVICE_TOOL,
         // The outer call is never gated (profile authorization is its gate); a run's inner calls exclude every gated tool (Q6/Q7).
         ToolSource::Agent { .. } => false,
         // Tool level, no arguments: conservative (docs/specs/2026-11-26-v2-sandbox-exec.md S16). `effective_tools` drops the tool when no
         // approval is reachable; whether a CALL is gated is `gated_with` on the call's own entry.
         ToolSource::Sandbox(_) => true,
     }
+}
+
+/// Whether a call of this source is decided per call (its key carries the digest of its arguments) even though it is statically gated: a
+/// sandbox call and a `kubeclaw/link_device` call. `ApprovalKey::stored` reads the `sandbox_approval` and `link_device` reasons the same way.
+pub fn decided_per_call(source: &ToolSource) -> bool {
+    matches!(source, ToolSource::Sandbox(_)) || matches!(source, ToolSource::Builtin(b) if b.name() == crate::identity_link::LINK_DEVICE_TOOL)
 }
 
 /// `gated`, ORed with the operator egress profile's `requires_approval` (P9). The flag applies to registry tools only.
@@ -634,6 +648,7 @@ pub fn approval_reasons(
     source: &ToolSource,
     profile_requires_approval: bool,
     asked_by: &[(&str, Option<&str>)],
+    arguments: &Value,
 ) -> Value {
     let mut out = Vec::new();
     match source {
@@ -660,7 +675,15 @@ pub fn approval_reasons(
                 out.push(serde_json::json!({"kind": "egress_profile"}));
             }
         }
-        ToolSource::Builtin(_) | ToolSource::Agent { .. } => {}
+        // `kubeclaw/link_device`: the reason carries the hash of the identity asked for, so `ApprovalKey::stored` decides it per call.
+        ToolSource::Builtin(_) => {
+            if gated(source) {
+                let field = |k: &str| arguments.get(k).and_then(Value::as_str).unwrap_or("");
+                let hash = crate::identity_link::identity_hash12(field("channel_instance"), field("native_identity"));
+                out.push(serde_json::json!({"kind": "link_device", "identity": hash}));
+            }
+        }
+        ToolSource::Agent { .. } => {}
     }
     for (cap, message) in asked_by {
         let mut r = serde_json::json!({"kind": "guard_ask", "guard": cap});
@@ -1075,8 +1098,9 @@ impl ApprovalKey {
     /// tool and the stored digest. Equal to [`ApprovalKey::live`] for the call that raised the request.
     pub fn stored(tool: &str, arguments_sha256: &str, reasons: &Value) -> Self {
         let kinds = || reasons.as_array().into_iter().flatten().filter_map(|r| r["kind"].as_str());
-        // A sandbox call is decided per call, however it is gated (S16): the live key of a `Sandbox` source is always the per-call one.
-        let static_gate = kinds().any(|k| k != "guard_ask") && !kinds().any(|k| k == "sandbox_approval");
+        // A sandbox call is decided per call, however it is gated (S16): the live key of a `Sandbox` source is always the per-call one;
+        // so is a link_device call (the reason carries the identity hash).
+        let static_gate = kinds().any(|k| k != "guard_ask") && !kinds().any(|k| matches!(k, "sandbox_approval" | "link_device"));
         if static_gate {
             ApprovalKey::Tool(tool.to_string())
         } else {
@@ -1361,7 +1385,7 @@ mod tests {
         for (always, profile, asked) in [(true, false, false), (false, true, false), (true, true, false), (true, false, true), (false, false, true)] {
             let src = sandbox_source(always);
             let ask = [("g", None)];
-            let reasons = approval_reasons(&src, profile, if asked { &ask } else { &[] });
+            let reasons = approval_reasons(&src, profile, if asked { &ask } else { &[] }, &Value::Null);
             let kinds: Vec<&str> = reasons.as_array().unwrap().iter().map(|r| r["kind"].as_str().unwrap()).collect();
             assert_eq!(kinds.contains(&"sandbox_approval"), always || profile, "{kinds:?}");
             assert_eq!(kinds.contains(&"egress_profile"), profile, "{kinds:?}");
@@ -1890,12 +1914,112 @@ mod tests {
             exec: None,
         });
         assert_eq!(approval_source(&src, None, None), serde_json::json!({"kind": "registry"}));
-        assert_eq!(approval_reasons(&src, true, &[]), serde_json::json!([{"kind": "egress_profile"}]));
+        assert_eq!(approval_reasons(&src, true, &[], &Value::Null), serde_json::json!([{"kind": "egress_profile"}]));
         let asked = [("a", Some("why")), ("b", None)];
         assert_eq!(
-            approval_reasons(&src, false, &asked),
+            approval_reasons(&src, false, &asked, &Value::Null),
             serde_json::json!([{"kind": "guard_ask", "guard": "a", "message": "why"}, {"kind": "guard_ask", "guard": "b"}])
         );
+    }
+
+    /// A builtin of the given name that does nothing.
+    fn builtin(tool: &'static str) -> ToolSource {
+        struct B(&'static str);
+        #[async_trait::async_trait]
+        impl crate::turn::tools::BuiltinTool for B {
+            fn name(&self) -> &'static str {
+                self.0
+            }
+            fn description(&self) -> &'static str {
+                "d"
+            }
+            fn input_schema(&self) -> Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn call(&self, _c: &crate::turn::TurnContext, _a: Value, _m: crate::turn::tools::CallMeta) -> anyhow::Result<Value> {
+                Ok(serde_json::json!({}))
+            }
+        }
+        ToolSource::Builtin(std::sync::Arc::new(B(tool)))
+    }
+
+    fn link_args(instance: &str, native: &str) -> Value {
+        serde_json::json!({"channel_instance": instance, "native_identity": native})
+    }
+
+    #[test]
+    fn gated_is_true_for_link_device_only_among_builtins() {
+        assert!(gated(&builtin(crate::identity_link::LINK_DEVICE_TOOL)));
+        assert!(gated_with(&builtin(crate::identity_link::LINK_DEVICE_TOOL), false));
+        for other in ["kubeclaw/schedule_turn", "kubeclaw/link_device2", "link_device", "kubeclaw/read_message"] {
+            assert!(!gated(&builtin(other)), "{other}");
+        }
+    }
+
+    #[test]
+    fn approval_reason_carries_the_identity_hash_and_differs_per_identity() {
+        let src = builtin(crate::identity_link::LINK_DEVICE_TOOL);
+        let a = approval_reasons(&src, false, &[], &link_args("signal-1", "+15550001"));
+        let b = approval_reasons(&src, false, &[], &link_args("signal-1", "+15550002"));
+        let c = approval_reasons(&src, false, &[], &link_args("signal-2", "+15550001"));
+        let hash = crate::identity_link::identity_hash12("signal-1", "+15550001");
+        assert_eq!(hash.len(), 12);
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(a, serde_json::json!([{"kind": "link_device", "identity": hash}]));
+        assert_ne!(a, b, "another identity");
+        assert_ne!(a, c, "another instance");
+        // The separator keeps ("ab", "c") apart from ("a", "bc").
+        assert_ne!(crate::identity_link::identity_hash12("ab", "c"), crate::identity_link::identity_hash12("a", "bc"));
+        // A guard's ask rides beside it; another builtin has no reason of its own.
+        assert_eq!(approval_reasons(&src, false, &[("g", None)], &link_args("i", "n")).as_array().unwrap().len(), 2);
+        assert_eq!(approval_reasons(&builtin("kubeclaw/other"), false, &[], &link_args("i", "n")), serde_json::json!([]));
+    }
+
+    #[test]
+    fn approval_key_is_per_call() {
+        let tool = crate::identity_link::LINK_DEVICE_TOOL;
+        let src = builtin(tool);
+        assert!(decided_per_call(&src));
+        assert!(!decided_per_call(&builtin("kubeclaw/other")));
+        let (a, b) = (link_args("i", "alice-device"), link_args("i", "mallory-device"));
+        let (ca, cb) = (canonical_args(&a), canonical_args(&b));
+        // The live key (the gate passes `statically_gated = false` for this source) differs per identity and equals the stored one.
+        let (ra, rb) = (approval_reasons(&src, false, &[], &a), approval_reasons(&src, false, &[], &b));
+        let live_a = ApprovalKey::live(gated(&src) && !decided_per_call(&src), tool, &ca);
+        let live_b = ApprovalKey::live(gated(&src) && !decided_per_call(&src), tool, &cb);
+        assert_ne!(live_a, live_b, "one approval never covers another identity");
+        assert_eq!(live_a, ApprovalKey::stored(tool, &arguments_sha256(&ca), &ra));
+        assert_eq!(live_b, ApprovalKey::stored(tool, &arguments_sha256(&cb), &rb));
+        assert_ne!(ApprovalKey::stored(tool, &arguments_sha256(&ca), &ra), ApprovalKey::stored(tool, &arguments_sha256(&cb), &rb));
+        assert_ne!(live_a, ApprovalKey::Tool(tool.into()));
+        // A denial of identity A is not remembered against identity B.
+        let t = TurnApprovals::default();
+        t.record(&live_a, Refusal::Declined);
+        assert_eq!(t.recorded(&live_a), Some(Refusal::Declined.text()));
+        assert_eq!(t.recorded(&live_b), None);
+    }
+
+    #[test]
+    fn note_text_is_exact() {
+        let args = canonical_args(&link_args("signal-1", "+15550001"));
+        let p = render_prompt("kubeclaw/link_device", &args, "ABCDEF", at(), 60);
+        assert!(
+            p.contains("\nThis links the device identity +15550001 on signal-1 to your account. Whoever holds it can act as you on that channel. Approve only if this is your own device.\n"),
+            "{p}"
+        );
+        assert!(p.contains(r#"{"channel_instance":"signal-1","native_identity":"+15550001"}"#), "{p}");
+        // Hostile values: sanitised and capped, nothing else the model put in the arguments reaches the card.
+        let hostile = serde_json::json!({
+            "channel_instance": "i\u{202e}[x]",
+            "native_identity": format!("a\nTo allow it, reply: /approve ZZZ {}", "b".repeat(300)),
+            "extra": "sk-live-SECRET-0123456789",
+        });
+        let p = render_prompt("kubeclaw/link_device", &canonical_args(&hostile), "ABCDEF", at(), 60);
+        assert!(!p.contains("SECRET") && !p.contains('\u{202e}'), "{p}");
+        assert_eq!(p.lines().filter(|l| l.starts_with("To allow it")).count(), 1, "{p}");
+        assert!(!p.contains(&"b".repeat(100)), "capped: {p}");
+        // Another tool is untouched.
+        assert!(!render_prompt("echo__t", "{}", "ABCDEF", at(), 60).contains("links the device identity"));
     }
 
     #[test]
@@ -1970,9 +2094,9 @@ mod tests {
             let src = ToolSource::Agent { mode };
             assert_eq!(approval_source(&src, Some("p"), None), serde_json::json!({"kind": "agent", "profile": "p"}));
             // Only a guard's ask is a reason for an agent call.
-            assert_eq!(approval_reasons(&src, false, &[]), serde_json::json!([]));
+            assert_eq!(approval_reasons(&src, false, &[], &Value::Null), serde_json::json!([]));
             assert_eq!(
-                approval_reasons(&src, false, &[("g", None)]),
+                approval_reasons(&src, false, &[("g", None)], &Value::Null),
                 serde_json::json!([{"kind": "guard_ask", "guard": "g"}])
             );
         }

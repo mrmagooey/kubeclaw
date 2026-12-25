@@ -1269,13 +1269,15 @@ async fn call_tool(
     principal: Uuid,
     args: serde_json::Value,
 ) -> anyhow::Result<serde_json::Value> {
-    let ctx = common::turn_ctx(
+    let mut ctx = common::turn_ctx(
         &h.pool,
         kubeclaw_store::PrincipalId(principal),
         channel_instance,
         "web-conv",
     )
     .await;
+    // The tool itself refuses anything but a direct inbound turn; the approval is the turn loop's.
+    ctx.origin = kubeclaw_coordinator::secrets::resolve::TurnOrigin::direct();
     LinkDeviceBuiltin::new(h.pool.clone(), h.deps.policy.clone())
         .call(&ctx, args, CallMeta { group_size: 1 })
         .await
@@ -2223,4 +2225,27 @@ async fn a_queued_group_message_runs_when_the_type_stops_being_attested_before_t
     let second = h.end().await;
     assert!(second.error.is_none(), "{second:?}");
     assert_eq!(started.recv().await, Some(2), "m2 reached the LLM");
+}
+
+#[tokio::test]
+async fn link_device_itself_refuses_a_scheduled_turn_and_a_conversation_that_is_not_direct() {
+    use kubeclaw_coordinator::turn::TurnKind;
+    let h = H::start("adapter_attested").await;
+    strong_channel(&h, "web-1").await;
+    let req = eligible_requester(&h, "rita", "web-1").await;
+    let tool = LinkDeviceBuiltin::new(h.pool.clone(), h.deps.policy.clone());
+    let base = common::turn_ctx(&h.pool, kubeclaw_store::PrincipalId(req), "web-1", "web-conv").await;
+    let mut scheduled = base;
+    scheduled.origin = kubeclaw_coordinator::secrets::resolve::TurnOrigin::direct();
+    scheduled.kind = TurnKind::Scheduled;
+    let e = tool.call(&scheduled, args(&h.instance, ACI_A), CallMeta { group_size: 1 }).await.expect_err("scheduled");
+    assert_eq!(e.to_string(), kubeclaw_coordinator::identity_link::TURN_KIND_REFUSAL);
+    scheduled.kind = TurnKind::Inbound;
+    scheduled.origin = Default::default();
+    let e = tool.call(&scheduled, args(&h.instance, ACI_A), CallMeta { group_size: 1 }).await.expect_err("not direct");
+    assert_eq!(e.to_string(), kubeclaw_coordinator::identity_link::NOT_DIRECT_REFUSAL);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM link_code").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(rows, 0);
+    assert_eq!(audit_count(&h, "request_refused;turn_kind").await, 1);
+    assert_eq!(audit_count(&h, "request_refused;not_direct").await, 1);
 }

@@ -128,6 +128,25 @@ impl BuiltinTool for Ping {
     }
 }
 
+/// Stands in for `kubeclaw/link_device`: records the arguments of every call that reaches the tool.
+struct LinkProbe(Arc<Mutex<Vec<Value>>>);
+#[async_trait::async_trait]
+impl BuiltinTool for LinkProbe {
+    fn name(&self) -> &'static str {
+        kubeclaw_coordinator::identity_link::LINK_DEVICE_TOOL
+    }
+    fn description(&self) -> &'static str {
+        "link"
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    async fn call(&self, _c: &TurnContext, a: Value, _m: CallMeta) -> anyhow::Result<Value> {
+        self.0.lock().unwrap().push(a);
+        Ok(json!({"code": "LINK-TEST"}))
+    }
+}
+
 /// Runs the inner provider, but first runs `hook` on its `at`-th call (used to change state between the visible list
 /// and the dispatch of a tool call).
 struct HookLlm {
@@ -161,6 +180,8 @@ struct W {
     jobs: Arc<FakeJobRunner>,
     llm: Arc<FakeLlm>,
     deps: Arc<TurnDeps>,
+    /// The arguments of every `kubeclaw/link_device` call that ran.
+    link_calls: Arc<Mutex<Vec<Value>>>,
 }
 
 fn send_tool() -> McpTool {
@@ -218,7 +239,7 @@ async fn world_built(
         .execute(&pool)
         .await
         .unwrap();
-    for res in ["capability:mail", "tool:reg_gated", "tool:plain", "tool:bg_gated", "tool:ping"] {
+    for res in ["capability:mail", "tool:reg_gated", "tool:plain", "tool:bg_gated", "tool:ping", "tool:kubeclaw/link_device"] {
         grant_both(&pool, &t.principal, CHAN, res).await;
     }
     let mut results = HashMap::new();
@@ -246,7 +267,8 @@ async fn world_built(
     let provider: Arc<dyn LlmProvider> = llm.unwrap_or_else(|| fake_llm.clone());
     let mut d = rich_deps(pool.clone(), provider, cap.clone(), sink.clone());
     d.jobs = jobs.clone();
-    d.builtins = vec![Arc::new(Ping)];
+    let link_calls = Arc::new(Mutex::new(Vec::new()));
+    d.builtins = vec![Arc::new(Ping), Arc::new(LinkProbe(link_calls.clone()))];
     d.turn_control = Arc::new(TurnControl::default().with_approval_timeout(timeout).with_approval_max_args_bytes(ceiling));
     W {
         pool,
@@ -257,6 +279,7 @@ async fn world_built(
         jobs,
         llm: fake_llm,
         deps: Arc::new(d),
+        link_calls,
     }
 }
 
@@ -1394,4 +1417,168 @@ async fn frame_and_resolved_sent_only_when_the_feature_is_on() {
     let resolved = w.sink.resolved.lock().unwrap().clone();
     assert_eq!(resolved.len(), 1);
     assert_eq!((resolved[0].state.as_str(), resolved[0].resolution.as_str()), ("denied", "api"));
+}
+
+// ---- kubeclaw/link_device: refused outside a direct inbound turn, always approved per call ----
+
+const LINK_TURN_KIND: &str = "This tool only works when you ask for it yourself in a direct message; it was not run.";
+const LINK_NOT_DIRECT: &str = "This tool only works in a direct conversation; it was not run.";
+const LINK: &str = "kubeclaw/link_device";
+
+fn link_args(identity: &str) -> Value {
+    json!({"channel_instance": "signal-1", "native_identity": identity})
+}
+
+/// `spawn_turn`, with the admitting conversation declared direct or not.
+async fn spawn_link_turn(w: &W, kind: TurnKind, conv: &str, direct: bool) -> Running {
+    let mut ctx = turn_ctx(&w.pool, w.alice, CHAN, conv).await;
+    ctx.kind = kind;
+    ctx.native_identity = Some(NATIVE.to_string());
+    ctx.origin = if direct { kubeclaw_coordinator::secrets::resolve::TurnOrigin::direct() } else { Default::default() };
+    let turn_id = ctx.turn_id.0.clone();
+    let slot = match w.deps.turn_control.enter(
+        key(conv),
+        Admission { turn_id: turn_id.clone(), owner: owner(w), idempotency_key: None },
+    ) {
+        Entered::Running(g) => g,
+        _ => panic!("the conversation was expected to be idle"),
+    };
+    let deps = w.deps.clone();
+    let handle = tokio::spawn(async move {
+        let _slot = slot;
+        run_turn(&deps, ctx, Some("go".into()), Vec::new()).await
+    });
+    Running { handle, turn_id, conv: conv.to_string() }
+}
+
+async fn link_refused_audit(pool: &PgPool, reason: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = 'identity:link' AND reason = $1")
+        .bind(reason)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn link_device_refused_on_scheduled_task_result_agent_and_background_turns() {
+    let agent_kinds = [
+        TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: true, depth: 0, nest: false, scope_task: None },
+        TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: false, depth: 0, nest: false, scope_task: None },
+    ];
+    let kinds = [TurnKind::Scheduled, TurnKind::TaskResult, agent_kinds[0], agent_kinds[1]];
+    let before = kubeclaw_coordinator::identity_link::refused_count("turn_kind");
+    for (i, kind) in kinds.into_iter().enumerate() {
+        let w = world(vec![batch(vec![call("c1", LINK, link_args("alice-phone"))]), done()]).await;
+        // `direct` is true: only the turn kind is what refuses.
+        let r = spawn_link_turn(&w, kind, "c1", true).await;
+        finish(&w, r).await;
+        assert_eq!(text_of(&w, 1, "c1"), LINK_TURN_KIND, "{kind:?}");
+        assert!(w.sink.prompts().is_empty(), "{kind:?}: no approval was raised");
+        assert!(w.link_calls.lock().unwrap().is_empty(), "{kind:?}: the tool did not run");
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM approval_request").fetch_one(&w.pool).await.unwrap();
+        assert_eq!(n, 0, "{kind:?}: no approval row");
+        assert_eq!(link_refused_audit(&w.pool, "request_refused;turn_kind").await, 1, "{kind:?}");
+        assert!(kubeclaw_coordinator::identity_link::refused_count("turn_kind") > before + i as u64, "counted");
+    }
+}
+
+#[tokio::test]
+async fn link_device_refused_when_not_direct() {
+    let w = world(vec![batch(vec![call("c1", LINK, link_args("alice-phone"))]), done()]).await;
+    let before = kubeclaw_coordinator::identity_link::refused_count("not_direct");
+    let r = spawn_link_turn(&w, TurnKind::Inbound, "c1", false).await;
+    finish(&w, r).await;
+    assert_eq!(text_of(&w, 1, "c1"), LINK_NOT_DIRECT);
+    assert!(w.sink.prompts().is_empty());
+    assert!(w.link_calls.lock().unwrap().is_empty());
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM approval_request").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(n, 0);
+    assert_eq!(link_refused_audit(&w.pool, "request_refused;not_direct").await, 1);
+    assert!(kubeclaw_coordinator::identity_link::refused_count("not_direct") > before);
+}
+
+#[tokio::test]
+async fn link_device_in_a_direct_inbound_turn_parks_for_approval_and_runs_only_when_approved() {
+    let w = world(vec![batch(vec![call("c1", LINK, link_args("alice-phone"))]), done()]).await;
+    let r = spawn_link_turn(&w, TurnKind::Inbound, "c1", true).await;
+    let (code, text) = prompt(&w, 1).await;
+    assert!(text.contains("This links the device identity alice-phone on signal-1 to your account."), "{text}");
+    assert!(w.link_calls.lock().unwrap().is_empty(), "nothing ran before the decision");
+    decide(&w, "c1", &code, Decision::Approve).await.unwrap();
+    finish(&w, r).await;
+    assert_eq!(w.link_calls.lock().unwrap().clone(), vec![link_args("alice-phone")]);
+    assert!(text_of(&w, 1, "c1").contains("LINK-TEST"));
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM approval_request WHERE reasons @> $1::jsonb")
+        .bind(json!([{"kind": "link_device", "identity": kubeclaw_coordinator::identity_link::identity_hash12("signal-1", "alice-phone")}]).to_string())
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1, "the row carries the identity hash");
+}
+
+#[tokio::test]
+async fn an_approval_for_identity_a_does_not_allow_identity_b_in_the_same_turn() {
+    let w = world(vec![
+        batch(vec![call("c1", LINK, link_args("alice-phone"))]),
+        batch(vec![call("c2", LINK, link_args("mallory-phone"))]),
+        done(),
+    ])
+    .await;
+    let r = spawn_link_turn(&w, TurnKind::Inbound, "c1", true).await;
+    let (code, _) = prompt(&w, 1).await;
+    decide(&w, "c1", &code, Decision::Approve).await.unwrap();
+    // The second call, another identity, raises its own prompt: the first approval does not carry over.
+    let (code2, text2) = prompt(&w, 2).await;
+    assert!(text2.contains("mallory-phone"), "{text2}");
+    assert_ne!(code, code2);
+    assert_eq!(w.link_calls.lock().unwrap().clone(), vec![link_args("alice-phone")], "B has not run");
+    decide(&w, "c1", &code2, Decision::Deny).await.unwrap();
+    finish(&w, r).await;
+    assert_eq!(text_of(&w, 2, "c2"), DECLINED);
+    assert_eq!(w.link_calls.lock().unwrap().clone(), vec![link_args("alice-phone")]);
+}
+
+#[tokio::test]
+async fn link_device_does_not_run_when_no_approval_surface_is_reachable() {
+    let w = world(vec![batch(vec![call("c1", LINK, link_args("alice-phone"))]), done()]).await;
+    w.sink.set_outcome(RouteOutcome::Dropped);
+    let r = spawn_link_turn(&w, TurnKind::Inbound, "c1", true).await;
+    finish(&w, r).await;
+    assert_eq!(text_of(&w, 1, "c1"), NOT_DELIVERED);
+    assert!(w.link_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_empty_or_wildcard_approval_tools_does_not_remove_the_link_device_gate() {
+    for list in ["[]", "[\"*\"]"] {
+        let w = world(vec![batch(vec![call("c1", LINK, link_args("alice-phone"))]), done()]).await;
+        sqlx::query("UPDATE capability_manifest SET approval_tools = $1::jsonb").bind(list).execute(&w.pool).await.unwrap();
+        let r = spawn_link_turn(&w, TurnKind::Inbound, "c1", true).await;
+        let (code, _) = prompt(&w, 1).await;
+        assert!(w.link_calls.lock().unwrap().is_empty(), "{list}: held for approval");
+        decide(&w, "c1", &code, Decision::Deny).await.unwrap();
+        finish(&w, r).await;
+        assert_eq!(text_of(&w, 1, "c1"), DECLINED, "{list}");
+        assert!(w.link_calls.lock().unwrap().is_empty(), "{list}");
+    }
+}
+
+#[tokio::test]
+async fn a_denial_of_one_link_device_identity_does_not_refuse_another() {
+    let w = world(vec![
+        batch(vec![call("c1", LINK, link_args("mallory-phone"))]),
+        batch(vec![call("c2", LINK, link_args("alice-phone"))]),
+        done(),
+    ])
+    .await;
+    let r = spawn_link_turn(&w, TurnKind::Inbound, "c1", true).await;
+    let (code, _) = prompt(&w, 1).await;
+    decide(&w, "c1", &code, Decision::Deny).await.unwrap();
+    // The second identity is asked about, not refused from the memory of the first denial.
+    let (code2, text2) = prompt(&w, 2).await;
+    assert!(text2.contains("alice-phone"), "{text2}");
+    decide(&w, "c1", &code2, Decision::Approve).await.unwrap();
+    finish(&w, r).await;
+    assert_eq!(text_of(&w, 1, "c1"), DECLINED);
+    assert_eq!(w.link_calls.lock().unwrap().clone(), vec![link_args("alice-phone")]);
 }

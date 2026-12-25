@@ -1062,6 +1062,9 @@ async fn approval_gate(
     // P13: an in-run approval is counted once, by how it ended. The default is `cancelled`: dropping this future (the run's deadline, a
     // parent cancel) at any await point below is that outcome; every return path that knows better sets it first.
     let mut metric = RunApprovalMetric::new(run);
+    // A builtin's canonical string is its canonical arguments: a reason may carry a digest of part of them (`kubeclaw/link_device`).
+    let arguments: serde_json::Value = if matches!(source, ToolSource::Builtin(_)) { serde_json::from_str(&canon).unwrap_or_default() } else { serde_json::Value::Null };
+    let arguments = &arguments;
     // The resume step (`pre_approval` is `Some`) acts on a request whose outcome was counted when it was decided, or at its expiry or cancel
     // (the decision's own transaction path): this gate counts nothing for it, so no later refusal counts the same call a second time.
     if run.is_some_and(|g| g.pre_approval.is_some()) {
@@ -1070,7 +1073,7 @@ async fn approval_gate(
     // Spec 4.2: a statically gated tool keeps one decision per tool; an ask-only call is decided per exact arguments.
     // A sandbox call is keyed per call, whatever gates it (docs/specs/2026-11-26-v2-sandbox-exec.md S16): a denied command must not suppress the
     // prompt of the next one. `ApprovalKey::stored` reads the `sandbox_approval` reason the same way.
-    let key = approval::ApprovalKey::live(statically_gated && !matches!(source, ToolSource::Sandbox(_)), name, &canon);
+    let key = approval::ApprovalKey::live(statically_gated && !approval::decided_per_call(source), name, &canon);
     // Refusals before a row exists carry a text-path audit row; their `via` is the channel's.
     let via = approval::Surface::Channel.via(&ctx.channel_instance);
     let audit = |reason: &'static str| {
@@ -1121,7 +1124,7 @@ async fn approval_gate(
     // else falls through to the disposition (a new park, counted against the cap) as a call that was never approved.
     let pre_approved = run.and_then(|g| g.pre_approval).is_some_and(|pre| {
         let asked_now: Vec<(&str, Option<&str>)> = asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
-        let reasons_now = approval::approval_reasons(source, profile_requires_approval, &asked_now);
+        let reasons_now = approval::approval_reasons(source, profile_requires_approval, &asked_now, arguments);
         pre.matches(name, &approval::arguments_sha256(&canon), &reasons_now, rewritten_by)
     });
     // An approved call is not refused from the execution's memory either: its owner decided that exact call, so a denial recorded for the
@@ -1171,7 +1174,7 @@ async fn approval_gate(
             conversation_ref: ctx.conversation_ref.clone(),
             tool: name.to_string(),
             source: approval::approval_source(source, agent_profile, agent_attachments),
-            reasons: approval::approval_reasons(source, profile_requires_approval, &asked),
+            reasons: approval::approval_reasons(source, profile_requires_approval, &asked, arguments),
             rewritten_by: rewritten_by.map(str::to_string),
             arguments_sha256: approval::arguments_sha256(&canon),
             rationale: rationale.map(str::to_string),
@@ -1194,7 +1197,7 @@ async fn approval_gate(
         canon: &canon,
         key,
         source: approval::approval_source(source, agent_profile, agent_attachments),
-        reasons: approval::approval_reasons(source, profile_requires_approval, &asked),
+        reasons: approval::approval_reasons(source, profile_requires_approval, &asked, arguments),
         asked: &asked,
         rewritten_by,
         rationale,
@@ -2186,16 +2189,12 @@ async fn admit_tool_call_steps<'a>(
             } else {
                 metrics::RefusalKind::Platform
             };
-            let by = (refusal.code == failure::FailureCode::NotPermitted)
-                .then_some(activity::RefusedBy::Policy);
-            return Ok(Err(AdmitStop::Refused((
-                kind,
-                error_result(&refusal.text),
-                refusal.code,
-                by,
-            ))));
+            let by = (refusal.code == failure::FailureCode::NotPermitted).then_some(activity::RefusedBy::Policy);
+            return Ok(Err(AdmitStop::Refused((kind, error_result(&refusal.text), refusal.code, by))));
         }
     }
+
+    if let Some(stop) = link_device_precheck(deps, ctx, &tool.source).await { return Ok(Err(stop)); }
 
     // #102: the model's arguments are untrusted. A registry or capability tool is only dispatched with arguments
     // that satisfy its declared schema; a violation goes back to the model as a retryable tool error. Built-ins
@@ -2361,6 +2360,16 @@ async fn admit_tool_call_steps<'a>(
         }
     }
     Ok(Ok(Admitted { tool, arguments, rewritten_by, agent: admission_slot.take(), sandbox_pre, scope }))
+}
+
+/// `kubeclaw/link_device` is refused outright outside a direct inbound turn, before any approval could be raised for it; `None` for
+/// every other tool and for a call that may go on to its approval.
+async fn link_device_precheck(deps: &TurnDeps, ctx: &TurnContext, source: &ToolSource) -> Option<AdmitStop> {
+    if !matches!(source, ToolSource::Builtin(b) if b.name() == crate::identity_link::LINK_DEVICE_TOOL) {
+        return None;
+    }
+    let text = crate::identity_link::precondition_refusal(&deps.pool, ctx).await?;
+    Some(AdmitStop::Refused((metrics::RefusalKind::Policy, error_result(text), failure::FailureCode::NotPermitted, None)))
 }
 
 /// The model-visible refusal text of the approval gate. A sandbox call's canonical string carries its stdin and settings, so the generic
@@ -7247,7 +7256,7 @@ mod claims_site_tests {
         let pre = PreApproval {
             tool: "gated".into(),
             arguments_sha256: approval::arguments_sha256(&canon),
-            reasons: approval::approval_reasons(&source, false, &[]),
+            reasons: approval::approval_reasons(&source, false, &[], &serde_json::Value::Null),
             rewritten_by: None,
         };
         let mut run = capability_run("preapproved_unit", uuid::Uuid::new_v4(), on, 1);
@@ -7272,7 +7281,7 @@ mod claims_site_tests {
         let pre = PreApproval {
             tool: "gated".into(),
             arguments_sha256: approval::arguments_sha256(&canon),
-            reasons: approval::approval_reasons(&source, false, &[]),
+            reasons: approval::approval_reasons(&source, false, &[], &serde_json::Value::Null),
             rewritten_by: None,
         };
         let approvals = approval::TurnApprovals::default();
