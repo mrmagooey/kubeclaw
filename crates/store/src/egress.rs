@@ -165,6 +165,25 @@ fn timed_out(e: anyhow::Error) -> anyhow::Error {
 /// The user row is read `FOR SHARE` first: a principal erase holds it `FOR UPDATE` for its whole transaction, so a registration either
 /// commits before the erase (and the erase deletes it) or waits for the erase, sees `erased_at` and registers nothing.
 pub async fn register_workload(pool: &PgPool, w: &Workload) -> anyhow::Result<()> {
+    register_live_workload(pool, w).await.map(|_| ())
+}
+
+/// What a registration left behind for its Job id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegisterOutcome {
+    /// The row exists and has not ended.
+    Live,
+    /// The user is erased (or gone), so no row was written.
+    ErasedPrincipal,
+    /// A row for this id exists and has already ended (a reused id): the caller must not start a Job under it.
+    Ended,
+}
+
+/// `register_workload`, then a read of the row: `Live` only when it exists with `ended_at IS NULL`.
+pub async fn register_live_workload(
+    pool: &PgPool,
+    w: &Workload,
+) -> anyhow::Result<RegisterOutcome> {
     let mut tx = pool.begin().await?;
     // Bounded: an erase holds this user row while it waits for the ingest lock; a tool dispatch must not stall behind it
     // (the caller fails open on the 55P03 this produces).
@@ -177,7 +196,7 @@ pub async fn register_workload(pool: &PgPool, w: &Workload) -> anyhow::Result<()
             .fetch_optional(&mut *tx)
             .await?;
     if erased == Some(true) {
-        return Ok(());
+        return Ok(RegisterOutcome::ErasedPrincipal);
     }
     sqlx::query(
         "INSERT INTO egress_workload (job_id, principal, turn_id, call_id, tool, task_id, agent_run_id) VALUES ($1, $2, $3, $4, $5, $6, $7) \
@@ -192,8 +211,118 @@ pub async fn register_workload(pool: &PgPool, w: &Workload) -> anyhow::Result<()
     .bind(w.agent_run_id)
     .execute(&mut *tx)
     .await?;
+    let ended: Option<bool> =
+        sqlx::query_scalar("SELECT ended_at IS NOT NULL FROM egress_workload WHERE job_id = $1")
+            .bind(w.job_id)
+            .fetch_optional(&mut *tx)
+            .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(match ended {
+        Some(false) => RegisterOutcome::Live,
+        Some(true) => RegisterOutcome::Ended,
+        None => RegisterOutcome::ErasedPrincipal,
+    })
+}
+
+/// Whether a Job is live, and the address of its pod once known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobLiveness {
+    Live {
+        pod_ip: Option<std::net::IpAddr>,
+    },
+    Ended,
+    /// No row (never registered, pruned, or erased with its user).
+    Unknown,
+}
+
+/// The liveness of a Job id. A stored address that does not parse is an error, never a silent `None`.
+pub async fn job_liveness(pool: &PgPool, job_id: Uuid) -> anyhow::Result<JobLiveness> {
+    let row: Option<(bool, Option<String>)> = sqlx::query_as(
+        "SELECT ended_at IS NOT NULL, host(pod_ip) FROM egress_workload WHERE job_id = $1",
+    )
+    .bind(job_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(match row {
+        None => JobLiveness::Unknown,
+        Some((true, _)) => JobLiveness::Ended,
+        Some((false, ip)) => JobLiveness::Live {
+            pod_ip: ip.map(|t| t.parse()).transpose()?,
+        },
+    })
+}
+
+/// Records the pod address and uid of a live Job once. True when written; false when already set, ended or unknown.
+pub async fn record_pod(
+    pool: &PgPool,
+    job_id: Uuid,
+    ip: std::net::IpAddr,
+    uid: &str,
+) -> anyhow::Result<bool> {
+    let r = sqlx::query(
+        "UPDATE egress_workload SET pod_ip = $2::inet, pod_uid = $3 WHERE job_id = $1 AND pod_ip IS NULL AND ended_at IS NULL",
+    )
+    .bind(job_id)
+    .bind(ip.to_string())
+    .bind(uid)
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected() == 1)
+}
+
+/// The most ids a caller binds to one `end_jobs` statement.
+pub const MAX_END_BATCH: usize = 500;
+
+/// Marks Jobs ended (write once: an already ended row keeps its first time). Returns the rows changed.
+pub async fn end_jobs(exec: impl sqlx::PgExecutor<'_>, ids: &[Uuid]) -> anyhow::Result<u64> {
+    let r = sqlx::query(
+        "UPDATE egress_workload SET ended_at = now() WHERE job_id = ANY($1) AND ended_at IS NULL",
+    )
+    .bind(ids)
+    .execute(exec)
+    .await?;
+    Ok(r.rows_affected())
+}
+
+/// A live registry row, as the sweep reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveRow {
+    pub job_id: Uuid,
+    pub task_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Live rows created more than `age` ago, oldest first, after the `(created_at, job_id)` cursor.
+pub async fn live_rows_older_than(
+    pool: &PgPool,
+    age: std::time::Duration,
+    after: Option<(DateTime<Utc>, Uuid)>,
+    limit: i64,
+) -> anyhow::Result<Vec<LiveRow>> {
+    let (after_at, after_id) = match after {
+        Some((t, i)) => (Some(t), Some(i)),
+        None => (None, None),
+    };
+    let rows: Vec<(Uuid, Option<Uuid>, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT job_id, task_id, created_at FROM egress_workload \
+         WHERE ended_at IS NULL AND created_at < now() - $1 \
+           AND ($2::timestamptz IS NULL OR (created_at, job_id) > ($2, $3)) \
+         ORDER BY created_at, job_id LIMIT $4",
+    )
+    .bind(age)
+    .bind(after_at)
+    .bind(after_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(job_id, task_id, created_at)| LiveRow {
+            job_id,
+            task_id,
+            created_at,
+        })
+        .collect())
 }
 
 /// `principal, turn_id, call_id, tool, task_id, agent_run_id` of an `egress_workload` row.
