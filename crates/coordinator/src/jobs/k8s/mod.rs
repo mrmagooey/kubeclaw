@@ -704,6 +704,8 @@ mod egress;
 mod env;
 mod exit;
 mod foreground;
+#[cfg(test)]
+mod guard_tests;
 mod pod_record;
 mod probe;
 #[cfg(test)]

@@ -1074,6 +1074,14 @@ pub async fn reap(deps: &TurnDeps) -> anyhow::Result<ReapReport> {
     .await
 }
 
+/// Ends the Job's registry row before its Job is deleted, so the Job's token stops working first. A failed write is logged and the
+/// delete still runs; the leader sweep ends a row left live.
+async fn end_registry_row(deps: &TurnDeps, id: task::TaskId) {
+    if let Err(e) = kubeclaw_store::egress::end_jobs(&deps.pool, &[id.0]).await {
+        tracing::warn!(task = %id.0, error = ?e, "ending a background job's registry row failed; the sweep ends it");
+    }
+}
+
 /// `reap` with an explicit tick deadline (spec P10): each delete is bounded, the pass stops at the deadline, and a
 /// timed-out delete is a failed delete (retried next tick). A database error marking one row reaped skips that row
 /// (the Job is already gone, the delete is idempotent next tick) instead of aborting the batch.
@@ -1092,6 +1100,7 @@ pub async fn reap_until(
         if deps.background.is_inflight(row.id) || !admission.admit(row.id, supervisor, false).await {
             continue;
         }
+        end_registry_row(deps, row.id).await;
         let gone = match bounded(
             Some(deadline),
             deps.background.config.bounds.call,

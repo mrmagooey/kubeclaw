@@ -21,7 +21,7 @@ pub(super) fn stdin_document(tool: &ToolManifestRow, inv: &ToolInvocation) -> an
     }
 }
 
-/// Guarantees the Job and its token Secret are reaped no matter how
+/// Guarantees the Job's registry row is ended and the Job and its token Secret are reaped no matter how
 /// `attempt()` exits — success, an early `?` (a catalog mismatch, a bad
 /// spec), an early `Ok(tool_job_failed(..))` return (Task 1: a failed
 /// `create`), or the pod's whole future being dropped
@@ -31,9 +31,11 @@ pub(super) fn stdin_document(tool: &ToolManifestRow, inv: &ToolInvocation) -> an
 /// timeout` is dropped without running anything sequenced after its next
 /// await point, so nothing "at the end" ever executes at all. `Drop` runs
 /// on every one of those paths, so it's the only place this can live.
-/// `Drop::drop` can't `.await`, so it hands the actual deletes to a
-/// detached task — best-effort, same as the reap this replaces (both
-/// discard the `Result`), but now unconditional rather than
+/// `Drop::drop` can't `.await`, so it hands the work to a detached task.
+/// The task ends the Job's registry row FIRST (three attempts, one second
+/// apart; a row that stays live is ended by the leader sweep), so the
+/// Job's token stops working before the pod goes away, and then deletes
+/// the Job and the Secret, best-effort and unconditional rather than
 /// happy-path-only. Architecture spec §7.2 requires a timed-out attempt to
 /// end in "Job reaped"; this is what makes that true.
 pub(super) struct JobCleanupGuard {
@@ -45,6 +47,8 @@ pub(super) struct JobCleanupGuard {
     /// V7: a Job with a managed mount is deleted with Foreground propagation (the Job object stays until its pods are gone, so
     /// "Job 404" in the release barrier means the pods are gone); never a Background delete for these.
     foreground: bool,
+    /// The registry and the Job's id when the Job carries a token: its row is ended before the Job is deleted.
+    registry: Option<(std::sync::Arc<dyn JobRegistry>, uuid::Uuid)>,
 }
 
 impl Drop for JobCleanupGuard {
@@ -58,7 +62,11 @@ impl Drop for JobCleanupGuard {
         let secrets = self.secrets.clone();
         let job_name = self.job_name.take();
         let secret_name = self.secret_name.take();
+        let registry = self.registry.take();
         tokio::spawn(async move {
+            if let Some((registry, job)) = registry {
+                end_row_with_retries(registry.as_ref(), job).await;
+            }
             if let Some(job_name) = job_name {
                 let _ = jobs.delete(&job_name, &job_params).await;
             }
@@ -67,6 +75,24 @@ impl Drop for JobCleanupGuard {
             }
         });
     }
+}
+
+/// Attempts to end a Job's registry row, and the pause between them.
+const END_ATTEMPTS: u32 = 3;
+const END_RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+/// Ends the row, retrying a failed write; after the last failure the sweep is left to end it.
+pub(super) async fn end_row_with_retries(registry: &dyn JobRegistry, job: uuid::Uuid) {
+    for attempt in 1..=END_ATTEMPTS {
+        match registry.end(job).await {
+            Ok(()) => return,
+            Err(e) => tracing::debug!(job = %job, attempt, error = ?e, "ending a job's registry row failed"),
+        }
+        if attempt < END_ATTEMPTS {
+            sleep(END_RETRY_PAUSE).await;
+        }
+    }
+    tracing::warn!(job = %job, "ending a job's registry row failed after 3 attempts; the sweep ends it");
 }
 
 /// Upper bound on awaiting the attach websocket task after stdin is closed (see `attach_and_feed_stdin`).
@@ -228,6 +254,7 @@ impl K8sJobRunner {
             job_name: Some(job_name.clone()),
             secret_name: None,
             foreground: managed,
+            registry: self.job_registry.clone().filter(|_| token.is_some()).map(|r| (r, job_uuid)),
         };
         // Task 1: every failure from here on is ordinary Kubernetes orchestration mechanics with no real exit code to
         // report -- fails only this tool call (`tool_job_failed`), never the whole turn.
@@ -241,6 +268,7 @@ impl K8sJobRunner {
                 if is_conflict(&e) {
                     // A live Job of that name belongs to an earlier call (a reused `job_id`): never delete it.
                     guard.job_name = None;
+                    guard.registry = None;
                 }
                 return Ok(tool_job_failed(&job_name, tool, inv, e));
             }

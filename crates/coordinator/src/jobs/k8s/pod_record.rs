@@ -154,6 +154,12 @@ pub(super) mod fake {
         pub answer: Mutex<Option<Result<bool, String>>>,
         /// Called with each recorded write; lets a test timestamp it against the apiserver's request log.
         pub on_record: Mutex<Option<Box<dyn Fn() + Send>>>,
+        /// The next `end` calls that fail, counted down.
+        pub end_failures: Mutex<u32>,
+        /// Called at each `end` call; lets a test order it against the apiserver's request log.
+        pub on_end: Mutex<Option<Box<dyn Fn() + Send>>>,
+        /// Every `end` call, failed or not.
+        pub end_calls: Mutex<Vec<tokio::time::Instant>>,
     }
 
     impl FakeRegistry {
@@ -180,6 +186,20 @@ pub(super) mod fake {
         }
 
         async fn end(&self, job: Uuid) -> anyhow::Result<()> {
+            if let Some(f) = self.on_end.lock().unwrap().as_ref() {
+                f();
+            }
+            self.end_calls
+                .lock()
+                .unwrap()
+                .push(tokio::time::Instant::now());
+            {
+                let mut left = self.end_failures.lock().unwrap();
+                if *left > 0 {
+                    *left -= 1;
+                    anyhow::bail!("the registry is down");
+                }
+            }
             self.ended.lock().unwrap().push(job);
             Ok(())
         }

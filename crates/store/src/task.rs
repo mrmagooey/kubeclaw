@@ -1156,6 +1156,7 @@ pub async fn complete_task_in_tx(
     .await?
     .rows_affected();
     if timed_out == 1 {
+        end_job_row_in_tx(tx, source, row.id.0).await?;
         // A system transition is audited too (spec R9): principal NULL = the coordinator itself.
         sqlx::query(
             "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
@@ -1194,6 +1195,7 @@ pub async fn complete_task_in_tx(
     .bind(filtered.as_str())
     .fetch_one(&mut **tx)
     .await?;
+    end_job_row_in_tx(tx, source, row.id.0).await?;
     let (result_text, result_truncated) = crate::task_event_outbox::result_text_of(
         content,
         crate::task_event_outbox::RESULT_MAX_CHARS,
@@ -1205,6 +1207,15 @@ pub async fn complete_task_in_tx(
     )
     .await?;
     Ok((CompleteOutcome::Completed(TaskRow::try_from(done)?), true))
+}
+
+/// Ends the egress registry row of a `job` task in the transaction that moved the task out of `running`, so a crash cannot leave
+/// a finished task with a live row. Other sources have no such row.
+async fn end_job_row_in_tx(tx: &mut Transaction<'_, Postgres>, source: &str, id: Uuid) -> anyhow::Result<()> {
+    if source == "job" {
+        crate::egress::end_jobs(&mut **tx, &[id]).await?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1227,9 +1238,12 @@ async fn finish_cancel(
         return Ok(CancelTaskOutcome::AlreadyFinished(status));
     }
     sqlx::query(
-        "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = $2, \
-                cancel_reason = 'cancelled' \
-         WHERE id = $1 AND status = 'running'",
+        "WITH upd AS ( \
+             UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = $2, \
+                    cancel_reason = 'cancelled' \
+             WHERE id = $1 AND status = 'running' RETURNING id, source) \
+         UPDATE egress_workload w SET ended_at = now() FROM upd \
+         WHERE upd.source = 'job' AND w.job_id = upd.id AND w.ended_at IS NULL",
     )
     .bind(id.0)
     .bind(cancelled_by)
@@ -1470,6 +1484,8 @@ pub async fn timeout_overdue(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<Ta
              SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
                     'task timed out: deadline passed', \
                     CASE WHEN source = 'job' THEN 'tool:' WHEN source = 'agent' THEN 'agent:' ELSE 'capability:' END || capability FROM upd), \
+         ended AS (UPDATE egress_workload w SET ended_at = now() FROM upd \
+                   WHERE upd.source = 'job' AND w.job_id = upd.id AND w.ended_at IS NULL), \
          ev AS (SELECT id, gen_random_uuid() AS event_id FROM upd), \
          ins AS ( \
              INSERT INTO task_event_outbox (event_id, task_id, principal, capability, status, occurred_at) \
@@ -1478,7 +1494,7 @@ pub async fn timeout_overdue(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<Ta
              WHERE upd.parent_task_id IS NULL) \
          SELECT id FROM upd",
     )
-    .bind(limit)
+    .bind(limit.min(crate::egress::MAX_END_BATCH as i64))
     .bind(&hooks[..])
     .fetch_all(pool)
     .await?;
@@ -1692,13 +1708,15 @@ pub async fn cancel_removed_tools(pool: &PgPool, limit: i64) -> anyhow::Result<u
                                          THEN 'background_undeclared' ELSE 'tool_removed' END \
              FROM due WHERE task.id = due.id \
              RETURNING task.id, task.capability, task.cancel_reason), \
+         ended AS (UPDATE egress_workload w SET ended_at = now() FROM upd \
+                   WHERE w.job_id = upd.id AND w.ended_at IS NULL), \
          aud AS ( \
              INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
              SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
                     'task cancelled by system: ' || cancel_reason, 'tool:' || capability FROM upd) \
          SELECT id FROM upd",
     )
-    .bind(limit)
+    .bind(limit.min(crate::egress::MAX_END_BATCH as i64))
     .fetch_all(pool)
     .await?;
     Ok(ids.len() as u64)
@@ -1721,13 +1739,15 @@ pub async fn cancel_disabled_principal_jobs(pool: &PgPool, limit: i64) -> anyhow
                     cancelled_by = 'system:principal_disabled', cancel_reason = 'principal_disabled' \
              FROM due WHERE task.id = due.id \
              RETURNING task.id, task.capability, task.source, task.cancel_reason), \
+         ended AS (UPDATE egress_workload w SET ended_at = now() FROM upd \
+                   WHERE upd.source = 'job' AND w.job_id = upd.id AND w.ended_at IS NULL), \
          aud AS ( \
              INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
              SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
                     'task cancelled by system: ' || cancel_reason, CASE WHEN source = 'agent' THEN 'agent:' ELSE 'tool:' END || capability FROM upd) \
          SELECT id FROM upd",
     )
-    .bind(limit)
+    .bind(limit.min(crate::egress::MAX_END_BATCH as i64))
     .fetch_all(pool)
     .await?;
     Ok(ids.len() as u64)
@@ -1736,16 +1756,19 @@ pub async fn cancel_disabled_principal_jobs(pool: &PgPool, limit: i64) -> anyhow
 /// Ends ONE running task as cancelled by the system (`system:<reason>`), unaudited: the caller is undoing its own half-finished
 /// start (an agent run whose `agent_run` row could not be written), so the task never runs or delivers. `true` when it moved.
 pub async fn cancel_task_system(pool: &PgPool, id: TaskId, reason: &'static str) -> anyhow::Result<bool> {
-    Ok(sqlx::query(
-        "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:' || $2::text, cancel_reason = $2 \
-         WHERE id = $1 AND status = 'running'",
+    let moved: i64 = sqlx::query_scalar(
+        "WITH upd AS ( \
+             UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:' || $2::text, cancel_reason = $2 \
+             WHERE id = $1 AND status = 'running' RETURNING id, source), \
+         ended AS (UPDATE egress_workload w SET ended_at = now() FROM upd \
+                   WHERE upd.source = 'job' AND w.job_id = upd.id AND w.ended_at IS NULL) \
+         SELECT count(*) FROM upd",
     )
     .bind(id.0)
     .bind(reason)
-    .execute(pool)
-    .await?
-    .rows_affected()
-        == 1)
+    .fetch_one(pool)
+    .await?;
+    Ok(moved == 1)
 }
 
 /// One round trip for a background subagent run's watcher: the task is still `running` and not past its deadline AND the principal is
