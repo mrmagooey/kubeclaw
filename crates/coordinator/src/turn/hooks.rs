@@ -2062,17 +2062,21 @@ async fn run_phase(
             }
         },
     };
+    // Each granted hook's delegation is bound to a call of this turn; the guards live until the phase returns (the hooks run inside it).
+    let calls = std::sync::Mutex::new(Vec::new());
     let granted = |row: &kubeclaw_store::capability::CapabilityRow, hops: u8| {
-        super::delegation::turn_delegation(
+        let (token, call) = super::delegation::guarded_turn_delegation(
+            &deps.live_turns,
             env.keyring,
             ctx,
-            deps.live_turns.epoch_or_zero(&ctx.turn_id.0),
             format!("capability:{}", row.name),
             &row.uses,
-            Some(hops), uuid::Uuid::new_v4(),
+            Some(hops),
             crate::capability::delegation_ttl(),
             scope,
-        )
+        )?;
+        calls.lock().unwrap_or_else(|e| e.into_inner()).extend(call);
+        Ok(token)
     };
     let (audit_id, audit_via) = turn_audit_keys(ctx);
     let subject = GuardSubject {

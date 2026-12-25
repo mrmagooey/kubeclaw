@@ -46,6 +46,28 @@ pub(crate) fn turn_delegation(
         .map(Some)
 }
 
+/// [`turn_delegation`] for a call of a live turn: opens the call on the turn's in-flight set first and mints the delegation with the
+/// call's id. The returned guard must be held until the call ends (its drop is what ends the delegation); it is `None` exactly when no
+/// token was minted (a callee without `uses`). A turn that is not live cannot mint: an error, never a token without a call.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn guarded_turn_delegation(
+    live: &std::sync::Arc<super::live::LiveTurns>,
+    keyring: &KeyRing,
+    ctx: &TurnContext,
+    via: String,
+    uses: &Uses,
+    guard_hops: Option<u8>,
+    ttl: Duration,
+    scope: &ScopeClaim,
+) -> anyhow::Result<(Option<String>, Option<super::live::CallGuard>)> {
+    if uses.is_empty() {
+        return Ok((None, None));
+    }
+    let call = live.open_call(&ctx.turn_id.0).ok_or_else(|| anyhow::anyhow!("the turn is not live: no call to bind a delegation to"))?;
+    let token = turn_delegation(keyring, ctx, live.epoch_or_zero(&ctx.turn_id.0), via, uses, guard_hops, call.cid(), ttl, scope)?;
+    Ok((token, Some(call)))
+}
+
 /// G5c: the delegation of a BACKGROUND tool Job. Task mode (the turn is gone by the time the Job runs), `via =
 /// tool:<name>` at depth 1, the task id bound; `epoch: Some(0)` is a placeholder the shape rule requires and job-source
 /// admission ignores (a job task has no service principal whose epoch it could track). `ttl` is the effective deadline
@@ -230,43 +252,23 @@ mod tests {
         assert_eq!(cid_of(b), Some(b.to_string()));
     }
 
-    /// The three turn-mode mint sites must take the call id from an in-flight call guard, not mint a fresh
-    /// one; the call-guard work un-ignores this test.
+    /// Every turn-mode mint site takes its call id from an in-flight call guard (`guarded_turn_delegation`): none calls
+    /// `turn_delegation` itself, and the one place that does passes the guard's id, never a fresh one.
     #[test]
-    #[ignore = "enabled when the in-flight call set lands"]
     fn turn_mode_cids_come_from_a_live_call_guard() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/turn");
         let mut sites = 0;
         for file in ["mod.rs", "hooks.rs"] {
             let src = std::fs::read_to_string(root.join(file)).unwrap();
-            let mut rest = src.as_str();
-            while let Some(i) = rest.find("turn_delegation(") {
-                let tail = &rest[i..];
-                // The call's argument list ends at its first closing parenthesis at depth zero.
-                let mut depth = 0i32;
-                let mut end = tail.len();
-                for (n, ch) in tail.char_indices() {
-                    match ch {
-                        '(' => depth += 1,
-                        ')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                end = n;
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let args = &tail[..end];
-                if !args.contains("fn ") {
-                    sites += 1;
-                    assert!(!args.contains("Uuid::new_v4()"), "{file}: a turn-mode mint site passes a fresh uuid as its cid: {args}");
-                }
-                rest = &tail["turn_delegation(".len()..];
-            }
+            sites += src.matches("delegation::guarded_turn_delegation(").count();
+            assert!(!src.contains("delegation::turn_delegation("), "{file}: a mint site mints without a call guard");
         }
-        assert_eq!(sites, 3, "the three turn-mode mint sites");
+        assert_eq!(sites, 3, "the three turn-mode mint sites each open a call guard");
+        let src = std::fs::read_to_string(root.join("delegation.rs")).unwrap();
+        let prod = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert_eq!(prod.matches("turn_delegation(keyring, ctx").count(), 1, "one call, inside the guarded helper");
+        assert!(prod.contains("live.open_call(&ctx.turn_id.0)") && prod.contains("call.cid()"));
+        assert!(!prod.contains("Uuid::new_v4()"), "a production mint never invents a call id");
     }
 
     #[test]
