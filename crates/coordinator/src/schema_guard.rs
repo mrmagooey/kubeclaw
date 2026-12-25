@@ -118,6 +118,11 @@ fn first_time(site: &SchemaSite<'_>, schema: &Value, reason: &str) -> bool {
     first
 }
 
+/// `text` cut to `max` characters, for a library message that can quote the capability's schema.
+fn log_text(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
 /// The tool name as logged: a capability controls it, so it is cut to 64 characters.
 fn log_name(tool: &str) -> String {
     tool.chars().take(64).collect()
@@ -150,12 +155,12 @@ pub fn compile_capability_schema(
         match err {
             CompileError::Outside(_) => tracing::warn!(
                 capability,
-                tool,
+                tool = %log_name(tool),
                 reason,
                 "tool {what} schema is outside the validated subset; it is not validated"
             ),
             CompileError::Invalid(e) => tracing::warn!(
-                capability, tool = %log_name(tool), error = %e,
+                capability, tool = %log_name(tool), error = %log_text(&e.to_string(), 256),
                 "tool {what} schema does not compile; it is not validated"
             ),
         }
@@ -408,6 +413,8 @@ mod tests {
             format!("Validator{}new", "::"),
         ];
         let type_token = format!("Args{}", "Schema");
+        // The registry PUT check builds a validator too: only its route and proto may name it.
+        let put_token = format!("validate_args_{}", "json_schema");
         // The library and its validators: the proto schema modules and the OpenAPI response checker.
         let library_ok = |rel: &str| {
             (rel.starts_with("proto/src/schema") && rel.ends_with(".rs"))
@@ -463,6 +470,11 @@ mod tests {
                     }
                 }
             }
+            if !(rel == "coordinator/src/admin/registry_routes.rs" || rel.starts_with("proto/src/"))
+                && code.contains(put_token.as_str())
+            {
+                hits.push(format!("{rel}: {put_token}"));
+            }
             if !type_ok(&rel) && code.contains(type_token.as_str()) {
                 hits.push(format!("{rel}: {type_token}"));
             }
@@ -475,6 +487,7 @@ mod tests {
 
     #[test]
     fn a_registry_schema_is_validated_at_any_size() {
+        let _g = COUNTERS.lock().unwrap_or_else(|p| p.into_inner());
         let site = SchemaSite {
             kind: SchemaKind::Registry,
             capability: "registry",
@@ -493,6 +506,29 @@ mod tests {
         assert!(
             !within_pattern_bound(&capability, &patterned, &c, &big),
             "a capability schema is bounded"
+        );
+    }
+
+    #[test]
+    fn a_long_tool_name_is_truncated_in_the_warning() {
+        let _g = COUNTERS.lock().unwrap_or_else(|p| p.into_inner());
+        let sink = Sink::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .finish();
+        let tool = "x".repeat(10_000);
+        tracing::subscriber::with_default(sub, || {
+            compile_capability_schema(SchemaKind::Input, "c-long", &tool, &cycle());
+        });
+        let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            text.contains("c-long") && text.contains(&"x".repeat(64)),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&"x".repeat(65)),
+            "the tool name is cut to 64 characters"
         );
     }
 }
