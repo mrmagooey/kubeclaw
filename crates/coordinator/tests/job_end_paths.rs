@@ -6,11 +6,14 @@ mod common;
 use common::*;
 use kubeclaw_coordinator::config::{BackgroundConfig, CoordinatorMode};
 use kubeclaw_coordinator::jobs::fake::FakeDelete;
-use kubeclaw_coordinator::jobs::{BgObservation, JobResult};
+use kubeclaw_coordinator::jobs::{
+    BgObservation, JobResult, ToolJobList, ToolJobPhase, ToolJobState,
+};
 use kubeclaw_coordinator::leader::LeaderGate;
 use kubeclaw_coordinator::llm::FakeLlm;
 use kubeclaw_coordinator::singletons::Singletons;
 use kubeclaw_coordinator::task::background::{self, BackgroundJobs};
+use kubeclaw_coordinator::task::job_registry_sweep::{self, SweepReport};
 use kubeclaw_coordinator::turn::dead_owner::NoProbe;
 use kubeclaw_coordinator::{FakeCapability, FakeJobRunner, TurnDeps};
 use kubeclaw_store::egress::{register_live_workload, RegisterOutcome, Workload};
@@ -362,6 +365,10 @@ async fn a_batch_never_ends_more_than_the_statement_bound() {
 }
 
 fn leader(w: &W, me: Uuid) -> TurnDeps {
+    gated(w, me, LeaderGate::always())
+}
+
+fn gated(w: &W, me: Uuid, gate: LeaderGate) -> TurnDeps {
     let mut d = rich_deps(
         w.pool.clone(),
         Arc::new(FakeLlm::scripted(vec![])),
@@ -376,7 +383,7 @@ fn leader(w: &W, me: Uuid) -> TurnDeps {
         })
         .with_instance_id(me)
         .with_singletons(Singletons::new(
-            LeaderGate::always(),
+            gate,
             CoordinatorMode::Active,
             Arc::new(NoProbe),
         )),
@@ -410,4 +417,308 @@ async fn reap_until_ends_the_row_even_when_delete_background_fails() {
         !is_live(&w.pool, a.id.0).await,
         "the row ended before the delete, whatever its outcome"
     );
+}
+
+// ---- the leader sweep ----
+
+/// Makes the row `secs` old.
+async fn age(w: &W, job: Uuid, secs: i64) {
+    sqlx::query("UPDATE egress_workload SET created_at = now() - make_interval(secs => $2) WHERE job_id = $1")
+        .bind(job)
+        .bind(secs as f64)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+async fn end_task(w: &W, id: Uuid) {
+    sqlx::query("UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:x', cancel_reason = 'x' WHERE id = $1")
+        .bind(id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+fn listing(complete: bool, jobs: &[(Uuid, ToolJobPhase)]) -> Option<ToolJobList> {
+    Some(ToolJobList {
+        complete,
+        jobs: jobs
+            .iter()
+            .map(|&(job_id, state)| ToolJobState { job_id, state })
+            .collect(),
+    })
+}
+
+async fn sweep(w: &W) -> SweepReport {
+    job_registry_sweep::sweep_once(&Arc::new(leader(w, Uuid::new_v4())))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn sweep_ends_a_row_whose_task_is_terminal_or_gone() {
+    let w = world().await;
+    let finished = live_job(&w, "c1", "slow").await;
+    let gone = live_job(&w, "c2", "slow").await;
+    let running = live_job(&w, "c3", "slow").await;
+    let young = live_job(&w, "c4", "slow").await;
+    end_task(&w, finished.id.0).await;
+    end_task(&w, young.id.0).await;
+    sqlx::query("DELETE FROM task WHERE id = $1")
+        .bind(gone.id.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    for t in [&finished, &gone, &running] {
+        age(&w, t.id.0, 120).await;
+    }
+    // The Job list is not needed for this rule: an unreadable one changes nothing here.
+    w.fake
+        .set_tool_jobs(listing(true, &[(running.id.0, ToolJobPhase::Active)]));
+    let report = sweep(&w).await;
+    assert_eq!(
+        report,
+        SweepReport {
+            ended_task: 2,
+            ..SweepReport::default()
+        }
+    );
+    assert!(!is_live(&w.pool, finished.id.0).await && !is_live(&w.pool, gone.id.0).await);
+    assert!(
+        is_live(&w.pool, running.id.0).await,
+        "a running task keeps its row"
+    );
+    assert!(
+        is_live(&w.pool, young.id.0).await,
+        "a row under a minute old is never judged"
+    );
+}
+
+#[tokio::test]
+async fn sweep_ends_a_row_whose_job_is_finished_or_deleting() {
+    let w = world().await;
+    let done = live_job(&w, "c1", "slow").await;
+    let deleting = live_job(&w, "c2", "slow").await;
+    let active = live_job(&w, "c3", "slow").await;
+    for t in [&done, &deleting, &active] {
+        age(&w, t.id.0, 120).await;
+    }
+    w.fake.set_tool_jobs(listing(
+        true,
+        &[
+            (done.id.0, ToolJobPhase::Finished),
+            (deleting.id.0, ToolJobPhase::Deleting),
+            (active.id.0, ToolJobPhase::Active),
+        ],
+    ));
+    let report = sweep(&w).await;
+    assert_eq!(
+        report,
+        SweepReport {
+            ended_finished: 2,
+            ..SweepReport::default()
+        }
+    );
+    assert!(is_live(&w.pool, active.id.0).await);
+}
+
+#[tokio::test]
+async fn sweep_ends_a_row_with_no_job_past_600_s_only_when_the_list_is_complete() {
+    let w = world().await;
+    let old = live_job(&w, "c1", "slow").await;
+    let recent = live_job(&w, "c2", "slow").await;
+    age(&w, old.id.0, 700).await;
+    age(&w, recent.id.0, 300).await;
+    let finished = live_job(&w, "c3", "slow").await;
+    age(&w, finished.id.0, 300).await;
+    w.fake
+        .set_tool_jobs(listing(false, &[(finished.id.0, ToolJobPhase::Finished)]));
+    assert_eq!(
+        sweep(&w).await,
+        SweepReport::default(),
+        "an incomplete list proves nothing"
+    );
+    assert!(is_live(&w.pool, finished.id.0).await);
+    assert!(is_live(&w.pool, old.id.0).await);
+    w.fake
+        .set_tool_jobs(listing(true, &[(finished.id.0, ToolJobPhase::Active)]));
+    let report = sweep(&w).await;
+    assert_eq!(
+        report,
+        SweepReport {
+            ended_orphan: 1,
+            ..SweepReport::default()
+        }
+    );
+    assert!(!is_live(&w.pool, old.id.0).await);
+    assert!(
+        is_live(&w.pool, recent.id.0).await,
+        "a row under 600 s old may still be waiting for its Job"
+    );
+}
+
+#[tokio::test]
+async fn sweep_ends_a_foreground_row_left_before_its_guard_existed() {
+    let w = world().await;
+    let job = Uuid::new_v4();
+    register_live_workload(
+        &w.pool,
+        &Workload {
+            job_id: job,
+            principal: w.principal.0,
+            turn_id: Some("t".into()),
+            call_id: None,
+            tool: Some("slow".into()),
+            task_id: None,
+            agent_run_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    age(&w, job, 700).await;
+    w.fake.set_tool_jobs(listing(true, &[]));
+    assert_eq!(sweep(&w).await.ended_orphan, 1);
+    assert!(!is_live(&w.pool, job).await);
+}
+
+#[tokio::test]
+async fn sweep_does_nothing_on_a_job_list_error() {
+    let w = world().await;
+    let finished = live_job(&w, "c1", "slow").await;
+    let orphan = live_job(&w, "c2", "slow").await;
+    let running = live_job(&w, "c3", "slow").await;
+    end_task(&w, finished.id.0).await;
+    for t in [&finished, &orphan, &running] {
+        age(&w, t.id.0, 900).await;
+    }
+    w.fake.set_tool_jobs(None);
+    let report = sweep(&w).await;
+    assert_eq!(
+        report,
+        SweepReport {
+            ended_task: 1,
+            ..SweepReport::default()
+        },
+        "rule a still runs; b and c do not"
+    );
+    assert!(is_live(&w.pool, orphan.id.0).await && is_live(&w.pool, running.id.0).await);
+}
+
+#[tokio::test]
+async fn a_row_older_than_the_longest_token_ends_whatever_the_cluster_says() {
+    let w = world().await;
+    let expired = live_job(&w, "c1", "slow").await;
+    let nearly = live_job(&w, "c2", "slow").await;
+    age(&w, expired.id.0, 604_861).await;
+    age(&w, nearly.id.0, 604_800).await;
+    // The Job list is unreadable and the task is running: only the age rule can end it.
+    w.fake.set_tool_jobs(None);
+    let report = sweep(&w).await;
+    assert_eq!(
+        report,
+        SweepReport {
+            ended_expired: 1,
+            ..SweepReport::default()
+        }
+    );
+    assert!(!is_live(&w.pool, expired.id.0).await);
+    assert!(is_live(&w.pool, nearly.id.0).await);
+}
+
+#[tokio::test]
+async fn a_follower_does_nothing_and_consumes_no_timer() {
+    let w = world().await;
+    let row = live_job(&w, "c1", "slow").await;
+    end_task(&w, row.id.0).await;
+    age(&w, row.id.0, 900).await;
+    let d = Arc::new(gated(&w, Uuid::new_v4(), LeaderGate::follower()));
+    job_registry_sweep::tick(&d).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        is_live(&w.pool, row.id.0).await,
+        "a follower never ends a row"
+    );
+    assert_eq!(
+        job_registry_sweep::sweep_once(&d).await.unwrap(),
+        SweepReport::default(),
+        "nor does a direct sweep"
+    );
+    assert!(is_live(&w.pool, row.id.0).await);
+    assert!(
+        d.background
+            .job_registry_sweep_due(job_registry_sweep::EVERY),
+        "the follower's timer is untouched"
+    );
+}
+
+#[tokio::test]
+async fn the_leader_tick_sweeps_once_per_period() {
+    let w = world().await;
+    let row = live_job(&w, "c1", "slow").await;
+    end_task(&w, row.id.0).await;
+    age(&w, row.id.0, 900).await;
+    let d = Arc::new(leader(&w, Uuid::new_v4()));
+    job_registry_sweep::tick(&d).await;
+    for _ in 0..100 {
+        if !is_live(&w.pool, row.id.0).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!is_live(&w.pool, row.id.0).await);
+    assert!(
+        !d.background
+            .job_registry_sweep_due(job_registry_sweep::EVERY),
+        "the timer was consumed"
+    );
+}
+
+#[tokio::test]
+async fn sweep_respects_the_500_row_statement_bound() {
+    let w = world().await;
+    sqlx::query("CREATE TABLE stmt_log (n bigint)")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE FUNCTION log_stmt() RETURNS trigger AS $$ BEGIN INSERT INTO stmt_log SELECT count(*) FROM changed; RETURN NULL; END $$ LANGUAGE plpgsql",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER log_stmt AFTER UPDATE ON egress_workload REFERENCING NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION log_stmt()")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO egress_workload (job_id, principal, created_at) \
+         SELECT gen_random_uuid(), $1, now() - interval '8 days' FROM generate_series(1, 1200)",
+    )
+    .bind(w.principal.0)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let report = sweep(&w).await;
+    assert_eq!(report.ended_expired, 1200);
+    let mut sizes: Vec<i64> = sqlx::query_scalar("SELECT n FROM stmt_log")
+        .fetch_all(&w.pool)
+        .await
+        .unwrap();
+    sizes.sort();
+    assert_eq!(
+        sizes,
+        vec![200, 500, 500],
+        "three statements, none over the bound"
+    );
+}
+
+#[tokio::test]
+async fn a_live_job_with_a_running_task_is_left_alone() {
+    let w = world().await;
+    let row = live_job(&w, "c1", "slow").await;
+    age(&w, row.id.0, 900).await;
+    w.fake
+        .set_tool_jobs(listing(true, &[(row.id.0, ToolJobPhase::Active)]));
+    assert_eq!(sweep(&w).await, SweepReport::default());
+    assert!(is_live(&w.pool, row.id.0).await);
 }

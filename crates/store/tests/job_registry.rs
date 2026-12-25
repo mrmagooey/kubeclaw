@@ -345,3 +345,74 @@ async fn principal_erase_deletes_the_rows() {
         JobLiveness::Unknown
     );
 }
+
+/// A running `job` task in a fresh conversation, with a live registry row whose id is the task id.
+async fn running_job_in_conversation(pool: &PgPool, tag: &str) -> (Uuid, Uuid) {
+    use kubeclaw_store::conversation::load_or_create_conversation;
+    let ty = format!("{tag}-type");
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb)",
+    )
+    .bind(&ty)
+    .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO channel_instance (id, type, config, credential_ref) VALUES ($1, $2, '{}'::jsonb, NULL)")
+        .bind(tag)
+        .bind(&ty)
+        .execute(pool)
+        .await
+        .unwrap();
+    let conv = load_or_create_conversation(pool, tag, "room")
+        .await
+        .unwrap();
+    let principal = user(pool).await;
+    let task: Uuid = sqlx::query_scalar(
+        "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, conversation_ref, \
+                           conversation_id, origin_turn_id, description, status, delivery_status, deadline_at) \
+         VALUES ($1, 'job', 'slow', 'job:' || $1::text, 'job:' || $1::text, $2, $3, 'room', $4, 't0', 'work', 'running', 'none', \
+                 now() + interval '1 hour') RETURNING id",
+    )
+    .bind(Uuid::new_v4())
+    .bind(principal)
+    .bind(tag)
+    .bind(conv.0)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let mut w = wl(task, principal);
+    w.task_id = Some(task);
+    assert_eq!(
+        register_live_workload(pool, &w).await.unwrap(),
+        RegisterOutcome::Live
+    );
+    (conv.0, task)
+}
+
+#[tokio::test]
+async fn deleting_a_conversation_ends_the_rows_of_its_running_job_tasks() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (conv, task) = running_job_in_conversation(&pool, "chan-a").await;
+    let (_other_conv, other_task) = running_job_in_conversation(&pool, "chan-b").await;
+    sqlx::query("DELETE FROM conversation WHERE id = $1")
+        .bind(conv)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let status: String = sqlx::query_scalar("SELECT status FROM task WHERE id = $1")
+        .bind(task)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "cancelled");
+    assert!(
+        ended_at(&pool, task).await.is_some(),
+        "the row ended with the task"
+    );
+    assert!(
+        ended_at(&pool, other_task).await.is_none(),
+        "another conversation's row is untouched"
+    );
+}

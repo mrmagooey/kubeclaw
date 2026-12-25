@@ -220,6 +220,32 @@ impl std::error::Error for WarmExecError {}
 
 pub(crate) const WARM_NOT_AVAILABLE: &str = "warm sandboxes are not available";
 pub(crate) const TASK_POLICIES_NOT_AVAILABLE: &str = "per-task network policies are not available";
+pub(crate) const TOOL_JOBS_NOT_AVAILABLE: &str = "listing tool jobs is not available";
+
+/// Where a tool Job stands, as the namespace shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolJobPhase {
+    /// Created and not finished or being deleted.
+    Active,
+    /// `Complete`, `Failed` or `DeadlineExceeded`.
+    Finished,
+    /// Carries a deletion timestamp.
+    Deleting,
+}
+
+/// One foreground or background tool Job found in the namespace, by the id its pod template carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolJobState {
+    pub job_id: uuid::Uuid,
+    pub state: ToolJobPhase,
+}
+
+/// The tool Jobs in the namespace. `complete` is false when the list was cut short, so a Job missing from it proves nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolJobList {
+    pub complete: bool,
+    pub jobs: Vec<ToolJobState>,
+}
 
 /// Which of a root's two policies an object is (`kubeclaw.io/task-scope-policy`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -625,6 +651,10 @@ pub trait JobRunner: Send + Sync {
     /// The per-task policies in the namespace (labelled `managed-by=kubeclaw` and `task-scope`).
     async fn task_policies(&self) -> anyhow::Result<Vec<TaskPolicy>> {
         anyhow::bail!(TASK_POLICIES_NOT_AVAILABLE)
+    }
+    /// The foreground and background tool Jobs in the namespace (the registry sweep's view of what is alive).
+    async fn tool_jobs(&self) -> anyhow::Result<ToolJobList> {
+        anyhow::bail!(TOOL_JOBS_NOT_AVAILABLE)
     }
     /// Deletes one per-task policy. Refuses a name that is not `kc-task-<uuid>` or `kc-task-<uuid>-dns` and leaves an object
     /// that lacks the `managed-by` or task-scope label alone; a 404 is `Ok`.

@@ -1469,6 +1469,7 @@ pub async fn task_budget_remaining(
 
 /// Sweeper step 1: times out up to `limit` overdue running tasks (delivery `pending`, due now), auditing each and writing its
 /// `on_task_complete` outbox rows (one `event_id` per task, no result) in the same statement.
+/// Ends the registry rows of the `job` tasks it moves in the same statement; `limit` is silently clamped to `egress::MAX_END_BATCH`.
 pub async fn timeout_overdue(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<TaskId>> {
     let hooks = crate::task_event_outbox::hook_names();
     let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
@@ -1692,6 +1693,7 @@ pub async fn mark_job_reaped(pool: &PgPool, id: TaskId) -> anyhow::Result<bool> 
 /// declares `background` (`system:background_undeclared`). Batched, `SKIP LOCKED`, audited with a NULL principal in
 /// the same statement, exactly like `cancel_removed_capabilities`. A re-registration with a new digest or narrowed
 /// `uses` does NOT cancel (D7): only the declaration matters.
+/// Ends the registry rows of the `job` tasks it moves in the same statement; `limit` is silently clamped to `egress::MAX_END_BATCH`.
 pub async fn cancel_removed_tools(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
     let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
         "WITH due AS ( \
@@ -1727,6 +1729,7 @@ pub async fn cancel_removed_tools(pool: &PgPool, limit: i64) -> anyhow::Result<u
 /// them instead of running to its deadline, and what stops a background subagent run (its watcher re-reads the row). Batched,
 /// `SKIP LOCKED`, audited with a NULL principal in the same
 /// statement, exactly like `cancel_removed_tools`. Capability rows are not touched (their delivery is refused).
+/// Ends the registry rows of the `job` tasks it moves in the same statement; `limit` is silently clamped to `egress::MAX_END_BATCH`.
 pub async fn cancel_disabled_principal_jobs(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
     let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
         "WITH due AS ( \

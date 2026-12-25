@@ -374,6 +374,10 @@ impl JobRunner for K8sJobRunner {
         self.delete_policy(name).await
     }
 
+    async fn tool_jobs(&self) -> anyhow::Result<crate::jobs::ToolJobList> {
+        self.list_tool_jobs().await
+    }
+
     async fn volume_create(&self, spec: &crate::jobs::VolumeSpec) -> anyhow::Result<()> {
         use crate::jobs::{VOLUME_CLASS_LABEL, VOLUME_ID_LABEL, VOLUME_LABEL};
         anyhow::ensure!(
@@ -714,6 +718,7 @@ mod scope_egress_tests;
 mod scope_sweep_tests;
 pub mod scope_policy;
 mod scope_policy_ops;
+mod tool_jobs;
 mod spec;
 mod volumes;
 mod warm;

@@ -273,10 +273,13 @@ pub async fn record_pod(
 /// The most ids a caller binds to one `end_jobs` statement.
 pub const MAX_END_BATCH: usize = 500;
 
-/// Marks Jobs ended (write once: an already ended row keeps its first time). Returns the rows changed.
+/// Marks Jobs ended (write once: an already ended row keeps its first time). Returns the rows changed. The rows are locked in `job_id`
+/// order before they are written, so two statements ending overlapping sets (the sweep and a chained end path) cannot deadlock.
 pub async fn end_jobs(exec: impl sqlx::PgExecutor<'_>, ids: &[Uuid]) -> anyhow::Result<u64> {
     let r = sqlx::query(
-        "UPDATE egress_workload SET ended_at = now() WHERE job_id = ANY($1) AND ended_at IS NULL",
+        "WITH locked AS ( \
+             SELECT job_id FROM egress_workload WHERE job_id = ANY($1) AND ended_at IS NULL ORDER BY job_id FOR UPDATE) \
+         UPDATE egress_workload w SET ended_at = now() FROM locked WHERE w.job_id = locked.job_id",
     )
     .bind(ids)
     .execute(exec)
@@ -323,6 +326,19 @@ pub async fn live_rows_older_than(
             created_at,
         })
         .collect())
+}
+
+/// Of the live rows among `ids`, those that belong to a task which is no longer running (or no longer exists). A row with no task
+/// (a foreground call's) is never returned.
+pub async fn live_rows_of_ended_tasks(pool: &PgPool, ids: &[Uuid]) -> anyhow::Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT w.job_id FROM egress_workload w \
+         WHERE w.job_id = ANY($1) AND w.ended_at IS NULL AND w.task_id IS NOT NULL \
+           AND NOT EXISTS (SELECT 1 FROM task t WHERE t.id = w.task_id AND t.status = 'running')",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?)
 }
 
 /// `principal, turn_id, call_id, tool, task_id, agent_run_id` of an `egress_workload` row.
