@@ -21,7 +21,8 @@ pub const MISMATCH_TEXT: &str =
 /// * An `isError: true` result is never validated.
 /// * No schema listed: the result passes unchanged.
 /// * A schema listed but no `structuredContent` on a non-error result: a WARN once per tool, and the result passes.
-/// * A schema that does not compile (remote, untrusted data; an external `$ref` is such a failure) fails open, with a WARN once.
+/// * A schema outside the validated subset (a recursive or remote `$ref`, `unevaluated*`, a pattern the engine refuses, a size limit)
+///   or one that does not compile fails open: the result passes unvalidated, the unvalidated counter moves and one WARN is logged.
 pub fn finish(
     capability: &str,
     tool: &str,

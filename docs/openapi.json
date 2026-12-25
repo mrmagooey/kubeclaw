@@ -15965,7 +15965,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `in_use`, `reserved_channel`, `unexpected_conflict` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `in_use`, `oidc_override_changed`, `reserved_channel`, `unexpected_conflict` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "429": {
             "content": {
@@ -16297,7 +16297,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `reserved_channel`, `type_immutable`, `unexpected_conflict`, `verification_credential_in_use` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `oidc_override_changed`, `reserved_channel`, `type_immutable`, `unexpected_conflict`, `verification_credential_in_use` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "413": {
             "content": {

@@ -129,8 +129,8 @@ pub(super) async fn run_turn_body(
             .as_deref(),
         deps.default_system_prompt.as_deref(),
     );
-    // The health notes ride the SYSTEM prompt (per turn, never persisted): `injected_context` is spliced after the newest
-    // message, which would make an operational note the model's last input instead of the user's message / task result.
+    // The health notes ride the SYSTEM prompt (per turn, never persisted): `injected_context` is hook data, framed and spliced
+    // before the turn's user message, and an operational note is not data a capability returned.
     let system = speaker::append_paragraph(system, tools::unavailable_notes_text(&unavailable));
     // Shared or unowned history is labelled per sender, and the system prompt names who this turn acts for (same per-turn rule).
     let speakers = speaker::plan(&deps.pool, ctx, current_message_id).await?;

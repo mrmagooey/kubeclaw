@@ -628,6 +628,11 @@ pub const CODES: &[CodeSpec] = &[
         "the verification credential is bound to another instance",
     ),
     c(
+        "oidc_override_changed",
+        409,
+        "the channel instance's OIDC override changed while the request was processed",
+    ),
+    c(
         "invalid_subject",
         400,
         "the subject names none or both of its alternatives, or does not exist as written",

@@ -89,3 +89,4 @@ docs_multi_llm
 docs_coordinator_ha
 docs_envoy_egress
 docs_task_target_scope
+docs_security_fixes

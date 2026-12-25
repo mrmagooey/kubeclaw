@@ -761,8 +761,8 @@ pub fn unavailable_note(name: &str) -> String {
 }
 
 /// The health notes as ONE text for the turn's system prompt: one `unavailable_note` per omitted capability, sorted and
-/// de-duplicated, one per line. `None` when nothing was omitted. (Not `injected_context`: that is spliced after the newest
-/// message and would displace the user's message or a task's tool_result as the model's last input.)
+/// de-duplicated, one per line. `None` when nothing was omitted. (Not `injected_context`: that is capability data, framed as data and
+/// spliced before the turn's user message, which an operational note is not.)
 pub fn unavailable_notes_text(names: &[String]) -> Option<String> {
     let mut sorted: Vec<&str> = names.iter().map(String::as_str).collect();
     sorted.sort();

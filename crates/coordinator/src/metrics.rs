@@ -118,6 +118,7 @@ mod tests {
             ("kubeclaw_channel_frames_oldest_age_seconds", "gauge"),
             ("kubeclaw_retention_deleted_total", "counter"),
             ("kubeclaw_channel_oidc_override_refused_total", "counter"),
+            ("kubeclaw_oidc_override_groups_dropped_total", "counter"),
             ("kubeclaw_hook_context_framed_total", "counter"),
             ("kubeclaw_speaker_labelled_turns_total", "counter"),
             ("kubeclaw_link_device_refused_total", "counter"),

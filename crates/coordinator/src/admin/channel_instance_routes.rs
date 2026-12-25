@@ -849,6 +849,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
         "group_policy_not_applicable",
         "verification_required",
         "escalation_refused",
+        "oidc_override_changed",
     ];
     vec![
         doc("GET", "/admin/channel-instances", "List channel instances, ordered by id.", "channel-instances")
@@ -862,7 +863,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
         doc("GET", "/admin/channel-instances/:id", "One channel instance.", "channel-instances").ok(200, r("ChannelInstance")),
         doc("DELETE", "/admin/channel-instances/:id", "Delete a channel instance (repeatable; refused while a schedule uses it).", "channel-instances")
             .no_content(204)
-            .errors(&["in_use", "reserved_channel", "escalation_refused"]),
+            .errors(&["in_use", "reserved_channel", "escalation_refused", "oidc_override_changed"]),
         doc("POST", "/admin/channel-instances/:id/credential", "Rotate an instance's credential (shown once).", "channel-instances")
             .ok(200, r("ChannelInstancePut"))
             .errors(&["reserved_channel"]),
