@@ -142,8 +142,8 @@ impl K8sJobRunner {
         }
         // A token-bearing Job needs the id its registration used; with none, no token is minted and nothing is created.
         let no_token = sandbox_no_network(tool);
-        if !no_token && inv.job_id.is_none() {
-            return Ok(tool_job_failed(&job_name_for_log, tool, inv, anyhow::anyhow!("a token-bearing job has no registered id")));
+        if let Some(e) = self.token_job_refusal(no_token, inv.job_id) {
+            return Ok(tool_job_failed(&job_name_for_log, tool, inv, e));
         }
         let base_url_envs = match self.resolved_envs(tool, services) {
             Ok(envs) => envs,
@@ -271,6 +271,13 @@ impl K8sJobRunner {
             }
         }
 
+        // The pod's address is recorded before anything is fed to it (a tokenless sandbox has no registry row).
+        if token.is_some() {
+            let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+            if let Err(e) = self.record_pod_address(&pods, &job_name, job_uuid).await {
+                return Ok(tool_job_failed(&job_name, tool, inv, e));
+            }
+        }
         self.run_and_collect(&job_name, tool, inv, attachments)
             .await
     }
@@ -866,6 +873,7 @@ mod mock_apiserver_tests {
             "10.96.0.53".to_string(),
             "kubeclaw-coordinator:test".to_string(),
         )
+        .with_job_registry(crate::jobs::k8s::pod_record::fake::FakeRegistry::arc())
     }
 
     fn principal() -> PrincipalId {
@@ -1525,7 +1533,8 @@ mod mock_apiserver_tests {
             Catalog::default(),
             "10.96.0.53".to_string(),
             "kubeclaw-coordinator:test".to_string(),
-        );
+        )
+        .with_job_registry(crate::jobs::k8s::pod_record::fake::FakeRegistry::arc());
         let p = principal();
         let d = a_descriptor(Some(p.0));
         let mut t = tool();
@@ -1974,10 +1983,18 @@ mod job_then_secret_tests {
         tool_job_name(&t.name, "turn-00000001", uuid::Uuid::from_u128(JOB_ID))
     }
 
-    /// Job POST `job_status`/Secret POST `secret_status`; the pod list always fails so the attempt ends right after the creates.
+    /// Job POST `job_status`/Secret POST `secret_status`; every pod list after the recorder's first fails so the attempt ends right after the creates.
     /// A `job_status` of 200 answers the Job create WITHOUT a uid (a response the Secret's ownerReference cannot be built from).
     fn client_with(job_status: u16, secret_status: u16) -> (kube::Client, Seen) {
+        // The first pod list is the address recorder's and finds an addressed pod; later lists fail.
+        let lists = std::sync::atomic::AtomicUsize::new(0);
         route_client(move |method, path, body| match (method, path_of(path)) {
+            ("GET", p) if p.ends_with("/pods") && lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => (
+                200,
+                json!({"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": [
+                    {"metadata": {"name": "p1", "uid": "pod-uid-1"}, "status": {"phase": "Pending", "podIP": "10.1.2.3"}}]})
+                .to_string(),
+            ),
             ("POST", p) if p.ends_with("/jobs") => {
                 if job_status == 200 {
                     (200, String::from_utf8_lossy(body).to_string())
@@ -2467,7 +2484,7 @@ mod foreground_cap_tests {
     }
 
     fn pod_body(phase: &str, state: Value) -> Value {
-        json!({"metadata": {"name": "p1"}, "status": {"phase": phase, "containerStatuses": [
+        json!({"metadata": {"name": "p1", "uid": "pod-uid-1"}, "status": {"phase": phase, "podIP": "10.1.2.3", "containerStatuses": [
             {"name": "tool", "ready": false, "restartCount": 0, "image": "i", "imageID": "", "state": state}]}})
     }
 
@@ -2577,6 +2594,7 @@ mod foreground_cap_tests {
             "10.96.0.53".into(),
             "kubeclaw-coordinator:test".into(),
         )
+        .with_job_registry(crate::jobs::k8s::pod_record::fake::FakeRegistry::arc())
         .with_tool_output_max_bytes(cap)
     }
 
@@ -2628,6 +2646,32 @@ mod foreground_cap_tests {
             assert_eq!(res, too_large(0), "{}", t.name);
             assert!(log_request(&seen).contains("limitBytes=1025"), "{}", t.name);
         }
+    }
+
+    /// A `network: none` sandbox has no token and no registry row, so a runner without a registry still starts it and
+    /// never lists pods for an address.
+    #[tokio::test]
+    async fn a_network_none_sandbox_needs_no_registry() {
+        let (client, seen) = fake_apiserver(pod_routes(200, "x".to_string())).await;
+        let bare = K8sJobRunner::new(
+            client,
+            "kubeclaw".into(),
+            KeyRing::generate("k1"),
+            Catalog::default(),
+            "10.96.0.53".into(),
+            "kubeclaw-coordinator:test".into(),
+        );
+        let t = sandbox_tool();
+        let res = tokio::time::timeout(
+            Duration::from_secs(30),
+            bare.attempt(&t, &invocation(&t.name, None), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None),
+        )
+        .await
+        .expect("the attempt hung")
+        .unwrap();
+        assert_ne!(res, JobResult::Error { exit_code: 1, stderr_tail: "the tool could not be run".into() }, "not refused");
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().any(|(m, p)| m == "POST" && p.split('?').next().unwrap().ends_with("/jobs")), "{seen:?}");
     }
 
     /// C1: a `network: none` sandbox has no token, so the Job is created and no Secret ever is, and it needs no registered id.

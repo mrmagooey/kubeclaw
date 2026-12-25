@@ -87,6 +87,8 @@ pub struct K8sJobRunner {
     task_policies: TaskPolicyConfig,
     /// TS35: which `(root, hash, dns)` this process ensured within the last 60 s.
     policy_cache: scope_policy_ops::EnsureCache,
+    /// Where a token-bearing Job's pod address and end are written; `None` refuses every such Job (fail closed).
+    job_registry: Option<std::sync::Arc<dyn JobRegistry>>,
 }
 
 impl K8sJobRunner {
@@ -115,7 +117,14 @@ impl K8sJobRunner {
             volume_probe: Default::default(),
             task_policies: TaskPolicyConfig::default(),
             policy_cache: Default::default(),
+            job_registry: None,
         }
+    }
+
+    /// The registry that records each token-bearing Job's pod address before anything is fed to it and ends its row.
+    pub fn with_job_registry(mut self, registry: std::sync::Arc<dyn JobRegistry>) -> Self {
+        self.job_registry = Some(registry);
+        self
     }
 
     /// Sets the per-task NetworkPolicy gate and deny ranges (`KUBECLAW_TASK_NETWORK_POLICIES`, `KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS`).
@@ -687,6 +696,7 @@ mod egress;
 mod env;
 mod exit;
 mod foreground;
+mod pod_record;
 mod probe;
 #[cfg(test)]
 mod scope_egress_tests;
@@ -708,6 +718,7 @@ use volumes::*;
 use warm::*;
 
 pub use env::tool_job_name;
+pub use pod_record::{JobRegistry, PgJobRegistry};
 pub use egress::EgressChoice;
 pub use spec::{build_job_spec, build_job_spec_with, build_warm_pod, BackgroundSpec};
 pub use scope_policy_ops::{policy_forbidden, render as render_policy_metrics};

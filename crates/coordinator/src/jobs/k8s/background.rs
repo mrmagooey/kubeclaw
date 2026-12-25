@@ -75,6 +75,9 @@ impl K8sJobRunner {
         };
         // S6: never reached by a sandbox in practice (a sandbox call is never a background Job), but a `none` row mints nothing.
         let no_token = sandbox_no_network(tool);
+        if let Some(e) = self.token_job_refusal(no_token, Some(req.task.0)) {
+            return fail(e);
+        }
         let creds = if no_token {
             Vec::new()
         } else {
@@ -172,6 +175,11 @@ impl K8sJobRunner {
                 .context("creating background token Secret")
             {
                 return fail(e); // the Job is left for the reaper (the row goes failed)
+            }
+            // Before anything is fed: a Job fed through env/args may call the broker at once, so this starts at the first
+            // moment the pod can have an address.
+            if let Err(e) = self.record_pod_address(&pods, &name, req.task.0).await {
+                return fail(e);
             }
         }
         if !req.attachments.is_empty() {
@@ -449,6 +457,7 @@ pub(super) mod background_tests {
             { "id": "echo", "host": "echo", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {} }
         ]})).unwrap();
         K8sJobRunner::new(client, "kubeclaw".into(), KeyRing::generate("k1"), cat, "10.96.0.53".into(), "kubeclaw-coordinator:test".into())
+            .with_job_registry(crate::jobs::k8s::pod_record::fake::FakeRegistry::arc())
             .with_broker_proxy(proxy.map(str::to_string))
     }
 
@@ -741,7 +750,7 @@ pub(super) mod background_tests {
         json!([{"name": "tool", "ready": false, "restartCount": 0, "image": "i", "imageID": "", "state": state}])
     }
     fn pod(phase: &str, statuses: Value) -> Pod {
-        let mut v = json!({"metadata": {"name": "p1"}, "status": {"phase": phase}});
+        let mut v = json!({"metadata": {"name": "p1", "uid": "pod-uid-1"}, "status": {"phase": phase, "podIP": "10.1.2.3"}});
         if !statuses.is_null() {
             v["status"]["containerStatuses"] = statuses;
         }
@@ -756,7 +765,7 @@ pub(super) mod background_tests {
         }
         serde_json::from_value(v).unwrap()
     }
-    fn running() -> Value {
+    pub(in crate::jobs::k8s) fn running() -> Value {
         cs(json!({"running": {"startedAt": "2026-10-07T00:00:00Z"}}))
     }
     fn terminated(code: i32, reason: &str, started: bool) -> Value {
@@ -1228,18 +1237,19 @@ pub(super) mod background_tests {
             "10.96.0.53".into(),
             "kubeclaw-coordinator:test".into(),
         )
+        .with_job_registry(crate::jobs::k8s::pod_record::fake::FakeRegistry::arc())
     }
 
     pub(in crate::jobs::k8s) fn status_json(code: u16) -> String {
         json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": "x", "reason": "r", "code": code}).to_string()
     }
 
-    fn pod_list(pods: Vec<Value>) -> String {
+    pub(in crate::jobs::k8s) fn pod_list(pods: Vec<Value>) -> String {
         json!({"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": pods}).to_string()
     }
 
-    fn pod_json(phase: &str, statuses: Value) -> Value {
-        let mut v = json!({"metadata": {"name": "p1"}, "status": {"phase": phase}});
+    pub(in crate::jobs::k8s) fn pod_json(phase: &str, statuses: Value) -> Value {
+        let mut v = json!({"metadata": {"name": "p1", "uid": "pod-uid-1"}, "status": {"phase": phase, "podIP": "10.1.2.3"}});
         if !statuses.is_null() {
             v["status"]["containerStatuses"] = statuses;
         }
