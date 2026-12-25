@@ -2385,13 +2385,50 @@ async fn run_accepted(
     }
 }
 
+/// The verifier chosen for an instance and how it was chosen.
+pub(crate) struct InstanceVerifier {
+    pub(crate) verifier: Arc<crate::auth::OidcVerifier>,
+    /// The instance's own `oidc` override picked it (not the install-wide verifier).
+    #[allow(dead_code)] // read by the override groups rule
+    pub(crate) via_override: bool,
+    /// Tokens it verifies may carry groups into admission, provisioning and reconciliation: always true for the install-wide
+    /// verifier, the override's `groups` member otherwise.
+    #[allow(dead_code)] // read by the override groups rule
+    pub(crate) groups_allowed: bool,
+}
+
+/// Instances whose stored override was refused at verify time and already logged, so a busy instance logs the WARN once.
+static OVERRIDE_REFUSAL_LOGGED: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+
+/// The SF11 rules applied to an already stored override: a row that now names an install issuer, another instance's issuer or a
+/// malformed one gets no verifier. Counted on every refusal, logged at WARN once per instance.
+async fn refuse_violating_override(deps: &TurnDeps, instance_id: &str, issuer: &str) -> anyhow::Result<()> {
+    let others = kubeclaw_store::registry::other_override_issuers(&deps.pool, instance_id).await?;
+    let Some(problem) = crate::oidc_issuer::override_issuer_problem(issuer, &deps.reserved_oidc_issuers, &others) else {
+        return Ok(());
+    };
+    crate::oidc_issuer::record_refused(&problem, "verify");
+    let first = OVERRIDE_REFUSAL_LOGGED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(instance_id.to_string());
+    if first {
+        tracing::warn!(
+            instance_id = %instance_id, reason = problem.reason(),
+            "the instance's oidc override is refused: its OIDC tokens are rejected until the override is changed or removed"
+        );
+    }
+    anyhow::bail!("the instance's oidc override is refused: {}", problem.reason())
+}
+
 /// The verifier for `instance_id`: its own `oidc` override when it has one
 /// (cached per issuer/audience/jwks_url), else the install-wide verifier. A
-/// malformed stored override fails closed; it never falls back to install-wide.
+/// malformed or rule-violating stored override fails closed; it never falls back to install-wide.
 async fn oidc_verifier_for_instance(
     deps: &TurnDeps,
     instance_id: &str,
-) -> anyhow::Result<Arc<crate::auth::OidcVerifier>> {
+) -> anyhow::Result<InstanceVerifier> {
     if let Some(o) =
         kubeclaw_store::registry::channel_instance_oidc(&deps.pool, instance_id).await?
     {
@@ -2411,15 +2448,19 @@ async fn oidc_verifier_for_instance(
             );
             anyhow::bail!("the instance's oidc override audience equals the admin OIDC audience");
         }
-        return Ok(crate::auth::shared_verifier(
-            field("issuer")?,
-            audience,
-            field("jwks_url")?,
-        ));
+        let issuer = field("issuer")?;
+        refuse_violating_override(deps, instance_id, issuer).await?;
+        return Ok(InstanceVerifier {
+            verifier: crate::auth::shared_verifier(issuer, audience, field("jwks_url")?),
+            via_override: true,
+            groups_allowed: o.get("groups").and_then(|v| v.as_bool()) == Some(true),
+        });
     }
-    deps.oidc
+    let verifier = deps
+        .oidc
         .clone()
-        .ok_or_else(|| anyhow::anyhow!("no OIDC verifier is configured for this coordinator"))
+        .ok_or_else(|| anyhow::anyhow!("no OIDC verifier is configured for this coordinator"))?;
+    Ok(InstanceVerifier { verifier, via_override: false, groups_allowed: true })
 }
 
 /// Verifies `signed_payload` as an OIDC ID token and resolves it to a
@@ -2457,7 +2498,8 @@ async fn verify_and_resolve_oidc_principal(
     // install-wide verifier.
     let verifier = oidc_verifier_for_instance(deps, instance_id)
         .await
-        .map_err(|e| unavailable("selecting the OIDC verifier", &e))?;
+        .map_err(|e| unavailable("selecting the OIDC verifier", &e))?
+        .verifier;
     let token = std::str::from_utf8(signed_payload).map_err(|e| {
         (
             VerifyError::Invalid(IDENTITY_INVALID_MESSAGE),
@@ -3115,7 +3157,7 @@ mod prepare_admit_tests {
         }
     }
 
-    fn deps(pool: &sqlx::PgPool) -> TurnDeps {
+    pub(super) fn deps(pool: &sqlx::PgPool) -> TurnDeps {
         TurnDeps {
             services: Default::default(),
             usage: Default::default(),
@@ -3191,6 +3233,97 @@ mod prepare_admit_tests {
         }
         let via: Vec<String> = sqlx::query_scalar("SELECT via FROM authz_audit WHERE resource LIKE 'registration:%'").fetch_all(&pool).await.unwrap();
         assert!(!via.is_empty() && via.iter().all(|v| v == "channel:web"));
+    }
+}
+
+#[cfg(test)]
+mod override_verifier_tests {
+    use super::*;
+    use crate::oidc_issuer::{refused_count, reserved_issuers};
+
+    #[derive(Clone, Default)]
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+        type Writer = Sink;
+        fn make_writer(&'a self) -> Sink {
+            self.clone()
+        }
+    }
+
+    async fn seed(pool: &sqlx::PgPool, id: &str, oidc: Option<serde_json::Value>) {
+        sqlx::query("INSERT INTO channel_instance (id, type, config, oidc) VALUES ($1, 'web', '{}'::jsonb, $2)")
+            .bind(id)
+            .bind(oidc)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    fn o(issuer: &str) -> serde_json::Value {
+        serde_json::json!({"issuer": issuer, "audience": "tenant", "jwks_url": "https://idp.example/jwks"})
+    }
+
+    /// A stored override that now breaks the rules (an install issuer, another instance's issuer, a malformed one) gets no verifier,
+    /// the instance's OIDC tokens are rejected as unverifiable, the counter moves and one WARN line is written per instance; a
+    /// legitimate override still gets its verifier and reports how it was chosen.
+    #[tokio::test]
+    async fn a_stored_override_that_violates_the_rules_gets_no_verifier() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        sqlx::query(
+            "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+             VALUES ('web', $1, 'brokered', 'none', '{}'::jsonb)",
+        )
+        .bind(format!("ghcr.io/x/web@sha256:{}", "0".repeat(64)))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut deps = super::prepare_admit_tests::deps(&pool);
+        deps.reserved_oidc_issuers = reserved_issuers(Some("https://install.example"), Some("https://admin.example"));
+        seed(&pool, "v-install", Some(o("HTTPS://Install.Example:443//"))).await;
+        seed(&pool, "v-admin", Some(o("https://admin.example/"))).await;
+        seed(&pool, "v-dup1", Some(o("https://dup.example"))).await;
+        seed(&pool, "v-dup2", Some(o("https://dup.example/"))).await;
+        seed(&pool, "v-bad", Some(o("https://bad.example/?x=1"))).await;
+        seed(&pool, "v-ok", Some(o("https://ok.example"))).await;
+        seed(&pool, "v-ok-groups", Some({ let mut v = o("https://ok2.example"); v["groups"] = serde_json::json!(true); v })).await;
+
+        let sink = Sink::default();
+        let sub = tracing_subscriber::fmt().with_writer(sink.clone()).with_ansi(false).finish();
+        let _default = tracing::subscriber::set_default(sub);
+        for (id, reason) in [
+            ("v-install", "install_issuer"),
+            ("v-admin", "admin_issuer"),
+            ("v-dup1", "shared_issuer"),
+            ("v-dup2", "shared_issuer"),
+            ("v-bad", "malformed_issuer"),
+        ] {
+            let before = refused_count(reason, "verify");
+            assert!(oidc_verifier_for_instance(&deps, id).await.is_err(), "{id}");
+            // A second attempt is refused and counted again, but not logged again.
+            assert!(oidc_verifier_for_instance(&deps, id).await.is_err(), "{id}");
+            assert!(refused_count(reason, "verify") >= before + 2, "{id}: counter");
+            // The instance's tokens are rejected as unverifiable.
+            match verify_and_resolve_oidc_principal(&deps, id, b"a.b.c").await {
+                Err((VerifyError::Unavailable, _)) => {}
+                other => panic!("{id}: expected unavailable, got {other:?}"),
+            }
+            let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+            let warns = text.lines().filter(|l| l.contains("WARN") && l.contains(&format!("instance_id={id}"))).count();
+            assert_eq!(warns, 1, "{id}: one WARN line per instance: {text}");
+        }
+        let v = oidc_verifier_for_instance(&deps, "v-ok").await.expect("a distinct issuer is accepted");
+        assert!(v.via_override && !v.groups_allowed);
+        let v = oidc_verifier_for_instance(&deps, "v-ok-groups").await.expect("a distinct issuer is accepted");
+        assert!(v.via_override && v.groups_allowed);
     }
 }
 

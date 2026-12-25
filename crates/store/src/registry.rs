@@ -1909,6 +1909,21 @@ pub async fn channel_instance_oidc(
     Ok(row.flatten())
 }
 
+/// The `oidc.issuer` strings (as stored) of every channel instance's override except `except_id`'s own. The caller compares them
+/// by its own rule; an instance without an override, or whose override lacks an issuer, contributes nothing.
+pub async fn other_override_issuers(
+    pool: &PgPool,
+    except_id: &str,
+) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT oidc->>'issuer' FROM channel_instance \
+         WHERE id <> $1 AND oidc IS NOT NULL AND oidc->>'issuer' IS NOT NULL",
+    )
+    .bind(except_id)
+    .fetch_all(pool)
+    .await?)
+}
+
 pub async fn get_channel_instance(
     pool: &PgPool,
     id: &str,

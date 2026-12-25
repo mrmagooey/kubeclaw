@@ -1450,6 +1450,32 @@ async fn channel_instance_oidc_override_round_trips_and_clears() {
 }
 
 #[tokio::test]
+async fn other_override_issuers_lists_only_the_other_instances_overrides() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_manifest(&pool, "http").await;
+    for (id, issuer) in [("a", Some("https://a.example/")), ("b", Some("https://b.example")), ("c", None)] {
+        let o = issuer.map(|i| serde_json::json!({"issuer": i, "audience": "x", "jwks_url": "http://j"}));
+        put_channel_instance(
+            &pool, id, "http", &serde_json::json!({}), None, None, None, o.as_ref(), None,
+            GroupPolicy::DmOnly, &Default::default(), None,
+        )
+        .await
+        .unwrap();
+    }
+    let mut got = kubeclaw_store::registry::other_override_issuers(&pool, "a").await.unwrap();
+    got.sort();
+    assert_eq!(got, vec!["https://b.example".to_string()]);
+    let mut got = kubeclaw_store::registry::other_override_issuers(&pool, "c").await.unwrap();
+    got.sort();
+    assert_eq!(got, vec!["https://a.example/".to_string(), "https://b.example".to_string()]);
+    assert!(kubeclaw_store::registry::other_override_issuers(&pool, "none")
+        .await
+        .unwrap()
+        .len()
+        == 2);
+}
+
+#[tokio::test]
 async fn capability_user_credentials_round_trip_and_a_change_is_reported_and_resets_health() {
     let (pool, _c) = test_pool().await;
     let mut m = a_capability("ghcap");

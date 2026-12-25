@@ -5070,17 +5070,19 @@ async fn an_instance_override_jwks_redirect_is_not_followed() {
         .await;
     // A unique audience keeps this test's cached verifiers distinct from other tests': the
     // process-wide cache is keyed by (issuer, audience, jwks_url) and mock ports get reused.
-    for (id, url) in [
-        ("chan-redir", format!("{}/redir.json", redirector.uri())),
-        ("chan-direct", real.clone()),
-    ] {
-        sqlx::query("UPDATE channel_instance SET oidc = $2 WHERE id = $1")
-            .bind(id)
-            .bind(serde_json::json!({"issuer": OIDC_ISSUER, "audience": "tenant-redir", "jwks_url": url}))
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
+    // Two instances may not share an override issuer, so only one of them carries an override at a time.
+    let set_override = |id: &'static str, url: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("UPDATE channel_instance SET oidc = $2 WHERE id = $1")
+                .bind(id)
+                .bind(serde_json::json!({"issuer": OIDC_ISSUER, "audience": "tenant-redir", "jwks_url": url}))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    set_override("chan-direct", real.clone()).await;
     let script = || {
         vec![
             kubeclaw_coordinator::llm::StreamEvent::TextDelta("hi".to_string()),
@@ -5110,6 +5112,11 @@ async fn an_instance_override_jwks_redirect_is_not_followed() {
         end.error
     );
 
+    sqlx::query("UPDATE channel_instance SET oidc = NULL WHERE id = 'chan-direct'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    set_override("chan-redir", format!("{}/redir.json", redirector.uri())).await;
     let (tx, mut s) = connect_and_register(addr, "chan-redir", "cred").await;
     let end = send_inbound_and_await_end(&tx, &mut s, test_inbound("n", token.into_bytes())).await;
     assert!(

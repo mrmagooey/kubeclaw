@@ -26,7 +26,8 @@ use super::manifest_error::{name_mismatch, schema_error_as};
 use super::strict::{NoBody, AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery};
 use super::pagination::{Page};
 use super::access::Authed;
-use super::{AdminState};
+use super::{require_admin_grant, AdminState};
+use kubeclaw_policy::Verb;
 use crate::turn::system_prompt::system_prompt_problem;
 
 
@@ -317,6 +318,57 @@ fn validate_oidc_override(
     Ok(())
 }
 
+/// The grant that guards a channel instance's `oidc` override on top of `admin:channel_instances`: an override picks which identity
+/// provider's tokens are accepted for the instance, so whoever sets one decides who can sign in.
+const GRANT_ROLES: &str = "admin:roles";
+
+/// Setting, changing or clearing an instance's `oidc` override needs `admin admin:roles`. It applies when the body carries an
+/// override, and when the stored instance has one (a PUT that omits `oidc` clears it, and a DELETE removes it). The check is
+/// skipped only when neither side has an override, so an instance without one is managed with `admin:channel_instances` alone.
+async fn require_roles_for_oidc_override(
+    state: &AdminState,
+    actor: PrincipalId,
+    id: &str,
+    body_has_override: bool,
+    action: &'static str,
+) -> Result<(), AdminError> {
+    if !body_has_override {
+        let stored = registry::channel_instance_oidc(&state.pool, id).await.map_err(|_| AdminError::internal())?;
+        if stored.is_none() {
+            return Ok(());
+        }
+    }
+    match require_admin_grant(state.policy.as_ref(), actor, GRANT_ROLES, Verb::Admin).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.status == StatusCode::FORBIDDEN => {
+            let missing = super::escalation::NotDominated { missing_grant: "admin admin:roles".to_string() };
+            super::escalation::log_refusal(&state.pool, actor, "channel_instance", id, action, &missing).await;
+            let mut err = AdminError::forbidden_because(
+                "escalation_refused",
+                "setting, changing or clearing a channel instance's OIDC override requires the `admin admin:roles` permission",
+            );
+            err.required_permission = Some(GRANT_ROLES.to_string());
+            err.required_verb = Some("admin".to_string());
+            Err(err)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The issuer rules for an override (shape, install issuers, other instances' overrides), as a 400 `invalid_oidc` on `oidc.issuer`.
+/// The same instance re-sending its own issuer is allowed: its own row is left out of the comparison.
+async fn check_override_issuer(state: &AdminState, id: &str, oidc: &serde_json::Value) -> Result<(), AdminError> {
+    let issuer = oidc["issuer"].as_str().unwrap_or_default();
+    let others = registry::other_override_issuers(&state.pool, id).await.map_err(|_| AdminError::internal())?;
+    match crate::oidc_issuer::override_issuer_problem(issuer, &state.reserved_oidc_issuers, &others) {
+        None => Ok(()),
+        Some(problem) => {
+            crate::oidc_issuer::record_refused(&problem, "put");
+            Err(AdminError::bad_request("invalid_oidc", problem.text()).with_field("oidc.issuer"))
+        }
+    }
+}
+
 /// `Some(s)` iff `s` is non-empty once leading/trailing whitespace is
 /// stripped; a present-but-whitespace-only value counts as absent. A
 /// non-blank value is returned verbatim, untrimmed -- only the
@@ -394,6 +446,20 @@ async fn stored_with_credential(
     Ok(body)
 }
 
+/// The system channel of the agent-run API: only an edit of the EXISTING `kubeclaw-api` with type `api` is allowed. Creating it, or
+/// another instance of type `api`, is refused; a type change of the existing one is the generic 409 of the PUT.
+async fn refuse_reserved_channel(state: &AdminState, id: &str, type_: &str) -> Result<(), AdminError> {
+    let reserved = if id == registry::API_CHANNEL_INSTANCE {
+        registry::get_channel_instance(&state.pool, id).await.map_err(|_| AdminError::internal())?.is_none()
+    } else {
+        type_ == registry::API_CHANNEL_TYPE
+    };
+    if reserved {
+        return Err(super::registry_routes::reserved_channel("the channel instance cannot be created"));
+    }
+    Ok(())
+}
+
 pub async fn put_channel_instance_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
@@ -413,22 +479,12 @@ pub async fn put_channel_instance_route(
         output,
         conversation_retention_days,
     ) = validate_put_body(&id, &body)?;
-    // The system channel of the agent-run API: only an edit of the EXISTING `kubeclaw-api` with type `api` is allowed. Creating it, or
-    // another instance of type `api`, is refused; a type change of the existing one is the generic 409 below.
-    let reserved = if id == registry::API_CHANNEL_INSTANCE {
-        registry::get_channel_instance(&state.pool, &id)
-            .await
-            .map_err(|_| AdminError::internal())?
-            .is_none()
-    } else {
-        type_ == registry::API_CHANNEL_TYPE
-    };
-    if reserved {
-        return Err(super::registry_routes::reserved_channel("the channel instance cannot be created"));
-    }
+    require_roles_for_oidc_override(&state, principal, &id, oidc.is_some(), "put_channel_instance_oidc").await?;
+    refuse_reserved_channel(&state, &id, &type_).await?;
     if let Some(oidc) = &oidc {
         validate_oidc_override(oidc, state.admin_oidc_audience.as_deref())
             .map_err(|msg| AdminError::bad_request("invalid_oidc", msg).with_field("oidc"))?;
+        check_override_issuer(&state, &id, oidc).await?;
     }
 
     // The override must name an existing role. Checked here (not left to
@@ -633,6 +689,7 @@ pub async fn delete_channel_instance_route(
     AdminPath(id): AdminPath<String>,
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
+    require_roles_for_oidc_override(&state, principal, &id, false, "delete_channel_instance_oidc").await?;
     let type_for_log = registry::get_channel_instance(&state.pool, &id)
         .await
         .map_err(|_| AdminError::internal())?
@@ -739,6 +796,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
         "unknown_role",
         "group_policy_not_applicable",
         "verification_required",
+        "escalation_refused",
     ];
     vec![
         doc("GET", "/admin/channel-instances", "List channel instances, ordered by id.", "channel-instances")
@@ -752,7 +810,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
         doc("GET", "/admin/channel-instances/:id", "One channel instance.", "channel-instances").ok(200, r("ChannelInstance")),
         doc("DELETE", "/admin/channel-instances/:id", "Delete a channel instance (repeatable; refused while a schedule uses it).", "channel-instances")
             .no_content(204)
-            .errors(&["in_use", "reserved_channel"]),
+            .errors(&["in_use", "reserved_channel", "escalation_refused"]),
         doc("POST", "/admin/channel-instances/:id/credential", "Rotate an instance's credential (shown once).", "channel-instances")
             .ok(200, r("ChannelInstancePut"))
             .errors(&["reserved_channel"]),

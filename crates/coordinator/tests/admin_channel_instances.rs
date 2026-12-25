@@ -178,6 +178,8 @@ async fn setup(
     let (pool, container) = test_pool().await;
     let principal = seed_local_user(&pool, username, password).await;
     grant(&pool, &principal, "admin", "admin:channel_instances").await;
+    // Setting an OIDC override also needs the roles grant.
+    grant(&pool, &principal, "admin", "admin:roles").await;
     let addr = spawn_admin_server(
         pool.clone(),
         Catalog { entries: vec![] },
@@ -1824,6 +1826,8 @@ async fn put_refuses_an_override_audience_equal_to_the_admin_oidc_audience() {
     let (pool, container) = test_pool().await;
     let principal = seed_local_user(&pool, "ci-admin-aud", "correct-horse-battery-aud").await;
     grant(&pool, &principal, "admin", "admin:channel_instances").await;
+    // Setting an OIDC override also needs the roles grant.
+    grant(&pool, &principal, "admin", "admin:roles").await;
     seed_channel_manifest(&pool, "http").await;
     let state = Arc::new(
         AdminState::new(
@@ -1900,6 +1904,8 @@ async fn setup_without_verifiers(
     let (pool, container) = test_pool().await;
     let principal = seed_local_user(&pool, user, "correct-horse-battery-v61").await;
     grant(&pool, &principal, "admin", "admin:channel_instances").await;
+    // Setting an OIDC override also needs the roles grant.
+    grant(&pool, &principal, "admin", "admin:roles").await;
     let state = Arc::new(AdminState::new(
         Arc::new(LocalAuthenticator::new(pool.clone())),
         Arc::new(SqlPolicyEngine::new(pool.clone())),
