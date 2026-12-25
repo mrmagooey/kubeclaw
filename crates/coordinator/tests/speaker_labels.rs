@@ -286,6 +286,79 @@ async fn a_direct_owned_conversation_is_rendered_without_labels_or_the_system_li
     );
 }
 
+/// An owned conversation on an adapter that does not declare DIRECT (web, a Matrix room) with one person in it reads exactly as before
+/// the labels existed: no label on any row, no system line.
+#[tokio::test]
+async fn an_owned_not_direct_conversation_with_one_sender_is_rendered_without_labels() {
+    let w = world(2).await;
+    let alice = insert_user(&w.pool, "alice").await;
+    turn_ctx(&w.pool, alice, CHAN, "room").await;
+    own(&w, alice).await;
+    say(&w, alice, Some("a"), "hello").await;
+    say(&w, alice, Some("a"), "again").await;
+    let req = last(&w);
+    let t = texts(&req);
+    assert_eq!((t[0].as_str(), t[2].as_str()), ("hello", "again"), "{t:?}");
+    assert!(t.iter().all(|s| !s.starts_with("[from")), "{t:?}");
+    assert!(
+        req.system.as_deref().is_none_or(|s| !s.contains(LINE_START)),
+        "{:?}",
+        req.system
+    );
+}
+
+/// The same room once a second member (admitted by group membership) has spoken: every row is labelled and the turn names its principal.
+#[tokio::test]
+async fn an_owned_not_direct_conversation_is_labelled_once_a_second_member_speaks() {
+    let w = world(3).await;
+    let alice = insert_user(&w.pool, "alice").await;
+    let bob = insert_user(&w.pool, "bob").await;
+    turn_ctx(&w.pool, alice, CHAN, "room").await;
+    own(&w, alice).await;
+    say(&w, alice, Some("a"), "hello").await;
+    let first = texts(&last(&w));
+    assert!(first.iter().all(|s| !s.starts_with("[from")), "{first:?}");
+    say(&w, bob, Some("b"), "hi from bob").await;
+    let req = last(&w);
+    let t = texts(&req);
+    assert!(t.contains(&"[from \"alice\"]: hello".to_string()), "{t:?}");
+    assert!(t.contains(&"[from \"bob\"]: hi from bob".to_string()), "{t:?}");
+    assert!(req.system.as_deref().unwrap().contains("You act only for \"bob\";"), "{:?}", req.system);
+}
+
+/// A second sender that is not verified (no principal, an adapter identity only) counts as well.
+#[tokio::test]
+async fn an_unverified_second_sender_in_an_owned_conversation_turns_labels_on() {
+    let w = world(2).await;
+    let alice = insert_user(&w.pool, "alice").await;
+    let conv = turn_ctx(&w.pool, alice, CHAN, "room").await.conversation;
+    own(&w, alice).await;
+    say(&w, alice, Some("a"), "hello").await;
+    let first = texts(&last(&w));
+    assert!(first.iter().all(|s| !s.starts_with("[from")), "{first:?}");
+    append_user_row(
+        &w.pool,
+        NewUserRow {
+            conversation: conv,
+            instance: CHAN,
+            conversation_ref: "room",
+            content: &serde_json::json!("who is there"),
+            attachment_shas: &[],
+            native_identity: Some("guest-1"),
+            sender_principal: None,
+            native_message_id: None,
+            retained: &[],
+        },
+    )
+    .await
+    .unwrap();
+    say(&w, alice, Some("a"), "me").await;
+    let t = texts(&last(&w));
+    assert!(t.contains(&"[from \"alice\"]: hello".to_string()), "{t:?}");
+    let tag = speaker::identity_tag(conv.0, "guest-1");
+    assert!(t.contains(&format!("[from unverified #{tag}]: who is there")), "{t:?}");
+}
+
 #[tokio::test]
 async fn a_scheduled_turn_in_a_direct_owned_conversation_is_not_labelled() {
     let w = world(2).await;

@@ -592,8 +592,9 @@ fn rag_context_is_framed_before_the_user_message() -> Result<()> {
         start < context_at && context_at < end_at,
         "the context sits between the header and the end line: {reply:?}"
     );
-    // The user's own message is the last row, after the frame. The web adapter declares no conversation kind, so the row also carries a
-    // sender label; this test pins only the order, the directive and the absence of a frame on the user's row, not the label.
+    // The user's own message is the last row, after the frame. The web adapter declares no conversation kind; the row carries a
+    // sender label only when the conversation shows several senders. This test pins only the order, the directive and the absence of a
+    // frame on the user's row, not the label.
     let user_at = reply.rfind("<<<\n").context("a user row block")?;
     ensure!(
         end_at < user_at,

@@ -20,7 +20,7 @@ pub const SYSTEM_LINE_FMT: &str = "This conversation has several participants. U
 
 static LABELLED_TURNS: Counter = Counter::new(
     "kubeclaw_speaker_labelled_turns_total",
-    "Turns whose conversation history was rendered with sender labels (a shared or unowned conversation, or an inbound turn not declared direct).",
+    "Turns whose conversation history was rendered with sender labels (an unowned conversation, or an owned one not declared direct once it shows several senders).",
 );
 
 /// Renders the labelled-turn counter.
@@ -178,11 +178,37 @@ impl Speakers {
     }
 }
 
-/// Whether labels apply. An inbound turn is labelled when its conversation has no single owner or the adapter did not declare it
-/// direct. Every other kind (a schedule, a task result, an agent run) has no declared origin, so the owner alone decides: a direct,
-/// owned conversation is never labelled, whichever turn runs in it.
-pub fn labels_apply(kind: &TurnKind, direct: bool, has_owner: bool) -> bool {
-    !has_owner || (matches!(kind, TurnKind::Inbound) && !direct)
+/// How many distinct senders the user rows in `rows` show: distinct by verified principal when the row has one, else by the adapter
+/// identity (the channel instance is the same for every row of a conversation). A row with neither (written by the system, erased) does
+/// not count, and an identity that another row ties to a principal counts as that principal (rows from before the sender column).
+pub fn distinct_senders(rows: &[StoredMessage]) -> usize {
+    use std::collections::{HashMap, HashSet};
+    let user = || rows.iter().filter(|m| m.role == StoreRole::User);
+    let tied: HashMap<&str, uuid::Uuid> = user()
+        .filter_map(|m| Some((m.sender_native_identity.as_deref()?, m.sender_principal_id?)))
+        .collect();
+    #[derive(Hash, PartialEq, Eq)]
+    enum Sender<'a> {
+        Principal(uuid::Uuid),
+        Identity(&'a str),
+    }
+    user()
+        .filter_map(|m| match (m.sender_principal_id, m.sender_native_identity.as_deref()) {
+            (Some(p), _) => Some(Sender::Principal(p)),
+            (None, Some(n)) => Some(tied.get(n).map_or(Sender::Identity(n), |p| Sender::Principal(*p))),
+            (None, None) => None,
+        })
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+/// Whether labels apply. An unowned conversation is always labelled. An owned conversation admits others only through group
+/// membership, so an inbound turn that the adapter did not declare direct is labelled once `rows` (the loaded history, with the
+/// current message) show more than one sender; one sender means one person and nothing to tell apart. Every other kind (a schedule, a
+/// task result, an agent run) has no declared origin, so the owner alone decides: a direct, owned conversation is never labelled,
+/// whichever turn runs in it.
+pub fn labels_apply(kind: &TurnKind, direct: bool, has_owner: bool, rows: &[StoredMessage]) -> bool {
+    !has_owner || (matches!(kind, TurnKind::Inbound) && !direct && distinct_senders(rows) > 1)
 }
 
 /// Decides, once per turn, whether labels apply and names the acting principal. A failure to read the owner or the username fails the
@@ -191,6 +217,7 @@ pub(super) async fn plan(
     pool: &sqlx::PgPool,
     ctx: &TurnContext,
     current_message_id: Option<i64>,
+    rows: &[StoredMessage],
 ) -> anyhow::Result<Option<Speakers>> {
     let owner = kubeclaw_store::conversation::conversation_owner(
         pool,
@@ -198,7 +225,7 @@ pub(super) async fn plan(
         &ctx.conversation_ref,
     )
     .await?;
-    if !labels_apply(&ctx.kind, ctx.origin.direct, owner.is_some()) {
+    if !labels_apply(&ctx.kind, ctx.origin.direct, owner.is_some(), rows) {
         return Ok(None);
     }
     let username = if ctx.principal.0 == ANONYMOUS_PRINCIPAL {
@@ -462,17 +489,47 @@ mod tests {
     }
 
     #[test]
-    fn labels_apply_by_owner_and_for_inbound_by_direct() {
+    fn labels_apply_by_owner_direct_and_sender_count() {
         use crate::turn::TurnKind::{Inbound, Scheduled, TaskResult};
+        let one = [user("a", Some(("alice", true)), Some("+1")), user("b", Some(("alice", true)), Some("+1"))];
+        let two = [user("a", Some(("alice", true)), Some("+1")), user("b", None, Some("+2"))];
         // owned and direct inbound: never; owned scheduled and task result: never, whatever the origin flag says
-        assert!(!labels_apply(&Inbound, true, true));
-        assert!(!labels_apply(&Scheduled, false, true));
-        assert!(!labels_apply(&TaskResult, false, true));
-        // not direct inbound, or any unowned conversation
-        assert!(labels_apply(&Inbound, false, true));
-        assert!(labels_apply(&Inbound, true, false));
-        assert!(labels_apply(&Scheduled, false, false));
-        assert!(labels_apply(&TaskResult, false, false));
+        assert!(!labels_apply(&Inbound, true, true, &two));
+        assert!(!labels_apply(&Scheduled, false, true, &two));
+        assert!(!labels_apply(&TaskResult, false, true, &two));
+        // owned, not direct: only once a second sender shows
+        assert!(!labels_apply(&Inbound, false, true, &one));
+        assert!(!labels_apply(&Inbound, false, true, &[]));
+        assert!(labels_apply(&Inbound, false, true, &two));
+        // any unowned conversation, whatever the rows say
+        assert!(labels_apply(&Inbound, true, false, &one));
+        assert!(labels_apply(&Inbound, false, false, &one));
+        assert!(labels_apply(&Scheduled, false, false, &one));
+        assert!(labels_apply(&TaskResult, false, false, &[]));
+    }
+
+    #[test]
+    fn senders_are_counted_by_principal_then_identity_and_the_system_does_not_count() {
+        let p2 = |name: &str| {
+            let mut m = user("x", Some((name, true)), Some("n"));
+            m.sender_principal_id = Some(Uuid::from_u128(name.len() as u128));
+            m
+        };
+        // two principals; the same principal twice is one
+        assert_eq!(distinct_senders(&[p2("ab"), p2("abc"), p2("ab")]), 2);
+        // an unverified sender counts, by identity
+        let u1 = user("x", None, Some("irc-1"));
+        let u2 = user("x", None, Some("irc-2"));
+        assert_eq!(distinct_senders(&[p2("ab"), u1.clone(), u1.clone()]), 2);
+        assert_eq!(distinct_senders(&[u1.clone(), u2]), 2);
+        // system-written rows (no principal, no identity) and non-user rows do not count
+        let sys = user("sched", None, None);
+        let asst = row(StoreRole::Assistant, json!("a"), Some(("zed", true)), Some("z"));
+        assert_eq!(distinct_senders(&[p2("ab"), sys.clone(), asst]), 1);
+        assert_eq!(distinct_senders(&[sys]), 0);
+        // a row from before the sender column carries only the identity another row ties to the principal: one person
+        let old = user("x", None, Some("n"));
+        assert_eq!(distinct_senders(&[old, p2("ab")]), 1);
     }
 
     #[test]
@@ -585,7 +642,7 @@ mod tests {
     async fn a_failed_owner_read_fails_the_turn_instead_of_dropping_the_labels() {
         let (pool, _g) = kubeclaw_test_support::fresh_db().await;
         assert!(
-            plan(&pool, &shared_turn_ctx(), None)
+            plan(&pool, &shared_turn_ctx(), None, &[])
                 .await
                 .expect("a readable owner plans")
                 .is_some(),
@@ -593,7 +650,7 @@ mod tests {
         );
         pool.close().await;
         assert!(
-            plan(&pool, &shared_turn_ctx(), None).await.is_err(),
+            plan(&pool, &shared_turn_ctx(), None, &[]).await.is_err(),
             "an unreadable owner must fail the turn"
         );
     }
@@ -607,7 +664,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            plan(&pool, &shared_turn_ctx(), None).await.is_err(),
+            plan(&pool, &shared_turn_ctx(), None, &[]).await.is_err(),
             "an unreadable username must fail the turn"
         );
     }
