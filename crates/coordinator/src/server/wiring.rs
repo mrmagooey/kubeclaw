@@ -848,6 +848,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         signed_webhook,
         health: health.clone(),
     });
+    crate::channel::warn_refused_overrides(&deps).await;
 
     // G6: the agent launcher holds `Arc<TurnDeps>` and lives for the whole process (it is returned in `Wiring::agent_launcher`, which `serve` keeps until it returns);
     // the gateway keeps only a `Weak`. Set BEFORE the listener serves, and a failed set aborts startup.

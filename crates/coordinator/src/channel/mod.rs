@@ -2401,14 +2401,15 @@ pub(crate) struct InstanceVerifier {
 /// Instances whose stored override was refused at verify time and already logged, so a busy instance logs the WARN once.
 static OVERRIDE_REFUSAL_LOGGED: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
 
-/// The issuer rules applied to an already stored override: a row that now names an install issuer, another instance's issuer or a
-/// malformed one gets no verifier. Counted on every refusal, logged at WARN once per instance.
-async fn refuse_violating_override(deps: &TurnDeps, instance_id: &str, issuer: &str) -> anyhow::Result<()> {
+/// The issuer rules applied to an already stored override: what is wrong with it, if anything (a row that now names an install issuer,
+/// another instance's issuer or a malformed one gets no verifier).
+async fn override_violation(deps: &TurnDeps, instance_id: &str, issuer: &str) -> anyhow::Result<Option<crate::oidc_issuer::IssuerProblem>> {
     let others = kubeclaw_store::registry::other_override_issuers(&deps.pool, instance_id).await?;
-    let Some(problem) = crate::oidc_issuer::override_issuer_problem(issuer, &deps.reserved_oidc_issuers, &others) else {
-        return Ok(());
-    };
-    crate::oidc_issuer::record_refused(&problem, "verify");
+    Ok(crate::oidc_issuer::override_issuer_problem(issuer, &deps.reserved_oidc_issuers, &others))
+}
+
+/// Logs the WARN for a refused override, once per instance per process, so a busy instance does not repeat it.
+fn warn_refused_override_once(instance_id: &str, problem: &crate::oidc_issuer::IssuerProblem) {
     let first = OVERRIDE_REFUSAL_LOGGED
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -2420,7 +2421,39 @@ async fn refuse_violating_override(deps: &TurnDeps, instance_id: &str, issuer: &
             "the instance's oidc override is refused: its OIDC tokens are rejected until the override is changed or removed"
         );
     }
+}
+
+/// An already stored override that breaks the issuer rules is refused: counted on every refusal, logged at WARN once per instance.
+async fn refuse_violating_override(deps: &TurnDeps, instance_id: &str, issuer: &str) -> anyhow::Result<()> {
+    let Some(problem) = override_violation(deps, instance_id, issuer).await? else {
+        return Ok(());
+    };
+    crate::oidc_issuer::record_refused(&problem, "verify");
+    warn_refused_override_once(instance_id, &problem);
     anyhow::bail!("the instance's oidc override is refused: {}", problem.reason())
+}
+
+/// At start, one WARN for every channel instance whose stored `oidc` override would be refused when a token is verified (the same text
+/// the first refused verification logs), so the operator learns of it before users fail to log in. Best effort: a read failure is logged
+/// and skipped; it counts nothing.
+pub(crate) async fn warn_refused_overrides(deps: &TurnDeps) {
+    let instances = match kubeclaw_store::registry::list_channel_instances(&deps.pool).await {
+        Ok(i) => i,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not list channel instances to check their oidc overrides");
+            return;
+        }
+    };
+    for instance in instances {
+        let Some(issuer) = instance.oidc.as_ref().and_then(|o| o.get("issuer")).and_then(|v| v.as_str()) else {
+            continue;
+        };
+        match override_violation(deps, &instance.id, issuer).await {
+            Ok(Some(problem)) => warn_refused_override_once(&instance.id, &problem),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(error = %e, instance_id = %instance.id, "could not check the instance's oidc override"),
+        }
+    }
 }
 
 /// The verifier for `instance_id`: its own `oidc` override when it has one
@@ -3399,6 +3432,43 @@ mod override_verifier_tests {
         assert!(v.via_override && !v.groups_allowed);
         let v = oidc_verifier_for_instance(&deps, "v-ok-groups").await.expect("a distinct issuer is accepted");
         assert!(v.via_override && v.groups_allowed);
+    }
+
+    /// At start every instance whose stored override would be refused gets one WARN (the same text as the verify-time one); the instances
+    /// with a legitimate override and the instances without one get none.
+    #[tokio::test]
+    async fn start_warns_once_for_each_instance_whose_override_would_be_refused() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        sqlx::query(
+            "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+             VALUES ('web', $1, 'brokered', 'none', '{}'::jsonb)",
+        )
+        .bind(format!("ghcr.io/x/web@sha256:{}", "0".repeat(64)))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut deps = super::prepare_admit_tests::deps(&pool);
+        deps.reserved_oidc_issuers = reserved_issuers(Some("https://start-install.example"), None);
+        seed(&pool, "s-install", Some(o("https://start-install.example/"))).await;
+        seed(&pool, "s-dup1", Some(o("https://start-dup.example"))).await;
+        seed(&pool, "s-dup2", Some(o("https://start-dup.example/"))).await;
+        seed(&pool, "s-bad", Some(o("https://start-bad.example/?x=1"))).await;
+        seed(&pool, "s-ok", Some(o("https://start-ok.example"))).await;
+        seed(&pool, "s-none", None).await;
+
+        let sink = Sink::default();
+        let sub = tracing_subscriber::fmt().with_writer(sink.clone()).with_ansi(false).finish();
+        let _default = tracing::subscriber::set_default(sub);
+        warn_refused_overrides(&deps).await;
+        warn_refused_overrides(&deps).await;
+        let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        let warns = |id: &str| text.lines().filter(|l| l.contains("WARN") && l.contains(&format!("instance_id={id}")) && l.contains("oidc override is refused")).count();
+        for id in ["s-install", "s-dup1", "s-dup2", "s-bad"] {
+            assert_eq!(warns(id), 1, "{id}: one WARN, however often start checks: {text}");
+        }
+        for id in ["s-ok", "s-none"] {
+            assert_eq!(warns(id), 0, "{id}: nothing to warn about: {text}");
+        }
     }
 }
 
