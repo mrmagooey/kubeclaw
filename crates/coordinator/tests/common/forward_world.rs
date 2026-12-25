@@ -135,6 +135,8 @@ pub struct World {
     pub ring: KeyRing,
     pub upstream: Upstream,
     pub user: Uuid,
+    /// The live-turn set of every replica built here: a turn token binds to a call opened on whichever one holds its turn.
+    lives: std::sync::Mutex<Vec<Arc<LiveTurns>>>,
     _g: kubeclaw_test_support::Guard,
 }
 
@@ -253,6 +255,7 @@ impl World {
             ring: KeyRing::generate("k1"),
             upstream: Upstream::start().await,
             user,
+            lives: Default::default(),
             _g: g,
         }
     }
@@ -317,6 +320,7 @@ impl World {
             );
         }
         let state = tune(state);
+        self.lives.lock().unwrap().push(live.clone());
         let source = source.unwrap_or_else(|| Arc::new(PgOwners(self.pool.clone())));
         let lookups = Counting::new(source);
         let state = Arc::new(state);
@@ -432,9 +436,40 @@ impl World {
             .unwrap()
     }
 
+    /// The call id of a call opened now on the replica that holds `turn_id` live (held for the rest of the test, as a call that never
+    /// returns); a stand-in id when no replica holds the turn.
+    pub fn open_call_on_owner(&self, turn_id: &str) -> String {
+        let live = self
+            .lives
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|l| l.is_live(turn_id))
+            .cloned();
+        match live.and_then(|l| l.open_call(turn_id)) {
+            Some(call) => {
+                let cid = call.cid().to_string();
+                std::mem::forget(call);
+                cid
+            }
+            None => DelegationClaims::test_turn_cid(),
+        }
+    }
+
     pub fn mint_turn_token(&self, turn_id: &str, agent_run: Option<Uuid>) -> String {
+        let cid = self.open_call_on_owner(turn_id);
+        self.mint_turn_token_for_call(turn_id, agent_run, &cid)
+    }
+
+    /// A turn token bound to the call `cid`, which the caller opened (and holds) on the replica that owns the turn.
+    pub fn mint_turn_token_for_call(
+        &self,
+        turn_id: &str,
+        agent_run: Option<Uuid>,
+        cid: &str,
+    ) -> String {
         self.mint(&DelegationClaims {
-            cid: Some(DelegationClaims::test_turn_cid()),
+            cid: Some(cid.to_string()),
             agent_run: agent_run.map(|r| r.to_string()),
             guard_hops: None,
             sub: self.user.to_string(),

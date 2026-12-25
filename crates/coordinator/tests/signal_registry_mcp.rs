@@ -376,7 +376,7 @@ async fn a_turn_scope_mcp_cancel_through_a_is_not_broadcast_to_b() {
     let _s = SERIAL.lock().await;
     let w = world().await;
     seed_capabilities(&w.pool).await;
-    let (_, token) = turn_user(&w, "ursula").await;
+    let (user, _) = turn_user(&w, "ursula").await;
     let a = replica(&w.pool, &w.url, &w.ring, &w.shutdown).await;
     let b = replica(&w.pool, &w.url, &w.ring, &w.shutdown).await;
     let _live_a = a
@@ -387,6 +387,14 @@ async fn a_turn_scope_mcp_cancel_through_a_is_not_broadcast_to_b() {
         .live
         .register("t1", kubeclaw_store::PrincipalId(Uuid::nil()), 0, 4)
         .unwrap();
+    // The call runs on B: its delegation is bound to a call opened on B's live turn.
+    let mut c = claims(user, DelegationMode::Turn);
+    common::bind_call(&b.live, &mut c);
+    let token = mint(&w.ring, &c);
+    // The cancel arrives through A: its own delegation of a call in A's set (the cancel key does not include the call id).
+    let mut c = claims(user, DelegationMode::Turn);
+    common::bind_call(&a.live, &mut c);
+    let token_a = mint(&w.ring, &c);
     let mut plain = PgListener::connect(&w.url).await.unwrap();
     plain.listen("kc_mcp_cancel").await.unwrap();
     let driver = async {
@@ -394,7 +402,7 @@ async fn a_turn_scope_mcp_cancel_through_a_is_not_broadcast_to_b() {
             b.callee.dialled.load(Ordering::SeqCst) == 1
         })
         .await;
-        assert_eq!(cancel(a.addr, &token, 41).await, 202);
+        assert_eq!(cancel(a.addr, &token_a, 41).await, 202);
         // A positive control behind it on the channel: had the cancel notified, its payload would arrive first.
         kubeclaw_store::signal::notify_pool(
             &w.pool,

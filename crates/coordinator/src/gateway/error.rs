@@ -11,6 +11,8 @@ pub enum Reason {
     ConflictingCredentials,
     BadToken,
     TurnEnded,
+    /// A turn-mode token whose call (its `cid`) is no longer in flight under the live turn.
+    CallEnded,
     TokenRevoked,
     DepthExceeded,
     PrincipalDisabled,
@@ -244,16 +246,9 @@ impl Reason {
                 "authentication_error",
                 "invalid_token: the delegation token was not accepted",
             ),
-            Reason::TurnEnded => (
-                S::UNAUTHORIZED,
-                "authentication_error",
-                "turn_ended: the turn this token was issued for has ended",
-            ),
-            Reason::TokenRevoked => (
-                S::UNAUTHORIZED,
-                "authentication_error",
-                "token_revoked: this service token has been revoked",
-            ),
+            Reason::TurnEnded => (S::UNAUTHORIZED, "authentication_error", "turn_ended: the turn this token was issued for has ended"),
+            Reason::CallEnded => (S::UNAUTHORIZED, "authentication_error", "call_ended: the call this token was issued for has ended"),
+            Reason::TokenRevoked => (S::UNAUTHORIZED, "authentication_error", "token_revoked: this service token has been revoked"),
             Reason::ConflictingCredentials => (
                 S::BAD_REQUEST,
                 "invalid_request_error",
@@ -483,7 +478,7 @@ impl Reason {
     fn openai_type(self) -> &'static str {
         use Reason::*;
         match self {
-            NoToken | BadToken | TurnEnded | TokenRevoked | TaskEnded | InvalidWorkloadToken => {
+            NoToken | BadToken | TurnEnded | CallEnded | TokenRevoked | TaskEnded | InvalidWorkloadToken => {
                 "authentication_error"
             }
             ConflictingCredentials
@@ -1160,6 +1155,7 @@ mod tests {
             (Reason::TargetScopeRequired, S::BAD_REQUEST, "invalid_request_error", "target_scope_required"),
             (Reason::TargetScopeConflict, S::CONFLICT, "invalid_request_error", "target_scope_conflict"),
             (Reason::TargetScopeTooLate, S::CONFLICT, "invalid_request_error", "target_scope_too_late"),
+            (Reason::CallEnded, S::UNAUTHORIZED, "authentication_error", "call_ended"),
             (Reason::UsageBudgetExceeded { retry_after_secs: 60 }, S::TOO_MANY_REQUESTS, "rate_limit_error", "usage_budget_exceeded"),
             (Reason::ServiceBudgetExceeded { retry_after_secs: 9 }, S::TOO_MANY_REQUESTS, "rate_limit_error", "service_budget_exceeded"),
         ];
@@ -1226,12 +1222,13 @@ mod tests {
             Reason::TargetScopeRequired => 57,
             Reason::TargetScopeConflict => 58,
             Reason::TargetScopeTooLate => 59,
+            Reason::CallEnded => 60,
         };
         let mut covered: Vec<usize> = rows.iter().map(|r| index(&r.0)).collect();
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..60).collect::<Vec<_>>(),
+            (0..61).collect::<Vec<_>>(),
             "every Reason has exactly one row"
         );
         for (reason, status, ty, code) in rows {
@@ -1299,6 +1296,25 @@ mod tests {
         let resp = r.into_response();
         assert_eq!(resp.headers().get(RETRY_AFTER).unwrap(), "37");
         assert_eq!(resp.extensions().get::<super::super::metrics::GatewayOutcome>().map(|o| o.0), Some("service_budget_exceeded"));
+    }
+
+    #[tokio::test]
+    async fn call_ended_renders_401_in_both_error_shapes() {
+        const M: &str = "call_ended: the call this token was issued for has ended";
+        assert_eq!(Reason::CallEnded.code(), "call_ended");
+        assert!(!Reason::CallEnded.is_never_audit_limited(), "a flood code: its audit rows stay rate-limited like turn_ended");
+        for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
+            let resp = Reason::CallEnded.render(shape);
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{shape:?}");
+            assert!(resp.headers().get(RETRY_AFTER).is_none(), "the refusal is final: no retry hint");
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let expect = match shape {
+                ErrorShape::Anthropic => serde_json::json!({"type":"error","error":{"type":"authentication_error","message":M}}),
+                ErrorShape::OpenAi => serde_json::json!({"error":{"message":M,"type":"authentication_error","code":"call_ended"}}),
+            };
+            assert_eq!(v, expect, "{shape:?}");
+        }
     }
 
     #[test]

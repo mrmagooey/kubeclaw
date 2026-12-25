@@ -91,6 +91,12 @@ static AUDIT_SUPPRESSED: CounterVec = CounterVec::new(
     &["reason"],
 );
 
+static DELEGATION_REFUSED: CounterVec = CounterVec::new(
+    "kubeclaw_gateway_delegation_refused_total",
+    "Turn-mode delegation tokens the gateway refused because of the call they were issued for, by reason: call_ended (the call the token was minted for is no longer in flight).",
+    &["reason"],
+);
+
 static STREAM_CUTS: CounterVec = CounterVec::new(
     "kubeclaw_gateway_stream_cuts_total",
     "LLM proxy streams (messages, chat) the gateway cut after the response started because the caller's turn or task ended, by route and outcome (turn_ended or task_ended). The request counter counts such a stream by its 200 head.",
@@ -178,6 +184,11 @@ pub fn record_forwarded(result: &'static str) {
 /// Counts one 421 `not_owner`; `reason` is `not_live`, `fenced` or `wrong_instance`.
 pub fn record_not_owner(reason: &'static str) {
     NOT_OWNER.inc(&[reason]);
+}
+
+/// Counts one turn-mode delegation refused for its call; `reason` is `call_ended`.
+pub fn record_delegation_refused(reason: &'static str) {
+    DELEGATION_REFUSED.inc(&[reason]);
 }
 
 /// Counts one suppressed refusal audit row; `reason` is the refusal's code.
@@ -319,6 +330,7 @@ pub fn render(out: &mut String) {
     for reason in ["not_live", "fenced", "wrong_instance"] {
         NOT_OWNER.with(&[reason]);
     }
+    DELEGATION_REFUSED.with(&["call_ended"]);
     REQUESTS.render(out);
     REQUEST_SECONDS.render(out);
     IN_FLIGHT.render(out);
@@ -327,6 +339,7 @@ pub fn render(out: &mut String) {
     LISTINGS.render(out);
     STREAM_CUTS.render(out);
     AUDIT_SUPPRESSED.render(out);
+    DELEGATION_REFUSED.render(out);
     EGRESS_RATE_LIMITED.render(out);
     EGRESS_EVENTS.render(out);
     EGRESS_DROPPED.render(out);

@@ -189,8 +189,9 @@ async fn world(o: Opts) -> W {
 }
 
 impl W {
+    /// Turn-mode claims bound to a call opened now on the world's live turn (held for the rest of the test).
     fn claims(&self, via: &str) -> DelegationClaims {
-        DelegationClaims { cid: Some(DelegationClaims::test_turn_cid()),
+        let mut c = DelegationClaims { cid: Some(DelegationClaims::test_turn_cid()),
             agent_run: None,
             guard_hops: None,
             sub: self.principal.0.to_string(),
@@ -203,7 +204,9 @@ impl W {
             epoch: None,
             task_id: None,
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
-        }
+        };
+        common::bind_call(&self.live, &mut c);
+        c
     }
 
     fn token(&self, claims: &DelegationClaims) -> String {

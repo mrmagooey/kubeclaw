@@ -547,7 +547,7 @@ pub async fn turn_token(w: &W, h: &Http, via: &str, agent_run: Option<Uuid>) -> 
         .register(&ctx.turn_id.0, ctx.principal, 0, 4)
         .unwrap();
     std::mem::forget(guard);
-    let claims = DelegationClaims {
+    let mut claims = DelegationClaims {
         cid: Some(DelegationClaims::test_turn_cid()),
         agent_run: agent_run.map(|r| r.to_string()),
         guard_hops: None,
@@ -562,6 +562,7 @@ pub async fn turn_token(w: &W, h: &Http, via: &str, agent_run: Option<Uuid>) -> 
         task_id: None,
         scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
+    super::bind_call(&w.deps.live_turns, &mut claims);
     h.ring
         .mint_delegation(&claims, Duration::from_secs(120))
         .unwrap()

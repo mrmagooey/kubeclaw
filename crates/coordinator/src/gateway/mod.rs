@@ -1124,6 +1124,24 @@ async fn require_active_principal(
     Err(refuse(state, principal, via, audit_resource, Reason::PrincipalDisabled, run_of(claims)).await)
 }
 
+/// A turn-mode delegation is accepted only while the call it was minted for is in flight under its live turn: otherwise `401
+/// call_ended`, audited, logged and counted. A token with no `cid` never gets here (verification refuses it).
+async fn require_call_in_flight(
+    state: &GatewayState,
+    principal: PrincipalId,
+    via: &str,
+    audit_resource: &str,
+    claims: &DelegationClaims,
+) -> Result<(), Reason> {
+    let turn_id = claims.turn_id.as_deref().unwrap_or_default();
+    if claims.cid.as_deref().is_some_and(|cid| state.live_turns.call_in_flight(turn_id, cid)) {
+        return Ok(());
+    }
+    tracing::info!(turn_id, reason = "call_ended", "gateway call refused: the call is not in flight");
+    metrics::record_delegation_refused("call_ended");
+    Err(refuse(state, principal, via, audit_resource, Reason::CallEnded, run_of(claims)).await)
+}
+
 /// Steps 4-5: depth and the mode check. Split from steps 6-9 because `/mcp`'s
 /// target-less methods (`initialize`, `ping`, `notifications/*`) stop here and
 /// `tools/list` runs steps 6-7 once per listed capability. `audit_resource` is
@@ -1173,6 +1191,7 @@ pub(crate) async fn admit_session(
                     refuse(state, principal, &via, audit_resource, Reason::TurnEnded, run_of(claims)).await,
                 );
             }
+            require_call_in_flight(state, principal, &via, audit_resource, claims).await?;
             // C9-2: a disabled user's live turn stops on its next gateway request.
             require_active_principal(state, principal, &via, audit_resource, claims).await?;
         }

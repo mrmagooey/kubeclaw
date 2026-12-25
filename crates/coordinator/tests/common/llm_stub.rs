@@ -29,6 +29,8 @@ struct Inner {
     marked: AtomicUsize,
     /// The first request is answered at once with a `tool_use` of this tool and these arguments; every later one with plain text.
     tool_use: Option<(String, serde_json::Value)>,
+    /// How many model requests (the first ones, marked gateway calls aside) answer with `tool_use`; 1 unless a constructor says more.
+    tool_use_requests: usize,
 }
 
 pub struct LlmStub {
@@ -107,7 +109,7 @@ async fn messages(State(inner): State<Arc<Inner>>, body: axum::body::Bytes) -> R
         }
     }
     let n = inner.calls.fetch_add(1, Ordering::SeqCst) + 1;
-    if let (1, Some((name, input))) = (n, &inner.tool_use) {
+    if let (true, Some((name, input))) = (n <= inner.tool_use_requests, &inner.tool_use) {
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/event-stream")
@@ -149,31 +151,50 @@ async fn messages(State(inner): State<Arc<Inner>>, body: axum::body::Bytes) -> R
 
 impl LlmStub {
     pub async fn start() -> LlmStub {
-        Self::start_with(false, None, None).await
+        Self::start_with(false, None, None, 1).await
     }
 
     /// A stub whose first request answers with a call of `tool` (the model-facing name, `capability__tool`) with `input`; every later
     /// request answers with plain text at once.
     pub async fn calling(tool: &str, input: serde_json::Value) -> LlmStub {
-        Self::start_with(false, None, Some((tool.to_string(), input))).await
+        Self::start_with(false, None, Some((tool.to_string(), input)), 1).await
+    }
+
+    /// [`LlmStub::gated_except`] whose first `requests` model requests (a turn's first model call and its re-execution's) answer at
+    /// once with a call of `tool` (the model-facing name) with `input`: the turn they belong to is then held INSIDE that call, as a
+    /// call of the capability that parks, with its delegation in flight, instead of held in the model.
+    pub async fn gated_except_calling(
+        marker: &str,
+        tool: &str,
+        input: serde_json::Value,
+        requests: usize,
+    ) -> LlmStub {
+        Self::start_with(
+            true,
+            Some(marker.to_string()),
+            Some((tool.to_string(), input)),
+            requests,
+        )
+        .await
     }
 
     /// A gated stub that answers at once, and counts apart (`marked_calls`, not `calls`), a request whose body contains `marker`: a
     /// gateway call of a test, while every model call of a turn is held until [`LlmStub::release`].
     pub async fn gated_except(marker: &str) -> LlmStub {
-        Self::start_with(true, Some(marker.to_string()), None).await
+        Self::start_with(true, Some(marker.to_string()), None, 1).await
     }
 
     /// A stub in gated mode: every request holds its stream until [`LlmStub::release`] gives it a permit (permits go to waiting
     /// requests in arrival order).
     pub async fn gated() -> LlmStub {
-        Self::start_with(true, None, None).await
+        Self::start_with(true, None, None, 1).await
     }
 
     async fn start_with(
         gated: bool,
         pass_marker: Option<String>,
         tool_use: Option<(String, serde_json::Value)>,
+        tool_use_requests: usize,
     ) -> LlmStub {
         let inner = Arc::new(Inner {
             calls: AtomicUsize::new(0),
@@ -184,6 +205,7 @@ impl LlmStub {
             pass_marker,
             marked: AtomicUsize::new(0),
             tool_use,
+            tool_use_requests,
         });
         let app = Router::new()
             .route("/anthropic/v1/messages", post(messages))

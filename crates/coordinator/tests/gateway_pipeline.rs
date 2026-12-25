@@ -354,8 +354,20 @@ fn service_claims(sub: Uuid, via: &str, epoch: i32) -> DelegationClaims {
         scope: kubeclaw_broker::ScopeClaim::Unscoped,
     }
 }
-fn mint(ring: &KeyRing, c: &DelegationClaims) -> String {
+fn mint_with_ring(ring: &KeyRing, c: &DelegationClaims) -> String {
     ring.mint_delegation(c, Duration::from_secs(120)).unwrap()
+}
+/// Mints `c`; a turn-mode delegation of a turn that is live NOW is bound to a real call opened on it (held for the rest of the
+/// test, as a call that never returns), as the coordinator's own mint sites do. A turn that is not live keeps a stand-in id.
+fn mint(gw: &Gw, c: &DelegationClaims) -> String {
+    let mut c = c.clone();
+    if c.mode == DelegationMode::Turn {
+        if let Some(call) = c.turn_id.as_deref().and_then(|t| gw.live.open_call(t)) {
+            c.cid = Some(call.cid().to_string());
+            std::mem::forget(call);
+        }
+    }
+    mint_with_ring(&gw.ring, &c)
 }
 
 fn body() -> Value {
@@ -551,9 +563,9 @@ async fn intersection_matrix_only_declared_and_allowed_passes() {
                 let token = if mode == "turn" {
                     let turn = format!("t-{tag}");
                     std::mem::forget(gw.live.register(&turn, kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap()); // live for the whole test
-                    mint(&gw.ring, &turn_claims(user, &via, &turn, "chan"))
+                    mint(&gw, &turn_claims(user, &via, &turn, "chan"))
                 } else {
-                    mint(&gw.ring, &service_claims(user, &via, 0))
+                    mint(&gw, &service_claims(user, &via, 0))
                 };
                 let (status, v) = post_tok(&gw, &token, &body()).await;
                 let expected = match (declared, allowed) {
@@ -583,7 +595,7 @@ async fn channel_ceiling_is_honoured_in_turn_mode() {
     insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
     grant(&gw.pool, "user", &user.to_string(), "llm:messages").await; // user holds it; ceiling does NOT
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
-    let tok = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
+    let tok = mint(&gw, &turn_claims(user, "capability:rag", "t1", "chan"));
     let (s, v) = post_tok(&gw, &tok, &body()).await;
     assert_eq!(s, 403, "{v}");
     assert!(msg(&v).starts_with("not_permitted"));
@@ -604,8 +616,7 @@ async fn unverified_channel_denies_nested_llm_until_the_ceiling_is_widened() {
     grant(&gw.pool, "user", &user.to_string(), "llm:messages").await;
     grant(&gw.pool, "channel_instance", "chan-u", "llm:messages").await;
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
-    let tok = mint(
-        &gw.ring,
+    let tok = mint(&gw,
         &turn_claims(user, "capability:rag", "t1", "chan-u"),
     );
     let (s, v) = post_tok(&gw, &tok, &body()).await;
@@ -641,7 +652,7 @@ async fn depth_boundary_max_ok_plus_one_refused_and_audited() {
     for (depth, expected) in [(3u8, PASSED), (4u8, 403u16)] {
         let mut c = service_claims(user, "capability:rag", 0);
         c.depth = depth;
-        let (s, v) = post_tok(&gw, &mint(&gw.ring, &c), &body()).await;
+        let (s, v) = post_tok(&gw, &mint(&gw, &c), &body()).await;
         assert_eq!(s, expected, "depth {depth}: {v}");
         if depth == 4 {
             assert!(msg(&v).starts_with("depth_exceeded"));
@@ -650,7 +661,7 @@ async fn depth_boundary_max_ok_plus_one_refused_and_audited() {
     // D9: a second refusal on the same key is still a 403 and writes no second row.
     let mut c = service_claims(user, "capability:rag", 0);
     c.depth = 4;
-    assert_eq!(post_tok(&gw, &mint(&gw.ring, &c), &body()).await.0, 403);
+    assert_eq!(post_tok(&gw, &mint(&gw, &c), &body()).await.0, 403);
     let refusals: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND reason LIKE 'depth_exceeded%' AND via = 'capability:rag'")
         .bind(user).fetch_one(&gw.pool).await.unwrap();
     assert_eq!(
@@ -671,7 +682,7 @@ async fn turn_budget_boundary_nth_ok_then_429() {
     grant(&gw.pool, "user", &user.to_string(), "llm:messages").await;
     grant(&gw.pool, "channel_instance", "chan", "llm:messages").await;
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
-    let tok = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
+    let tok = mint(&gw, &turn_claims(user, "capability:rag", "t1", "chan"));
     for n in 1..=3 {
         assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED, "call {n}");
     }
@@ -680,7 +691,7 @@ async fn turn_budget_boundary_nth_ok_then_429() {
     assert!(msg(&v).starts_with("nested_budget_exceeded"));
     // another turn has its own budget (positive control)
     let _g2 = gw.live.register("t2", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
-    let tok2 = mint(&gw.ring, &turn_claims(user, "capability:rag", "t2", "chan"));
+    let tok2 = mint(&gw, &turn_claims(user, "capability:rag", "t2", "chan"));
     assert_eq!(post_tok(&gw, &tok2, &body()).await.0, PASSED);
 }
 
@@ -696,7 +707,7 @@ async fn concurrent_calls_never_overshoot_the_turn_budget() {
     grant(&gw.pool, "user", &user.to_string(), "llm:messages").await;
     grant(&gw.pool, "channel_instance", "chan", "llm:messages").await;
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
-    let tok = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
+    let tok = mint(&gw, &turn_claims(user, "capability:rag", "t1", "chan"));
     let addr = gw.addr;
     let handles: Vec<_> = (0..16)
         .map(|_| {
@@ -739,11 +750,10 @@ async fn service_tokens_ignore_the_live_turn_set_turn_tokens_do_not() {
         grant(&gw.pool, "user", &u.to_string(), "llm:messages").await;
     }
     grant(&gw.pool, "channel_instance", "chan", "llm:messages").await;
-    let turn_tok = mint(
-        &gw.ring,
+    let turn_tok = mint(&gw,
         &turn_claims(human, "capability:rag", "t1", "chan"),
     );
-    let svc_tok = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    let svc_tok = mint(&gw, &service_claims(svc, "capability:rag", 0));
     // never registered -> turn_ended (the "coordinator restarted" case)
     let (s, v) = post_tok(&gw, &turn_tok, &body()).await;
     assert_eq!(s, 401, "{v}");
@@ -753,8 +763,9 @@ async fn service_tokens_ignore_the_live_turn_set_turn_tokens_do_not() {
     let denies: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND verdict = 'deny' AND reason LIKE 'turn_ended%' AND via = 'capability:rag'")
         .bind(human).fetch_one(&gw.pool).await.unwrap();
     assert_eq!(denies, 1, "step 5 wrote a deny row naming via");
-    // live -> passes (positive control)
+    // live -> passes (positive control; the token is minted once the turn is live, so it carries a real call)
     let guard = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let turn_tok = mint(&gw, &turn_claims(human, "capability:rag", "t1", "chan"));
     assert_eq!(post_tok(&gw, &turn_tok, &body()).await.0, PASSED);
     // ended again within `exp` -> refused (replay)
     drop(guard);
@@ -770,7 +781,7 @@ async fn service_epoch_equal_ok_older_refused_and_rotation_revokes_immediately()
     let svc = insert_user(&gw.pool, "svc:rag", "service").await;
     insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
     grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await;
-    let tok0 = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    let tok0 = mint(&gw, &service_claims(svc, "capability:rag", 0));
     assert_eq!(
         post_tok(&gw, &tok0, &body()).await.0,
         PASSED,
@@ -787,7 +798,7 @@ async fn service_epoch_equal_ok_older_refused_and_rotation_revokes_immediately()
     assert_eq!(
         post_tok(
             &gw,
-            &mint(&gw.ring, &service_claims(svc, "capability:rag", 1)),
+            &mint(&gw, &service_claims(svc, "capability:rag", 1)),
             &body()
         )
         .await
@@ -806,7 +817,7 @@ async fn disabled_service_principal_and_wrong_kind_are_refused() {
     for u in [svc, human] {
         grant(&gw.pool, "user", &u.to_string(), "llm:messages").await;
     }
-    let svc_tok = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    let svc_tok = mint(&gw, &service_claims(svc, "capability:rag", 0));
     sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
         .bind(svc)
         .execute(&gw.pool)
@@ -828,7 +839,7 @@ async fn disabled_service_principal_and_wrong_kind_are_refused() {
     // service-mode token whose sub is a HUMAN row -> wrong kind
     let (s, v) = post_tok(
         &gw,
-        &mint(&gw.ring, &service_claims(human, "capability:rag", 0)),
+        &mint(&gw, &service_claims(human, "capability:rag", 0)),
         &body(),
     )
     .await;
@@ -844,8 +855,8 @@ async fn via_kind_prefix_selects_the_right_manifest_table() {
     grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await;
     insert_tool(&gw.pool, "twin", json!({"llm": false})).await;
     insert_capability(&gw.pool, "twin", json!({"llm": true})).await;
-    let tool_tok = mint(&gw.ring, &service_claims(svc, "tool:twin", 0));
-    let cap_tok = mint(&gw.ring, &service_claims(svc, "capability:twin", 0));
+    let tool_tok = mint(&gw, &service_claims(svc, "tool:twin", 0));
+    let cap_tok = mint(&gw, &service_claims(svc, "capability:twin", 0));
     let (s, v) = post_tok(&gw, &tool_tok, &body()).await;
     assert_eq!(s, 403);
     assert!(
@@ -869,7 +880,7 @@ async fn via_kind_prefix_selects_the_right_manifest_table() {
     assert_eq!(post_tok(&gw, &cap_tok, &body()).await.0, 403);
     // unknown `via` manifests / malformed `via`
     for via in ["tool:ghost", "capability:ghost", "nonsense", "robot:twin"] {
-        let (s, v) = post_tok(&gw, &mint(&gw.ring, &service_claims(svc, via, 0)), &body()).await;
+        let (s, v) = post_tok(&gw, &mint(&gw, &service_claims(svc, via, 0)), &body()).await;
         assert_eq!(s, 403, "{via}");
         assert!(msg(&v).starts_with("via_unknown"), "{via}: {v}");
     }
@@ -883,7 +894,7 @@ async fn live_manifest_reread_a_removed_declaration_refuses_the_same_token() {
     let svc = insert_user(&gw.pool, "svc:rag", "service").await;
     grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await;
     insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
-    let tok = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    let tok = mint(&gw, &service_claims(svc, "capability:rag", 0));
     assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED);
     sqlx::query("UPDATE capability_manifest SET uses = '{\"llm\":false,\"capabilities\":[]}' WHERE name = 'rag'").execute(&gw.pool).await.unwrap();
     assert_eq!(post_tok(&gw, &tok, &body()).await.0, 403);
@@ -904,7 +915,7 @@ async fn llm_call_bucket_n_allowed_then_429_and_channel_bucket_is_independent() 
     }
     sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'llm_call', 2, 2, 0)").bind(user).execute(&gw.pool).await.unwrap();
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
-    let tok = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
+    let tok = mint(&gw, &turn_claims(user, "capability:rag", "t1", "chan"));
     assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED);
     assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED);
     let audit_before: i64 =
@@ -949,10 +960,10 @@ async fn credential_headers_conflict_equal_and_absent() {
     let svc = insert_user(&gw.pool, "svc:rag", "service").await;
     grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await;
     insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
-    let t = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    let t = mint(&gw, &service_claims(svc, "capability:rag", 0));
     let mut other = service_claims(svc, "capability:rag", 0);
     other.depth = 2; // a second, equally valid token whose bytes certainly differ
-    let t2 = mint(&gw.ring, &other);
+    let t2 = mint(&gw, &other);
     assert_eq!(post(&gw, &[("x-api-key", &t)], &body()).await.0, PASSED);
     assert_eq!(
         post(&gw, &[("x-kubeclaw-delegation", &t)], &body()).await.0,
@@ -989,7 +1000,7 @@ async fn credential_headers_conflict_equal_and_absent() {
 async fn request_validation_runs_before_the_database_steps_and_has_exact_boundaries() {
     let gw = start(cfg(), None).await; // allowed_models=[MODEL], max_tokens_cap=100
     let svc = insert_user(&gw.pool, "svc:ghost", "service").await;
-    let tok = mint(&gw.ring, &service_claims(svc, "capability:ghost", 0));
+    let tok = mint(&gw, &service_claims(svc, "capability:ghost", 0));
     let (s, v) = post_tok(
         &gw,
         &tok,
@@ -1130,7 +1141,7 @@ async fn body_cap_and_routes_are_pre_auth_and_errors_are_anthropic_shaped() {
     // fixed messages: a 403 never echoes the principal id
     let user = insert_user(&gw.pool, "svc:rag", "service").await;
     insert_capability(&gw.pool, "rag", json!({"llm": false})).await;
-    let tok = mint(&gw.ring, &service_claims(user, "capability:rag", 0));
+    let tok = mint(&gw, &service_claims(user, "capability:rag", 0));
     let (s, v) = post_tok(&gw, &tok, &body()).await;
     assert_eq!(s, 403);
     assert!(
@@ -1148,7 +1159,7 @@ async fn pre_auth_refusals_warn_without_token_material_or_claim_values() {
     let user = insert_user(&gw.pool, "svc:rag", "service").await;
     // A well-formed token signed by a DIFFERENT ring (same kid): fails verification.
     let foreign = KeyRing::generate("k1");
-    let forged = mint(&foreign, &service_claims(user, "capability:rag", 0));
+    let forged = mint_with_ring(&foreign, &service_claims(user, "capability:rag", 0));
     let (bad_before, none_before) = (
         log_count("gateway refused a delegation token"),
         log_count("no_token"),
@@ -1251,7 +1262,7 @@ async fn a_failing_refusal_audit_write_still_fails_closed_with_500() {
     grant(&gw.pool, "user", &control.to_string(), "llm:messages").await;
     let mut deep = service_claims(control, "capability:rag", 0);
     deep.depth = 4; // > max_depth 3: a step-4 refusal, which writes via write_gateway_refusal
-    let (s, v) = post_tok(&gw, &mint(&gw.ring, &deep), &body()).await;
+    let (s, v) = post_tok(&gw, &mint(&gw, &deep), &body()).await;
     assert_eq!(
         (s, msg(&v).starts_with("depth_exceeded")),
         (403, true),
@@ -1260,7 +1271,7 @@ async fn a_failing_refusal_audit_write_still_fails_closed_with_500() {
     // D9: the refusal under test is the first on its own key (another principal), so it is not suppressed.
     let mut deep = service_claims(svc, "capability:rag", 0);
     deep.depth = 4;
-    let tok = mint(&gw.ring, &deep);
+    let tok = mint(&gw, &deep);
     sqlx::query("ALTER TABLE authz_audit RENAME TO authz_audit_gone")
         .execute(&gw.pool)
         .await
@@ -1277,7 +1288,7 @@ async fn a_failing_refusal_audit_write_still_fails_closed_with_500() {
         .execute(&gw.pool)
         .await
         .unwrap();
-    let ok_tok = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    let ok_tok = mint(&gw, &service_claims(svc, "capability:rag", 0));
     let (s, v) = post_tok(&gw, &ok_tok, &body()).await;
     sqlx::query("ALTER TABLE authz_audit_gone RENAME TO authz_audit")
         .execute(&gw.pool)
@@ -1301,7 +1312,7 @@ async fn audit_via_comes_only_from_the_verified_token_never_request_input() {
     let gw = start(cfg(), None).await;
     let svc = insert_user(&gw.pool, "svc:rag", "service").await;
     insert_capability(&gw.pool, "rag", json!({"llm": false})).await;
-    let tok = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    let tok = mint(&gw, &service_claims(svc, "capability:rag", 0));
     let evil = json!({"model": MODEL, "max_tokens": 10, "messages": [], "via": "capability:evil"});
     let (s, v, _) = post(
         &gw,
@@ -1436,7 +1447,7 @@ async fn rag_with(gw: &Gw, uses: Value, resources: &[&str]) -> (Uuid, String) {
     }
     (
         svc,
-        mint(&gw.ring, &service_claims(svc, "capability:rag", 0)),
+        mint(gw, &service_claims(svc, "capability:rag", 0)),
     )
 }
 
@@ -1459,7 +1470,7 @@ async fn turn_world(
     std::mem::forget(gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap()); // live for the whole test
     (
         user,
-        mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan")),
+        mint(gw, &turn_claims(user, "capability:rag", "t1", "chan")),
     )
 }
 
@@ -2327,7 +2338,7 @@ async fn mcp_world(
     }
     (
         svc,
-        mint(&gw.ring, &service_claims(svc, "capability:summarise", 0)),
+        mint(gw, &service_claims(svc, "capability:summarise", 0)),
     )
 }
 
@@ -2461,7 +2472,7 @@ async fn initialize_ping_notifications_and_the_method_matrix() {
 async fn an_unregistered_via_on_mcp_is_refused_and_audited() {
     let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
     let svc = insert_user(&gw.pool, "svc:ghostly", "service").await;
-    let tok = mint(&gw.ring, &service_claims(svc, "capability:ghostly", 0));
+    let tok = mint(&gw, &service_claims(svc, "capability:ghostly", 0));
     for (m, params) in [
         ("tools/list", json!({})),
         ("tools/call", json!({"name": "echo__x"})),
@@ -2840,8 +2851,7 @@ async fn in_turn_mode_the_callee_gets_the_turn_context_and_the_child_keeps_the_t
     grant(&gw.pool, "user", &user.to_string(), "capability:rag").await;
     grant(&gw.pool, "channel_instance", "chan", "capability:rag").await;
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
-    let tok = mint(
-        &gw.ring,
+    let tok = mint(&gw,
         &turn_claims(user, "capability:summarise", "t1", "chan"),
     );
     assert_eq!(call(&gw, &tok, "rag__x").await.0, 200);
@@ -2893,8 +2903,7 @@ async fn a_nested_call_carries_the_delegations_turn_id_only() {
     grant(&gw.pool, "user", &user.to_string(), "capability:rag").await;
     grant(&gw.pool, "channel_instance", "chan", "capability:rag").await;
     let _g = gw.live.register("turn-77", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
-    let tok = mint(
-        &gw.ring,
+    let tok = mint(&gw,
         &turn_claims(user, "capability:summarise", "turn-77", "chan"),
     );
     assert_eq!(call(&gw, &tok, "rag__x").await.0, 200);
@@ -2955,7 +2964,7 @@ async fn the_depth_chain_is_refused_before_the_callee_is_dialled() {
     for depth in [1u8, 2u8] {
         let mut c = service_claims(svc, "capability:summarise", 0);
         c.depth = depth;
-        let (s, v) = call(&gw, &mint(&gw.ring, &c), "echo__x").await;
+        let (s, v) = call(&gw, &mint(&gw, &c), "echo__x").await;
         assert_eq!(s, 200, "depth {depth}: {v}");
         let child = gw
             .ring
@@ -2966,7 +2975,7 @@ async fn the_depth_chain_is_refused_before_the_callee_is_dialled() {
     let dialled = rec.calls().len();
     let mut c = service_claims(svc, "capability:summarise", 0);
     c.depth = 3;
-    let (s, v) = call(&gw, &mint(&gw.ring, &c), "echo__x").await;
+    let (s, v) = call(&gw, &mint(&gw, &c), "echo__x").await;
     assert_eq!(s, 403, "{v}");
     assert!(msg(&v).starts_with("depth_exceeded"));
     assert_eq!(rec.calls().len(), dialled, "the callee must NOT be dialled");
@@ -2984,7 +2993,7 @@ async fn the_depth_chain_is_refused_before_the_callee_is_dialled() {
     );
     // tools/list at depth 3 is fine (it mints no child): only tools/call needs depth < max
     assert_eq!(
-        rpc(&gw, &mint(&gw.ring, &c), "tools/list", json!({}))
+        rpc(&gw, &mint(&gw, &c), "tools/list", json!({}))
             .await
             .0,
         200
@@ -3070,7 +3079,7 @@ async fn an_approval_gated_tool_is_refused_audited_and_never_dialled() {
     grant(&gw.pool, "channel_instance", "chan", "capability:mail").await;
     sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'tool_invocation', 5, 5, 0)").bind(user).execute(&gw.pool).await.unwrap();
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
-    let tok = mint(&gw.ring, &turn_claims(user, "capability:summarise", "t1", "chan"));
+    let tok = mint(&gw, &turn_claims(user, "capability:summarise", "t1", "chan"));
     let tokens = || async {
         sqlx::query_scalar::<_, f64>("SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'tool_invocation'")
             .bind(user)
@@ -3252,8 +3261,7 @@ async fn mcp_charges_tool_invocation_against_sub_and_shares_the_turn_budget_with
         grant(&gw.pool, "channel_instance", "chan", r).await;
     }
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
-    let tok = mint(
-        &gw.ring,
+    let tok = mint(&gw,
         &turn_claims(user, "capability:summarise", "t1", "chan"),
     );
     assert_eq!(call(&gw, &tok, "echo__a").await.0, 200); // budget 1
@@ -3274,7 +3282,7 @@ async fn mcp_charges_tool_invocation_against_sub_and_shares_the_turn_budget_with
     let svc = insert_user(&gw.pool, "svc:summarise", "service").await;
     grant(&gw.pool, "user", &svc.to_string(), "capability:echo").await;
     sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'tool_invocation', 1, 1, 0)").bind(svc).execute(&gw.pool).await.unwrap();
-    let stok = mint(&gw.ring, &service_claims(svc, "capability:summarise", 0));
+    let stok = mint(&gw, &service_claims(svc, "capability:summarise", 0));
     assert_eq!(call(&gw, &stok, "echo__a").await.0, 200);
     let (s, v) = call(&gw, &stok, "echo__a").await;
     assert_eq!(s, 429, "{v}");
@@ -3316,8 +3324,7 @@ async fn a_callee_transport_error_is_a_fixed_iserror_and_a_dead_turn_is_401() {
     );
     insert_channel(&gw.pool, "chan", "oidc_jwt").await;
     let user = insert_user(&gw.pool, "u", "human").await;
-    let dead = mint(
-        &gw.ring,
+    let dead = mint(&gw,
         &turn_claims(user, "capability:summarise", "gone", "chan"),
     );
     let (s, v) = call(&gw, &dead, "echo__x").await;
@@ -3576,14 +3583,14 @@ async fn extra_caller(gw: &Gw, name: &str, depth: u8) -> String {
     grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await;
     let mut c = service_claims(svc, &format!("capability:{name}"), 0);
     c.depth = depth;
-    mint(&gw.ring, &c)
+    mint(gw, &c)
 }
 
 /// The depth-2 token of `summarise` (the world's own caller, one hop deeper).
 fn deeper(gw: &Gw, svc: Uuid) -> String {
     let mut c = service_claims(svc, "capability:summarise", 0);
     c.depth = 2;
-    mint(&gw.ring, &c)
+    mint(gw, &c)
 }
 
 async fn abort_and_wait(held: tokio::task::JoinHandle<(u16, Value)>, pool: &str) {
@@ -3848,7 +3855,7 @@ async fn non_delegation_tokens_are_invalid_token_on_v1_messages() {
         0,
         "the upstream was never reached"
     );
-    let ok = mint(&gw.ring, &service_claims(svc, "capability:summarise", 0));
+    let ok = mint(&gw, &service_claims(svc, "capability:summarise", 0));
     assert_eq!(
         post_tok(&gw, &ok, &body()).await.0,
         PASSED,
@@ -3935,7 +3942,7 @@ async fn a_token_whose_sub_no_longer_exists_is_an_audited_403_not_a_500() {
     let (svc, good) = rag_with_llm(&gw).await;
     assert_eq!(post_tok(&gw, &good, &body()).await.0, PASSED, "control");
     let ghost = Uuid::new_v4();
-    let tok = mint(&gw.ring, &service_claims(ghost, "capability:rag", 0));
+    let tok = mint(&gw, &service_claims(ghost, "capability:rag", 0));
     let (s, v) = post_tok(&gw, &tok, &body()).await;
     assert_eq!(s, 403, "{v}");
     assert!(msg(&v).starts_with("wrong_kind"), "{v}");
@@ -4073,8 +4080,7 @@ async fn turn_callee_world(gw: &Gw, verification: &str) -> (Uuid, String) {
     .await;
     grant(&gw.pool, "user", &user.to_string(), "capability:rag").await;
     grant(&gw.pool, "channel_instance", "chan", "capability:rag").await;
-    let tok = mint(
-        &gw.ring,
+    let tok = mint(gw,
         &turn_claims(user, "capability:summarise", "t1", "chan"),
     );
     (user, tok)
@@ -4088,8 +4094,8 @@ fn g(name: &str, source: &str) -> kubeclaw_broker::GroupClaim {
 #[tokio::test]
 async fn a_callee_gets_claims_per_its_own_declaration_for_the_original_principal() {
     let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
-    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let (s, body) = call(&gw, &tok, "rag__lookup").await;
     assert_eq!(s, 200, "{body}");
     let c = rec.calls().pop().expect("the callee was dialled");
@@ -4135,9 +4141,9 @@ async fn a_callee_gets_claims_per_its_own_declaration_for_the_original_principal
 #[tokio::test]
 async fn an_unverified_original_channel_suppresses_the_callee_claims() {
     let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
+    let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
     let (_user, tok) = turn_callee_world(&gw, "none").await;
     widen_unverified_ceiling(&gw.pool, "capability:rag").await;
-    let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
     assert_eq!(call(&gw, &tok, "rag__lookup").await.0, 200);
     let c = rec.calls().pop().expect("the callee was dialled");
     let ident = gw
@@ -4198,11 +4204,11 @@ async fn a_service_mode_callee_is_not_suppressed_and_carries_no_channel_verified
 #[tokio::test]
 async fn a_channel_lookup_failure_fails_the_callee_mint_closed() {
     let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
+    let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
     let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     // Authorization must still pass once the channel row is gone (a missing channel reads as
     // unverified), so the ONLY thing standing between the callee and a disclosure is the mint.
     widen_unverified_ceiling(&gw.pool, "capability:rag").await;
-    let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
     assert_eq!(
         call(&gw, &tok, "rag__lookup").await.0,
         200,
@@ -4228,8 +4234,8 @@ async fn a_channel_lookup_failure_fails_the_callee_mint_closed() {
 #[tokio::test]
 async fn a_disabled_original_principal_gets_no_callee_token() {
     let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
-    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     assert_eq!(
         call(&gw, &tok, "rag__lookup").await.0,
         200,
@@ -4258,8 +4264,8 @@ async fn a_disabled_original_principal_gets_no_callee_token() {
 #[tokio::test]
 async fn a_pending_original_principal_gets_no_callee_token() {
     let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
-    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     assert_eq!(
         call(&gw, &tok, "rag__lookup").await.0,
         200,
@@ -4464,7 +4470,7 @@ async fn authorization_is_ignored_on_every_gateway_route_and_never_forwarded() {
     for res in ["llm:messages", "llm:embeddings", "llm:chat"] {
         grant(&gw.pool, "user", &svc.to_string(), res).await;
     }
-    let tok = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    let tok = mint(&gw, &service_claims(svc, "capability:rag", 0));
     let bearer = format!("Bearer {tok}");
     for (path, b) in [
         ("/v1/messages", body()),
@@ -4532,7 +4538,7 @@ async fn embeddings_undeclared_is_not_declared_and_audited() {
     let svc = insert_user(&gw.pool, "svc:rag", "service").await;
     insert_capability(&gw.pool, "rag", json!({"llm": true})).await; // declares llm ONLY
     grant(&gw.pool, "user", &svc.to_string(), "llm:embeddings").await; // granted but not declared
-    let tok = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    let tok = mint(&gw, &service_claims(svc, "capability:rag", 0));
     let (s, v) = post_emb_tok(&gw, &tok, &emb_body()).await;
     assert_eq!(s, 403, "{v}");
     assert_eq!(code_of(&v), "not_declared");
@@ -4557,7 +4563,7 @@ async fn embeddings_without_the_grant_is_not_permitted_and_the_grants_are_indepe
     let svc = insert_user(&gw.pool, "svc:rag", "service").await;
     insert_capability(&gw.pool, "rag", json!({"llm": true, "embeddings": true})).await;
     grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await; // NOT llm:embeddings
-    let tok = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    let tok = mint(&gw, &service_claims(svc, "capability:rag", 0));
     assert_eq!(
         post_tok(&gw, &tok, &body()).await.0,
         PASSED,
@@ -4584,7 +4590,7 @@ async fn embeddings_without_the_grant_is_not_permitted_and_the_grants_are_indepe
     let svc2 = insert_user(&gw.pool, "svc:rag2", "service").await;
     insert_capability(&gw.pool, "rag2", json!({"llm": true, "embeddings": true})).await;
     grant(&gw.pool, "user", &svc2.to_string(), "llm:embeddings").await;
-    let tok2 = mint(&gw.ring, &service_claims(svc2, "capability:rag2", 0));
+    let tok2 = mint(&gw, &service_claims(svc2, "capability:rag2", 0));
     assert_eq!(post_emb_tok(&gw, &tok2, &emb_body()).await.0, PASSED);
     let (s, v) = post_tok(&gw, &tok2, &body()).await;
     assert_eq!(
@@ -4698,7 +4704,7 @@ async fn embeddings_duplicate_keys_never_reach_the_upstream() {
 async fn embeddings_input_validation_runs_before_the_database_steps() {
     let gw = start(cfg_emb(), None).await;
     let svc = insert_user(&gw.pool, "svc:ghost", "service").await;
-    let tok = mint(&gw.ring, &service_claims(svc, "capability:ghost", 0));
+    let tok = mint(&gw, &service_claims(svc, "capability:ghost", 0));
     for bad in [
         json!({"model": EMB_MODEL}),
         json!({"model": EMB_MODEL, "input": ""}),
@@ -4734,8 +4740,7 @@ where
         .unwrap();
     let turn = format!("t2-{kind}");
     let _g = gw.live.register(&turn, kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
-    let tok = mint(
-        &gw.ring,
+    let tok = mint(gw,
         &turn_claims(user2, "capability:rag", &turn, "chan2"),
     );
     assert_eq!(call(tok.clone()).await, PASSED);
@@ -4762,7 +4767,7 @@ async fn embedding_call_is_charged_not_llm_call_and_the_channel_bucket_is_indepe
         .await
         .unwrap();
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
-    let tok = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
+    let tok = mint(&gw, &turn_claims(user, "capability:rag", "t1", "chan"));
     let llm_tokens = || async {
         sqlx::query_scalar::<_, f64>(
             "SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'llm_call'",
@@ -4982,7 +4987,7 @@ async fn assert_two_header_rule(op: &OpenAiOp) {
     let (svc, a) = op_world(&gw, op).await;
     let mut other = service_claims(svc, "capability:rag", 0);
     other.depth = 2;
-    let d = mint(&gw.ring, &other); // valid, different bytes
+    let d = mint(&gw, &other); // valid, different bytes
     let (a, d) = (a.as_str(), d.as_str());
     let cases = vec![
         (vec![], 401, "no_token"),
@@ -5595,7 +5600,7 @@ async fn chat_undeclared_is_not_declared_and_audited() {
     for r in ["llm:chat", "llm:messages", "llm:embeddings"] {
         grant(&gw.pool, "user", &svc.to_string(), r).await; // granted but not declared
     }
-    let tok = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    let tok = mint(&gw, &service_claims(svc, "capability:rag", 0));
     let (s, v) = post_op_tok(&gw, &CHAT_OP, &tok).await;
     assert_eq!((s, code_of(&v).as_str()), (403, "not_declared"), "{v}");
     assert_eq!(v["error"]["type"], "permission_error");
@@ -5628,7 +5633,7 @@ async fn chat_without_the_grant_is_not_permitted_and_the_three_grants_are_indepe
     for r in ["llm:messages", "llm:embeddings"] {
         grant(&gw.pool, "user", &svc.to_string(), r).await; // NOT llm:chat
     }
-    let tok = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    let tok = mint(&gw, &service_claims(svc, "capability:rag", 0));
     assert_eq!(
         post_tok(&gw, &tok, &body()).await.0,
         PASSED,
@@ -5670,7 +5675,7 @@ async fn chat_without_the_grant_is_not_permitted_and_the_three_grants_are_indepe
     )
     .await;
     grant(&gw.pool, "user", &svc2.to_string(), "llm:chat").await;
-    let tok2 = mint(&gw.ring, &service_claims(svc2, "capability:rag2", 0));
+    let tok2 = mint(&gw, &service_claims(svc2, "capability:rag2", 0));
     assert_eq!(post_op_tok(&gw, &CHAT_OP, &tok2).await.0, PASSED);
     let (s, v) = post_tok(&gw, &tok2, &body()).await;
     assert_eq!(
@@ -5873,7 +5878,7 @@ async fn chat_duplicate_keys_never_reach_the_upstream() {
 async fn chat_validation_runs_before_the_database_steps() {
     let gw = start(cfg_chat(), None).await;
     let svc = insert_user(&gw.pool, "svc:ghost", "service").await;
-    let tok = mint(&gw.ring, &service_claims(svc, "capability:ghost", 0));
+    let tok = mint(&gw, &service_claims(svc, "capability:ghost", 0));
     for bad in [
         json!({"model": CHAT_MODEL}),
         json!({"model": CHAT_MODEL, "messages": [], "max_tokens": 1}),
@@ -5917,7 +5922,7 @@ async fn chat_is_charged_llm_call_not_embedding_call_and_shares_the_bucket_with_
         .await
         .unwrap();
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
-    let tok = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
+    let tok = mint(&gw, &turn_claims(user, "capability:rag", "t1", "chan"));
     let bucket = |kind: &'static str| {
         let (pool, user) = (gw.pool.clone(), user);
         async move {
@@ -6539,8 +6544,7 @@ async fn new_task(gw: &Gw, user: Uuid, ext: &str) -> kubeclaw_store::task::TaskI
 }
 
 fn task_token(gw: &Gw, user: Uuid, id: kubeclaw_store::task::TaskId) -> String {
-    mint(
-        &gw.ring,
+    mint(gw,
         &task_claims(user, "capability:rag", &id.0.to_string(), "chan"),
     )
 }
@@ -6810,15 +6814,14 @@ async fn a_task_token_is_cross_checked_against_the_row() {
             task_claims(user, "capability:rag", "not-a-uuid", "chan"),
         ),
     ] {
-        let (s, v) = post_tok(&gw, &mint(&gw.ring, &claims), &body()).await;
+        let (s, v) = post_tok(&gw, &mint(&gw, &claims), &body()).await;
         assert_eq!(s, 401, "{what}: {v}");
         assert!(msg(&v).starts_with("invalid_token"), "{what}: {v}");
     }
     // An unknown (well-formed) task id is simply task_ended.
     let (s, v) = post_tok(
         &gw,
-        &mint(
-            &gw.ring,
+        &mint(&gw,
             &task_claims(
                 user,
                 "capability:rag",
@@ -6972,7 +6975,7 @@ async fn tool_world_named(gw: &Gw, cap: &str) -> (Uuid, String) {
     grant(&gw.pool, "channel_instance", "chan", &format!("capability:{cap}")).await;
     sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'tool_invocation', 5, 5, 0)")
         .bind(user).execute(&gw.pool).await.unwrap();
-    (user, mint(&gw.ring, &turn_claims(user, "capability:summarise", "t1", "chan")))
+    (user, mint(gw, &turn_claims(user, "capability:summarise", "t1", "chan")))
 }
 
 async fn set_tools(pool: &PgPool, tools: Value) {
@@ -6992,8 +6995,8 @@ async fn deny_rows(pool: &PgPool, user: Uuid, code: &str) -> i64 {
 async fn a_tool_outside_allow_is_refused_before_quota_and_dial_with_one_deny_row_and_case_matters() {
     let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
     let (gw, rec) = start_mcp(cfg(), rec).await;
-    let (user, tok) = tool_world(&gw).await;
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (user, tok) = tool_world(&gw).await;
     set_tools(&gw.pool, json!({"allow": ["list"]})).await;
     let before = quota_tokens(&gw.pool, user).await;
     for refused in ["mail__send", "mail__List"] {
@@ -7015,8 +7018,8 @@ async fn a_tool_outside_allow_is_refused_before_quota_and_dial_with_one_deny_row
 async fn an_empty_allow_refuses_every_tool() {
     let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
     let (gw, rec) = start_mcp(cfg(), rec).await;
-    let (_user, tok) = tool_world(&gw).await;
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (_user, tok) = tool_world(&gw).await;
     set_tools(&gw.pool, json!({"allow": []})).await;
     let (s, v) = call(&gw, &tok, "mail__send").await;
     assert_eq!((s, msg_code(&v).as_str()), (403, "tool_not_allowed"), "{v}");
@@ -7027,8 +7030,8 @@ async fn an_empty_allow_refuses_every_tool() {
 async fn a_pinned_tool_lists_fresh_every_call_and_an_unpinned_tool_reads_the_cached_listing() {
     let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
     let (gw, rec) = start_mcp(cfg(), rec).await;
-    let (_user, tok) = tool_world(&gw).await;
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (_user, tok) = tool_world(&gw).await;
     let pin = kubeclaw_coordinator::capability::tool_policy::tool_digest(&Recorder::tool("send"));
     set_tools(&gw.pool, json!({"pins": {"send": pin}})).await;
     let (s, v) = call(&gw, &tok, "mail__send").await;
@@ -7059,8 +7062,8 @@ async fn a_spent_turn_budget_with_a_pinned_tool_is_budget_exceeded_with_no_listi
     c.max_nested_calls_per_turn = 1;
     let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
     let (gw, rec) = start_mcp(c, rec).await;
-    let (_user, tok) = tool_world(&gw).await;
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (_user, tok) = tool_world(&gw).await;
     set_tools(&gw.pool, json!({"pins": {"send": pin_of("send")}})).await;
     // positive control: the one unit is spent by an unpinned call (listed once, from the cache afterwards)
     let (s, v) = call(&gw, &tok, "mail__list").await;
@@ -7109,8 +7112,8 @@ async fn a_spent_task_budget_with_a_pinned_tool_is_task_budget_exceeded_with_no_
 async fn a_quota_at_its_limit_with_a_pinned_tool_is_quota_exceeded_with_no_listing_dial() {
     let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
     let (gw, rec) = start_mcp(cfg(), rec).await;
-    let (user, tok) = tool_world(&gw).await;
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (user, tok) = tool_world(&gw).await;
     set_tools(&gw.pool, json!({"pins": {"send": pin_of("send")}})).await;
     sqlx::query("UPDATE quota_bucket SET tokens = 0 WHERE principal = $1").bind(user).execute(&gw.pool).await.unwrap();
     let (s, v) = call(&gw, &tok, "mail__send").await;
@@ -7135,8 +7138,8 @@ async fn a_pinned_tool_whose_listing_drifted_errored_or_omits_it_is_tool_pin_unv
             _ => Recorder::default().with_tools(&ep("mail"), &["send"]),
         };
         let (gw, rec) = start_mcp(cfg(), rec).await;
-        let (user, tok) = tool_world(&gw).await;
         let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+        let (user, tok) = tool_world(&gw).await;
         let pin = if case == "drifted" { "0".repeat(64) } else { kubeclaw_coordinator::capability::tool_policy::tool_digest(&Recorder::tool("send")) };
         set_tools(&gw.pool, json!({"pins": {"send": pin}})).await;
         let before = quota_tokens(&gw.pool, user).await;
@@ -7155,8 +7158,8 @@ async fn a_pinned_tool_whose_listing_drifted_errored_or_omits_it_is_tool_pin_unv
 async fn a_listing_that_hangs_is_tool_pin_unverified_at_four_seconds_never_a_gateway_timeout() {
     let rec = Recorder { hang: true, ..Recorder::default() };
     let (gw, rec) = start_mcp(cfg(), rec).await;
-    let (_user, tok) = tool_world(&gw).await;
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (_user, tok) = tool_world(&gw).await;
     set_tools(&gw.pool, json!({"pins": {"send": "0".repeat(64)}})).await;
     let started = std::time::Instant::now();
     let (s, v) = call(&gw, &tok, "mail__send").await;
@@ -7172,8 +7175,8 @@ async fn a_listing_that_times_out_is_a_health_failure_observation() {
     let health = kubeclaw_coordinator::capability::health::CapabilityHealth::in_memory(kubeclaw_coordinator::capability::health::system_clock());
     let rec = Recorder { hang: true, ..Recorder::default() };
     let (gw, rec) = start_mcp_health(cfg(), rec, None, None, Some(health.clone())).await;
-    let (_user, tok) = tool_world(&gw).await;
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (_user, tok) = tool_world(&gw).await;
     let (s, v) = call(&gw, &tok, "mail__send").await;
     assert_eq!((s, is_error_text(&v).as_deref()), (200, Some("could not verify the tool definition")), "{v}");
     assert_eq!(rec.calls().len(), 0);
@@ -7184,8 +7187,8 @@ async fn a_listing_that_times_out_is_a_health_failure_observation() {
 async fn the_gateway_refusal_codes_do_not_disturb_hook_refusals() {
     let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
     let (gw, _rec) = start_mcp(cfg(), rec).await;
-    let (_user, tok) = tool_world(&gw).await;
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (_user, tok) = tool_world(&gw).await;
     set_tools(&gw.pool, json!({"allow": []})).await;
     let (s, v) = call(&gw, &tok, "mail__kubeclaw/on_turn_pre").await;
     assert_eq!((s, msg_code(&v).as_str()), (403, "hook_not_callable"), "a hook name is refused as before, not as not_allowed: {v}");
@@ -7206,8 +7209,8 @@ async fn call_with(gw: &Gw, token: &str, name: &str, args: Value) -> (u16, Value
 async fn mcp_unknown_tool_on_a_declared_capability_is_an_audited_is_error_without_quota() {
     let rec = Recorder::default().with_tools(&ep("mail"), &["list"]);
     let (gw, rec) = start_mcp(cfg(), rec).await;
-    let (user, tok) = tool_world(&gw).await;
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (user, tok) = tool_world(&gw).await;
     let before = quota_tokens(&gw.pool, user).await;
     let (s, v) = call(&gw, &tok, "mail__ghost").await;
     assert_eq!((s, is_error_text(&v).as_deref()), (200, Some("unknown tool")), "{v}");
@@ -7227,8 +7230,8 @@ async fn mcp_unknown_tool_on_a_declared_capability_is_an_audited_is_error_withou
 async fn mcp_listing_failure_is_tool_unverified_without_quota() {
     // No tools registered for the endpoint: the listing errors.
     let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
-    let (user, tok) = tool_world(&gw).await;
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (user, tok) = tool_world(&gw).await;
     let before = quota_tokens(&gw.pool, user).await;
     let (s, v) = call(&gw, &tok, "mail__send").await;
     assert_eq!((s, is_error_text(&v).as_deref()), (200, Some("could not verify the tool definition")), "{v}");
@@ -7242,8 +7245,8 @@ async fn mcp_listing_failure_is_tool_unverified_without_quota() {
 async fn mcp_listing_timeout_is_tool_unverified_not_tool_unknown_and_spends_nothing() {
     let rec = Recorder { hang: true, ..Recorder::default() };
     let (gw, rec) = start_mcp(cfg(), rec).await;
-    let (user, tok) = tool_world(&gw).await;
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (user, tok) = tool_world(&gw).await;
     let before = quota_tokens(&gw.pool, user).await;
     let (s, v) = call(&gw, &tok, "mail__send").await;
     assert_eq!((s, is_error_text(&v).as_deref()), (200, Some("could not verify the tool definition")), "{v}");
@@ -7259,8 +7262,8 @@ async fn mcp_call_to_an_unreachable_capability_is_refused_without_quota_or_dial(
     let health = CapabilityHealth::in_memory(system_clock());
     let rec = Recorder::default().with_tools(&ep("mail"), &["list"]);
     let (gw, rec) = start_mcp_health(cfg(), rec, None, None, Some(health.clone())).await;
-    let (user, tok) = tool_world(&gw).await;
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (user, tok) = tool_world(&gw).await;
     let before = quota_tokens(&gw.pool, user).await;
     let (s, v) = call(&gw, &tok, "mail__list").await;
     assert_eq!((s, is_error_text(&v)), (200, None), "control: healthy is called: {v}");
@@ -7291,8 +7294,8 @@ async fn mcp_invalid_arguments_are_refused_before_quota() {
     };
     let rec = Recorder::default().with_listed(&ep("mail"), vec![send]);
     let (gw, rec) = start_mcp(cfg(), rec).await;
-    let (user, tok) = tool_world(&gw).await;
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (user, tok) = tool_world(&gw).await;
     let before = quota_tokens(&gw.pool, user).await;
     let (s, v) = call_with(&gw, &tok, "mail__send", json!({"to": 5})).await;
     let text = is_error_text(&v).unwrap_or_else(|| panic!("an isError result: {v}"));
@@ -7336,8 +7339,8 @@ fn metric_value(series: &str) -> f64 {
 async fn mcp_metrics_count_a_quota_refusal_and_a_gated_tool_exactly_once() {
     let rec = Recorder::default().with_tools(&ep("zmetq"), &["send"]);
     let (gw, rec) = start_mcp(cfg(), rec).await;
-    let (user, tok) = tool_world_named(&gw, "zmetq").await;
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (user, tok) = tool_world_named(&gw, "zmetq").await;
     let series = |o: &str| format!(r#"kubeclaw_gateway_tool_calls_total{{capability="zmetq",outcome="{o}"}}"#);
     let (q0, a0, ok0, ce0) = (metric_value(&series("quota_exceeded")), metric_value(&series("approval_required")), metric_value(&series("ok")), metric_value(&series("callee_error")));
     // a gated tool: refused after the charge
@@ -7364,8 +7367,8 @@ async fn mcp_metrics_count_a_quota_refusal_and_a_gated_tool_exactly_once() {
 async fn mcp_metrics_count_method_not_found_and_tool_unknown() {
     let rec = Recorder::default().with_tools(&ep("mail"), &["list"]);
     let (gw, _rec) = start_mcp(cfg(), rec).await;
-    let (_user, tok) = tool_world(&gw).await;
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (_user, tok) = tool_world(&gw).await;
     let nf = r#"kubeclaw_gateway_requests_total{route="mcp",outcome="method_not_found"}"#;
     let tu = r#"kubeclaw_gateway_tool_calls_total{capability="mail",outcome="tool_unknown"}"#;
     let (nf0, tu0) = (metric_value(nf), metric_value(tu));
@@ -7410,8 +7413,8 @@ async fn reason_rows(pool: &PgPool, principal: Uuid, reason: &str) -> i64 {
 async fn mcp_call_is_cancelled_when_the_turn_ends() {
     let health = kubeclaw_coordinator::capability::health::CapabilityHealth::in_memory(kubeclaw_coordinator::capability::health::system_clock());
     let (gw, rec) = start_mcp_health(cfg(), Recorder::blocking(), None, None, Some(health.clone())).await;
-    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let series = r#"kubeclaw_gateway_tool_calls_total{capability="rag",outcome="cancelled"}"#;
     let m0 = metric_value(series);
     let driver = async {
@@ -7432,8 +7435,8 @@ async fn mcp_call_is_cancelled_when_the_turn_ends() {
 #[tokio::test]
 async fn mcp_call_dropped_by_a_client_disconnect_is_counted_client_closed_not_gateway_timeout() {
     let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
-    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let closed = r#"kubeclaw_gateway_tool_calls_total{capability="rag",outcome="client_closed"}"#;
     let timeout = r#"kubeclaw_gateway_tool_calls_total{capability="rag",outcome="gateway_timeout"}"#;
     let (c0, t0) = (metric_value(closed), metric_value(timeout));
@@ -7538,8 +7541,8 @@ fn cancel_text(v: &Value) -> Value {
 #[tokio::test]
 async fn a_notifications_cancelled_from_the_same_caller_ends_the_call() {
     let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
-    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let series = r#"kubeclaw_gateway_tool_calls_total{capability="rag",outcome="client_cancelled"}"#;
     let m0 = metric_value(series);
     let cancelled0 = metric_value(r#"kubeclaw_gateway_tool_calls_total{capability="rag",outcome="cancelled"}"#);
@@ -7563,19 +7566,19 @@ async fn a_notifications_cancelled_from_the_same_caller_ends_the_call() {
 #[tokio::test]
 async fn a_cancel_from_another_sub_via_depth_turn_or_id_type_has_no_effect() {
     let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
-    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     // a second live turn, so a token for it is admitted and its cancel is judged by the registry key alone
     let _live2 = gw.live.register("t2", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
     let other = insert_user(&gw.pool, "mallory", "human").await;
-    let other_sub = mint(&gw.ring, &turn_claims(other, "capability:summarise", "t1", "chan"));
+    let other_sub = mint(&gw, &turn_claims(other, "capability:summarise", "t1", "chan"));
     let user: Uuid = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'ursula'"#).fetch_one(&gw.pool).await.unwrap();
-    let other_via = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
+    let other_via = mint(&gw, &turn_claims(user, "capability:rag", "t1", "chan"));
     let mut deeper = turn_claims(user, "capability:summarise", "t1", "chan");
     deeper.depth = 2;
-    let other_depth = mint(&gw.ring, &deeper);
+    let other_depth = mint(&gw, &deeper);
     // same sub, via and depth, but another turn: the scope differs, so the cancel finds nothing
-    let other_turn = mint(&gw.ring, &turn_claims(user, "capability:summarise", "t2", "chan"));
+    let other_turn = mint(&gw, &turn_claims(user, "capability:summarise", "t2", "chan"));
     let driver = async {
         until_dialled(&rec, 1).await;
         for t in [&other_sub, &other_via, &other_depth, &other_turn] {
@@ -7597,8 +7600,8 @@ async fn a_cancel_from_another_sub_via_depth_turn_or_id_type_has_no_effect() {
 #[tokio::test]
 async fn a_duplicate_live_id_runs_uncancellable_and_never_displaces_the_first() {
     let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
-    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let driver = async {
         until_dialled(&rec, 1).await;
         // the second call reuses the live id: it is dialled but unregistered
@@ -7620,8 +7623,8 @@ async fn a_duplicate_live_id_runs_uncancellable_and_never_displaces_the_first() 
 #[tokio::test]
 async fn a_call_reusing_the_id_of_an_errored_call_is_cancellable() {
     let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
-    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let (s, v) = call_with_id(&gw, &tok, json!(8), "rag__no_such_tool").await;
     assert_eq!((s, v["result"]["isError"].clone()), (200, json!(true)), "the first call errored: {v}");
     assert_eq!(cancel_with(&gw, &tok, json!({"requestId": 8})).await, 202, "a cancel after the errored call");
@@ -7644,8 +7647,8 @@ async fn a_call_cancelled_during_its_listing_spends_no_quota_and_no_nested_budge
     c.max_nested_calls_per_turn = 1;
     let rec = Recorder { generic: true, list_delay: Duration::from_millis(1500), ..Recorder::default() };
     let (gw, rec) = start_mcp(c, rec).await;
-    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'tool_invocation', 1, 1, 0)").bind(user).execute(&gw.pool).await.unwrap();
     let tokens = || async {
         sqlx::query_scalar::<_, f64>("SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'tool_invocation'")
@@ -7681,8 +7684,8 @@ async fn a_call_cancelled_during_its_listing_spends_no_quota_and_no_nested_budge
 #[tokio::test]
 async fn a_cancel_before_registration_or_after_completion_is_a_no_op() {
     let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
-    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     assert_eq!(cancel_with(&gw, &tok, json!({"requestId": 9})).await, 202, "before the call exists");
     let (s, v) = call_with_id(&gw, &tok, json!(9), "rag__lookup").await;
     assert_eq!((s, v["result"]["isError"].clone()), (200, json!(false)), "a cancel that came first does not poison the id: {v}");
@@ -7741,7 +7744,7 @@ async fn scoped_run(
     .unwrap();
     let mut claims = turn_claims(user, "capability:summarise", "t1", "chan");
     claims.agent_run = Some(run.to_string());
-    (run, mint(&gw.ring, &claims))
+    (run, mint(gw, &claims))
 }
 
 async fn run_audit_rows(pool: &PgPool, run: Uuid, verdict: &str, reason: &str) -> i64 {
@@ -7827,8 +7830,8 @@ async fn scope_rows(pool: &PgPool) -> i64 {
 async fn ordinary_turn_delegation_is_not_scope_checked() {
     let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
     let (gw, rec) = start_mcp(cfg(), rec).await;
-    let (user, tok) = tool_world(&gw).await;
     let _g = register_turn(&gw);
+    let (user, tok) = tool_world(&gw).await;
     // A narrow run row exists; the tokens below do not use it as a turn delegation.
     let (run, _) = scoped_run(&gw, user, "general", &["mail__list"], None, None).await;
     let (s, v) = call(&gw, &tok, "mail__send").await;
@@ -7869,7 +7872,7 @@ async fn a_run_of_another_principal_is_refused_bad_token_and_audited() {
     let (run, _) = scoped_run(&gw, other, "general", &["mail__send"], None, None).await;
     let mut claims = turn_claims(user, "capability:summarise", "t1", "chan");
     claims.agent_run = Some(run.to_string());
-    let (s, v) = call(&gw, &mint(&gw.ring, &claims), "mail__send").await;
+    let (s, v) = call(&gw, &mint(&gw, &claims), "mail__send").await;
     assert_eq!((s, msg_code(&v).as_str()), (401, "invalid_token"), "{v}");
     assert_eq!(rec.calls().len(), 0);
     assert_eq!(run_audit_rows(&gw.pool, run, "deny", "invalid_token").await, 1);
@@ -8351,8 +8354,8 @@ async fn a_stored_manifest_over_the_cap_lists_32_and_refuses_the_33rd_call_not_d
 #[tokio::test]
 async fn the_listing_identity_carries_no_channel_or_conversation_while_the_call_identity_does() {
     let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
-    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let (s, v) = call(&gw, &tok, "rag__lookup").await;
     assert_eq!(s, 200, "{v}");
     let listed = rec.list_identities.lock().unwrap().clone();
@@ -8432,7 +8435,7 @@ async fn end_world(gw: &Gw, turn: &str) -> (Uuid, String, kubeclaw_coordinator::
         grant(&gw.pool, "channel_instance", "chan", res).await;
     }
     let guard = gw.live.register(turn, kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
-    (user, mint(&gw.ring, &turn_claims(user, "capability:rag", turn, "chan")), guard)
+    (user, mint(gw, &turn_claims(user, "capability:rag", turn, "chan")), guard)
 }
 
 fn llm_request(gw: &Gw, path: &str, tok: &str, body: &Value) -> reqwest::RequestBuilder {
@@ -8616,7 +8619,7 @@ async fn a_cut_stream_is_counted_and_releases_its_permit() {
     let (_u2, tok2, _g2) = {
         let g = gw.live.register("t-next", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
         let user: Uuid = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'u'"#).fetch_one(&gw.pool).await.unwrap();
-        (user, mint(&gw.ring, &turn_claims(user, "capability:rag", "t-next", "chan")), g)
+        (user, mint(&gw, &turn_claims(user, "capability:rag", "t-next", "chan")), g)
     };
     let mut status = 429;
     for _ in 0..40 {
@@ -8715,7 +8718,7 @@ async fn d9_repeated_refusals_write_one_row_per_key_and_count_the_suppressed_one
     let deep = |u: Uuid| {
         let mut c = service_claims(u, "capability:rag", 0);
         c.depth = 4;
-        mint(&gw.ring, &c)
+        mint(&gw, &c)
     };
     let (ta, tb) = (deep(a), deep(b));
     let before = suppressed("depth_exceeded");
@@ -8749,7 +8752,7 @@ async fn d9_the_never_limited_codes_always_write() {
         grant(&gw.pool, "user", &u.to_string(), "llm:messages").await;
     }
     // wrong_kind: a service token whose sub is a human row.
-    let wk = mint(&gw.ring, &service_claims(human, "capability:rag", 0));
+    let wk = mint(&gw, &service_claims(human, "capability:rag", 0));
     for _ in 0..3 {
         let (s, v) = post_tok(&gw, &wk, &body()).await;
         assert_eq!(s, 403);
@@ -8757,7 +8760,7 @@ async fn d9_the_never_limited_codes_always_write() {
     }
     assert_eq!(refusal_rows(&gw.pool, human, "wrong_kind").await, 3);
     // principal_disabled.
-    let tok = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    let tok = mint(&gw, &service_claims(svc, "capability:rag", 0));
     sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(svc).execute(&gw.pool).await.unwrap();
     for _ in 0..3 {
         let (s, v) = post_tok(&gw, &tok, &body()).await;
@@ -8794,7 +8797,7 @@ async fn d9_the_never_limited_mcp_codes_always_write() {
     let (orun, _) = scoped_run(&gw, other, "general", &["mail__send"], None, None).await;
     let mut claims = turn_claims(user, "capability:summarise", "t1", "chan");
     claims.agent_run = Some(orun.to_string());
-    let bad = mint(&gw.ring, &claims);
+    let bad = mint(&gw, &claims);
     for _ in 0..3 {
         let (s, v) = call(&gw, &bad, "mail__send").await;
         assert_eq!((s, msg_code(&v).as_str()), (401, "invalid_token"), "{v}");
@@ -8823,7 +8826,7 @@ async fn d9_a_failed_write_releases_the_slot_and_the_next_refusal_writes() {
     grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await;
     let mut deep = service_claims(svc, "capability:rag", 0);
     deep.depth = 4;
-    let tok = mint(&gw.ring, &deep);
+    let tok = mint(&gw, &deep);
     sqlx::query("ALTER TABLE authz_audit RENAME TO authz_audit_gone").execute(&gw.pool).await.unwrap();
     let (s, v) = post_tok(&gw, &tok, &body()).await;
     sqlx::query("ALTER TABLE authz_audit_gone RENAME TO authz_audit").execute(&gw.pool).await.unwrap();
@@ -8866,7 +8869,7 @@ async fn rate_world(gw: &Gw, cap: &str, sub: Uuid) -> String {
         json!({"llm": true, "embeddings": true, "chat": true, "capabilities": ["echo"]}),
     )
     .await;
-    mint(&gw.ring, &service_claims(sub, &format!("capability:{cap}"), 0))
+    mint(gw, &service_claims(sub, &format!("capability:{cap}"), 0))
 }
 
 async fn rate_principal(gw: &Gw, name: &str) -> Uuid {
@@ -8963,9 +8966,9 @@ async fn the_service_window_is_per_sub_and_via() {
     let a = rate_principal(&gw, "svc:summarise").await;
     let b = rate_principal(&gw, "svc:other").await;
     let a_summarise = rate_world(&gw, "summarise", a).await;
-    let a_other = mint(&gw.ring, &service_claims(a, "capability:other", 0));
+    let a_other = mint(&gw, &service_claims(a, "capability:other", 0));
     insert_capability(&gw.pool, "other", json!({"llm": true, "embeddings": true, "chat": true, "capabilities": ["echo"]})).await;
-    let b_summarise = mint(&gw.ring, &service_claims(b, "capability:summarise", 0));
+    let b_summarise = mint(&gw, &service_claims(b, "capability:summarise", 0));
     assert_eq!(call(&gw, &a_summarise, "echo__a").await.0, 200);
     assert_eq!(call(&gw, &a_summarise, "echo__a").await.0, 429, "(a, summarise) is spent");
     assert_eq!(call(&gw, &a_other, "echo__a").await.0, 200, "same sub, another via");
@@ -9022,8 +9025,8 @@ async fn the_service_window_runs_before_the_quota_which_still_applies() {
 async fn a_stale_clock_makes_admission_refuse_a_gateway_turn_call() {
     let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
     let (gw, rec) = start_mcp_clock(cfg(), rec, McpOpts { deadline: None, max_in_flight: None, health: None, task_poll: None, scan_budget: None, clock_allowed: Some(Duration::from_millis(200)), tool_max: None }).await;
-    let (user, tok) = tool_world(&gw).await;
     let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (user, tok) = tool_world(&gw).await;
     gw.live.lease_clock().confirm(tokio::time::Instant::now());
     let (s, v) = call(&gw, &tok, "mail__send").await;
     assert_eq!((s, is_error_text(&v)), (200, None), "positive control: a fresh clock admits: {v}");

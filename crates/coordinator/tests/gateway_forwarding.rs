@@ -679,10 +679,20 @@ async fn a_relookup_naming_the_forwarder_serves_locally_and_drops_the_forwarders
     let b = w.replica_as(id, live, Some(source), Some(1), true).await;
     w.turn_row(b.id, &turn).await;
     let changed = forwarded("owner_changed");
+    // The turn only becomes live on B during the request, so this token's call was never in B's set: the request is served by B itself
+    // (it took the pool's one permit, which the forwarder dropped first) and refused as a dead call.
+    let r = messages(b.addr, &w.mint_turn_token(&turn, None), &[]).await;
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (401, "call_ended"),
+        "{}",
+        r.text
+    );
+    assert_eq!(forwarded("owner_changed") - changed, 1.0);
+    // A delegation of a call opened on B's live turn is served by B itself.
     let r = messages(b.addr, &w.mint_turn_token(&turn, None), &[]).await;
     assert_eq!(r.status, 200, "{}", r.text);
     assert_eq!(b.live.nested_calls(&turn), Some(1), "served by B itself");
-    assert_eq!(forwarded("owner_changed") - changed, 1.0);
 }
 
 #[tokio::test]

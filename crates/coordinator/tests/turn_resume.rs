@@ -1329,27 +1329,27 @@ async fn a_token_minted_before_the_takeover_is_refused_by_the_gateway_after_the_
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
     let mint = |epoch: Option<i32>| {
+        let mut claims = kubeclaw_broker::DelegationClaims {
+            cid: Some(kubeclaw_broker::DelegationClaims::test_turn_cid()),
+            agent_run: None,
+            guard_hops: None,
+            sub: w.alice.0.to_string(),
+            via: "capability:echo".into(),
+            mode: kubeclaw_broker::DelegationMode::Turn,
+            turn_id: Some(s.id.to_string()),
+            channel_instance: Some(CHAN.into()),
+            conversation_ref: Some("c-epoch".into()),
+            depth: 1,
+            epoch,
+            task_id: None,
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
+        };
+        // Bound to a call opened on the turn as it is live now, under its current execution.
+        common::bind_call(&deps.live_turns, &mut claims);
         deps.keyring
             .as_ref()
             .unwrap()
-            .mint_delegation(
-                &kubeclaw_broker::DelegationClaims {
-                    cid: Some(kubeclaw_broker::DelegationClaims::test_turn_cid()),
-                    agent_run: None,
-                    guard_hops: None,
-                    sub: w.alice.0.to_string(),
-                    via: "capability:echo".into(),
-                    mode: kubeclaw_broker::DelegationMode::Turn,
-                    turn_id: Some(s.id.to_string()),
-                    channel_instance: Some(CHAN.into()),
-                    conversation_ref: Some("c-epoch".into()),
-                    depth: 1,
-                    epoch,
-                    task_id: None,
-                    scope: kubeclaw_broker::ScopeClaim::Unscoped,
-                },
-                Duration::from_secs(120),
-            )
+            .mint_delegation(&claims, Duration::from_secs(120))
             .unwrap()
     };
     let status = |token: String| {

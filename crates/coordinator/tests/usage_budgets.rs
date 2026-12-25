@@ -947,6 +947,16 @@ struct Gw {
     _g: kubeclaw_test_support::Guard,
 }
 
+impl Gw {
+    /// Mints `c`; a turn-mode delegation is bound to a call opened on its live turn, as the coordinator's mint sites do.
+    fn mint(&self, mut c: DelegationClaims) -> String {
+        common::bind_call(&self.live, &mut c);
+        self.ring
+            .mint_delegation(&c, Duration::from_secs(120))
+            .unwrap()
+    }
+}
+
 fn gw_cfg() -> GatewayConfig {
     GatewayConfig {
         run_scope: Default::default(),
@@ -1082,12 +1092,7 @@ async fn turn_world(gw: &Gw) -> (Uuid, String) {
         task_id: None,
         scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
-    (
-        u,
-        gw.ring
-            .mint_delegation(&claims, Duration::from_secs(120))
-            .unwrap(),
-    )
+    (u, gw.mint(claims.clone()))
 }
 
 /// The service principal `svc:rag` (no channel) and its token; needs `turn_world` first for the capability row.
@@ -1111,12 +1116,7 @@ async fn service_token(gw: &Gw) -> (Uuid, String) {
         task_id: None,
         scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
-    (
-        svc,
-        gw.ring
-            .mint_delegation(&claims, Duration::from_secs(120))
-            .unwrap(),
-    )
+    (svc, gw.mint(claims.clone()))
 }
 
 async fn mock(gw: &Gw, path: &str, status: u16, body: &str, content_type: &str) {
@@ -1614,27 +1614,21 @@ async fn a_stream_cut_by_the_turn_ending_records_its_scanned_usage_exactly_once(
         .live
         .register("t-end", PrincipalId(Uuid::nil()), 0, 4)
         .unwrap();
-    let tok = gw
-        .ring
-        .mint_delegation(
-            &DelegationClaims {
-                cid: Some(DelegationClaims::test_turn_cid()),
-                agent_run: None,
-                guard_hops: None,
-                sub: user.to_string(),
-                via: "capability:rag".into(),
-                mode: DelegationMode::Turn,
-                turn_id: Some("t-end".into()),
-                channel_instance: Some("chan".into()),
-                conversation_ref: Some("conv".into()),
-                depth: 1,
-                epoch: None,
-                task_id: None,
-                scope: kubeclaw_broker::ScopeClaim::Unscoped,
-            },
-            Duration::from_secs(120),
-        )
-        .unwrap();
+    let tok = gw.mint(DelegationClaims {
+        cid: Some(DelegationClaims::test_turn_cid()),
+        agent_run: None,
+        guard_hops: None,
+        sub: user.to_string(),
+        via: "capability:rag".into(),
+        mode: DelegationMode::Turn,
+        turn_id: Some("t-end".into()),
+        channel_instance: Some("chan".into()),
+        conversation_ref: Some("conv".into()),
+        depth: 1,
+        epoch: None,
+        task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
+    });
     let mut resp = reqwest::Client::new()
         .post(format!("http://{}/v1/messages", gw.addr))
         .header("x-api-key", &tok)
@@ -1717,10 +1711,7 @@ async fn a_chat_stream_cut_by_the_turn_ending_records_its_scanned_usage_exactly_
         task_id: None,
         scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
-    let tok = gw
-        .ring
-        .mint_delegation(&claims, Duration::from_secs(120))
-        .unwrap();
+    let tok = gw.mint(claims.clone());
     let mut resp = reqwest::Client::new()
         .post(format!("http://{}/v1/chat/completions", gw.addr))
         .header("x-api-key", &tok)
@@ -2164,27 +2155,21 @@ async fn a_stream_holds_its_reservation_until_it_ends_and_a_turn_end_cut_release
         .live
         .register("t-end", PrincipalId(Uuid::nil()), 0, 4)
         .unwrap();
-    let tok = gw
-        .ring
-        .mint_delegation(
-            &DelegationClaims {
-                cid: Some(DelegationClaims::test_turn_cid()),
-                agent_run: None,
-                guard_hops: None,
-                sub: user.to_string(),
-                via: "capability:rag".into(),
-                mode: DelegationMode::Turn,
-                turn_id: Some("t-end".into()),
-                channel_instance: Some("chan".into()),
-                conversation_ref: Some("conv".into()),
-                depth: 1,
-                epoch: None,
-                task_id: None,
-                scope: kubeclaw_broker::ScopeClaim::Unscoped,
-            },
-            Duration::from_secs(120),
-        )
-        .unwrap();
+    let tok = gw.mint(DelegationClaims {
+        cid: Some(DelegationClaims::test_turn_cid()),
+        agent_run: None,
+        guard_hops: None,
+        sub: user.to_string(),
+        via: "capability:rag".into(),
+        mode: DelegationMode::Turn,
+        turn_id: Some("t-end".into()),
+        channel_instance: Some("chan".into()),
+        conversation_ref: Some("conv".into()),
+        depth: 1,
+        epoch: None,
+        task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
+    });
     let mut resp = reqwest::Client::new()
         .post(format!("http://{}/v1/messages", gw.addr))
         .header("x-api-key", &tok)
@@ -2396,27 +2381,21 @@ async fn a_non_streaming_call_cut_by_the_turn_ending_releases_its_reservation() 
         .live
         .register("t-end", PrincipalId(Uuid::nil()), 0, 4)
         .unwrap();
-    let tok = gw
-        .ring
-        .mint_delegation(
-            &DelegationClaims {
-                cid: Some(DelegationClaims::test_turn_cid()),
-                agent_run: None,
-                guard_hops: None,
-                sub: user.to_string(),
-                via: "capability:rag".into(),
-                mode: DelegationMode::Turn,
-                turn_id: Some("t-end".into()),
-                channel_instance: Some("chan".into()),
-                conversation_ref: Some("conv".into()),
-                depth: 1,
-                epoch: None,
-                task_id: None,
-                scope: kubeclaw_broker::ScopeClaim::Unscoped,
-            },
-            Duration::from_secs(120),
-        )
-        .unwrap();
+    let tok = gw.mint(DelegationClaims {
+        cid: Some(DelegationClaims::test_turn_cid()),
+        agent_run: None,
+        guard_hops: None,
+        sub: user.to_string(),
+        via: "capability:rag".into(),
+        mode: DelegationMode::Turn,
+        turn_id: Some("t-end".into()),
+        channel_instance: Some("chan".into()),
+        conversation_ref: Some("conv".into()),
+        depth: 1,
+        epoch: None,
+        task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
+    });
     let call = reqwest::Client::new()
         .post(format!("http://{}/v1/messages", gw.addr))
         .header("x-api-key", &tok)

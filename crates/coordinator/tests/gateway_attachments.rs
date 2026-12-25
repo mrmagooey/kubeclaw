@@ -101,6 +101,7 @@ fn turn_token(gw: &Gw, sub: Uuid, via: &str, turn: &str, conv_ref: &str) -> Stri
     c.turn_id = Some(turn.into());
     c.channel_instance = Some("chan".into());
     c.conversation_ref = Some(conv_ref.into());
+    common::bind_call(&gw.state.live_turns, &mut c);
     gw.ring.mint_delegation(&c, Duration::from_secs(120)).unwrap()
 }
 
@@ -731,6 +732,7 @@ fn run_turn_token(gw: &Gw, run: Option<&str>) -> String {
     c.channel_instance = Some("chan".into());
     c.conversation_ref = Some("conv".into());
     c.agent_run = run.map(str::to_string);
+    common::bind_call(&gw.state.live_turns, &mut c);
     gw.ring.mint_delegation(&c, Duration::from_secs(120)).unwrap()
 }
 async fn run_ids(gw: &Gw) -> Vec<(String, String, Option<Uuid>)> {
