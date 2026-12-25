@@ -266,7 +266,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `managed_name` | 409 | - | the name is a managed secret |
 | `no_hold` | 409 | - | no restore hold is on |
 | `not_pending` | 409 | - | the approval is no longer pending |
-| `oidc_override_changed` | 409 | - | the channel instance's OIDC override changed while the request was processed |
+| `oidc_override_changed` | 409 | - | the channel instance's OIDC override changed while this request was processed; read it again and retry |
 | `orphans_changed` | 409 | - | the orphan set differs from the expected one |
 | `protected_role` | 409 | - | the role is protected |
 | `raced_with_service` | 409 | - | a service claimed the secret meanwhile |
@@ -348,7 +348,7 @@ parentheses after the message.
 | `service_principal_disabled` | `POST /admin/registry/capabilities/:name/service-token`, `/rotate` | the service principal is disabled (enable it first) |
 | `type_immutable` | `PUT /admin/channel-instances/:id` | the instance exists with a different `type` (a type cannot change) |
 | `verification_credential_in_use` | `PUT /admin/channel-instances/:id` | `verification_credential` is already bound to another instance |
-| `oidc_override_changed` | `PUT`, `DELETE /admin/channel-instances/:id` | the instance's stored `oidc` override changed between the `admin:roles` check and the write; read the instance again and retry |
+| `oidc_override_changed` | `PUT`, `DELETE /admin/channel-instances/:id` | the instance's stored `oidc` override changed between the `admin:roles` check and the write (`the channel instance's OIDC override changed while this request was processed; read it again and retry`) |
 | `cannot_approve_self`, `cannot_disable_self`, `cannot_enable_self`, `cannot_erase_self` | `POST /admin/users/:username/approve`, `/disable`, `/enable`, `/erase` | the caller is the target |
 | `user_not_pending` | `POST /admin/users/:username/approve` | the user is not pending |
 | `no_local_password` | `POST /v1/password` | the account has no local password to change |

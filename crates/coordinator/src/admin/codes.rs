@@ -630,7 +630,7 @@ pub const CODES: &[CodeSpec] = &[
     c(
         "oidc_override_changed",
         409,
-        "the channel instance's OIDC override changed while the request was processed",
+        "the channel instance's OIDC override changed while this request was processed; read it again and retry",
     ),
     c(
         "invalid_subject",
