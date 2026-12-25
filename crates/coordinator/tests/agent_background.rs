@@ -702,23 +702,35 @@ async fn attachment_code(addr: std::net::SocketAddr, token: &str) -> String {
 
 #[tokio::test]
 async fn background_delegations_die_with_the_run() {
-    // The run calls a capability tool (which receives a TURN-mode delegation for the run's own fresh turn id), then blocks in its
-    // second model call. While it runs, the token passes the gateway's liveness check; once the run ends, the same token is refused.
+    // The run calls a capability tool (which receives a TURN-mode delegation for the run's own fresh turn id) and the call stays open
+    // until the test lets it return; the run then blocks in its second model call. While the call runs the token passes the gateway's
+    // liveness check; once the call has returned it is refused call_ended; once the run ends it is refused turn_ended.
     let router = Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started")])
         .run_then_never("go", calls(&[("r1", "echo__ping", json!({}))]));
-    let w = world_full(router, FakeJobRunner::new(HashMap::new()), echo_cap(), &[], None).await;
+    let gate = Arc::new(kubeclaw_coordinator::fake_sync::Gate::new());
+    let w = world_full(router, FakeJobRunner::new(HashMap::new()), echo_cap().with_wait_for("ping", gate.clone()), &[], None).await;
     seed_capability_with_uses(&w.pool, "echo", "http://echo.test/mcp", json!({"attachments": true})).await;
     grant_both(&w.pool, &w.principal, CHAN, "capability:echo").await;
     let (addr, state) = gateway_for(&w).await;
     turn(&w).await;
     start_runs(&w).await;
-    w.router.wait_run_requests(2).await; // the run made its capability call and is inside its second model call
-    let (_, call_ctx) = w.cap.contexts().into_iter().find(|(t, _)| t == "ping").expect("the run called the capability tool");
-    let bg_turn = call_ctx.turn_id.clone().expect("a turn id");
-    let token = w.cap.delegations().into_iter().flatten().next().expect("the run's capability call carried a delegation");
+    let token = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(t) = w.cap.delegations().into_iter().flatten().next() {
+                return t;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the run's capability call carried a delegation");
+    let bg_turn = w.deps.keyring.as_ref().unwrap().verify_delegation(&token).unwrap().turn_id.expect("a turn id");
 
     assert!(state.live_turns.is_live(&bg_turn), "the run's turn id is registered while it runs");
     assert_eq!(attachment_code(addr, &token).await, "attachment_not_found", "positive control: a live run's token passes the liveness check");
+    gate.open();
+    w.router.wait_run_requests(2).await; // the call returned and the run is inside its second model call
+    assert_eq!(attachment_code(addr, &token).await, "call_ended", "the call returned: its delegation is dead while the run lives");
 
     let run = the_run(&w.pool).await;
     sqlx::query("UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:test', cancel_reason = 'test' WHERE id = $1")
