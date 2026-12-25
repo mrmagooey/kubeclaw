@@ -1592,7 +1592,9 @@ const LINK_NOT_PLAIN: &str = "This device identity contains characters or a leng
 
 #[tokio::test]
 async fn link_device_refuses_an_identity_the_card_would_not_show_as_it_is() {
-    let cases: [(&str, String, bool); 5] = [
+    let cases: [(&str, String, bool); 7] = [
+        ("empty", String::new(), false),
+        ("64 characters", "9".repeat(64), true),
         ("zero-width space", "+1555000\u{200b}1".to_string(), false),
         ("100 characters", "9".repeat(100), false),
         ("format characters only", "\u{200b}\u{202e}".to_string(), false),
@@ -1616,7 +1618,7 @@ async fn link_device_refuses_an_identity_the_card_would_not_show_as_it_is() {
         }
         assert!(w.link_calls.lock().unwrap().is_empty(), "{label}");
     }
-    assert!(kubeclaw_coordinator::identity_link::refused_count("identity_not_plain") >= before + 4);
+    assert!(kubeclaw_coordinator::identity_link::refused_count("identity_not_plain") >= before + 5);
 }
 
 #[tokio::test]

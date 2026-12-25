@@ -54,12 +54,12 @@ pub fn refused_count(reason: &str) -> u64 {
 /// Model-visible refusal when an identity or instance would not read the same on the approval card as it is, once sanitised and cut.
 pub const IDENTITY_NOT_PLAIN_REFUSAL: &str = "This device identity contains characters or a length that cannot be shown for approval; it was not run.";
 
-/// Whether `raw` reads on the approval card exactly as it is (nothing removed, folded, replaced or cut). Fail closed: anything else
+/// Whether `raw` is non-empty and reads on the approval card exactly as it is (nothing removed, folded, replaced or cut). Fail closed: anything else
 /// could be approved as one identity and bound as another.
 fn plain_for_card(raw: &str) -> bool {
     let (cleaned, changed) = crate::turn::speaker::clean_part(raw);
     // ASCII graphic only: a look-alike letter, a combining mark, a full-width digit or a space can read as another identity on a card.
-    !changed && cleaned == raw && raw.chars().all(|c| c.is_ascii_graphic())
+    !raw.is_empty() && !changed && cleaned == raw && raw.chars().all(|c| c.is_ascii_graphic())
 }
 
 /// The first 12 hex characters of the SHA-256 of the channel instance, a zero byte and the native identity: what an approval of a
@@ -676,6 +676,7 @@ mod tests {
             "alice phone",        // a space
             "alice\u{A0}phone",  // a no-break space
             "tab\there",
+            "",                   // nothing to show, nothing to bind
         ] {
             assert!(!plain_for_card(bad), "{bad:?}");
         }
