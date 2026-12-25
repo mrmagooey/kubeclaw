@@ -1,44 +1,6 @@
 //! Issuer comparison for the channel OIDC override: two spellings of the same issuer must compare equal.
 
-/// Normalises an issuer URL for comparison: the scheme and host are lower-cased, a default port
-/// (`:443` for https, `:80` for http) is dropped, and one trailing `/` is removed. The path, query
-/// and everything else are kept verbatim. Input without a `scheme://` prefix is only trimmed of
-/// one trailing `/` and lower-cased up to the first `/`.
-pub fn normalise_issuer(issuer: &str) -> String {
-    let (scheme, rest) = match issuer.split_once("://") {
-        Some((s, r)) => (s.to_ascii_lowercase(), Some(r)),
-        None => (String::new(), None),
-    };
-    let body = rest.unwrap_or(issuer);
-    let (authority, tail) = match body.find(['/', '?', '#']) {
-        Some(i) => body.split_at(i),
-        None => (body, ""),
-    };
-    let mut authority = authority.to_ascii_lowercase();
-    let default_port = match scheme.as_str() {
-        "https" => Some(":443"),
-        "http" => Some(":80"),
-        _ => None,
-    };
-    if let Some(p) = default_port {
-        if authority.ends_with(p) {
-            authority.truncate(authority.len() - p.len());
-        }
-    }
-    let mut out = String::new();
-    if rest.is_some() {
-        out.push_str(&scheme);
-        out.push_str("://");
-    }
-    out.push_str(&authority);
-    out.push_str(tail);
-    if out.ends_with('/') {
-        out.pop();
-    }
-    out
-}
-
-/// The key two issuer spellings are compared by in the override rules. Stronger than [`normalise_issuer`]: the whole key is
+/// The key two issuer spellings are compared by in the override rules. The whole key is
 /// lower-cased, everything from the first `?` or `#` is cut, a trailing `.` on the host, an empty port and a default port are
 /// dropped, and every trailing `/` is stripped. Two issuers with equal keys name the same provider for the purpose of the
 /// reserved and shared-issuer checks.
@@ -227,34 +189,6 @@ pub(crate) fn refused_count(reason: &str, place: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn issuer_normalisation_table() {
-        for (input, want) in [
-            ("https://idp.example.com", "https://idp.example.com"),
-            ("https://idp.example.com/", "https://idp.example.com"),
-            ("HTTPS://IDP.Example.COM/", "https://idp.example.com"),
-            ("https://idp.example.com:443/", "https://idp.example.com"),
-            ("http://idp.example.com:80", "http://idp.example.com"),
-            (
-                "https://idp.example.com:8443/",
-                "https://idp.example.com:8443",
-            ),
-            (
-                "https://idp.example.com/Realm/A/",
-                "https://idp.example.com/Realm/A",
-            ),
-            ("https://idp.example.com//", "https://idp.example.com/"),
-            (
-                "https://IDP.example.com:443/Tenant",
-                "https://idp.example.com/Tenant",
-            ),
-            ("idp.example.com/", "idp.example.com"),
-            ("", ""),
-        ] {
-            assert_eq!(normalise_issuer(input), want, "{input}");
-        }
-    }
 
     #[test]
     fn issuer_compare_key_table() {
