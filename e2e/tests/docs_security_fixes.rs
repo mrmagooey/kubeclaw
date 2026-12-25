@@ -86,7 +86,7 @@ fn the_subset_constants_and_reasons_match_the_source() {
         "pub const MAX_REPEAT: u32 = 100;",
         "pub const PATTERN_NEST_LIMIT: u32 = 32;",
         "pub const MAX_PATTERN_BYTES: usize = 1_024;",
-        "pub const ALL_REASONS: [&str; 13]",
+        "pub const ALL_REASONS: [&str; 14]",
     ] {
         assert!(
             subset.contains(needle),
@@ -111,6 +111,7 @@ fn the_subset_constants_and_reasons_match_the_source() {
         "too_many_patterns",
         "pattern_too_long",
         "pattern_unsupported",
+        "pattern_dropped",
         "invalid",
     ] {
         assert!(
@@ -268,7 +269,7 @@ fn signed_webhook_and_hook_frame_are_documented() {
         &read_norm(ADAPTER_GUIDE),
         &[
             "the key is derived from its decoded bytes",
-            "Send DIRECT for a genuine one-to-one conversation: otherwise the model sees sender labels on every message and `kubeclaw/link_device` is not offered.",
+            "Send DIRECT for a genuine one-to-one conversation: otherwise `kubeclaw/link_device` is not offered, and the model sees sender labels once a second sender writes in an owned conversation (a conversation with no single owner is always labelled).",
             "clamped when the config is loaded",
         ],
     );
@@ -329,7 +330,7 @@ fn labels_and_link_device_are_documented() {
         "INSTALL sender labels",
         labels,
         &[
-            "no single owner, or on an inbound turn whose adapter did not declare the conversation direct",
+            "no single owner, and in an owned conversation on an inbound turn whose adapter did not declare the conversation direct once its history shows more than one distinct sender",
             "`[from \"<username>\"]: <text>`",
             "`[from unverified #<tag>]: <text>`",
             "`[from unverified unknown]: <text>`",
