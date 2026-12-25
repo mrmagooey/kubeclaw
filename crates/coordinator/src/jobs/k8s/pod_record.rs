@@ -43,6 +43,23 @@ impl JobRegistry for PgJobRegistry {
     }
 }
 
+/// The pods of `job_name` that the Job with `job_uid` controls. A pod that only carries the `job-name` label (anything
+/// that can create pods in the namespace can add it) is skipped with a warning, so the pod that is recorded, fed and
+/// observed is always the one the Job created.
+pub(super) fn owned_pods(pods: Vec<Pod>, job_name: &str, job_uid: &str) -> Vec<Pod> {
+    pods.into_iter()
+        .filter(|pod| {
+            let owned = pod.metadata.owner_references.iter().flatten().any(|o| {
+                o.controller == Some(true) && o.kind == "Job" && o.uid == job_uid
+            });
+            if !owned {
+                tracing::warn!(job = %job_name, pod = ?pod.metadata.name, "ignoring a pod labelled for the job that the job does not control");
+            }
+            owned
+        })
+        .collect()
+}
+
 /// The address and uid of a pod once both are reported; `Err` for an address that is not an IP.
 fn addressed(pod: &Pod) -> anyhow::Result<Option<(IpAddr, String)>> {
     let ip = pod
@@ -86,9 +103,10 @@ impl K8sJobRunner {
         &self,
         pods: &Api<Pod>,
         job_name: &str,
+        job_uid: &str,
         job: Uuid,
     ) -> anyhow::Result<()> {
-        let result = self.poll_and_record(pods, job_name, job).await;
+        let result = self.poll_and_record(pods, job_name, job_uid, job).await;
         if let Err(e) = &result {
             tracing::error!(job = %job_name, error = ?e, "the job's pod address could not be recorded; the job is not started");
         }
@@ -99,13 +117,14 @@ impl K8sJobRunner {
         &self,
         pods: &Api<Pod>,
         job_name: &str,
+        job_uid: &str,
         job: Uuid,
     ) -> anyhow::Result<()> {
         let registry = self.job_registry.as_ref().context("no job registry")?;
         let params = ListParams::default().labels(&format!("job-name={job_name}"));
         loop {
             let list = pods.list(&params).await.context("listing the job's pods")?;
-            for pod in &list.items {
+            for pod in &owned_pods(list.items, job_name, job_uid) {
                 if let Some((ip, uid)) = addressed(pod)? {
                     // One write, for the first addressed pod: a Job never retries (backoff limit 0).
                     let written = registry
@@ -200,8 +219,13 @@ mod tests {
         json!({"metadata": {"name": "p0"}, "status": {"phase": "Pending"}})
     }
 
+    fn owner(uid: &str) -> Value {
+        json!({"apiVersion": "batch/v1", "kind": "Job", "name": "j", "uid": uid, "controller": true})
+    }
+
     fn addressed_pod(name: &str, ip: &str) -> Value {
-        json!({"metadata": {"name": name, "uid": format!("{name}-uid")}, "status": {"phase": "Pending", "podIP": ip}})
+        json!({"metadata": {"name": name, "uid": format!("{name}-uid"), "ownerReferences": [owner("job-uid-1")]},
+            "status": {"phase": "Pending", "podIP": ip}})
     }
 
     /// Job and Secret creates succeed; the pod list is `pods`; every attach fails.
@@ -243,7 +267,9 @@ mod tests {
         let pods: Api<Pod> = Api::namespaced(client, "kubeclaw");
         let job = uuid::Uuid::from_u128(0x5a5a);
         let started = tokio::time::Instant::now();
-        r.record_pod_address(&pods, "job-x", job).await.unwrap();
+        r.record_pod_address(&pods, "job-x", "job-uid-1", job)
+            .await
+            .unwrap();
         assert_eq!(
             started.elapsed(),
             POD_RECORD_POLL * 2,
@@ -265,7 +291,7 @@ mod tests {
         let registry = FakeRegistry::arc();
         let pods: Api<Pod> = Api::namespaced(client.clone(), "kubeclaw");
         runner(client, Some(registry.clone()))
-            .record_pod_address(&pods, "j", uuid::Uuid::nil())
+            .record_pod_address(&pods, "j", "job-uid-1", uuid::Uuid::nil())
             .await
             .unwrap();
         assert_eq!(
@@ -276,7 +302,7 @@ mod tests {
         let (client, _seen) = client_listing(|| vec![addressed_pod("p1", "not-an-ip")]);
         let pods: Api<Pod> = Api::namespaced(client.clone(), "kubeclaw");
         let err = runner(client, Some(FakeRegistry::arc()))
-            .record_pod_address(&pods, "j", uuid::Uuid::nil())
+            .record_pod_address(&pods, "j", "job-uid-1", uuid::Uuid::nil())
             .await;
         assert!(err.is_err());
     }
@@ -470,5 +496,89 @@ mod tests {
             "nothing was sent to the apiserver: {:?}",
             seen.lock().unwrap()
         );
+    }
+
+    /// A pod that only carries the job-name label (listed first, with an address) is never recorded or fed; the pod the
+    /// Job controls is, whichever order they are listed in. Pods owned by another Job, or not as controller, are skipped too.
+    #[tokio::test(start_paused = true)]
+    async fn a_foreign_pod_with_the_job_label_is_never_recorded() {
+        let foreign = |name: &str| {
+            let mut p = addressed_pod(name, "10.9.9.9");
+            p["metadata"]
+                .as_object_mut()
+                .unwrap()
+                .remove("ownerReferences");
+            p
+        };
+        let mut other_job = addressed_pod("other", "10.9.9.8");
+        other_job["metadata"]["ownerReferences"] = json!([owner("another-job-uid")]);
+        let mut not_controller = addressed_pod("weak", "10.9.9.7");
+        not_controller["metadata"]["ownerReferences"][0]["controller"] = json!(false);
+        let mut not_a_job = addressed_pod("kind", "10.9.9.6");
+        not_a_job["metadata"]["ownerReferences"][0]["kind"] = json!("ReplicaSet");
+        let real = addressed_pod("real", "10.1.2.3");
+        let orders = vec![
+            vec![foreign("evil"), real.clone()],
+            vec![real.clone(), foreign("evil")],
+            vec![
+                other_job,
+                not_controller,
+                not_a_job,
+                foreign("evil"),
+                real.clone(),
+            ],
+        ];
+        for (i, order) in orders.into_iter().enumerate() {
+            let (client, _seen) = client_listing(move || order.clone());
+            let registry = FakeRegistry::arc();
+            let pods: Api<Pod> = Api::namespaced(client.clone(), "kubeclaw");
+            let job = uuid::Uuid::from_u128(7);
+            runner(client, Some(registry.clone()))
+                .record_pod_address(&pods, "j", "job-uid-1", job)
+                .await
+                .unwrap();
+            assert_eq!(
+                registry.records.lock().unwrap().clone(),
+                vec![(job, "10.1.2.3".parse().unwrap(), "real-uid".to_string())],
+                "order {i}"
+            );
+        }
+        // Only a foreign pod: nothing is ever written (the wait is bounded here by a timeout).
+        let (client, _seen) = client_listing(move || vec![foreign("evil")]);
+        let registry = FakeRegistry::arc();
+        let pods: Api<Pod> = Api::namespaced(client.clone(), "kubeclaw");
+        let r = runner(client, Some(registry.clone()));
+        let waited = tokio::time::timeout(
+            Duration::from_secs(5),
+            r.record_pod_address(&pods, "j", "job-uid-1", uuid::Uuid::nil()),
+        )
+        .await;
+        assert!(waited.is_err(), "keeps waiting for the real pod");
+        assert!(registry.records.lock().unwrap().is_empty());
+    }
+
+    /// The pod that is waited for and fed is the controlled one, not a foreign pod listed first.
+    #[tokio::test(start_paused = true)]
+    async fn the_waits_and_the_observation_pick_the_owned_pod() {
+        let mut foreign = pod_json("Running", running());
+        foreign["metadata"]["name"] = json!("evil");
+        foreign["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ownerReferences");
+        let mut real = pod_json("Running", running());
+        real["metadata"]["name"] = json!("real");
+        real["metadata"]["ownerReferences"] = json!([owner("job-uid-1")]);
+        let (client, _seen) = client_listing(move || vec![foreign.clone(), real.clone()]);
+        let r = runner(client.clone(), None);
+        let pods: Api<Pod> = Api::namespaced(client, "kubeclaw");
+        match r.wait_for_pod(&pods, "j", "job-uid-1").await.unwrap() {
+            PodWait::Running(name) => assert_eq!(name, "real"),
+            _ => panic!("expected the owned pod"),
+        }
+        let listed = r.pods_of("j", "job-uid-1").await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].metadata.name.as_deref(), Some("real"));
+        assert!(r.pods_of("j", "another-uid").await.unwrap().is_empty());
     }
 }

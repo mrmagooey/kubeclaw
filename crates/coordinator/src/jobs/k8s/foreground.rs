@@ -1,6 +1,7 @@
 //! Foreground tool Jobs: the stdin document, the attach+feed step and per-attempt run/wait/read/reap.
 
 use super::*;
+use super::pod_record::owned_pods;
 
 /// A11: bounds the attach+feed step for the workspace init container
 /// specifically, independent of the per-attempt outer timeout -- a
@@ -245,6 +246,11 @@ impl K8sJobRunner {
             }
         };
 
+        // The pods this call feeds and observes are the ones this Job (by uid) controls.
+        let job_uid = match created.metadata.uid.clone() {
+            Some(u) => u,
+            None => return Ok(tool_job_failed(&job_name, tool, inv, anyhow::anyhow!("the created Job has no uid"))),
+        };
         // C1: the Job FIRST, so the Secret can name it as its owner (the TTL controller then reaps both). The pod waits
         // in ContainerCreating (the kubelet retries the required Secret mount) until the Secret exists. A coordinator
         // crash between the two creates is bounded by the Job's activeDeadlineSeconds and the TTL.
@@ -274,11 +280,11 @@ impl K8sJobRunner {
         // The pod's address is recorded before anything is fed to it (a tokenless sandbox has no registry row).
         if token.is_some() {
             let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
-            if let Err(e) = self.record_pod_address(&pods, &job_name, job_uuid).await {
+            if let Err(e) = self.record_pod_address(&pods, &job_name, &job_uid, job_uuid).await {
                 return Ok(tool_job_failed(&job_name, tool, inv, e));
             }
         }
-        self.run_and_collect(&job_name, tool, inv, attachments)
+        self.run_and_collect(&job_name, &job_uid, tool, inv, attachments)
             .await
     }
 
@@ -293,6 +299,7 @@ impl K8sJobRunner {
     pub(super) async fn run_and_collect(
         &self,
         job_name: &str,
+        job_uid: &str,
         tool: &ToolManifestRow,
         inv: &ToolInvocation,
         attachments: &[WorkspaceAttachment],
@@ -301,7 +308,7 @@ impl K8sJobRunner {
 
         if !attachments.is_empty() {
             if let Some(failure) = self
-                .feed_workspace(&pods, job_name, tool, inv, attachments)
+                .feed_workspace(&pods, job_name, job_uid, tool, inv, attachments)
                 .await
             {
                 return Ok(failure);
@@ -313,7 +320,7 @@ impl K8sJobRunner {
         // `wait_for_init_container` erroring in `feed_workspace` above --
         // fails only this tool call, same as that one, instead of a bare
         // `?` ending the whole turn.
-        let pod_name = match self.wait_for_pod(&pods, job_name).await {
+        let pod_name = match self.wait_for_pod(&pods, job_name, job_uid).await {
             Ok(PodWait::Running(name)) => name,
             Ok(PodWait::InstallFailed(reason)) => return Ok(install_failed(job_name, tool, inv, &reason)),
             // Final-review finding 1: the init container was already fed
@@ -423,11 +430,12 @@ impl K8sJobRunner {
         &self,
         pods: &Api<Pod>,
         job_name: &str,
+        job_uid: &str,
         tool: &ToolManifestRow,
         inv: &ToolInvocation,
         attachments: &[WorkspaceAttachment],
     ) -> Option<JobResult> {
-        let init_wait = match self.wait_for_init_container(pods, job_name).await {
+        let init_wait = match self.wait_for_init_container(pods, job_name, job_uid).await {
             Ok(w) => w,
             Err(e) => return Some(workspace_failed(job_name, tool, inv, e)),
         };
@@ -515,12 +523,13 @@ impl K8sJobRunner {
         &self,
         pods: &Api<Pod>,
         job_name: &str,
+        job_uid: &str,
     ) -> anyhow::Result<InitWait> {
         loop {
             let list = pods
                 .list(&kube::api::ListParams::default().labels(&format!("job-name={job_name}")))
                 .await?;
-            if let Some(pod) = list.items.into_iter().next() {
+            if let Some(pod) = owned_pods(list.items, job_name, job_uid).into_iter().next() {
                 let pod_name = pod.metadata.name.clone();
                 if let Some(reason) = install_failure(&pod) {
                     return Ok(InitWait::InstallFailed(reason));
@@ -569,12 +578,12 @@ impl K8sJobRunner {
     /// see `classify_pod_wait`, which this loop delegates every decision
     /// to, and `PodWait`'s own doc comment for why the second case needs
     /// catching here at all.
-    pub(super) async fn wait_for_pod(&self, pods: &Api<Pod>, job_name: &str) -> anyhow::Result<PodWait> {
+    pub(super) async fn wait_for_pod(&self, pods: &Api<Pod>, job_name: &str, job_uid: &str) -> anyhow::Result<PodWait> {
         loop {
             let list = pods
                 .list(&kube::api::ListParams::default().labels(&format!("job-name={job_name}")))
                 .await?;
-            if let Some(pod) = list.items.into_iter().next() {
+            if let Some(pod) = owned_pods(list.items, job_name, job_uid).into_iter().next() {
                 if let Some(outcome) =
                     classify_pod_wait(&pod, super::WORKSPACE_INIT_CONTAINER_NAME)?
                 {
@@ -1951,7 +1960,7 @@ mod exec_tests {
 #[cfg(test)]
 mod job_then_secret_tests {
     use super::*;
-    use crate::jobs::k8s::background::background_tests::{path_of, route_client, runner, status_json, Seen};
+    use crate::jobs::k8s::background::background_tests::{path_of, route_client, runner, status_json, Seen, pod_owner};
     use crate::jobs::{JobResult, ToolInvocation, ToolManifestRow};
     use serde_json::{json, Value};
 
@@ -1992,7 +2001,8 @@ mod job_then_secret_tests {
             ("GET", p) if p.ends_with("/pods") && lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => (
                 200,
                 json!({"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": [
-                    {"metadata": {"name": "p1", "uid": "pod-uid-1"}, "status": {"phase": "Pending", "podIP": "10.1.2.3"}}]})
+                    {"metadata": {"name": "p1", "uid": "pod-uid-1", "ownerReferences": [pod_owner()]},
+                     "status": {"phase": "Pending", "podIP": "10.1.2.3"}}]})
                 .to_string(),
             ),
             ("POST", p) if p.ends_with("/jobs") => {
@@ -2257,6 +2267,7 @@ mod foreground_cap_tests {
     use super::*;
     use crate::jobs::{JobResult, SandboxJob, SandboxNetwork, ToolInvocation, ToolManifestRow};
     use crate::task::background_text::{TOOL_COULD_NOT_BE_RUN, TOOL_OUTPUT_TOO_LARGE};
+    use crate::jobs::k8s::background::background_tests::pod_owner;
     use futures::StreamExt;
     use serde_json::{json, Value};
     use std::sync::{Arc, Mutex};
@@ -2484,7 +2495,7 @@ mod foreground_cap_tests {
     }
 
     fn pod_body(phase: &str, state: Value) -> Value {
-        json!({"metadata": {"name": "p1", "uid": "pod-uid-1"}, "status": {"phase": phase, "podIP": "10.1.2.3", "containerStatuses": [
+        json!({"metadata": {"name": "p1", "uid": "pod-uid-1", "ownerReferences": [pod_owner()]}, "status": {"phase": phase, "podIP": "10.1.2.3", "containerStatuses": [
             {"name": "tool", "ready": false, "restartCount": 0, "image": "i", "imageID": "", "state": state}]}})
     }
 

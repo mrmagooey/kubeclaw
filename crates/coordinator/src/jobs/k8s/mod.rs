@@ -621,10 +621,9 @@ impl JobRunner for K8sJobRunner {
             Err(kube::Error::Api(e)) if e.code == 404 => None,
             Err(e) => return Err(anyhow::Error::new(e).context("reading the background Job")), // never a state
         };
-        let pods = if job.is_some() {
-            self.pods_of(&name).await?
-        } else {
-            Vec::new()
+        let pods = match job.as_ref().and_then(|j| j.metadata.uid.as_deref()) {
+            Some(uid) => self.pods_of(&name, uid).await?,
+            None => Vec::new(),
         };
         let mut obs = classify_background(job.as_ref(), &pods);
         let mut evicted = (obs == BgObservation::PodLost)
@@ -650,7 +649,16 @@ impl JobRunner for K8sJobRunner {
 
     async fn collect_background(&self, task: TaskId) -> anyhow::Result<JobResult> {
         let name = bg_job_name(task);
-        let pods = self.pods_of(&name).await?;
+        let jobs: Api<K8sJob> = Api::namespaced(self.client.clone(), &self.namespace);
+        let uid = match jobs.get(&name).await {
+            Ok(j) => j.metadata.uid,
+            Err(kube::Error::Api(e)) if e.code == 404 => None,
+            Err(e) => return Err(anyhow::Error::new(e).context("reading the background Job")),
+        };
+        let pods = match uid {
+            Some(uid) => self.pods_of(&name, &uid).await?,
+            None => Vec::new(),
+        };
         let Some(pod) = pods.first() else {
             return Ok(JobResult::Error {
                 exit_code: 1,

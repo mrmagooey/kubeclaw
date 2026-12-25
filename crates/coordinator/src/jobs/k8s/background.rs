@@ -157,9 +157,9 @@ impl K8sJobRunner {
             Ok(j) => j,
             Err(e) => return fail(e),
         };
-        if created.metadata.uid.is_none() {
+        let Some(job_uid) = created.metadata.uid.clone() else {
             return fail(anyhow::anyhow!("the created Job has no uid"));
-        }
+        };
         if let Some(token) = &token {
             let string_data =
                 secret_string_data(token, req.delegation.as_deref(), req.identity.as_deref());
@@ -178,19 +178,19 @@ impl K8sJobRunner {
             }
             // Before anything is fed: a Job fed through env/args may call the broker at once, so this starts at the first
             // moment the pod can have an address.
-            if let Err(e) = self.record_pod_address(&pods, &name, req.task.0).await {
+            if let Err(e) = self.record_pod_address(&pods, &name, &job_uid, req.task.0).await {
                 return fail(e);
             }
         }
         if !req.attachments.is_empty() {
             if let Some(failure) = self
-                .feed_workspace(&pods, &name, tool, inv, &req.attachments)
+                .feed_workspace(&pods, &name, &job_uid, tool, inv, &req.attachments)
                 .await
             {
                 return Ok(StartOutcome::Failed(failure));
             }
         }
-        let pod_name = match self.wait_for_pod(&pods, &name).await {
+        let pod_name = match self.wait_for_pod(&pods, &name, &job_uid).await {
             Ok(PodWait::Running(p)) => p,
             Ok(PodWait::InstallFailed(reason)) => {
                 return Ok(StartOutcome::Failed(install_failed(&name, tool, inv, &reason)));
@@ -239,12 +239,13 @@ impl K8sJobRunner {
         Ok(())
     }
 
-    pub(super) async fn pods_of(&self, job_name: &str) -> anyhow::Result<Vec<Pod>> {
+    /// The pods the Job (by uid) controls; a pod that merely carries the label is ignored.
+    pub(super) async fn pods_of(&self, job_name: &str, job_uid: &str) -> anyhow::Result<Vec<Pod>> {
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
-        Ok(pods
+        let list = pods
             .list(&kube::api::ListParams::default().labels(&format!("job-name={job_name}")))
-            .await?
-            .items)
+            .await?;
+        Ok(super::pod_record::owned_pods(list.items, job_name, job_uid))
     }
 }
 
@@ -750,7 +751,7 @@ pub(super) mod background_tests {
         json!([{"name": "tool", "ready": false, "restartCount": 0, "image": "i", "imageID": "", "state": state}])
     }
     fn pod(phase: &str, statuses: Value) -> Pod {
-        let mut v = json!({"metadata": {"name": "p1", "uid": "pod-uid-1"}, "status": {"phase": phase, "podIP": "10.1.2.3"}});
+        let mut v = json!({"metadata": {"name": "p1"}, "status": {"phase": phase}});
         if !statuses.is_null() {
             v["status"]["containerStatuses"] = statuses;
         }
@@ -1244,12 +1245,17 @@ pub(super) mod background_tests {
         json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": "x", "reason": "r", "code": code}).to_string()
     }
 
+    /// The controller reference the mock apiserver's Jobs (uid `job-uid-1`) put on their pods.
+    pub(in crate::jobs::k8s) fn pod_owner() -> Value {
+        json!({"apiVersion": "batch/v1", "kind": "Job", "name": "j", "uid": "job-uid-1", "controller": true})
+    }
+
     pub(in crate::jobs::k8s) fn pod_list(pods: Vec<Value>) -> String {
         json!({"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": pods}).to_string()
     }
 
     pub(in crate::jobs::k8s) fn pod_json(phase: &str, statuses: Value) -> Value {
-        let mut v = json!({"metadata": {"name": "p1", "uid": "pod-uid-1"}, "status": {"phase": phase, "podIP": "10.1.2.3"}});
+        let mut v = json!({"metadata": {"name": "p1", "uid": "pod-uid-1", "ownerReferences": [pod_owner()]}, "status": {"phase": phase, "podIP": "10.1.2.3"}});
         if !statuses.is_null() {
             v["status"]["containerStatuses"] = statuses;
         }
@@ -1534,7 +1540,7 @@ pub(super) mod background_tests {
             );
         }
         // The Job exists but the pod LIST fails: also an Err (never Pending / PodLost).
-        let job_body = json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": bg_job_name(tid())}, "spec": {"template": {"spec": {"containers": []}}}}).to_string();
+        let job_body = json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": bg_job_name(tid()), "uid": "job-uid-1"}, "spec": {"template": {"spec": {"containers": []}}}}).to_string();
         let (client, _) = route_client(move |method, path, _| match (method, path_of(path)) {
             ("GET", p) if p.ends_with("/pods") => (500, status_json(500)),
             ("GET", _) => (200, job_body.clone()),
@@ -1542,7 +1548,7 @@ pub(super) mod background_tests {
         });
         assert!(runner(client).observe_background(tid()).await.is_err());
         // Positive control: Job + a running fed pod -> Running{fed:true}.
-        let job_body = json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": bg_job_name(tid()), "annotations": {"kubeclaw.io/fed": "true"}}, "spec": {"template": {"spec": {"containers": []}}}}).to_string();
+        let job_body = json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": bg_job_name(tid()), "uid": "job-uid-1", "annotations": {"kubeclaw.io/fed": "true"}}, "spec": {"template": {"spec": {"containers": []}}}}).to_string();
         let (client, _) = route_client(move |method, path, _| match (method, path_of(path)) {
             ("GET", p) if p.ends_with("/pods") => {
                 (200, pod_list(vec![pod_json("Running", running())]))
@@ -1556,9 +1562,14 @@ pub(super) mod background_tests {
         );
     }
 
+    fn collect_job_body() -> String {
+        json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": bg_job_name(tid()), "uid": "job-uid-1"}}).to_string()
+    }
+
     #[tokio::test]
     async fn collect_reads_the_tool_container_log_with_limit_bytes_one_past_the_cap() {
         let (client, seen) = route_client(|method, path, _| match (method, path_of(path)) {
+            ("GET", p) if p.contains("/jobs/") => (200, collect_job_body()),
             ("GET", p) if p.ends_with("/pods") => (
                 200,
                 pod_list(vec![pod_json(
@@ -1587,6 +1598,7 @@ pub(super) mod background_tests {
         }
         // A log that is gone with its pod (404) is a definitive failed result; a 500 is an Err (retried next poll).
         let (client, _) = route_client(|method, path, _| match (method, path_of(path)) {
+            ("GET", p) if p.contains("/jobs/") => (200, collect_job_body()),
             ("GET", p) if p.ends_with("/pods") => (
                 200,
                 pod_list(vec![pod_json(
@@ -1604,6 +1616,7 @@ pub(super) mod background_tests {
             }
         );
         let (client, _) = route_client(|method, path, _| match (method, path_of(path)) {
+            ("GET", p) if p.contains("/jobs/") => (200, collect_job_body()),
             ("GET", p) if p.ends_with("/pods") => (
                 200,
                 pod_list(vec![pod_json(
