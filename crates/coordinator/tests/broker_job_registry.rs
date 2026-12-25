@@ -466,5 +466,6 @@ async fn the_pre_auth_pool_full_answers_429() {
     let got = ask(&gw, Uuid::new_v4()).await;
     assert_eq!(got.status, 429);
     assert_eq!(gateway_code(&got.text), "concurrency_cap");
+    assert_eq!(got.headers.get("retry-after").unwrap(), "1");
     assert_eq!(got.headers.get("cache-control").unwrap(), "no-store");
 }

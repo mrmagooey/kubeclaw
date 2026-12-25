@@ -11,7 +11,7 @@
 //! - 200 `{"live":true}`: the Job is live and its pod address is not recorded yet.
 //! - 200 `{"live":false}`: the Job has ended.
 //! - 404: the Job id is not in the registry. 400: the path is not a canonical lower-case hyphenated uuid. 401: no or a bad token.
-//!   403: a workload header, or a token for another Job. 429 `Retry-After: 1`: the pre-auth pool is full.
+//!   403: a workload header, or a token for another Job. 429 with `Retry-After: 1` (one second): the pre-auth pool is full.
 //! - 500: the database failed. Never `live:false`: the broker treats a 5xx as unavailable and fails closed.
 
 use super::error::Reason;
@@ -85,7 +85,7 @@ async fn run(
         .verifying_only()
         .verify_broker_job_query(bearer(headers)?)
         .map_err(|e| {
-            tracing::warn!(error = ?e, "broker job query refused a bearer");
+            tracing::debug!(error = ?e, "broker job query refused a bearer");
             Reason::BadToken
         })?;
     if claims.jid != raw_jid {
