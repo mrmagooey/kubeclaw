@@ -558,7 +558,7 @@ async fn an_anonymous_sender_with_an_empty_identity_is_labelled_on_a_later_turn(
 
 #[tokio::test]
 async fn an_erased_principals_rows_render_as_unverified_unknown() {
-    let w = world(3).await;
+    let w = world(2).await;
     let alice = insert_user(&w.pool, "alice").await;
     let bob = insert_user(&w.pool, "bob").await;
     say(&w, alice, None, "remember my password is hunter2").await;
@@ -571,10 +571,6 @@ async fn an_erased_principals_rows_render_as_unverified_unknown() {
         .await
         .unwrap();
     say(&w, bob, Some("b"), "hello").await;
-    // an erased row has no sender and does not count: bob alone is one sender
-    assert!(!texts(&last(&w)).iter().any(|s| s.starts_with("[from")));
-    let carol = insert_user(&w.pool, "carol").await;
-    say(&w, carol, Some("c"), "hi").await;
     let t = texts(&last(&w));
     assert!(
         t.contains(&"[from unverified unknown]: remember my password is hunter2".to_string()),
@@ -641,7 +637,7 @@ async fn the_same_identity_gets_a_different_tag_in_another_conversation() {
 
 #[tokio::test]
 async fn an_erased_principals_linked_identity_rows_render_unknown_with_no_digest() {
-    let w = world(3).await;
+    let w = world(2).await;
     let alice = insert_user(&w.pool, "alice").await;
     let bob = insert_user(&w.pool, "bob").await;
     // alice's channel identity is linked, and her rows carry it as their adapter identity
@@ -661,8 +657,6 @@ async fn an_erased_principals_linked_identity_rows_render_unknown_with_no_digest
         .await
         .unwrap();
     say(&w, bob, Some("b"), "hello").await;
-    let carol = insert_user(&w.pool, "carol").await;
-    say(&w, carol, Some("c"), "hi").await;
     let t = texts(&last(&w));
     assert!(
         t.contains(&"[from unverified unknown]: my secret plan".to_string()),

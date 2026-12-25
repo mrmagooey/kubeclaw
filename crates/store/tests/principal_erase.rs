@@ -185,7 +185,7 @@ async fn erase_principal_rows_removes_the_erased_list_keeps_the_retained_list_an
     assert!(tasks
         .iter()
         .any(|t| t.1 == "completed" && t.4.as_deref() == Some("[erased]")));
-    // the victim's shared-room message stays, only its label is gone; the bystander's label is intact
+    // the victim's shared-room message stays, its identity is replaced by the fixed erased marker; the bystander's label is intact
     let msgs: Vec<Option<String>> = sqlx::query_scalar(
         "SELECT native_identity FROM message WHERE conversation_id = $1 ORDER BY id",
     )
@@ -193,7 +193,25 @@ async fn erase_principal_rows_removes_the_erased_list_keeps_the_retained_list_an
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(msgs, vec![None, Some("U8".to_string())]);
+    assert_eq!(
+        msgs,
+        vec![
+            Some(kubeclaw_store::ERASED_NATIVE_IDENTITY.to_string()),
+            Some("U8".to_string())
+        ]
+    );
+    // a re-run changes nothing
+    erase_principal_rows(&pool, victim, PrincipalId(bystander), "admin")
+        .await
+        .unwrap();
+    let again: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT native_identity FROM message WHERE conversation_id = $1 ORDER BY id",
+    )
+    .bind(shared_conv)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(again, msgs);
     // tombstone
     let (status, email, pw): (String, Option<String>, Option<String>) =
         sqlx::query_as(r#"SELECT status, email, password_hash FROM "user" WHERE id = $1"#)

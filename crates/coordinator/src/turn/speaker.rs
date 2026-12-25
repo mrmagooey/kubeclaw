@@ -132,11 +132,16 @@ pub fn row_label(m: &StoredMessage, conversation: uuid::Uuid) -> Option<String> 
     if m.role != StoreRole::User {
         return None;
     }
+    // An erased sender's rows carry a fixed marker, never an identity: they read as no sender information.
+    let native = m
+        .sender_native_identity
+        .as_deref()
+        .filter(|n| *n != kubeclaw_store::ERASED_NATIVE_IDENTITY);
     Some(format!(
         "[from {}]:",
         sender_label(
             m.sender_username.as_deref(),
-            m.sender_native_identity.as_deref(),
+            native,
             m.sender_principal_id,
             conversation
         )
@@ -380,6 +385,11 @@ mod tests {
                 user("x", Some(("a\nb\u{202E}c\u{2028}d", true)), None),
                 Some("[from \"abcd~01234567\"]:".into()),
             ),
+            // an erased sender's marker is never shown as an identity
+            (
+                user("x", None, Some(kubeclaw_store::ERASED_NATIVE_IDENTITY)),
+                Some("[from unverified unknown]:".into()),
+            ),
             // no sender information at all: still labelled
             (
                 user("x", None, None),
@@ -606,6 +616,13 @@ mod tests {
         assert_eq!(distinct_senders(&[p2("ab"), sys.clone(), asst], nobody), 1);
         assert_eq!(distinct_senders(&[sys], nobody), 1);
         assert_eq!(distinct_senders(&[], pr(9)), 1);
+        // an erased sender is one sender (shared marker), distinct from the actor: an owner's turn after a member was erased is labelled
+        let erased = user("x", None, Some(kubeclaw_store::ERASED_NATIVE_IDENTITY));
+        assert_eq!(
+            distinct_senders(&[erased.clone(), erased.clone()], pr(9)),
+            2
+        );
+        assert!(labels_apply(None, pr(9), &[erased]));
         // a row from before the sender column carries only the identity another row ties to the principal: one person
         let old = user("x", None, Some("n"));
         assert_eq!(distinct_senders(&[old, p2("ab")], nobody), 1);

@@ -160,3 +160,64 @@ async fn erasing_a_principal_clears_its_sender_column_and_only_its_own() {
         (Some(bob), Some("bob"))
     );
 }
+
+/// Erasing a principal keeps its rows as one sender that is no one in particular: the fixed marker replaces the adapter identity (here an
+/// identity no link ties to the user), the other sender's identity is untouched, and no adapter value can write the marker.
+#[tokio::test]
+async fn erasing_a_principal_leaves_the_fixed_erased_marker_and_no_personal_identity() {
+    let (pool, _g) = db().await;
+    let alice = user(&pool, "alice").await;
+    let bob = user(&pool, "bob").await;
+    let c = conv(&pool).await;
+    let a = put(&pool, c, Some(alice)).await;
+    let b = put(&pool, c, Some(bob)).await;
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(alice)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        kubeclaw_store::principal_erase::erase_principal_rows(
+            &pool,
+            alice,
+            PrincipalId(bob),
+            "admin",
+        )
+        .await
+        .unwrap();
+    }
+    let loaded = load_context(&pool, c).await.unwrap();
+    let native = |id| {
+        loaded
+            .messages
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap()
+            .sender_native_identity
+            .clone()
+    };
+    assert_eq!(
+        native(a).as_deref(),
+        Some(kubeclaw_store::ERASED_NATIVE_IDENTITY)
+    );
+    assert_eq!(native(b).as_deref(), Some("someone"));
+    assert!(kubeclaw_store::ERASED_NATIVE_IDENTITY
+        .chars()
+        .any(char::is_control));
+    // an adapter value equal to the marker is stored as absent
+    let sneaky = kubeclaw_store::conversation::append_message_from(
+        &pool,
+        c,
+        "user",
+        &serde_json::json!("x"),
+        None,
+        Some(kubeclaw_store::ERASED_NATIVE_IDENTITY),
+    )
+    .await
+    .unwrap();
+    let got = kubeclaw_store::conversation::load_message(&pool, c, sneaky)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.sender_native_identity, None);
+}

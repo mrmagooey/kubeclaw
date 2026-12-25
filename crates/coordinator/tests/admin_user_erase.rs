@@ -381,7 +381,11 @@ async fn erase_removes_the_erased_list_and_keeps_the_tombstone() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert!(label.is_none(), "only the label is scrubbed");
+    assert_eq!(
+        label.as_deref(),
+        Some(kubeclaw_store::ERASED_NATIVE_IDENTITY),
+        "only the label is scrubbed, to the fixed erased marker"
+    );
     assert_eq!(
         n(
             &pool,

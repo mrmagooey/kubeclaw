@@ -267,11 +267,11 @@ async fn erase_principal_rows_once(
     .await?
     .rows_affected();
     c.native_identity_scrubbed = sqlx::query(
-        "UPDATE message m SET native_identity = NULL FROM conversation cv, identity i \
+        "UPDATE message m SET native_identity = $2 FROM conversation cv, identity i \
          WHERE m.conversation_id = cv.id AND i.user_id = $1 AND i.provider = 'channel:' || cv.channel_instance_id \
            AND i.subject = m.native_identity",
     )
-    .bind(user)
+    .bind(user).bind(crate::ERASED_NATIVE_IDENTITY)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -321,9 +321,15 @@ async fn erase_principal_rows_once(
     Ok(c)
 }
 
-/// The verified-sender column of the principal's messages; the rows stay, only the link to the principal goes.
+/// The verified-sender column of the principal's messages; the rows stay, only the link to the principal goes. The rows keep a sender
+/// that is no one in particular: the fixed [`crate::ERASED_NATIVE_IDENTITY`] replaces whatever adapter identity they carried, so the
+/// speaker labels still tell an erased sender from the other participants.
 async fn scrub_sender_principal(tx: &mut sqlx::PgConnection, user: uuid::Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE message SET sender_principal_id = NULL WHERE sender_principal_id = $1").bind(user).execute(tx).await?;
+    sqlx::query("UPDATE message SET sender_principal_id = NULL, native_identity = $2 WHERE sender_principal_id = $1")
+        .bind(user)
+        .bind(crate::ERASED_NATIVE_IDENTITY)
+        .execute(tx)
+        .await?;
     Ok(())
 }
 

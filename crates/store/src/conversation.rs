@@ -721,6 +721,12 @@ pub async fn append_message_from(
     append_message_fenced(pool, conv, role, content, prompt_tokens, native_identity, None).await
 }
 
+/// An adapter-supplied native identity as it may be stored: the erased-sender sentinel is never written from an adapter value (it
+/// would make a live sender read as an erased one), so it is stored as absent.
+fn storable_adapter_identity(native: Option<&str>) -> Option<&str> {
+    native.filter(|n| *n != crate::ERASED_NATIVE_IDENTITY)
+}
+
 /// [`append_message_from`] for a write attributed to a turn: with `Some(fence)` the insert runs in a transaction that starts with
 /// [`fence`](crate::fence::fence), so a stale owner or execution writes nothing and fails `Fenced` (`is_fenced`). `None` is "not a
 /// turn write": no transaction, the old behaviour (admin and test callers).
@@ -750,7 +756,7 @@ pub async fn append_message_fenced(
     .bind(role)
     .bind(content)
     .bind(prompt_tokens)
-    .bind(native_identity);
+    .bind(storable_adapter_identity(native_identity));
     let Some(f) = fence else {
         return Ok(insert.fetch_one(pool).await?);
     };
@@ -959,7 +965,7 @@ pub async fn append_user_row_for_turn(pool: &PgPool, row: NewUserRow<'_>, turn: 
     )
     .bind(conv)
     .bind(content)
-    .bind(row.native_identity)
+    .bind(storable_adapter_identity(row.native_identity))
     .bind(native_id)
     .bind(row.sender_principal.filter(|p| *p != crate::ANONYMOUS_PRINCIPAL))
     .fetch_one(&mut *tx)
@@ -1604,7 +1610,7 @@ pub async fn history_page(
             role,
             content,
             ts_ms,
-            native_identity,
+            native_identity: native_identity.filter(|n| n != crate::ERASED_NATIVE_IDENTITY),
         })
         .collect();
     Ok(Some((out, more)))
