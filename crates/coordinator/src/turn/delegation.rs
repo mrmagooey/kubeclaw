@@ -218,6 +218,58 @@ mod tests {
     }
 
     #[test]
+    fn turn_delegation_mints_the_given_cid() {
+        let ring = KeyRing::generate("k1");
+        let uses = Uses { llm: true, ..Default::default() };
+        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let cid_of = |cid: uuid::Uuid| {
+            let tok = turn_delegation(&ring, &ctx(), 0, "capability:x".into(), &uses, None, cid, Duration::from_secs(35), &kubeclaw_broker::ScopeClaim::Unscoped).unwrap().unwrap();
+            ring.verify_delegation(&tok).unwrap().cid
+        };
+        assert_eq!(cid_of(a), Some(a.to_string()));
+        assert_eq!(cid_of(b), Some(b.to_string()));
+    }
+
+    /// The three turn-mode mint sites must take the call id from an in-flight call guard, not mint a fresh
+    /// one; the call-guard work un-ignores this test.
+    #[test]
+    #[ignore = "enabled when the in-flight call set lands"]
+    fn turn_mode_cids_come_from_a_live_call_guard() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/turn");
+        let mut sites = 0;
+        for file in ["mod.rs", "hooks.rs"] {
+            let src = std::fs::read_to_string(root.join(file)).unwrap();
+            let mut rest = src.as_str();
+            while let Some(i) = rest.find("turn_delegation(") {
+                let tail = &rest[i..];
+                // The call's argument list ends at its first closing parenthesis at depth zero.
+                let mut depth = 0i32;
+                let mut end = tail.len();
+                for (n, ch) in tail.char_indices() {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = n;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let args = &tail[..end];
+                if !args.contains("fn ") {
+                    sites += 1;
+                    assert!(!args.contains("Uuid::new_v4()"), "{file}: a turn-mode mint site passes a fresh uuid as its cid: {args}");
+                }
+                rest = &tail["turn_delegation(".len()..];
+            }
+        }
+        assert_eq!(sites, 3, "the three turn-mode mint sites");
+    }
+
+    #[test]
     fn the_execution_epoch_rides_in_the_claim_and_zero_is_omitted() {
         let ring = KeyRing::generate("k1");
         let uses = Uses { llm: true, ..Default::default() };

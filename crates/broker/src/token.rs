@@ -484,6 +484,9 @@ fn check_delegation_shape(c: &DelegationClaims) -> anyhow::Result<()> {
     if matches!(c.scope, ScopeClaim::Scoped { .. }) && c.mode == DelegationMode::Service {
         anyhow::bail!("a scoped delegation is valid only in turn or task mode");
     }
+    if c.cid.is_some() && c.mode != DelegationMode::Turn {
+        anyhow::bail!("only a turn-mode delegation may carry a cid");
+    }
     match c.mode {
         DelegationMode::Turn => {
             if !(nonempty(&c.turn_id)
@@ -501,6 +504,11 @@ fn check_delegation_shape(c: &DelegationClaims) -> anyhow::Result<()> {
             }
             if c.task_id.is_some() {
                 anyhow::bail!("turn-mode delegation must not carry a task_id");
+            }
+            match c.cid.as_deref() {
+                Some(cid) if is_canonical_uuid(cid) => {}
+                Some(_) => anyhow::bail!("turn-mode delegation cid is not a canonical uuid"),
+                None => anyhow::bail!("turn-mode delegation requires a cid"),
             }
         }
         DelegationMode::Service => {
@@ -1825,6 +1833,7 @@ mod tests {
             turn_id: &'a str,
             channel_instance: &'a str,
             conversation_ref: &'a str,
+            cid: &'a str,
             depth: u8,
             exp: i64,
         }
@@ -1837,10 +1846,86 @@ mod tests {
             turn_id: "t-1",
             channel_instance: "chan-1",
             conversation_ref: "conv-1",
+            cid: "00000000-0000-4000-8000-0000000000c1",
             depth: 1,
             exp,
         })
         .unwrap()
+    }
+
+    fn with_cid(mut c: DelegationClaims, cid: Option<&str>) -> DelegationClaims {
+        c.cid = cid.map(str::to_string);
+        c
+    }
+
+    #[test]
+    fn delegation_cid_shape_table() {
+        let ring = KeyRing::generate("k1");
+        let ttl = Duration::from_secs(60);
+        let ok = DelegationClaims::test_turn_cid();
+        // Positive controls: a canonical cid on a turn token; none on task and service tokens.
+        assert!(ring.mint_delegation(&turn_claims("capability:rag"), ttl).is_ok());
+        assert!(ring.mint_delegation(&service_claims(), ttl).is_ok());
+        assert!(ring.mint_delegation(&task_claims(), ttl).is_ok());
+        // Turn mode requires one, and only a canonical lower-case hyphenated uuid.
+        for bad in [None, Some("X"), Some(""), Some("00000000-0000-4000-8000-0000000000C1"), Some("{00000000-0000-4000-8000-0000000000c1}"), Some("000000000000400080000000000000c1")] {
+            assert!(ring.mint_delegation(&with_cid(turn_claims("capability:rag"), bad), ttl).is_err(), "turn cid {bad:?}");
+        }
+        // Task and service modes forbid it.
+        for c in [service_claims(), task_claims()] {
+            assert!(ring.mint_delegation(&with_cid(c, Some(&ok)), ttl).is_err());
+        }
+    }
+
+    /// Signs a delegation wire with the given `cid` and mode, bypassing the mint-side shape check.
+    fn signed_with_cid(ring: &KeyRing, c: &DelegationClaims, cid: Option<&str>) -> String {
+        let exp = kubeclaw_capability_sdk::KeyRing::expiry_secs(Duration::from_secs(60)).unwrap();
+        ring.sign(&DelegationTokenClaims {
+            typ: TYP_DELEGATION.to_string(),
+            aud: GATEWAY_AUDIENCE.to_string(),
+            sub: c.sub.clone(),
+            via: c.via.clone(),
+            mode: c.mode,
+            turn_id: c.turn_id.clone(),
+            channel_instance: c.channel_instance.clone(),
+            conversation_ref: c.conversation_ref.clone(),
+            task_id: c.task_id.clone(),
+            agent_run: None,
+            guard_hops: None,
+            cid: cid.map(str::to_string),
+            depth: c.depth,
+            epoch: c.epoch,
+            tsc: None,
+            exp,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn delegation_without_cid_in_turn_mode_is_refused_at_verify() {
+        let ring = KeyRing::generate("k1");
+        let good = signed_with_cid(&ring, &turn_claims("capability:rag"), Some(&DelegationClaims::test_turn_cid()));
+        assert_eq!(ring.verify_delegation(&good).unwrap().cid, Some(DelegationClaims::test_turn_cid()));
+        for bad in [None, Some("X"), Some("00000000-0000-4000-8000-0000000000C1")] {
+            let t = signed_with_cid(&ring, &turn_claims("capability:rag"), bad);
+            assert!(ring.verify_delegation(&t).is_err(), "turn cid {bad:?}");
+        }
+        for c in [service_claims(), task_claims()] {
+            let t = signed_with_cid(&ring, &c, Some(&DelegationClaims::test_turn_cid()));
+            assert!(ring.verify_delegation(&t).is_err(), "{:?} mode with a cid", c.mode);
+        }
+    }
+
+    #[test]
+    fn task_and_service_delegations_stay_byte_identical() {
+        let ring = KeyRing::generate("k1");
+        for c in [service_claims(), task_claims()] {
+            let token = ring.mint_delegation(&c, Duration::from_secs(60)).unwrap();
+            let payload = token.split('.').nth(1).unwrap();
+            let json = String::from_utf8(base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, payload).unwrap()).unwrap();
+            assert!(!json.contains("cid"), "no cid on the wire for {:?}: {json}", c.mode);
+            assert_eq!(ring.verify_delegation(&token).unwrap(), c);
+        }
     }
 
     fn far_future() -> i64 {
@@ -1909,6 +1994,7 @@ mod tests {
             mode: DelegationMode::Task,
             turn_id: None,
             task_id: Some("44444444-4444-4444-4444-444444444444".into()),
+            cid: None,
             epoch: Some(0),
             ..turn_claims("tool:t")
         };
@@ -1937,6 +2023,8 @@ mod tests {
             task_id: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             agent_run: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            cid: Option<&'a str>,
             depth: u8,
             exp: i64,
         }
@@ -1957,6 +2045,7 @@ mod tests {
                 epoch,
                 task_id,
                 agent_run,
+                cid: (mode == "turn").then_some("00000000-0000-4000-8000-0000000000c1"),
                 depth: 1,
                 exp,
             })
@@ -2007,7 +2096,7 @@ mod tests {
     }
 
     #[test]
-    fn pre_existing_tokens_still_verify() {
+    fn a_turn_token_minted_before_the_cid_claim_is_refused() {
         // A token minted before the claim existed has no `agent_run` key at all.
         #[derive(Serialize)]
         struct OldWire {
@@ -2041,9 +2130,9 @@ mod tests {
                 exp,
             })
             .unwrap();
-        let c = ring.verify_delegation(&tok).unwrap();
-        assert_eq!(c, turn_claims("capability:rag"));
-        assert_eq!(c.agent_run, None);
+        // A turn token with no `cid` is no longer valid: the claim is mandatory in turn mode.
+        let err = ring.verify_delegation(&tok).unwrap_err().to_string();
+        assert!(err.contains("requires a cid"), "{err}");
     }
 
     #[test]
@@ -2369,6 +2458,8 @@ mod tests {
         channel_instance: Option<&'static str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         conversation_ref: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cid: Option<&'static str>,
         depth: u8,
         #[serde(skip_serializing_if = "Option::is_none")]
         epoch: Option<i32>,
@@ -2385,6 +2476,7 @@ mod tests {
             turn_id: Some("t"),
             channel_instance: Some("c"),
             conversation_ref: Some("r"),
+            cid: Some("00000000-0000-4000-8000-0000000000c1"),
             depth: 1,
             epoch: None,
             exp: far_future(),
@@ -2397,6 +2489,7 @@ mod tests {
             turn_id: None,
             channel_instance: None,
             conversation_ref: None,
+            cid: None,
             epoch: Some(0),
             ..valid_turn_wire()
         }
@@ -2630,6 +2723,8 @@ mod tests {
             task_id: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             epoch: Option<i32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            cid: Option<&'a str>,
             depth: u8,
             exp: i64,
         }
@@ -2650,6 +2745,7 @@ mod tests {
                 conversation_ref: "conv-1",
                 task_id,
                 epoch,
+                cid: (mode == "turn").then_some("00000000-0000-4000-8000-0000000000c1"),
                 depth: 1,
                 exp,
             })
@@ -4012,6 +4108,7 @@ mod tests {
                     v["turn_id"] = "t-1".into();
                     v["channel_instance"] = "chan-1".into();
                     v["conversation_ref"] = "conv-1".into();
+                    v["cid"] = DelegationClaims::test_turn_cid().into();
                 }
                 "service" => v["epoch"] = 3.into(),
                 _ => {
