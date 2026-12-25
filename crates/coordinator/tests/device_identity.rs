@@ -1317,7 +1317,6 @@ async fn link_device_refuses_a_malformed_declared_identity() {
     let req = eligible_requester(&h, "rita", "web-1").await;
     let weak = h.instance.clone();
     for (label, a) in [
-        ("empty", args(&weak, "")),
         ("pre-namespaced", args(&weak, "channel:x/y")),
         ("unknown instance", args("no-such-instance", ACI_A)),
         ("strong target instance", args("web-1", ACI_A)),
@@ -1330,7 +1329,7 @@ async fn link_device_refuses_a_malformed_declared_identity() {
         );
     }
     // A value the approval card could not show as it is is refused before the generic checks, with its own text.
-    for (label, native) in [("257 chars", "a".repeat(257)), ("control character", "a\nb".to_string())] {
+    for (label, native) in [("empty", String::new()), ("257 chars", "a".repeat(257)), ("control character", "a\nb".to_string())] {
         let e = call_tool(&h, "web-1", req, args(&weak, &native)).await.expect_err(label);
         assert_eq!(e.to_string(), kubeclaw_coordinator::identity_link::IDENTITY_NOT_PLAIN_REFUSAL, "{label}");
     }
@@ -1374,7 +1373,7 @@ async fn link_device_refuses_an_already_linked_identity_with_the_same_message_as
     let linked = call_tool(&h, "web-1", req, args(&h.instance, ACI_B))
         .await
         .expect_err("already linked");
-    let malformed = call_tool(&h, "web-1", req, args(&h.instance, ""))
+    let malformed = call_tool(&h, "web-1", req, args(&h.instance, "channel:x/y"))
         .await
         .expect_err("malformed");
     assert_eq!(

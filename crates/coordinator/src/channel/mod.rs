@@ -1,6 +1,4 @@
 mod admit;
-#[cfg(test)]
-mod override_groups_tests;
 pub mod approval_cmd;
 pub mod auth;
 pub mod delete;
@@ -2833,6 +2831,8 @@ pub fn run_link_code_pruner(pool: sqlx::PgPool) -> impl std::future::Future<Outp
     })
 }
 
+#[cfg(test)]
+mod override_groups_tests;
 #[cfg(test)]
 mod post_attach_decision_tests {
     use super::{post_attach_decision, PostAttachDecision};

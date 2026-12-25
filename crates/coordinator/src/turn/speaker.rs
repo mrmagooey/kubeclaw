@@ -193,11 +193,16 @@ pub fn distinct_senders(rows: &[StoredMessage]) -> usize {
         Identity(&'a str),
     }
     user()
-        .filter_map(|m| match (m.sender_principal_id, m.sender_native_identity.as_deref()) {
-            (Some(p), _) => Some(Sender::Principal(p)),
-            (None, Some(n)) => Some(tied.get(n).map_or(Sender::Identity(n), |p| Sender::Principal(*p))),
-            (None, None) => None,
-        })
+        .filter_map(
+            |m| match (m.sender_principal_id, m.sender_native_identity.as_deref()) {
+                (Some(p), _) => Some(Sender::Principal(p)),
+                (None, Some(n)) => Some(
+                    tied.get(n)
+                        .map_or(Sender::Identity(n), |p| Sender::Principal(*p)),
+                ),
+                (None, None) => None,
+            },
+        )
         .collect::<HashSet<_>>()
         .len()
 }
@@ -207,7 +212,12 @@ pub fn distinct_senders(rows: &[StoredMessage]) -> usize {
 /// current message) show more than one sender; one sender means one person and nothing to tell apart. Every other kind (a schedule, a
 /// task result, an agent run) has no declared origin, so the owner alone decides: a direct, owned conversation is never labelled,
 /// whichever turn runs in it.
-pub fn labels_apply(kind: &TurnKind, direct: bool, has_owner: bool, rows: &[StoredMessage]) -> bool {
+pub fn labels_apply(
+    kind: &TurnKind,
+    direct: bool,
+    has_owner: bool,
+    rows: &[StoredMessage],
+) -> bool {
     !has_owner || (matches!(kind, TurnKind::Inbound) && !direct && distinct_senders(rows) > 1)
 }
 
@@ -491,8 +501,14 @@ mod tests {
     #[test]
     fn labels_apply_by_owner_direct_and_sender_count() {
         use crate::turn::TurnKind::{Inbound, Scheduled, TaskResult};
-        let one = [user("a", Some(("alice", true)), Some("+1")), user("b", Some(("alice", true)), Some("+1"))];
-        let two = [user("a", Some(("alice", true)), Some("+1")), user("b", None, Some("+2"))];
+        let one = [
+            user("a", Some(("alice", true)), Some("+1")),
+            user("b", Some(("alice", true)), Some("+1")),
+        ];
+        let two = [
+            user("a", Some(("alice", true)), Some("+1")),
+            user("b", None, Some("+2")),
+        ];
         // owned and direct inbound: never; owned scheduled and task result: never, whatever the origin flag says
         assert!(!labels_apply(&Inbound, true, true, &two));
         assert!(!labels_apply(&Scheduled, false, true, &two));
@@ -524,7 +540,12 @@ mod tests {
         assert_eq!(distinct_senders(&[u1.clone(), u2]), 2);
         // system-written rows (no principal, no identity) and non-user rows do not count
         let sys = user("sched", None, None);
-        let asst = row(StoreRole::Assistant, json!("a"), Some(("zed", true)), Some("z"));
+        let asst = row(
+            StoreRole::Assistant,
+            json!("a"),
+            Some(("zed", true)),
+            Some("z"),
+        );
         assert_eq!(distinct_senders(&[p2("ab"), sys.clone(), asst]), 1);
         assert_eq!(distinct_senders(&[sys]), 0);
         // a row from before the sender column carries only the identity another row ties to the principal: one person

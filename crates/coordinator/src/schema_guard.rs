@@ -12,7 +12,8 @@
 
 use kubeclaw_metrics::CounterVec;
 use kubeclaw_proto::{
-    schema_subset::{ALL_REASONS, REASON_PATTERN_DROPPED}, ArgsSchema, CompileError,
+    schema_subset::{ALL_REASONS, REASON_PATTERN_DROPPED},
+    ArgsSchema, CompileError,
 };
 use serde_json::Value;
 use std::collections::HashSet;

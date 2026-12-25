@@ -301,7 +301,9 @@ async fn an_owned_not_direct_conversation_with_one_sender_is_rendered_without_la
     assert_eq!((t[0].as_str(), t[2].as_str()), ("hello", "again"), "{t:?}");
     assert!(t.iter().all(|s| !s.starts_with("[from")), "{t:?}");
     assert!(
-        req.system.as_deref().is_none_or(|s| !s.contains(LINE_START)),
+        req.system
+            .as_deref()
+            .is_none_or(|s| !s.contains(LINE_START)),
         "{:?}",
         req.system
     );
@@ -322,8 +324,18 @@ async fn an_owned_not_direct_conversation_is_labelled_once_a_second_member_speak
     let req = last(&w);
     let t = texts(&req);
     assert!(t.contains(&"[from \"alice\"]: hello".to_string()), "{t:?}");
-    assert!(t.contains(&"[from \"bob\"]: hi from bob".to_string()), "{t:?}");
-    assert!(req.system.as_deref().unwrap().contains("You act only for \"bob\";"), "{:?}", req.system);
+    assert!(
+        t.contains(&"[from \"bob\"]: hi from bob".to_string()),
+        "{t:?}"
+    );
+    assert!(
+        req.system
+            .as_deref()
+            .unwrap()
+            .contains("You act only for \"bob\";"),
+        "{:?}",
+        req.system
+    );
 }
 
 /// A second sender that is not verified (no principal, an adapter identity only) counts as well.
@@ -356,7 +368,10 @@ async fn an_unverified_second_sender_in_an_owned_conversation_turns_labels_on() 
     let t = texts(&last(&w));
     assert!(t.contains(&"[from \"alice\"]: hello".to_string()), "{t:?}");
     let tag = speaker::identity_tag(conv.0, "guest-1");
-    assert!(t.contains(&format!("[from unverified #{tag}]: who is there")), "{t:?}");
+    assert!(
+        t.contains(&format!("[from unverified #{tag}]: who is there")),
+        "{t:?}"
+    );
 }
 
 #[tokio::test]

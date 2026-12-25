@@ -45,9 +45,16 @@ async fn the_column_is_nullable_unconstrained_and_partially_indexed() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(index.len(), 1, "the erase scrub needs an index on the column");
+    assert_eq!(
+        index.len(),
+        1,
+        "the erase scrub needs an index on the column"
+    );
     assert!(
-        index[0].0.contains("(sender_principal_id)") && index[0].0.contains("WHERE (sender_principal_id IS NOT NULL)"),
+        index[0].0.contains("(sender_principal_id)")
+            && index[0]
+                .0
+                .contains("WHERE (sender_principal_id IS NOT NULL)"),
         "partial index on the non-null values: {}",
         index[0].0
     );

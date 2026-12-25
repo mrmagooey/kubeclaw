@@ -225,11 +225,13 @@ impl<'a> Walker<'a> {
         for (k, v) in m {
             self.add_bytes(k.len())?;
             let key = k.as_str();
-            let copied = if key == "$defs" || key == "definitions" {
+            if key == "$defs"
+                || key == "definitions"
+                || (key == "pattern" && self.dropped_pattern(v))
+            {
                 continue;
-            } else if key == "pattern" && self.dropped_pattern(v) {
-                continue;
-            } else if SINGLE.contains(&key) {
+            }
+            let copied = if SINGLE.contains(&key) {
                 self.schema(v, depth + 1)?
             } else if key == "items" {
                 self.list_or_schema(v, depth)?
@@ -517,7 +519,8 @@ mod tests {
 
     /// What the walk made of a schema holding one `pattern`: whether the keyword was dropped, and why.
     fn pattern_outcome(p: &str) -> Option<SubsetRefusal> {
-        let r = inline_bounded_counted(&json!({"type":"string","pattern": p})).expect("a pattern never refuses the schema");
+        let r = inline_bounded_counted(&json!({"type":"string","pattern": p}))
+            .expect("a pattern never refuses the schema");
         assert_eq!(r.value.get("pattern").is_none(), r.dropped.is_some(), "{p}");
         assert_eq!(r.patterns, usize::from(r.dropped.is_none()), "{p}");
         r.dropped.map(|(n, why)| {
@@ -647,9 +650,16 @@ mod tests {
             SubsetRefusal::TooManyPatterns
         );
         let long = |n: usize| json!({"pattern": "a".repeat(n)});
-        assert_eq!(inline_bounded_counted(&long(MAX_PATTERN_BYTES)).unwrap().dropped, None);
         assert_eq!(
-            inline_bounded_counted(&long(MAX_PATTERN_BYTES + 1)).unwrap().dropped,
+            inline_bounded_counted(&long(MAX_PATTERN_BYTES))
+                .unwrap()
+                .dropped,
+            None
+        );
+        assert_eq!(
+            inline_bounded_counted(&long(MAX_PATTERN_BYTES + 1))
+                .unwrap()
+                .dropped,
             Some((1, SubsetRefusal::PatternTooLong))
         );
     }
@@ -1154,7 +1164,10 @@ mod tests {
             json!({"type":"object","required":["id"],"properties":{"id":{"type":"string"}}})
         );
         let long = json!({"pattern": "a".repeat(MAX_PATTERN_BYTES + 1)});
-        assert_eq!(inline_bounded_counted(&long).unwrap().dropped, Some((1, SubsetRefusal::PatternTooLong)));
+        assert_eq!(
+            inline_bounded_counted(&long).unwrap().dropped,
+            Some((1, SubsetRefusal::PatternTooLong))
+        );
     }
 
     #[test]
