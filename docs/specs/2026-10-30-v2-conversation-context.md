@@ -1,6 +1,6 @@
 # v2 conversation context for capabilities: `conversation_kind` claim and `MessageRetracted`
 
-Amended by `docs/specs/2026-12-24-v2-security-fixes.md` (history rendering): user rows of shared or unowned conversations carry a sender label, and hook context is framed and placed before the turn's user message.
+Amended by `docs/specs/2026-12-24-v2-security-fixes.md` (history rendering): user rows carry a sender label when a turn's history shows more than one sender, or someone other than the owner speaks in an owned conversation, and hook context is framed and placed before the turn's user message.
 
 Status: approved (auto-develop; design coherence review passed in round 4). Cycle 6 of the second scenario-gap
 programme (`docs/scenario-gaps.md`, cross-cutting gap 7). Date 2026-10-30. Base: `v2` (approved; rebased 2026-11-07 after gaps 1-6; amendments in section 19). This is the authoritative spec; it merges the
