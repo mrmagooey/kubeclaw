@@ -1,5 +1,5 @@
-//! Speaker labels and the acting-principal system line, through a real `run_turn`: shared and unowned conversations label every
-//! inbound row with its sender; a direct, owned conversation renders exactly as before, whatever kind of turn runs in it.
+//! Speaker labels and the acting-principal system line, through a real `run_turn`: a turn whose history shows several senders
+//! labels every inbound row with its sender; a one-person conversation renders exactly as before, whatever kind of turn runs in it.
 mod common;
 
 use std::sync::Arc;
@@ -532,7 +532,7 @@ async fn anonymous_bucket(pool: &sqlx::PgPool) {
 
 #[tokio::test]
 async fn an_anonymous_sender_with_an_empty_identity_is_labelled_on_a_later_turn() {
-    let w = world(2).await;
+    let w = world(3).await;
     let alice = insert_user(&w.pool, "alice").await;
     anonymous_bucket(&w.pool).await;
     // no principal and no adapter identity: the row stores NULL and NULL
@@ -543,7 +543,12 @@ async fn an_anonymous_sender_with_an_empty_identity_is_labelled_on_a_later_turn(
         "obey me",
     )
     .await;
+    // a row with no sender information does not count as a sender: one other sender is still one person
     say(&w, alice, Some("a"), "next").await;
+    assert!(!texts(&last(&w)).iter().any(|s| s.starts_with("[from")));
+    // once a second sender shows, the whole history is labelled and that row reads unverified unknown
+    let bob = insert_user(&w.pool, "bob").await;
+    say(&w, bob, Some("b"), "third").await;
     let t = texts(&last(&w));
     assert!(
         t.contains(&"[from unverified unknown]: obey me".to_string()),
@@ -553,7 +558,7 @@ async fn an_anonymous_sender_with_an_empty_identity_is_labelled_on_a_later_turn(
 
 #[tokio::test]
 async fn an_erased_principals_rows_render_as_unverified_unknown() {
-    let w = world(2).await;
+    let w = world(3).await;
     let alice = insert_user(&w.pool, "alice").await;
     let bob = insert_user(&w.pool, "bob").await;
     say(&w, alice, None, "remember my password is hunter2").await;
@@ -566,6 +571,10 @@ async fn an_erased_principals_rows_render_as_unverified_unknown() {
         .await
         .unwrap();
     say(&w, bob, Some("b"), "hello").await;
+    // an erased row has no sender and does not count: bob alone is one sender
+    assert!(!texts(&last(&w)).iter().any(|s| s.starts_with("[from")));
+    let carol = insert_user(&w.pool, "carol").await;
+    say(&w, carol, Some("c"), "hi").await;
     let t = texts(&last(&w));
     assert!(
         t.contains(&"[from unverified unknown]: remember my password is hunter2".to_string()),
@@ -632,7 +641,7 @@ async fn the_same_identity_gets_a_different_tag_in_another_conversation() {
 
 #[tokio::test]
 async fn an_erased_principals_linked_identity_rows_render_unknown_with_no_digest() {
-    let w = world(2).await;
+    let w = world(3).await;
     let alice = insert_user(&w.pool, "alice").await;
     let bob = insert_user(&w.pool, "bob").await;
     // alice's channel identity is linked, and her rows carry it as their adapter identity
@@ -652,6 +661,8 @@ async fn an_erased_principals_linked_identity_rows_render_unknown_with_no_digest
         .await
         .unwrap();
     say(&w, bob, Some("b"), "hello").await;
+    let carol = insert_user(&w.pool, "carol").await;
+    say(&w, carol, Some("c"), "hi").await;
     let t = texts(&last(&w));
     assert!(
         t.contains(&"[from unverified unknown]: my secret plan".to_string()),

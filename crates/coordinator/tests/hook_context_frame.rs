@@ -512,8 +512,13 @@ async fn a_turn_with_no_hook_output_is_unchanged() {
 #[tokio::test]
 async fn in_a_labelled_conversation_the_frame_sits_before_the_labelled_user_row() {
     let w = world(Some(serde_json::json!(POISON)), None, 1).await;
-    // A shared conversation: no owner, so every user row is labelled.
+    // A shared conversation: no owner, and another sender spoke earlier, so every user row is labelled.
     sqlx::query("UPDATE conversation SET owner_principal = NULL WHERE id = $1")
+        .bind(w.conv.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO message (conversation_id, role, content, native_identity) VALUES ($1, 'user', '\"earlier\"'::jsonb, 'someone-else')")
         .bind(w.conv.0)
         .execute(&w.pool)
         .await
