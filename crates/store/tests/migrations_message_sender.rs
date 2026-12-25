@@ -1,4 +1,4 @@
-//! Migration 0126: `message.sender_principal_id` is a nullable column with no foreign key and no index, and rows written before it read NULL.
+//! Migration 0126: `message.sender_principal_id` is a nullable column with no foreign key and a partial index on the non-null values, and rows written before it read NULL.
 
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -19,7 +19,7 @@ async fn db_at(version: i64) -> (PgPool, kubeclaw_test_support::Guard) {
 }
 
 #[tokio::test]
-async fn the_column_is_nullable_unconstrained_and_unindexed() {
+async fn the_column_is_nullable_unconstrained_and_partially_indexed() {
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
     let (ty, nullable): (String, String) = sqlx::query_as(
         "SELECT data_type, is_nullable FROM information_schema.columns WHERE table_name = 'message' AND column_name = 'sender_principal_id'",
@@ -39,14 +39,18 @@ async fn the_column_is_nullable_unconstrained_and_unindexed() {
         fks, 0,
         "no foreign key: erasing a principal must not be blocked or cascade into history"
     );
-    let indexed: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey) \
-         WHERE i.indrelid = 'message'::regclass AND a.attname = 'sender_principal_id'",
+    let index: Vec<(String,)> = sqlx::query_as(
+        "SELECT indexdef FROM pg_indexes WHERE tablename = 'message' AND indexname = 'message_sender_principal_idx'",
     )
-    .fetch_one(&pool)
+    .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(indexed, 0);
+    assert_eq!(index.len(), 1, "the erase scrub needs an index on the column");
+    assert!(
+        index[0].0.contains("(sender_principal_id)") && index[0].0.contains("WHERE (sender_principal_id IS NOT NULL)"),
+        "partial index on the non-null values: {}",
+        index[0].0
+    );
 }
 
 #[tokio::test]
