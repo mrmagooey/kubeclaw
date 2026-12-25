@@ -43,6 +43,7 @@ pub mod registration;
 pub mod admin_prune;
 pub mod registry_sync;
 pub mod schedule;
+pub mod schema_guard;
 pub mod secrets;
 pub mod signal_bus;
 pub mod signal_keyed;

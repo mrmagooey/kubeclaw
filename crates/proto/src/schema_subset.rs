@@ -118,6 +118,11 @@ const KNOWN_DRAFTS: [&str; 5] = [
 /// Reduces `schema` to its bounded form: every local `$ref` replaced by a copy of its target, `$defs` and
 /// `definitions` removed, all limits checked while building. See the module comment for why.
 pub fn inline_bounded(schema: &Value) -> Walk<Value> {
+    inline_bounded_counted(schema).map(|(v, _)| v)
+}
+
+/// `inline_bounded`, also returning how many patterns (`pattern` values plus `patternProperties` keys) the inlined copy holds.
+pub fn inline_bounded_counted(schema: &Value) -> Walk<(Value, usize)> {
     let source = serde_json::to_string(schema).map_or(usize::MAX, |s| s.len());
     if source > MAX_SOURCE_BYTES {
         return Err(SubsetRefusal::TooLarge);
@@ -139,7 +144,7 @@ pub fn inline_bounded(schema: &Value) -> Walk<Value> {
     if expanded > MAX_EXPANDED_BYTES {
         return Err(SubsetRefusal::TooLarge);
     }
-    Ok(out)
+    Ok((out, w.patterns))
 }
 
 struct Walker<'a> {

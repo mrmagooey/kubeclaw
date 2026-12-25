@@ -68,6 +68,7 @@ use crate::ids::{ConversationId, TurnId};
 use crate::jobs::{JobResult, JobRunner, ToolInvocation};
 use crate::llm::{CompletionRequest, LlmProvider, Message, Role, StreamEvent, ToolDef};
 use crate::quota::{self, QuotaDecision, QuotaKind};
+use crate::schema_guard::SchemaKind;
 use crate::RouteOutcome;
 use base64::Engine;
 use futures::{FutureExt, StreamExt};
@@ -2192,7 +2193,7 @@ async fn admit_tool_call_steps<'a>(
     // that satisfy its declared schema; a violation goes back to the model as a retryable tool error. Built-ins
     // validate their own arguments in `call`, and the agent tools in `agent::admit`.
     if !matches!(tool.source, ToolSource::Builtin(_) | ToolSource::Agent { .. }) {
-        if let Err(message) = tool.args_check.check(name, &tool.input_schema, &arguments) {
+        if let Err(message) = tool.args_check.check(name, &tool.schema_site(SchemaKind::Input), &tool.input_schema, &arguments) {
             return Ok(Err(AdmitStop::Refused((
                 metrics::RefusalKind::Platform,
                 serde_json::json!({
@@ -2244,7 +2245,7 @@ async fn admit_tool_call_steps<'a>(
                 return Err("rewrite is not valid for a builtin tool".to_string());
             }
             tool.args_check
-                .check(name, &tool.input_schema, new)
+                .check(name, &tool.schema_site(SchemaKind::Input), &tool.input_schema, new)
                 .map_err(|_| "the rewritten arguments do not satisfy the tool's input schema".to_string())
         };
         let request = hooks::ToolCallRequest { tool: name, source, capability, raw_tool, tool_use_id, arguments: &arguments, scope: Some(&scope) };
@@ -3221,7 +3222,7 @@ async fn dispatch_external_tool_call(
                     let result_meta = if upstream { None } else { outcome.meta.as_ref() };
                     let mut failure = outcome.result.is_error.then_some(failure::FailureCode::CapabilityError);
                     // C5: validate `structuredContent` against the listed `outputSchema`; render a structured-only result as one JSON text block.
-                    let (mut value, mismatch) = crate::capability::structured::finish_and_render(&format!("{}/{}", capability.name, raw_tool_name), outcome.result, tool.output_schema.as_ref(), &tool.output_check);
+                    let (mut value, mismatch) = crate::capability::structured::finish_and_render(&capability.name, raw_tool_name, outcome.result, tool.output_schema.as_ref(), &tool.output_check);
                     failure = if mismatch { Some(failure::FailureCode::CapabilityError) } else { failure };
                     // G5b: a SUCCESSFUL result may carry a task handle in `_meta`. Hooks
                     // (`hooks.rs`) and the gateway's nested `/mcp` calls keep `call_tool`, which drops
