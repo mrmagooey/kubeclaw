@@ -102,10 +102,7 @@ impl HttpTransport {
             return Fetch::Unavailable;
         };
         match resp.status().as_u16() {
-            200 => match resp.bytes().await {
-                Ok(b) if b.len() <= MAX_BODY => parse_body(&b),
-                _ => Fetch::Unavailable,
-            },
+            200 => read_capped(resp).await,
             404 => Fetch::NotFound,
             _ => Fetch::Unavailable,
         }
@@ -119,6 +116,26 @@ impl RegistryTransport for HttpTransport {
         timeout: Duration,
     ) -> Pin<Box<dyn Future<Output = Fetch> + Send + '_>> {
         Box::pin(self.get(jid, timeout))
+    }
+}
+
+/// Reads the body incrementally and gives up (unavailable) once it passes the cap.
+async fn read_capped(mut resp: reqwest::Response) -> Fetch {
+    if resp.content_length().is_some_and(|n| n > MAX_BODY as u64) {
+        return Fetch::Unavailable;
+    }
+    let mut body = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(c)) => {
+                if body.len() + c.len() > MAX_BODY {
+                    return Fetch::Unavailable;
+                }
+                body.extend_from_slice(&c);
+            }
+            Ok(None) => return parse_body(&body),
+            Err(_) => return Fetch::Unavailable,
+        }
     }
 }
 
@@ -368,9 +385,14 @@ impl JobRegistry {
         }
         e.inflight = None;
         e.settled = None;
+        if matches!(fetch, Fetch::Ended | Fetch::NotFound) {
+            // An authoritative answer ends any grace, whether or not it can be cached.
+            e.last_live = None;
+        }
         let ttl = match fetch {
             Fetch::Live(ip) => {
-                e.last_live = Some((now, ip));
+                let known = e.last_live.and_then(|(_, old)| old);
+                e.last_live = Some((now, ip.or(known)));
                 if ip.is_some() {
                     self.live_ttl()
                 } else {
@@ -638,6 +660,52 @@ mod tests {
             f.set(answer);
             assert_eq!(r.lookup(jid(), exp).await, want);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_authoritative_answer_ends_the_grace_even_when_uncached() {
+        for (answer, exp_secs) in [
+            (Fetch::Ended, 1),
+            (Fetch::Ended, -5),
+            (Fetch::NotFound, 1),
+            (Fetch::NotFound, -5),
+        ] {
+            let f = Fake::new(Fetch::Live(Some(IP)));
+            let r = registry(&f, 900);
+            let long = exp_in(3600);
+            r.lookup(jid(), long).await;
+            advance(11_000).await;
+            f.set(answer);
+            r.lookup(jid(), exp_in(exp_secs)).await;
+            advance(11_000).await;
+            f.set(Fetch::Unavailable);
+            assert_eq!(
+                r.lookup(jid(), long).await,
+                Lookup::Unavailable,
+                "{answer:?} {exp_secs}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_live_answer_without_an_address_keeps_the_known_one_for_the_grace() {
+        let f = Fake::new(Fetch::Live(Some(IP)));
+        let r = registry(&f, 60);
+        let exp = exp_in(3600);
+        r.lookup(jid(), exp).await;
+        advance(11_000).await;
+        f.set(Fetch::Live(None));
+        assert_eq!(
+            r.lookup(jid(), exp).await,
+            Lookup::Live { pod_ip: None },
+            "fresh answer is used"
+        );
+        advance(2_000).await;
+        f.set(Fetch::Unavailable);
+        assert_eq!(
+            r.lookup(jid(), exp).await,
+            Lookup::Live { pod_ip: Some(IP) }
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -953,6 +1021,18 @@ mod tests {
                 let auth = seen.lock().unwrap()[0].clone();
                 assert!(auth.starts_with("Bearer ") && auth.len() > 20, "{auth}");
             }
+        }
+
+        #[tokio::test]
+        async fn an_oversized_body_is_unavailable() {
+            let big: &'static str = Box::leak(
+                format!(r#"{{"live":true,"pad":"{}"}}"#, "a".repeat(10_000)).into_boxed_str(),
+            );
+            let (t, _) = serve(200, big).await;
+            assert_eq!(
+                t.fetch(jid(), Duration::from_secs(1)).await,
+                Fetch::Unavailable
+            );
         }
 
         #[tokio::test]
