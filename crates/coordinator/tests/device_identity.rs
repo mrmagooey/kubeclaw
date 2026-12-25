@@ -1318,8 +1318,6 @@ async fn link_device_refuses_a_malformed_declared_identity() {
     let weak = h.instance.clone();
     for (label, a) in [
         ("empty", args(&weak, "")),
-        ("257 chars", args(&weak, &"a".repeat(257))),
-        ("control character", args(&weak, "a\nb")),
         ("pre-namespaced", args(&weak, "channel:x/y")),
         ("unknown instance", args("no-such-instance", ACI_A)),
         ("strong target instance", args("web-1", ACI_A)),
@@ -1330,6 +1328,11 @@ async fn link_device_refuses_a_malformed_declared_identity() {
             REFUSAL,
             "{label}: one generic message for every refusal"
         );
+    }
+    // A value the approval card could not show as it is is refused before the generic checks, with its own text.
+    for (label, native) in [("257 chars", "a".repeat(257)), ("control character", "a\nb".to_string())] {
+        let e = call_tool(&h, "web-1", req, args(&weak, &native)).await.expect_err(label);
+        assert_eq!(e.to_string(), kubeclaw_coordinator::identity_link::IDENTITY_NOT_PLAIN_REFUSAL, "{label}");
     }
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM link_code")
         .fetch_one(&h.pool)
@@ -2248,4 +2251,23 @@ async fn link_device_itself_refuses_a_scheduled_turn_and_a_conversation_that_is_
     assert_eq!(rows, 0);
     assert_eq!(audit_count(&h, "request_refused;turn_kind").await, 1);
     assert_eq!(audit_count(&h, "request_refused;not_direct").await, 1);
+}
+
+#[tokio::test]
+async fn link_device_is_offered_only_on_a_direct_inbound_turn_no_capability_started() {
+    use kubeclaw_coordinator::turn::TurnKind;
+    let h = H::start("adapter_attested").await;
+    let tool = LinkDeviceBuiltin::new(h.pool.clone(), h.deps.policy.clone());
+    let req = requester(&h, "rita").await;
+    let mut ctx = common::turn_ctx(&h.pool, kubeclaw_store::PrincipalId(req), &h.instance, "web-conv").await;
+    assert!(!tool.offered_in(&ctx), "not direct");
+    ctx.origin = kubeclaw_coordinator::secrets::resolve::TurnOrigin::direct();
+    assert!(tool.offered_in(&ctx));
+    ctx.started_via = Some(std::sync::Arc::from("capability:x"));
+    assert!(!tool.offered_in(&ctx), "capability-started");
+    ctx.started_via = None;
+    for kind in [TurnKind::Scheduled, TurnKind::TaskResult] {
+        ctx.kind = kind;
+        assert!(!tool.offered_in(&ctx), "{kind:?}");
+    }
 }

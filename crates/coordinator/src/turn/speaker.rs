@@ -38,7 +38,7 @@ pub fn labelled_turns() -> u64 {
 /// fullwidth forms) into parentheses and every quotation mark or backslash into an apostrophe or slash, trims, and cuts at
 /// [`MAX_PART_CHARS`]. A cut keeps the front of a name, except an `oidc:<issuer>:<subject>` name, which keeps its tail: the subject is
 /// what tells two such principals apart.
-fn clean_part(s: &str) -> (String, bool) {
+pub(crate) fn clean_part(s: &str) -> (String, bool) {
     let mut out = String::new();
     let mut gap = false;
     for c in s.chars() {

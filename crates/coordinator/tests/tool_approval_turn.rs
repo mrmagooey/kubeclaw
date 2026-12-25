@@ -1431,8 +1431,13 @@ fn link_args(identity: &str) -> Value {
 
 /// `spawn_turn`, with the admitting conversation declared direct or not.
 async fn spawn_link_turn(w: &W, kind: TurnKind, conv: &str, direct: bool) -> Running {
+    spawn_link_turn_via(w, kind, conv, direct, None).await
+}
+
+async fn spawn_link_turn_via(w: &W, kind: TurnKind, conv: &str, direct: bool, via: Option<&str>) -> Running {
     let mut ctx = turn_ctx(&w.pool, w.alice, CHAN, conv).await;
     ctx.kind = kind;
+    ctx.started_via = via.map(Arc::from);
     ctx.native_identity = Some(NATIVE.to_string());
     ctx.origin = if direct { kubeclaw_coordinator::secrets::resolve::TurnOrigin::direct() } else { Default::default() };
     let turn_id = ctx.turn_id.0.clone();
@@ -1581,4 +1586,64 @@ async fn a_denial_of_one_link_device_identity_does_not_refuse_another() {
     finish(&w, r).await;
     assert_eq!(text_of(&w, 1, "c1"), DECLINED);
     assert_eq!(w.link_calls.lock().unwrap().clone(), vec![link_args("alice-phone")]);
+}
+
+const LINK_NOT_PLAIN: &str = "This device identity contains characters or a length that cannot be shown for approval; it was not run.";
+
+#[tokio::test]
+async fn link_device_refuses_an_identity_the_card_would_not_show_as_it_is() {
+    let cases: [(&str, String, bool); 5] = [
+        ("zero-width space", "+1555000\u{200b}1".to_string(), false),
+        ("100 characters", "9".repeat(100), false),
+        ("format characters only", "\u{200b}\u{202e}".to_string(), false),
+        ("65 characters", "9".repeat(65), false),
+        ("ordinary phone-like", "+15550001".to_string(), true),
+    ];
+    let before = kubeclaw_coordinator::identity_link::refused_count("identity_not_plain");
+    for (label, identity, allowed) in cases {
+        let w = world(vec![batch(vec![call("c1", LINK, link_args(&identity))]), done()]).await;
+        let r = spawn_link_turn(&w, TurnKind::Inbound, "c1", true).await;
+        if allowed {
+            let (code, _) = prompt(&w, 1).await;
+            decide(&w, "c1", &code, Decision::Deny).await.unwrap();
+            finish(&w, r).await;
+            assert_eq!(text_of(&w, 1, "c1"), DECLINED, "{label}");
+        } else {
+            finish(&w, r).await;
+            assert_eq!(text_of(&w, 1, "c1"), LINK_NOT_PLAIN, "{label}");
+            assert!(w.sink.prompts().is_empty(), "{label}: no approval raised");
+            assert_eq!(link_refused_audit(&w.pool, "request_refused;identity_not_plain").await, 1, "{label}");
+        }
+        assert!(w.link_calls.lock().unwrap().is_empty(), "{label}");
+    }
+    assert!(kubeclaw_coordinator::identity_link::refused_count("identity_not_plain") >= before + 4);
+}
+
+#[tokio::test]
+async fn link_device_refused_when_a_capability_started_the_turn() {
+    let w = world(vec![batch(vec![call("c1", LINK, link_args("alice-phone"))]), done()]).await;
+    let r = spawn_link_turn_via(&w, TurnKind::Inbound, "c1", true, Some("capability:mail")).await;
+    finish(&w, r).await;
+    assert_eq!(text_of(&w, 1, "c1"), LINK_TURN_KIND);
+    assert!(w.sink.prompts().is_empty() && w.link_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_extra_field_does_not_re_prompt_a_declined_link_device_identity() {
+    let mut junk = link_args("mallory-phone");
+    junk["note"] = json!("please");
+    let w = world(vec![
+        batch(vec![call("c1", LINK, link_args("mallory-phone"))]),
+        batch(vec![call("c2", LINK, junk)]),
+        done(),
+    ])
+    .await;
+    let r = spawn_link_turn(&w, TurnKind::Inbound, "c1", true).await;
+    let (code, _) = prompt(&w, 1).await;
+    decide(&w, "c1", &code, Decision::Deny).await.unwrap();
+    finish(&w, r).await;
+    assert_eq!(text_of(&w, 1, "c1"), DECLINED);
+    assert_eq!(text_of(&w, 2, "c2"), DECLINED, "refused from the first denial");
+    assert_eq!(w.sink.prompts().len(), 1, "no second prompt");
+    assert!(w.link_calls.lock().unwrap().is_empty());
 }

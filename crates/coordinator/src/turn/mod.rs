@@ -1073,7 +1073,7 @@ async fn approval_gate(
     // Spec 4.2: a statically gated tool keeps one decision per tool; an ask-only call is decided per exact arguments.
     // A sandbox call is keyed per call, whatever gates it (docs/specs/2026-11-26-v2-sandbox-exec.md S16): a denied command must not suppress the
     // prompt of the next one. `ApprovalKey::stored` reads the `sandbox_approval` reason the same way.
-    let key = approval::ApprovalKey::live(statically_gated && !approval::decided_per_call(source), name, &canon);
+    let key = approval::ApprovalKey::of_call(source, statically_gated, name, &canon, arguments);
     // Refusals before a row exists carry a text-path audit row; their `via` is the channel's.
     let via = approval::Surface::Channel.via(&ctx.channel_instance);
     let audit = |reason: &'static str| {
@@ -2194,7 +2194,7 @@ async fn admit_tool_call_steps<'a>(
         }
     }
 
-    if let Some(stop) = link_device_precheck(deps, ctx, &tool.source).await { return Ok(Err(stop)); }
+    if let Some(stop) = link_device_precheck(deps, ctx, &tool.source, &arguments).await { return Ok(Err(stop)); }
 
     // #102: the model's arguments are untrusted. A registry or capability tool is only dispatched with arguments
     // that satisfy its declared schema; a violation goes back to the model as a retryable tool error. Built-ins
@@ -2364,11 +2364,11 @@ async fn admit_tool_call_steps<'a>(
 
 /// `kubeclaw/link_device` is refused outright outside a direct inbound turn, before any approval could be raised for it; `None` for
 /// every other tool and for a call that may go on to its approval.
-async fn link_device_precheck(deps: &TurnDeps, ctx: &TurnContext, source: &ToolSource) -> Option<AdmitStop> {
+async fn link_device_precheck(deps: &TurnDeps, ctx: &TurnContext, source: &ToolSource, arguments: &serde_json::Value) -> Option<AdmitStop> {
     if !matches!(source, ToolSource::Builtin(b) if b.name() == crate::identity_link::LINK_DEVICE_TOOL) {
         return None;
     }
-    let text = crate::identity_link::precondition_refusal(&deps.pool, ctx).await?;
+    let text = crate::identity_link::precondition_refusal(&deps.pool, ctx, arguments).await?;
     Some(AdmitStop::Refused((metrics::RefusalKind::Policy, error_result(text), failure::FailureCode::NotPermitted, None)))
 }
 

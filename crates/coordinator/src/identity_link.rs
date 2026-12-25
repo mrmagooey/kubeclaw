@@ -31,9 +31,15 @@ pub const APPROVAL_NOTE_TEMPLATE: &str = "This links the device identity {identi
 
 static LINK_REFUSED: kubeclaw_metrics::CounterVec = kubeclaw_metrics::CounterVec::new(
     "kubeclaw_link_device_refused_total",
-    "kubeclaw/link_device calls refused before any approval, by reason (turn_kind, not_direct).",
+    "kubeclaw/link_device calls refused before any approval, by reason (turn_kind, not_direct, identity_not_plain).",
     &["reason"],
 );
+
+/// Whether the turn is one `kubeclaw/link_device` may run in: an inbound turn the user started, no capability behind it, in a
+/// conversation the adapter declared direct.
+fn offered_for(ctx: &TurnContext) -> bool {
+    ctx.kind == crate::turn::TurnKind::Inbound && ctx.started_via.is_none() && ctx.origin.direct
+}
 
 /// Renders the refusal counter.
 pub fn render_refused(out: &mut String) {
@@ -43,6 +49,16 @@ pub fn render_refused(out: &mut String) {
 /// Refusals counted so far for `reason` (tests).
 pub fn refused_count(reason: &str) -> u64 {
     LINK_REFUSED.with(&[reason]).get()
+}
+
+/// Model-visible refusal when an identity or instance would not read the same on the approval card as it is, once sanitised and cut.
+pub const IDENTITY_NOT_PLAIN_REFUSAL: &str = "This device identity contains characters or a length that cannot be shown for approval; it was not run.";
+
+/// Whether `raw` reads on the approval card exactly as it is (nothing removed, folded, replaced or cut). Fail closed: anything else
+/// could be approved as one identity and bound as another.
+fn plain_for_card(raw: &str) -> bool {
+    let (cleaned, changed) = crate::turn::speaker::clean_part(raw);
+    !changed && cleaned == raw
 }
 
 /// The first 12 hex characters of the SHA-256 of the channel instance, a zero byte and the native identity: what an approval of a
@@ -61,6 +77,12 @@ fn shown(v: Option<&serde_json::Value>) -> String {
     crate::turn::speaker::sanitise_label_part(v.and_then(|v| v.as_str()).unwrap_or(""))
 }
 
+/// The identity hash an approval of this call is bound to (see [`identity_hash12`]), from the call's arguments.
+pub fn identity_hash_of(arguments: &serde_json::Value) -> String {
+    let field = |k: &str| arguments.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    identity_hash12(field("channel_instance"), field("native_identity"))
+}
+
 /// The approval card of a `kubeclaw/link_device` call from its canonical arguments: the arguments as shown (only the two fields the
 /// tool reads, sanitised and capped, so nothing else the model put there reaches the card) and the note line.
 pub fn approval_card(canonical_args: &str) -> (String, String) {
@@ -74,11 +96,14 @@ pub fn approval_card(canonical_args: &str) -> (String, String) {
 /// The call is refused unless the turn was started by an inbound message in a conversation the adapter declared
 /// direct. `Some(text)` is the model-visible refusal; the refusal is audited and counted here. Checked before any approval is
 /// raised, and again by the tool itself.
-pub async fn precondition_refusal(pool: &PgPool, ctx: &TurnContext) -> Option<&'static str> {
-    let (reason, text) = if ctx.kind != crate::turn::TurnKind::Inbound {
+pub async fn precondition_refusal(pool: &PgPool, ctx: &TurnContext, arguments: &serde_json::Value) -> Option<&'static str> {
+    let plain = |k: &str| plain_for_card(arguments.get(k).and_then(|v| v.as_str()).unwrap_or(""));
+    let (reason, text) = if ctx.kind != crate::turn::TurnKind::Inbound || ctx.started_via.is_some() {
         ("turn_kind", TURN_KIND_REFUSAL)
     } else if !ctx.origin.direct {
         ("not_direct", NOT_DIRECT_REFUSAL)
+    } else if !plain("channel_instance") || !plain("native_identity") {
+        ("identity_not_plain", IDENTITY_NOT_PLAIN_REFUSAL)
     } else {
         return None;
     };
@@ -159,6 +184,10 @@ impl BuiltinTool for LinkDeviceBuiltin {
     fn description(&self) -> &'static str {
         "Request a one-time code that links a user's device identity on a device-bound channel to THEIR account. The user sends the code as a normal DM from that device. Never include the code in a log or share it."
     }
+    /// Offered only where a call can succeed: an inbound turn in a direct conversation that no capability started.
+    fn offered_in(&self, ctx: &TurnContext) -> bool {
+        offered_for(ctx)
+    }
     fn input_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
@@ -177,7 +206,7 @@ impl BuiltinTool for LinkDeviceBuiltin {
     ) -> anyhow::Result<serde_json::Value> {
         let requester = ctx.principal.0;
         let via = via(&ctx.channel_instance);
-        if let Some(text) = precondition_refusal(&self.pool, ctx).await {
+        if let Some(text) = precondition_refusal(&self.pool, ctx, &arguments).await {
             user_bail!(text);
         }
         // (1) Only a strongly-verified channel may request a code: a weak channel's say-so is exactly what the code defends against.

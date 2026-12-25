@@ -678,8 +678,7 @@ pub fn approval_reasons(
         // `kubeclaw/link_device`: the reason carries the hash of the identity asked for, so `ApprovalKey::stored` decides it per call.
         ToolSource::Builtin(_) => {
             if gated(source) {
-                let field = |k: &str| arguments.get(k).and_then(Value::as_str).unwrap_or("");
-                let hash = crate::identity_link::identity_hash12(field("channel_instance"), field("native_identity"));
+                let hash = crate::identity_link::identity_hash_of(arguments);
                 out.push(serde_json::json!({"kind": "link_device", "identity": hash}));
             }
         }
@@ -1094,9 +1093,23 @@ impl ApprovalKey {
         }
     }
 
+    /// The key of a live call of `source`: a `kubeclaw/link_device` call is keyed by the identity hash its reason carries (so extra fields in
+    /// the arguments never make a declined identity a new call), a sandbox call per call, else [`ApprovalKey::live`].
+    pub fn of_call(source: &ToolSource, statically_gated: bool, tool: &str, canonical_args: &str, arguments: &Value) -> Self {
+        if matches!(source, ToolSource::Builtin(_)) && gated(source) {
+            return ApprovalKey::Call { tool: tool.to_string(), arguments_sha256: crate::identity_link::identity_hash_of(arguments) };
+        }
+        ApprovalKey::live(statically_gated && !decided_per_call(source), tool, canonical_args)
+    }
+
     /// The key of a stored request (P10): by tool when its reasons name a static gate (any reason that is not a `guard_ask`), else by
     /// tool and the stored digest. Equal to [`ApprovalKey::live`] for the call that raised the request.
     pub fn stored(tool: &str, arguments_sha256: &str, reasons: &Value) -> Self {
+        // A link_device request is keyed by the identity hash of its reason, as `of_call` does for the live call.
+        let link = reasons.as_array().into_iter().flatten().find(|r| r["kind"] == "link_device").and_then(|r| r["identity"].as_str());
+        if let Some(identity) = link {
+            return ApprovalKey::Call { tool: tool.to_string(), arguments_sha256: identity.to_string() };
+        }
         let kinds = || reasons.as_array().into_iter().flatten().filter_map(|r| r["kind"].as_str());
         // A sandbox call is decided per call, however it is gated (S16): the live key of a `Sandbox` source is always the per-call one;
         // so is a link_device call (the reason carries the identity hash).
@@ -1985,8 +1998,8 @@ mod tests {
         let (ca, cb) = (canonical_args(&a), canonical_args(&b));
         // The live key (the gate passes `statically_gated = false` for this source) differs per identity and equals the stored one.
         let (ra, rb) = (approval_reasons(&src, false, &[], &a), approval_reasons(&src, false, &[], &b));
-        let live_a = ApprovalKey::live(gated(&src) && !decided_per_call(&src), tool, &ca);
-        let live_b = ApprovalKey::live(gated(&src) && !decided_per_call(&src), tool, &cb);
+        let live_a = ApprovalKey::of_call(&src, true, tool, &ca, &a);
+        let live_b = ApprovalKey::of_call(&src, true, tool, &cb, &b);
         assert_ne!(live_a, live_b, "one approval never covers another identity");
         assert_eq!(live_a, ApprovalKey::stored(tool, &arguments_sha256(&ca), &ra));
         assert_eq!(live_b, ApprovalKey::stored(tool, &arguments_sha256(&cb), &rb));
@@ -1997,6 +2010,24 @@ mod tests {
         t.record(&live_a, Refusal::Declined);
         assert_eq!(t.recorded(&live_a), Some(Refusal::Declined.text()));
         assert_eq!(t.recorded(&live_b), None);
+    }
+
+    #[test]
+    fn a_junk_field_does_not_make_a_declined_identity_a_new_call() {
+        let tool = crate::identity_link::LINK_DEVICE_TOOL;
+        let src = builtin(tool);
+        let plain = link_args("i", "alice-device");
+        let mut junk = plain.clone();
+        junk["note"] = serde_json::json!("x");
+        assert_ne!(canonical_args(&plain), canonical_args(&junk));
+        let (kp, kj) = (ApprovalKey::of_call(&src, true, tool, &canonical_args(&plain), &plain), ApprovalKey::of_call(&src, true, tool, &canonical_args(&junk), &junk));
+        assert_eq!(kp, kj);
+        // The stored request (its digest covers the junk) maps to the same key.
+        let reasons = approval_reasons(&src, false, &[], &junk);
+        assert_eq!(kp, ApprovalKey::stored(tool, &arguments_sha256(&canonical_args(&junk)), &reasons));
+        let t = TurnApprovals::default();
+        t.record(&kp, Refusal::Declined);
+        assert_eq!(t.recorded(&kj), Some(Refusal::Declined.text()));
     }
 
     #[test]
