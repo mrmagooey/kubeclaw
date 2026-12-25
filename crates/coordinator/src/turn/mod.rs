@@ -736,6 +736,9 @@ pub struct TurnDeps {
     /// a channel ID token a valid admin login, so `oidc_verifier_for_instance` fails closed on one (the PUT refuses
     /// it too; this catches a row written before the admin audience was configured).
     pub admin_oidc_audience: Option<String>,
+    /// The normalised install channel OIDC issuer and admin login issuer (`crate::oidc_issuer::reserved_issuers`).
+    /// A per-instance override naming one of them is refused; empty when neither is configured.
+    pub reserved_oidc_issuers: Vec<String>,
     /// The verifier for `Inbound.signed_payload` when it carries a Matrix
     /// event_id (spec §4, M2d Task 4). `None` when this deployment has no
     /// `KUBECLAW_BROKER_MATRIX_VERIFY_URL` configured -- a channel whose
@@ -6692,6 +6695,7 @@ mod claims_site_tests {
             turn_control: Default::default(),
             oidc: None,
             admin_oidc_audience: None,
+            reserved_oidc_issuers: Vec::new(),
             matrix: None,
             signed_webhook: None,
             health: crate::capability::health::CapabilityHealth::disabled(),

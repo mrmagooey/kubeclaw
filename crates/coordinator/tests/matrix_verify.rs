@@ -156,6 +156,7 @@ async fn spawn_server(
         turn_control: Default::default(),
         oidc: None,
         admin_oidc_audience: None,
+        reserved_oidc_issuers: Vec::new(),
         matrix,
         signed_webhook: None,
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),

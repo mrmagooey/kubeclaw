@@ -3147,6 +3147,7 @@ mod prepare_admit_tests {
             turn_control: Default::default(),
             oidc: None,
             admin_oidc_audience: None,
+            reserved_oidc_issuers: Vec::new(),
             matrix: None,
             signed_webhook: None,
             health: crate::capability::health::CapabilityHealth::disabled(),

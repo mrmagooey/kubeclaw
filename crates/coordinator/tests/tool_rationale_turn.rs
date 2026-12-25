@@ -196,6 +196,7 @@ async fn world(script: Vec<Vec<StreamEvent>>, rationale_on: bool) -> World {
         turn_control: TurnControl::default().with_tool_rationale(rationale_on).into(),
         oidc: None,
         admin_oidc_audience: None,
+        reserved_oidc_issuers: Vec::new(),
         matrix: None,
         signed_webhook: None,
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),

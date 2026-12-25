@@ -28,6 +28,7 @@ pub mod lifecycle;
 pub mod llm;
 pub mod metrics;
 pub mod net;
+pub mod oidc_issuer;
 pub mod output_rules;
 pub mod peer_check;
 pub mod principal_claims;
