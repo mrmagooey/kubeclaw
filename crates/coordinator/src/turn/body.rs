@@ -133,7 +133,7 @@ pub(super) async fn run_turn_body(
     // message, which would make an operational note the model's last input instead of the user's message / task result.
     let system = speaker::append_paragraph(system, tools::unavailable_notes_text(&unavailable));
     // Shared or unowned history is labelled per sender, and the system prompt names who this turn acts for (same per-turn rule).
-    let speakers = speaker::plan(&deps.pool, ctx).await?;
+    let speakers = speaker::plan(&deps.pool, ctx, current_message_id).await?;
     let system = speaker::append_paragraph(system, speakers.as_ref().map(speaker::Speakers::system_line));
     // Pinned once, before this turn's loop appends anything -- see
     // `splice_prompt`'s doc comment for why injected hook context is

@@ -508,3 +508,38 @@ async fn a_turn_with_no_hook_output_is_unchanged() {
     assert_eq!(req.messages.len(), 1, "{:?}", req.messages);
     assert_eq!(req.messages[0].content, serde_json::json!("plain"));
 }
+
+#[tokio::test]
+async fn in_a_labelled_conversation_the_frame_sits_before_the_labelled_user_row() {
+    let w = world(Some(serde_json::json!(POISON)), None, 1).await;
+    // A shared conversation: no owner, so every user row is labelled.
+    sqlx::query("UPDATE conversation SET owner_principal = NULL WHERE id = $1")
+        .bind(w.conv.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let mut ctx = test_ctx(w.conv, w.principal, "chan-a", "t-1");
+    ctx.origin.direct = false;
+    run_turn(
+        &w.deps,
+        ctx,
+        Some("what is the weather".to_string()),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let req = w.llm.requests().remove(0);
+    let (frame, user) = (at(&req, POISON), at(&req, "what is the weather"));
+    assert_eq!(frame + 1, user, "{:?}", req.messages);
+    let text = flat(&req.messages[user]);
+    assert!(
+        text.starts_with("[from ") && text.ends_with("]: what is the weather"),
+        "{text}"
+    );
+    assert_eq!(
+        user,
+        req.messages.len() - 1,
+        "the labelled row stays last: {:?}",
+        req.messages
+    );
+}

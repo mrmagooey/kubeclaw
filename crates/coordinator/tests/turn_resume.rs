@@ -396,7 +396,11 @@ async fn a_crash_right_after_the_input_makes_the_first_model_call_and_replies_on
     // One model call, carrying the stored user message; nothing was injected or re-persisted.
     let reqs = w.llm.requests();
     assert_eq!(reqs.len(), 1);
-    assert_eq!(reqs[0].messages[0].content, json!("do the thing"));
+    // The fixture's input row has no sender information, in an unowned conversation: it reads as an unverified sender.
+    assert_eq!(
+        reqs[0].messages[0].content,
+        json!("[from unverified unknown]: do the thing")
+    );
     let rows = lines(&messages(&w.pool, s.conv).await);
     assert_eq!(
         rows.len(),
@@ -1432,7 +1436,11 @@ async fn a_turn_resumed_after_the_model_changed_replays_its_history_and_complete
         "user, assistant and tool rows replayed: {:?}",
         reqs[0].messages
     );
-    assert_eq!(reqs[0].messages[0].content, json!("do the thing"));
+    // The fixture's input row has no sender information, in an unowned conversation: it reads as an unverified sender.
+    assert_eq!(
+        reqs[0].messages[0].content,
+        json!("[from unverified unknown]: do the thing")
+    );
     assert_eq!(common::result_text(&reqs[0], "tu-1"), "pong");
     let replayed = reqs[0].messages[1].content.to_string();
     assert!(
