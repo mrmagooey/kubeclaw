@@ -18,9 +18,11 @@ pub const MAX_EXPANDED_BYTES: usize = 65_536;
 /// Nesting depth of the inlined schema, the root being depth 1.
 pub const MAX_DEPTH: usize = 32;
 /// `pattern` values plus `patternProperties` keys in the inlined schema.
-pub const MAX_PATTERNS: usize = 64;
+pub const MAX_PATTERNS: usize = 16;
 /// Compiled-program size limit for one pattern, in bytes.
-pub const PATTERN_SIZE_LIMIT: usize = 256 * 1024;
+pub const PATTERN_SIZE_LIMIT: usize = 64 * 1024;
+/// Largest counted repetition (`{n}`, `{n,m}`) a pattern may use.
+pub const MAX_REPEAT: u32 = 100;
 /// Group nesting limit for one pattern.
 pub const PATTERN_NEST_LIMIT: u32 = 32;
 /// Bytes in one pattern.
@@ -270,6 +272,14 @@ impl<'a> Walker<'a> {
         }
         // The raw text, exactly as the validator will read it: any rewrite here would let the probe and the
         // validator see different patterns. The limits keep a pattern the engine accepts from being costly to run.
+        let hir = regex_syntax::ParserBuilder::new()
+            .nest_limit(PATTERN_NEST_LIMIT)
+            .build()
+            .parse(pattern)
+            .map_err(|_| SubsetRefusal::PatternUnsupported)?;
+        if !cheap(&hir) {
+            return Err(SubsetRefusal::PatternUnsupported);
+        }
         regex::RegexBuilder::new(pattern)
             .size_limit(PATTERN_SIZE_LIMIT)
             .nest_limit(PATTERN_NEST_LIMIT)
@@ -308,6 +318,33 @@ impl<'a> Walker<'a> {
         let inlined = self.schema(target, depth + 1);
         self.stack.pop();
         inlined
+    }
+}
+
+/// Whether a parsed pattern avoids the constructs that make evaluation costly: word-boundary assertions (they send
+/// the validator's fallback engine into backtracking) and counted repetition above `MAX_REPEAT`.
+fn cheap(hir: &regex_syntax::hir::Hir) -> bool {
+    use regex_syntax::hir::{HirKind, Look};
+    match hir.kind() {
+        HirKind::Look(l) => !matches!(
+            l,
+            Look::WordAscii
+                | Look::WordAsciiNegate
+                | Look::WordUnicode
+                | Look::WordUnicodeNegate
+                | Look::WordStartAscii
+                | Look::WordEndAscii
+                | Look::WordStartUnicode
+                | Look::WordEndUnicode
+                | Look::WordStartHalfAscii
+                | Look::WordEndHalfAscii
+                | Look::WordStartHalfUnicode
+                | Look::WordEndHalfUnicode
+        ),
+        HirKind::Repetition(r) => r.max.unwrap_or(r.min) <= MAX_REPEAT && cheap(&r.sub),
+        HirKind::Capture(c) => cheap(&c.sub),
+        HirKind::Concat(v) | HirKind::Alternation(v) => v.iter().all(cheap),
+        _ => true,
     }
 }
 
@@ -989,5 +1026,58 @@ mod tests {
             w.bytes
         );
         assert!(w.nodes < 10, "built {} nodes", w.nodes);
+    }
+
+    #[test]
+    fn measured_worst_case_patterns_are_refused() {
+        let pat = |p: &str| inline_bounded(&json!({"pattern": p}));
+        // Each of these was measured at seconds per MiB of input against the validator.
+        for p in [
+            "a[ab]{500}c",
+            "[ab]*a[ab]{3500}c",
+            "(a?){500}a{500}b",
+            "a(?:[ab]{1500}){2}c",
+        ] {
+            assert_eq!(pat(p), Err(SubsetRefusal::PatternUnsupported), "{p}");
+        }
+        // Within the repetition cap but over the compiled-size limit (a large Unicode class repeated).
+        assert_eq!(pat(r"^\w{100}$"), Err(SubsetRefusal::PatternUnsupported));
+        assert!(pat(r"^\w+$").is_ok());
+        // The largest counted repetition allowed, and one past.
+        assert!(pat("^[ab]{100}$").is_ok());
+        assert_eq!(pat("^[ab]{101}$"), Err(SubsetRefusal::PatternUnsupported));
+        assert_eq!(pat("^[ab]{1,101}$"), Err(SubsetRefusal::PatternUnsupported));
+    }
+
+    #[test]
+    fn ordinary_patterns_stay_valid() {
+        let pat = |p: &str| inline_bounded(&json!({"pattern": p}));
+        for p in [
+            r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$",
+            r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            r"^\d{4}-\d{2}-\d{2}$",
+            r"^[a-z0-9-]{1,63}$",
+            r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$",
+            r"^https?://[^\s/$.?#].[^\s]*$",
+        ] {
+            assert!(pat(p).is_ok(), "{p}: {:?}", pat(p));
+        }
+    }
+
+    #[test]
+    fn word_boundary_assertions_are_refused_by_parse_not_by_text() {
+        let pat = |p: &str| inline_bounded(&json!({"pattern": p}));
+        for p in [r"\bfoo", r"foo\B", r"\<a", r"a\>", r"(?:x|\b)y", r"(a\b)+"] {
+            assert_eq!(pat(p), Err(SubsetRefusal::PatternUnsupported), "{p}");
+        }
+        // An escaped backslash followed by `b` is not an assertion.
+        assert!(pat(r"a\\b").is_ok());
+    }
+
+    #[test]
+    fn seventeen_patterns_are_too_many() {
+        let pats = |n: usize| json!({"allOf": (0..n).map(|i| json!({"pattern": format!("^p{i}$")})).collect::<Vec<_>>()});
+        assert!(inline_bounded(&pats(16)).is_ok());
+        assert_eq!(refusal(pats(17)), SubsetRefusal::TooManyPatterns);
     }
 }
