@@ -5,7 +5,7 @@
 //! (fail open): the call goes through, the counter `kubeclaw_capability_schema_unvalidated_total{kind,reason}` moves and one
 //! WARN per (capability, tool, schema) is logged.
 //!
-//! A schema that holds a `pattern` or `patternProperties` also costs regular-expression work per validation, which grows with
+//! A capability-supplied schema (not a registry one, which an operator wrote) that holds a `pattern` or `patternProperties` also costs regular-expression work per validation, which grows with
 //! the instance. `within_pattern_bound` therefore lets such a schema evaluate only instances of at most 4 KiB serialized; a
 //! larger one is not validated (reason `instance_too_large_for_patterns`). The worst accepted patterns then cost about 0.35 s of
 //! CPU per validation; typical schemas about a millisecond.
@@ -14,7 +14,7 @@ use kubeclaw_metrics::CounterVec;
 use kubeclaw_proto::{schema_subset::ALL_REASONS, ArgsSchema, CompileError};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::sync::Mutex;
 
 /// The largest serialized instance a schema with patterns is evaluated against, in bytes.
@@ -66,26 +66,61 @@ pub fn record_unvalidated(kind: SchemaKind, reason: &str) {
     UNVALIDATED.add(&[kind.label(), reason], 1);
 }
 
-/// (capability, tool, schema hash, kind and reason).
-type SeenKey = (String, String, u64, String);
+/// One digest of (capability, tool, schema bytes, kind, reason): the warn-once key.
+fn warn_key(site: &SchemaSite<'_>, schema: &Value, reason: &str) -> u64 {
+    use std::hash::Hasher as _;
+    /// Hashes what is written to it, so the schema is never serialized into a string.
+    struct HashWriter<'a>(&'a mut std::collections::hash_map::DefaultHasher);
+    impl std::io::Write for HashWriter<'_> {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.write(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (site.capability, site.tool, site.kind.label(), reason).hash(&mut h);
+    let _ = serde_json::to_writer(HashWriter(&mut h), schema);
+    h.finish()
+}
 
-/// True the first time `(capability, tool, schema hash, reason)` is seen in this process.
+/// Warnings logged by this process per capability (the warn-once set lets only the first of each key through).
+static WARNED: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+
+/// How many schema warnings this process has logged for `capability`; tests read it to prove warn-once across calls.
+pub fn warnings_logged(capability: &str) -> u64 {
+    let w = WARNED.lock().unwrap_or_else(|p| p.into_inner());
+    w.as_ref()
+        .and_then(|m| m.get(capability))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// True the first time `(capability, tool, schema, kind, reason)` is seen in this process.
 fn first_time(site: &SchemaSite<'_>, schema: &Value, reason: &str) -> bool {
-    static SEEN: Mutex<Option<HashSet<SeenKey>>> = Mutex::new(None);
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    schema.to_string().hash(&mut hasher);
-    let key = (
-        site.capability.to_string(),
-        site.tool.to_string(),
-        hasher.finish(),
-        format!("{}/{reason}", site.kind.label()),
-    );
+    static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+    let key = warn_key(site, schema, reason);
     let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
     let set = seen.get_or_insert_with(Default::default);
     if set.len() >= SEEN_CAP {
         set.clear();
     }
-    set.insert(key)
+    let first = set.insert(key);
+    if first {
+        let mut w = WARNED.lock().unwrap_or_else(|p| p.into_inner());
+        let m = w.get_or_insert_with(Default::default);
+        if m.len() < SEEN_CAP {
+            *m.entry(site.capability.to_string()).or_default() += 1;
+        }
+    }
+    first
+}
+
+/// The tool name as logged: a capability controls it, so it is cut to 64 characters.
+fn log_name(tool: &str) -> String {
+    tool.chars().take(64).collect()
 }
 
 /// Compiles `schema` inside the bounded subset. `None` means "not validated": the metric has moved and the warning has been logged
@@ -120,7 +155,7 @@ pub fn compile_capability_schema(
                 "tool {what} schema is outside the validated subset; it is not validated"
             ),
             CompileError::Invalid(e) => tracing::warn!(
-                capability, tool, error = %e,
+                capability, tool = %log_name(tool), error = %e,
                 "tool {what} schema does not compile; it is not validated"
             ),
         }
@@ -128,7 +163,7 @@ pub fn compile_capability_schema(
     None
 }
 
-/// Whether `instance` may be evaluated against `compiled`: always, unless the schema holds patterns and the instance serializes
+/// Whether `instance` may be evaluated against `compiled`: always for a registry schema; for a capability schema, unless it holds patterns and the instance serializes
 /// to more than `MAX_PATTERN_INSTANCE_BYTES`; then it is counted, warned about once, and not evaluated.
 pub fn within_pattern_bound(
     site: &SchemaSite<'_>,
@@ -136,14 +171,18 @@ pub fn within_pattern_bound(
     compiled: &ArgsSchema,
     instance: &Value,
 ) -> bool {
-    if !compiled.has_patterns() || serialized_len_at_most(instance, MAX_PATTERN_INSTANCE_BYTES) {
+    // Registry schemas are written by the operator, so they stay fully validated at any size.
+    if site.kind == SchemaKind::Registry
+        || !compiled.has_patterns()
+        || serialized_len_at_most(instance, MAX_PATTERN_INSTANCE_BYTES)
+    {
         return true;
     }
     record_unvalidated(site.kind, REASON_INSTANCE_TOO_LARGE);
     if first_time(site, schema, REASON_INSTANCE_TOO_LARGE) {
         tracing::warn!(
             capability = site.capability,
-            tool = site.tool,
+            tool = %log_name(site.tool),
             limit = MAX_PATTERN_INSTANCE_BYTES,
             "a value is too large to check against a tool schema with patterns; it is not validated"
         );
@@ -357,39 +396,103 @@ mod tests {
         assert_eq!(warns, 2, "one per tool, not one per call: {text}");
     }
 
+    /// Every place a schema validator can be built or the guarded type named is on a short allowlist, so a new unguarded build
+    /// (or a new use of the type) fails here.
     #[test]
     fn the_sources_build_validators_only_through_the_guard() {
-        // `ArgsSchema::compile` (unguarded text path) is used nowhere outside proto; the guarded compile is only called here.
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let lib = format!("json{}", "schema");
+        let library_tokens = [
+            lib.clone(),
+            format!("validator{}for", "_"),
+            format!("{lib}::options"),
+            format!("Validator{}new", "::"),
+        ];
+        let type_token = format!("Args{}", "Schema");
+        // The library and its validators: the proto schema modules and the OpenAPI response checker.
+        let library_ok = |rel: &str| {
+            (rel.starts_with("proto/src/schema") && rel.ends_with(".rs"))
+                || rel == "coordinator/src/admin/openapi/check.rs"
+        };
+        // The guarded type: all of proto, the guard itself, and the per-tool cache that holds the compiled schema.
+        let type_ok = |rel: &str| {
+            rel.starts_with("proto/src/")
+                || rel == "coordinator/src/schema_guard.rs"
+                || rel == "coordinator/src/turn/tools.rs"
+        };
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut hits = Vec::new();
-        let mut stack = vec![root];
-        while let Some(dir) = stack.pop() {
-            for e in std::fs::read_dir(&dir).unwrap().flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    let name = p.file_name().unwrap().to_string_lossy().to_string();
-                    if name != "target"
-                        && name != "tests"
-                        && name != "proto"
-                        && !name.starts_with('.')
-                    {
+        let mut files = Vec::new();
+        for krate in std::fs::read_dir(&crates).unwrap().flatten() {
+            let mut stack = vec![krate.path().join("src")];
+            while let Some(dir) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
                         stack.push(p);
-                    }
-                } else if p.extension().is_some_and(|x| x == "rs")
-                    && !p.ends_with("schema_guard.rs")
-                {
-                    let text = std::fs::read_to_string(&p).unwrap_or_default();
-                    for needle in ["ArgsSchema::compile(", "ArgsSchema::compile_checked("] {
-                        if text.contains(needle) {
-                            hits.push(format!("{}: {needle}", p.display()));
-                        }
+                    } else if p.extension().is_some_and(|x| x == "rs") {
+                        files.push(p);
                     }
                 }
             }
         }
         assert!(
+            files.len() > 100,
+            "the scan found too few sources: {}",
+            files.len()
+        );
+        for p in files {
+            let rel = p
+                .strip_prefix(&crates)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = std::fs::read_to_string(&p).unwrap_or_default();
+            // Comment lines (`//`, `///`, `//!`) never build anything.
+            let code: String = text
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !library_ok(&rel) {
+                for t in &library_tokens {
+                    if code.contains(t.as_str()) {
+                        hits.push(format!("{rel}: {t}"));
+                    }
+                }
+            }
+            if !type_ok(&rel) && code.contains(type_token.as_str()) {
+                hits.push(format!("{rel}: {type_token}"));
+            }
+        }
+        assert!(
             hits.is_empty(),
             "compile capability schemas through schema_guard: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn a_registry_schema_is_validated_at_any_size() {
+        let site = SchemaSite {
+            kind: SchemaKind::Registry,
+            capability: "registry",
+            tool: "t",
+        };
+        let patterned =
+            json!({"type": "object", "properties": {"a": {"type": "string", "pattern": "^a"}}});
+        let c = ArgsSchema::compile_checked(&patterned).unwrap();
+        let big = json!({"a": "b".repeat(MAX_PATTERN_INSTANCE_BYTES * 2)});
+        assert!(within_pattern_bound(&site, &patterned, &c, &big));
+        assert!(!c.is_valid(&big), "and the bad value is refused");
+        let capability = SchemaSite {
+            kind: SchemaKind::Input,
+            ..site
+        };
+        assert!(
+            !within_pattern_bound(&capability, &patterned, &c, &big),
+            "a capability schema is bounded"
         );
     }
 }

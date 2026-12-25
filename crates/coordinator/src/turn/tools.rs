@@ -1924,6 +1924,13 @@ mod args_check_tests {
     }
 
     #[test]
+    fn a_large_bad_instance_against_a_patterned_registry_schema_is_still_refused() {
+        let site = SchemaSite { kind: SchemaKind::Registry, capability: "registry", tool: "t" };
+        let big_bad = serde_json::json!({"a": "A".repeat(crate::schema_guard::MAX_PATTERN_INSTANCE_BYTES * 2)});
+        assert!(ToolArgsCheck::default().check("t", &site, &patterned(), &big_bad).is_err());
+    }
+
+    #[test]
     fn a_large_instance_against_an_unpatterned_schema_is_still_validated() {
         let schema = serde_json::json!({"type":"object","properties":{"a":{"type":"integer"}}});
         let big_bad = serde_json::json!({"a": "A".repeat(crate::schema_guard::MAX_PATTERN_INSTANCE_BYTES * 2)});

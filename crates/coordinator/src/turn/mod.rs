@@ -2239,7 +2239,7 @@ async fn admit_tool_call_steps<'a>(
             ),
         };
         // A guard's rewrite is untrusted: it must satisfy the tool's own input schema, and a builtin (no admission-time schema)
-        // cannot be rewritten at all. The text is never shown to anyone; the row just fails.
+        // cannot be rewritten at all (the row just fails). A rewrite over 4 KiB against a patterned capability schema is not validated.
         let rewrite_ok = |new: &serde_json::Value| -> Result<(), String> {
             if matches!(tool.source, ToolSource::Builtin(_) | ToolSource::Agent { .. }) {
                 return Err("rewrite is not valid for a builtin tool".to_string());
