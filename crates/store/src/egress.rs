@@ -173,7 +173,7 @@ pub async fn register_workload(pool: &PgPool, w: &Workload) -> anyhow::Result<()
 pub enum RegisterOutcome {
     /// The row exists and has not ended.
     Live,
-    /// The user is erased (or gone), so no row was written.
+    /// The user is erased, so no row was written. (A user row that does not exist is not checked: the insert goes ahead and reads back `Live`.)
     ErasedPrincipal,
     /// A row for this id exists and has already ended (a reused id): the caller must not start a Job under it.
     Ended,
@@ -220,7 +220,7 @@ pub async fn register_live_workload(
     Ok(match ended {
         Some(false) => RegisterOutcome::Live,
         Some(true) => RegisterOutcome::Ended,
-        None => RegisterOutcome::ErasedPrincipal,
+        None => anyhow::bail!("egress_workload row missing right after its insert"),
     })
 }
 

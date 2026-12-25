@@ -266,7 +266,7 @@ pub async fn prune_egress_workloads_batch(pool: &PgPool, older_than: Duration, l
         "WITH picked AS MATERIALIZED ( \
              SELECT w.job_id FROM egress_workload w WHERE w.ended_at IS NOT NULL AND w.ended_at < now() - ($1 + interval '604860 seconds') \
                AND NOT EXISTS (SELECT 1 FROM egress_event e WHERE e.job_id = w.job_id OR e.workload = w.job_id::text) \
-             ORDER BY w.ended_at, w.job_id LIMIT $2 FOR UPDATE OF w SKIP LOCKED) \
+             ORDER BY w.created_at, w.job_id LIMIT $2 FOR UPDATE OF w SKIP LOCKED) \
          DELETE FROM egress_workload w USING picked p WHERE w.job_id = p.job_id AND w.ended_at IS NOT NULL AND w.ended_at < now() - ($1 + interval '604860 seconds')",
     )
     .bind(older_than)
