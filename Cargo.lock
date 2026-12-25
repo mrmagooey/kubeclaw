@@ -2330,6 +2330,7 @@ dependencies = [
  "once_cell",
  "prost",
  "protoc-bin-vendored",
+ "regex",
  "serde_json",
  "tonic",
  "tonic-build",

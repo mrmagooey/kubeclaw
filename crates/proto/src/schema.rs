@@ -267,22 +267,64 @@ pub fn validate_args_json_schema(schema: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Why `ArgsSchema::compile_checked` refused a schema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompileError {
+    /// Outside the bounded subset: accepted by the platform but never evaluated.
+    Outside(crate::schema_subset::SubsetRefusal),
+    /// Inside the subset, but the `jsonschema` library still refuses to build it.
+    Invalid(String),
+}
+
+impl CompileError {
+    /// Closed metric label; one of `schema_subset::ALL_REASONS`.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            CompileError::Outside(r) => r.reason(),
+            CompileError::Invalid(_) => "invalid",
+        }
+    }
+}
+
+impl std::fmt::Display for CompileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CompileError::Outside(r) => {
+                write!(f, "outside the validated subset ({})", r.reason())
+            }
+            CompileError::Invalid(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for CompileError {}
+
 /// A compiled tool-argument schema (a registry tool's `args_json_schema` or a capability's MCP `inputSchema`), for
 /// checking model-produced `arguments` before dispatch. Compiled through `build_validator`, so a `$ref` to an
 /// external resource is refused at compile time, never fetched.
 pub struct ArgsSchema(jsonschema::Validator);
 
 impl ArgsSchema {
-    /// `Err` when `schema` is not a compilable JSON Schema (the caller decides what that means; the dispatch path fails open).
+    /// `Err` when `schema` is outside the validated subset or is not a compilable JSON Schema (the caller decides
+    /// what that means; the dispatch path fails open). The text starts `outside the validated subset (<reason>)` for
+    /// the first kind.
     pub fn compile(schema: &Value) -> Result<Self, String> {
+        Self::compile_checked(schema).map_err(|e| e.to_string())
+    }
+
+    /// Like `compile`, but says why: the schema is first reduced to the bounded subset (`inline_bounded`), and the
+    /// validator is built from the inlined copy, never from `schema`, so no recursive or unbounded schema ever
+    /// reaches the `jsonschema` library.
+    pub fn compile_checked(schema: &Value) -> Result<Self, CompileError> {
+        let inlined = crate::schema_subset::inline_bounded(schema).map_err(CompileError::Outside)?;
         // `format` stays annotation-only whatever `$schema` declares (draft-04/06/07 would otherwise assert it): a
         // loosely formed uri/email from the model must not be refused where a 2020-12 schema would accept it.
         jsonschema::options()
             .with_retriever(NoExternalResolution)
             .should_validate_formats(false)
-            .build(schema)
+            .build(&inlined)
             .map(Self)
-            .map_err(|e| e.to_string())
+            .map_err(|e| CompileError::Invalid(e.to_string()))
     }
 
     /// Whether `args` satisfies the schema; builds no violation text.

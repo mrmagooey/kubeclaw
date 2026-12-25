@@ -14,8 +14,11 @@ pub use tonic;
 #[cfg(feature = "schemas")]
 mod schema;
 #[cfg(feature = "schemas")]
+pub mod schema_subset;
+#[cfg(feature = "schemas")]
 pub use schema::{
-    manifest_document, validate, validate_args_json_schema, ArgsSchema, SchemaError, SchemaKind,
+    manifest_document, validate, validate_args_json_schema, ArgsSchema, CompileError, SchemaError,
+    SchemaKind,
 };
 
 /// HTTP header carrying a workload's capability token to the broker.
