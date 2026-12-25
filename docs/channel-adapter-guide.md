@@ -1289,7 +1289,7 @@ What you must do:
 5. **`conversation_kind`.** Set `CONVERSATION_KIND_DIRECT` for one-to-one conversations and
    `CONVERSATION_KIND_GROUP` for groups. A coordinator treats anything else (including UNSPECIFIED) as
    GROUP for `dm_only`, `/secret` and link redemption (UNSPECIFIED is also not-GROUP for ownership claiming on `oidc_jwt`, section 8a); lying is a trust breach. An adapter that sends no `conversation_kind` cannot redeem link codes
-   and, on an `adapter_attested` instance, gets every message refused (`group_tools_disabled`).
+   and, on an `adapter_attested` instance, gets every message refused (`group_tools_disabled`). Send DIRECT for a genuine one-to-one conversation: otherwise the model sees sender labels on every message and `kubeclaw/link_device` is not offered.
 6. **Link codes.** Do not forward, log or store a link code; send it as a normal message from the user.
    It will be intercepted; do not echo it.
 7. **One live instance per transport account**, and a stable instance id across redeploys (a rename

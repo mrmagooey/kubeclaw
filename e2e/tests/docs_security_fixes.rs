@@ -268,6 +268,7 @@ fn signed_webhook_and_hook_frame_are_documented() {
         &read_norm(ADAPTER_GUIDE),
         &[
             "the key is derived from its decoded bytes",
+            "Send DIRECT for a genuine one-to-one conversation: otherwise the model sees sender labels on every message and `kubeclaw/link_device` is not offered.",
             "clamped when the config is loaded",
         ],
     );

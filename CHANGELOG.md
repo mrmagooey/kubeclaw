@@ -71,6 +71,8 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 - Signed webhooks: the signature is decoded from hex before it is used, so every letter case of one delivery is one replay record; an empty, odd-length or non-hex signature is `signature_invalid` before the broker is called; a stored `max_skew_secs` is clamped to 1 to 900.
 - Capability and registry tool schemas are evaluated only inside a bounded subset (limits and reasons in INSTALL "Capability tool schemas: the validated subset"); a schema outside it is accepted and not validated, and a capability schema with patterns validates only values of at most 4 KiB.
 
+- Conversations that the adapter does not declare `conversation_kind` DIRECT now show the model sender labels and the acting-principal system line, even with one person and an owner, and `kubeclaw/link_device` is not offered in them; adapters should send DIRECT for a genuine one-to-one conversation (adapter guide, section 5).
+
 ### Fixed
 
 - The detached tool listing of an API or capability start no longer writes spurious `start_agent` deny rows to `authz_audit`.
