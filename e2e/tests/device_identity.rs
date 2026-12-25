@@ -6,7 +6,7 @@
 // (the tests share the global attested-ceiling role).
 mod support;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::time::Duration;
 use support::device::*;
 use support::*;
@@ -224,19 +224,20 @@ fn an_event_flood_is_bounded_and_the_first_drop_is_audited() -> Result<()> {
     Ok(())
 }
 
-/// Task 6: request a code on the verified web channel (a user with identity:link), send it from the vehicle's declared DM identity,
+/// Task 6: the owner requests a code in a direct conversation (approving the call on the channel), send it from the vehicle's declared DM identity,
 /// confirm, and the device is linked to that principal: before linking the vehicle identity is anonymous (the echo capability is not
 /// even visible); after, the capability answers and reports the attested trust level.
 #[test]
 fn a_link_code_requested_on_a_verified_channel_links_the_vehicle_identity_after_consent() -> Result<()> {
     let env = device_env();
     set_ceiling_role(env, "attested-ceiling", &["capability:echo"], &[])?; // the operator step (idempotent)
-    // The strong side: an OIDC web session whose principal may request codes and holds capability:echo (the observable that proves WHO
-    // the device resolves to). The guard deletes this run's link codes (the hourly issuance cap counts retained rows).
-    let (session, principal_id, _codes) = oidc_web_requester(&["tool:kubeclaw/link_device", "identity:link", "capability:echo"])?;
+    // The owner is the seeded device user (`e2e-user`). A link code is requested in the vehicle's direct conversation, as the owner, and
+    // the call parks on the owner's approval, which is decided on the channel; the web channel declares no conversation kind, so it cannot
+    // ask. The capability the device resolves to after linking (echo, from the seed) shows WHO it links to.
+    let _grants = LinkGrants::for_link_device(env)?;
+    let principal_id = psql_scalar(&format!(r#"SELECT id FROM "user" WHERE username = '{DEVICE_USER}'"#))?;
     let aci = fresh_aci();
-    let reply = session.say(&format!("CALL_TOOL:kubeclaw/link_device:{{\"channel_instance\":\"{DEVICE_INSTANCE}\",\"native_identity\":\"{aci}\"}}"), &unique("lc-req"))?;
-    let code = code_in(&reply)?;
+    let code = request_link_code(env, &aci)?;
     let probe = "CALL_TOOL:echo__whoami:{}";
     // --- before redemption: anonymous => the capability is not visible ---
     let anon = env.say_full(&aci, &unique("conv-lc-0"), "direct", probe, "fp-lc", &unique("m"))?;
@@ -255,29 +256,20 @@ fn a_link_code_requested_on_a_verified_channel_links_the_vehicle_identity_after_
     let linked = env.say_full(&aci, &conv, "direct", "YES", "fp-lc", &unique("m"))?;
     assert_eq!(linked.text, "This account is now linked.");
     let owner = psql_scalar(&format!("SELECT user_id::text FROM identity WHERE provider = 'channel:{DEVICE_INSTANCE}' AND subject = '{aci}'"))?;
-    assert_eq!(owner.trim(), principal_id, "the device is linked to the principal that requested the code");
+    assert_eq!(owner.trim(), principal_id.trim(), "the device is linked to the principal that requested the code");
     let capped = env.say_full(&aci, &unique("conv-lc-3"), "direct", probe, "fp-lc", &unique("m"))?;
     assert_eq!(first_json_object(&capped.text)?, serde_json::json!({"channel_verified": false, "channel_trust": "attested"}),
-        "linked: the OIDC principal's capability:echo grant now applies, capped by attested-ceiling: {capped:?}");
+        "linked: the owner's capability:echo grant now applies, capped by attested-ceiling: {capped:?}");
     env.unlink_aci(&aci);
     Ok(())
-}
-
-/// The tool result reaches the reply as compact JSON after "tool result received: " (fake-llm), so parse it; do not split on whitespace.
-fn code_in(reply: &str) -> Result<String> {
-    let v = first_json_object(reply)?;
-    v["code"].as_str().map(str::to_string).with_context(|| format!("the tool result carried no code: {reply}"))
 }
 
 /// Task 6: the group variant burns the code; an UNSPECIFIED-kind send cannot redeem either.
 #[test]
 fn a_link_code_sent_in_a_group_or_with_an_unspecified_kind_is_burned() -> Result<()> {
     let env = device_env();
-    let (session, _principal_id, _codes) = oidc_web_requester(&["tool:kubeclaw/link_device", "identity:link"])?;
-    let request = |aci: &str| -> Result<String> {
-        let r = session.say(&format!("CALL_TOOL:kubeclaw/link_device:{{\"channel_instance\":\"{DEVICE_INSTANCE}\",\"native_identity\":\"{aci}\"}}"), &unique("lcg-req"))?;
-        code_in(&r)
-    };
+    let _grants = LinkGrants::for_link_device(env)?;
+    let request = |aci: &str| -> Result<String> { request_link_code(env, aci) };
     for kind in ["group", "unspecified"] {
         let aci = fresh_aci();
         let code = request(&aci)?;

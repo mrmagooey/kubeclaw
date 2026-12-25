@@ -2519,6 +2519,21 @@ mod tests {
     }
 
     #[test]
+    fn cycle_schema_lists_cyclic_schemas_and_returns_structured_content() {
+        let listed = tools_list_result();
+        let tool = listed["tools"].as_array().unwrap().iter().find(|t| t["name"] == "cycle_schema").unwrap();
+        for key in ["inputSchema", "outputSchema"] {
+            let defs = &tool[key]["$defs"];
+            assert_eq!(defs["a"]["properties"]["next"]["$ref"], "#/$defs/b", "{key}: {tool}");
+            assert_eq!(defs["b"]["properties"]["next"]["$ref"], "#/$defs/a", "{key}: {tool}");
+        }
+        let got = handle_tools_call(&json!({"name": "cycle_schema", "arguments": {"value": "v"}}), "p", &json!({})).unwrap();
+        assert_eq!(got["structuredContent"], json!({"echo": "v"}));
+        assert_eq!(got["content"], json!([]));
+        assert_eq!(got["isError"], false);
+    }
+
+    #[test]
     fn structured_echo_returns_only_structured_content_and_is_listed_with_its_schema() {
         let call = |arguments: Value| handle_tools_call(&json!({"name": "structured_echo", "arguments": arguments}), "p", &json!({})).unwrap();
         let ok = call(json!({"value": "x"}));

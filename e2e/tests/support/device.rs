@@ -436,3 +436,96 @@ pub fn oidc_web_requester(grants: &[&str]) -> Result<(OidcWebSession, String, Li
     grant_resources_to_oidc_principal(&principal_id, grants)?;
     Ok((session, principal_id, cleanup))
 }
+
+// ---------- `kubeclaw/link_device` through the owner's approval ----------
+//
+// The tool is offered only in an inbound turn the adapter declared direct, every call parks on an approval of its owner, and the
+// owner decides it on the channel session (`/approve <code>`). The web channel never declares a kind, so a link code is requested
+// through the vehicle's direct conversation as the seeded owner (`e2e-user`, user `DEVICE_USER`).
+
+pub const LINK_TOOL: &str = "kubeclaw/link_device";
+const LINK_BUDGET: Duration = Duration::from_secs(90);
+
+/// Grants `DEVICE_USER` `invoke` on `resources` (a role bound to the user) and widens `attested-ceiling` by the same; both undone on drop.
+pub struct LinkGrants {
+    role: String,
+    resources: Vec<String>,
+}
+
+impl LinkGrants {
+    /// The grants a link code request needs: the tool and the `identity:link` permission.
+    pub fn for_link_device(env: &DeviceEnv) -> Result<LinkGrants> {
+        LinkGrants::new(env, &[&format!("tool:{LINK_TOOL}"), "identity:link"])
+    }
+
+    pub fn new(env: &DeviceEnv, resources: &[&str]) -> Result<LinkGrants> {
+        set_ceiling_role(env, "attested-ceiling", resources, &[])?;
+        let role = format!("e2e-link-grant-{}", std::process::id());
+        let user_id = psql_scalar(&format!(r#"SELECT id FROM "user" WHERE username = '{DEVICE_USER}'"#))?;
+        ensure!(!user_id.is_empty(), "HARNESS_BROKEN: no user {DEVICE_USER}");
+        psql_scalar(&format!("DELETE FROM role WHERE name = '{role}'"))?;
+        for resource in resources {
+            psql_scalar(&format!(
+                "WITH r AS (INSERT INTO role (name) VALUES ('{role}') ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id), \
+                 rp AS (INSERT INTO role_permission (role_id, verb, resource) SELECT id, 'invoke', '{resource}' FROM r RETURNING role_id) \
+                 INSERT INTO role_binding (role_id, subject_kind, subject_id) SELECT id, 'user', '{user_id}' FROM r ON CONFLICT DO NOTHING"
+            ))?;
+        }
+        Ok(LinkGrants { role, resources: resources.iter().map(|r| r.to_string()).collect() })
+    }
+}
+
+impl Drop for LinkGrants {
+    fn drop(&mut self) {
+        let _ = psql_scalar(&format!("DELETE FROM role WHERE name = '{}'", self.role));
+        let remove: Vec<&str> = self.resources.iter().map(String::as_str).collect();
+        let _ = set_ceiling_role(device_env(), "attested-ceiling", &[], &remove);
+        let _ = psql_scalar("DELETE FROM link_code");
+    }
+}
+
+/// Posts one direct message from the owner without waiting for the reply (a turn that parks on an approval has none yet).
+pub fn post_direct(env: &DeviceEnv, conv: &str, text: &str) -> Result<()> {
+    let (status, body) = env.vehicle.post_inbound(&serde_json::json!({
+        "native_identity": "e2e-user", "conversation_ref": conv, "text": text, "kind": "direct", "fingerprint": "", "message_id": unique("m"),
+    }))?;
+    ensure!(status == 202, "the vehicle refused the inbound ({status}): {body}");
+    Ok(())
+}
+
+/// The first reply of `conv` after `after` that satisfies `want`, with the vehicle's last sequence number.
+pub fn wait_reply_where(env: &DeviceEnv, conv: &str, after: u64, what: &str, want: impl Fn(&str) -> bool) -> Result<(String, u64)> {
+    let seen = std::cell::RefCell::new(Vec::<String>::new());
+    wait_until(
+        what,
+        LINK_BUDGET,
+        Duration::from_millis(300),
+        || {
+            let (replies, last) = env.vehicle.replies(after)?;
+            let mine: Vec<String> = replies.into_iter().filter(|r| r.conversation_ref == conv).map(|r| r.text).collect();
+            *seen.borrow_mut() = mine.clone();
+            Ok(mine.into_iter().find(|t| want(t)).map(|t| (t, last)))
+        },
+        || format!("{:?}", seen.borrow()),
+    )
+}
+
+/// The model's call of `kubeclaw/link_device` for `identity` on the device instance (a plain, ASCII-graphic identity).
+pub fn link_call(identity: &str) -> String {
+    format!("CALL_TOOL:{LINK_TOOL}:{{\"channel_instance\":\"{DEVICE_INSTANCE}\",\"native_identity\":\"{identity}\"}}")
+}
+
+/// Asks for a link code for `identity` in a fresh direct conversation of the owner, approves the card on the channel, and returns the
+/// code. The caller holds [`LinkGrants::for_link_device`].
+pub fn request_link_code(env: &DeviceEnv, identity: &str) -> Result<String> {
+    let conv = unique("conv-link-req");
+    let after = env.vehicle.last_seq()?;
+    post_direct(env, &conv, &link_call(identity))?;
+    let (prompt, seq) = wait_reply_where(env, &conv, after, "the link_device approval prompt", |t| t.contains("To allow it, reply: /approve "))?;
+    let approval = approval_prompt_code(&prompt);
+    ensure!(approval.len() == 6, "no approval code in the prompt: {prompt:?}");
+    post_direct(env, &conv, &format!("/approve {approval}"))?;
+    let (result, _) = wait_reply_where(env, &conv, seq, "the link code after approval", |t| t.contains("\"code\""))?;
+    let issued = first_json_object(&result)?;
+    issued["code"].as_str().map(str::to_string).with_context(|| format!("the tool result carried no code: {result:?}"))
+}

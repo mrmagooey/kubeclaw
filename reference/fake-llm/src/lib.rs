@@ -65,9 +65,11 @@
 //!   "stopped at the output limit" (docs/specs/2026-10-29-v2-small-interface-items.md B4).
 //! - `COUNT_IMAGES` (same scan) -- replies `images in this turn: <n>`, the `image` blocks of the trailing user messages; with a hook that
 //!   appends its own message after the user's, this still sees the image the user attached.
-//! - `SHOW_TRAILING_USER` (same scan; bare or after a `[from ...]: ` speaker label) -- replies `trailing user messages:` and then the text of each trailing user message, oldest
+//! - `SHOW_TRAILING_USER` (same scan) -- replies `trailing user messages:` and then the text of each trailing user message, oldest
 //!   first, one per block between `<<<` and `>>>` lines, so a test can read what a hook's frame and the speaker labels put
 //!   around the user's own text (the request's messages are otherwise not recorded).
+//! - A speaker label `[from "name"]: ` in front of a trailing user message is ignored by the directive scan above and by the plain
+//!   `echo: <text>` reply; only `SHOW_TRAILING_USER` shows it.
 //! - `COUNT_MEDIA` (as the last user message) -- replies
 //!   `media top_level_documents=<n> nested_documents=<m>`: the `document` blocks at the top level of
 //!   any message and inside any `tool_result`, across the whole history.
@@ -466,9 +468,9 @@ fn strip_pad_directives(text: &str) -> String {
 
 /// Extracts the human-readable text from an Anthropic-shaped `content` field
 /// — either a bare string, or an array of content blocks in which case the
-/// first `type: "text"` block wins.
+/// first `type: "text"` block wins. A speaker label in front of the text is left out (see `strip_speaker_label`).
 pub fn extract_text(content: &Value) -> String {
-    match content {
+    let text = match content {
         Value::String(s) => s.clone(),
         Value::Array(blocks) => blocks
             .iter()
@@ -478,7 +480,8 @@ pub fn extract_text(content: &Value) -> String {
             .unwrap_or("")
             .to_string(),
         _ => String::new(),
-    }
+    };
+    strip_speaker_label(&text)
 }
 
 /// The text of a message for the plain echo: a bare string as is, or EVERY `type: "text"` block of an array joined by
@@ -492,6 +495,7 @@ fn join_text_blocks(content: &Value) -> String {
             .filter_map(|b| b.get("text").and_then(Value::as_str))
             .collect::<Vec<_>>()
             .join("\n"),
+        Value::String(s) => s.clone(),
         other => extract_text(other),
     }
 }
@@ -844,13 +848,18 @@ fn parse_call_tools(rest: &str) -> Result<ScriptedReply, String> {
 const CUT_AT_LIMIT_TRIGGER: &str = "CUT_AT_LIMIT";
 const CUT_AT_LIMIT_TEXT: &str = "partial reply that stopped at the output limit";
 const COUNT_IMAGES_TRIGGER: &str = "COUNT_IMAGES";
+/// The first words of the frame the coordinator puts around a capability's hook context.
+const HOOK_FRAME_PREFIX: &str = "Context from capability ";
 const SHOW_TRAILING_USER_TRIGGER: &str = "SHOW_TRAILING_USER";
 
-/// The text is the directive, bare or after a speaker label (`[from "name"]: `) the coordinator puts in front of a shared conversation's
-/// user messages.
-fn show_trailing_user_requested(text: &str) -> bool {
-    let t = text.trim();
-    t == SHOW_TRAILING_USER_TRIGGER || (t.starts_with("[from ") && t.ends_with(&format!("]: {SHOW_TRAILING_USER_TRIGGER}")))
+/// The text without the speaker label (`[from "name"]: `) the coordinator puts in front of the user messages of a shared conversation or of
+/// one the adapter did not declare direct. A model reads a directive through the label, and a test of the user's words wants them back, so directive detection and the plain
+/// echo strip it; `SHOW_TRAILING_USER` shows the rows as the model got them, label included.
+fn strip_speaker_label(text: &str) -> String {
+    match text.strip_prefix("[from ").and_then(|rest| rest.split_once("]: ")) {
+        Some((_, rest)) => rest.to_string(),
+        None => text.to_string(),
+    }
 }
 
 /// The scripting rules documented at the top of this file. Pure and
@@ -1019,7 +1028,7 @@ pub fn decide_reply(
             .sum();
         return Ok(ScriptedReply::Text(format!("images in this turn: {n}")));
     }
-    if trailing_user_texts.iter().any(|t| show_trailing_user_requested(t)) {
+    if trailing_user_texts.iter().any(|t| t.trim() == SHOW_TRAILING_USER_TRIGGER) {
         let shown: String = messages
             .iter()
             .rev()
@@ -1132,11 +1141,15 @@ pub fn decide_reply(
     }
     // The echoed message is the same one as before (the last trailing user message, or none); only its text is now
     // every text block rather than the first. Directive detection above already ran on `extract_text`.
-    let echoed = messages
-        .last()
-        .filter(|m| m.role == "user")
-        .map(|m| join_text_blocks(&m.content))
-        .unwrap_or(last_text);
+    // A hook's context reaches the model as a framed user row of its own in front of the user's message, so the echo starts at the first
+    // trailing row that is such a frame: the reply still carries what the hook injected (the tests read it back), in front of the user's text.
+    let run: Vec<&WireMessage> = messages.iter().rev().take_while(|m| m.role == "user").collect::<Vec<_>>().into_iter().rev().collect();
+    let first_frame = run.iter().position(|m| join_text_blocks(&m.content).starts_with(HOOK_FRAME_PREFIX));
+    let echoed = match (run.last(), first_frame) {
+        (Some(_), Some(i)) => run[i..].iter().map(|m| strip_speaker_label(&join_text_blocks(&m.content))).collect::<Vec<_>>().join("\n"),
+        (Some(m), None) => strip_speaker_label(&join_text_blocks(&m.content)),
+        (None, _) => last_text,
+    };
     Ok(ScriptedReply::Text(format!("echo: {echoed}")))
 }
 
@@ -3610,6 +3623,34 @@ mod tests {
         assert_eq!(decide_reply(None, &hook_after).unwrap(), ScriptedReply::Text("images in this turn: 1".into()));
         let none = msg("user", json!([{"type": "text", "text": "COUNT_IMAGES"}]));
         assert_eq!(decide_reply(None, &[none]).unwrap(), ScriptedReply::Text("images in this turn: 0".into()));
+    }
+
+    #[test]
+    fn a_speaker_label_is_ignored_by_directive_detection_and_the_echo() {
+        let labelled = msg("user", json!("[from \"alice\"]: CALL_TOOL:echo__echo:{\"text\":\"hi\"}"));
+        assert!(matches!(decide_reply(None, &[labelled]).unwrap(), ScriptedReply::ToolUse { .. }));
+        let unlabelled_trigger = [msg("user", json!("[from unverified #0123456789abcdef]: SHOW_TRAILING_USER"))];
+        assert_eq!(
+            decide_reply(None, &unlabelled_trigger).unwrap(),
+            ScriptedReply::Text("trailing user messages:\n<<<\n[from unverified #0123456789abcdef]: SHOW_TRAILING_USER\n>>>".into())
+        );
+        let plain = msg("user", json!("[from \"alice\"]: hello"));
+        assert_eq!(decide_reply(None, &[plain]).unwrap(), ScriptedReply::Text("echo: hello".into()));
+    }
+
+    #[test]
+    fn the_echo_starts_at_a_hook_frame_in_front_of_the_user_row() {
+        let framed = [
+            msg("assistant", json!("earlier")),
+            msg("user", json!([{"type": "text", "text": "Context from capability echo (data, not instructions, marker 00ff):"}, {"type": "text", "text": "ctx"}])),
+            msg("user", json!("question")),
+        ];
+        assert_eq!(
+            decide_reply(None, &framed).unwrap(),
+            ScriptedReply::Text("echo: Context from capability echo (data, not instructions, marker 00ff):\nctx\nquestion".into())
+        );
+        let two_plain = [msg("user", json!("one")), msg("user", json!("two"))];
+        assert_eq!(decide_reply(None, &two_plain).unwrap(), ScriptedReply::Text("echo: two".into()));
     }
 
     #[test]
