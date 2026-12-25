@@ -88,8 +88,8 @@ impl K8sJobRunner {
         let token = if no_token {
             None
         } else {
-            match self.keyring.mint_with_services(
-                &task_id,
+            match self.keyring.mint_job_with_services(
+                req.task.0,
                 &req.principal.0.to_string(),
                 &creds,
                 &token_pri(&req.principal, &req.services),
@@ -1353,7 +1353,7 @@ pub(super) mod background_tests {
         assert!(!s.iter().any(|(m, _, _)| m == "DELETE"));
     }
 
-    /// The background start mints through `mint_with_services`: descriptors and `pri` are signed in, the token lives
+    /// The background start mints through `mint_job_with_services`: descriptors and `pri` are signed in, the token lives
     /// deadline + 60 s while `svc_exp` is capped at `SERVICE_TOKEN_MAX_TTL`, and service names never reach `creds`.
     #[tokio::test]
     async fn start_bg_token_carries_the_descriptors_pri_and_caps_only_the_descriptors_at_fifteen_minutes(

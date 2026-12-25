@@ -1036,8 +1036,8 @@ mod calls {
         let ring = kubeclaw_broker::KeyRing::generate("k1");
         let mint = |pad: usize| {
             let svc: Vec<SvcDescriptor> = (1..=16u128).map(|n| descriptor(n, pad)).collect();
-            ring.mint_with_services(
-                "w",
+            ring.mint_job_with_services(
+                uuid::Uuid::from_u128(1),
                 "u",
                 &[],
                 "",

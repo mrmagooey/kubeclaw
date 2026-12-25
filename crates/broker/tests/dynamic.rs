@@ -428,6 +428,7 @@ impl Fixture {
                 svc: descs.to_vec(),
                 svc_exp,
                 tid: String::new(),
+                jid: String::new(),
             })
             .unwrap()
     }
@@ -1026,8 +1027,8 @@ async fn missing_invalid_or_unrelated_tokens_are_refused() {
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     // A token from a different keyring.
     let foreign = KeyRing::generate("k9")
-        .mint_with_services(
-            "w",
+        .mint_job_with_services(
+            uuid::Uuid::from_u128(1),
             "p",
             &[],
             &f.owner.to_string(),
@@ -1167,6 +1168,7 @@ async fn a_minted_user_credential_token_stamps_the_users_secret_and_the_audit_li
             svc: vec![d.clone()],
             svc_exp: now_secs() + 60,
             tid: "turn-forged".to_string(),
+            jid: String::new(),
         })
         .unwrap();
     let resp = send(f.broker, Method::GET, Some(&forged), f.svc, "/x", |b| b).await;

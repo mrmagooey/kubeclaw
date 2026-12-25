@@ -10,9 +10,13 @@ const SITES: &[(&str, &str, &str)] = &[
     (
         "jobs/k8s/foreground.rs",
         "attempt_with",
-        "mint_with_services",
+        "mint_job_with_services",
     ),
-    ("jobs/k8s/background.rs", "start_bg", "mint_with_services"),
+    (
+        "jobs/k8s/background.rs",
+        "start_bg",
+        "mint_job_with_services",
+    ),
     (
         "turn/mod.rs",
         "capability_user_credentials_coded",
@@ -61,7 +65,7 @@ const SITES: &[(&str, &str, &str)] = &[
 const METHODS: &[&str] = &[
     "mint",
     "mint_until",
-    "mint_with_services",
+    "mint_job_with_services",
     "mint_with_services_until",
     "mint_user_credentials",
     "mint_tunnel",

@@ -179,6 +179,7 @@ fn token(rig: &Rig, pri: &str, svc: Vec<SvcDescriptor>) -> String {
         svc,
         svc_exp: now + 300,
         tid: String::new(),
+        jid: String::new(),
     };
     rig.ring.sign_claims_unchecked_for_tests(&claims).unwrap()
 }
@@ -697,7 +698,7 @@ fn scoped_token(rig: &Rig, targets: serde_json::Value, svc: Vec<SvcDescriptor>) 
             scope,
         }),
         sub: "user:alice".to_string(),
-        workload: "job-1".to_string(),
+        workload: uuid::Uuid::from_u128(1).to_string(),
         creds: Vec::new(),
         exp: now + 300,
         typ: crate::token::TYP_BROKER_SCOPED.to_string(),
@@ -705,6 +706,7 @@ fn scoped_token(rig: &Rig, targets: serde_json::Value, svc: Vec<SvcDescriptor>) 
         svc,
         svc_exp: now + 300,
         tid: String::new(),
+        jid: uuid::Uuid::from_u128(1).to_string(),
     };
     rig.ring.sign_claims_unchecked_for_tests(&claims).unwrap()
 }

@@ -1415,10 +1415,12 @@ async fn scoped_requests_decide_identically_through_the_adapter() {
     let svc = AuthzService::new(state.clone(), book.clone());
     let mint = |targets: serde_json::Value| {
         let scope = crate::TargetScope::parse(&serde_json::json!({ "targets": targets })).unwrap();
-        ring.mint(
-            "job-1",
+        ring.mint_job_with_services(
+            uuid::Uuid::from_u128(1),
             "user:adp",
             &[CredentialId("s-adp-sc".into())],
+            "",
+            &[],
             Duration::from_secs(60),
             &crate::ScopeClaim::Scoped {
                 root: ROOT.parse().unwrap(),

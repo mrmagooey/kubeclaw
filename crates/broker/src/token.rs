@@ -33,6 +33,17 @@ pub const TYP_TUNNEL: &str = "tunnel";
 /// A broker token minted for a task with a target scope: the `typ` an old verifier does not know, so it
 /// refuses the token instead of ignoring the scope (docs/specs/2026-12-24-v2-task-target-scope.md TS13).
 pub const TYP_BROKER_SCOPED: &str = "broker-scoped";
+/// A broker token minted for a Job (foreground, background or per-call sandbox) in a task without a target scope. It
+/// carries `jid`, the id of the Job it was minted for, which the broker checks against the coordinator's registry of
+/// live Jobs. A verifier that does not know the type refuses the token instead of ignoring `jid`.
+pub const TYP_BROKER_JOB: &str = "broker-job";
+/// The short-lived token the broker presents to the coordinator's Job registry route.
+pub const TYP_BROKER_JOB_QUERY: &str = "broker-job-query";
+/// The `aud` a `broker-job-query` token is pinned to.
+pub const BROKER_JOB_QUERY_AUDIENCE: &str = "coordinator";
+/// The longest lifetime (seconds) a `broker-job-query` token may have; also the lifetime it is minted with.
+pub const BROKER_JOB_QUERY_TTL_SECS: i64 = 30;
+const BROKER_JOB_QUERY_MAX_JTI_LEN: usize = 64;
 /// The delegation twin of `TYP_BROKER_SCOPED`; valid only in Turn or Task mode.
 pub const TYP_DELEGATION_SCOPED: &str = "delegation-scoped";
 /// A scoped token or delegation longer than this (bytes of the signed compact token) is refused at mint, never
@@ -122,7 +133,8 @@ pub struct Claims {
     /// deployed installation of the pre-`typ` token format to migrate, so
     /// making this field optional would only add a silent bypass — a token
     /// missing `typ` fails closed (a deserialize error) instead of being
-    /// treated as whichever type is convenient.
+    /// treated as whichever type is convenient. One of `broker`, `broker-job`, `broker-scoped` (broker verifier) or
+    /// `tunnel` (tunnel verifier); `KeyRing::verify` states which claims each requires and forbids.
     pub typ: String,
     /// The principal (user uuid string) this token acts for; the broker derives per-user secret locators from THIS
     /// value only (never from a request). Empty = none. Omitted from the wire when empty, so existing tokens are
@@ -145,6 +157,38 @@ pub struct Claims {
     /// The target scope of the task this token acts for. Present exactly on `typ: "broker-scoped"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tsc: Option<TaskScopeClaim>,
+    /// The id of the Job this token was minted for (canonical lower-case hyphenated uuid, equal to `workload`). Present
+    /// exactly on `broker-job` tokens and on `broker-scoped` tokens of a Job. Omitted from the wire when empty, so every
+    /// other token stays byte-identical.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub jid: String,
+}
+
+/// What a verified broker token is, as far as Job registration is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobTokenKind {
+    /// Not tied to a Job: channel, capability, per-user credential and tunnel tokens.
+    NotJob,
+    /// A `broker` token of a Job minted before tokens carried `jid` (no `jid`, a uuid `workload`).
+    Legacy,
+    /// A `broker-job` token.
+    Unscoped,
+    /// A `broker-scoped` token of a Job (it carries `jid`).
+    Scoped,
+}
+
+impl Claims {
+    /// The Job-token class of these claims; see [`JobTokenKind`].
+    pub fn job_kind(&self) -> JobTokenKind {
+        match self.typ.as_str() {
+            TYP_BROKER_JOB => JobTokenKind::Unscoped,
+            TYP_BROKER_SCOPED if !self.jid.is_empty() => JobTokenKind::Scoped,
+            TYP_BROKER if self.jid.is_empty() && Uuid::parse_str(&self.workload).is_ok() => {
+                JobTokenKind::Legacy
+            }
+            _ => JobTokenKind::NotJob,
+        }
+    }
 }
 
 impl Claims {
@@ -158,7 +202,7 @@ fn is_zero_i64(v: &i64) -> bool {
     *v == 0
 }
 
-/// The most descriptors one broker token may carry (`mint_with_services` refuses more; `verify` rejects more).
+/// The most descriptors one broker token may carry (`mint_job_with_services` refuses more; `verify` rejects more).
 pub const MAX_SVC_DESCRIPTORS: usize = 16;
 
 /// The service descriptors in a broker token (`Claims::svc_exp`) stop being honoured at most this long after minting
@@ -479,12 +523,90 @@ fn check_delegation_shape(c: &DelegationClaims) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The `typ` a broker token minted for `scope` carries.
-fn broker_typ(scope: &ScopeClaim) -> &'static str {
-    match scope {
-        ScopeClaim::Unscoped => TYP_BROKER,
-        ScopeClaim::Scoped { .. } => TYP_BROKER_SCOPED,
+/// The `typ` a broker token minted for `scope` carries; `job` is true for a token of a registered Job.
+fn broker_typ(scope: &ScopeClaim, job: bool) -> &'static str {
+    match (scope, job) {
+        (ScopeClaim::Scoped { .. }, _) => TYP_BROKER_SCOPED,
+        (ScopeClaim::Unscoped, true) => TYP_BROKER_JOB,
+        (ScopeClaim::Unscoped, false) => TYP_BROKER,
     }
+}
+
+/// The scope claim must be `Unscoped`: only Job tokens and per-call user-credential tokens may carry a scope.
+fn ensure_unscoped(scope: &ScopeClaim, mint: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        matches!(scope, ScopeClaim::Unscoped),
+        "{mint} cannot carry a target scope; a scoped token is minted for a Job or as a user-credential token"
+    );
+    Ok(())
+}
+
+/// `jid` is a canonical uuid: lower case, hyphenated, 36 characters. Anything else is refused, never normalised.
+fn is_canonical_uuid(s: &str) -> bool {
+    s.len() == 36 && Uuid::parse_str(s).is_ok_and(|u| u.to_string() == s)
+}
+
+/// The `typ` matrix of a verified broker token (docs/specs/2026-12-25-v2-token-binding.md 4.8): which claims each `typ`
+/// requires and forbids. Any other `typ` is not a broker token.
+fn check_broker_typ_shape(c: &Claims) -> anyhow::Result<()> {
+    match c.typ.as_str() {
+        TYP_BROKER => {
+            anyhow::ensure!(c.tsc.is_none(), "a broker token must not carry a target scope");
+            anyhow::ensure!(c.jid.is_empty(), "a broker token must not carry a job id");
+        }
+        TYP_BROKER_JOB => {
+            anyhow::ensure!(c.tsc.is_none(), "a broker-job token must not carry a target scope");
+            check_jid_is_workload(c)?;
+        }
+        TYP_BROKER_SCOPED => {
+            let tsc = c
+                .tsc
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("a broker-scoped token must carry a target scope"))?;
+            Uuid::parse_str(&tsc.root)
+                .map_err(|_| anyhow::anyhow!("token scope root '{}' is not a task uuid", tsc.root))?;
+            if c.jid.is_empty() {
+                check_user_credential_shape(c)?;
+            } else {
+                check_jid_is_workload(c)?;
+            }
+        }
+        other => anyhow::bail!("token typ '{other}' is not a broker token"),
+    }
+    Ok(())
+}
+
+/// A Job token's `jid` is a canonical uuid and is the `workload`.
+fn check_jid_is_workload(c: &Claims) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        is_canonical_uuid(&c.jid),
+        "token job id '{}' is not a canonical uuid",
+        c.jid
+    );
+    anyhow::ensure!(c.jid == c.workload, "token job id differs from its workload");
+    Ok(())
+}
+
+/// The per-call user-credential shape of a scoped token (no `jid`): a capability call's one-shot token.
+fn check_user_credential_shape(c: &Claims) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        c.workload.starts_with("capability:"),
+        "a broker-scoped token without a job id must be a capability user-credential token"
+    );
+    anyhow::ensure!(c.creds.is_empty(), "a scoped user-credential token carries no credentials");
+    anyhow::ensure!(
+        !c.pri.is_empty() && c.pri == c.sub,
+        "a scoped user-credential token acts for its own principal"
+    );
+    anyhow::ensure!(!c.tid.is_empty(), "a scoped user-credential token names its turn");
+    anyhow::ensure!(!c.svc.is_empty(), "a scoped user-credential token carries service descriptors");
+    let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+    anyhow::ensure!(
+        c.exp <= now.saturating_add(USER_CREDENTIAL_TTL.as_secs() as i64),
+        "a scoped user-credential token may not live longer than {} seconds",
+        USER_CREDENTIAL_TTL.as_secs()
+    );
+    Ok(())
 }
 
 /// Ed25519 signing/verification keys, addressed by `kid`: the broker's key ring. A newtype over
@@ -561,22 +683,26 @@ impl KeyRing {
         exp: i64,
         scope: &ScopeClaim,
     ) -> anyhow::Result<String> {
+        ensure_unscoped(scope, "a plain broker token")?;
         let claims = Claims {
             sub: principal.to_string(),
             workload: workload.to_string(),
             creds: creds.iter().map(|c| c.0.clone()).collect(),
             exp,
-            typ: broker_typ(scope).to_string(),
+            typ: TYP_BROKER.to_string(),
             pri: String::new(),
             svc: Vec::new(),
             svc_exp: 0,
             tid: String::new(),
-            tsc: TaskScopeClaim::of(scope),
+            tsc: None,
+            jid: String::new(),
         };
         self.sign_claims_scoped(&claims)
     }
 
-    /// Like `mint`, but also names the principal this token acts for and the dynamic services it may spend (spec 4.3).
+    /// The token of a registered Job: names the principal this token acts for and the dynamic services it may spend
+    /// (spec 4.3), and carries `jid`, the Job's id, which is also the `workload`. `typ` is `broker-job`, or
+    /// `broker-scoped` when `scope` is scoped. This is the only function that sets `jid`.
     /// Refuses more than `MAX_SVC_DESCRIPTORS` descriptors, a `pri` that is neither empty nor a uuid, a duplicate
     /// descriptor id, and any descriptor whose `owner` is not exactly `pri`: the coordinator can never sign a token
     /// that acts for one user with another user's service (property P4, first half; the broker re-checks).
@@ -584,9 +710,9 @@ impl KeyRing {
     /// exp)` (zero when there are none), so a long-running job keeps its catalog credentials but its services stop
     /// within 15 minutes.
     #[allow(clippy::too_many_arguments)]
-    pub fn mint_with_services(
+    pub fn mint_job_with_services(
         &self,
-        workload: &str,
+        jid: Uuid,
         principal: &str,
         creds: &[CredentialId],
         pri: &str,
@@ -601,10 +727,11 @@ impl KeyRing {
             let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
             exp.min(now + SERVICE_TOKEN_MAX_TTL.as_secs() as i64)
         };
-        self.mint_services_signed(workload, principal, creds, pri, svc, exp, svc_exp, "", scope)
+        let jid = jid.to_string();
+        self.mint_services_signed(&jid, principal, creds, pri, svc, exp, svc_exp, "", scope, &jid)
     }
 
-    /// `mint_with_services` with the caller stating the absolute expiry (the G6b exchange reports the same `exp`). With
+    /// A plain (non-Job) token with services, with the caller stating the absolute expiry (the G6b exchange reports the same `exp`). With
     /// descriptors an `exp` more than `SERVICE_TOKEN_MAX_TTL` (+1 s) ahead is refused rather than clamped: the caller
     /// owns the sanity of a value it also reports to the client. The descriptors then live exactly as long as the
     /// token (`svc_exp = exp`).
@@ -619,6 +746,7 @@ impl KeyRing {
         exp: i64,
         scope: &ScopeClaim,
     ) -> anyhow::Result<String> {
+        ensure_unscoped(scope, "a plain broker token")?;
         if !svc.is_empty() {
             let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
             anyhow::ensure!(
@@ -628,7 +756,7 @@ impl KeyRing {
             );
         }
         let svc_exp = if svc.is_empty() { 0 } else { exp };
-        self.mint_services_signed(workload, principal, creds, pri, svc, exp, svc_exp, "", scope)
+        self.mint_services_signed(workload, principal, creds, pri, svc, exp, svc_exp, "", scope, "")
     }
 
     /// The per-call token of a capability's `user_credentials` (forgejo #118): `typ` broker, `sub = pri = <principal uuid>`,
@@ -660,6 +788,10 @@ impl KeyRing {
             !turn_id.is_empty(),
             "a user-credential token needs the turn id it was minted for"
         );
+        anyhow::ensure!(
+            matches!(scope, ScopeClaim::Unscoped) || workload.starts_with("capability:"),
+            "a scoped user-credential token is minted for a capability call (workload 'capability:<name>')"
+        );
         let owner = Uuid::parse_str(pri)
             .map_err(|_| anyhow::anyhow!("token principal '{pri}' is not a user uuid"))?;
         anyhow::ensure!(
@@ -667,7 +799,7 @@ impl KeyRing {
             "every descriptor in a user-credential token must be owned by its principal"
         );
         let exp = kubeclaw_capability_sdk::KeyRing::expiry_secs(ttl)?;
-        self.mint_services_signed(workload, pri, &[], pri, svc, exp, exp, turn_id, scope)
+        self.mint_services_signed(workload, pri, &[], pri, svc, exp, exp, turn_id, scope, "")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -682,6 +814,7 @@ impl KeyRing {
         svc_exp: i64,
         tid: &str,
         scope: &ScopeClaim,
+        jid: &str,
     ) -> anyhow::Result<String> {
         check_service_descriptors(pri, svc)?;
         let claims = Claims {
@@ -689,12 +822,13 @@ impl KeyRing {
             workload: workload.to_string(),
             creds: creds.iter().map(|c| c.0.clone()).collect(),
             exp,
-            typ: broker_typ(scope).to_string(),
+            typ: broker_typ(scope, !jid.is_empty()).to_string(),
             pri: pri.to_string(),
             svc: svc.to_vec(),
             svc_exp,
             tid: tid.to_string(),
             tsc: TaskScopeClaim::of(scope),
+            jid: jid.to_string(),
         };
         self.sign_claims_scoped(&claims)
     }
@@ -744,6 +878,7 @@ impl KeyRing {
             svc_exp: 0,
             tid: String::new(),
             tsc: None,
+            jid: String::new(),
         };
         self.sign(&claims)
     }
@@ -765,21 +900,7 @@ impl KeyRing {
         validation.leeway = 0;
 
         let mut data = jsonwebtoken::decode::<Claims>(token, &decoding_key, &validation)?;
-        match data.claims.typ.as_str() {
-            TYP_BROKER => anyhow::ensure!(
-                data.claims.tsc.is_none(),
-                "a broker token must not carry a target scope"
-            ),
-            TYP_BROKER_SCOPED => {
-                let tsc = data.claims.tsc.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!("a broker-scoped token must carry a target scope")
-                })?;
-                Uuid::parse_str(&tsc.root).map_err(|_| {
-                    anyhow::anyhow!("token scope root '{}' is not a task uuid", tsc.root)
-                })?;
-            }
-            other => anyhow::bail!("token typ '{other}' is not a broker token"),
-        }
+        check_broker_typ_shape(&data.claims)?;
         if data.claims.svc.len() > MAX_SVC_DESCRIPTORS {
             anyhow::bail!(
                 "broker token carries {} service descriptors (maximum {MAX_SVC_DESCRIPTORS})",
@@ -821,6 +942,7 @@ impl KeyRing {
             data.claims.tsc.is_none(),
             "a tunnel token must not carry a target scope"
         );
+        anyhow::ensure!(data.claims.jid.is_empty(), "a tunnel token must not carry a job id");
         Ok(data.claims)
     }
 
@@ -1082,6 +1204,76 @@ impl EgressReportVerify for VerifyingKeyRing {
     }
 }
 
+/// Claims of a `broker-job-query` token: `{typ:"broker-job-query", aud:"coordinator", jid, jti, iat, exp}` and nothing
+/// else. It authorises exactly one thing: asking the coordinator's Job registry route about the Job `jid`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerJobQueryClaims {
+    pub typ: String,
+    pub aud: String,
+    pub jid: String,
+    pub jti: String,
+    pub iat: i64,
+    pub exp: i64,
+}
+
+impl KeyRing {
+    /// Mints a `broker-job-query` token for `jid` (`aud` `coordinator`, `BROKER_JOB_QUERY_TTL_SECS` lifetime). No other
+    /// verifier accepts it.
+    pub fn mint_job_query(&self, jid: Uuid) -> anyhow::Result<String> {
+        let iat = kubeclaw_capability_sdk::KeyRing::expiry_secs(Duration::ZERO)?;
+        let exp = iat
+            .checked_add(BROKER_JOB_QUERY_TTL_SECS)
+            .ok_or_else(|| anyhow::anyhow!("broker-job-query token expiry overflows i64"))?;
+        self.sign(&BrokerJobQueryClaims {
+            typ: TYP_BROKER_JOB_QUERY.to_string(),
+            aud: BROKER_JOB_QUERY_AUDIENCE.to_string(),
+            jid: jid.to_string(),
+            jti: Uuid::new_v4().to_string(),
+            iat,
+            exp,
+        })
+    }
+}
+
+/// The coordinator-side verifier of `broker-job-query` tokens, as an extension trait on the SDK's `VerifyingKeyRing`.
+pub trait BrokerJobQueryVerify {
+    /// Fully fail-closed verification against the current clock. The caller compares `jid` with the route's path.
+    fn verify_broker_job_query(&self, token: &str) -> anyhow::Result<BrokerJobQueryClaims>;
+}
+
+impl BrokerJobQueryVerify for VerifyingKeyRing {
+    /// Unknown `kid`, bad signature, expiry (zero leeway), `aud != coordinator`, `typ != broker-job-query`, a lifetime
+    /// outside `1..=30` seconds, a `jid` that is not a canonical uuid, or a missing/oversized `jti` are all `Err`.
+    fn verify_broker_job_query(&self, token: &str) -> anyhow::Result<BrokerJobQueryClaims> {
+        let decoding_key = self.decoding_key(token)?;
+        let mut validation = Validation::new(Algorithm::EdDSA);
+        validation.leeway = 0;
+        validation.set_audience(&[BROKER_JOB_QUERY_AUDIENCE]);
+        validation.set_required_spec_claims(&["exp", "aud"]);
+        let claims =
+            jsonwebtoken::decode::<BrokerJobQueryClaims>(token, &decoding_key, &validation)?.claims;
+        if claims.typ != TYP_BROKER_JOB_QUERY {
+            anyhow::bail!("token typ '{}' is not a broker-job-query token", claims.typ);
+        }
+        let lifetime = claims
+            .exp
+            .checked_sub(claims.iat)
+            .ok_or_else(|| anyhow::anyhow!("broker-job-query token timestamps overflow"))?;
+        if !(1..=BROKER_JOB_QUERY_TTL_SECS).contains(&lifetime) {
+            anyhow::bail!(
+                "broker-job-query token lifetime {lifetime}s is outside 1..={BROKER_JOB_QUERY_TTL_SECS}s"
+            );
+        }
+        if !is_canonical_uuid(&claims.jid) {
+            anyhow::bail!("broker-job-query token job id is not a canonical uuid");
+        }
+        if claims.jti.is_empty() || claims.jti.len() > BROKER_JOB_QUERY_MAX_JTI_LEN {
+            anyhow::bail!("broker-job-query token has no usable jti");
+        }
+        Ok(claims)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1089,6 +1281,9 @@ mod tests {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use kubeclaw_capability_sdk::IdentityTokenClaims;
     use std::time::Duration;
+
+    /// The Job id the fixtures mint tokens for.
+    const JOB_ID: Uuid = Uuid::from_u128(0x6a0b_1d00_0000_4000_8000_0000_0000_0001);
 
     fn sdk_expiry_secs(ttl: Duration) -> anyhow::Result<i64> {
         kubeclaw_capability_sdk::KeyRing::expiry_secs(ttl)
@@ -1334,6 +1529,7 @@ mod tests {
                 workload: "job-1".to_string(),
                 creds: vec!["anthropic".to_string()],
                 exp,
+                jid: String::new(),
             })
             .unwrap();
         assert!(
@@ -1440,6 +1636,7 @@ mod tests {
                 svc: Vec::new(),
                 svc_exp: 0,
                 tid: String::new(),
+                jid: String::new(),
             })
             .unwrap();
         assert!(
@@ -2053,6 +2250,7 @@ mod tests {
             svc: Vec::new(),
             svc_exp: 0,
             tid: String::new(),
+            jid: String::new(),
         })
         .unwrap()
     }
@@ -2492,6 +2690,7 @@ mod tests {
                 svc: Vec::new(),
                 svc_exp: 0,
                 tid: String::new(),
+                jid: String::new(),
             }
         );
     }
@@ -2644,8 +2843,8 @@ mod tests {
             },
         ];
         let token = ring
-            .mint_with_services(
-                "job-1",
+            .mint_job_with_services(
+                JOB_ID,
                 "user:alice",
                 &[CredentialId("anthropic".into())],
                 &user.to_string(),
@@ -2658,7 +2857,8 @@ mod tests {
         assert_eq!(c.pri, user.to_string());
         assert_eq!(c.svc, svc);
         assert_eq!(c.creds, vec!["anthropic".to_string()]);
-        assert_eq!(c.typ, TYP_BROKER);
+        assert_eq!(c.typ, TYP_BROKER_JOB);
+        assert_eq!((c.jid.as_str(), c.workload.as_str()), (JOB_ID.to_string().as_str(), JOB_ID.to_string().as_str()));
     }
 
     #[test]
@@ -2691,8 +2891,8 @@ mod tests {
             ..svc_desc(1)
         };
         assert!(ring
-            .mint_with_services(
-                "w",
+            .mint_job_with_services(
+                JOB_ID,
                 "p",
                 &[],
                 &alice.to_string(),
@@ -2701,8 +2901,8 @@ mod tests {
             )
             .is_ok());
         assert!(ring
-            .mint_with_services(
-                "w",
+            .mint_job_with_services(
+                JOB_ID,
                 "p",
                 &[],
                 &alice.to_string(),
@@ -2763,11 +2963,11 @@ mod tests {
         let ring = KeyRing::generate("k1");
         let sixteen: Vec<_> = (1..=16).map(svc_desc).collect();
         assert!(ring
-            .mint_with_services("w", "p", &[], "", &sixteen, Duration::from_secs(60), &ScopeClaim::Unscoped)
+            .mint_job_with_services(JOB_ID, "p", &[], "", &sixteen, Duration::from_secs(60), &ScopeClaim::Unscoped)
             .is_ok());
         let seventeen: Vec<_> = (1..=17).map(svc_desc).collect();
         let err = ring
-            .mint_with_services("w", "p", &[], "", &seventeen, Duration::from_secs(60), &ScopeClaim::Unscoped)
+            .mint_job_with_services(JOB_ID, "p", &[], "", &seventeen, Duration::from_secs(60), &ScopeClaim::Unscoped)
             .unwrap_err();
         assert!(err.to_string().contains("at most 16"), "{err}");
     }
@@ -2883,7 +3083,7 @@ mod tests {
         let ring = KeyRing::generate("k1");
         // The wire form of every pre-existing mint path has no `tid` member.
         let plain = ring
-            .mint_with_services("job-1", "u", &[], "", &[], Duration::from_secs(60), &ScopeClaim::Unscoped)
+            .mint_job_with_services(JOB_ID, "u", &[], "", &[], Duration::from_secs(60), &ScopeClaim::Unscoped)
             .unwrap();
         let payload = plain.split('.').nth(1).unwrap();
         let json: serde_json::Value =
@@ -2921,7 +3121,7 @@ mod tests {
         let svc = vec![svc_desc(1)];
         let creds = [CredentialId("anthropic".into())];
         let long = ring
-            .mint_with_services("job-1", "u", &creds, "", &svc, Duration::from_secs(3600), &ScopeClaim::Unscoped)
+            .mint_job_with_services(JOB_ID, "u", &creds, "", &svc, Duration::from_secs(3600), &ScopeClaim::Unscoped)
             .unwrap();
         let c = ring.verify(&long).unwrap();
         assert!(
@@ -2937,14 +3137,14 @@ mod tests {
         assert_eq!(c.svc, svc);
         assert_eq!(c.creds, vec!["anthropic".to_string()]);
         let short = ring
-            .mint_with_services("job-1", "u", &[], "", &svc, Duration::from_secs(60), &ScopeClaim::Unscoped)
+            .mint_job_with_services(JOB_ID, "u", &[], "", &svc, Duration::from_secs(60), &ScopeClaim::Unscoped)
             .unwrap();
         let c = ring.verify(&short).unwrap();
         assert!(c.exp <= unix_now() + 61);
         assert_eq!(c.svc_exp, c.exp, "a shorter ttl bounds the descriptors too");
         // Without descriptors there is no svc_exp at all, on the wire or in the claims.
         let plain = ring
-            .mint_with_services("job-1", "u", &[], "", &[], Duration::from_secs(3600), &ScopeClaim::Unscoped)
+            .mint_job_with_services(JOB_ID, "u", &[], "", &[], Duration::from_secs(3600), &ScopeClaim::Unscoped)
             .unwrap();
         let c = ring.verify(&plain).unwrap();
         assert!(c.exp > unix_now() + 3000);
@@ -2971,6 +3171,7 @@ mod tests {
             svc,
             svc_exp,
             tid: String::new(),
+            jid: String::new(),
         }
     }
 
@@ -3031,7 +3232,7 @@ mod tests {
                 .is_ok(),
             "no descriptors, no cap"
         );
-        // The checks of mint_with_services apply to the _until form too (owner must be the principal).
+        // The checks of mint_job_with_services apply to the _until form too (owner must be the principal).
         let mut owned = svc_desc(2);
         owned.owner = Some(uuid::Uuid::from_u128(7));
         assert!(ring
@@ -3056,8 +3257,8 @@ mod tests {
             ..svc_desc(1)
         };
         let err = ring
-            .mint_with_services(
-                "w",
+            .mint_job_with_services(
+                JOB_ID,
                 "p",
                 &[],
                 &alice.to_string(),
@@ -3072,16 +3273,16 @@ mod tests {
         );
         // No principal at all + an owned descriptor is the same refusal.
         assert!(ring
-            .mint_with_services("w", "p", &[], "", &[owned_by_bob], Duration::from_secs(60), &ScopeClaim::Unscoped)
+            .mint_job_with_services(JOB_ID, "p", &[], "", &[owned_by_bob], Duration::from_secs(60), &ScopeClaim::Unscoped)
             .is_err());
         // A principal that is not a uuid is refused even with no descriptors.
         assert!(ring
-            .mint_with_services("w", "p", &[], "user:alice", &[], Duration::from_secs(60), &ScopeClaim::Unscoped)
+            .mint_job_with_services(JOB_ID, "p", &[], "user:alice", &[], Duration::from_secs(60), &ScopeClaim::Unscoped)
             .is_err());
         // Duplicate descriptor ids are ambiguous.
         assert!(ring
-            .mint_with_services(
-                "w",
+            .mint_job_with_services(
+                JOB_ID,
                 "p",
                 &[],
                 "",
@@ -3106,6 +3307,7 @@ mod tests {
                 svc: (1..=17).map(svc_desc).collect(),
                 svc_exp: 0,
                 tid: String::new(),
+                jid: String::new(),
             })
             .unwrap();
         assert!(ring.verify(&forged).is_err());
@@ -3608,6 +3810,10 @@ mod tests {
         if let Some(t) = tsc {
             v["tsc"] = t;
         }
+        if typ == "broker-scoped" || typ == "broker-job" {
+            v["workload"] = JOB_ID.to_string().into();
+            v["jid"] = JOB_ID.to_string().into();
+        }
         v
     }
 
@@ -3632,6 +3838,7 @@ mod tests {
             svc_exp: 0,
             tid: String::new(),
             tsc: None,
+            jid: String::new(),
         };
         assert_eq!(
             serde_json::to_string(&c).unwrap(),
@@ -3639,33 +3846,30 @@ mod tests {
         );
 
         let sc = scoped(&["api.example.com"]);
-        let tok = ring.mint("w", "u", &creds, ttl, &sc).unwrap();
+        let tok = ring
+            .mint_job_with_services(JOB_ID, "u", &creds, "", &[], ttl, &sc)
+            .unwrap();
         let p = payload_json(&tok);
         assert_eq!(p["typ"], "broker-scoped");
         assert_eq!(p["tsc"], tsc_json(&["api.example.com"]));
+        assert_eq!(p["jid"], JOB_ID.to_string());
         let claims = ring.verify(&tok).unwrap();
         assert_eq!(claims.typ, TYP_BROKER_SCOPED);
         assert_eq!(claims.scope_root(), SCOPE_ROOT);
         assert_eq!(ring.verify(&plain).unwrap().scope_root(), "");
-        // every broker mint takes the claim
-        let until = ring.mint_until("w", "u", &creds, far_future(), &sc).unwrap();
-        assert_eq!(payload_json(&until)["typ"], "broker-scoped");
         let svc = [svc_desc(1)];
         let ws = ring
-            .mint_with_services("w", "u", &creds, "", &svc, ttl, &sc)
+            .mint_job_with_services(JOB_ID, "u", &creds, "", &svc, ttl, &sc)
             .unwrap();
         assert_eq!(payload_json(&ws)["typ"], "broker-scoped");
-        let wsu = ring
-            .mint_with_services_until("w", "u", &creds, "", &svc, far_future().min(sdk_expiry_secs(Duration::from_secs(300)).unwrap()), &sc)
-            .unwrap();
-        assert_eq!(payload_json(&wsu)["tsc"]["root"], SCOPE_ROOT);
         let pri = "33333333-3333-3333-3333-333333333333";
         let mut d = svc_desc(2);
         d.owner = Some(Uuid::parse_str(pri).unwrap());
         let uc = ring
-            .mint_user_credentials("w", pri, &[d.clone()], "t-1", Duration::from_secs(60), &sc)
+            .mint_user_credentials("capability:crm", pri, &[d.clone()], "t-1", Duration::from_secs(60), &sc)
             .unwrap();
         assert_eq!(payload_json(&uc)["typ"], "broker-scoped");
+        assert!(payload_json(&uc).get("jid").is_none());
         let uc = ring
             .mint_user_credentials("w", pri, &[d], "t-1", Duration::from_secs(60), &ScopeClaim::Unscoped)
             .unwrap();
@@ -3714,7 +3918,9 @@ mod tests {
         let ring = KeyRing::generate("k1");
         let creds = [CredentialId("c".to_string())];
         let sc = scoped(&["api.example.com"]);
-        let tok = ring.mint("w", "u", &creds, Duration::from_secs(60), &sc).unwrap();
+        let tok = ring
+            .mint_job_with_services(JOB_ID, "u", &creds, "", &[], Duration::from_secs(60), &sc)
+            .unwrap();
         let err = frozen_old_verify(&ring, &tok).unwrap_err().to_string();
         assert!(err.contains("broker-scoped") && err.contains("not a broker token"), "{err}");
         // the frozen verifier still accepts an unscoped token (control)
@@ -3843,7 +4049,7 @@ mod tests {
             scope: std::sync::Arc::new(scope.clone()),
         };
         let tok = ring
-            .mint("w", "u", &[CredentialId("c".into())], Duration::from_secs(60), &sc)
+            .mint_job_with_services(JOB_ID, "u", &[CredentialId("c".into())], "", &[], Duration::from_secs(60), &sc)
             .unwrap();
         let p = payload_json(&tok);
         let mut want = scope.canonical_json();
@@ -3897,7 +4103,7 @@ mod tests {
                     d
                 })
                 .collect();
-            ring.mint_with_services("w", "u", &[], "", &svc, Duration::from_secs(60), scope)
+            ring.mint_job_with_services(JOB_ID, "u", &[], "", &svc, Duration::from_secs(60), scope)
         };
         // find the largest pad that still mints; the next one is refused with the named error
         let mut pad = 0;
@@ -3930,5 +4136,346 @@ mod tests {
         let err = dmint(pad + 1, &sc).unwrap_err().to_string();
         assert!(err.contains("scoped token too large"), "{err}");
         assert!(dmint(pad + 1, &ScopeClaim::Unscoped).is_ok());
+    }
+
+    // ---- Job tokens: `jid`, the token types and the verify matrix (docs/specs/2026-12-25-v2-token-binding.md 4.8) ----
+
+    const USER: &str = "33333333-3333-3333-3333-333333333333";
+
+    fn job_id() -> String {
+        JOB_ID.to_string()
+    }
+
+    /// The claims of a Job token of `typ`: `workload` and `jid` are the Job id, `tsc` present for the scoped type.
+    fn job_claims(typ: &str) -> serde_json::Value {
+        let mut v = base_claims(typ, None);
+        v["workload"] = job_id().into();
+        v["jid"] = job_id().into();
+        if typ == "broker-scoped" {
+            v["tsc"] = tsc_json(&["a.example.com"]);
+        }
+        v
+    }
+
+    /// The claims of the per-call user-credential token of a scoped capability call (shape ii).
+    fn user_credential_claims() -> serde_json::Value {
+        let mut d = svc_desc(1);
+        d.owner = Some(Uuid::parse_str(USER).unwrap());
+        let exp = sdk_expiry_secs(Duration::from_secs(60)).unwrap();
+        serde_json::json!({
+            "sub": USER, "workload": "capability:crm", "creds": [], "exp": exp, "typ": "broker-scoped",
+            "pri": USER, "svc": [d], "svc_exp": exp, "tid": "turn-1", "tsc": tsc_json(&["a.example.com"]),
+        })
+    }
+
+    fn with(mut v: serde_json::Value, key: &str, val: serde_json::Value) -> serde_json::Value {
+        v[key] = val;
+        v
+    }
+
+    fn without(mut v: serde_json::Value, key: &str) -> serde_json::Value {
+        v.as_object_mut().unwrap().remove(key);
+        v
+    }
+
+    #[test]
+    fn typ_matrix_table() {
+        let ring = KeyRing::generate("k1");
+        let ok = |v: &serde_json::Value| ring.verify(&ring.sign(v).unwrap()).is_ok();
+        let tsc = tsc_json(&["a.example.com"]);
+        let uuid_workload = with(base_claims("broker", None), "workload", job_id().into());
+        // (name, claims, accepted by `verify`)
+        let rows: Vec<(&str, serde_json::Value, bool)> = vec![
+            ("broker plain", base_claims("broker", None), true),
+            ("broker uuid workload (legacy)", uuid_workload.clone(), true),
+            ("broker with jid", with(uuid_workload.clone(), "jid", job_id().into()), false),
+            ("broker with tsc", base_claims("broker", Some(tsc.clone())), false),
+            ("broker-job", job_claims("broker-job"), true),
+            ("broker-job without jid", without(job_claims("broker-job"), "jid"), false),
+            ("broker-job with tsc", with(job_claims("broker-job"), "tsc", tsc.clone()), false),
+            ("broker-job jid differs", with(job_claims("broker-job"), "jid", Uuid::from_u128(9).to_string().into()), false),
+            ("broker-scoped job", job_claims("broker-scoped"), true),
+            ("broker-scoped job without jid", without(job_claims("broker-scoped"), "jid"), false),
+            ("broker-scoped without tsc", without(job_claims("broker-scoped"), "tsc"), false),
+            ("broker-scoped user credential", user_credential_claims(), true),
+            ("tunnel", base_claims("tunnel", None), false),
+            ("tunnel with jid", with(base_claims("tunnel", None), "jid", job_id().into()), false),
+            ("identity", base_claims("identity", None), false),
+            ("delegation", base_claims("delegation", None), false),
+            ("delegation-scoped", base_claims("delegation-scoped", None), false),
+            ("egress-report", base_claims("egress-report", None), false),
+            ("secret-admin", base_claims("secret-admin", None), false),
+            ("broker-job-query", base_claims("broker-job-query", None), false),
+            ("upper-case typ", base_claims("Broker", None), false),
+            ("empty typ", base_claims("", None), false),
+        ];
+        for (name, claims, accepted) in &rows {
+            assert_eq!(ok(claims), *accepted, "verify: {name}");
+        }
+        // the tunnel verifier accepts exactly the tunnel rows without a jid
+        let tunnel_ok = |v: &serde_json::Value| ring.verify_tunnel(&ring.sign(v).unwrap()).is_ok();
+        for (name, claims, _) in &rows {
+            let want = *name == "tunnel";
+            assert_eq!(tunnel_ok(claims), want, "verify_tunnel: {name}");
+        }
+    }
+
+    #[test]
+    fn broker_job_without_jid_is_refused() {
+        let ring = KeyRing::generate("k1");
+        let t = ring.sign(&without(job_claims("broker-job"), "jid")).unwrap();
+        let err = ring.verify(&t).unwrap_err().to_string();
+        assert!(err.contains("canonical uuid"), "{err}");
+        let t = ring.sign(&with(job_claims("broker-job"), "jid", "".into())).unwrap();
+        assert!(ring.verify(&t).is_err());
+    }
+
+    #[test]
+    fn jid_must_be_a_uuid_equal_to_workload() {
+        let ring = KeyRing::generate("k1");
+        let id = job_id();
+        let upper = id.to_uppercase();
+        let braced = format!("{{{id}}}");
+        let simple = id.replace('-', "");
+        let urn = format!("urn:uuid:{id}");
+        let short = id[..35].to_string();
+        let long = format!("{id}0");
+        for typ in ["broker-job", "broker-scoped"] {
+            for bad in [&upper, &braced, &simple, &urn, &short, &long] {
+                // both the claim and the workload spell it the same way: still not canonical
+                let mut v = job_claims(typ);
+                v["jid"] = bad.as_str().into();
+                v["workload"] = bad.as_str().into();
+                assert!(ring.verify(&ring.sign(&v).unwrap()).is_err(), "{typ}: {bad}");
+            }
+            // canonical, but not the workload
+            let v = with(job_claims(typ), "workload", "w".into());
+            assert!(ring.verify(&ring.sign(&v).unwrap()).is_err(), "{typ}: jid != workload");
+            let v = with(job_claims(typ), "workload", Uuid::from_u128(9).to_string().into());
+            assert!(ring.verify(&ring.sign(&v).unwrap()).is_err(), "{typ}: jid != other uuid");
+            assert!(ring.verify(&ring.sign(&job_claims(typ)).unwrap()).is_ok(), "{typ}: control");
+        }
+    }
+
+    #[test]
+    fn broker_with_jid_is_refused() {
+        let ring = KeyRing::generate("k1");
+        let v = with(base_claims("broker", None), "jid", job_id().into());
+        let err = ring.verify(&ring.sign(&v).unwrap()).unwrap_err().to_string();
+        assert!(err.contains("must not carry a job id"), "{err}");
+    }
+
+    #[test]
+    fn broker_scoped_shape_table() {
+        let ring = KeyRing::generate("k1");
+        let ok = |v: &serde_json::Value| ring.verify(&ring.sign(v).unwrap()).is_ok();
+        assert!(ok(&job_claims("broker-scoped")), "job shape");
+        assert!(ok(&user_credential_claims()), "user-credential shape");
+        let uc = user_credential_claims;
+        let now_plus = |s: u64| sdk_expiry_secs(Duration::from_secs(s)).unwrap();
+        let mut late = uc();
+        late["exp"] = now_plus(121).into();
+        late["svc_exp"] = now_plus(121).into();
+        let mut edge = uc();
+        edge["exp"] = now_plus(120).into();
+        edge["svc_exp"] = now_plus(120).into();
+        assert!(ok(&edge), "120 s is the ceiling");
+        let refused: Vec<(&str, serde_json::Value)> = vec![
+            ("with a jid", with(uc(), "jid", job_id().into())),
+            ("with creds", with(uc(), "creds", serde_json::json!(["c"]))),
+            ("exp 121 s ahead", late),
+            ("workload not a capability", with(uc(), "workload", "w".into())),
+            ("pri differs from sub", with(uc(), "pri", Uuid::from_u128(5).to_string().into())),
+            ("no pri", without(uc(), "pri")),
+            ("empty tid", with(uc(), "tid", "".into())),
+            ("no tid", without(uc(), "tid")),
+            ("no svc", without(without(uc(), "svc"), "svc_exp")),
+            ("job shape without jid", without(job_claims("broker-scoped"), "jid")),
+        ];
+        for (name, claims) in &refused {
+            assert!(!ok(claims), "{name}");
+        }
+    }
+
+    #[test]
+    fn tunnel_token_with_jid_is_refused() {
+        let ring = KeyRing::generate("k1");
+        let creds = [CredentialId("c".into())];
+        let minted = ring.mint_tunnel("w", "u", &creds, Duration::from_secs(60)).unwrap();
+        assert!(ring.verify_tunnel(&minted).is_ok(), "control");
+        let v = with(base_claims("tunnel", None), "jid", job_id().into());
+        let err = ring.verify_tunnel(&ring.sign(&v).unwrap()).unwrap_err().to_string();
+        assert!(err.contains("must not carry a job id"), "{err}");
+    }
+
+    #[test]
+    fn tokens_without_jid_stay_byte_identical() {
+        // The claims of a broker token and of a tunnel token, serialised: no `jid` member, no other change.
+        let claims = |typ: &str| Claims {
+            sub: "u".into(),
+            workload: "w".into(),
+            creds: vec!["c".into()],
+            exp: 1_900_000_000,
+            typ: typ.into(),
+            pri: String::new(),
+            svc: Vec::new(),
+            svc_exp: 0,
+            tid: String::new(),
+            tsc: None,
+            jid: String::new(),
+        };
+        assert_eq!(
+            serde_json::to_string(&claims("broker")).unwrap(),
+            r#"{"sub":"u","workload":"w","creds":["c"],"exp":1900000000,"typ":"broker"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&claims("tunnel")).unwrap(),
+            r#"{"sub":"u","workload":"w","creds":["c"],"exp":1900000000,"typ":"tunnel"}"#
+        );
+        // and the mints write exactly those members
+        let ring = KeyRing::generate("k1");
+        let creds = [CredentialId("c".into())];
+        let ttl = Duration::from_secs(60);
+        let broker = ring.mint("w", "u", &creds, ttl, &ScopeClaim::Unscoped).unwrap();
+        let tunnel = ring.mint_tunnel("w", "u", &creds, ttl).unwrap();
+        for (tok, typ) in [(broker, "broker"), (tunnel, "tunnel")] {
+            let p = payload_json(&tok);
+            let mut keys: Vec<_> = p.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            assert_eq!(keys, ["creds", "exp", "sub", "typ", "workload"], "{typ}");
+        }
+    }
+
+    #[test]
+    fn scoped_token_with_jid_stays_within_the_16_kib_ceiling() {
+        let ring = KeyRing::generate("k1");
+        let sc = big_scope();
+        let mint = |pad: usize| {
+            let svc: Vec<SvcDescriptor> = (1..=16u128)
+                .map(|n| {
+                    let mut d = svc_desc(n);
+                    d.host = format!("{}.example.com", "d".repeat(pad));
+                    d
+                })
+                .collect();
+            ring.mint_job_with_services(JOB_ID, "u", &[], "", &svc, Duration::from_secs(60), &sc)
+        };
+        let mut pad = 0;
+        while mint(pad + 1).is_ok() {
+            pad += 1;
+            assert!(pad < 2000, "the ceiling was never reached");
+        }
+        let last = mint(pad).unwrap();
+        assert!(last.len() <= SCOPED_TOKEN_MAX_BYTES);
+        assert_eq!(payload_json(&last)["jid"], job_id());
+        assert!(ring.verify(&last).is_ok());
+        let err = mint(pad + 1).unwrap_err().to_string();
+        assert!(err.contains("scoped token too large"), "{err}");
+    }
+
+    #[test]
+    fn broker_job_query_token_roundtrip_and_refusals() {
+        let ring = KeyRing::generate("k1");
+        let vr = ring.verifying_only();
+        let token = ring.mint_job_query(JOB_ID).unwrap();
+        let c = vr.verify_broker_job_query(&token).expect("positive control");
+        assert_eq!((c.typ.as_str(), c.aud.as_str()), ("broker-job-query", "coordinator"));
+        assert_eq!(c.jid, job_id());
+        assert_eq!(c.exp - c.iat, BROKER_JOB_QUERY_TTL_SECS);
+        assert!(!c.jti.is_empty());
+        // no other verifier accepts it
+        assert!(ring.verify(&token).is_err(), "broker verifier");
+        assert!(ring.verify_tunnel(&token).is_err(), "tunnel verifier");
+        assert!(ring.verify_delegation(&token).is_err(), "delegation verifier");
+        assert!(vr.verify_secret_admin(&token).is_err(), "secret-admin verifier");
+        assert!(vr.verify_egress_report(&token).is_err(), "egress-report verifier");
+        assert!(vr.verify_identity(&token, "coordinator").is_err(), "identity verifier");
+        // and it accepts nothing else
+        assert!(vr.verify_broker_job_query(&ring.mint_egress_report().unwrap()).is_err());
+        let iat = sdk_expiry_secs(Duration::ZERO).unwrap();
+        let sign = |typ: &str, aud: &str, jid: &str, jti: &str, life: i64| {
+            ring.sign(&BrokerJobQueryClaims {
+                typ: typ.into(),
+                aud: aud.into(),
+                jid: jid.into(),
+                jti: jti.into(),
+                iat,
+                exp: iat + life,
+            })
+            .unwrap()
+        };
+        let id = job_id();
+        assert!(vr.verify_broker_job_query(&sign("broker-job-query", "coordinator", &id, "j", 30)).is_ok());
+        let refused = [
+            ("wrong typ", sign("egress-report", "coordinator", &id, "j", 30)),
+            ("wrong aud", sign("broker-job-query", "kubeclaw-gateway", &id, "j", 30)),
+            ("lifetime 0", sign("broker-job-query", "coordinator", &id, "j", 0)),
+            ("lifetime 31", sign("broker-job-query", "coordinator", &id, "j", 31)),
+            ("empty jti", sign("broker-job-query", "coordinator", &id, "", 30)),
+            ("65-byte jti", sign("broker-job-query", "coordinator", &id, &"j".repeat(65), 30)),
+            ("upper-case jid", sign("broker-job-query", "coordinator", &id.to_uppercase(), "j", 30)),
+            ("jid not a uuid", sign("broker-job-query", "coordinator", "job", "j", 30)),
+        ];
+        for (name, t) in &refused {
+            assert!(vr.verify_broker_job_query(t).is_err(), "{name}");
+        }
+        assert!(vr.verify_broker_job_query(&sign("broker-job-query", "coordinator", &id, &"j".repeat(64), 30)).is_ok());
+    }
+
+    #[test]
+    fn scoped_scope_never_yields_broker_job() {
+        let ring = KeyRing::generate("k1");
+        let sc = scoped(&["a.example.com"]);
+        let tok = ring
+            .mint_job_with_services(JOB_ID, "u", &[], "", &[], Duration::from_secs(60), &sc)
+            .unwrap();
+        assert_eq!(payload_json(&tok)["typ"], "broker-scoped");
+        let plain = ring
+            .mint_job_with_services(JOB_ID, "u", &[], "", &[], Duration::from_secs(60), &ScopeClaim::Unscoped)
+            .unwrap();
+        assert_eq!(payload_json(&plain)["typ"], "broker-job");
+        assert!(payload_json(&plain).get("tsc").is_none());
+    }
+
+    #[test]
+    fn mint_refuses_a_scope_outside_the_job_and_user_credential_mints() {
+        let ring = KeyRing::generate("k1");
+        let sc = scoped(&["a.example.com"]);
+        let creds = [CredentialId("c".into())];
+        let ttl = Duration::from_secs(60);
+        assert!(ring.mint("w", "u", &creds, ttl, &sc).is_err());
+        assert!(ring.mint_until("w", "u", &creds, far_future(), &sc).is_err());
+        assert!(ring.mint_with_services_until("w", "u", &creds, "", &[], far_future(), &sc).is_err());
+        // the unscoped forms still work, as plain broker tokens
+        assert_eq!(payload_json(&ring.mint("w", "u", &creds, ttl, &ScopeClaim::Unscoped).unwrap())["typ"], "broker");
+        assert_eq!(
+            payload_json(&ring.mint_until("w", "u", &creds, far_future(), &ScopeClaim::Unscoped).unwrap())["typ"],
+            "broker"
+        );
+        // a scoped user-credential token is only for a capability call
+        let mut d = svc_desc(2);
+        d.owner = Some(Uuid::parse_str(USER).unwrap());
+        assert!(ring.mint_user_credentials("w", USER, &[d.clone()], "t", ttl, &sc).is_err());
+        let t = ring.mint_user_credentials("capability:crm", USER, &[d], "t", ttl, &sc).unwrap();
+        assert!(ring.verify(&t).is_ok());
+    }
+
+    #[test]
+    fn job_kind_table() {
+        let ring = KeyRing::generate("k1");
+        let kind = |v: &serde_json::Value| ring.verify(&ring.sign(v).unwrap()).unwrap().job_kind();
+        assert_eq!(kind(&job_claims("broker-job")), JobTokenKind::Unscoped);
+        assert_eq!(kind(&job_claims("broker-scoped")), JobTokenKind::Scoped);
+        assert_eq!(kind(&user_credential_claims()), JobTokenKind::NotJob);
+        assert_eq!(kind(&base_claims("broker", None)), JobTokenKind::NotJob);
+        let legacy = with(base_claims("broker", None), "workload", job_id().into());
+        assert_eq!(kind(&legacy), JobTokenKind::Legacy);
+        let capability = with(base_claims("broker", None), "workload", "capability:x".into());
+        assert_eq!(kind(&capability), JobTokenKind::NotJob);
+        // a tunnel token is never a Job token, whatever its workload
+        let tunnel = ring
+            .verify_tunnel(&ring.sign(&with(base_claims("tunnel", None), "workload", job_id().into())).unwrap())
+            .unwrap();
+        assert_eq!(tunnel.job_kind(), JobTokenKind::NotJob);
     }
 }

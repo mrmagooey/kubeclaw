@@ -1176,6 +1176,7 @@ mod tests {
             svc: vec![],
             svc_exp: 0,
             tid: "turn-9".into(),
+            jid: String::new(),
         };
         push_to(&r, "web", "b.test:443", Reason::DenyList, Who::of(&claims));
         let evs = r.take_batch();
@@ -1438,6 +1439,7 @@ mod tests {
             svc_exp: 0,
             tid: String::new(),
             tsc: None,
+            jid: String::new(),
         };
         assert_eq!(Who::of(&c).scope_root, "");
         assert_eq!(Actor::of(&c).scope_root, "");

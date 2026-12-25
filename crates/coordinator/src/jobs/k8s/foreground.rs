@@ -105,7 +105,8 @@ impl K8sJobRunner {
         identity: Option<&str>,
         services: &ServiceGrant,
     ) -> anyhow::Result<JobResult> {
-        let job_id = inv.job_id.unwrap_or_else(uuid::Uuid::new_v4).to_string();
+        let job_uuid = inv.job_id.unwrap_or_else(uuid::Uuid::new_v4);
+        let job_id = job_uuid.to_string();
         let secret_name = format!("kubeclaw-tool-token-{job_id}");
         let managed = inv.mounts.iter().any(|m| m.volume_id.is_some());
         // Fix round 1 (R-G1-2): computed early and independently of
@@ -165,8 +166,8 @@ impl K8sJobRunner {
         let token = if no_token {
             None
         } else {
-            Some(self.keyring.mint_with_services(
-                &job_id,
+            Some(self.keyring.mint_job_with_services(
+                job_uuid,
                 &principal.0.to_string(),
                 &creds,
                 &token_pri(principal, services),

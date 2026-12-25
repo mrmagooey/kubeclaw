@@ -555,10 +555,12 @@ fn scoped_tok(rig: &Rig, ids: &[&str], targets: serde_json::Value) -> String {
     let scope = crate::TargetScope::parse(&serde_json::json!({ "targets": targets })).unwrap();
     let creds: Vec<CredentialId> = ids.iter().map(|c| CredentialId((*c).to_string())).collect();
     rig.ring
-        .mint(
-            "job-1",
+        .mint_job_with_services(
+            uuid::Uuid::from_u128(1),
             "user:alice",
             &creds,
+            "",
+            &[],
             Duration::from_secs(60),
             &crate::ScopeClaim::Scoped {
                 root: SCOPE_ROOT.parse().unwrap(),
