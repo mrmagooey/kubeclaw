@@ -1538,9 +1538,11 @@ fn case_variants(hex_lower: &str) -> Vec<String> {
     out
 }
 
-/// Sends every inbound on one connection, then waits long enough for a
-/// wrongly accepted one to have burned a dedupe row.
-async fn send_all_and_settle(addr: SocketAddr, chan: &str, inbounds: Vec<Inbound>) {
+/// Sends every inbound on one connection and waits until the broker has been asked to verify each of them (a deadline, not a fixed
+/// sleep: a loaded host may be slow), then a short settle so that a wrongly accepted one has burned its dedupe row and any extra
+/// verification a bug would cause has arrived.
+async fn send_all_and_settle(addr: SocketAddr, server: &MockServer, chan: &str, inbounds: Vec<Inbound>) {
+    let wanted = broker_verify_signatures(server).await.len() + inbounds.len();
     let (tx, _stream) = connect_and_register(addr, chan, "cred").await;
     for inbound in inbounds {
         tx.send(ChannelMsg {
@@ -1549,7 +1551,15 @@ async fn send_all_and_settle(addr: SocketAddr, chan: &str, inbounds: Vec<Inbound
         .await
         .unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(2000)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while broker_verify_signatures(server).await.len() < wanted {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the broker was not asked to verify all {wanted} deliveries in 30 s"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
     drop(tx);
 }
 
@@ -1601,7 +1611,7 @@ async fn a_replay_with_an_upper_cased_hex_letter_is_dropped_as_a_duplicate() {
         &hex_lower[first_letter..=first_letter].to_ascii_uppercase(),
     );
     let replay = with_signature_hex(&fixture.inbound, |_| one_flipped.clone());
-    send_all_and_settle(addr, chan, vec![replay]).await;
+    send_all_and_settle(addr, &server, chan, vec![replay]).await;
     assert_eq!(
         inbound_seen_total(&pool, chan).await,
         1,
@@ -1643,7 +1653,7 @@ async fn every_case_variant_of_a_signature_is_dropped_as_a_duplicate() {
         .map(|v| with_signature_hex(&fixture.inbound, |_| v.clone()))
         .collect();
     let replay_count = replays.len();
-    send_all_and_settle(addr, chan, replays).await;
+    send_all_and_settle(addr, &server, chan, replays).await;
     assert_eq!(
         inbound_seen_total(&pool, chan).await,
         1,
@@ -1745,7 +1755,7 @@ async fn a_different_valid_signature_on_a_different_body_is_not_deduplicated() {
     assert_eq!(inbound_seen_total(&pool, chan).await, 2);
     // An upper-cased replay of the SECOND delivery is still a duplicate of it.
     let replay = with_signature_hex(&two.inbound, |h| h.to_ascii_uppercase());
-    send_all_and_settle(addr, chan, vec![replay]).await;
+    send_all_and_settle(addr, &server, chan, vec![replay]).await;
     assert_eq!(inbound_seen_total(&pool, chan).await, 2);
     let _ = registry;
 }

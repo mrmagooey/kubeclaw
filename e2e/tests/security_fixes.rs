@@ -512,9 +512,9 @@ fn signed_webhook_hex_case_replay_is_a_duplicate() -> Result<()> {
             "the vehicle forwards the {label}-case twin"
         );
     }
-    assert_no_reply_in_conversation_beyond(&channel, 1, Duration::from_secs(8))?;
 
-    // Control: a different delivery (its own signature) is not a duplicate, so the pipeline was alive the whole time.
+    // Control, sent AFTER the replays: a different delivery (its own signature) is not a duplicate. Its reply proves the pipeline was alive
+    // and has handled everything queued before it, so the replays have had their chance to run a turn by the time it arrives.
     let other_channel = unique("C-SF-OTHER");
     let other = sign_slack_event(
         TEAM_ID,
@@ -532,6 +532,8 @@ fn signed_webhook_hex_case_replay_is_a_duplicate() -> Result<()> {
     );
     await_reply_in_conversation(&other_channel, BUDGET)
         .context("a different delivery runs its own turn")?;
+    // Now the replays must have produced nothing: still the one reply of the original delivery, and no late one in a short settle.
+    assert_no_reply_in_conversation_beyond(&channel, 1, Duration::from_secs(3))?;
     Ok(())
 }
 
@@ -976,6 +978,14 @@ fn link_device_needs_the_owners_approval() -> Result<()> {
     ensure!(
         !group.text.contains("To allow it, reply: /approve "),
         "a group turn must not offer a link_device approval: {group:?}"
+    );
+    // The call was refused because the conversation is not direct, not for some unrelated reason (a dropped message, an error): the tool
+    // is not offered in a group, so the call reads as an unknown tool; were it offered, the tool's own not-direct refusal would show.
+    ensure!(
+        group.error_code.is_none()
+            && (group.text.contains(&format!("unknown tool {LINK_TOOL}"))
+                || group.text.contains("only works in a direct conversation")),
+        "the group call must be refused as not direct: {group:?}"
     );
     let group_approvals = psql_scalar(&format!(
         "SELECT count(*) FROM approval_request WHERE tool = '{LINK_TOOL}' AND conversation_ref = '{group_conv}'"
