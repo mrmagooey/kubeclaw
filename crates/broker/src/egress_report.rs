@@ -605,16 +605,20 @@ pub fn resolve_url(env: Option<&str>, entries: &[CatalogEntry]) -> Option<String
     match env {
         Some("") => None,
         Some(u) => Some(u.to_string()),
-        None => entries
-            .iter()
-            .find(|e| e.id == kubeclaw_proto::GATEWAY_CATALOG_ID)
-            .and_then(|e| match &e.destination {
-                Destination::Host { host, port } => {
-                    Some(format!("{}://{host}:{port}/v1/egress-events", e.scheme))
-                }
-                _ => None,
-            }),
+        None => gateway_base(entries).map(|base| format!("{base}/v1/egress-events")),
     }
+}
+
+/// `<scheme>://<host>:<port>` of the catalog's `kubeclaw-gateway` entry: how the broker reaches the coordinator's gateway
+/// listener. `None` when the catalog has no such entry or it is not a host entry.
+pub(crate) fn gateway_base(entries: &[CatalogEntry]) -> Option<String> {
+    entries
+        .iter()
+        .find(|e| e.id == kubeclaw_proto::GATEWAY_CATALOG_ID)
+        .and_then(|e| match &e.destination {
+            Destination::Host { host, port } => Some(format!("{}://{host}:{port}", e.scheme)),
+            _ => None,
+        })
 }
 
 /// Starts the reporter task when a URL resolves. Called once at broker startup.
