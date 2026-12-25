@@ -381,3 +381,142 @@ async fn a_distinct_issuer_override_set_by_a_roles_holder_works_end_to_end() {
         .await;
     assert_eq!(f.delete(&f.roles, "inst").await.0, 204);
 }
+
+const ISS_A: &str = "https://a-idp.example";
+const ISS_B: &str = "https://b-idp.example";
+
+/// One user holding a membership from each of the two override issuers, the install issuer and a local source.
+async fn seed_memberships(f: &Fixture) {
+    let id: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, status) VALUES ('member', 'active') RETURNING id"#,
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let user = PrincipalId(id);
+    for (issuer, group) in [(ISS_A, "ga"), (ISS_B, "gb"), (INSTALL, "gi")] {
+        kubeclaw_store::identity::reconcile_groups(&f.pool, user, issuer, &[group.to_string()])
+            .await
+            .unwrap();
+    }
+    let g: Uuid = sqlx::query_scalar(r#"INSERT INTO "group" (name) VALUES ('gl') RETURNING id"#)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO group_member (group_id, user_id, source) VALUES ($1, $2, 'local')")
+        .bind(g)
+        .bind(id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+}
+
+async fn sources(f: &Fixture) -> Vec<String> {
+    sqlx::query_scalar("SELECT DISTINCT source FROM group_member ORDER BY source")
+        .fetch_all(&f.pool)
+        .await
+        .unwrap()
+}
+
+async fn override_audit(f: &Fixture) -> Vec<String> {
+    sqlx::query_scalar("SELECT reason FROM authz_audit WHERE resource = 'channel_instance:inst:oidc_override' ORDER BY id")
+        .fetch_all(&f.pool)
+        .await
+        .unwrap()
+}
+
+/// Memberships whose source is an override issuer go when the override is changed, cleared, deleted or re-sent without
+/// `groups: true`; the install issuer's and local memberships are never touched; a refused request purges nothing.
+#[tokio::test]
+async fn a_changed_cleared_or_groups_off_override_purges_the_old_issuers_memberships() {
+    let f = fixture().await;
+    let mut a = override_for(ISS_A);
+    a["groups"] = json!(true);
+    assert_eq!(f.put(&f.roles, "inst", Some(a.clone())).await.0, 201);
+    seed_memberships(&f).await;
+    let local = "local".to_string();
+    let (src_a, src_b, src_i) = (
+        format!("oidc:{ISS_A}"),
+        format!("oidc:{ISS_B}"),
+        format!("oidc:{INSTALL}"),
+    );
+    assert_eq!(sources(&f).await.len(), 4);
+
+    // Re-sending the same override with groups: true purges nothing; a plain admin is refused and purges nothing.
+    assert_eq!(f.put(&f.roles, "inst", Some(a.clone())).await.0, 200);
+    assert_eq!(
+        f.put(&f.plain, "inst", Some(override_for(ISS_B))).await.0,
+        403
+    );
+    assert_eq!(sources(&f).await.len(), 4);
+
+    // Changing the issuer purges the old issuer's rows only.
+    let mut b = override_for(ISS_B);
+    b["groups"] = json!(true);
+    assert_eq!(f.put(&f.roles, "inst", Some(b.clone())).await.0, 200);
+    let left = sources(&f).await;
+    assert!(!left.contains(&src_a), "{left:?}");
+    for kept in [&local, &src_b, &src_i] {
+        assert!(left.contains(kept), "{kept} survives: {left:?}");
+    }
+
+    // Re-sending with groups false purges the current issuer's rows (default false).
+    assert_eq!(
+        f.put(&f.roles, "inst", Some(override_for(ISS_B))).await.0,
+        200
+    );
+    let left = sources(&f).await;
+    assert!(!left.contains(&src_b), "{left:?}");
+    assert!(left.contains(&src_i) && left.contains(&local), "{left:?}");
+
+    // Clearing purges what the cleared issuer still had.
+    kubeclaw_store::identity::reconcile_groups(
+        &f.pool,
+        PrincipalId(
+            sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'member'"#)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap(),
+        ),
+        ISS_B,
+        &["gb".to_string()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.put(&f.roles, "inst", None).await.0, 200);
+    assert!(!sources(&f).await.contains(&src_b));
+
+    let audit = override_audit(&f).await;
+    assert_eq!(
+        audit,
+        vec![
+            "oidc override set: groups=true, purged 0 group memberships".to_string(),
+            "oidc override set: groups=true, purged 1 group memberships".to_string(),
+            "oidc override set: groups=false, purged 1 group memberships".to_string(),
+            "oidc override cleared: purged 1 group memberships".to_string(),
+        ],
+        "one row per change that moved the override or purged memberships; the unchanged re-send wrote none"
+    );
+
+    // Deleting an instance purges its override issuer's rows.
+    let mut a2 = override_for(ISS_A);
+    a2["groups"] = json!(true);
+    assert_eq!(f.put(&f.roles, "inst", Some(a2)).await.0, 200);
+    kubeclaw_store::identity::reconcile_groups(
+        &f.pool,
+        PrincipalId(
+            sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'member'"#)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap(),
+        ),
+        ISS_A,
+        &["ga".to_string()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.delete(&f.roles, "inst").await.0, 204);
+    let left = sources(&f).await;
+    assert!(!left.contains(&src_a), "{left:?}");
+    assert!(left.contains(&src_i) && left.contains(&local), "{left:?}");
+}

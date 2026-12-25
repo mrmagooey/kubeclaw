@@ -15,6 +15,13 @@ pub fn oidc_source(issuer: &str) -> String {
     format!("oidc:{issuer}")
 }
 
+/// Deletes every group membership whose `source` is exactly `source` (for an issuer: `oidc_source(issuer)`), for every user.
+/// Memberships with any other source, the local ones and other issuers' included, are untouched. Returns the number removed.
+/// Takes a connection so it runs inside the caller's transaction (`&mut *tx`) or on `pool.acquire()`.
+pub async fn purge_group_source(conn: &mut sqlx::PgConnection, source: &str) -> anyhow::Result<u64> {
+    Ok(sqlx::query("DELETE FROM group_member WHERE source = $1").bind(source).execute(conn).await?.rows_affected())
+}
+
 /// Reconciles `user`'s group memberships against the `groups` claim just
 /// presented by `issuer`.
 ///

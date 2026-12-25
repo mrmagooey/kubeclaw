@@ -435,7 +435,7 @@ async fn put_channel_instance_creates_and_mints_a_credential_exactly_once() {
     .await
     .unwrap();
     let credential = match outcome {
-        ChannelInstancePutOutcome::Created { credential } => credential,
+        ChannelInstancePutOutcome::Created { credential, .. } => credential,
         other => panic!("expected Created on a brand-new id, got {other:?}"),
     };
     assert_eq!(
@@ -538,6 +538,8 @@ async fn put_channel_instance_on_an_existing_id_updates_config_and_never_touches
             previous_group_policy: GroupPolicy::DmOnly,
             previous_output: Default::default(),
             previous_conversation_retention_days: None,
+            previous_oidc: None,
+            purged_group_memberships: 0,
         }
     );
 
@@ -632,6 +634,7 @@ async fn rotate_channel_instance_credential_replaces_the_hash_and_reports_none_f
     .unwrap();
     let ChannelInstancePutOutcome::Created {
         credential: original,
+        ..
     } = created
     else {
         panic!("expected Created");
@@ -1920,6 +1923,8 @@ async fn group_policy_is_stored_serialized_and_reports_the_previous_value() {
             previous_group_policy: GroupPolicy::Members,
             previous_output: Default::default(),
             previous_conversation_retention_days: None,
+            previous_oidc: None,
+            purged_group_memberships: 0,
         }
     );
     let third = put_group_policy_instance(&pool, "gp-1", GroupPolicy::DmOnly).await;
@@ -1929,6 +1934,8 @@ async fn group_policy_is_stored_serialized_and_reports_the_previous_value() {
             previous_group_policy: GroupPolicy::Members,
             previous_output: Default::default(),
             previous_conversation_retention_days: None,
+            previous_oidc: None,
+            purged_group_memberships: 0,
         }
     );
     let got = get_channel_instance(&pool, "gp-1").await.unwrap().unwrap();
@@ -2024,6 +2031,8 @@ async fn channel_instance_output_defaults_round_trips_and_reports_the_previous_v
             previous_group_policy: GroupPolicy::DmOnly,
             previous_output: OutputSettings::default(),
             previous_conversation_retention_days: None,
+            previous_oidc: None,
+            purged_group_memberships: 0,
         }
     );
     assert_eq!(channel_instance_output(&pool, "out-1").await.unwrap(), custom);
@@ -2032,7 +2041,7 @@ async fn channel_instance_output_defaults_round_trips_and_reports_the_previous_v
     assert_eq!(serde_json::to_value(&got).unwrap()["output"]["tool_activity_max"], "detail");
     assert_eq!(
         put(OutputSettings::default()).await,
-        ChannelInstancePutOutcome::Updated { previous_group_policy: GroupPolicy::DmOnly, previous_output: custom, previous_conversation_retention_days: None }
+        ChannelInstancePutOutcome::Updated { previous_group_policy: GroupPolicy::DmOnly, previous_output: custom, previous_conversation_retention_days: None, previous_oidc: None, purged_group_memberships: 0 }
     );
     // a missing instance reads as the defaults; an unparseable stored value fails closed
     assert_eq!(channel_instance_output(&pool, "nope").await.unwrap(), OutputSettings::default());

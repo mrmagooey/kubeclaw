@@ -1625,13 +1625,80 @@ impl std::fmt::Debug for ChannelInstance {
 pub enum ChannelInstancePutOutcome {
     Created {
         credential: String,
+        /// Group memberships removed in the same transaction because of the instance's `oidc` override (see
+        /// [`put_channel_instance_expecting`]).
+        purged_group_memberships: u64,
     },
     Updated {
         previous_group_policy: crate::GroupPolicy,
         previous_output: crate::OutputSettings,
         /// The stored `conversation_retention_days` before this PUT (`None` = NULL).
         previous_conversation_retention_days: Option<i32>,
+        /// The stored `oidc` override before this PUT (`None` = none).
+        previous_oidc: Option<serde_json::Value>,
+        /// Group memberships removed in the same transaction because of the instance's `oidc` override (see
+        /// [`put_channel_instance_expecting`]).
+        purged_group_memberships: u64,
     },
+}
+
+/// `type, group_policy, output, conversation_retention_days, oidc` of a stored instance, as a PUT reads them under its lock.
+type ExistingInstance = (String, String, serde_json::Value, Option<i32>, Option<serde_json::Value>);
+
+/// What the caller believes the instance's stored `oidc` override is when it writes. The admin routes decide whether the roles
+/// grant is needed from the stored override they read; the write checks it again under the instance lock, so a concurrent change
+/// between the read and the write cannot slip past the guard.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OidcExpectation {
+    /// No expectation (callers that are not guarded by the roles grant).
+    Any,
+    /// The stored override must equal this (`None` = the instance has none or does not exist).
+    Stored(Option<serde_json::Value>),
+}
+
+/// The write was refused because the stored `oidc` override is no longer what the caller read ([`OidcExpectation::Stored`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OidcOverrideChanged;
+
+impl std::fmt::Display for OidcOverrideChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the channel instance's oidc override changed since it was read")
+    }
+}
+impl std::error::Error for OidcOverrideChanged {}
+
+impl OidcExpectation {
+    fn check(&self, stored: Option<&serde_json::Value>) -> anyhow::Result<()> {
+        match self {
+            Self::Stored(expected) if expected.as_ref() != stored => Err(OidcOverrideChanged.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn override_issuer(oidc: Option<&serde_json::Value>) -> Option<&str> {
+    oidc?.get("issuer")?.as_str()
+}
+
+/// Removes, inside `tx`, the group memberships an override can no longer vouch for: those sourced from the previous override's
+/// issuer when the override is cleared or its issuer changed, and those sourced from the new override's issuer unless it opts in
+/// with `groups: true`. Only `oidc:<override issuer>` sources are touched, never the install issuer's or a local one. Returns the
+/// number of memberships removed.
+async fn purge_override_groups(
+    tx: &mut sqlx::PgConnection,
+    previous: Option<&serde_json::Value>,
+    new: Option<&serde_json::Value>,
+) -> anyhow::Result<u64> {
+    let (old_issuer, new_issuer) = (override_issuer(previous), override_issuer(new));
+    let mut purged = 0;
+    if let Some(old) = old_issuer.filter(|o| Some(*o) != new_issuer) {
+        purged += crate::identity::purge_group_source(&mut *tx, &crate::identity::oidc_source(old)).await?;
+    }
+    let opted_in = new.and_then(|n| n.get("groups")).and_then(serde_json::Value::as_bool) == Some(true);
+    if let Some(issuer) = new_issuer.filter(|_| !opted_in) {
+        purged += crate::identity::purge_group_source(&mut *tx, &crate::identity::oidc_source(issuer)).await?;
+    }
+    Ok(purged)
 }
 
 /// `put_channel_instance` was refused because `id` already exists under a
@@ -1704,6 +1771,44 @@ pub async fn put_channel_instance(
     output: &crate::OutputSettings,
     conversation_retention_days: Option<i32>,
 ) -> anyhow::Result<ChannelInstancePutOutcome> {
+    put_channel_instance_expecting(
+        pool,
+        id,
+        type_,
+        config,
+        ceiling_role,
+        verification_credential,
+        verification_namespace,
+        oidc,
+        system_prompt,
+        group_policy,
+        output,
+        conversation_retention_days,
+        &OidcExpectation::Any,
+    )
+    .await
+}
+
+/// [`put_channel_instance`] that first checks, under the instance lock, that the stored `oidc` override is `expected` (else
+/// [`OidcOverrideChanged`]), and that in the same transaction removes the group memberships the override can no longer vouch for:
+/// those sourced from the previous override's issuer when it is cleared or changed, and those sourced from the new override's issuer
+/// unless it carries `groups: true`.
+#[allow(clippy::too_many_arguments)] // the one write behind `put_channel_instance`, plus the stored-override expectation
+pub async fn put_channel_instance_expecting(
+    pool: &PgPool,
+    id: &str,
+    type_: &str,
+    config: &serde_json::Value,
+    ceiling_role: Option<&str>,
+    verification_credential: Option<&str>,
+    verification_namespace: Option<&str>,
+    oidc: Option<&serde_json::Value>,
+    system_prompt: Option<&str>,
+    group_policy: crate::GroupPolicy,
+    output: &crate::OutputSettings,
+    conversation_retention_days: Option<i32>,
+    expected_oidc: &OidcExpectation,
+) -> anyhow::Result<ChannelInstancePutOutcome> {
     // Database constraint refusals are classified into a typed
     // `PutInstanceConflict` payload on the way out (`TypeChanged` and every
     // other error pass through untouched).
@@ -1714,14 +1819,16 @@ pub async fn put_channel_instance(
             .execute(&mut *tx)
             .await?;
 
-        let existing: Option<(String, String, serde_json::Value, Option<i32>)> =
-            sqlx::query_as("SELECT type, group_policy, output, conversation_retention_days FROM channel_instance WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let existing: Option<ExistingInstance> = sqlx::query_as(
+            "SELECT type, group_policy, output, conversation_retention_days, oidc FROM channel_instance WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        expected_oidc.check(existing.as_ref().and_then(|e| e.4.as_ref()))?;
 
         match existing {
-            Some((existing_type, previous_group_policy, previous_output, previous_days)) => {
+            Some((existing_type, previous_group_policy, previous_output, previous_days, previous_oidc)) => {
                 if existing_type != type_ {
                     return Err(TypeChanged {
                         id: id.to_string(),
@@ -1752,12 +1859,15 @@ pub async fn put_channel_instance(
                 .bind(conversation_retention_days)
                 .execute(&mut *tx)
                 .await?;
+                let purged_group_memberships = purge_override_groups(&mut tx, previous_oidc.as_ref(), oidc).await?;
                 crate::registry_generation::bump(&mut tx).await?;
                 tx.commit().await?;
                 Ok(ChannelInstancePutOutcome::Updated {
                     previous_group_policy: crate::GroupPolicy::from_db_str(&previous_group_policy)?,
                     previous_output: crate::OutputSettings::from_stored(&previous_output),
                     previous_conversation_retention_days: previous_days,
+                    previous_oidc,
+                    purged_group_memberships,
                 })
             }
             None => {
@@ -1783,9 +1893,10 @@ pub async fn put_channel_instance(
                 .bind(conversation_retention_days)
                 .execute(&mut *tx)
                 .await?;
+                let purged_group_memberships = purge_override_groups(&mut tx, None, oidc).await?;
                 crate::registry_generation::bump(&mut tx).await?;
                 tx.commit().await?;
-                Ok(ChannelInstancePutOutcome::Created { credential })
+                Ok(ChannelInstancePutOutcome::Created { credential, purged_group_memberships })
             }
         }
     }
@@ -2012,20 +2123,32 @@ pub async fn rotate_channel_instance_credential(
 /// fire. A *failed* schedule still blocks -- cancel it with
 /// `kubeclaw-admin schedule cancel` first.
 pub async fn delete_channel_instance(pool: &PgPool, id: &str) -> anyhow::Result<bool> {
+    Ok(delete_channel_instance_expecting(pool, id, &OidcExpectation::Any).await?.0)
+}
+
+/// [`delete_channel_instance`] that checks the stored `oidc` override is `expected` under the instance lock (else
+/// [`OidcOverrideChanged`]) and removes, in the same transaction, the group memberships sourced from the override's issuer.
+/// Returns whether the instance existed and how many memberships were removed.
+pub async fn delete_channel_instance_expecting(
+    pool: &PgPool,
+    id: &str,
+    expected_oidc: &OidcExpectation,
+) -> anyhow::Result<(bool, u64)> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("channel_instance:{id}"))
         .execute(&mut *tx)
         .await?;
 
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1)")
+    let stored: Option<Option<serde_json::Value>> =
+        sqlx::query_scalar("SELECT oidc FROM channel_instance WHERE id = $1")
             .bind(id)
-            .fetch_one(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?;
-    if !exists {
-        return Ok(false);
-    }
+    expected_oidc.check(stored.as_ref().and_then(|o| o.as_ref()))?;
+    let Some(previous_oidc) = stored else {
+        return Ok((false, 0));
+    };
 
     let has_schedule: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM schedule WHERE channel_instance_id = $1 AND cancelled_at IS NULL)")
@@ -2047,12 +2170,13 @@ pub async fn delete_channel_instance(pool: &PgPool, id: &str) -> anyhow::Result<
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    let purged = purge_override_groups(&mut tx, previous_oidc.as_ref(), None).await?;
 
     // The cascade removed the instance's sessions and outbound rows; replicas drop their streams on the signal.
     crate::signal::notify(&mut tx, crate::signal::Channel::Revoke, id).await?;
     crate::registry_generation::bump(&mut tx).await?;
     tx.commit().await?;
-    Ok(true)
+    Ok((true, purged))
 }
 
 /// `(id, credential_ref, credential_generation)` of each of `instances` that exists, in one query, ordered by id.

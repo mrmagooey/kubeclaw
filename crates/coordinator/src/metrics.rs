@@ -31,6 +31,7 @@ pub fn render_all() -> String {
     crate::target_scope_metrics::render(&mut out);
     crate::schema_guard::render(&mut out);
     crate::oidc_issuer::render(&mut out);
+    crate::channel::render_override_groups_dropped(&mut out);
     crate::jobs::k8s::render_policy_metrics(&mut out);
     crate::usage::render(&mut out);
     crate::turn::metrics::render(&mut out);

@@ -1,4 +1,6 @@
 mod admit;
+#[cfg(test)]
+mod override_groups_tests;
 pub mod approval_cmd;
 pub mod auth;
 pub mod delete;
@@ -2389,18 +2391,17 @@ async fn run_accepted(
 pub(crate) struct InstanceVerifier {
     pub(crate) verifier: Arc<crate::auth::OidcVerifier>,
     /// The instance's own `oidc` override picked it (not the install-wide verifier).
-    #[allow(dead_code)] // read by the override groups rule
+    #[cfg_attr(not(test), allow(dead_code))] // read by the unit test of the choice
     pub(crate) via_override: bool,
     /// Tokens it verifies may carry groups into admission, provisioning and reconciliation: always true for the install-wide
     /// verifier, the override's `groups` member otherwise.
-    #[allow(dead_code)] // read by the override groups rule
     pub(crate) groups_allowed: bool,
 }
 
 /// Instances whose stored override was refused at verify time and already logged, so a busy instance logs the WARN once.
 static OVERRIDE_REFUSAL_LOGGED: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
 
-/// The SF11 rules applied to an already stored override: a row that now names an install issuer, another instance's issuer or a
+/// The issuer rules applied to an already stored override: a row that now names an install issuer, another instance's issuer or a
 /// malformed one gets no verifier. Counted on every refusal, logged at WARN once per instance.
 async fn refuse_violating_override(deps: &TurnDeps, instance_id: &str, issuer: &str) -> anyhow::Result<()> {
     let others = kubeclaw_store::registry::other_override_issuers(&deps.pool, instance_id).await?;
@@ -2496,22 +2497,49 @@ async fn verify_and_resolve_oidc_principal(
     // A malformed/unreadable stored override (or no verifier at all) is an
     // operator-side fault: identity_unavailable, never a fallback to the
     // install-wide verifier.
-    let verifier = oidc_verifier_for_instance(deps, instance_id)
+    let chosen = oidc_verifier_for_instance(deps, instance_id)
         .await
-        .map_err(|e| unavailable("selecting the OIDC verifier", &e))?
-        .verifier;
+        .map_err(|e| unavailable("selecting the OIDC verifier", &e))?;
+    let verifier = chosen.verifier;
     let token = std::str::from_utf8(signed_payload).map_err(|e| {
         (
             VerifyError::Invalid(IDENTITY_INVALID_MESSAGE),
             anyhow::anyhow!("signed_payload is not valid UTF-8: {e}"),
         )
     })?;
-    let claims = verifier.verify(token).await.map_err(|e| {
+    let mut claims = verifier.verify(token).await.map_err(|e| {
         let cause = anyhow::anyhow!("{e}");
         (VerifyError::from(e), cause)
     })?;
+    drop_groups_unless_allowed(&mut claims, chosen.groups_allowed, instance_id);
 
     resolve_oidc_claims(deps, instance_id, claims).await
+}
+
+/// Counts the group claims dropped from override-verified tokens.
+static OVERRIDE_GROUPS_DROPPED: kubeclaw_metrics::Counter = kubeclaw_metrics::Counter::new(
+    "kubeclaw_oidc_override_groups_dropped_total",
+    "Tokens verified through a channel instance's own oidc override whose group claims were dropped because the override does not set groups: true.",
+);
+
+/// Renders the override group counter (zero until the first drop).
+pub fn render_override_groups_dropped(out: &mut String) {
+    OVERRIDE_GROUPS_DROPPED.render(out);
+}
+
+/// A token verified through an instance's own override carries a group claim only the override's issuer vouches for; unless the
+/// override opts in with `groups: true`, the claim is blanked before registration admission (the open-registration and gated
+/// rules read `claims.groups`), provisioning and reconciliation can see it.
+fn drop_groups_unless_allowed(claims: &mut crate::auth::OidcClaims, groups_allowed: bool, instance_id: &str) {
+    if groups_allowed || claims.groups.is_empty() {
+        return;
+    }
+    OVERRIDE_GROUPS_DROPPED.inc();
+    tracing::info!(
+        instance_id = %instance_id, dropped = claims.groups.len(),
+        "dropping the group claims of a token verified through the instance's own oidc override (the override does not set groups: true)"
+    );
+    claims.groups.clear();
 }
 
 /// Everything after a token verified: admission (policy, status, audit) and group reconciliation. Pending, disabled,

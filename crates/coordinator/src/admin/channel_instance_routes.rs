@@ -325,21 +325,22 @@ const GRANT_ROLES: &str = "admin:roles";
 /// Setting, changing or clearing an instance's `oidc` override needs `admin admin:roles`. It applies when the body carries an
 /// override, and when the stored instance has one (a PUT that omits `oidc` clears it, and a DELETE removes it). The check is
 /// skipped only when neither side has an override, so an instance without one is managed with `admin:channel_instances` alone.
+/// Returns the stored override the decision rested on; the write hands it back to the store, which checks it again under the
+/// instance lock, so a change between this read and the write is refused instead of skipping the guard.
 async fn require_roles_for_oidc_override(
     state: &AdminState,
     actor: PrincipalId,
     id: &str,
     body_has_override: bool,
     action: &'static str,
-) -> Result<(), AdminError> {
-    if !body_has_override {
-        let stored = registry::channel_instance_oidc(&state.pool, id).await.map_err(|_| AdminError::internal())?;
-        if stored.is_none() {
-            return Ok(());
-        }
+) -> Result<registry::OidcExpectation, AdminError> {
+    let stored = registry::channel_instance_oidc(&state.pool, id).await.map_err(|_| AdminError::internal())?;
+    let expected = registry::OidcExpectation::Stored(stored.clone());
+    if !body_has_override && stored.is_none() {
+        return Ok(expected);
     }
     match require_admin_grant(state.policy.as_ref(), actor, GRANT_ROLES, Verb::Admin).await {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(expected),
         Err(e) if e.status == StatusCode::FORBIDDEN => {
             let missing = super::escalation::NotDominated { missing_grant: "admin admin:roles".to_string() };
             super::escalation::log_refusal(&state.pool, actor, "channel_instance", id, action, &missing).await;
@@ -352,6 +353,43 @@ async fn require_roles_for_oidc_override(
             Err(err)
         }
         Err(e) => Err(e),
+    }
+}
+
+/// The stored override changed between the roles-grant decision and the write: refused, never applied unguarded.
+fn oidc_override_changed() -> AdminError {
+    AdminError::conflict(
+        "oidc_override_changed",
+        "the channel instance's OIDC override changed while this request was processed; read it again and retry",
+    )
+}
+
+/// One audit row when a PUT or DELETE sets, changes or clears an instance's `oidc` override or purges group memberships because of
+/// it (`verb = 'admin'`, resource `channel_instance:<id>:oidc_override`). A failed audit write is logged but does not undo the write.
+async fn audit_oidc_override(
+    state: &AdminState,
+    admin: PrincipalId,
+    id: &str,
+    previous: Option<&serde_json::Value>,
+    new: Option<&serde_json::Value>,
+    purged: u64,
+) {
+    if previous == new && purged == 0 {
+        return;
+    }
+    let reason = match new {
+        Some(n) => {
+            let groups = n.get("groups").and_then(serde_json::Value::as_bool) == Some(true);
+            format!("oidc override set: groups={groups}, purged {purged} group memberships")
+        }
+        None => format!("oidc override cleared: purged {purged} group memberships"),
+    };
+    tracing::info!(admin = %admin.0, kind = "channel_instance", name = %id, purged, "admin channel instance oidc override changed");
+    let resource = format!("channel_instance:{id}:oidc_override");
+    if let Err(e) =
+        kubeclaw_store::audit::insert_audit(&state.pool, admin.0, "admin", &resource, "allow", &reason, Some("admin")).await
+    {
+        tracing::error!(error = %e, resource = %resource, "writing an admin oidc override audit row failed");
     }
 }
 
@@ -479,7 +517,8 @@ pub async fn put_channel_instance_route(
         output,
         conversation_retention_days,
     ) = validate_put_body(&id, &body)?;
-    require_roles_for_oidc_override(&state, principal, &id, oidc.is_some(), "put_channel_instance_oidc").await?;
+    let expected_oidc =
+        require_roles_for_oidc_override(&state, principal, &id, oidc.is_some(), "put_channel_instance_oidc").await?;
     refuse_reserved_channel(&state, &id, &type_).await?;
     if let Some(oidc) = &oidc {
         validate_oidc_override(oidc, state.admin_oidc_audience.as_deref())
@@ -553,7 +592,7 @@ pub async fn put_channel_instance_route(
     }
 
     let new_policy = group_policy.unwrap_or(GroupPolicy::DmOnly);
-    match registry::put_channel_instance(
+    match registry::put_channel_instance_expecting(
         &state.pool,
         &id,
         &type_,
@@ -566,10 +605,12 @@ pub async fn put_channel_instance_route(
         new_policy,
         &output,
         conversation_retention_days,
+        &expected_oidc,
     )
     .await
     {
-        Ok(ChannelInstancePutOutcome::Created { credential }) => {
+        Ok(ChannelInstancePutOutcome::Created { credential, purged_group_memberships }) => {
+            audit_oidc_override(&state, principal, &id, None, oidc.as_ref(), purged_group_memberships).await;
             if output != OutputSettings::default() {
                 audit_output(&state, principal, &id, &OutputSettings::default(), &output).await;
             }
@@ -595,7 +636,10 @@ pub async fn put_channel_instance_route(
             previous_group_policy,
             previous_output,
             previous_conversation_retention_days,
+            previous_oidc,
+            purged_group_memberships,
         }) => {
+            audit_oidc_override(&state, principal, &id, previous_oidc.as_ref(), oidc.as_ref(), purged_group_memberships).await;
             // A PUT is a full replace: omitting `output` resets non-default stored settings to the (most exposing) defaults.
             let omitted = body.get("output").is_none_or(serde_json::Value::is_null);
             let mut reset_warning: Vec<&str> =
@@ -624,6 +668,7 @@ pub async fn put_channel_instance_route(
             )
                 .into_response())
         }
+        Err(e) if e.downcast_ref::<registry::OidcOverrideChanged>().is_some() => Err(oidc_override_changed()),
         Err(e) if e.downcast_ref::<TypeChanged>().is_some() => Err(AdminError::conflict(
             "type_immutable",
             "cannot change an existing channel instance's type",
@@ -689,15 +734,21 @@ pub async fn delete_channel_instance_route(
     AdminPath(id): AdminPath<String>,
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
-    require_roles_for_oidc_override(&state, principal, &id, false, "delete_channel_instance_oidc").await?;
+    let expected_oidc =
+        require_roles_for_oidc_override(&state, principal, &id, false, "delete_channel_instance_oidc").await?;
+    let previous_oidc = match &expected_oidc {
+        registry::OidcExpectation::Stored(v) => v.clone(),
+        registry::OidcExpectation::Any => None,
+    };
     let type_for_log = registry::get_channel_instance(&state.pool, &id)
         .await
         .map_err(|_| AdminError::internal())?
         .map(|inst| inst.type_)
         .unwrap_or_default();
 
-    match registry::delete_channel_instance(&state.pool, &id).await {
-        Ok(true) => {
+    match registry::delete_channel_instance_expecting(&state.pool, &id, &expected_oidc).await {
+        Ok((true, purged)) => {
+            audit_oidc_override(&state, principal, &id, previous_oidc.as_ref(), None, purged).await;
             // Only after the delete commits: a deleted instance's live
             // session(s), if any, must be forced to reconnect (and then
             // fail verification -- the row is gone) rather than keep
@@ -713,10 +764,11 @@ pub async fn delete_channel_instance_route(
             Ok(StatusCode::NO_CONTENT)
         }
         // Repeating a delete (or deleting an id that never existed: the two cannot be told apart) is `204` too.
-        Ok(false) => {
+        Ok((false, _)) => {
             super::strict::log_absent_delete("DELETE /admin/channel-instances/:id", &id);
             Ok(StatusCode::NO_CONTENT)
         }
+        Err(e) if e.downcast_ref::<registry::OidcOverrideChanged>().is_some() => Err(oidc_override_changed()),
         Err(e) if e.downcast_ref::<ScheduleInUse>().is_some() => Err(AdminError::conflict(
             "in_use",
             "the channel instance still has schedules; cancel them first",
