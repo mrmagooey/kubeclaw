@@ -338,6 +338,32 @@ async fn an_owned_not_direct_conversation_is_labelled_once_a_second_member_speak
     );
 }
 
+/// A member speaks in a room the owner never spoke in (or whose owner rows are summarised away): the loaded rows show one sender, but the
+/// acting principal is not the owner, so the turn is labelled and names its principal.
+#[tokio::test]
+async fn a_member_speaking_alone_in_an_owned_conversation_is_labelled() {
+    let w = world(1).await;
+    let alice = insert_user(&w.pool, "alice").await;
+    let bob = insert_user(&w.pool, "bob").await;
+    turn_ctx(&w.pool, alice, CHAN, "room").await;
+    own(&w, alice).await;
+    say(&w, bob, Some("b"), "hi from bob").await;
+    let req = last(&w);
+    let t = texts(&req);
+    assert!(
+        t.contains(&"[from \"bob\"]: hi from bob".to_string()),
+        "{t:?}"
+    );
+    assert!(
+        req.system
+            .as_deref()
+            .unwrap()
+            .contains("You act only for \"bob\";"),
+        "{:?}",
+        req.system
+    );
+}
+
 /// A second sender that is not verified (no principal, an adapter identity only) counts as well.
 #[tokio::test]
 async fn an_unverified_second_sender_in_an_owned_conversation_turns_labels_on() {

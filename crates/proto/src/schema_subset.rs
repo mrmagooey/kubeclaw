@@ -153,6 +153,7 @@ pub fn inline_bounded_counted(schema: &Value) -> Walk<Inlined> {
         bytes: 0,
         patterns: 0,
         dropped: None,
+        inverted: 0,
         // The root is being inlined from the start, so a reference back to it is a cycle.
         stack: vec![String::new()],
     };
@@ -178,6 +179,8 @@ struct Walker<'a> {
     bytes: usize,
     patterns: usize,
     dropped: Option<(usize, SubsetRefusal)>,
+    /// How many of `not`, `oneOf`, `if`, `contains` enclose the schema being walked.
+    inverted: usize,
     /// Canonical pointers of the targets being inlined right now.
     stack: Vec<String>,
 }
@@ -227,10 +230,13 @@ impl<'a> Walker<'a> {
             let key = k.as_str();
             if key == "$defs"
                 || key == "definitions"
-                || (key == "pattern" && self.dropped_pattern(v))
+                || (key == "pattern" && self.dropped_pattern(v)?)
             {
                 continue;
             }
+            // Under these keywords a dropped pattern would make the schema stricter, not looser.
+            let inverting = matches!(key, "not" | "oneOf" | "if" | "contains");
+            self.inverted += usize::from(inverting);
             let copied = if SINGLE.contains(&key) {
                 self.schema(v, depth + 1)?
             } else if key == "items" {
@@ -243,6 +249,7 @@ impl<'a> Walker<'a> {
                 self.add_bytes(v.to_string().len())?;
                 v.clone()
             };
+            self.inverted -= usize::from(inverting);
             out.insert(k.clone(), copied);
         }
         Ok(Value::Object(out))
@@ -292,19 +299,24 @@ impl<'a> Walker<'a> {
         Ok(v.clone())
     }
 
-    /// Probes a `pattern` keyword value; `true` when the keyword must be left out of the copy (the cause is recorded).
-    fn dropped_pattern(&mut self, v: &Value) -> bool {
+    /// Probes a `pattern` keyword value; `true` when the keyword must be left out of the copy (the cause is recorded). Dropping widens
+    /// what the schema accepts only where the keyword is not under `not`, `oneOf`, `if` or `contains` (there it would narrow it, or
+    /// flip a branch), so under those the refusal stands and the whole schema is not validated.
+    fn dropped_pattern(&mut self, v: &Value) -> Walk<bool> {
         let Value::String(p) = v else {
-            return false;
+            return Ok(false);
         };
         let before = self.patterns;
         let Err(cause) = self.probe(p) else {
-            return false;
+            return Ok(false);
         };
+        if self.inverted > 0 {
+            return Err(cause);
+        }
         self.patterns = before;
         let (n, first) = self.dropped.unwrap_or((0, cause));
         self.dropped = Some((n + 1, first));
-        true
+        Ok(true)
     }
 
     fn probe(&mut self, pattern: &str) -> Walk<()> {
@@ -1081,6 +1093,7 @@ mod tests {
             bytes: 0,
             patterns: 0,
             dropped: None,
+            inverted: 0,
             stack: vec![String::new()],
         };
         assert_eq!(w.schema(&s, 1), Err(SubsetRefusal::TooLarge));
@@ -1168,6 +1181,30 @@ mod tests {
             inline_bounded_counted(&long).unwrap().dropped,
             Some((1, SubsetRefusal::PatternTooLong))
         );
+    }
+
+    #[test]
+    fn a_refused_pattern_is_kept_as_a_refusal_where_dropping_would_narrow_the_schema() {
+        let bad = "^[0-9a-f]{128}$";
+        for s in [
+            json!({"not": {"pattern": bad}}),
+            json!({"oneOf": [{"pattern": bad}, {"type": "string"}]}),
+            json!({"if": {"pattern": bad}, "then": {"type": "string"}}),
+            json!({"properties": {"a": {"not": {"anyOf": [{"pattern": bad}]}}}}),
+            json!({"contains": {"pattern": bad}, "maxContains": 1}),
+        ] {
+            assert_eq!(refusal(s.clone()), SubsetRefusal::PatternUnsupported, "{s}");
+        }
+        // Positive positions still drop; `then` and `else` are not under the condition.
+        for s in [
+            json!({"anyOf": [{"pattern": bad}]}),
+            json!({"allOf": [{"pattern": bad}]}),
+            json!({"items": {"pattern": bad}}),
+            json!({"if": {"type": "string"}, "then": {"pattern": bad}, "else": {"pattern": bad}}),
+            json!({"properties": {"a": {"pattern": bad}}}),
+        ] {
+            assert!(inline_bounded_counted(&s).unwrap().dropped.is_some(), "{s}");
+        }
     }
 
     #[test]

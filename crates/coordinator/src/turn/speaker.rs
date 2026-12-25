@@ -209,16 +209,21 @@ pub fn distinct_senders(rows: &[StoredMessage]) -> usize {
 
 /// Whether labels apply. An unowned conversation is always labelled. An owned conversation admits others only through group
 /// membership, so an inbound turn that the adapter did not declare direct is labelled once `rows` (the loaded history, with the
-/// current message) show more than one sender; one sender means one person and nothing to tell apart. Every other kind (a schedule, a
+/// current message) show more than one sender, or the principal acting is not the owner (a member speaking where the owner's rows are
+/// summarised away or absent); one sender means one person and nothing to tell apart. Every other kind (a schedule, a
 /// task result, an agent run) has no declared origin, so the owner alone decides: a direct, owned conversation is never labelled,
 /// whichever turn runs in it.
 pub fn labels_apply(
     kind: &TurnKind,
     direct: bool,
     has_owner: bool,
+    owner_acts: bool,
     rows: &[StoredMessage],
 ) -> bool {
-    !has_owner || (matches!(kind, TurnKind::Inbound) && !direct && distinct_senders(rows) > 1)
+    !has_owner
+        || (matches!(kind, TurnKind::Inbound)
+            && !direct
+            && (!owner_acts || distinct_senders(rows) > 1))
 }
 
 /// Decides, once per turn, whether labels apply and names the acting principal. A failure to read the owner or the username fails the
@@ -235,7 +240,13 @@ pub(super) async fn plan(
         &ctx.conversation_ref,
     )
     .await?;
-    if !labels_apply(&ctx.kind, ctx.origin.direct, owner.is_some(), rows) {
+    if !labels_apply(
+        &ctx.kind,
+        ctx.origin.direct,
+        owner.is_some(),
+        owner == Some(ctx.principal.0),
+        rows,
+    ) {
         return Ok(None);
     }
     let username = if ctx.principal.0 == ANONYMOUS_PRINCIPAL {
@@ -510,18 +521,22 @@ mod tests {
             user("b", None, Some("+2")),
         ];
         // owned and direct inbound: never; owned scheduled and task result: never, whatever the origin flag says
-        assert!(!labels_apply(&Inbound, true, true, &two));
-        assert!(!labels_apply(&Scheduled, false, true, &two));
-        assert!(!labels_apply(&TaskResult, false, true, &two));
+        assert!(!labels_apply(&Inbound, true, true, true, &two));
+        assert!(!labels_apply(&Scheduled, false, true, true, &two));
+        assert!(!labels_apply(&TaskResult, false, true, true, &two));
         // owned, not direct: only once a second sender shows
-        assert!(!labels_apply(&Inbound, false, true, &one));
-        assert!(!labels_apply(&Inbound, false, true, &[]));
-        assert!(labels_apply(&Inbound, false, true, &two));
+        assert!(!labels_apply(&Inbound, false, true, true, &one));
+        assert!(!labels_apply(&Inbound, false, true, true, &[]));
+        assert!(labels_apply(&Inbound, false, true, true, &two));
+        // owned, not direct, but the acting principal is not the owner: labelled whatever the loaded rows say
+        assert!(labels_apply(&Inbound, false, true, false, &one));
+        assert!(labels_apply(&Inbound, false, true, false, &[]));
+        assert!(!labels_apply(&Inbound, true, true, false, &two));
         // any unowned conversation, whatever the rows say
-        assert!(labels_apply(&Inbound, true, false, &one));
-        assert!(labels_apply(&Inbound, false, false, &one));
-        assert!(labels_apply(&Scheduled, false, false, &one));
-        assert!(labels_apply(&TaskResult, false, false, &[]));
+        assert!(labels_apply(&Inbound, true, false, true, &one));
+        assert!(labels_apply(&Inbound, false, false, true, &one));
+        assert!(labels_apply(&Scheduled, false, false, true, &one));
+        assert!(labels_apply(&TaskResult, false, false, true, &[]));
     }
 
     #[test]

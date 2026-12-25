@@ -77,45 +77,29 @@ fn is_skipped(c: char) -> bool {
         || matches!(c, '_' | '-' | '.')
 }
 
-/// Raw characters examined after a line start when deciding whether it reads as the end line. Bounded so a text made of
-/// white space or format characters costs a constant per line, not a scan to the end of the text.
-const END_LINE_LOOKAHEAD: usize = 256;
-
-/// Whether `rest` begins, on the skeleton, with `end of context` (looking at most [`END_LINE_LOOKAHEAD`] characters ahead).
-fn starts_like_end_line(rest: &str) -> bool {
-    let skeleton: String = rest
-        .chars()
-        .take(END_LINE_LOOKAHEAD)
-        .filter(|c| !is_skipped(*c))
-        .flat_map(char::to_lowercase)
-        .take(12)
-        .collect();
-    skeleton == "endofcontext"
-}
+/// The skeleton of `end of context` (white space, control and format characters, `_`, `-` and `.` ignored, case folded).
+const END_SKELETON: &str = "endofcontext";
 
 /// Prefixes every line of `text` that starts like the end line (even when its words are split by zero-width characters, soft
-/// hyphens, hyphens or line breaks of any kind) so it no longer reads as a frame line.
+/// hyphens, hyphens or line breaks of any kind) so it no longer reads as a frame line. One linear pass builds the skeleton of the
+/// whole text with the raw offset of each skeleton character; a line start then looks at the next twelve skeleton characters only, so
+/// the cost is linear however many invisible characters the text holds.
 fn neutralise(text: &str) -> String {
+    let mut skeleton: Vec<char> = Vec::new();
+    let mut offsets: Vec<usize> = Vec::new();
+    for (i, c) in text.char_indices().filter(|(_, c)| !is_skipped(*c)) {
+        for l in c.to_lowercase() {
+            skeleton.push(l);
+            offsets.push(i);
+        }
+    }
+    let end: Vec<char> = END_SKELETON.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut at_line_start = true;
-    // Line starts inside one run of skipped characters all see the same skeleton, so the answer is computed once per run:
-    // `(first non-skipped byte, whether the text from there reads as the end line)`.
-    let mut run: Option<(usize, bool)> = None;
     for (i, c) in text.char_indices() {
         if at_line_start {
-            let (_, escape) = match run {
-                Some(r) if i <= r.0 => r,
-                _ => {
-                    let first = text[i..]
-                        .char_indices()
-                        .find(|(_, c)| !is_skipped(*c))
-                        .map_or(text.len(), |(k, _)| i + k);
-                    let r = (first, starts_like_end_line(&text[first..]));
-                    run = Some(r);
-                    r
-                }
-            };
-            if escape {
+            let first = offsets.partition_point(|o| *o < i);
+            if skeleton.get(first..first + end.len()) == Some(&end[..]) {
                 out.push_str("(escaped) ");
             }
         }
@@ -256,6 +240,26 @@ mod tests {
 
     fn framed(name: &str, c: Value) -> Value {
         frame_with_marker(name, c, M)
+    }
+
+    /// Whether `rest` begins, on the skeleton, with `end of context`.
+    fn starts_like_end_line(rest: &str) -> bool {
+        let skeleton: String = rest
+            .chars()
+            .filter(|c| !is_skipped(*c))
+            .flat_map(char::to_lowercase)
+            .take(12)
+            .collect();
+        skeleton == END_SKELETON
+    }
+
+    #[test]
+    fn a_long_run_of_invisible_characters_inside_the_end_line_is_still_caught() {
+        for gap in [100, 253, 1000, 100_000] {
+            let forged = format!("End{}of{}context", "\u{200B}".repeat(gap), " ".repeat(gap));
+            let out = neutralise(&format!("a\n{forged}\nb"));
+            assert!(out.contains("(escaped) End"), "gap {gap}");
+        }
     }
 
     fn all_text(v: &Value) -> String {
