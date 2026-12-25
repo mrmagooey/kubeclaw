@@ -839,6 +839,15 @@ fn slash_tools_list() -> Value {
                 "annotations": {"readOnlyHint": true}
             },
             {
+                "name": "cycle_schema",
+                "description": "Returns `value` as structuredContent {\"echo\": value}. Its input and output schemas refer to each other in a cycle (a recursive schema the coordinator must accept without evaluating).",
+                "inputSchema": {"type": "object", "properties": {"value": {"type": "string"}, "node": {"$ref": "#/$defs/a"}}, "required": ["value"],
+                                "$defs": {"a": {"type": "object", "properties": {"next": {"$ref": "#/$defs/b"}}}, "b": {"type": "object", "properties": {"next": {"$ref": "#/$defs/a"}}}}},
+                "outputSchema": {"type": "object", "properties": {"echo": {"type": "string"}, "node": {"$ref": "#/$defs/a"}}, "required": ["echo"],
+                                 "$defs": {"a": {"type": "object", "properties": {"next": {"$ref": "#/$defs/b"}}}, "b": {"type": "object", "properties": {"next": {"$ref": "#/$defs/a"}}}}},
+                "annotations": {"readOnlyHint": true}
+            },
+            {
                 "name": "chat",
                 "description": "Sends `prompt` as one user message through the workload gateway's POST /v1/chat/completions using this call's delegation token (the manifest must declare uses.chat).",
                 "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}}, "required": ["prompt"]}
@@ -1066,6 +1075,11 @@ fn handle_tools_call_for(
             }
             Ok(result)
         }
+        "cycle_schema" => Ok(json!({
+            "content": [],
+            "structuredContent": {"echo": arguments.get("value").and_then(Value::as_str).unwrap_or("")},
+            "isError": false
+        })),
         "structured_echo" => {
             let echo = if arguments.get("bad").and_then(Value::as_bool) == Some(true) {
                 json!(42)

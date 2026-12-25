@@ -65,6 +65,9 @@
 //!   "stopped at the output limit" (docs/specs/2026-10-29-v2-small-interface-items.md B4).
 //! - `COUNT_IMAGES` (same scan) -- replies `images in this turn: <n>`, the `image` blocks of the trailing user messages; with a hook that
 //!   appends its own message after the user's, this still sees the image the user attached.
+//! - `SHOW_TRAILING_USER` (same scan; bare or after a `[from ...]: ` speaker label) -- replies `trailing user messages:` and then the text of each trailing user message, oldest
+//!   first, one per block between `<<<` and `>>>` lines, so a test can read what a hook's frame and the speaker labels put
+//!   around the user's own text (the request's messages are otherwise not recorded).
 //! - `COUNT_MEDIA` (as the last user message) -- replies
 //!   `media top_level_documents=<n> nested_documents=<m>`: the `document` blocks at the top level of
 //!   any message and inside any `tool_result`, across the whole history.
@@ -841,6 +844,14 @@ fn parse_call_tools(rest: &str) -> Result<ScriptedReply, String> {
 const CUT_AT_LIMIT_TRIGGER: &str = "CUT_AT_LIMIT";
 const CUT_AT_LIMIT_TEXT: &str = "partial reply that stopped at the output limit";
 const COUNT_IMAGES_TRIGGER: &str = "COUNT_IMAGES";
+const SHOW_TRAILING_USER_TRIGGER: &str = "SHOW_TRAILING_USER";
+
+/// The text is the directive, bare or after a speaker label (`[from "name"]: `) the coordinator puts in front of a shared conversation's
+/// user messages.
+fn show_trailing_user_requested(text: &str) -> bool {
+    let t = text.trim();
+    t == SHOW_TRAILING_USER_TRIGGER || (t.starts_with("[from ") && t.ends_with(&format!("]: {SHOW_TRAILING_USER_TRIGGER}")))
+}
 
 /// The scripting rules documented at the top of this file. Pure and
 /// synchronous, so it is covered directly by unit tests with no HTTP or
@@ -1007,6 +1018,19 @@ pub fn decide_reply(
             })
             .sum();
         return Ok(ScriptedReply::Text(format!("images in this turn: {n}")));
+    }
+    if trailing_user_texts.iter().any(|t| show_trailing_user_requested(t)) {
+        let shown: String = messages
+            .iter()
+            .rev()
+            .take_while(|m| m.role == "user")
+            .map(|m| join_text_blocks(&m.content))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|t| format!("\n<<<\n{t}\n>>>"))
+            .collect();
+        return Ok(ScriptedReply::Text(format!("trailing user messages:{shown}")));
     }
     // `CALL_TOOLS:` does not start with `CALL_TOOL:` (the seventh character is `S`, not `:`), so the find below would never select it:
     // it has its own find, first, and like `CALL_TOOL:` it wins over the image echo.
@@ -3586,6 +3610,15 @@ mod tests {
         assert_eq!(decide_reply(None, &hook_after).unwrap(), ScriptedReply::Text("images in this turn: 1".into()));
         let none = msg("user", json!([{"type": "text", "text": "COUNT_IMAGES"}]));
         assert_eq!(decide_reply(None, &[none]).unwrap(), ScriptedReply::Text("images in this turn: 0".into()));
+    }
+
+    #[test]
+    fn show_trailing_user_lists_the_trailing_user_run_oldest_first() {
+        let run = [msg("assistant", json!("earlier")), msg("user", json!("framed context")), msg("user", json!("SHOW_TRAILING_USER"))];
+        assert_eq!(
+            decide_reply(None, &run).unwrap(),
+            ScriptedReply::Text("trailing user messages:\n<<<\nframed context\n>>>\n<<<\nSHOW_TRAILING_USER\n>>>".into())
+        );
     }
 
     // ---- the chat route's scripted path ------------------------------------------------------------------------------

@@ -477,3 +477,14 @@ crates/coordinator/src/admin/agent_routes.rs long_running_tools
 ~crates/broker/src/catalog.rs task_target_scope
 crates/proto/schemas/* task_target_scope
 reference/capability-echo/* task_target_scope
+# docs/specs/2026-12-24-v2-security-fixes.md: the cluster file of the security fixes (crates/proto/* stays @full).
+crates/coordinator/src/turn/* security_fixes
+crates/coordinator/src/channel/* security_fixes
+crates/coordinator/src/auth/* security_fixes
+crates/coordinator/src/admin/* security_fixes
+crates/coordinator/src/capability/* security_fixes
+crates/coordinator/src/gateway/* security_fixes
+crates/coordinator/src/identity_link.rs security_fixes device_identity
+crates/store/src/* security_fixes
+reference/capability-echo/* security_fixes
+reference/fake-llm/* security_fixes
