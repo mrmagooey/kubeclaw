@@ -23,8 +23,9 @@ const BUCKETS: &[f64] = &[
 ];
 
 /// The `route` label values.
-pub const ROUTES: [&str; 10] = [
+pub const ROUTES: [&str; 11] = [
     "egress_events",
+    "broker_jobs",
     "mcp",
     "messages",
     "chat",
@@ -251,6 +252,7 @@ pub fn route_label(path: &str) -> Option<&'static str> {
         "/v1/service-token" => "exchange",
         "/v1/agent-runs" => "agent_runs",
         "/v1/egress-events" => "egress_events",
+        p if p.starts_with("/v1/broker/jobs/") => "broker_jobs",
         p if p.starts_with("/v1/agent-runs/") => "agent_runs",
         p if p.starts_with("/v1/attachments/") => "attachments",
         p if p.starts_with("/v1/tasks/self/") => "task_self",
@@ -543,6 +545,17 @@ mod tests {
     }
 
     #[test]
+    fn route_label_is_broker_jobs() {
+        let id = "0b9a3c1e-5d2f-4e7a-8c61-9f0d2b3a4c5e";
+        assert_eq!(
+            route_label(&format!("/v1/broker/jobs/{id}")),
+            Some("broker_jobs")
+        );
+        assert!(ROUTES.contains(&"broker_jobs"));
+        assert_eq!(route_label("/v1/broker"), None);
+    }
+
+    #[test]
     fn route_label_covers_agent_run_subpaths() {
         for p in ["/v1/agent-runs/abc", "/v1/agent-runs/abc/cancel"] {
             assert_eq!(route_label(p), Some("agent_runs"), "{p}");
@@ -562,6 +575,7 @@ mod tests {
             ("/v1/tasks/x/complete", "tasks"),
             ("/v1/tasks/self/output", "task_self"),
             ("/v1/agent-runs", "agent_runs"),
+            ("/v1/broker/jobs/abc", "broker_jobs"),
         ] {
             assert_eq!(route_label(p), Some(r));
             assert!(ROUTES.contains(&r));

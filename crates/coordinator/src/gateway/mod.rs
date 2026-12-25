@@ -9,6 +9,7 @@
 pub mod agent_runs;
 mod agent_runs_bg;
 pub mod attachments;
+pub mod broker_jobs;
 pub mod chat;
 pub mod credentials;
 pub mod egress_events;
@@ -1640,6 +1641,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route(
             "/v1/attachments/:handle",
             get(attachments::handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/broker/jobs/:jid",
+            get(broker_jobs::handler).fallback(method_not_allowed),
         )
         .route(
             "/v1/egress-events",
