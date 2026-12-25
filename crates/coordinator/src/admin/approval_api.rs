@@ -214,9 +214,24 @@ pub(crate) fn owner_interactive_only(reason_kinds: &[&str], surface: &Surface, c
     Err(AdminError::forbidden_because("approval_owner_interactive_only", OWNER_INTERACTIVE_ONLY_MESSAGE))
 }
 
-/// [`owner_interactive_only`] for a stored row, by the kinds of its reasons.
+/// [`owner_interactive_only`] for a stored row. Fails closed: the row is restricted when its tool is `kubeclaw/link_device`, when any
+/// reason is a restricted kind, and when its reasons cannot be read (not an array, or an entry without a string `kind`).
 pub(crate) fn owner_interactive_only_row(row: &ApprovalRow, surface: &Surface, credential: &Credential) -> Result<(), AdminError> {
-    let kinds: Vec<&str> = row.reasons.as_array().into_iter().flatten().filter_map(|r| r["kind"].as_str()).collect();
+    let mut kinds: Vec<&str> = Vec::new();
+    match row.reasons.as_array() {
+        Some(list) => {
+            for r in list {
+                match r["kind"].as_str() {
+                    Some(k) => kinds.push(k),
+                    None => kinds.push(OWNER_INTERACTIVE_KINDS[0]),
+                }
+            }
+        }
+        None => kinds.push(OWNER_INTERACTIVE_KINDS[0]),
+    }
+    if row.tool == crate::identity_link::LINK_DEVICE_TOOL {
+        kinds.push(OWNER_INTERACTIVE_KINDS[0]);
+    }
     owner_interactive_only(&kinds, surface, credential)
 }
 
@@ -604,6 +619,25 @@ mod tests {
     use chrono::{Duration, Utc};
 
     #[test]
+    fn the_row_check_fails_closed() {
+        let admin = Surface::Admin(PrincipalId(Uuid::new_v4()));
+        let refused = |tool: &str, reasons: Value| {
+            let mut r = row("pending", Duration::minutes(1));
+            r.tool = tool.into();
+            r.reasons = reasons;
+            owner_interactive_only_row(&r, &admin, &Credential::Session).is_err()
+        };
+        assert!(refused("kubeclaw/link_device", json!([])), "the tool name alone restricts");
+        assert!(refused("mail__send", json!([{"kind": "link_device", "identity": "x"}])));
+        assert!(refused("mail__send", json!({"kind": "approval_tools"})), "reasons not an array");
+        assert!(refused("mail__send", json!(null)));
+        assert!(refused("mail__send", json!([{"kind": "approval_tools"}, {"nokind": 1}])), "an entry without a kind");
+        assert!(refused("mail__send", json!([{"kind": 7}])), "a non-string kind");
+        assert!(!refused("mail__send", json!([{"kind": "approval_tools"}])));
+        assert!(!refused("mail__send", json!([])));
+    }
+
+    #[test]
     fn owner_interactive_only_table() {
         use crate::turn::approval::DelegateRef;
         let key = |approvals| Credential::ApiKey { approvals, key_id: Uuid::new_v4(), scope_of: None };
@@ -614,7 +648,6 @@ mod tests {
         // Allowed: the owner's channel session, and the approval UI session on the API.
         assert!(owner_interactive_only(&link, &Surface::Channel, &Credential::Session).is_ok());
         assert!(owner_interactive_only(&link, &Surface::Api, &Credential::Session).is_ok());
-        assert_eq!(decisions_refused_count("owner_interactive_only"), before);
         // Refused: any key, an operator, a delegate.
         let refusals = [
             (Surface::Api, key(true)),
@@ -627,7 +660,8 @@ mod tests {
             let e = owner_interactive_only(&link, surface, credential).unwrap_err();
             assert_eq!((e.status, e.code.as_str(), e.message.as_str()), (StatusCode::FORBIDDEN, "approval_owner_interactive_only", OWNER_INTERACTIVE_ONLY_MESSAGE));
         }
-        assert_eq!(decisions_refused_count("owner_interactive_only"), before + refusals.len() as u64);
+        // The counter is process-wide and unit tests run side by side: at least these refusals.
+        assert!(decisions_refused_count("owner_interactive_only") >= before + refusals.len() as u64);
         // Any other reason kind is not restricted, whoever decides; a mixed list is restricted by its link_device member.
         for kinds in [&["approval_tools"][..], &["guard_ask", "sandbox_approval"], &[]] {
             for (surface, credential) in [(Surface::Api, key(true)), (admin.clone(), Credential::Session), (delegate.clone(), Credential::Session)] {

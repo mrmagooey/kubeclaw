@@ -212,7 +212,8 @@ pub(crate) async fn decision_route(
         grant_id: grant.id,
     };
     pause_for_test(id).await;
-    // The LAST statement before the in-memory hand-off (`decide_and_answer` starts with the row's conditional write, no await before it).
+    // An early check only: `decide_and_answer` reads the row before its conditional write, and the store's SQL re-checks the grant
+    // atomically with that write, so a grant revoked in between still cannot decide.
     if !access_grant::decider_grant_holds(&state.pool, grant.id, caller.0, owner.0)
         .await
         .map_err(internal)?

@@ -222,3 +222,18 @@ async fn an_ordinary_approval_is_still_decidable_by_a_key_an_operator_and_a_dele
     );
     finish(&w, r3).await;
 }
+
+#[tokio::test]
+async fn another_users_session_cannot_decide_a_link_device_approval() {
+    let w = world(vec![batch("c1"), done()]).await;
+    let (r, id, sha) = start(&w, "c1").await;
+    relabel(&w, id).await;
+    let mallory = insert_user(&w.pool, "mallory").await;
+    seed_password(&w.pool, mallory).await;
+    let theirs = common::http_login(w.addr, "mallory", PASSWORD).await;
+    let (status, body) = decide_as(&w, &theirs, id, "approve", &sha).await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(state_of(&w, id).await, "pending");
+    assert_eq!(decide(&w, id, "deny", &sha).await.0, 200);
+    finish(&w, r).await;
+}
