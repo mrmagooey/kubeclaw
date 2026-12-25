@@ -11,7 +11,7 @@ use std::time::Duration;
 /// (absent when 0) and the gateway refuses a token whose epoch is not the live turn's, so a token of an attempt cut by a restart dies
 /// with it (S3-1). `cid` is the id of the call the token is minted for.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn turn_delegation(
+fn turn_delegation(
     keyring: &KeyRing,
     ctx: &TurnContext,
     epoch: i32,
@@ -258,10 +258,22 @@ mod tests {
     fn turn_mode_cids_come_from_a_live_call_guard() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/turn");
         let mut sites = 0;
-        for file in ["mod.rs", "hooks.rs"] {
-            let src = std::fs::read_to_string(root.join(file)).unwrap();
+        let mut files = Vec::new();
+        let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") && p.file_name().is_some_and(|n| n != "delegation.rs") {
+                    files.push(p);
+                }
+            }
+        }
+        for file in files {
+            let src = std::fs::read_to_string(&file).unwrap();
             sites += src.matches("delegation::guarded_turn_delegation(").count();
-            assert!(!src.contains("delegation::turn_delegation("), "{file}: a mint site mints without a call guard");
+            assert!(!src.contains("delegation::turn_delegation("), "{}: a mint site mints without a call guard", file.display());
         }
         assert_eq!(sites, 3, "the three turn-mode mint sites each open a call guard");
         let src = std::fs::read_to_string(root.join("delegation.rs")).unwrap();
