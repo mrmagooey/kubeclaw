@@ -262,6 +262,7 @@ async fn an_egress_report_batch_is_stored_and_aggregated() {
 async fn a_delegation_token_cannot_post_egress_events() {
     let gw = world().await;
     let claims = DelegationClaims {
+        cid: Some(DelegationClaims::test_turn_cid()),
         agent_run: None,
         guard_hops: None,
         sub: Uuid::new_v4().to_string(),
@@ -1247,6 +1248,7 @@ async fn with_the_reader_configured_a_delegation_token_and_a_wrong_audience_toke
     let (gw, reviewer) = world_cni().await;
     let body = cni_batch(vec![cni_ev("10.244.0.28:9003", None)]);
     let claims = DelegationClaims {
+        cid: Some(DelegationClaims::test_turn_cid()),
         agent_run: None,
         guard_hops: None,
         sub: Uuid::new_v4().to_string(),

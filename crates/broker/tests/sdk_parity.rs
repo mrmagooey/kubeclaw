@@ -29,6 +29,7 @@ fn text<T, E: std::fmt::Display>(r: Result<T, E>) -> String {
 
 fn delegation() -> DelegationClaims {
     DelegationClaims {
+        cid: Some(DelegationClaims::test_turn_cid()),
         scope: kubeclaw_broker::ScopeClaim::Unscoped,
         sub: "11111111-1111-1111-1111-111111111111".to_string(),
         via: "capability:rag".to_string(),

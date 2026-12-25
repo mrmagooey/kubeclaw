@@ -114,7 +114,7 @@ async fn start_gateway_with(pool: &PgPool, fake: Arc<FakeCapability>, ring: &Key
 
 fn claims(sub: Uuid, mode: DelegationMode) -> DelegationClaims {
     match mode {
-        DelegationMode::Service => DelegationClaims {
+        DelegationMode::Service => DelegationClaims { cid: None,
             agent_run: None,
             guard_hops: None,
             sub: sub.to_string(),
@@ -128,7 +128,7 @@ fn claims(sub: Uuid, mode: DelegationMode) -> DelegationClaims {
             task_id: None,
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
         },
-        _ => DelegationClaims {
+        _ => DelegationClaims { cid: Some(DelegationClaims::test_turn_cid()),
             agent_run: None,
             guard_hops: None,
             sub: sub.to_string(),
@@ -851,7 +851,7 @@ async fn an_mcp_call_under_a_task_delegation_is_guarded_and_audited_with_the_tas
     let (addr, _live, _rules) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
     let token = ring
         .mint_delegation(
-            &DelegationClaims {
+            &DelegationClaims { cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: t.principal.0.to_string(),
@@ -905,7 +905,7 @@ async fn a_task_mode_call_from_a_guard_capability_needs_guard_hops() {
     let ring = KeyRing::generate("k1");
     let (addr, _live, _rules) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
     let token = |hops: Option<u8>| {
-        let c = DelegationClaims {
+        let c = DelegationClaims { cid: None,
             agent_run: None,
             guard_hops: hops,
             sub: t.principal.0.to_string(),
@@ -939,7 +939,7 @@ async fn a_task_mode_call_from_a_guard_capability_needs_guard_hops() {
     assert_eq!(st, 403, "{v}");
     assert!(v["error"]["message"].as_str().unwrap().starts_with("guard_hops_required: "), "{v}");
     // regression (fix round 2): a job-derived chain (a child of a tool Job's task delegation, depth 2) carries no hops and passes
-    let c = DelegationClaims { agent_run: None, guard_hops: None, sub: t.principal.0.to_string(), via: "capability:echo".into(), mode: DelegationMode::Task, turn_id: None, channel_instance: Some("chan-1".into()), conversation_ref: Some("c1".into()), depth: 2, epoch: Some(0), task_id: Some(task.id.0.to_string()), scope: kubeclaw_broker::ScopeClaim::Unscoped };
+    let c = DelegationClaims { cid: None, agent_run: None, guard_hops: None, sub: t.principal.0.to_string(), via: "capability:echo".into(), mode: DelegationMode::Task, turn_id: None, channel_instance: Some("chan-1".into()), conversation_ref: Some("c1".into()), depth: 2, epoch: Some(0), task_id: Some(task.id.0.to_string()), scope: kubeclaw_broker::ScopeClaim::Unscoped };
     let (st, v) = go(ring.mint_delegation(&c, Duration::from_secs(120)).unwrap()).await;
     assert_eq!((st, is_error(&v)), (200, false), "a depth-2 task delegation (hand-built; the job chain is not reachable from this fixture) passes the gate: {v}");
     let (st, v) = go(token(Some(1))).await;
@@ -1000,7 +1000,7 @@ async fn an_mcp_ask_under_a_task_delegation_is_refused_and_audited_with_the_task
     let (addr, _live, _rules) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
     let token = ring
         .mint_delegation(
-            &DelegationClaims {
+            &DelegationClaims { cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: t.principal.0.to_string(),
@@ -1069,7 +1069,7 @@ async fn an_mcp_call_for_a_task_that_ended_during_the_guards_is_not_dialled() {
     let (addr, _live, _rules) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
     let token = ring
         .mint_delegation(
-            &DelegationClaims {
+            &DelegationClaims { cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: t.principal.0.to_string(),
@@ -1118,7 +1118,7 @@ async fn an_mcp_gated_tool_under_a_task_delegation_is_audited_with_the_task_id()
     let (addr, _live, _rules) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
     let token = ring
         .mint_delegation(
-            &DelegationClaims {
+            &DelegationClaims { cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: t.principal.0.to_string(),

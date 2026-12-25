@@ -9,7 +9,7 @@ use std::time::Duration;
 
 /// `epoch` is the turn's execution epoch (`LiveTurns::epoch`, 0 for a first execution and for a turn that is not live): the token carries it
 /// (absent when 0) and the gateway refuses a token whose epoch is not the live turn's, so a token of an attempt cut by a restart dies
-/// with it (S3-1).
+/// with it (S3-1). `cid` is the id of the call the token is minted for.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn turn_delegation(
     keyring: &KeyRing,
@@ -18,6 +18,7 @@ pub(crate) fn turn_delegation(
     via: String,
     uses: &Uses,
     guard_hops: Option<u8>,
+    cid: uuid::Uuid,
     ttl: Duration,
     scope: &ScopeClaim,
 ) -> anyhow::Result<Option<String>> {
@@ -26,7 +27,7 @@ pub(crate) fn turn_delegation(
     }
     keyring
         .mint_delegation(
-            &DelegationClaims {
+            &DelegationClaims { cid: Some(cid.to_string()),
                 agent_run: ctx.agent_run().map(|u| u.to_string()),
                 guard_hops,
                 sub: ctx.principal.0.to_string(),
@@ -67,7 +68,7 @@ pub(crate) fn job_task_delegation(
     }
     keyring
         .mint_delegation(
-            &DelegationClaims {
+            &DelegationClaims { cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: ctx.principal.0.to_string(),
@@ -110,7 +111,7 @@ pub(crate) async fn service_delegation(
     }
     keyring
         .mint_delegation(
-            &DelegationClaims {
+            &DelegationClaims { cid: None,
                 agent_run: None,
                 guard_hops,
                 sub: id.to_string(),
@@ -162,6 +163,7 @@ mod tests {
             "capability:x".into(),
             &Uses::default(),
             None,
+            uuid::Uuid::new_v4(),
             Duration::from_secs(35),
             &kubeclaw_broker::ScopeClaim::Unscoped,
         )
@@ -198,6 +200,7 @@ mod tests {
                 "capability:x".into(),
                 &uses,
                 None,
+                uuid::Uuid::new_v4(),
                 Duration::from_secs(35),
                 &kubeclaw_broker::ScopeClaim::Unscoped,
             )
@@ -219,7 +222,7 @@ mod tests {
         let ring = KeyRing::generate("k1");
         let uses = Uses { llm: true, ..Default::default() };
         let epoch_of = |e: i32| {
-            let tok = turn_delegation(&ring, &ctx(), e, "capability:x".into(), &uses, None, Duration::from_secs(35), &kubeclaw_broker::ScopeClaim::Unscoped).unwrap().unwrap();
+            let tok = turn_delegation(&ring, &ctx(), e, "capability:x".into(), &uses, None, uuid::Uuid::new_v4(), Duration::from_secs(35), &kubeclaw_broker::ScopeClaim::Unscoped).unwrap().unwrap();
             ring.verify_delegation(&tok).unwrap().epoch
         };
         assert_eq!(epoch_of(0), None, "a first execution mints no epoch claim");
@@ -231,7 +234,7 @@ mod tests {
         let ring = KeyRing::generate("k1");
         let uses = Uses { llm: true, ..Default::default() };
         let mint = |ctx: &TurnContext| {
-            let tok = turn_delegation(&ring, ctx, 0, "capability:x".into(), &uses, None, Duration::from_secs(35), &kubeclaw_broker::ScopeClaim::Unscoped).unwrap().unwrap();
+            let tok = turn_delegation(&ring, ctx, 0, "capability:x".into(), &uses, None, uuid::Uuid::new_v4(), Duration::from_secs(35), &kubeclaw_broker::ScopeClaim::Unscoped).unwrap().unwrap();
             ring.verify_delegation(&tok).unwrap().agent_run
         };
         let run = uuid::Uuid::new_v4();

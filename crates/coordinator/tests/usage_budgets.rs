@@ -1068,6 +1068,7 @@ async fn turn_world(gw: &Gw) -> (Uuid, String) {
             .unwrap(),
     );
     let claims = DelegationClaims {
+        cid: Some(DelegationClaims::test_turn_cid()),
         agent_run: None,
         guard_hops: None,
         sub: u.to_string(),
@@ -1096,6 +1097,7 @@ async fn service_token(gw: &Gw) -> (Uuid, String) {
         gw_grant(&gw.pool, "user", &svc.to_string(), r).await;
     }
     let claims = DelegationClaims {
+        cid: None,
         agent_run: None,
         guard_hops: None,
         sub: svc.to_string(),
@@ -1616,6 +1618,7 @@ async fn a_stream_cut_by_the_turn_ending_records_its_scanned_usage_exactly_once(
         .ring
         .mint_delegation(
             &DelegationClaims {
+                cid: Some(DelegationClaims::test_turn_cid()),
                 agent_run: None,
                 guard_hops: None,
                 sub: user.to_string(),
@@ -1700,6 +1703,7 @@ async fn a_chat_stream_cut_by_the_turn_ending_records_its_scanned_usage_exactly_
         .register("t-end", PrincipalId(Uuid::nil()), 0, 4)
         .unwrap();
     let claims = DelegationClaims {
+        cid: Some(DelegationClaims::test_turn_cid()),
         agent_run: None,
         guard_hops: None,
         sub: user.to_string(),
@@ -2164,6 +2168,7 @@ async fn a_stream_holds_its_reservation_until_it_ends_and_a_turn_end_cut_release
         .ring
         .mint_delegation(
             &DelegationClaims {
+                cid: Some(DelegationClaims::test_turn_cid()),
                 agent_run: None,
                 guard_hops: None,
                 sub: user.to_string(),
@@ -2395,6 +2400,7 @@ async fn a_non_streaming_call_cut_by_the_turn_ending_releases_its_reservation() 
         .ring
         .mint_delegation(
             &DelegationClaims {
+                cid: Some(DelegationClaims::test_turn_cid()),
                 agent_run: None,
                 guard_hops: None,
                 sub: user.to_string(),

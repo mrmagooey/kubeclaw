@@ -415,6 +415,9 @@ struct DelegationTokenClaims {
     /// Guard-chain hops (service-mode guards): absent on tokens minted before the claim existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     guard_hops: Option<u8>,
+    /// The id of the in-flight call the token was minted for (Turn mode only; canonical uuid). Absent on Task and Service tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cid: Option<String>,
     depth: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     epoch: Option<i32>,
@@ -439,9 +442,19 @@ pub struct DelegationClaims {
     /// How many guard hops deep the holder runs: set on a guard's hook delegation (judged call's hops + 1) and copied
     /// unchanged by `mint_child`, so a guard's callees inherit the chain. `None` outside guard chains.
     pub guard_hops: Option<u8>,
+    /// The id of the call this delegation was minted for (a canonical uuid); Turn mode only, copied unchanged by `mint_child`.
+    pub cid: Option<String>,
     /// The task's target scope; no `Default`, every mint site says which it means. A scoped delegation is minted
     /// as `typ: "delegation-scoped"` and only in Turn or Task mode.
     pub scope: ScopeClaim,
+}
+
+impl DelegationClaims {
+    /// A fixed canonical uuid for fixtures that need a turn-mode `cid`.
+    #[doc(hidden)]
+    pub fn test_turn_cid() -> String {
+        "00000000-0000-4000-8000-0000000000c1".to_string()
+    }
 }
 
 fn nonempty(v: &Option<String>) -> bool {
@@ -966,6 +979,7 @@ impl KeyRing {
             task_id: c.task_id.clone(),
             agent_run: c.agent_run.clone(),
             guard_hops: c.guard_hops,
+            cid: c.cid.clone(),
             depth: c.depth,
             epoch: c.epoch,
             tsc,
@@ -1022,6 +1036,7 @@ impl KeyRing {
             task_id: w.task_id,
             agent_run: w.agent_run,
             guard_hops: w.guard_hops,
+            cid: w.cid,
             scope,
         };
         check_delegation_shape(&claims)?;
@@ -1763,7 +1778,7 @@ mod tests {
     }
 
     fn turn_claims(via: &str) -> DelegationClaims {
-        DelegationClaims {
+        DelegationClaims { cid: Some(DelegationClaims::test_turn_cid()),
             scope: ScopeClaim::Unscoped,
             agent_run: None,
             guard_hops: None,
@@ -1780,7 +1795,7 @@ mod tests {
     }
 
     fn service_claims() -> DelegationClaims {
-        DelegationClaims {
+        DelegationClaims { cid: None,
             scope: ScopeClaim::Unscoped,
             agent_run: None,
             guard_hops: None,
@@ -2503,7 +2518,7 @@ mod tests {
         assert!(within_token_budget("x", 0).is_err());
     }
     fn task_claims() -> DelegationClaims {
-        DelegationClaims {
+        DelegationClaims { cid: None,
             scope: ScopeClaim::Unscoped,
             agent_run: None,
             guard_hops: None,
@@ -2727,7 +2742,7 @@ mod tests {
         );
         let delegation = ring
             .mint_delegation(
-                &DelegationClaims {
+                &DelegationClaims { cid: None,
                     scope: ScopeClaim::Unscoped,
                     agent_run: None,
                     guard_hops: None,
@@ -3507,7 +3522,7 @@ mod tests {
             .unwrap();
         let delegation = ring
             .mint_delegation(
-                &DelegationClaims {
+                &DelegationClaims { cid: None,
                     scope: ScopeClaim::Unscoped,
                     agent_run: None,
                     guard_hops: None,
@@ -3723,7 +3738,7 @@ mod tests {
             .unwrap();
         let delegation = ring
             .mint_delegation(
-                &DelegationClaims {
+                &DelegationClaims { cid: None,
                     scope: ScopeClaim::Unscoped,
                     agent_run: None,
                     guard_hops: None,

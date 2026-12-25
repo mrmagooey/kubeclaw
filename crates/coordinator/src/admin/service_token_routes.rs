@@ -54,7 +54,7 @@ fn mint(
     let token = state
         .keyring
         .mint_delegation(
-            &DelegationClaims {
+            &DelegationClaims { cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: id.to_string(),

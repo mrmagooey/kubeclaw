@@ -255,6 +255,7 @@ async fn service_caller(w: &World, name: &str) -> (Uuid, String) {
 fn claims(sub: Uuid, mode: DelegationMode) -> DelegationClaims {
     let turn = matches!(mode, DelegationMode::Turn);
     DelegationClaims {
+        cid: turn.then(DelegationClaims::test_turn_cid),
         agent_run: None,
         guard_hops: None,
         sub: sub.to_string(),

@@ -977,6 +977,7 @@ async fn service_token_and_tool_via_refused() {
         .await
         .unwrap();
     let service = DelegationClaims {
+        cid: None,
         agent_run: None,
         guard_hops: None,
         sub: svc.to_string(),
@@ -1025,6 +1026,7 @@ async fn token_claiming_agent_task_is_bad_token() {
     // The child's own row-consistent `via`, so only the `source = 'agent'` rule can refuse it.
     let via = kubeclaw_store::task::via_label(&row.source, &row.capability);
     let claims = DelegationClaims {
+        cid: None,
         agent_run: None,
         guard_hops: None,
         sub: w.alice.0.to_string(),
@@ -1053,6 +1055,7 @@ async fn agent_run_claim_refused() {
     let (w, h) = http_world().await;
     // A Task token cannot carry an agent_run claim at all (shape-guarded at mint).
     let mut claims = DelegationClaims {
+        cid: None,
         agent_run: Some(Uuid::new_v4().to_string()),
         guard_hops: None,
         sub: w.alice.0.to_string(),
@@ -2062,6 +2065,7 @@ async fn read_routes_refuse_turn_and_service_tokens() {
         .await
         .unwrap();
     let service = DelegationClaims {
+        cid: None,
         agent_run: None,
         guard_hops: None,
         sub: svc.to_string(),
@@ -3934,6 +3938,7 @@ async fn the_waiter_permit_is_released_on_the_early_return() {
 /// The Task token `mint_child` makes for a callee capability: the caller's task, `sub` and mode at depth 2, the callee's `via`.
 fn nested_task_token(w: &W, h: &Http, callee: &str) -> String {
     let own = DelegationClaims {
+        cid: None,
         agent_run: None,
         guard_hops: None,
         sub: w.parent.principal.0.to_string(),

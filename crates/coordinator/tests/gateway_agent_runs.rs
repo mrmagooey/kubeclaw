@@ -190,7 +190,7 @@ async fn world(o: Opts) -> W {
 
 impl W {
     fn claims(&self, via: &str) -> DelegationClaims {
-        DelegationClaims {
+        DelegationClaims { cid: Some(DelegationClaims::test_turn_cid()),
             agent_run: None,
             guard_hops: None,
             sub: self.principal.0.to_string(),
@@ -339,7 +339,7 @@ async fn only_turn_capability_tokens_start_runs() {
     let w = world(Opts::default()).await;
     // A Service token: the capability's own service principal.
     let svc = seed_service_principal(&w.pool, "echo").await;
-    let service = DelegationClaims {
+    let service = DelegationClaims { cid: None,
         agent_run: None,
         guard_hops: None,
         sub: svc.0.to_string(),
@@ -355,7 +355,7 @@ async fn only_turn_capability_tokens_start_runs() {
     };
     // A Task token: a running task of `echo`, whose principal is the user.
     let task = common::create_task_row(&w.pool, w.principal, CHAN, CONV, "echo", "ext-1", None).await;
-    let task_claims = DelegationClaims {
+    let task_claims = DelegationClaims { cid: None,
         agent_run: None,
         guard_hops: None,
         sub: w.principal.0.to_string(),

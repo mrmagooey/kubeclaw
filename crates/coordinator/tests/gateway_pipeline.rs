@@ -323,7 +323,7 @@ async fn insert_capability(pool: &PgPool, name: &str, uses: Value) {
 }
 
 fn turn_claims(sub: Uuid, via: &str, turn: &str, channel: &str) -> DelegationClaims {
-    DelegationClaims {
+    DelegationClaims { cid: Some(DelegationClaims::test_turn_cid()),
         agent_run: None,
         guard_hops: None,
         sub: sub.to_string(),
@@ -339,7 +339,7 @@ fn turn_claims(sub: Uuid, via: &str, turn: &str, channel: &str) -> DelegationCla
     }
 }
 fn service_claims(sub: Uuid, via: &str, epoch: i32) -> DelegationClaims {
-    DelegationClaims {
+    DelegationClaims { cid: None,
         agent_run: None,
         guard_hops: None,
         sub: sub.to_string(),
@@ -6468,7 +6468,7 @@ async fn case_folded_duplicate_keys_are_refused_on_every_route_and_never_reach_t
 // ---------- G5b task 3: delegation mode `task` (docs/specs/2026-10-06-v2-background-tasks.md §8) ----------
 
 fn task_claims(sub: Uuid, via: &str, task_id: &str, channel: &str) -> DelegationClaims {
-    DelegationClaims {
+    DelegationClaims { cid: None,
         agent_run: None,
         guard_hops: None,
         sub: sub.to_string(),

@@ -2836,7 +2836,7 @@ fn registry_delegation(deps: &TurnDeps, ctx: &TurnContext, manifest: &crate::job
         keyring,
         ctx, deps.live_turns.epoch_or_zero(&ctx.turn_id.0),
         format!("tool:{}", manifest.name),
-        &manifest.uses, None,
+        &manifest.uses, None, uuid::Uuid::new_v4(),
         std::time::Duration::from_secs(manifest.timeout_seconds as u64)
             + crate::jobs::k8s::TIMEOUT_SLACK,
         scope,
@@ -4204,7 +4204,7 @@ fn capability_call_delegation(
         deps.live_turns.epoch_or_zero(&ctx.turn_id.0),
         format!("capability:{}", capability.name),
         &capability.uses,
-        None,
+        None, uuid::Uuid::new_v4(),
         crate::capability::delegation_ttl_for(effective),
         scope,
     )

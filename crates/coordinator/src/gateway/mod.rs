@@ -2379,7 +2379,7 @@ mod pipeline_unit_tests {
         .execute(&pool)
         .await
         .unwrap();
-        let claims = DelegationClaims {
+        let claims = DelegationClaims { cid: None,
             agent_run: None,
             guard_hops: None,
             sub: user.to_string(),
@@ -2432,7 +2432,7 @@ mod task_admission_tests {
     }
 
     fn claims(sub: PrincipalId, via: &str, depth: u8, channel: &str) -> DelegationClaims {
-        DelegationClaims {
+        DelegationClaims { cid: None,
             agent_run: None,
             guard_hops: None,
             sub: sub.0.to_string(),

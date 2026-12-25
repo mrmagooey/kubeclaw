@@ -434,6 +434,7 @@ impl World {
 
     pub fn mint_turn_token(&self, turn_id: &str, agent_run: Option<Uuid>) -> String {
         self.mint(&DelegationClaims {
+            cid: Some(DelegationClaims::test_turn_cid()),
             agent_run: agent_run.map(|r| r.to_string()),
             guard_hops: None,
             sub: self.user.to_string(),

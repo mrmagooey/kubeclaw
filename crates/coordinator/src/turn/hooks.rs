@@ -2069,7 +2069,7 @@ async fn run_phase(
             deps.live_turns.epoch_or_zero(&ctx.turn_id.0),
             format!("capability:{}", row.name),
             &row.uses,
-            Some(hops),
+            Some(hops), uuid::Uuid::new_v4(),
             crate::capability::delegation_ttl(),
             scope,
         )

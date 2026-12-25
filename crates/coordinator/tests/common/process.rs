@@ -390,6 +390,7 @@ pub fn mint_turn_token(
 ) -> String {
     use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing};
     let claims = DelegationClaims {
+        cid: Some(DelegationClaims::test_turn_cid()),
         agent_run: None,
         guard_hops: None,
         sub: sub.to_string(),

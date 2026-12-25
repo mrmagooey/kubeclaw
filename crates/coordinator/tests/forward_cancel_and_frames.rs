@@ -154,6 +154,7 @@ impl Scopes {
             _ => (self.w.user, true),
         };
         DelegationClaims {
+            cid: (mode == DelegationMode::Turn).then(DelegationClaims::test_turn_cid),
             agent_run: None,
             guard_hops: None,
             sub: sub.to_string(),
@@ -593,6 +594,7 @@ fn aw_key() -> kubeclaw_coordinator::turn::control::SlotKey {
 impl Frames {
     fn token(&self) -> String {
         let claims = DelegationClaims {
+            cid: Some(DelegationClaims::test_turn_cid()),
             agent_run: None,
             guard_hops: None,
             sub: self.alice.0.to_string(),

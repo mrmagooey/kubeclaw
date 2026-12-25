@@ -1399,6 +1399,7 @@ pub fn task_token(
     use kubeclaw_broker::{DelegationClaims, DelegationMode};
     ring.mint_delegation(
         &DelegationClaims {
+            cid: None,
             agent_run: None,
             guard_hops: None,
             sub: parent.principal.0.to_string(),

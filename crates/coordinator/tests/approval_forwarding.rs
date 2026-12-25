@@ -803,6 +803,7 @@ async fn the_peer_endpoint_refuses_a_missing_forged_expired_or_wrong_typ_token_b
         .ring
         .mint_delegation(
             &kubeclaw_broker::DelegationClaims {
+                cid: Some(kubeclaw_broker::DelegationClaims::test_turn_cid()),
                 agent_run: None,
                 guard_hops: None,
                 sub: Uuid::new_v4().to_string(),
