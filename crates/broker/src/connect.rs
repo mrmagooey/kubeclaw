@@ -653,13 +653,14 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
     if let Some(id) = &tunnel_id {
         label.clone_from(id);
     }
+    let peer = crate::decision::capture_peer(Mode::Connect, &authority, req.extensions());
     let meta = RequestMeta {
         mode: Mode::Connect,
         method: Method::CONNECT,
         target: authority,
         headers: req.headers().clone(),
         body: None,
-        peer: None,
+        peer,
     };
     let mut allow = match decide(&DecisionCtx::new(&state), meta).await {
         Verdict::Allow(allow) => allow,
@@ -798,6 +799,7 @@ async fn public_connect(state: Arc<AppState>, req: Request, mut allow: Box<Allow
 /// `crates/broker/tests/proxy.rs`'s `connect_tests` module is the only
 /// caller.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn spawn_test_broker(
     catalog: ServableCatalog,
     keyring: crate::token::KeyRing,
@@ -819,6 +821,7 @@ pub async fn spawn_test_broker(
 /// (`kubeclaw-broker.rs`'s `main()`) always uses `TokioResolver` and
 /// `DEFAULT_IDLE_TIMEOUT`; only tests reach for this directly.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn spawn_test_broker_with(
     catalog: ServableCatalog,
     keyring: crate::token::KeyRing,
@@ -851,7 +854,7 @@ pub async fn spawn_test_broker_with(
     tokio::spawn(async move {
         let _ = axum::serve(
             listener,
-            tower::make::Shared::new(crate::broker_service(state, router)),
+            crate::broker_make_service(state, router),
         )
         .await;
     });

@@ -205,9 +205,9 @@ async fn serve_data_plane(
     // actually served -- it branches CONNECT off to the tunnel handler
     // before axum's `Router` ever sees the request; every other request
     // still goes through the exact same, unmodified `Router` this binary
-    // has always built. `tower::make::Shared` is the `MakeService` glue
-    // `axum::serve` needs to turn one cloneable `Service` into "produce a
-    // service per accepted connection" -- see `broker_service`'s doc.
+    // has always built. `broker_make_service` is the `MakeService`
+    // `axum::serve` needs: one service per accepted connection, carrying
+    // that connection's remote address.
     //
     // Graceful shutdown (handler installed at the top of `main`): stop
     // accepting and let in-flight HTTP request/response exchanges finish,
@@ -216,7 +216,7 @@ async fn serve_data_plane(
     // are severed at process exit, by design -- and that is exit 0.
     let serve = axum::serve(
         listener,
-        tower::make::Shared::new(kubeclaw_broker::broker_service(state, router)),
+        kubeclaw_broker::broker_make_service(state, router),
     )
     .with_graceful_shutdown(shutdown.wait());
     Ok(Box::pin(std::future::IntoFuture::into_future(serve)))

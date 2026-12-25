@@ -26,6 +26,9 @@ mod verdict;
 mod websocket;
 
 pub use cluster::Cluster;
+#[cfg(any(test, feature = "test-support"))]
+pub use meta::PEER_PROBE;
+pub(crate) use meta::{capture_peer, probe_peer};
 pub use meta::{is_websocket_handshake, Mode, RequestMeta};
 pub use pinned::{PinGuard, PinnedResolver};
 pub use verdict::{

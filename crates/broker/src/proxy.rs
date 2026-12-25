@@ -772,10 +772,11 @@ async fn proxy_handler(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
+    peer: Option<axum::Extension<crate::PeerAddr>>,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let entry = entry_label(&state, uri.path());
-    let resp = proxy_inner(State(state), method, uri, headers, body).await;
+    let resp = proxy_inner(State(state), method, uri, headers, peer, body).await;
     crate::metrics::record_response(&entry, &resp);
     resp
 }
@@ -785,6 +786,7 @@ async fn proxy_inner(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
+    peer: Option<axum::Extension<crate::PeerAddr>>,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     // A body over `PROXY_MAX_BODY_BYTES` (or one that fails mid-read) is refused with the broker's opaque error
@@ -805,15 +807,17 @@ async fn proxy_inner(
             );
         }
     };
+    let target = uri
+        .path_and_query()
+        .map_or_else(|| uri.path().to_string(), |pq| pq.as_str().to_string());
+    let peer = crate::decision::probe_peer(Mode::Path, &target, peer.map(|axum::Extension(p)| p.0));
     let meta = RequestMeta {
         mode: Mode::Path,
         method: method.clone(),
-        target: uri
-            .path_and_query()
-            .map_or_else(|| uri.path().to_string(), |pq| pq.as_str().to_string()),
+        target,
         headers: headers.clone(),
         body: Some(body.clone()),
-        peer: None,
+        peer,
     };
     match decide(&DecisionCtx::new(&state), meta).await {
         Verdict::Deny(deny) => deny.into_response(),

@@ -28,7 +28,8 @@ pub struct RequestMeta {
     pub headers: HeaderMap,
     /// The already buffered request body (a cheap clone), when there is one.
     pub body: Option<Bytes>,
-    /// The peer address. `None` from the Rust handlers: nothing consumes it before N3.
+    /// The address of the connection the request arrived on, taken from the socket and never from a header. `None`
+    /// where the service was built without one (`broker_service`).
     pub peer: Option<SocketAddr>,
 }
 
@@ -71,6 +72,32 @@ pub fn is_websocket_handshake(method: &Method, headers: &HeaderMap) -> bool {
     let has_key = headers.get("sec-websocket-key").is_some();
     upgrade_is_websocket && connection_has_upgrade && version_is_13 && has_key
 }
+
+/// The peer recorded on the connection's request extensions, passed through `probe_peer`.
+pub(crate) fn capture_peer(
+    mode: Mode,
+    target: &str,
+    ext: &axum::http::Extensions,
+) -> Option<SocketAddr> {
+    probe_peer(mode, target, ext.get::<crate::PeerAddr>().map(|p| p.0))
+}
+
+/// Where each `RequestMeta` gets its peer. Under test-support every call is also recorded in `PEER_PROBE`.
+pub(crate) fn probe_peer(mode: Mode, target: &str, peer: Option<SocketAddr>) -> Option<SocketAddr> {
+    #[cfg(any(test, feature = "test-support"))]
+    PEER_PROBE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((mode, target.to_string(), peer));
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = (mode, target);
+    peer
+}
+
+/// Test-only record of the peer each `RequestMeta` was built with: `(mode, target, peer)`.
+#[cfg(any(test, feature = "test-support"))]
+pub static PEER_PROBE: std::sync::Mutex<Vec<(Mode, String, Option<SocketAddr>)>> =
+    std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 mod tests {

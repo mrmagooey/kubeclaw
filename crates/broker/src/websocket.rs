@@ -263,16 +263,18 @@ pub(crate) fn is_websocket_upgrade(req: &Request) -> bool {
 
 /// What the decision reads from the handshake.
 fn request_meta(req: &Request) -> RequestMeta {
+    let target = req
+        .uri()
+        .path_and_query()
+        .map_or_else(|| req.uri().path().to_string(), |pq| pq.to_string());
+    let peer = crate::decision::capture_peer(Mode::WebSocket, &target, req.extensions());
     RequestMeta {
         mode: Mode::WebSocket,
         method: req.method().clone(),
-        target: req
-            .uri()
-            .path_and_query()
-            .map_or_else(|| req.uri().path().to_string(), |pq| pq.to_string()),
+        target,
         headers: req.headers().clone(),
         body: None,
-        peer: None,
+        peer,
     }
 }
 
