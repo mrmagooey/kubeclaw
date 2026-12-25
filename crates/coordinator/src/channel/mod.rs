@@ -2674,7 +2674,11 @@ fn dedupe_key(
             let mut hasher = Sha256::new();
             hasher.update(ctx.verification_credential.as_bytes());
             hasher.update(b"\0");
-            hasher.update(ctx.signature.as_bytes());
+            // Hash the decoded bytes, never the header text: the verifier
+            // accepts hex in either case, so the text is not canonical.
+            let decoded = crate::auth::signed_webhook::decode_signature_hex(&ctx.signature)
+                .map_err(|e| anyhow::anyhow!("verified signature is not canonical hex: {e}"))?;
+            hasher.update(&decoded);
             Ok(Some(format!("{:x}", hasher.finalize())))
         }
     }
@@ -3022,6 +3026,49 @@ mod dedupe_key_tests {
             "the dedupe key must depend only on credential+signature, not idempotency_key"
         );
         assert!(key1.is_some());
+    }
+
+    fn signed_ctx(signature: &str, credential: &str) -> crate::auth::signed_webhook::VerifiedSignedWebhook {
+        crate::auth::signed_webhook::VerifiedSignedWebhook {
+            principal: kubeclaw_store::PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL),
+            text: "hi".to_string(),
+            verification_credential: credential.to_string(),
+            signature: signature.to_string(),
+        }
+    }
+
+    fn signed_key(signature: &str, credential: &str) -> Option<String> {
+        dedupe_key(
+            Verification::SignedWebhook,
+            &inbound("k", &[]),
+            pid(1),
+            Some(&signed_ctx(signature, credential)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn dedupe_key_is_case_independent() {
+        let lower = signed_key("deadbeef00ff", "c");
+        assert!(lower.is_some());
+        assert_eq!(lower, signed_key("DEADBEEF00FF", "c"));
+        assert_eq!(lower, signed_key("DeadBeef00fF", "c"));
+        // Not over-merged: another signature or another credential differs.
+        assert_ne!(lower, signed_key("deadbeef00fe", "c"));
+        assert_ne!(lower, signed_key("deadbeef00ff", "d"));
+    }
+
+    #[test]
+    fn dedupe_key_refuses_a_non_hex_signature() {
+        for bad in ["", "abc", "zz"] {
+            assert!(dedupe_key(
+                Verification::SignedWebhook,
+                &inbound("k", &[]),
+                pid(1),
+                Some(&signed_ctx(bad, "c")),
+            )
+            .is_err());
+        }
     }
 
     #[test]
