@@ -8253,6 +8253,32 @@ mod hook_splice_tests {
     }
 
     #[test]
+    fn splice_when_compaction_folded_the_input_row_away_keeps_the_old_split() {
+        // The summary covers rows up to 4 (the turn's input row among them); only later rows remain in the tail. The older
+        // user row 1 is gone too. Context goes after the summary, before the first row above the mark.
+        let summary = kubeclaw_store::conversation::Summary {
+            content: "earlier".into(),
+            covers_through: 4,
+            inserted_after: 4,
+            retained_message_ids: vec![],
+        };
+        let ctxw = LoadedContext {
+            summary: Some(summary),
+            messages: vec![row(5, StoreRole::Assistant, "a"), row(6, StoreRole::Assistant, "b")],
+            retraction_epoch: 0,
+        };
+        let (rendered, _) = context::render(&ctxw.messages, 100_000, false);
+        let got = splice_prompt(&ctxw, &rendered, 4, &[json!("FRAME")]);
+        assert_eq!(got.len(), 4, "summary, frame, a, b");
+        assert_eq!(texts(&got)[1..], ["FRAME", "a", "b"]);
+        // An older user row below the mark is NOT mistaken for the input row only when it is above the summary cut: here
+        // it is the newest user row at or below the mark, so the frame goes before it (the documented rule).
+        let ctxw = LoadedContext { messages: vec![row(3, StoreRole::User, "kept"), row(5, StoreRole::Assistant, "a")], ..ctxw };
+        let (rendered, _) = context::render(&ctxw.messages, 100_000, false);
+        assert_eq!(texts(&splice_prompt(&ctxw, &rendered, 4, &[json!("FRAME")]))[1..], ["FRAME", "kept", "a"]);
+    }
+
+    #[test]
     fn splice_without_a_user_row_falls_back() {
         let rows = vec![row(1, StoreRole::Assistant, "a"), row(2, StoreRole::Assistant, "b")];
         assert_eq!(splice(rows.clone(), 1, &[json!("F")]), ["a", "F", "b"], "before the first row above the mark");
