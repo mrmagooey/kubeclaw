@@ -1350,8 +1350,11 @@ async fn register_or_end(deps: &TurnDeps, ctx: &TurnContext, tool: &str, row: &T
         return Ok(());
     }
     let result = failed_result(TOOL_COULD_NOT_BE_RUN);
-    let hub = Some(deps.turn_control.activity().clone());
-    finish_reporting(&deps.pool, deps.background.output_rules(), hub.as_ref(), row, result, &FINISH_BACKOFFS).await;
+    // No settled notice and no delivery: the model was told this task never started. If the finish fails, the reconciler fails the
+    // row at its start bound.
+    if finish_reporting(&deps.pool, deps.background.output_rules(), None, row, result, &FINISH_BACKOFFS).await {
+        let _ = task::mark_undeliverable(&deps.pool, row.id, "the job could not be registered").await;
+    }
     Err(())
 }
 

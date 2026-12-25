@@ -2679,7 +2679,8 @@ async fn dispatch_sandbox(
             return Ok(refusal.result());
         }
     };
-    if egress::register_job(deps, ctx, &row.name, Some(tool_use_id), &mut invocation).await.is_err() { return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, &egress::refusal_text(&row.name)); }
+    // A `network: none` sandbox mints no token, so a registration that fails (logged by `register_job`) does not stop it.
+    if egress::register_job(deps, ctx, &row.name, Some(tool_use_id), &mut invocation).await.is_err() && entry.network != crate::jobs::SandboxNetwork::None { return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, &egress::refusal_text(&row.name)); }
     let ran = deps.jobs.run_with_services(&row, &invocation, &ctx.principal, &[], None, None, &grant);
     let ran = match held.as_mut() {
         Some(h) => match h.guarded(ran).await {

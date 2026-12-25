@@ -448,8 +448,13 @@ fn no_scoped_call_path_mints_a_broker_job_token() {
 fn the_foreground_runner_checks_for_a_registered_id_before_it_mints() {
     let src = std::fs::read_to_string(src_root().join("jobs/k8s/foreground.rs")).unwrap();
     let text = without_test_modules(&strip(&src));
-    let check = text.find("inv.job_id.is_none()").expect("the id check");
-    let mint = text.find(".mint_job_with_services(").expect("the mint");
+    let body = &text[text.find("fn attempt_with(").expect("attempt_with")..];
+    let check = body
+        .find("inv.job_id.is_none()")
+        .expect("the id check inside attempt_with");
+    let mint = body
+        .find(".mint_job_with_services(")
+        .expect("the mint inside attempt_with");
     assert!(check < mint, "the id check must come first");
 }
 
