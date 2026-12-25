@@ -587,7 +587,8 @@ fn check_jid_is_workload(c: &Claims) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The per-call user-credential shape of a scoped token (no `jid`): a capability call's one-shot token.
+/// The per-call user-credential shape of a scoped token (no `jid`): a capability call's one-shot token. The 120 s bound
+/// is measured against verify-time now (the token has no `iat`); mint enforces `ttl <= 120`.
 fn check_user_credential_shape(c: &Claims) -> anyhow::Result<()> {
     anyhow::ensure!(
         c.workload.starts_with("capability:"),
@@ -1266,6 +1267,10 @@ impl BrokerJobQueryVerify for VerifyingKeyRing {
         }
         if !is_canonical_uuid(&claims.jid) {
             anyhow::bail!("broker-job-query token job id is not a canonical uuid");
+        }
+        let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+        if claims.exp > now.saturating_add(BROKER_JOB_QUERY_TTL_SECS) {
+            anyhow::bail!("broker-job-query token expires more than {BROKER_JOB_QUERY_TTL_SECS}s from now");
         }
         if claims.jti.is_empty() || claims.jti.len() > BROKER_JOB_QUERY_MAX_JTI_LEN {
             anyhow::bail!("broker-job-query token has no usable jti");
@@ -4274,8 +4279,8 @@ mod tests {
         let uc = user_credential_claims;
         let now_plus = |s: u64| sdk_expiry_secs(Duration::from_secs(s)).unwrap();
         let mut late = uc();
-        late["exp"] = now_plus(121).into();
-        late["svc_exp"] = now_plus(121).into();
+        late["exp"] = now_plus(150).into();
+        late["svc_exp"] = now_plus(150).into();
         let mut edge = uc();
         edge["exp"] = now_plus(120).into();
         edge["svc_exp"] = now_plus(120).into();
@@ -4283,7 +4288,7 @@ mod tests {
         let refused: Vec<(&str, serde_json::Value)> = vec![
             ("with a jid", with(uc(), "jid", job_id().into())),
             ("with creds", with(uc(), "creds", serde_json::json!(["c"]))),
-            ("exp 121 s ahead", late),
+            ("exp 150 s ahead", late),
             ("workload not a capability", with(uc(), "workload", "w".into())),
             ("pri differs from sub", with(uc(), "pri", Uuid::from_u128(5).to_string().into())),
             ("no pri", without(uc(), "pri")),
@@ -4415,6 +4420,18 @@ mod tests {
             ("65-byte jti", sign("broker-job-query", "coordinator", &id, &"j".repeat(65), 30)),
             ("upper-case jid", sign("broker-job-query", "coordinator", &id.to_uppercase(), "j", 30)),
             ("jid not a uuid", sign("broker-job-query", "coordinator", "job", "j", 30)),
+            (
+                "future iat widens the window",
+                ring.sign(&BrokerJobQueryClaims {
+                    typ: "broker-job-query".into(),
+                    aud: "coordinator".into(),
+                    jid: id.clone(),
+                    jti: "j".into(),
+                    iat: iat + 100,
+                    exp: iat + 130,
+                })
+                .unwrap(),
+            ),
         ];
         for (name, t) in &refused {
             assert!(vr.verify_broker_job_query(t).is_err(), "{name}");
