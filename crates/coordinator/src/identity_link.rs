@@ -22,6 +22,119 @@ pub const LINK_CODE_REFUSED_MESSAGE: &str = "this link code could not be redeeme
 pub const LINK_CODE_BURNED_MESSAGE: &str =
     "this link code was invalidated; request a new one and send it in a direct message";
 
+/// Model-visible refusal of `kubeclaw/link_device` outside a turn the user started by writing to the assistant.
+pub const TURN_KIND_REFUSAL: &str = "This tool only works when you ask for it yourself in a direct message; it was not run.";
+/// Model-visible refusal of `kubeclaw/link_device` in a conversation the adapter did not declare direct.
+pub const NOT_DIRECT_REFUSAL: &str = "This tool only works in a direct conversation; it was not run.";
+/// The line appended to the approval prompt of a `kubeclaw/link_device` call; `{identity}` and `{instance}` are sanitised.
+pub const APPROVAL_NOTE_TEMPLATE: &str = "This links the device identity {identity} on {instance} to your account. Whoever holds it can act as you on that channel. Approve only if this is your own device.";
+
+static LINK_REFUSED: kubeclaw_metrics::CounterVec = kubeclaw_metrics::CounterVec::new(
+    "kubeclaw_link_device_refused_total",
+    "kubeclaw/link_device calls refused before any approval, by reason (turn_kind, not_direct, identity_not_plain).",
+    &["reason"],
+);
+
+/// Whether the turn is one `kubeclaw/link_device` may run in: an inbound turn the user started, no capability behind it, in a
+/// conversation the adapter declared direct.
+fn offered_for(ctx: &TurnContext) -> bool {
+    ctx.kind == crate::turn::TurnKind::Inbound && ctx.started_via.is_none() && ctx.origin.direct
+}
+
+/// Renders the refusal counter.
+pub fn render_refused(out: &mut String) {
+    LINK_REFUSED.render(out);
+}
+
+/// Refusals counted so far for `reason` (tests).
+pub fn refused_count(reason: &str) -> u64 {
+    LINK_REFUSED.with(&[reason]).get()
+}
+
+/// Model-visible refusal when an identity or instance would not read the same on the approval card as it is, once sanitised and cut.
+pub const IDENTITY_NOT_PLAIN_REFUSAL: &str = "This device identity contains characters or a length that cannot be shown for approval; it was not run.";
+
+/// Whether `raw` is non-empty and reads on the approval card exactly as it is (nothing removed, folded, replaced or cut). Fail closed: anything else
+/// could be approved as one identity and bound as another.
+fn plain_for_card(raw: &str) -> bool {
+    let (cleaned, changed) = crate::turn::speaker::clean_part(raw);
+    // ASCII graphic only: a look-alike letter, a combining mark, a full-width digit or a space can read as another identity on a card.
+    !raw.is_empty() && !changed && cleaned == raw && raw.chars().all(|c| c.is_ascii_graphic())
+}
+
+/// The first 12 hex characters of the SHA-256 of the channel instance, a zero byte and the native identity: what an approval of a
+/// `kubeclaw/link_device` call is bound to, so one approval never covers another identity or instance.
+pub fn identity_hash12(channel_instance: &str, native_identity: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(channel_instance.as_bytes());
+    h.update([0u8]);
+    h.update(native_identity.as_bytes());
+    hex::encode(h.finalize())[..12].to_string()
+}
+
+/// How an approval prompt shows a value the model chose: sanitised and cut like a speaker label part.
+fn shown(v: Option<&serde_json::Value>) -> String {
+    crate::turn::speaker::sanitise_label_part(v.and_then(|v| v.as_str()).unwrap_or(""))
+}
+
+/// The identity hash an approval of this call is bound to (see [`identity_hash12`]), from the call's arguments.
+pub fn identity_hash_of(arguments: &serde_json::Value) -> String {
+    let field = |k: &str| arguments.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    identity_hash12(field("channel_instance"), field("native_identity"))
+}
+
+/// The approval card of a `kubeclaw/link_device` call from its canonical arguments: the arguments as shown (only the two fields the
+/// tool reads, sanitised and capped, so nothing else the model put there reaches the card) and the note line.
+pub fn approval_card(canonical_args: &str) -> (String, String) {
+    let v: serde_json::Value = serde_json::from_str(canonical_args).unwrap_or_default();
+    let (instance, identity) = (shown(v.get("channel_instance")), shown(v.get("native_identity")));
+    let args = serde_json::json!({"channel_instance": instance, "native_identity": identity}).to_string();
+    (args, fill_note(&identity, &instance))
+}
+
+/// [`APPROVAL_NOTE_TEMPLATE`] with its two placeholders filled in ONE pass, so a value that itself reads `{instance}` or `{identity}`
+/// is shown literally and never substituted again.
+fn fill_note(identity: &str, instance: &str) -> String {
+    let mut out = String::with_capacity(APPROVAL_NOTE_TEMPLATE.len() + identity.len() + instance.len());
+    let mut rest = APPROVAL_NOTE_TEMPLATE;
+    while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some(r) = rest.strip_prefix("{identity}") {
+            out.push_str(identity);
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("{instance}") {
+            out.push_str(instance);
+            rest = r;
+        } else {
+            out.push('{');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The call is refused unless the turn was started by an inbound message in a conversation the adapter declared
+/// direct. `Some(text)` is the model-visible refusal; the refusal is audited and counted here. Checked before any approval is
+/// raised, and again by the tool itself.
+pub async fn precondition_refusal(pool: &PgPool, ctx: &TurnContext, arguments: &serde_json::Value) -> Option<&'static str> {
+    let plain = |k: &str| plain_for_card(arguments.get(k).and_then(|v| v.as_str()).unwrap_or(""));
+    let (reason, text) = if ctx.kind != crate::turn::TurnKind::Inbound || ctx.started_via.is_some() {
+        ("turn_kind", TURN_KIND_REFUSAL)
+    } else if !ctx.origin.direct {
+        ("not_direct", NOT_DIRECT_REFUSAL)
+    } else if !plain("channel_instance") || !plain("native_identity") {
+        ("identity_not_plain", IDENTITY_NOT_PLAIN_REFUSAL)
+    } else {
+        return None;
+    };
+    LINK_REFUSED.inc(&[reason]);
+    audit(pool, Some(ctx.principal.0), "deny", &format!("request_refused;{reason}"), &via(&ctx.channel_instance)).await;
+    Some(text)
+}
+
 pub fn consent_prompt(username: &str) -> String {
     CONSENT_PROMPT_TEMPLATE.replace("{username}", username)
 }
@@ -94,6 +207,10 @@ impl BuiltinTool for LinkDeviceBuiltin {
     fn description(&self) -> &'static str {
         "Request a one-time code that links a user's device identity on a device-bound channel to THEIR account. The user sends the code as a normal DM from that device. Never include the code in a log or share it."
     }
+    /// Offered only where a call can succeed: an inbound turn in a direct conversation that no capability started.
+    fn offered_in(&self, ctx: &TurnContext) -> bool {
+        offered_for(ctx)
+    }
     fn input_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
@@ -112,6 +229,9 @@ impl BuiltinTool for LinkDeviceBuiltin {
     ) -> anyhow::Result<serde_json::Value> {
         let requester = ctx.principal.0;
         let via = via(&ctx.channel_instance);
+        if let Some(text) = precondition_refusal(&self.pool, ctx, &arguments).await {
+            user_bail!(text);
+        }
         // (1) Only a strongly-verified channel may request a code: a weak channel's say-so is exactly what the code defends against.
         let strong = matches!(
             kubeclaw_store::channel_verification(&self.pool, &ctx.channel_instance).await,
@@ -544,6 +664,45 @@ async fn run_attempt(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plain_for_card_accepts_only_ascii_graphic_characters() {
+        for ok in ["alice-phone", "+15551234567", "a@b.example", "@user:matrix.org", "{instance}", "x_1~"] {
+            assert!(plain_for_card(ok), "{ok}");
+        }
+        for bad in [
+            "al\u{456}ce",       // Cyrillic i, a look-alike of Latin i
+            "e\u{301}mile",      // a combining acute accent
+            "\u{FF11}23",        // a full-width digit
+            "alice phone",        // a space
+            "alice\u{A0}phone",  // a no-break space
+            "tab\there",
+            "",                   // nothing to show, nothing to bind
+        ] {
+            assert!(!plain_for_card(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_value_that_reads_as_a_placeholder_does_not_alter_the_note() {
+        let hostile = serde_json::json!({"channel_instance": "{identity}", "native_identity": "{instance}"}).to_string();
+        let (_, note) = approval_card(&hostile);
+        assert_eq!(note, APPROVAL_NOTE_TEMPLATE.replace("{identity}", "\u{0}A").replace("{instance}", "\u{0}B").replace("\u{0}A", "{instance}").replace("\u{0}B", "{identity}"));
+        assert!(note.starts_with("This links the device identity {instance} on {identity} to your account."), "{note}");
+        let (_, note) = approval_card(&serde_json::json!({"channel_instance": "sig", "native_identity": "{identity}"}).to_string());
+        assert!(note.starts_with("This links the device identity {identity} on sig to your account."), "{note}");
+    }
+
+    #[test]
+    fn the_arguments_shown_for_approval_are_the_identity_that_is_linked() {
+        let raw = serde_json::json!({"channel_instance": "signal-1", "native_identity": "+15551234567"});
+        assert!(plain_for_card("signal-1") && plain_for_card("+15551234567"));
+        let (shown_args, _) = approval_card(&raw.to_string());
+        let shown: serde_json::Value = serde_json::from_str(&shown_args).unwrap();
+        assert_eq!(shown, raw, "a plain identity reads on the card exactly as it is linked");
+        assert_eq!(identity_hash_of(&shown), identity_hash_of(&raw));
+        assert_eq!(identity_hash_of(&shown), identity_hash12("signal-1", "+15551234567"));
+    }
+
     use super::*;
 
     struct NullSink;
@@ -601,6 +760,7 @@ mod tests {
             turn_control: Default::default(),
             oidc: None,
             admin_oidc_audience: None,
+            reserved_oidc_issuers: Vec::new(),
             matrix: None,
             signed_webhook: None,
             health: crate::capability::health::CapabilityHealth::disabled(),

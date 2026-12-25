@@ -1,5 +1,7 @@
 # v2 approvals for capability-started background agent runs (opt-in, parent-task denial memory, park visibility)
 
+Amended by `docs/specs/2026-12-24-v2-security-fixes.md` (the approval gate): `kubeclaw/link_device` is gated by name, per call, and decidable by its owner only.
+
 Status: implemented.
 Builds on `docs/specs/2026-12-22-v2-capability-background-runs.md` (cited as "CBR": capability-started background runs, B1-B25),
 `docs/specs/2026-11-24-v2-agent-run-approvals.md` (cited as "ARA": parking, P1-P17),

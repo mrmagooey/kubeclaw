@@ -87,6 +87,16 @@ async fn insert_channel_requiring_signed_webhook(
     credential: &str,
     namespace: &str,
 ) {
+    insert_channel_with_config(pool, id, credential, namespace, verification_config_json()).await;
+}
+
+async fn insert_channel_with_config(
+    pool: &PgPool,
+    id: &str,
+    credential: &str,
+    namespace: &str,
+    config: serde_json::Value,
+) {
     let ty = format!("{id}-type");
     sqlx::query(
         "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, verification_config) \
@@ -94,7 +104,7 @@ async fn insert_channel_requiring_signed_webhook(
     )
     .bind(&ty)
     .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
-    .bind(verification_config_json())
+    .bind(config)
     .execute(pool)
     .await
     .expect("insert channel_manifest");
@@ -383,6 +393,7 @@ async fn spawn_server(
         turn_control: Default::default(),
         oidc: None,
         admin_oidc_audience: None,
+        reserved_oidc_issuers: Vec::new(),
         matrix: None,
         signed_webhook,
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
@@ -1475,4 +1486,305 @@ fn two_replies(text: &str) -> FakeLlm {
         },
     ];
     FakeLlm::scripted(vec![turn.clone(), turn])
+}
+
+// ---------- signature canonical form and skew bound ----------
+
+/// The fixture's signature header value (`v0=<hex>`) rewritten by `f` over
+/// the hex part only, keeping the configured prefix.
+fn with_signature_hex(inbound: &Inbound, f: impl Fn(&str) -> String) -> Inbound {
+    let mut out = inbound.clone();
+    let headers = &mut out.signed_request.as_mut().unwrap().headers;
+    let current = headers["x-signature"].clone();
+    let hex_part = current.strip_prefix("v0=").unwrap();
+    headers.insert("x-signature".to_string(), format!("v0={}", f(hex_part)));
+    out
+}
+
+/// The fixture's signature header value replaced wholesale.
+fn with_signature_header(inbound: &Inbound, value: &str) -> Inbound {
+    let mut out = inbound.clone();
+    out.signed_request
+        .as_mut()
+        .unwrap()
+        .headers
+        .insert("x-signature".to_string(), value.to_string());
+    out
+}
+
+/// Every spelling of one hex string that differs only in letter case: all
+/// upper, alternating (both phases), and each single letter flipped.
+fn case_variants(hex_lower: &str) -> Vec<String> {
+    let mut out = vec![
+        hex_lower.to_ascii_uppercase(),
+        hex_lower
+            .chars()
+            .enumerate()
+            .map(|(i, c)| if i % 2 == 0 { c.to_ascii_uppercase() } else { c })
+            .collect(),
+        hex_lower
+            .chars()
+            .enumerate()
+            .map(|(i, c)| if i % 2 == 1 { c.to_ascii_uppercase() } else { c })
+            .collect(),
+    ];
+    for (i, c) in hex_lower.char_indices() {
+        if c.is_ascii_lowercase() {
+            let mut flipped = hex_lower.to_string();
+            flipped.replace_range(i..=i, &c.to_ascii_uppercase().to_string());
+            out.push(flipped);
+        }
+    }
+    out
+}
+
+/// Sends every inbound on one connection and waits until the broker has been asked to verify each of them (a deadline, not a fixed
+/// sleep: a loaded host may be slow), then a short settle so that a wrongly accepted one has burned its dedupe row and any extra
+/// verification a bug would cause has arrived.
+async fn send_all_and_settle(addr: SocketAddr, server: &MockServer, chan: &str, inbounds: Vec<Inbound>) {
+    let wanted = broker_verify_signatures(server).await.len() + inbounds.len();
+    let (tx, _stream) = connect_and_register(addr, chan, "cred").await;
+    for inbound in inbounds {
+        tx.send(ChannelMsg {
+            payload: Some(channel_msg::Payload::Inbound(inbound)),
+        })
+        .await
+        .unwrap();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while broker_verify_signatures(server).await.len() < wanted {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the broker was not asked to verify all {wanted} deliveries in 30 s"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(tx);
+}
+
+async fn broker_verify_signatures(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            body["signature"].as_str().unwrap().to_string()
+        })
+        .collect()
+}
+
+/// Flipping the case of one hex letter used to produce a different dedupe
+/// key while the broker still accepted the signature, which replayed the
+/// delivery inside the skew window.
+#[tokio::test]
+async fn a_replay_with_an_upper_cased_hex_letter_is_dropped_as_a_duplicate() {
+    let (pool, _container) = test_pool().await;
+    let chan = "sw-replay-upper";
+    insert_channel_requiring_signed_webhook(&pool, chan, ENTRY_ID, NAMESPACE).await;
+    insert_channel_llm_turn_bucket(&pool, chan).await;
+    let server = MockServer::start().await;
+    mount_hmac_verify(&server, ENTRY_ID, SECRET.to_string()).await;
+    let verifier = Arc::new(SignedWebhookVerifier::new(server.uri(), None));
+    let (registry, addr) = spawn_server(
+        pool.clone(),
+        Arc::new(two_replies("hello anonymous")),
+        Some(verifier),
+    )
+    .await;
+
+    let fixture = signed_slack_event("U1", NAMESPACE, "C1", "hello", SECRET, now_secs(), None, None);
+    let first = run_inbound_and_capture_turn(addr, chan, fixture.inbound.clone()).await;
+    assert!(first.error.is_none(), "first delivery must succeed");
+    assert_eq!(inbound_seen_total(&pool, chan).await, 1);
+
+    let hex_lower = fixture.inbound.signed_request.as_ref().unwrap().headers["x-signature"]
+        .strip_prefix("v0=")
+        .unwrap()
+        .to_string();
+    let first_letter = hex_lower.find(|c: char| c.is_ascii_lowercase()).unwrap();
+    let mut one_flipped = hex_lower.clone();
+    one_flipped.replace_range(
+        first_letter..=first_letter,
+        &hex_lower[first_letter..=first_letter].to_ascii_uppercase(),
+    );
+    let replay = with_signature_hex(&fixture.inbound, |_| one_flipped.clone());
+    send_all_and_settle(addr, &server, chan, vec![replay]).await;
+    assert_eq!(
+        inbound_seen_total(&pool, chan).await,
+        1,
+        "an upper-cased hex letter must not burn a second dedupe row"
+    );
+    let _ = registry;
+}
+
+/// Every case spelling of the signature is the same delivery, and the
+/// broker only ever sees the canonical lower-case hex.
+#[tokio::test]
+async fn every_case_variant_of_a_signature_is_dropped_as_a_duplicate() {
+    let (pool, _container) = test_pool().await;
+    let chan = "sw-replay-variants";
+    insert_channel_requiring_signed_webhook(&pool, chan, ENTRY_ID, NAMESPACE).await;
+    insert_channel_llm_turn_bucket(&pool, chan).await;
+    let server = MockServer::start().await;
+    mount_hmac_verify(&server, ENTRY_ID, SECRET.to_string()).await;
+    let verifier = Arc::new(SignedWebhookVerifier::new(server.uri(), None));
+    let (registry, addr) = spawn_server(
+        pool.clone(),
+        Arc::new(two_replies("hello anonymous")),
+        Some(verifier),
+    )
+    .await;
+
+    let fixture = signed_slack_event("U1", NAMESPACE, "C1", "hello", SECRET, now_secs(), None, None);
+    let first = run_inbound_and_capture_turn(addr, chan, fixture.inbound.clone()).await;
+    assert!(first.error.is_none(), "first delivery must succeed");
+    let hex_lower = fixture.inbound.signed_request.as_ref().unwrap().headers["x-signature"]
+        .strip_prefix("v0=")
+        .unwrap()
+        .to_string();
+
+    let variants = case_variants(&hex_lower);
+    assert!(variants.len() > 10, "the table must be large");
+    let replays: Vec<Inbound> = variants
+        .iter()
+        .map(|v| with_signature_hex(&fixture.inbound, |_| v.clone()))
+        .collect();
+    let replay_count = replays.len();
+    send_all_and_settle(addr, &server, chan, replays).await;
+    assert_eq!(
+        inbound_seen_total(&pool, chan).await,
+        1,
+        "no case variant may burn another dedupe row"
+    );
+    let seen = broker_verify_signatures(&server).await;
+    assert_eq!(seen.len(), replay_count + 1, "each delivery was verified once");
+    assert!(
+        seen.iter().all(|s| *s == hex_lower),
+        "the broker must only see the canonical lower-case hex: {seen:?}"
+    );
+    let _ = registry;
+}
+
+/// The verifier accepts hex only (after the exact configured prefix), so
+/// any other spelling of the same signature is refused before the broker.
+#[tokio::test]
+async fn other_encodings_of_a_valid_signature_are_refused_before_the_broker() {
+    let (pool, _container) = test_pool().await;
+    let chan = "sw-encodings";
+    insert_channel_requiring_signed_webhook(&pool, chan, ENTRY_ID, NAMESPACE).await;
+    insert_channel_llm_turn_bucket(&pool, chan).await;
+    let server = MockServer::start().await;
+    mount_hmac_verify(&server, ENTRY_ID, SECRET.to_string()).await;
+    let verifier = Arc::new(SignedWebhookVerifier::new(server.uri(), None));
+    let (registry, addr) = spawn_server(
+        pool.clone(),
+        Arc::new(scripted_reply("should never run")),
+        Some(verifier),
+    )
+    .await;
+
+    let fixture = signed_slack_event("U1", NAMESPACE, "C1", "hello", SECRET, now_secs(), None, None);
+    let hex_lower = fixture.inbound.signed_request.as_ref().unwrap().headers["x-signature"]
+        .strip_prefix("v0=")
+        .unwrap()
+        .to_string();
+    let raw = hex::decode(&hex_lower).unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+    let b64url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw);
+    let bad_headers = vec![
+        format!("V0={hex_lower}"),
+        format!("v0={b64}"),
+        format!("v0={b64url}"),
+        format!("sha256={hex_lower}"),
+        format!("v0=sha256={hex_lower}"),
+        format!("v0=0x{hex_lower}"),
+        format!("v0= {hex_lower}"),
+        format!("v0={hex_lower} "),
+        format!("v0={hex_lower}\n"),
+        format!("v0={}", &hex_lower[..hex_lower.len() - 1]),
+        format!("v0={}z", &hex_lower[..hex_lower.len() - 1]),
+        "v0=".to_string(),
+        hex_lower.clone(),
+    ];
+    for header in bad_headers {
+        let inbound = with_signature_header(&fixture.inbound, &header);
+        assert_turn_refused(addr, chan, inbound).await;
+        assert_eq!(
+            inbound_seen_total(&pool, chan).await,
+            0,
+            "{header:?} must not burn a dedupe row"
+        );
+    }
+    assert!(
+        broker_verify_signatures(&server).await.is_empty(),
+        "a malformed signature must be refused before the broker is called"
+    );
+    // Positive control: the real signature is accepted by the same server.
+    let ok = run_inbound_and_capture_turn(addr, chan, fixture.inbound.clone()).await;
+    assert!(ok.error.is_none(), "control: the genuine delivery is accepted");
+    let _ = registry;
+}
+
+/// Canonicalising must not over-merge: another body carries another valid
+/// signature and is a separate delivery.
+#[tokio::test]
+async fn a_different_valid_signature_on_a_different_body_is_not_deduplicated() {
+    let (pool, _container) = test_pool().await;
+    let chan = "sw-two-bodies";
+    insert_channel_requiring_signed_webhook(&pool, chan, ENTRY_ID, NAMESPACE).await;
+    insert_channel_llm_turn_bucket(&pool, chan).await;
+    let server = MockServer::start().await;
+    mount_hmac_verify(&server, ENTRY_ID, SECRET.to_string()).await;
+    let verifier = Arc::new(SignedWebhookVerifier::new(server.uri(), None));
+    let (registry, addr) = spawn_server(
+        pool.clone(),
+        Arc::new(two_replies("ok")),
+        Some(verifier),
+    )
+    .await;
+
+    let one = signed_slack_event("U1", NAMESPACE, "C1", "hello", SECRET, now_secs(), None, None);
+    let two = signed_slack_event("U1", NAMESPACE, "C1", "hello again", SECRET, now_secs(), None, None);
+    let first = run_inbound_and_capture_turn(addr, chan, one.inbound).await;
+    assert!(first.error.is_none());
+    let second = run_inbound_and_capture_turn(addr, chan, two.inbound.clone()).await;
+    assert!(second.error.is_none(), "a different signed body is a new delivery");
+    assert_eq!(inbound_seen_total(&pool, chan).await, 2);
+    // An upper-cased replay of the SECOND delivery is still a duplicate of it.
+    let replay = with_signature_hex(&two.inbound, |h| h.to_ascii_uppercase());
+    send_all_and_settle(addr, &server, chan, vec![replay]).await;
+    assert_eq!(inbound_seen_total(&pool, chan).await, 2);
+    let _ = registry;
+}
+
+/// A stored `max_skew_secs` above the schema bound is clamped to 900 when
+/// the config is loaded.
+#[tokio::test]
+async fn a_stored_skew_above_the_bound_is_clamped_at_load() {
+    let (pool, _container) = test_pool().await;
+    let chan = "sw-skew-clamp";
+    let mut config = verification_config_json();
+    config["max_skew_secs"] = serde_json::json!(86_400);
+    insert_channel_with_config(&pool, chan, ENTRY_ID, NAMESPACE, config).await;
+    insert_channel_llm_turn_bucket(&pool, chan).await;
+    let server = MockServer::start().await;
+    mount_hmac_verify(&server, ENTRY_ID, SECRET.to_string()).await;
+    let verifier = Arc::new(SignedWebhookVerifier::new(server.uri(), None));
+    let (registry, addr) = spawn_server(
+        pool.clone(),
+        Arc::new(scripted_reply("ok")),
+        Some(verifier),
+    )
+    .await;
+
+    let stale = signed_slack_event("U1", NAMESPACE, "C1", "old", SECRET, now_secs() - 1000, None, None);
+    assert_turn_refused(addr, chan, stale.inbound).await;
+    // Control: inside 900 seconds the same config accepts.
+    let fresh = signed_slack_event("U1", NAMESPACE, "C1", "new", SECRET, now_secs() - 600, None, None);
+    let end = run_inbound_and_capture_turn(addr, chan, fresh.inbound).await;
+    assert!(end.error.is_none(), "control: 600 s old is inside the clamped bound");
+    let _ = registry;
 }

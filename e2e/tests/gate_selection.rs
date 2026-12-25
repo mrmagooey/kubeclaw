@@ -1416,3 +1416,33 @@ fn the_task_target_scope_token_is_selected_by_its_paths() {
     let s = parse(&gate(&["--tier", "affected", "HEAD"], Some("crates/store/migrations/0125_task_target_scope.sql")));
     assert!(s.cluster.iter().any(|c| c == "task_target_scope"));
 }
+
+/// docs/specs/2026-12-24-v2-security-fixes.md section 11.3 and SF40: each path the security fixes touch selects their cluster file, the
+/// sender migration is a full stop, and a store or coordinator path keeps the files it already selected.
+#[test]
+fn the_security_fixes_token_is_selected_by_its_paths() {
+    for p in [
+        "crates/coordinator/src/turn/hook_frame.rs",
+        "crates/coordinator/src/channel/mod.rs",
+        "crates/coordinator/src/auth/signed_webhook.rs",
+        "crates/coordinator/src/admin/channel_instance_routes.rs",
+        "crates/coordinator/src/capability/structured.rs",
+        "crates/coordinator/src/gateway/mcp.rs",
+        "crates/store/src/conversation.rs",
+        "reference/capability-echo/src/main.rs",
+        "reference/fake-llm/src/lib.rs",
+        "e2e/tests/security_fixes.rs",
+    ] {
+        let s = parse(&gate(&["--tier", "affected", "HEAD"], Some(p)));
+        assert!(s.cluster.iter().any(|c| c == "security_fixes"), "{p} did not select security_fixes: {:?}", s.cluster);
+    }
+    // the link code module selects the file and the device identity file that drives it
+    let s = parse(&gate(&["--tier", "affected", "HEAD"], Some("crates/coordinator/src/identity_link.rs")));
+    assert!(s.cluster.iter().any(|c| c == "security_fixes") && s.cluster.iter().any(|c| c == "identity"), "{:?}", s.cluster);
+    // the sender migration is a full stop
+    let s = parse(&gate(&["--tier", "affected", "HEAD"], Some("crates/store/migrations/0126_message_sender_principal.sql")));
+    assert!(s.cluster.iter().any(|c| c == "security_fixes"), "{:?}", s.cluster);
+    // a store path keeps the files it selected before
+    let s = parse(&gate(&["--tier", "affected", "HEAD"], Some("crates/store/src/conversation.rs")));
+    assert!(s.cluster.iter().any(|c| c == "registry"), "the store set was lost: {:?}", s.cluster);
+}

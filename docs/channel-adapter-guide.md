@@ -211,7 +211,7 @@ signed JSON body and must start with `/`.
 | `signature_prefix` | string | no | `""` | Stripped from the start of the header value before the hex signature is read (for example `v0=`); a value without it is `signature_invalid`. |
 | `timestamp_header` | string | yes | | Header carrying the request time as integer seconds. |
 | `basestring_template` | string | yes | | The signed string, with `{timestamp}` and `{body}` substituted. Both placeholders are required at least once and no other placeholder is allowed; an unterminated `{` is refused at registration (`registry_routes::validate_basestring_template`). |
-| `max_skew_secs` | integer 1-900 | no | `300` | The largest allowed difference between the timestamp header and the coordinator's clock; beyond it the delivery is refused as `skew`. |
+| `max_skew_secs` | integer 1-900 | no | `300` | The largest allowed difference between the timestamp header and the coordinator's clock; beyond it the delivery is refused as `skew`. A stored value outside 1 to 900 is clamped when the config is loaded (with a WARN). |
 | `identity` | object | yes | | Who the sender is. |
 | `identity.subject_pointer` (`verification_config.identity.subject_pointer`) | pointer | yes | | The sender's id in the body (must resolve to a string). The principal is looked up as `<namespace>:<subject>` under the provider `channel:<instance>`. |
 | `identity.namespace_pointer` (`verification_config.identity.namespace_pointer`) | pointer | yes | | A body value (for example a workspace id) that must equal the instance's `verification_namespace`, else `namespace_mismatch`. |
@@ -441,7 +441,7 @@ turn); an empty key means no dedupe. Generate one stable key per user message an
   a conversation (and a sender), **any adapter that caches or correlates replies must key on conversation (and sender) as well as
   the raw key**, not on the key alone. `reference/channel-http`'s reply cache does this.
 - `matrix_event` and `signed_webhook` are unchanged: the dedupe key is derived from the verified payload or signature and your
-  `idempotency_key` is ignored.
+  `idempotency_key` is ignored. For `signed_webhook` the signature is read as hexadecimal in either letter case (empty, odd-length or non-hex is `signature_invalid`), and the key is derived from its decoded bytes, so the same delivery presented again in another case is a duplicate.
 - **Upgrade, once.** Keys were previously stored unscoped and there is no migration. A message first delivered before the
   coordinator was upgraded and retried after it does not match its old row and runs once more; from then on it deduplicates.
   Old rows are pruned by the existing job.
@@ -1289,7 +1289,7 @@ What you must do:
 5. **`conversation_kind`.** Set `CONVERSATION_KIND_DIRECT` for one-to-one conversations and
    `CONVERSATION_KIND_GROUP` for groups. A coordinator treats anything else (including UNSPECIFIED) as
    GROUP for `dm_only`, `/secret` and link redemption (UNSPECIFIED is also not-GROUP for ownership claiming on `oidc_jwt`, section 8a); lying is a trust breach. An adapter that sends no `conversation_kind` cannot redeem link codes
-   and, on an `adapter_attested` instance, gets every message refused (`group_tools_disabled`).
+   and, on an `adapter_attested` instance, gets every message refused (`group_tools_disabled`). Send DIRECT for a genuine one-to-one conversation: otherwise `kubeclaw/link_device` is not offered. (DIRECT is not needed to avoid sender labels: the model sees them only when a turn's history shows more than one sender, or someone other than the owner speaks in an owned conversation.)
 6. **Link codes.** Do not forward, log or store a link code; send it as a normal message from the user.
    It will be intercepted; do not echo it.
 7. **One live instance per transport account**, and a stable instance id across redeploys (a rename
@@ -1307,7 +1307,7 @@ What you must do:
 An `adapter_attested` sender starts as the anonymous principal. To link a device to a KubeClaw user:
 
 1. The user asks, on a channel where they are verified, for a code. The model calls the
-   `kubeclaw/link_device` tool (the user needs `identity:link` and `tool:kubeclaw/link_device`; nobody holds them by default, not even `admin`; an operator grants them), declaring the account id of the device identity to link. The reply
+   `kubeclaw/link_device` tool (the user needs `identity:link` and `tool:kubeclaw/link_device`; nobody holds them by default, not even `admin`; an operator grants them), declaring the account id of the device identity to link (ASCII graphic characters, at most 64, as the user sees them). The call works only in a direct conversation (`conversation_kind` DIRECT on every message), in a turn the user started, and needs the owner's approval of that identity in their own session first. The reply
    carries a code `LINK-XXXX-XXXX-XXXX` (single use, valid 10 minutes, bound to that declared id).
 2. The user sends that code as an ordinary direct message from the device. The coordinator intercepts a
    whole message of that shape before any gate or the model, names the account, and asks the user to

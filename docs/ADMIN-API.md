@@ -218,6 +218,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `agent_not_available` | 403 | - | the agent profile is not available to the caller |
 | `api_key_cannot_mint` | 403 | - | an API key cannot create API keys |
 | `api_not_permitted` | 403 | - | the caller lacks `invoke api:agent_runs` or `invoke api:tool_calls` |
+| `approval_owner_interactive_only` | 403 | - | the approval can only be decided by its owner in their own session (a channel session or the approval UI session), not by an API key, an operator or a delegate |
 | `approvals_key_required` | 403 | - | the route needs an API key with the approvals flag |
 | `approvals_key_self_only` | 403 | - | an approvals key may only be created for its own user |
 | `escalation_refused` | 403 | - | the change would give or confer more than the caller holds |
@@ -265,6 +266,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `managed_name` | 409 | - | the name is a managed secret |
 | `no_hold` | 409 | - | no restore hold is on |
 | `not_pending` | 409 | - | the approval is no longer pending |
+| `oidc_override_changed` | 409 | - | the channel instance's OIDC override changed while this request was processed; read it again and retry |
 | `orphans_changed` | 409 | - | the orphan set differs from the expected one |
 | `protected_role` | 409 | - | the role is protected |
 | `raced_with_service` | 409 | - | a service claimed the secret meanwhile |
@@ -346,6 +348,7 @@ parentheses after the message.
 | `service_principal_disabled` | `POST /admin/registry/capabilities/:name/service-token`, `/rotate` | the service principal is disabled (enable it first) |
 | `type_immutable` | `PUT /admin/channel-instances/:id` | the instance exists with a different `type` (a type cannot change) |
 | `verification_credential_in_use` | `PUT /admin/channel-instances/:id` | `verification_credential` is already bound to another instance |
+| `oidc_override_changed` | `PUT`, `DELETE /admin/channel-instances/:id` | the instance's stored `oidc` override changed between the `admin:roles` check and the write (`the channel instance's OIDC override changed while this request was processed; read it again and retry`) |
 | `cannot_approve_self`, `cannot_disable_self`, `cannot_enable_self`, `cannot_erase_self` | `POST /admin/users/:username/approve`, `/disable`, `/enable`, `/erase` | the caller is the target |
 | `user_not_pending` | `POST /admin/users/:username/approve` | the user is not pending |
 | `no_local_password` | `POST /v1/password` | the account has no local password to change |
@@ -687,7 +690,7 @@ Grant `admin:users` Admin. No body. Erases the data held for a user who is **alr
 tombstone (email and password hash cleared; identity rows kept so a re-login is refused, never re-provisioned). It cancels the
 user's running and queued turns and running tasks, erases each conversation the user owns and each **direct** conversation only the user wrote in (the `DeleteConversation` erase; see below), deletes
 the user's schedules, API keys, link codes, quota buckets, group memberships, role bindings, per-user services and secret metadata
-and secret values, scrubs task content (rows kept), and nulls `message.native_identity` labels matching the user's identities.
+and secret values, scrubs task content (rows kept), and replaces `message.native_identity` labels matching the user's identities with a fixed erased marker (so the history still shows an erased sender as a separate participant).
 Retained: audit rows, messages in group and shared conversations, identity rows, the username and task shells (see INSTALL, "Retention").
 
 Which conversations: those with `owner_principal` = the user (set only for `oidc_jwt` non-group conversations), and every conversation recorded as direct (`kind` 1; a conversation ever seen as a group, and one whose kind is unknown, is not) that holds at least one user message whose recorded sender is one of the user's linked identities on the conversation's own channel and no user message from any other non-empty sender. `message.native_identity` is written on every inbound user row, so this works for the `adapter_attested` and `none` channels, whose conversations have no owner (data governance spec, errata E1). A user's self-erase also erases the conversation the request was made in. Conversations that fail the test (a group, or a direct conversation another person also wrote in) stay, with only the sender label scrubbed. A user message without a recorded sender neither includes nor excludes a conversation, so a direct conversation where another person wrote without a recorded sender could be erased with the target's (rare; adapters that set the sender avoid it).
@@ -828,6 +831,8 @@ Login session only; scope `approvals_read`; no query parameters (any is `400 unk
 Login session only; scope `approvals_decide`. Body as the owner's route: `{"decision": "approve" | "deny", "arguments_sha256": "<64 lowercase hex>"}` (an unknown field is `400 unknown_field`), the digest taken from the object of a delegate with `can_decide` (the decision is bound to the arguments exactly as an owner's: `409 arguments_mismatch`). Foreground and parked approvals both. Checks, in this order: `403 session_required` (before any input check: an API key that also sends an unknown parameter is `403`, not `400`); the strict input (`400 unknown_parameter`, `invalid_content_type`, `invalid_json`, `unknown_field`, `missing_field`, `invalid_body`); the approval is loaded by id; the caller needs an active grant with `approvals_decide` on the approval's STORED owner, and an unknown id, no grant, a grant without the scope, an expired or revoked grant, a delegate turned integration user and the caller being the owner all answer the one `404 not_found` of a missing id; the caller's own effective grants must cover `invoke` on every resource the owner's call needed, as the gate recorded them on the approval (tool, capability tool or sandbox; agent profile; every credential; every volume class; an approval without the record is never delegate-decidable; see [GET /v1/delegated/approvals](#get-v1delegatedapprovals)) or the answer is `403 tool_grant_required`, for approve and deny alike (the approval is read-only to that delegate); `400 invalid_decision`; an approval that is no longer pending (also a `pending` row whose gate is gone and that is not parked, and a parked request past its deadline: `status` `expired`) is `409 not_pending` with `{"status": ...}`; the argument-delivery audit row of the (delegate, approval) pair is written before deciding (once per pair), and a decision whose row cannot be written is `500` and decides nothing; the first decider wins, the owner and the delegate included. `200` is the recorded object (as the list's, `can_decide` `false`, `resolution` `delegate`, `decided_by`), **Residual windows.** A parked decision re-reads the grant inside its own UPDATE (atomic with the write). A foreground decision re-checks the grant inside its own UPDATE as well. The delegate's own tool grant is a policy lookup and is not atomic with the write on either path.
 
 The decision is recorded as a delegate's: `authz_audit` row on `approval:<tool>` with the OWNER as principal and `via` `delegate:<delegate uuid>`; `approval_request.resolution` `delegate` with the delegate and the grant id stored on the row; the turn or run then proceeds exactly as after an owner decision. The owner's `ApprovalResolved` frame carries `resolution` `delegate`, a parked request's resolved notice says only `... was approved (by an approver).` (no name: it may sit in a shared conversation; the owner reads `decided_by` on the approval object), and the model is told only `The user's designated approver declined this tool call.` for a deny (audit reason `delegate_denied` for a foreground deny); it is never given a name. An operator's `POST /admin/approvals/:id/deny` is unchanged and still the only thing an operator who is not a delegate can do.
+
+A `link_device` approval is never decided by a delegate: the answer is `403 approval_owner_interactive_only` (a delegate without the tool grant still gets `403 tool_grant_required` first). A delegate can still see it in the lists.
 
 ### GET /v1/delegated/activity/turns
 
@@ -1257,7 +1262,7 @@ listed is refused with `400`):
 | `config` | object | no (stored as `{}`) | adapter configuration; the coordinator stores it and does not interpret it |
 | `ceiling_role` | string, 1 or more characters | no | an existing role that replaces the install-wide trust-cap role for this instance (`400` for an unknown role; INSTALL "Per-instance ceiling role") |
 | `verification_credential`, `verification_namespace` | string, 1 or more characters | no; required (both) when the type is `signed_webhook` (accepted, and stored, for any other type) | the broker catalog entry id of the signing secret, and the expected namespace value; a blank (whitespace-only) value counts as absent; a `verification_credential` already bound to another instance is `409 verification_credential_in_use` |
-| `oidc` | object `{issuer, audience, jwks_url}`, all non-empty strings | no | per-instance OIDC verifier for an `oidc_jwt` type; `jwks_url` must be an `http` or `https` URL with a host and `audience` must differ from `KUBECLAW_ADMIN_OIDC_AUDIENCE` (`400`) |
+| `oidc` | object `{issuer, audience, jwks_url, groups?}`; the first three non-empty strings, `groups` an optional boolean (default `false`) | no | per-instance OIDC verifier for an `oidc_jwt` type; `jwks_url` must be an `http` or `https` URL with a host and `audience` must differ from `KUBECLAW_ADMIN_OIDC_AUDIENCE` (`400`). Setting, changing or clearing it, and a `PUT` that omits it on an instance that has one, needs `admin:roles` as well (`403 escalation_refused`, `required_permission` `admin:roles`), as does `DELETE` of an instance that has one; a change between that check and the write is `409 oidc_override_changed`. `issuer` must be an absolute `https` (or `http`) URL with an ASCII host and no `%`, userinfo, query or fragment, and not the install's channel OIDC issuer, the admin login issuer or another instance's override issuer (`400 invalid_oidc`, field `oidc.issuer`; texts below). Tokens it verifies carry group claims only with `groups: true`; every change purges the `oidc:<issuer>` group memberships it can no longer vouch for and is audited as `oidc override set: groups=<true\|false>, purged <n> group memberships` (INSTALL "Per-channel-instance override") |
 | `system_prompt` | string | no | see below |
 | `group_policy` | `dm_only` (default) or `members` | no | `members` admits group conversations and is `400 group_policy_not_applicable` (field `group_policy`) unless the type's verification is `adapter_attested`; a change is audited as an `admin` row on `channel_instance:<id>:group_policy`; `members` carries the warning `group_policy is members: in group conversations each sender's tool output is visible to every member of the group` |
 | `output` | object | no | see below |
@@ -1272,7 +1277,9 @@ verification scheme this coordinator has no verifier for (`oidc_jwt` without the
 instance `oidc` override, `matrix_event` without the Matrix settings, `signed_webhook` without the signing
 settings) is `400` with code `verifier_not_configured` and `field: "verification"`; the message names the settings to
 configure. Configure the verifier first, then register the instance (an instance registered earlier keeps failing
-closed with `identity_unavailable` until the verifier is configured). Both `201` and `200` carry
+closed with `identity_unavailable` until the verifier is configured). An `oidc` issuer the rules refuse is `400 invalid_oidc` with field `oidc.issuer` and one of: `the issuer is the install's own OIDC issuer; an instance override must name a different identity provider`, `the issuer is the admin login issuer; an instance override must name a different identity provider`, `the issuer is already used by another channel instance's override`, `oidc.issuer must be an absolute https (or http) URL with a host`, `oidc.issuer must not contain percent-encoding`, `oidc.issuer must not contain userinfo`, `oidc.issuer must not carry a query or a fragment` or `oidc.issuer must have an ASCII host`. Without `admin:roles` the answer is `403 escalation_refused`: `setting, changing or clearing a channel instance's OIDC override requires the `admin admin:roles` permission`. Re-send an override with `"groups": true` after an upgrade if its tokens' groups must keep applying (INSTALL "Per-channel-instance override").
+
+Both `201` and `200` carry
 `"warnings": ["no role is bound to this channel instance: its users get no tools"]` while no binding with
 `subject_kind` `channel_instance` names the instance (the field is absent otherwise; the CLI prints it as `warning: ...` on stderr).
 
@@ -1575,7 +1582,7 @@ exactly the principal whose turn raised it.
   the admin listener accepts only sessions and API keys.
 - **Audit.** A decision made here writes an `authz_audit` row (resource `approval:<tool>`) with `via` `api`.
 - **Anonymous approvals are invisible here.** An approval owned by the anonymous principal never appears in any of
-  these routes and cannot be decided through them; an operator can see and deny it through [Approvals](#approvals).
+  these routes and cannot be decided through them; an operator can see and deny it through [Approvals](#approvals) (except for `kubeclaw/link_device`, which only its owner can decide).
 - **Object.** `{id, status, resolution, tool, source, reasons, rewritten_by, arguments_sha256, turn_id, channel_instance, conversation_ref, created_at, expires_at, decided_at, rationale}`, and the subagent fields `{agent_run, parked, announced, decided_by, started_via, parent_task}` (`decided_by` is the delegate that decided it, as a user reference) (`source` and `reasons` are JSON values; `resolution`, `rewritten_by`, `decided_at` and `decided_by` are null while pending). Every key is always present. The owner's own view carries no `user`; the operator and delegated views add `user`, the owner as a user reference. `status` is the lifecycle key; the channel protocol's `Approval.state` is unchanged.
   `agent_run` is `null` for a call of the turn itself, else `{id, profile, mode}` of the subagent run the request was raised inside (`mode` is `foreground` or `background`; `null` again once the run row is erased). When that run is an API run or a direct tool call that was started with an API key, the object also carries `api_key`: `{id, name}` of that key (the name as it was at the start; never the key), so the person deciding sees which key asked; the member is absent otherwise. `parked` is `true` for a request that a background run parked (set when the run parks and never cleared: while the run is `waiting` on it the request is durable, survives a coordinator restart and is decided from the stored row, and after the run resumes it stays `true` on the decided or expired row), `false` for every foreground request. `announced` is `true` once the request's notice (carrying the code for `/deny`) was delivered in the run's conversation (`KUBECLAW_PARKED_APPROVAL_NOTICES`); it is always `false` for a foreground request, and the code is never part of any view. `decided_by` is the user reference of the delegate who decided the request when `resolution` is `delegate` (see [Delegated access](#delegated-access)), else `null`; it is `null` too once that user's erase cleared it, and the resolution then stays `delegate`.
   `started_via` is `capability:<name>` when a capability started the background run the request was raised in, else `null` (a turn's own call, a run the model started, or an erased run). `parent_task` is `{id, external_id}` of the capability's own task that the run belongs under (the task the capability started the run from), else `null`; it lets the person deciding see which capability job is waiting. Both appear on every approval view (owner, operator and delegated, lists, `GET` and the event streams) and are not part of the channel protocol's `Approval`.
@@ -1619,7 +1626,7 @@ characters removed, or null; the handle and hash are not shown; the key is absen
 stay valid). The kind is an open string, so clients render an unknown one
 generically. Each `reasons[].kind` is `requires_approval` (the tool's registry flag), `egress_profile`,
 `approval_tools` (the capability's list), `sandbox_approval` (the sandbox's `approval: always`) or `guard_ask` (a `kubeclaw.on_tool_call` guard asked; `guard` names it and
-`message` is its sanitised reason). `rewritten_by` names the guard that rewrote the arguments, else null.
+`message` is its sanitised reason) or `link_device` (a `kubeclaw/link_device` call, always approved per call; `identity` is a 12-hex-character hash of the channel instance and device identity asked for). A `link_device` approval can be decided only by its owner in their own session (the approval UI session or their own channel session): an API key (including one with `approvals`), an operator and a delegate are refused `403 approval_owner_interactive_only`. `rewritten_by` names the guard that rewrote the arguments, else null.
 
 
 ### GET /v1/approvals
@@ -1644,6 +1651,7 @@ to the arguments the user saw; fetch it with the object. Answers:
   (`status` `pending`), or its turn was cancelled (`status` `cancelled`).
 - `409 arguments_mismatch`: the digest does not match; the approval stays pending.
 - `404 not_found`; `400 invalid_decision` for a decision other than `approve` or `deny`, `400 invalid_body` for an unparseable body.
+- `403 approval_owner_interactive_only` (`this approval can only be decided by its owner in their own session`) for a `link_device` approval (`reasons[].kind` `link_device`, tool `kubeclaw/link_device`) decided with an API key of any kind, an `approvals` key included; only the login session of the approval UI (and the owner's own channel session) may decide it. The check also refuses an approval whose stored reasons cannot be read. Each refusal is counted in `kubeclaw_approval_decisions_refused_total{reason="owner_interactive_only"}`.
 
 A `pending` row whose waiting turn is gone reads as `pending` until its `expires_at` has passed, then as `expired` (a read never writes), until the coordinator's recovery closes it; a decision on it is refused as `409 not_pending` once its `expires_at` has passed.
 
@@ -1762,7 +1770,7 @@ plus `user` (the owner's current username, `anonymous` for the built-in anonymou
 include `arguments`. They carry `rationale` (string or `null`) exactly as the user API does: the assistant's stated reason,
 **untrusted model text** and not part of `arguments_sha256` (see [User approvals](#user-approvals)); the list, the detail
 and the deny response all include it. Unlike the user API, operators see anonymous-principal approvals. There is deliberately no admin
-approve: an operator can only refuse.
+approve: an operator can only refuse (except for `kubeclaw/link_device`, which only its owner can decide: an operator cannot decide that one at all).
 
 ### GET /admin/approvals
 
@@ -1777,7 +1785,7 @@ Read on `admin:approvals`. One approval view, or `404 not_found`. `kubeclaw-admi
 
 Admin on `admin:approvals`. Declines a pending approval. The model sees `An operator declined this tool call.` (failure
 code `approval_declined`) and a repeat of the same call in the turn is refused the same way; the audit row has reason
-`operator_denied` and `via` `admin:<principal uuid>`. `200` with the recorded view (never `202`), `409 not_pending` with `status` (for a refused request `status` is `refused`: it was never pending, so an operator cannot deny it), `404 not_found`. `kubeclaw-admin approval deny <id>`.
+`operator_denied` and `via` `admin:<principal uuid>`. `200` with the recorded view (never `202`), `409 not_pending` with `status` (for a refused request `status` is `refused`: it was never pending, so an operator cannot deny it), `404 not_found`. `kubeclaw-admin approval deny <id>`. An operator can neither approve nor deny a `link_device` approval: `403 approval_owner_interactive_only` (the request stays pending until it expires), on this route and on the parked-request route alike.
 
 ## Agent runs API
 

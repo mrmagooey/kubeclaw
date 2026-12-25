@@ -29,6 +29,7 @@ pub mod failure;
 mod body;
 pub mod stt;
 mod held;
+pub mod hook_frame;
 pub mod hooks;
 pub mod lease;
 pub mod maintenance;
@@ -50,6 +51,7 @@ pub(crate) use scope::{
     is_mint_oversize as scope_mint_oversize, SCOPE_MINT_REFUSAL, SCOPE_POLICY_FAILED_REFUSAL, SCOPE_TARGET_DENIED_REFUSAL,
 };
 pub mod speak;
+pub mod speaker;
 pub mod volume;
 pub mod volume_metrics;
 pub(crate) mod warm;
@@ -68,6 +70,7 @@ use crate::ids::{ConversationId, TurnId};
 use crate::jobs::{JobResult, JobRunner, ToolInvocation};
 use crate::llm::{CompletionRequest, LlmProvider, Message, Role, StreamEvent, ToolDef};
 use crate::quota::{self, QuotaDecision, QuotaKind};
+use crate::schema_guard::SchemaKind;
 use crate::RouteOutcome;
 use base64::Engine;
 use futures::{FutureExt, StreamExt};
@@ -735,6 +738,9 @@ pub struct TurnDeps {
     /// a channel ID token a valid admin login, so `oidc_verifier_for_instance` fails closed on one (the PUT refuses
     /// it too; this catches a row written before the admin audience was configured).
     pub admin_oidc_audience: Option<String>,
+    /// The normalised install channel OIDC issuer and admin login issuer (`crate::oidc_issuer::reserved_issuers`).
+    /// A per-instance override naming one of them is refused; empty when neither is configured.
+    pub reserved_oidc_issuers: Vec<String>,
     /// The verifier for `Inbound.signed_payload` when it carries a Matrix
     /// event_id (spec §4, M2d Task 4). `None` when this deployment has no
     /// `KUBECLAW_BROKER_MATRIX_VERIFY_URL` configured -- a channel whose
@@ -945,6 +951,9 @@ async fn persist_synthetic_error_results(
                 role: StoreRole::Tool,
                 content: synthetic_content,
                 prompt_tokens: None,
+                sender_principal_id: None,
+                sender_username: None,
+                sender_native_identity: None,
             }),
             Err(persist_err) => {
                 tracing::error!(
@@ -1053,6 +1062,9 @@ async fn approval_gate(
     // P13: an in-run approval is counted once, by how it ended. The default is `cancelled`: dropping this future (the run's deadline, a
     // parent cancel) at any await point below is that outcome; every return path that knows better sets it first.
     let mut metric = RunApprovalMetric::new(run);
+    // A builtin's canonical string is its canonical arguments: a reason may carry a digest of part of them (`kubeclaw/link_device`).
+    let arguments: serde_json::Value = if matches!(source, ToolSource::Builtin(_)) { serde_json::from_str(&canon).unwrap_or_default() } else { serde_json::Value::Null };
+    let arguments = &arguments;
     // The resume step (`pre_approval` is `Some`) acts on a request whose outcome was counted when it was decided, or at its expiry or cancel
     // (the decision's own transaction path): this gate counts nothing for it, so no later refusal counts the same call a second time.
     if run.is_some_and(|g| g.pre_approval.is_some()) {
@@ -1061,7 +1073,7 @@ async fn approval_gate(
     // Spec 4.2: a statically gated tool keeps one decision per tool; an ask-only call is decided per exact arguments.
     // A sandbox call is keyed per call, whatever gates it (docs/specs/2026-11-26-v2-sandbox-exec.md S16): a denied command must not suppress the
     // prompt of the next one. `ApprovalKey::stored` reads the `sandbox_approval` reason the same way.
-    let key = approval::ApprovalKey::live(statically_gated && !matches!(source, ToolSource::Sandbox(_)), name, &canon);
+    let key = approval::ApprovalKey::of_call(source, statically_gated, name, &canon, arguments);
     // Refusals before a row exists carry a text-path audit row; their `via` is the channel's.
     let via = approval::Surface::Channel.via(&ctx.channel_instance);
     let audit = |reason: &'static str| {
@@ -1112,7 +1124,7 @@ async fn approval_gate(
     // else falls through to the disposition (a new park, counted against the cap) as a call that was never approved.
     let pre_approved = run.and_then(|g| g.pre_approval).is_some_and(|pre| {
         let asked_now: Vec<(&str, Option<&str>)> = asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
-        let reasons_now = approval::approval_reasons(source, profile_requires_approval, &asked_now);
+        let reasons_now = approval::approval_reasons(source, profile_requires_approval, &asked_now, arguments);
         pre.matches(name, &approval::arguments_sha256(&canon), &reasons_now, rewritten_by)
     });
     // An approved call is not refused from the execution's memory either: its owner decided that exact call, so a denial recorded for the
@@ -1162,7 +1174,7 @@ async fn approval_gate(
             conversation_ref: ctx.conversation_ref.clone(),
             tool: name.to_string(),
             source: approval::approval_source(source, agent_profile, agent_attachments),
-            reasons: approval::approval_reasons(source, profile_requires_approval, &asked),
+            reasons: approval::approval_reasons(source, profile_requires_approval, &asked, arguments),
             rewritten_by: rewritten_by.map(str::to_string),
             arguments_sha256: approval::arguments_sha256(&canon),
             rationale: rationale.map(str::to_string),
@@ -1185,7 +1197,7 @@ async fn approval_gate(
         canon: &canon,
         key,
         source: approval::approval_source(source, agent_profile, agent_attachments),
-        reasons: approval::approval_reasons(source, profile_requires_approval, &asked),
+        reasons: approval::approval_reasons(source, profile_requires_approval, &asked, arguments),
         asked: &asked,
         rewritten_by,
         rationale,
@@ -2177,22 +2189,18 @@ async fn admit_tool_call_steps<'a>(
             } else {
                 metrics::RefusalKind::Platform
             };
-            let by = (refusal.code == failure::FailureCode::NotPermitted)
-                .then_some(activity::RefusedBy::Policy);
-            return Ok(Err(AdmitStop::Refused((
-                kind,
-                error_result(&refusal.text),
-                refusal.code,
-                by,
-            ))));
+            let by = (refusal.code == failure::FailureCode::NotPermitted).then_some(activity::RefusedBy::Policy);
+            return Ok(Err(AdmitStop::Refused((kind, error_result(&refusal.text), refusal.code, by))));
         }
     }
+
+    if let Some(stop) = link_device_precheck(deps, ctx, &tool.source, &arguments).await { return Ok(Err(stop)); }
 
     // #102: the model's arguments are untrusted. A registry or capability tool is only dispatched with arguments
     // that satisfy its declared schema; a violation goes back to the model as a retryable tool error. Built-ins
     // validate their own arguments in `call`, and the agent tools in `agent::admit`.
     if !matches!(tool.source, ToolSource::Builtin(_) | ToolSource::Agent { .. }) {
-        if let Err(message) = tool.args_check.check(name, &tool.input_schema, &arguments) {
+        if let Err(message) = tool.args_check.check(name, &tool.schema_site(SchemaKind::Input), &tool.input_schema, &arguments) {
             return Ok(Err(AdmitStop::Refused((
                 metrics::RefusalKind::Platform,
                 serde_json::json!({
@@ -2238,13 +2246,13 @@ async fn admit_tool_call_steps<'a>(
             ),
         };
         // A guard's rewrite is untrusted: it must satisfy the tool's own input schema, and a builtin (no admission-time schema)
-        // cannot be rewritten at all. The text is never shown to anyone; the row just fails.
+        // cannot be rewritten at all (the row just fails). A rewrite over 4 KiB against a patterned capability schema is not validated.
         let rewrite_ok = |new: &serde_json::Value| -> Result<(), String> {
             if matches!(tool.source, ToolSource::Builtin(_) | ToolSource::Agent { .. }) {
                 return Err("rewrite is not valid for a builtin tool".to_string());
             }
             tool.args_check
-                .check(name, &tool.input_schema, new)
+                .check(name, &tool.schema_site(SchemaKind::Input), &tool.input_schema, new)
                 .map_err(|_| "the rewritten arguments do not satisfy the tool's input schema".to_string())
         };
         let request = hooks::ToolCallRequest { tool: name, source, capability, raw_tool, tool_use_id, arguments: &arguments, scope: Some(&scope) };
@@ -2352,6 +2360,16 @@ async fn admit_tool_call_steps<'a>(
         }
     }
     Ok(Ok(Admitted { tool, arguments, rewritten_by, agent: admission_slot.take(), sandbox_pre, scope }))
+}
+
+/// `kubeclaw/link_device` is refused outright outside a direct inbound turn, before any approval could be raised for it; `None` for
+/// every other tool and for a call that may go on to its approval.
+async fn link_device_precheck(deps: &TurnDeps, ctx: &TurnContext, source: &ToolSource, arguments: &serde_json::Value) -> Option<AdmitStop> {
+    if !matches!(source, ToolSource::Builtin(b) if b.name() == crate::identity_link::LINK_DEVICE_TOOL) {
+        return None;
+    }
+    let text = crate::identity_link::precondition_refusal(&deps.pool, ctx, arguments).await?;
+    Some(AdmitStop::Refused((metrics::RefusalKind::Policy, error_result(text), failure::FailureCode::NotPermitted, None)))
 }
 
 /// The model-visible refusal text of the approval gate. A sandbox call's canonical string carries its stdin and settings, so the generic
@@ -3221,7 +3239,7 @@ async fn dispatch_external_tool_call(
                     let result_meta = if upstream { None } else { outcome.meta.as_ref() };
                     let mut failure = outcome.result.is_error.then_some(failure::FailureCode::CapabilityError);
                     // C5: validate `structuredContent` against the listed `outputSchema`; render a structured-only result as one JSON text block.
-                    let (mut value, mismatch) = crate::capability::structured::finish_and_render(&format!("{}/{}", capability.name, raw_tool_name), outcome.result, tool.output_schema.as_ref(), &tool.output_check);
+                    let (mut value, mismatch) = crate::capability::structured::finish_and_render(&capability.name, raw_tool_name, outcome.result, tool.output_schema.as_ref(), &tool.output_check);
                     failure = if mismatch { Some(failure::FailureCode::CapabilityError) } else { failure };
                     // G5b: a SUCCESSFUL result may carry a task handle in `_meta`. Hooks
                     // (`hooks.rs`) and the gateway's nested `/mcp` calls keep `call_tool`, which drops
@@ -3746,7 +3764,7 @@ async fn post_call(
     let tool_id = env.transcript.append(env.deps, "tool", &tool_content, None)
         .await
         .context("persisting a real tool_result")?;
-    ctxw.messages.push(StoredMessage { id: tool_id, role: StoreRole::Tool, content: tool_content, prompt_tokens: None });
+    ctxw.messages.push(StoredMessage { id: tool_id, role: StoreRole::Tool, content: tool_content, prompt_tokens: None, sender_principal_id: None, sender_username: None, sender_native_identity: None });
     Ok(())
 }
 
@@ -4343,16 +4361,15 @@ pub(crate) fn is_output_truncation(stop_reason: Option<&str>) -> bool {
     stop_reason == Some(MAX_TOKENS_STOP_REASON)
 }
 
-/// Splices `injected` (role User, never persisted -- see `run_turn_body`'s
-/// step 7 comment) into `rendered` immediately before the first tail
-/// message whose id is greater than `hook_mark`, or at the end if there is
-/// none. `hook_mark` is captured once, right after this turn's on_turn_pre
-/// hooks ran and before its loop appends anything, so injected context
-/// always lands next to the turn it was gathered for -- pinned there on
-/// every prompt this turn builds, rather than drifting to the end of a
-/// tail that keeps growing as the tool-call loop appends more rows.
-/// `rendered` must be `context::render(&ctxw.messages, window, _)` for the
-/// same `ctxw` -- index-aligned 1:1, exactly what `render` guarantees.
+/// Splices `injected` (role User, already framed as data by `hook_frame`, never persisted -- see `run_turn_body`'s step 7
+/// comment) into `rendered` immediately BEFORE the newest user-role row with id at most `hook_mark`: the user's own message of
+/// this turn (on a continued turn, the newest such row of that turn's input, never an earlier one). The user's words stay the
+/// last thing the model reads, so a poisoned document does not sit where the model weights most. With no such row (a
+/// compaction folded it away) the old split is kept: before the first row with id above `hook_mark`, or at the end. Rows with
+/// id above `hook_mark` always follow. `hook_mark` is captured once, after this turn's user row is persisted and before its
+/// loop appends anything, so injected context stays pinned to the turn it was gathered for instead of drifting to the end of
+/// a tail that keeps growing. `rendered` must be `context::render(&ctxw.messages, window, _)` for the same `ctxw` --
+/// index-aligned 1:1, exactly what `render` guarantees.
 fn splice_prompt(
     ctxw: &LoadedContext,
     rendered: &[Message],
@@ -4366,7 +4383,8 @@ fn splice_prompt(
     let split = ctxw
         .messages
         .iter()
-        .position(|m| m.id > hook_mark)
+        .rposition(|m| m.role == StoreRole::User && m.id <= hook_mark)
+        .or_else(|| ctxw.messages.iter().position(|m| m.id > hook_mark))
         .unwrap_or(rendered.len());
     prompt.extend(rendered[..split].iter().cloned());
     prompt.extend(injected.iter().map(|v| Message {
@@ -4407,6 +4425,7 @@ async fn build_prompt(
     model_documents: &HashMap<String, Vec<rich::ModelDocument>>,
     held_rows: &held::HeldRows,
     thinking_budget: Option<u32>,
+    speakers: Option<&speaker::Speakers>,
 ) -> anyhow::Result<(Vec<Message>, Option<u32>)> {
     let mut passes: u32 = 0;
     // The stored voice-note transcripts of `ctxw`'s rows: loaded once, and again only after a compaction reloads `ctxw`.
@@ -4425,7 +4444,8 @@ async fn build_prompt(
         // T4: thinking is asked for (and replayed) only while every assistant row of the current loop carries its own thinking block;
         // otherwise this call goes without it and the loop's blocks are stripped. Re-decided per pass: a compaction reloads `ctxw`.
         let call_budget = thinking_budget.filter(|_| context::loop_has_thinking(&ctxw.messages));
-        let (mut rendered, _elided) = context::render(&source_messages, window, call_budget.is_some());
+        let label = |row: &StoredMessage| speakers.and_then(|s| s.label(row));
+        let (mut rendered, _elided) = context::render_with(&source_messages, window, call_budget.is_some(), speakers.map(|_| &label as context::Labeller<'_>));
         // Spec §5.2: this turn's tool images, attached AFTER render, BEFORE estimate.
         context::attach_turn_media(
             &mut rendered,
@@ -4454,7 +4474,7 @@ async fn build_prompt(
             anyhow::bail!(context::IRREDUCIBLE_ERROR);
         }
         // A covered turn's unvetted text is stripped from what the summariser sees, and put back in memory after the reload.
-        compact(deps, ctx, &held::summary_source(ctxw, held_rows), window, e, &transcripts).await?;
+        compact(deps, ctx, &held::summary_source(ctxw, held_rows), window, e, &transcripts, speakers).await?;
         passes += 1;
         *ctxw = load_context(&deps.pool, ctx.conversation).await?;
         held::restore_held(&mut ctxw.messages, held_rows);
@@ -4477,12 +4497,15 @@ async fn compact(
     window: u32,
     estimate: u64,
     transcripts: &HashMap<String, String>,
+    speakers: Option<&speaker::Speakers>,
 ) -> anyhow::Result<()> {
     // A8: a summarization pass never re-sends real image bytes -- message
     // id `0` never matches a real row, so every reference block becomes
     // the historical placeholder.
     let placeholders = context::resolve_attachment_blocks_with(&ctxw.messages, 0, &HashMap::new(), &HashSet::new(), transcripts);
-    let (rendered, elided) = context::render(&placeholders, window, false);
+    // The summariser sees who said what, so a summary of a shared conversation keeps its speakers.
+    let label = |row: &StoredMessage| speakers.and_then(|s| s.label(row));
+    let (rendered, elided) = context::render_with(&placeholders, window, false, speakers.map(|_| &label as context::Labeller<'_>));
     // The previous summary is part of the summariser's input: count it (framed, as it is sent) against the front-chunk budget.
     let prev_summary_tokens = ctxw
         .summary
@@ -4578,6 +4601,12 @@ async fn compact(
     Ok(())
 }
 
+/// The principal recorded as the sender of the turn's user row: the resolved turn principal, and only for an inbound turn. A scheduled
+/// turn's user row is system-written (the prompt of a schedule), so it carries no sender. The anonymous principal is dropped by the store.
+fn sender_principal_for_row(ctx: &TurnContext) -> Option<uuid::Uuid> {
+    (ctx.kind == TurnKind::Inbound).then_some(ctx.principal.0)
+}
+
 /// Persists the turn's user row (bare string, or reference blocks bound to the attachments) and returns its id. Called only
 /// after `on_attachment` and `on_turn_pre` pass, so a refused message never reaches the history (guard-hooks spec 7.2).
 async fn persist_user_row(
@@ -4605,6 +4634,7 @@ async fn persist_user_row(
             content: &content,
             attachment_shas: &shas,
             native_identity: ctx.native_identity.as_deref(),
+            sender_principal: sender_principal_for_row(ctx),
             native_message_id: ctx.native_message_id.as_deref(),
             retained,
         },
@@ -6691,6 +6721,7 @@ mod claims_site_tests {
             turn_control: Default::default(),
             oidc: None,
             admin_oidc_audience: None,
+            reserved_oidc_issuers: Vec::new(),
             matrix: None,
             signed_webhook: None,
             health: crate::capability::health::CapabilityHealth::disabled(),
@@ -6708,6 +6739,23 @@ mod claims_site_tests {
         let mut run = ctx_for(uuid::Uuid::new_v4());
         run.kind = TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: false, depth: 0, nest: false, scope_task: Some(scope) };
         assert_eq!(run.scope_task(), Some(scope));
+    }
+
+    #[test]
+    fn only_an_inbound_turn_records_a_sender_and_it_is_the_resolved_principal() {
+        let me = uuid::Uuid::new_v4();
+        let mut c = ctx_for(me);
+        // The adapter-supplied identity names someone else; it never decides the recorded sender.
+        c.native_identity = Some(uuid::Uuid::new_v4().to_string());
+        assert_eq!(sender_principal_for_row(&c), Some(me));
+        for kind in [
+            TurnKind::Scheduled,
+            TurnKind::TaskResult,
+            TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: true, depth: 0, nest: false, scope_task: None },
+        ] {
+            c.kind = kind;
+            assert_eq!(sender_principal_for_row(&c), None, "{kind:?}");
+        }
     }
 
     pub(super) fn ctx_for(principal: uuid::Uuid) -> TurnContext {
@@ -7208,7 +7256,7 @@ mod claims_site_tests {
         let pre = PreApproval {
             tool: "gated".into(),
             arguments_sha256: approval::arguments_sha256(&canon),
-            reasons: approval::approval_reasons(&source, false, &[]),
+            reasons: approval::approval_reasons(&source, false, &[], &serde_json::Value::Null),
             rewritten_by: None,
         };
         let mut run = capability_run("preapproved_unit", uuid::Uuid::new_v4(), on, 1);
@@ -7233,7 +7281,7 @@ mod claims_site_tests {
         let pre = PreApproval {
             tool: "gated".into(),
             arguments_sha256: approval::arguments_sha256(&canon),
-            reasons: approval::approval_reasons(&source, false, &[]),
+            reasons: approval::approval_reasons(&source, false, &[], &serde_json::Value::Null),
             rewritten_by: None,
         };
         let approvals = approval::TurnApprovals::default();
@@ -8204,5 +8252,95 @@ mod parked_call_debug_tests {
         let shown = format!("{call:?} {:?}", Some(&call));
         assert!(!shown.contains("SECRET-ARG"), "{shown}");
         assert!(shown.contains("mail__send") && shown.contains("<redacted"), "{shown}");
+    }
+}
+
+#[cfg(test)]
+mod hook_splice_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn row(id: i64, role: StoreRole, text: &str) -> StoredMessage {
+        StoredMessage { id, role, content: json!(text), prompt_tokens: None, sender_principal_id: None, sender_username: None, sender_native_identity: None }
+    }
+
+    fn texts(prompt: &[Message]) -> Vec<String> {
+        prompt.iter().map(|m| m.content.as_str().unwrap_or("<blocks>").to_string()).collect()
+    }
+
+    fn splice(messages: Vec<StoredMessage>, hook_mark: i64, injected: &[serde_json::Value]) -> Vec<String> {
+        let ctxw = LoadedContext { summary: None, messages, retraction_epoch: 0 };
+        let (rendered, _) = context::render(&ctxw.messages, 100_000, false);
+        texts(&splice_prompt(&ctxw, &rendered, hook_mark, injected))
+    }
+
+    #[test]
+    fn splice_inserts_before_the_newest_user_row() {
+        let rows = vec![row(1, StoreRole::User, "old"), row(2, StoreRole::Assistant, "ok"), row(3, StoreRole::User, "mine")];
+        let got = splice(rows, 3, &[json!("FRAME")]);
+        assert_eq!(got, ["old", "ok", "FRAME", "mine"]);
+    }
+
+    #[test]
+    fn splice_on_a_continued_turn_uses_the_input_row_not_an_earlier_one() {
+        // Input row 3; the crashed run already appended an assistant row 4 and a user-role row 5 (a later turn's text must not matter).
+        let rows = vec![
+            row(1, StoreRole::User, "old"),
+            row(2, StoreRole::Assistant, "ok"),
+            row(3, StoreRole::User, "input"),
+            row(4, StoreRole::Assistant, "partial"),
+        ];
+        let got = splice(rows, 3, &[json!("FRAME")]);
+        assert_eq!(got, ["old", "ok", "FRAME", "input", "partial"], "before ITS input row, rows above the mark still follow");
+    }
+
+    #[test]
+    fn splice_when_compaction_folded_the_input_row_away_keeps_the_old_split() {
+        // The summary covers rows up to 4 (the turn's input row among them); only later rows remain in the tail. The older
+        // user row 1 is gone too. Context goes after the summary, before the first row above the mark.
+        let summary = kubeclaw_store::conversation::Summary {
+            content: "earlier".into(),
+            covers_through: 4,
+            inserted_after: 4,
+            retained_message_ids: vec![],
+        };
+        let ctxw = LoadedContext {
+            summary: Some(summary),
+            messages: vec![row(5, StoreRole::Assistant, "a"), row(6, StoreRole::Assistant, "b")],
+            retraction_epoch: 0,
+        };
+        let (rendered, _) = context::render(&ctxw.messages, 100_000, false);
+        let got = splice_prompt(&ctxw, &rendered, 4, &[json!("FRAME")]);
+        assert_eq!(got.len(), 4, "summary, frame, a, b");
+        assert_eq!(texts(&got)[1..], ["FRAME", "a", "b"]);
+        // An older user row below the mark is NOT mistaken for the input row only when it is above the summary cut: here
+        // it is the newest user row at or below the mark, so the frame goes before it (the documented rule).
+        let ctxw = LoadedContext { messages: vec![row(3, StoreRole::User, "kept"), row(5, StoreRole::Assistant, "a")], ..ctxw };
+        let (rendered, _) = context::render(&ctxw.messages, 100_000, false);
+        assert_eq!(texts(&splice_prompt(&ctxw, &rendered, 4, &[json!("FRAME")]))[1..], ["FRAME", "kept", "a"]);
+    }
+
+    #[test]
+    fn splice_without_a_user_row_falls_back() {
+        let rows = vec![row(1, StoreRole::Assistant, "a"), row(2, StoreRole::Assistant, "b")];
+        assert_eq!(splice(rows.clone(), 1, &[json!("F")]), ["a", "F", "b"], "before the first row above the mark");
+        assert_eq!(splice(rows, 2, &[json!("F")]), ["a", "b", "F"], "else at the end");
+    }
+
+    #[test]
+    fn no_injection_leaves_the_prompt_unchanged() {
+        let rows = vec![row(1, StoreRole::User, "a"), row(2, StoreRole::Assistant, "b"), row(3, StoreRole::User, "c")];
+        assert_eq!(splice(rows, 3, &[]), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn estimate_counts_the_frame() {
+        let rows = vec![row(1, StoreRole::User, "hello")];
+        let (rendered, _) = context::render(&rows, 100_000, false);
+        let est = |inj: &[serde_json::Value]| context::estimate(None, &rows, &rendered, None, inj, &[], None);
+        let bare = json!("chunk");
+        let framed = hook_frame::frame_injected("rag", bare.clone());
+        assert!(est(std::slice::from_ref(&framed)) > est(std::slice::from_ref(&bare)), "the frame text is counted");
+        assert_eq!(est(&[]) + context::tokens_of(&framed), est(std::slice::from_ref(&framed)), "estimate adds exactly the framed value's tokens");
     }
 }

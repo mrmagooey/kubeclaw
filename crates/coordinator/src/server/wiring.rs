@@ -840,10 +840,15 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         turn_control: turn_control.clone(),
         oidc,
         admin_oidc_audience: config.admin_oidc.as_ref().map(|c| c.audience.clone()),
+        reserved_oidc_issuers: crate::oidc_issuer::reserved_issuers(
+            config.oidc_issuer.as_deref(),
+            config.admin_oidc.as_ref().map(|c| c.issuer.as_str()),
+        ),
         matrix,
         signed_webhook,
         health: health.clone(),
     });
+    crate::channel::warn_refused_overrides(&deps).await;
 
     // G6: the agent launcher holds `Arc<TurnDeps>` and lives for the whole process (it is returned in `Wiring::agent_launcher`, which `serve` keeps until it returns);
     // the gateway keeps only a `Weak`. Set BEFORE the listener serves, and a failed set aborts startup.
@@ -903,6 +908,10 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         .with_health(health.clone())
         .with_secrets(secret_writer.clone(), secrets_cfg.clone())
         .with_admin_oidc_audience(config.admin_oidc.as_ref().map(|c| c.audience.clone()))
+        .with_reserved_oidc_issuers(crate::oidc_issuer::reserved_issuers(
+            config.oidc_issuer.as_deref(),
+            config.admin_oidc.as_ref().map(|c| c.issuer.as_str()),
+        ))
         .with_usage(usage.clone())
         .with_peers(forwarder),
     );

@@ -304,6 +304,7 @@ async fn run_all(
         content: &content,
         attachment_shas: &[],
         native_identity: None,
+        sender_principal: None,
         native_message_id: None,
         retained: &[],
     };
@@ -539,6 +540,7 @@ async fn a_fenced_user_row_append_leaves_the_payload_and_resume_record_untouched
         content: &content,
         attachment_shas: &[],
         native_identity: None,
+        sender_principal: None,
         native_message_id: None,
         retained: &[],
     };
@@ -716,6 +718,7 @@ async fn an_append_user_row_for_turn_that_waits_behind_a_taker_is_fenced_and_wri
             content: &content,
             attachment_shas: &[],
             native_identity: None,
+            sender_principal: None,
             native_message_id: None,
             retained: &[],
         };

@@ -1197,23 +1197,11 @@ async fn check_arguments(
     tool: &McpTool,
     check: &crate::turn::tools::ToolArgsCheck,
 ) -> Result<(), Early> {
-    let warn = || warn_broken_schema_once(&plan.y, state.health.epoch(&plan.y));
-    match check.check_with(&plan.name, &tool.input_schema, &plan.arguments, warn) {
+    let site = crate::schema_guard::SchemaSite { kind: crate::schema_guard::SchemaKind::Input, capability: &plan.y, tool: &plan.raw };
+    match check.check(&plan.name, &site, &tool.input_schema, &plan.arguments) {
         Ok(()) => Ok(()),
         Err(message) => Err(tool_exit(state, claims, principal, plan, "invalid_arguments", &message).await),
     }
-}
-
-/// Whether a callee's broken input schema is logged now: once per (capability, health epoch), so a callee that publishes one does not
-/// log on every call. The set is bounded (cleared when full; at worst a warning repeats).
-fn warn_broken_schema_once(capability: &str, epoch: u64) -> bool {
-    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(String, u64)>>> = std::sync::Mutex::new(None);
-    let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
-    let set = seen.get_or_insert_with(Default::default);
-    if set.len() >= 1024 {
-        set.clear();
-    }
-    set.insert((capability.to_string(), epoch))
 }
 
 /// Step 9: the argument guards. Returns the guard's name when it rewrote the call (`plan.arguments` then holds the new arguments).
@@ -1440,7 +1428,7 @@ async fn dial_call(
             // the fixed isError (the caller never sees the invalid data) that the metric and the activity event count as a callee error.
             // The isError result already yields callee_error for the metric and the activity event (asserted in tests/gateway_pipeline.rs tools_call_replaces_invalid_structured_content_with_the_fixed_error).
             let (r, _mismatch) = match listed.tool.output_schema.as_ref() {
-                Some(schema) => structured::finish(&format!("{y}/{raw}"), r, Some(schema), &listed.output_check),
+                Some(schema) => structured::finish(y, raw, r, Some(schema), &listed.output_check),
                 None => (r, false),
             };
             let mut v = json!({"content": r.content, "isError": r.is_error});

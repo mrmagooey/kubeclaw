@@ -92,6 +92,12 @@ use sqlx::PgPool;
 /// `migrations/0010_anonymous_principal.sql`.
 pub const ANONYMOUS_PRINCIPAL: uuid::Uuid = uuid::uuid!("00000000-0000-0000-0000-000000000001");
 
+/// What a principal erase writes into `message.native_identity` of the rows it scrubs, so an erased sender stays one distinct sender of
+/// the history (speaker labels) without any personal identity. It begins with a control character: the channel layer stores no
+/// native identity containing one (`History` and the weak-scheme check refuse them), and the store never writes it from an adapter
+/// value (`conversation::storable_adapter_identity`), so no real adapter identity can equal it.
+pub const ERASED_NATIVE_IDENTITY: &str = "\u{1}erased";
+
 /// Applies every pending migration under `crates/store/migrations/`, in
 /// filename order. Safe to call on every startup: sqlx tracks applied
 /// migrations in its own `_sqlx_migrations` table, so this is a no-op once

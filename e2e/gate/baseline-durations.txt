@@ -187,3 +187,4 @@
 800.00 task_workspaces 3 estimate
 360.00 long_running_tools 1 estimate
 360.00 task_target_scope 2 estimate
+480.00 security_fixes 2 estimate

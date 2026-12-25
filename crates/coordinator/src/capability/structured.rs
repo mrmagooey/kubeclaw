@@ -5,6 +5,7 @@
 //! `structuredContent` gets one text block carrying its compact JSON.
 
 use super::CallResult;
+use crate::schema_guard::{SchemaKind, SchemaSite};
 use crate::turn::tools::ToolArgsCheck;
 use serde_json::{json, Value};
 
@@ -20,8 +21,10 @@ pub const MISMATCH_TEXT: &str =
 /// * An `isError: true` result is never validated.
 /// * No schema listed: the result passes unchanged.
 /// * A schema listed but no `structuredContent` on a non-error result: a WARN once per tool, and the result passes.
-/// * A schema that does not compile (remote, untrusted data; an external `$ref` is such a failure) fails open, with a WARN once.
+/// * A schema outside the validated subset (a recursive or remote `$ref`, `unevaluated*`, a pattern the engine refuses, a size limit)
+///   or one that does not compile fails open: the result passes unvalidated, the unvalidated counter moves and one WARN is logged.
 pub fn finish(
+    capability: &str,
     tool: &str,
     result: CallResult,
     output_schema: Option<&Value>,
@@ -34,7 +37,7 @@ pub fn finish(
         return (result, false);
     }
     let Some(structured) = result.structured_content.as_ref() else {
-        warn_once(&format!("no-structured/{tool}"), || {
+        warn_once(&format!("no-structured/{capability}/{tool}"), || {
             tracing::warn!(
                 tool,
                 "tool listed an output schema but its result carried no structured content"
@@ -42,11 +45,12 @@ pub fn finish(
         });
         return (result, false);
     };
-    let Some(compiled) = check.compiled(schema, |e| {
-        warn_once(&format!("compile/{tool}"), || {
-            tracing::warn!(tool, error = %e, "tool output schema does not compile; its structured content is not validated")
-        })
-    }) else {
+    let site = SchemaSite {
+        kind: SchemaKind::Output,
+        capability,
+        tool,
+    };
+    let Some(compiled) = check.compiled_for(&site, schema, structured) else {
         return (result, false);
     };
     if compiled.is_valid(structured) {
@@ -88,12 +92,13 @@ pub fn render_for_model(result: &CallResult) -> Value {
 
 /// `finish`, then `render_for_model`: the model-facing value and whether the result was replaced by the mismatch error.
 pub fn finish_and_render(
+    capability: &str,
     tool: &str,
     result: CallResult,
     output_schema: Option<&Value>,
     check: &ToolArgsCheck,
 ) -> (Value, bool) {
-    let (result, mismatch) = finish(tool, result, output_schema, check);
+    let (result, mismatch) = finish(capability, tool, result, output_schema, check);
     (render_for_model(&result), mismatch)
 }
 
@@ -132,7 +137,13 @@ mod tests {
     #[test]
     fn valid_structured_content_passes() {
         let r = result(json!([]), Some(json!({"n": 1})), false);
-        let (out, replaced) = finish("c/t", r.clone(), Some(&schema()), &ToolArgsCheck::default());
+        let (out, replaced) = finish(
+            "c",
+            "t",
+            r.clone(),
+            Some(&schema()),
+            &ToolArgsCheck::default(),
+        );
         assert!(!replaced);
         assert_eq!(out, r);
     }
@@ -144,7 +155,7 @@ mod tests {
             Some(json!({"n": "secret-value"})),
             false,
         );
-        let (out, replaced) = finish("c/t", r, Some(&schema()), &ToolArgsCheck::default());
+        let (out, replaced) = finish("c", "t", r, Some(&schema()), &ToolArgsCheck::default());
         assert!(replaced);
         assert!(out.is_error);
         assert_eq!(out.structured_content, None);
@@ -157,7 +168,13 @@ mod tests {
     #[test]
     fn missing_structured_content_with_a_schema_passes_through() {
         let r = result(json!([{"type": "text", "text": "hi"}]), None, false);
-        let (out, replaced) = finish("c/t", r.clone(), Some(&schema()), &ToolArgsCheck::default());
+        let (out, replaced) = finish(
+            "c",
+            "t",
+            r.clone(),
+            Some(&schema()),
+            &ToolArgsCheck::default(),
+        );
         assert!(!replaced);
         assert_eq!(out, r);
     }
@@ -169,7 +186,13 @@ mod tests {
             Some(json!({"n": "bad"})),
             true,
         );
-        let (out, replaced) = finish("c/t", r.clone(), Some(&schema()), &ToolArgsCheck::default());
+        let (out, replaced) = finish(
+            "c",
+            "t",
+            r.clone(),
+            Some(&schema()),
+            &ToolArgsCheck::default(),
+        );
         assert!(!replaced);
         assert_eq!(out, r);
     }
@@ -181,7 +204,8 @@ mod tests {
             json!({"type": 12}),
             json!({"$ref": "http://example.invalid/s.json"}),
         ] {
-            let (out, replaced) = finish("c/t", r.clone(), Some(&bad), &ToolArgsCheck::default());
+            let (out, replaced) =
+                finish("c", "t", r.clone(), Some(&bad), &ToolArgsCheck::default());
             assert!(!replaced);
             assert_eq!(out, r);
         }
@@ -228,7 +252,7 @@ mod tests {
             true,
         );
         let (value, mismatch) =
-            finish_and_render("c/e", r, Some(&schema()), &ToolArgsCheck::default());
+            finish_and_render("c", "e", r, Some(&schema()), &ToolArgsCheck::default());
         assert!(!mismatch);
         assert_eq!(
             value,
@@ -250,24 +274,26 @@ mod tests {
         let check = ToolArgsCheck::default();
         // No structured content / an error result: nothing is compiled.
         finish(
-            "c/cache",
+            "c",
+            "cache",
             result(json!([]), None, false),
             Some(&schema()),
             &check,
         );
         finish(
-            "c/cache",
+            "c",
+            "cache",
             result(json!([]), Some(json!({"n": "x"})), true),
             Some(&schema()),
             &check,
         );
         assert!(!check.compiled_is_set());
         let r = result(json!([]), Some(json!({"n": 1})), false);
-        finish("c/cache", r.clone(), Some(&schema()), &check);
+        finish("c", "cache", r.clone(), Some(&schema()), &check);
         assert!(check.compiled_is_set());
         // A second call reuses the cell: a different schema passed now is ignored, so the first one still decides.
         let other = json!({"type": "string"});
-        let (_, replaced) = finish("c/cache", r, Some(&other), &check);
+        let (_, replaced) = finish("c", "cache", r, Some(&other), &check);
         assert!(!replaced);
     }
 
@@ -276,11 +302,45 @@ mod tests {
         let r = result(json!([]), None, false);
         let key = "no-structured/c/once-probe";
         finish(
-            "c/once-probe",
+            "c",
+            "once-probe",
             r.clone(),
             Some(&schema()),
             &ToolArgsCheck::default(),
         );
         assert!(!seen_insert(key), "the first call already recorded the key");
+    }
+
+    #[test]
+    fn a_large_output_is_validated_only_when_the_schema_has_no_patterns() {
+        let big = |v: &str| Some(json!({"s": v.repeat(5000)}));
+        let patterned = json!({"type": "object", "properties": {"s": {"type": "string", "pattern": "^[a-z]+$"}}});
+        let plain = json!({"type": "object", "properties": {"s": {"type": "integer"}}});
+        let r = |v| result(json!([]), big(v), false);
+        let (_, replaced) = finish(
+            "c",
+            "big-p",
+            r("A"),
+            Some(&patterned),
+            &ToolArgsCheck::default(),
+        );
+        assert!(!replaced, "over the bound with patterns: not validated");
+        let (_, replaced) = finish(
+            "c",
+            "big-q",
+            r("A"),
+            Some(&plain),
+            &ToolArgsCheck::default(),
+        );
+        assert!(replaced, "no patterns: still validated");
+        let small = result(json!([]), Some(json!({"s": "BAD"})), false);
+        let (_, replaced) = finish(
+            "c",
+            "small-p",
+            small,
+            Some(&patterned),
+            &ToolArgsCheck::default(),
+        );
+        assert!(replaced, "within the bound: refused as before");
     }
 }

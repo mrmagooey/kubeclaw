@@ -129,15 +129,12 @@ pub(super) async fn run_turn_body(
             .as_deref(),
         deps.default_system_prompt.as_deref(),
     );
-    // The health notes ride the SYSTEM prompt (per turn, never persisted): `injected_context` is spliced after the newest
-    // message, which would make an operational note the model's last input instead of the user's message / task result.
-    let system = match tools::unavailable_notes_text(&unavailable) {
-        None => system,
-        Some(notes) => Some(match system {
-            Some(base) => format!("{base}\n\n{notes}"),
-            None => notes,
-        }),
-    };
+    // The health notes ride the SYSTEM prompt (per turn, never persisted): `injected_context` is hook data, framed and spliced
+    // before the turn's user message, and an operational note is not data a capability returned.
+    let system = speaker::append_paragraph(system, tools::unavailable_notes_text(&unavailable));
+    // Shared or unowned history is labelled per sender, and the system prompt names who this turn acts for (same per-turn rule).
+    let speakers = speaker::plan(&deps.pool, ctx, current_message_id, &ctxw.messages).await?;
+    let system = speaker::append_paragraph(system, speakers.as_ref().map(speaker::Speakers::system_line));
     // Pinned once, before this turn's loop appends anything -- see
     // `splice_prompt`'s doc comment for why injected hook context is
     // spliced at this point rather than the end of a growing tail.
@@ -217,6 +214,7 @@ pub(super) async fn run_turn_body(
             turn_rich.model_documents(),
             &held_rows,
             deps.thinking_budget,
+            speakers.as_ref(),
         )
         .await?;
         let req = CompletionRequest {
@@ -437,6 +435,7 @@ async fn visible_tools_and_hook_seed(
         )
         .await
         .map_err(|e| resume::entry_error(continuing.is_some(), e))?,
+        hook_frame::SOURCE_TURN_PRE,
     );
     injected_context.extend(pre_injected);
     hook_links.extend(pre_links);
@@ -792,7 +791,7 @@ async fn run_attachment_hooks(
     if !owned_blobs.is_empty() {
         let descriptors = attachment_descriptors(owned_blobs, resolved, names)?;
         let records = hooks::run_attachment_hooks(deps, ctx, &descriptors).await?;
-        let (attachment_injected, attachment_links) = hooks::injected_content_with_links(&records);
+        let (attachment_injected, attachment_links) = hooks::injected_content_with_links(&records, hook_frame::SOURCE_ATTACHMENT);
         // D: consumed shas, keyed by sha (the resolved map is keyed by sha). Images of a consumed item are not inlined later in the prompt.
         consumed_shas = hooks::consumed_by(&records)
             .into_iter()
@@ -1056,6 +1055,9 @@ async fn persist_assistant_row(
         role: StoreRole::Assistant,
         content: full_content,
         prompt_tokens: measured,
+        sender_principal_id: None,
+        sender_username: None,
+        sender_native_identity: None,
     });
     Ok(assistant_id)
 }

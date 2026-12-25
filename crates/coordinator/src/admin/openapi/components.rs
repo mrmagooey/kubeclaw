@@ -66,9 +66,14 @@ fn approval_reason() -> Value {
                 "egress_profile",
                 "sandbox_approval",
                 "guard_ask",
+                "link_device",
             ]),
         )],
-        vec![("guard", string()), ("message", string())],
+        vec![
+            ("guard", string()),
+            ("message", string()),
+            ("identity", string()),
+        ],
     )
 }
 

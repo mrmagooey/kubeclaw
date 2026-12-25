@@ -839,6 +839,15 @@ fn slash_tools_list() -> Value {
                 "annotations": {"readOnlyHint": true}
             },
             {
+                "name": "cycle_schema",
+                "description": "Returns `value` as structuredContent {\"echo\": value}. Its input and output schemas refer to each other in a cycle (a recursive schema the coordinator must accept without evaluating).",
+                "inputSchema": {"type": "object", "properties": {"value": {"type": "string"}, "node": {"$ref": "#/$defs/a"}}, "required": ["value"],
+                                "$defs": {"a": {"type": "object", "properties": {"next": {"$ref": "#/$defs/b"}}}, "b": {"type": "object", "properties": {"next": {"$ref": "#/$defs/a"}}}}},
+                "outputSchema": {"type": "object", "properties": {"echo": {"type": "string"}, "node": {"$ref": "#/$defs/a"}}, "required": ["echo"],
+                                 "$defs": {"a": {"type": "object", "properties": {"next": {"$ref": "#/$defs/b"}}}, "b": {"type": "object", "properties": {"next": {"$ref": "#/$defs/a"}}}}},
+                "annotations": {"readOnlyHint": true}
+            },
+            {
                 "name": "chat",
                 "description": "Sends `prompt` as one user message through the workload gateway's POST /v1/chat/completions using this call's delegation token (the manifest must declare uses.chat).",
                 "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}}, "required": ["prompt"]}
@@ -1066,6 +1075,11 @@ fn handle_tools_call_for(
             }
             Ok(result)
         }
+        "cycle_schema" => Ok(json!({
+            "content": [],
+            "structuredContent": {"echo": arguments.get("value").and_then(Value::as_str).unwrap_or("")},
+            "isError": false
+        })),
         "structured_echo" => {
             let echo = if arguments.get("bad").and_then(Value::as_bool) == Some(true) {
                 json!(42)
@@ -2502,6 +2516,21 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
         assert!(names.contains(&"rich".to_string()));
+    }
+
+    #[test]
+    fn cycle_schema_lists_cyclic_schemas_and_returns_structured_content() {
+        let listed = tools_list_result();
+        let tool = listed["tools"].as_array().unwrap().iter().find(|t| t["name"] == "cycle_schema").unwrap();
+        for key in ["inputSchema", "outputSchema"] {
+            let defs = &tool[key]["$defs"];
+            assert_eq!(defs["a"]["properties"]["next"]["$ref"], "#/$defs/b", "{key}: {tool}");
+            assert_eq!(defs["b"]["properties"]["next"]["$ref"], "#/$defs/a", "{key}: {tool}");
+        }
+        let got = handle_tools_call(&json!({"name": "cycle_schema", "arguments": {"value": "v"}}), "p", &json!({})).unwrap();
+        assert_eq!(got["structuredContent"], json!({"echo": "v"}));
+        assert_eq!(got["content"], json!([]));
+        assert_eq!(got["isError"], false);
     }
 
     #[test]

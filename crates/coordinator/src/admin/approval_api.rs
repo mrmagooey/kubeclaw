@@ -139,6 +139,7 @@ pub(crate) async fn decide_parked_route(
     decider: Decider,
     digest: &str,
     surface: Surface,
+    credential: &Credential,
 ) -> Result<Option<ApprovalView>, AdminError> {
     // The audit `via` is the main path's (`Surface::via`: `api`, or `admin:<operator uuid>`); the channel instance is only for a channel.
     let (via, resolution) = (surface.via(""), surface.resolution().as_str());
@@ -150,6 +151,7 @@ pub(crate) async fn decide_parked_route(
     let Some(prior) = approval_request::get(&state.pool, id).await.map_err(internal)? else {
         return Ok(None);
     };
+    owner_interactive_only_row(&prior, &surface, credential)?;
     match approval_request::decide_parked(&state.pool, id, parked_decision, decider, digest, resolution, &via).await.map_err(internal)? {
         DecideOutcome::Decided { .. } => {
             let mut fallback = ApprovalView::from(&prior);
@@ -167,6 +169,70 @@ pub(crate) async fn decide_parked_route(
         )
         .with_field("arguments_sha256")),
     }
+}
+
+/// Reason kinds of approvals that only their owner may decide, in their own session (an interactive surface).
+const OWNER_INTERACTIVE_KINDS: [&str; 1] = ["link_device"];
+
+/// The text of the refusal of [`owner_interactive_only`].
+pub(crate) const OWNER_INTERACTIVE_ONLY_MESSAGE: &str = "this approval can only be decided by its owner in their own session";
+
+static DECISIONS_REFUSED: kubeclaw_metrics::CounterVec = kubeclaw_metrics::CounterVec::new(
+    "kubeclaw_approval_decisions_refused_total",
+    "Approval decisions refused before any change, by reason (owner_interactive_only).",
+    &["reason"],
+);
+
+/// Renders the decision refusal counter.
+pub fn render_decisions_refused(out: &mut String) {
+    DECISIONS_REFUSED.render(out);
+}
+
+/// Refusals counted so far for `reason` (tests).
+pub fn decisions_refused_count(reason: &str) -> u64 {
+    DECISIONS_REFUSED.with(&[reason]).get()
+}
+
+/// Whether an approval whose stored reasons have these kinds may be decided from this surface with this credential. Approvals of a
+/// kind in [`OWNER_INTERACTIVE_KINDS`] only by their owner in their own session: from their own channel session, or through the
+/// approval UI's session on the API. An API key (whatever its flags), an operator and a delegate are refused with `403
+/// approval_owner_interactive_only`. Other approvals are not restricted here. That the decider IS the owner is checked by the
+/// decision's own conditional write.
+pub(crate) fn owner_interactive_only(reason_kinds: &[&str], surface: &Surface, credential: &Credential) -> Result<(), AdminError> {
+    if !reason_kinds.iter().any(|k| OWNER_INTERACTIVE_KINDS.contains(k)) {
+        return Ok(());
+    }
+    let allowed = match surface {
+        Surface::Channel => true,
+        Surface::Api => matches!(credential, Credential::Session),
+        Surface::Admin(_) | Surface::Delegate(_) => false,
+    };
+    if allowed {
+        return Ok(());
+    }
+    DECISIONS_REFUSED.inc(&["owner_interactive_only"]);
+    Err(AdminError::forbidden_because("approval_owner_interactive_only", OWNER_INTERACTIVE_ONLY_MESSAGE))
+}
+
+/// [`owner_interactive_only`] for a stored row. Fails closed: the row is restricted when its tool is `kubeclaw/link_device`, when any
+/// reason is a restricted kind, and when its reasons cannot be read (not an array, or an entry without a string `kind`).
+pub(crate) fn owner_interactive_only_row(row: &ApprovalRow, surface: &Surface, credential: &Credential) -> Result<(), AdminError> {
+    let mut kinds: Vec<&str> = Vec::new();
+    match row.reasons.as_array() {
+        Some(list) => {
+            for r in list {
+                match r["kind"].as_str() {
+                    Some(k) => kinds.push(k),
+                    None => kinds.push(OWNER_INTERACTIVE_KINDS[0]),
+                }
+            }
+        }
+        None => kinds.push(OWNER_INTERACTIVE_KINDS[0]),
+    }
+    if row.tool == crate::identity_link::LINK_DEVICE_TOOL {
+        kinds.push(OWNER_INTERACTIVE_KINDS[0]);
+    }
+    owner_interactive_only(&kinds, surface, credential)
 }
 
 /// The stored row as an approval object. It never writes: a `pending` row past its deadline (`expires_at <= now`) reads as `expired`,
@@ -356,8 +422,15 @@ async fn decision_route(
     let id = parse_id(&id)?;
     let decision = parse_decision(&body.decision)?;
     let decider = Decider::Owner(principal.0);
-    let (status, view) = decide_and_answer(&state, id, principal, decision, &body.arguments_sha256, decider, Surface::Api).await?;
+    let (status, view) =
+        decide_and_answer(&state, id, principal, decision, &body.arguments_sha256, decider, Caller { surface: Surface::Api, credential: &credential }).await?;
     Ok((status, Json(to_json(&view))).into_response())
+}
+
+/// Where a decision comes from and what authenticated it (the credential only matters on the API surface).
+pub(crate) struct Caller<'a> {
+    pub(crate) surface: Surface,
+    pub(crate) credential: &'a Credential,
 }
 
 /// The shared tail of the owner's and the delegate's decision routes: ONE conditional write of the approval row (`decide_live`, `Check::Api`
@@ -372,8 +445,13 @@ pub(crate) async fn decide_and_answer(
     decision: Decision,
     digest: &str,
     decider: Decider,
-    surface: Surface,
+    caller: Caller<'_>,
 ) -> Result<(StatusCode, ApprovalView), AdminError> {
+    let Caller { surface, credential } = caller;
+    // Before any state change: some approvals may only be decided by their owner in their own session.
+    if let Some(row) = approval_request::get(&state.pool, id).await.map_err(internal)? {
+        owner_interactive_only_row(&row, &surface, credential)?;
+    }
     let fields = crate::turn::approval_decide::Fields::of(decision, &surface, "");
     let live = fields.live(id, decider, Check::Api { principal: owner.0 }, Some(digest));
     match approval_request::decide_live(&state.pool, &live).await.map_err(internal)? {
@@ -388,7 +466,7 @@ pub(crate) async fn decide_and_answer(
         .with_field("arguments_sha256")),
         LiveOutcome::NotPending { state } => Err(not_pending_as_owner(&state)),
         // P8: not a live row; a parked request is decided in the store instead (200, 404 or 409 from that transaction).
-        LiveOutcome::NotFound => match decide_parked_route(state, id, decision, decider, digest, surface).await? {
+        LiveOutcome::NotFound => match decide_parked_route(state, id, decision, decider, digest, surface, credential).await? {
             Some(view) => Ok((StatusCode::OK, view)),
             None => Err(undecided(state, id, Some(owner.0)).await),
         },
@@ -518,7 +596,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
             .body(obj(vec![("decision", enum_of(&["approve", "deny"])), ("arguments_sha256", string())]))
             .ok(200, r("Approval"))
             .ok(202, r("Approval"))
-            .errors(&["approvals_key_required", "invalid_decision", "arguments_mismatch", "not_pending"]),
+            .errors(&["approvals_key_required", "approval_owner_interactive_only", "invalid_decision", "arguments_mismatch", "not_pending"]),
     ]
 }
 
@@ -539,6 +617,59 @@ pub(crate) fn stream_api() -> Vec<super::openapi::RouteDoc> {
 mod tests {
     use super::*;
     use chrono::{Duration, Utc};
+
+    #[test]
+    fn the_row_check_fails_closed() {
+        let admin = Surface::Admin(PrincipalId(Uuid::new_v4()));
+        let refused = |tool: &str, reasons: Value| {
+            let mut r = row("pending", Duration::minutes(1));
+            r.tool = tool.into();
+            r.reasons = reasons;
+            owner_interactive_only_row(&r, &admin, &Credential::Session).is_err()
+        };
+        assert!(refused("kubeclaw/link_device", json!([])), "the tool name alone restricts");
+        assert!(refused("mail__send", json!([{"kind": "link_device", "identity": "x"}])));
+        assert!(refused("mail__send", json!({"kind": "approval_tools"})), "reasons not an array");
+        assert!(refused("mail__send", json!(null)));
+        assert!(refused("mail__send", json!([{"kind": "approval_tools"}, {"nokind": 1}])), "an entry without a kind");
+        assert!(refused("mail__send", json!([{"kind": 7}])), "a non-string kind");
+        assert!(!refused("mail__send", json!([{"kind": "approval_tools"}])));
+        assert!(!refused("mail__send", json!([])));
+    }
+
+    #[test]
+    fn owner_interactive_only_table() {
+        use crate::turn::approval::DelegateRef;
+        let key = |approvals| Credential::ApiKey { approvals, key_id: Uuid::new_v4(), scope_of: None };
+        let delegate = Surface::Delegate(DelegateRef { id: PrincipalId(Uuid::new_v4()), username: "b".into(), integration: false, grant_id: Uuid::new_v4() });
+        let admin = Surface::Admin(PrincipalId(Uuid::new_v4()));
+        let link = ["link_device"];
+        let before = decisions_refused_count("owner_interactive_only");
+        // Allowed: the owner's channel session, and the approval UI session on the API.
+        assert!(owner_interactive_only(&link, &Surface::Channel, &Credential::Session).is_ok());
+        assert!(owner_interactive_only(&link, &Surface::Api, &Credential::Session).is_ok());
+        // Refused: any key, an operator, a delegate.
+        let refusals = [
+            (Surface::Api, key(true)),
+            (Surface::Api, key(false)),
+            (admin.clone(), Credential::Session),
+            (delegate.clone(), Credential::Session),
+            (Surface::Api, key(true)),
+        ];
+        for (surface, credential) in &refusals {
+            let e = owner_interactive_only(&link, surface, credential).unwrap_err();
+            assert_eq!((e.status, e.code.as_str(), e.message.as_str()), (StatusCode::FORBIDDEN, "approval_owner_interactive_only", OWNER_INTERACTIVE_ONLY_MESSAGE));
+        }
+        // The counter is process-wide and unit tests run side by side: at least these refusals.
+        assert!(decisions_refused_count("owner_interactive_only") >= before + refusals.len() as u64);
+        // Any other reason kind is not restricted, whoever decides; a mixed list is restricted by its link_device member.
+        for kinds in [&["approval_tools"][..], &["guard_ask", "sandbox_approval"], &[]] {
+            for (surface, credential) in [(Surface::Api, key(true)), (admin.clone(), Credential::Session), (delegate.clone(), Credential::Session)] {
+                assert!(owner_interactive_only(kinds, &surface, &credential).is_ok());
+            }
+        }
+        assert!(owner_interactive_only(&["approval_tools", "link_device"], &admin, &Credential::Session).is_err());
+    }
 
     #[test]
     fn not_pending_as_owner_hides_refused_and_reports_denied() {

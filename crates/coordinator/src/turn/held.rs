@@ -81,6 +81,9 @@ mod tests {
             role,
             content,
             prompt_tokens: Some(3),
+            sender_principal_id: None,
+            sender_username: None,
+            sender_native_identity: None,
         }
     }
     fn full(text: &str) -> Value {

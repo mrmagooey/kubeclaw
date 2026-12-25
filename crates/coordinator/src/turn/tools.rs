@@ -7,6 +7,7 @@
 use super::TurnContext;
 use crate::capability::health::{CapabilityHealth, Observation, Source};
 use crate::capability::{CapabilityClient, ErrorClass, McpTarget};
+use crate::schema_guard::{SchemaKind, SchemaSite};
 use kubeclaw_broker::KeyRing;
 use kubeclaw_policy::{AuthzRequest, Decision, PermissionSet, PolicyEngine, ResourceRef, Verb};
 use kubeclaw_store::capability::CapabilityRow;
@@ -207,6 +208,16 @@ pub struct VisibleTool {
 }
 
 impl VisibleTool {
+    /// Where this tool's schema of `kind` comes from, for the guarded compile (metric and warning labels).
+    pub fn schema_site(&self, kind: SchemaKind) -> SchemaSite<'_> {
+        match &self.source {
+            ToolSource::Capability { capability, raw_tool_name } => {
+                SchemaSite { kind, capability: &capability.name, tool: raw_tool_name }
+            }
+            _ => SchemaSite { kind: SchemaKind::Registry, capability: "registry", tool: &self.name },
+        }
+    }
+
     /// A copy with a fresh argument-schema cache. The subagent loop narrows the parent's list into its own slice, and a `VisibleTool`
     /// is not `Clone` (the compiled schema is a per-list cache), so the copy is explicit and never shares a cache.
     pub(crate) fn duplicate(&self) -> VisibleTool {
@@ -259,59 +270,53 @@ const ARG_ERROR_MAX_LISTED: usize = 5;
 /// A tool's compiled argument schema, built lazily and at most once. Issue #102: the coordinator checks the
 /// model-produced `arguments` against the declared schema before anything is dispatched.
 ///
-/// A schema that does not compile (a capability's `inputSchema` is remote, untrusted data) means "cannot
-/// validate": warn once and let the call through. That is deliberately fail-OPEN: registry schemas were already
-/// validated at registration, and a capability that publishes a broken schema should not make its tools
-/// unusable. An external `$ref` is such a compile failure (no network fetch, see `kubeclaw_proto::ArgsSchema`).
+/// A schema outside the bounded subset or that does not compile (a capability's `inputSchema` is remote, untrusted data) means
+/// "cannot validate": it is counted, warned about once, and the call goes through. That is deliberately fail-OPEN: registry
+/// schemas were already validated at registration, and a capability that publishes a broken schema should not make its tools
+/// unusable. See `crate::schema_guard`.
 #[derive(Default)]
 pub struct ToolArgsCheck(std::sync::OnceLock<Option<kubeclaw_proto::ArgsSchema>>);
 
 impl ToolArgsCheck {
-    /// `Err(message)` is the model-visible text for a rejected call; `Ok` includes the cannot-validate case.
-    pub fn check(
-        &self,
-        tool: &str,
-        schema: &serde_json::Value,
-        arguments: &serde_json::Value,
-    ) -> Result<(), String> {
-        self.check_with(tool, schema, arguments, || true)
-    }
-
     #[cfg(test)]
     pub(crate) fn compiled_is_set(&self) -> bool {
         self.0.get().is_some()
     }
 
-    /// The compiled schema, built on first use (`on_error` runs once, only when the compile fails); `None` means cannot validate.
+    /// The compiled schema, built on first use through the guarded path; `None` means cannot validate (already counted and logged).
     pub fn compiled(
         &self,
+        site: &SchemaSite<'_>,
         schema: &serde_json::Value,
-        on_error: impl FnOnce(&str),
     ) -> Option<&kubeclaw_proto::ArgsSchema> {
         self.0
             .get_or_init(|| {
-                kubeclaw_proto::ArgsSchema::compile(schema)
-                    .inspect_err(|e| on_error(e))
-                    .ok()
+                crate::schema_guard::compile_capability_schema(site.kind, site.capability, site.tool, schema)
             })
             .as_ref()
     }
 
-    /// `check`, where `warn_on_compile_error` decides whether a schema that does not compile is logged (asked once per instance, only
-    /// when the compile fails). The gateway builds one instance per call, so it passes a once-per-(capability, epoch) gate.
-    pub fn check_with(
+    /// The compiled schema when `instance` may be evaluated against it: `None` when the schema cannot validate, or when it has
+    /// patterns and the instance is over the pattern bound.
+    pub fn compiled_for(
+        &self,
+        site: &SchemaSite<'_>,
+        schema: &serde_json::Value,
+        instance: &serde_json::Value,
+    ) -> Option<&kubeclaw_proto::ArgsSchema> {
+        self.compiled(site, schema)
+            .filter(|c| crate::schema_guard::within_pattern_bound(site, schema, c, instance))
+    }
+
+    /// `Err(message)` is the model-visible text for a rejected call; `Ok` includes the cannot-validate case.
+    pub fn check(
         &self,
         tool: &str,
+        site: &SchemaSite<'_>,
         schema: &serde_json::Value,
         arguments: &serde_json::Value,
-        warn_on_compile_error: impl FnOnce() -> bool,
     ) -> Result<(), String> {
-        let compiled = self.compiled(schema, |e| {
-            if warn_on_compile_error() {
-                tracing::warn!(tool, error = %e, "tool input schema does not compile; its arguments are not validated");
-            }
-        });
-        let Some(compiled) = compiled else {
+        let Some(compiled) = self.compiled_for(site, schema, arguments) else {
             return Ok(());
         };
         let errors = compiled.errors(arguments);
@@ -756,8 +761,8 @@ pub fn unavailable_note(name: &str) -> String {
 }
 
 /// The health notes as ONE text for the turn's system prompt: one `unavailable_note` per omitted capability, sorted and
-/// de-duplicated, one per line. `None` when nothing was omitted. (Not `injected_context`: that is spliced after the newest
-/// message and would displace the user's message or a task's tool_result as the model's last input.)
+/// de-duplicated, one per line. `None` when nothing was omitted. (Not `injected_context`: that is capability data, framed as data and
+/// spliced before the turn's user message, which an operational note is not.)
 pub fn unavailable_notes_text(names: &[String]) -> Option<String> {
     let mut sorted: Vec<&str> = names.iter().map(String::as_str).collect();
     sorted.sort();
@@ -1874,7 +1879,8 @@ mod args_check_tests {
     use super::*;
 
     fn check(schema: serde_json::Value, args: serde_json::Value) -> Result<(), String> {
-        ToolArgsCheck::default().check("t", &schema, &args)
+        let site = SchemaSite { kind: SchemaKind::Input, capability: "c", tool: "t" };
+        ToolArgsCheck::default().check("t", &site, &schema, &args)
     }
 
     #[test]
@@ -1891,6 +1897,44 @@ mod args_check_tests {
         assert!(check(schema.clone(), serde_json::json!({"url": "x"})).is_ok());
         let msg = check(schema, serde_json::json!({})).unwrap_err();
         assert!(msg.contains("url"), "{msg}");
+    }
+
+    fn patterned() -> serde_json::Value {
+        serde_json::json!({"type":"object","properties":{"a":{"type":"string","pattern":"^[a-z]+$"}}})
+    }
+
+    #[test]
+    fn a_large_instance_against_a_patterned_schema_is_not_validated_and_is_counted() {
+        let _g = crate::schema_guard::COUNTERS.lock().unwrap_or_else(|p| p.into_inner());
+        let kind = SchemaKind::Input;
+        let before = crate::schema_guard::unvalidated_count(kind, crate::schema_guard::REASON_INSTANCE_TOO_LARGE);
+        let big_bad = serde_json::json!({"a": "A".repeat(crate::schema_guard::MAX_PATTERN_INSTANCE_BYTES + 1)});
+        assert_eq!(check(patterned(), big_bad), Ok(()), "over the bound: not evaluated");
+        assert_eq!(
+            crate::schema_guard::unvalidated_count(kind, crate::schema_guard::REASON_INSTANCE_TOO_LARGE),
+            before + 1
+        );
+    }
+
+    #[test]
+    fn a_small_bad_instance_against_a_patterned_schema_is_refused() {
+        let msg = check(patterned(), serde_json::json!({"a": "BAD"})).unwrap_err();
+        assert!(msg.contains("/a"), "{msg}");
+        assert_eq!(check(patterned(), serde_json::json!({"a": "good"})), Ok(()));
+    }
+
+    #[test]
+    fn a_large_bad_instance_against_a_patterned_registry_schema_is_still_refused() {
+        let site = SchemaSite { kind: SchemaKind::Registry, capability: "registry", tool: "t" };
+        let big_bad = serde_json::json!({"a": "A".repeat(crate::schema_guard::MAX_PATTERN_INSTANCE_BYTES * 2)});
+        assert!(ToolArgsCheck::default().check("t", &site, &patterned(), &big_bad).is_err());
+    }
+
+    #[test]
+    fn a_large_instance_against_an_unpatterned_schema_is_still_validated() {
+        let schema = serde_json::json!({"type":"object","properties":{"a":{"type":"integer"}}});
+        let big_bad = serde_json::json!({"a": "A".repeat(crate::schema_guard::MAX_PATTERN_INSTANCE_BYTES * 2)});
+        assert!(check(schema, big_bad).is_err());
     }
 
     #[test]

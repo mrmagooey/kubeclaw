@@ -271,6 +271,8 @@ pub struct AdminState {
     /// `KUBECLAW_ADMIN_OIDC_AUDIENCE`, when configured: a channel-instance `oidc` override
     /// with this audience is refused at PUT (it would make that channel's tokens admin logins).
     pub admin_oidc_audience: Option<String>,
+    /// The normalised install channel OIDC issuer and admin login issuer; an override naming one is refused.
+    pub reserved_oidc_issuers: Vec<String>,
     /// The model prices and the deployment's own models (`KUBECLAW_MODEL_PRICES`): the agent profile WARN reads them, and the usage
     /// budget routes' `PUT` guard (`UsageSettings::unpriced_models`). `Default` (no prices, no models) until `with_usage`.
     pub usage: Arc<crate::usage::UsageSettings>,
@@ -366,6 +368,7 @@ impl AdminState {
             secret_writer: Arc::new(crate::secrets::writer::UnconfiguredSecretWriter),
             secrets: Arc::new(crate::secrets::SecretsConfig::default()),
             admin_oidc_audience: None,
+            reserved_oidc_issuers: Vec::new(),
             usage: Default::default(),
             channel_token_max_ttl_secs: crate::config::DEFAULT_CHANNEL_TOKEN_MAX_TTL_SECS,
             access_grant_max_ttl_secs: None,
@@ -501,6 +504,12 @@ impl AdminState {
     /// The usage settings (production: the one `main` builds for the turn loop and the gateway).
     pub fn with_usage(mut self, usage: Arc<crate::usage::UsageSettings>) -> Self {
         self.usage = usage;
+        self
+    }
+
+    /// The reserved OIDC issuers (see the field's doc).
+    pub fn with_reserved_oidc_issuers(mut self, issuers: Vec<String>) -> Self {
+        self.reserved_oidc_issuers = issuers;
         self
     }
 

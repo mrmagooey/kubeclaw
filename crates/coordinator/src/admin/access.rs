@@ -607,6 +607,7 @@ mod tests {
         assert_eq!(
             call_sites("require_admin_grant("),
             set(&[
+                ("channel_instance_routes.rs", "require_roles_for_oidc_override"),
                 ("mod.rs", "require_admin_grant"),
                 ("permissions_routes.rs", "holds_read"),
                 ("permissions_routes.rs", "require_reads"),

@@ -2683,6 +2683,31 @@ async fn tools_call_replaces_invalid_structured_content_with_the_fixed_error() {
     assert_eq!((metric_value(&series("ok")) - ok0, metric_value(&series("callee_error")) - ce0), (0.0, 1.0), "a callee error, not ok");
 }
 
+/// A callee whose `inputSchema` is a `$ref` cycle: the call goes through unvalidated, the counter moves once per call and the
+/// warning is logged once for the capability, tool and schema.
+#[tokio::test]
+async fn a_cyclic_input_schema_lets_a_gateway_call_through_unvalidated_and_warns_once() {
+    let cycle = json!({"$defs": {"a": {"$ref": "#/$defs/a"}}, "$ref": "#/$defs/a"});
+    let tool = McpTool { input_schema: cycle, ..Recorder::tool("echo") };
+    let rec = Recorder::default().with_listed(&ep("zcycle"), vec![tool]).answering(CallResult {
+        content: json!([{"type": "text", "text": "ran"}]),
+        is_error: false,
+        structured_content: None,
+    });
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["zcycle"], &[("zcycle", json!({}))], &["zcycle"]).await;
+    let series = r#"kubeclaw_capability_schema_unvalidated_total{kind="input",reason="recursive_ref"}"#;
+    let before = metric_value(series);
+    for _ in 0..2 {
+        let (s, v) = call(&gw, &tok, "zcycle__echo").await;
+        assert_eq!((s, &v["result"]["isError"]), (200, &json!(false)), "{v}");
+        assert_eq!(v["result"]["content"][0]["text"], "ran");
+    }
+    drop(rec);
+    assert_eq!(metric_value(series) - before, 2.0, "counted for each call");
+    assert_eq!(kubeclaw_coordinator::schema_guard::warnings_logged("zcycle"), 1, "one warning for two calls");
+}
+
 /// C5 policy: no `outputSchema` listed means the callee's `structuredContent` is forwarded verbatim.
 #[tokio::test]
 async fn tools_call_forwards_structured_content_when_no_output_schema_is_listed() {
