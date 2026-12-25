@@ -28,10 +28,16 @@ pub const EVERY: Duration = Duration::from_secs(30);
 pub const BUDGET: Duration = Duration::from_secs(25);
 /// A row younger than this is never judged.
 pub const LIVE_MIN_AGE: Duration = Duration::from_secs(60);
-/// A row older than this with no Job (and a complete Job list) is ended.
+/// The floor of the age past which a row with no Job (and a complete Job list) is ended; see [`orphan_age`].
 pub const ORPHAN_AGE: Duration = Duration::from_secs(600);
 /// A row older than this is ended unconditionally: the longest Job token lifetime (seven days) plus its clock allowance.
 pub const EXPIRED_AGE: Duration = Duration::from_secs(604_860);
+
+/// How old a row must be before "no Job carries its id" ends it: [`ORPHAN_AGE`], or a minute past the configured background start bound
+/// when that is longer, so a slow but legitimate start is never ended under its own feet.
+pub fn orphan_age(start_seconds: u64) -> Duration {
+    ORPHAN_AGE.max(Duration::from_secs(start_seconds.saturating_add(60)))
+}
 
 /// What one sweep ended, by rule.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -172,7 +178,11 @@ async fn judge_page(
     }) else {
         return Ok(true);
     };
-    let (finished, orphan) = by_job_state(list, &rest);
+    let (finished, orphan) = by_job_state(
+        list,
+        &rest,
+        orphan_age(deps.background.config.start_seconds),
+    );
     let Some(n) = end_rows(deps, &finished).await? else {
         return Ok(false);
     };
@@ -184,29 +194,34 @@ async fn judge_page(
     Ok(true)
 }
 
-/// Rows whose Job is finished or being deleted (b), and rows past [`ORPHAN_AGE`] that no Job carries (c). Neither for a list that
-/// was cut short: it is not trusted for either.
-fn by_job_state(list: &ToolJobList, rows: &[&LiveRow]) -> (Vec<Uuid>, Vec<Uuid>) {
-    let now = chrono::Utc::now();
+/// The state of the Job carrying `id`. Should several listed Jobs carry it, an active one wins (the row is treated as live).
+fn state_of(list: &ToolJobList, id: Uuid) -> Option<ToolJobPhase> {
+    let mut found = None;
+    for j in list.jobs.iter().filter(|j| j.job_id == id) {
+        if j.state == ToolJobPhase::Active {
+            return Some(ToolJobPhase::Active);
+        }
+        found = Some(j.state);
+    }
+    found
+}
+
+/// Rows whose Job is finished or being deleted (b), and rows past `orphan_after` that no Job carries (c). Neither for a list that
+/// was cut short: it is not trusted for either. A row's age is the database's.
+fn by_job_state(
+    list: &ToolJobList,
+    rows: &[&LiveRow],
+    orphan_after: Duration,
+) -> (Vec<Uuid>, Vec<Uuid>) {
     let (mut finished, mut orphan) = (Vec::new(), Vec::new());
     if !list.complete {
         return (finished, orphan);
     }
     for row in rows {
-        match list
-            .jobs
-            .iter()
-            .find(|j| j.job_id == row.job_id)
-            .map(|j| j.state)
-        {
+        match state_of(list, row.job_id) {
             Some(ToolJobPhase::Finished | ToolJobPhase::Deleting) => finished.push(row.job_id),
             Some(ToolJobPhase::Active) => {}
-            None if (now - row.created_at)
-                .to_std()
-                .is_ok_and(|a| a > ORPHAN_AGE) =>
-            {
-                orphan.push(row.job_id)
-            }
+            None if row.age_secs > orphan_after.as_secs() => orphan.push(row.job_id),
             None => {}
         }
     }

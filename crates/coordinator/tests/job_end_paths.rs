@@ -369,6 +369,10 @@ fn leader(w: &W, me: Uuid) -> TurnDeps {
 }
 
 fn gated(w: &W, me: Uuid, gate: LeaderGate) -> TurnDeps {
+    gated_with(w, me, gate, BackgroundConfig::default().start_seconds)
+}
+
+fn gated_with(w: &W, me: Uuid, gate: LeaderGate, start_seconds: u64) -> TurnDeps {
     let mut d = rich_deps(
         w.pool.clone(),
         Arc::new(FakeLlm::scripted(vec![])),
@@ -379,6 +383,7 @@ fn gated(w: &W, me: Uuid, gate: LeaderGate) -> TurnDeps {
     d.background = Arc::new(
         BackgroundJobs::new(BackgroundConfig {
             poll_interval: Duration::from_millis(10),
+            start_seconds,
             ..BackgroundConfig::default()
         })
         .with_instance_id(me)
@@ -720,5 +725,51 @@ async fn a_live_job_with_a_running_task_is_left_alone() {
     w.fake
         .set_tool_jobs(listing(true, &[(row.id.0, ToolJobPhase::Active)]));
     assert_eq!(sweep(&w).await, SweepReport::default());
+    assert!(is_live(&w.pool, row.id.0).await);
+}
+
+#[tokio::test]
+async fn a_row_between_600_s_and_the_start_bound_plus_a_minute_is_kept() {
+    let w = world().await;
+    let slow = live_job(&w, "c1", "slow").await;
+    age(&w, slow.id.0, 700).await;
+    w.fake.set_tool_jobs(listing(true, &[]));
+    let d = Arc::new(gated_with(&w, Uuid::new_v4(), LeaderGate::always(), 900));
+    assert_eq!(
+        job_registry_sweep::sweep_once(&d).await.unwrap(),
+        SweepReport::default()
+    );
+    assert!(
+        is_live(&w.pool, slow.id.0).await,
+        "a start may take up to its bound"
+    );
+    age(&w, slow.id.0, 961).await;
+    assert_eq!(
+        job_registry_sweep::sweep_once(&d)
+            .await
+            .unwrap()
+            .ended_orphan,
+        1
+    );
+    assert_eq!(
+        job_registry_sweep::orphan_age(0),
+        job_registry_sweep::ORPHAN_AGE,
+        "600 s is the floor"
+    );
+}
+
+#[tokio::test]
+async fn duplicate_job_ids_prefer_the_active_one() {
+    let w = world().await;
+    let row = live_job(&w, "c1", "slow").await;
+    age(&w, row.id.0, 900).await;
+    for order in [
+        [ToolJobPhase::Finished, ToolJobPhase::Active],
+        [ToolJobPhase::Active, ToolJobPhase::Deleting],
+    ] {
+        w.fake
+            .set_tool_jobs(listing(true, &[(row.id.0, order[0]), (row.id.0, order[1])]));
+        assert_eq!(sweep(&w).await, SweepReport::default(), "{order:?}");
+    }
     assert!(is_live(&w.pool, row.id.0).await);
 }

@@ -416,3 +416,25 @@ async fn deleting_a_conversation_ends_the_rows_of_its_running_job_tasks() {
         "another conversation's row is untouched"
     );
 }
+
+#[tokio::test]
+async fn a_live_row_reports_its_age_by_the_database_clock() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let job = live(&pool).await;
+    sqlx::query(
+        "UPDATE egress_workload SET created_at = now() - interval '700 seconds' WHERE job_id = $1",
+    )
+    .bind(job)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let rows = live_rows_older_than(&pool, Duration::from_secs(60), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(
+        (700..705).contains(&rows[0].age_secs),
+        "{}",
+        rows[0].age_secs
+    );
+}

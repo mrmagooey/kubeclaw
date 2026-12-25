@@ -293,6 +293,8 @@ pub struct LiveRow {
     pub job_id: Uuid,
     pub task_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
+    /// Whole seconds since `created_at` by the database clock, so a skewed coordinator clock cannot shorten or lengthen it.
+    pub age_secs: u64,
 }
 
 /// Live rows created more than `age` ago, oldest first, after the `(created_at, job_id)` cursor.
@@ -306,8 +308,8 @@ pub async fn live_rows_older_than(
         Some((t, i)) => (Some(t), Some(i)),
         None => (None, None),
     };
-    let rows: Vec<(Uuid, Option<Uuid>, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT job_id, task_id, created_at FROM egress_workload \
+    let rows: Vec<(Uuid, Option<Uuid>, DateTime<Utc>, f64)> = sqlx::query_as(
+        "SELECT job_id, task_id, created_at, extract(epoch FROM now() - created_at)::float8 FROM egress_workload \
          WHERE ended_at IS NULL AND created_at < now() - $1 \
            AND ($2::timestamptz IS NULL OR (created_at, job_id) > ($2, $3)) \
          ORDER BY created_at, job_id LIMIT $4",
@@ -320,10 +322,11 @@ pub async fn live_rows_older_than(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(job_id, task_id, created_at)| LiveRow {
+        .map(|(job_id, task_id, created_at, age)| LiveRow {
             job_id,
             task_id,
             created_at,
+            age_secs: age.max(0.0) as u64,
         })
         .collect())
 }

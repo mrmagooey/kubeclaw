@@ -5,31 +5,59 @@ use crate::jobs::{ToolJobList, ToolJobPhase, ToolJobState};
 
 /// The Jobs a tool call or a background task creates.
 const TOOL_JOB_SELECTOR: &str = "kubeclaw.io/source in (foreground,background)";
-/// One page; a longer list is reported incomplete rather than paged without bound.
+/// Jobs per page.
 const PAGE: u32 = 2000;
+/// Pages read at most; a longer list is reported incomplete rather than paged without bound.
+const MAX_PAGES: usize = 10;
 
 impl K8sJobRunner {
-    /// `JobRunner::tool_jobs`. An API error is an `Err`; a list the server cut short is returned with `complete = false`.
+    /// `JobRunner::tool_jobs`. Follows the continue token for up to [`MAX_PAGES`] pages; any page error is an `Err`, and a list still
+    /// cut short after the last page is returned with `complete = false`.
     pub(super) async fn list_tool_jobs(&self) -> anyhow::Result<ToolJobList> {
         let api: Api<K8sJob> = Api::namespaced(self.client.clone(), &self.namespace);
-        let params = ListParams::default().labels(TOOL_JOB_SELECTOR).limit(PAGE);
-        let list = timeout(SANDBOX_GET_TIMEOUT, api.list(&params))
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "listing tool jobs timed out after {}s",
-                    SANDBOX_GET_TIMEOUT.as_secs()
-                )
-            })?
-            .context("listing tool jobs")?;
-        Ok(tool_job_list(
-            &list.items,
-            list.metadata
-                .continue_
-                .as_deref()
-                .is_some_and(|c| !c.is_empty()),
-        ))
+        let (items, truncated) = collect_pages(MAX_PAGES, |token| {
+            let api = api.clone();
+            async move {
+                let mut params = ListParams::default().labels(TOOL_JOB_SELECTOR).limit(PAGE);
+                if let Some(t) = &token {
+                    params = params.continue_token(t);
+                }
+                let list = timeout(SANDBOX_GET_TIMEOUT, api.list(&params))
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "listing tool jobs timed out after {}s",
+                            SANDBOX_GET_TIMEOUT.as_secs()
+                        )
+                    })?
+                    .context("listing tool jobs")?;
+                let next = list.metadata.continue_.filter(|c| !c.is_empty());
+                Ok((list.items, next))
+            }
+        })
+        .await?;
+        Ok(tool_job_list(&items, truncated))
     }
+}
+
+/// Fetches pages from `fetch(continue token)` until a page has no token or `max_pages` were read; the flag is true when a token was
+/// still outstanding after the last page.
+async fn collect_pages<T, F, Fut>(max_pages: usize, mut fetch: F) -> anyhow::Result<(Vec<T>, bool)>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<(Vec<T>, Option<String>)>>,
+{
+    let mut all = Vec::new();
+    let mut token = None;
+    for _ in 0..max_pages {
+        let (items, next) = fetch(token.take()).await?;
+        all.extend(items);
+        if next.is_none() {
+            return Ok((all, false));
+        }
+        token = next;
+    }
+    Ok((all, true))
 }
 
 /// The list the sweep reads from Jobs as listed. A Job without a parsable id annotation is not ours to judge and is left out.
@@ -133,6 +161,34 @@ mod tests {
                 ToolJobPhase::Deleting,
                 ToolJobPhase::Active
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn pages_follow_the_continue_token_and_stop_at_the_bound() {
+        let fetch = |pages: usize| {
+            move |t: Option<String>| async move {
+                let n: usize = t.map_or(0, |t| t.parse().unwrap());
+                Ok::<_, anyhow::Error>((vec![n], (n + 1 < pages).then(|| (n + 1).to_string())))
+            }
+        };
+        assert_eq!(
+            collect_pages(10, fetch(3)).await.unwrap(),
+            (vec![0, 1, 2], false)
+        );
+        assert!(!collect_pages(10, fetch(10)).await.unwrap().1);
+        let (items, cut) = collect_pages(10, fetch(11)).await.unwrap();
+        assert_eq!((items.len(), cut), (10, true));
+        let failing = |t: Option<String>| async move {
+            if t.is_some() {
+                anyhow::bail!("page 2 failed")
+            } else {
+                Ok((vec![0], Some("1".to_string())))
+            }
+        };
+        assert!(
+            collect_pages(10, failing).await.is_err(),
+            "a page error is an error, not a short list"
         );
     }
 
