@@ -368,3 +368,113 @@ fn only_the_invocation_decoder_names_unscoped_by_default() {
         "ScopeClaim::Unscoped without a class comment: {unmarked:?}"
     );
 }
+
+/// The argument text of every production `.mint_job_with_services(` call, as `(file, fn, arguments)` (comments and strings blanked).
+fn job_mint_calls() -> Vec<(String, String, String)> {
+    let root = src_root();
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    let mut out = Vec::new();
+    for f in files {
+        let rel = f
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = without_test_modules(&strip(&std::fs::read_to_string(&f).unwrap()));
+        let needle = ".mint_job_with_services(";
+        let mut from = 0;
+        while let Some(at) = text[from..].find(needle) {
+            let open = from + at + needle.len();
+            let mut depth = 1;
+            let mut end = open;
+            for (i, c) in text[open..].char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = open + i;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.push((
+                rel.clone(),
+                enclosing_fn(&text, open),
+                text[open..end].to_string(),
+            ));
+            from = end;
+        }
+    }
+    out
+}
+
+/// A Job token is minted with the scope of the invocation it belongs to, never a literal `Unscoped`: a scoped call yields a scoped
+/// token. There are exactly the two Job runners' call sites, and each passes `&inv.scope`.
+#[test]
+fn no_scoped_call_path_mints_a_broker_job_token() {
+    let calls = job_mint_calls();
+    let sites: Vec<_> = calls
+        .iter()
+        .map(|(f, n, _)| (f.as_str(), n.as_str()))
+        .collect();
+    assert_eq!(
+        sites,
+        vec![
+            ("jobs/k8s/background.rs", "start_bg"),
+            ("jobs/k8s/foreground.rs", "attempt_with")
+        ],
+        "{calls:?}"
+    );
+    for (file, name, args) in &calls {
+        let last = args
+            .rsplit(',')
+            .find(|a| !a.trim().is_empty())
+            .unwrap()
+            .trim();
+        assert_eq!(
+            last, "&inv.scope",
+            "{file}::{name} must pass the invocation's own scope: {args}"
+        );
+        assert!(!args.contains("Unscoped"), "{file}::{name}: {args}");
+    }
+}
+
+/// The foreground runner refuses a token-bearing Job that carries no registered id before it mints.
+#[test]
+fn the_foreground_runner_checks_for_a_registered_id_before_it_mints() {
+    let src = std::fs::read_to_string(src_root().join("jobs/k8s/foreground.rs")).unwrap();
+    let text = without_test_modules(&strip(&src));
+    let check = text.find("inv.job_id.is_none()").expect("the id check");
+    let mint = text.find(".mint_job_with_services(").expect("the mint");
+    assert!(check < mint, "the id check must come first");
+}
+
+/// The unregistered mint is gone: the one broker mint of a Job token names its Job.
+#[test]
+fn the_job_mint_without_an_id_no_longer_exists() {
+    let broker = Path::new(env!("CARGO_MANIFEST_DIR")).join("../broker/src");
+    let mut files = Vec::new();
+    rust_files(&broker, &mut files);
+    for f in files {
+        let text = strip(&std::fs::read_to_string(&f).unwrap());
+        assert!(
+            !text.contains("fn mint_with_services("),
+            "{} still defines mint_with_services",
+            f.display()
+        );
+    }
+    let mut files = Vec::new();
+    rust_files(&src_root(), &mut files);
+    for f in files {
+        let text = strip(&std::fs::read_to_string(&f).unwrap());
+        assert!(
+            !text.contains(".mint_with_services("),
+            "{} still calls mint_with_services",
+            f.display()
+        );
+    }
+}

@@ -1253,6 +1253,12 @@ mod calls {
         let w = world_for(vec![], None).await;
         scope_the_parent(&w, &scope_a()).await;
         let ctx = run_ctx(&w).await;
+        // A hook's delegation is tied to a live call of a live turn, so the turn is registered the way `run_turn` registers it.
+        let _live = w
+            .deps
+            .live_turns
+            .register(&ctx.turn_id.0, ctx.principal, 0, 1)
+            .unwrap();
         let ran = run_hooks(&w.deps, &ctx, HookKind::OnTurnPost, json!({}))
             .await
             .expect("a readable scope runs the phase");

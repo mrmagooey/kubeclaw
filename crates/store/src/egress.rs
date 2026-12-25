@@ -186,7 +186,7 @@ pub async fn register_live_workload(
 ) -> anyhow::Result<RegisterOutcome> {
     let mut tx = pool.begin().await?;
     // Bounded: an erase holds this user row while it waits for the ingest lock; a tool dispatch must not stall behind it
-    // (the caller fails open on the 55P03 this produces).
+    // (the caller refuses the call on the 55P03 this produces).
     sqlx::query("SET LOCAL lock_timeout = '2s'")
         .execute(&mut *tx)
         .await?;

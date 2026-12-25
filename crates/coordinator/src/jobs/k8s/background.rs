@@ -285,7 +285,7 @@ pub(super) mod background_tests {
         ToolInvocation {
             exec_spec: None,
             mounts: Vec::new(),
-            job_id: None,
+            job_id: Some(uuid::Uuid::from_u128(0x5a5a)),
             tool: "scan_site".into(),
             arguments: json!({}),
             turn_id: "turn-1".into(),
@@ -680,7 +680,11 @@ pub(super) mod background_tests {
         let mut template = j["spec"]["template"].clone();
         assert_eq!(template["metadata"]["annotations"], json!({"kubeclaw.io/job-id": TASK}));
         template["metadata"].as_object_mut().unwrap().remove("annotations");
-        assert_eq!(template, spec(None)["spec"]["template"]);
+        // The foreground Job carries the id of its registration the same way.
+        let mut foreground = spec(None)["spec"]["template"].clone();
+        assert_eq!(foreground["metadata"]["annotations"], json!({"kubeclaw.io/job-id": uuid::Uuid::from_u128(0x5a5a).to_string()}));
+        foreground["metadata"].as_object_mut().unwrap().remove("annotations");
+        assert_eq!(template, foreground);
         assert_eq!(
             j["spec"]["template"]["metadata"]["labels"]["kubeclaw.io/workload"],
             "true"
@@ -1669,6 +1673,61 @@ pub(super) mod background_tests {
             work_mib: 64,
         });
         t
+    }
+
+    /// The token a runner staged in the Secret it created.
+    fn staged_token(seen: &Seen) -> String {
+        let seen = seen.lock().unwrap();
+        let (_, _, body) = seen.iter().find(|(m, p, _)| m == "POST" && path_of(p).ends_with("/secrets")).expect("a Secret was created");
+        let v: Value = serde_json::from_slice(body).unwrap();
+        v["stringData"]["token"].as_str().expect("the Secret carries a token").to_string()
+    }
+
+    /// Every Job token names its Job: `jid` equals the workload, and the plain Job type is used for an unscoped call, on the foreground
+    /// path (a tool Job and a per-call sandbox Job) and on the background path (the task id).
+    #[tokio::test]
+    async fn job_tokens_carry_jid_equal_to_workload_and_the_job_typ() {
+        let who = || PrincipalId(uuid::Uuid::new_v4());
+        let cases: Vec<(&str, uuid::Uuid)> = vec![("foreground", uuid::Uuid::from_u128(0x5a5a)), ("sandbox", uuid::Uuid::from_u128(0x5a5a)), ("background", tid().0)];
+        for (path, want) in cases {
+            let (client, seen) = created_api();
+            let r = runner(client);
+            match path {
+                "foreground" => {
+                    let _ = r.attempt(&tool(), &inv(), &who(), &[], None, None).await;
+                }
+                "sandbox" => {
+                    let mut i = inv();
+                    i.tool = "sandbox-box".into();
+                    let _ = r.attempt(&sandbox_tool(crate::jobs::SandboxNetwork::Broker), &i, &who(), &[], None, None).await;
+                }
+                _ => {
+                    let _ = r.start_background(&start_req()).await;
+                }
+            }
+            let claims = r.keyring.verify(&staged_token(&seen)).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+            assert_eq!(claims.typ, "broker-job", "{path}");
+            assert_eq!(claims.jid, want.to_string(), "{path}");
+            assert_eq!(claims.workload, claims.jid, "{path}");
+        }
+    }
+
+    /// A token-bearing Job needs the id its registration used: with none, nothing is created and no token exists.
+    #[tokio::test]
+    async fn the_runner_refuses_a_token_bearing_job_without_an_id() {
+        let (client, seen) = created_api();
+        let mut i = inv();
+        i.job_id = None;
+        let res = runner(client).attempt(&tool(), &i, &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap();
+        assert_eq!(res, JobResult::Error { exit_code: 1, stderr_tail: crate::task::background_text::TOOL_COULD_NOT_BE_RUN.into() });
+        assert!(seen.lock().unwrap().is_empty(), "nothing is sent to the apiserver: {:?}", seen.lock().unwrap());
+        // A sandbox row on the plain broker network carries a token too, so it is refused the same way.
+        let (client, seen) = created_api();
+        let mut i = inv();
+        i.job_id = None;
+        let res = runner(client).attempt(&sandbox_tool(crate::jobs::SandboxNetwork::Broker), &i, &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap();
+        assert!(matches!(res, JobResult::Error { .. }), "{res:?}");
+        assert!(seen.lock().unwrap().iter().all(|(_, p, _)| !path_of(p).ends_with("/jobs") && !path_of(p).ends_with("/secrets")), "{:?}", seen.lock().unwrap());
     }
 
     fn created_api() -> (kube::Client, Seen) {

@@ -2679,7 +2679,7 @@ async fn dispatch_sandbox(
             return Ok(refusal.result());
         }
     };
-    egress::register_job(deps, ctx, &row.name, Some(tool_use_id), &mut invocation).await;
+    if egress::register_job(deps, ctx, &row.name, Some(tool_use_id), &mut invocation).await.is_err() { return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, &egress::refusal_text(&row.name)); }
     let ran = deps.jobs.run_with_services(&row, &invocation, &ctx.principal, &[], None, None, &grant);
     let ran = match held.as_mut() {
         Some(h) => match h.guarded(ran).await {
@@ -3064,7 +3064,7 @@ async fn dispatch_external_tool_call(
                 Ok(h) => h,
                 Err(refusal) => return Ok(refusal.result()),
             };
-            egress::register_job(deps, ctx, &manifest.name, Some(tool_use_id), &mut invocation).await;
+            if egress::register_job(deps, ctx, &manifest.name, Some(tool_use_id), &mut invocation).await.is_err() { return Ok(DispatchResult::failed(failure::FailureCode::ToolUnavailable, error_result(&egress::refusal_text(&manifest.name)))); }
             let ran = deps.jobs.run_with_services(
                 manifest,
                 &invocation,
@@ -6663,7 +6663,7 @@ mod truncation_marker_tests {
 }
 
 #[cfg(test)]
-mod claims_site_tests {
+pub(crate) mod claims_site_tests {
     use super::*;
     use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
     use std::collections::HashMap;
@@ -6690,7 +6690,7 @@ mod claims_site_tests {
         }
     }
 
-    pub(super) fn deps(pool: &sqlx::PgPool, ring: &KeyRing) -> TurnDeps {
+    pub(crate) fn deps(pool: &sqlx::PgPool, ring: &KeyRing) -> TurnDeps {
         TurnDeps {
             services: Default::default(),
             usage: Default::default(),
@@ -6759,7 +6759,7 @@ mod claims_site_tests {
         }
     }
 
-    pub(super) fn ctx_for(principal: uuid::Uuid) -> TurnContext {
+    pub(crate) fn ctx_for(principal: uuid::Uuid) -> TurnContext {
         TurnContext {
             started_via: None,
             kind: TurnKind::Inbound,

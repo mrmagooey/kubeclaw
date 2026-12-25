@@ -1268,7 +1268,9 @@ async fn start_inner(
     .await;
     match outcome {
         Ok(CreateOutcome::Created(row)) => {
-            crate::turn::egress::register_task(deps, ctx, name, task_id.0).await;
+            if register_or_end(deps, ctx, name, &row).await.is_err() {
+                return tool_error(JOB_REGISTRATION_FAILED_TEXT);
+            }
             let started = job_started_json(&row, name);
             let audited = row.clone();
             let req = BackgroundStart {
@@ -1340,6 +1342,17 @@ async fn start_inner(
             tool_error(JOB_REGISTRATION_FAILED_TEXT)
         }
     }
+}
+
+/// Registers the just-created task's Job id. A refusal ends the row as failed (the reaper finds no Job to delete) and starts nothing.
+async fn register_or_end(deps: &TurnDeps, ctx: &TurnContext, tool: &str, row: &TaskRow) -> Result<(), ()> {
+    if crate::turn::egress::register_task(deps, ctx, tool, row.id.0).await.is_ok() {
+        return Ok(());
+    }
+    let result = failed_result(TOOL_COULD_NOT_BE_RUN);
+    let hub = Some(deps.turn_control.activity().clone());
+    finish_reporting(&deps.pool, deps.background.output_rules(), hub.as_ref(), row, result, &FINISH_BACKOFFS).await;
+    Err(())
 }
 
 fn job_started_json(row: &TaskRow, tool: &str) -> Value {

@@ -140,6 +140,11 @@ impl K8sJobRunner {
             tracing::error!(tool = %tool.name, "sandbox network policy missing; refusing a network: none sandbox Job");
             return Ok(sandbox_refused(&job_name_for_log, tool, inv, anyhow::anyhow!("the sandbox network policy is not ready"), crate::jobs::SANDBOX_POLICY_MISSING));
         }
+        // A token-bearing Job needs the id its registration used; with none, no token is minted and nothing is created.
+        let no_token = sandbox_no_network(tool);
+        if !no_token && inv.job_id.is_none() {
+            return Ok(tool_job_failed(&job_name_for_log, tool, inv, anyhow::anyhow!("a token-bearing job has no registered id")));
+        }
         let base_url_envs = match self.resolved_envs(tool, services) {
             Ok(envs) => envs,
             Err(e) => return Ok(tool_job_failed(&job_name_for_log, tool, inv, e)),
@@ -155,7 +160,6 @@ impl K8sJobRunner {
         // `build_job_spec` mounts read-only at the fixed token path.
         // S6: a `network: none` sandbox mints nothing and creates no Secret; whatever credentials, delegation or identity the
         // caller passed are ignored.
-        let no_token = sandbox_no_network(tool);
         let (delegation, identity) = if no_token { (None, None) } else { (delegation, identity) };
         let creds: Vec<CredentialId> = if no_token {
             Vec::new()
@@ -732,7 +736,7 @@ mod mock_apiserver_tests {
         ToolInvocation {
             exec_spec: None,
             mounts: Vec::new(),
-            job_id: None,
+            job_id: Some(uuid::Uuid::from_u128(0x42)),
             tool: "http_get".to_string(),
             arguments: serde_json::json!({}),
             turn_id: "turn-00000001".to_string(),
@@ -1720,7 +1724,7 @@ mod exec_tests {
         ToolInvocation {
             exec_spec: spec,
             mounts: Vec::new(),
-            job_id: None,
+            job_id: Some(uuid::Uuid::from_u128(0x42)),
             tool: "x_tool".into(),
             arguments: json!({"a": 1}),
             turn_id: "turn-1".into(),
@@ -2551,11 +2555,11 @@ mod foreground_cap_tests {
         t
     }
 
-    fn invocation(tool: &str) -> ToolInvocation {
+    fn invocation(tool: &str, job_id: Option<uuid::Uuid>) -> ToolInvocation {
         ToolInvocation {
             exec_spec: Some(json!({"v": 1, "argv": ["/bin/true"], "stdin": "", "cwd": "/tmp", "timeout_ms": 25000, "output_max_bytes": 262144})),
             mounts: Vec::new(),
-            job_id: None,
+            job_id,
             tool: tool.to_string(),
             arguments: json!({}),
             turn_id: "turn-00000001".to_string(),
@@ -2577,10 +2581,14 @@ mod foreground_cap_tests {
     }
 
     async fn run(tool: &ToolManifestRow, status: u16, log: String, cap: usize) -> (JobResult, Seen) {
+        run_with(tool, Some(uuid::Uuid::from_u128(0x77)), status, log, cap).await
+    }
+
+    async fn run_with(tool: &ToolManifestRow, job_id: Option<uuid::Uuid>, status: u16, log: String, cap: usize) -> (JobResult, Seen) {
         let (client, seen) = fake_apiserver(pod_routes(status, log)).await;
         let res = tokio::time::timeout(
             Duration::from_secs(30),
-            runner(client, cap).attempt(tool, &invocation(&tool.name), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None),
+            runner(client, cap).attempt(tool, &invocation(&tool.name, job_id), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None),
         )
         .await
         .expect("the attempt hung")
@@ -2622,10 +2630,10 @@ mod foreground_cap_tests {
         }
     }
 
-    /// C1: a `network: none` sandbox has no token, so the Job is created and no Secret ever is.
+    /// C1: a `network: none` sandbox has no token, so the Job is created and no Secret ever is, and it needs no registered id.
     #[tokio::test]
-    async fn a_no_network_sandbox_creates_a_job_without_a_secret() {
-        let (_, seen) = run(&sandbox_tool(), 200, "x".to_string(), 1024).await;
+    async fn a_network_none_sandbox_still_starts_without_registration() {
+        let (_, seen) = run_with(&sandbox_tool(), None, 200, "x".to_string(), 1024).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         let seen = seen.lock().unwrap();
         let post = |what: &str| seen.iter().any(|(m, p)| m == "POST" && p.split('?').next().unwrap().ends_with(what));

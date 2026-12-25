@@ -170,6 +170,46 @@ async fn scoped_profile_pod_has_the_task_scope_label_and_not_the_profile_label()
     );
 }
 
+/// A scoped task's Job token is the scoped type and still names its Job.
+#[tokio::test]
+async fn a_scoped_job_token_is_broker_scoped_and_carries_the_jid() {
+    let _g = COUNTERS.lock().await;
+    let t = sandbox_tool(SandboxNetwork::Profile);
+    let (claim, _) = cidr_scope();
+    let profiles = profiles_for(&t.sandbox.as_ref().unwrap().egress_name, &t.image);
+    for background in [false, true] {
+        let (client, seen) = api(201);
+        let r = gated(egress_runner(client, &profiles));
+        let mut i = invocation(claim.clone());
+        i.tool = t.name.clone();
+        let want = if background {
+            let mut req = start_req();
+            req.tool = t.clone();
+            req.inv = i;
+            let _ = r.start_background(&req).await;
+            req.task.0
+        } else {
+            let _ = r.attempt(&t, &i, &who(), &[], None, None).await;
+            i.job_id.unwrap()
+        };
+        let secret = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, p, _)| m == "POST" && path_of(p).ends_with("/secrets"))
+            .map(|(_, _, b)| b.clone())
+            .expect("a Secret was created");
+        let body: Value = serde_json::from_slice(&secret).unwrap();
+        let claims = r
+            .keyring
+            .verify(body["stringData"]["token"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(claims.typ, "broker-scoped", "bg={background}");
+        assert_eq!(claims.jid, want.to_string(), "bg={background}");
+        assert_eq!(claims.workload, claims.jid, "bg={background}");
+    }
+}
+
 #[tokio::test]
 async fn cluster_dns_profile_adds_the_dns_label() {
     let _g = COUNTERS.lock().await;
