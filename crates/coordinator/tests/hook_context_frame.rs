@@ -204,7 +204,7 @@ fn test_deps(
     test_deps_with_window(pool, llm, capabilities, keyring, sink, 200_000)
 }
 
-/// (fix round 3) Sibling to `test_deps` with a caller-chosen
+/// Sibling to `test_deps` with a caller-chosen
 /// `context_window_tokens` -- the IRREDUCIBLE_ERROR regression test needs
 /// a small window so an over-budget caption is reachable without an
 /// enormous string.

@@ -565,4 +565,50 @@ mod tests {
         assert_eq!(sanitise_label_part(""), "unknown");
         assert_eq!(sanitise_label_part(" \u{200B} "), "unknown");
     }
+    fn shared_turn_ctx() -> TurnContext {
+        TurnContext {
+            started_via: None,
+            kind: TurnKind::Inbound,
+            native_identity: Some("someone".into()),
+            native_message_id: None,
+            origin: Default::default(),
+            conversation: crate::ids::ConversationId(Uuid::new_v4()),
+            principal: kubeclaw_store::PrincipalId(Uuid::new_v4()),
+            channel_instance: "chan-1".into(),
+            conversation_ref: "conv-1".into(),
+            turn_id: crate::ids::TurnId("turn-1".into()),
+        }
+    }
+
+    /// Fail closed: a failed owner read fails the turn; it never reads as "no owner" or "direct" and never skips the labels.
+    #[tokio::test]
+    async fn a_failed_owner_read_fails_the_turn_instead_of_dropping_the_labels() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        assert!(
+            plan(&pool, &shared_turn_ctx(), None)
+                .await
+                .expect("a readable owner plans")
+                .is_some(),
+            "an unowned, undeclared conversation is labelled"
+        );
+        pool.close().await;
+        assert!(
+            plan(&pool, &shared_turn_ctx(), None).await.is_err(),
+            "an unreadable owner must fail the turn"
+        );
+    }
+
+    /// Fail closed: owner readable, username not readable -> the turn fails; it is not labelled `unverified` or left unlabelled.
+    #[tokio::test]
+    async fn a_failed_username_read_fails_the_turn_instead_of_dropping_the_labels() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        sqlx::query(r#"ALTER TABLE "user" RENAME TO user_unreadable"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            plan(&pool, &shared_turn_ctx(), None).await.is_err(),
+            "an unreadable username must fail the turn"
+        );
+    }
 }

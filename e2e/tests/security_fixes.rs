@@ -592,7 +592,8 @@ fn rag_context_is_framed_before_the_user_message() -> Result<()> {
         start < context_at && context_at < end_at,
         "the context sits between the header and the end line: {reply:?}"
     );
-    // The user's own message is the last row, after the frame: its label (an unowned conversation) and the directive.
+    // The user's own message is the last row, after the frame. The web adapter declares no conversation kind, so the row also carries a
+    // sender label; this test pins only the order, the directive and the absence of a frame on the user's row, not the label.
     let user_at = reply.rfind("<<<\n").context("a user row block")?;
     ensure!(
         end_at < user_at,
@@ -680,7 +681,8 @@ fn group_history_is_labelled_per_sender() -> Result<()> {
         "the unlinked sender's group message ran: {unlinked:?}"
     );
 
-    // fake-llm's plain echo strips a label; `SHOW_TRAILING_USER` shows the user row as the model got it.
+    // Each reply ends with the user row of its own turn exactly as the model got it, label included (fake-llm's plain echo would strip the
+    // label, `SHOW_TRAILING_USER` does not). Only that last row of each reply is pinned here; the earlier turn's row is not.
     ensure!(
         linked.text.ends_with(&format!(
             "<<<\n[from \"{DEVICE_USER}\"]: SHOW_TRAILING_USER\n>>>"
@@ -730,6 +732,43 @@ fn group_history_is_labelled_per_sender() -> Result<()> {
     ensure!(
         rows == format!("{member_id},null"),
         "stored senders of the two user rows: {rows:?} (member {member_id})"
+    );
+    Ok(())
+}
+
+/// A direct, owned conversation is not labelled: the linked sender's row reaches the model as typed, and the system prompt has no
+/// acting-principal line. (`link_device` being offered there is proved by `link_device_needs_the_owners_approval`, which runs its call in
+/// a direct conversation of the same user.)
+#[test]
+fn a_direct_owned_conversation_is_not_labelled() -> Result<()> {
+    let _serial = serial();
+    let env = device_env();
+    let fake_llm = PortForward::start("fake-llm", 8080)?;
+    let calls_before = fake_llm_call_list(fake_llm.local_port)?.len();
+    let conv = unique("sf-direct");
+    let reply = env.say(NATIVE_USER, &conv, "SHOW_TRAILING_USER")?;
+    ensure!(
+        reply.error_code.is_none(),
+        "the direct message ran: {reply:?}"
+    );
+    ensure!(
+        reply.text.ends_with("<<<\nSHOW_TRAILING_USER\n>>>"),
+        "the user row reaches the model as typed: {reply:?}"
+    );
+    ensure!(
+        !reply.text.contains("[from "),
+        "a direct, owned conversation carries no sender label: {reply:?}"
+    );
+    let delta: Vec<Value> = fake_llm_call_list(fake_llm.local_port)?
+        .into_iter()
+        .skip(calls_before)
+        .collect();
+    ensure!(
+        !delta
+            .iter()
+            .filter_map(|c| c["system"].as_str())
+            .any(|s| s.contains("You act only for")),
+        "a direct, owned conversation gets no acting-principal line: {delta:?}"
     );
     Ok(())
 }
