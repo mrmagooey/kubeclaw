@@ -20,7 +20,7 @@ pub const SYSTEM_LINE_FMT: &str = "This conversation has several participants. U
 
 static LABELLED_TURNS: Counter = Counter::new(
     "kubeclaw_speaker_labelled_turns_total",
-    "Turns whose conversation history was rendered with sender labels (an unowned conversation, or an owned one not declared direct once it shows several senders).",
+    "Turns whose conversation history was rendered with sender labels (an unowned conversation, or an owned one not declared direct where someone other than the owner speaks or several senders show).",
 );
 
 /// Renders the labelled-turn counter.

@@ -269,7 +269,7 @@ fn signed_webhook_and_hook_frame_are_documented() {
         &read_norm(ADAPTER_GUIDE),
         &[
             "the key is derived from its decoded bytes",
-            "Send DIRECT for a genuine one-to-one conversation: otherwise `kubeclaw/link_device` is not offered, and the model sees sender labels once a second sender writes in an owned conversation (a conversation with no single owner is always labelled).",
+            "Send DIRECT for a genuine one-to-one conversation: otherwise `kubeclaw/link_device` is not offered, and the model sees sender labels once someone other than the owner, or a second sender, writes in an owned conversation (a conversation with no single owner is always labelled).",
             "clamped when the config is loaded",
         ],
     );
@@ -330,7 +330,7 @@ fn labels_and_link_device_are_documented() {
         "INSTALL sender labels",
         labels,
         &[
-            "no single owner, and in an owned conversation on an inbound turn whose adapter did not declare the conversation direct once its history shows more than one distinct sender",
+            "no single owner, and in an owned conversation on an inbound turn whose adapter did not declare the conversation direct when the acting principal is not the owner (a member, or an anonymous or unverified sender) or the loaded history shows more than one distinct sender",
             "`[from \"<username>\"]: <text>`",
             "`[from unverified #<tag>]: <text>`",
             "`[from unverified unknown]: <text>`",
