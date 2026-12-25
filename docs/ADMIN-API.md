@@ -218,6 +218,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `agent_not_available` | 403 | - | the agent profile is not available to the caller |
 | `api_key_cannot_mint` | 403 | - | an API key cannot create API keys |
 | `api_not_permitted` | 403 | - | the caller lacks `invoke api:agent_runs` or `invoke api:tool_calls` |
+| `approval_owner_interactive_only` | 403 | - | the approval can only be decided by its owner in their own session (a channel session or the approval UI session), not by an API key, an operator or a delegate |
 | `approvals_key_required` | 403 | - | the route needs an API key with the approvals flag |
 | `approvals_key_self_only` | 403 | - | an approvals key may only be created for its own user |
 | `escalation_refused` | 403 | - | the change would give or confer more than the caller holds |
@@ -1619,7 +1620,7 @@ characters removed, or null; the handle and hash are not shown; the key is absen
 stay valid). The kind is an open string, so clients render an unknown one
 generically. Each `reasons[].kind` is `requires_approval` (the tool's registry flag), `egress_profile`,
 `approval_tools` (the capability's list), `sandbox_approval` (the sandbox's `approval: always`) or `guard_ask` (a `kubeclaw.on_tool_call` guard asked; `guard` names it and
-`message` is its sanitised reason). `rewritten_by` names the guard that rewrote the arguments, else null.
+`message` is its sanitised reason) or `link_device` (a `kubeclaw/link_device` call, always approved per call; `identity` is a 12-hex-character hash of the channel instance and device identity asked for). A `link_device` approval can be decided only by its owner in their own session (the approval UI session or their own channel session): an API key (including one with `approvals`), an operator and a delegate are refused `403 approval_owner_interactive_only`. `rewritten_by` names the guard that rewrote the arguments, else null.
 
 
 ### GET /v1/approvals

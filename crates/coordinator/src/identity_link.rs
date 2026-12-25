@@ -58,7 +58,8 @@ pub const IDENTITY_NOT_PLAIN_REFUSAL: &str = "This device identity contains char
 /// could be approved as one identity and bound as another.
 fn plain_for_card(raw: &str) -> bool {
     let (cleaned, changed) = crate::turn::speaker::clean_part(raw);
-    !changed && cleaned == raw
+    // ASCII graphic only: a look-alike letter, a combining mark, a full-width digit or a space can read as another identity on a card.
+    !changed && cleaned == raw && raw.chars().all(|c| c.is_ascii_graphic())
 }
 
 /// The first 12 hex characters of the SHA-256 of the channel instance, a zero byte and the native identity: what an approval of a
@@ -89,8 +90,30 @@ pub fn approval_card(canonical_args: &str) -> (String, String) {
     let v: serde_json::Value = serde_json::from_str(canonical_args).unwrap_or_default();
     let (instance, identity) = (shown(v.get("channel_instance")), shown(v.get("native_identity")));
     let args = serde_json::json!({"channel_instance": instance, "native_identity": identity}).to_string();
-    let note = APPROVAL_NOTE_TEMPLATE.replace("{identity}", &identity).replace("{instance}", &instance);
-    (args, note)
+    (args, fill_note(&identity, &instance))
+}
+
+/// [`APPROVAL_NOTE_TEMPLATE`] with its two placeholders filled in ONE pass, so a value that itself reads `{instance}` or `{identity}`
+/// is shown literally and never substituted again.
+fn fill_note(identity: &str, instance: &str) -> String {
+    let mut out = String::with_capacity(APPROVAL_NOTE_TEMPLATE.len() + identity.len() + instance.len());
+    let mut rest = APPROVAL_NOTE_TEMPLATE;
+    while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some(r) = rest.strip_prefix("{identity}") {
+            out.push_str(identity);
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("{instance}") {
+            out.push_str(instance);
+            rest = r;
+        } else {
+            out.push('{');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The call is refused unless the turn was started by an inbound message in a conversation the adapter declared
@@ -641,6 +664,44 @@ async fn run_attempt(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plain_for_card_accepts_only_ascii_graphic_characters() {
+        for ok in ["alice-phone", "+15551234567", "a@b.example", "@user:matrix.org", "{instance}", "x_1~"] {
+            assert!(plain_for_card(ok), "{ok}");
+        }
+        for bad in [
+            "al\u{456}ce",       // Cyrillic i, a look-alike of Latin i
+            "e\u{301}mile",      // a combining acute accent
+            "\u{FF11}23",        // a full-width digit
+            "alice phone",        // a space
+            "alice\u{A0}phone",  // a no-break space
+            "tab\there",
+        ] {
+            assert!(!plain_for_card(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_value_that_reads_as_a_placeholder_does_not_alter_the_note() {
+        let hostile = serde_json::json!({"channel_instance": "{identity}", "native_identity": "{instance}"}).to_string();
+        let (_, note) = approval_card(&hostile);
+        assert_eq!(note, APPROVAL_NOTE_TEMPLATE.replace("{identity}", "\u{0}A").replace("{instance}", "\u{0}B").replace("\u{0}A", "{instance}").replace("\u{0}B", "{identity}"));
+        assert!(note.starts_with("This links the device identity {instance} on {identity} to your account."), "{note}");
+        let (_, note) = approval_card(&serde_json::json!({"channel_instance": "sig", "native_identity": "{identity}"}).to_string());
+        assert!(note.starts_with("This links the device identity {identity} on sig to your account."), "{note}");
+    }
+
+    #[test]
+    fn the_arguments_shown_for_approval_are_the_identity_that_is_linked() {
+        let raw = serde_json::json!({"channel_instance": "signal-1", "native_identity": "+15551234567"});
+        assert!(plain_for_card("signal-1") && plain_for_card("+15551234567"));
+        let (shown_args, _) = approval_card(&raw.to_string());
+        let shown: serde_json::Value = serde_json::from_str(&shown_args).unwrap();
+        assert_eq!(shown, raw, "a plain identity reads on the card exactly as it is linked");
+        assert_eq!(identity_hash_of(&shown), identity_hash_of(&raw));
+        assert_eq!(identity_hash_of(&shown), identity_hash12("signal-1", "+15551234567"));
+    }
+
     use super::*;
 
     struct NullSink;

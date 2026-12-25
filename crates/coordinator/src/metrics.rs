@@ -35,6 +35,7 @@ pub fn render_all() -> String {
     crate::turn::hook_frame::render(&mut out);
     crate::turn::speaker::render(&mut out);
     crate::identity_link::render_refused(&mut out);
+    crate::admin::approval_api::render_decisions_refused(&mut out);
     crate::jobs::k8s::render_policy_metrics(&mut out);
     crate::usage::render(&mut out);
     crate::turn::metrics::render(&mut out);
@@ -120,6 +121,7 @@ mod tests {
             ("kubeclaw_hook_context_framed_total", "counter"),
             ("kubeclaw_speaker_labelled_turns_total", "counter"),
             ("kubeclaw_link_device_refused_total", "counter"),
+            ("kubeclaw_approval_decisions_refused_total", "counter"),
             ("kubeclaw_turns_total", "counter"),
             ("kubeclaw_turns_recovered_total", "counter"),
             ("kubeclaw_turn_resumes_total", "counter"),

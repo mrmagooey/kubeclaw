@@ -30,7 +30,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::approval_api::{
-    decide_and_answer, internal, not_found, not_pending, parse_decision, parse_id, row_view,
+    decide_and_answer, internal, not_found, not_pending, parse_decision, parse_id, row_view, Caller,
 };
 use super::delegated_approvals::{delegated_json, required_resources};
 use super::strict::{AdminPath, NoParams, StrictJson, StrictQuery};
@@ -226,7 +226,11 @@ pub(crate) async fn decision_route(
         decision,
         &body.arguments_sha256,
         decider,
-        Surface::Delegate(by),
+        // The surface decides for a delegate; no key or session of the delegate's own is involved.
+        Caller {
+            surface: Surface::Delegate(by),
+            credential: &crate::admin::Credential::Session,
+        },
     )
     .await;
     log_decision(

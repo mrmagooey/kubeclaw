@@ -2247,13 +2247,17 @@
           "guard": {
             "type": "string"
           },
+          "identity": {
+            "type": "string"
+          },
           "kind": {
             "enum": [
               "requires_approval",
               "approval_tools",
               "egress_profile",
               "sandbox_approval",
-              "guard_ask"
+              "guard_ask",
+              "link_device"
             ],
             "type": "string"
           },
@@ -14154,7 +14158,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `approval_owner_interactive_only`, `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "404": {
             "content": {
@@ -39568,7 +39572,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `approvals_key_required`, `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `approval_owner_interactive_only`, `approvals_key_required`, `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "404": {
             "content": {
@@ -41086,7 +41090,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `forbidden`, `key_scope`, `session_required`, `tool_grant_required` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `approval_owner_interactive_only`, `forbidden`, `key_scope`, `session_required`, `tool_grant_required` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "404": {
             "content": {
