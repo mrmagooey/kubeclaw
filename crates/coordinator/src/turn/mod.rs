@@ -29,6 +29,7 @@ pub mod failure;
 mod body;
 pub mod stt;
 mod held;
+pub mod hook_frame;
 pub mod hooks;
 pub mod lease;
 pub mod maintenance;
@@ -4347,16 +4348,15 @@ pub(crate) fn is_output_truncation(stop_reason: Option<&str>) -> bool {
     stop_reason == Some(MAX_TOKENS_STOP_REASON)
 }
 
-/// Splices `injected` (role User, never persisted -- see `run_turn_body`'s
-/// step 7 comment) into `rendered` immediately before the first tail
-/// message whose id is greater than `hook_mark`, or at the end if there is
-/// none. `hook_mark` is captured once, right after this turn's on_turn_pre
-/// hooks ran and before its loop appends anything, so injected context
-/// always lands next to the turn it was gathered for -- pinned there on
-/// every prompt this turn builds, rather than drifting to the end of a
-/// tail that keeps growing as the tool-call loop appends more rows.
-/// `rendered` must be `context::render(&ctxw.messages, window, _)` for the
-/// same `ctxw` -- index-aligned 1:1, exactly what `render` guarantees.
+/// Splices `injected` (role User, already framed as data by `hook_frame`, never persisted -- see `run_turn_body`'s step 7
+/// comment) into `rendered` immediately BEFORE the newest user-role row with id at most `hook_mark`: the user's own message of
+/// this turn (on a continued turn, the newest such row of that turn's input, never an earlier one). The user's words stay the
+/// last thing the model reads, so a poisoned document does not sit where the model weights most. With no such row (a
+/// compaction folded it away) the old split is kept: before the first row with id above `hook_mark`, or at the end. Rows with
+/// id above `hook_mark` always follow. `hook_mark` is captured once, after this turn's user row is persisted and before its
+/// loop appends anything, so injected context stays pinned to the turn it was gathered for instead of drifting to the end of
+/// a tail that keeps growing. `rendered` must be `context::render(&ctxw.messages, window, _)` for the same `ctxw` --
+/// index-aligned 1:1, exactly what `render` guarantees.
 fn splice_prompt(
     ctxw: &LoadedContext,
     rendered: &[Message],
@@ -4370,7 +4370,8 @@ fn splice_prompt(
     let split = ctxw
         .messages
         .iter()
-        .position(|m| m.id > hook_mark)
+        .rposition(|m| m.role == StoreRole::User && m.id <= hook_mark)
+        .or_else(|| ctxw.messages.iter().position(|m| m.id > hook_mark))
         .unwrap_or(rendered.len());
     prompt.extend(rendered[..split].iter().cloned());
     prompt.extend(injected.iter().map(|v| Message {
@@ -8209,5 +8210,69 @@ mod parked_call_debug_tests {
         let shown = format!("{call:?} {:?}", Some(&call));
         assert!(!shown.contains("SECRET-ARG"), "{shown}");
         assert!(shown.contains("mail__send") && shown.contains("<redacted"), "{shown}");
+    }
+}
+
+#[cfg(test)]
+mod hook_splice_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn row(id: i64, role: StoreRole, text: &str) -> StoredMessage {
+        StoredMessage { id, role, content: json!(text), prompt_tokens: None }
+    }
+
+    fn texts(prompt: &[Message]) -> Vec<String> {
+        prompt.iter().map(|m| m.content.as_str().unwrap_or("<blocks>").to_string()).collect()
+    }
+
+    fn splice(messages: Vec<StoredMessage>, hook_mark: i64, injected: &[serde_json::Value]) -> Vec<String> {
+        let ctxw = LoadedContext { summary: None, messages, retraction_epoch: 0 };
+        let (rendered, _) = context::render(&ctxw.messages, 100_000, false);
+        texts(&splice_prompt(&ctxw, &rendered, hook_mark, injected))
+    }
+
+    #[test]
+    fn splice_inserts_before_the_newest_user_row() {
+        let rows = vec![row(1, StoreRole::User, "old"), row(2, StoreRole::Assistant, "ok"), row(3, StoreRole::User, "mine")];
+        let got = splice(rows, 3, &[json!("FRAME")]);
+        assert_eq!(got, ["old", "ok", "FRAME", "mine"]);
+    }
+
+    #[test]
+    fn splice_on_a_continued_turn_uses_the_input_row_not_an_earlier_one() {
+        // Input row 3; the crashed run already appended an assistant row 4 and a user-role row 5 (a later turn's text must not matter).
+        let rows = vec![
+            row(1, StoreRole::User, "old"),
+            row(2, StoreRole::Assistant, "ok"),
+            row(3, StoreRole::User, "input"),
+            row(4, StoreRole::Assistant, "partial"),
+        ];
+        let got = splice(rows, 3, &[json!("FRAME")]);
+        assert_eq!(got, ["old", "ok", "FRAME", "input", "partial"], "before ITS input row, rows above the mark still follow");
+    }
+
+    #[test]
+    fn splice_without_a_user_row_falls_back() {
+        let rows = vec![row(1, StoreRole::Assistant, "a"), row(2, StoreRole::Assistant, "b")];
+        assert_eq!(splice(rows.clone(), 1, &[json!("F")]), ["a", "F", "b"], "before the first row above the mark");
+        assert_eq!(splice(rows, 2, &[json!("F")]), ["a", "b", "F"], "else at the end");
+    }
+
+    #[test]
+    fn no_injection_leaves_the_prompt_unchanged() {
+        let rows = vec![row(1, StoreRole::User, "a"), row(2, StoreRole::Assistant, "b"), row(3, StoreRole::User, "c")];
+        assert_eq!(splice(rows, 3, &[]), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn estimate_counts_the_frame() {
+        let rows = vec![row(1, StoreRole::User, "hello")];
+        let (rendered, _) = context::render(&rows, 100_000, false);
+        let est = |inj: &[serde_json::Value]| context::estimate(None, &rows, &rendered, None, inj, &[], None);
+        let bare = json!("chunk");
+        let framed = hook_frame::frame_injected("rag", bare.clone());
+        assert!(est(std::slice::from_ref(&framed)) > est(std::slice::from_ref(&bare)), "the frame text is counted");
+        assert_eq!(est(&[]) + context::tokens_of(&framed), est(std::slice::from_ref(&framed)), "estimate adds exactly the framed value's tokens");
     }
 }

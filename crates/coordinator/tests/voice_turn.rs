@@ -226,6 +226,30 @@ async fn a_voice_note_without_a_capability_is_transcribed_and_the_model_sees_the
 }
 
 #[tokio::test]
+async fn stt_text_is_not_framed() {
+    // The transcript is the user's own words: it is never wrapped in the data-not-instructions frame that capability hook text gets.
+    let w = world().await;
+    mount_stt(&w, 200).await;
+    let llm = Arc::new(FakeLlm::scripted(vec![done()]));
+    let a = store_voice(&w.pool, 'a').await;
+    say(
+        &w,
+        &deps(&w, llm.clone(), true, None),
+        "room",
+        "listen",
+        vec![a],
+    )
+    .await;
+    let sent = wire(&llm.requests()[0]);
+    assert!(sent.contains(TRANSCRIPT), "{sent}");
+    assert!(
+        !sent.contains("Context from capability")
+            && !sent.contains("End of context from capability"),
+        "{sent}"
+    );
+}
+
+#[tokio::test]
 async fn a_later_turn_reads_the_stored_transcript() {
     let w = world().await;
     mount_stt(&w, 200).await;

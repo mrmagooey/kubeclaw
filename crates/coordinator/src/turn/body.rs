@@ -437,6 +437,7 @@ async fn visible_tools_and_hook_seed(
         )
         .await
         .map_err(|e| resume::entry_error(continuing.is_some(), e))?,
+        hook_frame::SOURCE_TURN_PRE,
     );
     injected_context.extend(pre_injected);
     hook_links.extend(pre_links);
@@ -792,7 +793,7 @@ async fn run_attachment_hooks(
     if !owned_blobs.is_empty() {
         let descriptors = attachment_descriptors(owned_blobs, resolved, names)?;
         let records = hooks::run_attachment_hooks(deps, ctx, &descriptors).await?;
-        let (attachment_injected, attachment_links) = hooks::injected_content_with_links(&records);
+        let (attachment_injected, attachment_links) = hooks::injected_content_with_links(&records, hook_frame::SOURCE_ATTACHMENT);
         // D: consumed shas, keyed by sha (the resolved map is keyed by sha). Images of a consumed item are not inlined later in the prompt.
         consumed_shas = hooks::consumed_by(&records)
             .into_iter()

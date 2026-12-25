@@ -32,6 +32,7 @@ pub fn render_all() -> String {
     crate::schema_guard::render(&mut out);
     crate::oidc_issuer::render(&mut out);
     crate::channel::render_override_groups_dropped(&mut out);
+    crate::turn::hook_frame::render(&mut out);
     crate::jobs::k8s::render_policy_metrics(&mut out);
     crate::usage::render(&mut out);
     crate::turn::metrics::render(&mut out);
@@ -114,6 +115,7 @@ mod tests {
             ("kubeclaw_channel_frames_oldest_age_seconds", "gauge"),
             ("kubeclaw_retention_deleted_total", "counter"),
             ("kubeclaw_channel_oidc_override_refused_total", "counter"),
+            ("kubeclaw_hook_context_framed_total", "counter"),
             ("kubeclaw_turns_total", "counter"),
             ("kubeclaw_turns_recovered_total", "counter"),
             ("kubeclaw_turn_resumes_total", "counter"),
