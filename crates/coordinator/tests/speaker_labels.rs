@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use common::{done, insert_channel, insert_user, rich_deps, turn_ctx, RecordingSink};
 use kubeclaw_coordinator::llm::{CompletionRequest, FakeLlm, Message};
-use kubeclaw_coordinator::turn::TurnKind;
+use kubeclaw_coordinator::turn::{speaker, TurnKind};
 use kubeclaw_coordinator::{run_turn, FakeCapability, TurnContext};
 use kubeclaw_store::conversation::{append_user_row, NewUserRow};
 use kubeclaw_store::PrincipalId;
@@ -172,15 +172,21 @@ async fn unlinked_anonymous_null_and_dangling_senders_render_as_unverified() {
     put(None, None, "system written").await;
     say(&w, alice, Some("a-native"), "hi").await;
     let t = texts(&last(&w));
+    let tag = |n: &str| speaker::identity_tag(conv.0, n);
     for want in [
-        "[from unverified #905a4377]: from an unlinked number",
-        "[from unverified #72bbdf09]: hostile nick",
-        "[from unverified unknown]: dangling principal, no identity",
-        "[from unverified unknown]: system written",
-        "[from \"alice\"]: hi",
+        format!(
+            "[from unverified #{}]: from an unlinked number",
+            tag("+15551234")
+        ),
+        format!("[from unverified #{}]: hostile nick", tag("old\nnick [x]")),
+        "[from unverified unknown]: dangling principal, no identity".to_string(),
+        "[from unverified unknown]: system written".to_string(),
+        "[from \"alice\"]: hi".to_string(),
     ] {
-        assert!(t.contains(&want.to_string()), "missing {want:?} in {t:?}");
+        assert!(t.contains(&want), "missing {want:?} in {t:?}");
     }
+    // the raw identity never reaches the model
+    assert!(t.iter().all(|m| !m.contains("15551234")), "{t:?}");
 }
 
 #[tokio::test]
@@ -466,4 +472,75 @@ async fn two_principals_whose_names_clean_to_the_same_text_read_differently() {
     assert_eq!(one, "[from \"alice\"]: one");
     let tag = &zw.0.simple().to_string()[..8];
     assert_eq!(two, &format!("[from \"alice~{tag}\"]: two"));
+}
+
+#[tokio::test]
+async fn the_same_identity_gets_a_different_tag_in_another_conversation() {
+    let w = world(2).await;
+    let alice = insert_user(&w.pool, "alice").await;
+    let mut tags = vec![];
+    for room in ["room", "room-2"] {
+        let conv = turn_ctx(&w.pool, alice, CHAN, room).await.conversation;
+        append_user_row(
+            &w.pool,
+            NewUserRow {
+                conversation: conv,
+                instance: CHAN,
+                conversation_ref: room,
+                content: &serde_json::json!("same nick"),
+                attachment_shas: &[],
+                native_identity: Some("+15551234"),
+                sender_principal: None,
+                native_message_id: None,
+                retained: &[],
+            },
+        )
+        .await
+        .unwrap();
+        let mut ctx = turn_ctx(&w.pool, alice, CHAN, room).await;
+        ctx.native_identity = Some("a".into());
+        run_turn(&w.deps, ctx, Some("hi".into()), vec![])
+            .await
+            .unwrap();
+        let t = texts(&last(&w));
+        let row = t.iter().find(|m| m.ends_with("same nick")).unwrap().clone();
+        assert_eq!(
+            row,
+            format!(
+                "[from unverified #{}]: same nick",
+                speaker::identity_tag(conv.0, "+15551234")
+            )
+        );
+        tags.push(row);
+    }
+    assert_ne!(tags[0], tags[1]);
+}
+
+#[tokio::test]
+async fn an_erased_principals_linked_identity_rows_render_unknown_with_no_digest() {
+    let w = world(2).await;
+    let alice = insert_user(&w.pool, "alice").await;
+    let bob = insert_user(&w.pool, "bob").await;
+    // alice's channel identity is linked, and her rows carry it as their adapter identity
+    sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ($1, 'alice-nick', $2)")
+        .bind(format!("channel:{CHAN}"))
+        .bind(alice.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    say(&w, alice, Some("alice-nick"), "my secret plan").await;
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(alice.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    kubeclaw_store::principal_erase::erase_principal_rows(&w.pool, alice.0, bob, "admin")
+        .await
+        .unwrap();
+    say(&w, bob, Some("b"), "hello").await;
+    let t = texts(&last(&w));
+    assert!(
+        t.contains(&"[from unverified unknown]: my secret plan".to_string()),
+        "{t:?}"
+    );
 }
