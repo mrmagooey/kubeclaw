@@ -189,3 +189,4 @@
 360.00 task_target_scope 2 estimate
 480.00 security_fixes 2 estimate
 480.00 token_binding 1 estimate
+240.00 task_budgets 5 estimate

@@ -901,7 +901,8 @@ fn slash_tools_list() -> Value {
                 "name": "slow_task",
                 "description": "Reports a background task (G5b): returns at once with `_meta[\"kubeclaw/task\"]` built from the arguments (external_id, deadline_seconds, description). This vehicle never completes the task itself: whoever holds this capability's service token completes it later through the gateway.",
                 "inputSchema": {"type": "object", "properties": {
-                    "external_id": {"type": "string"}, "deadline_seconds": {"type": "integer"}, "description": {"type": "string"}},
+                    "external_id": {"type": "string"}, "deadline_seconds": {"type": "integer"}, "description": {"type": "string"},
+                    "budget": {"type": "object", "description": "Optional model-spend ceiling for the task tree, passed in `_meta[\"kubeclaw/task\"].budget` as given: {tokens?, cost_microusd?}."}},
                     "required": ["external_id"]}
             },
             {
@@ -1171,14 +1172,19 @@ fn slow_task_result(arguments: &Value) -> Value {
         .get("description")
         .cloned()
         .unwrap_or(json!("slow task"));
+    let mut handle = json!({
+        "external_id": external_id,
+        "deadline_seconds": deadline_seconds,
+        "description": description,
+    });
+    // `budget` is passed through AS GIVEN, and only when present: an absent argument leaves the member out of the metadata.
+    if let Some(budget) = arguments.get("budget") {
+        handle["budget"] = budget.clone();
+    }
     json!({
         "content": [{"type": "text", "text": "slow task accepted"}],
         "isError": false,
-        "_meta": {"kubeclaw/task": {
-            "external_id": external_id,
-            "deadline_seconds": deadline_seconds,
-            "description": description,
-        }},
+        "_meta": {"kubeclaw/task": handle},
     })
 }
 
@@ -3051,6 +3057,35 @@ mod tests {
             bad["_meta"]["kubeclaw/task"]["deadline_seconds"], "soon",
             "passed through verbatim"
         );
+    }
+
+    #[test]
+    fn slow_task_passes_a_budget_through_as_given_and_only_when_present() {
+        let with = handle_tools_call(
+            &json!({"name": "slow_task", "arguments": {"external_id": "b", "budget": {"tokens": 5000, "cost_microusd": 7}}}),
+            "p",
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(
+            with["_meta"]["kubeclaw/task"]["budget"],
+            json!({"tokens": 5000, "cost_microusd": 7})
+        );
+        let bad = handle_tools_call(
+            &json!({"name": "slow_task", "arguments": {"external_id": "b", "budget": null}}),
+            "p",
+            &json!({}),
+        )
+        .unwrap();
+        assert!(bad["_meta"]["kubeclaw/task"]["budget"].is_null());
+        assert!(bad["_meta"]["kubeclaw/task"].as_object().unwrap().contains_key("budget"), "an explicit null is passed on, so a test can send a malformed budget");
+        let without = handle_tools_call(
+            &json!({"name": "slow_task", "arguments": {"external_id": "b"}}),
+            "p",
+            &json!({}),
+        )
+        .unwrap();
+        assert!(!without["_meta"]["kubeclaw/task"].as_object().unwrap().contains_key("budget"));
     }
 
     #[test]
