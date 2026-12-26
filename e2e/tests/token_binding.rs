@@ -67,7 +67,6 @@ const TOOL_FG: &str = "tbfg";
 const TOOL_TUNNEL: &str = "tbtun";
 /// The tool of the scoped world and its entry (the entry task_target_scope.rs scopes to the echo upstream).
 const TOOL_SCOPED: &str = "tbsc";
-const PASSTHROUGH: &str = "echo-passthrough";
 const CREDENTIALED: &str = "echo-credentialed";
 const PUBLIC_ENTRY: &str = "public-probe";
 const TUNNEL_HOST: &str = "api.acme.test:8443";
@@ -282,15 +281,18 @@ impl World {
                 &format!("tool:{TOOL_BG}"),
                 &format!("tool:{TOOL_FG}"),
                 &format!("tool:{TOOL_TUNNEL}"),
+                // A background call is refused before its Job starts unless the user may use the tool's declared credential.
+                &format!("credential:{CREDENTIALED}"),
+                &format!("credential:{PUBLIC_ENTRY}"),
             ],
             &[],
             &[
                 "--register-tool",
-                &format!("{TOOL_BG}:{IMAGE}:{PASSTHROUGH}"),
+                &format!("{TOOL_BG}:{IMAGE}:{CREDENTIALED}"),
                 "--tool-background",
                 &format!("{TOOL_BG}:300"),
                 "--register-tool",
-                &format!("{TOOL_FG}:{IMAGE}:{PASSTHROUGH}"),
+                &format!("{TOOL_FG}:{IMAGE}:{CREDENTIALED}"),
                 "--register-tool",
                 &format!("{TOOL_TUNNEL}:{IMAGE}:{PUBLIC_ENTRY}"),
                 "--tool-background",
@@ -535,7 +537,7 @@ fn a_cancelled_background_jobs_token_is_refused_by_the_broker() -> Result<()> {
 
     // Control: while the Job lives the token is not refused as ended. Which of 200 (audit, off) or the binding refusal (enforce) answers
     // depends on the broker's mode, which this test does not change: liveness is checked in every mode.
-    let before = replay(&token, PASSTHROUGH)?;
+    let before = replay(&token, CREDENTIALED)?;
     ensure!(
         !before.body.contains(ENDED_TEXT)
             && (before.status == 200
@@ -553,7 +555,7 @@ fn a_cancelled_background_jobs_token_is_refused_by_the_broker() -> Result<()> {
         Duration::from_secs(25),
         Duration::from_secs(1),
         || {
-            let r = replay(&token, PASSTHROUGH)?;
+            let r = replay(&token, CREDENTIALED)?;
             Ok(r.body.contains(ENDED_TEXT).then_some(r))
         },
         || "still served".to_string(),
@@ -611,7 +613,7 @@ fn a_token_replayed_from_another_pod_is_refused_in_enforce() -> Result<()> {
     w.wait_registered(&id)?;
     let token = bg_token(&id)?;
 
-    let r = replay(&token, PASSTHROUGH)?;
+    let r = replay(&token, CREDENTIALED)?;
     ensure!(
         r.status == 403 && r.body == MISMATCH_TEXT,
         "a live Job's token from another pod was answered {} {:?}, want 403 {MISMATCH_TEXT:?}",
@@ -688,7 +690,7 @@ fn peer_is_the_pod_address(this_plane_is_envoy: bool) -> Result<()> {
     ensure!(w.own_pod_status()? == 200, "the Job's own request was refused: the broker does not see its pod address as the registered one");
 
     // The second pod's address is what the broker would have to see for a match: its connection's local address is its own status.podIP.
-    let other = replay(&bg_token(&id)?, PASSTHROUGH)?;
+    let other = replay(&bg_token(&id)?, CREDENTIALED)?;
     ensure!(
         other.local_ip == pod_ip(&other.pod)?,
         "the probe pod connects from {} but its status.podIP is {}",
@@ -1145,6 +1147,7 @@ fn a_capability_delegation_dies_with_its_call() -> Result<()> {
             {"name": "echo__sleep_serial", "input": {"ms": 9000}}
         ])
     );
+    let since = psql_scalar("SELECT now()")?.trim().to_string();
     let turn = adapter.say_in_background(NATIVE_USER, &unique("tb-conv"), &text, &unique("tb-key"));
 
     let principal = principal.trim().to_string();
@@ -1189,13 +1192,17 @@ fn a_capability_delegation_dies_with_its_call() -> Result<()> {
         "the refusal must be call_ended while the turn runs (turn_ended is the old behaviour): {body}"
     );
 
-    // Control: the call itself worked with its delegation while it ran, and the turn went on to its answer.
-    let answer = turn
-        .join()
+    // Control: the turn went on to its answer, and the call itself made its model call with the delegation while it ran (the gateway
+    // records it as this user's usage via the capability). The reply text is not used: fake-llm renders only one tool result of a turn.
+    turn.join()
         .map_err(|_| anyhow::anyhow!("the turn thread panicked"))??;
+    let calls = psql_scalar(&format!(
+        "SELECT count(*) FROM llm_usage WHERE source = 'gateway' AND via = 'capability:summarise' \
+         AND principal = '{principal}' AND created_at >= '{since}'"
+    ))?;
     ensure!(
-        answer.contains("the quick brown fox"),
-        "the capability's model call did not complete inside the call: {answer}"
+        calls.trim() == "1",
+        "the capability's model call did not complete inside the call: {calls:?} gateway usage rows for this user"
     );
     Ok(())
 }
