@@ -273,34 +273,34 @@ async fn cancelled_and_born_cancelled_tasks_are_notified_once_and_a_completed_ta
     assert_eq!(s.cap.task_notices().len(), 2, "exactly once each");
 }
 
-/// Mutation (notification marked done on failure): a failing capability gets three attempts, then none.
+/// Mutation (notification marked done on failure): a failing capability is retried after its delay and not before.
 #[tokio::test]
-async fn a_failing_notification_is_retried_three_times_then_dropped() {
+async fn a_failing_notification_is_retried_after_its_delay_and_not_before() {
     let s = world(0).await;
     s.cap.set_notices_failing(true);
     let t = running(&s, "flaky").await;
     task::cancel_owned_task(&s.pool, s.principal, "chan-1", "c1", t.id)
         .await
         .unwrap();
-    for attempt in 1..=3 {
-        tick(&s).await;
-        assert_eq!(
-            s.cap.task_notices().len(),
-            attempt,
-            "attempt {attempt} was made"
-        );
-        assert_eq!(fresh(&s, t.id).await.cap_notify_attempts, attempt as i32);
-        assert!(
-            fresh(&s, t.id).await.cap_notified_at.is_none(),
-            "a failed notification is NOT marked notified"
-        );
-    }
     tick(&s).await;
-    assert_eq!(
-        s.cap.task_notices().len(),
-        3,
-        "the fourth tick makes no attempt"
+    assert_eq!(s.cap.task_notices().len(), 1, "the first attempt was made");
+    let row = fresh(&s, t.id).await;
+    assert_eq!(row.cap_notify_attempts, 1);
+    assert!(row.cap_notified_at.is_none(), "a failed notification is NOT closed");
+    assert!(
+        row.cap_notify_next_at.is_some_and(|at| at > chrono::Utc::now()),
+        "the next attempt is in the future"
     );
+    tick(&s).await;
+    assert_eq!(s.cap.task_notices().len(), 1, "an immediate second tick makes no attempt");
+    sqlx::query("UPDATE task SET cap_notify_next_at = now() - interval '1 second' WHERE id = $1")
+        .bind(t.id.0)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    tick(&s).await;
+    assert_eq!(s.cap.task_notices().len(), 2, "the second attempt follows once it is due");
+    assert_eq!(fresh(&s, t.id).await.cap_notify_attempts, 2);
     // Positive control: once the capability answers, a NEW cancelled task is notified at once.
     s.cap.set_notices_failing(false);
     let u = running(&s, "healthy").await;
@@ -308,7 +308,7 @@ async fn a_failing_notification_is_retried_three_times_then_dropped() {
         .await
         .unwrap();
     tick(&s).await;
-    assert_eq!(s.cap.task_notices().len(), 4);
+    assert_eq!(s.cap.task_notices().len(), 3);
     assert!(fresh(&s, u.id).await.cap_notified_at.is_some());
 }
 
@@ -390,8 +390,8 @@ async fn deleting_the_channel_instance_cancels_its_tasks_through_the_cascade() {
 }
 
 /// Final fix G (Task 6): a notification whose bookkeeping fails (here a trigger makes marking a `poison-*` row
-/// notified fail) counts as a failed attempt, so after three the row leaves the oldest-first batch of ten and the
-/// row behind it is finally notified (no head-of-line blocking).
+/// notified fail) counts as a failed attempt, so after one the row is not due and leaves the oldest-first batch of ten, and the
+/// row behind it is notified on the next tick (no head-of-line blocking).
 #[tokio::test]
 async fn a_notification_whose_bookkeeping_fails_is_counted_and_does_not_block_the_rows_behind_it() {
     let s = world(0).await;
@@ -423,24 +423,22 @@ async fn a_notification_whose_bookkeeping_fails_is_counted_and_does_not_block_th
         Some("quota"),
     )
     .await;
-    for round in 1..=3 {
-        assert!(tick(&s).await.is_empty());
-        assert!(
-            fresh(&s, good.id).await.cap_notified_at.is_none(),
-            "round {round}: the good row is still behind the ten poison rows"
-        );
-    }
-    let attempts: Vec<i32> = sqlx::query_scalar(
-        "SELECT cap_notify_attempts FROM task WHERE external_id LIKE 'poison-%'",
+    assert!(tick(&s).await.is_empty());
+    assert!(
+        fresh(&s, good.id).await.cap_notified_at.is_none(),
+        "the good row is still behind the ten poison rows in the first batch"
+    );
+    let rows: Vec<(i32, bool)> = sqlx::query_as(
+        "SELECT cap_notify_attempts, cap_notify_next_at > now() FROM task WHERE external_id LIKE 'poison-%'",
     )
     .fetch_all(&s.pool)
     .await
     .unwrap();
-    assert_eq!(attempts, vec![3; 10], "each failure counted");
+    assert_eq!(rows, vec![(1, true); 10], "each failure counted once, with a future next attempt");
     assert!(tick(&s).await.is_empty());
     assert!(
         fresh(&s, good.id).await.cap_notified_at.is_some(),
-        "the poison rows left the batch: the good row is notified"
+        "the poison rows are not due: the good row is notified"
     );
 }
 

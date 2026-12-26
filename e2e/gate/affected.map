@@ -456,6 +456,8 @@ crates/store/migrations/0126* @full
 crates/store/migrations/0127* @full
 # docs/specs/2026-12-26-v2-task-budgets.md: the budget and spend columns of task (migration 0128).
 crates/store/migrations/0128* @full
+# docs/specs/2026-12-26-v2-guard-coverage.md: the next-attempt time of a capability cancel notice (migration 0129).
+crates/store/migrations/0129* @full
 crates/coordinator/src/task_budget.rs task_budgets turn
 crates/coordinator/src/gateway/operation.rs task_budgets
 crates/coordinator/src/gateway/tasks.rs task_budgets

@@ -99,7 +99,7 @@ async fn notify_capabilities(deps: &TurnDeps) -> anyhow::Result<usize> {
                 tracing::error!(task = %row.id.0, error = ?e, "notifying a capability failed");
                 // A row whose bookkeeping keeps failing must still leave the batch: count it as a failed attempt,
                 // or it would sit at the head of the oldest-first batch of 10 for ever and starve the rows behind it.
-                if let Err(e2) = task::record_capability_notify_failure(&deps.pool, row.id).await {
+                if let Err(e2) = task::record_capability_notify_failure(&deps.pool, row.id, task::cap_notify_delay_secs(row.cap_notify_attempts)).await {
                     tracing::error!(task = %row.id.0, error = ?e2, "recording a failed capability notification failed");
                 }
             }
@@ -146,7 +146,7 @@ async fn notify_one(deps: &TurnDeps, keyring: &KeyRing, row: &TaskRow) -> anyhow
         }
         failed => {
             // Not marked notified: the third failure stops the attempts (store predicate).
-            let attempts = task::record_capability_notify_failure(&deps.pool, row.id).await?;
+            let attempts = task::record_capability_notify_failure(&deps.pool, row.id, task::cap_notify_delay_secs(row.cap_notify_attempts)).await?;
             tracing::warn!(
                 capability = ?row.capability, external_id = ?row.external_id, attempts,
                 timed_out = failed.is_err(),

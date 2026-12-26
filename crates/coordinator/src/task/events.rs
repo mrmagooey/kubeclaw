@@ -417,7 +417,7 @@ mod tests {
             delivery_attempts: 0, delivery_reason: None, next_attempt_at: None, created_at: at(-3_600_000_000),
             deadline_at: at(3_600_000_000), ended_at: Some(at(123_456)), delivered_at: None, cancelled_by: None, cancel_reason: None,
             result_is_error: Some(false), result_preview: Some("p".into()), result_content: None, result_filtered: kubeclaw_store::task::ResultFiltered::None, nested_calls: 0,
-            cap_notified_at: None, cap_notify_attempts: 0, notice_sent_at: None, progress_note: Some("halfway".into()),
+            cap_notified_at: None, cap_notify_attempts: 0, cap_notify_next_at: None, notice_sent_at: None, progress_note: Some("halfway".into()),
             progress_at: None, origin_tool: Some("start_scan".into()), group_id: None, result_pruned_at: None, parent_task_id: None, budget_tokens: None, budget_cost_microusd: None, spent_tokens: 0, spent_cost_microusd: 0, username: None,
         }
     }
