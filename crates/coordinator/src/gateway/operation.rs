@@ -131,14 +131,16 @@ async fn run<Op: Operation>(
     let parsed = Op::validate(&state.config, &bytes)?;
     // Steps 4-9.
     let admitted = admit(state, claims, Op::target(), Some(Op::quota_kind()), false).await?;
-    // The usage budget check (after authentication, the model allow-list and admission; before anything goes upstream). A refusal is a
-    // 429 carrying the budget's reset; a failing budget read fails open (`usage::check`).
+    // The task budget check, for a token that carries a tree: after admission, before the usage budget reservation and before
+    // anything goes upstream. It fails closed (`task_spend_gate`).
     task_spend_gate(state, &admitted.claims).await?;
     let ledger = Ledger::of(state, &admitted.claims, &admitted.via, Op::model(&parsed));
     if admitted.claims.tree.is_some() && ledger.is_none() {
         // A call that is checked but cannot be counted would let the tree spend unseen.
         return Err(spend_refusal(crate::task_budget::Refusal::Unavailable));
     }
+    // The usage budget check (after authentication, the model allow-list and admission; before anything goes upstream). A refusal is a
+    // 429 carrying the budget's reset; a failing budget read fails open (`usage::check`).
     let reservation = match &ledger {
         Some(l) => {
             let estimate = Op::reserve_estimate(&parsed, bytes.len());
@@ -174,7 +176,10 @@ async fn task_spend_gate(
     };
     crate::task_budget::check(&state.pool, root)
         .await
-        .map_err(spend_refusal)
+        .map_err(|refusal| {
+            tracing::info!(target: "gateway.usage", sub = %claims.sub, via = %claims.via, tree = %root, "gateway request refused: {refusal}");
+            spend_refusal(refusal)
+        })
 }
 
 /// Counts a task-spend refusal and maps it to its gateway reason.

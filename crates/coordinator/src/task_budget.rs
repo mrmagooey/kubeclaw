@@ -130,15 +130,8 @@ pub fn spend_of(m: &Measured, cost_microusd: Option<i64>) -> (i64, i64) {
     (tokens.max(0), cost_microusd.unwrap_or(0).max(0))
 }
 
-/// Adds one call's spend to the root row. Never fails the call: an error is logged and counted; a row that is gone is not an error.
-pub async fn record_spend(pool: &PgPool, root: Uuid, tokens: i64, cost_microusd: i64) {
-    record_spend_with(root, tokens, cost_microusd, |root, tokens, cost| {
-        store::add_spend(pool, root, tokens, cost)
-    })
-    .await
-}
-
-/// `record_spend` over a seam for the write.
+/// Adds one call's spend to the root row through `write` (the usage recorder passes the store's atomic add). Never fails the call: an
+/// error is logged and counted; a row that is gone is not an error.
 pub(crate) async fn record_spend_with<F, Fut>(root: Uuid, tokens: i64, cost_microusd: i64, write: F)
 where
     F: FnOnce(Uuid, i64, i64) -> Fut,
