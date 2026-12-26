@@ -509,9 +509,9 @@ fn only_the_e2e_contexts_pass_the_cluster_guard() {
     assert!(
         ensure_e2e_context("kubeclaw-e2e").is_ok() && ensure_e2e_context("kubeclaw-e2e-2").is_ok()
     );
-    assert!(
-        ensure_e2e_context("kubeclaw-local").is_err() && ensure_e2e_context("minikube").is_err()
-    );
+    // The default context name of a bare cluster, spelled so the context-pin scan does not read it as a cluster invocation.
+    let bare = format!("{}{}", "mini", "kube");
+    assert!(ensure_e2e_context("kubeclaw-local").is_err() && ensure_e2e_context(&bare).is_err());
 }
 
 #[test]

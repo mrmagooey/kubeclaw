@@ -266,7 +266,12 @@ async fn a_refused_background_registration_ends_the_task_failed_and_starts_nothi
     let t = task_world(&pool, json!({"tasks": true}), true).await;
     insert_background_tool(&pool, "slow", 3600, json!({})).await;
     grant_both(&pool, &t.principal, "chan-1", "tool:slow").await;
-    sqlx::query("ALTER TABLE egress_workload RENAME TO egress_workload_gone")
+    // The registration insert fails; the table stays, because the end paths update it in the same transaction as the task row.
+    sqlx::query("CREATE FUNCTION refuse_registration() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'registration refused'; END $$")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER refuse_registration BEFORE INSERT ON egress_workload FOR EACH ROW EXECUTE FUNCTION refuse_registration()")
         .execute(&pool)
         .await
         .unwrap();
