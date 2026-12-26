@@ -262,53 +262,6 @@ async fn new_rows_start_with_zero_spend() {
 }
 
 #[tokio::test]
-async fn budget_root_of_is_some_only_for_a_budgeted_row() {
-    let w = world().await;
-    let b = created(&w, "b", both(5, 5)).await;
-    let t = created(
-        &w,
-        "t",
-        Some(TaskBudgetValues {
-            tokens: Some(5),
-            cost_microusd: None,
-        }),
-    )
-    .await;
-    let c = created(
-        &w,
-        "c",
-        Some(TaskBudgetValues {
-            tokens: None,
-            cost_microusd: Some(5),
-        }),
-    )
-    .await;
-    let u = created(&w, "u", None).await;
-    assert_eq!(
-        task_budget::budget_root_of(&w.pool, b.id.0).await.unwrap(),
-        Some(b.id.0)
-    );
-    assert_eq!(
-        task_budget::budget_root_of(&w.pool, t.id.0).await.unwrap(),
-        Some(t.id.0)
-    );
-    assert_eq!(
-        task_budget::budget_root_of(&w.pool, c.id.0).await.unwrap(),
-        Some(c.id.0)
-    );
-    assert_eq!(
-        task_budget::budget_root_of(&w.pool, u.id.0).await.unwrap(),
-        None
-    );
-    assert_eq!(
-        task_budget::budget_root_of(&w.pool, Uuid::new_v4())
-            .await
-            .unwrap(),
-        None
-    );
-}
-
-#[tokio::test]
 async fn read_spend_returns_the_row_in_one_read_and_none_for_a_missing_id() {
     let w = world().await;
     let r = created(&w, "r", both(100, 200)).await;
@@ -402,17 +355,49 @@ async fn running_task_reports_budgeted() {
     );
 }
 
+/// A raw INSERT of a running `source = 'agent'` task, optionally the child of `parent` (a run a capability started under its task).
+async fn agent_task(w: &World, parent: Option<Uuid>) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, conversation_ref, \
+            conversation_id, origin_turn_id, description, deadline_at, parent_task_id) \
+         VALUES ($1, 'agent', 'general', $2, $2, $3, $4, 'c1', $5, 't', 'run', now() + interval '1 hour', $6)",
+    )
+    .bind(id)
+    .bind(format!("agent:{id}"))
+    .bind(w.principal.0)
+    .bind(&w.channel)
+    .bind(w.conv.0)
+    .bind(parent)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    id
+}
+
 #[tokio::test]
 async fn scope_and_budget_root_of_reads_both_in_one_query() {
     let w = world().await;
-    let b = created(&w, "sb", both(5, 5)).await;
+    let tokens_only = Some(TaskBudgetValues {
+        tokens: Some(5),
+        cost_microusd: None,
+    });
+    let cost_only = Some(TaskBudgetValues {
+        tokens: None,
+        cost_microusd: Some(5),
+    });
+    // A task with no parent is its own scope; it is the root exactly when it carries either ceiling.
+    for (i, budget) in [both(5, 5), tokens_only, cost_only].into_iter().enumerate() {
+        let b = created(&w, &format!("sb{i}"), budget).await;
+        assert_eq!(
+            task_budget::scope_and_budget_root_of(&w.pool, b.id.0)
+                .await
+                .unwrap(),
+            Some((b.id.0, Some(b.id.0))),
+            "{budget:?}"
+        );
+    }
     let u = created(&w, "su", None).await;
-    assert_eq!(
-        task_budget::scope_and_budget_root_of(&w.pool, b.id.0)
-            .await
-            .unwrap(),
-        Some((b.id.0, Some(b.id.0)))
-    );
     assert_eq!(
         task_budget::scope_and_budget_root_of(&w.pool, u.id.0)
             .await
@@ -424,5 +409,36 @@ async fn scope_and_budget_root_of_reads_both_in_one_query() {
             .await
             .unwrap(),
         None
+    );
+}
+
+#[tokio::test]
+async fn a_child_run_takes_its_scope_and_budget_root_from_its_parent() {
+    let w = world().await;
+    // The production case: the task of a run a capability started. Its own row never carries a ceiling; its parent's decides.
+    let budgeted = created(&w, "parent-b", both(5, 5)).await;
+    let child = agent_task(&w, Some(budgeted.id.0)).await;
+    assert_eq!(
+        task_budget::scope_and_budget_root_of(&w.pool, child)
+            .await
+            .unwrap(),
+        Some((budgeted.id.0, Some(budgeted.id.0)))
+    );
+    let plain = created(&w, "parent-u", None).await;
+    let child = agent_task(&w, Some(plain.id.0)).await;
+    assert_eq!(
+        task_budget::scope_and_budget_root_of(&w.pool, child)
+            .await
+            .unwrap(),
+        Some((plain.id.0, None)),
+        "the scope is still the parent; no ceiling, no root"
+    );
+    // A run with no parent task is its own scope and never a root.
+    let lone = agent_task(&w, None).await;
+    assert_eq!(
+        task_budget::scope_and_budget_root_of(&w.pool, lone)
+            .await
+            .unwrap(),
+        Some((lone, None))
     );
 }

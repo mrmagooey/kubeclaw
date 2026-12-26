@@ -85,11 +85,11 @@ capability task  T (budget)            budget_root = T for every context below
                                                        launcher: inner context budget_root = T
 ```
 
-A resumed background run (a coordinator restart, a lost lease) rebuilds its context in `task/agent.rs`: after `resolve_scope_task` it reads `store::task::budget_root_of(pool, scope_task) -> anyhow::Result<Option<Uuid>>` (`Some(scope_task)` exactly when that row has a budget) and passes it to `background_context`. A read error ends the run as TQ20 says.
+A resumed background run (a coordinator restart, a lost lease) rebuilds its context in `task/agent.rs`: `resolve_scope_task` reads `store::task_budget::scope_and_budget_root_of(pool, task) -> anyhow::Result<Option<(Uuid, Option<Uuid>)>>` (the scope task, and that same task as the root exactly when its row has a budget) in one query and passes both to `background_context`. A read error ends the run as TQ20 says.
 
 ### 4.3 Check and count
 
-`crates/coordinator/src/task_budget.rs` (new) holds `check(pool, root) -> Result<(), Refusal>` with `Refusal::{Exceeded(Metric), Unavailable}`, the text functions (section 7), the failure counter and `record_spend(pool, root, tokens, cost)`. `usage::UsageContext` gains `tree: Option<Uuid>`; `turn::usage_context` sets it from `ctx.budget_root()`; `Ledger::of` sets it from `claims.tree`. `usage::record` calls `task_budget::record_spend` after the ledger write attempt, in both outcomes, when `ctx.tree` is set. `RunState::check_budget` stays the user budget; a sibling `check_task_budget` is called at the three run call sites.
+`crates/coordinator/src/task_budget.rs` (new) holds `check(pool, root) -> Result<(), Refusal>` with `Refusal::{Exceeded(Metric), Unavailable}`, the text functions (section 7), the failure counter and `record_spend_with(root, tokens, cost, write)` (the counter write over a seam for the store's atomic add). `usage::UsageContext` gains `tree: Option<Uuid>`; `turn::usage_context` sets it from `ctx.budget_root()`; `Ledger::of` sets it from `claims.tree`. `usage::record` calls `task_budget::record_spend_with` after the ledger write attempt, in both outcomes, when `ctx.tree` is set. `RunState::check_budget` stays the user budget; a sibling `check_task_budget` is called at the three run call sites.
 
 The run loop order before a model call is: user budget (fail open, as today), then task budget (fail closed). Compaction gains a refusal outcome (`Compaction::Refused(text)`) that ends the run failed like any refused call; the final report, when refused, ends the run `failed` with the refusal text and no report (the user-budget behaviour, which keeps the run's own status, is unchanged).
 
@@ -111,7 +111,7 @@ In `gateway/operation.rs` `run`, after `admit` and before `Ledger::of`/`reserve_
 
 ## 6. Upgrade
 
-Migration `0128` is additive (four nullable or defaulted columns and two CHECK constraints on a table that has no budget rows); an old coordinator ignores the columns. A manifest that carries `uses.task_budget` is unreadable to a coordinator without this change (`Uses` denies unknown members, so the whole `uses` of that capability reads as empty and is logged): upgrade every coordinator replica before registering a manifest with `uses.task_budget`, and before a capability sends `budget` in task metadata (an older coordinator would ignore it and run the task unbudgeted). Tokens minted before the upgrade carry no `tree` and keep working unbounded until they expire; a running capability task started before the upgrade has no budget. The new variable is optional and needs the same value on every replica. Rollback is the pre-upgrade dump; the columns are harmless to an old binary.
+Migration `0128` is additive (four nullable or defaulted columns and three CHECK constraints on a table that has no budget rows); an old coordinator ignores the columns. A manifest that carries `uses.task_budget` is unreadable to a coordinator without this change (`Uses` denies unknown members, so the whole `uses` of that capability reads as empty and is logged): upgrade every coordinator replica before registering a manifest with `uses.task_budget`, and before a capability sends `budget` in task metadata (an older coordinator would ignore it and run the task unbudgeted). Tokens minted before the upgrade carry no `tree` and keep working unbounded until they expire; a running capability task started before the upgrade has no budget. The new variable is optional and needs the same value on every replica. Rollback is the pre-upgrade dump; the columns are harmless to an old binary.
 
 ## 7. Texts
 
@@ -161,7 +161,7 @@ Migration `0128` is additive (four nullable or defaulted columns and two CHECK c
 
 ### 9.2 Integration (real Postgres)
 
-- Store `crates/store/tests/task_budget.rs`: `migration_0128_adds_the_columns_and_checks` (constraints refuse 0, 10^12 + 1 and a budget on a job or agent row); `create_task_writes_the_effective_budget_in_the_insert`; `a_replayed_create_keeps_the_first_budget`; `budget_root_of_is_some_only_for_a_budgeted_row`; `add_spend_is_atomic_under_concurrency` (50 concurrent adds sum exactly); `add_spend_on_a_deleted_task_matches_no_row`; `check_read_returns_budget_and_spent_in_one_row`; `running_task_reports_whether_the_task_has_a_budget`.
+- Store `crates/store/tests/task_budget.rs`: `migration_0128_adds_the_columns_and_checks` (constraints refuse 0, 10^12 + 1 and a budget on a job or agent row); `create_task_writes_the_effective_budget_in_the_insert`; `a_replayed_create_keeps_the_first_budget`; `scope_and_budget_root_of_reads_both_in_one_query` and `a_child_run_takes_its_scope_and_budget_root_from_its_parent`; `add_spend_is_atomic_under_concurrency` (50 concurrent adds sum exactly); `add_spend_on_a_deleted_task_matches_no_row`; `check_read_returns_budget_and_spent_in_one_row`; `running_task_reports_whether_the_task_has_a_budget`.
 - Store `crates/store/tests/task.rs` (existing, extended): the per-principal cap with a limit of 3 and of 25 (`create_task` refuses the 4th and accepts 25; a parent-linked start at the limit is `TaskLimit`); `agent_headroom` with the parameter.
 - Coordinator `crates/coordinator/tests/task_budgets.rs` (new): each path refuses after the ceiling is crossed and not before, with positive controls:
   - `gateway_messages_refuses_after_the_token_ceiling` and `gateway_embeddings_refuses_after_the_cost_ceiling` (a capability task token with `tree`; the call at `spent = budget - 1` passes, the next is `429 task_spend_exceeded`; the refusal comes before any upstream call (the fake upstream sees no request) and before `reserve_budget`);
@@ -178,7 +178,7 @@ Migration `0128` is additive (four nullable or defaulted columns and two CHECK c
   - `a_resumed_run_reloads_budget_root` and `a_resume_whose_budget_read_fails_ends_the_run_failed`;
   - `a_manifest_edit_does_not_change_a_running_task`;
   - `the_counter_is_incremented_by_the_recorder_for_every_source` (gateway, run call, run compaction, final report) and `a_failed_counter_write_is_counted_and_the_call_is_not_failed`;
-  - `erase_mid_run_leaves_no_orphan_counter_write` (user erase while a run is in flight: the row is retained and cancelled, a late counter write lands without error; a user delete cascades and the update matches nothing);
+  - `a_counter_write_after_an_erase_lands_on_the_kept_row_and_after_a_delete_matches_no_row` (after a user erase the row is retained and cancelled, a late counter write lands without error; a user delete cascades and the update matches nothing);
   - `usage_retention_does_not_lower_the_counter`;
   - `a_task_created_inside_a_tree_has_its_own_budget`;
   - `the_admin_task_view_shows_budget_and_spent` and `the_delegation_response_shows_budget_and_spent` (null and numbers).

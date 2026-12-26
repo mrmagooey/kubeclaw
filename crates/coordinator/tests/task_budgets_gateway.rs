@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Task budgets at the gateway (docs/specs/2026-12-26-v2-task-budgets.md TQ16 to TQ19): a delegation that carries a `tree` claim may
 //! call a model only while its tree is under its ceiling. The check runs after admission and before the usage reservation and before
 //! anything goes upstream, on the one operation path (messages, chat, embeddings); the usage recorder counts the call on the root row.
@@ -201,31 +200,6 @@ async fn turn_world(gw: &Gw) -> (Uuid, String) {
     (u, gw.mint(claims.clone()))
 }
 
-/// The service principal `svc:rag` (no channel) and its token; needs `turn_world` first for the capability row.
-async fn service_token(gw: &Gw) -> (Uuid, String) {
-    let svc = gw_user(&gw.pool, "svc:rag", "service").await;
-    for r in RESOURCES {
-        gw_grant(&gw.pool, "user", &svc.to_string(), r).await;
-    }
-    let claims = DelegationClaims {
-        tree: None,
-        cid: None,
-        agent_run: None,
-        guard_hops: None,
-        sub: svc.to_string(),
-        via: "capability:rag".into(),
-        mode: DelegationMode::Service,
-        turn_id: None,
-        channel_instance: None,
-        conversation_ref: None,
-        depth: 1,
-        epoch: Some(0),
-        task_id: None,
-        scope: kubeclaw_broker::ScopeClaim::Unscoped,
-    };
-    (svc, gw.mint(claims.clone()))
-}
-
 async fn mock(gw: &Gw, path: &str, status: u16, body: &str, content_type: &str) {
     Mock::given(matchers::method("POST"))
         .and(matchers::path(path))
@@ -237,6 +211,9 @@ async fn mock(gw: &Gw, path: &str, status: u16, body: &str, content_type: &str) 
 const MSG_PATH: &str = "/anthropic/v1/messages";
 const CHAT_PATH: &str = "/chat/v1/chat/completions";
 const EMB_PATH: &str = "/embeddings/v1/embeddings";
+/// The tokens one `MSG_SSE` stream spends (11 + 6 + 5) and one `CHAT_SSE` stream spends (13 + 2).
+const MSG_SSE_TOKENS: i64 = 22;
+const CHAT_SSE_TOKENS: i64 = 15;
 const MSG_JSON: &str = r#"{"id":"m","type":"message","usage":{"input_tokens":7,"cache_creation_input_tokens":2,"cache_read_input_tokens":3,"output_tokens":4}}"#;
 const MSG_SSE: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"cache_read_input_tokens\":6}}}\n\n\
 event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"a\"}}\n\n\
@@ -248,9 +225,6 @@ const CHAT_JSON: &str = r#"{"id":"c","object":"chat.completion","choices":[{"ind
 const CHAT_SSE: &str = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}],\"usage\":null}\n\n\
 data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":2,\"total_tokens\":15}}\n\n\
 data: [DONE]\n\n";
-/// The content chunk and the usage-only chunk (no `[DONE]` yet): what a stream that is cut right after its usage looks like.
-const CHAT_SSE_HEAD: &str = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}],\"usage\":null}\n\n\
-data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":2,\"total_tokens\":15}}\n\n";
 const EMB_JSON: &str = r#"{"object":"list","data":[{"object":"embedding","embedding":[0.5],"index":0}],"model":"test-embed","usage":{"prompt_tokens":20,"total_tokens":20}}"#;
 
 fn msg_body(stream: bool) -> Value {
@@ -697,4 +671,38 @@ async fn the_capabilitys_own_task_token_is_counted_with_no_run() {
         .await
         .unwrap();
     assert_eq!(run, None, "the capability's own call has no run");
+}
+
+#[tokio::test]
+async fn streamed_calls_are_counted_on_the_root_and_an_unmeasured_stream_adds_nothing() {
+    let gw = gateway(PRICES).await;
+    let (u, _turn, root) = world(&gw).await;
+    set_budget(&gw, root, Some(30), None, 0, 0).await;
+    let tok = task_token(&gw, u, root);
+    // A stream that ends with no usage block is served and adds nothing.
+    gw.upstream.reset().await;
+    mock(&gw, MSG_PATH, 200, MSG_SSE_NO_USAGE, "text/event-stream").await;
+    let (s, text, _) = post(&gw, "/v1/messages", &tok, &msg_body(true)).await;
+    assert_eq!(s, 200, "{text}");
+    // A measured stream of each streaming operation is counted when it ends.
+    gw.upstream.reset().await;
+    mock(&gw, MSG_PATH, 200, MSG_SSE, "text/event-stream").await;
+    mock(&gw, CHAT_PATH, 200, CHAT_SSE, "text/event-stream").await;
+    let (s, text, _) = post(&gw, "/v1/messages", &tok, &msg_body(true)).await;
+    assert_eq!(s, 200, "{text}");
+    let (tokens, _) = spent_reaches(&gw, root, MSG_SSE_TOKENS).await;
+    assert_eq!(
+        tokens, MSG_SSE_TOKENS,
+        "the measured stream is counted once; the unmeasured one added nothing"
+    );
+    let (s, text, _) = post(&gw, "/v1/chat/completions", &tok, &chat_body(true)).await;
+    assert_eq!(s, 200, "{text}");
+    let (tokens, _) = spent_reaches(&gw, root, MSG_SSE_TOKENS + CHAT_SSE_TOKENS).await;
+    assert_eq!(tokens, MSG_SSE_TOKENS + CHAT_SSE_TOKENS);
+    // The ceiling of 30 is crossed: the next stream is refused before it goes upstream.
+    let before = upstream_calls(&gw).await;
+    let (s, text, _) = post(&gw, "/v1/messages", &tok, &msg_body(true)).await;
+    assert_eq!(s, 429, "{text}");
+    assert_eq!(message_of(&text).await, TOKENS_MSG);
+    assert_eq!(upstream_calls(&gw).await, before);
 }

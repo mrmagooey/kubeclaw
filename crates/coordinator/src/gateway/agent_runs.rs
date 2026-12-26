@@ -331,7 +331,6 @@ async fn run(state: &Arc<GatewayState>, headers: HeaderMap, body: Body) -> Resul
     foreground(state, launcher, claims, token_exp, principal, body, &uses).await
 }
 
-/// The synchronous run of a Turn token (steps 7 to 9 of the module doc).
 /// The root of the budgeted tree a verified delegation names (its `tree` claim): `Ok(None)` for a claim without one. A value that is not a
 /// canonical lowercase hyphenated UUID cannot occur after verification; it is an error here, never read as "no tree" (that would let the
 /// run escape the ceiling).
@@ -345,6 +344,7 @@ pub(super) fn tree_of(claims: &DelegationClaims) -> Result<Option<uuid::Uuid>, (
     }
 }
 
+/// The synchronous run of a Turn token (steps 7 to 9 of the module doc).
 async fn foreground(
     state: &Arc<GatewayState>,
     launcher: Arc<dyn AgentLauncher>,

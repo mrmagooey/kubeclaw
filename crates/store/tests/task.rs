@@ -3026,23 +3026,6 @@ async fn insert_agent_task(w: &World, parent: Option<TaskId>) -> TaskId {
     TaskId(id)
 }
 
-#[tokio::test]
-async fn scope_task_of_is_the_parent_for_a_child_and_the_own_id_otherwise() {
-    let w = world().await;
-    let parent = created(&w, "scanner", "parent-1").await;
-    let child = insert_agent_task(&w, Some(parent.id)).await;
-    assert_eq!(task::scope_task_of(&w.pool, child).await.unwrap(), Some(parent.id.0));
-    assert_eq!(task::scope_task_of(&w.pool, parent.id).await.unwrap(), Some(parent.id.0));
-    let lone = insert_agent_task(&w, None).await;
-    assert_eq!(task::scope_task_of(&w.pool, lone).await.unwrap(), Some(lone.0));
-}
-
-#[tokio::test]
-async fn a_missing_task_has_no_scope_task() {
-    let w = world().await;
-    assert_eq!(task::scope_task_of(&w.pool, TaskId(uuid::Uuid::new_v4())).await.unwrap(), None);
-}
-
 /// Gives the running task `id` a target scope rooted at itself (the way the store sets it on the first scoped run).
 async fn scope_root_of_self(w: &World, id: TaskId) {
     sqlx::query("UPDATE task SET target_scope = $2, target_scope_root = id WHERE id = $1")

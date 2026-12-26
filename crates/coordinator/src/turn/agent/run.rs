@@ -417,11 +417,11 @@ impl RunState {
     async fn check_task_budget(&self, pool: &sqlx::PgPool) -> Result<(), crate::task_budget::Refusal> {
         task_budget_gate(pool, self.usage.as_ref().and_then(|u| u.tree)).await
     }
+}
 
-    /// A refused model call as the run's end: failed, with the refusal's exact text.
-    fn refused_call(&self, refusal: crate::task_budget::Refusal) -> (RunStatus, String) {
-        (RunStatus::Failed, refusal.to_string())
-    }
+/// A model call the task budget refused, as the run's end: failed, with the refusal's exact text.
+fn refused_call(refusal: crate::task_budget::Refusal) -> (RunStatus, String) {
+    (RunStatus::Failed, refusal.to_string())
 }
 
 /// The budget checks before every model call of the loop: the usage budget first (a broken read fails open), then the task budget
@@ -433,7 +433,7 @@ async fn refused_before_call(deps: &TurnDeps, adm: &AgentAdmission, state: &RunS
     }
     if let Err(refusal) = state.check_task_budget(&deps.pool).await {
         tracing::info!(run = %adm.run_id, "a subagent run's model call was refused: {refusal}");
-        return Some(state.refused_call(refusal));
+        return Some(refused_call(refusal));
     }
     None
 }
@@ -1461,7 +1461,7 @@ async fn end_with_report(
     }
     if let Err(refusal) = state.check_task_budget(&deps.pool).await {
         tracing::info!("a subagent run's final report call was refused: {refusal}");
-        return state.refused_call(refusal);
+        return refused_call(refusal);
     }
     let collected = collect(deps, req, &[], trail, None, led).await;
     publish(shared, state, trail);
