@@ -335,7 +335,7 @@ async fn run(state: &Arc<GatewayState>, headers: HeaderMap, body: Body) -> Resul
 /// The root of the budgeted tree a verified delegation names (its `tree` claim): `Ok(None)` for a claim without one. A value that is not a
 /// canonical lowercase hyphenated UUID cannot occur after verification; it is an error here, never read as "no tree" (that would let the
 /// run escape the ceiling).
-fn tree_of(claims: &DelegationClaims) -> Result<Option<uuid::Uuid>, ()> {
+pub(super) fn tree_of(claims: &DelegationClaims) -> Result<Option<uuid::Uuid>, ()> {
     let Some(raw) = claims.tree.as_deref() else {
         return Ok(None);
     };
