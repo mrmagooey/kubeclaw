@@ -234,7 +234,7 @@ fn reworded_risks_carry_the_new_text() {
     let raw = read_raw(STATE);
     let r92 = risk_line(&raw, 92);
     assert!(
-        r92.contains("then every 10 s (W4)")
+        r92.contains("then every 10 s")
             && r92.contains("closed when the Job has ended")
             && r92.contains("10 to 20 s")
             && r92.contains("any pipe on the Envoy data plane is checked once"),

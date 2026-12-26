@@ -258,7 +258,7 @@ pub async fn prune_egress_events_batch(pool: &PgPool, older_than: Duration, limi
 
 /// Deletes up to `limit` `egress_workload` rows that ended more than `older_than` plus 604,860 s (a token's lifetime and a minute) ago AND that no `egress_event` row still names (by
 /// `job_id`, or by `workload` for rows stored before the registration), oldest first. A live row (not ended) is never pruned. The workload row outlives the events it attributes
-/// (spec V7): an event is swept on its own `last_seen`, which can be much later than the row's end for a job that keeps
+/// An event is swept on its own `last_seen`, which can be much later than the row's end for a job that keeps
 /// retrying, and only then does the row go.
 pub async fn prune_egress_workloads_batch(pool: &PgPool, older_than: Duration, limit: i64) -> anyhow::Result<u64> {
     let mut tx = begin_batch(pool).await?;

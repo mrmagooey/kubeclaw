@@ -546,6 +546,55 @@ async fn legacy_broker_token_with_a_uuid_workload_is_counted_and_accepted() {
     assert!(moved(&before, &series("kubeclaw_broker_legacy_job_token_total")).is_empty());
 }
 
+/// docs/specs/2026-12-25-v2-token-binding.md TB37: the per-call user-credential token carries no `jid`, so the gate never
+/// asks the registry about it and never binds it, whatever the mode and even with no registry at all.
+#[tokio::test(start_paused = true)]
+async fn the_per_call_user_credential_token_is_never_asked_of_the_registry() {
+    use crate::token::{ServicePosition, SvcDescriptor, SvcSecret};
+    let _g = serial().await;
+    let owner = Uuid::from_u128(77);
+    let svc = SvcDescriptor {
+        id: Uuid::from_u128(5),
+        owner: Some(owner),
+        host: "api.test".into(),
+        port: 443,
+        path_prefix: String::new(),
+        position: ServicePosition::Bearer,
+        secret: SvcSecret::Managed { key: "k".into() },
+        template: false,
+    };
+    for registry in [None, Some(Fake::new(Fetch::Ended))] {
+        let calls = registry.clone();
+        let gate = match registry {
+            None => JobGate::new(None, BindingMode::Enforce),
+            Some(fake) => JobGate::new(
+                Some(Arc::new(JobRegistry::new(fake, Duration::from_secs(60)))),
+                BindingMode::Enforce,
+            ),
+        };
+        let r = rig(gate);
+        let token = r
+            .ring
+            .mint_user_credentials(
+                "capability:crm",
+                &owner.to_string(),
+                std::slice::from_ref(&svc),
+                "turn-1",
+                Duration::from_secs(60),
+                &scope(),
+            )
+            .unwrap();
+        let claims = r.ring.verify(&token).unwrap();
+        assert_eq!(claims.jid, "", "the user-credential token has no jid");
+        // A foreign peer under enforce: a bound token would be refused; this one is a bearer token.
+        let got = run_gate(&r, &token, peer("10.9.9.9")).await;
+        assert_eq!(got.unwrap(), None);
+        if let Some(fake) = calls {
+            assert_eq!(fake.calls.load(Ordering::SeqCst), 0, "no registry question");
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn refusal_statuses_and_texts_are_exact() {
     let _g = serial().await;

@@ -1413,7 +1413,7 @@ Limits added, and where:
 
 ### From the broker WebSocket milestone, docs/specs/2026-09-30-v2-broker-websocket.md §4
 
-92. **Token checked at the handshake and then every 10 s (W4).** A WebSocket or CONNECT pipe opened with a Job's token (`typ` `broker-job` or scoped) is re-checked against the job registry every 10 s on the Rust data plane, through the registry cache, and is closed when the Job has ended, the registry has been unreachable beyond the grace, or its pod binding fails: the pipe closes 10 to 20 s after the Job's end, and a write stalled for the idle timeout closes it too. A pipe opened with a `broker` token without `jid` (a legacy Job token, a channel or capability token) and any pipe on the Envoy data plane is checked once and outlives its token (risk 572).
+92. **Token checked at the handshake and then every 10 s.** A WebSocket or CONNECT pipe opened with a Job's token (`typ` `broker-job` or scoped) is re-checked against the job registry every 10 s on the Rust data plane, through the registry cache, and is closed when the Job has ended, the registry has been unreachable beyond the grace, or its pod binding fails: the pipe closes 10 to 20 s after the Job's end, and a write stalled for the idle timeout closes it too. A pipe opened with a `broker` token without `jid` (a legacy Job token, a channel or capability token) and any pipe on the Envoy data plane is checked once and outlives its token (risk 572).
 93. **Host-only (W3).** Range and Tunnel entries cannot opt into a
     WebSocket upgrade even if an operator wanted one. Extend later if a
     consumer needs it.

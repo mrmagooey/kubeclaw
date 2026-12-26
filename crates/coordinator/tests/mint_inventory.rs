@@ -450,12 +450,17 @@ fn the_foreground_runner_checks_for_a_registered_id_before_it_mints() {
     let text = without_test_modules(&strip(&src));
     let body = &text[text.find("fn attempt_with(").expect("attempt_with")..];
     let check = body
-        .find("inv.job_id.is_none()")
+        .find("self.token_job_refusal(no_token, inv.job_id)")
         .expect("the id check inside attempt_with");
     let mint = body
         .find(".mint_job_with_services(")
         .expect("the mint inside attempt_with");
     assert!(check < mint, "the id check must come first");
+    // The check itself refuses a token-bearing Job with no id.
+    let rec = strip(&std::fs::read_to_string(src_root().join("jobs/k8s/pod_record.rs")).unwrap());
+    let rec = without_test_modules(&rec);
+    let f = &rec[rec.find("fn token_job_refusal(").expect("token_job_refusal")..];
+    assert!(f.contains("job_id.is_none()"), "the refusal reads the id");
 }
 
 /// The unregistered mint is gone: the one broker mint of a Job token names its Job.

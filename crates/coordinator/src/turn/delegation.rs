@@ -9,7 +9,7 @@ use std::time::Duration;
 
 /// `epoch` is the turn's execution epoch (`LiveTurns::epoch`, 0 for a first execution and for a turn that is not live): the token carries it
 /// (absent when 0) and the gateway refuses a token whose epoch is not the live turn's, so a token of an attempt cut by a restart dies
-/// with it (S3-1). `cid` is the id of the call the token is minted for.
+/// with it. `cid` is the id of the call the token is minted for.
 #[allow(clippy::too_many_arguments)]
 fn turn_delegation(
     keyring: &KeyRing,

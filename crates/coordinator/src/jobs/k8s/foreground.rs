@@ -2713,7 +2713,7 @@ mod foreground_cap_tests {
         assert!(seen.iter().any(|(m, p)| m == "POST" && p.split('?').next().unwrap().ends_with("/jobs")), "{seen:?}");
     }
 
-    /// C1: a `network: none` sandbox has no token, so the Job is created and no Secret ever is, and it needs no registered id.
+    /// A `network: none` sandbox has no token, so the Job is created and no Secret ever is, and it needs no registered id.
     #[tokio::test]
     async fn a_network_none_sandbox_still_starts_without_registration() {
         let (_, seen) = run_with(&sandbox_tool(), None, 200, "x".to_string(), 1024).await;
