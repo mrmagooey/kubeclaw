@@ -1026,6 +1026,70 @@ pub async fn find_by_external_id(
     raw.map(TaskRow::try_from).transpose()
 }
 
+/// What a capability may read of its own task: the stored state, with `overdue` decided in the same statement on
+/// the database clock (a running row whose deadline has passed but which the sweep has not yet moved).
+#[derive(Debug, Clone)]
+pub struct OwnTaskView {
+    pub id: TaskId,
+    pub external_id: String,
+    pub status: TaskStatus,
+    pub overdue: bool,
+    pub created_at: DateTime<Utc>,
+    pub deadline_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub cancel_reason: Option<String>,
+    pub cancelled_by: Option<String>,
+    pub conversation_ref: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct OwnTaskViewRaw {
+    id: uuid::Uuid,
+    external_id: String,
+    status: String,
+    overdue: bool,
+    created_at: DateTime<Utc>,
+    deadline_at: DateTime<Utc>,
+    ended_at: Option<DateTime<Utc>>,
+    cancel_reason: Option<String>,
+    cancelled_by: Option<String>,
+    conversation_ref: String,
+}
+
+/// One capability's own task by its external id: capability-source rows only, scoped to the caller's capability (another
+/// capability's id and an unknown id are both `None`). One statement, no lock.
+pub async fn own_view(
+    pool: &PgPool,
+    capability: &str,
+    external_id: &str,
+) -> anyhow::Result<Option<OwnTaskView>> {
+    let raw: Option<OwnTaskViewRaw> = sqlx::query_as(
+        "SELECT id, external_id, status, (status = 'running' AND deadline_at <= now()) AS overdue, \
+         created_at, deadline_at, ended_at, cancel_reason, cancelled_by, conversation_ref \
+         FROM task WHERE source = 'capability' AND capability = $1 AND external_key = $2",
+    )
+    .bind(capability)
+    .bind(external_key(external_id))
+    .fetch_optional(pool)
+    .await?;
+    raw.map(|r| {
+        Ok(OwnTaskView {
+            id: TaskId(r.id),
+            external_id: r.external_id,
+            status: TaskStatus::parse(&r.status)
+                .ok_or_else(|| anyhow::anyhow!("unknown task.status {:?}", r.status))?,
+            overdue: r.overdue,
+            created_at: r.created_at,
+            deadline_at: r.deadline_at,
+            ended_at: r.ended_at,
+            cancel_reason: r.cancel_reason,
+            cancelled_by: r.cancelled_by,
+            conversation_ref: r.conversation_ref,
+        })
+    })
+    .transpose()
+}
+
 /// The tasks of ONE conversation (model view): running first, then ended, newest first within each.
 /// Every ownership field is a required parameter.
 pub async fn list_conversation_tasks(

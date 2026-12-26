@@ -3166,3 +3166,39 @@ async fn agent_headroom_uses_the_principal_cap_parameter() {
     assert_eq!(task::agent_headroom(&w.pool, w.principal.0, 100, 3).await.unwrap(), task::Headroom::PrincipalCap);
     assert_eq!(task::agent_headroom(&w.pool, w.principal.0, 100, 4).await.unwrap(), task::Headroom::Ok);
 }
+
+#[tokio::test]
+async fn own_view_reads_status_and_overdue_on_the_database_clock() {
+    let w = world().await;
+    let a = nt(&w, "echo", "t-a");
+    assert!(matches!(
+        task::create_task(&w.pool, &a).await.unwrap(),
+        CreateOutcome::Created(_)
+    ));
+    let v = task::own_view(&w.pool, "echo", "T-A").await.unwrap().unwrap();
+    assert_eq!(v.external_id, "t-a");
+    assert_eq!(v.status, TaskStatus::Running);
+    assert!(!v.overdue, "a future deadline is not overdue");
+    assert!(v.ended_at.is_none() && v.cancel_reason.is_none() && v.cancelled_by.is_none());
+    sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE external_key = 't-a'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let v = task::own_view(&w.pool, "echo", "t-a").await.unwrap().unwrap();
+    assert!(v.overdue && v.status == TaskStatus::Running);
+    sqlx::query("UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'admin:u', cancel_reason = 'cancelled' WHERE external_key = 't-a'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let v = task::own_view(&w.pool, "echo", "t-a").await.unwrap().unwrap();
+    assert!(!v.overdue, "a non-running row is never overdue");
+    assert_eq!(v.status, TaskStatus::Cancelled);
+    // Another capability's id, an unknown id, and a job row are all None.
+    assert!(task::own_view(&w.pool, "other", "t-a").await.unwrap().is_none());
+    assert!(task::own_view(&w.pool, "echo", "nope").await.unwrap().is_none());
+    sqlx::query("UPDATE task SET source = 'job', external_id = 'job:' || id::text, external_key = 'job:' || id::text WHERE external_key = 't-a'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert!(task::own_view(&w.pool, "echo", "t-a").await.unwrap().is_none());
+}
