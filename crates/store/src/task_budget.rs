@@ -41,7 +41,8 @@ pub async fn read_spend(pool: &PgPool, root: Uuid) -> anyhow::Result<Option<Spen
     ))
 }
 
-/// Adds to the root's counters in one atomic statement; returns the rows affected (0 when the row is gone, which is not an error).
+/// Adds to the root's counters in one atomic statement. Any `i64` is accepted and a negative one subtracts; the only guard is the
+/// column CHECKs, so the caller (the usage recorder) never passes a negative value. Returns the rows affected (0 when the row is gone, which is not an error).
 pub async fn add_spend(
     pool: &PgPool,
     root: Uuid,

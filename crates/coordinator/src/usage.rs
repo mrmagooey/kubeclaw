@@ -154,6 +154,8 @@ pub struct UsageContext {
     pub source: Source,
     /// Gateway: the calling capability's name.
     pub via: Option<String>,
+    /// The root task of the budgeted tree this call belongs to; the recorder adds the call's spend to that row.
+    pub tree: Option<Uuid>,
 }
 
 /// The coordinator's usage settings: the price table and the models the deployment itself can call. `Default` = no prices and no
@@ -383,7 +385,8 @@ fn parse_usd_per_million(s: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("\"{s}\" is too large"))
 }
 
-/// Prices the call, writes the ledger row and the rollup (one store transaction) and bumps the metrics. Never fails the call.
+/// Prices the call, writes the ledger row and the rollup (one store transaction) and bumps the metrics; for a call in a budgeted task
+/// tree it then adds the call's spend to the root task row, whether or not the ledger write succeeded. Never fails the call.
 pub async fn record(pool: &PgPool, settings: &UsageSettings, ctx: &UsageContext, m: &Measured) {
     let cost = settings.prices.cost_microusd(&m.model, &m.split);
     let row = store::Row {
@@ -401,12 +404,42 @@ pub async fn record(pool: &PgPool, settings: &UsageSettings, ctx: &UsageContext,
         output_tokens: i64::from(m.split.output),
         cost_microusd: cost,
     };
-    // The app clock, like `check`: both sides of the budget agree on the day however far the database clock is from this host's.
-    if let Err(e) = store::record_at(pool, &row, Some(Utc::now())).await {
-        WRITE_FAILURES.inc();
-        tracing::error!(error = %format!("{e:#}"), source = ctx.source.as_str(), model = %m.model, "usage ledger write failed; the call is not recorded");
-        return;
+    record_with(
+        ctx,
+        m,
+        cost,
+        // The app clock, like `check`: both sides of the budget agree on the day however far the database clock is from this host's.
+        store::record_at(pool, &row, Some(Utc::now())),
+        |root, tokens, cost| kubeclaw_store::task_budget::add_spend(pool, root, tokens, cost),
+    )
+    .await
+}
+
+/// `record` over two seams: the finished ledger write and the counter write.
+async fn record_with<F, Fut>(
+    ctx: &UsageContext,
+    m: &Measured,
+    cost: Option<i64>,
+    ledger_write: impl std::future::Future<Output = anyhow::Result<()>>,
+    counter_write: F,
+) where
+    F: FnOnce(Uuid, i64, i64) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<u64>>,
+{
+    match ledger_write.await {
+        Ok(()) => count_metrics(ctx, m, cost),
+        Err(e) => {
+            WRITE_FAILURES.inc();
+            tracing::error!(error = %format!("{e:#}"), source = ctx.source.as_str(), model = %m.model, "usage ledger write failed; the call is not recorded");
+        }
     }
+    if let Some(root) = ctx.tree {
+        let (tokens, cost) = crate::task_budget::spend_of(m, cost);
+        crate::task_budget::record_spend_with(root, tokens, cost, counter_write).await;
+    }
+}
+
+fn count_metrics(ctx: &UsageContext, m: &Measured, cost: Option<i64>) {
     let src = ctx.source.as_str();
     for (class, n) in CLASSES.iter().zip([
         m.split.uncached_input,
@@ -929,6 +962,7 @@ mod tests {
             agent_run_id: None,
             source: Source::Turn,
             via: None,
+            tree: None,
         };
         let mut rec = RecordOnDrop::new(&pool, &Arc::new(UsageSettings::default()), ctx, "model-a");
         rec.usage.set(10, 0, 0, Some(5));
@@ -1099,6 +1133,112 @@ mod tests {
         assert!(c
             .to_string()
             .starts_with("usage budget reached (channel sig-1, month)"));
+    }
+
+    fn tree_ctx(tree: Option<Uuid>) -> UsageContext {
+        UsageContext {
+            principal: Uuid::nil(),
+            channel_instance: None,
+            conversation_id: None,
+            turn_id: None,
+            agent_run_id: None,
+            source: Source::Turn,
+            via: None,
+            tree,
+        }
+    }
+
+    fn measured() -> Measured {
+        Measured {
+            model: "m".into(),
+            split: Split {
+                uncached_input: 10,
+                cache_creation: 0,
+                cache_read: 5,
+                output: 3,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn record_counts_for_a_tree_even_when_the_ledger_write_fails() {
+        let root = Uuid::from_u128(7);
+        for ledger_ok in [true, false] {
+            let seen = Mutex::new(Vec::new());
+            let (w0, c0) = (
+                WRITE_FAILURES.get(),
+                crate::task_budget::RECORD_FAILURES.get(),
+            );
+            record_with(
+                &tree_ctx(Some(root)),
+                &measured(),
+                Some(42),
+                async move {
+                    if ledger_ok {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!("ledger down"))
+                    }
+                },
+                |r, t, c| {
+                    seen.lock().unwrap().push((r, t, c));
+                    async { Ok(1) }
+                },
+            )
+            .await;
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec![(root, 18, 42)],
+                "ledger_ok={ledger_ok}"
+            );
+            assert_eq!(WRITE_FAILURES.get() - w0, u64::from(!ledger_ok));
+            assert_eq!(
+                crate::task_budget::RECORD_FAILURES.get(),
+                c0,
+                "the failure counter bumps only when the counter write fails"
+            );
+        }
+        let c0 = crate::task_budget::RECORD_FAILURES.get();
+        record_with(
+            &tree_ctx(Some(root)),
+            &measured(),
+            None,
+            async { Ok(()) },
+            |_, _, _| async { Err(anyhow::anyhow!("counter down")) },
+        )
+        .await;
+        assert_eq!(crate::task_budget::RECORD_FAILURES.get(), c0 + 1);
+    }
+
+    #[tokio::test]
+    async fn record_without_a_tree_writes_no_counter() {
+        let called = Mutex::new(false);
+        record_with(
+            &tree_ctx(None),
+            &measured(),
+            Some(1),
+            async { Ok(()) },
+            |_, _, _| {
+                *called.lock().unwrap() = true;
+                async { Ok(1) }
+            },
+        )
+        .await;
+        assert!(!*called.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_unmeasured_call_adds_nothing() {
+        // A call with no usage block never reaches `record`: the guard counts it unmeasured and writes no counter.
+        let pool = PgPool::connect_lazy("postgres://u:p@127.0.0.1:1/none").unwrap();
+        let mut rec = RecordOnDrop::new(
+            &pool,
+            &Arc::new(UsageSettings::default()),
+            tree_ctx(Some(Uuid::from_u128(1))),
+            "m",
+        );
+        assert!(rec.current().is_none());
+        assert!(rec.settle().is_none(), "nothing to record");
     }
 
     #[test]

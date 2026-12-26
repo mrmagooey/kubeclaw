@@ -4798,6 +4798,7 @@ pub(crate) fn usage_context(ctx: &TurnContext, source: kubeclaw_store::usage::So
         agent_run_id: None,
         source,
         via: None,
+        tree: None,
     }
 }
 

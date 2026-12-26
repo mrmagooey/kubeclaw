@@ -218,6 +218,7 @@ impl Ledger {
                 agent_run_id: super::run_of(claims),
                 source: kubeclaw_store::usage::Source::Gateway,
                 via: Some(via.to_string()),
+                tree: None,
             },
             model: model.to_string(),
         })
