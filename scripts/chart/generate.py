@@ -202,6 +202,15 @@ ENVOY_VOLUMES = (
     "      - emptyDir: {}\n        name: envoy-roots\n      - emptyDir: {}\n        name: envoy-sock\n"
     "{{- end }}\n"
 )
+# Pod binding mode and registry grace (broker.podBinding, broker.jobRegistryGraceSeconds): always rendered, with the broker's own defaults
+# as the values' defaults. The kustomize base documents the two variables in comments and sets neither, so tests/chart_test.sh drops
+# these two entries from the chart side of the parity check.
+BINDING_ENV = (
+    "        - name: KUBECLAW_BROKER_POD_BINDING\n"
+    '          value: {{ include "kubeclaw.broker.podBinding" . | quote }}\n'
+    "        - name: KUBECLAW_BROKER_JOB_REGISTRY_GRACE_SECONDS\n"
+    '          value: {{ include "kubeclaw.broker.jobRegistryGrace" . | quote }}\n'
+)
 BROKER_PROBES = (
     "        livenessProbe:\n          httpGet:\n            path: /healthz\n            port: 8443\n"
     "          initialDelaySeconds: 5\n          periodSeconds: 10\n"
@@ -330,6 +339,13 @@ TABLE = [
         "25 envoy-broker-volumes",
         r"(      volumes:\n)(?=      - emptyDir: \{\}\n        name: tmp\n      - configMap:\n          name: broker-catalog\n        name: catalog\n      - name: broker-credentials\n)",
         lambda m: m.group(1) + ENVOY_VOLUMES,
+        1,
+        kind="Deployment",
+    ),
+    _row(
+        "26 broker-binding-env",
+        r"(        - name: KUBECLAW_INTERNAL_RANGES\n          value: [^\n]*\n)",
+        lambda m: m.group(1) + BINDING_ENV,
         1,
         kind="Deployment",
     ),

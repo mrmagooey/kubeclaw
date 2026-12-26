@@ -5417,3 +5417,273 @@ fn metrics_component_broker_port_carries_no_explicit_protocol_and_nothing_else_c
         Some("0.0.0.0:9005")
     );
 }
+
+// ---- broker job-token pod binding: the two environment variables ----
+
+fn helm_bin() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|d| d.join("helm"))
+            .find(|c| c.is_file())
+    }) {
+        return p;
+    }
+    let home = std::env::var_os("HOME").expect("HOME is set");
+    let p = std::path::Path::new(&home).join(".local/bin/helm");
+    assert!(
+        p.is_file(),
+        "helm is not on PATH or in ~/.local/bin (scripts/install-helm.sh ~/.local/bin)"
+    );
+    p
+}
+
+/// `helm template` of the chart with `args`; `show_only` limits the output to one template.
+fn helm_render(args: &[&str], show_only: Option<&str>) -> String {
+    let mut cmd = std::process::Command::new(helm_bin());
+    cmd.args(["template", "kubeclaw", "charts/kubeclaw", "-n", "kubeclaw"]);
+    if let Some(t) = show_only {
+        cmd.args(["--show-only", t]);
+    }
+    let out = cmd
+        .args(args)
+        .current_dir(repo_root())
+        .output()
+        .expect("spawn helm");
+    assert!(
+        out.status.success(),
+        "helm template {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("helm output is UTF-8")
+}
+
+fn broker_container(rendered: &str) -> serde_yaml::Value {
+    let docs = yaml_docs(rendered);
+    let spec = pod_spec(&find_obj(&docs, "Deployment", "broker"));
+    named(&spec["containers"], "broker").clone()
+}
+
+fn env_str(c: &serde_yaml::Value, name: &str) -> Option<String> {
+    env_value(c, name).map(|e| e["value"].as_str().expect("a string value").to_string())
+}
+
+#[test]
+fn broker_env_carries_pod_binding_and_the_grace_default() {
+    const BINDING: &str = "KUBECLAW_BROKER_POD_BINDING";
+    const GRACE: &str = "KUBECLAW_BROKER_JOB_REGISTRY_GRACE_SECONDS";
+    // The kustomize base documents both variables in comments only and renders no entry: the broker's own defaults
+    // (audit, 60 seconds) apply. The built-in defaults are pinned in the broker source, which the base comment cites.
+    let kz = broker_container(&kustomize("deploy/overlays/production"));
+    assert!(env_value(&kz, BINDING).is_none(), "the base sets no entry");
+    assert!(env_value(&kz, GRACE).is_none(), "the base sets no entry");
+    let base = std::fs::read_to_string(repo_root().join("deploy/base/broker.yaml")).unwrap();
+    assert!(
+        base.contains(BINDING) && base.contains(GRACE),
+        "the base comments name both"
+    );
+    let bin = std::fs::read_to_string(repo_root().join("crates/broker/src/bin/kubeclaw-broker.rs"))
+        .unwrap();
+    assert!(bin.contains(BINDING) && bin.contains(GRACE));
+    // The chart renders both explicitly, with the same defaults.
+    let chart = broker_container(&helm_render(&[], None));
+    assert_eq!(env_str(&chart, BINDING).as_deref(), Some("audit"));
+    assert_eq!(env_str(&chart, GRACE).as_deref(), Some("60"));
+    let set = broker_container(&helm_render(
+        &[
+            "--set",
+            "broker.podBinding=enforce",
+            "--set",
+            "broker.jobRegistryGraceSeconds=900",
+        ],
+        None,
+    ));
+    assert_eq!(env_str(&set, BINDING).as_deref(), Some("enforce"));
+    assert_eq!(env_str(&set, GRACE).as_deref(), Some("900"));
+}
+
+#[test]
+fn chart_refuses_an_unknown_binding_mode_and_an_out_of_range_grace() {
+    for args in [
+        &["--set", "broker.podBinding=strict"][..],
+        &["--set", "broker.podBinding="][..],
+        &["--set", "broker.jobRegistryGraceSeconds=901"][..],
+        &["--set", "broker.jobRegistryGraceSeconds=-1"][..],
+    ] {
+        let out = std::process::Command::new(helm_bin())
+            .args(["template", "kubeclaw", "charts/kubeclaw", "-n", "kubeclaw"])
+            .args(args)
+            .current_dir(repo_root())
+            .output()
+            .expect("spawn helm");
+        assert!(!out.status.success(), "{args:?} must fail the render");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("broker.podBinding") || err.contains("broker.jobRegistryGraceSeconds"),
+            "{err}"
+        );
+    }
+    for ok in ["0", "900"] {
+        helm_render(
+            &["--set", &format!("broker.jobRegistryGraceSeconds={ok}")],
+            None,
+        );
+    }
+}
+
+/// The warning text as `helm template` renders it. `helm template` never prints NOTES.txt, so the chart is copied to a scratch
+/// directory with one extra template that emits the helper NOTES.txt includes (a test pins that NOTES.txt includes it).
+fn rendered_binding_warning(args: &[&str]) -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let target = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_dir(&e.path(), &target);
+            } else {
+                std::fs::copy(e.path(), &target).unwrap();
+            }
+        }
+    }
+    let dir = repo_root().join("target").join(format!(
+        "binding-warning-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    copy_dir(&repo_root().join("charts/kubeclaw"), &dir.join("kubeclaw"));
+    std::fs::write(
+        dir.join("kubeclaw/templates/warning-probe.yaml"),
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: warning-probe\ndata:\n  text: {{ include \"kubeclaw.podBindingWarning\" . | toJson }}\n",
+    )
+    .unwrap();
+    let out = std::process::Command::new(helm_bin())
+        .args(["template", "kubeclaw"])
+        .arg(dir.join("kubeclaw"))
+        .args([
+            "-n",
+            "kubeclaw",
+            "--show-only",
+            "templates/warning-probe.yaml",
+        ])
+        .args(args)
+        .output()
+        .expect("spawn helm");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let docs = yaml_docs(&String::from_utf8(out.stdout).unwrap());
+    docs[0]["data"]["text"].as_str().expect("text").to_string()
+}
+
+#[test]
+fn notes_warn_only_when_task_policies_are_on_and_binding_is_not_enforce() {
+    let notes =
+        std::fs::read_to_string(repo_root().join("charts/kubeclaw/templates/NOTES.txt")).unwrap();
+    assert!(
+        notes.contains("include \"kubeclaw.podBindingWarning\" ."),
+        "NOTES.txt prints the warning"
+    );
+    let on = [
+        "--set",
+        "coordinator.extraEnv[0].name=KUBECLAW_TASK_NETWORK_POLICIES",
+        "--set-string",
+        "coordinator.extraEnv[0].value=true",
+    ];
+    let warn = |mode: &str| {
+        format!(
+            "Task network policies are on but broker.podBinding is \"{mode}\": scoped tasks are always bound to their pod, \
+             other job tokens only when it is \"enforce\". Read kubeclaw_broker_pod_binding_total before switching."
+        )
+    };
+    // policies on, binding audit (the default) or off: the warning, naming the mode
+    assert_eq!(rendered_binding_warning(&on), warn("audit"));
+    let mut off_args = on.to_vec();
+    off_args.extend(["--set", "broker.podBinding=off"]);
+    assert_eq!(rendered_binding_warning(&off_args), warn("off"));
+    // policies on, enforce: silent
+    let mut enforce_args = on.to_vec();
+    enforce_args.extend(["--set", "broker.podBinding=enforce"]);
+    assert_eq!(rendered_binding_warning(&enforce_args), "");
+    // policies off (unset, or false), any mode: silent
+    assert_eq!(rendered_binding_warning(&[]), "");
+    let false_args = [
+        "--set",
+        "coordinator.extraEnv[0].name=KUBECLAW_TASK_NETWORK_POLICIES",
+        "--set-string",
+        "coordinator.extraEnv[0].value=false",
+    ];
+    assert_eq!(rendered_binding_warning(&false_args), "");
+}
+
+#[test]
+fn no_new_rbac_or_network_policy_rule() {
+    // The Role, ClusterRole, binding and NetworkPolicy objects the install ships. This task adds environment variables only:
+    // the set of names is pinned, and neither new variable appears in any of these objects.
+    const KINDS: [&str; 5] = [
+        "Role",
+        "ClusterRole",
+        "RoleBinding",
+        "ClusterRoleBinding",
+        "NetworkPolicy",
+    ];
+    const PINNED: [&str; 20] = [
+        "ClusterRole/kubeclaw-broker-dns",
+        "ClusterRole/kubeclaw-restricted-dns",
+        "ClusterRoleBinding/kubeclaw-broker-dns",
+        "ClusterRoleBinding/kubeclaw-coordinator-auth-delegator",
+        "ClusterRoleBinding/kubeclaw-restricted-dns",
+        "NetworkPolicy/broker-dns-egress",
+        "NetworkPolicy/broker-dns-ingress",
+        "NetworkPolicy/broker-egress",
+        "NetworkPolicy/broker-ingress",
+        "NetworkPolicy/coordinator-egress",
+        "NetworkPolicy/coordinator-gateway-ingress",
+        "NetworkPolicy/kubeclaw-sandbox-deny",
+        "NetworkPolicy/kubeclaw-workload-egress",
+        "NetworkPolicy/kubeclaw-workload-t1-egress",
+        "NetworkPolicy/postgres-egress",
+        "NetworkPolicy/postgres-ingress",
+        "NetworkPolicy/restricted-dns-egress",
+        "NetworkPolicy/restricted-dns-ingress",
+        "Role/coordinator-jobs",
+        "RoleBinding/coordinator-jobs",
+    ];
+    let set_of = |rendered: &str| -> (Vec<String>, String) {
+        let docs: Vec<_> = yaml_docs(rendered)
+            .into_iter()
+            .filter(|d| KINDS.contains(&d["kind"].as_str().unwrap_or("")))
+            .collect();
+        let mut names: Vec<String> = docs
+            .iter()
+            .map(|d| {
+                format!(
+                    "{}/{}",
+                    d["kind"].as_str().unwrap(),
+                    d["metadata"]["name"].as_str().unwrap()
+                )
+            })
+            .collect();
+        names.sort();
+        let text = docs
+            .iter()
+            .map(|d| serde_yaml::to_string(d).unwrap())
+            .collect::<String>();
+        (names, text)
+    };
+    for (label, rendered) in [
+        ("kustomize", kustomize("deploy/overlays/production")),
+        ("chart", helm_render(&[], None)),
+    ] {
+        let (names, text) = set_of(&rendered);
+        assert_eq!(names, PINNED, "{label}");
+        assert!(
+            !text.contains("POD_BINDING") && !text.contains("GRACE_SECONDS"),
+            "{label}"
+        );
+    }
+}

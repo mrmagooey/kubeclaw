@@ -42,4 +42,8 @@ The hook re-runs on every helm upgrade while bootstrap.adminPasswordSecret is se
 
 No admin account was seeded: set bootstrap.adminPasswordSecret, or seed from your workstation (docs/INSTALL.md step 10).
 {{- end }}
+{{- with include "kubeclaw.podBindingWarning" . }}
+
+Warning: {{ . }}
+{{- end }}
 Next: register a channel and a user (docs/INSTALL.md step 12).
