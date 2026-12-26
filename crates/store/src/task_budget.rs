@@ -60,16 +60,6 @@ pub async fn add_spend(
     Ok(done.rows_affected())
 }
 
-/// `Some(task)` exactly when that row carries a ceiling (either budget column set); `None` for an unbudgeted or missing row.
-pub async fn budget_root_of(pool: &PgPool, task: Uuid) -> anyhow::Result<Option<Uuid>> {
-    Ok(sqlx::query_scalar(
-        "SELECT id FROM task WHERE id = $1 AND (budget_tokens IS NOT NULL OR budget_cost_microusd IS NOT NULL)",
-    )
-    .bind(task)
-    .fetch_optional(pool)
-    .await?)
-}
-
 /// One read for a run's task: `(scope task, budget root)`. The scope task is the task's parent, else the task itself; the root is that
 /// scope task exactly when it carries a ceiling. `None` when the task is gone.
 pub async fn scope_and_budget_root_of(

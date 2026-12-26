@@ -1429,12 +1429,6 @@ pub async fn running_task(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<Ru
     ))
 }
 
-/// The task a run's task-scoped resources (warm sandbox, volumes) belong to: the parent task of a child run, else the task itself.
-/// `None` when the task does not exist.
-pub async fn scope_task_of(pool: &PgPool, task: TaskId) -> anyhow::Result<Option<Uuid>> {
-    Ok(sqlx::query_scalar("SELECT COALESCE(parent_task_id, id) FROM task WHERE id = $1").bind(task.0).fetch_optional(pool).await?)
-}
-
 /// The capability's SERVICE principal `svc:<capability>`: `(status, token_epoch)`, `None` when it does not exist
 /// (the caller refuses: a task delegation whose service principal is gone must not be admitted).
 pub async fn service_principal_state(
@@ -1865,7 +1859,7 @@ pub async fn api_result_text(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<Op
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Headroom {
     Ok,
-    /// The principal has [`MAX_RUNNING_TASKS_PER_PRINCIPAL`] running tasks (all sources).
+    /// The principal's running tasks (all sources) have reached the `principal_cap` the caller passed.
     PrincipalCap,
     /// `global_cap` running agent tasks exist.
     GlobalCap,
