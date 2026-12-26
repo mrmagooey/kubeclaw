@@ -325,7 +325,10 @@ fn risks_570_to_575_exist_and_name_the_feature() {
             && r575.contains("60 s"),
         "{r575}"
     );
-    assert!(highest_risk(&raw) >= 575, "the highest accepted risk is at least 575");
+    assert!(
+        highest_risk(&raw) >= 575,
+        "the highest accepted risk is at least 575"
+    );
 }
 
 #[test]

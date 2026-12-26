@@ -35,9 +35,21 @@ fn risk_line(raw: &str, n: u32) -> String {
 #[test]
 fn install_has_the_variable_row_the_metrics_and_the_subsection() {
     let raw = read_raw(INSTALL);
-    assert_table_row(INSTALL, &raw, "| `KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL` | `20` |");
-    assert_table_row(INSTALL, &raw, "| `kubeclaw_task_budget_refusals_total{reason}` |");
-    assert_table_row(INSTALL, &raw, "| `kubeclaw_task_budget_record_failures_total` |");
+    assert_table_row(
+        INSTALL,
+        &raw,
+        "| `KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL` | `20` |",
+    );
+    assert_table_row(
+        INSTALL,
+        &raw,
+        "| `kubeclaw_task_budget_refusals_total{reason}` |",
+    );
+    assert_table_row(
+        INSTALL,
+        &raw,
+        "| `kubeclaw_task_budget_record_failures_total` |",
+    );
     let install = read_norm(INSTALL);
     assert_mentions(
         INSTALL,
@@ -49,7 +61,11 @@ fn install_has_the_variable_row_the_metrics_and_the_subsection() {
             "`unavailable`",
         ],
     );
-    let section = between(&install, "### Task budgets", "### Upgrading to capability background runs");
+    let section = between(
+        &install,
+        "### Task budgets",
+        "### Upgrading to capability background runs",
+    );
     assert_mentions(
         "INSTALL task budgets",
         section,
@@ -154,7 +170,11 @@ fn the_author_guide_documents_the_manifest_the_metadata_and_the_subsection() {
     );
     let raw = read_raw(GUIDE);
     assert_heading(GUIDE, &raw, "### Task budgets");
-    let sub = between(&guide, "### Task budgets", "### Lifecycle: cascade and the unread result");
+    let sub = between(
+        &guide,
+        "### Task budgets",
+        "### Lifecycle: cascade and the unread result",
+    );
     assert_mentions(
         "guide task budgets",
         sub,
@@ -195,7 +215,10 @@ fn the_recipes_section_has_its_place_and_its_nine_headings() {
     let reach = raw
         .find("### Reach: an operator decision")
         .expect("end of 5q");
-    assert!(reach < recipes && recipes < porting, "recipes sit between 5q and the porting section");
+    assert!(
+        reach < recipes && recipes < porting,
+        "recipes sit between 5q and the porting section"
+    );
     for h in [
         "### 1. What the platform gives you, and what it does not do",
         "### 2. Fan-out and fan-in",
@@ -243,7 +266,10 @@ fn the_recipes_section_has_its_place_and_its_nine_headings() {
         "nested run",
         "shared store of the platform",
     ] {
-        assert!(!lower.contains(forbidden), "the recipes must not mention {forbidden:?}");
+        assert!(
+            !lower.contains(forbidden),
+            "the recipes must not mention {forbidden:?}"
+        );
     }
 }
 
@@ -255,11 +281,16 @@ fn risks_576_to_581_name_the_feature() {
     let raw = read_raw(STATE);
     for n in 576..=581 {
         let line = risk_line(&raw, n);
-        assert!(line.contains("(task budgets)"), "risk {n} names the feature: {line}");
+        assert!(
+            line.contains("(task budgets)"),
+            "risk {n} names the feature: {line}"
+        );
     }
     let r576 = risk_line(&raw, 576);
     assert!(
-        r576.contains("overshot by the calls in flight") && r576.contains("all coordinator replicas") && r576.contains("compaction and final report"),
+        r576.contains("overshot by the calls in flight")
+            && r576.contains("all coordinator replicas")
+            && r576.contains("compaction and final report"),
         "{r576}"
     );
     let r577 = risk_line(&raw, 577);
@@ -272,19 +303,23 @@ fn risks_576_to_581_name_the_feature() {
     );
     let r578 = risk_line(&raw, 578);
     assert!(
-        r578.contains("only calls made with tokens of the tree") && r578.contains("not against the capability"),
+        r578.contains("only calls made with tokens of the tree")
+            && r578.contains("not against the capability"),
         "{r578}"
     );
     let r579 = risk_line(&raw, 579);
     assert!(r579.contains("independent ceiling"), "{r579}");
     let r580 = risk_line(&raw, 580);
     assert!(
-        r580.contains("fail closed") && r580.contains("`503 task_spend_unavailable`") && r580.contains("`the subagent could not be run`"),
+        r580.contains("fail closed")
+            && r580.contains("`503 task_spend_unavailable`")
+            && r580.contains("`the subagent could not be run`"),
         "{r580}"
     );
     let r581 = risk_line(&raw, 581);
     assert!(
-        r581.contains("`KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL` up to 500") && r581.contains("different values refuse the same user inconsistently"),
+        r581.contains("`KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL` up to 500")
+            && r581.contains("different values refuse the same user inconsistently"),
         "{r581}"
     );
     assert_eq!(highest_risk(&raw), 581, "the highest accepted risk is 581");
