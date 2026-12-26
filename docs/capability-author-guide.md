@@ -1007,6 +1007,13 @@ turn's start) passes. Spec: `docs/specs/2026-10-05-v2-turn-control.md`.
   stream you were already reading stops and ends with one terminal error event (Anthropic `event: error`, chat
   `data: {"error":{...,"code":"turn_ended"}}`), after a 200. Handle both as "the caller gave up". Task mode notices within
   the 5 s poll; service mode is never cut.
+- **A delegation lives as long as its call.** In turn mode the delegation you receive on a `tools/call` (and on a hook call) is bound to
+  that call: once the call returns, fails, times out or is cancelled, every later gateway request with the token is refused
+  `401 authentication_error` with the code `call_ended` (final: do not retry it with the same token, and do not keep the token for
+  the next call). A nested call carries its parent's binding, so it ends with the call that started the chain. A request the gateway
+  already admitted (a nested `tools/call` parked in an approval or a long dial, an LLM or MCP stream) is not cut when its call ends;
+  it runs to the end of the turn, the token's expiry or the disconnect. Task mode and service mode are unchanged. The per-call
+  user-credential token and the identity token are not call-bound.
 - **Tool Jobs** are deleted (the pod is killed); nothing is sent to them.
 - **Side effects already in flight can still complete** (an upload, a purchase). The model never
   sees the result: it sees a synthetic error, `tool call interrupted before completing (the turn
@@ -1044,7 +1051,7 @@ turn's start) passes. Spec: `docs/specs/2026-10-05-v2-turn-control.md`.
   the coordinator drops the call (you see the connection close, and `notifications/cancelled` if it can be sent), and the resumed turn or run
   is told the call may or may not have completed. Make a repeated call safe with an idempotency key on `kubeclaw/tool_use_id`
   (`params._meta`), or for work longer than the drain window (120 s by default) start it and return a handle the model polls. The
-  credentials of the call do not outlive it: the delegation token lives the tool's timeout plus 5 s, but the identity token (about 60 s)
+  credentials of the call do not outlive it: the delegation token lives the tool's timeout plus 5 s and ends sooner when the call returns (later requests with it are refused `401 call_ended`), but the identity token (about 60 s)
   and the per-user credential token (`x-kubeclaw-user-credentials`, 120 s) are minted when the call starts and are not extended, so an
   extended call that verifies the identity token or spends the credential token late finds it expired: do the work that needs either
   first, or keep what you derived from it. The conformance kit's own client waits at most 120 s for a request, so it cannot exercise a
@@ -2766,7 +2773,7 @@ A run started this way does not deliver files: the files its tools produced are 
 
 | Status | Code or text | Cause |
 |---|---|---|
-| 401 | `no_token`, `invalid_token`, `turn_ended` | no or bad delegation; the turn this token belongs to has ended |
+| 401 | `no_token`, `invalid_token`, `turn_ended`, `call_ended` | no or bad delegation; the turn this token belongs to has ended; or (turn mode) the call the token was issued for has returned, failed, timed out or been cancelled |
 | 403 | `wrong_kind` | not a Turn-mode token, or `via` is not `capability:` |
 | 403 | `subagent runs cannot start subagent runs` | the token was minted inside a run |
 | 403 | `not_declared` | the profile (or attachments) is not in the live manifest's `uses` |
@@ -3205,7 +3212,7 @@ through verbatim.
 
 | Status | Meaning |
 |---|---|
-| 401 `authentication_error` | no or invalid token; `invalid_workload_token` (the token exchange only, [section 5h](#5h-deploying-your-capability-with-its-own-chart)); `turn_ended` after the turn ends (do not cache the token); `task_ended` when a task-mode delegation outlived its task ([section 5g](#5g-background-tasks)); `token_revoked` |
+| 401 `authentication_error` | no or invalid token; `invalid_workload_token` (the token exchange only, [section 5h](#5h-deploying-your-capability-with-its-own-chart)); `turn_ended` after the turn ends (do not cache the token); `call_ended` when the call this delegation was minted for has ended (see "A delegation lives as long as its call" in the bullets on what ends a call); `task_ended` when a task-mode delegation outlived its task ([section 5g](#5g-background-tasks)); `token_revoked` |
 | 403 `permission_error` | anything undeclared in `uses`, not permitted for the **user** (a capability that declares `uses` still fails for a user who cannot use the target; the user needs `invoke llm:messages`), depth exceeded, disabled principal, unknown target, a `/mcp` hook name (`hook_not_callable`) |
 | 400 `invalid_request_error` | bad JSON, duplicate top-level keys (for `/mcp` also in `params`), an unknown or ambiguous `/mcp` tool name, missing or over-cap `max_tokens`, a model outside the install's allow-list, or both `x-api-key` and `x-kubeclaw-delegation` present with different values |
 | 408 `request_timeout` | the body was not fully received within 30 s |

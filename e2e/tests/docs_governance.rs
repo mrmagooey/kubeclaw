@@ -12,14 +12,14 @@ fn project_state_has_risks_445_to_448_and_the_r2_status_row() {
     for n in 445..=448 {
         assert_risk_exists(n);
     }
-    // 481-512: the RBAC review and the API programme's open items (scopes, conditional writes, transcript, CLI verbs, discovery gaps) the foreground Job cleanup risk, the run-scope risk, the gateway permit pools risk, the structured results risk, the nested approvals risk the service-mode guards risk, the open gateway review findings risk, the egress events risk the flow reader risk the coordinator HA residual risks (503 to 512) the capability background run risks (513 to 519) and the capability run approval risks (520 to 530); 550 to 562 are the task target scope risks and 563 to 569 the security fix risks (docs_security_fixes.rs).
-    for n in 481..=569 {
+    // 481-512: the RBAC review and the API programme's open items (scopes, conditional writes, transcript, CLI verbs, discovery gaps) the foreground Job cleanup risk, the run-scope risk, the gateway permit pools risk, the structured results risk, the nested approvals risk the service-mode guards risk, the open gateway review findings risk, the egress events risk the flow reader risk the coordinator HA residual risks (503 to 512) the capability background run risks (513 to 519) and the capability run approval risks (520 to 530); 550 to 562 are the task target scope risks and 563 to 569 the security fix risks (docs_security_fixes.rs); 570 to 575 are the token binding risks (docs_token_binding.rs).
+    for n in 481..=575 {
         assert_risk_exists(n);
     }
     let raw = read_raw("docs/PROJECT-STATE.md");
     assert_eq!(
         highest_risk(&raw),
-        569,
+        575,
         "a new accepted risk changes the highest number: update this pin and docs_runtime_safety.rs"
     );
     assert_table_row(

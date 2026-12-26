@@ -95,10 +95,10 @@ fn project_state_records_risks_441_to_444_and_the_narrowed_417() {
         assert_risk_exists(n);
     }
     let raw = read_raw("docs/PROJECT-STATE.md");
-    // The highest accepted risk moves with every new risk: risk 569 (a signed webhook delivery accepted before the upgrade can be presented once more in another letter case, the last of the security fix risks 563 to 569) is the last (docs_governance.rs pins it).
+    // The highest accepted risk moves with every new risk: risk 575 (two short-lived bearer tokens stay unbound, the last of the token binding risks 570 to 575) is the last (docs_governance.rs pins it).
     assert_eq!(
         highest_risk(&raw),
-        569,
+        575,
         "a new accepted risk changes the highest number: update this pin and docs_governance.rs"
     );
     assert_table_row(

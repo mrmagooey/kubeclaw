@@ -133,7 +133,8 @@ The failure policy is fixed per hook kind except for the four guard hooks. `on_a
 - **Attachments reach a hook here, and a tool by handle.** The bytes of the message being processed arrive through `kubeclaw/on_attachment`. A `tools/call` carries the model's arguments only, except to a `kubeclaw.on_tool_call` guard, which receives them on the way in (author guide 5n-3); a capability or tool that declares `uses.attachments` can fetch an earlier attachment by the handle the model passes (`GET /v1/attachments/:handle`, author guide section 5e). Gateway attachment downloads are not hooked: the audit row is their record. `kubeclaw/read_attachment` results reach `on_tool_result` as a label, never the bytes; a `retained_text` result reaches it as the retained text. The content of an attached result is the metadata JSON (handle, name, mime, size, status, label). If a tool needs the content, you may also return it from the hook (a transcript, say). A handle of the message being processed can be fetched during the hook call itself (`kubeclaw.on_attachment` and `kubeclaw.on_turn_pre`).
 - **Order.** Capabilities are called in name order; the results are injected in that order.
 - **Identity and delegation.** A hook call carries the same bearer identity token as a tool call, and the delegation header if your
-  manifest declares `uses`.
+  manifest declares `uses`. A delegation lives only as long as the call it came with: once the call returns, the gateway answers a later request with it
+  `401` `call_ended` (final; do not cache the token for the next call).
 - **Cancelled turns.** `on_turn_post` still runs after a cancelled or timed-out turn, and can run for a turn whose `on_turn_pre` never
   ran ([section 5f](capability-author-guide.md#5f-cancellation-the-turn-deadline-and-long-work)).
 

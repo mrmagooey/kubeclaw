@@ -96,7 +96,7 @@ fn task_target_scopes_are_documented() {
             "Do the full stop of the coordinators",
             "`0125_task_target_scope.sql`",
             "`task_target_scope_immutable`",
-            "`out_of_scope` (a task with a target scope reached a destination outside it) and `path_not_allowed`",
+            "`out_of_scope` (a task with a target scope reached a destination outside it), `path_not_allowed`",
         ],
     );
     // The upgrade steps stay in their order.
