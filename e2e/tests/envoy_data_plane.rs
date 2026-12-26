@@ -3,7 +3,7 @@
 //! 503 while the broker container is dead, and the `unsupported_position` report for a body-position entry.
 //!
 //! Every cluster test needs the Envoy profile (`KUBECLAW_E2E_DATA_PLANE=envoy`, overlay `e2e/manifests-envoy`). The Rust-profile full
-//! gate runs every cluster file, so on any other profile each test prints `SKIPPED:` and passes (the repo has no other env-gated skip).
+//! gate runs every cluster file, so on any other profile each test prints `SKIPPED:` and passes (token_binding.rs has the same plane-gated skips).
 mod support;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;

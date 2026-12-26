@@ -27,7 +27,7 @@
 //     `a_scoped_task_...` and the capability test. `a_token_replayed_...` and the two address tests need `enforce`: each sets it with
 //     `kubectl set env deployment/broker -c broker KUBECLAW_BROKER_POD_BINDING=enforce`, waits for the rollout, and puts the variable back
 //     (removed when it was unset) when it ends, pass or fail. `a_scoped_task_...` and the tunnel test make sure the mode is `audit` the same way.
-//     No overlay is needed; a run killed between the two changes leaves the variable set, which the next run restores to its default.
+//     No overlay is needed; a run killed between the two changes leaves the variable set; the next run warns, and restores the e2e default (unset), never `enforce`.
 //   * Envoy data plane: `the_broker_sees_the_pod_address_on_the_envoy_plane` needs the profile `KUBECLAW_E2E_DATA_PLANE=envoy` (overlay
 //     `e2e/manifests-envoy`, the envoy-egress component). On the Rust profile it prints `SKIPPED:` and passes, and the Rust-plane tests
 //     print `SKIPPED:` on the Envoy profile (the tunnel is closed by the Rust plane only; an Envoy tunnel is not cut).
@@ -144,8 +144,16 @@ struct BindingGuard {
 
 impl BindingGuard {
     fn set(mode: &str) -> Result<BindingGuard> {
-        let previous = live_binding_mode()?;
-        let effective = previous.as_deref().unwrap_or("audit");
+        // The e2e default is unset (audit). A value of `enforce` found here is the leftover of a killed run, never a setting to keep:
+        // restore to the default, not to it.
+        let found = live_binding_mode()?;
+        if let Some(f) = found.as_deref() {
+            if f != "audit" {
+                eprintln!("token_binding: WARNING the broker starts this test with {BINDING_VAR}={f} (the e2e default is unset); a leftover of a killed run?");
+            }
+        }
+        let previous = found.clone().filter(|v| v != "enforce");
+        let effective = found.as_deref().unwrap_or("audit");
         if effective == mode {
             return Ok(BindingGuard {
                 previous,
@@ -188,6 +196,9 @@ struct Cleanup;
 
 impl Cleanup {
     fn sweep() {
+        if let Err(e) = assert_e2e_cluster() {
+            panic!("token_binding cleanup refused: {e:#}");
+        }
         let _ = psql_scalar("UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:e2e-cleanup', cancel_reason = 'e2e' WHERE source = 'job' AND status = 'running'");
         let reaped = wait_until(
             "background Jobs to be reaped",
@@ -489,6 +500,16 @@ fn replay_output_parses() {
 }
 
 #[test]
+fn only_the_e2e_contexts_pass_the_cluster_guard() {
+    assert!(
+        ensure_e2e_context("kubeclaw-e2e").is_ok() && ensure_e2e_context("kubeclaw-e2e-2").is_ok()
+    );
+    assert!(
+        ensure_e2e_context("kubeclaw-local").is_err() && ensure_e2e_context("minikube").is_err()
+    );
+}
+
+#[test]
 fn task_handles_parse() {
     assert_eq!(
         task_handle("task 7c9e started: background tool tbbg", "tbbg").unwrap(),
@@ -554,11 +575,12 @@ fn a_cancelled_background_jobs_token_is_refused_by_the_broker() -> Result<()> {
 
 // ---------- 2. another pod, enforce ----------
 
-/// The egress events of `reason` of `tool`.
-fn events_of(admin: &AdminSession, reason: &str, tool: &str) -> Result<Vec<Value>> {
+/// The egress events of `reason` of the Job `job_id` (rows of earlier runs for the same tool never count). The newest rows come first and
+/// the page is the largest the route gives, so a new row cannot be hidden behind old ones.
+fn events_of(admin: &AdminSession, reason: &str, tool: &str, job_id: &str) -> Result<Vec<Value>> {
     let body: Value = reqwest::blocking::Client::new()
         .get(format!(
-            "{}/admin/egress-events?reason={reason}",
+            "{}/admin/egress-events?reason={reason}&tool={tool}&limit=100",
             admin.addr
         ))
         .bearer_auth(&admin.token)
@@ -572,7 +594,7 @@ fn events_of(admin: &AdminSession, reason: &str, tool: &str) -> Result<Vec<Value
         .cloned()
         .unwrap_or_default()
         .into_iter()
-        .filter(|r| r["tool"] == tool)
+        .filter(|r| r["job_id"] == job_id || r["workload"] == job_id)
         .collect())
 }
 
@@ -596,8 +618,8 @@ fn a_token_replayed_from_another_pod_is_refused_in_enforce() -> Result<()> {
         "the peer_mismatch egress event",
         Duration::from_secs(40),
         Duration::from_millis(500),
-        || Ok((!events_of(&w.admin, "peer_mismatch", TOOL_BG)?.is_empty()).then_some(())),
-        || format!("{:?}", events_of(&w.admin, "peer_mismatch", TOOL_BG)),
+        || Ok((!events_of(&w.admin, "peer_mismatch", TOOL_BG, &id)?.is_empty()).then_some(())),
+        || format!("{:?}", events_of(&w.admin, "peer_mismatch", TOOL_BG, &id)),
     )?;
     // Control: the Job's own pod is served under the same mode.
     ensure!(

@@ -69,6 +69,20 @@ pub fn kube_context() -> String {
         .unwrap_or_else(|| DEFAULT_KUBE_CONTEXT.to_string())
 }
 
+/// Refuses unless every command is pinned to the dedicated e2e cluster: the context is [`DEFAULT_KUBE_CONTEXT`] (or a `kubeclaw-e2e-*`
+/// shard profile) and never the local install. For cleanup that deletes rows or Jobs cluster-wide.
+pub fn assert_e2e_cluster() -> Result<()> {
+    let ctx = kube_context();
+    ensure_e2e_context(&ctx)
+}
+
+pub fn ensure_e2e_context(ctx: &str) -> Result<()> {
+    if ctx == DEFAULT_KUBE_CONTEXT || ctx.starts_with("kubeclaw-e2e-") {
+        return Ok(());
+    }
+    bail!("HARNESS_BROKEN: destructive cleanup refused: the kubectl context {ctx:?} is not a dedicated e2e cluster (kubeclaw-e2e or kubeclaw-e2e-*)")
+}
+
 /// The e2e overlay (repo-relative) of the active profile, as `harness-lib.sh`'s `harness_overlay_dir` picks it from
 /// `KUBECLAW_E2E_COORDINATOR_REPLICAS`: `e2e/manifests` for 1 (or unset), `e2e/manifests-replicas` for 2, `e2e/manifests-ha` for 3
 /// (the HA profile); any other value is refused, as the harness refuses it.
