@@ -490,3 +490,11 @@ crates/coordinator/src/identity_link.rs security_fixes device_identity
 crates/store/src/* security_fixes
 reference/capability-echo/* security_fixes
 reference/fake-llm/* security_fixes
+# docs/specs/2026-12-25-v2-token-binding.md: the cluster file of token binding and revocation (migration 0127 stays @full). The broker line is a
+# fallback so it adds to, and never replaces, the broker-wide set.
+~crates/broker/src/* token_binding
+crates/coordinator/src/jobs/* token_binding
+crates/coordinator/src/task/* token_binding
+crates/coordinator/src/gateway/* token_binding
+crates/coordinator/src/turn/* token_binding
+crates/store/src/* token_binding
