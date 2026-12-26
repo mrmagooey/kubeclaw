@@ -1467,8 +1467,8 @@ async fn link_refused_audit(pool: &PgPool, reason: &str) -> i64 {
 #[tokio::test]
 async fn link_device_refused_on_scheduled_task_result_agent_and_background_turns() {
     let agent_kinds = [
-        TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: true, depth: 0, nest: false, scope_task: None },
-        TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: false, depth: 0, nest: false, scope_task: None },
+        TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: true, depth: 0, nest: false, scope_task: None, budget_root: None },
+        TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: false, depth: 0, nest: false, scope_task: None, budget_root: None },
     ];
     let kinds = [TurnKind::Scheduled, TurnKind::TaskResult, agent_kinds[0], agent_kinds[1]];
     let before = kubeclaw_coordinator::identity_link::refused_count("turn_kind");

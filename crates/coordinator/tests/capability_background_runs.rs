@@ -4230,3 +4230,47 @@ async fn a_parent_past_the_chain_limit_starts_nothing_and_spends_nothing() {
         (0, 0)
     );
 }
+
+// ------------------------------------------------------------------------------------------------ the budget root of a run
+
+fn measured_reply(text: &str) -> Vec<StreamEvent> {
+    let mut events = vec![StreamEvent::usage(10, Some(5))];
+    events.extend(reply(text));
+    events
+}
+
+async fn spent_tokens(w: &W) -> i64 {
+    sqlx::query_scalar("SELECT spent_tokens FROM task WHERE id = $1")
+        .bind(w.parent.id.0)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_capability_started_run_under_a_budgeted_parent_has_the_root_and_one_without_has_none() {
+    for budgeted in [true, false] {
+        let w = world_opts(Opts {
+            events: vec![measured_reply("REPORT")],
+            ..Opts::default()
+        })
+        .await;
+        if budgeted {
+            sqlx::query("UPDATE task SET budget_tokens = 1000000 WHERE id = $1")
+                .bind(w.parent.id.0)
+                .execute(&w.pool)
+                .await
+                .unwrap();
+        }
+        let id = child(&w, "scan").await;
+        run_pending(&w).await;
+        let status: String = sqlx::query_scalar("SELECT status FROM agent_run WHERE id = $1")
+            .bind(id)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "completed");
+        // The run's model call is counted on the parent: its context carries the parent as the root of the tree.
+        assert_eq!(spent_tokens(&w).await, if budgeted { 15 } else { 0 });
+    }
+}

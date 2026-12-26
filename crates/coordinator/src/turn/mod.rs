@@ -111,7 +111,10 @@ pub enum TurnKind {
     /// `scope_task` is the task the run's task-scoped resources (warm sandbox, volumes) belong to: a background run's parent task, else its
     /// own task, resolved once when the run starts; `None` for a foreground run outside a task and when it could not be resolved (task
     /// scoped resources are then refused). A foreground child inherits its parent's.
-    AgentRun { run: uuid::Uuid, user_present: bool, depth: i32, nest: bool, scope_task: Option<uuid::Uuid> },
+    ///
+    /// `budget_root` is the root task of the budgeted task tree the run belongs to (docs/specs/2026-12-26-v2-task-budgets.md), `None` for a
+    /// run outside one. It is loaded where `scope_task` is and never defaults to `None` on a read error. A foreground child inherits it.
+    AgentRun { run: uuid::Uuid, user_present: bool, depth: i32, nest: bool, scope_task: Option<uuid::Uuid>, budget_root: Option<uuid::Uuid> },
 }
 
 impl TurnKind {
@@ -139,6 +142,14 @@ impl TurnContext {
     pub fn scope_task(&self) -> Option<uuid::Uuid> {
         match self.kind {
             TurnKind::AgentRun { scope_task, .. } => scope_task,
+            _ => None,
+        }
+    }
+
+    /// The root task of the budgeted tree this context's model calls are counted against; `None` for every kind but an `AgentRun` in one.
+    pub fn budget_root(&self) -> Option<uuid::Uuid> {
+        match self.kind {
+            TurnKind::AgentRun { budget_root, .. } => budget_root,
             _ => None,
         }
     }
@@ -4798,7 +4809,7 @@ pub(crate) fn usage_context(ctx: &TurnContext, source: kubeclaw_store::usage::So
         agent_run_id: None,
         source,
         via: None,
-        tree: None,
+        tree: ctx.budget_root(),
     }
 }
 
@@ -6740,8 +6751,32 @@ pub(crate) mod claims_site_tests {
         }
         let scope = uuid::Uuid::new_v4();
         let mut run = ctx_for(uuid::Uuid::new_v4());
-        run.kind = TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: false, depth: 0, nest: false, scope_task: Some(scope) };
+        run.kind = TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: false, depth: 0, nest: false, scope_task: Some(scope), budget_root: None };
         assert_eq!(run.scope_task(), Some(scope));
+    }
+
+    #[test]
+    fn budget_root_is_none_for_every_other_turn_kind() {
+        for kind in [TurnKind::Inbound, TurnKind::Scheduled, TurnKind::TaskResult] {
+            let mut c = ctx_for(uuid::Uuid::new_v4());
+            c.kind = kind;
+            assert_eq!(c.budget_root(), None, "{kind:?}");
+        }
+        let root = uuid::Uuid::new_v4();
+        let mut run = ctx_for(uuid::Uuid::new_v4());
+        run.kind = TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: false, depth: 0, nest: false, scope_task: None, budget_root: Some(root) };
+        assert_eq!(run.budget_root(), Some(root));
+    }
+
+    #[test]
+    fn usage_context_carries_the_budget_root_only_for_an_agent_run() {
+        let root = uuid::Uuid::new_v4();
+        let mut c = ctx_for(uuid::Uuid::new_v4());
+        assert_eq!(usage_context(&c, kubeclaw_store::usage::Source::Turn).tree, None);
+        c.kind = TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: false, depth: 0, nest: false, scope_task: None, budget_root: Some(root) };
+        assert_eq!(usage_context(&c, kubeclaw_store::usage::Source::Turn).tree, Some(root));
+        c.kind = TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: false, depth: 0, nest: false, scope_task: None, budget_root: None };
+        assert_eq!(usage_context(&c, kubeclaw_store::usage::Source::Turn).tree, None);
     }
 
     #[test]
@@ -6754,7 +6789,7 @@ pub(crate) mod claims_site_tests {
         for kind in [
             TurnKind::Scheduled,
             TurnKind::TaskResult,
-            TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: true, depth: 0, nest: false, scope_task: None },
+            TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: true, depth: 0, nest: false, scope_task: None, budget_root: None },
         ] {
             c.kind = kind;
             assert_eq!(sender_principal_for_row(&c), None, "{kind:?}");
@@ -6857,7 +6892,7 @@ pub(crate) mod claims_site_tests {
         // An agent run: never, even under a user (its approvals route to the root gate).
         for user_present in [true, false] {
             let mut run = ctx_for(uuid::Uuid::new_v4());
-            run.kind = TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present, depth: 1, nest: false, scope_task: None };
+            run.kind = TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present, depth: 1, nest: false, scope_task: None, budget_root: None };
             assert!(approval_context_of(&run).is_none(), "agent run, user_present={user_present}");
         }
     }

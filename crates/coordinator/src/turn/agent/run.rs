@@ -164,7 +164,17 @@ pub(crate) fn inner_context(deps: &TurnDeps, parent: &TurnContext, adm: &AgentAd
     inner_context_with(parent, adm, nest)
 }
 
-/// `inner_context` with `nest` decided. A child inherits the parent's scope task (`None` under any other kind).
+/// [`inner_context`] for a run whose budget root is known from outside the parent (a gateway-started run: its parent is no run, the
+/// root comes from the verified delegation claim).
+pub(crate) fn inner_context_rooted(deps: &TurnDeps, parent: &TurnContext, adm: &AgentAdmission, budget_root: Option<Uuid>) -> TurnContext {
+    let mut inner = inner_context(deps, parent, adm);
+    if let TurnKind::AgentRun { budget_root: root, .. } = &mut inner.kind {
+        *root = budget_root;
+    }
+    inner
+}
+
+/// `inner_context` with `nest` decided. A child inherits the parent's scope task and budget root (`None` under any other kind).
 fn inner_context_with(parent: &TurnContext, adm: &AgentAdmission, nest: bool) -> TurnContext {
     let run = adm.run_id;
     TurnContext {
@@ -178,7 +188,7 @@ fn inner_context_with(parent: &TurnContext, adm: &AgentAdmission, nest: bool) ->
         origin: parent.origin,
         native_identity: parent.native_identity.clone(),
         native_message_id: parent.native_message_id.clone(),
-        kind: TurnKind::AgentRun { run, user_present: super::user_present(parent), depth: adm.run_depth, nest, scope_task: parent.scope_task() },
+        kind: TurnKind::AgentRun { run, user_present: super::user_present(parent), depth: adm.run_depth, nest, scope_task: parent.scope_task(), budget_root: parent.budget_root() },
     }
 }
 
@@ -1489,13 +1499,50 @@ mod tests {
             turn_id: crate::ids::TurnId("t".into()),
         };
         let scope = Uuid::new_v4();
-        parent.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: true, scope_task: Some(scope) };
+        parent.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: true, scope_task: Some(scope), budget_root: None };
         assert_eq!(inner_context_with(&parent, &adm, false).scope_task(), Some(scope));
-        parent.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: true, scope_task: None };
+        parent.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: true, scope_task: None, budget_root: None };
         assert_eq!(inner_context_with(&parent, &adm, false).scope_task(), None);
         for kind in [TurnKind::Inbound, TurnKind::Scheduled, TurnKind::TaskResult] {
             parent.kind = kind;
             assert_eq!(inner_context_with(&parent, &adm, false).scope_task(), None, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn inner_context_inherits_budget_root_like_scope_task() {
+        let adm = AgentAdmission {
+            owner: Uuid::new_v4(),
+            run_id: Uuid::new_v4(),
+            profile: crate::turn::agent::tool_call_profile("t"),
+            effective: Vec::new(),
+            task: String::new(),
+            tool_use_id: String::new(),
+            deadline: None,
+            guard: None,
+            attachments: Vec::new(),
+            run_depth: 1,
+        };
+        let mut parent = TurnContext {
+            started_via: None,
+            kind: TurnKind::Inbound,
+            native_identity: None,
+            native_message_id: None,
+            origin: Default::default(),
+            conversation: crate::ids::ConversationId(Uuid::new_v4()),
+            principal: kubeclaw_store::PrincipalId(Uuid::new_v4()),
+            channel_instance: "chan".into(),
+            conversation_ref: "conv".into(),
+            turn_id: crate::ids::TurnId("t".into()),
+        };
+        let root = Uuid::new_v4();
+        parent.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: true, scope_task: Some(root), budget_root: Some(root) };
+        assert_eq!(inner_context_with(&parent, &adm, false).budget_root(), Some(root));
+        parent.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: true, scope_task: Some(root), budget_root: None };
+        assert_eq!(inner_context_with(&parent, &adm, false).budget_root(), None);
+        for kind in [TurnKind::Inbound, TurnKind::Scheduled, TurnKind::TaskResult] {
+            parent.kind = kind;
+            assert_eq!(inner_context_with(&parent, &adm, false).budget_root(), None, "{kind:?}");
         }
     }
 

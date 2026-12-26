@@ -602,6 +602,7 @@ async fn an_agent_run_context_uses_its_own_principal() {
         depth: 1,
         nest: false,
         scope_task: None,
+        budget_root: None,
     };
     // The run's context carries its owner as the principal; the volume is keyed by it, never by a run id.
     let decls = vec![VolumeDecl {

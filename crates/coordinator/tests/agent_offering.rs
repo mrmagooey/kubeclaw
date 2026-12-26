@@ -194,10 +194,10 @@ async fn run_agent_is_offered_only_with_tool_and_profile_grants() {
 
     // Inside a run nothing is offered, whatever the grants say (twin: the same principal's ordinary turn above).
     let mut inner = ctx(&w).await;
-    inner.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: false, scope_task: None };
+    inner.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: false, scope_task: None, budget_root: None };
     assert!(agent_names(&visible(&w, &inner).await).is_empty(), "an AgentRun context is never offered the agent tools");
     let run = Uuid::new_v4();
-    inner.kind = TurnKind::AgentRun { run, user_present: false, depth: 0, nest: false, scope_task: None };
+    inner.kind = TurnKind::AgentRun { run, user_present: false, depth: 0, nest: false, scope_task: None, budget_root: None };
     assert_eq!((inner.agent_run(), inner.kind.as_str()), (Some(run), "agent_run"));
     assert_eq!(c.agent_run(), None, "an ordinary turn has no run");
 }
@@ -645,7 +645,7 @@ async fn inner_calls_carry_the_run_in_the_audit_and_cannot_be_approved() {
 
     let run = Uuid::new_v4();
     let mut inner = ctx(&w).await;
-    inner.kind = TurnKind::AgentRun { run, user_present: false, depth: 0, nest: false, scope_task: None };
+    inner.kind = TurnKind::AgentRun { run, user_present: false, depth: 0, nest: false, scope_task: None, budget_root: None };
     turn(&w, inner).await;
     assert_eq!(result_of(&w, "c1"), "This tool requires approval but no user is present to approve it.", "a run can never prompt a user");
     assert!(w.jobs.received().len() == 1, "positive control: the ungated tool ran, the gated one did not");

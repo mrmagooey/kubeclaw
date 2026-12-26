@@ -299,6 +299,7 @@ mod tests {
                     depth: 0,
                     nest: false,
                     scope_task,
+                    budget_root: None,
                 },
                 conversation,
             )

@@ -968,3 +968,16 @@ async fn a_client_that_disconnects_cancels_the_run_and_frees_its_permits() {
     let (status, v) = w.go().await;
     assert_eq!(status, 200, "the permits were released: {v}");
 }
+
+#[tokio::test]
+async fn a_gateway_started_foreground_run_takes_its_root_from_the_claim_tree() {
+    let script = Script::new(ok_result());
+    let w = world(Opts { launcher: Some(script.clone()), ..Opts::default() }).await;
+    let root = Uuid::new_v4();
+    let mut with_tree = w.claims(VIA);
+    with_tree.tree = Some(root.to_string());
+    assert_eq!(w.post(&w.token(&with_tree), &go()).await.0, 200);
+    assert_eq!(w.post(&w.token(&w.claims(VIA)), &go()).await.0, 200);
+    let seen = script.seen.lock().unwrap();
+    assert_eq!(seen.iter().map(|r| r.tree).collect::<Vec<_>>(), vec![Some(root), None], "the root is the verified claim's tree, and none without one");
+}

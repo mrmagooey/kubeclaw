@@ -38,6 +38,8 @@ pub const AGENT_REGISTRATION_FAILED_TEXT: &str = "subagent could not be started"
 pub const RESTART_TEXT: &str = "coordinator_restarted";
 /// What the task of a run that could not even begin completes with.
 pub const RUN_FAILED_TEXT: &str = "the subagent could not be run";
+/// The final text of a run whose task budget could not be read when it started or resumed.
+pub const BUDGET_UNREADABLE_TEXT: &str = "task budget could not be checked; try again";
 /// A panic inside a run.
 pub const RUN_PANIC_TEXT: &str = "the subagent stopped unexpectedly";
 
@@ -71,10 +73,10 @@ pub fn agent_started(task_id: &str, profile: &str, task: &str) -> String {
 ///
 /// N3: `nest` (whether the run is offered `run_agent`) is computed by the caller from the profile snapshot and the CURRENT maximum depth;
 /// the run's own depth is the row's.
-pub(crate) fn background_context(row: &RunRow, nest: bool, scope_task: Option<Uuid>) -> TurnContext {
+pub(crate) fn background_context(row: &RunRow, nest: bool, scope_task: Option<Uuid>, budget_root: Option<Uuid>) -> TurnContext {
     TurnContext {
         started_via: row.started_via.as_deref().map(Arc::from),
-        kind: TurnKind::AgentRun { run: row.id, user_present: false, depth: row.run_depth, nest, scope_task },
+        kind: TurnKind::AgentRun { run: row.id, user_present: false, depth: row.run_depth, nest, scope_task, budget_root },
         native_identity: None,
         native_message_id: None,
         origin: crate::secrets::resolve::TurnOrigin::not_direct(),
@@ -108,10 +110,21 @@ async fn resolve_scope_task(deps: &TurnDeps, run: Uuid, task_id: TaskId) -> Opti
 /// The run's turn context, or `None` after ending the run as failed: a run whose scope task cannot be resolved must not go on (see
 /// [`resolve_scope_task`]).
 async fn run_context_or_end(deps: &TurnDeps, row: &RunRow, nest: bool, (owner, task_id): (Uuid, TaskId), guard: &mut RunRowGuard) -> Option<TurnContext> {
-    match resolve_scope_task(deps, row.id, task_id).await {
-        Some(scope_task) => Some(background_context(row, nest, Some(scope_task))),
-        None => {
-            end_failed(deps, row.id, owner, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
+    let Some(scope_task) = resolve_scope_task(deps, row.id, task_id).await else {
+        end_failed(deps, row.id, owner, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
+        return None;
+    };
+    rooted_context_or_end(deps, row, nest, (owner, task_id), scope_task, guard).await
+}
+
+/// [`run_context_or_end`] once the scope task is known: reads the root of the task's budgeted tree. A read error ends the run (never a
+/// context without the root, which would escape the ceiling).
+async fn rooted_context_or_end(deps: &TurnDeps, row: &RunRow, nest: bool, (owner, task_id): (Uuid, TaskId), scope_task: Uuid, guard: &mut RunRowGuard) -> Option<TurnContext> {
+    match kubeclaw_store::task_budget::budget_root_of(&deps.pool, scope_task).await {
+        Ok(budget_root) => Some(background_context(row, nest, Some(scope_task), budget_root)),
+        Err(error) => {
+            tracing::error!(?error, run = %row.id, task = %task_id.0, "reading a background run's task budget failed: the run is ended");
+            end_failed(deps, row.id, owner, task_id, &row.profile, BUDGET_UNREADABLE_TEXT, guard).await;
             None
         }
     }
@@ -1121,9 +1134,9 @@ mod tests {
     fn background_context_carries_started_via() {
         let mut row = row_with_depth(0);
         row.started_via = Some("capability:echo".into());
-        assert_eq!(background_context(&row, false, None).started_via.as_deref(), Some("capability:echo"));
+        assert_eq!(background_context(&row, false, None, None).started_via.as_deref(), Some("capability:echo"));
         row.started_via = None;
-        assert_eq!(background_context(&row, false, None).started_via, None);
+        assert_eq!(background_context(&row, false, None, None).started_via, None);
     }
 
     struct NullSink;
@@ -1191,12 +1204,37 @@ mod tests {
         assert!(ctx.is_none(), "an unresolvable scope task gives no context");
     }
 
+    /// A store error while the task's budget root is read ENDS the run: no context is built, so the run never goes on without its root.
+    /// The pool points at nothing: every read fails.
+    #[tokio::test]
+    async fn a_resume_whose_budget_read_fails_ends_the_run_failed() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(300))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let deps = deps_on(&pool);
+        let row = row_with_depth(0);
+        let (owner, task) = (Uuid::new_v4(), TaskId(Uuid::new_v4()));
+        let mut guard = RunRowGuard::new(&pool, row.id, owner, &row.profile, "background", "model", 0);
+        let ctx = rooted_context_or_end(&deps, &row, false, (owner, task), Uuid::new_v4(), &mut guard).await;
+        assert!(ctx.is_none(), "an unreadable budget gives no context, never one without the root");
+        assert_eq!(BUDGET_UNREADABLE_TEXT, "task budget could not be checked; try again");
+    }
+
+    #[test]
+    fn background_context_carries_the_budget_root() {
+        let row = row_with_depth(0);
+        let root = Uuid::new_v4();
+        assert_eq!(background_context(&row, false, Some(root), Some(root)).budget_root(), Some(root));
+        assert_eq!(background_context(&row, false, Some(root), None).budget_root(), None);
+    }
+
     #[test]
     fn background_context_carries_the_scope_task() {
         let row = row_with_depth(0);
         let scope = Uuid::new_v4();
-        assert_eq!(background_context(&row, false, Some(scope)).scope_task(), Some(scope));
-        assert_eq!(background_context(&row, true, None).scope_task(), None);
+        assert_eq!(background_context(&row, false, Some(scope), None).scope_task(), Some(scope));
+        assert_eq!(background_context(&row, true, None, None).scope_task(), None);
     }
 
     #[test]

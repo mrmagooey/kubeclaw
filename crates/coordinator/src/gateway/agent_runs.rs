@@ -363,6 +363,15 @@ async fn foreground(
             return Err(refuse(state, principal, &via, &resource, Reason::TurnEnded, agent_run).await)
         }
     }
+    // The root of the budgeted tree comes from the verified claim only. A value that does not parse cannot occur after verification; it is
+    // refused here, never read as "no tree" (that would let the run escape the ceiling).
+    let tree = match claims.tree.as_deref().map(uuid::Uuid::parse_str).transpose() {
+        Ok(tree) => tree,
+        Err(_) => {
+            state.live_turns.refund_budget(&turn_id);
+            return Err(refuse(state, principal, &via, &resource, Reason::BadToken, agent_run).await);
+        }
+    };
     let ceiling = uses.agent_entry(&body.profile).and_then(kubeclaw_store::registry::AgentUse::ceiling).map(<[String]>::to_vec);
     // The launcher: identity and conversation come from the verified claims only.
     let refund = || state.live_turns.refund_budget(&turn_id);
@@ -378,6 +387,7 @@ async fn foreground(
             task: body.task,
             attachments: body.attachments,
             ceiling,
+            tree,
         })
         .await;
     match outcome {

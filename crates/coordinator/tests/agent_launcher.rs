@@ -116,7 +116,7 @@ fn request(w: &W, exp_in: i64) -> AgentRunRequest {
         token_exp: chrono::Utc::now().timestamp() + exp_in,
         profile: "general".to_string(),
         task: "go".to_string(),
-        attachments: vec![], ceiling: None,
+        attachments: vec![], ceiling: None, tree: None,
     }
 }
 
@@ -458,4 +458,50 @@ async fn the_tokens_remaining_window_bounds_a_run_whose_profile_allows_longer() 
     let r = ok(tokio::time::timeout(Duration::from_secs(60), w.launcher.start(request(&w, 27))).await.expect("the launcher must not hang"));
     assert_eq!(r.status.as_str(), "timed_out");
     assert!(began.elapsed() < Duration::from_secs(20), "cut at the token's window, not the profile's timeout: {:?}", began.elapsed());
+}
+
+async fn budgeted_root(w: &W) -> uuid::Uuid {
+    use kubeclaw_store::task::{self, CreateOutcome, NewTask, MAX_RUNNING_TASKS_PER_PRINCIPAL};
+    use kubeclaw_store::task_budget::TaskBudgetValues;
+    let conv = kubeclaw_store::conversation::load_or_create_conversation(&w.pool, CHAN, "thread-1").await.unwrap();
+    let nt = NewTask {
+        scope_from: None,
+        chain_depth: 0,
+        source: "capability",
+        id: None,
+        global_cap: None,
+        capability: "echo",
+        external_id: "root-1",
+        principal: w.ctx.principal,
+        channel_instance: CHAN,
+        conversation_ref: "thread-1",
+        conversation_id: conv.0,
+        origin_turn_id: "turn-root",
+        description: "scan",
+        deadline_seconds: 3600,
+        refuse: None,
+        origin_tool: None,
+        parent: None,
+        budget: Some(TaskBudgetValues { tokens: Some(1_000_000), cost_microusd: Some(1_000_000) }),
+        max_running_per_principal: MAX_RUNNING_TASKS_PER_PRINCIPAL,
+    };
+    match task::create_task(&w.pool, &nt).await.unwrap() {
+        CreateOutcome::Created(r) => r.id.0,
+        other => panic!("expected Created, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_gateway_started_foreground_run_takes_its_root_from_the_claim_tree() {
+    let measured = vec![StreamEvent::usage(10, Some(5)), StreamEvent::TextDelta("REPORT".into()), StreamEvent::End { stop_reason: "end_turn".into() }];
+    for with_tree in [true, false] {
+        let w = world(vec![measured.clone()], page_jobs(), plain_cap(), &["http_get"]).await;
+        let root = budgeted_root(&w).await;
+        let mut req = request(&w, 125);
+        req.tree = with_tree.then_some(root);
+        let r = ok(tokio::time::timeout(Duration::from_secs(30), w.launcher.start(req)).await.expect("the launcher must not hang"));
+        assert_eq!(r.status.as_str(), "completed");
+        let spent: i64 = sqlx::query_scalar("SELECT spent_tokens FROM task WHERE id = $1").bind(root).fetch_one(&w.pool).await.unwrap();
+        assert_eq!(spent, if with_tree { 15 } else { 0 }, "the run's call is counted on the claim's root only");
+    }
 }

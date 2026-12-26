@@ -305,6 +305,7 @@ mod tests {
             depth: 0,
             nest: false,
             scope_task: None,
+            budget_root: None,
         };
         assert!(!t.offered_in(&ctx(run)));
     }

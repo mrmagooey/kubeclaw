@@ -476,7 +476,7 @@ async fn admission_refuses_above_the_maximum_when_called_directly() {
     for depth in 0..2 {
         let mut c = common::turn_ctx(&w.pool, w.alice, CHAN, "thread-1").await;
         c.turn_id = root.turn_id.clone();
-        c.kind = TurnKind::AgentRun { run: if depth == 0 { top.run_id } else { Uuid::new_v4() }, user_present: false, depth, nest: true, scope_task: None };
+        c.kind = TurnKind::AgentRun { run: if depth == 0 { top.run_id } else { Uuid::new_v4() }, user_present: false, depth, nest: true, scope_task: None, budget_root: None };
         in_run.push(c);
     }
 
@@ -509,7 +509,7 @@ async fn a_capability_started_run_is_not_offered_run_agent() {
         token_exp: chrono::Utc::now().timestamp() + 125,
         profile: "nester".to_string(),
         task: "go".to_string(),
-        attachments: vec![], ceiling: None,
+        attachments: vec![], ceiling: None, tree: None,
     };
     let outcome = tokio::time::timeout(HANG, launcher.start(req)).await.expect("the launcher must not hang");
     assert!(matches!(outcome, AgentRunOutcome::Ok(_)), "{outcome:?}");
@@ -525,12 +525,12 @@ async fn offer_inside_a_run_gives_run_agent_only_and_only_when_nesting() {
     let mut inner = common::turn_ctx(&w.pool, w.alice, CHAN, "thread-1").await;
     let outer = visible(&w, &inner).await;
     assert_eq!(names_of(&outer), [RUN, START], "the turn is offered both (twin)");
-    inner.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: true, scope_task: None };
+    inner.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: true, scope_task: None, budget_root: None };
     let v = visible(&w, &inner).await;
     assert_eq!(names_of(&v), [RUN], "a nesting run is offered run_agent only, never start_agent");
     let desc = &v.iter().find(|t| t.name == RUN).unwrap().description;
     assert!(desc.contains("- child:") && !desc.contains("bgonly"), "foreground-capable profiles only: {desc}");
-    inner.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: false, scope_task: None };
+    inner.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: false, scope_task: None, budget_root: None };
     assert!(names_of(&visible(&w, &inner).await).is_empty(), "nest false: nothing");
 }
 
@@ -1000,7 +1000,7 @@ async fn a_principal_lacking_the_agent_grant_is_refused_at_depth_one_and_spends_
     let top = agent::admit(&w.deps, &root, &v, tool, "toolu_top", &args).await.unwrap().expect("depth 0");
     let mut c = common::turn_ctx(&w.pool, w.alice, CHAN, "thread-1").await;
     c.turn_id = root.turn_id.clone();
-    c.kind = TurnKind::AgentRun { run: top.run_id, user_present: false, depth: 0, nest: true, scope_task: None };
+    c.kind = TurnKind::AgentRun { run: top.run_id, user_present: false, depth: 0, nest: true, scope_task: None, budget_root: None };
     sqlx::query("DELETE FROM role_permission WHERE resource = 'agent:child'").execute(&w.pool).await.unwrap();
     let before = rows(&w.pool).await.len();
     let refused = agent::admit(&w.deps, &c, &v, tool, "toolu_a", &args).await.unwrap().expect_err("no agent:child grant");
@@ -1024,7 +1024,7 @@ async fn a_background_start_from_a_run_context_is_refused_by_admission() {
     assert!(agent::abandon(&w.pool, ok.run_id, ok.owner).await);
     let mut c = common::turn_ctx(&w.pool, w.alice, CHAN, "thread-1").await;
     c.turn_id = root.turn_id.clone();
-    c.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: true, scope_task: None };
+    c.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: true, scope_task: None, budget_root: None };
     let before = rows(&w.pool).await.len();
     let refused = agent::admit(&w.deps, &c, &v, start, "toolu_bg", &args).await.unwrap().expect_err("background from a run");
     assert_eq!(refused.1["content"][0]["text"], agent::PROFILE_NOT_AVAILABLE);

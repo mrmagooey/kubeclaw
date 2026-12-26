@@ -305,7 +305,7 @@ mod tests {
         };
         let run = uuid::Uuid::new_v4();
         let mut inner = ctx();
-        inner.kind = crate::turn::TurnKind::AgentRun { run, user_present: false, depth: 0, nest: false, scope_task: None };
+        inner.kind = crate::turn::TurnKind::AgentRun { run, user_present: false, depth: 0, nest: false, scope_task: None, budget_root: None };
         assert_eq!(mint(&inner), Some(run.to_string()));
         assert_eq!(mint(&ctx()), None, "the parent turn's token carries no run");
     }
