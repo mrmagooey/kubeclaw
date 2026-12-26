@@ -3055,7 +3055,7 @@ Each row is a path a call can take, each column a defence. `yes`: the defence ru
 | Inner calls of a model-started background run | yes | yes | yes | yes | n/a |
 | Inner calls of a capability-started background run | yes | yes | yes | lever | yes |
 | An in-line background tool inside a run | yes | yes | yes | lever | yes |
-| Sandbox exec (`kubeclaw/sandbox_exec`) | yes | yes | yes | yes | yes |
+| Sandbox exec (`kubeclaw/sandbox_exec`) | yes | yes | yes | lever | yes |
 | `POST /v1/tool-calls` | yes | yes | yes | lever | n/a |
 | A nested `/mcp` call, user mode | yes | no | lever | yes | n/a |
 | A nested `/mcp` call, task mode | yes | no | lever | no | n/a |
@@ -3066,9 +3066,9 @@ Each row is a path a call can take, each column a defence. `yes`: the defence ru
 What the cells that are not obvious mean:
 
 - **Approvals, rows 1 to 4.** The user who started the turn is asked. A run whose parent had no user (a scheduled turn) is not offered a gated tool and refuses a guard `ask` (`no_user`); a model-started background run parks and the user decides ([5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)). The call never runs unapproved.
-- **Approvals, rows 5, 6 and 8, `lever`.** In a run your capability started, a gated tool is not offered and a guard `ask` is refused unless the operator set `approvals: true` on your `uses.agents` entry; then the run parks and the user decides ([5q, "Approvals inside background runs"](#approvals-inside-background-runs)). An in-line tool takes the rule of the run it sits in. `POST /v1/tool-calls` asks only when the start sets `approvals: true`; the call then waits as `waiting`.
+- **Approvals, rows 5 to 8, `lever`.** In a run your capability started, a gated tool is not offered and a guard `ask` is refused unless the operator set `approvals: true` on your `uses.agents` entry; then the run parks and the user decides ([5q, "Approvals inside background runs"](#approvals-inside-background-runs)). An in-line tool takes the rule of the run it sits in. `POST /v1/tool-calls` asks only when the start sets `approvals: true`; the call then waits as `waiting`.
 - **Target scope, rows 5 to 7.** `yes` when the task holds a scope ([5q, "The target scope"](#5q-starting-subagent-runs-post-v1agent-runs)): the scope belongs to a capability's background start and to the tasks its runs create, so a run the model started has none (`n/a`). For a sandbox, a scoped run is refused a sandbox shared with other work and an operator egress profile pod unless the operator turned on per-task network policies.
-- **Sandbox exec, row 7.** The sandbox's own approval mode decides the prompt. A run your capability started is offered the tool only when its `uses.agents` entry has `approvals: true`, the profile names `kubeclaw/sandbox_exec` and the user holds `invoke sandbox:<name>` ([porting an agent framework](#execution-for-your-engines-tools)).
+- **Sandbox exec, row 7.** The approvals cell is `lever` because of the rule above: a model-started run asks the user, and a run your capability started has the tool only when the operator set `approvals: true`. The sandbox's own approval mode decides the prompt. A run your capability started is offered the tool only when its `uses.agents` entry has `approvals: true`, the profile names `kubeclaw/sandbox_exec` and the user holds `invoke sandbox:<name>` ([porting an agent framework](#execution-for-your-engines-tools)).
 - **Nested rows, `on_tool_call`.** The guards run after authorization and the quota and before the callee is dialled ([5n-4](#5n-4-mandatory-scope-hook_configscope), "`/mcp`"). A capability's own guard never judges its own calls, and in service mode the guards run unless the operator set `KUBECLAW_GATEWAY_SERVICE_GUARDS=off`.
 - **Nested rows, `on_tool_result` `no`.** No `on_tool_result` guard sees a nested result, in any of the three modes. A native run does not have this gap.
 - **Nested rows, output rules `lever`.** A rule filters a nested result only when it was stored with `apply_to_nested: true` (`kubeclaw-admin tool-output-rule put --apply-to-nested`), the same in all three modes. The operator holds this lever, not you.

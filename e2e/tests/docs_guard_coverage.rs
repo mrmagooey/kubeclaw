@@ -86,7 +86,7 @@ const MATRIX: [(&str, [&str; 5]); 13] = [
     ),
     (
         "Sandbox exec (`kubeclaw/sandbox_exec`)",
-        ["yes", "yes", "yes", "yes", "yes"],
+        ["yes", "yes", "yes", "lever", "yes"],
     ),
     (
         "`POST /v1/tool-calls`",
@@ -587,7 +587,10 @@ fn install_states_the_keyring_levers_window_metric_and_upgrade() {
             "one nullable column",
             "replaces one partial index",
             "no row is rewritten",
-            "Rolling upgrade is safe",
+            "Rolling upgrade is safe apart from that pause",
+            "scans the whole `task` table once to build the index",
+            "blocks every read and write of `task` from the other replicas until the migration commits",
+            "a notice can be sent twice",
             "An older leader keeps three attempts and never writes `cap_notify_next_at`",
             "A row it left at three attempts that ended within the last 24 hours is retried once more",
             "the first sweeps after the upgrade close every older undelivered row at once as `expired`, in batches of 500",
@@ -620,6 +623,8 @@ fn project_state_has_the_row_numbers_and_risks_582_to_586() {
                 "more than 24 hours",
                 "`409`",
                 "`expired`",
+                "up to about 150 times",
+                "10 per sweep tick",
             ],
         ),
         (

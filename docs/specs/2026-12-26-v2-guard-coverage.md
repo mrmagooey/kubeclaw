@@ -1,6 +1,6 @@
 # v2 guard coverage for agent engines and durable cancel notices
 
-Status: design, coherence-reviewed, not built. Paths are relative to the repository root. It adds one migration (`0129`, the `task` table only), one metric family, two additive members of the task-ended notification, one source-scan test file, one new section of the capability author guide ("Guarding an agent engine") and the INSTALL and PROJECT-STATE text that goes with them. It adds no RBAC rule, no network rule, no environment variable and no chart value. The only default that changes is how long and how often a capability is told that its task was cancelled or timed out, which is the point of the change.
+Status: built; the cluster e2e passed 2/2 on a minikube cluster with Cilium (Rust plane). Paths are relative to the repository root. It adds one migration (`0129`, the `task` table only), one metric family, two additive members of the task-ended notification, one source-scan test file, one new section of the capability author guide ("Guarding an agent engine") and the INSTALL and PROJECT-STATE text that goes with them. It adds no RBAC rule, no network rule, no environment variable and no chart value. The only default that changes is how long and how often a capability is told that its task was cancelled or timed out, which is the point of the change.
 
 ## 1. Context and request
 
@@ -61,7 +61,7 @@ Not part of this change: the operator rule table, per-run output-rule scope, can
 | GC26 | Nested results | Documented, not built: the new section and INSTALL name `apply_to_nested` as the engine-facing lever and the guard blind spot as accepted risk 586. The default of `apply_to_nested` does not change. |
 | GC27 | Task handle docs | The section states that a task handle returned from a call inside a subagent run, or from a nested `/mcp` call, is dropped with a server-side warning only; that the later completion answers an empty `404`; and that a capability does not retry that `404` past 30 seconds. |
 | GC28 | Gated call docs | The section states the supported route for a gated call under a task: start a background agent run with `approvals: true`; it parks and the user decides; with the risk 498 cross-reference. |
-| GC29 | Tests | Unit, integration, cluster (compile-checked unless a cluster is reachable) and docs tests as listed in section 9; every refusal, skip and expiry test is mutation-checked. |
+| GC29 | Tests | Unit, integration, cluster (the cluster test ran 2/2 on a minikube cluster with Cilium, Rust plane) and docs tests as listed in section 9; every refusal, skip and expiry test is mutation-checked. |
 | GC30 | Out of scope | The items of section 10. |
 
 Coverage of the design decisions: where the docs live and what they hold (GC2 to GC9); durability (GC10 to GC16, GC21); payload and vocabulary (GC17, GC18); observability (GC19); semantics and edge cases (GC20, GC15); pinning (GC22, GC23); flags and deferrals (GC24 to GC28, GC30).
@@ -220,7 +220,7 @@ Columns: `on_tool_call` guard, `on_tool_result` guard, operator output rules, ap
 
 ## 9. Tests
 
-Levels that do not apply: the guide section, INSTALL, PROJECT-STATE and CHANGELOG changes are docs only, tested by string-presence tests, not by running code. The dispatch scan is a unit-level source scan; it has no cluster counterpart. The only part that touches a real cluster is the end-to-end notice, which cannot run on the host that writes it and is compile-checked unless a cluster is reachable.
+Levels that do not apply: the guide section, INSTALL, PROJECT-STATE and CHANGELOG changes are docs only, tested by string-presence tests, not by running code. The dispatch scan is a unit-level source scan; it has no cluster counterpart. The only part that touches a real cluster is the end-to-end notice (`cancel_notices`), which ran 2/2 on a minikube cluster with Cilium (Rust plane).
 
 ### 9.1 Unit (no database, no cluster)
 
