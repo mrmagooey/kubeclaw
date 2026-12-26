@@ -2249,42 +2249,59 @@ mod tests {
         }
     }
 
+    /// The largest canonical scope the parser accepts: 16 targets sized to exactly 2048 canonical bytes.
+    fn max_scope() -> ScopeClaim {
+        let sized = |extra: usize| {
+            let mut targets: Vec<_> = (0..16)
+                .map(|i| serde_json::json!({"host": format!("h{i:02}.example.com")}))
+                .collect();
+            let (mut remaining, mut i) = (extra, 0usize);
+            while remaining > 0 {
+                let take = remaining.min(60);
+                let cur = targets[i % 16]["host"].as_str().unwrap().to_string();
+                targets[i % 16] = serde_json::json!({"host": format!("{}.{cur}", "x".repeat(take))});
+                remaining = remaining.saturating_sub(take + 1);
+                i += 1;
+            }
+            serde_json::json!({ "targets": targets })
+        };
+        let scope = (1000..1600usize)
+            .filter_map(|e| TargetScope::parse(&sized(e)).ok())
+            .find(|s| s.canonical_string().len() == 2048)
+            .expect("a scope of exactly 2048 canonical bytes exists");
+        ScopeClaim::Scoped { root: Uuid::parse_str(SCOPE_ROOT).unwrap(), scope: std::sync::Arc::new(scope) }
+    }
+
     #[test]
     fn scoped_delegation_with_tree_stays_within_the_ceiling() {
         let ring = KeyRing::generate("k1");
-        let sc = big_scope();
-        let mint = |pad: usize, tree: Option<String>| {
+        let ttl = Duration::from_secs(60);
+        // The largest real shape: the maximal scope, the longest capability name (61 characters), a tree.
+        let via = format!("capability:{}", "n".repeat(61));
+        for base in [turn_claims(&via), task_claims()] {
+            let mut c = DelegationClaims { tree: Some(DelegationClaims::test_tree()), ..base };
+            c.via = via.clone();
+            c.scope = max_scope();
+            let token = ring.mint_delegation(&c, ttl).expect("the largest real scoped delegation mints");
+            eprintln!("largest real scoped delegation: {} of {SCOPED_TOKEN_MAX_BYTES} bytes", token.len());
+            assert!(token.len() < SCOPED_TOKEN_MAX_BYTES, "{} bytes", token.len());
+            let margin = SCOPED_TOKEN_MAX_BYTES - token.len();
+            // Measured at about 3.4 KiB; at least half of the ceiling stays free.
+            assert!(margin > SCOPED_TOKEN_MAX_BYTES / 2, "margin {margin} of {SCOPED_TOKEN_MAX_BYTES}");
+            assert_eq!(ring.verify_delegation(&token).unwrap(), c);
+            // The cap is what refuses: the same token against a cap just under its size is too large.
+            assert!(check_scoped_len(&token, token.len()).is_ok());
+            assert!(check_scoped_len(&token, token.len() - 1).is_err());
+        }
+        // Padding `via` until the ceiling is reached refuses with the named error, with or without the tree.
+        let pad_mint = |pad: usize| {
             let mut c = turn_claims(&format!("capability:{}", "v".repeat(pad)));
-            c.scope = sc.clone();
-            c.tree = tree;
-            ring.mint_delegation(&c, Duration::from_secs(60))
+            c.scope = max_scope();
+            c.tree = Some(DelegationClaims::test_tree());
+            ring.mint_delegation(&c, ttl)
         };
-        // The largest padding that fits without `tree`.
-        let mut pad = 0;
-        while mint(pad + 100, None).is_ok() {
-            pad += 100;
-            assert!(pad < 40_000);
-        }
-        while mint(pad + 1, None).is_ok() {
-            pad += 1;
-        }
-        let plain = mint(pad, None).unwrap();
-        assert!(plain.len() <= SCOPED_TOKEN_MAX_BYTES);
-        // A real `via` is a capability name, far below the padded limit: the claim fits with the whole
-        // padding that a realistic name can use, and the ceiling stays 16 KiB.
-        let realistic = mint(200, Some(DelegationClaims::test_tree())).unwrap();
-        assert!(realistic.len() < SCOPED_TOKEN_MAX_BYTES / 2, "{}", realistic.len());
-        assert!(ring.verify_delegation(&realistic).is_ok());
-        // At the very edge the claim costs its encoded size and the mint refuses with the named error.
-        let edge = mint(pad, Some(DelegationClaims::test_tree()));
-        let extra = r#","tree":"00000000-0000-4000-8000-0000000000e1""#.len() * 4 / 3 + 4;
-        match edge {
-            Ok(t) => assert!(t.len() <= SCOPED_TOKEN_MAX_BYTES),
-            Err(e) => {
-                assert!(e.to_string().contains("scoped token too large"), "{e}");
-                assert!(plain.len() + extra > SCOPED_TOKEN_MAX_BYTES);
-            }
-        }
+        let err = pad_mint(SCOPED_TOKEN_MAX_BYTES).unwrap_err().to_string();
+        assert!(err.contains("scoped token too large"), "{err}");
         assert_eq!(SCOPED_TOKEN_MAX_BYTES, 16 * 1024);
     }
 
