@@ -189,8 +189,8 @@ async fn authenticate(
     let dest = match &entry.destination {
         Destination::Range { .. } => Some(raw_range_target(upstream_path).to_string()),
         Destination::Host { host, port } => Some(format!("{host}:{port}")),
-        // A job-gate refusal is always audited and reported, whatever the entry's shape; `-:0` is the shape of an event destination with no host.
-        _ if gated => Some("-:0".to_string()),
+        // A job-gate refusal is always audited and reported, whatever the entry's shape; `-:1` is a host-less destination the coordinator's event validation accepts (port 0 would be dropped).
+        _ if gated => Some("-:1".to_string()),
         _ => None,
     };
     if let Some(dest) = dest {

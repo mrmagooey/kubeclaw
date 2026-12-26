@@ -386,15 +386,6 @@ async fn peer_missing_is_peer_mismatch_in_enforce() {
         BindingMode::Enforce,
     ));
     let token = job_token(&r.ring, 3, false, &[]);
-    let before = series(BINDING);
-    let denied = run_gate(&r, &token, None).await.unwrap_err();
-    assert_eq!(denied.reason, Reason::PeerMismatch);
-    assert_eq!(denied.status, StatusCode::FORBIDDEN);
-    assert_eq!(
-        moved(&before, &series(BINDING)),
-        vec![(binding_series("enforce", "peer_missing"), 1)]
-    );
-    // The missing peer is told to the operator once per gate, not per request.
     let told = || {
         crate::proxy::LOG_LINES
             .get()
@@ -407,12 +398,22 @@ async fn peer_missing_is_peer_mismatch_in_enforce() {
             })
             .count()
     };
-    let after_first = told();
+    let before = series(BINDING);
+    // The line carries no job id, so count the lines before this test's first refusal and compare against that.
+    let lines_before = told();
+    let denied = run_gate(&r, &token, None).await.unwrap_err();
+    assert_eq!(denied.reason, Reason::PeerMismatch);
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        moved(&before, &series(BINDING)),
+        vec![(binding_series("enforce", "peer_missing"), 1)]
+    );
+    // The missing peer is told to the operator once per gate, not per request.
+    assert_eq!(told(), lines_before + 1);
     for _ in 0..3 {
         run_gate(&r, &token, None).await.unwrap_err();
     }
-    assert_eq!(told(), after_first);
-    assert!(after_first >= 1);
+    assert_eq!(told(), lines_before + 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -546,7 +547,7 @@ async fn legacy_broker_token_with_a_uuid_workload_is_counted_and_accepted() {
     assert!(moved(&before, &series("kubeclaw_broker_legacy_job_token_total")).is_empty());
 }
 
-/// docs/specs/2026-12-25-v2-token-binding.md TB37: the per-call user-credential token carries no `jid`, so the gate never
+/// The per-call user-credential token carries no `jid`, so the gate never
 /// asks the registry about it and never binds it, whatever the mode and even with no registry at all.
 #[tokio::test(start_paused = true)]
 async fn the_per_call_user_credential_token_is_never_asked_of_the_registry() {
@@ -1360,6 +1361,8 @@ async fn a_gate_refusal_on_a_verify_entry_over_a_path_is_audited_and_reported() 
         (mine[0].entry.as_str(), mine[0].reason),
         ("t-db", "job_ended")
     );
+    // The destination of a host-less refusal must be one the coordinator stores (its rule: host, port 1..=65535).
+    assert_eq!(mine[0].dest, "-:1");
 }
 
 // ---- the re-check of an open tunnel (paused clock, in-memory pipes: no real I/O to jump the clock) ----

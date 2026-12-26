@@ -576,6 +576,19 @@ mod tests {
     }
 
     #[test]
+    fn a_host_less_gate_refusal_event_is_stored() {
+        let now = Utc::now();
+        // The destination the broker reports for a job-gate refusal on an entry with no host.
+        let v = serde_json::json!({
+            "entry": "t-db", "dest": "-:1", "reason": "job_ended",
+            "at": now.to_rfc3339(), "count": 1
+        });
+        let got = validate(v, now, Source::Broker).expect("stored");
+        assert_eq!(got.dest, "-:1");
+        assert!(!valid_dest("-:0"));
+    }
+
+    #[test]
     fn each_source_takes_only_its_own_reasons() {
         for r in EgressReason::ALL {
             let cni = r == EgressReason::NetworkPolicy;
