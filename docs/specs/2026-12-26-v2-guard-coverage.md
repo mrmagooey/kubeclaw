@@ -141,9 +141,9 @@ RETURNING task.id
 
 ### 5.4 The sweep (GC15, GC16)
 
-`notify_capabilities` in `task/sweep.rs` becomes: leader gate (else 0); `expire_capability_notices(500)` and the `expired` count; fetch due rows (10); with no keyring, count `skipped` for each due row declined and return; otherwise per row (concurrently): erased rule, capability lookup, upstream check, token mint, `notify_task_ended` under 5 seconds. Delivered: `mark_capability_notified`, `delivered`. Failed or timed out: `record_capability_notify_failure`, `retried`. Closed without a call: `mark_capability_notified`, `skipped`. A row whose own bookkeeping errors is counted as a failed attempt as today, so it leaves the batch. New logic lives in `crates/coordinator/src/task/cap_notice.rs` (the mapping, the erased test, the outcome counter) so `notify_capabilities` and `notify_one` stay under the function-length ratchet.
+`notify_capabilities` in `task/sweep.rs` becomes: leader gate (else 0); `expire_capability_notices(500)` and the `expired` count; fetch due rows (10); with no keyring, return without a call and without counting (the rows stay due); otherwise per row (concurrently): erased rule, capability lookup, upstream check, token mint, `notify_task_ended` under 5 seconds. Delivered: `mark_capability_notified`, `delivered`. Failed or timed out: `record_capability_notify_failure`, `retried`. Closed without a call: `mark_capability_notified`, `skipped`. A row whose own bookkeeping errors is counted as a failed attempt as today, so it leaves the batch. New logic lives in `crates/coordinator/src/task/cap_notice.rs` (the mapping, the erased test, the outcome counter) so `notify_capabilities` and `notify_one` stay under the function-length ratchet.
 
-With no keyring the rows stay due and the `skipped` count grows each tick by the number of due rows (at most 10); they are counted `expired` when the window passes. This is documented, not hidden.
+With no keyring the rows stay due and nothing is counted while they wait; each is counted once, `expired`, when the window passes. `skipped` counts only rows closed without a call (GC15). This is documented, not hidden.
 
 ### 5.5 The notification
 
