@@ -167,6 +167,66 @@ async fn the_final_report_is_checked() {
     assert_failed_with(&w, id, TOKENS_TEXT).await;
 }
 
+/// A text reply that measures `input` prompt tokens and 5 output tokens.
+fn text_with_usage(text: &str, input: u32) -> Vec<StreamEvent> {
+    vec![
+        StreamEvent::usage(input, Some(5)),
+        StreamEvent::TextDelta(text.into()),
+        StreamEvent::End {
+            stop_reason: "end_turn".into(),
+        },
+    ]
+}
+
+async fn root_spent_tokens(w: &W) -> i64 {
+    sqlx::query_scalar("SELECT spent_tokens FROM task WHERE id = $1")
+        .bind(w.parent.id.0)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_summariser_call_is_counted_on_the_root() {
+    // The same shape as `run_compaction_is_checked`, with room: the summariser call runs and its spend lands on the root too.
+    let w = world_opts(Opts {
+        events: vec![
+            call_with_usage("t1", 10),
+            call_with_usage("t2", 146_000),
+            text_with_usage("SUMMARY", 20),
+            text_with_usage("REPORT", 30),
+        ],
+        ..Opts::default()
+    })
+    .await;
+    set_budget(&w, Some(10_000_000), None, 0).await;
+    let id = child(&w, "scan").await;
+    run_pending(&w).await;
+    assert_eq!(run_status(&w, id).await, "completed");
+    assert_eq!(w.llm.requests().len(), 4);
+    // 15 + 146_005 for the two loop calls, 25 for the summariser, 35 for the last loop call.
+    assert_eq!(root_spent_tokens(&w).await, 15 + 146_005 + 25 + 35);
+}
+
+#[tokio::test]
+async fn the_final_report_call_is_counted_on_the_root() {
+    let w = world_opts(Opts {
+        events: vec![call_with_usage("t1", 10), text_with_usage("REPORT", 7)],
+        ..Opts::default()
+    })
+    .await;
+    sqlx::query("UPDATE agent_profile SET max_iterations = 1 WHERE name = 'general'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    set_budget(&w, Some(10_000_000), None, 0).await;
+    child(&w, "scan").await;
+    run_pending(&w).await;
+    assert_eq!(w.llm.requests().len(), 2, "the loop call and the report");
+    // 15 for the loop call, 12 for the report.
+    assert_eq!(root_spent_tokens(&w).await, 15 + 12);
+}
+
 #[tokio::test]
 async fn an_unbudgeted_run_is_never_checked() {
     let w = world_opts(Opts {
@@ -277,7 +337,7 @@ async fn the_run_view_does_not_show_the_budget() {
 }
 
 #[tokio::test]
-async fn erase_mid_run_leaves_no_orphan_counter_write() {
+async fn a_counter_write_after_an_erase_lands_on_the_kept_row_and_after_a_delete_matches_no_row() {
     let w = world_opts(Opts {
         events: vec![reply("x")],
         ..Opts::default()
