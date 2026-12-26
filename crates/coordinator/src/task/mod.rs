@@ -5,6 +5,7 @@
 
 pub mod agent;
 pub mod background;
+pub mod cap_notice;
 pub mod create;
 pub mod delivery;
 pub mod events;

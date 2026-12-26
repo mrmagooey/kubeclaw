@@ -129,6 +129,7 @@ async fn notify_one(deps: &TurnDeps, keyring: &KeyRing, row: &TaskRow) -> anyhow
         &row.capability,
         crate::capability::delegation_ttl(),
     )?;
+    let (end_reason, actor) = super::cap_notice::pair_of(row);
     let sent = tokio::time::timeout(
         CAP_NOTIFY_TIMEOUT,
         deps.capabilities.notify_task_ended(
@@ -136,6 +137,8 @@ async fn notify_one(deps: &TurnDeps, keyring: &KeyRing, row: &TaskRow) -> anyhow
             &token,
             &row.external_id,
             row.status.as_str(),
+            end_reason.as_str(),
+            actor.as_str(),
         ),
     )
     .await;

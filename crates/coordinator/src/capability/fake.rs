@@ -43,6 +43,7 @@ pub struct FakeCapability {
     ctxs: Mutex<Vec<(String, CallContext)>>,
     user_tokens: Mutex<Vec<(String, Option<String>)>>,
     notices: Mutex<Vec<crate::capability::TaskNotice>>,
+    notice_causes: Mutex<Vec<(String, String)>>,
     notices_failing: std::sync::atomic::AtomicBool,
     list_error: Mutex<Option<(ErrorClass, Option<u16>)>>,
     call_error: Mutex<Option<(ErrorClass, Option<u16>)>>,
@@ -72,6 +73,7 @@ impl FakeCapability {
             ctxs: Mutex::new(Vec::new()),
             user_tokens: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
+            notice_causes: Mutex::new(Vec::new()),
             notices_failing: std::sync::atomic::AtomicBool::new(false),
             list_error: Mutex::new(None),
             call_error: Mutex::new(None),
@@ -101,6 +103,7 @@ impl FakeCapability {
             ctxs: Mutex::new(Vec::new()),
             user_tokens: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
+            notice_causes: Mutex::new(Vec::new()),
             notices_failing: std::sync::atomic::AtomicBool::new(false),
             list_error: Mutex::new(None),
             call_error: Mutex::new(None),
@@ -280,6 +283,14 @@ impl FakeCapability {
             .clone()
     }
 
+    /// The `(end_reason, actor)` of every `notify_task_ended`, aligned with [`Self::task_notices`].
+    pub fn task_notice_causes(&self) -> Vec<(String, String)> {
+        self.notice_causes
+            .lock()
+            .expect("FakeCapability notice_causes mutex poisoned")
+            .clone()
+    }
+
     /// Makes every `notify_task_ended` fail (the fake's analogue of a capability that is down) or work again.
     pub fn set_notices_failing(&self, failing: bool) {
         self.notices_failing
@@ -440,6 +451,8 @@ impl CapabilityClient for FakeCapability {
         token: &str,
         external_id: &str,
         status: &str,
+        end_reason: &str,
+        actor: &str,
     ) -> anyhow::Result<()> {
         self.notices
             .lock()
@@ -450,6 +463,10 @@ impl CapabilityClient for FakeCapability {
                 external_id.to_string(),
                 status.to_string(),
             ));
+        self.notice_causes
+            .lock()
+            .expect("FakeCapability notice_causes mutex poisoned")
+            .push((end_reason.to_string(), actor.to_string()));
         if self.unreachable
             || self
                 .notices_failing

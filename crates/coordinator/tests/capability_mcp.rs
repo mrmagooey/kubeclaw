@@ -997,7 +997,7 @@ async fn notify_task_ended_sends_one_bearer_authenticated_notification_with_no_i
     .await;
     let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
     client
-        .notify_task_ended(&server.uri(), "tok-1", "scan-9", "timed_out")
+        .notify_task_ended(&server.uri(), "tok-1", "scan-9", "timed_out", "deadline", "system")
         .await
         .unwrap();
     let reqs = server.received_requests().await.unwrap();
@@ -1010,8 +1010,9 @@ async fn notify_task_ended_sends_one_bearer_authenticated_notification_with_no_i
     assert!(body.get("id").is_none(), "a notification has no id");
     assert_eq!(
         body["params"]["_meta"]["kubeclaw/task"],
-        serde_json::json!({"external_id": "scan-9", "status": "timed_out"})
+        serde_json::json!({"external_id": "scan-9", "status": "timed_out", "end_reason": "deadline", "actor": "system"})
     );
+    assert_eq!(body["params"]["reason"], "task timed_out");
     assert_eq!(note.headers.get("authorization").unwrap(), "Bearer tok-1");
     assert!(
         note.headers.get("x-kubeclaw-delegation").is_none(),
@@ -1035,7 +1036,7 @@ async fn notify_task_ended_sends_one_bearer_authenticated_notification_with_no_i
     .mount(&refusing)
     .await;
     assert!(client
-        .notify_task_ended(&refusing.uri(), "tok", "x", "cancelled")
+        .notify_task_ended(&refusing.uri(), "tok", "x", "cancelled", "cancelled", "user")
         .await
         .is_err());
 }
@@ -1355,7 +1356,7 @@ async fn notify_task_ended_failures_are_typed() {
     let server = mock_with(503, "x").await;
     // initialize itself answers 503 here, so the failure is the 5xx class
     let e = client()
-        .notify_task_ended(&server.uri(), "tok", "ext", "failed")
+        .notify_task_ended(&server.uri(), "tok", "ext", "failed", "other", "system")
         .await
         .unwrap_err();
     assert_eq!(classify(&e), Some((ErrorClass::Http5xx, Some(503))));
@@ -1376,7 +1377,7 @@ async fn notify_task_ended_failures_are_typed() {
     .mount(&server)
     .await;
     let e = client()
-        .notify_task_ended(&server.uri(), "tok", "ext", "failed")
+        .notify_task_ended(&server.uri(), "tok", "ext", "failed", "other", "system")
         .await
         .unwrap_err();
     assert_eq!(classify(&e), Some((ErrorClass::Http4xx, Some(404))));
@@ -1394,6 +1395,8 @@ async fn notify_task_ended_failures_are_typed() {
             "tok",
             "ext",
             "failed",
+            "other",
+            "system",
         )
         .await
         .unwrap_err();
@@ -1798,7 +1801,7 @@ async fn call_tool_follows_the_same_lifecycle_and_deletes_the_session() {
 async fn notify_task_ended_follows_the_lifecycle_and_deletes_the_session() {
     let (url, s) = spawn_lifecycle(lifecycle_defaults()).await;
     HttpMcpClient::new(Duration::from_secs(5))
-        .notify_task_ended(&url, "tok", "scan-1", "cancelled")
+        .notify_task_ended(&url, "tok", "scan-1", "cancelled", "cancelled", "user")
         .await
         .unwrap();
     s.wait_for_delete().await;
