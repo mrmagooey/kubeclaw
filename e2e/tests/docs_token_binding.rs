@@ -154,7 +154,7 @@ fn install_upgrade_notes_cover_migration_0127() {
             "`kubeclaw-gateway` entry in its catalog",
             "`kubeclaw_broker_legacy_job_token_total`",
             "cancel the running background tasks before the upgrade",
-            "a turn-mode delegation without `cid` is refused `call_ended` with no legacy window",
+            "a turn-mode delegation without `cid` is refused at verification as an invalid token (`401 invalid_token`)",
             "pre-release integration branches",
             "`broker-scoped` tokens without `jid`",
             "channel instance whose id parses as a UUID",
@@ -406,6 +406,95 @@ fn the_changelog_and_the_specs_record_the_change() {
 
 fn source(rel: &str) -> String {
     read_raw(rel)
+}
+
+/// The expression assigned to `const NAME` in `src` (text between `=` and `;`).
+fn const_expr(src: &str, name: &str) -> String {
+    let at = src
+        .find(&format!("const {name}:"))
+        .unwrap_or_else(|| panic!("no const {name}"));
+    let rest = &src[at..];
+    let eq = rest.find('=').expect("=") + 1;
+    let end = rest.find(';').expect(";");
+    rest[eq..end].trim().to_string()
+}
+
+/// The first integer inside the parentheses (or the whole expression) of a const expression, underscores removed.
+fn const_number(src: &str, name: &str) -> u64 {
+    let e = const_expr(src, name);
+    let digits: String = e
+        .split(['(', ')'])
+        .find(|p| p.chars().any(|c| c.is_ascii_digit()) && !p.contains("Duration"))
+        .unwrap_or(&e)
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().unwrap_or_else(|_| panic!("{name}: {e}"))
+}
+
+fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[test]
+fn numbers_in_the_docs_are_read_from_the_source() {
+    let install = read_norm(INSTALL);
+    let reg = source("crates/broker/src/job_registry.rs");
+    let step_ms = const_number(&reg, "REGISTRY_STEP_BUDGET");
+    let secs = format!("{}.{} s", step_ms / 1000, (step_ms % 1000) / 100);
+    assert!(
+        install.contains(&format!("at most {secs} in all")),
+        "{secs}"
+    );
+    let entries = thousands(const_number(&reg, "MAX_ENTRIES"));
+    assert!(install.contains(&format!("at most {entries}")), "{entries}");
+    let grace = const_number(&reg, "DEFAULT_GRACE_SECS");
+    let max = const_number(&reg, "MAX_GRACE_SECS");
+    assert!(
+        install.contains(&format!("{grace} s by default, `0` to `{max}`")),
+        "{grace} {max}"
+    );
+    assert!(install.contains(&format!(
+        "| `KUBECLAW_BROKER_JOB_REGISTRY_GRACE_SECONDS` | `{grace}` |"
+    )));
+    let short = const_number(&reg, "SHORT_TTL");
+    let unavailable = const_number(&reg, "UNAVAILABLE_TTL");
+    assert!(
+        install.contains(&format!("for {short} s"))
+            && install.contains(&format!("for {unavailable} s"))
+    );
+    let recheck = const_number(&source("crates/broker/src/connect.rs"), "TUNNEL_RECHECK");
+    assert!(
+        install.contains(&format!("asks the same cache every {recheck} s")),
+        "{recheck}"
+    );
+    let sweep = source("crates/coordinator/src/task/job_registry_sweep.rs");
+    let expired = thousands(const_number(&sweep, "EXPIRED_AGE"));
+    assert!(install.contains(&format!("{expired} s")), "{expired}");
+    assert!(install.contains(&format!("every {} s", const_number(&sweep, "EVERY"))));
+    assert!(install.contains(&format!("bounded to {} s", const_number(&sweep, "BUDGET"))));
+    assert!(install.contains(&format!(
+        "larger of {} s",
+        const_number(&sweep, "ORPHAN_AGE")
+    )));
+    let batch = const_number(&source("crates/store/src/egress.rs"), "MAX_END_BATCH");
+    assert!(install.contains(&format!("at most {batch} rows per statement")));
+    let warn = const_number(&source("crates/broker/src/decision/job.rs"), "WARN_WINDOW");
+    assert!(
+        install.contains(&format!("once per Job every {warn} s")),
+        "{warn}"
+    );
+    let state = read_norm(STATE);
+    assert!(state.contains(&format!("{grace} s by default, at most {max} s")));
+    assert!(state.contains(&format!("every {recheck} s")));
 }
 
 #[test]
