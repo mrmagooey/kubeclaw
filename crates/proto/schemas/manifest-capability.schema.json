@@ -127,6 +127,11 @@
         "chat": { "type": "boolean" },
         "attachments": { "type": "boolean" },
         "tasks": { "type": "boolean" },
+        "task_budget": { "type": "object", "additionalProperties": false, "minProperties": 1,
+                         "properties": {
+                           "tokens": { "type": "integer", "minimum": 1, "maximum": 1000000000000 },
+                           "cost_microusd": { "type": "integer", "minimum": 1, "maximum": 1000000000000 }
+                         } },
         "agents": { "type": "array", "uniqueItems": true, "maxItems": 20,
                     "items": { "oneOf": [
                       { "type": "string", "maxLength": 61, "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$" },

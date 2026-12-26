@@ -713,3 +713,64 @@ async fn the_task_row_records_the_raw_originating_tool_and_null_for_an_unsafe_na
         .expect("a task row for the unsafe-named tool");
     assert_eq!(row.origin_tool, None);
 }
+
+fn meta_with_budget(ext: &str, budget: serde_json::Value) -> serde_json::Value {
+    let mut m = slow_task_meta(ext, 3600, "budgeted");
+    m["kubeclaw/task"]["budget"] = budget;
+    m
+}
+
+async fn stored_budget(pool: &PgPool, ext: &str) -> (Option<i64>, Option<i64>) {
+    let row = task::find_by_external_id(pool, "capability", "echo", ext)
+        .await
+        .unwrap()
+        .expect("a task row");
+    (row.budget_tokens, row.budget_cost_microusd)
+}
+
+#[tokio::test]
+async fn a_task_created_with_both_members_stores_the_minimum() {
+    let w = world(
+        json!({"tasks": true, "task_budget": {"tokens": 1000, "cost_microusd": 500}}),
+        true,
+    )
+    .await;
+    call(&w, fake(Some(meta_with_budget("narrow", json!({"tokens": 400, "cost_microusd": 900}))), false), w.principal, "c1").await;
+    assert_eq!(stored_budget(&w.pool, "narrow").await, (Some(400), Some(500)));
+    // A body above the manifest never widens it; a body member alone fills only that member.
+    call(&w, fake(Some(meta_with_budget("wide", json!({"tokens": 5000}))), false), w.principal, "c2").await;
+    assert_eq!(stored_budget(&w.pool, "wide").await, (Some(1000), Some(500)));
+    // The manifest alone applies when the body names no budget.
+    call(&w, fake(Some(slow_task_meta("plain", 3600, "d")), false), w.principal, "c3").await;
+    assert_eq!(stored_budget(&w.pool, "plain").await, (Some(1000), Some(500)));
+}
+
+#[tokio::test]
+async fn a_task_with_no_budget_members_stores_null() {
+    let w = world(json!({"tasks": true}), true).await;
+    call(&w, fake(Some(slow_task_meta("none", 3600, "d")), false), w.principal, "c1").await;
+    assert_eq!(stored_budget(&w.pool, "none").await, (None, None));
+    // A body budget alone (no manifest ceiling) is the capability's own narrowing.
+    call(&w, fake(Some(meta_with_budget("body", json!({"cost_microusd": 7}))), false), w.principal, "c2").await;
+    assert_eq!(stored_budget(&w.pool, "body").await, (None, Some(7)));
+    // A malformed budget creates no task and leaves the result unchanged.
+    let before = count(&w.pool).await;
+    let seen = call(&w, fake(Some(meta_with_budget("bad", json!({"tokens": 0}))), false), w.principal, "c3").await;
+    assert_eq!(count(&w.pool).await, before);
+    assert_eq!(seen, "scan started");
+}
+
+#[tokio::test]
+async fn a_manifest_edit_does_not_change_a_running_task() {
+    let w = world(json!({"tasks": true, "task_budget": {"tokens": 1000}}), true).await;
+    call(&w, fake(Some(slow_task_meta("first", 3600, "d")), false), w.principal, "c1").await;
+    assert_eq!(stored_budget(&w.pool, "first").await, (Some(1000), None));
+    sqlx::query("UPDATE capability_manifest SET uses = $1 WHERE name = 'echo'")
+        .bind(json!({"llm": false, "capabilities": [], "tasks": true, "task_budget": {"tokens": 10}}))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    call(&w, fake(Some(slow_task_meta("second", 3600, "d")), false), w.principal, "c2").await;
+    assert_eq!(stored_budget(&w.pool, "first").await, (Some(1000), None), "the running task keeps its ceiling");
+    assert_eq!(stored_budget(&w.pool, "second").await, (Some(10), None));
+}

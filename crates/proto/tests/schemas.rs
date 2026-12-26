@@ -1035,6 +1035,32 @@ fn uses_embeddings_and_chat_are_booleans_on_tools_and_capabilities_and_unknown_u
 }
 
 #[test]
+fn a_tool_manifest_with_task_budget_is_refused() {
+    let with = |m: serde_json::Value, uses: serde_json::Value| {
+        let mut m = m;
+        m["uses"] = uses;
+        m
+    };
+    let budget = json!({"task_budget": {"tokens": 5}});
+    assert!(validate(SchemaKind::ManifestCapability, &with(capability_with(json!({})), budget.clone())).is_ok());
+    assert!(validate(SchemaKind::ManifestTool, &with(tool_with(json!({})), budget)).is_err());
+    for bad in [
+        json!({}),
+        json!({"tokens": 0}),
+        json!({"tokens": 1_000_000_000_001u64}),
+        json!({"cost_microusd": 1.5}),
+        json!({"tokens": "5"}),
+        json!({"tokens": 5, "other": 1}),
+        json!({"tokens": null}),
+    ] {
+        assert!(
+            validate(SchemaKind::ManifestCapability, &with(capability_with(json!({})), json!({"task_budget": bad.clone()}))).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
 fn uses_tasks_is_a_boolean_on_capabilities_only() {
     let with = |m: serde_json::Value, uses: serde_json::Value| {
         let mut m = m;

@@ -52,6 +52,11 @@ pub struct Uses {
     /// so `is_empty` ignores it: declaring `tasks` alone mints no turn delegation (spec R4).
     #[serde(default, skip_serializing_if = "is_false")]
     pub tasks: bool,
+    /// The operator's model-spend ceiling for every task this capability creates (capability manifests only; the
+    /// tool schema refuses it). A capability may only narrow it with `budget` in its task metadata. Omitted from the
+    /// serialised JSONB when absent. Not a gateway target, so `is_empty` ignores it like `tasks`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_budget: Option<TaskBudgetDecl>,
     /// Subagent profiles this capability may start through `POST /v1/agent-runs` (gateway-started runs, G3). Capability
     /// manifests only (the tool schema refuses it). Omitted from the serialised JSONB when empty. A gateway target, so
     /// `is_empty` counts it: the capability needs a turn delegation to reach the endpoint. Names are validated on PUT
@@ -60,6 +65,53 @@ pub struct Uses {
     pub agents: Vec<AgentUse>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+}
+
+/// A declared task budget: the manifest's `uses.task_budget` and the `budget` member of task metadata share this shape.
+/// Each member is an integer from 1 to [`MAX_BUDGET_VALUE`](crate::task_budget::MAX_BUDGET_VALUE); at least one is set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskBudgetDecl {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_microusd: Option<u64>,
+}
+
+impl TaskBudgetDecl {
+    fn member_ok(v: Option<u64>) -> bool {
+        v.is_none_or(|n| (1..=crate::task_budget::MAX_BUDGET_VALUE as u64).contains(&n))
+    }
+
+    /// At least one member, and each member present within range.
+    pub fn valid(&self) -> bool {
+        (self.tokens.is_some() || self.cost_microusd.is_some())
+            && Self::member_ok(self.tokens)
+            && Self::member_ok(self.cost_microusd)
+    }
+
+    pub fn tokens_valid(&self) -> bool {
+        Self::member_ok(self.tokens)
+    }
+
+    pub fn cost_valid(&self) -> bool {
+        Self::member_ok(self.cost_microusd)
+    }
+
+    /// The ceilings a new task stores: per member, the smaller of the manifest's and the body's values that are
+    /// present. `None` when neither side sets any member. A body can narrow a manifest ceiling, never widen it.
+    pub fn effective(manifest: Option<&Self>, body: Option<&Self>) -> Option<crate::task_budget::TaskBudgetValues> {
+        let pick = |m: Option<u64>, b: Option<u64>| -> Option<i64> {
+            let v = match (m, b) {
+                (Some(m), Some(b)) => Some(m.min(b)),
+                (m, b) => m.or(b),
+            };
+            v.map(|n| n.clamp(1, crate::task_budget::MAX_BUDGET_VALUE as u64) as i64)
+        };
+        let tokens = pick(manifest.and_then(|d| d.tokens), body.and_then(|d| d.tokens));
+        let cost_microusd = pick(manifest.and_then(|d| d.cost_microusd), body.and_then(|d| d.cost_microusd));
+        (tokens.is_some() || cost_microusd.is_some()).then_some(crate::task_budget::TaskBudgetValues { tokens, cost_microusd })
+    }
 }
 
 /// One `uses.agents` entry: a bare profile name, or `{profile, tools?, approvals?, scoped?}`. `tools` is a ceiling that narrows the tools
@@ -2455,5 +2507,59 @@ mod put_conflict_tests {
     fn non_database_errors_are_not_classified() {
         assert_eq!(classify_put_conflict(&anyhow::Error::new(sqlx::Error::PoolTimedOut)), None);
         assert_eq!(classify_put_conflict(&anyhow::anyhow!("boom")), None);
+    }
+}
+
+#[cfg(test)]
+mod task_budget_tests {
+    use super::*;
+    use crate::task_budget::TaskBudgetValues;
+    use serde_json::json;
+
+    const MAX: u64 = 1_000_000_000_000;
+
+    #[test]
+    fn task_budget_decl_shape_and_range() {
+        for ok in [json!({"tokens": 1}), json!({"tokens": MAX}), json!({"cost_microusd": 5}), json!({"tokens": 3, "cost_microusd": MAX})] {
+            let d: TaskBudgetDecl = serde_json::from_value(ok.clone()).unwrap();
+            assert!(d.valid(), "{ok}");
+        }
+        // Parses but is not valid.
+        for bad in [json!({}), json!({"tokens": 0}), json!({"tokens": MAX + 1}), json!({"cost_microusd": 0}), json!({"tokens": 4, "cost_microusd": MAX + 1})] {
+            let d: TaskBudgetDecl = serde_json::from_value(bad.clone()).unwrap();
+            assert!(!d.valid(), "{bad}");
+        }
+        // Does not parse.
+        for bad in [json!({"tokens": -1}), json!({"tokens": 1.5}), json!({"tokens": "5"}), json!({"tokens": 1, "other": 2})] {
+            assert!(serde_json::from_value::<TaskBudgetDecl>(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn effective_budget_is_the_per_member_minimum() {
+        let d = |t: Option<u64>, c: Option<u64>| TaskBudgetDecl { tokens: t, cost_microusd: c };
+        let v = |t: Option<i64>, c: Option<i64>| Some(TaskBudgetValues { tokens: t, cost_microusd: c });
+        let m = d(Some(100), Some(50));
+        assert_eq!(TaskBudgetDecl::effective(None, None), None);
+        assert_eq!(TaskBudgetDecl::effective(Some(&m), None), v(Some(100), Some(50)));
+        assert_eq!(TaskBudgetDecl::effective(None, Some(&m)), v(Some(100), Some(50)));
+        assert_eq!(TaskBudgetDecl::effective(Some(&m), Some(&d(Some(10), Some(70)))), v(Some(10), Some(50)));
+        // A body above the manifest never widens it.
+        assert_eq!(TaskBudgetDecl::effective(Some(&m), Some(&d(Some(500), Some(500)))), v(Some(100), Some(50)));
+        // A member on one side only.
+        assert_eq!(TaskBudgetDecl::effective(Some(&d(Some(100), None)), Some(&d(None, Some(9)))), v(Some(100), Some(9)));
+        assert_eq!(TaskBudgetDecl::effective(Some(&d(None, Some(8))), Some(&d(Some(7), None))), v(Some(7), Some(8)));
+        // Empty declarations on both sides come out absent.
+        assert_eq!(TaskBudgetDecl::effective(Some(&d(None, None)), Some(&d(None, None))), None);
+    }
+
+    #[test]
+    fn uses_with_task_budget_round_trips_and_omits_when_absent() {
+        let u = Uses { task_budget: Some(TaskBudgetDecl { tokens: Some(9), cost_microusd: None }), ..Default::default() };
+        let j = serde_json::to_value(&u).unwrap();
+        assert_eq!(j, json!({"llm": false, "capabilities": [], "task_budget": {"tokens": 9}}));
+        assert_eq!(serde_json::from_value::<Uses>(j).unwrap(), u);
+        assert!(u.is_empty(), "a task budget alone mints no delegation");
+        assert!(serde_json::to_value(Uses::default()).unwrap().get("task_budget").is_none());
     }
 }

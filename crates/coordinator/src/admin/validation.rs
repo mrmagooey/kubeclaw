@@ -104,7 +104,22 @@ pub fn uses_name_errors(own_name: &str, uses: &Uses) -> Vec<String> {
             errs.push("uses.agents object entries must set tools, approvals: true, scoped: true or a combination".to_string());
         }
     }
+    task_budget_errors(uses, &mut errs);
     errs
+}
+
+/// `uses.task_budget` (spec TQ3): at least one member, each from 1 to 1000000000000.
+fn task_budget_errors(uses: &Uses, errs: &mut Vec<String>) {
+    let Some(b) = &uses.task_budget else { return };
+    if b.tokens.is_none() && b.cost_microusd.is_none() {
+        errs.push("uses.task_budget must set tokens, cost_microusd or both".to_string());
+    }
+    if !b.tokens_valid() {
+        errs.push("uses.task_budget tokens must be an integer from 1 to 1000000000000".to_string());
+    }
+    if !b.cost_valid() {
+        errs.push("uses.task_budget cost_microusd must be an integer from 1 to 1000000000000".to_string());
+    }
 }
 
 use crate::agent_names::valid_agent_profile_name;
@@ -4536,5 +4551,21 @@ mod agent_profile_tests {
     #[test]
     fn capability_not_selected_by_the_profile_is_not_checked() {
         assert!(uw(&["other__*"], &[("y", &["z"])]).is_empty());
+    }
+
+    #[test]
+    fn uses_task_budget_validation_texts() {
+        use kubeclaw_store::registry::TaskBudgetDecl;
+        let with = |t: Option<u64>, c: Option<u64>| Uses { task_budget: Some(TaskBudgetDecl { tokens: t, cost_microusd: c }), ..Default::default() };
+        assert!(uses_name_errors("c", &Uses::default()).is_empty());
+        assert!(uses_name_errors("c", &with(Some(1), None)).is_empty());
+        assert!(uses_name_errors("c", &with(Some(1_000_000_000_000), Some(1))).is_empty());
+        assert_eq!(uses_name_errors("c", &with(None, None)), vec!["uses.task_budget must set tokens, cost_microusd or both".to_string()]);
+        let t = "uses.task_budget tokens must be an integer from 1 to 1000000000000".to_string();
+        let c = "uses.task_budget cost_microusd must be an integer from 1 to 1000000000000".to_string();
+        assert_eq!(uses_name_errors("c", &with(Some(0), None)), vec![t.clone()]);
+        assert_eq!(uses_name_errors("c", &with(Some(1_000_000_000_001), None)), vec![t.clone()]);
+        assert_eq!(uses_name_errors("c", &with(None, Some(0))), vec![c.clone()]);
+        assert_eq!(uses_name_errors("c", &with(Some(0), Some(0))), vec![t, c]);
     }
 }

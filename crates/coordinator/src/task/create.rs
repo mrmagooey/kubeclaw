@@ -10,6 +10,7 @@ use super::{
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::turn::{TurnContext, TurnDeps};
 use kubeclaw_store::capability::CapabilityRow;
+use kubeclaw_store::registry::TaskBudgetDecl;
 use kubeclaw_store::task::{self, CreateOutcome, NewTask, TaskRow};
 use serde_json::{json, Value};
 
@@ -152,6 +153,7 @@ async fn run(
     };
     // (4) The pinned context, never the capability's `_meta`.
     let fence = crate::turn::durable::fence_of(deps, &ctx.turn_id.0);
+    let budget = TaskBudgetDecl::effective(capability.uses.task_budget.as_ref(), m.budget.as_ref());
     let outcome = task::create_task_for_turn(
         &deps.pool,
         &NewTask {
@@ -172,7 +174,7 @@ async fn run(
             origin_tool: Some(origin_tool),
             parent: None,
             scope_from: ctx.scope_task(),
-            budget: None,
+            budget,
             max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
         },
         fence.as_ref(),
