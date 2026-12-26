@@ -597,15 +597,14 @@ where
                 match res {
                     Ok(0) | Err(_) => {
                         client_open = false;
-                        let _ = upstream.shutdown().await;
+                        let _ = tokio::time::timeout(idle, upstream.shutdown()).await;
                     }
-                    Ok(n) => {
-                        if upstream.write_all(&buf_client[..n]).await.is_err() {
-                            client_open = false;
-                        } else {
-                            sent += n as u64;
-                        }
-                    }
+                    Ok(n) => match tokio::time::timeout(idle, upstream.write_all(&buf_client[..n])).await {
+                        Ok(Ok(())) => sent += n as u64,
+                        Ok(Err(_)) => client_open = false,
+                        // The peer took nothing for a whole idle period: the tunnel is stalled, not busy.
+                        Err(_) => break,
+                    },
                 }
             }
             res = upstream.read(&mut buf_upstream), if upstream_open => {
@@ -613,15 +612,13 @@ where
                 match res {
                     Ok(0) | Err(_) => {
                         upstream_open = false;
-                        let _ = upgraded.shutdown().await;
+                        let _ = tokio::time::timeout(idle, upgraded.shutdown()).await;
                     }
-                    Ok(n) => {
-                        if upgraded.write_all(&buf_upstream[..n]).await.is_err() {
-                            upstream_open = false;
-                        } else {
-                            received += n as u64;
-                        }
-                    }
+                    Ok(n) => match tokio::time::timeout(idle, upgraded.write_all(&buf_upstream[..n])).await {
+                        Ok(Ok(())) => received += n as u64,
+                        Ok(Err(_)) => upstream_open = false,
+                        Err(_) => break,
+                    },
                 }
             }
             verdict = finish_check(&mut in_flight), if in_flight.is_some() => {
@@ -644,10 +641,15 @@ where
             }
         }
     }
-    let _ = upstream.shutdown().await;
-    let _ = upgraded.shutdown().await;
+    // A side that takes nothing can stall its own close as well (a TLS close is a write); the pipe is dropped either way.
+    let close = idle.min(CLOSE_TIMEOUT);
+    let _ = tokio::time::timeout(close, upstream.shutdown()).await;
+    let _ = tokio::time::timeout(close, upgraded.shutdown()).await;
     (sent, received)
 }
+
+/// The longest a closing pipe waits for each side's shutdown to be written.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How often an open Job tunnel asks the registry whether its Job still lives (and still has this pod).
 pub(crate) const TUNNEL_RECHECK: Duration = Duration::from_secs(10);
@@ -1189,6 +1191,32 @@ mod tests {
             .unwrap();
         assert_eq!(sent, "only-this-much".len() as u64);
         assert_eq!(received, 0);
+    }
+
+    /// A write the other side never takes is not activity: once it has stalled for the idle timeout the pipe is torn
+    /// down, with or without a re-check, and only what was delivered is counted.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_stalled_for_the_idle_timeout_tears_the_pipe_down() {
+        let idle = Duration::from_secs(30);
+        let (mut client_near, mut client_far) = tokio::io::duplex(64);
+        // The upstream takes 8 bytes and then nothing: `upstream_far` is never read.
+        let (mut upstream_near, _upstream_far) = tokio::io::duplex(8);
+        let recheck = Recheck {
+            every: Duration::from_secs(10),
+            check: Box::new(|| Box::pin(async { None })),
+        };
+        let copy = tokio::spawn(async move {
+            copy_with_idle_timeout(&mut client_near, &mut upstream_near, idle, Some(recheck)).await
+        });
+        client_far.write_all(&[7u8; 32]).await.unwrap();
+        let started = tokio::time::Instant::now();
+        let (sent, received) = tokio::time::timeout(Duration::from_secs(3600), copy)
+            .await
+            .expect("a stalled write must not hold the pipe open for ever")
+            .unwrap();
+        assert_eq!((sent, received), (0, 0), "the stalled chunk was never delivered whole");
+        let took = started.elapsed();
+        assert!(took >= idle && took < idle * 2, "closed {took:?} after the stall began");
     }
 
     /// Review Focus 3 / H9: a key whose count reaches 0 is removed, so the map cannot grow without bound.
