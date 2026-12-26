@@ -121,6 +121,7 @@ fn job_token(gw: &Gw, tool: &str, id: TaskId, via: Option<&str>) -> String {
     gw.ring
         .mint_delegation(
             &DelegationClaims {
+                cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: gw.user.to_string(),
@@ -421,6 +422,7 @@ async fn a_same_named_capability_neither_admits_nor_refuses_a_job_task_token() {
         .ring
         .mint_delegation(
             &DelegationClaims {
+                cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: gw.user.to_string(),
@@ -503,6 +505,7 @@ async fn a_job_delegation_cannot_complete_or_mint_anything_and_the_row_is_left_b
         .ring
         .mint_delegation(
             &DelegationClaims {
+                cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: svc.to_string(),
@@ -594,6 +597,7 @@ async fn the_channel_ceiling_and_the_channel_claim_bind_a_job_delegation() {
         .ring
         .mint_delegation(
             &DelegationClaims {
+                cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: gw.user.to_string(),
@@ -640,6 +644,7 @@ async fn a_depth_two_child_on_a_job_row_follows_the_callees_uses_and_stays_bound
         gw.ring
             .mint_delegation(
                 &DelegationClaims {
+                    cid: None,
                     agent_run: None,
                     guard_hops: None,
                     sub: gw.user.to_string(),

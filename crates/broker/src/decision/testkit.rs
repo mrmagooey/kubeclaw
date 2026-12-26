@@ -52,5 +52,15 @@ pub fn state_with_ranges(
         ws_tls_config: crate::websocket::production_client_config(),
         dynamic: Some(Arc::new(dynamic)),
         public: Some(Arc::new(public)),
+        job_gate: Arc::new(crate::decision::JobGate::test_bypass()),
     })
+}
+
+/// Replaces the gate of a state no one else holds yet (the tests that exercise the real gate).
+#[doc(hidden)]
+pub fn with_gate(mut state: Arc<AppState>, gate: crate::decision::JobGate) -> Arc<AppState> {
+    Arc::get_mut(&mut state)
+        .expect("the state is not shared yet")
+        .job_gate = Arc::new(gate);
+    state
 }

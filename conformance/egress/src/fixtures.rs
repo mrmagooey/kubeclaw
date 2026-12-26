@@ -200,15 +200,26 @@ impl Fixtures {
         creds_: &[&str],
         claim: &kubeclaw_broker::ScopeClaim,
     ) -> String {
-        self.keyring
-            .mint(
-                workload,
-                principal,
-                &creds(creds_),
-                Duration::from_secs(60),
-                claim,
-            )
-            .unwrap()
+        let ttl = Duration::from_secs(60);
+        match claim {
+            kubeclaw_broker::ScopeClaim::Unscoped => self
+                .keyring
+                .mint(workload, principal, &creds(creds_), ttl, claim)
+                .unwrap(),
+            // A scoped token is a Job token: the Job id is the workload.
+            kubeclaw_broker::ScopeClaim::Scoped { .. } => self
+                .keyring
+                .mint_job_with_services(
+                    Uuid::from_u128(1),
+                    principal,
+                    &creds(creds_),
+                    "",
+                    &[],
+                    ttl,
+                    claim,
+                )
+                .unwrap(),
+        }
     }
 
     /// `user_token` with a scope claim.
@@ -221,7 +232,7 @@ impl Fixtures {
     ) -> String {
         self.keyring
             .mint_user_credentials(
-                "job-1",
+                "capability:crm",
                 &pri.to_string(),
                 descs,
                 turn,

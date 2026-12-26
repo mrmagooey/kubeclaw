@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use super::address::{check, AddrRefusal, AddressPolicy, DialFilter};
 use super::headers::{removal_list, remove_method_overrides};
+use super::job::{job_gate, JobRef};
 use super::path::header_changes;
 use super::scope::{gate_dynamic, refuse_dynamic, Admit, DynamicIds, Layer, ScopeView};
 use super::stamp::{stamp_dynamic, StampError};
@@ -96,7 +97,7 @@ async fn run(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Result<Allow, Deny> {
     let path = meta.target.split('?').next().unwrap_or("");
     let query = meta.target.split_once('?').map(|(_, q)| q);
     let (svc_id, rest) = split_dynamic_path(path).ok_or_else(not_found)?;
-    let claims = authenticate(ctx, meta, svc_id)?;
+    let (claims, job) = authenticate(ctx, meta, svc_id).await?;
     let desc = find_descriptor(&claims, svc_id)?;
     let svc = Svc {
         claims: &claims,
@@ -156,7 +157,7 @@ async fn run(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Result<Allow, Deny> {
     } else {
         resolve(&svc, dynamic, ctx, &gate.admit, meta.method.as_str()).await?
     };
-    Ok(allow(&svc, &claims, stamped, dial, needs_body))
+    Ok(allow(&svc, &claims, stamped, dial, needs_body, job))
 }
 
 fn allow(
@@ -165,6 +166,7 @@ fn allow(
     stamped: Stamped,
     dial: Vec<std::net::SocketAddr>,
     needs_body: bool,
+    job: Option<JobRef>,
 ) -> Allow {
     let actor = Some(Actor::of(claims));
     Allow {
@@ -192,6 +194,7 @@ fn allow(
         needs_body,
         cap: None,
         timeout: TimeoutClass::Public,
+        job,
     }
 }
 
@@ -203,8 +206,13 @@ fn needs_body(position: &ServicePosition) -> bool {
     )
 }
 
-/// Token verification: a missing or invalid token is the plain 401 (no audit line, as ever).
-fn authenticate(ctx: &DecisionCtx<'_>, meta: &RequestMeta, svc_id: Uuid) -> Result<Claims, Deny> {
+/// Token verification: a missing or invalid token is the plain 401 (no audit line, as ever); a verified Job token then
+/// passes the job gate, whose refusal is audited with `dest=-`.
+async fn authenticate(
+    ctx: &DecisionCtx<'_>,
+    meta: &RequestMeta,
+    svc_id: Uuid,
+) -> Result<(Claims, Option<JobRef>), Deny> {
     let token = meta
         .headers
         .get(kubeclaw_proto::TOKEN_HEADER)
@@ -216,7 +224,7 @@ fn authenticate(ctx: &DecisionCtx<'_>, meta: &RequestMeta, svc_id: Uuid) -> Resu
             Reason::NoCredential,
         ));
     };
-    ctx.0.keyring.verify(token).map_err(|e| {
+    let claims = ctx.0.keyring.verify(token).map_err(|e| {
         crate::metrics::token_rejected(&e);
         Deny::opaque(
             StatusCode::UNAUTHORIZED,
@@ -224,7 +232,14 @@ fn authenticate(ctx: &DecisionCtx<'_>, meta: &RequestMeta, svc_id: Uuid) -> Resu
             "invalid token",
             Reason::InvalidToken,
         )
-    })
+    })?;
+    match job_gate(ctx, &claims, meta.peer, crate::metrics::ENTRY_DYNAMIC).await {
+        Ok(job) => Ok((claims, job)),
+        Err(deny) => {
+            audit(&claims, svc_id, None, "-", "denied", Some(deny.reason));
+            Err(deny)
+        }
+    }
 }
 
 /// The descriptor the token carries for `svc_id`. A refusal is audited with `dest=-` and no owner.

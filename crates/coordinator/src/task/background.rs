@@ -115,6 +115,8 @@ pub struct BackgroundJobs {
     volume_sweep_last: Mutex<Option<std::time::Instant>>,
     /// When this process last ran the per-task network policy sweep (`task::scope_policy_sweep::tick` runs it at most every 30 s).
     scope_policy_sweep_last: Mutex<Option<std::time::Instant>>,
+    /// When this process last ran the Job registry sweep (`task::job_registry_sweep::tick`, at most every 30 s).
+    job_registry_sweep_last: Mutex<Option<std::time::Instant>>,
     /// Policies whose replacement create has not finished (leader-process local; see `task::scope_policy_sweep`).
     scope_policy_owed: crate::task::scope_policy_sweep::Owed,
     /// Test seam: while set the runs' self-stop timers never fire (a process frozen as a whole cannot stop itself either; it finds out
@@ -303,6 +305,7 @@ impl BackgroundJobs {
             warm_sweep_last: Mutex::new(None),
             volume_sweep_last: Mutex::new(None),
             scope_policy_sweep_last: Mutex::new(None),
+            job_registry_sweep_last: Mutex::new(None),
             scope_policy_owed: Default::default(),
             self_stop_disabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stopping: std::sync::atomic::AtomicBool::new(false),
@@ -412,6 +415,18 @@ impl BackgroundJobs {
     /// not swept yet is always due, so the first leader tick after start sweeps at once.
     pub fn scope_policy_sweep_due(&self, every: Duration) -> bool {
         let mut last = self.scope_policy_sweep_last.lock().unwrap();
+        let now = std::time::Instant::now();
+        if last.is_some_and(|t| now.duration_since(t) < every) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+
+    /// True (and the clock restarts) when `every` has passed since this process's last Job registry sweep; a process that has not swept
+    /// yet is always due.
+    pub fn job_registry_sweep_due(&self, every: Duration) -> bool {
+        let mut last = self.job_registry_sweep_last.lock().unwrap();
         let now = std::time::Instant::now();
         if last.is_some_and(|t| now.duration_since(t) < every) {
             return false;
@@ -1074,6 +1089,14 @@ pub async fn reap(deps: &TurnDeps) -> anyhow::Result<ReapReport> {
     .await
 }
 
+/// Ends the Job's registry row before its Job is deleted, so the Job's token stops working first. A failed write is logged and the
+/// delete still runs; the leader sweep ends a row left live.
+async fn end_registry_row(deps: &TurnDeps, id: task::TaskId) {
+    if let Err(e) = kubeclaw_store::egress::end_jobs(&deps.pool, &[id.0]).await {
+        tracing::warn!(task = %id.0, error = ?e, "ending a background job's registry row failed; the sweep ends it");
+    }
+}
+
 /// `reap` with an explicit tick deadline (spec P10): each delete is bounded, the pass stops at the deadline, and a
 /// timed-out delete is a failed delete (retried next tick). A database error marking one row reaped skips that row
 /// (the Job is already gone, the delete is idempotent next tick) instead of aborting the batch.
@@ -1092,6 +1115,7 @@ pub async fn reap_until(
         if deps.background.is_inflight(row.id) || !admission.admit(row.id, supervisor, false).await {
             continue;
         }
+        end_registry_row(deps, row.id).await;
         let gone = match bounded(
             Some(deadline),
             deps.background.config.bounds.call,
@@ -1268,7 +1292,9 @@ async fn start_inner(
     .await;
     match outcome {
         Ok(CreateOutcome::Created(row)) => {
-            crate::turn::egress::register_task(deps, ctx, name, task_id.0).await;
+            if register_or_end(deps, ctx, name, &row).await.is_err() {
+                return tool_error(JOB_REGISTRATION_FAILED_TEXT);
+            }
             let started = job_started_json(&row, name);
             let audited = row.clone();
             let req = BackgroundStart {
@@ -1340,6 +1366,20 @@ async fn start_inner(
             tool_error(JOB_REGISTRATION_FAILED_TEXT)
         }
     }
+}
+
+/// Registers the just-created task's Job id. A refusal ends the row as failed (the reaper finds no Job to delete) and starts nothing.
+async fn register_or_end(deps: &TurnDeps, ctx: &TurnContext, tool: &str, row: &TaskRow) -> Result<(), ()> {
+    if crate::turn::egress::register_task(deps, ctx, tool, row.id.0).await.is_ok() {
+        return Ok(());
+    }
+    let result = failed_result(TOOL_COULD_NOT_BE_RUN);
+    // No settled notice and no delivery: the model was told this task never started. If the finish fails, the reconciler fails the
+    // row at its start bound.
+    if finish_reporting(&deps.pool, deps.background.output_rules(), None, row, result, &FINISH_BACKOFFS).await {
+        let _ = task::mark_undeliverable(&deps.pool, row.id, "the job could not be registered").await;
+    }
+    Err(())
 }
 
 fn job_started_json(row: &TaskRow, tool: &str) -> Value {

@@ -1632,7 +1632,7 @@ fn the_depth_limit_is_enforced_at_the_gateway_before_the_callee_is_dialled() -> 
             .parse()?;
     let token_at = |depth: u8| -> Result<String> {
         ring().mint_delegation(
-            &kubeclaw_broker::DelegationClaims {
+            &kubeclaw_broker::DelegationClaims { cid: None,
                 sub: svc.clone(),
                 via: "capability:summarise".into(),
                 mode: kubeclaw_broker::DelegationMode::Service,
@@ -3230,7 +3230,7 @@ fn per_caller_cap_returns_429_and_another_caller_still_succeeds() -> Result<()> 
     let epoch: i32 = psql_scalar("SELECT token_epoch FROM \"user\" WHERE username = 'svc:summarise'")?.parse()?;
     let token_via = |via: &str| -> Result<String> {
         ring().mint_delegation(
-            &kubeclaw_broker::DelegationClaims {
+            &kubeclaw_broker::DelegationClaims { cid: None,
                 sub: svc.clone(),
                 via: via.into(),
                 mode: kubeclaw_broker::DelegationMode::Service,

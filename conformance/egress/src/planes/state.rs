@@ -151,5 +151,6 @@ pub fn build_state(fx: Fixtures) -> anyhow::Result<Arc<AppState>> {
         ws_tls_config: client_config_with_roots(ca_roots(ca.as_deref())),
         dynamic: Some(Arc::new(dynamic)),
         public: Some(Arc::new(public)),
+        job_gate: Arc::new(kubeclaw_broker::decision::JobGate::test_bypass()),
     }))
 }

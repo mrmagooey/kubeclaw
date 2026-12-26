@@ -1399,6 +1399,7 @@ pub fn task_token(
     use kubeclaw_broker::{DelegationClaims, DelegationMode};
     ring.mint_delegation(
         &DelegationClaims {
+            cid: None,
             agent_run: None,
             guard_hops: None,
             sub: parent.principal.0.to_string(),
@@ -1415,4 +1416,20 @@ pub fn task_token(
         std::time::Duration::from_secs(120),
     )
     .expect("a task delegation mints")
+}
+
+/// Binds a turn-mode claim set to a call opened NOW on `live` for its turn, through the same `open_call` the coordinator's mint sites
+/// use; the guard is held for the rest of the test, like a call that never returns. A turn that is not live keeps its stand-in id (the
+/// gateway refuses it as an ended turn before it reads the id).
+pub fn bind_call(
+    live: &Arc<kubeclaw_coordinator::turn::live::LiveTurns>,
+    claims: &mut kubeclaw_broker::DelegationClaims,
+) {
+    if claims.mode != kubeclaw_broker::DelegationMode::Turn {
+        return;
+    }
+    if let Some(call) = claims.turn_id.as_deref().and_then(|t| live.open_call(t)) {
+        claims.cid = Some(call.cid().to_string());
+        std::mem::forget(call);
+    }
 }

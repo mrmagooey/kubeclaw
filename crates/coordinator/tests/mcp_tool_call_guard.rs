@@ -78,7 +78,17 @@ struct W {
     user: Uuid,
     turn_token: String,
     service_token: String,
+    live: Arc<LiveTurns>,
     _g: kubeclaw_test_support::Guard,
+}
+
+impl W {
+    /// Mints `c`; a turn-mode delegation is bound to a call opened on the live turn, as the coordinator's mint sites do.
+    fn mint(&self, c: &DelegationClaims) -> String {
+        let mut c = c.clone();
+        common::bind_call(&self.live, &mut c);
+        self.ring.mint_delegation(&c, Duration::from_secs(120)).unwrap()
+    }
 }
 
 async fn start_gateway(pool: &PgPool, fake: Arc<FakeCapability>, ring: &KeyRing, hub: Arc<ActivityHub>, deadline: Option<Duration>) -> (std::net::SocketAddr, Arc<LiveTurns>, Arc<OutputRules>) {
@@ -114,7 +124,7 @@ async fn start_gateway_with(pool: &PgPool, fake: Arc<FakeCapability>, ring: &Key
 
 fn claims(sub: Uuid, mode: DelegationMode) -> DelegationClaims {
     match mode {
-        DelegationMode::Service => DelegationClaims {
+        DelegationMode::Service => DelegationClaims { cid: None,
             agent_run: None,
             guard_hops: None,
             sub: sub.to_string(),
@@ -128,7 +138,7 @@ fn claims(sub: Uuid, mode: DelegationMode) -> DelegationClaims {
             task_id: None,
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
         },
-        _ => DelegationClaims {
+        _ => DelegationClaims { cid: Some(DelegationClaims::test_turn_cid()),
             agent_run: None,
             guard_hops: None,
             sub: sub.to_string(),
@@ -217,10 +227,14 @@ async fn world_opts(deadline: Option<Duration>, service_guards: bool, guards: &[
     });
     let (addr, live, rules) = start_gateway_with(&pool, fake.clone(), &ring, hub.clone(), deadline, service_guards).await;
     std::mem::forget(live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap()); // the turn is live for the whole test
-    let mint = |c: &DelegationClaims| ring.mint_delegation(c, Duration::from_secs(120)).unwrap();
+    let mint = |c: &DelegationClaims| {
+        let mut c = c.clone();
+        common::bind_call(&live, &mut c);
+        ring.mint_delegation(&c, Duration::from_secs(120)).unwrap()
+    };
     let turn_token = mint(&claims(user, DelegationMode::Turn));
     let service_token = mint(&claims(svc, DelegationMode::Service));
-    W { addr, pool, ring, fake, hub, rules, _entry: entry, user, turn_token, service_token, _g: g }
+    W { addr, pool, ring, fake, hub, rules, _entry: entry, user, turn_token, service_token, live, _g: g }
 }
 
 async fn call(w: &W, token: &str, name: &str, args: Value) -> (u16, Value) {
@@ -295,7 +309,7 @@ async fn an_mcp_guard_sees_the_scope_of_a_scoped_delegation_and_not_otherwise() 
         scope: kubeclaw_broker::ScopeClaim::Scoped { root, scope: Arc::new(scope.clone()) },
         ..claims(w.user, DelegationMode::Turn)
     };
-    let token = w.ring.mint_delegation(&scoped, Duration::from_secs(120)).unwrap();
+    let token = w.mint(&scoped);
     let (status, v) = call(&w, &token, "echo__echo", json!({"text": "x"})).await;
     assert_eq!(status, 200, "{v}");
     assert!(is_error(&v), "{v}");
@@ -538,7 +552,7 @@ async fn a_guard_calling_with_its_own_service_token_is_refused_guard_hops_requir
     common::grant_role(&w.pool, "user", &ga.0.to_string(), "invoke", "capability:echo").await;
     let mut c = claims(ga.0, DelegationMode::Service);
     c.via = "capability:ga".into();
-    let own = w.ring.mint_delegation(&c, Duration::from_secs(120)).unwrap();
+    let own = w.mint(&c);
     let (status, v) = call(&w, &own, "echo__echo", json!({"text": "x"})).await;
     assert_eq!(status, 403, "{v}");
     assert!(v["error"]["message"].as_str().unwrap().starts_with("guard_hops_required: "), "{v}");
@@ -547,7 +561,7 @@ async fn a_guard_calling_with_its_own_service_token_is_refused_guard_hops_requir
     assert_eq!(rows, 1, "audited");
     // twins: the same token with the claim passes the gate, and a caller that declares no guard needs none
     c.guard_hops = Some(1);
-    let handed = w.ring.mint_delegation(&c, Duration::from_secs(120)).unwrap();
+    let handed = w.mint(&c);
     let (status, v) = call(&w, &handed, "echo__echo", json!({"text": "x"})).await;
     assert_eq!(status, 200, "{v}");
     assert!(!is_error(&v), "{v}");
@@ -562,7 +576,7 @@ async fn a_service_call_whose_via_is_not_a_capability_is_refused_not_audited_as_
     c.via = "tool:scan".into();
     common::insert_tool(&w.pool, "scan").await;
     sqlx::query("UPDATE tool_manifest SET uses = $1 WHERE name = 'scan'").bind(json!({"capabilities": ["echo"]})).execute(&w.pool).await.unwrap();
-    let token = w.ring.mint_delegation(&c, Duration::from_secs(120)).unwrap();
+    let token = w.mint(&c);
     let (status, v) = call(&w, &token, "echo__echo", json!({"text": "x"})).await;
     assert_eq!(status, 401, "{v}");
     assert!(v["error"]["message"].as_str().unwrap().starts_with("invalid_token: "), "{v}");
@@ -672,7 +686,7 @@ fn hops_token(w: &W, hops: Option<u8>, via: &str) -> String {
     let mut c = claims(w.user, DelegationMode::Turn);
     c.via = via.into();
     c.guard_hops = hops;
-    w.ring.mint_delegation(&c, Duration::from_secs(120)).unwrap()
+    w.mint(&c)
 }
 
 /// The delegation `who` received for its `on_tool_call` call, verified.
@@ -851,7 +865,7 @@ async fn an_mcp_call_under_a_task_delegation_is_guarded_and_audited_with_the_tas
     let (addr, _live, _rules) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
     let token = ring
         .mint_delegation(
-            &DelegationClaims {
+            &DelegationClaims { cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: t.principal.0.to_string(),
@@ -905,7 +919,7 @@ async fn a_task_mode_call_from_a_guard_capability_needs_guard_hops() {
     let ring = KeyRing::generate("k1");
     let (addr, _live, _rules) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
     let token = |hops: Option<u8>| {
-        let c = DelegationClaims {
+        let c = DelegationClaims { cid: None,
             agent_run: None,
             guard_hops: hops,
             sub: t.principal.0.to_string(),
@@ -939,7 +953,7 @@ async fn a_task_mode_call_from_a_guard_capability_needs_guard_hops() {
     assert_eq!(st, 403, "{v}");
     assert!(v["error"]["message"].as_str().unwrap().starts_with("guard_hops_required: "), "{v}");
     // regression (fix round 2): a job-derived chain (a child of a tool Job's task delegation, depth 2) carries no hops and passes
-    let c = DelegationClaims { agent_run: None, guard_hops: None, sub: t.principal.0.to_string(), via: "capability:echo".into(), mode: DelegationMode::Task, turn_id: None, channel_instance: Some("chan-1".into()), conversation_ref: Some("c1".into()), depth: 2, epoch: Some(0), task_id: Some(task.id.0.to_string()), scope: kubeclaw_broker::ScopeClaim::Unscoped };
+    let c = DelegationClaims { cid: None, agent_run: None, guard_hops: None, sub: t.principal.0.to_string(), via: "capability:echo".into(), mode: DelegationMode::Task, turn_id: None, channel_instance: Some("chan-1".into()), conversation_ref: Some("c1".into()), depth: 2, epoch: Some(0), task_id: Some(task.id.0.to_string()), scope: kubeclaw_broker::ScopeClaim::Unscoped };
     let (st, v) = go(ring.mint_delegation(&c, Duration::from_secs(120)).unwrap()).await;
     assert_eq!((st, is_error(&v)), (200, false), "a depth-2 task delegation (hand-built; the job chain is not reachable from this fixture) passes the gate: {v}");
     let (st, v) = go(token(Some(1))).await;
@@ -1000,7 +1014,7 @@ async fn an_mcp_ask_under_a_task_delegation_is_refused_and_audited_with_the_task
     let (addr, _live, _rules) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
     let token = ring
         .mint_delegation(
-            &DelegationClaims {
+            &DelegationClaims { cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: t.principal.0.to_string(),
@@ -1069,7 +1083,7 @@ async fn an_mcp_call_for_a_task_that_ended_during_the_guards_is_not_dialled() {
     let (addr, _live, _rules) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
     let token = ring
         .mint_delegation(
-            &DelegationClaims {
+            &DelegationClaims { cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: t.principal.0.to_string(),
@@ -1118,7 +1132,7 @@ async fn an_mcp_gated_tool_under_a_task_delegation_is_audited_with_the_task_id()
     let (addr, _live, _rules) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
     let token = ring
         .mint_delegation(
-            &DelegationClaims {
+            &DelegationClaims { cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: t.principal.0.to_string(),
@@ -1161,7 +1175,7 @@ fn run_token(w: &W, run: Option<&str>, via: &str) -> String {
     let mut c = claims(w.user, DelegationMode::Turn);
     c.agent_run = run.map(str::to_string);
     c.via = via.into();
-    w.ring.mint_delegation(&c, Duration::from_secs(120)).unwrap()
+    w.mint(&c)
 }
 /// The run row `RUN_ID` names, owned by the calling user with `echo__echo` among its tools: C3 reads the row of every nested call made
 /// under a run token, so a token that carries a run claim needs a real run behind it.

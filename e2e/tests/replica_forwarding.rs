@@ -223,6 +223,7 @@ fn a_gateway_call_sent_to_the_non_owner_pod_is_forwarded_to_the_owner() -> Resul
     // A turn-mode delegation for this very turn, minted with the shared keyring (no epoch: the owner's admission accepts it).
     let token = ring.mint_delegation(
         &DelegationClaims {
+            cid: Some(DelegationClaims::test_turn_cid()),
             sub: principal.clone(),
             via: "capability:echo".into(),
             mode: DelegationMode::Turn,

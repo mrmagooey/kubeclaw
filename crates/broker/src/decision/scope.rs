@@ -718,6 +718,7 @@ mod tests {
             svc_exp: 0,
             tid: String::new(),
             tsc,
+            jid: String::new(),
         }
     }
 

@@ -274,6 +274,10 @@ pub struct FakeJobRunner {
     warm: Mutex<Warm>,
     /// Per-task NetworkPolicies (TS35 to TS38).
     policies: Mutex<Policies>,
+    /// The namespace's tool Jobs as `tool_jobs` answers them: `None` = an error, else (complete, jobs).
+    tool_jobs: Mutex<Option<crate::jobs::ToolJobList>>,
+    /// How many times `tool_jobs` was called.
+    tool_jobs_calls: std::sync::atomic::AtomicUsize,
     /// Managed volumes (V12).
     vols: Mutex<Vols>,
     /// Test hook: awaited by every `sandbox_network_ready` call with its 1-based call number (to change the world between the turn's
@@ -341,6 +345,14 @@ impl FakeJobRunner {
     /// Scripts the next `warm_exec` result (consumed in order; once the queue is empty the default echoes the spec's argv).
     pub fn script_warm_exec(&self, r: Result<Vec<u8>, WarmExecError>) {
         self.warm.lock().unwrap().exec_script.push_back(r);
+    }
+    /// Test hook: what `tool_jobs` lists from now on (`None` makes it fail).
+    pub fn set_tool_jobs(&self, list: Option<crate::jobs::ToolJobList>) {
+        *self.tool_jobs.lock().unwrap() = list;
+    }
+    /// How many times the Job list was read.
+    pub fn tool_jobs_calls(&self) -> usize {
+        self.tool_jobs_calls.load(std::sync::atomic::Ordering::SeqCst)
     }
     /// Every per-task policy call so far as (op, name), in order.
     pub fn policy_ops(&self) -> Vec<(String, String)> {
@@ -538,6 +550,8 @@ impl FakeJobRunner {
             holds: HashMap::new(),
             warm: Mutex::new(Warm::default()),
             policies: Mutex::new(Policies::default()),
+            tool_jobs: Mutex::new(Some(crate::jobs::ToolJobList { complete: true, jobs: vec![] })),
+            tool_jobs_calls: std::sync::atomic::AtomicUsize::new(0),
             vols: Mutex::new(Vols::default()),
             ready_hook: Mutex::new(None),
             policy_list_hook: Mutex::new(None),
@@ -785,6 +799,11 @@ impl JobRunner for FakeJobRunner {
             p.ops.push((op.to_string(), name));
         }
         Ok(())
+    }
+
+    async fn tool_jobs(&self) -> anyhow::Result<crate::jobs::ToolJobList> {
+        self.tool_jobs_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.tool_jobs.lock().unwrap().clone().ok_or_else(|| anyhow::anyhow!("the tool job list failed"))
     }
 
     async fn task_policies(&self) -> anyhow::Result<Vec<crate::jobs::TaskPolicy>> {

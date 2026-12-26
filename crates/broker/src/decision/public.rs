@@ -6,6 +6,7 @@ use axum::http::{header, StatusCode};
 
 use super::address::{check, AddrRefusal, AddressPolicy, DialFilter};
 use super::headers::{removal_list, remove_method_overrides};
+use super::job::{job_gate, JobRef};
 use super::scope::{gate_http, refuse, Admit, Layer, ScopeView};
 use super::token::{verify_capability, TokenDeny};
 use super::{
@@ -50,7 +51,7 @@ async fn run(
             Reason::NotAdmitted,
         ));
     }
-    let claims = authenticate(ctx, meta, entry)?;
+    let (claims, job) = authenticate(ctx, meta, entry).await?;
     let actor = claims.as_ref().map(Actor::of);
     let view = ScopeView::of_claims(claims.as_ref());
     let target = destination(entry, &upstream_path, &actor)?;
@@ -100,32 +101,37 @@ async fn run(
         needs_body: false,
         cap: None,
         timeout: TimeoutClass::Public,
+        job,
     })
 }
 
-/// Token verification (always: a public entry has no passthrough). A refusal is audited with `host=- port=-`: the
-/// destination is never parsed before auth, so an unauthenticated caller cannot probe the host list.
-fn authenticate(
+/// Token verification (always: a public entry has no passthrough), then the job gate. A refusal is audited with
+/// `host=- port=-`: the destination is never parsed before auth, so an unauthenticated caller cannot probe the host list.
+async fn authenticate(
     ctx: &DecisionCtx<'_>,
     meta: &RequestMeta,
     entry: &CatalogEntry,
-) -> Result<Option<Claims>, Deny> {
-    match verify_capability(&meta.headers, &ctx.0.keyring, &entry.id) {
-        Ok(claims) => Ok(Some(claims)),
+) -> Result<(Option<Claims>, Option<JobRef>), Deny> {
+    let (deny, actor) = match verify_capability(&meta.headers, &ctx.0.keyring, &entry.id) {
+        Ok(claims) => match job_gate(ctx, &claims, meta.peer, &entry.id).await {
+            Ok(job) => return Ok((Some(claims), job)),
+            Err(deny) => (deny, Some(Actor::of(&claims))),
+        },
         Err(refusal) => {
             let TokenDeny { deny, actor } = *refusal;
-            public_audit_line(
-                Actor::who(&actor),
-                &entry.id,
-                "-",
-                None,
-                PublicDecision::Denied,
-                None,
-                Some(deny.reason),
-            );
-            Err(deny)
+            (deny, actor)
         }
-    }
+    };
+    public_audit_line(
+        Actor::who(&actor),
+        &entry.id,
+        "-",
+        None,
+        PublicDecision::Denied,
+        None,
+        Some(deny.reason),
+    );
+    Err(deny)
 }
 
 /// The destination the entry's policy admits. A refusal names the validated host and port only when the shape checks

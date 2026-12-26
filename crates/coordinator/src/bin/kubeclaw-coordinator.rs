@@ -431,7 +431,7 @@ async fn load_externals(
     pool: &sqlx::PgPool,
 ) -> anyhow::Result<(kubeclaw_coordinator::server::CatalogAndKeyring, Externals)> {
     let stage = load_catalog_and_keyring(&params.config, pool).await?;
-    let externals = build_externals(&params.config, &stage.catalog, &stage.keyring, &stage.egress_profiles).await?;
+    let externals = build_externals(&params.config, &stage.catalog, &stage.keyring, &stage.egress_profiles, pool).await?;
     Ok((stage, externals))
 }
 
@@ -441,6 +441,7 @@ async fn build_externals(
     catalog: &Catalog,
     keyring: &KeyRing,
     egress_profiles: &Arc<kubeclaw_coordinator::egress::EgressProfiles>,
+    pool: &sqlx::PgPool,
 ) -> anyhow::Result<Externals> {
     // `none` builds no Kubernetes client at all: tool calls are refused and the workload-identity exchange fails closed.
     let (jobs, token_reviewer): (
@@ -466,6 +467,7 @@ async fn build_externals(
             .with_tool_output_max_bytes(config.tool_output_max_bytes)
             .with_broker_proxy(config.broker_proxy_url.as_ref().map(|p| p.to_string()))
             .with_egress_profiles(egress_profiles.clone())
+            .with_job_registry(Arc::new(kubeclaw_coordinator::jobs::k8s::PgJobRegistry(pool.clone())))
             .with_task_network_policies(kubeclaw_coordinator::jobs::k8s::TaskPolicyConfig {
                 enabled: config.task_network_policies,
                 deny: config.task_network_policy_deny_cidrs.clone(),

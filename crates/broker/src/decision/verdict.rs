@@ -8,6 +8,7 @@ use axum::body::Bytes;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 
+use super::job::JobRef;
 use crate::catalog::UpstreamScheme;
 use crate::connect::TunnelPermit;
 use crate::egress_report::{Actor, Reason};
@@ -117,6 +118,8 @@ pub struct Allow {
     pub cap: Option<CapSlot>,
     pub timeout: TimeoutClass,
     pub audit: AuditCtx,
+    /// The Job the token belongs to, when it is a Job token that passed the job gate.
+    pub job: Option<JobRef>,
 }
 
 impl fmt::Debug for Allow {
@@ -137,6 +140,7 @@ impl fmt::Debug for Allow {
             .field("cap", &self.cap)
             .field("timeout", &self.timeout)
             .field("audit", &self.audit)
+            .field("job", &self.job)
             .finish()
     }
 }
@@ -286,6 +290,12 @@ impl Deny {
         }
     }
 
+    /// The same refusal with no body (a CONNECT answer); status, headers and reason are kept.
+    pub fn without_body(mut self) -> Deny {
+        self.body = DenyBody::Empty;
+        self
+    }
+
     /// Names the chosen entry for the metrics label.
     pub fn with_entry_label(mut self, entry: &str) -> Deny {
         self.entry_label = Some(entry.to_string());
@@ -322,6 +332,7 @@ pub(super) fn sample_allow() -> Allow {
         remove_headers: vec![],
         body: Some(Bytes::from_static(b"{\"k\":\"sk-secret\"}")),
         needs_body: false,
+        job: None,
         cap: None,
         timeout: TimeoutClass::None,
         audit: AuditCtx {

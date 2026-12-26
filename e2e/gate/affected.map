@@ -452,6 +452,8 @@ crates/store/migrations/0124* @full
 crates/store/migrations/0125* @full
 # docs/specs/2026-12-24-v2-security-fixes.md: the verified sender of an inbound user message (migration 0126).
 crates/store/migrations/0126* @full
+# docs/specs/2026-12-25-v2-token-binding.md: the live-Job registry columns of egress_workload (migration 0127).
+crates/store/migrations/0127* @full
 crates/coordinator/src/capability/* long_running_tools
 crates/coordinator/src/turn/mod.rs long_running_tools
 crates/coordinator/src/turn/agent/* long_running_tools
@@ -488,3 +490,14 @@ crates/coordinator/src/identity_link.rs security_fixes device_identity
 crates/store/src/* security_fixes
 reference/capability-echo/* security_fixes
 reference/fake-llm/* security_fixes
+# docs/specs/2026-12-25-v2-token-binding.md: the cluster file of token binding and revocation (migration 0127 stays @full). The broker lines
+# below the fallback name the files that carry the gate (proxy.rs holds AppState.job_gate); the fallback adds to, and never replaces, the
+# broker-wide set.
+~crates/broker/src/* token_binding
+crates/broker/src/proxy* token_binding
+crates/broker/src/egress_report.rs token_binding
+crates/coordinator/src/jobs/* token_binding
+crates/coordinator/src/task/* token_binding
+crates/coordinator/src/gateway/* token_binding
+crates/coordinator/src/turn/* token_binding
+crates/store/src/* token_binding

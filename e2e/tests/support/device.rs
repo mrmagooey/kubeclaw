@@ -439,14 +439,18 @@ pub fn oidc_web_requester(grants: &[&str]) -> Result<(OidcWebSession, String, Li
 
 // ---------- `kubeclaw/link_device` through the owner's approval ----------
 //
-// The tool is offered only in an inbound turn the adapter declared direct, every call parks on an approval of its owner, and the
-// owner decides it on the channel session (`/approve <code>`). The web channel never declares a kind, so a link code is requested
-// through the vehicle's direct conversation as the seeded owner (`e2e-user`, user `DEVICE_USER`).
+// The tool is offered only in an inbound turn the adapter declared direct and is called only from a strongly verified channel, and every
+// call parks on an approval of its owner, who decides it interactively: with `/approve <code>` on the channel, or with their login
+// session (the approval UI's credential) on `POST /v1/approvals/:id/decision`. The reference web adapter is both strong (OIDC) and direct,
+// but it does not render approval prompts, so the owner decides with the login session. A link code is therefore requested from an OIDC
+// web session ([`link_owner`]) and redeemed on the device vehicle, which links the device identity to the web session's principal. The
+// device vehicle is attested (weak) and cannot request one.
 
 pub const LINK_TOOL: &str = "kubeclaw/link_device";
 const LINK_BUDGET: Duration = Duration::from_secs(90);
 
-/// Grants `DEVICE_USER` `invoke` on `resources` (a role bound to the user) and widens `attested-ceiling` by the same; both undone on drop.
+/// Grants `DEVICE_USER` `invoke` on `resources` (a role bound to the user and to the device instance) and widens `attested-ceiling` by the
+/// same; both undone on drop.
 pub struct LinkGrants {
     role: String,
     resources: Vec<String>,
@@ -471,6 +475,11 @@ impl LinkGrants {
                  INSERT INTO role_binding (role_id, subject_kind, subject_id) SELECT id, 'user', '{user_id}' FROM r ON CONFLICT DO NOTHING"
             ))?;
         }
+        // The channel's own ceiling is the roles bound to the instance; the cap role above only narrows it, so the grant needs this half too.
+        psql_scalar(&format!(
+            "INSERT INTO role_binding (role_id, subject_kind, subject_id) SELECT id, 'channel_instance', '{DEVICE_INSTANCE}' FROM role \
+             WHERE name = '{role}' ON CONFLICT DO NOTHING"
+        ))?;
         Ok(LinkGrants { role, resources: resources.iter().map(|r| r.to_string()).collect() })
     }
 }
@@ -515,17 +524,86 @@ pub fn link_call(identity: &str) -> String {
     format!("CALL_TOOL:{LINK_TOOL}:{{\"channel_instance\":\"{DEVICE_INSTANCE}\",\"native_identity\":\"{identity}\"}}")
 }
 
-/// Asks for a link code for `identity` in a fresh direct conversation of the owner, approves the card on the channel, and returns the
-/// code. The caller holds [`LinkGrants::for_link_device`].
-pub fn request_link_code(env: &DeviceEnv, identity: &str) -> Result<String> {
-    let conv = unique("conv-link-req");
-    let after = env.vehicle.last_seq()?;
-    post_direct(env, &conv, &link_call(identity))?;
-    let (prompt, seq) = wait_reply_where(env, &conv, after, "the link_device approval prompt", |t| t.contains("To allow it, reply: /approve "))?;
-    let approval = approval_prompt_code(&prompt);
-    ensure!(approval.len() == 6, "no approval code in the prompt: {prompt:?}");
-    post_direct(env, &conv, &format!("/approve {approval}"))?;
-    let (result, _) = wait_reply_where(env, &conv, seq, "the link code after approval", |t| t.contains("\"code\""))?;
-    let issued = first_json_object(&result)?;
-    issued["code"].as_str().map(str::to_string).with_context(|| format!("the tool result carried no code: {result:?}"))
+/// The owner of a link request: an OIDC web session, its principal, and that principal's interactive login session (a local password
+/// set by the operator, then a login), which decides approvals.
+pub struct LinkOwner {
+    pub session: OidcWebSession,
+    pub principal_id: String,
+    pub login_token: String,
+    _codes: LinkCodeCleanup,
+}
+
+const LINK_OWNER_PW: &str = "link-owner-password-1";
+
+/// An OIDC web session whose principal holds `grants` (see [`oidc_web_requester`]) and has an interactive login session.
+pub fn link_owner(env: &DeviceEnv, grants: &[&str]) -> Result<LinkOwner> {
+    let (session, principal_id, codes) = oidc_web_requester(grants)?;
+    let username = psql_scalar(&format!(r#"SELECT username FROM "user" WHERE id = '{principal_id}'"#))?;
+    let (ok, _, err) = run_admin_cli(
+        &env.admin.binary,
+        &env.admin.addr,
+        &["user", "set-password", "--username", username.trim(), "--token", &env.admin.token],
+        Some(&format!("{LINK_OWNER_PW}\n")),
+    )?;
+    ensure!(ok, "user set-password for the OIDC principal: {err}");
+    let login_token = admin_login_waiting_out_throttle(&env.admin.binary, &env.admin.addr, username.trim(), LINK_OWNER_PW)?;
+    Ok(LinkOwner { session, principal_id, login_token, _codes: codes })
+}
+
+/// Posts `text` into the web session's conversation on a background thread; the thread returns the turn's final reply. A turn that
+/// parks on an approval has no reply until the owner decides it.
+pub fn web_say_in_background(session: &OidcWebSession, text: &str) -> std::thread::JoinHandle<Result<String>> {
+    let (client, base, token, conv) = (session.client.clone(), session.web_base.clone(), session.id_token.clone(), session.conversation.clone());
+    let (text, key) = (text.to_string(), unique("lc-bg"));
+    std::thread::spawn(move || final_text(post_message(&client, &base, &token, &conv, &text, &key)?))
+}
+
+/// The newest pending `link_device` approval of the owner's web conversation: its id and argument digest (waits for the call to park).
+pub fn pending_web_link_approval(owner: &LinkOwner) -> Result<(String, String)> {
+    let conv = &owner.session.conversation;
+    let row = wait_until(
+        "the pending link_device approval of the web conversation",
+        LINK_BUDGET,
+        Duration::from_millis(300),
+        || {
+            let row = psql_scalar(&format!(
+                "SELECT id::text || '|' || arguments_sha256 FROM approval_request WHERE tool = '{LINK_TOOL}' \
+                 AND channel_instance = 'web-e2e' AND conversation_ref = '{conv}' AND state = 'pending' ORDER BY created_at DESC LIMIT 1"
+            ))?;
+            Ok(if row.trim().is_empty() { None } else { Some(row.trim().to_string()) })
+        },
+        || format!("no pending approval for {conv}"),
+    )?;
+    let (id, sha) = row.split_once('|').with_context(|| format!("malformed approval row {row:?}"))?;
+    Ok((id.to_string(), sha.to_string()))
+}
+
+/// Decides approval `id` with the owner's login session (`approve` or `deny`): the HTTP status and body.
+pub fn decide_with_session(env: &DeviceEnv, token: &str, id: &str, sha: &str, decision: &str) -> Result<(u16, serde_json::Value)> {
+    let resp = reqwest::blocking::Client::new()
+        .post(format!("{}/v1/approvals/{id}/decision", env.admin.addr))
+        .bearer_auth(token)
+        .json(&serde_json::json!({"decision": decision, "arguments_sha256": sha}))
+        .timeout(Duration::from_secs(40))
+        .send()
+        .context("POST /v1/approvals/:id/decision with the owner's session")?;
+    let status = resp.status().as_u16();
+    Ok((status, resp.json().unwrap_or(serde_json::Value::Null)))
+}
+
+/// The code in a `link_device` tool result (compact JSON after "tool result received: ").
+pub fn link_code_in(reply: &str) -> Result<String> {
+    let issued = first_json_object(reply)?;
+    issued["code"].as_str().map(str::to_string).with_context(|| format!("the tool result carried no code: {reply:?}"))
+}
+
+/// Asks for a link code for `identity` on the owner's web session, approves the parked call with the owner's login session, and
+/// returns the code. The owner holds the grants of [`link_owner`].
+pub fn request_link_code(env: &DeviceEnv, owner: &LinkOwner, identity: &str) -> Result<String> {
+    let turn = web_say_in_background(&owner.session, &link_call(identity));
+    let (id, sha) = pending_web_link_approval(owner)?;
+    let (status, body) = decide_with_session(env, &owner.login_token, &id, &sha, "approve")?;
+    ensure!(status == 200, "the owner's session could not approve the link_device call: HTTP {status} {body}");
+    let reply = turn.join().map_err(|_| anyhow::anyhow!("the link request thread panicked"))??;
+    link_code_in(&reply)
 }

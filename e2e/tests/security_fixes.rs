@@ -11,11 +11,13 @@
 //   * `signed_webhook_hex_case_replay_is_a_duplicate`: a signed delivery and its upper-case and mixed-case twins run one turn.
 //   * `rag_context_is_framed_before_the_user_message`: the echo capability's `on_turn_pre` context reaches the model inside the
 //     data-not-instructions frame, in front of the user's message (fake-llm's `SHOW_TRAILING_USER` lists the trailing user messages).
-//   * `group_history_is_labelled_per_sender`: two senders in one group conversation on the attested device instance: each user message
-//     carries its sender's label, the system prompt names the acting principal, and the stored rows carry the sender.
-//   * `link_device_needs_the_owners_approval`: in a direct message, a `kubeclaw/link_device` call parks on an approval that an operator
-//     and an `approvals: true` API key are refused (`403 approval_owner_interactive_only`) and the owner decides on the channel; a second
-//     call needs its own approval; a group message creates no approval.
+//   * `group_history_is_labelled_per_sender`: two senders in one group conversation on the attested device instance: the opening message
+//     (one sender so far) is unlabelled, later messages carry their sender's label, the system prompt names the acting principal, and the
+//     stored rows carry the sender.
+//   * `link_device_needs_the_owners_approval`: a `kubeclaw/link_device` call from the owner's OIDC web session (strong, direct) parks on
+//     an approval that an operator and an `approvals: true` API key are refused (`403 approval_owner_interactive_only`) and the owner
+//     decides with their interactive login session (the reference web adapter renders no approval prompts); a second call needs its own
+//     approval; a group message on the device vehicle creates no approval.
 //
 // Every test needs the cluster from `cd e2e && ./cluster-up.sh` with the images rebuilt from this branch (migration 0126, the coordinator,
 // capability-echo's `cycle_schema` tool, fake-llm's `SHOW_TRAILING_USER`); without a cluster each body fails at `ensure_control_plane`, as every
@@ -208,7 +210,9 @@ fn channel_oidc_override_cannot_claim_the_install_issuer() -> Result<()> {
                 admin.addr
             ))
             .bearer_auth(&admin.token)
-            .json(&json!({"type": channel_type, "config": {}, "oidc": oidc}))
+            .json(
+                &json!({"id": OVERRIDE_INSTANCE, "type": channel_type, "config": {}, "oidc": oidc}),
+            )
             .timeout(Duration::from_secs(40))
             .send()
             .context("PUT channel instance")?;
@@ -683,14 +687,31 @@ fn group_history_is_labelled_per_sender() -> Result<()> {
         unlinked.error_code.is_none(),
         "the unlinked sender's group message ran: {unlinked:?}"
     );
+    let linked_again = env.say_full(
+        NATIVE_USER,
+        &conv,
+        "group",
+        "SHOW_TRAILING_USER",
+        "",
+        &unique("m"),
+    )?;
+    ensure!(
+        linked_again.error_code.is_none(),
+        "the linked sender's second group message ran: {linked_again:?}"
+    );
 
     // Each reply ends with the user row of its own turn exactly as the model got it, label included (fake-llm's plain echo would strip the
-    // label, `SHOW_TRAILING_USER` does not). Only that last row of each reply is pinned here; the earlier turn's row is not.
+    // label, `SHOW_TRAILING_USER` does not). Only that last row of each reply is pinned here. Labels apply once the history shows more
+    // than one sender: the opening message, with one sender so far, reaches the model as typed.
     ensure!(
-        linked.text.ends_with(&format!(
+        linked.text.ends_with("<<<\nSHOW_TRAILING_USER\n>>>"),
+        "a group's first message, with one sender so far, is not labelled: {linked:?}"
+    );
+    ensure!(
+        linked_again.text.ends_with(&format!(
             "<<<\n[from \"{DEVICE_USER}\"]: SHOW_TRAILING_USER\n>>>"
         )),
-        "the linked sender is labelled with the account name: {linked:?}"
+        "the linked sender is labelled with the account name: {linked_again:?}"
     );
     ensure!(
         unlinked.text.contains("<<<\n[from unverified #")
@@ -733,8 +754,8 @@ fn group_history_is_labelled_per_sender() -> Result<()> {
          WHERE c.channel_instance_id = '{DEVICE_INSTANCE}' AND c.conversation_ref = '{conv}' AND m.role = 'user'"
     ))?;
     ensure!(
-        rows == format!("{member_id},null"),
-        "stored senders of the two user rows: {rows:?} (member {member_id})"
+        rows == format!("{member_id},null,{member_id}"),
+        "stored senders of the three user rows: {rows:?} (member {member_id})"
     );
     Ok(())
 }
@@ -778,19 +799,21 @@ fn a_direct_owned_conversation_is_not_labelled() -> Result<()> {
 
 // ---------- 6. link_device needs the owner's approval ----------
 
-const OWNER_PW: &str = "sf-owner-password-1";
-
-/// Revokes every API key of the device user on drop (the approvals key the test mints). The harness has no way to clear the local
-/// password the test sets for the user; it only lets that user sign in to the admin listener.
+/// Revokes every API key of the link owner on drop (the approvals key the test mints). The harness has no way to clear the local
+/// password the owner gets; it only lets that user sign in to the admin listener.
 struct RevokeOwnerKeys {
     addr: String,
+    username: String,
     token: String,
 }
 
 impl Drop for RevokeOwnerKeys {
     fn drop(&mut self) {
         let sent = reqwest::blocking::Client::new()
-            .delete(format!("{}/admin/users/{DEVICE_USER}/api-keys", self.addr))
+            .delete(format!(
+                "{}/admin/users/{}/api-keys",
+                self.addr, self.username
+            ))
             .bearer_auth(&self.token)
             .timeout(Duration::from_secs(30))
             .send();
@@ -800,17 +823,21 @@ impl Drop for RevokeOwnerKeys {
     }
 }
 
-/// The pending `link_device` approval of this conversation: its id and argument digest.
-fn pending_link_approval(conv: &str) -> Result<(String, String)> {
-    let row = psql_scalar(&format!(
-        "SELECT id::text || '|' || arguments_sha256 FROM approval_request WHERE tool = '{LINK_TOOL}' \
-         AND channel_instance = '{DEVICE_INSTANCE}' AND conversation_ref = '{conv}' AND state = 'pending' \
-         ORDER BY created_at DESC LIMIT 1"
-    ))?;
-    let (id, sha) = row
-        .split_once('|')
-        .with_context(|| format!("no pending link_device approval for {conv}: {row:?}"))?;
-    Ok((id.to_string(), sha.to_string()))
+/// `GET /v1/approvals/:id` with the owner's login session: the approval object.
+fn approval_object(env: &DeviceEnv, token: &str, id: &str) -> Result<Value> {
+    let resp = reqwest::blocking::Client::new()
+        .get(format!("{}/v1/approvals/{id}", env.admin.addr))
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(40))
+        .send()
+        .context("GET /v1/approvals/:id with the owner's session")?;
+    let status = resp.status().as_u16();
+    let body: Value = resp.json().unwrap_or(Value::Null);
+    ensure!(
+        status == 200,
+        "GET /v1/approvals/{id}: HTTP {status} {body}"
+    );
+    Ok(body)
 }
 
 fn approval_state(id: &str) -> Result<String> {
@@ -823,30 +850,20 @@ fn approval_state(id: &str) -> Result<String> {
 fn link_device_needs_the_owners_approval() -> Result<()> {
     let _serial = serial();
     let env = device_env();
+    // The group step (6) runs on the device vehicle as the seeded user, who holds the tool too, so the refusal there is the not-direct rule.
     let _grants = LinkGrants::for_link_device(env)?;
     let _restore = RestoreDmOnly;
 
-    // The owner's own session, for an `approvals: true` API key (only the user can mint one).
-    let (ok, _, err) = run_admin_cli(
-        &env.admin.binary,
-        &env.admin.addr,
-        &[
-            "user",
-            "set-password",
-            "--username",
-            DEVICE_USER,
-            "--token",
-            &env.admin.token,
-        ],
-        Some(&format!("{OWNER_PW}\n")),
-    )?;
-    ensure!(ok, "user set-password for {DEVICE_USER}: {err}");
-    let owner_token = admin_login_waiting_out_throttle(
-        &env.admin.binary,
-        &env.admin.addr,
-        DEVICE_USER,
-        OWNER_PW,
-    )?;
+    // The owner: an OIDC web session (strong, direct) whose principal holds the tool and has an interactive login session. The reference
+    // web adapter renders no approval prompts, so the owner decides with that login session (the approval UI's credential).
+    let owner = link_owner(env, &[&format!("tool:{LINK_TOOL}"), "identity:link"])?;
+    let username = psql_scalar(&format!(
+        r#"SELECT username FROM "user" WHERE id = '{}'"#,
+        owner.principal_id
+    ))?
+    .trim()
+    .to_string();
+    // An `approvals: true` API key (only the user can mint one, with their own login session).
     let key_name = unique("sf-approvals-key");
     let (ok, key, err) = run_admin_cli(
         &env.admin.binary,
@@ -858,7 +875,7 @@ fn link_device_needs_the_owners_approval() -> Result<()> {
             &key_name,
             "--approvals",
             "--token",
-            &owner_token,
+            &owner.login_token,
         ],
         None,
     )?;
@@ -869,28 +886,19 @@ fn link_device_needs_the_owners_approval() -> Result<()> {
     let key = key.trim().to_string();
     let _revoke = RevokeOwnerKeys {
         addr: env.admin.addr.clone(),
+        username,
         token: env.admin.token.clone(),
     };
 
-    // 1. A direct message asks for a link: the call parks on an approval card shown to the owner.
-    let conv = unique("sf-link");
+    // 1. A web message asks for a link: the call parks on an approval of the owner.
     let identity = unique("sf-device").replace('_', "-");
-    let after = env.vehicle.last_seq()?;
-    post_direct(env, &conv, &link_call(&identity))?;
-    let (prompt, seq) =
-        wait_reply_where(env, &conv, after, "the link_device approval prompt", |t| {
-            t.contains("To allow it, reply: /approve ")
-        })?;
-    let code = approval_prompt_code(&prompt);
+    let turn = web_say_in_background(&owner.session, &link_call(&identity));
+    let (approval, sha) = pending_web_link_approval(&owner)?;
+    let shown = approval_object(env, &owner.login_token, &approval)?.to_string();
     ensure!(
-        code.len() == 6,
-        "no approval code in the prompt: {prompt:?}"
+        shown.contains(LINK_TOOL) && shown.contains(&identity),
+        "the approval names the tool and the raw identity: {shown}"
     );
-    ensure!(
-        prompt.contains(LINK_TOOL) && prompt.contains(&identity),
-        "the card names the tool and the raw identity: {prompt:?}"
-    );
-    let (approval, sha) = pending_link_approval(&conv)?;
 
     // 2. An operator cannot decide it; the request stays pending.
     let (ok, _out, err) = run_admin_cli(
@@ -911,18 +919,7 @@ fn link_device_needs_the_owners_approval() -> Result<()> {
     );
 
     // 3. An `approvals: true` API key of the same owner cannot decide it either: 403 approval_owner_interactive_only.
-    let resp = reqwest::blocking::Client::new()
-        .post(format!(
-            "{}/v1/approvals/{approval}/decision",
-            env.admin.addr
-        ))
-        .bearer_auth(&key)
-        .json(&json!({"decision": "approve", "arguments_sha256": sha}))
-        .timeout(Duration::from_secs(40))
-        .send()
-        .context("POST /v1/approvals/:id/decision with the approvals key")?;
-    let status = resp.status().as_u16();
-    let body: Value = resp.json().unwrap_or(Value::Null);
+    let (status, body) = decide_with_session(env, &key, &approval, &sha, "approve")?;
     ensure!(
         status == 403 && body["code"] == "approval_owner_interactive_only",
         "an approvals key deciding a link_device approval: HTTP {status} {body}"
@@ -932,14 +929,17 @@ fn link_device_needs_the_owners_approval() -> Result<()> {
         "the approval is still pending after the key's attempt"
     );
 
-    // 4. The owner approves on the channel session; the turn ends with the link code.
-    post_direct(env, &conv, &format!("/approve {code}"))?;
-    let (result, seq) = wait_reply_where(env, &conv, seq, "the link code after approval", |t| {
-        t.contains("\"code\"")
-    })?;
-    let issued = first_json_object(&result)?;
+    // 4. The owner approves with their login session; the turn ends with the link code.
+    let (status, body) = decide_with_session(env, &owner.login_token, &approval, &sha, "approve")?;
     ensure!(
-        issued["code"].as_str().is_some_and(|c| !c.is_empty()),
+        status == 200,
+        "the owner's session approving: HTTP {status} {body}"
+    );
+    let result = turn
+        .join()
+        .map_err(|_| anyhow::anyhow!("the link request thread panicked"))??;
+    ensure!(
+        !link_code_in(&result)?.is_empty(),
         "the tool result carries a code: {result:?}"
     );
     ensure!(
@@ -947,22 +947,33 @@ fn link_device_needs_the_owners_approval() -> Result<()> {
         "the approval was recorded as approved"
     );
 
-    // 5. A second call, for another identity, needs its own approval (a new code).
+    // 5. A second call, for another identity, needs its own approval (a new row and digest).
     let other_identity = format!("{identity}-two");
-    post_direct(env, &conv, &link_call(&other_identity))?;
-    let (second_prompt, seq) =
-        wait_reply_where(env, &conv, seq, "the second approval prompt", |t| {
-            t.contains("To allow it, reply: /approve ") && t.contains(&other_identity)
-        })?;
-    let second_code = approval_prompt_code(&second_prompt);
+    let turn = web_say_in_background(&owner.session, &link_call(&other_identity));
+    let (second, second_sha) = pending_web_link_approval(&owner)?;
     ensure!(
-        second_code.len() == 6 && second_code != code,
-        "the second call has its own approval code: {second_prompt:?}"
+        second != approval && second_sha != sha,
+        "the second call has its own approval"
     );
-    post_direct(env, &conv, &format!("/deny {second_code}"))?;
-    wait_reply_where(env, &conv, seq, "the declined second call", |t| {
-        t.contains("declined")
-    })?;
+    ensure!(
+        approval_object(env, &owner.login_token, &second)?
+            .to_string()
+            .contains(&other_identity),
+        "the second approval names the second identity"
+    );
+    let (status, body) =
+        decide_with_session(env, &owner.login_token, &second, &second_sha, "deny")?;
+    ensure!(
+        status == 200,
+        "the owner's session denying: HTTP {status} {body}"
+    );
+    let declined = turn
+        .join()
+        .map_err(|_| anyhow::anyhow!("the second link request thread panicked"))??;
+    ensure!(
+        !declined.contains("\"code\"") && approval_state(&second)? != "pending",
+        "the declined second call issues no code: {declined:?}"
+    );
 
     // 6. A group message asking for a link never creates an approval (the tool is refused outside a direct message).
     set_group_policy(env, Some("members"))?;

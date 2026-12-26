@@ -474,6 +474,8 @@ async fn on_attachment_gets_a_delegation_under_the_same_rule() {
         ("rag", hooks, serde_json::json!({"llm": true})),
     ])
     .await;
+    // A turn-mode delegation binds to a call of a live turn; production runs the hook inside `run_turn`, after the turn registers.
+    let _live = r.deps.live_turns.register(&r.ctx.turn_id.0, r.ctx.principal, 0, 4).unwrap();
     run_hooks(
         &r.deps,
         &r.ctx,
@@ -531,6 +533,7 @@ async fn a_delegation_mint_failure_follows_each_paths_failure_posture() {
     // with a valid ctx it succeeds (positive control).
     let att: &[&str] = &["kubeclaw/on_attachment"];
     let r = rig(&[("bada", att, serde_json::json!({"llm": true}))]).await;
+    let _live = r.deps.live_turns.register(&r.ctx.turn_id.0, r.ctx.principal, 0, 4).unwrap();
     run_hooks(
         &r.deps,
         &r.ctx,
@@ -551,6 +554,7 @@ async fn a_delegation_mint_failure_follows_each_paths_failure_posture() {
         conversation_ref: String::new(),
         turn_id: TurnId("turn-bad".into()),
     };
+    let _live_bad = r.deps.live_turns.register(&bad_ctx.turn_id.0, bad_ctx.principal, 0, 4).unwrap();
     let err = run_hooks(
         &r.deps,
         &bad_ctx,

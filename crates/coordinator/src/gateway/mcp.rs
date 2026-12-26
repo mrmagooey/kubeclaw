@@ -103,7 +103,7 @@ fn mint_child(
         .duration_since(SystemTime::now())
         .map_err(|_| anyhow::anyhow!("parent token has already expired"))?;
     state.keyring.mint_delegation(
-        &DelegationClaims {
+        &DelegationClaims { cid: claims.cid.clone(),
             agent_run: claims.agent_run.clone(),
             guard_hops,
             sub: claims.sub.clone(),
@@ -1602,7 +1602,7 @@ mod tests {
     }
 
     fn parent_claims() -> DelegationClaims {
-        DelegationClaims {
+        DelegationClaims { cid: None,
             agent_run: None,
             guard_hops: None,
             sub: uuid::Uuid::new_v4().to_string(),
@@ -1696,7 +1696,7 @@ mod tests {
     }
 
     fn turn_claims(p: uuid::Uuid, channel: Option<&str>) -> DelegationClaims {
-        DelegationClaims {
+        DelegationClaims { cid: Some(DelegationClaims::test_turn_cid()),
             agent_run: None,
             guard_hops: None,
             sub: p.to_string(),
@@ -1735,6 +1735,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mint_child_copies_the_cid() {
+        let st = state();
+        let cid = uuid::Uuid::new_v4().to_string();
+        let turn_parent = DelegationClaims { cid: Some(cid.clone()), ..turn_claims(uuid::Uuid::new_v4(), Some("c")) };
+        let parent = st.keyring.mint_delegation(&turn_parent, Duration::from_secs(90)).unwrap();
+        let child = mint_child(&st, &turn_parent, "b", 2, &parent, None).unwrap();
+        let v = st.keyring.verify_delegation(&child).unwrap();
+        assert_eq!(v.cid.as_deref(), Some(cid.as_str()), "the child carries the parent's call id");
+        let grandchild = mint_child(&st, &v, "c", 3, &child, None).unwrap();
+        assert_eq!(st.keyring.verify_delegation(&grandchild).unwrap().cid.as_deref(), Some(cid.as_str()));
+        // A service-mode parent has none, and so does its child.
+        let svc = parent_claims();
+        let sp = st.keyring.mint_delegation(&svc, Duration::from_secs(90)).unwrap();
+        let sc = mint_child(&st, &svc, "b", 2, &sp, None).unwrap();
+        assert_eq!(st.keyring.verify_delegation(&sc).unwrap().cid, None);
+    }
+
+    #[tokio::test]
     async fn mint_child_inherits_the_parents_scope() {
         use kubeclaw_broker::{ScopeClaim, TargetScope};
         let st = state();
@@ -1758,7 +1776,7 @@ mod tests {
 
     #[test]
     fn gateway_guard_ids_name_the_audit_row_and_the_callers_own_guard() {
-        let turn = DelegationClaims {
+        let turn = DelegationClaims { cid: Some(DelegationClaims::test_turn_cid()),
             agent_run: None,
             guard_hops: None,
             sub: "s".into(),

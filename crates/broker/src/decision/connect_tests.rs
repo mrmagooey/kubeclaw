@@ -368,10 +368,12 @@ async fn scoped_token_refused_by_the_tunnel_route() {
     // A scoped token that names the tunnel entry is still no tunnel token: `verify_tunnel` refuses its type.
     let scoped = r
         .ring
-        .mint(
-            "job-1",
+        .mint_job_with_services(
+            uuid::Uuid::from_u128(1),
             "user:alice",
             &creds(&["t-sc"]),
+            "",
+            &[],
             Duration::from_secs(60),
             &crate::ScopeClaim::Scoped {
                 root: "3f2b6d1e-8a54-4c1f-9d57-0a1b2c3d4e5f".parse().unwrap(),

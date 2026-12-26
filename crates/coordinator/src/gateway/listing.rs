@@ -680,6 +680,7 @@ mod tests {
     }
     fn claims() -> DelegationClaims {
         DelegationClaims {
+            cid: None,
             agent_run: None,
             guard_hops: None,
             sub: uuid::Uuid::new_v4().to_string(),

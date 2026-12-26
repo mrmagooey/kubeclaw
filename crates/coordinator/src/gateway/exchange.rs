@@ -941,6 +941,7 @@ fn mint_broker_token(
 /// The service-mode delegation an exchange mints (no turn, channel, conversation or task).
 fn exchanged_claims(principal: Uuid, capability: &str, epoch: i32) -> DelegationClaims {
     DelegationClaims {
+        cid: None,
         agent_run: None,
         guard_hops: None,
         sub: principal.to_string(),

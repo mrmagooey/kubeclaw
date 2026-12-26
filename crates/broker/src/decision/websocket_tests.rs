@@ -556,10 +556,12 @@ fn scoped_token(rig: &Rig, creds: &[&str], targets: serde_json::Value) -> String
         .collect();
     let scope = crate::TargetScope::parse(&serde_json::json!({ "targets": targets })).unwrap();
     rig.ring
-        .mint(
-            "job-1",
+        .mint_job_with_services(
+            uuid::Uuid::from_u128(1),
             "user:alice",
             &creds,
+            "",
+            &[],
             Duration::from_secs(60),
             &crate::ScopeClaim::Scoped {
                 root: ROOT.parse().unwrap(),

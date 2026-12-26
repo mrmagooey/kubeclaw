@@ -11,6 +11,7 @@ mod cluster;
 mod connect;
 mod dynamic;
 mod headers;
+pub mod job;
 mod meta;
 mod path;
 mod pinned;
@@ -26,6 +27,11 @@ mod verdict;
 mod websocket;
 
 pub use cluster::Cluster;
+pub(crate) use job::recheck_job;
+pub use job::{BindingMode, JobGate, JobRef};
+#[cfg(any(test, feature = "test-support"))]
+pub use meta::PEER_PROBE;
+pub(crate) use meta::{capture_peer, peer_of, probe_peer};
 pub use meta::{is_websocket_handshake, Mode, RequestMeta};
 pub use pinned::{PinGuard, PinnedResolver};
 pub use verdict::{
@@ -37,6 +43,11 @@ pub use verdict::{
 /// delta of those counters) holds this, whatever module it lives in.
 #[cfg(test)]
 pub(crate) static REFUSAL_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The pod-binding and job-token refusal counters are process-global too: every test that builds a real job gate (or
+/// asserts a delta of those counters) holds this, whatever module it lives in.
+#[cfg(test)]
+pub(crate) static JOB_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// What a decision reads: the broker state.
 pub struct DecisionCtx<'a>(pub &'a AppState);

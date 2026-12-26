@@ -525,7 +525,7 @@ async fn delegation_run(
     let token = state
         .keyring
         .mint_delegation(
-            &DelegationClaims {
+            &DelegationClaims { cid: None,
                 agent_run: None,
                 // A guard's own service token -> task delegation must not reset its hop chain (C8).
                 guard_hops: claims.guard_hops,

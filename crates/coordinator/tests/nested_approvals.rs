@@ -283,7 +283,8 @@ async fn begin(n: &N, kind: TurnKind) -> (Running, String) {
 }
 
 fn token(n: &N, turn: &str, via: &str, ttl_secs: u64) -> String {
-    let claims = DelegationClaims {
+    let mut claims = DelegationClaims {
+        cid: Some(DelegationClaims::test_turn_cid()),
         agent_run: None,
         guard_hops: None,
         sub: n.w.alice.0.to_string(),
@@ -297,6 +298,7 @@ fn token(n: &N, turn: &str, via: &str, ttl_secs: u64) -> String {
         task_id: None,
         scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
+    common::bind_call(&n.w.deps.live_turns, &mut claims);
     n.ring
         .mint_delegation(&claims, Duration::from_secs(ttl_secs))
         .unwrap()
@@ -857,7 +859,8 @@ async fn agent_run_nested_call_is_still_refused() {
     )
     .await
     .unwrap();
-    let claims = DelegationClaims {
+    let mut claims = DelegationClaims {
+        cid: Some(DelegationClaims::test_turn_cid()),
         agent_run: Some(run_id.to_string()),
         guard_hops: None,
         sub: n.w.alice.0.to_string(),
@@ -871,6 +874,7 @@ async fn agent_run_nested_call_is_still_refused() {
         task_id: None,
         scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
+    common::bind_call(&n.w.deps.live_turns, &mut claims);
     let t = n
         .ring
         .mint_delegation(&claims, Duration::from_secs(120))
@@ -900,6 +904,7 @@ async fn task_and_service_mode_still_refused() {
     )
     .await;
     let service = DelegationClaims {
+        cid: None,
         agent_run: None,
         guard_hops: None,
         sub: svc.0.to_string(),

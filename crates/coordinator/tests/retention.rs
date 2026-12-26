@@ -378,7 +378,7 @@ async fn a_pass_stops_early_when_asked_and_reports_it() {
 }
 
 /// Both egress tables are swept by the one window (`KUBECLAW_EGRESS_EVENT_RETENTION_DAYS`): events by `last_seen`, workload rows by
-/// `created_at`; younger rows stay, the batch bound is honoured and a disabled class (0 days) deletes nothing.
+/// the end time plus the token lifetime (never while live); younger rows stay, the batch bound is honoured and a disabled class (0 days) deletes nothing.
 #[tokio::test]
 async fn rows_older_than_retention_are_swept_with_their_workload_rows() {
     let _l = LOCK.lock().await;
@@ -403,7 +403,7 @@ async fn rows_older_than_retention_are_swept_with_their_workload_rows() {
     .unwrap();
     for (age, n) in [(40, 3), (2, 2)] {
         for _ in 0..n {
-            sqlx::query("INSERT INTO egress_workload (job_id, principal, created_at) VALUES ($1, $2, now() - make_interval(days => $3))")
+            sqlx::query("INSERT INTO egress_workload (job_id, principal, created_at, ended_at) VALUES ($1, $2, now() - make_interval(days => $3), now() - make_interval(days => $3))")
                 .bind(Uuid::new_v4())
                 .bind(w.user)
                 .bind(age)
@@ -437,7 +437,7 @@ async fn a_workload_row_outlives_the_events_it_attributes() {
     let w = world().await;
     let (by_job, by_text, bare) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     for job in [by_job, by_text, bare] {
-        sqlx::query("INSERT INTO egress_workload (job_id, principal, created_at) VALUES ($1, $2, now() - interval '40 days')")
+        sqlx::query("INSERT INTO egress_workload (job_id, principal, created_at, ended_at) VALUES ($1, $2, now() - interval '40 days', now() - interval '40 days')")
             .bind(job)
             .bind(w.user)
             .execute(&w.pool)

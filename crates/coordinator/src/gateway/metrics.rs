@@ -23,8 +23,9 @@ const BUCKETS: &[f64] = &[
 ];
 
 /// The `route` label values.
-pub const ROUTES: [&str; 10] = [
+pub const ROUTES: [&str; 11] = [
     "egress_events",
+    "broker_jobs",
     "mcp",
     "messages",
     "chat",
@@ -91,6 +92,12 @@ static AUDIT_SUPPRESSED: CounterVec = CounterVec::new(
     &["reason"],
 );
 
+static DELEGATION_REFUSED: CounterVec = CounterVec::new(
+    "kubeclaw_gateway_delegation_refused_total",
+    "Turn-mode delegation tokens the gateway refused because of the call they were issued for, by reason: call_ended (the call the token was minted for is no longer in flight).",
+    &["reason"],
+);
+
 static STREAM_CUTS: CounterVec = CounterVec::new(
     "kubeclaw_gateway_stream_cuts_total",
     "LLM proxy streams (messages, chat) the gateway cut after the response started because the caller's turn or task ended, by route and outcome (turn_ended or task_ended). The request counter counts such a stream by its 200 head.",
@@ -116,7 +123,7 @@ static EGRESS_DROPPED: CounterVec = CounterVec::new(
 
 static EGRESS_REGISTRATION_FAILURES: kubeclaw_metrics::Counter = kubeclaw_metrics::Counter::new(
     "kubeclaw_egress_workload_registration_failures_total",
-    "Tool Jobs and background tasks whose egress attribution row could not be written; the call still ran and its denied egress is unattributed.",
+    "Tool Jobs and background tasks whose job registry row could not be written; the call fails and no token is minted.",
 );
 
 /// Counts one failed egress workload registration.
@@ -180,6 +187,11 @@ pub fn record_not_owner(reason: &'static str) {
     NOT_OWNER.inc(&[reason]);
 }
 
+/// Counts one turn-mode delegation refused for its call; `reason` is `call_ended`.
+pub fn record_delegation_refused(reason: &'static str) {
+    DELEGATION_REFUSED.inc(&[reason]);
+}
+
 /// Counts one suppressed refusal audit row; `reason` is the refusal's code.
 pub fn record_audit_suppressed(reason: &str) {
     AUDIT_SUPPRESSED.inc(&[reason]);
@@ -240,6 +252,7 @@ pub fn route_label(path: &str) -> Option<&'static str> {
         "/v1/service-token" => "exchange",
         "/v1/agent-runs" => "agent_runs",
         "/v1/egress-events" => "egress_events",
+        p if p.starts_with("/v1/broker/jobs/") => "broker_jobs",
         p if p.starts_with("/v1/agent-runs/") => "agent_runs",
         p if p.starts_with("/v1/attachments/") => "attachments",
         p if p.starts_with("/v1/tasks/self/") => "task_self",
@@ -319,6 +332,7 @@ pub fn render(out: &mut String) {
     for reason in ["not_live", "fenced", "wrong_instance"] {
         NOT_OWNER.with(&[reason]);
     }
+    DELEGATION_REFUSED.with(&["call_ended"]);
     REQUESTS.render(out);
     REQUEST_SECONDS.render(out);
     IN_FLIGHT.render(out);
@@ -327,6 +341,7 @@ pub fn render(out: &mut String) {
     LISTINGS.render(out);
     STREAM_CUTS.render(out);
     AUDIT_SUPPRESSED.render(out);
+    DELEGATION_REFUSED.render(out);
     EGRESS_RATE_LIMITED.render(out);
     EGRESS_EVENTS.render(out);
     EGRESS_DROPPED.render(out);
@@ -530,6 +545,17 @@ mod tests {
     }
 
     #[test]
+    fn route_label_is_broker_jobs() {
+        let id = "0b9a3c1e-5d2f-4e7a-8c61-9f0d2b3a4c5e";
+        assert_eq!(
+            route_label(&format!("/v1/broker/jobs/{id}")),
+            Some("broker_jobs")
+        );
+        assert!(ROUTES.contains(&"broker_jobs"));
+        assert_eq!(route_label("/v1/broker"), None);
+    }
+
+    #[test]
     fn route_label_covers_agent_run_subpaths() {
         for p in ["/v1/agent-runs/abc", "/v1/agent-runs/abc/cancel"] {
             assert_eq!(route_label(p), Some("agent_runs"), "{p}");
@@ -549,6 +575,7 @@ mod tests {
             ("/v1/tasks/x/complete", "tasks"),
             ("/v1/tasks/self/output", "task_self"),
             ("/v1/agent-runs", "agent_runs"),
+            ("/v1/broker/jobs/abc", "broker_jobs"),
         ] {
             assert_eq!(route_label(p), Some(r));
             assert!(ROUTES.contains(&r));

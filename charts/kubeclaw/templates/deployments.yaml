@@ -39,6 +39,10 @@ spec:
           value: /var/run/secrets/kubeclaw
         - name: KUBECLAW_INTERNAL_RANGES
           value: {{ .Values.network.podCIDR }},{{ .Values.network.serviceCIDR }}
+        - name: KUBECLAW_BROKER_POD_BINDING
+          value: {{ include "kubeclaw.broker.podBinding" . | quote }}
+        - name: KUBECLAW_BROKER_JOB_REGISTRY_GRACE_SECONDS
+          value: {{ include "kubeclaw.broker.jobRegistryGrace" . | quote }}
         image: {{ .Values.image.registry }}/kubeclaw-broker:{{ .Values.image.tag | default .Chart.AppVersion }}
         imagePullPolicy: IfNotPresent
 {{- if eq .Values.broker.dataPlane "envoy" }}

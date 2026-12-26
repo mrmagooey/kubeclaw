@@ -164,7 +164,7 @@ async fn gw_world(rules: Option<Arc<OutputRules>>) -> Gw {
     kubeclaw_store::conversation::load_or_create_conversation(&pool, "chan", "conv").await.unwrap();
     let token = ring
         .mint_delegation(
-            &DelegationClaims {
+            &DelegationClaims { cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: svc.to_string(),

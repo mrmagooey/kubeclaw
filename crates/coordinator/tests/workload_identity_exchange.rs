@@ -759,6 +759,7 @@ async fn adding_workload_to_a_capability_with_a_minted_token_revokes_that_token_
         .ring
         .mint_delegation(
             &kubeclaw_broker::DelegationClaims {
+                cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: w.svc.to_string(),

@@ -2679,7 +2679,8 @@ async fn dispatch_sandbox(
             return Ok(refusal.result());
         }
     };
-    egress::register_job(deps, ctx, &row.name, Some(tool_use_id), &mut invocation).await;
+    // A `network: none` sandbox mints no token, so a registration that fails (logged by `register_job`) does not stop it.
+    if egress::register_job(deps, ctx, &row.name, Some(tool_use_id), &mut invocation).await.is_err() && entry.network != crate::jobs::SandboxNetwork::None { return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, &egress::refusal_text(&row.name)); }
     let ran = deps.jobs.run_with_services(&row, &invocation, &ctx.principal, &[], None, None, &grant);
     let ran = match held.as_mut() {
         Some(h) => match h.guarded(ran).await {
@@ -2830,11 +2831,12 @@ fn capability_call_timeout(deps: &TurnDeps, capability: &kubeclaw_store::capabil
 
 /// Spec §4.6: the delegation of a registry tool with a non-empty `uses` (its TTL covers the Job's full lifetime, `timeout_seconds`
 /// plus the slack). A mint failure is this call's model-visible refusal, with a fixed message. No keyring: a tool simply gets none.
-fn registry_delegation(deps: &TurnDeps, ctx: &TurnContext, manifest: &crate::jobs::ToolManifestRow, scope: &kubeclaw_broker::ScopeClaim) -> Result<Option<String>, DispatchResult> {
-    let Some(keyring) = deps.keyring.as_ref() else { return Ok(None) };
-    delegation::turn_delegation(
+fn registry_delegation(deps: &TurnDeps, ctx: &TurnContext, manifest: &crate::jobs::ToolManifestRow, scope: &kubeclaw_broker::ScopeClaim) -> Result<(Option<String>, Option<live::CallGuard>), DispatchResult> {
+    let Some(keyring) = deps.keyring.as_ref() else { return Ok((None, None)) };
+    delegation::guarded_turn_delegation(
+        &deps.live_turns,
         keyring,
-        ctx, deps.live_turns.epoch_or_zero(&ctx.turn_id.0),
+        ctx,
         format!("tool:{}", manifest.name),
         &manifest.uses, None,
         std::time::Duration::from_secs(manifest.timeout_seconds as u64)
@@ -3023,7 +3025,7 @@ async fn dispatch_external_tool_call(
             // Spec §4.6: a tool with a non-empty `uses` gets a delegation
             // (TTL covers the Job's full lifetime). A mint failure fails only
             // this call, model-visibly, with a fixed message.
-            let delegation = match registry_delegation(deps, ctx, manifest, scope) {
+            let (delegation, _call) = match registry_delegation(deps, ctx, manifest, scope) {
                 Ok(d) => d,
                 Err(refused) => return Ok(refused),
             };
@@ -3063,7 +3065,7 @@ async fn dispatch_external_tool_call(
                 Ok(h) => h,
                 Err(refusal) => return Ok(refusal.result()),
             };
-            egress::register_job(deps, ctx, &manifest.name, Some(tool_use_id), &mut invocation).await;
+            if egress::register_job(deps, ctx, &manifest.name, Some(tool_use_id), &mut invocation).await.is_err() { return Ok(DispatchResult::failed(failure::FailureCode::ToolUnavailable, error_result(&egress::refusal_text(&manifest.name)))); }
             let ran = deps.jobs.run_with_services(
                 manifest,
                 &invocation,
@@ -3195,8 +3197,8 @@ async fn dispatch_external_tool_call(
             let (effective, extended) = capability_call_timeout(deps, capability, raw_tool_name, bounds);
 
             // A mint failure fails only this call, model-visibly, with a fixed message (no internals). The token outlives exactly the call.
-            let delegation = if upstream {
-                None
+            let (delegation, _call) = if upstream {
+                (None, None)
             } else {
                 match capability_call_delegation(deps, keyring, ctx, capability, name, effective, scope) {
                     Ok(d) => d,
@@ -4197,11 +4199,11 @@ fn capability_call_delegation(
     name: &str,
     effective: std::time::Duration,
     scope: &kubeclaw_broker::ScopeClaim,
-) -> Result<Option<String>, DispatchResult> {
-    delegation::turn_delegation(
+) -> Result<(Option<String>, Option<live::CallGuard>), DispatchResult> {
+    delegation::guarded_turn_delegation(
+        &deps.live_turns,
         keyring,
         ctx,
-        deps.live_turns.epoch_or_zero(&ctx.turn_id.0),
         format!("capability:{}", capability.name),
         &capability.uses,
         None,
@@ -6662,7 +6664,7 @@ mod truncation_marker_tests {
 }
 
 #[cfg(test)]
-mod claims_site_tests {
+pub(crate) mod claims_site_tests {
     use super::*;
     use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
     use std::collections::HashMap;
@@ -6689,7 +6691,7 @@ mod claims_site_tests {
         }
     }
 
-    pub(super) fn deps(pool: &sqlx::PgPool, ring: &KeyRing) -> TurnDeps {
+    pub(crate) fn deps(pool: &sqlx::PgPool, ring: &KeyRing) -> TurnDeps {
         TurnDeps {
             services: Default::default(),
             usage: Default::default(),
@@ -6758,7 +6760,7 @@ mod claims_site_tests {
         }
     }
 
-    pub(super) fn ctx_for(principal: uuid::Uuid) -> TurnContext {
+    pub(crate) fn ctx_for(principal: uuid::Uuid) -> TurnContext {
         TurnContext {
             started_via: None,
             kind: TurnKind::Inbound,

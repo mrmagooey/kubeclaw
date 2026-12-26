@@ -2543,6 +2543,52 @@ mod spec_tests {
         assert_eq!(v["spec"]["backoffLimit"], serde_json::json!(0));
     }
 
+    /// The pod recorder writes the address of the Job's one pod, so no Job shape may let Kubernetes start a second pod.
+    #[test]
+    fn every_job_shape_has_backoff_limit_zero() {
+        let id = uuid::Uuid::from_u128(5);
+        let bg = BackgroundSpec { task_id: "t".into(), deadline_seconds: 3600 };
+        let sized = |unpack| WorkspaceSizing::Sized { bytes: 10, unpack };
+        let mut managed = invocation();
+        managed.mounts = vec![crate::jobs::VolumeMount {
+            claim: crate::jobs::volume_pvc_name(id),
+            path: "/data".into(),
+            read_only: false,
+            volume_id: Some(id),
+        }];
+        let sandbox = super::sandbox_tests::sandbox_row(crate::jobs::SandboxNetwork::None, None);
+        let shapes: Vec<(&str, ToolManifestRow, ToolInvocation, WorkspaceSizing, Option<&BackgroundSpec>)> = vec![
+            ("foreground", tool(), invocation(), WorkspaceSizing::None, None),
+            ("sandbox", sandbox, invocation(), WorkspaceSizing::None, None),
+            ("background", tool(), invocation(), WorkspaceSizing::None, Some(&bg)),
+            ("managed volume", tool(), managed, WorkspaceSizing::None, None),
+            ("attachments", tool(), invocation(), sized(true), None),
+            ("background with attachments", tool(), invocation(), sized(true), Some(&bg)),
+        ];
+        for (name, t, inv, sizing, bg) in shapes {
+            let job = build_job_spec_with(
+                "ns",
+                "job-1",
+                &t,
+                &inv,
+                "tok",
+                &BTreeMap::new(),
+                "10.96.0.53",
+                "img",
+                sizing,
+                false,
+                false,
+                bg,
+                crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
+                crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
+                None,
+                EgressChoice::None,
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(as_json(&job)["spec"]["backoffLimit"], serde_json::json!(0), "{name}");
+        }
+    }
+
     /// The exact Pod status a live cluster emits when `activeDeadlineSeconds`
     /// kills a Job whose container never started (image pull stuck). Captured
     /// verbatim from a minikube run: Kubernetes synthesises a `terminated`

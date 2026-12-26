@@ -61,3 +61,19 @@ flowchart LR
 
 Details: the binding design is `docs/specs/2026-09-12-v2-architecture-design.md` (topology §3, RBAC §4, broker §5, contracts §6, a
 turn end to end §7); writing extensions is covered by the guides listed in the [README](../README.md#documentation).
+
+## Job tokens
+
+A tool Job's broker token is tied to the Job it was minted for and to the pod that runs it. The classes of broker-verified token, in one table:
+
+| `typ` | Minted for | Checked against the job registry | Bound to the pod |
+|---|---|---|---|
+| `broker` | a channel, a capability exchange, the per-user credential in an unscoped task, the coordinator's own calls, the operator CLI; it never carries `jid` | never (a `broker` token whose workload is a UUID and that has no `jid` is the shape of a Job token from before this feature: accepted until its `exp` and counted) | never |
+| `broker-job` | a foreground tool Job, a background tool Job, a per-call sandbox Job with a network; carries `jid`, equal to its `workload`, and no scope | always | per `KUBECLAW_BROKER_POD_BINDING` (`off`, `audit`, `enforce`; default `audit`) |
+| `broker-scoped` | the same Jobs in a task with a target scope (carries `jid`), and the per-call user-credential token of a scoped capability call (no `jid`, 120 s at most, held by the capability) | the Job shape always; the credential shape never | the Job shape always (as in `enforce`); the credential shape never |
+| `tunnel` | a channel tunnel | never | never |
+| `broker-job-query` | the broker's own call to the registry route (30 s, audience `coordinator`) | not a broker credential | not applicable |
+
+The coordinator registers each Job in Postgres (`egress_workload`: when it ended, its pod's address) before it mints a token, and ends the row on every path that ends the Job. The broker has no database: for each `jid` it asks the coordinator's workload gateway (`GET /v1/broker/jobs/:jid`) through a short cache and refuses a token whose Job ended, is unknown, or whose request does not come from the pod the Job runs in. One function, `job_gate`, runs after every egress-granting token verification on both data planes, so the Rust plane and the Envoy plane refuse identically; the Rust plane also closes an open CONNECT or WebSocket pipe within seconds of the Job's end. Fail closed: an unknown, unreachable or malformed answer is a refusal, or the bounded stale grace for a Job the broker saw live a moment ago, never an admission.
+
+A turn-mode delegation (the gateway token a capability, a tool Job or a guard hook holds during a turn) carries a call id, `cid`: the gateway admits it only while the call it was minted for is in flight, and answers `401 call_ended` after. Operating detail, limits and the accepted risks: INSTALL "Job tokens: revocation and pod binding", PROJECT-STATE risks 570 to 575, design `docs/specs/2026-12-25-v2-token-binding.md`.

@@ -154,6 +154,7 @@ impl Scopes {
             _ => (self.w.user, true),
         };
         DelegationClaims {
+            cid: (mode == DelegationMode::Turn).then(DelegationClaims::test_turn_cid),
             agent_run: None,
             guard_hops: None,
             sub: sub.to_string(),
@@ -170,7 +171,9 @@ impl Scopes {
     }
 
     fn turn_token(&self, turn: &str) -> String {
-        self.w.mint(&self.claims(DelegationMode::Turn, Some(turn)))
+        let mut claims = self.claims(DelegationMode::Turn, Some(turn));
+        claims.cid = Some(self.w.open_call_on_owner(turn));
+        self.w.mint(&claims)
     }
 
     fn task_token(&self) -> String {
@@ -388,6 +391,8 @@ struct Frames {
     s1: Attached,
     s2: Attached,
     gate: Arc<Gate>,
+    /// The live turns of replica A, where the turn runs.
+    live: Arc<LiveTurns>,
     handle: tokio::task::JoinHandle<anyhow::Result<kubeclaw_coordinator::RouteOutcome>>,
     _keep: Vec<Arc<dyn std::any::Any + Send + Sync>>,
 }
@@ -581,6 +586,7 @@ async fn frames() -> Frames {
         s1,
         s2,
         gate,
+        live: deps.live_turns.clone(),
         handle,
         _keep: vec![launcher, deps],
     }
@@ -592,7 +598,8 @@ fn aw_key() -> kubeclaw_coordinator::turn::control::SlotKey {
 
 impl Frames {
     fn token(&self) -> String {
-        let claims = DelegationClaims {
+        let mut claims = DelegationClaims {
+            cid: Some(DelegationClaims::test_turn_cid()),
             agent_run: None,
             guard_hops: None,
             sub: self.alice.0.to_string(),
@@ -606,6 +613,7 @@ impl Frames {
             task_id: None,
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
         };
+        common::bind_call(&self.live, &mut claims);
         self.ring
             .mint_delegation(&claims, Duration::from_secs(120))
             .unwrap()

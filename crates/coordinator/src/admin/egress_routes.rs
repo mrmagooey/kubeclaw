@@ -188,6 +188,10 @@ mod reason_filter_tests {
         for r in ["out_of_scope", "path_not_allowed", "other"] {
             assert!(all.contains(&r), "{r}: {all:?}");
         }
-        assert_eq!(all.len(), 16);
+        // Every reason the coordinator stores, then `other`; a new reason is added to the list, not to this count.
+        assert_eq!(all.len(), super::EgressReason::ALL.len() + 1);
+        for r in ["job_ended", "job_unknown", "peer_mismatch"] {
+            assert!(all.contains(&r), "{r}: {all:?}");
+        }
     }
 }

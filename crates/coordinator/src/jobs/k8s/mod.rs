@@ -87,6 +87,8 @@ pub struct K8sJobRunner {
     task_policies: TaskPolicyConfig,
     /// TS35: which `(root, hash, dns)` this process ensured within the last 60 s.
     policy_cache: scope_policy_ops::EnsureCache,
+    /// Where a token-bearing Job's pod address and end are written; `None` refuses every such Job (fail closed).
+    job_registry: Option<std::sync::Arc<dyn JobRegistry>>,
 }
 
 impl K8sJobRunner {
@@ -115,7 +117,14 @@ impl K8sJobRunner {
             volume_probe: Default::default(),
             task_policies: TaskPolicyConfig::default(),
             policy_cache: Default::default(),
+            job_registry: None,
         }
+    }
+
+    /// The registry that records each token-bearing Job's pod address before anything is fed to it and ends its row.
+    pub fn with_job_registry(mut self, registry: std::sync::Arc<dyn JobRegistry>) -> Self {
+        self.job_registry = Some(registry);
+        self
     }
 
     /// Sets the per-task NetworkPolicy gate and deny ranges (`KUBECLAW_TASK_NETWORK_POLICIES`, `KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS`).
@@ -365,6 +374,10 @@ impl JobRunner for K8sJobRunner {
         self.delete_policy(name).await
     }
 
+    async fn tool_jobs(&self) -> anyhow::Result<crate::jobs::ToolJobList> {
+        self.list_tool_jobs().await
+    }
+
     async fn volume_create(&self, spec: &crate::jobs::VolumeSpec) -> anyhow::Result<()> {
         use crate::jobs::{VOLUME_CLASS_LABEL, VOLUME_ID_LABEL, VOLUME_LABEL};
         anyhow::ensure!(
@@ -612,10 +625,9 @@ impl JobRunner for K8sJobRunner {
             Err(kube::Error::Api(e)) if e.code == 404 => None,
             Err(e) => return Err(anyhow::Error::new(e).context("reading the background Job")), // never a state
         };
-        let pods = if job.is_some() {
-            self.pods_of(&name).await?
-        } else {
-            Vec::new()
+        let pods = match job.as_ref().and_then(|j| j.metadata.uid.as_deref()) {
+            Some(uid) => self.pods_of(&name, uid).await?,
+            None => Vec::new(),
         };
         let mut obs = classify_background(job.as_ref(), &pods);
         let mut evicted = (obs == BgObservation::PodLost)
@@ -641,7 +653,16 @@ impl JobRunner for K8sJobRunner {
 
     async fn collect_background(&self, task: TaskId) -> anyhow::Result<JobResult> {
         let name = bg_job_name(task);
-        let pods = self.pods_of(&name).await?;
+        let jobs: Api<K8sJob> = Api::namespaced(self.client.clone(), &self.namespace);
+        let uid = match jobs.get(&name).await {
+            Ok(j) => j.metadata.uid,
+            Err(kube::Error::Api(e)) if e.code == 404 => None,
+            Err(e) => return Err(anyhow::Error::new(e).context("reading the background Job")),
+        };
+        let pods = match uid {
+            Some(uid) => self.pods_of(&name, &uid).await?,
+            None => Vec::new(),
+        };
         let Some(pod) = pods.first() else {
             return Ok(JobResult::Error {
                 exit_code: 1,
@@ -687,6 +708,9 @@ mod egress;
 mod env;
 mod exit;
 mod foreground;
+#[cfg(test)]
+mod guard_tests;
+mod pod_record;
 mod probe;
 #[cfg(test)]
 mod scope_egress_tests;
@@ -694,6 +718,7 @@ mod scope_egress_tests;
 mod scope_sweep_tests;
 pub mod scope_policy;
 mod scope_policy_ops;
+mod tool_jobs;
 mod spec;
 mod volumes;
 mod warm;
@@ -708,6 +733,7 @@ use volumes::*;
 use warm::*;
 
 pub use env::tool_job_name;
+pub use pod_record::{JobRegistry, PgJobRegistry};
 pub use egress::EgressChoice;
 pub use spec::{build_job_spec, build_job_spec_with, build_warm_pod, BackgroundSpec};
 pub use scope_policy_ops::{policy_forbidden, render as render_policy_metrics};

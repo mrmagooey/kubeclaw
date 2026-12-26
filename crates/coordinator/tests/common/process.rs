@@ -377,38 +377,6 @@ pub const SEEDED_CONV: &str = "conv-1";
 /// The arguments digest of a seeded approval.
 pub const SEEDED_DIGEST: &str = "abababababababababababababababababababababababababababababababab";
 
-/// A turn-mode delegation token of `turn` at `epoch` (the execution it was minted under), signed with `keyring_json` (the
-/// `Coordinator::keyring_json` the replicas share). `via` is the calling capability, as `capability:<name>`.
-pub fn mint_turn_token(
-    keyring_json: &str,
-    sub: Uuid,
-    via: &str,
-    channel_instance: &str,
-    conversation_ref: &str,
-    turn: &str,
-    epoch: i32,
-) -> String {
-    use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing};
-    let claims = DelegationClaims {
-        agent_run: None,
-        guard_hops: None,
-        sub: sub.to_string(),
-        via: via.to_string(),
-        mode: DelegationMode::Turn,
-        turn_id: Some(turn.to_string()),
-        channel_instance: Some(channel_instance.to_string()),
-        conversation_ref: Some(conversation_ref.to_string()),
-        depth: 1,
-        epoch: Some(epoch),
-        task_id: None,
-        scope: kubeclaw_broker::ScopeClaim::Unscoped,
-    };
-    KeyRing::from_json(keyring_json)
-        .unwrap()
-        .mint_delegation(&claims, Duration::from_secs(300))
-        .unwrap()
-}
-
 /// What a gateway call answered.
 pub struct GatewayReply {
     pub status: u16,

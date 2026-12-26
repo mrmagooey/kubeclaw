@@ -404,6 +404,7 @@ async fn agent_world(pool: &PgPool, w: &Wiring) -> AgentWorld {
         .unwrap();
     let ring = w.keyring.clone();
     let claims = DelegationClaims {
+        cid: Some(DelegationClaims::test_turn_cid()),
         agent_run: None,
         guard_hops: None,
         sub: principal.0.to_string(),
@@ -417,8 +418,11 @@ async fn agent_world(pool: &PgPool, w: &Wiring) -> AgentWorld {
         task_id: None,
         scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
+    let live = w.live_turns.clone();
     AgentWorld {
         token: Box::new(move || {
+            let mut claims = claims.clone();
+            common::bind_call(&live, &mut claims);
             ring.mint_delegation(&claims, Duration::from_secs(120))
                 .unwrap()
         }),

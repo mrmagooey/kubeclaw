@@ -958,10 +958,12 @@ fn scoped_token(rig: &Rig, creds: &[&str], targets: serde_json::Value) -> String
         .map(|c| CredentialId((*c).to_string()))
         .collect();
     rig.ring
-        .mint(
-            "job-1",
+        .mint_job_with_services(
+            uuid::Uuid::from_u128(1),
             "user:alice",
             &creds,
+            "",
+            &[],
             Duration::from_secs(60),
             &crate::ScopeClaim::Scoped {
                 root: ROOT.parse().unwrap(),
@@ -1083,7 +1085,7 @@ async fn a_scoped_token_to_another_host_is_out_of_scope_and_reads_no_secret_and_
     assert_eq!(r.resolver.lookups.load(Ordering::SeqCst), 0);
     assert_eq!(
         audit_lines("sc-oos"),
-        vec![format!("kubeclaw-broker: audit principal=user:alice workload=job-1 entry=sc-oos dest=api.test:443 decision=denied reason=out_of_scope scope_root={ROOT}")]
+        vec![format!("kubeclaw-broker: audit principal=user:alice workload=00000000-0000-0000-0000-000000000001 entry=sc-oos dest=api.test:443 decision=denied reason=out_of_scope scope_root={ROOT}")]
     );
     let ev = events_for("sc-oos");
     assert_eq!((ev.len(), ev[0].reason), (1, "out_of_scope"));

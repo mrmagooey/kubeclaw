@@ -285,10 +285,12 @@ fn target(host: &str, port: u16) -> Value {
 }
 
 fn token(kr: &KeyRing, entry: &str, c: &ScopeClaim) -> String {
-    kr.mint(
-        "job-1",
+    kr.mint_job_with_services(
+        Uuid::from_u128(1),
         "user:alice",
         &[CredentialId(entry.to_string())],
+        "",
+        &[],
         Duration::from_secs(60),
         c,
     )

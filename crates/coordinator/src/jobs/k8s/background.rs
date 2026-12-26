@@ -75,6 +75,9 @@ impl K8sJobRunner {
         };
         // S6: never reached by a sandbox in practice (a sandbox call is never a background Job), but a `none` row mints nothing.
         let no_token = sandbox_no_network(tool);
+        if let Some(e) = self.token_job_refusal(no_token, Some(req.task.0)) {
+            return fail(e);
+        }
         let creds = if no_token {
             Vec::new()
         } else {
@@ -88,8 +91,8 @@ impl K8sJobRunner {
         let token = if no_token {
             None
         } else {
-            match self.keyring.mint_with_services(
-                &task_id,
+            match self.keyring.mint_job_with_services(
+                req.task.0,
                 &req.principal.0.to_string(),
                 &creds,
                 &token_pri(&req.principal, &req.services),
@@ -154,9 +157,9 @@ impl K8sJobRunner {
             Ok(j) => j,
             Err(e) => return fail(e),
         };
-        if created.metadata.uid.is_none() {
+        let Some(job_uid) = created.metadata.uid.clone() else {
             return fail(anyhow::anyhow!("the created Job has no uid"));
-        }
+        };
         if let Some(token) = &token {
             let string_data =
                 secret_string_data(token, req.delegation.as_deref(), req.identity.as_deref());
@@ -173,16 +176,21 @@ impl K8sJobRunner {
             {
                 return fail(e); // the Job is left for the reaper (the row goes failed)
             }
+            // Before anything is fed: a Job fed through env/args may call the broker at once, so this starts at the first
+            // moment the pod can have an address.
+            if let Err(e) = self.record_pod_address(&pods, &name, &job_uid, req.task.0).await {
+                return fail(e);
+            }
         }
         if !req.attachments.is_empty() {
             if let Some(failure) = self
-                .feed_workspace(&pods, &name, tool, inv, &req.attachments)
+                .feed_workspace(&pods, &name, &job_uid, tool, inv, &req.attachments)
                 .await
             {
                 return Ok(StartOutcome::Failed(failure));
             }
         }
-        let pod_name = match self.wait_for_pod(&pods, &name).await {
+        let pod_name = match self.wait_for_pod(&pods, &name, &job_uid).await {
             Ok(PodWait::Running(p)) => p,
             Ok(PodWait::InstallFailed(reason)) => {
                 return Ok(StartOutcome::Failed(install_failed(&name, tool, inv, &reason)));
@@ -231,12 +239,13 @@ impl K8sJobRunner {
         Ok(())
     }
 
-    pub(super) async fn pods_of(&self, job_name: &str) -> anyhow::Result<Vec<Pod>> {
+    /// The pods the Job (by uid) controls; a pod that merely carries the label is ignored.
+    pub(super) async fn pods_of(&self, job_name: &str, job_uid: &str) -> anyhow::Result<Vec<Pod>> {
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
-        Ok(pods
+        let list = pods
             .list(&kube::api::ListParams::default().labels(&format!("job-name={job_name}")))
-            .await?
-            .items)
+            .await?;
+        Ok(super::pod_record::owned_pods(list.items, job_name, job_uid))
     }
 }
 
@@ -285,7 +294,7 @@ pub(super) mod background_tests {
         ToolInvocation {
             exec_spec: None,
             mounts: Vec::new(),
-            job_id: None,
+            job_id: Some(uuid::Uuid::from_u128(0x5a5a)),
             tool: "scan_site".into(),
             arguments: json!({}),
             turn_id: "turn-1".into(),
@@ -449,6 +458,7 @@ pub(super) mod background_tests {
             { "id": "echo", "host": "echo", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {} }
         ]})).unwrap();
         K8sJobRunner::new(client, "kubeclaw".into(), KeyRing::generate("k1"), cat, "10.96.0.53".into(), "kubeclaw-coordinator:test".into())
+            .with_job_registry(crate::jobs::k8s::pod_record::fake::FakeRegistry::arc())
             .with_broker_proxy(proxy.map(str::to_string))
     }
 
@@ -680,7 +690,11 @@ pub(super) mod background_tests {
         let mut template = j["spec"]["template"].clone();
         assert_eq!(template["metadata"]["annotations"], json!({"kubeclaw.io/job-id": TASK}));
         template["metadata"].as_object_mut().unwrap().remove("annotations");
-        assert_eq!(template, spec(None)["spec"]["template"]);
+        // The foreground Job carries the id of its registration the same way.
+        let mut foreground = spec(None)["spec"]["template"].clone();
+        assert_eq!(foreground["metadata"]["annotations"], json!({"kubeclaw.io/job-id": uuid::Uuid::from_u128(0x5a5a).to_string()}));
+        foreground["metadata"].as_object_mut().unwrap().remove("annotations");
+        assert_eq!(template, foreground);
         assert_eq!(
             j["spec"]["template"]["metadata"]["labels"]["kubeclaw.io/workload"],
             "true"
@@ -752,7 +766,7 @@ pub(super) mod background_tests {
         }
         serde_json::from_value(v).unwrap()
     }
-    fn running() -> Value {
+    pub(in crate::jobs::k8s) fn running() -> Value {
         cs(json!({"running": {"startedAt": "2026-10-07T00:00:00Z"}}))
     }
     fn terminated(code: i32, reason: &str, started: bool) -> Value {
@@ -1224,18 +1238,24 @@ pub(super) mod background_tests {
             "10.96.0.53".into(),
             "kubeclaw-coordinator:test".into(),
         )
+        .with_job_registry(crate::jobs::k8s::pod_record::fake::FakeRegistry::arc())
     }
 
     pub(in crate::jobs::k8s) fn status_json(code: u16) -> String {
         json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": "x", "reason": "r", "code": code}).to_string()
     }
 
-    fn pod_list(pods: Vec<Value>) -> String {
+    /// The controller reference the mock apiserver's Jobs (uid `job-uid-1`) put on their pods.
+    pub(in crate::jobs::k8s) fn pod_owner() -> Value {
+        json!({"apiVersion": "batch/v1", "kind": "Job", "name": "j", "uid": "job-uid-1", "controller": true})
+    }
+
+    pub(in crate::jobs::k8s) fn pod_list(pods: Vec<Value>) -> String {
         json!({"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": pods}).to_string()
     }
 
-    fn pod_json(phase: &str, statuses: Value) -> Value {
-        let mut v = json!({"metadata": {"name": "p1"}, "status": {"phase": phase}});
+    pub(in crate::jobs::k8s) fn pod_json(phase: &str, statuses: Value) -> Value {
+        let mut v = json!({"metadata": {"name": "p1", "uid": "pod-uid-1", "ownerReferences": [pod_owner()]}, "status": {"phase": phase, "podIP": "10.1.2.3"}});
         if !statuses.is_null() {
             v["status"]["containerStatuses"] = statuses;
         }
@@ -1353,7 +1373,7 @@ pub(super) mod background_tests {
         assert!(!s.iter().any(|(m, _, _)| m == "DELETE"));
     }
 
-    /// The background start mints through `mint_with_services`: descriptors and `pri` are signed in, the token lives
+    /// The background start mints through `mint_job_with_services`: descriptors and `pri` are signed in, the token lives
     /// deadline + 60 s while `svc_exp` is capped at `SERVICE_TOKEN_MAX_TTL`, and service names never reach `creds`.
     #[tokio::test]
     async fn start_bg_token_carries_the_descriptors_pri_and_caps_only_the_descriptors_at_fifteen_minutes(
@@ -1520,7 +1540,7 @@ pub(super) mod background_tests {
             );
         }
         // The Job exists but the pod LIST fails: also an Err (never Pending / PodLost).
-        let job_body = json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": bg_job_name(tid())}, "spec": {"template": {"spec": {"containers": []}}}}).to_string();
+        let job_body = json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": bg_job_name(tid()), "uid": "job-uid-1"}, "spec": {"template": {"spec": {"containers": []}}}}).to_string();
         let (client, _) = route_client(move |method, path, _| match (method, path_of(path)) {
             ("GET", p) if p.ends_with("/pods") => (500, status_json(500)),
             ("GET", _) => (200, job_body.clone()),
@@ -1528,7 +1548,7 @@ pub(super) mod background_tests {
         });
         assert!(runner(client).observe_background(tid()).await.is_err());
         // Positive control: Job + a running fed pod -> Running{fed:true}.
-        let job_body = json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": bg_job_name(tid()), "annotations": {"kubeclaw.io/fed": "true"}}, "spec": {"template": {"spec": {"containers": []}}}}).to_string();
+        let job_body = json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": bg_job_name(tid()), "uid": "job-uid-1", "annotations": {"kubeclaw.io/fed": "true"}}, "spec": {"template": {"spec": {"containers": []}}}}).to_string();
         let (client, _) = route_client(move |method, path, _| match (method, path_of(path)) {
             ("GET", p) if p.ends_with("/pods") => {
                 (200, pod_list(vec![pod_json("Running", running())]))
@@ -1542,9 +1562,14 @@ pub(super) mod background_tests {
         );
     }
 
+    fn collect_job_body() -> String {
+        json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": bg_job_name(tid()), "uid": "job-uid-1"}}).to_string()
+    }
+
     #[tokio::test]
     async fn collect_reads_the_tool_container_log_with_limit_bytes_one_past_the_cap() {
         let (client, seen) = route_client(|method, path, _| match (method, path_of(path)) {
+            ("GET", p) if p.contains("/jobs/") => (200, collect_job_body()),
             ("GET", p) if p.ends_with("/pods") => (
                 200,
                 pod_list(vec![pod_json(
@@ -1573,6 +1598,7 @@ pub(super) mod background_tests {
         }
         // A log that is gone with its pod (404) is a definitive failed result; a 500 is an Err (retried next poll).
         let (client, _) = route_client(|method, path, _| match (method, path_of(path)) {
+            ("GET", p) if p.contains("/jobs/") => (200, collect_job_body()),
             ("GET", p) if p.ends_with("/pods") => (
                 200,
                 pod_list(vec![pod_json(
@@ -1590,6 +1616,7 @@ pub(super) mod background_tests {
             }
         );
         let (client, _) = route_client(|method, path, _| match (method, path_of(path)) {
+            ("GET", p) if p.contains("/jobs/") => (200, collect_job_body()),
             ("GET", p) if p.ends_with("/pods") => (
                 200,
                 pod_list(vec![pod_json(
@@ -1669,6 +1696,61 @@ pub(super) mod background_tests {
             work_mib: 64,
         });
         t
+    }
+
+    /// The token a runner staged in the Secret it created.
+    fn staged_token(seen: &Seen) -> String {
+        let seen = seen.lock().unwrap();
+        let (_, _, body) = seen.iter().find(|(m, p, _)| m == "POST" && path_of(p).ends_with("/secrets")).expect("a Secret was created");
+        let v: Value = serde_json::from_slice(body).unwrap();
+        v["stringData"]["token"].as_str().expect("the Secret carries a token").to_string()
+    }
+
+    /// Every Job token names its Job: `jid` equals the workload, and the plain Job type is used for an unscoped call, on the foreground
+    /// path (a tool Job and a per-call sandbox Job) and on the background path (the task id).
+    #[tokio::test]
+    async fn job_tokens_carry_jid_equal_to_workload_and_the_job_typ() {
+        let who = || PrincipalId(uuid::Uuid::new_v4());
+        let cases: Vec<(&str, uuid::Uuid)> = vec![("foreground", uuid::Uuid::from_u128(0x5a5a)), ("sandbox", uuid::Uuid::from_u128(0x5a5a)), ("background", tid().0)];
+        for (path, want) in cases {
+            let (client, seen) = created_api();
+            let r = runner(client);
+            match path {
+                "foreground" => {
+                    let _ = r.attempt(&tool(), &inv(), &who(), &[], None, None).await;
+                }
+                "sandbox" => {
+                    let mut i = inv();
+                    i.tool = "sandbox-box".into();
+                    let _ = r.attempt(&sandbox_tool(crate::jobs::SandboxNetwork::Broker), &i, &who(), &[], None, None).await;
+                }
+                _ => {
+                    let _ = r.start_background(&start_req()).await;
+                }
+            }
+            let claims = r.keyring.verify(&staged_token(&seen)).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+            assert_eq!(claims.typ, "broker-job", "{path}");
+            assert_eq!(claims.jid, want.to_string(), "{path}");
+            assert_eq!(claims.workload, claims.jid, "{path}");
+        }
+    }
+
+    /// A token-bearing Job needs the id its registration used: with none, nothing is created and no token exists.
+    #[tokio::test]
+    async fn the_runner_refuses_a_token_bearing_job_without_an_id() {
+        let (client, seen) = created_api();
+        let mut i = inv();
+        i.job_id = None;
+        let res = runner(client).attempt(&tool(), &i, &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap();
+        assert_eq!(res, JobResult::Error { exit_code: 1, stderr_tail: crate::task::background_text::TOOL_COULD_NOT_BE_RUN.into() });
+        assert!(seen.lock().unwrap().is_empty(), "nothing is sent to the apiserver: {:?}", seen.lock().unwrap());
+        // A sandbox row on the plain broker network carries a token too, so it is refused the same way.
+        let (client, seen) = created_api();
+        let mut i = inv();
+        i.job_id = None;
+        let res = runner(client).attempt(&sandbox_tool(crate::jobs::SandboxNetwork::Broker), &i, &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap();
+        assert!(matches!(res, JobResult::Error { .. }), "{res:?}");
+        assert!(seen.lock().unwrap().iter().all(|(_, p, _)| !path_of(p).ends_with("/jobs") && !path_of(p).ends_with("/secrets")), "{:?}", seen.lock().unwrap());
     }
 
     fn created_api() -> (kube::Client, Seen) {
