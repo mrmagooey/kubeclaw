@@ -154,6 +154,7 @@ impl Scopes {
             _ => (self.w.user, true),
         };
         DelegationClaims {
+            tree: None,
             cid: (mode == DelegationMode::Turn).then(DelegationClaims::test_turn_cid),
             agent_run: None,
             guard_hops: None,
@@ -599,6 +600,7 @@ fn aw_key() -> kubeclaw_coordinator::turn::control::SlotKey {
 impl Frames {
     fn token(&self) -> String {
         let mut claims = DelegationClaims {
+            tree: None,
             cid: Some(DelegationClaims::test_turn_cid()),
             agent_run: None,
             guard_hops: None,

@@ -81,7 +81,7 @@ async fn send(gw: &Gw, conv_ref: &str, sha256: &str, name: &str, mime: &str, byt
 }
 
 fn claims(sub: Uuid, via: &str, mode: DelegationMode) -> DelegationClaims {
-    DelegationClaims { cid: (mode == DelegationMode::Turn).then(DelegationClaims::test_turn_cid),
+    DelegationClaims { tree: None, cid: (mode == DelegationMode::Turn).then(DelegationClaims::test_turn_cid),
         agent_run: None,
         guard_hops: None,
         sub: sub.to_string(),

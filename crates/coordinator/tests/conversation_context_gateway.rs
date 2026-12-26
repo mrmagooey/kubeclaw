@@ -88,7 +88,7 @@ async fn world(stored_kind: Option<i16>) -> W {
         common::bind_call(&live, &mut c);
         ring.mint_delegation(&c, Duration::from_secs(120)).unwrap()
     };
-    let turn_token = mint(&DelegationClaims { cid: Some(DelegationClaims::test_turn_cid()),
+    let turn_token = mint(&DelegationClaims { tree: None, cid: Some(DelegationClaims::test_turn_cid()),
         agent_run: None,
         guard_hops: None,
         sub: user.to_string(),
@@ -102,7 +102,7 @@ async fn world(stored_kind: Option<i16>) -> W {
         task_id: None,
         scope: kubeclaw_broker::ScopeClaim::Unscoped,
     });
-    let service_token = mint(&DelegationClaims { cid: None,
+    let service_token = mint(&DelegationClaims { tree: None, cid: None,
         agent_run: None,
         guard_hops: None,
         sub: svc.to_string(),

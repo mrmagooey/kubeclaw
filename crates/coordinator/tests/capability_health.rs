@@ -1117,6 +1117,7 @@ async fn gateway(fake: Arc<FakeCapability>, health: CapabilityHealth) -> Gw {
     let app = router(Arc::new(state));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let claims = DelegationClaims {
+        tree: None,
         cid: None,
         agent_run: None,
         guard_hops: None,

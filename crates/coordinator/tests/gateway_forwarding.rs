@@ -122,6 +122,7 @@ async fn a_bad_token_causes_no_lookup_and_no_connect() {
     let forged = other
         .mint_delegation(
             &kubeclaw_broker::DelegationClaims {
+                tree: None,
                 cid: Some(kubeclaw_broker::DelegationClaims::test_turn_cid()),
                 agent_run: None,
                 guard_hops: None,
@@ -162,6 +163,7 @@ async fn an_expired_wrong_mode_or_tampered_token_causes_no_lookup() {
     let turn = new_turn_id();
     w.turn_row(peer, &turn).await;
     let mut service = kubeclaw_broker::DelegationClaims {
+        tree: None,
         cid: None,
         agent_run: None,
         guard_hops: None,
@@ -190,6 +192,7 @@ async fn an_expired_wrong_mode_or_tampered_token_causes_no_lookup() {
         .ring
         .mint_delegation(
             &kubeclaw_broker::DelegationClaims {
+                tree: None,
                 cid: Some(kubeclaw_broker::DelegationClaims::test_turn_cid()),
                 agent_run: None,
                 guard_hops: None,
@@ -996,6 +999,7 @@ async fn single_mode_builds_no_forwarder_and_the_gateway_has_no_forward_layer() 
     let token = ring
         .mint_delegation(
             &kubeclaw_broker::DelegationClaims {
+                tree: None,
                 cid: Some(kubeclaw_broker::DelegationClaims::test_turn_cid()),
                 agent_run: None,
                 guard_hops: None,
@@ -1057,6 +1061,7 @@ async fn single_mode_builds_no_forwarder_and_the_gateway_has_no_forward_layer() 
     let fenced_token = ring
         .mint_delegation(
             &kubeclaw_broker::DelegationClaims {
+                tree: None,
                 cid: Some(kubeclaw_broker::DelegationClaims::test_turn_cid()),
                 agent_run: None,
                 guard_hops: None,

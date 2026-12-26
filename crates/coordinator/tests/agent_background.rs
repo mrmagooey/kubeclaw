@@ -761,7 +761,7 @@ async fn gateway_refuses_task_mode_claims_for_agent_tasks() {
             .as_ref()
             .unwrap()
             .mint_delegation(
-                &DelegationClaims { cid: None,
+                &DelegationClaims { tree: None, cid: None,
                     agent_run: None,
                     guard_hops: None,
                     sub: w.principal.0.to_string(),

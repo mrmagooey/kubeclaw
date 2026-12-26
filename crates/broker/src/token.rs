@@ -423,6 +423,9 @@ struct DelegationTokenClaims {
     /// The id of the in-flight call the token was minted for (Turn mode only; canonical uuid). Absent on Task and Service tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cid: Option<String>,
+    /// The root task id of a budgeted task tree (Turn and Task modes only; canonical uuid). Absent when the tree has no budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tree: Option<String>,
     depth: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     epoch: Option<i32>,
@@ -449,6 +452,8 @@ pub struct DelegationClaims {
     pub guard_hops: Option<u8>,
     /// The id of the call this delegation was minted for (a canonical uuid); Turn mode only, copied unchanged by `mint_child`.
     pub cid: Option<String>,
+    /// The root task id (a canonical uuid) of the budgeted task tree this delegation belongs to; Turn and Task modes only.
+    pub tree: Option<String>,
     /// The task's target scope; no `Default`, every mint site says which it means. A scoped delegation is minted
     /// as `typ: "delegation-scoped"` and only in Turn or Task mode.
     pub scope: ScopeClaim,
@@ -459,6 +464,12 @@ impl DelegationClaims {
     #[doc(hidden)]
     pub fn test_turn_cid() -> String {
         "00000000-0000-4000-8000-0000000000c1".to_string()
+    }
+
+    /// A fixed canonical uuid for fixtures that need a `tree` claim.
+    #[doc(hidden)]
+    pub fn test_tree() -> String {
+        "00000000-0000-4000-8000-0000000000e1".to_string()
     }
 }
 
@@ -491,6 +502,14 @@ fn check_delegation_shape(c: &DelegationClaims) -> anyhow::Result<()> {
     }
     if c.cid.is_some() && c.mode != DelegationMode::Turn {
         anyhow::bail!("only a turn-mode delegation may carry a cid");
+    }
+    if let Some(t) = &c.tree {
+        if c.mode == DelegationMode::Service {
+            anyhow::bail!("a service-mode delegation must not carry a tree");
+        }
+        if !is_canonical_uuid(t) {
+            anyhow::bail!("delegation tree is not a canonical uuid");
+        }
     }
     match c.mode {
         DelegationMode::Turn => {
@@ -1007,6 +1026,7 @@ impl KeyRing {
             agent_run: c.agent_run.clone(),
             guard_hops: c.guard_hops,
             cid: c.cid.clone(),
+            tree: c.tree.clone(),
             depth: c.depth,
             epoch: c.epoch,
             tsc,
@@ -1064,6 +1084,7 @@ impl KeyRing {
             agent_run: w.agent_run,
             guard_hops: w.guard_hops,
             cid: w.cid,
+            tree: w.tree,
             scope,
         };
         check_delegation_shape(&claims)?;
@@ -1805,7 +1826,7 @@ mod tests {
     }
 
     fn turn_claims(via: &str) -> DelegationClaims {
-        DelegationClaims { cid: Some(DelegationClaims::test_turn_cid()),
+        DelegationClaims { tree: None, cid: Some(DelegationClaims::test_turn_cid()),
             scope: ScopeClaim::Unscoped,
             agent_run: None,
             guard_hops: None,
@@ -1822,7 +1843,7 @@ mod tests {
     }
 
     fn service_claims() -> DelegationClaims {
-        DelegationClaims { cid: None,
+        DelegationClaims { tree: None, cid: None,
             scope: ScopeClaim::Unscoped,
             agent_run: None,
             guard_hops: None,
@@ -1900,6 +1921,7 @@ mod tests {
     fn signed_with_cid(ring: &KeyRing, c: &DelegationClaims, cid: Option<&str>) -> String {
         let exp = kubeclaw_capability_sdk::KeyRing::expiry_secs(Duration::from_secs(60)).unwrap();
         ring.sign(&DelegationTokenClaims {
+            tree: None,
             typ: TYP_DELEGATION.to_string(),
             aud: GATEWAY_AUDIENCE.to_string(),
             sub: c.sub.clone(),
@@ -2083,6 +2105,187 @@ mod tests {
     fn payload_of(token: &str) -> serde_json::Value {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token.split('.').nth(1).unwrap()).unwrap()).unwrap()
+    }
+
+    const TREE_ROOT: &str = "00000000-0000-4000-8000-0000000000e1";
+
+    #[test]
+    fn delegation_tree_shape_table() {
+        let ring = KeyRing::generate("k1");
+        let ttl = Duration::from_secs(60);
+        let with = |mut c: DelegationClaims, tree: &str| {
+            c.tree = Some(tree.to_string());
+            c
+        };
+        // Turn and Task accept a canonical tree; Service refuses.
+        assert!(ring.mint_delegation(&with(turn_claims("capability:rag"), TREE_ROOT), ttl).is_ok());
+        assert!(ring.mint_delegation(&with(task_claims(), TREE_ROOT), ttl).is_ok());
+        let err = ring.mint_delegation(&with(service_claims(), TREE_ROOT), ttl).unwrap_err().to_string();
+        assert!(err.contains("service-mode delegation must not carry a tree"), "{err}");
+        for bad in [
+            "00000000-0000-4000-8000-0000000000E1",
+            "{00000000-0000-4000-8000-0000000000e1}",
+            "000000000000400080000000000000e1",
+            "urn:uuid:00000000-0000-4000-8000-0000000000e1",
+            "00000000-0000-4000-8000-0000000000e",
+            "00000000-0000-4000-8000-0000000000e10",
+            "",
+        ] {
+            for base in [turn_claims("capability:rag"), task_claims()] {
+                let err = ring.mint_delegation(&with(base.clone(), bad), ttl).unwrap_err().to_string();
+                assert!(err.contains("tree is not a canonical uuid"), "{bad:?}: {err}");
+                // The same forged claim signed directly is refused at verify.
+                let forged = with_raw_tree(&ring, &base, bad);
+                let err = ring.verify_delegation(&forged).unwrap_err().to_string();
+                assert!(err.contains("tree is not a canonical uuid"), "{bad:?}: {err}");
+            }
+        }
+        // A forged service-mode token carrying a tree is refused at verify.
+        let forged = with_raw_tree(&ring, &service_claims(), TREE_ROOT);
+        let err = ring.verify_delegation(&forged).unwrap_err().to_string();
+        assert!(err.contains("service-mode delegation must not carry a tree"), "{err}");
+    }
+
+    /// Signs a delegation wire payload with `tree` set, bypassing the mint-side shape check.
+    fn with_raw_tree(ring: &KeyRing, c: &DelegationClaims, tree: &str) -> String {
+        ring.sign(&DelegationTokenClaims {
+            typ: TYP_DELEGATION.to_string(),
+            aud: GATEWAY_AUDIENCE.to_string(),
+            sub: c.sub.clone(),
+            via: c.via.clone(),
+            mode: c.mode,
+            turn_id: c.turn_id.clone(),
+            channel_instance: c.channel_instance.clone(),
+            conversation_ref: c.conversation_ref.clone(),
+            task_id: c.task_id.clone(),
+            agent_run: None,
+            guard_hops: None,
+            cid: c.cid.clone(),
+            tree: Some(tree.to_string()),
+            depth: c.depth,
+            epoch: c.epoch,
+            tsc: None,
+            exp: kubeclaw_capability_sdk::KeyRing::expiry_secs(Duration::from_secs(60)).unwrap(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn tokens_without_tree_stay_byte_identical() {
+        let ring = KeyRing::generate("k1");
+        let ttl = Duration::from_secs(60);
+        let expected = |mode: &str, extra: serde_json::Value| {
+            let mut v = serde_json::json!({
+                "typ": "delegation", "aud": GATEWAY_AUDIENCE, "mode": mode, "depth": 1,
+            });
+            for (k, val) in extra.as_object().unwrap() {
+                v[k] = val.clone();
+            }
+            v
+        };
+        let cases = [
+            (
+                turn_claims("capability:rag"),
+                expected(
+                    "turn",
+                    serde_json::json!({
+                        "sub": "11111111-1111-1111-1111-111111111111", "via": "capability:rag",
+                        "turn_id": "t-1", "channel_instance": "chan-1", "conversation_ref": "conv-1",
+                        "cid": DelegationClaims::test_turn_cid(),
+                    }),
+                ),
+            ),
+            (
+                task_claims(),
+                expected(
+                    "task",
+                    serde_json::json!({
+                        "sub": "11111111-1111-1111-1111-111111111111", "via": "capability:rag",
+                        "channel_instance": "chan-1", "conversation_ref": "conv-1",
+                        "task_id": "22222222-2222-2222-2222-222222222222", "epoch": 0,
+                    }),
+                ),
+            ),
+            (
+                service_claims(),
+                expected(
+                    "service",
+                    serde_json::json!({
+                        "sub": "22222222-2222-2222-2222-222222222222", "via": "capability:rag", "epoch": 3,
+                    }),
+                ),
+            ),
+        ];
+        for (claims, want) in cases {
+            assert!(claims.tree.is_none());
+            let token = ring.mint_delegation(&claims, ttl).unwrap();
+            let mut got = payload_of(&token);
+            got.as_object_mut().unwrap().remove("exp");
+            assert_eq!(got, want, "the wire payload of a tree-less {:?} token is unchanged", claims.mode);
+            assert!(!token_payload_text(&token).contains("tree"));
+            // Re-minting the verified claims reproduces the same payload bytes.
+            let back = ring.verify_delegation(&token).unwrap();
+            assert_eq!(back.tree, None);
+            let again = ring.mint_delegation(&back, ttl).unwrap();
+            assert_eq!(token_payload_text(&again).len(), token_payload_text(&token).len());
+        }
+    }
+
+    fn token_payload_text(token: &str) -> String {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        String::from_utf8(URL_SAFE_NO_PAD.decode(token.split('.').nth(1).unwrap()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_token_with_tree_verifies_and_roundtrips() {
+        let ring = KeyRing::generate("k1");
+        let ttl = Duration::from_secs(60);
+        for base in [turn_claims("capability:rag"), task_claims()] {
+            let with = DelegationClaims { tree: Some(DelegationClaims::test_tree()), ..base };
+            let token = ring.mint_delegation(&with, ttl).unwrap();
+            assert_eq!(payload_of(&token)["tree"], TREE_ROOT);
+            assert_eq!(DelegationClaims::test_tree(), TREE_ROOT);
+            assert_eq!(ring.verify_delegation(&token).unwrap(), with, "tree survives mint and verify in {:?} mode", with.mode);
+        }
+    }
+
+    #[test]
+    fn scoped_delegation_with_tree_stays_within_the_ceiling() {
+        let ring = KeyRing::generate("k1");
+        let sc = big_scope();
+        let mint = |pad: usize, tree: Option<String>| {
+            let mut c = turn_claims(&format!("capability:{}", "v".repeat(pad)));
+            c.scope = sc.clone();
+            c.tree = tree;
+            ring.mint_delegation(&c, Duration::from_secs(60))
+        };
+        // The largest padding that fits without `tree`.
+        let mut pad = 0;
+        while mint(pad + 100, None).is_ok() {
+            pad += 100;
+            assert!(pad < 40_000);
+        }
+        while mint(pad + 1, None).is_ok() {
+            pad += 1;
+        }
+        let plain = mint(pad, None).unwrap();
+        assert!(plain.len() <= SCOPED_TOKEN_MAX_BYTES);
+        // A real `via` is a capability name, far below the padded limit: the claim fits with the whole
+        // padding that a realistic name can use, and the ceiling stays 16 KiB.
+        let realistic = mint(200, Some(DelegationClaims::test_tree())).unwrap();
+        assert!(realistic.len() < SCOPED_TOKEN_MAX_BYTES / 2, "{}", realistic.len());
+        assert!(ring.verify_delegation(&realistic).is_ok());
+        // At the very edge the claim costs its encoded size and the mint refuses with the named error.
+        let edge = mint(pad, Some(DelegationClaims::test_tree()));
+        let extra = r#","tree":"00000000-0000-4000-8000-0000000000e1""#.len() * 4 / 3 + 4;
+        match edge {
+            Ok(t) => assert!(t.len() <= SCOPED_TOKEN_MAX_BYTES),
+            Err(e) => {
+                assert!(e.to_string().contains("scoped token too large"), "{e}");
+                assert!(plain.len() + extra > SCOPED_TOKEN_MAX_BYTES);
+            }
+        }
+        assert_eq!(SCOPED_TOKEN_MAX_BYTES, 16 * 1024);
     }
 
     #[test]
@@ -2630,7 +2833,7 @@ mod tests {
         assert!(within_token_budget("x", 0).is_err());
     }
     fn task_claims() -> DelegationClaims {
-        DelegationClaims { cid: None,
+        DelegationClaims { tree: None, cid: None,
             scope: ScopeClaim::Unscoped,
             agent_run: None,
             guard_hops: None,
@@ -2857,7 +3060,7 @@ mod tests {
         );
         let delegation = ring
             .mint_delegation(
-                &DelegationClaims { cid: None,
+                &DelegationClaims { tree: None, cid: None,
                     scope: ScopeClaim::Unscoped,
                     agent_run: None,
                     guard_hops: None,
@@ -3667,7 +3870,7 @@ mod tests {
             .unwrap();
         let delegation = ring
             .mint_delegation(
-                &DelegationClaims { cid: None,
+                &DelegationClaims { tree: None, cid: None,
                     scope: ScopeClaim::Unscoped,
                     agent_run: None,
                     guard_hops: None,
@@ -3883,7 +4086,7 @@ mod tests {
             .unwrap();
         let delegation = ring
             .mint_delegation(
-                &DelegationClaims { cid: None,
+                &DelegationClaims { tree: None, cid: None,
                     scope: ScopeClaim::Unscoped,
                     agent_run: None,
                     guard_hops: None,

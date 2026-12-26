@@ -1330,6 +1330,7 @@ async fn a_token_minted_before_the_takeover_is_refused_by_the_gateway_after_the_
     tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
     let mint = |epoch: Option<i32>| {
         let mut claims = kubeclaw_broker::DelegationClaims {
+            tree: None,
             cid: Some(kubeclaw_broker::DelegationClaims::test_turn_cid()),
             agent_run: None,
             guard_hops: None,

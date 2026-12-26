@@ -103,7 +103,7 @@ fn mint_child(
         .duration_since(SystemTime::now())
         .map_err(|_| anyhow::anyhow!("parent token has already expired"))?;
     state.keyring.mint_delegation(
-        &DelegationClaims { cid: claims.cid.clone(),
+        &DelegationClaims { tree: None, cid: claims.cid.clone(),
             agent_run: claims.agent_run.clone(),
             guard_hops,
             sub: claims.sub.clone(),
@@ -1602,7 +1602,7 @@ mod tests {
     }
 
     fn parent_claims() -> DelegationClaims {
-        DelegationClaims { cid: None,
+        DelegationClaims { tree: None, cid: None,
             agent_run: None,
             guard_hops: None,
             sub: uuid::Uuid::new_v4().to_string(),
@@ -1696,7 +1696,7 @@ mod tests {
     }
 
     fn turn_claims(p: uuid::Uuid, channel: Option<&str>) -> DelegationClaims {
-        DelegationClaims { cid: Some(DelegationClaims::test_turn_cid()),
+        DelegationClaims { tree: None, cid: Some(DelegationClaims::test_turn_cid()),
             agent_run: None,
             guard_hops: None,
             sub: p.to_string(),
@@ -1776,7 +1776,7 @@ mod tests {
 
     #[test]
     fn gateway_guard_ids_name_the_audit_row_and_the_callers_own_guard() {
-        let turn = DelegationClaims { cid: Some(DelegationClaims::test_turn_cid()),
+        let turn = DelegationClaims { tree: None, cid: Some(DelegationClaims::test_turn_cid()),
             agent_run: None,
             guard_hops: None,
             sub: "s".into(),

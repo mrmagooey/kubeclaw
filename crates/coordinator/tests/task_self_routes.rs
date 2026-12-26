@@ -114,7 +114,7 @@ async fn new_job(gw: &Gw, tool: &str) -> TaskId {
 }
 
 fn claims(gw: &Gw, tool: &str, id: TaskId) -> DelegationClaims {
-    DelegationClaims { cid: None,
+    DelegationClaims { tree: None, cid: None,
         agent_run: None,
         guard_hops: None,
         sub: gw.user.to_string(),

@@ -27,7 +27,7 @@ fn turn_delegation(
     }
     keyring
         .mint_delegation(
-            &DelegationClaims { cid: Some(cid.to_string()),
+            &DelegationClaims { tree: None, cid: Some(cid.to_string()),
                 agent_run: ctx.agent_run().map(|u| u.to_string()),
                 guard_hops,
                 sub: ctx.principal.0.to_string(),
@@ -90,7 +90,7 @@ pub(crate) fn job_task_delegation(
     }
     keyring
         .mint_delegation(
-            &DelegationClaims { cid: None,
+            &DelegationClaims { tree: None, cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: ctx.principal.0.to_string(),
@@ -133,7 +133,7 @@ pub(crate) async fn service_delegation(
     }
     keyring
         .mint_delegation(
-            &DelegationClaims { cid: None,
+            &DelegationClaims { tree: None, cid: None,
                 agent_run: None,
                 guard_hops,
                 sub: id.to_string(),

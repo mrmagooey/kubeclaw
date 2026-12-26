@@ -318,6 +318,7 @@ async fn a_token_of_another_typ_audience_or_jid_is_refused() {
         .ring
         .mint_delegation(
             &DelegationClaims {
+                tree: None,
                 cid: Some(DelegationClaims::test_turn_cid()),
                 agent_run: None,
                 guard_hops: None,

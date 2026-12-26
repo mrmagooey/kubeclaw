@@ -548,6 +548,7 @@ pub async fn turn_token(w: &W, h: &Http, via: &str, agent_run: Option<Uuid>) -> 
         .unwrap();
     std::mem::forget(guard);
     let mut claims = DelegationClaims {
+        tree: None,
         cid: Some(DelegationClaims::test_turn_cid()),
         agent_run: agent_run.map(|r| r.to_string()),
         guard_hops: None,
