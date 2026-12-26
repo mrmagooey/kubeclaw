@@ -401,3 +401,28 @@ async fn running_task_reports_budgeted() {
             .budgeted
     );
 }
+
+#[tokio::test]
+async fn scope_and_budget_root_of_reads_both_in_one_query() {
+    let w = world().await;
+    let b = created(&w, "sb", both(5, 5)).await;
+    let u = created(&w, "su", None).await;
+    assert_eq!(
+        task_budget::scope_and_budget_root_of(&w.pool, b.id.0)
+            .await
+            .unwrap(),
+        Some((b.id.0, Some(b.id.0)))
+    );
+    assert_eq!(
+        task_budget::scope_and_budget_root_of(&w.pool, u.id.0)
+            .await
+            .unwrap(),
+        Some((u.id.0, None))
+    );
+    assert_eq!(
+        task_budget::scope_and_budget_root_of(&w.pool, Uuid::new_v4())
+            .await
+            .unwrap(),
+        None
+    );
+}

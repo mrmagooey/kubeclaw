@@ -69,3 +69,19 @@ pub async fn budget_root_of(pool: &PgPool, task: Uuid) -> anyhow::Result<Option<
     .fetch_optional(pool)
     .await?)
 }
+
+/// One read for a run's task: `(scope task, budget root)`. The scope task is the task's parent, else the task itself; the root is that
+/// scope task exactly when it carries a ceiling. `None` when the task is gone.
+pub async fn scope_and_budget_root_of(
+    pool: &PgPool,
+    task: Uuid,
+) -> anyhow::Result<Option<(Uuid, Option<Uuid>)>> {
+    let row: Option<(Uuid, bool)> = sqlx::query_as(
+        "SELECT s.id, (s.budget_tokens IS NOT NULL OR s.budget_cost_microusd IS NOT NULL) \
+         FROM task t JOIN task s ON s.id = COALESCE(t.parent_task_id, t.id) WHERE t.id = $1",
+    )
+    .bind(task)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(scope, budgeted)| (scope, budgeted.then_some(scope))))
+}
