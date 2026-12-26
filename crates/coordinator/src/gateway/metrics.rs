@@ -123,7 +123,7 @@ static EGRESS_DROPPED: CounterVec = CounterVec::new(
 
 static EGRESS_REGISTRATION_FAILURES: kubeclaw_metrics::Counter = kubeclaw_metrics::Counter::new(
     "kubeclaw_egress_workload_registration_failures_total",
-    "Tool Jobs and background tasks whose egress attribution row could not be written; the call still ran and its denied egress is unattributed.",
+    "Tool Jobs and background tasks whose job registry row could not be written; the call fails and no token is minted.",
 );
 
 /// Counts one failed egress workload registration.

@@ -591,7 +591,7 @@ What to expect:
   - `502` the broker could not reach the address.
 - There is no `NO_PROXY`: every in-cluster URL the platform gives you is `http://` and so is never proxied, but an in-cluster `https://` name is refused by the proxy.
 - `HTTPS_PROXY`, `https_proxy`, `KUBECLAW_PROXY_TOKEN` and `KUBECLAW_PROXY_HOSTPORT` are reserved when the injection happens: a catalog `base_url_envs` entry with one of those names is dropped from that Job's env.
-- The proxy URL carries the Job's token, which is valid only while the Job is live and only from the Job's own pod: it is refused within about 10 s of the Job's end (an open tunnel is closed then), and a token copied to another pod is refused where the operator enforces pod binding (always in a task with a target scope). A verbose client or an environment dump can echo it into your output and so into the model's context: do not print the environment and do not enable verbose proxy logging.
+- The proxy URL carries the Job's token, which is valid only while the Job is live and only from the Job's own pod: it is refused within about 10 s of the Job's end (on the Rust data plane an open tunnel is closed 10 to 20 s after the end; on the Envoy plane an established tunnel runs until its idle timeout), and a token copied to another pod is refused where the operator enforces pod binding (always in a task with a target scope). A verbose client or an environment dump can echo it into your output and so into the model's context: do not print the environment and do not enable verbose proxy logging.
 
 ### Non-URL clients and `tcp` entries
 
