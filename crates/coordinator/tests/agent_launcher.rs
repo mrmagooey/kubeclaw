@@ -505,3 +505,16 @@ async fn a_gateway_started_foreground_run_takes_its_root_from_the_claim_tree() {
         assert_eq!(spent, if with_tree { 15 } else { 0 }, "the run's call is counted on the claim's root only");
     }
 }
+
+#[tokio::test]
+async fn a_foreground_run_over_its_trees_ceiling_is_refused_before_any_model_call() {
+    let w = world(vec![vec![StreamEvent::TextDelta("NEVER".into()), StreamEvent::End { stop_reason: "end_turn".into() }]], page_jobs(), plain_cap(), &["http_get"]).await;
+    let root = budgeted_root(&w).await;
+    sqlx::query("UPDATE task SET spent_tokens = budget_tokens WHERE id = $1").bind(root).execute(&w.pool).await.unwrap();
+    let mut req = request(&w, 125);
+    req.tree = Some(root);
+    let r = ok(tokio::time::timeout(Duration::from_secs(30), w.launcher.start(req)).await.expect("the launcher must not hang"));
+    assert_eq!(r.status.as_str(), "failed");
+    let text = serde_json::to_string(&r.content).unwrap();
+    assert!(text.contains("task budget reached (tokens); the task can make no more model calls"), "{text}");
+}

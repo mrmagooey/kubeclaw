@@ -411,6 +411,41 @@ impl RunState {
             None => Ok(()),
         }
     }
+
+    /// The task budget check (docs/specs/2026-12-26-v2-task-budgets.md TQ16): `Ok` with no store read when the run is not in a
+    /// budgeted tree; otherwise a refusal is counted and returned. A call with a tree that cannot be checked is refused.
+    async fn check_task_budget(&self, pool: &sqlx::PgPool) -> Result<(), crate::task_budget::Refusal> {
+        task_budget_gate(pool, self.usage.as_ref().and_then(|u| u.tree)).await
+    }
+
+    /// A refused model call as the run's end: failed, with the refusal's exact text.
+    fn refused_call(&self, refusal: crate::task_budget::Refusal) -> (RunStatus, String) {
+        (RunStatus::Failed, refusal.to_string())
+    }
+}
+
+/// The budget checks before every model call of the loop: the usage budget first (a broken read fails open), then the task budget
+/// (a call in a budgeted tree that cannot be checked is refused). A refusal fails the run with its reason.
+async fn refused_before_call(deps: &TurnDeps, adm: &AgentAdmission, state: &RunState) -> Option<(RunStatus, String)> {
+    if let Err(refused) = state.check_budget(&deps.pool).await {
+        tracing::info!(run = %adm.run_id, "a subagent run's model call was refused: {refused}");
+        return Some((RunStatus::Failed, refused.to_string()));
+    }
+    if let Err(refusal) = state.check_task_budget(&deps.pool).await {
+        tracing::info!(run = %adm.run_id, "a subagent run's model call was refused: {refusal}");
+        return Some(state.refused_call(refusal));
+    }
+    None
+}
+
+/// One task budget check for a call with `tree`; a call with no tree is `Ok` and never touches the store.
+async fn task_budget_gate(pool: &sqlx::PgPool, tree: Option<Uuid>) -> Result<(), crate::task_budget::Refusal> {
+    let Some(root) = tree else { return Ok(()) };
+    let checked = crate::task_budget::check(pool, root).await;
+    if let Err(refusal) = &checked {
+        crate::task_budget::count_refusal(refusal);
+    }
+    checked
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -806,6 +841,7 @@ async fn drive(
                     return end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted).await;
                 }
                 Compaction::Fenced => return fenced_end(state),
+                Compaction::Refused(text) => return (RunStatus::Failed, text),
             }
             // Re-decided: a compaction reloads the rows (the loop now starts at the summary).
             call_budget = call_thinking(state, run_budget);
@@ -816,10 +852,8 @@ async fn drive(
             }
         }
         let req = CompletionRequest { model: model.clone(), system: Some(system.clone()), messages: rendered, tools: tool_defs.clone(), max_tokens: max_out, thinking_budget: call_budget };
-        // The usage budget check before every model call; a refusal fails the run with its reason (a broken budget read fails open).
-        if let Err(refused) = state.check_budget(&deps.pool).await {
-            tracing::info!(run = %adm.run_id, "a subagent run's model call was refused: {refused}");
-            return (RunStatus::Failed, refused.to_string());
+        if let Some(ended) = refused_before_call(deps, adm, state).await {
+            return ended;
         }
         // The model call's activity scope: `model.started` before the call, `model.finished` when it drops, however the call ends.
         let mut model_scope = tap.model_call(u32::try_from(state.iterations).unwrap_or(u32::MAX), &model);
@@ -939,6 +973,8 @@ enum Compaction {
     Unavailable,
     /// The stored compaction found the run fenced: the run stops like a fencing cancel.
     Fenced,
+    /// The task budget refused the summariser call: the run ends failed with this text.
+    Refused(String),
 }
 
 /// T8/T9: folds the oldest safe prefix of the rows after the pinned task row (and after an existing summary row, which becomes an input of
@@ -971,6 +1007,10 @@ async fn compact_run(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunState
     messages.extend(rendered[..cut].iter().cloned());
     messages.push(Message { role: Role::User, content: json!(context::SUMMARIZE_INSTRUCTION) });
     let req = CompletionRequest { model: model.to_string(), system: Some(context::SUMMARIZE_SYSTEM_PROMPT.to_string()), messages, tools: vec![], max_tokens: context::SUMMARY_MAX_TOKENS, thinking_budget: None };
+    if let Err(refusal) = state.check_task_budget(&deps.pool).await {
+        tracing::info!(run = %adm.run_id, "a subagent run's summariser call was refused: {refusal}");
+        return Compaction::Refused(refusal.to_string());
+    }
     // Its own bound: a hung summariser must not eat the run's whole deadline (the report call still runs under it).
     let budget = deadline.saturating_duration_since(tokio::time::Instant::now()).min(summary_timeout());
     let collected = tokio::time::timeout(budget, collect(deps, req, &[], trail, None, state.usage_for(kubeclaw_store::usage::Source::Compaction))).await;
@@ -1419,6 +1459,10 @@ async fn end_with_report(
         tracing::info!("a subagent run's final report call was refused: {refused}");
         return (status, state.last_text.clone());
     }
+    if let Err(refusal) = state.check_task_budget(&deps.pool).await {
+        tracing::info!("a subagent run's final report call was refused: {refusal}");
+        return state.refused_call(refusal);
+    }
     let collected = collect(deps, req, &[], trail, None, led).await;
     publish(shared, state, trail);
     match collected {
@@ -1439,6 +1483,27 @@ async fn end_with_report(
 
 #[cfg(test)]
 mod tests {
+    /// A pool that cannot reach a database: any use of it fails.
+    fn dead_pool() -> sqlx::PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(300))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_call_with_no_tree_never_touches_the_store() {
+        assert_eq!(task_budget_gate(&dead_pool(), None).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_call_with_a_tree_that_cannot_be_checked_is_refused_and_counted() {
+        let before = crate::task_budget::REFUSALS.with(&["unavailable"]).get();
+        let refused = task_budget_gate(&dead_pool(), Some(Uuid::new_v4())).await;
+        assert_eq!(refused, Err(crate::task_budget::Refusal::Unavailable));
+        assert_eq!(crate::task_budget::REFUSALS.with(&["unavailable"]).get(), before + 1);
+    }
+
     #[test]
     fn run_iteration_limit_table() {
         assert_eq!(super::run_iteration_limit(10, 25), 10);
