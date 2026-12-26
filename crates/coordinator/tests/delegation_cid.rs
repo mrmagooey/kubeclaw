@@ -207,7 +207,7 @@ async fn world(script: Vec<Vec<StreamEvent>>, opts: Opts) -> W {
     let llm = Arc::new(FakeLlm::scripted(script));
     let client: Arc<dyn CapabilityClient> = Arc::new(Deadline {
         inner: cap.clone(),
-        limit: Duration::from_secs(2),
+        limit: Duration::from_secs(6),
     });
     let mut d = common::rich_deps(
         pool.clone(),

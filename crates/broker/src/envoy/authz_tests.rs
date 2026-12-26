@@ -1591,6 +1591,42 @@ async fn source_address_becomes_the_peer() {
     assert_eq!(denied.body, "this token cannot be used from this pod");
 }
 
+/// A forged `x-forwarded-for`, `forwarded` or `x-real-ip` header (any client can send one) never changes the peer: only
+/// `attributes.source` does.
+#[tokio::test]
+async fn a_forged_forwarded_header_does_not_change_the_peer() {
+    let _g = crate::decision::JOB_SERIAL.lock().await;
+    let r = gated(
+        Fetch::Live(Some("10.1.2.3".parse().unwrap())),
+        BindingMode::Enforce,
+    );
+    let token = r.job_token(0xe4, &["s-hdr"]);
+    let forged = |ip: &str| {
+        let forwarded = format!("for={ip};proto=http");
+        let mut h: Vec<(&'static str, Vec<u8>)> =
+            vec![("x-kubeclaw-token", token.clone().into_bytes())];
+        h.push(("x-forwarded-for", ip.as_bytes().to_vec()));
+        h.push(("forwarded", forwarded.into_bytes()));
+        h.push(("x-real-ip", ip.as_bytes().to_vec()));
+        h
+    };
+    let build = |ip: &str, source: Option<(&str, u32)>| {
+        let owned = forged(ip);
+        let headers: Vec<(&str, &[u8])> = owned.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+        from_source(get("/s-hdr/v1/x", &headers), source)
+    };
+    // The real source is the registered pod; the headers name another address: admitted.
+    ok_of(&r.check(build("10.9.9.9", Some(("10.1.2.3", 40_000)))).await);
+    // The real source is another pod; the headers name the registered address: refused.
+    let resp = r.check(build("10.1.2.3", Some(("10.1.2.9", 40_000)))).await;
+    assert_eq!(denied_of(&resp).status.as_ref().unwrap().code, 403);
+    // No source at all: the headers are not a substitute.
+    let before = binding_count("enforce", "peer_missing");
+    let resp = r.check(build("10.1.2.3", None)).await;
+    assert_eq!(denied_of(&resp).status.as_ref().unwrap().code, 403);
+    assert_eq!(binding_count("enforce", "peer_missing"), before + 1);
+}
+
 #[tokio::test]
 async fn a_missing_source_address_is_peer_missing() {
     let _g = crate::decision::JOB_SERIAL.lock().await;

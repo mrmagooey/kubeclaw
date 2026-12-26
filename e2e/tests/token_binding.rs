@@ -31,6 +31,11 @@
 //   * Envoy data plane: `the_broker_sees_the_pod_address_on_the_envoy_plane` needs the profile `KUBECLAW_E2E_DATA_PLANE=envoy` (overlay
 //     `e2e/manifests-envoy`, the envoy-egress component). On the Rust profile it prints `SKIPPED:` and passes, and the Rust-plane tests
 //     print `SKIPPED:` on the Envoy profile (the tunnel is closed by the Rust plane only; an Envoy tunnel is not cut).
+//   * Running the file on both planes: once on the default (Rust) profile and once on the Envoy profile (`KUBECLAW_E2E_DATA_PLANE=envoy`,
+//     with the Envoy overlay up), each time with `--test-threads=1`. A test for the other plane prints `SKIPPED:` and passes, so grep the
+//     output for it. To make a wrong profile fail instead of skip, set `KUBECLAW_E2E_REQUIRE_PLANE=rust` or `envoy` (the plane the run is
+//     meant for): the tests for the other plane still skip, but a run whose profile is not the required plane fails, and so does a
+//     skipped host-fixture test (`KUBECLAW_E2E_HOST_FIXTURES=0`).
 //   * Host fixtures: the tunnel test opens its tunnel through the `public-probe` entry to the acme fixture (`api.acme.test:8443`), so this
 //     file runs on the fixture shard (e2e/gate/shard1-only.txt); with `KUBECLAW_E2E_HOST_FIXTURES=0` that test prints `SKIPPED:`.
 //   * The capability test needs the `capability-summarise` and `capability-echo` deployments; the scoped test needs capability-echo built
@@ -631,9 +636,37 @@ fn a_token_replayed_from_another_pod_is_refused_in_enforce() -> Result<()> {
 
 // ---------- 3 and 4. the address the broker sees ----------
 
+/// The plane the operator requires this run to be (`KUBECLAW_E2E_REQUIRE_PLANE=rust|envoy`; unset = no requirement). A run whose profile
+/// is another plane fails instead of skipping its tests, and so does a required run that would skip for lack of host fixtures.
+fn required_plane() -> Result<Option<String>> {
+    match std::env::var("KUBECLAW_E2E_REQUIRE_PLANE") {
+        Err(_) => Ok(None),
+        Ok(v) if v.is_empty() => Ok(None),
+        Ok(v) if v == "rust" || v == "envoy" => Ok(Some(v)),
+        Ok(v) => bail!("KUBECLAW_E2E_REQUIRE_PLANE is {v:?}; it must be `rust` or `envoy`"),
+    }
+}
+
+/// Fails when a required plane is set and this run's profile is not it.
+fn check_required_plane() -> Result<()> {
+    if let Some(want) = required_plane()? {
+        let have = if data_plane_is_envoy() {
+            "envoy"
+        } else {
+            "rust"
+        };
+        ensure!(
+            want == have,
+            "KUBECLAW_E2E_REQUIRE_PLANE is {want} but this profile runs the {have} data plane (KUBECLAW_E2E_DATA_PLANE)"
+        );
+    }
+    Ok(())
+}
+
 /// Under `enforce` the broker serves a Job's request only when the data plane's peer address equals the recorded address. So: the recorded
 /// address is the pod's `status.podIP`, the Job's own request is served, and a request from a pod that is not the Job's is not.
 fn peer_is_the_pod_address(this_plane_is_envoy: bool) -> Result<()> {
+    check_required_plane()?;
     if data_plane_is_envoy() != this_plane_is_envoy {
         println!(
             "SKIPPED: this test is for the {} data plane (KUBECLAW_E2E_DATA_PLANE is {:?})",
@@ -687,11 +720,16 @@ fn the_broker_sees_the_pod_address_on_the_envoy_plane() -> Result<()> {
 
 #[test]
 fn an_established_rust_plane_tunnel_is_closed_when_the_job_is_cancelled() -> Result<()> {
+    check_required_plane()?;
     if data_plane_is_envoy() {
         println!("SKIPPED: an established tunnel is closed by the Rust plane only; the Envoy plane does not cut it");
         return Ok(());
     }
     if std::env::var("KUBECLAW_E2E_HOST_FIXTURES").ok().as_deref() == Some("0") {
+        ensure!(
+            required_plane()?.is_none(),
+            "KUBECLAW_E2E_REQUIRE_PLANE is set but this profile has no host fixtures, so the tunnel test would skip"
+        );
         println!(
             "SKIPPED: this profile has no host fixtures (the tunnel reaches the acme fixture)"
         );

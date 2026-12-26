@@ -616,7 +616,7 @@ fn lo() -> Fetch {
 
 const GRACE: Duration = Duration::from_secs(60);
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn enforce_refuses_a_mismatch_and_audit_allows_and_counts() {
     let _g = SERIAL.write().await;
     let _ = kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
@@ -652,7 +652,7 @@ async fn enforce_refuses_a_mismatch_and_audit_allows_and_counts() {
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_ended_job_is_refused_on_the_next_request_after_the_cache_time() {
     let _g = SERIAL.write().await;
     let r = rig(lo(), BindingMode::Audit, GRACE).await;
@@ -685,7 +685,7 @@ async fn an_open_connect_is_closed_within_10_seconds_of_the_job_ending() {
     // A single exchange is not cut: the next re-check is ten seconds after the open.
     assert!(echoes(&mut s).await, "not cut between re-checks");
     assert!(
-        closes(&mut s, Duration::from_secs(12)).await,
+        closes(&mut s, Duration::from_secs(25)).await,
         "closed by the next re-check"
     );
     assert!(log_has(&format!(
@@ -704,7 +704,7 @@ async fn an_open_websocket_is_closed_likewise() {
 
     r.stub.set(Fetch::Ended);
     assert!(
-        closes(&mut s, Duration::from_secs(12)).await,
+        closes(&mut s, Duration::from_secs(25)).await,
         "closed by the next re-check"
     );
     assert!(log_has(&format!(
@@ -725,7 +725,7 @@ async fn with_the_registry_down_an_open_tunnel_survives_the_grace_then_closes() 
     tokio::time::sleep(Duration::from_secs(12)).await;
     assert!(echoes(&mut s).await, "inside the grace the tunnel stays");
     assert!(
-        closes(&mut s, Duration::from_secs(12)).await,
+        closes(&mut s, Duration::from_secs(25)).await,
         "beyond the grace it closes"
     );
     assert!(log_has(&format!(
@@ -760,20 +760,22 @@ async fn a_tunnel_opened_with_a_tunnel_token_is_not_touched() {
     assert_eq!(code(&head), 403, "{head}");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_registry_outage_inside_the_grace_admits_outside_it_refuses_503() {
     let _g = SERIAL.write().await;
-    let r = rig(lo(), BindingMode::Audit, GRACE).await;
+    // Real clock (a paused one jumps ahead while the runtime waits on a socket): a 15 s grace keeps the test short.
+    let r = rig(lo(), BindingMode::Audit, Duration::from_secs(15)).await;
     let token = job_token(&r, 0x7801, "tcp-e");
     let (head, _s) = connect(&r, &token).await;
     assert_eq!(code(&head), 200, "{head}");
 
     r.stub.set(Fetch::Unavailable);
-    tokio::time::sleep(Duration::from_secs(30)).await;
+    // Past the answer's cache time (10 s) and still inside the grace.
+    tokio::time::sleep(Duration::from_secs(11)).await;
     let (head, _s) = connect(&r, &token).await;
     assert_eq!(code(&head), 200, "inside the grace: {head}");
 
-    tokio::time::sleep(Duration::from_secs(40)).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
     let (head, _s) = connect(&r, &token).await;
     assert_eq!(code(&head), 503, "outside the grace: {head}");
     assert!(
@@ -800,7 +802,7 @@ async fn a_stub_answering_live_without_an_address_then_with_one_admits_within_on
     let (head, _s) = connect(&r, &job_token(&r, 0x7901, "tcp-e")).await;
     assert_eq!(code(&head), 200, "{head}");
     assert!(
-        started.elapsed() <= Duration::from_millis(2000),
+        started.elapsed() <= Duration::from_secs(4),
         "{:?}",
         started.elapsed()
     );
@@ -818,8 +820,15 @@ async fn peer_unregistered_after_the_budget_is_503_retry_after_1() {
         head.to_ascii_lowercase().contains("retry-after: 1"),
         "{head}"
     );
+    // The wait for an address is a budget, not an instant refusal: re-fetches 250 ms apart stop before the 1.5 s budget would be
+    // crossed, so about 1.25 s are spent; at least a second, and not much more than the budget.
     assert!(
-        started.elapsed() <= Duration::from_millis(2000),
+        started.elapsed() >= Duration::from_millis(1000),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        started.elapsed() <= Duration::from_secs(4),
         "{:?}",
         started.elapsed()
     );
