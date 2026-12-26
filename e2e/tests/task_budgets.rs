@@ -105,7 +105,7 @@ struct World {
     broker_pf: PortForward,
     _coord_pf: PortForward,
     _cleanup: Cleanup,
-    _serial: std::sync::MutexGuard<'static, ()>,
+    _serial: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
 /// `echo`'s `uses`: tasks, the `general` agent ceiling, the model route when `llm`, and the manifest task budget when given.
@@ -124,6 +124,15 @@ impl World {
     /// Seeds one user per entry of `users` and starts an adapter for each.
     fn new(users: &[(&'static str, &'static str)], uses: &str) -> Result<World> {
         let serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        World::new_locked(users, uses, Some(serial))
+    }
+
+    /// As `new`, for a test that already holds the file's lock (it changed the coordinator before seeding).
+    fn new_locked(
+        users: &[(&'static str, &'static str)],
+        uses: &str,
+        serial: Option<std::sync::MutexGuard<'static, ()>>,
+    ) -> Result<World> {
         let _ring = shared_ring();
         if wait_for_deployment("capability-echo", Duration::from_secs(120)) != RolloutOutcome::Ready
         {
@@ -145,6 +154,7 @@ impl World {
                     "tool:kubeclaw/run_agent",
                     "agent:general",
                     "tool:http_get",
+                    "llm:messages",
                 ],
                 &[("echo", ECHO_ENDPOINT, &[])],
                 &[
@@ -373,15 +383,6 @@ fn messages_call(w: &World, token: &str, text: &str) -> Result<(u16, bool, Strin
     Ok((status, retry_after, body))
 }
 
-/// The id, status and result text of a run row.
-fn run_row(id: &str) -> Result<(String, String)> {
-    let status = sql(&format!("SELECT status FROM agent_run WHERE id = '{id}'"))?;
-    let preview = sql(&format!(
-        "SELECT result_preview FROM agent_run WHERE id = '{id}'"
-    ))?;
-    Ok((status, preview))
-}
-
 // ---------- the coordinator's per-user cap variable ----------
 
 /// The value of the cap variable on the live coordinator Deployment ("" when absent).
@@ -472,11 +473,11 @@ impl Drop for CapGuard {
 /// one fails with the exact budget text, the admin view shows `spent >= budget`, and the parent is still running and completes normally.
 #[test]
 fn a_capability_task_with_a_token_ceiling_stops_its_children() -> Result<()> {
-    let w = World::new(&[ALICE], &echo_uses(Some(json!({"tokens": 3000})), false))?;
+    let w = World::new(&[ALICE], &echo_uses(Some(json!({"tokens": 3500})), false))?;
     let p = w.start_parent(0, None)?;
     let view = w.task_view(&p)?;
     ensure!(
-        view["budget"] == json!({"tokens": 3000, "cost_microusd": null}),
+        view["budget"] == json!({"tokens": 3500, "cost_microusd": null}),
         "the admin view of the new task: {view}"
     );
     ensure!(
@@ -509,16 +510,18 @@ fn a_capability_task_with_a_token_ceiling_stops_its_children() -> Result<()> {
     );
     ensure!(
         last.status == "failed",
-        "a later run must fail once the ceiling is crossed (12 runs of about 1000 tokens against 3000): {:?}",
+        "a later run must fail once the ceiling is crossed (12 runs of about 1000 tokens against 3500): {:?}",
         runs.iter().map(|r| r.status.as_str()).collect::<Vec<_>>()
     );
-    let (status, preview) = run_row(&last.id)?;
     ensure!(
-        status == "failed" && preview.contains(TOKENS_TEXT),
-        "the failed run's reason: {status} {preview:?}"
+        last.result
+            .as_deref()
+            .is_some_and(|t| t.contains(TOKENS_TEXT)),
+        "the failed run's reason (the run view's result): {:?}",
+        last.result
     );
 
-    let view = w.wait_spent(&p, 3000)?;
+    let view = w.wait_spent(&p, 3500)?;
     ensure!(
         view["spent"]["tokens"].as_i64() >= view["budget"]["tokens"].as_i64(),
         "spent >= budget in the admin view: {view}"
@@ -675,12 +678,14 @@ fn the_delegation_response_reports_budget_and_spent() -> Result<()> {
 }
 
 /// TQ26, TQ27, TQ28: with the coordinator at `KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL=3`, a user's fourth running task is refused with the
-/// "(limit 3)" text (no task row is created) and another user is unaffected.
+/// "(limit 3)" text (stored born cancelled with the `task_limit` reason, never running) and another user is unaffected.
 #[test]
 fn the_per_user_cap_follows_the_variable() -> Result<()> {
     // Before the world: the coordinator rolls, then the port-forwards open. Dropped after the world (declared first), restoring the variable.
+    // The file's lock comes first: the rollout must not overlap another test of this file. It is released after the guard restores.
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let _cap = CapGuard::set("3")?;
-    let w = World::new(&[ALICE, BOB], &echo_uses(None, false))?;
+    let w = World::new_locked(&[ALICE, BOB], &echo_uses(None, false), None)?;
     ensure!(
         live_cap()? == "3",
         "the coordinator runs with {CAP_VAR}=3 for this test"
@@ -701,9 +706,9 @@ fn the_per_user_cap_follows_the_variable() -> Result<()> {
     );
     ensure!(
         sql(&format!(
-            "SELECT count(*) FROM task WHERE external_id = '{ext}'"
-        ))? == "0",
-        "the refused start created no task row"
+            "SELECT status || '|' || COALESCE(cancel_reason, '') FROM task WHERE external_id = '{ext}'"
+        ))? == "cancelled|task_limit",
+        "the refused start is stored born cancelled with the task_limit reason"
     );
     // Another user has its own count.
     w.start_parent(1, None)

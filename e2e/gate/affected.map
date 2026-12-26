@@ -456,7 +456,7 @@ crates/store/migrations/0126* @full
 crates/store/migrations/0127* @full
 # docs/specs/2026-12-26-v2-task-budgets.md: the budget and spend columns of task (migration 0128).
 crates/store/migrations/0128* @full
-crates/coordinator/src/task_budget.rs task_budgets
+crates/coordinator/src/task_budget.rs task_budgets turn
 crates/coordinator/src/gateway/operation.rs task_budgets
 crates/coordinator/src/gateway/tasks.rs task_budgets
 crates/coordinator/src/turn/agent/* task_budgets
