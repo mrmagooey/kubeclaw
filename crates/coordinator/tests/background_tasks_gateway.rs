@@ -963,6 +963,30 @@ async fn a_task_delegation_is_minted_with_the_exact_claims_clamped_to_the_deadli
     assert_eq!(audit, 1);
 }
 
+#[tokio::test]
+async fn a_budgeted_capability_task_token_carries_its_own_id_as_tree() {
+    let gw = world(None).await;
+    let id = new_task(&gw, "echo", "budgeted").await;
+    sqlx::query("UPDATE task SET budget_tokens = 1000 WHERE id = $1").bind(id.0).execute(&gw.pool).await.unwrap();
+    let (s, b, _) = post(&gw, "/v1/tasks/budgeted/delegation", Some(&gw.svc_token), "").await;
+    assert_eq!(s, 200, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    let claims = gw.ring.verify_delegation(v["delegation"].as_str().unwrap()).unwrap();
+    assert_eq!(claims.tree, Some(id.0.to_string()));
+    assert_eq!(claims.task_id, Some(id.0.to_string()));
+}
+
+#[tokio::test]
+async fn an_unbudgeted_capability_task_token_carries_none() {
+    let gw = world(None).await;
+    new_task(&gw, "echo", "plain").await;
+    let (s, b, _) = post(&gw, "/v1/tasks/plain/delegation", Some(&gw.svc_token), "").await;
+    assert_eq!(s, 200, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    let claims = gw.ring.verify_delegation(v["delegation"].as_str().unwrap()).unwrap();
+    assert_eq!(claims.tree, None);
+}
+
 /// C8: a guard's own service token -> task delegation must not reset the guard hop chain.
 #[tokio::test]
 async fn a_task_delegation_minted_from_a_hops_carrying_service_token_keeps_the_hops() {

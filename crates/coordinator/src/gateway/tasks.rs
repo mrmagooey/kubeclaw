@@ -525,7 +525,8 @@ async fn delegation_run(
     let token = state
         .keyring
         .mint_delegation(
-            &DelegationClaims { tree: None, cid: None,
+            // A budgeted capability task is the root of its tree: its own token is counted against it.
+            &DelegationClaims { tree: live.budgeted.then(|| live.id.0.to_string()), cid: None,
                 agent_run: None,
                 // A guard's own service token -> task delegation must not reset its hop chain (C8).
                 guard_hops: claims.guard_hops,

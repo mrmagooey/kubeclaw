@@ -490,3 +490,117 @@ fn the_job_mint_without_an_id_no_longer_exists() {
         );
     }
 }
+
+/// Every production `DelegationClaims { .. }` literal as `(file, enclosing fn, body)` (comments and strings blanked, test modules
+/// removed). A literal in a `..base` form would show here with its `..` in the body.
+fn delegation_literals() -> Vec<(String, String, String)> {
+    let root = src_root();
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    let mut out = Vec::new();
+    for f in files {
+        let rel = f
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = without_test_modules(&strip(&std::fs::read_to_string(&f).unwrap()));
+        let needle = "DelegationClaims {";
+        let mut from = 0;
+        while let Some(at) = text[from..].find(needle) {
+            let pos = from + at;
+            let open = pos + needle.len();
+            let mut depth = 1;
+            let mut end = open;
+            for (i, c) in text[open..].char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = open + i;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.push((
+                rel.clone(),
+                enclosing_fn(&text, pos),
+                text[open..end].to_string(),
+            ));
+            from = end;
+        }
+    }
+    out
+}
+
+/// Spec docs/specs/2026-12-26-v2-task-budgets.md TQ14: the delegation sites inside a task tree carry the claim, the three
+/// service-mode sites never do.
+#[test]
+fn no_service_mode_site_mints_a_tree() {
+    let lits = delegation_literals();
+    for (file, name) in [
+        ("turn/delegation.rs", "service_delegation"),
+        ("gateway/exchange.rs", "exchanged_claims"),
+        ("admin/service_token_routes.rs", "mint"),
+    ] {
+        let hits: Vec<_> = lits
+            .iter()
+            .filter(|(f, n, _)| f == file && n == name)
+            .collect();
+        assert_eq!(hits.len(), 1, "{file}::{name}: {lits:?}");
+        assert!(
+            hits[0].2.contains("tree: None"),
+            "{file}::{name} must say tree: None"
+        );
+    }
+}
+
+#[test]
+fn the_tree_sites_derive_tree_and_never_hard_code_none() {
+    let lits = delegation_literals();
+    for (file, name, want) in [
+        (
+            "turn/delegation.rs",
+            "turn_delegation",
+            "tree: ctx.budget_root()",
+        ),
+        (
+            "turn/delegation.rs",
+            "job_task_delegation",
+            "tree: ctx.budget_root()",
+        ),
+        ("gateway/mcp.rs", "mint_child", "tree: claims.tree.clone()"),
+        ("gateway/tasks.rs", "delegation_run", "tree: live.budgeted"),
+    ] {
+        let hits: Vec<_> = lits
+            .iter()
+            .filter(|(f, n, _)| f == file && n == name)
+            .collect();
+        assert_eq!(hits.len(), 1, "{file}::{name}: {lits:?}");
+        assert!(
+            hits[0].2.contains(want),
+            "{file}::{name} must contain `{want}`: {}",
+            hits[0].2
+        );
+    }
+}
+
+#[test]
+fn every_delegation_literal_sets_tree_explicitly() {
+    let lits = delegation_literals();
+    assert_eq!(
+        lits.len(),
+        7,
+        "the seven delegation sites of the spec: {lits:?}"
+    );
+    for (file, name, body) in &lits {
+        assert!(body.contains("tree:"), "{file}::{name} omits tree");
+        assert!(
+            !body.contains(".."),
+            "{file}::{name} builds from a base literal"
+        );
+    }
+}

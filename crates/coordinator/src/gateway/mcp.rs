@@ -103,7 +103,8 @@ fn mint_child(
         .duration_since(SystemTime::now())
         .map_err(|_| anyhow::anyhow!("parent token has already expired"))?;
     state.keyring.mint_delegation(
-        &DelegationClaims { tree: None, cid: claims.cid.clone(),
+        // A nested call stays in its parent's budgeted tree.
+        &DelegationClaims { tree: claims.tree.clone(), cid: claims.cid.clone(),
             agent_run: claims.agent_run.clone(),
             guard_hops,
             sub: claims.sub.clone(),
@@ -1772,6 +1773,24 @@ mod tests {
         let up = st.keyring.mint_delegation(&unscoped, Duration::from_secs(90)).unwrap();
         let uc = mint_child(&st, &unscoped, "b", 2, &up, None).unwrap();
         assert_eq!(st.keyring.verify_delegation(&uc).unwrap().scope, ScopeClaim::Unscoped);
+    }
+
+    #[tokio::test]
+    async fn mint_child_copies_tree_and_a_grandchild_keeps_it() {
+        let st = state();
+        let tree = uuid::Uuid::new_v4().to_string();
+        let parent = DelegationClaims { tree: Some(tree.clone()), ..turn_claims(uuid::Uuid::new_v4(), Some("c")) };
+        let pt = st.keyring.mint_delegation(&parent, Duration::from_secs(90)).unwrap();
+        let child = mint_child(&st, &parent, "b", 2, &pt, None).unwrap();
+        let cc = st.keyring.verify_delegation(&child).unwrap();
+        assert_eq!(cc.tree, Some(tree.clone()));
+        let grandchild = mint_child(&st, &cc, "c", 3, &child, None).unwrap();
+        assert_eq!(st.keyring.verify_delegation(&grandchild).unwrap().tree, Some(tree));
+        // No tree in, none out.
+        let plain = turn_claims(uuid::Uuid::new_v4(), Some("c"));
+        let tok = st.keyring.mint_delegation(&plain, Duration::from_secs(90)).unwrap();
+        let c = mint_child(&st, &plain, "b", 2, &tok, None).unwrap();
+        assert_eq!(st.keyring.verify_delegation(&c).unwrap().tree, None);
     }
 
     #[test]

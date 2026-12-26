@@ -54,6 +54,7 @@ fn mint(
     let token = state
         .keyring
         .mint_delegation(
+            // A service-mode token never carries a tree (the shape rule refuses it).
             &DelegationClaims { tree: None, cid: None,
                 agent_run: None,
                 guard_hops: None,
