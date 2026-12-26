@@ -446,7 +446,8 @@ pub fn oidc_web_requester(grants: &[&str]) -> Result<(OidcWebSession, String, Li
 pub const LINK_TOOL: &str = "kubeclaw/link_device";
 const LINK_BUDGET: Duration = Duration::from_secs(90);
 
-/// Grants `DEVICE_USER` `invoke` on `resources` (a role bound to the user) and widens `attested-ceiling` by the same; both undone on drop.
+/// Grants `DEVICE_USER` `invoke` on `resources` (a role bound to the user and to the device instance) and widens `attested-ceiling` by the
+/// same; both undone on drop.
 pub struct LinkGrants {
     role: String,
     resources: Vec<String>,
@@ -471,6 +472,11 @@ impl LinkGrants {
                  INSERT INTO role_binding (role_id, subject_kind, subject_id) SELECT id, 'user', '{user_id}' FROM r ON CONFLICT DO NOTHING"
             ))?;
         }
+        // The channel's own ceiling is the roles bound to the instance; the cap role above only narrows it, so the grant needs this half too.
+        psql_scalar(&format!(
+            "INSERT INTO role_binding (role_id, subject_kind, subject_id) SELECT id, 'channel_instance', '{DEVICE_INSTANCE}' FROM role \
+             WHERE name = '{role}' ON CONFLICT DO NOTHING"
+        ))?;
         Ok(LinkGrants { role, resources: resources.iter().map(|r| r.to_string()).collect() })
     }
 }

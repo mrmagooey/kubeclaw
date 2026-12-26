@@ -11,8 +11,9 @@
 //   * `signed_webhook_hex_case_replay_is_a_duplicate`: a signed delivery and its upper-case and mixed-case twins run one turn.
 //   * `rag_context_is_framed_before_the_user_message`: the echo capability's `on_turn_pre` context reaches the model inside the
 //     data-not-instructions frame, in front of the user's message (fake-llm's `SHOW_TRAILING_USER` lists the trailing user messages).
-//   * `group_history_is_labelled_per_sender`: two senders in one group conversation on the attested device instance: each user message
-//     carries its sender's label, the system prompt names the acting principal, and the stored rows carry the sender.
+//   * `group_history_is_labelled_per_sender`: two senders in one group conversation on the attested device instance: the opening message
+//     (one sender so far) is unlabelled, later messages carry their sender's label, the system prompt names the acting principal, and the
+//     stored rows carry the sender.
 //   * `link_device_needs_the_owners_approval`: in a direct message, a `kubeclaw/link_device` call parks on an approval that an operator
 //     and an `approvals: true` API key are refused (`403 approval_owner_interactive_only`) and the owner decides on the channel; a second
 //     call needs its own approval; a group message creates no approval.
@@ -208,7 +209,9 @@ fn channel_oidc_override_cannot_claim_the_install_issuer() -> Result<()> {
                 admin.addr
             ))
             .bearer_auth(&admin.token)
-            .json(&json!({"type": channel_type, "config": {}, "oidc": oidc}))
+            .json(
+                &json!({"id": OVERRIDE_INSTANCE, "type": channel_type, "config": {}, "oidc": oidc}),
+            )
             .timeout(Duration::from_secs(40))
             .send()
             .context("PUT channel instance")?;
@@ -683,14 +686,31 @@ fn group_history_is_labelled_per_sender() -> Result<()> {
         unlinked.error_code.is_none(),
         "the unlinked sender's group message ran: {unlinked:?}"
     );
+    let linked_again = env.say_full(
+        NATIVE_USER,
+        &conv,
+        "group",
+        "SHOW_TRAILING_USER",
+        "",
+        &unique("m"),
+    )?;
+    ensure!(
+        linked_again.error_code.is_none(),
+        "the linked sender's second group message ran: {linked_again:?}"
+    );
 
     // Each reply ends with the user row of its own turn exactly as the model got it, label included (fake-llm's plain echo would strip the
-    // label, `SHOW_TRAILING_USER` does not). Only that last row of each reply is pinned here; the earlier turn's row is not.
+    // label, `SHOW_TRAILING_USER` does not). Only that last row of each reply is pinned here. Labels apply once the history shows more
+    // than one sender: the opening message, with one sender so far, reaches the model as typed.
     ensure!(
-        linked.text.ends_with(&format!(
+        linked.text.ends_with("<<<\nSHOW_TRAILING_USER\n>>>"),
+        "a group's first message, with one sender so far, is not labelled: {linked:?}"
+    );
+    ensure!(
+        linked_again.text.ends_with(&format!(
             "<<<\n[from \"{DEVICE_USER}\"]: SHOW_TRAILING_USER\n>>>"
         )),
-        "the linked sender is labelled with the account name: {linked:?}"
+        "the linked sender is labelled with the account name: {linked_again:?}"
     );
     ensure!(
         unlinked.text.contains("<<<\n[from unverified #")
@@ -733,8 +753,8 @@ fn group_history_is_labelled_per_sender() -> Result<()> {
          WHERE c.channel_instance_id = '{DEVICE_INSTANCE}' AND c.conversation_ref = '{conv}' AND m.role = 'user'"
     ))?;
     ensure!(
-        rows == format!("{member_id},null"),
-        "stored senders of the two user rows: {rows:?} (member {member_id})"
+        rows == format!("{member_id},null,{member_id}"),
+        "stored senders of the three user rows: {rows:?} (member {member_id})"
     );
     Ok(())
 }
