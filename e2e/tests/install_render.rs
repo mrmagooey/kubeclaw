@@ -5508,6 +5508,10 @@ fn chart_refuses_an_unknown_binding_mode_and_an_out_of_range_grace() {
         &["--set", "broker.podBinding="][..],
         &["--set", "broker.jobRegistryGraceSeconds=901"][..],
         &["--set", "broker.jobRegistryGraceSeconds=-1"][..],
+        &["--set", "broker.jobRegistryGraceSeconds=null"][..],
+        &["--set", "broker.jobRegistryGraceSeconds=true"][..],
+        &["--set", "broker.podBinding=null"][..],
+        &["--set", "broker.podBinding=true"][..],
     ] {
         let out = std::process::Command::new(helm_bin())
             .args(["template", "kubeclaw", "charts/kubeclaw", "-n", "kubeclaw"])
@@ -5530,9 +5534,9 @@ fn chart_refuses_an_unknown_binding_mode_and_an_out_of_range_grace() {
     }
 }
 
-/// The warning text as `helm template` renders it. `helm template` never prints NOTES.txt, so the chart is copied to a scratch
-/// directory with one extra template that emits the helper NOTES.txt includes (a test pins that NOTES.txt includes it).
-fn rendered_binding_warning(args: &[&str]) -> String {
+/// The NOTES.txt text as the chart renders it. `helm template` never prints NOTES.txt, so the chart is copied to a scratch
+/// directory and the REAL NOTES.txt is embedded, byte for byte, as a named template that an extra ConfigMap template emits.
+fn rendered_notes(args: &[&str]) -> String {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static N: AtomicUsize = AtomicUsize::new(0);
     fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
@@ -5548,14 +5552,18 @@ fn rendered_binding_warning(args: &[&str]) -> String {
         }
     }
     let dir = repo_root().join("target").join(format!(
-        "binding-warning-{}-{}",
+        "notes-probe-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::SeqCst)
     ));
     copy_dir(&repo_root().join("charts/kubeclaw"), &dir.join("kubeclaw"));
+    let notes =
+        std::fs::read_to_string(repo_root().join("charts/kubeclaw/templates/NOTES.txt")).unwrap();
     std::fs::write(
-        dir.join("kubeclaw/templates/warning-probe.yaml"),
-        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: warning-probe\ndata:\n  text: {{ include \"kubeclaw.podBindingWarning\" . | toJson }}\n",
+        dir.join("kubeclaw/templates/notes-probe.yaml"),
+        format!(
+            "{{{{- define \"probe.notes\" -}}}}\n{notes}{{{{- end -}}}}\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: notes-probe\ndata:\n  text: {{{{ include \"probe.notes\" . | toJson }}}}\n"
+        ),
     )
     .unwrap();
     let out = std::process::Command::new(helm_bin())
@@ -5565,7 +5573,7 @@ fn rendered_binding_warning(args: &[&str]) -> String {
             "-n",
             "kubeclaw",
             "--show-only",
-            "templates/warning-probe.yaml",
+            "templates/notes-probe.yaml",
         ])
         .args(args)
         .output()
@@ -5582,12 +5590,6 @@ fn rendered_binding_warning(args: &[&str]) -> String {
 
 #[test]
 fn notes_warn_only_when_task_policies_are_on_and_binding_is_not_enforce() {
-    let notes =
-        std::fs::read_to_string(repo_root().join("charts/kubeclaw/templates/NOTES.txt")).unwrap();
-    assert!(
-        notes.contains("include \"kubeclaw.podBindingWarning\" ."),
-        "NOTES.txt prints the warning"
-    );
     let on = [
         "--set",
         "coordinator.extraEnv[0].name=KUBECLAW_TASK_NETWORK_POLICIES",
@@ -5601,27 +5603,56 @@ fn notes_warn_only_when_task_policies_are_on_and_binding_is_not_enforce() {
         )
     };
     // policies on, binding audit (the default) or off: the warning, naming the mode
-    assert_eq!(rendered_binding_warning(&on), warn("audit"));
+    assert!(rendered_notes(&on).contains(&warn("audit")));
     let mut off_args = on.to_vec();
     off_args.extend(["--set", "broker.podBinding=off"]);
-    assert_eq!(rendered_binding_warning(&off_args), warn("off"));
+    assert!(rendered_notes(&off_args).contains(&warn("off")));
     // policies on, enforce: silent
     let mut enforce_args = on.to_vec();
     enforce_args.extend(["--set", "broker.podBinding=enforce"]);
-    assert_eq!(rendered_binding_warning(&enforce_args), "");
+    assert!(!rendered_notes(&enforce_args).contains("Task network policies are on"));
     // policies off (unset, or false), any mode: silent
-    assert_eq!(rendered_binding_warning(&[]), "");
+    assert!(!rendered_notes(&[]).contains("Task network policies are on"));
     let false_args = [
         "--set",
         "coordinator.extraEnv[0].name=KUBECLAW_TASK_NETWORK_POLICIES",
         "--set-string",
         "coordinator.extraEnv[0].value=false",
     ];
-    assert_eq!(rendered_binding_warning(&false_args), "");
+    assert!(!rendered_notes(&false_args).contains("Task network policies are on"));
 }
+
+/// A key-sorted text form of a YAML value (maps ordered by key), so renderers that order keys differently agree.
+fn canonical_yaml(v: &serde_yaml::Value) -> String {
+    match v {
+        serde_yaml::Value::Mapping(m) => {
+            let mut items: Vec<(String, String)> = m
+                .iter()
+                .map(|(k, v)| (canonical_yaml(k), canonical_yaml(v)))
+                .collect();
+            items.sort();
+            format!(
+                "{{{}}}",
+                items
+                    .iter()
+                    .map(|(k, v)| format!("{k}:{v}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        }
+        serde_yaml::Value::Sequence(s) => format!(
+            "[{}]",
+            s.iter().map(canonical_yaml).collect::<Vec<_>>().join(",")
+        ),
+        other => format!("{other:?}"),
+    }
+}
+
+const RULES_SHA256: &str = "10ee85783bd335f559ef0c8c16f767a2aaa045f2c7983b3e14d4bfbd87b740d0";
 
 #[test]
 fn no_new_rbac_or_network_policy_rule() {
+    use sha2::Digest;
     // The Role, ClusterRole, binding and NetworkPolicy objects the install ships. This task adds environment variables only:
     // the set of names is pinned, and neither new variable appears in any of these objects.
     const KINDS: [&str; 5] = [
@@ -5669,11 +5700,22 @@ fn no_new_rbac_or_network_policy_rule() {
             })
             .collect();
         names.sort();
-        let text = docs
+        let mut parts: Vec<String> = docs
             .iter()
-            .map(|d| serde_yaml::to_string(d).unwrap())
-            .collect::<String>();
-        (names, text)
+            .map(|d| {
+                let mut s = format!(
+                    "{}/{}",
+                    d["kind"].as_str().unwrap(),
+                    d["metadata"]["name"].as_str().unwrap()
+                );
+                for k in ["rules", "roleRef", "subjects", "spec"] {
+                    s.push_str(&format!("|{k}={}", canonical_yaml(&d[k])));
+                }
+                s
+            })
+            .collect();
+        parts.sort();
+        (names, parts.join("\n"))
     };
     for (label, rendered) in [
         ("kustomize", kustomize("deploy/overlays/production")),
@@ -5684,6 +5726,12 @@ fn no_new_rbac_or_network_policy_rule() {
         assert!(
             !text.contains("POD_BINDING") && !text.contains("GRACE_SECONDS"),
             "{label}"
+        );
+        // The rules, role references, subjects and policy specs themselves: any added or changed rule moves the digest.
+        let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
+        assert_eq!(
+            digest, RULES_SHA256,
+            "{label}: the RBAC and NetworkPolicy rules changed"
         );
     }
 }

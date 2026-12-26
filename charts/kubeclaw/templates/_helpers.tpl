@@ -40,8 +40,8 @@ Hand-written (never touched by scripts/chart/generate.py). The coordinator.ha.* 
 {{- /* The registry stale grace in seconds (KUBECLAW_BROKER_JOB_REGISTRY_GRACE_SECONDS), 0 to 900. */ -}}
 {{- define "kubeclaw.broker.jobRegistryGrace" -}}
 {{- $raw := .Values.broker.jobRegistryGraceSeconds -}}
-{{- if kindIs "string" $raw -}}
-{{- fail (printf "broker.jobRegistryGraceSeconds: %q is not a number of seconds (0 to 900)" $raw) -}}
+{{- if not (or (kindIs "float64" $raw) (kindIs "int64" $raw) (kindIs "int" $raw)) -}}
+{{- fail (printf "broker.jobRegistryGraceSeconds: %v is not a number of seconds (0 to 900)" $raw) -}}
 {{- end -}}
 {{- $g := int64 $raw -}}
 {{- if or (lt $g 0) (gt $g 900) -}}
