@@ -9,6 +9,8 @@
 //   * `a_token_replayed_from_another_pod_is_refused_in_enforce`: the broker runs `KUBECLAW_BROKER_POD_BINDING=enforce`; a second pod
 //     presenting a live Job's token gets `403 this token cannot be used from this pod` (and an egress event `peer_mismatch`), and the Job's
 //     own pod is served.
+//   * `a_forged_forwarding_header_does_not_move_the_peer`: the same replay with `X-Forwarded-For`, `Forwarded`, `X-Real-IP` and the Envoy
+//     address headers all claiming the Job pod's address is refused the same way, on the plane the cluster runs.
 //   * `the_broker_sees_the_pod_address_on_the_rust_plane` / `..._on_the_envoy_plane`: under `enforce` the Job's own request is served, which
 //     is only possible when the address the data plane hands the broker equals the address the coordinator recorded, and that recorded
 //     address equals the pod's `status.podIP`.
@@ -456,9 +458,30 @@ struct Replay {
 
 /// One GET of `<broker>/<entry>/get` from a standing probe pod with `token` in the capability header.
 fn replay(token: &str, entry: &str) -> Result<Replay> {
+    replay_claiming(token, entry, None)
+}
+
+/// The request headers a client can use to claim another source address.
+const FORWARDING_HEADERS: [&str; 4] = [
+    "X-Forwarded-For",
+    "X-Real-IP",
+    "X-Envoy-External-Address",
+    "X-Envoy-Original-Dst-Host",
+];
+
+/// [`replay`], with every forwarding header (and `Forwarded`) claiming `claimed` as the client address when it is `Some`.
+fn replay_claiming(token: &str, entry: &str, claimed: Option<&str>) -> Result<Replay> {
+    let forged = claimed.map_or_else(String::new, |ip| {
+        let mut h: String = FORWARDING_HEADERS
+            .iter()
+            .map(|name| format!("-H '{name}: {ip}' "))
+            .collect();
+        h.push_str(&format!("-H 'Forwarded: for={ip}' "));
+        h
+    });
     let script = format!(
         "echo POD=$(hostname); \
-         curl -s --max-time 15 -o /tmp/b -w 'LOCAL=%{{local_ip}}\\nSTATUS=%{{http_code}}\\n' -H \"x-kubeclaw-token: $T\" '{BROKER_URL}/{entry}/get'; \
+         curl -s --max-time 15 -o /tmp/b -w 'LOCAL=%{{local_ip}}\\nSTATUS=%{{http_code}}\\n' {forged}-H \"x-kubeclaw-token: $T\" '{BROKER_URL}/{entry}/get'; \
          echo 'BODY='; head -c 2000 /tmp/b; true"
     );
     let out = probe_exec(&probe_spec(), &script, &[("T", token)])?;
@@ -628,6 +651,35 @@ fn a_token_replayed_from_another_pod_is_refused_in_enforce() -> Result<()> {
         || Ok((!events_of(&w.admin, "peer_mismatch", TOOL_BG, &id)?.is_empty()).then_some(())),
         || format!("{:?}", events_of(&w.admin, "peer_mismatch", TOOL_BG, &id)),
     )?;
+    // Control: the Job's own pod is served under the same mode.
+    ensure!(
+        w.own_pod_status()? == 200,
+        "a Job's own request was not served under enforce"
+    );
+    Ok(())
+}
+
+/// A client cannot name its own source address: with every forwarding header claiming the Job pod's address, a second pod's replay is
+/// still refused, on whichever data plane the cluster runs.
+#[test]
+fn a_forged_forwarding_header_does_not_move_the_peer() -> Result<()> {
+    let w = World::new()?;
+    let _mode = BindingGuard::set("enforce")?;
+    let id = w.start_bg(TOOL_BG, json!({"seconds": 300}))?;
+    let registered = w.wait_registered(&id)?;
+    let token = bg_token(&id)?;
+
+    let r = replay_claiming(&token, CREDENTIALED, Some(&registered))?;
+    ensure!(
+        r.local_ip != registered,
+        "HARNESS_BROKEN: the probe pod has the Job pod's address {registered}"
+    );
+    ensure!(
+        r.status == 403 && r.body == MISMATCH_TEXT,
+        "a replay claiming the Job pod's address {registered} in its forwarding headers was answered {} {:?}, want 403 {MISMATCH_TEXT:?}",
+        r.status,
+        r.body
+    );
     // Control: the Job's own pod is served under the same mode.
     ensure!(
         w.own_pod_status()? == 200,
