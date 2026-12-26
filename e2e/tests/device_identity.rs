@@ -224,20 +224,20 @@ fn an_event_flood_is_bounded_and_the_first_drop_is_audited() -> Result<()> {
     Ok(())
 }
 
-/// Task 6: the owner requests a code in a direct conversation (approving the call on the channel), send it from the vehicle's declared DM identity,
+/// Task 6: the owner requests a code on their OIDC web session (approving the call with their login session), send it from the vehicle's declared DM identity,
 /// confirm, and the device is linked to that principal: before linking the vehicle identity is anonymous (the echo capability is not
 /// even visible); after, the capability answers and reports the attested trust level.
 #[test]
 fn a_link_code_requested_on_a_verified_channel_links_the_vehicle_identity_after_consent() -> Result<()> {
     let env = device_env();
     set_ceiling_role(env, "attested-ceiling", &["capability:echo"], &[])?; // the operator step (idempotent)
-    // The owner is the seeded device user (`e2e-user`). A link code is requested in the vehicle's direct conversation, as the owner, and
-    // the call parks on the owner's approval, which is decided on the channel; the web channel declares no conversation kind, so it cannot
-    // ask. The capability the device resolves to after linking (echo, from the seed) shows WHO it links to.
-    let _grants = LinkGrants::for_link_device(env)?;
-    let principal_id = psql_scalar(&format!(r#"SELECT id FROM "user" WHERE username = '{DEVICE_USER}'"#))?;
+    // The owner is an OIDC web session's principal: it may request codes and holds capability:echo (the observable that proves WHO the
+    // device resolves to). The call parks on the owner's approval, decided with their login session, since the reference web adapter does not render approval prompts. The guard deletes this run's link
+    // codes (the hourly issuance cap counts retained rows).
+    let owner = link_owner(env, &["tool:kubeclaw/link_device", "identity:link", "capability:echo"])?;
+    let principal_id = owner.principal_id.clone();
     let aci = fresh_aci();
-    let code = request_link_code(env, &aci)?;
+    let code = request_link_code(env, &owner, &aci)?;
     let probe = "CALL_TOOL:echo__whoami:{}";
     // --- before redemption: anonymous => the capability is not visible ---
     let anon = env.say_full(&aci, &unique("conv-lc-0"), "direct", probe, "fp-lc", &unique("m"))?;
@@ -256,10 +256,10 @@ fn a_link_code_requested_on_a_verified_channel_links_the_vehicle_identity_after_
     let linked = env.say_full(&aci, &conv, "direct", "YES", "fp-lc", &unique("m"))?;
     assert_eq!(linked.text, "This account is now linked.");
     let owner = psql_scalar(&format!("SELECT user_id::text FROM identity WHERE provider = 'channel:{DEVICE_INSTANCE}' AND subject = '{aci}'"))?;
-    assert_eq!(owner.trim(), principal_id.trim(), "the device is linked to the principal that requested the code");
+    assert_eq!(owner.trim(), principal_id.trim(), "the device is linked to the web session's principal, which requested the code");
     let capped = env.say_full(&aci, &unique("conv-lc-3"), "direct", probe, "fp-lc", &unique("m"))?;
     assert_eq!(first_json_object(&capped.text)?, serde_json::json!({"channel_verified": false, "channel_trust": "attested"}),
-        "linked: the owner's capability:echo grant now applies, capped by attested-ceiling: {capped:?}");
+        "linked: the web principal's capability:echo grant now applies, capped by attested-ceiling: {capped:?}");
     env.unlink_aci(&aci);
     Ok(())
 }
@@ -268,8 +268,8 @@ fn a_link_code_requested_on_a_verified_channel_links_the_vehicle_identity_after_
 #[test]
 fn a_link_code_sent_in_a_group_or_with_an_unspecified_kind_is_burned() -> Result<()> {
     let env = device_env();
-    let _grants = LinkGrants::for_link_device(env)?;
-    let request = |aci: &str| -> Result<String> { request_link_code(env, aci) };
+    let owner = link_owner(env, &["tool:kubeclaw/link_device", "identity:link"])?;
+    let request = |aci: &str| -> Result<String> { request_link_code(env, &owner, aci) };
     for kind in ["group", "unspecified"] {
         let aci = fresh_aci();
         let code = request(&aci)?;
