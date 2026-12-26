@@ -2,8 +2,9 @@
 //! in the same tick. Five steps, each its own statement(s): time out overdue running tasks, cancel the
 //! running tasks of a removed capability, cancel the running Jobs of removed tools and the running Jobs and subagent runs of disabled users, drop the staged
 //! output of ended tasks, and tell capabilities about tasks that ended without their
-//! completion (best effort: three attempts, five seconds each).
+//! completion (retried with growing pauses for 24 hours, five seconds per call).
 
+use super::cap_notice::{self, Outcome};
 use crate::turn::TurnDeps;
 use kubeclaw_broker::KeyRing;
 use kubeclaw_store::registry;
@@ -77,13 +78,22 @@ pub async fn sweep(deps: &TurnDeps) -> anyhow::Result<SweepReport> {
     })
 }
 
+/// How many undelivered notices one tick closes at the window (the rest follow on the next ticks).
+pub const EXPIRE_BATCH: i64 = 500;
+
 async fn notify_capabilities(deps: &TurnDeps) -> anyhow::Result<usize> {
-    // Leader duty (HA-D7): a capability is told once. A follower sends nothing and leaves `cap_notified_at` alone.
+    // Leader duty (HA-D7): a follower sends nothing, expires nothing and leaves `cap_notified_at` alone.
     if !deps.background.singletons().gate().verify().await {
         return Ok(0);
     }
-    // Without a signing key this coordinator cannot authenticate to a capability: nobody is notified (the
-    // capability still learns from the 409 of a late completion).
+    // Expiry needs no keyring and runs before anything else: a notice older than the window is closed once and counted.
+    if let Err(e) = expire_stale(deps).await {
+        // Delivery does not depend on expiry: the next tick expires again.
+        tracing::error!(error = ?e, "expiring capability task-ended notices failed");
+    }
+    // Without a signing key this coordinator cannot authenticate to a capability: nobody is notified and nothing is
+    // counted here. The rows stay due and are counted once, as `expired`, when they pass the window (the capability
+    // still learns from the 409 of a late completion).
     let Some(keyring) = deps.keyring.as_ref() else {
         return Ok(0);
     };
@@ -97,29 +107,69 @@ async fn notify_capabilities(deps: &TurnDeps) -> anyhow::Result<usize> {
             Ok(false) => {}
             Err(e) => {
                 tracing::error!(task = %row.id.0, error = ?e, "notifying a capability failed");
-                // A row whose bookkeeping keeps failing must still leave the batch: count it as a failed attempt,
-                // or it would sit at the head of the oldest-first batch of 10 for ever and starve the rows behind it.
-                if let Err(e2) = task::record_capability_notify_failure(&deps.pool, row.id).await {
-                    tracing::error!(task = %row.id.0, error = ?e2, "recording a failed capability notification failed");
-                }
+                // A row whose bookkeeping keeps failing must still leave the batch: count it as a failed attempt
+                // (with the same growing delay), or it would sit at the head of the due rows for ever.
+                record_failed_attempt(deps, row).await;
             }
         }
     }
     Ok(sent)
 }
 
-/// `Ok(true)` = notified, `Ok(false)` = nothing to tell (manifest gone), `Err` = the bookkeeping failed.
+async fn expire_stale(deps: &TurnDeps) -> anyhow::Result<()> {
+    let expired = task::expire_capability_notices(&deps.pool, EXPIRE_BATCH).await?;
+    if expired > 0 {
+        cap_notice::count(Outcome::Expired, expired);
+        tracing::warn!(
+            count = expired,
+            "expired capability task-ended notices that were never delivered"
+        );
+    }
+    Ok(())
+}
+
+/// Schedules the next attempt from the attempts made BEFORE this failure and counts the retry; returns the new
+/// attempt count (0 when the row is already closed).
+async fn record_failed_attempt(deps: &TurnDeps, row: &TaskRow) -> i32 {
+    let delay = task::cap_notify_delay_secs(row.cap_notify_attempts);
+    match task::record_capability_notify_failure(&deps.pool, row.id, delay).await {
+        Ok(attempts) => {
+            // 0: the row was closed meanwhile (delivered, expired or skipped elsewhere); nothing was rescheduled.
+            if attempts > 0 {
+                cap_notice::count(Outcome::Retried, 1);
+            }
+            attempts
+        }
+        Err(e) => {
+            tracing::error!(task = %row.id.0, error = ?e, "recording a failed capability notification failed");
+            0
+        }
+    }
+}
+
+/// Closes a row that owes no call and counts it `skipped`.
+async fn close_skipped(deps: &TurnDeps, row: &TaskRow) -> anyhow::Result<bool> {
+    if task::mark_capability_notified(&deps.pool, row.id).await? {
+        cap_notice::count(Outcome::Skipped, 1);
+    }
+    Ok(false)
+}
+
+/// `Ok(true)` = notified, `Ok(false)` = nothing to tell (closed without a call, or the attempt failed and was
+/// rescheduled), `Err` = the bookkeeping failed.
 async fn notify_one(deps: &TurnDeps, keyring: &KeyRing, row: &TaskRow) -> anyhow::Result<bool> {
+    // An erased principal's task is closed without a call and without minting an identity token for the erased user.
+    if cap_notice::is_erased(row) {
+        return close_skipped(deps, row).await;
+    }
     let Some(cap) = registry::get_capability(&deps.pool, &row.capability).await? else {
         // The capability no longer exists: nobody to tell, and never retried forever.
-        task::mark_capability_notified(&deps.pool, row.id).await?;
-        return Ok(false);
+        return close_skipped(deps, row).await;
     };
     // An upstream capability is never told of a task end: it cannot have started a task, and a notification would carry the
-    // KubeClaw identity token the upstream is never given. Marked notified so the row is not retried.
+    // KubeClaw identity token the upstream is never given. Closed so the row is not retried.
     if cap.upstream.is_some() {
-        task::mark_capability_notified(&deps.pool, row.id).await?;
-        return Ok(false);
+        return close_skipped(deps, row).await;
     }
     // A claim-free identity token for the CAPABILITY's audience, naming the task's own principal and context.
     let token = keyring.mint_identity(
@@ -129,6 +179,7 @@ async fn notify_one(deps: &TurnDeps, keyring: &KeyRing, row: &TaskRow) -> anyhow
         &row.capability,
         crate::capability::delegation_ttl(),
     )?;
+    let (end_reason, actor) = cap_notice::pair_of(row);
     let sent = tokio::time::timeout(
         CAP_NOTIFY_TIMEOUT,
         deps.capabilities.notify_task_ended(
@@ -136,17 +187,22 @@ async fn notify_one(deps: &TurnDeps, keyring: &KeyRing, row: &TaskRow) -> anyhow
             &token,
             &row.external_id,
             row.status.as_str(),
+            end_reason.as_str(),
+            actor.as_str(),
         ),
     )
     .await;
     match sent {
         Ok(Ok(())) => {
-            task::mark_capability_notified(&deps.pool, row.id).await?;
+            // Counted only when this call closed the row (another replica or the expiry may have closed it first).
+            if task::mark_capability_notified(&deps.pool, row.id).await? {
+                cap_notice::count(Outcome::Delivered, 1);
+            }
             Ok(true)
         }
         failed => {
-            // Not marked notified: the third failure stops the attempts (store predicate).
-            let attempts = task::record_capability_notify_failure(&deps.pool, row.id).await?;
+            // Not closed: the row is due again after a growing pause, until the window ends.
+            let attempts = record_failed_attempt(deps, row).await;
             tracing::warn!(
                 capability = ?row.capability, external_id = ?row.external_id, attempts,
                 timed_out = failed.is_err(),

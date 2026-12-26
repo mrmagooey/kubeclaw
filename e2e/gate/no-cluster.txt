@@ -92,3 +92,4 @@ docs_task_target_scope
 docs_security_fixes
 docs_token_binding
 docs_task_budgets
+docs_guard_coverage

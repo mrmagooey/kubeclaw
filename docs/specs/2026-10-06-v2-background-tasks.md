@@ -550,6 +550,8 @@ send failure is logged and never retried (the claim is spent).
 
 ## 10. Sweeper, deletion cascade
 
+> The three-attempt limit on capability notifications in this spec is superseded by `docs/specs/2026-12-26-v2-guard-coverage.md` (GC10 to GC16).
+
 `task::sweep::sweep(deps, now)`, run by `task_tick` BEFORE delivery:
 
 1. **Timeouts:** one statement times out up to `SWEEP_BATCH` (100) rows with `status = running AND deadline_at <= now` (→ `timed_out`, `delivery_status = pending`, `next_attempt_at = now`).

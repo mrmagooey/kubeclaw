@@ -384,6 +384,53 @@ async fn a_follower_sends_no_capability_task_ended_notice() {
     assert_eq!(cap.task_notices().len(), 1);
 }
 
+#[tokio::test]
+async fn a_follower_neither_notifies_nor_expires() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let t = task_world(&pool, json!({"tasks": true}), true).await;
+    let cap = Arc::new(FakeCapability::new(vec![], HashMap::new()));
+    let base = |gate| {
+        with_gate(
+            rich_deps(
+                pool.clone(),
+                Arc::new(FakeLlm::scripted(vec![])),
+                cap.clone(),
+                Arc::new(RecordingSink::default()),
+            ),
+            gate,
+        )
+    };
+    let row = create_task_row(
+        &pool,
+        t.principal,
+        "chan-1",
+        "c1",
+        "echo",
+        "old",
+        Some("quota"),
+    )
+    .await;
+    sqlx::query("UPDATE task SET ended_at = now() - interval '25 hours' WHERE id = $1")
+        .bind(row.id.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let closed = || async {
+        task::get_task(&pool, row.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .cap_notified_at
+            .is_some()
+    };
+    sweep(&base(LeaderGate::follower())).await.unwrap();
+    assert!(!closed().await, "a follower does not expire");
+    assert!(cap.task_notices().is_empty());
+    sweep(&base(LeaderGate::always())).await.unwrap();
+    assert!(closed().await, "the leader expires it");
+    assert!(cap.task_notices().is_empty(), "without a call");
+}
+
 // ---------- the warm and volume sweeps ----------
 
 #[tokio::test]

@@ -547,16 +547,18 @@ pub trait CapabilityClient: Send + Sync {
     }
 
     /// Tells a capability that a task it reported ended WITHOUT its completion (`cancelled` or `timed_out`),
-    /// best effort (spec R19). The capability learns the rest from the 409 of a late completion. The default
-    /// does nothing.
+    /// best effort (spec R19). `end_reason` and `actor` are the closed vocabularies of `task::cap_notice` (no
+    /// identifier is added). The capability learns the rest from the 409 of a late completion. The default does nothing.
     async fn notify_task_ended(
         &self,
         endpoint: &str,
         token: &str,
         external_id: &str,
         status: &str,
+        end_reason: &str,
+        actor: &str,
     ) -> anyhow::Result<()> {
-        let _ = (endpoint, token, external_id, status);
+        let _ = (endpoint, token, external_id, status, end_reason, actor);
         Ok(())
     }
 }

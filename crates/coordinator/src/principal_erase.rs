@@ -178,6 +178,14 @@ pub async fn erase_principal(
             .map_err(internal)?;
     for id in running {
         let id = kubeclaw_store::task::TaskId(id);
+        // The user's data is being erased: close the capability notice BEFORE the cancel, so the leader never finds a
+        // cancelled row with an intact conversation ref and mints an identity token for this user (the scrub comes later).
+        if kubeclaw_store::task::close_capability_notice_for_erase(pool, id)
+            .await
+            .map_err(internal)?
+        {
+            crate::task::cap_notice::count(crate::task::cap_notice::Outcome::Skipped, 1);
+        }
         let outcome = kubeclaw_store::task::cancel_task_as(pool, id, actor_id, actor.via())
             .await
             .map_err(internal)?;

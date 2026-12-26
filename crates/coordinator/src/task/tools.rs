@@ -377,6 +377,7 @@ mod tests {
             nested_calls: 0,
             cap_notified_at: None,
             cap_notify_attempts: 0,
+            cap_notify_next_at: None,
             notice_sent_at: None,
             progress_note: None,
             progress_at: None,

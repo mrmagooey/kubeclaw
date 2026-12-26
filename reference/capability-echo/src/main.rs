@@ -145,7 +145,12 @@ fn record_cancel(log: &Mutex<Vec<Value>>, params: &Value) {
     if log.len() >= 256 {
         log.remove(0);
     }
-    log.push(json!({"request_id": params.get("requestId").cloned().unwrap_or(Value::Null), "reason": params.get("reason").cloned().unwrap_or(Value::Null)}));
+    let mut entry = json!({"request_id": params.get("requestId").cloned().unwrap_or(Value::Null), "reason": params.get("reason").cloned().unwrap_or(Value::Null)});
+    // A task-ended notification names the task and its cause under `_meta`; recorded so a test can read it back.
+    if let Some(task) = params.get("_meta").and_then(|m| m.get("kubeclaw/task")) {
+        entry["task"] = task.clone();
+    }
+    log.push(entry);
 }
 
 /// The recorded list as JSON text.
@@ -1937,6 +1942,18 @@ mod tests {
         let r = events_result(&log);
         let list: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(list, json!([{"request_id": 9, "reason": "turn cancelled"}, {"request_id": null, "reason": null}]));
+    }
+
+    #[test]
+    fn a_task_ended_notification_records_its_kubeclaw_task_object() {
+        let log = Mutex::new(Vec::new());
+        let task = json!({"external_id": "t-1", "status": "cancelled", "end_reason": "cancelled", "actor": "user"});
+        record_cancel(&log, &json!({"reason": "task cancelled", "_meta": {"kubeclaw/task": task}}));
+        let r = events_result(&log);
+        let list: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(list[0]["task"], task);
+        assert_eq!(list[0]["reason"], "task cancelled");
+        assert!(list[0]["request_id"].is_null());
     }
 
     #[test]

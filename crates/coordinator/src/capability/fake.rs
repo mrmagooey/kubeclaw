@@ -42,12 +42,20 @@ pub struct FakeCapability {
     records: Mutex<Vec<(CallRecord, Option<String>)>>,
     ctxs: Mutex<Vec<(String, CallContext)>>,
     user_tokens: Mutex<Vec<(String, Option<String>)>>,
-    notices: Mutex<Vec<crate::capability::TaskNotice>>,
+    /// Each notice with its `(end_reason, actor)`, recorded together under one lock.
+    notices: Mutex<Vec<(crate::capability::TaskNotice, (String, String))>>,
     notices_failing: std::sync::atomic::AtomicBool,
+    /// Awaited inside every `notify_task_ended`, before it answers (a test uses it to change the database mid-call).
+    notice_hook: Mutex<Option<NoticeHook>>,
+    /// Endpoints whose `notify_task_ended` fails while every other endpoint answers.
+    notices_failing_endpoints: Mutex<std::collections::HashSet<String>>,
     list_error: Mutex<Option<(ErrorClass, Option<u16>)>>,
     call_error: Mutex<Option<(ErrorClass, Option<u16>)>>,
     call_rpc_message: Mutex<Option<String>>,
 }
+
+/// A future run inside `notify_task_ended` (see `FakeCapability::set_notice_hook`).
+pub type NoticeHook = Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 
 /// (endpoint, token, tool) of one recorded call.
 pub type CallRecord = (String, String, String);
@@ -73,6 +81,8 @@ impl FakeCapability {
             user_tokens: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             notices_failing: std::sync::atomic::AtomicBool::new(false),
+            notice_hook: Mutex::new(None),
+            notices_failing_endpoints: Mutex::new(std::collections::HashSet::new()),
             list_error: Mutex::new(None),
             call_error: Mutex::new(None),
             call_rpc_message: Mutex::new(None),
@@ -102,6 +112,8 @@ impl FakeCapability {
             user_tokens: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             notices_failing: std::sync::atomic::AtomicBool::new(false),
+            notice_hook: Mutex::new(None),
+            notices_failing_endpoints: Mutex::new(std::collections::HashSet::new()),
             list_error: Mutex::new(None),
             call_error: Mutex::new(None),
             call_rpc_message: Mutex::new(None),
@@ -277,13 +289,43 @@ impl FakeCapability {
         self.notices
             .lock()
             .expect("FakeCapability notices mutex poisoned")
-            .clone()
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+
+    /// The `(end_reason, actor)` of every `notify_task_ended`, aligned with [`Self::task_notices`].
+    pub fn task_notice_causes(&self) -> Vec<(String, String)> {
+        self.notices
+            .lock()
+            .expect("FakeCapability notices mutex poisoned")
+            .iter()
+            .map(|(_, c)| c.clone())
+            .collect()
     }
 
     /// Makes every `notify_task_ended` fail (the fake's analogue of a capability that is down) or work again.
     pub fn set_notices_failing(&self, failing: bool) {
         self.notices_failing
             .store(failing, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Runs `hook` (awaited) inside every `notify_task_ended`, after the notice is recorded and before it answers.
+    pub fn set_notice_hook(&self, hook: Option<NoticeHook>) {
+        *self.notice_hook.lock().expect("FakeCapability notice_hook mutex poisoned") = hook;
+    }
+
+    /// Makes `notify_task_ended` fail for one endpoint only (or work again), leaving the other endpoints alone.
+    pub fn set_notices_failing_for(&self, endpoint: &str, failing: bool) {
+        let mut set = self
+            .notices_failing_endpoints
+            .lock()
+            .expect("FakeCapability notices_failing_endpoints mutex poisoned");
+        if failing {
+            set.insert(endpoint.to_string());
+        } else {
+            set.remove(endpoint);
+        }
     }
 
     /// Every (endpoint, token, tool) this fake was called with, so tests
@@ -440,20 +482,34 @@ impl CapabilityClient for FakeCapability {
         token: &str,
         external_id: &str,
         status: &str,
+        end_reason: &str,
+        actor: &str,
     ) -> anyhow::Result<()> {
         self.notices
             .lock()
             .expect("FakeCapability notices mutex poisoned")
             .push((
-                endpoint.to_string(),
-                token.to_string(),
-                external_id.to_string(),
-                status.to_string(),
+                (
+                    endpoint.to_string(),
+                    token.to_string(),
+                    external_id.to_string(),
+                    status.to_string(),
+                ),
+                (end_reason.to_string(), actor.to_string()),
             ));
+        let hook = self.notice_hook.lock().expect("FakeCapability notice_hook mutex poisoned").clone();
+        if let Some(hook) = hook {
+            hook().await;
+        }
         if self.unreachable
             || self
                 .notices_failing
                 .load(std::sync::atomic::Ordering::SeqCst)
+            || self
+                .notices_failing_endpoints
+                .lock()
+                .expect("FakeCapability notices_failing_endpoints mutex poisoned")
+                .contains(endpoint)
         {
             anyhow::bail!("FakeCapability: endpoint {endpoint} is unreachable");
         }

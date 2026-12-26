@@ -1156,7 +1156,7 @@ the coordinator's id for the task (a UUID), not yours.
   conversation is refused (`external_id already in use`), and you must not start work for it.
 - The coordinator may refuse the task even though your `_meta` is valid (the user's `task_create` quota, the
   user already at the running-task limit (20 by default, set by the operator with `KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL`: the 21st is refused at the default), an anonymous user). The refusal still records the task (already cancelled), so your `external_id` is burned, the model sees an
-  error, and any completion you send is a final 409 (below). You are told best-effort (see "Cancellation").
+  error, and any completion you send is a final 409 (below). You are told, with `end_reason` `refused` (see "Cancellation and timeouts").
 - Only a call made for the model starts a task. A hook result or a nested `/mcp` call carrying `_meta` is ignored.
 
 ### Complete it
@@ -1302,7 +1302,7 @@ Deployment): it needs only the service token and your own `external_id`, never t
 6. **What the user sees.** One more turn appears in the conversation that started the task: the model reads your
    result as framed tool output and replies in its own words ("The scan finished and found three issues ...").
    The user never sees the raw result unless you marked content for the `user` audience (section 5e). A
-   timeout or a cancel produces no result: you get the notification below (best effort) and a late
+   timeout or a cancel produces no result: you get the notification below (retried for 24 hours) and a late
    completion is a final 409.
 
 **Service token lifetime versus task deadline.** The service token lives 30 days by default (90 at most) and
@@ -1314,16 +1314,28 @@ starting a long task, and deploy the new Secret to the worker before the old one
 
 The user can cancel a task (`kubeclaw/cancel_task`), an operator can (`kubeclaw-admin task cancel`), deleting
 the conversation or channel cancels it, and a task past its deadline times out. Cancelling the turn that
-started a task does NOT cancel the task. You are told best-effort, at most three attempts, with one JSON-RPC
-notification to your endpoint (after an MCP `initialize`; the bearer is the usual identity token, no delegation header):
+started a task does NOT cancel the task. You are told with one JSON-RPC notification; if your endpoint does not accept it, KubeClaw retries with growing pauses (5 seconds, doubling, at most 10 minutes) for 24 hours from the end of the task, then gives up. Delivery is at least once: dedupe on `external_id` and `status`. The notification goes to your endpoint (after an MCP `initialize`; the bearer is the usual identity token, no delegation header):
 
 ```
 {"jsonrpc":"2.0","method":"notifications/cancelled","params":{"reason":"task cancelled",
- "_meta":{"kubeclaw/task":{"external_id":"<your id>","status":"cancelled"}}}}
+ "_meta":{"kubeclaw/task":{"external_id":"<your id>","status":"cancelled","end_reason":"cancelled","actor":"user"}}}}
 ```
 
-(`status` is `cancelled` or `timed_out`, and `reason` is `task cancelled` or `task timed_out`; there is no
-`requestId`: treat it as a cancel of that task.) Stop the
+`status` is `cancelled` or `timed_out`, and `params.reason` is `task cancelled` or `task timed_out`; `params.reason` and the other members keep their text, and `end_reason` and `actor` are added to them. There is no `requestId`: treat it as a cancel of that task. `end_reason` is one of `deadline`, `cancelled`, `capability_removed`, `tasks_undeclared`, `conversation_deleted`, `refused`, `other`; `actor` is one of `user`, `operator`, `capability`, `system`. What they mean:
+
+| `end_reason` | The task ended because | Usual `actor` |
+|---|---|---|
+| `deadline` | the task passed its deadline (`status` `timed_out`) | `system` |
+| `cancelled` | it was cancelled: the user (`kubeclaw/cancel_task`, or the agent runs API) or an operator (`kubeclaw-admin task cancel`) | `user` or `operator` |
+| `capability_removed` | an operator removed your capability | `operator` |
+| `tasks_undeclared` | your manifest no longer declares `uses.tasks` | `operator` |
+| `conversation_deleted` | the conversation it belonged to was deleted | `user` |
+| `refused` | it was refused when it was created (the user's `task_create` quota, the running-task limit or an anonymous user) and recorded already cancelled | `system` |
+| `other` | any other cause, and any value a later release adds | `system` |
+
+`actor` `user` is the person whose task it is (or their API client), `operator` an administrator or an administrative change, `system` KubeClaw itself, and `capability`: reserved for a capability that cancels its own task; nothing sends it today. Treat both members as optional and any value you do not know as `other` and `system`: a coordinator that predates them sends neither. They are not the `cancelled_by` and `cancel_reason` of the task rows, which stay hidden from admin views.
+
+A notice about a user whose data was erased is not sent (no identity token is minted for an erased user), while a user who is only disabled is still told, because the notice concerns your own task. It is not sent at all when the coordinator has no keyring. A notice that was not delivered within 24 hours is dropped and you learn of the end from the late completion's `409`. Stop the
 work if you can. Removing `uses.tasks` from your manifest cancels your running tasks too (you are told the same way). You are not guaranteed the notice; a late completion is the reliable signal (409). Side effects
 already in flight may complete, so make them idempotent or compensating.
 
@@ -3019,6 +3031,105 @@ To judge a result, start a second run (a profile you declared in `uses.agents`) 
 - **A cap is full.** Wait and refill (recipe 3); do not start more than the pool allows.
 - **A run is `waiting`.** It waits for the user; it is not failed ([5q, "Approvals inside background runs"](#approvals-inside-background-runs)).
 
+## Guarding an agent engine
+
+An agent engine here is a capability that starts runs under its task (`POST /v1/agent-runs` with `background: true`, [5q](#5q-starting-subagent-runs-post-v1agent-runs)) or whose own loop calls tools through the gateway's `/mcp` ([5a](#5a-calling-other-capabilities-through-mcp)). This section collects, in one place, what the sections it links to define: which guards, output rules, scopes and approvals reach which call, the known gaps with the lever for each, and recipes. It adds no feature. Every cell of the matrix was checked against the code or a test of it. Spec: `docs/specs/2026-12-26-v2-guard-coverage.md`.
+
+### What an engine gets and what it does not
+
+**Native runs.** A tool call made for a model, whether the model is in a user's turn, a subagent run or a run your capability started, goes through one admission step and one result step. Admission re-checks the user's grants and the channel ceiling, validates the arguments, takes the quota, shows the call to the `on_tool_call` guards ([5n-3](#5n-3-argument-guard-kubeclawon_tool_call)), and then asks for approval where the tool, an egress profile, a sandbox or a guard requires it. The result step applies the operator's output rules ([5e-1](#5e-1-output-rules-your-result-may-be-filtered)) and then the `on_tool_result` guards ([5n-1](#5n-1-guard-hooks-vetoing-a-message-and-filtering-tool-results)). The inner calls of a run are not a separate path: they use the same two steps, so every inner call of a native run goes through one admission step and one result step, and a guard or a rule that covers a turn covers a run.
+
+**Nested calls are different.** A call your engine makes through the gateway's `/mcp` is shown to the `on_tool_call` guards on the way in, but the result comes back to you and no `on_tool_result` guard sees it. A nested result is not shown to any `on_tool_result` guard; an output rule reaches it only when the rule sets `apply_to_nested` (default `false`). That is not true of every call an engine makes, so do not describe an engine's calls as all covered: the matrix below says what each path gets.
+
+**What an engine does not get.** Your capability's own traffic (its own model turn, `/v1/messages`, egress from its pod) passes no guard and no target scope. A `granted` guard does not judge a run on a channel whose ceiling lacks the grant. A coordinator built without a keyring runs no guard hook, lists no capability tool and sends no cancel notice, silently; the shipped coordinator refuses to start without `KUBECLAW_KEYRING_PATH`, so this concerns a coordinator embedded without one (INSTALL "Guard hooks").
+
+### Hook coverage matrix
+
+Each row is a path a call can take, each column a defence. `yes`: the defence runs on that path whenever it has been set up (a guard registered, an output rule stored, a scope sent). `no`: it does not run there. `lever`: it runs only when the named setting is also made. `n/a`: the defence has no meaning on that path. In the approvals column `no` means nobody can be asked, so a gated call or a guard `ask` is refused and never runs unapproved.
+
+| Call path | `on_tool_call` guard | `on_tool_result` guard | Output rules | Approvals | Target scope |
+|---|---|---|---|---|---|
+| A model turn call (built-in, registry, capability, sandbox, agent outer call) | yes | yes | yes | yes | n/a |
+| Calls in a parallel segment | yes | yes | yes | yes | n/a |
+| Inner calls of a model-started foreground run | yes | yes | yes | yes | n/a |
+| Inner calls of a model-started background run | yes | yes | yes | yes | n/a |
+| Inner calls of a capability-started background run | yes | yes | yes | lever | yes |
+| An in-line background tool inside a run | yes | yes | yes | lever | yes |
+| Sandbox exec (`kubeclaw/sandbox_exec`) | yes | yes | yes | lever | yes |
+| `POST /v1/tool-calls` | yes | yes | yes | lever | n/a |
+| A nested `/mcp` call, user mode | yes | no | lever | yes | n/a |
+| A nested `/mcp` call, task mode | yes | no | lever | no | n/a |
+| A nested `/mcp` call, service mode | yes | no | lever | no | n/a |
+| A task result delivered in a follow-up turn | n/a | yes | yes | n/a | no |
+| The capability pod's own traffic (its own model turn, egress, `/v1/messages`) | no | no | no | no | no |
+
+What the cells that are not obvious mean:
+
+- **Approvals, rows 1 to 4.** The user who started the turn is asked. A run whose parent had no user (a scheduled turn) is not offered a gated tool and refuses a guard `ask` (`no_user`); a model-started background run parks and the user decides ([5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)). The call never runs unapproved.
+- **Approvals, rows 5 to 8, `lever`.** In a run your capability started, a gated tool is not offered and a guard `ask` is refused unless the operator set `approvals: true` on your `uses.agents` entry; then the run parks and the user decides ([5q, "Approvals inside background runs"](#approvals-inside-background-runs)). An in-line tool takes the rule of the run it sits in. `POST /v1/tool-calls` asks only when the start sets `approvals: true`; the call then waits as `waiting`.
+- **Target scope, rows 5 to 7.** `yes` when the task holds a scope ([5q, "The target scope"](#5q-starting-subagent-runs-post-v1agent-runs)): the scope belongs to a capability's background start and to the tasks its runs create, so a run the model started has none (`n/a`). For a sandbox, a scoped run is refused a sandbox shared with other work and an operator egress profile pod unless the operator turned on per-task network policies.
+- **Sandbox exec, row 7.** The approvals cell is `lever` because of the rule above: a model-started run asks the user, and a run your capability started has the tool only when the operator set `approvals: true`. The sandbox's own approval mode decides the prompt. A run your capability started is offered the tool only when its `uses.agents` entry has `approvals: true`, the profile names `kubeclaw/sandbox_exec` and the user holds `invoke sandbox:<name>` ([porting an agent framework](#execution-for-your-engines-tools)).
+- **Nested rows, `on_tool_call`.** The guards run after authorization and the quota and before the callee is dialled ([5n-4](#5n-4-mandatory-scope-hook_configscope), "`/mcp`"). A capability's own guard never judges its own calls, and in service mode the guards run unless the operator set `KUBECLAW_GATEWAY_SERVICE_GUARDS=off`.
+- **Nested rows, `on_tool_result` `no`.** No `on_tool_result` guard sees a nested result, in any of the three modes. A native run does not have this gap.
+- **Nested rows, output rules `lever`.** A rule filters a nested result only when it was stored with `apply_to_nested: true` (`kubeclaw-admin tool-output-rule put --apply-to-nested`), the same in all three modes. The operator holds this lever, not you.
+- **Nested rows, approvals.** In user mode the user is prompted only during their own live inbound turn (5a, "A user to ask"); inside a run or a scheduled turn the call is refused. In task and service mode nobody can be asked: a gated tool is refused `approval_required` and a guard `ask` is refused with `tool call refused: guard <cap> requires user approval, which a workload cannot give` (risk 498; recipe 6).
+- **Nested rows, target scope `n/a`.** A nested call dials a registered capability, not a network target. Under a task delegation the scope travels in the child delegation, so the callee's own calls inherit it, and `on_tool_call` guards see `task_id` and `target_scope`.
+- **Row 12.** The `on_tool_result` guard sees the task's result text before the follow-up turn; the core text of a timed-out task skips it. The output rules were applied when the result was stored and apply again to the output preview and a guard's replacement text. The follow-up turn's own tool calls are row 1. A scope does not cover a model turn on your capability's task.
+- **Row 13.** Your pod's own traffic is outside every defence of the matrix; confine it with your own network policy and the egress catalog and profile.
+- **No keyring.** A coordinator built without a keyring runs no guard hook at all (the `on_tool_call` and `on_tool_result` columns are `no` for every row), lists no capability tool and sends no cancel notice. The shipped coordinator cannot start without `KUBECLAW_KEYRING_PATH`, so a deployment always has one.
+
+### Known gaps and their levers
+
+| Gap | Lever |
+|---|---|
+| Nested `/mcp` results reach no `on_tool_result` guard | The operator sets `apply_to_nested: true` on the output rule, which reaches the result; keep work whose results a guard must review in a native run; risk 586 |
+| No keyring: hooks and cancel notices are skipped silently | The shipped coordinator refuses to start without `KUBECLAW_KEYRING_PATH`; give a coordinator you embed a keyring; a startup refusal for the embedded case is not built; risk 584 |
+| A `granted` guard misses runs on channels whose ceiling lacks the grant | Register the guard with `scope: "all"` (needs `admin:roles`); the API channel is the common case; risk 585 |
+| A capability's own guard never judges its own `/mcp` calls | Use a separate guard capability; risk 499 |
+| `KUBECLAW_GATEWAY_SERVICE_GUARDS=off` reopens service-mode calls | Leave it unset; risk 499 |
+| `on_error: open` on an asking guard drops its `ask` when it crashes | Use `on_error: closed` for guards that ask |
+| A background task's output file preview reaches the model without an `on_tool_result` guard | Output rules filter the preview; do not rely on a guard for large output (5n-4, "What mandatory does not cover", item 11) |
+| The capability pod's own traffic is not scoped or guarded | The egress catalog and profile; the optional per-task NetworkPolicy (its cluster test has not been run) |
+| A guard cannot tell whether its `ask` is answerable | An `ask` where nobody can be asked is refused and the call does not run; ask only for runs the operator opted in with `approvals: true`, and deny instead of asking elsewhere |
+
+### Recipes
+
+Seven recipes follow; the eighth, what is visible about progress and activity today, is the last subsection.
+
+#### 1. A guard for deny, rewrite and ask
+
+Register a capability that serves `kubeclaw.on_tool_call` ([5n-3](#5n-3-argument-guard-kubeclawon_tool_call)). It sees every tool call's validated arguments with `tool`, `source`, `turn_kind` and, for a call inside a run your capability started, `agent_started_via`; for a call inside a background task that has a scope it also gets `task_id` and `target_scope`. Set `scope: "all"` ([5n-4](#5n-4-mandatory-scope-hook_configscope)) when every principal must be judged, and `on_error: "closed"` when a guard that fails must refuse. Correlate a call with its run through `kubeclaw/agent_run_id` in the request `_meta`, with `kubeclaw/tool_use_id` for the call.
+
+#### 2. Redacting a result
+
+Two tools, used together or apart. An operator output rule ([5e-1](#5e-1-output-rules-your-result-may-be-filtered)) redacts or withholds matches in a tool's result: it selects tools with `tools`, can drop rich blocks with `rich: "drop"`, and reaches a nested `/mcp` result only with `apply_to_nested`. An `on_tool_result` guard ([5n-1](#5n-1-guard-hooks-vetoing-a-message-and-filtering-tool-results)) may withhold or replace a result it is shown. Rules run first, so a guard sees the redacted text and never the original. Only a rule reaches a nested result.
+
+#### 3. Scoping a task
+
+Send `target_scope` on your first background start ([5q, "The target scope"](#5q-starting-subagent-runs-post-v1agent-runs)), or have the operator mark your `uses.agents` entry `scoped: true`, which refuses a start without one. The broker then confines every network call of the task's runs, and of the tasks they create, to the targets. A scope does not cover your capability's own pod, a model turn on your task, a catalog entry without a `credential_ref`, UDP and ICMP, or host names at the network layer (the list is in "Porting an agent framework", the limits bullet). Combine the scope with the egress catalog and profile.
+
+#### 4. Approval before an engine persists something
+
+Use the gates KubeClaw has: `approval_tools` on your own manifest ([5f-1](#5f-1-approval-for-sensitive-tools-approval_tools)), `requires_approval` on a registry tool, the approval mode of a sandbox, and a guard `ask` for a decision that depends on the arguments ([5n-3](#5n-3-argument-guard-kubeclawon_tool_call)). KubeClaw has no kind of persisting tool and reads no approval decision from `annotations` (5e, "Structured results": they are hints), so the engine lists the tools that persist something in `approval_tools` (`"*"` for all). In a run your capability starts, the operator must also set `approvals: true`, or a gated tool is not offered to the run at all (recipe 6).
+
+#### 5. Cancellation signals
+
+Your task ends by a cancel, a timeout or the removal of your capability. You are told with one notification ([5g, "Cancellation and timeouts"](#cancellation-and-timeouts)) that carries `end_reason` and `actor`; delivery is at least once, so dedupe on `external_id` and `status`. The reliable signal is a late completion, which is a final `409`. For a run you started, read it with `GET /v1/agent-runs/<id>` ([5q](#5q-starting-subagent-runs-post-v1agent-runs)); its parent's end cancels the run. Make side effects idempotent or compensating.
+
+#### 6. A gated call under a task: the parked agent-run route
+
+A gated `/mcp` call under a task delegation is refused (accepted risk 498): nobody can be asked. The supported route is to start a background agent run whose `uses.agents` entry has `approvals: true` ([5q, "Approvals inside background runs"](#approvals-inside-background-runs)). A gated call inside that run makes it park: the run parks and the user decides on `/v1/approvals` or in the channel, its `status` `waiting` and its `pending_approval_id` show it, and afterwards the run goes on or its model sees the refusal. Your engine cannot approve, deny or read the arguments. Read the run with `GET /v1/agent-runs/<id>?wait=25` and treat `waiting` as not stuck.
+
+#### 7. A task handle that was dropped
+
+Only a call made for a model's turn starts a task ([5g, "Report a task from `tools/call`"](#report-a-task-from-toolscall)). A `kubeclaw/task` handle returned from a call made inside a subagent run, or from a nested `/mcp` call, is dropped: nothing is started and one warning is logged on the server; the call that returned it learns nothing. Your later `POST /v1/tasks/<external_id>/complete` then answers an empty `404`, which the completion table tells you to retry for up to 30 seconds after your `tools/call` returned; do not retry it for more than 30 seconds, because the task never appears. Start the task from a tool the model calls in its own turn.
+
+### Progress and activity today
+
+The progress note is not in any admin view: a capability reads it on its own run (`GET /v1/agent-runs`, the `progress` member), and neither `GET /admin/tasks` nor `GET /admin/agent-runs` shows it. Activity is kept in memory per coordinator process (INSTALL "Operating activity"), so it is lost on a restart and a replica shows only its own turns. The task tree is two filtered list calls: `GET /admin/tasks?parent_task=<uuid>` for the child tasks and `GET /admin/agent-runs?parent_task=<uuid>` for the runs. Admin views of progress and of the task tree, and activity that survives a restart, are separate work and are not built.
+
+`end_reason` and `actor` are a different surface from `cancelled_by` and `cancel_reason`, which stay hidden from admin views: the two members are sent to the capability that owns the task and show an operator nothing.
+
 ## Porting an agent framework
 
 You have an agent engine with its own run lifecycle (a planner that spawns workers, waits for them, retries) and want KubeClaw to run the workers. Map your engine's "spawn a worker" to `POST /v1/agent-runs` with `background: true` under the task the engine is serving, and its "join" to `GET /v1/agent-runs/<id>?wait=25`. The SDK (`kubeclaw-capability-sdk`, feature `gateway`) wraps the delegation (`TaskDelegation`, single-flight refresh, `deadline_at`), the routes (`AgentRuns`: `start`, `get` with `wait`, `list`, `cancel`) and the errors (`GatewayError`: `TaskEnded`, `Refused {status, code, message}`, `RateLimited {code, retry_after}`, `Transport`).
@@ -3047,7 +3158,7 @@ A ported engine's tools are not run by the run itself; each kind has its own pla
 - **Domain tools** (graph, facts, findings, reports and the like) are your capability's own MCP tools. A run calls them as `<cap>__<tool>`, limited by the `uses.agents` `tools` ceiling and the profile's `tools` ([5q](#5q-starting-subagent-runs-post-v1agent-runs)).
 - **Bash, scripts and files** run through `kubeclaw/sandbox_exec`. Warm sandboxes keep files in `/work` between calls of one conversation (or, with `warm.scope: task`, of one background task, optionally on a task volume; checklist item 14 above), and managed volumes keep files for good (tool author guide, section 14 "Sandboxes", "Warm sandboxes" and "Managed volumes"). A capability-started run is offered the tool only when all three hold: the operator's `uses.agents` entry for the profile has `approvals: true`, the profile's `tools` names `kubeclaw/sandbox_exec` exactly (`"*"` never selects it, and a ceiling must name it too), and the user holds `invoke sandbox:<name>`. The operator therefore configures: the sandbox resource (`kubeclaw-admin sandbox put`), `KUBECLAW_SANDBOX_EXEC=true`, the profile, the opt-in and the grant; for warm sandboxes also `KUBECLAW_SANDBOX_WARM=true` and the RBAC component (INSTALL "Warm sandboxes"), and for managed volumes `KUBECLAW_VOLUMES` (INSTALL "Managed volumes"). `approval: always` sandboxes park the run until the user decides (section "Approvals inside background runs" of 5q); `approval: never` ones run at once.
 - **HTTP fetch and browser.** KubeClaw has no built-in fetch or browser tool. Use a registry tool, or a sandbox image, that has an egress catalog entry (tool author guide, section 11, and [the network](#the-network)).
-- **Scope today** is an `on_tool_call` guard ([5n-3](#5n-3-argument-guard-kubeclawon_tool_call)) on the inner calls, plus the egress catalog and profile, plus a NetworkPolicy; there is no per-run policy object.
+- **Scope today.** A scope is part of the task: send `target_scope` on your first background start, or have the operator mark your `uses.agents` entry `scoped: true`, and the broker confines every network call of the task's runs to it ([5q, "The target scope"](#5q-starting-subagent-runs-post-v1agent-runs); INSTALL "Task target scopes"). `on_tool_call` guards ([5n-3](#5n-3-argument-guard-kubeclawon_tool_call)) still judge the inner calls, and the egress catalog and profile still decide what a tool may reach. Which guards, rules and approvals reach which call, and the gaps, are in [Guarding an agent engine](#guarding-an-agent-engine).
 - **Limits that matter to an engine.** The run stops after the profile's `max_iterations` (default 10; at most `KUBECLAW_AGENT_MAX_ITERATIONS`, 25 unless the operator raised it, up to 100; a stored value above a lowered ceiling is clamped when the run executes; status `max_iterations`) and at its deadline (`deadline_seconds`, default the profile's `default_deadline_secs`, 3600). A tool call is bounded by its manifest or sandbox `timeout_seconds`; a capability tool call by its `tool_timeouts` value (120 s when it has none, [5i](#5i-what-the-coordinator-sends-you)), an extended one cut to the run time left (never below 120 s); a registry tool that declares `background` runs in-line in a background run, up to its effective deadline or the run time left ([5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)); and in a background run a capability call's `notifications/progress` become the run's `progress` member ([5q](#5q-starting-subagent-runs-post-v1agent-runs)), at most one note per 10 s. A sandbox call's output is bounded by the sandbox's own `limits.output_max_bytes`. A foreground tool Job's log is read up to `KUBECLAW_TOOL_OUTPUT_MAX_BYTES` (default 8 MiB; the background path keeps a fixed 8 MiB), and a longer log becomes the result `tool output too large`. Files a capability-started run produces are not returned ([Files](#files) in 5q): write what you need to the result text, or fetch it yourself in a later tool call. **A target scope does not cover** your capability's own pod (its traffic is not attributed to a task), a model turn on your capability's task, a Host catalog entry without a `credential_ref` (it verifies no token, so any workload can reach it), UDP and ICMP, and host names at the network layer; whether a tool or sandbox with an operator egress profile can run in a scoped run at all depends on the operator's per-task network policy gate (INSTALL "Per-task network policies"; with it on, only TCP to your `cidr` targets is allowed, no UDP or ICMP); and it binds only the runs started after it is set and the tasks they create, not tasks your own turns created earlier. If you must confine your own pod's traffic, do it with your own network policy.
 
 ### Worked example

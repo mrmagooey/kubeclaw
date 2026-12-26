@@ -322,7 +322,10 @@ fn risks_576_to_581_name_the_feature() {
             && r581.contains("different values refuse the same user inconsistently"),
         "{r581}"
     );
-    assert_eq!(highest_risk(&raw), 581, "the highest accepted risk is 581");
+    assert!(
+        highest_risk(&raw) >= 581,
+        "the highest accepted risk is at least 581 (a later feature adds more)"
+    );
 }
 
 #[test]

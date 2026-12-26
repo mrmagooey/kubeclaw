@@ -1029,21 +1029,34 @@ async fn notice_claims_and_capability_notifications_are_once_and_bounded() {
     assert_eq!(pending.iter().map(|r| r.id).collect::<Vec<_>>(), vec![t.id],
         "a cancelled task is notified; a COMPLETED one never is (positive control: ended is absent)");
     let _ = ended;
-    for expected in [1, 2, 3] {
-        assert_eq!(
-            task::record_capability_notify_failure(&w.pool, t.id)
-                .await
-                .unwrap(),
-            expected
-        );
-    }
+    assert_eq!(
+        task::record_capability_notify_failure(&w.pool, t.id, 60)
+            .await
+            .unwrap(),
+        1
+    );
     assert!(
         task::pending_capability_notices(&w.pool, 10)
             .await
             .unwrap()
             .is_empty(),
-        "three failures stop it"
+        "a failure pushes the row out of the due set until its next_at"
     );
+    sqlx::query("UPDATE task SET cap_notify_next_at = now() - interval '1 second' WHERE id = $1")
+        .bind(t.id.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        task::pending_capability_notices(&w.pool, 10)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "positive control: a next_at in the past is due again"
+    );
+    assert!(task::mark_capability_notified(&w.pool, t.id).await.unwrap());
+    assert!(!task::mark_capability_notified(&w.pool, t.id).await.unwrap(), "a second close changes nothing");
     let u = created(&w, "echo", "u").await;
     task::admin_cancel_task(&w.pool, u.id, w.principal)
         .await
@@ -1055,7 +1068,7 @@ async fn notice_claims_and_capability_notifications_are_once_and_bounded() {
             .len(),
         1
     );
-    task::mark_capability_notified(&w.pool, u.id).await.unwrap();
+    assert!(task::mark_capability_notified(&w.pool, u.id).await.unwrap());
     assert!(task::pending_capability_notices(&w.pool, 10)
         .await
         .unwrap()
@@ -1517,9 +1530,9 @@ async fn the_description_rule_is_the_same_in_rust_and_in_the_table_check() {
     }
 }
 
-/// Final fix H: the notification index holds only rows that can still notify (attempts below the cap).
+/// The notification index holds only undelivered rows; the attempts count no longer shrinks it.
 #[tokio::test]
-async fn the_capability_notice_index_excludes_rows_whose_attempts_are_spent() {
+async fn the_capability_notice_index_holds_only_undelivered_rows() {
     let w = world().await;
     let def: String = sqlx::query_scalar(
         "SELECT indexdef FROM pg_indexes WHERE indexname = 'task_cap_notify_idx'",
@@ -1527,11 +1540,8 @@ async fn the_capability_notice_index_excludes_rows_whose_attempts_are_spent() {
     .fetch_one(&w.pool)
     .await
     .unwrap();
-    assert!(
-        def.contains("cap_notify_attempts < 3"),
-        "the predicate must exclude spent rows: {def}"
-    );
-    assert_eq!(task::MAX_CAP_NOTIFY_ATTEMPTS, 3, "the literal in the index");
+    assert!(def.contains("cap_notified_at IS NULL"), "{def}");
+    assert!(!def.contains("cap_notify_attempts"), "{def}");
 }
 use std::sync::Arc;
 

@@ -19,8 +19,16 @@ pub const DELIVERY_BACKOFF_BASE_SECS: i64 = 5;
 pub const DELIVERY_BACKOFF_MAX_SECS: i64 = 1800;
 /// Characters of the text blocks kept as `result_preview`.
 pub const PREVIEW_CHARS: usize = 500;
-/// A third failed notification stops the sweeper's attempts (spec R19).
-pub const MAX_CAP_NOTIFY_ATTEMPTS: i32 = 3;
+/// A capability cancel notice is retried for this many hours after the task ended, then closed (expired).
+pub const CAP_NOTIFY_WINDOW_HOURS: i64 = 24;
+/// The longest pause between two attempts to tell a capability that a task ended.
+pub const CAP_NOTIFY_MAX_DELAY_SECS: i64 = 600;
+
+/// Seconds to wait after a failed notification, given the failures BEFORE this one: 5, 10, 20, ... capped at
+/// `CAP_NOTIFY_MAX_DELAY_SECS`. Total for every `i32`.
+pub fn cap_notify_delay_secs(attempts_before: i32) -> i64 {
+    (5i64 << attempts_before.clamp(0, 30)).min(CAP_NOTIFY_MAX_DELAY_SECS)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TaskId(pub uuid::Uuid);
@@ -255,8 +263,11 @@ pub struct TaskRow {
     /// What the store-time output filter did to `result_content` / `result_preview`.
     pub result_filtered: ResultFiltered,
     pub nested_calls: i32,
+    /// "Closed": the capability was told, the notice expired, or it was skipped. NULL while a notice is owed.
     pub cap_notified_at: Option<DateTime<Utc>>,
     pub cap_notify_attempts: i32,
+    /// When the next notification attempt is due; NULL means now.
+    pub cap_notify_next_at: Option<DateTime<Utc>>,
     pub notice_sent_at: Option<DateTime<Utc>>,
     /// The capability's last progress note (<= 200 characters, untrusted text) and when it was written; NULL until the first
     /// write, kept after the task ends, nulled (note only) by the erase paths. Always NULL for a `job` row.
@@ -312,6 +323,7 @@ pub(crate) struct TaskRowRaw {
     nested_calls: i32,
     cap_notified_at: Option<DateTime<Utc>>,
     cap_notify_attempts: i32,
+    cap_notify_next_at: Option<DateTime<Utc>>,
     notice_sent_at: Option<DateTime<Utc>>,
     progress_note: Option<String>,
     progress_at: Option<DateTime<Utc>>,
@@ -363,6 +375,7 @@ impl TryFrom<TaskRowRaw> for TaskRow {
             nested_calls: r.nested_calls,
             cap_notified_at: r.cap_notified_at,
             cap_notify_attempts: r.cap_notify_attempts,
+            cap_notify_next_at: r.cap_notify_next_at,
             notice_sent_at: r.notice_sent_at,
             progress_note: r.progress_note,
             progress_at: r.progress_at,
@@ -383,7 +396,7 @@ const COLS: &str = "id, source, capability, external_id, principal, channel_inst
     conversation_ref, conversation_id, origin_turn_id, description, status, delivery_status, \
     delivery_attempts, delivery_reason, next_attempt_at, created_at, deadline_at, ended_at, \
     delivered_at, cancelled_by, cancel_reason, result_is_error, result_preview, result_content, \
-    result_filtered, nested_calls, cap_notified_at, cap_notify_attempts, notice_sent_at, \
+    result_filtered, nested_calls, cap_notified_at, cap_notify_attempts, cap_notify_next_at, notice_sent_at, \
     progress_note, progress_at, origin_tool, group_id, result_pruned_at, parent_task_id, \
     budget_tokens, budget_cost_microusd, spent_tokens, spent_cost_microusd";
 
@@ -2157,41 +2170,90 @@ pub async fn claim_notice(pool: &PgPool, id: TaskId) -> anyhow::Result<bool> {
         == 1)
 }
 
-/// Capability notifications still owed: `source = capability`, `cancelled` or `timed_out`, not yet
-/// notified, fewer than `MAX_CAP_NOTIFY_ATTEMPTS` failures. A COMPLETED task is never in this set.
+/// Capability notifications due now: `source = capability`, `cancelled` or `timed_out`, not closed, ended within
+/// `CAP_NOTIFY_WINDOW_HOURS`, and past their `cap_notify_next_at`. Ordered among the due rows only, so a capability that
+/// keeps failing (its rows pushed into the future) never blocks the others. A COMPLETED task is never in this set.
 pub async fn pending_capability_notices(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<TaskRow>> {
     let raw: Vec<TaskRowRaw> = sqlx::query_as(&format!(
         "SELECT {COLS} FROM task \
          WHERE source = 'capability' AND status IN ('cancelled', 'timed_out') \
-           AND cap_notified_at IS NULL AND cap_notify_attempts < $2 \
-         ORDER BY ended_at, id LIMIT $1"
+           AND cap_notified_at IS NULL \
+           AND ended_at > now() - make_interval(hours => $2) \
+           AND (cap_notify_next_at IS NULL OR cap_notify_next_at <= now()) \
+         ORDER BY coalesce(cap_notify_next_at, ended_at), id LIMIT $1"
     ))
     .bind(limit)
-    .bind(MAX_CAP_NOTIFY_ATTEMPTS)
+    .bind(CAP_NOTIFY_WINDOW_HOURS as i32)
     .fetch_all(pool)
     .await?;
     rows(raw)
 }
 
-pub async fn mark_capability_notified(pool: &PgPool, id: TaskId) -> anyhow::Result<()> {
-    sqlx::query(
+/// Closes a notice: the capability was told, or nothing is owed any more (expired or skipped). Returns whether THIS call
+/// closed the row (`false`: it was already closed, nothing changed).
+pub async fn mark_capability_notified(pool: &PgPool, id: TaskId) -> anyhow::Result<bool> {
+    Ok(sqlx::query(
         "UPDATE task SET cap_notified_at = now() WHERE id = $1 AND cap_notified_at IS NULL",
     )
     .bind(id.0)
     .execute(pool)
-    .await?;
-    Ok(())
+    .await?
+    .rows_affected()
+        == 1)
 }
 
-/// Records a failed notification; returns the new failure count.
-pub async fn record_capability_notify_failure(pool: &PgPool, id: TaskId) -> anyhow::Result<i32> {
-    Ok(sqlx::query_scalar(
-        "UPDATE task SET cap_notify_attempts = cap_notify_attempts + 1 WHERE id = $1 \
+/// Closes the notice of a capability task without a call (its principal is being erased). Returns whether THIS call closed
+/// it; `false` for a task of another source or one already closed.
+pub async fn close_capability_notice_for_erase(pool: &PgPool, id: TaskId) -> anyhow::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE task SET cap_notified_at = now() \
+         WHERE id = $1 AND source = 'capability' AND cap_notified_at IS NULL",
+    )
+    .bind(id.0)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Records a failed notification and the next attempt time (`delay_secs` from the database clock); returns the new
+/// failure count, or `0` when the row is already closed (nothing changed).
+pub async fn record_capability_notify_failure(
+    pool: &PgPool,
+    id: TaskId,
+    delay_secs: i64,
+) -> anyhow::Result<i32> {
+    let attempts: Option<i32> = sqlx::query_scalar(
+        "UPDATE task SET cap_notify_attempts = cap_notify_attempts + 1, \
+                         cap_notify_next_at = now() + make_interval(secs => $2) \
+         WHERE id = $1 AND cap_notified_at IS NULL \
          RETURNING cap_notify_attempts",
     )
     .bind(id.0)
-    .fetch_one(pool)
-    .await?)
+    .bind(delay_secs as f64)
+    .fetch_optional(pool)
+    .await?;
+    Ok(attempts.unwrap_or(0))
+}
+
+/// Closes, once, up to `limit` undelivered capability notices whose task ended more than `CAP_NOTIFY_WINDOW_HOURS`
+/// ago. Returns how many rows this call closed; a second call over the same rows returns 0.
+pub async fn expire_capability_notices(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
+    let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "WITH due AS ( \
+           SELECT id FROM task \
+           WHERE source = 'capability' AND status IN ('cancelled', 'timed_out') \
+             AND cap_notified_at IS NULL \
+             AND ended_at <= now() - make_interval(hours => $2) \
+           ORDER BY ended_at, id LIMIT $1 FOR UPDATE SKIP LOCKED) \
+         UPDATE task SET cap_notified_at = now() FROM due WHERE task.id = due.id \
+         RETURNING task.id",
+    )
+    .bind(limit)
+    .bind(CAP_NOTIFY_WINDOW_HOURS as i32)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.len() as u64)
 }
 
 /// One progress update per task per this long (G7). The DATABASE clock decides, so two coordinators cannot disagree.
@@ -2432,5 +2494,31 @@ mod all_lists_resultfiltered {
     fn all_lists_every_variant_once_in_order() {
         let indexes: Vec<usize> = ResultFiltered::ALL.iter().map(|v| index(*v)).collect();
         assert_eq!(indexes, (0..3).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+mod cap_notify_delay_tests {
+    use super::cap_notify_delay_secs;
+
+    #[test]
+    fn cap_notify_delay_table() {
+        for (before, secs) in [(0, 5), (1, 10), (2, 20), (3, 40), (4, 80), (5, 160), (6, 320), (7, 600), (8, 600), (30, 600), (200, 600)] {
+            assert_eq!(cap_notify_delay_secs(before), secs, "attempts before = {before}");
+        }
+    }
+
+    #[test]
+    fn cap_notify_delay_saturates() {
+        let mut last = 0;
+        let probes = (-5..=200).chain([i32::MAX, i32::MIN]);
+        let mut sorted: Vec<i32> = probes.collect();
+        sorted.sort();
+        for n in sorted {
+            let d = cap_notify_delay_secs(n);
+            assert!((5..=600).contains(&d), "{n} gave {d}");
+            assert!(d >= last, "non-decreasing at {n}");
+            last = d;
+        }
     }
 }

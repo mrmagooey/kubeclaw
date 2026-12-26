@@ -783,13 +783,15 @@ pub(super) fn invalid(message: String) -> anyhow::Error {
 
 /// The JSON-RPC NOTIFICATION (no `id`) telling a capability its task ended without a completion (spec §6).
 /// MCP's `requestId` is omitted on purpose: there is no request to name; the task is named in `_meta`.
-fn task_ended_body(external_id: &str, status: &str) -> serde_json::Value {
+fn task_ended_body(external_id: &str, status: &str, end_reason: &str, actor: &str) -> serde_json::Value {
     serde_json::json!({
         "jsonrpc": "2.0",
         "method": "notifications/cancelled",
         "params": {
             "reason": format!("task {status}"),
-            "_meta": { "kubeclaw/task": { "external_id": external_id, "status": status } },
+            "_meta": { "kubeclaw/task": {
+                "external_id": external_id, "status": status, "end_reason": end_reason, "actor": actor,
+            } },
         },
     })
 }
@@ -1179,6 +1181,8 @@ impl CapabilityClient for HttpMcpClient {
         token: &str,
         external_id: &str,
         status: &str,
+        end_reason: &str,
+        actor: &str,
     ) -> anyhow::Result<()> {
         let route = Route::direct(endpoint);
         let session = self.initialize(&route, token).await?;
@@ -1187,7 +1191,7 @@ impl CapabilityClient for HttpMcpClient {
             token,
             session.id(),
             Some(session.version()),
-            &task_ended_body(external_id, status),
+            &task_ended_body(external_id, status, end_reason, actor),
             "task notification",
         )
         .await
@@ -1708,14 +1712,27 @@ mod tests {
 
     #[test]
     fn the_task_ended_notification_names_the_task_in_meta_and_has_no_id() {
-        let b = task_ended_body("scan-9", "cancelled");
+        let b = task_ended_body("scan-9", "cancelled", "cancelled", "user");
         assert_eq!(b["method"], "notifications/cancelled");
         assert!(b.get("id").is_none());
         assert_eq!(b["params"]["reason"], "task cancelled");
         assert_eq!(
             b["params"]["_meta"]["kubeclaw/task"],
-            serde_json::json!({"external_id": "scan-9", "status": "cancelled"})
+            serde_json::json!({"external_id": "scan-9", "status": "cancelled", "end_reason": "cancelled", "actor": "user"})
         );
+    }
+
+    #[test]
+    fn task_ended_body_carries_end_reason_and_actor_and_keeps_params_reason() {
+        let b = task_ended_body("scan-9", "timed_out", "deadline", "system");
+        assert_eq!(b["params"]["reason"], "task timed_out");
+        assert!(b.get("id").is_none());
+        let meta = &b["params"]["_meta"]["kubeclaw/task"];
+        assert_eq!(meta["end_reason"], "deadline");
+        assert_eq!(meta["actor"], "system");
+        assert_eq!(meta["external_id"], "scan-9");
+        assert_eq!(meta["status"], "timed_out");
+        assert_eq!(meta.as_object().unwrap().len(), 4, "no identifier is added");
     }
 
     #[test]
