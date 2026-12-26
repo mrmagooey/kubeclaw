@@ -137,7 +137,7 @@ pub fn note(summary: &DeniedSummary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kubeclaw_store::egress::{ingest, register_workload, DeniedItem, NewEvent, Workload};
+    use kubeclaw_store::egress::{ingest, register_live_workload, DeniedItem, NewEvent, Workload};
 
     fn item(dest: &str, reason: &str) -> DeniedItem {
         DeniedItem {
@@ -290,7 +290,7 @@ mod tests {
             task_id: None,
             agent_run_id: None,
         };
-        register_workload(&pool, &w).await.unwrap();
+        register_live_workload(&pool, &w).await.unwrap();
         (pool, g, job, user)
     }
 

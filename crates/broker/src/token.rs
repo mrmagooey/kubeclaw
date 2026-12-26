@@ -564,7 +564,14 @@ fn ensure_unscoped(scope: &ScopeClaim, mint: &str) -> anyhow::Result<()> {
 
 /// `jid` is a canonical uuid: lower case, hyphenated, 36 characters. Anything else is refused, never normalised.
 fn is_canonical_uuid(s: &str) -> bool {
-    s.len() == 36 && Uuid::parse_str(s).is_ok_and(|u| u.to_string() == s)
+    canonical_uuid(s).is_some()
+}
+
+/// The uuid `s` spells when `s` is canonical (lower case, hyphenated, 36 characters), else `None`: anything else `Uuid` would also parse
+/// (upper case, braces, simple form, urn) is not one. The one definition of "canonical" for job ids, here and in the coordinator.
+pub fn canonical_uuid(s: &str) -> Option<Uuid> {
+    let id = Uuid::parse_str(s).ok()?;
+    (s.len() == 36 && id.hyphenated().to_string() == s).then_some(id)
 }
 
 /// The `typ` matrix of a verified broker token (docs/specs/2026-12-25-v2-token-binding.md 4.8): which claims each `typ`

@@ -1,5 +1,5 @@
 //! `egress::denied_for_job` (docs/specs/2026-12-09-v2-egress-visibility.md V8): the per-job summary a failed tool call is tagged with.
-use kubeclaw_store::egress::{denied_for_job, ingest, register_workload, NewEvent, Workload};
+use kubeclaw_store::egress::{denied_for_job, ingest, register_live_workload, NewEvent, Workload};
 use kubeclaw_test_support::fixtures::insert_user;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -27,7 +27,7 @@ async fn registered(pool: &PgPool) -> (Uuid, Uuid) {
     )
     .await;
     let job = Uuid::new_v4();
-    register_workload(
+    register_live_workload(
         pool,
         &Workload {
             job_id: job,

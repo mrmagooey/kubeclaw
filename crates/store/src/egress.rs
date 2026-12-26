@@ -1,6 +1,6 @@
 //! `egress_event` and `egress_workload` (migration 0109; docs/specs/2026-12-09-v2-egress-visibility.md V5 and V6).
 //!
-//! `register_workload` records which user, turn, call and tool a tool Job (or background task) belongs to, before the Job exists.
+//! `register_live_workload` records which user, turn, call and tool a tool Job (or background task) belongs to, before the Job exists.
 //! `ingest` stores a batch of broker events aggregated by (source, scope, entry, dest, reason), where the scope is the attribution key:
 //! a registered job, else (an event that names a workload with no row yet) `workload:<id>`, else the turn, else the principal, else
 //! `unattributed`. Per-scope caps (50 distinct rows per job or turn; 10000 for `unattributed` and `workload:*` together) fold the excess into
@@ -160,14 +160,6 @@ fn timed_out(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// Records a tool Job's attribution BEFORE the Job is created: idempotent on `job_id`, and never for an erased user. A fresh job id has no
-/// earlier events, so nothing is backfilled here; events that arrived under `workload:<id>` anyway are moved by the next ingest that names it.
-/// The user row is read `FOR SHARE` first: a principal erase holds it `FOR UPDATE` for its whole transaction, so a registration either
-/// commits before the erase (and the erase deletes it) or waits for the erase, sees `erased_at` and registers nothing.
-pub async fn register_workload(pool: &PgPool, w: &Workload) -> anyhow::Result<()> {
-    register_live_workload(pool, w).await.map(|_| ())
-}
-
 /// What a registration left behind for its Job id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegisterOutcome {
@@ -179,7 +171,11 @@ pub enum RegisterOutcome {
     Ended,
 }
 
-/// `register_workload`, then a read of the row: `Live` only when it exists with `ended_at IS NULL`.
+/// Records a tool Job's attribution BEFORE the Job is created: idempotent on `job_id`, and never for an erased user. A fresh job id has no
+/// earlier events, so nothing is backfilled here; events that arrived under `workload:<id>` anyway are moved by the next ingest that names it.
+/// The user row is read `FOR SHARE` first: a principal erase holds it `FOR UPDATE` for its whole transaction, so a registration either
+/// commits before the erase (and the erase deletes it) or waits for the erase, sees `erased_at` and registers nothing.
+/// It then reads the row back: `Live` only when it exists with `ended_at IS NULL`.
 pub async fn register_live_workload(
     pool: &PgPool,
     w: &Workload,
@@ -259,6 +255,7 @@ pub async fn record_pod(
     ip: std::net::IpAddr,
     uid: &str,
 ) -> anyhow::Result<bool> {
+    // The uid is recorded for operators and debugging; nothing reads it back.
     let r = sqlx::query(
         "UPDATE egress_workload SET pod_ip = $2::inet, pod_uid = $3 WHERE job_id = $1 AND pod_ip IS NULL AND ended_at IS NULL",
     )
@@ -274,7 +271,9 @@ pub async fn record_pod(
 pub const MAX_END_BATCH: usize = 500;
 
 /// Marks Jobs ended (write once: an already ended row keeps its first time). Returns the rows changed. The rows are locked in `job_id`
-/// order before they are written, so two statements ending overlapping sets (the sweep and a chained end path) cannot deadlock.
+/// order before they are written, so two `end_jobs` statements over overlapping sets cannot deadlock with each other. The task end paths
+/// end rows inside their own statements, in scan order, so an overlap with one of those can in rare cases still be chosen as a
+/// deadlock victim (SQLSTATE 40P01): that statement fails, nothing is lost, and the sweep's next tick (or the caller) retries it.
 pub async fn end_jobs(exec: impl sqlx::PgExecutor<'_>, ids: &[Uuid]) -> anyhow::Result<u64> {
     let r = sqlx::query(
         "WITH locked AS ( \

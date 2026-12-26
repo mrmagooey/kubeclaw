@@ -347,7 +347,7 @@ async fn a_failed_background_task_result_carries_the_note() {
         at: chrono::Utc::now(),
         count: 1,
     };
-    kubeclaw_store::egress::register_workload(
+    kubeclaw_store::egress::register_live_workload(
         &pool,
         &kubeclaw_store::egress::Workload {
             job_id: row.id.0,

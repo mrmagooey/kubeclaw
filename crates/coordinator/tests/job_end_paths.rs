@@ -587,6 +587,29 @@ async fn sweep_ends_a_foreground_row_left_before_its_guard_existed() {
 }
 
 #[tokio::test]
+async fn the_sweep_lists_the_jobs_only_when_a_row_needs_the_job_state_rules() {
+    let w = world().await;
+    // No live row at all, and a row that is too young to be judged: neither needs the list.
+    assert_eq!(sweep(&w).await, SweepReport::default());
+    let young = live_job(&w, "c1", "slow").await;
+    age(&w, young.id.0, 10).await;
+    assert_eq!(sweep(&w).await, SweepReport::default());
+    // A row whose task is over is ended by rule (a) alone.
+    let over = live_job(&w, "c2", "slow").await;
+    end_task(&w, over.id.0).await;
+    age(&w, over.id.0, 900).await;
+    assert_eq!(sweep(&w).await.ended_task, 1);
+    assert_eq!(w.fake.tool_jobs_calls(), 0, "nothing needed the Job list");
+    // A row with a running task is a candidate for rules (b) and (c): the list is read, once.
+    let running = live_job(&w, "c3", "slow").await;
+    age(&w, running.id.0, 900).await;
+    w.fake
+        .set_tool_jobs(listing(true, &[(running.id.0, ToolJobPhase::Active)]));
+    assert_eq!(sweep(&w).await, SweepReport::default());
+    assert_eq!(w.fake.tool_jobs_calls(), 1);
+}
+
+#[tokio::test]
 async fn sweep_does_nothing_on_a_job_list_error() {
     let w = world().await;
     let finished = live_job(&w, "c1", "slow").await;

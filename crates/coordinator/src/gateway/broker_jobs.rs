@@ -24,7 +24,6 @@ use kubeclaw_broker::token::BrokerJobQueryVerify;
 use kubeclaw_store::egress::{job_liveness, JobLiveness};
 use serde_json::json;
 use std::sync::Arc;
-use uuid::Uuid;
 
 /// Headers a workload's own credentials travel in; a request carrying one came through the passthrough.
 const WORKLOAD_CREDENTIAL_HEADERS: [&str; 3] =
@@ -44,11 +43,7 @@ pub(crate) async fn handler(
     resp
 }
 
-/// The Job id of a canonical path: lower-case, hyphenated, 36 characters; anything `Uuid` would also parse is not one.
-fn canonical_jid(raw: &str) -> Option<Uuid> {
-    let id = Uuid::parse_str(raw).ok()?;
-    (id.hyphenated().to_string() == raw).then_some(id)
-}
+use kubeclaw_broker::token::canonical_uuid as canonical_jid;
 
 fn bearer(headers: &HeaderMap) -> Result<&str, Reason> {
     let value = headers

@@ -459,7 +459,9 @@ fn the_foreground_runner_checks_for_a_registered_id_before_it_mints() {
     // The check itself refuses a token-bearing Job with no id.
     let rec = strip(&std::fs::read_to_string(src_root().join("jobs/k8s/pod_record.rs")).unwrap());
     let rec = without_test_modules(&rec);
-    let f = &rec[rec.find("fn token_job_refusal(").expect("token_job_refusal")..];
+    let f = &rec[rec
+        .find("fn token_job_refusal(")
+        .expect("token_job_refusal")..];
     assert!(f.contains("job_id.is_none()"), "the refusal reads the id");
 }
 

@@ -11,7 +11,7 @@ use kubeclaw_coordinator::gateway::token_review::{FakeTokenReviewer, ReviewOutco
 use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
 use kubeclaw_coordinator::turn::live::LiveTurns;
 use kubeclaw_policy::SqlPolicyEngine;
-use kubeclaw_store::egress::{register_workload, Workload};
+use kubeclaw_store::egress::{register_live_workload, Workload};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -477,10 +477,10 @@ async fn fifty_distinct_dests_per_job_then_fold() {
     let gw = world().await;
     let user = insert_user(&gw.pool, "alice").await.0;
     let (job, other_job) = (Uuid::new_v4(), Uuid::new_v4());
-    register_workload(&gw.pool, &workload(job, user))
+    register_live_workload(&gw.pool, &workload(job, user))
         .await
         .unwrap();
-    register_workload(&gw.pool, &workload(other_job, user))
+    register_live_workload(&gw.pool, &workload(other_job, user))
         .await
         .unwrap();
     let job_s = job.to_string();
@@ -605,7 +605,7 @@ async fn unattributed_rows_cap_then_fold() {
         0,
         "no row was added under the workload"
     );
-    register_workload(&gw.pool, &workload(job, user))
+    register_live_workload(&gw.pool, &workload(job, user))
         .await
         .unwrap();
     assert_eq!(
@@ -721,10 +721,10 @@ async fn an_event_before_its_workload_row_is_backfilled_once() {
         ]
     );
     // Registering only inserts the row (idempotent) and moves nothing.
-    register_workload(&gw.pool, &workload(job, user))
+    register_live_workload(&gw.pool, &workload(job, user))
         .await
         .unwrap();
-    register_workload(&gw.pool, &workload(job, user))
+    register_live_workload(&gw.pool, &workload(job, user))
         .await
         .unwrap();
     assert_eq!(scopes(&gw.pool).await.len(), 2);
@@ -817,7 +817,7 @@ async fn two_unregistered_workloads_of_one_turn_stay_separate_and_each_moves_on_
     assert!(rows
         .iter()
         .all(|r| r.0.starts_with("workload:") && r.2 == 1));
-    register_workload(&gw.pool, &workload(j1, user))
+    register_live_workload(&gw.pool, &workload(j1, user))
         .await
         .unwrap();
     assert_eq!(
@@ -839,7 +839,7 @@ async fn two_unregistered_workloads_of_one_turn_stay_separate_and_each_moves_on_
         rows.contains(&(format!("workload:{j2}"), "same.example:443".into(), 1)),
         "the other workload did not move: {rows:?}"
     );
-    register_workload(&gw.pool, &workload(j2, user))
+    register_live_workload(&gw.pool, &workload(j2, user))
         .await
         .unwrap();
     assert_eq!(
@@ -872,7 +872,7 @@ async fn a_backfill_respects_the_jobs_row_cap() {
             .collect();
         assert_eq!(post(&gw, &json!({"events": events})).await.status, 200);
     }
-    register_workload(&gw.pool, &workload(job, user))
+    register_live_workload(&gw.pool, &workload(job, user))
         .await
         .unwrap();
     assert_eq!(
@@ -1140,7 +1140,7 @@ async fn a_flow_reader_token_posts_cni_events() {
     let (gw, reviewer) = world_cni().await;
     let user = insert_user(&gw.pool, "alice").await.0;
     let job = Uuid::new_v4();
-    register_workload(&gw.pool, &workload(job, user))
+    register_live_workload(&gw.pool, &workload(job, user))
         .await
         .unwrap();
     let body = cni_batch(vec![

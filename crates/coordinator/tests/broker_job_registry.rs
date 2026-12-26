@@ -7,7 +7,7 @@ use kubeclaw_broker::{BrokerJobQueryClaims, DelegationClaims, DelegationMode, Ke
 use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
 use kubeclaw_coordinator::turn::live::LiveTurns;
 use kubeclaw_policy::SqlPolicyEngine;
-use kubeclaw_store::egress::{end_jobs, record_pod, register_workload, Workload};
+use kubeclaw_store::egress::{end_jobs, record_pod, register_live_workload, Workload};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -99,7 +99,7 @@ async fn ask(gw: &Gw, job: Uuid) -> Got {
 async fn register(gw: &Gw) -> Uuid {
     let user = insert_user(&gw.pool, &format!("u{}", Uuid::new_v4().simple())).await;
     let job = Uuid::new_v4();
-    register_workload(
+    register_live_workload(
         &gw.pool,
         &Workload {
             job_id: job,
