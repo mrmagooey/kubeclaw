@@ -1365,6 +1365,117 @@ async fn a_gate_refusal_on_a_verify_entry_over_a_path_is_audited_and_reported() 
     assert_eq!(mine[0].dest, "-:1");
 }
 
+/// The egress events reported for the Job `id`.
+fn events_of(
+    reporter: &crate::egress_report::Reporter,
+    id: u128,
+) -> Vec<crate::egress_report::Event> {
+    let workload = Uuid::from_u128(id).to_string();
+    reporter
+        .snapshot()
+        .into_iter()
+        .filter(|e| e.workload.as_deref() == Some(workload.as_str()))
+        .collect()
+}
+
+/// A gate refusal is reported on the routes that do not know a destination when the token is checked: a public entry's
+/// path, a dynamic service, and a range entry whose target is not an address.
+#[tokio::test(start_paused = true)]
+async fn a_gate_refusal_is_reported_where_no_destination_is_known_yet() {
+    let _g = serial().await;
+    let reporter = crate::egress_report::installed().unwrap().clone();
+    let mut all = entries();
+    all.push(CatalogEntry {
+        requests: None,
+        websocket: false,
+        id: "s-range".to_string(),
+        destination: Destination::Range {
+            cidr: "203.0.113.0/24".to_string(),
+            ports: vec![443],
+        },
+        scheme: Default::default(),
+        position: CredentialPosition::Header,
+        base_url_envs: Default::default(),
+        credential_ref: None,
+    });
+    let ring = KeyRing::generate("k1");
+    let state = testkit::with_gate(
+        testkit::state_with_ranges(
+            all,
+            &["10.96.0.0/12".parse().unwrap()],
+            ring.clone(),
+            Arc::new(FixedResolver),
+            Arc::new(Store),
+        ),
+        gate(Fetch::Ended, BindingMode::Audit),
+    );
+    let r = Rig { state, ring };
+    let svc = Uuid::from_u128(0x77);
+    let cases = [
+        (
+            0x6101,
+            "/pub-1/https/api.pub.test/x".to_string(),
+            "pub-1".to_string(),
+        ),
+        (0x6102, format!("/s/{svc}/x"), format!("svc:{svc}")),
+        (
+            0x6103,
+            "/s-range/not-an-address/x".to_string(),
+            "s-range".to_string(),
+        ),
+    ];
+    for (id, target, entry) in cases {
+        let token = job_token(&r.ring, id, false, &["pub-1", "s-range"]);
+        let d = denied(decide(&r, path_meta(&token, &target, peer("10.1.2.3"))).await);
+        assert_eq!(d.reason, Reason::JobEnded, "{target}");
+        let mine = events_of(&reporter, id);
+        assert_eq!(mine.len(), 1, "{target}: {mine:?}");
+        assert_eq!(
+            (
+                mine[0].entry.as_str(),
+                mine[0].reason,
+                mine[0].dest.as_str()
+            ),
+            (entry.as_str(), "job_ended", "-:1"),
+            "{target}"
+        );
+    }
+    // A token that does not verify stays unreported on these routes: nothing is known about its caller.
+    let before = reporter.snapshot().len();
+    let d = denied(
+        decide(
+            &r,
+            path_meta(
+                "not-a-token",
+                "/pub-1/https/api.pub.test/x",
+                peer("10.1.2.3"),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(d.reason, Reason::InvalidToken);
+    assert_eq!(reporter.snapshot().len(), before);
+}
+
+/// A scoped CONNECT whose authority has no port is refused by the gate first, and that refusal is reported too.
+#[tokio::test(start_paused = true)]
+async fn a_gate_refusal_of_a_connect_without_a_port_is_reported() {
+    let _g = serial().await;
+    let reporter = crate::egress_report::installed().unwrap().clone();
+    let r = rig(gate(Fetch::Ended, BindingMode::Audit));
+    let token = job_token(&r.ring, 0x6104, true, &["pub-1"]);
+    let mut meta = connect_meta(&token, peer("10.1.2.3"));
+    meta.target = "api.pub.test".to_string();
+    let d = denied(decide(&r, meta).await);
+    assert_eq!(d.reason, Reason::JobEnded);
+    let mine = events_of(&reporter, 0x6104);
+    assert_eq!(mine.len(), 1, "{mine:?}");
+    assert_eq!(
+        (mine[0].reason, mine[0].dest.as_str()),
+        ("job_ended", "-:1")
+    );
+}
+
 // ---- the re-check of an open tunnel (paused clock, in-memory pipes: no real I/O to jump the clock) ----
 
 /// A registry the test can change while a tunnel is open.

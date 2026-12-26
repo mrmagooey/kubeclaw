@@ -189,10 +189,18 @@ async fn authenticate(
     let dest = match &entry.destination {
         Destination::Range { .. } => Some(raw_range_target(upstream_path).to_string()),
         Destination::Host { host, port } => Some(format!("{host}:{port}")),
-        // A job-gate refusal is always audited and reported, whatever the entry's shape; `-:1` is a host-less destination the coordinator's event validation accepts (port 0 would be dropped).
-        _ if gated => Some("-:1".to_string()),
+        // A job-gate refusal is always audited and reported, whatever the entry's shape.
+        _ if gated => Some(UNKNOWN_DEST.to_string()),
         _ => None,
     };
+    // A range target that is not `ip:port` would be dropped by the reporter; a gate refusal is reported all the same.
+    let dest = dest.map(|d| {
+        if gated && !crate::egress_report::is_host_port(&d) {
+            UNKNOWN_DEST.to_string()
+        } else {
+            d
+        }
+    });
     if let Some(dest) = dest {
         audit_line(
             Actor::who(&actor),
@@ -204,6 +212,10 @@ async fn authenticate(
     }
     Err(deny)
 }
+
+/// The destination reported for a job-gate refusal where none is known: a host-less `host:port` the coordinator's event
+/// validation accepts (port 0 would be dropped).
+pub(super) const UNKNOWN_DEST: &str = "-:1";
 
 /// Best-effort leading `<ip>:<port>` segment of a Range request, for a denial audit line only.
 fn raw_range_target(upstream_path: &str) -> &str {

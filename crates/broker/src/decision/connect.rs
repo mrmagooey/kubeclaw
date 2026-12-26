@@ -414,6 +414,15 @@ async fn unparsed_authority(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Deny {
             "-",
             deny.reason,
         );
+        // The authority is not a `host:port`, so the line above reported nothing.
+        if !crate::egress_report::is_host_port(&target) {
+            crate::egress_report::report(
+                "unknown",
+                super::path::UNKNOWN_DEST,
+                deny.reason,
+                Who::of(&claims),
+            );
+        }
         return deny.without_body();
     }
     refuse_connect(

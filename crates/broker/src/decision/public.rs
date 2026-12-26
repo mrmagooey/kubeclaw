@@ -7,6 +7,7 @@ use axum::http::{header, StatusCode};
 use super::address::{check, AddrRefusal, AddressPolicy, DialFilter};
 use super::headers::{removal_list, remove_method_overrides};
 use super::job::{job_gate, JobRef};
+use super::path::UNKNOWN_DEST;
 use super::scope::{gate_http, refuse, Admit, Layer, ScopeView};
 use super::token::{verify_capability, TokenDeny};
 use super::{
@@ -112,14 +113,14 @@ async fn authenticate(
     meta: &RequestMeta,
     entry: &CatalogEntry,
 ) -> Result<(Option<Claims>, Option<JobRef>), Deny> {
-    let (deny, actor) = match verify_capability(&meta.headers, &ctx.0.keyring, &entry.id) {
+    let (deny, actor, gated) = match verify_capability(&meta.headers, &ctx.0.keyring, &entry.id) {
         Ok(claims) => match job_gate(ctx, &claims, meta.peer, &entry.id).await {
             Ok(job) => return Ok((Some(claims), job)),
-            Err(deny) => (deny, Some(Actor::of(&claims))),
+            Err(deny) => (deny, Some(Actor::of(&claims)), true),
         },
         Err(refusal) => {
             let TokenDeny { deny, actor } = *refusal;
-            (deny, actor)
+            (deny, actor, false)
         }
     };
     public_audit_line(
@@ -131,6 +132,10 @@ async fn authenticate(
         None,
         Some(deny.reason),
     );
+    // The line above reports nothing without a port. A job-gate refusal names a verified Job, so it is reported.
+    if gated {
+        crate::egress_report::report(&entry.id, UNKNOWN_DEST, deny.reason, Actor::who(&actor));
+    }
     Err(deny)
 }
 

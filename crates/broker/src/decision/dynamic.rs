@@ -237,6 +237,13 @@ async fn authenticate(
         Ok(job) => Ok((claims, job)),
         Err(deny) => {
             audit(&claims, svc_id, None, "-", "denied", Some(deny.reason));
+            // `dest=-` is not a destination the reporter takes; the refusal of a verified Job is reported all the same.
+            crate::egress_report::report(
+                &format!("svc:{svc_id}"),
+                super::path::UNKNOWN_DEST,
+                deny.reason,
+                Who::of(&claims),
+            );
             Err(deny)
         }
     }
