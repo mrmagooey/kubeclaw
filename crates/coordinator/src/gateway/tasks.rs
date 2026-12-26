@@ -546,6 +546,11 @@ async fn delegation_run(
         )
         .map_err(internal("minting a task delegation failed"))?;
     crate::task::audit_task(&state.pool, &row, "allow", "task delegation minted").await;
+    let (budget, spent) = crate::task_budget::views(
+        kubeclaw_store::task_budget::TaskBudgetValues { tokens: live.budget_tokens, cost_microusd: live.budget_cost_microusd },
+        live.spent_tokens,
+        live.spent_cost_microusd,
+    );
     // (never log `token` -- a bearer credential.)
     Ok((
         [(CACHE_CONTROL, "no-store")],
@@ -553,6 +558,8 @@ async fn delegation_run(
             "delegation": token,
             "expires_in_seconds": ttl.as_secs(),
             "deadline_at": live.deadline_at.to_rfc3339(),
+            "budget": budget,
+            "spent": spent,
         })),
     )
         .into_response())

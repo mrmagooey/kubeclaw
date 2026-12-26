@@ -69,6 +69,11 @@ fn parent_task_json(row: &TaskRow, parents: &Parents) -> serde_json::Value {
 }
 
 fn task_object(row: &TaskRow, users: &UserRefs, parents: &Parents) -> serde_json::Value {
+    let (budget, spent) = crate::task_budget::views(
+        kubeclaw_store::task_budget::TaskBudgetValues { tokens: row.budget_tokens, cost_microusd: row.budget_cost_microusd },
+        row.spent_tokens,
+        row.spent_cost_microusd,
+    );
     serde_json::json!({
         "id": row.id.0.to_string(),
         "source": row.source,
@@ -95,6 +100,8 @@ fn task_object(row: &TaskRow, users: &UserRefs, parents: &Parents) -> serde_json
         "result_pruned_at": timefmt::value(row.result_pruned_at),
         "nested_calls": row.nested_calls,
         "parent_task": parent_task_json(row, parents),
+        "budget": budget,
+        "spent": spent,
     })
 }
 

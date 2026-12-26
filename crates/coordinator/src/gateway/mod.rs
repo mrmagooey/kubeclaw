@@ -2453,6 +2453,10 @@ mod task_admission_tests {
             conversation_ref: "conv".into(),
             deadline_at: chrono::Utc::now(),
             budgeted: false,
+            budget_tokens: None,
+            budget_cost_microusd: None,
+            spent_tokens: 0,
+            spent_cost_microusd: 0,
         }
     }
 

@@ -1390,22 +1390,27 @@ pub struct RunningTask {
     pub deadline_at: DateTime<Utc>,
     /// The row carries a tree ceiling (either budget column set).
     pub budgeted: bool,
+    /// The row's ceilings and counters (the same read as `budgeted`).
+    pub budget_tokens: Option<i64>,
+    pub budget_cost_microusd: Option<i64>,
+    pub spent_tokens: i64,
+    pub spent_cost_microusd: i64,
 }
 
 /// `Some` only while `status = running AND deadline_at > now()` (the database clock). A database
 /// failure is an `Err`, never `None`: the caller must not read it as "the task ended".
 pub async fn running_task(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<RunningTask>> {
-    type Row = (uuid::Uuid, String, String, String, String, DateTime<Utc>, bool);
+    type Row = (uuid::Uuid, String, String, String, String, DateTime<Utc>, Option<i64>, Option<i64>, i64, i64);
     let row: Option<Row> = sqlx::query_as(
         "SELECT principal, capability, source, channel_instance_id, conversation_ref, deadline_at, \
-                (budget_tokens IS NOT NULL OR budget_cost_microusd IS NOT NULL) \
+                budget_tokens, budget_cost_microusd, spent_tokens, spent_cost_microusd \
          FROM task WHERE id = $1 AND status = 'running' AND deadline_at > now()",
     )
     .bind(id.0)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(
-        |(principal, capability, source, channel_instance, conversation_ref, deadline_at, budgeted)| {
+        |(principal, capability, source, channel_instance, conversation_ref, deadline_at, budget_tokens, budget_cost_microusd, spent_tokens, spent_cost_microusd)| {
             RunningTask {
                 id,
                 principal: PrincipalId(principal),
@@ -1414,7 +1419,11 @@ pub async fn running_task(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<Ru
                 channel_instance,
                 conversation_ref,
                 deadline_at,
-                budgeted,
+                budgeted: budget_tokens.is_some() || budget_cost_microusd.is_some(),
+                budget_tokens,
+                budget_cost_microusd,
+                spent_tokens,
+                spent_cost_microusd,
             }
         },
     ))

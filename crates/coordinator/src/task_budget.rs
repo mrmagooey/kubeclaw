@@ -33,6 +33,17 @@ pub fn render(out: &mut String) {
     REFUSALS.render(out);
 }
 
+/// The `budget` and `spent` members of the admin task object and the delegation response: both `null` when neither ceiling is set.
+pub fn views(budget: store::TaskBudgetValues, spent_tokens: i64, spent_cost_microusd: i64) -> (serde_json::Value, serde_json::Value) {
+    if budget.tokens.is_none() && budget.cost_microusd.is_none() {
+        return (serde_json::Value::Null, serde_json::Value::Null);
+    }
+    (
+        serde_json::json!({"tokens": budget.tokens, "cost_microusd": budget.cost_microusd}),
+        serde_json::json!({"tokens": spent_tokens, "cost_microusd": spent_cost_microusd}),
+    )
+}
+
 /// Which measure of the ceiling a tree has reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Metric {

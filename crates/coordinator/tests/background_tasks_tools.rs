@@ -686,3 +686,19 @@ async fn list_tasks_shows_a_job_tasks_progress_note_as_the_self_route_records_it
     assert_eq!(x["progress"], "scanned 3 of 12", "{x}");
     assert!(x["progress_at"].as_str().is_some(), "{x}");
 }
+
+#[tokio::test]
+async fn the_model_task_list_does_not_show_the_budget() {
+    let t = world().await;
+    let row = make(&t, t.alice, "c1", "budgeted", None).await;
+    sqlx::query("UPDATE task SET budget_tokens = 1000, budget_cost_microusd = 5, spent_tokens = 3 WHERE id = $1")
+        .bind(row.id.0)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let v = ListTasksBuiltin::new(t.pool.clone()).call(&ctx_for(t.alice, "c1", t.conv), json!({}), META).await.unwrap();
+    let item = v["tasks"][0].as_object().unwrap();
+    assert_eq!(item["id"], row.id.0.to_string(), "positive control: the budgeted task is listed");
+    let keys: Vec<&str> = item.keys().map(String::as_str).collect();
+    assert!(!keys.iter().any(|k| k.contains("budget") || k.contains("spent")), "{keys:?}");
+}

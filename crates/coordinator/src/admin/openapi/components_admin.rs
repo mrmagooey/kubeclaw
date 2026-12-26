@@ -342,6 +342,8 @@ fn task_props() -> Vec<(&'static str, Value)> {
         ("result_pruned_at", ts_or_null()),
         ("nested_calls", integer()),
         ("parent_task", nullable(r("ParentTask"))),
+        ("budget", nullable(r("TaskBudget"))),
+        ("spent", nullable(r("TaskSpent"))),
     ]
 }
 
@@ -707,6 +709,14 @@ pub fn schemas() -> Vec<(&'static str, Value)> {
         (
             "ParentTask",
             obj(vec![("id", uuid()), ("external_id", string())]),
+        ),
+        (
+            "TaskBudget",
+            obj(vec![("tokens", nullable(integer())), ("cost_microusd", nullable(integer()))]),
+        ),
+        (
+            "TaskSpent",
+            obj(vec![("tokens", integer()), ("cost_microusd", integer())]),
         ),
         ("Task", obj(task_props())),
         (

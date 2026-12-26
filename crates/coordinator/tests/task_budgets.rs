@@ -258,3 +258,106 @@ async fn the_user_budget_check_still_runs_first_and_still_fails_open() {
     run_pending(&w).await;
     assert_failed_with(&w, id, TOKENS_TEXT).await;
 }
+
+#[tokio::test]
+async fn the_run_view_does_not_show_the_budget() {
+    let (w, h) = http_world().await;
+    set_budget(&w, Some(1_000_000), None, 5).await;
+    let id = child(&w, "scan").await;
+    let (status, _, v) = get_run(&w, &h, &run_path(id)).await;
+    assert_eq!(status, 200, "{v}");
+    let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    assert!(!keys.is_empty() && !keys.iter().any(|k| k.contains("budget") || k.contains("spent")), "{keys:?}");
+}
+
+#[tokio::test]
+async fn erase_mid_run_leaves_no_orphan_counter_write() {
+    let w = world_opts(Opts { events: vec![reply("x")], ..Opts::default() }).await;
+    set_budget(&w, Some(1_000_000), None, 0).await;
+    let root = w.parent.id.0;
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(w.alice.0).execute(&w.pool).await.unwrap();
+    kubeclaw_store::principal_erase::erase_principal_rows(&w.pool, w.alice.0, w.alice, "admin").await.unwrap();
+    // The row survives the erase (cancelled), so a late counter write lands without error and the admin view still reads.
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM task WHERE id = $1").bind(root).fetch_optional(&w.pool).await.unwrap();
+    assert_eq!(status.as_deref(), Some("cancelled"));
+    assert_eq!(kubeclaw_store::task_budget::add_spend(&w.pool, root, 15, 4).await.unwrap(), 1);
+    let spend = kubeclaw_store::task_budget::read_spend(&w.pool, root).await.unwrap().unwrap();
+    assert_eq!((spend.spent_tokens, spend.spent_cost_microusd), (15, 4));
+    kubeclaw_store::seed_admin(&w.pool, "root", "pw-root-admin-1").await.unwrap();
+    let addr = common::spawn_admin_server(w.pool.clone()).await;
+    let tok = common::http_login(addr, "root", "pw-root-admin-1").await;
+    let v: serde_json::Value = reqwest::Client::new()
+        .get(format!("http://{addr}/admin/tasks/{root}"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["spent"], json!({"tokens": 15, "cost_microusd": 4}), "{v}");
+    // A user delete cascades the row: a counter write then affects zero rows and is not an error.
+    sqlx::query(r#"DELETE FROM "user" WHERE id = $1"#).bind(w.alice.0).execute(&w.pool).await.unwrap();
+    assert_eq!(kubeclaw_store::task_budget::add_spend(&w.pool, root, 1, 1).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn usage_retention_does_not_lower_the_counter() {
+    let w = world_opts(Opts { events: vec![call_with_usage("t1", 10), reply("done")], ..Opts::default() }).await;
+    set_budget(&w, Some(1_000_000), None, 0).await;
+    child(&w, "scan").await;
+    run_pending(&w).await;
+    let before = kubeclaw_store::task_budget::read_spend(&w.pool, w.parent.id.0).await.unwrap().unwrap();
+    assert!(before.spent_tokens >= 15, "positive control: the run's calls were counted ({before:?})");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM llm_usage").fetch_one(&w.pool).await.unwrap();
+    assert!(rows > 0, "positive control: the ledger has rows to prune");
+    sqlx::query("UPDATE llm_usage SET created_at = now() - interval '3 days'").execute(&w.pool).await.unwrap();
+    let pruned = kubeclaw_store::retention::prune_usage_batch(&w.pool, std::time::Duration::from_secs(86_400), 1000).await.unwrap();
+    assert!(pruned > 0, "the prune removed ledger rows");
+    let after = kubeclaw_store::task_budget::read_spend(&w.pool, w.parent.id.0).await.unwrap().unwrap();
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn a_task_created_inside_a_tree_has_its_own_budget() {
+    let w = world_opts(Opts { events: vec![reply("x")], ..Opts::default() }).await;
+    set_budget(&w, Some(1_000_000), Some(77), 0).await;
+    let own = kubeclaw_store::registry::TaskBudgetDecl::effective(
+        Some(&kubeclaw_store::registry::TaskBudgetDecl { tokens: Some(500), cost_microusd: None }),
+        None,
+    );
+    let conv = w.conv;
+    let made = match task::create_task(
+        &w.pool,
+        &task::NewTask {
+            scope_from: Some(w.parent.id.0),
+            budget: own,
+            max_running_per_principal: task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
+            chain_depth: 0,
+            source: "capability",
+            id: None,
+            global_cap: None,
+            capability: "echo",
+            external_id: "inner",
+            principal: w.alice,
+            channel_instance: "chan-1",
+            conversation_ref: "c1",
+            conversation_id: conv.0,
+            origin_turn_id: "turn-0",
+            description: "inner",
+            deadline_seconds: 3600,
+            refuse: None,
+            origin_tool: None,
+            parent: None,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        task::CreateOutcome::Created(r) => r,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!((made.budget_tokens, made.budget_cost_microusd), (Some(500), None), "its own ceilings, not the parent's");
+    let parent = kubeclaw_store::task_budget::read_spend(&w.pool, w.parent.id.0).await.unwrap().unwrap();
+    assert_eq!((parent.budget_tokens, parent.budget_cost_microusd), (Some(1_000_000), Some(77)), "the parent is unchanged");
+}
