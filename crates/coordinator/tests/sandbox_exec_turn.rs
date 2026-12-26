@@ -948,3 +948,21 @@ async fn a_failed_none_network_sandbox_job_does_not_wait_and_is_not_tagged() {
     let (text, is_error) = seen(&w, "c1");
     assert!(is_error && !text.contains("[network:"), "{text}");
 }
+
+/// With the live-Job registry unreachable, a `network: none` sandbox (which mints no token) still runs, and a sandbox with a network
+/// (which holds a token) is refused before its Job exists.
+#[tokio::test]
+async fn a_failing_registry_still_runs_a_none_sandbox_and_refuses_a_network_one() {
+    let none = sb("reg_none_sb", "never", any()).canned(exec_ok("ran"));
+    let net = sb("reg_net_sb", "never", any()).net("broker").canned(exec_ok("ran"));
+    let script = vec![
+        batch(vec![call("c1", args("reg_none_sb", json!(["/bin/cat"]))), call("c2", args("reg_net_sb", json!(["/bin/cat"])))]),
+        done(),
+    ];
+    let w = world(script, vec![none, net], Opts::default()).await;
+    sqlx::query("ALTER TABLE egress_workload RENAME TO egress_workload_gone").execute(&w.pool).await.unwrap();
+    run(&w).await;
+    let (text, is_error) = seen(&w, "c1");
+    assert!(!is_error && text.contains("ran"), "{text}");
+    assert_eq!(seen(&w, "c2"), ("tool sandbox-reg_net_sb could not be run: the job could not be registered".to_string(), true));
+}

@@ -1043,11 +1043,12 @@ mod workspace_failed_tests {
         ToolInvocation {
             exec_spec: None,
             mounts: Vec::new(),
-            job_id: None,
+            job_id: Some(uuid::Uuid::from_u128(0x43)),
             tool: "workspace_tool".to_string(),
             arguments: serde_json::json!({}),
             turn_id: "turn-00000001".to_string(),
             workspace: "/workspace/turn-00000001".to_string(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -1117,11 +1118,12 @@ mod tool_job_failed_tests {
         ToolInvocation {
             exec_spec: None,
             mounts: Vec::new(),
-            job_id: None,
+            job_id: Some(uuid::Uuid::from_u128(0x43)),
             tool: "http_get".to_string(),
             arguments: serde_json::json!({}),
             turn_id: "turn-00000001".to_string(),
             workspace: "/workspace/turn-00000001".to_string(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 

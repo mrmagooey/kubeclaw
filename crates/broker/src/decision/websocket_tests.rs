@@ -134,7 +134,13 @@ fn token_for(rig: &Rig, creds: &[&str]) -> String {
         .map(|c| CredentialId((*c).to_string()))
         .collect();
     rig.ring
-        .mint("job-1", "user:alice", &creds, Duration::from_secs(60))
+        .mint(
+            "job-1",
+            "user:alice",
+            &creds,
+            Duration::from_secs(60),
+            &crate::ScopeClaim::Unscoped,
+        )
         .unwrap()
 }
 
@@ -528,4 +534,126 @@ async fn ws_non_ascii_path_stays_as_received() {
     let t = token_for(&r, &["w-raw"]);
     let a = allow(run(&r, meta("/w-raw/caf\u{e9}/%c3%a9?q=\u{e9}", Some(&t))).await);
     assert_eq!(a.path_and_query, "/caf\u{e9}/%c3%a9?q=\u{e9}");
+}
+
+// ---- the task target scope and catalog request rules ---------------------------------------------------------------
+
+const ROOT: &str = "3f2b6d1e-8a54-4c1f-9d57-0a1b2c3d4e5f";
+
+async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+    let guard = super::super::REFUSAL_SERIAL.lock().await;
+    let _ = crate::proxy::LOG_LINES.get_or_init(Default::default);
+    if crate::egress_report::installed().is_none() {
+        crate::egress_report::install(crate::egress_report::Reporter::new(1024, 256));
+    }
+    guard
+}
+
+fn scoped_token(rig: &Rig, creds: &[&str], targets: serde_json::Value) -> String {
+    let creds: Vec<CredentialId> = creds
+        .iter()
+        .map(|c| CredentialId((*c).to_string()))
+        .collect();
+    let scope = crate::TargetScope::parse(&serde_json::json!({ "targets": targets })).unwrap();
+    rig.ring
+        .mint_job_with_services(
+            uuid::Uuid::from_u128(1),
+            "user:alice",
+            &creds,
+            "",
+            &[],
+            Duration::from_secs(60),
+            &crate::ScopeClaim::Scoped {
+                root: ROOT.parse().unwrap(),
+                scope: Arc::new(scope),
+            },
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn scope_websocket_handshake_is_path_matched() {
+    let _s = serial().await;
+    let r = rig(
+        vec![ws_entry("w-sc", "ws.t.test", "header".into(), true)],
+        good(),
+        false,
+    );
+    let t = scoped_token(
+        &r,
+        &["w-sc"],
+        serde_json::json!([{"host": "ws.t.test",
+            "requests": {"allow": [{"methods": ["GET"], "path": "/chat/**"}]}}]),
+    );
+    let a = allow(run(&r, meta("/w-sc/chat/room", Some(&t))).await);
+    assert_eq!(a.dial, vec!["93.184.216.34:443".parse().unwrap()]);
+    // A path outside the rules is refused before the secret is read and before a slot is taken.
+    let reads = r.store.reads();
+    let d = deny(run(&r, meta("/w-sc/admin/api/secret-token-123?q=x", Some(&t))).await);
+    assert_eq!(d.reason, Reason::PathNotAllowed);
+    assert!(matches!(
+        &d.body,
+        DenyBody::Text("request not allowed by the task target scope")
+    ));
+    assert_eq!(r.store.reads(), reads);
+    assert_eq!(
+        r.state.ws_concurrency.tracked_keys(),
+        1,
+        "the refusal took no slot"
+    );
+    let lines = audit_lines("w-sc");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].ends_with(&format!(
+        "reason=path_not_allowed scope_root={ROOT} layer=scope method=GET rule=allow-miss"
+    )));
+    assert!(!lines[0].contains("secret-token-123") && !lines[0].contains("q=x"));
+    // Another host is out of scope.
+    let other = scoped_token(&r, &["w-sc"], serde_json::json!([{"host": "else.test"}]));
+    let d = deny(run(&r, meta("/w-sc/chat", Some(&other))).await);
+    assert_eq!(d.reason, Reason::OutOfScope);
+    // A CIDR target filters the one pinned address.
+    let cidr = scoped_token(
+        &r,
+        &["w-sc"],
+        serde_json::json!([{"cidr": "198.51.100.0/24"}]),
+    );
+    let d = deny(run(&r, meta("/w-sc/chat", Some(&cidr))).await);
+    assert_eq!(d.reason, Reason::OutOfScope);
+}
+
+#[tokio::test]
+async fn ws_dot_dot_is_refused_for_scope_rules_and_catalog_rules() {
+    let _s = serial().await;
+    let mut e = ws_entry("w-dd", "ws.t.test", "header".into(), true);
+    e["requests"] = serde_json::json!({"deny": [{"methods": ["*"], "path": "/admin/**"}]});
+    let r = rig(vec![e], good(), false);
+    let scoped = scoped_token(
+        &r,
+        &["w-dd"],
+        serde_json::json!([{"host": "ws.t.test",
+            "requests": {"allow": [{"methods": ["GET"], "path": "/chat/**"}]}}]),
+    );
+    let plain = token_for(&r, &["w-dd"]);
+    let reads = r.store.reads();
+    for token in [&scoped, &plain] {
+        for path in [
+            "/w-dd/chat/../admin/x",
+            "/w-dd/chat/%2e%2e/admin/x",
+            "/w-dd/chat/%2E%2E/admin",
+            "/w-dd/chat/..",
+        ] {
+            let d = deny(run(&r, meta(path, Some(token))).await);
+            assert_eq!(d.status, StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(d.reason, Reason::NotAdmitted, "{path}");
+            assert!(matches!(
+                &d.body,
+                DenyBody::Text("path traversal is not allowed")
+            ));
+        }
+    }
+    assert_eq!(r.store.reads(), reads);
+    // The clean path still decides by the rules.
+    allow(run(&r, meta("/w-dd/chat/room", Some(&scoped))).await);
+    let d = deny(run(&r, meta("/w-dd/admin/x", Some(&plain))).await);
+    assert_eq!(d.reason, Reason::PathNotAllowed);
 }

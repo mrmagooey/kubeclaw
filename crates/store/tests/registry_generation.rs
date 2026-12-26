@@ -51,6 +51,7 @@ fn a_capability(name: &str) -> CapabilityManifest {
         hook_config: Default::default(),
         identity_claims: None,
         workload: None,
+        tool_timeouts: Default::default(),
     }
 }
 

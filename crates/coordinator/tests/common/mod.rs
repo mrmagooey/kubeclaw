@@ -230,6 +230,7 @@ pub fn test_deps(pool: PgPool) -> TurnDeps {
         turn_control: Default::default(),
         oidc: None,
         admin_oidc_audience: None,
+        reserved_oidc_issuers: Vec::new(),
         matrix: None,
         signed_webhook: None,
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
@@ -1057,6 +1058,7 @@ pub async fn create_task_row(
     match create_task(
         pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "capability",
             id: None,
@@ -1162,6 +1164,7 @@ pub async fn create_job_row(
     match create_task(
         pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "job",
             id: Some(id),
@@ -1396,6 +1399,7 @@ pub fn task_token(
     use kubeclaw_broker::{DelegationClaims, DelegationMode};
     ring.mint_delegation(
         &DelegationClaims {
+            cid: None,
             agent_run: None,
             guard_hops: None,
             sub: parent.principal.0.to_string(),
@@ -1407,8 +1411,25 @@ pub fn task_token(
             depth: 1,
             epoch: Some(epoch),
             task_id: Some(parent.id.0.to_string()),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         },
         std::time::Duration::from_secs(120),
     )
     .expect("a task delegation mints")
+}
+
+/// Binds a turn-mode claim set to a call opened NOW on `live` for its turn, through the same `open_call` the coordinator's mint sites
+/// use; the guard is held for the rest of the test, like a call that never returns. A turn that is not live keeps its stand-in id (the
+/// gateway refuses it as an ended turn before it reads the id).
+pub fn bind_call(
+    live: &Arc<kubeclaw_coordinator::turn::live::LiveTurns>,
+    claims: &mut kubeclaw_broker::DelegationClaims,
+) {
+    if claims.mode != kubeclaw_broker::DelegationMode::Turn {
+        return;
+    }
+    if let Some(call) = claims.turn_id.as_deref().and_then(|t| live.open_call(t)) {
+        claims.cid = Some(call.cid().to_string());
+        std::mem::forget(call);
+    }
 }

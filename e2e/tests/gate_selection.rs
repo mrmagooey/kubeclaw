@@ -1342,3 +1342,107 @@ fn a_partial_rerun_with_the_wrong_count_leaves_an_explicit_record() {
     let (_, lines) = summary_of(&out);
     assert!(lines.iter().any(|l| l.contains("retry=partial-count-mismatch") && l.starts_with("REAL_FAIL turn ")), "{lines:?}");
 }
+
+/// docs/specs/2026-12-24-v2-long-running-tools.md section 11.3: each path of the feature selects the long-running-tools cluster file.
+#[test]
+fn the_long_running_tools_token_is_selected_by_its_paths() {
+    for p in [
+        "crates/coordinator/src/capability/mcp.rs",
+        "crates/coordinator/src/turn/mod.rs",
+        "crates/coordinator/src/turn/agent/run.rs",
+        "crates/coordinator/src/gateway/mcp.rs",
+        "crates/store/src/registry.rs",
+        "crates/store/src/task.rs",
+        "reference/capability-echo/src/main.rs",
+        "e2e/manifests/capability-echo.yaml",
+        "e2e/tests/long_running_tools.rs",
+        "crates/store/src/agent_run.rs",
+        "crates/store/src/capability.rs",
+        "crates/coordinator/src/gateway/mod.rs",
+        "crates/coordinator/src/server/wiring.rs",
+        "crates/coordinator/src/turn/body.rs",
+        "crates/coordinator/src/turn/control.rs",
+        "crates/coordinator/src/task/agent.rs",
+        "crates/coordinator/src/admin/registry_routes.rs",
+        "crates/coordinator/src/admin/validation.rs",
+        "crates/coordinator/src/admin/agent_routes.rs",
+    ] {
+        let s = parse(&gate(&["--tier", "affected", "HEAD"], Some(p)));
+        assert!(s.cluster.iter().any(|c| c == "long_running_tools"), "{p} did not select long_running_tools: {:?}", s.cluster);
+    }
+    // the migration is a full stop
+    let s = parse(&gate(&["--tier", "affected", "HEAD"], Some("crates/store/migrations/0124_capability_tool_timeouts.sql")));
+    assert!(s.cluster.iter().any(|c| c == "long_running_tools"));
+}
+
+/// docs/specs/2026-12-24-v2-task-target-scope.md section 11.3: each path of the feature selects the target scope cluster file, and a broker
+/// path keeps the broker-wide set it had.
+#[test]
+fn the_task_target_scope_token_is_selected_by_its_paths() {
+    for p in [
+        "crates/broker/src/decision/mod.rs",
+        "crates/broker/src/token.rs",
+        "crates/broker/src/catalog.rs",
+        "conformance/egress/src/cases/scope.rs",
+        "crates/coordinator/src/turn/mod.rs",
+        "crates/coordinator/src/gateway/agent_runs_bg.rs",
+        "crates/coordinator/src/jobs/k8s/mod.rs",
+        "crates/coordinator/src/jobs/fake.rs",
+        "crates/coordinator/src/task/agent.rs",
+        "crates/store/src/task.rs",
+        "crates/store/src/warm_sandbox.rs",
+        "crates/coordinator/src/task/scope_policy_sweep.rs",
+        "deploy/components/task-network-policies/rbac.yaml",
+        "e2e/manifests/egress-profiles.yaml",
+        "e2e/manifests/kustomization.yaml",
+        "crates/proto/schemas/target_scope.json",
+        "reference/capability-echo/src/main.rs",
+        "e2e/manifests/capability-echo.yaml",
+        "e2e/manifests/broker-catalog-patch.yaml",
+        "e2e/tests/task_target_scope.rs",
+    ] {
+        let s = parse(&gate(&["--tier", "affected", "HEAD"], Some(p)));
+        assert!(s.cluster.iter().any(|c| c == "task_target_scope"), "{p} did not select task_target_scope: {:?}", s.cluster);
+    }
+    // a broker file keeps the wide fallback set
+    for p in ["crates/broker/src/token.rs", "crates/broker/src/decision/mod.rs", "crates/broker/src/catalog.rs"] {
+        let s = parse(&gate(&["--tier", "affected", "HEAD"], Some(p)));
+        assert!(s.cluster.iter().any(|c| c == "cred_positions"), "{p} lost the broker fallback set: {:?}", s.cluster);
+    }
+    // the component's manifests also select the install render check
+    let s = parse(&gate(&["--tier", "affected", "HEAD"], Some("deploy/components/task-network-policies/rbac.yaml")));
+    assert!(s.no_cluster.iter().any(|c| c == "install_render"), "{:?}", s.no_cluster);
+    // the migration is a full stop
+    let s = parse(&gate(&["--tier", "affected", "HEAD"], Some("crates/store/migrations/0125_task_target_scope.sql")));
+    assert!(s.cluster.iter().any(|c| c == "task_target_scope"));
+}
+
+/// docs/specs/2026-12-24-v2-security-fixes.md section 11.3 and SF40: each path the security fixes touch selects their cluster file, the
+/// sender migration is a full stop, and a store or coordinator path keeps the files it already selected.
+#[test]
+fn the_security_fixes_token_is_selected_by_its_paths() {
+    for p in [
+        "crates/coordinator/src/turn/hook_frame.rs",
+        "crates/coordinator/src/channel/mod.rs",
+        "crates/coordinator/src/auth/signed_webhook.rs",
+        "crates/coordinator/src/admin/channel_instance_routes.rs",
+        "crates/coordinator/src/capability/structured.rs",
+        "crates/coordinator/src/gateway/mcp.rs",
+        "crates/store/src/conversation.rs",
+        "reference/capability-echo/src/main.rs",
+        "reference/fake-llm/src/lib.rs",
+        "e2e/tests/security_fixes.rs",
+    ] {
+        let s = parse(&gate(&["--tier", "affected", "HEAD"], Some(p)));
+        assert!(s.cluster.iter().any(|c| c == "security_fixes"), "{p} did not select security_fixes: {:?}", s.cluster);
+    }
+    // the link code module selects the file and the device identity file that drives it
+    let s = parse(&gate(&["--tier", "affected", "HEAD"], Some("crates/coordinator/src/identity_link.rs")));
+    assert!(s.cluster.iter().any(|c| c == "security_fixes") && s.cluster.iter().any(|c| c == "identity"), "{:?}", s.cluster);
+    // the sender migration is a full stop
+    let s = parse(&gate(&["--tier", "affected", "HEAD"], Some("crates/store/migrations/0126_message_sender_principal.sql")));
+    assert!(s.cluster.iter().any(|c| c == "security_fixes"), "{:?}", s.cluster);
+    // a store path keeps the files it selected before
+    let s = parse(&gate(&["--tier", "affected", "HEAD"], Some("crates/store/src/conversation.rs")));
+    assert!(s.cluster.iter().any(|c| c == "registry"), "the store set was lost: {:?}", s.cluster);
+}

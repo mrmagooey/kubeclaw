@@ -197,6 +197,7 @@ async fn job(pool: &PgPool, p: PrincipalId, r: &str) -> Uuid {
     let out = create_task(
         pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "job",
             id: Some(id),
@@ -380,7 +381,11 @@ async fn erase_removes_the_erased_list_and_keeps_the_tombstone() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert!(label.is_none(), "only the label is scrubbed");
+    assert_eq!(
+        label.as_deref(),
+        Some(kubeclaw_store::ERASED_NATIVE_IDENTITY),
+        "only the label is scrubbed, to the fixed erased marker"
+    );
     assert_eq!(
         n(
             &pool,
@@ -940,8 +945,8 @@ async fn warm_row(pool: &PgPool, jobs: &kubeclaw_coordinator::jobs::FakeJobRunne
     let pod = format!("kc-warm-{}", &id.simple().to_string()[..12]);
     start_row(
         pool,
-        &NewWarm { id, sandbox: "box", principal, conversation_id: conv, pod_name: &pod, fingerprint: "fp", lifetime: Duration::from_secs(3600) },
-        Caps { per_principal: 5, total: 50 },
+        &NewWarm { id, sandbox: "box", principal, conversation_id: conv, task_id: None, pod_name: &pod, fingerprint: "fp", lifetime: Duration::from_secs(3600) },
+        Caps { per_principal: 5, task_per_principal: 5, total: 50 },
         Uuid::new_v4(),
         Duration::from_secs(60),
     )
@@ -963,7 +968,7 @@ async fn warm_row(pool: &PgPool, jobs: &kubeclaw_coordinator::jobs::FakeJobRunne
     })
     .unwrap();
     jobs.insert_warm_pod(
-        WarmPodSpec { pod_name: pod.clone(), warm_id: id, tool: entry.job_row("/", 60), lifetime: Duration::from_secs(3600), work: WorkSource::EmptyDir },
+        WarmPodSpec { pod_name: pod.clone(), warm_id: id, tool: entry.job_row("/", 60), lifetime: Duration::from_secs(3600), work: WorkSource::EmptyDir, mounts: Vec::new(), scope: kubeclaw_broker::ScopeClaim::Unscoped },
         WarmPhase::Running,
         chrono::Utc::now(),
     );

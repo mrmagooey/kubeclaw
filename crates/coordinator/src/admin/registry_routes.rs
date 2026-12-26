@@ -579,6 +579,19 @@ fn validate_parsed_capability(
     Ok(manifest)
 }
 
+/// One INFO line when the stored `tool_timeouts` set differs from the one before the put (a create counts as a change from empty).
+fn log_tool_timeouts_changed(principal: &PrincipalId, before: Option<&CapabilityManifest>, m: &CapabilityManifest) {
+    let old = before.map(|b| &b.tool_timeouts);
+    if old.unwrap_or(&Default::default()) == &m.tool_timeouts {
+        return;
+    }
+    tracing::info!(
+        admin = %principal.0, kind = "capability", name = %m.name,
+        tool_timeouts = m.tool_timeouts.len(),
+        "admin registry tool timeouts changed"
+    );
+}
+
 fn log_capability_put(principal: &PrincipalId, m: &CapabilityManifest, outcome: &PutOutcome) {
     let outcome_str = match outcome {
         PutOutcome::Created => "created",
@@ -587,6 +600,7 @@ fn log_capability_put(principal: &PrincipalId, m: &CapabilityManifest, outcome: 
     tracing::info!(
         admin = %principal.0, kind = "capability", name = %m.name, action = "put",
         outcome = outcome_str, image = %m.image, workload = ?m.workload, tools = m.tools.is_some(),
+        tool_timeouts = m.tool_timeouts.len(),
         "admin registry put"
     );
     if let PutOutcome::Updated {
@@ -759,6 +773,9 @@ pub async fn put_capability_route(
     if let Some(message) = validation::tools_errors(&manifest) {
         return Err(AdminError::bad_request("invalid_manifest", message).with_field("tools"));
     }
+    if let Some(message) = validation::tool_timeouts_errors(&manifest) {
+        return Err(AdminError::bad_request("invalid_manifest", message).with_field("tool_timeouts"));
+    }
     let manifest = validate_parsed_capability(manifest, &state.catalog, &state.kubeclaw_namespace, &service_names)
         .map_err(invalid_manifest)?;
     if manifest.name != name {
@@ -833,6 +850,7 @@ pub async fn put_capability_route(
         state.health.reset(&manifest.name);
     }
     log_capability_put(&principal, &manifest, &outcome);
+    log_tool_timeouts_changed(&principal, stored_before.as_ref(), &manifest);
     log_on_tool_call_widening(&principal, &manifest.name, old_hooks.as_deref(), &manifest.hooks);
     log_mandatory_scope_set(&principal, stored_before.as_ref(), &manifest);
     let mut warnings = validation::identity_claims_warnings(manifest.identity_claims.as_ref());
@@ -846,6 +864,11 @@ pub async fn put_capability_route(
     warnings.extend(validation::parallel_tools_warnings(&manifest));
     warnings.extend(validation::tools_allow_warnings(&manifest));
     warnings.extend(validation::tools_surface_warnings(manifest.tools.as_ref(), prior_surface.as_ref()));
+    warnings.extend(validation::tool_timeouts_warnings(
+        &manifest,
+        state.capability_tool_timeout_max_seconds,
+        prior_surface.as_ref(),
+    ));
     warnings.extend(validation::mandatory_scope_warnings(
         &manifest.name,
         &manifest.hooks,

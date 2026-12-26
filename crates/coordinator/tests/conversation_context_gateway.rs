@@ -83,8 +83,12 @@ async fn world(stored_kind: Option<i16>) -> W {
     let app = router(Arc::new(state));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     std::mem::forget(live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap()); // the turn is live for the whole test
-    let mint = |c: &DelegationClaims| ring.mint_delegation(c, Duration::from_secs(120)).unwrap();
-    let turn_token = mint(&DelegationClaims {
+    let mint = |c: &DelegationClaims| {
+        let mut c = c.clone();
+        common::bind_call(&live, &mut c);
+        ring.mint_delegation(&c, Duration::from_secs(120)).unwrap()
+    };
+    let turn_token = mint(&DelegationClaims { cid: Some(DelegationClaims::test_turn_cid()),
         agent_run: None,
         guard_hops: None,
         sub: user.to_string(),
@@ -96,8 +100,9 @@ async fn world(stored_kind: Option<i16>) -> W {
         depth: 1,
         epoch: None,
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     });
-    let service_token = mint(&DelegationClaims {
+    let service_token = mint(&DelegationClaims { cid: None,
         agent_run: None,
         guard_hops: None,
         sub: svc.to_string(),
@@ -109,6 +114,7 @@ async fn world(stored_kind: Option<i16>) -> W {
         depth: 1,
         epoch: Some(0),
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     });
     W { addr, ring, fake, turn_token, service_token, _g: g }
 }

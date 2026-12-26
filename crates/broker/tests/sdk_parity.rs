@@ -29,6 +29,8 @@ fn text<T, E: std::fmt::Display>(r: Result<T, E>) -> String {
 
 fn delegation() -> DelegationClaims {
     DelegationClaims {
+        cid: Some(DelegationClaims::test_turn_cid()),
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
         sub: "11111111-1111-1111-1111-111111111111".to_string(),
         via: "capability:rag".to_string(),
         mode: DelegationMode::Turn,
@@ -114,7 +116,15 @@ fn every_other_broker_token_kind_is_refused_by_the_sdk_with_the_typ_text() {
 
     // Each is audience-pinned to something else or absent, so the SDK stops at the first failing check; for the kinds that
     // carry no `aud` the failure is jsonwebtoken's missing-claim error, never an accepted identity.
-    let broker = ring.mint("w", "p", &creds, TTL).unwrap();
+    let broker = ring
+        .mint(
+            "w",
+            "p",
+            &creds,
+            TTL,
+            &kubeclaw_broker::ScopeClaim::Unscoped,
+        )
+        .unwrap();
     let tunnel = ring.mint_tunnel("w", "p", &creds, TTL).unwrap();
     let delegation_token = ring.mint_delegation(&delegation(), TTL).unwrap();
     let secret_admin = ring.mint_secret_admin(&op).unwrap();

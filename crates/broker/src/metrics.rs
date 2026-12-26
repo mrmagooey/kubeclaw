@@ -16,6 +16,15 @@
 //!   a queue was full (oldest first); `kind` is `attributed` (the attempt had a workload) or `anonymous`; `rejected` counts events in a batch the
 //!   coordinator refused for good (a 4xx other than 408 and 429), which is dropped, not retried. The Envoy data plane's access-log consumer also
 //!   counts under `als_slot` (a slot value that failed to decode) and `als_adopt` (a re-adoption its gate refused).
+//! * `kubeclaw_broker_scope_refusals_total{reason,layer}`: requests refused by the task target scope or by an entry's request
+//!   rules; `reason` is `out_of_scope` or `path_not_allowed`, `layer` is `scope` or `catalog`. All four label sets render from the start.
+//! * `kubeclaw_broker_job_token_refused_total{reason}`: Job tokens refused by the job gate; `reason` is `job_ended`, `job_unknown`,
+//!   `registry_unavailable`, `peer_mismatch` or `peer_unregistered`.
+//! * `kubeclaw_broker_pod_binding_total{mode,outcome}`: pod binding checks of Job tokens; `mode` is `audit` or `enforce` (a token
+//!   that is always bound counts under `enforce`), `outcome` is `match`, `mismatch`, `peer_missing` or `unregistered`.
+//! * `kubeclaw_broker_legacy_job_token_total`: accepted tokens of the older form that carry no Job id.
+//!
+//! All label sets of the three families render from the start.
 //!
 //! `outcome` is a closed set decided at ONE point per front door (the wrapper around the handler), from whether an
 //! upstream replied and the broker's own status:
@@ -68,6 +77,35 @@ static EGRESS_EVENTS_DROPPED: CounterVec = CounterVec::new(
     "Egress events the coordinator reporter dropped because its queue was full, by queue kind.",
     &["kind"],
 );
+
+static SCOPE_REFUSALS: CounterVec = CounterVec::new(
+    "kubeclaw_broker_scope_refusals_total",
+    "Requests refused by the task target scope or by an entry's request rules, by reason and layer.",
+    &["reason", "layer"],
+);
+
+static JOB_TOKEN_REFUSED: CounterVec = CounterVec::new(
+    "kubeclaw_broker_job_token_refused_total",
+    "Job tokens refused by the job gate, by reason.",
+    &["reason"],
+);
+static POD_BINDING: CounterVec = CounterVec::new(
+    "kubeclaw_broker_pod_binding_total",
+    "Pod binding checks of Job tokens, by mode and outcome.",
+    &["mode", "outcome"],
+);
+static LEGACY_JOB_TOKEN: Counter = Counter::new(
+    "kubeclaw_broker_legacy_job_token_total",
+    "Accepted Job tokens of the older form that carry no Job id.",
+);
+
+/// The closed `reason` set of `kubeclaw_broker_job_token_refused_total`.
+pub const JOB_REFUSAL_REASONS: [&str; 5] =
+    ["job_ended", "job_unknown", "registry_unavailable", "peer_mismatch", "peer_unregistered"];
+/// The closed `mode` set of `kubeclaw_broker_pod_binding_total`.
+pub const BINDING_MODES: [&str; 2] = ["audit", "enforce"];
+/// The closed `outcome` set of `kubeclaw_broker_pod_binding_total`.
+pub const BINDING_OUTCOMES: [&str; 4] = ["match", "mismatch", "peer_missing", "unregistered"];
 
 /// The closed set of `outcome` label values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +201,27 @@ pub(crate) fn egress_events_dropped(kind: &'static str, n: u64) {
     EGRESS_EVENTS_DROPPED.add(&[kind], n);
 }
 
+/// Counts one refusal of the task target scope funnel: `reason` is `out_of_scope` or `path_not_allowed`, `layer` is `scope`
+/// or `catalog`.
+pub(crate) fn scope_refusal(reason: &'static str, layer: &'static str) {
+    SCOPE_REFUSALS.inc(&[reason, layer]);
+}
+
+/// Counts one Job token refused by the job gate with one of [`JOB_REFUSAL_REASONS`].
+pub(crate) fn job_token_refused(reason: &'static str) {
+    JOB_TOKEN_REFUSED.inc(&[reason]);
+}
+
+/// Counts one pod binding check: `mode` is one of [`BINDING_MODES`], `outcome` one of [`BINDING_OUTCOMES`].
+pub(crate) fn pod_binding(mode: &'static str, outcome: &'static str) {
+    POD_BINDING.inc(&[mode, outcome]);
+}
+
+/// Counts an accepted Job token that carries no Job id.
+pub(crate) fn legacy_job_token() {
+    LEGACY_JOB_TOKEN.inc();
+}
+
 /// Counts a token refused with a fixed reason word.
 pub(crate) fn token_rejected_with(reason: &'static str) {
     TOKEN_REJECTIONS.inc(&[reason]);
@@ -216,7 +275,14 @@ pub fn rejection_reason(err: &anyhow::Error) -> &'static str {
         "wrong_type"
     } else if msg.contains("has expired") {
         "expired"
-    } else if msg.starts_with("secret-admin token") || msg.starts_with("broker token") {
+    } else if msg.starts_with("secret-admin token")
+        || msg.starts_with("broker token")
+        || msg.starts_with("a broker token must")
+        || msg.starts_with("a broker-job token must")
+        || msg.starts_with("a broker-scoped token must")
+        || msg.starts_with("a tunnel token must")
+        || msg.starts_with("token job id")
+    {
         "malformed"
     } else {
         "other"
@@ -255,6 +321,24 @@ pub fn render_all() -> String {
     TOKEN_REJECTIONS.render(&mut out);
     DNS_DENIED.render(&mut out);
     EGRESS_EVENTS_DROPPED.render(&mut out);
+    // Every label set exists from the start, so a rate query has a zero to start from.
+    for reason in ["out_of_scope", "path_not_allowed"] {
+        for layer in ["scope", "catalog"] {
+            let _ = SCOPE_REFUSALS.with(&[reason, layer]);
+        }
+    }
+    SCOPE_REFUSALS.render(&mut out);
+    for reason in JOB_REFUSAL_REASONS {
+        let _ = JOB_TOKEN_REFUSED.with(&[reason]);
+    }
+    JOB_TOKEN_REFUSED.render(&mut out);
+    for mode in BINDING_MODES {
+        for outcome in BINDING_OUTCOMES {
+            let _ = POD_BINDING.with(&[mode, outcome]);
+        }
+    }
+    POD_BINDING.render(&mut out);
+    LEGACY_JOB_TOKEN.render(&mut out);
     out
 }
 
@@ -296,6 +380,10 @@ mod tests {
             ("kubeclaw_broker_token_rejections_total", "counter"),
             ("kubeclaw_broker_dns_denied_total", "counter"),
             ("kubeclaw_broker_egress_events_dropped_total", "counter"),
+            ("kubeclaw_broker_scope_refusals_total", "counter"),
+            ("kubeclaw_broker_job_token_refused_total", "counter"),
+            ("kubeclaw_broker_pod_binding_total", "counter"),
+            ("kubeclaw_broker_legacy_job_token_total", "counter"),
         ] {
             assert!(text.contains(&format!("# HELP {name} ")), "{name}: {text}");
             assert!(text.contains(&format!("# TYPE {name} {kind}\n")), "{name}: {text}");
@@ -305,6 +393,75 @@ mod tests {
         typed.sort_unstable();
         typed.dedup();
         assert_eq!(typed.len(), n, "a family is rendered twice: {text}");
+    }
+
+    #[test]
+    fn scope_refusals_family_renders_all_four_label_sets() {
+        let text = render_all();
+        assert!(text.contains("# TYPE kubeclaw_broker_scope_refusals_total counter\n"), "{text}");
+        for reason in ["out_of_scope", "path_not_allowed"] {
+            for layer in ["scope", "catalog"] {
+                let series = format!("kubeclaw_broker_scope_refusals_total{{reason=\"{reason}\",layer=\"{layer}\"}} ");
+                assert!(text.contains(&series), "{series}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn metrics_label_sets_are_closed() {
+        assert_eq!(
+            JOB_REFUSAL_REASONS.to_vec(),
+            crate::egress_report::Reason::ALL[15..].iter().map(|r| r.as_str()).collect::<Vec<_>>()
+        );
+        let text = render_all();
+        for reason in JOB_REFUSAL_REASONS {
+            let series = format!("kubeclaw_broker_job_token_refused_total{{reason=\"{reason}\"}} ");
+            assert!(text.contains(&series), "{series}: {text}");
+        }
+        for mode in BINDING_MODES {
+            for outcome in BINDING_OUTCOMES {
+                let series = format!("kubeclaw_broker_pod_binding_total{{mode=\"{mode}\",outcome=\"{outcome}\"}} ");
+                assert!(text.contains(&series), "{series}: {text}");
+            }
+        }
+        assert!(text.contains("kubeclaw_broker_legacy_job_token_total 0\n") || text.contains("kubeclaw_broker_legacy_job_token_total "), "{text}");
+        let count = |prefix: &str| text.lines().filter(|l| l.starts_with(prefix)).count();
+        assert_eq!(count("kubeclaw_broker_job_token_refused_total{"), 5, "{text}");
+        assert_eq!(count("kubeclaw_broker_pod_binding_total{"), 8, "{text}");
+    }
+
+    #[test]
+    fn job_gate_counters_count_by_delta() {
+        let read = |prefix: &str| {
+            render_all()
+                .lines()
+                .find_map(|l| l.strip_prefix(prefix))
+                .map(|v| v.parse::<u64>().unwrap())
+                .unwrap()
+        };
+        let a = "kubeclaw_broker_job_token_refused_total{reason=\"job_ended\"} ";
+        let b = "kubeclaw_broker_pod_binding_total{mode=\"audit\",outcome=\"match\"} ";
+        let c = "kubeclaw_broker_legacy_job_token_total ";
+        let (ra, rb, rc) = (read(a), read(b), read(c));
+        job_token_refused("job_ended");
+        pod_binding("audit", "match");
+        legacy_job_token();
+        assert!(read(a) > ra && read(b) > rb && read(c) > rc);
+    }
+
+    #[test]
+    fn scope_refusal_counts_by_delta() {
+        let read = || {
+            render_all()
+                .lines()
+                .find_map(|l| l.strip_prefix("kubeclaw_broker_scope_refusals_total{reason=\"out_of_scope\",layer=\"catalog\"} "))
+                .map(|v| v.parse::<u64>().unwrap())
+                .unwrap()
+        };
+        let before = read();
+        scope_refusal("out_of_scope", "catalog");
+        scope_refusal("out_of_scope", "catalog");
+        assert_eq!(read() - before, 2);
     }
 
     #[test]
@@ -347,16 +504,26 @@ mod tests {
         use std::time::Duration;
         let ring = KeyRing::generate("k1");
         let other = KeyRing::generate("k1");
-        let tok = ring.mint("w", "s", &[], Duration::from_secs(60)).unwrap();
+        let tok = ring.mint("w", "s", &[], Duration::from_secs(60), &crate::ScopeClaim::Unscoped).unwrap();
         assert_eq!(rejection_reason(&other.verify(&tok).unwrap_err()), "bad_signature");
         assert_eq!(rejection_reason(&ring.verify("not-a-jwt").unwrap_err()), "malformed");
-        let unknown = KeyRing::generate("k2").mint("w", "s", &[], Duration::from_secs(60)).unwrap();
+        let unknown = KeyRing::generate("k2").mint("w", "s", &[], Duration::from_secs(60), &crate::ScopeClaim::Unscoped).unwrap();
         assert_eq!(rejection_reason(&ring.verify(&unknown).unwrap_err()), "unknown_key");
         assert_eq!(rejection_reason(&ring.verify_tunnel(&tok).unwrap_err()), "wrong_type");
-        let expired = ring.mint("w", "s", &[], Duration::ZERO).unwrap();
+        let expired = ring.mint("w", "s", &[], Duration::ZERO, &crate::ScopeClaim::Unscoped).unwrap();
         std::thread::sleep(Duration::from_millis(1100));
         assert_eq!(rejection_reason(&ring.verify(&expired).unwrap_err()), "expired");
         assert_eq!(rejection_reason(&anyhow::anyhow!("something else")), "other");
+        // The job-id shape refusals of a verified token are typed, not `other`.
+        for msg in [
+            "a broker token must not carry a job id",
+            "a broker-job token must not carry a target scope",
+            "token job id 'X' is not a canonical uuid",
+            "token job id differs from its workload",
+            "a tunnel token must not carry a job id",
+        ] {
+            assert_eq!(rejection_reason(&anyhow::anyhow!(msg)), "malformed", "{msg}");
+        }
         for r in ["expired", "bad_signature", "wrong_audience", "unknown_key", "wrong_type", "malformed", "other"] {
             assert!(REJECTION_REASONS.contains(&r));
         }

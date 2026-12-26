@@ -147,6 +147,8 @@ impl Default for Opts {
                 max_seconds: 3600,
                 per_principal: 5,
                 total: 50,
+                task_max_seconds: 86400,
+                task_per_principal: 4,
             }),
             lease: None,
         }
@@ -337,12 +339,14 @@ async fn seed(w: &W, sb: &Sb, conv: Uuid, state: &str, approved: Option<&str>) -
             sandbox: &sb.name,
             principal: w.alice.0,
             conversation_id: conv,
+            task_id: None,
             pod_name: &pod,
             fingerprint: &fp,
             lifetime: Duration::from_secs(3600),
         },
         Caps {
             per_principal: 10,
+            task_per_principal: 10,
             total: 100,
         },
         other,
@@ -358,6 +362,9 @@ async fn seed(w: &W, sb: &Sb, conv: Uuid, state: &str, approved: Option<&str>) -
             tool: entry.job_row("/", 60),
             lifetime: Duration::from_secs(3600),
             work: WorkSource::EmptyDir,
+            mounts: Vec::new(),
+            // unscoped: warm pod spec fixture
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         },
         WarmPhase::Running,
         chrono::Utc::now(),
@@ -554,6 +561,34 @@ async fn start_failures_stop_the_row_and_say_the_sandbox_could_not_be_started() 
     assert!(w.jobs.warm_pod_names().is_empty());
 }
 
+/// A warm start the task's network policy refused: the fixed refusal text, the row dropped at once with no pod and no delete (nothing
+/// was ever created), and the refusal counted.
+#[tokio::test]
+async fn a_policy_failed_warm_start_is_refused_with_the_fixed_text_and_leaves_no_row() {
+    let w = world(
+        vec![
+            batch(vec![call("c1", args("w_pf", json!(["/bin/cat"])))]),
+            done(),
+        ],
+        vec![warm_sb("w_pf", "never", &["/bin/cat"])],
+        Opts::default(),
+    )
+    .await;
+    w.jobs.set_warm_start_policy_failed(true);
+    run(&w).await;
+    assert_eq!(
+        seen(&w, "c1"),
+        (
+            "The task's network rules could not be applied, so the tool was not started.".to_string(),
+            true
+        )
+    );
+    assert!(rows(&w, "w_pf").await.is_empty(), "no pod ever existed: the row goes at once");
+    assert_eq!(w.jobs.warm_deletes(), 0, "there is no pod to delete");
+    assert!(w.jobs.warm_pod_names().is_empty());
+    assert_eq!(exec_total("w_pf", "refused"), 1);
+}
+
 // ---------- caps ----------
 
 #[tokio::test]
@@ -573,6 +608,8 @@ async fn the_per_principal_and_total_caps_refuse_a_new_conversation_and_stopping
                 max_seconds: 3600,
                 per_principal: 1,
                 total: 50,
+                task_max_seconds: 86400,
+                task_per_principal: 4,
             }),
             lease: None,
         },
@@ -610,6 +647,8 @@ async fn the_total_cap_counts_every_principal() {
                 max_seconds: 3600,
                 per_principal: 5,
                 total: 1,
+                task_max_seconds: 86400,
+                task_per_principal: 4,
             }),
             lease: None,
         },
@@ -1022,12 +1061,14 @@ async fn a_long_call_keeps_its_lease_through_the_heartbeat_and_a_starting_row_is
             sandbox: "w_hb",
             principal: w.alice.0,
             conversation_id: other_conv,
+            task_id: None,
             pod_name: &pod_of(id),
             fingerprint: &fingerprint(&s),
             lifetime: Duration::from_secs(3600),
         },
         Caps {
             per_principal: 10,
+            task_per_principal: 10,
             total: 100,
         },
         Uuid::new_v4(),
@@ -1182,6 +1223,9 @@ async fn orphan_pods_are_deleted_only_past_the_age_floor_and_pods_with_rows_neve
         tool: entry.job_row("/", 60),
         lifetime: Duration::from_secs(60),
         work: WorkSource::EmptyDir,
+        mounts: Vec::new(),
+        // unscoped: warm pod spec fixture
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     let now = chrono::Utc::now();
     w.jobs.insert_warm_pod(
@@ -1415,12 +1459,14 @@ async fn a_preapproved_call_whose_row_was_replaced_before_dispatch_fails_closed(
                     sandbox: &s2.name,
                     principal: alice,
                     conversation_id: conv,
+                    task_id: None,
                     pod_name: &pod,
                     fingerprint: &fingerprint(&s2),
                     lifetime: Duration::from_secs(3600),
                 },
                 Caps {
                     per_principal: 10,
+                    task_per_principal: 10,
                     total: 100,
                 },
                 other,
@@ -1436,6 +1482,9 @@ async fn a_preapproved_call_whose_row_was_replaced_before_dispatch_fails_closed(
                     tool: entry.job_row("/", 60),
                     lifetime: Duration::from_secs(3600),
                     work: WorkSource::EmptyDir,
+                    mounts: Vec::new(),
+                    // unscoped: warm pod spec fixture
+                    scope: kubeclaw_broker::ScopeClaim::Unscoped,
                 },
                 WarmPhase::Running,
                 chrono::Utc::now(),
@@ -1503,12 +1552,14 @@ async fn an_approved_call_that_dispatches_after_replacement_seeds_only_the_row_i
                     sandbox: &s2.name,
                     principal: alice,
                     conversation_id: conv,
+                    task_id: None,
                     pod_name: &pod,
                     fingerprint: &fingerprint(&s2),
                     lifetime: Duration::from_secs(3600),
                 },
                 Caps {
                     per_principal: 10,
+                    task_per_principal: 10,
                     total: 100,
                 },
                 other,
@@ -1524,6 +1575,9 @@ async fn an_approved_call_that_dispatches_after_replacement_seeds_only_the_row_i
                     tool: entry.job_row("/", 60),
                     lifetime: Duration::from_secs(3600),
                     work: WorkSource::EmptyDir,
+                    mounts: Vec::new(),
+                    // unscoped: warm pod spec fixture
+                    scope: kubeclaw_broker::ScopeClaim::Unscoped,
                 },
                 WarmPhase::Running,
                 chrono::Utc::now(),
@@ -1642,6 +1696,8 @@ async fn a_changed_fingerprint_restarts_inline_even_at_a_per_principal_cap_of_on
                 max_seconds: 3600,
                 per_principal: 1,
                 total: 50,
+                task_max_seconds: 86400,
+                task_per_principal: 4,
             }),
             lease: None,
         },
@@ -1682,6 +1738,8 @@ async fn restart_with_a_terminating_pod(name: &str, vanish: Option<u32>) -> W {
                 max_seconds: 3600,
                 per_principal: 1,
                 total: 50,
+                task_max_seconds: 86400,
+                task_per_principal: 4,
             }),
             lease: None,
         },

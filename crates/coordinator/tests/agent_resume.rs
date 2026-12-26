@@ -192,6 +192,11 @@ async fn world_unclaimed_polling(runs: Vec<Script>, jobs: FakeJobRunner, max_res
 
 /// `deploy`: the deployment thinking budget of instance A; `profile`: the seeded profile's `thinking_budget_tokens` when the run is launched.
 async fn world_unclaimed_full(runs: Vec<Script>, jobs: FakeJobRunner, max_resumes: i32, poll: Duration, deploy: Option<u32>, profile: Option<i32>) -> W {
+    world_unclaimed_bg(runs, jobs, max_resumes, poll, deploy, profile, &[]).await
+}
+
+/// `world_unclaimed_full` where the tools named in `background` declare a background deadline (900 s) before the run is admitted.
+async fn world_unclaimed_bg(runs: Vec<Script>, jobs: FakeJobRunner, max_resumes: i32, poll: Duration, deploy: Option<u32>, profile: Option<i32>, background: &[&str]) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let principal = insert_user(&pool, "ann").await;
     insert_channel(&pool, CHAN).await;
@@ -201,6 +206,9 @@ async fn world_unclaimed_full(runs: Vec<Script>, jobs: FakeJobRunner, max_resume
     for t in ["a", "b"] {
         insert_tool(&pool, t).await;
         grant_both(&pool, &principal, CHAN, &format!("tool:{t}")).await;
+    }
+    for t in background {
+        sqlx::query("UPDATE tool_manifest SET background_deadline_seconds = 900 WHERE name = $1").bind(t).execute(&pool).await.unwrap();
     }
     grant_both(&pool, &principal, CHAN, &format!("tool:{START}")).await;
     grant_both(&pool, &principal, CHAN, "agent:general").await;
@@ -356,6 +364,31 @@ async fn a_recovered_background_run_resumes_from_its_transcript() {
     assert_eq!(resumes() - resumes_before, 1);
     assert_eq!(run_metrics::runs_total("general", "background", "completed") - completed_before, 1);
     assert_eq!(agent_run::get(&w.pool, id).await.unwrap().unwrap().id, id);
+}
+
+#[tokio::test]
+async fn a_resumed_background_run_is_still_offered_and_runs_a_background_tool_in_line() {
+    let _s = SERIAL.lock().await;
+    // `b` declares a background deadline. A: one step with the plain tool `a`, then held in its second model call.
+    let w = world_unclaimed_bg(vec![tool_call("t1", "a"), Script::Never], canned(), 2, POLL, None, None, &["b"]).await;
+    tokio::time::timeout(WAIT, agent_pass(&w.a)).await.expect("the agent pass");
+    w.ra.wait_requests(2).await;
+    assert!(tool_names(&w.ra.requests()[0]).contains(&"b"), "the run is offered the background tool at its first start");
+    // B recovers the run; its model calls `b`, which runs in-line as a foreground Job, not as a background task.
+    let (b, rb, b_jobs) = peer_with_jobs(&w, vec![tool_call("t2", "b"), text("REPORT")], canned(), 2);
+    let tasks_before: i64 = sqlx::query_scalar("SELECT count(*) FROM task").fetch_one(&w.pool).await.unwrap();
+    kill(&w).await;
+    agent_pass(&b).await;
+    idle(&b).await;
+    let reqs = rb.requests();
+    assert!(tool_names(&reqs[0]).contains(&"b"), "the resumed run is still offered the tool: {:?}", tool_names(&reqs[0]));
+    assert_eq!(common::result_text(reqs.last().unwrap(), "t2"), "B-RESULT");
+    let seconds = b_jobs.timeouts_for("b");
+    assert!(seconds.len() == 1 && seconds[0] > 0 && seconds[0] <= 900, "one in-line Job under the manifest deadline: {seconds:?}");
+    assert!(b_jobs.started().is_empty(), "no background task was started");
+    let tasks_after: i64 = sqlx::query_scalar("SELECT count(*) FROM task").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(tasks_after, tasks_before, "no task row was created");
+    assert_eq!(row(&w.pool).await.status, "completed");
 }
 
 #[tokio::test]

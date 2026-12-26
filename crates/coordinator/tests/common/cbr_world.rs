@@ -107,6 +107,22 @@ pub struct Opts {
     pub poll: Option<Duration>,
     /// Model requests number `n` and later wait until [`Gate::release`] (`0`: none waits). The request is recorded first.
     pub hold_from: usize,
+    /// Switches `kubeclaw/sandbox_exec` on in the deployment (`TurnControl::with_sandbox_exec`).
+    pub sandbox_exec: bool,
+    /// Switches warm sandboxes on with these settings (`TurnControl::with_sandbox_warm`).
+    pub sandbox_warm: Option<kubeclaw_coordinator::turn::control::SandboxWarm>,
+    /// Replaces the capability client of the deployment (`cap` stays the world's unused fake).
+    pub client: Option<Arc<dyn kubeclaw_coordinator::CapabilityClient>>,
+    /// Sets the operator ceiling of a per-tool call timeout (`TurnControl::with_capability_tool_timeout_max`).
+    pub tool_timeout_max: Option<Duration>,
+    /// Replaces the tool runner of the deployment (`plain_jobs` when `None`).
+    pub jobs: Option<Arc<FakeJobRunner>>,
+    /// The deployment's cap on running background Jobs (`BackgroundConfig.max_jobs`).
+    pub max_jobs: Option<i64>,
+    /// Installs these tool output rules (`TurnControl::with_output_rules`).
+    pub output_rules: Option<Arc<kubeclaw_coordinator::output_rules::OutputRules>>,
+    /// Switches the per-task network policy gate on or off with these ranges (`TurnControl::with_task_network_policies`).
+    pub task_network_policies: Option<kubeclaw_coordinator::turn::control::TaskNetworkPolicies>,
 }
 
 /// Holds model requests from number `hold_from` on; counts every request.
@@ -210,17 +226,43 @@ pub async fn world_opts(opts: Opts) -> W {
         opts.cap
             .unwrap_or_else(|| FakeCapability::new(vec![], HashMap::new())),
     );
-    let mut deps = rich_deps(pool.clone(), held, cap.clone(), sink.clone());
-    let jobs = plain_jobs();
+    let client: Arc<dyn kubeclaw_coordinator::CapabilityClient> =
+        opts.client.unwrap_or_else(|| cap.clone());
+    let mut deps = rich_deps(pool.clone(), held, client, sink.clone());
+    let jobs = opts.jobs.unwrap_or_else(plain_jobs);
     deps.jobs = jobs.clone();
-    if let Some(limits) = opts.limits {
-        deps.turn_control =
-            Arc::new(TurnControl::new(Duration::from_secs(60)).with_agent_run_limits(limits));
+    if opts.limits.is_some()
+        || opts.sandbox_exec
+        || opts.sandbox_warm.is_some()
+        || opts.tool_timeout_max.is_some()
+        || opts.output_rules.is_some()
+        || opts.task_network_policies.is_some()
+    {
+        let mut control =
+            TurnControl::new(Duration::from_secs(60)).with_sandbox_exec(opts.sandbox_exec);
+        if let Some(warm) = opts.sandbox_warm {
+            control = control.with_sandbox_warm(warm);
+        }
+        if let Some(limits) = opts.limits {
+            control = control.with_agent_run_limits(limits);
+        }
+        if let Some(max) = opts.tool_timeout_max {
+            control = control.with_capability_tool_timeout_max(max);
+        }
+        if let Some(policies) = opts.task_network_policies {
+            control = control.with_task_network_policies(policies);
+        }
+        if let Some(rules) = opts.output_rules {
+            control = control.with_output_rules(rules);
+        }
+        deps.turn_control = Arc::new(control);
     }
-    if let Some(poll) = opts.poll {
+    if opts.poll.is_some() || opts.max_jobs.is_some() {
+        let defaults = BackgroundConfig::default();
         deps.background = Arc::new(BackgroundJobs::new(BackgroundConfig {
-            poll_interval: poll,
-            ..Default::default()
+            poll_interval: opts.poll.unwrap_or(defaults.poll_interval),
+            max_jobs: opts.max_jobs.unwrap_or(defaults.max_jobs),
+            ..defaults
         }));
     }
     let deps = Arc::new(deps);
@@ -267,6 +309,8 @@ pub fn request(w: &W, task: &str) -> BackgroundRunRequest {
         ceiling: None,
         approvals: false,
         max_nested_calls: 100,
+        target_scope: None,
+        scope_required: false,
     }
 }
 
@@ -503,7 +547,8 @@ pub async fn turn_token(w: &W, h: &Http, via: &str, agent_run: Option<Uuid>) -> 
         .register(&ctx.turn_id.0, ctx.principal, 0, 4)
         .unwrap();
     std::mem::forget(guard);
-    let claims = DelegationClaims {
+    let mut claims = DelegationClaims {
+        cid: Some(DelegationClaims::test_turn_cid()),
         agent_run: agent_run.map(|r| r.to_string()),
         guard_hops: None,
         sub: w.alice.0.to_string(),
@@ -515,7 +560,9 @@ pub async fn turn_token(w: &W, h: &Http, via: &str, agent_run: Option<Uuid>) -> 
         depth: 1,
         epoch: None,
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
+    super::bind_call(&w.deps.live_turns, &mut claims);
     h.ring
         .mint_delegation(&claims, Duration::from_secs(120))
         .unwrap()

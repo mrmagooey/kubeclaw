@@ -58,6 +58,7 @@ fn manifest(name: &str, credentials: &[&str]) -> CapabilityManifest {
             namespace: NS.into(),
             service_account: SA.into(),
         }),
+        tool_timeouts: Default::default(),
     }
 }
 
@@ -128,6 +129,25 @@ async fn row1_the_gateway_uses_the_configured_token_reviewer_and_admin_knows_the
         kubeclaw_coordinator::admin::DEFAULT_KUBECLAW_NAMESPACE,
         "not the default by coincidence"
     );
+}
+
+/// The two environment ceilings of long-running tools reach every holder: the turn control, the gateway and the admin state read the call
+/// timeout maximum, and the run limits and the admin profile check read the iteration maximum.
+#[tokio::test]
+async fn the_call_timeout_and_iteration_ceilings_reach_every_holder() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let mut cfg = config();
+    cfg.capability_tool_timeout_max_seconds = 777;
+    cfg.agent_max_iterations = 41;
+    let w = wiring(pool, cfg, Catalog::default(), trusting())
+        .await
+        .unwrap();
+    let ceiling = Duration::from_secs(777);
+    assert_eq!(w.turn_control.capability_tool_timeout_max(), ceiling);
+    assert_eq!(w.gateway_state.capability_tool_timeout_max(), ceiling);
+    assert_eq!(w.admin_state.capability_tool_timeout_max_seconds, 777);
+    assert_eq!(w.turn_control.agent_run_limits().max_iterations, 41);
+    assert_eq!(w.admin_state.agent_limits.max_iterations, 41);
 }
 
 /// HA-D7: recovery's `ClaimPolicy` and the singleton duties use the one lock probe the wiring built (no second probe connection).
@@ -384,6 +404,7 @@ async fn agent_world(pool: &PgPool, w: &Wiring) -> AgentWorld {
         .unwrap();
     let ring = w.keyring.clone();
     let claims = DelegationClaims {
+        cid: Some(DelegationClaims::test_turn_cid()),
         agent_run: None,
         guard_hops: None,
         sub: principal.0.to_string(),
@@ -395,9 +416,13 @@ async fn agent_world(pool: &PgPool, w: &Wiring) -> AgentWorld {
         depth: 1,
         epoch: None,
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
+    let live = w.live_turns.clone();
     AgentWorld {
         token: Box::new(move || {
+            let mut claims = claims.clone();
+            common::bind_call(&live, &mut claims);
             ring.mint_delegation(&claims, Duration::from_secs(120))
                 .unwrap()
         }),
@@ -520,6 +545,7 @@ async fn row9_one_capability_health_handle_is_shared_by_admin_gateway_and_turns(
 
 fn host_entry(id: &str) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Host {
@@ -607,6 +633,10 @@ const CHANNEL_AUDIENCE: &str = "kubeclaw-web";
 const ADMIN_AUDIENCE: &str = "kubeclaw-admin";
 
 fn oidc_token(private: &rsa::RsaPrivateKey, audience: &str) -> String {
+    oidc_token_for(private, ISSUER, audience)
+}
+
+fn oidc_token_for(private: &rsa::RsaPrivateKey, issuer: &str, audience: &str) -> String {
     use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
     let pem = private.to_pkcs1_pem(LineEnding::LF).expect("pem");
     let key = jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).expect("key");
@@ -619,7 +649,7 @@ fn oidc_token(private: &rsa::RsaPrivateKey, audience: &str) -> String {
         + 3600;
     jsonwebtoken::encode(
         &header,
-        &json!({"iss": ISSUER, "sub": "root", "aud": audience, "exp": exp}),
+        &json!({"iss": issuer, "sub": "root", "aud": audience, "exp": exp}),
         &key,
     )
     .expect("sign")
@@ -794,5 +824,219 @@ async fn the_restart_policy_comes_from_the_config_through_from_config_and_the_wi
         w.turn_control.restart_policy(),
         want,
         "the production wiring builds the registry with from_config"
+    );
+}
+
+// ------------------------------------------------------------------------------------------------ override issuers
+
+/// The install issuer and the admin login issuer from the CONFIG reach both holders of the channel override rules: the admin state
+/// (a PUT naming either is a 400) and the turn deps (a stored override that names either is refused at verify time and counted).
+/// A dropped wiring line would leave the rules open (an empty reserved list refuses nothing), so this builds both through
+/// `build_wiring` from a config with `oidc_issuer` and `admin_oidc`.
+#[tokio::test]
+async fn the_configured_issuers_are_reserved_for_channel_overrides_in_admin_and_turn_wiring() {
+    use kubeclaw_proto::channel::channel_msg::Payload as Out;
+    use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
+    use kubeclaw_proto::channel::{
+        channel_msg, coordinator_msg, ChannelMsg, Features, Inbound, Register,
+    };
+    const ADMIN_ISSUER: &str = "https://admin-idp.example.com";
+    let private = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+    let (_jwks, jwks_url) = jwks_server(&private.to_public_key()).await;
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let mut cfg = config();
+    cfg.oidc_issuer = Some(ISSUER.into());
+    cfg.oidc_audience = Some(CHANNEL_AUDIENCE.into());
+    cfg.broker_oidc_jwks_url = Some(jwks_url.clone());
+    cfg.admin_oidc = Some(AdminOidcConfig {
+        issuer: ADMIN_ISSUER.into(),
+        audience: ADMIN_AUDIENCE.into(),
+        jwks_url: jwks_url.clone(),
+    });
+    let w = wiring(pool.clone(), cfg, Catalog::default(), trusting())
+        .await
+        .unwrap();
+    assert_eq!(
+        w.admin_state.reserved_oidc_issuers,
+        kubeclaw_coordinator::oidc_issuer::reserved_issuers(Some(ISSUER), Some(ADMIN_ISSUER))
+    );
+    assert_eq!(
+        w.deps.reserved_oidc_issuers,
+        w.admin_state.reserved_oidc_issuers
+    );
+
+    // Admin side: an OIDC admin login, granted the two grants, PUTs an override that names an install-owned issuer.
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ('web', $1, 'brokered', 'oidc_jwt', '{}'::jsonb)",
+    )
+    .bind(format!("ghcr.io/x/web@sha256:{}", "0".repeat(64)))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = listener.local_addr().unwrap();
+    let app = kubeclaw_coordinator::admin_router(w.admin_state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::new();
+    let login: Value = http
+        .post(format!("http://{admin_addr}/v1/session"))
+        .json(&json!({"type": "oidc", "id_token": oidc_token_for(&private, ADMIN_ISSUER, ADMIN_AUDIENCE)}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = login["token"].as_str().expect("admin session").to_string();
+    let admin: Uuid = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username LIKE 'oidc:%'"#)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let role: Uuid = sqlx::query_scalar(
+        "INSERT INTO role (id, name) VALUES (gen_random_uuid(), 'ops') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for res in ["admin:channel_instances", "admin:roles"] {
+        sqlx::query(
+            "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'admin', $2)",
+        )
+        .bind(role)
+        .bind(res)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+    )
+    .bind(role)
+    .bind(admin.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let put = |issuer: &str| {
+        let body = json!({"id": "inst", "type": "web", "config": {},
+            "oidc": {"issuer": issuer, "audience": "tenant", "jwks_url": "https://idp.other.example/jwks"}});
+        let (http, token) = (http.clone(), token.clone());
+        async move {
+            let r = http
+                .put(format!("http://{admin_addr}/admin/channel-instances/inst"))
+                .bearer_auth(token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            (
+                r.status().as_u16(),
+                r.json::<Value>().await.unwrap_or(Value::Null),
+            )
+        }
+    };
+    for issuer in [ISSUER, "https://IDP.example.com/", ADMIN_ISSUER] {
+        let (status, body) = put(issuer).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (400, Some("invalid_oidc")),
+            "{issuer}: {body}"
+        );
+    }
+    assert_eq!(
+        put("https://tenant-idp.example").await.0,
+        201,
+        "positive control: a distinct issuer is accepted"
+    );
+
+    // Turn side: a stored override naming the install issuer (written past the PUT rules) is refused when a token arrives.
+    let credential = "cred-wiring";
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref, oidc) VALUES ('stale', 'web', '{}'::jsonb, $1, $2)",
+    )
+    .bind(kubeclaw_store::registry::hash_credential(credential))
+    .bind(json!({"issuer": ISSUER, "audience": "tenant", "jwks_url": "https://idp.other.example/jwks"}))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let service = kubeclaw_coordinator::channel::ChannelServiceImpl::new(
+        w.registry.clone(),
+        w.deps.clone(),
+        w.sink.clone(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let chan_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(ChannelServiceServer::new(service))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await
+            .unwrap()
+    });
+    let mut client =
+        kubeclaw_proto::channel::channel_service_client::ChannelServiceClient::connect(format!(
+            "http://{chan_addr}"
+        ))
+        .await
+        .unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    tx.send(ChannelMsg {
+        payload: Some(Out::Register(Register {
+            instance_id: "stale".into(),
+            channel_type: "web".into(),
+            version: "0.0.0".into(),
+            features: Some(Features {
+                max_message_bytes: 65_536,
+                ..Default::default()
+            }),
+        })),
+    })
+    .await
+    .unwrap();
+    let mut req = tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(rx));
+    req.metadata_mut().insert(
+        kubeclaw_coordinator::channel::auth::CRED_HEADER,
+        tonic::metadata::MetadataValue::try_from(credential).unwrap(),
+    );
+    let mut stream = client.session(req).await.unwrap().into_inner();
+    let first = stream.message().await.unwrap().unwrap();
+    assert!(
+        matches!(first.payload, Some(coordinator_msg::Payload::Registered(_))),
+        "{first:?}"
+    );
+    let counted = |text: &str| {
+        text.lines()
+            .find(|l| l.starts_with("kubeclaw_channel_oidc_override_refused_total{reason=\"install_issuer\",where=\"verify\"}"))
+            .and_then(|l| l.rsplit(' ').next())
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let before = counted(&kubeclaw_coordinator::metrics::render_all());
+    tx.send(ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(Inbound {
+            conversation_ref: "c".into(),
+            native_identity: "n".into(),
+            text: "hi".into(),
+            idempotency_key: "k".into(),
+            signed_payload: oidc_token_for(&private, ISSUER, "tenant").into_bytes(),
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let end = tokio::time::timeout(HANG, async {
+        loop {
+            let m = stream.message().await.unwrap().expect("stream open");
+            if let Some(coordinator_msg::Payload::OutboundEnd(e)) = m.payload {
+                return e;
+            }
+        }
+    })
+    .await
+    .expect("a terminal frame");
+    assert!(end.error.is_some(), "the verify is refused: {end:?}");
+    assert!(
+        counted(&kubeclaw_coordinator::metrics::render_all()) > before,
+        "the refusal came from the override rules (the install issuer was reserved), not from a later failure"
     );
 }

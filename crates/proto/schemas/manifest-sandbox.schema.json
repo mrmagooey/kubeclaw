@@ -36,9 +36,10 @@
       "type": "object", "additionalProperties": false,
       "properties": {
         "idle_seconds": { "type": "integer", "minimum": 60, "description": "Stop the warm sandbox after this many idle seconds; at most max_seconds. Default 900." },
-        "max_seconds": { "type": "integer", "minimum": 300, "description": "Hard lifetime; at most the operator's KUBECLAW_SANDBOX_WARM_MAX_SECONDS. Default 3600." }
+        "max_seconds": { "type": "integer", "minimum": 300, "description": "Hard lifetime; at most the operator's KUBECLAW_SANDBOX_WARM_MAX_SECONDS for scope conversation (default 3600) or KUBECLAW_SANDBOX_WARM_TASK_MAX_SECONDS for scope task (default that ceiling)." },
+        "scope": { "enum": ["conversation", "task"], "description": "Whose pod it is: one per conversation (default), or one per background task, shared by the sibling runs of that task and stopped when the task ends. Volumes can be combined with warm only for scope task." }
       },
-      "description": "Keep one sandbox pod per conversation, so files in /work persist between calls. Not with credentials. Omitted = every call starts a fresh container."
+      "description": "Keep one sandbox pod per conversation (or per background task, scope task), so files in /work persist between calls. Not with credentials. Omitted = every call starts a fresh container."
     },
     "volumes": {
       "type": "array", "maxItems": 4,

@@ -78,7 +78,7 @@ pub struct RetentionSettings {
     pub usage_days: u32,
     /// The `llm_usage_daily` rollup (`KUBECLAW_RETENTION_USAGE_DAILY_DAYS`, default 400, at least 32 when set).
     pub usage_daily_days: u32,
-    /// `KUBECLAW_EGRESS_EVENT_RETENTION_DAYS` (default 30): both egress tables (`egress_event` by `last_seen`, `egress_workload` by `created_at`).
+    /// `KUBECLAW_EGRESS_EVENT_RETENTION_DAYS` (default 30): both egress tables (`egress_event` by `last_seen`, `egress_workload` by `ended_at` plus 604,860 s, never while live).
     pub egress_event_days: u32,
     /// `KUBECLAW_RETENTION_CONVERSATION_DAYS`: the deployment default idle age of a conversation (0 = keep). Used only by the
     /// coordinator-side conversation step ([`run_conversation_pass`]), never by [`run_pass_until`]'s store classes.

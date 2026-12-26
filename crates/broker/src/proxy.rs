@@ -76,7 +76,7 @@ pub(crate) fn coded_refusal(
 }
 
 /// Writes one operator log line (stderr, and the test sink when installed); the same sink `opaque_error` uses.
-fn log_line(line: String) {
+pub(crate) fn log_line(line: String) {
     if let Some(sink) = LOG_LINES.get() {
         sink.lock().unwrap().push(line.clone());
     }
@@ -111,6 +111,13 @@ pub fn hardened_client_builder_pinned(
         .no_proxy()
         .dns_resolver(pins.clone());
     (builder, pins)
+}
+
+/// The client of one scoped static request: the hardened builder (the production static client is nothing more), its own
+/// pin board and no idle connections.
+fn one_shot_static_client() -> reqwest::Result<(reqwest::Client, Arc<crate::decision::PinnedResolver>)> {
+    let (builder, pins) = hardened_client_builder_pinned(&[], None);
+    Ok((builder.pool_max_idle_per_host(0).build()?, pins))
 }
 
 /// Everything a running broker needs to serve a request. Constructed once
@@ -175,6 +182,8 @@ pub struct AppState {
     /// (test harnesses that never exercise a public entry) or a missing entry client answers a public request with a 500
     /// opaque error -- never a fallback to `http`. The shipped binary always builds `Some`.
     pub public: Option<Arc<crate::public::PublicEgress>>,
+    /// The job gate: the registry client and the pod binding mode every Job token passes through.
+    pub job_gate: Arc<crate::decision::JobGate>,
 }
 
 /// Largest request body the credential proxy (the router fallback, `/s/<uuid>` dynamic egress included)
@@ -524,8 +533,9 @@ pub(crate) fn audit_line(who: Who<'_>, entry_id: &str, dest: &str, decision: &st
     let dest_escaped = escape_for_audit_line(dest);
     let entry_escaped = escape_for_audit_line(entry_id);
     let reason_word = reason_word(reason);
+    let scope = who.scope_suffix();
     log_line(format!(
-        "kubeclaw-broker: audit principal={principal} workload={workload} entry={entry_escaped} dest={dest_escaped} decision={decision} reason={reason_word}"
+        "kubeclaw-broker: audit principal={principal} workload={workload} entry={entry_escaped} dest={dest_escaped} decision={decision} reason={reason_word}{scope}"
     ));
     if let Some(reason) = reason {
         crate::egress_report::report(entry_id, dest, reason, who);
@@ -575,9 +585,10 @@ pub(crate) fn public_audit_text(
     let port = port.map_or_else(|| "-".to_string(), |p| p.to_string());
     let status = status.map_or_else(|| "-".to_string(), |s| s.to_string());
     format!(
-        "kubeclaw-broker: audit principal={principal} workload={workload} entry={entry_id} kind=public host={host} port={port} decision={} status={status} reason={}",
+        "kubeclaw-broker: audit principal={principal} workload={workload} entry={entry_id} kind=public host={host} port={port} decision={} status={status} reason={}{}",
         decision.as_str(),
-        reason_word(reason)
+        reason_word(reason),
+        who.scope_suffix()
     )
 }
 
@@ -763,10 +774,11 @@ async fn proxy_handler(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
+    peer: Option<axum::Extension<crate::PeerAddr>>,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let entry = entry_label(&state, uri.path());
-    let resp = proxy_inner(State(state), method, uri, headers, body).await;
+    let resp = proxy_inner(State(state), method, uri, headers, peer, body).await;
     crate::metrics::record_response(&entry, &resp);
     resp
 }
@@ -776,6 +788,7 @@ async fn proxy_inner(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
+    peer: Option<axum::Extension<crate::PeerAddr>>,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     // A body over `PROXY_MAX_BODY_BYTES` (or one that fails mid-read) is refused with the broker's opaque error
@@ -796,15 +809,17 @@ async fn proxy_inner(
             );
         }
     };
+    let target = uri
+        .path_and_query()
+        .map_or_else(|| uri.path().to_string(), |pq| pq.as_str().to_string());
+    let peer = crate::decision::probe_peer(Mode::Path, &target, peer.map(|axum::Extension(p)| p.0));
     let meta = RequestMeta {
         mode: Mode::Path,
         method: method.clone(),
-        target: uri
-            .path_and_query()
-            .map_or_else(|| uri.path().to_string(), |pq| pq.as_str().to_string()),
+        target,
         headers: headers.clone(),
         body: Some(body.clone()),
-        peer: None,
+        peer,
     };
     match decide(&DecisionCtx::new(&state), meta).await {
         Verdict::Deny(deny) => deny.into_response(),
@@ -841,10 +856,24 @@ async fn send_static(
         Scheme::Tls | Scheme::Tcp => "https",
     };
     // The client resolves nothing itself: it dials exactly the list the decision checked, for the whole request.
-    let _pin = state.static_pins.pin(allow.dial_host(), &allow.dial);
+    // A scoped request gets its own one-shot client (own pin board, no pool): its list was filtered by the task scope and
+    // must not be replaced by another request's pin nor dialled through a connection another request opened.
+    let one_shot = allow.is_scoped().then(one_shot_static_client);
+    let (client, pins) = match &one_shot {
+        Some(Ok((client, pins))) => (client, pins),
+        Some(Err(e)) => {
+            audit_line(who, &allow.entry_id, &allow.audit.dest, "error", Some(Reason::UpstreamError));
+            return opaque_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("entry '{}': scoped client could not be built: {e}", allow.entry_id),
+                "upstream request failed",
+            );
+        }
+        None => (&state.http, &state.static_pins),
+    };
+    let _pin = pins.pin(allow.dial_host(), &allow.dial);
     let upstream_url = format!("{scheme}://{}{}", allow.authority, allow.path_and_query);
-    let upstream_req = state
-        .http
+    let upstream_req = client
         .request(method, upstream_url)
         .headers(out_headers)
         .body(body);
@@ -894,6 +923,132 @@ mod tests {
     use super::*;
     use crate::catalog::CredentialId;
     use axum::http::HeaderValue;
+
+    /// A tiny keep-alive HTTP/1.1 server that answers every request with `name` as the body and counts connections.
+    async fn answering(
+        addr: &str,
+        name: &'static str,
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = conns.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            return;
+                        }
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{name}",
+                            name.len()
+                        );
+                        if sock.write_all(reply.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (at, conns)
+    }
+
+    fn plain_allow(
+        port: u16,
+        dial: &[std::net::SocketAddr],
+        scope_root: &str,
+    ) -> crate::decision::Allow {
+        use crate::decision::{AuditCtx, Route, Scheme, TimeoutClass};
+        crate::decision::Allow {
+            route: Route::Static,
+            entry_id: "e".into(),
+            actor: Some(Actor {
+                principal: "p".into(),
+                workload: "w".into(),
+                turn: String::new(),
+                scope_root: scope_root.into(),
+            }),
+            dial: dial.to_vec(),
+            scheme: Scheme::Plain,
+            authority: format!("api.test:{port}"),
+            path_and_query: "/x".into(),
+            set_headers: vec![],
+            remove_headers: vec![],
+            body: None,
+            needs_body: false,
+            job: None,
+            cap: None,
+            timeout: TimeoutClass::None,
+            audit: AuditCtx {
+                who: None,
+                entry_label: "e".into(),
+                dest: format!("api.test:{port}"),
+                kind: "static".into(),
+                dynamic: None,
+            },
+        }
+    }
+
+    async fn body_of(resp: Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_scoped_request_dials_only_its_own_filtered_list() {
+        let _ = LOG_LINES.get_or_init(Default::default);
+        let state = crate::decision::testkit::state(
+            vec![],
+            KeyRing::generate("k1"),
+            Arc::new(crate::connect::TokioResolver),
+            Arc::new(FileSecretStore {
+                base_dir: std::env::temp_dir(),
+            }),
+        );
+        let (inside, in_conns) = answering("127.0.0.1:0", "in").await;
+        let (outside, out_conns) = answering(&format!("127.0.0.2:{}", inside.port()), "out").await;
+        let port = inside.port();
+        // An earlier unscoped request to the same name opens (and pools) a connection to the outside address.
+        let first = send_static(
+            &state,
+            Method::GET,
+            HeaderMap::new(),
+            Bytes::new(),
+            plain_allow(port, &[outside], ""),
+        )
+        .await;
+        assert_eq!(body_of(first).await, "out");
+        // A concurrent unscoped request holds a later pin for the name that lists the outside address first.
+        let _other = state.static_pins.pin("api.test", &[outside, inside]);
+        let before_out = out_conns.load(std::sync::atomic::Ordering::SeqCst);
+        let scoped = send_static(
+            &state,
+            Method::GET,
+            HeaderMap::new(),
+            Bytes::new(),
+            plain_allow(port, &[inside], "3f2b6d1e-8a54-4c1f-9d57-0a1b2c3d4e5f"),
+        )
+        .await;
+        assert_eq!(
+            body_of(scoped).await,
+            "in",
+            "the scoped request reached the outside address"
+        );
+        assert_eq!(in_conns.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            out_conns.load(std::sync::atomic::Ordering::SeqCst),
+            before_out
+        );
+    }
 
     #[test]
     fn escape_for_audit_line_escapes_every_line_breaking_character() {
@@ -1013,6 +1168,7 @@ mod tests {
                 "user:alice",
                 &[CredentialId("anthropic".into())],
                 std::time::Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let claims = verify_capability_token(&token_header_map(&token), &ring, "anthropic")
@@ -1049,6 +1205,7 @@ mod tests {
                 "user:alice",
                 &[CredentialId("anthropic".into())],
                 std::time::Duration::from_secs(0),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         // Give the clock a moment to pass `exp` (truncated to whole
@@ -1070,6 +1227,7 @@ mod tests {
                 "user:alice",
                 &[CredentialId("other-entry".into())],
                 std::time::Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let refusal = verify_capability_token(&token_header_map(&token), &ring, "anthropic")
@@ -1129,7 +1287,7 @@ mod tests {
 
     #[test]
     fn public_audit_text_format_is_exact_and_has_no_slot_for_a_path_or_query() {
-        let allowed = public_audit_text(Who { principal: "user:alice", workload: "job-1", turn: "" }, "web-public", "api.example.org", Some(443), PublicDecision::Allowed, Some(200), None);
+        let allowed = public_audit_text(Who { principal: "user:alice", workload: "job-1", turn: "", scope_root: "", note: None }, "web-public", "api.example.org", Some(443), PublicDecision::Allowed, Some(200), None);
         assert_eq!(
             allowed,
             "kubeclaw-broker: audit principal=user:alice workload=job-1 entry=web-public kind=public host=api.example.org port=443 decision=allowed status=200 reason=-"
@@ -1163,7 +1321,7 @@ mod tests {
         // public lines are a separate function (F7).
         LOG_LINES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
         audit_line(Who::named("fmt-principal"), "fmt-entry", "10.0.0.1:80", "allowed", None);
-        audit_line(Who { principal: "fmt-p2", workload: "job-7", turn: "t1" }, "fmt-entry2", "10.0.0.1:80", "denied", Some(Reason::DenyList));
+        audit_line(Who { principal: "fmt-p2", workload: "job-7", turn: "t1", scope_root: "", note: None }, "fmt-entry2", "10.0.0.1:80", "denied", Some(Reason::DenyList));
         let logged = LOG_LINES.get().unwrap().lock().unwrap().join("\n");
         assert!(
             logged.contains("kubeclaw-broker: audit principal=fmt-principal workload=- entry=fmt-entry dest=10.0.0.1:80 decision=allowed reason=-"),
@@ -1176,9 +1334,29 @@ mod tests {
     }
 
     #[test]
+    fn scoped_audit_lines_end_with_scope_root() {
+        LOG_LINES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        let mut who = Who::named("scoped-p1");
+        who.scope_root = "7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11";
+        audit_line(who, "scoped-entry", "10.0.0.1:80", "allowed", None);
+        audit_line(who, "scoped-entry", "10.0.0.1:80", "denied", Some(Reason::DenyList));
+        let logged = LOG_LINES.get().unwrap().lock().unwrap().join("\n");
+        assert!(logged.contains("kubeclaw-broker: audit principal=scoped-p1 workload=- entry=scoped-entry dest=10.0.0.1:80 decision=allowed reason=- scope_root=7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11\n"), "{logged}");
+        assert!(logged.ends_with("decision=denied reason=deny_list scope_root=7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11") || logged.contains("decision=denied reason=deny_list scope_root=7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11"), "{logged}");
+        let public = public_audit_text(who, "web-public", "api.example.org", Some(443), PublicDecision::Allowed, Some(200), None);
+        assert_eq!(
+            public,
+            "kubeclaw-broker: audit principal=scoped-p1 workload=- entry=web-public kind=public host=api.example.org port=443 decision=allowed status=200 reason=- scope_root=7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11"
+        );
+        // An unscoped identity is byte-identical to the old line.
+        let plain = public_audit_text(Who::named("scoped-p1"), "web-public", "api.example.org", Some(443), PublicDecision::Allowed, Some(200), None);
+        assert!(plain.ends_with("status=200 reason=-"), "{plain}");
+    }
+
+    #[test]
     fn the_audit_line_carries_reason_and_workload() {
         LOG_LINES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
-        let who = Who { principal: "reason-p", workload: "wl evil\nentry=fake", turn: "" };
+        let who = Who { principal: "reason-p", workload: "wl evil\nentry=fake", turn: "", scope_root: "", note: None };
         audit_line(who, "reason-entry", "h.test:443", "denied", Some(Reason::NotAdmitted));
         let logged = LOG_LINES.get().unwrap().lock().unwrap().clone();
         let line = logged.iter().find(|l| l.contains("principal=reason-p ")).expect("line logged");
@@ -1267,6 +1445,7 @@ mod verify_handler_tests {
             ),
             dynamic: None,
             public: None,
+            job_gate: Arc::new(crate::decision::JobGate::test_bypass()),
         });
         (build_router(state), keyring, dir)
     }
@@ -1376,6 +1555,7 @@ mod verify_handler_tests {
                 "coordinator",
                 &[CredentialId("slack-verify".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let message = b"v0:1700000000:{\"ok\":true}";
@@ -1394,6 +1574,7 @@ mod verify_handler_tests {
                 "coordinator",
                 &[CredentialId("slack-verify".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let message = b"v0:1700000000:{\"ok\":true}";
@@ -1411,6 +1592,7 @@ mod verify_handler_tests {
                 "user:alice",
                 &[CredentialId("slack-verify".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let status = post_verify_status(&app, "slack-verify", &token, b"x", "00").await;
@@ -1428,6 +1610,7 @@ mod verify_handler_tests {
                 "coordinator",
                 &[CredentialId("slack-verify".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let message = b"x";
@@ -1445,6 +1628,7 @@ mod verify_handler_tests {
                 "coordinator",
                 &[CredentialId("some-other-entry".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let status = post_verify_status(&app, "slack-verify", &token, b"x", "00").await;
@@ -1498,6 +1682,7 @@ mod verify_handler_tests {
                 "coordinator",
                 &[CredentialId("not-a-verify-entry".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let status = post_verify_status(&app, "not-a-verify-entry", &token, b"x", "00").await;
@@ -1561,6 +1746,7 @@ mod verify_handler_tests {
                 "coordinator",
                 &[CredentialId("slack-verify".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
 
@@ -1624,6 +1810,7 @@ mod verify_handler_tests {
                 "coordinator",
                 &[CredentialId("slack-verify".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         // 3 MiB of JSON: under the proxy cap, over /verify's own (axum default 2 MiB) limit.
@@ -1687,6 +1874,7 @@ mod verify_handler_tests {
                 "coordinator",
                 &[CredentialId("slack-verify".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         // The `message` field itself (already base64 text) over the cap --
@@ -1721,6 +1909,7 @@ mod verify_handler_tests {
                 "coordinator",
                 &[CredentialId("slack-verify".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let status = get_via_ordinary_path(&app, "/slack-verify/anything", &token).await;
@@ -1740,6 +1929,7 @@ mod verify_handler_tests {
                 "coordinator",
                 &[CredentialId("slack-verify".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let message = b"v0:1700000000:{}";

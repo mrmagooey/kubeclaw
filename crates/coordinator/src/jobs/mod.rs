@@ -145,11 +145,13 @@ pub struct SandboxJob {
 }
 
 /// W14: where a warm pod's `/work` volume comes from. A per-call sandbox's `/work` volume comes from `ToolInvocation::mounts` (a mount at
-/// `/work`); warm sandboxes refuse volumes this cycle, so there is deliberately no PVC variant here.
+/// `/work`); a warm pod's comes from `WarmPodSpec::mounts` the same way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkSource {
     /// A disk-backed emptyDir sized by the sandbox's `work_mib` (clamped to the operator scratch ceiling).
     EmptyDir,
+    /// `/work` is a managed volume: the pod carries a mount at `/work` in `WarmPodSpec::mounts` (and only then).
+    Pvc,
 }
 
 /// W3: what `JobRunner::warm_start` builds one warm sandbox pod from.
@@ -163,6 +165,12 @@ pub struct WarmPodSpec {
     /// The pod's `activeDeadlineSeconds`.
     pub lifetime: std::time::Duration,
     pub work: WorkSource,
+    /// The PVCs the pod mounts, as for a per-call Job (`ToolInvocation::mounts`): managed volumes are labelled on the pod
+    /// (`kubeclaw.io/volumes`, `kubeclaw.io/volume-id-<n>`), deployment claims are read-only. A mount at `/work` replaces the emptyDir.
+    pub mounts: Vec<VolumeMount>,
+    /// Whose behalf the pod starts on: a task-scoped warm pod of a scoped run carries the root's task-scope label and runs under its
+    /// network policy (docs/specs/2026-12-24-v2-task-target-scope.md TS34); every other pod is `Unscoped`.
+    pub scope: kubeclaw_broker::ScopeClaim,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +219,50 @@ impl std::fmt::Display for WarmExecError {
 impl std::error::Error for WarmExecError {}
 
 pub(crate) const WARM_NOT_AVAILABLE: &str = "warm sandboxes are not available";
+pub(crate) const TASK_POLICIES_NOT_AVAILABLE: &str = "per-task network policies are not available";
+pub(crate) const TOOL_JOBS_NOT_AVAILABLE: &str = "listing tool jobs is not available";
+
+/// Where a tool Job stands, as the namespace shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolJobPhase {
+    /// Created and not finished or being deleted.
+    Active,
+    /// `Complete`, `Failed` or `DeadlineExceeded`.
+    Finished,
+    /// Carries a deletion timestamp.
+    Deleting,
+}
+
+/// One foreground or background tool Job found in the namespace, by the id its pod template carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolJobState {
+    pub job_id: uuid::Uuid,
+    pub state: ToolJobPhase,
+}
+
+/// The tool Jobs in the namespace. `complete` is false when the list was cut short, so a Job missing from it proves nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolJobList {
+    pub complete: bool,
+    pub jobs: Vec<ToolJobState>,
+}
+
+/// Which of a root's two policies an object is (`kubeclaw.io/task-scope-policy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskPolicyKind {
+    Egress,
+    Dns,
+    Unknown,
+}
+
+/// One per-task NetworkPolicy as the namespace holds it (TS37, TS38). `root` is `None` when the task-scope label is not a uuid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskPolicy {
+    pub name: String,
+    pub root: Option<uuid::Uuid>,
+    pub kind: TaskPolicyKind,
+    pub hash: Option<String>,
+}
 /// The pod label selector of warm sandbox pods (W6).
 pub const WARM_POD_SELECTOR: &str = "kubeclaw.io/source=sandbox,kubeclaw.io/warm=true";
 
@@ -238,6 +290,16 @@ pub struct ToolInvocation {
     /// call lets the runner draw a random one. Never serialized.
     #[serde(skip)]
     pub job_id: Option<uuid::Uuid>,
+    /// docs/specs/2026-12-24-v2-task-target-scope.md TS10/6.3: the task's target scope for this call, read once per call by the turn
+    /// layer. Selects the scoped token types at the mints of the Job. Never serialized, so the tool's stdin is unchanged; a decoded
+    /// invocation is `Unscoped` (the one place a deserialiser names it, `unscoped_claim`).
+    #[serde(skip, default = "unscoped_claim")]
+    pub scope: kubeclaw_broker::ScopeClaim,
+}
+
+/// The decoder default of `ToolInvocation::scope`: an invocation read from JSON never carries a scope.
+fn unscoped_claim() -> kubeclaw_broker::ScopeClaim {
+    kubeclaw_broker::ScopeClaim::Unscoped
 }
 
 /// V12: one PVC mounted into a tool Job. `volume_id` is `Some` for a managed (leased) volume, `None` for a deployment claim
@@ -580,6 +642,26 @@ pub trait JobRunner: Send + Sync {
         false
     }
 
+    /// TS35: makes the namespace hold exactly `set`'s policies for `root` (create; on a 409 compare the hash annotation and
+    /// replace a different one). Returns `Ok` only when the policies exist with this hash; any failure, a 403 included
+    /// (`k8s::policy_forbidden`), is an `Err` and the caller must not start the pod. A set with no policy makes no call.
+    async fn task_policy_ensure(&self, _root: uuid::Uuid, _set: &k8s::scope_policy::PolicySet) -> anyhow::Result<()> {
+        anyhow::bail!(TASK_POLICIES_NOT_AVAILABLE)
+    }
+    /// The per-task policies in the namespace (labelled `managed-by=kubeclaw` and `task-scope`).
+    async fn task_policies(&self) -> anyhow::Result<Vec<TaskPolicy>> {
+        anyhow::bail!(TASK_POLICIES_NOT_AVAILABLE)
+    }
+    /// The foreground and background tool Jobs in the namespace (the registry sweep's view of what is alive).
+    async fn tool_jobs(&self) -> anyhow::Result<ToolJobList> {
+        anyhow::bail!(TOOL_JOBS_NOT_AVAILABLE)
+    }
+    /// Deletes one per-task policy. Refuses a name that is not `kc-task-<uuid>` or `kc-task-<uuid>-dns` and leaves an object
+    /// that lacks the `managed-by` or task-scope label alone; a 404 is `Ok`.
+    async fn task_policy_delete(&self, _name: &str) -> anyhow::Result<()> {
+        anyhow::bail!(TASK_POLICIES_NOT_AVAILABLE)
+    }
+
     /// V12: create the managed PVC (ownerless; labels `kubeclaw.io/volume`, `-id`, `-class`; RWO). A 409 adopts the existing PVC
     /// only when its `kubeclaw.io/volume-id` label equals `spec.volume_id`, else it is an error. Does not wait for `Bound`.
     async fn volume_create(&self, _spec: &VolumeSpec) -> anyhow::Result<()> {
@@ -860,7 +942,7 @@ mod tests {
         let tool = manifest("web_search", vec!["brave_search"]);
         let creds = credential_ids(&tool, &Catalog::default()).unwrap();
         let token = ring
-            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
+            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped)
             .expect("mint should succeed");
         let claims = ring.verify(&token).expect("freshly minted token verifies");
         assert_eq!(claims.creds, vec!["brave_search".to_string()]);
@@ -872,7 +954,7 @@ mod tests {
         let tool = manifest("multi", vec!["brave_search", "internal_rag"]);
         let creds = credential_ids(&tool, &Catalog::default()).unwrap();
         let token = ring
-            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
+            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped)
             .unwrap();
         let claims = ring.verify(&token).unwrap();
         let mut got = claims.creds.clone();
@@ -892,7 +974,7 @@ mod tests {
         let tool = manifest("no_creds_tool", vec![]);
         let creds = credential_ids(&tool, &Catalog::default()).unwrap();
         let token = ring
-            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
+            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped)
             .unwrap();
         let claims = ring.verify(&token).unwrap();
         assert!(claims.creds.is_empty());
@@ -901,6 +983,7 @@ mod tests {
     fn tunnel_catalog() -> kubeclaw_broker::Catalog {
         kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "tunnel-echo".to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
@@ -933,6 +1016,7 @@ mod tests {
     fn verify_catalog() -> kubeclaw_broker::Catalog {
         kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "slack-verify".to_string(),
                 destination: kubeclaw_broker::Destination::Verify {
@@ -965,6 +1049,7 @@ mod tests {
     fn public_catalog() -> kubeclaw_broker::Catalog {
         kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "web-public".to_string(),
                 destination: kubeclaw_broker::Destination::Public {
@@ -992,7 +1077,7 @@ mod tests {
             .expect("a public entry is a usable credential");
         assert_eq!(creds, vec![CredentialId("web-public".to_string())]);
         let token = ring
-            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
+            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped)
             .unwrap();
         assert_eq!(
             ring.verify(&token).unwrap().creds,
@@ -1013,7 +1098,7 @@ mod tests {
         let creds = credential_ids(&tool, &Catalog::default())
             .expect("an ordinary credential must still resolve");
         let token = ring
-            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
+            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped)
             .unwrap();
         assert_eq!(
             ring.verify(&token).unwrap().creds,

@@ -15,7 +15,7 @@ use super::{
 use crate::capability::health::Source;
 use super::listing::{resolve_listed_tool, ListedTool, ResolveFailure};
 use crate::capability::structured;
-use crate::capability::{delegation_ttl, mcp::MCP_PROTOCOL_VERSION, CallContext, ErrorClass, McpTarget, McpTool, CAPABILITY_CALL_TIMEOUT};
+use crate::capability::{delegation_ttl, mcp::MCP_PROTOCOL_VERSION, CallContext, ErrorClass, McpTarget, McpTool};
 use crate::principal_claims::{
     mint_workload_identity, ClaimsContext, ClaimsMintError, WorkloadIdentityRequest,
 };
@@ -103,7 +103,7 @@ fn mint_child(
         .duration_since(SystemTime::now())
         .map_err(|_| anyhow::anyhow!("parent token has already expired"))?;
     state.keyring.mint_delegation(
-        &DelegationClaims {
+        &DelegationClaims { cid: claims.cid.clone(),
             agent_run: claims.agent_run.clone(),
             guard_hops,
             sub: claims.sub.clone(),
@@ -115,6 +115,8 @@ fn mint_child(
             depth: child_depth,
             epoch: claims.epoch,
             task_id: claims.task_id.clone(),
+            // A nested call stays in its parent's scope.
+            scope: claims.scope.clone(),
         },
         ttl,
     )
@@ -663,7 +665,7 @@ async fn run_mcp_guards(
     // what they did not use, also when this future is dropped (a D7 cancel, a turn end).
     let longest = hooks::max_gateway_guard_budget(&env, &subject).await?;
     let _stretch = (!longest.is_zero()).then(|| stretch_deadline(longest));
-    hooks::run_gateway_tool_call_hooks(&env, &subject, name, capability, raw_tool, arguments).await
+    hooks::run_gateway_tool_call_hooks(&env, &subject, name, capability, raw_tool, arguments, &claims.scope).await
 }
 
 /// The `/mcp` refusal for a call a guard asked to hold for the user's approval (docs/specs/2026-11-12-v2-tool-call-ask.md 4.5): a
@@ -1195,23 +1197,11 @@ async fn check_arguments(
     tool: &McpTool,
     check: &crate::turn::tools::ToolArgsCheck,
 ) -> Result<(), Early> {
-    let warn = || warn_broken_schema_once(&plan.y, state.health.epoch(&plan.y));
-    match check.check_with(&plan.name, &tool.input_schema, &plan.arguments, warn) {
+    let site = crate::schema_guard::SchemaSite { kind: crate::schema_guard::SchemaKind::Input, capability: &plan.y, tool: &plan.raw };
+    match check.check(&plan.name, &site, &tool.input_schema, &plan.arguments) {
         Ok(()) => Ok(()),
         Err(message) => Err(tool_exit(state, claims, principal, plan, "invalid_arguments", &message).await),
     }
-}
-
-/// Whether a callee's broken input schema is logged now: once per (capability, health epoch), so a callee that publishes one does not
-/// log on every call. The set is bounded (cleared when full; at worst a warning repeats).
-fn warn_broken_schema_once(capability: &str, epoch: u64) -> bool {
-    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(String, u64)>>> = std::sync::Mutex::new(None);
-    let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
-    let set = seen.get_or_insert_with(Default::default);
-    if set.len() >= 1024 {
-        set.clear();
-    }
-    set.insert((capability.to_string(), epoch))
 }
 
 /// Step 9: the argument guards. Returns the guard's name when it rewrote the call (`plan.arguments` then holds the new arguments).
@@ -1327,23 +1317,48 @@ async fn callee_credentials(
         Err(e) => {
             // The turn loop's per-call posture: a result the caller can recover from.
             tracing::error!(error = ?e, capability = ?y, "minting a child delegation failed");
+            if crate::turn::scope_mint_oversize(&e) {
+                crate::target_scope_metrics::record_scoped_refusal(crate::target_scope_metrics::ScopedRefusal::MintOversize);
+                return Err(Early::Result(is_error_result(crate::turn::SCOPE_MINT_REFUSAL)));
+            }
             Err(Early::Result(is_error_result("capability call failed: delegation unavailable")))
         }
     }
 }
 
-/// How long the dial may take: `min(CAPABILITY_CALL_TIMEOUT, remaining - 1 s)` of the request deadline. The guards (step 9) run after the
+/// How long the dial may take: `min(tool_timeout, remaining - 1 s)` of the request deadline (`tool_timeout` is the call's effective
+/// timeout, the client default unless the tool declares another one). The guards (step 9) run after the
 /// charge (step 8), so the 2 s floor is checked here, after the charge too: less left than that ends the call without a dial as a clean
 /// `isError` (`CODE_DEADLINE`) with the quota unit and nested budget it was charged staying spent. Outside a request deadline (`None`)
-/// the dial keeps the capability call timeout.
-async fn dial_timeout(state: &GatewayState, claims: &DelegationClaims, principal: PrincipalId, plan: &CallPlan) -> Result<Duration, Early> {
-    let Some(remaining) = deadline_remaining() else {
-        return Ok(CAPABILITY_CALL_TIMEOUT);
-    };
-    if remaining < DIAL_FLOOR {
-        return Err(tool_exit(state, claims, principal, plan, CODE_DEADLINE, TEXT_DEADLINE).await);
+/// the dial keeps `tool_timeout`.
+async fn dial_timeout(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+    principal: PrincipalId,
+    plan: &CallPlan,
+    tool_timeout: Duration,
+) -> Result<Duration, Early> {
+    match bounded_dial(tool_timeout, deadline_remaining()) {
+        Some(t) => Ok(t),
+        None => Err(tool_exit(state, claims, principal, plan, CODE_DEADLINE, TEXT_DEADLINE).await),
     }
-    Ok(CAPABILITY_CALL_TIMEOUT.min(remaining - Duration::from_secs(1)))
+}
+
+/// The dial time for a call allowed `tool_timeout` with `remaining` of the request deadline left; `None` when less than `DIAL_FLOOR` is left.
+fn bounded_dial(tool_timeout: Duration, remaining: Option<Duration>) -> Option<Duration> {
+    let Some(remaining) = remaining else {
+        return Some(tool_timeout);
+    };
+    (remaining >= DIAL_FLOOR).then(|| tool_timeout.min(remaining - Duration::from_secs(1)))
+}
+
+/// How long this nested `tools/call` may take and whether that is longer than the client's default. The request deadline is not
+/// consulted (`left` is `None`): an extended call stretches it (`stretch_deadline`) and `dial_timeout` bounds the dial by what is
+/// left afterwards (docs/specs/2026-12-24-v2-long-running-tools.md LT9).
+fn nested_call_timeout(state: &GatewayState, plan: &CallPlan) -> (Duration, Duration) {
+    let default = state.capabilities.default_call_timeout();
+    let declared = plan.cap.tool_timeouts.get(plan.raw.as_str()).map(|s| Duration::from_secs(u64::from(*s)));
+    (crate::capability::effective_call_timeout(declared, state.capability_tool_timeout_max, default, None), default)
 }
 
 /// Step 11: dials the callee with a FRESH identity token and, iff it declares `uses`, a child delegation.
@@ -1368,9 +1383,15 @@ async fn dial_call(
     let upstream = target.is_broker();
     let (identity, delegation) = callee_credentials(state, claims, headers, principal, plan, upstream).await?;
     // Only the delegation's own turn id is forwarded; the caller's `_meta` never is; an upstream callee gets no context at all.
-    let call = if upstream { CallContext::default() } else { CallContext { turn_id: claims.turn_id.clone(), ..Default::default() } };
+    let mut call = if upstream { CallContext::default() } else { CallContext { turn_id: claims.turn_id.clone(), ..Default::default() } };
+    // An extended call first lengthens the request deadline by what it needs beyond the default; the stretch is held to the end of the dial.
+    let (effective, default) = nested_call_timeout(state, plan);
+    let extended = effective > default;
+    let _stretch = extended.then(|| stretch_deadline(effective - default));
+    // The client's own per-request timeout must not cut the call before `within` does.
+    call.call_timeout = Some(effective);
     // C10 D5: the guards are done and the time they took is counted; what is left of the request deadline bounds the dial.
-    let timeout = dial_timeout(state, claims, principal, plan).await?;
+    let timeout = dial_timeout(state, claims, principal, plan, effective).await?;
     let epoch = state.health.epoch(y);
     let raw = plan.raw.as_str();
     // Direct keeps today's `call_tool` call EXACTLY (it drops `_meta`) under the per-call timeout; only a broker target uses the new surface.
@@ -1396,6 +1417,8 @@ async fn dial_call(
     state.health.record_outcome(y, epoch, Source::Call, &called); // spec 9.1 site 5
     // A dial that ran out of time after the charge is a clean isError (not a 504); the health observation above counts it as a failure.
     if called.as_ref().err().and_then(crate::capability::classify).is_some_and(|(class, _)| class == ErrorClass::Timeout) {
+        let in_call = called.as_ref().err().is_some_and(crate::capability::timed_out_in_call);
+        crate::capability::metrics::record_call_timeout(y, extended && in_call);
         return Err(tool_exit(state, claims, principal, plan, CODE_CALL_TIMED_OUT, TEXT_CALL_TIMED_OUT).await);
     }
     Ok(match called {
@@ -1405,7 +1428,7 @@ async fn dial_call(
             // the fixed isError (the caller never sees the invalid data) that the metric and the activity event count as a callee error.
             // The isError result already yields callee_error for the metric and the activity event (asserted in tests/gateway_pipeline.rs tools_call_replaces_invalid_structured_content_with_the_fixed_error).
             let (r, _mismatch) = match listed.tool.output_schema.as_ref() {
-                Some(schema) => structured::finish(&format!("{y}/{raw}"), r, Some(schema), &listed.output_check),
+                Some(schema) => structured::finish(y, raw, r, Some(schema), &listed.output_check),
                 None => (r, false),
             };
             let mut v = json!({"content": r.content, "isError": r.is_error});
@@ -1579,7 +1602,7 @@ mod tests {
     }
 
     fn parent_claims() -> DelegationClaims {
-        DelegationClaims {
+        DelegationClaims { cid: None,
             agent_run: None,
             guard_hops: None,
             sub: uuid::Uuid::new_v4().to_string(),
@@ -1591,7 +1614,19 @@ mod tests {
             depth: 1,
             epoch: Some(0),
             task_id: None,
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
+    }
+
+    #[test]
+    fn dial_timeout_uses_the_tool_timeout_and_the_stretched_deadline() {
+        let s = Duration::from_secs;
+        assert_eq!(bounded_dial(s(120), Some(s(133))), Some(s(120)), "the default tool timeout under the base deadline: the old value");
+        assert_eq!(bounded_dial(s(250), Some(s(130) + s(133))), Some(s(250)), "an extended call after its stretch");
+        assert_eq!(bounded_dial(s(250), Some(s(10))), Some(s(9)), "the deadline bounds the dial");
+        assert_eq!(bounded_dial(s(120), Some(s(2))), Some(s(1)), "at the floor");
+        assert_eq!(bounded_dial(s(120), Some(Duration::from_millis(1999))), None, "below the floor: no dial");
+        assert_eq!(bounded_dial(s(250), None), Some(s(250)), "outside a request deadline");
     }
 
     #[test]
@@ -1661,7 +1696,7 @@ mod tests {
     }
 
     fn turn_claims(p: uuid::Uuid, channel: Option<&str>) -> DelegationClaims {
-        DelegationClaims {
+        DelegationClaims { cid: Some(DelegationClaims::test_turn_cid()),
             agent_run: None,
             guard_hops: None,
             sub: p.to_string(),
@@ -1673,6 +1708,7 @@ mod tests {
             depth: 1,
             epoch: None,
             task_id: None,
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -1698,9 +1734,49 @@ mod tests {
         assert!(mint_child(&st, &c, "b", 2, &past, None).is_err());
     }
 
+    #[tokio::test]
+    async fn mint_child_copies_the_cid() {
+        let st = state();
+        let cid = uuid::Uuid::new_v4().to_string();
+        let turn_parent = DelegationClaims { cid: Some(cid.clone()), ..turn_claims(uuid::Uuid::new_v4(), Some("c")) };
+        let parent = st.keyring.mint_delegation(&turn_parent, Duration::from_secs(90)).unwrap();
+        let child = mint_child(&st, &turn_parent, "b", 2, &parent, None).unwrap();
+        let v = st.keyring.verify_delegation(&child).unwrap();
+        assert_eq!(v.cid.as_deref(), Some(cid.as_str()), "the child carries the parent's call id");
+        let grandchild = mint_child(&st, &v, "c", 3, &child, None).unwrap();
+        assert_eq!(st.keyring.verify_delegation(&grandchild).unwrap().cid.as_deref(), Some(cid.as_str()));
+        // A service-mode parent has none, and so does its child.
+        let svc = parent_claims();
+        let sp = st.keyring.mint_delegation(&svc, Duration::from_secs(90)).unwrap();
+        let sc = mint_child(&st, &svc, "b", 2, &sp, None).unwrap();
+        assert_eq!(st.keyring.verify_delegation(&sc).unwrap().cid, None);
+    }
+
+    #[tokio::test]
+    async fn mint_child_inherits_the_parents_scope() {
+        use kubeclaw_broker::{ScopeClaim, TargetScope};
+        let st = state();
+        let scope = TargetScope::parse(&serde_json::json!({"targets": [{"host": "api.example.com"}]})).unwrap();
+        let root = uuid::Uuid::new_v4();
+        let scoped = ScopeClaim::Scoped { root, scope: std::sync::Arc::new(scope.clone()) };
+        let scoped_parent = DelegationClaims { scope: scoped.clone(), ..turn_claims(uuid::Uuid::new_v4(), Some("c")) };
+        let parent = st.keyring.mint_delegation(&scoped_parent, Duration::from_secs(90)).unwrap();
+        let child = mint_child(&st, &scoped_parent, "b", 2, &parent, None).unwrap();
+        let v = st.keyring.verify_delegation(&child).unwrap();
+        assert_eq!(v.scope, scoped, "the child carries the parent's root and targets");
+        // A scoped lineage never turns unscoped through a second hop.
+        let grandchild = mint_child(&st, &v, "c", 3, &child, None).unwrap();
+        assert_eq!(st.keyring.verify_delegation(&grandchild).unwrap().scope, scoped);
+        // An unscoped (service) parent stays unscoped.
+        let unscoped = parent_claims();
+        let up = st.keyring.mint_delegation(&unscoped, Duration::from_secs(90)).unwrap();
+        let uc = mint_child(&st, &unscoped, "b", 2, &up, None).unwrap();
+        assert_eq!(st.keyring.verify_delegation(&uc).unwrap().scope, ScopeClaim::Unscoped);
+    }
+
     #[test]
     fn gateway_guard_ids_name_the_audit_row_and_the_callers_own_guard() {
-        let turn = DelegationClaims {
+        let turn = DelegationClaims { cid: Some(DelegationClaims::test_turn_cid()),
             agent_run: None,
             guard_hops: None,
             sub: "s".into(),
@@ -1712,6 +1788,7 @@ mod tests {
             depth: 1,
             epoch: None,
             task_id: None,
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         };
         let ids = gateway_guard_ids(&turn);
         assert_eq!(

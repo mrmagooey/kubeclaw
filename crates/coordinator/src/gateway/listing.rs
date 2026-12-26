@@ -680,6 +680,7 @@ mod tests {
     }
     fn claims() -> DelegationClaims {
         DelegationClaims {
+            cid: None,
             agent_run: None,
             guard_hops: None,
             sub: uuid::Uuid::new_v4().to_string(),
@@ -691,6 +692,7 @@ mod tests {
             depth: 1,
             epoch: Some(0),
             task_id: None,
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
     fn manifest(policy: Option<ToolPolicy>) -> registry::CapabilityManifest {

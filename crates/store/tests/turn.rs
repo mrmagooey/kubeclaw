@@ -633,6 +633,7 @@ async fn the_user_row_insert_nulls_the_turn_payload_in_its_own_transaction() {
         content: &content,
         attachment_shas: &[],
         native_identity: None,
+        sender_principal: None,
         native_message_id: None,
         retained: &[],
     };

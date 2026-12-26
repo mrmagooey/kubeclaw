@@ -45,6 +45,8 @@ const LIFECYCLE_HOOKS: [&str; 3] = [
     "kubeclaw/on_principal_erased",
 ];
 static LIFECYCLE_LOG: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+/// Every `notifications/cancelled` this vehicle received (`{request_id, reason}`), read back through `cancel_events`.
+static CANCEL_LOG: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 
 /// The most conversations whose last `on_turn_post` arguments are remembered; at the cap the OLDEST is evicted.
 const MAX_POST_RECORDS: usize = 256;
@@ -135,6 +137,15 @@ fn record_lifecycle(log: &Mutex<Vec<Value>>, arguments: &Value) -> Value {
         .unwrap()
         .push(json!({"event": event, "principal": args.principal, "event_id": args.event_id}));
     hook_json(HookResult::text("ok"))
+}
+
+/// Records one `notifications/cancelled` (bounded: the oldest entries are dropped past 256).
+fn record_cancel(log: &Mutex<Vec<Value>>, params: &Value) {
+    let mut log = log.lock().unwrap();
+    if log.len() >= 256 {
+        log.remove(0);
+    }
+    log.push(json!({"request_id": params.get("requestId").cloned().unwrap_or(Value::Null), "reason": params.get("reason").cloned().unwrap_or(Value::Null)}));
 }
 
 /// The recorded list as JSON text.
@@ -758,7 +769,29 @@ fn jsonrpc_error_code(id: Value, code: i64, message: &str) -> Value {
 
 /// Every `kubeclaw/on_*` hook entry is declared a second time under its dotted spelling (`kubeclaw.on_*`).
 fn tools_list_result() -> Value {
+    tools_list_with(test_tools_enabled())
+}
+
+/// `KUBECLAW_ECHO_TEST_TOOLS=1` turns on the tools that exist only for the e2e suite (`start_scoped_run`). Off by default: a normal install of
+/// this reference never lists them and refuses a call to them.
+fn test_tools_enabled() -> bool {
+    std::env::var("KUBECLAW_ECHO_TEST_TOOLS").is_ok_and(|v| v == "1")
+}
+
+/// The e2e-only tool definition.
+fn scoped_run_tool() -> Value {
+    json!({
+        "name": "start_scoped_run",
+        "description": "Test-only (listed only with KUBECLAW_ECHO_TEST_TOOLS=1). Starts a BACKGROUND subagent run of the capability task `external_id` through the workload gateway, with an optional `target_scope` (absent: the run inherits the scope of the task) and an optional `idempotency_key`, and returns the gateway's status and run view. It forwards `target_scope` unchanged when given and mints the task delegation itself from the capability's own service token (`KUBECLAW_ECHO_SERVICE_TOKEN`, read from the pod environment, never from arguments).",
+        "inputSchema": {"type":"object","properties":{"external_id":{"type":"string"},"profile":{"type":"string"},"task":{"type":"string"},"target_scope":{"type":"object"},"idempotency_key":{"type":"string"}},"required":["external_id","profile","task"]}
+    })
+}
+
+fn tools_list_with(test_tools: bool) -> Value {
     let mut list = slash_tools_list();
+    if test_tools {
+        list["tools"].as_array_mut().unwrap().push(scoped_run_tool());
+    }
     let tools = list["tools"].as_array_mut().unwrap();
     let dotted: Vec<Value> = tools
         .iter()
@@ -806,6 +839,15 @@ fn slash_tools_list() -> Value {
                 "annotations": {"readOnlyHint": true}
             },
             {
+                "name": "cycle_schema",
+                "description": "Returns `value` as structuredContent {\"echo\": value}. Its input and output schemas refer to each other in a cycle (a recursive schema the coordinator must accept without evaluating).",
+                "inputSchema": {"type": "object", "properties": {"value": {"type": "string"}, "node": {"$ref": "#/$defs/a"}}, "required": ["value"],
+                                "$defs": {"a": {"type": "object", "properties": {"next": {"$ref": "#/$defs/b"}}}, "b": {"type": "object", "properties": {"next": {"$ref": "#/$defs/a"}}}}},
+                "outputSchema": {"type": "object", "properties": {"echo": {"type": "string"}, "node": {"$ref": "#/$defs/a"}}, "required": ["echo"],
+                                 "$defs": {"a": {"type": "object", "properties": {"next": {"$ref": "#/$defs/b"}}}, "b": {"type": "object", "properties": {"next": {"$ref": "#/$defs/a"}}}}},
+                "annotations": {"readOnlyHint": true}
+            },
+            {
                 "name": "chat",
                 "description": "Sends `prompt` as one user message through the workload gateway's POST /v1/chat/completions using this call's delegation token (the manifest must declare uses.chat).",
                 "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}}, "required": ["prompt"]}
@@ -834,6 +876,16 @@ fn slash_tools_list() -> Value {
                 "name": "sleep_serial",
                 "description": "Exactly `sleep` under another name, so a batch can hold a timestamped call the capability's parallel_tools does not list.",
                 "inputSchema": {"type": "object", "properties": {"ms": {"type": "integer", "minimum": 0, "maximum": 10000}}, "required": ["ms"]}
+            },
+            {
+                "name": "slow_progress",
+                "description": "Answers after `seconds` seconds, sending one `notifications/progress` per second (progress = elapsed, total = seconds, message `tick <n>`) as a server-sent event stream when the call carries a progress token. A vehicle for long tool calls and progress.",
+                "inputSchema": {"type": "object", "properties": {"seconds": {"type": "integer", "minimum": 1, "maximum": 300}}, "required": ["seconds"]}
+            },
+            {
+                "name": "cancel_events",
+                "description": "Returns, as JSON text, the `notifications/cancelled` this vehicle received ([{request_id, reason}]), for tests.",
+                "inputSchema": {"type": "object"}
             },
             {
                 "name": "echo_args",
@@ -1023,6 +1075,11 @@ fn handle_tools_call_for(
             }
             Ok(result)
         }
+        "cycle_schema" => Ok(json!({
+            "content": [],
+            "structuredContent": {"echo": arguments.get("value").and_then(Value::as_str).unwrap_or("")},
+            "isError": false
+        })),
         "structured_echo" => {
             let echo = if arguments.get("bad").and_then(Value::as_bool) == Some(true) {
                 json!(42)
@@ -1316,6 +1373,59 @@ async fn delegate_run(state: &AppState, delegation: Option<String>, arguments: &
     })
 }
 
+/// `start_scoped_run`: mints the task delegation of `external_id` with the capability's own `service_token` (from the pod environment), then POSTs `{background: true, profile, task,
+/// target_scope}` (the scope exactly as given) to `POST /v1/agent-runs` with the optional `Idempotency-Key`. Returns `<status> <body>`; a
+/// gateway refusal is an `isError` result carrying the status and body, so a test reads the refusal's code.
+async fn start_scoped_run(state: &AppState, service_token: Option<String>, arguments: &Value) -> Value {
+    let text = |k: &str| arguments.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
+    let (Some(external_id), Some(profile), Some(task)) = (text("external_id"), text("profile"), text("task")) else {
+        return error_result("start_scoped_run needs string `external_id`, `profile` and `task`".into());
+    };
+    let Some(service_token) = service_token.filter(|t| !t.is_empty()) else {
+        return error_result("start_scoped_run: this pod has no service token (KUBECLAW_ECHO_SERVICE_TOKEN)".into());
+    };
+    // Absent: the run inherits the start's scope (the body carries no `target_scope`). Present: it must be an object.
+    let scope = match arguments.get("target_scope") {
+        None | Some(Value::Null) => None,
+        Some(s) if s.is_object() => Some(s),
+        Some(_) => return error_result("start_scoped_run needs an object `target_scope` when one is given".into()),
+    };
+    let minted = state
+        .http
+        .post(format!("{}/v1/tasks/{external_id}/delegation", state.gateway_url))
+        .header("x-kubeclaw-delegation", &service_token)
+        .send()
+        .await;
+    let delegation = match minted {
+        Ok(r) if r.status().is_success() => r.json::<Value>().await.ok().and_then(|v| v["delegation"].as_str().map(str::to_string)),
+        Ok(r) => return error_result(format!("task delegation refused: {}", r.status().as_u16())),
+        Err(e) => return error_result(format!("gateway unreachable: {e}")),
+    };
+    let Some(delegation) = delegation else {
+        return error_result("the task delegation answer carried no delegation".into());
+    };
+    let mut body = json!({"background": true, "profile": profile, "task": task});
+    if let Some(scope) = scope {
+        body["target_scope"] = scope.clone();
+    }
+    let mut request = state
+        .http
+        .post(format!("{}/v1/agent-runs", state.gateway_url))
+        .header("x-kubeclaw-delegation", delegation)
+        .json(&body);
+    if let Some(key) = text("idempotency_key") {
+        request = request.header("Idempotency-Key", key);
+    }
+    match request.send().await {
+        Ok(r) => {
+            let status = r.status();
+            let raw = r.text().await.unwrap_or_default();
+            json!({"content": [{"type": "text", "text": format!("{} {raw}", status.as_u16())}], "isError": !status.is_success()})
+        }
+        Err(e) => error_result(format!("gateway unreachable: {e}")),
+    }
+}
+
 /// The largest `ms` a `sleep` call accepts.
 const MAX_SLEEP_MS: u64 = 10_000;
 
@@ -1336,6 +1446,47 @@ async fn sleep_tool(arguments: &Value) -> Value {
     tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
     let end_ms = unix_ms();
     json!({"content": [{"type": "text", "text": format!("{{\"start_ms\":{start_ms},\"end_ms\":{end_ms}}}")}], "isError": false})
+}
+
+/// The most seconds a `slow_progress` call accepts.
+const MAX_SLOW_PROGRESS_SECONDS: u64 = 300;
+
+/// The pause between two `slow_progress` ticks (1 s; `SLOW_PROGRESS_TICK_MS` shortens it for a local run).
+fn slow_progress_tick() -> Duration {
+    let ms = std::env::var("SLOW_PROGRESS_TICK_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|m| *m > 0).unwrap_or(1000);
+    Duration::from_millis(ms)
+}
+
+/// `slow_progress`: a `text/event-stream` answer. One `notifications/progress` per `tick` (only when the call carried a progress
+/// token, which is echoed verbatim), then the JSON-RPC result. An out-of-range `seconds` is an `isError` result value.
+fn slow_progress_response(id: Value, arguments: &Value, token: Option<Value>, tick: Duration) -> Result<Response, Value> {
+    let Some(seconds) = arguments.get("seconds").and_then(Value::as_u64).filter(|s| (1..=MAX_SLOW_PROGRESS_SECONDS).contains(s)) else {
+        return Err(error_result(format!("seconds is required: an integer from 1 to {MAX_SLOW_PROGRESS_SECONDS}")));
+    };
+    let frames = futures_util::stream::unfold(0u64, move |n| {
+        let (id, token) = (id.clone(), token.clone());
+        async move {
+            if n > seconds {
+                return None;
+            }
+            tokio::time::sleep(tick).await;
+            let n = n + 1;
+            let msg = if n <= seconds {
+                match &token {
+                    Some(t) => json!({"jsonrpc": "2.0", "method": "notifications/progress",
+                        "params": {"progressToken": t, "progress": n, "total": seconds, "message": format!("tick {n}")}}),
+                    None => return Some((Ok::<_, std::convert::Infallible>(String::new()), n)),
+                }
+            } else {
+                let text = format!("slept {seconds} s");
+                jsonrpc_result(id, json!({"content": [{"type": "text", "text": text}], "isError": false}))
+            };
+            Some((Ok(format!("data: {msg}\n\n")), n))
+        }
+    });
+    let mut resp = Response::new(axum::body::Body::from_stream(frames));
+    resp.headers_mut().insert("content-type", HeaderValue::from_static("text/event-stream"));
+    Ok(resp)
 }
 
 /// `fetch_attachment`: GETs the gateway's `/v1/attachments/:handle` with this call's delegation and reports what arrived
@@ -1533,7 +1684,20 @@ async fn mcp_handler(
         return reply(StatusCode::OK, None, jsonrpc_result(id, sleep_tool(&arguments).await));
     }
 
-    if method == "tools/call" && (tool == "embed" || tool == "chat" || tool == "fetch_attachment" || tool == "delegate_run") {
+    if method == "tools/call" && tool == "slow_progress" {
+        let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+        let token = params["_meta"].get("progressToken").cloned();
+        return match slow_progress_response(id.clone(), &arguments, token, slow_progress_tick()) {
+            Ok(resp) => resp,
+            Err(e) => reply(StatusCode::OK, None, jsonrpc_result(id, e)),
+        };
+    }
+
+    if method == "tools/call" && tool == "cancel_events" {
+        return reply(StatusCode::OK, None, jsonrpc_result(id, events_result(&CANCEL_LOG)));
+    }
+
+    if method == "tools/call" && (tool == "embed" || tool == "chat" || tool == "fetch_attachment" || tool == "delegate_run" || tool == "start_scoped_run") {
         let delegation = headers
             .get("x-kubeclaw-delegation")
             .and_then(|v| v.to_str().ok())
@@ -1545,6 +1709,12 @@ async fn mcp_handler(
             fetch_attachment(&state, delegation, &arguments).await
         } else if tool == "delegate_run" {
             delegate_run(&state, delegation, &arguments).await
+        } else if tool == "start_scoped_run" {
+            if test_tools_enabled() {
+                start_scoped_run(&state, std::env::var("KUBECLAW_ECHO_SERVICE_TOKEN").ok(), &arguments).await
+            } else {
+                error_result("start_scoped_run is a test tool and is not enabled on this install".into())
+            }
         } else {
             chat(&state, delegation, &arguments).await
         };
@@ -1563,6 +1733,9 @@ async fn mcp_handler(
                     jsonrpc_error(id, "unknown or missing Mcp-Session-Id"),
                 );
             }
+        }
+        if method == "notifications/cancelled" {
+            record_cancel(&CANCEL_LOG, &params);
         }
         return StatusCode::ACCEPTED.into_response();
     }
@@ -1690,6 +1863,75 @@ async fn main() {
 mod tests {
     use super::*;
     use kubeclaw_capability_sdk::{GroupClaim, KeyRing, PrincipalClaims};
+
+    // ---- slow_progress: a streamed answer with one progress notification per tick ----
+
+    async fn sse_body(resp: Response) -> (String, String) {
+        let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (ct, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    fn sse_messages(body: &str) -> Vec<Value> {
+        body.split("\n\n")
+            .filter_map(|e| e.strip_prefix("data: "))
+            .map(|d| serde_json::from_str(d).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn slow_progress_streams_one_notification_per_second_then_the_answer() {
+        let resp = slow_progress_response(json!(7), &json!({"seconds": 2}), Some(json!(7)), Duration::from_millis(5)).unwrap();
+        let (ct, body) = sse_body(resp).await;
+        assert!(ct.starts_with("text/event-stream"), "{ct}");
+        let msgs = sse_messages(&body);
+        assert_eq!(msgs.len(), 3, "{body}");
+        for (i, m) in msgs[..2].iter().enumerate() {
+            assert_eq!(m["method"], "notifications/progress");
+            assert_eq!(m["params"]["progressToken"], 7);
+            assert_eq!(m["params"]["progress"], i as u64 + 1);
+            assert_eq!(m["params"]["total"], 2);
+            assert_eq!(m["params"]["message"], format!("tick {}", i + 1));
+        }
+        assert_eq!(msgs[2]["id"], 7);
+        assert_eq!(msgs[2]["result"]["isError"], false);
+    }
+
+    #[tokio::test]
+    async fn slow_progress_without_a_token_sends_only_the_answer() {
+        let resp = slow_progress_response(json!(1), &json!({"seconds": 1}), None, Duration::from_millis(5)).unwrap();
+        let msgs = sse_messages(&sse_body(resp).await.1);
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0]["result"].is_object());
+    }
+
+    #[test]
+    fn slow_progress_rejects_out_of_range_seconds() {
+        for bad in [json!({}), json!({"seconds": 0}), json!({"seconds": 301}), json!({"seconds": -1}), json!({"seconds": "2"}), json!({"seconds": 1.5})] {
+            let e = slow_progress_response(json!(1), &bad, None, Duration::from_millis(1)).unwrap_err();
+            assert_eq!(e["isError"], true, "{bad}");
+        }
+        assert!(slow_progress_response(json!(1), &json!({"seconds": 300}), None, Duration::from_millis(1)).is_ok());
+    }
+
+    #[test]
+    fn tools_list_includes_slow_progress_and_cancel_events() {
+        let tools = tools_list_result();
+        let tools = tools["tools"].as_array().unwrap();
+        let sp = tools.iter().find(|t| t["name"] == "slow_progress").expect("slow_progress is listed");
+        assert_eq!(sp["inputSchema"]["properties"]["seconds"]["maximum"], 300);
+        assert!(tools.iter().any(|t| t["name"] == "cancel_events"));
+    }
+
+    #[test]
+    fn a_cancel_notification_is_recorded_with_its_request_id_and_reason() {
+        let log = Mutex::new(Vec::new());
+        record_cancel(&log, &json!({"requestId": 9, "reason": "turn cancelled"}));
+        record_cancel(&log, &json!({}));
+        let r = events_result(&log);
+        let list: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(list, json!([{"request_id": 9, "reason": "turn cancelled"}, {"request_id": null, "reason": null}]));
+    }
 
     #[test]
     fn tools_list_is_paginated_and_the_pages_add_up_to_every_tool() {
@@ -2277,6 +2519,21 @@ mod tests {
     }
 
     #[test]
+    fn cycle_schema_lists_cyclic_schemas_and_returns_structured_content() {
+        let listed = tools_list_result();
+        let tool = listed["tools"].as_array().unwrap().iter().find(|t| t["name"] == "cycle_schema").unwrap();
+        for key in ["inputSchema", "outputSchema"] {
+            let defs = &tool[key]["$defs"];
+            assert_eq!(defs["a"]["properties"]["next"]["$ref"], "#/$defs/b", "{key}: {tool}");
+            assert_eq!(defs["b"]["properties"]["next"]["$ref"], "#/$defs/a", "{key}: {tool}");
+        }
+        let got = handle_tools_call(&json!({"name": "cycle_schema", "arguments": {"value": "v"}}), "p", &json!({})).unwrap();
+        assert_eq!(got["structuredContent"], json!({"echo": "v"}));
+        assert_eq!(got["content"], json!([]));
+        assert_eq!(got["isError"], false);
+    }
+
+    #[test]
     fn structured_echo_returns_only_structured_content_and_is_listed_with_its_schema() {
         let call = |arguments: Value| handle_tools_call(&json!({"name": "structured_echo", "arguments": arguments}), "p", &json!({})).unwrap();
         let ok = call(json!({"value": "x"}));
@@ -2406,6 +2663,81 @@ mod tests {
         let r = delegate_run(&chat_state(&refused.uri()), Some("T".into()), &json!({"profile": "general", "task": "go"})).await;
         assert_eq!(r["isError"], true);
         assert_eq!(r["content"][0]["text"], "gateway 403: permission_error: not permitted: the agent profile is not available");
+    }
+
+    fn scoped_args(scope: Option<Value>) -> Value {
+        let mut a = json!({"external_id": "ext-1", "profile": "general", "task": "go", "idempotency_key": "k1"});
+        if let Some(s) = scope {
+            a["target_scope"] = s;
+        }
+        a
+    }
+
+    #[tokio::test]
+    async fn start_scoped_run_passes_the_scope_through_unchanged() {
+        let server = wiremock::MockServer::start().await;
+        let scope = json!({"targets": [{"host": "a.example.test", "ports": [8080], "requests": {"deny": [{"methods": ["GET"], "path": "/x/**"}]}}]});
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/tasks/ext-1/delegation"))
+            .and(wiremock::matchers::header("x-kubeclaw-delegation", "SVC"))
+            .respond_with(ok_body(json!({"delegation": "DEL", "expires_in_seconds": 300})))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/agent-runs"))
+            .and(wiremock::matchers::header("x-kubeclaw-delegation", "DEL"))
+            .and(wiremock::matchers::header("idempotency-key", "k1"))
+            .and(wiremock::matchers::body_json(json!({"background": true, "profile": "general", "task": "go", "target_scope": scope})))
+            .respond_with(wiremock::ResponseTemplate::new(202).set_body_json(json!({"id": "r1", "status": "running"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let r = start_scoped_run(&chat_state(&server.uri()), Some("SVC".into()), &scoped_args(Some(scope))).await;
+        assert_eq!(r["isError"], false, "{r}");
+        assert!(r["content"][0]["text"].as_str().unwrap().starts_with("202 "), "{r}");
+    }
+
+    #[tokio::test]
+    async fn start_scoped_run_without_a_scope_sends_a_body_without_the_key_and_a_non_object_is_refused() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/tasks/ext-1/delegation"))
+            .respond_with(ok_body(json!({"delegation": "DEL", "expires_in_seconds": 300})))
+            .mount(&server)
+            .await;
+        // The inherit start: the body is exactly the three members, no `target_scope` key at all.
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/agent-runs"))
+            .and(wiremock::matchers::body_json(json!({"background": true, "profile": "general", "task": "go"})))
+            .respond_with(wiremock::ResponseTemplate::new(202).set_body_json(json!({"id": "r1", "status": "running"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let r = start_scoped_run(&chat_state(&server.uri()), Some("SVC".into()), &scoped_args(None)).await;
+        assert_eq!(r["isError"], false, "{r}");
+        assert!(r["content"][0]["text"].as_str().unwrap().starts_with("202 "), "{r}");
+        // A scope that is present but not an object is refused before any request.
+        let r = start_scoped_run(&chat_state("http://127.0.0.1:1"), Some("SVC".into()), &scoped_args(Some(json!("not an object")))).await;
+        assert_eq!(r["isError"], true);
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("target_scope"), "{r}");
+    }
+
+    #[test]
+    fn start_scoped_run_is_listed_only_with_the_test_tools_switch() {
+        let names = |l: Value| l["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert!(!names(tools_list_with(false)).contains(&"start_scoped_run".to_string()));
+        let on = tools_list_with(true);
+        let tool = on["tools"].as_array().unwrap().iter().find(|t| t["name"] == "start_scoped_run").expect("listed");
+        assert!(!tool["inputSchema"]["required"].as_array().unwrap().iter().any(|r| r == "target_scope"));
+        assert!(tool["inputSchema"]["properties"].get("target_scope").is_some());
+        assert!(tool["inputSchema"]["properties"].get("service_token").is_none());
+    }
+
+    #[tokio::test]
+    async fn start_scoped_run_without_a_pod_token_is_refused_before_any_request() {
+        let r = start_scoped_run(&chat_state("http://127.0.0.1:1"), None, &scoped_args(Some(json!({"targets": []})))).await;
+        assert_eq!(r["isError"], true);
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("service token"), "{r}");
     }
 
     #[test]

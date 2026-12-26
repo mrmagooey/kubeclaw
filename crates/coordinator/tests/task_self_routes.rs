@@ -80,6 +80,7 @@ async fn new_job_for(gw: &Gw, tool: &str, principal: Uuid, instance: &str) -> Ta
     match task::create_task(
         &gw.pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "job",
             id: Some(id),
@@ -111,7 +112,7 @@ async fn new_job(gw: &Gw, tool: &str) -> TaskId {
 }
 
 fn claims(gw: &Gw, tool: &str, id: TaskId) -> DelegationClaims {
-    DelegationClaims {
+    DelegationClaims { cid: None,
         agent_run: None,
         guard_hops: None,
         sub: gw.user.to_string(),
@@ -123,6 +124,7 @@ fn claims(gw: &Gw, tool: &str, id: TaskId) -> DelegationClaims {
         depth: 1,
         epoch: Some(0),
         task_id: Some(id.0.to_string()),
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     }
 }
 

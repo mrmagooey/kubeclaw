@@ -29,6 +29,7 @@ pub mod failure;
 mod body;
 pub mod stt;
 mod held;
+pub mod hook_frame;
 pub mod hooks;
 pub mod lease;
 pub mod maintenance;
@@ -45,10 +46,17 @@ pub mod read_message;
 pub mod reply_rich;
 pub mod rich;
 pub mod sandbox;
+mod scope;
+pub(crate) use scope::{
+    is_mint_oversize as scope_mint_oversize, SCOPE_MINT_REFUSAL, SCOPE_POLICY_FAILED_REFUSAL, SCOPE_TARGET_DENIED_REFUSAL,
+};
 pub mod speak;
+pub mod speaker;
 pub mod volume;
 pub mod volume_metrics;
 pub(crate) mod warm;
+mod warm_task;
+mod warm_volumes;
 mod schedule;
 pub mod system_prompt;
 pub mod tools;
@@ -62,6 +70,7 @@ use crate::ids::{ConversationId, TurnId};
 use crate::jobs::{JobResult, JobRunner, ToolInvocation};
 use crate::llm::{CompletionRequest, LlmProvider, Message, Role, StreamEvent, ToolDef};
 use crate::quota::{self, QuotaDecision, QuotaKind};
+use crate::schema_guard::SchemaKind;
 use crate::RouteOutcome;
 use base64::Engine;
 use futures::{FutureExt, StreamExt};
@@ -98,7 +107,11 @@ pub enum TurnKind {
     /// `depth` is the run's OWN `agent_run.run_depth` (a top-level run is 0) and `nest` whether the run is offered `kubeclaw/run_agent`
     /// (docs/specs/2026-11-24-v2-nested-agent-runs.md N3): its profile names the tool, it is model-started and `depth` is below
     /// `KUBECLAW_AGENT_MAX_RUN_DEPTH`. `user_present` of a child is its parent's, so the root turn's user can still answer.
-    AgentRun { run: uuid::Uuid, user_present: bool, depth: i32, nest: bool },
+    ///
+    /// `scope_task` is the task the run's task-scoped resources (warm sandbox, volumes) belong to: a background run's parent task, else its
+    /// own task, resolved once when the run starts; `None` for a foreground run outside a task and when it could not be resolved (task
+    /// scoped resources are then refused). A foreground child inherits its parent's.
+    AgentRun { run: uuid::Uuid, user_present: bool, depth: i32, nest: bool, scope_task: Option<uuid::Uuid> },
 }
 
 impl TurnKind {
@@ -118,6 +131,14 @@ impl TurnContext {
     pub fn agent_run(&self) -> Option<uuid::Uuid> {
         match self.kind {
             TurnKind::AgentRun { run, .. } => Some(run),
+            _ => None,
+        }
+    }
+
+    /// The task this context's task-scoped resources belong to; `None` for every kind but an `AgentRun` that has one.
+    pub fn scope_task(&self) -> Option<uuid::Uuid> {
+        match self.kind {
+            TurnKind::AgentRun { scope_task, .. } => scope_task,
             _ => None,
         }
     }
@@ -717,6 +738,9 @@ pub struct TurnDeps {
     /// a channel ID token a valid admin login, so `oidc_verifier_for_instance` fails closed on one (the PUT refuses
     /// it too; this catches a row written before the admin audience was configured).
     pub admin_oidc_audience: Option<String>,
+    /// The normalised install channel OIDC issuer and admin login issuer (`crate::oidc_issuer::reserved_issuers`).
+    /// A per-instance override naming one of them is refused; empty when neither is configured.
+    pub reserved_oidc_issuers: Vec<String>,
     /// The verifier for `Inbound.signed_payload` when it carries a Matrix
     /// event_id (spec §4, M2d Task 4). `None` when this deployment has no
     /// `KUBECLAW_BROKER_MATRIX_VERIFY_URL` configured -- a channel whose
@@ -927,6 +951,9 @@ async fn persist_synthetic_error_results(
                 role: StoreRole::Tool,
                 content: synthetic_content,
                 prompt_tokens: None,
+                sender_principal_id: None,
+                sender_username: None,
+                sender_native_identity: None,
             }),
             Err(persist_err) => {
                 tracing::error!(
@@ -1035,6 +1062,9 @@ async fn approval_gate(
     // P13: an in-run approval is counted once, by how it ended. The default is `cancelled`: dropping this future (the run's deadline, a
     // parent cancel) at any await point below is that outcome; every return path that knows better sets it first.
     let mut metric = RunApprovalMetric::new(run);
+    // A builtin's canonical string is its canonical arguments: a reason may carry a digest of part of them (`kubeclaw/link_device`).
+    let arguments: serde_json::Value = if matches!(source, ToolSource::Builtin(_)) { serde_json::from_str(&canon).unwrap_or_default() } else { serde_json::Value::Null };
+    let arguments = &arguments;
     // The resume step (`pre_approval` is `Some`) acts on a request whose outcome was counted when it was decided, or at its expiry or cancel
     // (the decision's own transaction path): this gate counts nothing for it, so no later refusal counts the same call a second time.
     if run.is_some_and(|g| g.pre_approval.is_some()) {
@@ -1043,7 +1073,7 @@ async fn approval_gate(
     // Spec 4.2: a statically gated tool keeps one decision per tool; an ask-only call is decided per exact arguments.
     // A sandbox call is keyed per call, whatever gates it (docs/specs/2026-11-26-v2-sandbox-exec.md S16): a denied command must not suppress the
     // prompt of the next one. `ApprovalKey::stored` reads the `sandbox_approval` reason the same way.
-    let key = approval::ApprovalKey::live(statically_gated && !matches!(source, ToolSource::Sandbox(_)), name, &canon);
+    let key = approval::ApprovalKey::of_call(source, statically_gated, name, &canon, arguments);
     // Refusals before a row exists carry a text-path audit row; their `via` is the channel's.
     let via = approval::Surface::Channel.via(&ctx.channel_instance);
     let audit = |reason: &'static str| {
@@ -1094,7 +1124,7 @@ async fn approval_gate(
     // else falls through to the disposition (a new park, counted against the cap) as a call that was never approved.
     let pre_approved = run.and_then(|g| g.pre_approval).is_some_and(|pre| {
         let asked_now: Vec<(&str, Option<&str>)> = asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
-        let reasons_now = approval::approval_reasons(source, profile_requires_approval, &asked_now);
+        let reasons_now = approval::approval_reasons(source, profile_requires_approval, &asked_now, arguments);
         pre.matches(name, &approval::arguments_sha256(&canon), &reasons_now, rewritten_by)
     });
     // An approved call is not refused from the execution's memory either: its owner decided that exact call, so a denial recorded for the
@@ -1144,7 +1174,7 @@ async fn approval_gate(
             conversation_ref: ctx.conversation_ref.clone(),
             tool: name.to_string(),
             source: approval::approval_source(source, agent_profile, agent_attachments),
-            reasons: approval::approval_reasons(source, profile_requires_approval, &asked),
+            reasons: approval::approval_reasons(source, profile_requires_approval, &asked, arguments),
             rewritten_by: rewritten_by.map(str::to_string),
             arguments_sha256: approval::arguments_sha256(&canon),
             rationale: rationale.map(str::to_string),
@@ -1167,7 +1197,7 @@ async fn approval_gate(
         canon: &canon,
         key,
         source: approval::approval_source(source, agent_profile, agent_attachments),
-        reasons: approval::approval_reasons(source, profile_requires_approval, &asked),
+        reasons: approval::approval_reasons(source, profile_requires_approval, &asked, arguments),
         asked: &asked,
         rewritten_by,
         rationale,
@@ -1619,6 +1649,38 @@ struct CallEnv<'a> {
     call_base: u32,
     /// The activity entry's publishing handle (`ActivityTap::disabled()` when the turn has none).
     tap: &'a ActivityTap,
+    /// The instant after which nothing of this turn or run is still wanted: the turn's deadline, or the run's. A capability call's
+    /// timeout is cut to what is left of it (`effective_call_timeout`).
+    call_deadline: Option<tokio::time::Instant>,
+    /// The run these calls belong to when it is a BACKGROUND execution (the id of its task row); `None` for a turn and a foreground run.
+    background_task: Option<uuid::Uuid>,
+}
+
+/// What bounds one external call: the time its turn or run has left and, for a background execution, the run it reports progress to.
+/// Built from the `CallEnv` of the call (`CallBounds::of`) and handed to both dispatch functions.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallBounds {
+    pub call_deadline: Option<tokio::time::Instant>,
+    pub background_task: Option<uuid::Uuid>,
+}
+
+impl CallBounds {
+    fn of(env: &CallEnv<'_>) -> Self {
+        CallBounds { call_deadline: env.call_deadline, background_task: env.background_task }
+    }
+}
+
+/// The model-visible text of a capability call that hit its timeout. The default timeout keeps its short text; a call that ran under
+/// a longer declared one says how long it was given and that its outcome is unknown (docs/specs/2026-12-24-v2-long-running-tools.md LT12).
+pub(crate) fn timeout_failure_text(tool: &str, effective: std::time::Duration, extended: bool) -> String {
+    if extended {
+        format!(
+            "capability tool {tool} failed: timeout after {} s; the call may or may not have completed. Check before repeating it.",
+            effective.as_secs()
+        )
+    } else {
+        format!("capability tool {tool} failed: timeout")
+    }
 }
 
 /// P15: what an approval inside a subagent run does when it is asked, computed per batch in `drive`.
@@ -1879,6 +1941,9 @@ struct Admitted<'a> {
     /// W9: the warm row whose approved-command list let this `first_use` sandbox call skip the gate (also recorded on the narrowed entry
     /// the gate saw). Dispatch fails closed unless it claims exactly that row.
     sandbox_pre: Option<uuid::Uuid>,
+    /// The call's target scope, read once at admission (docs/specs/2026-12-24-v2-task-target-scope.md TS11); every mint of the call
+    /// carries it.
+    scope: kubeclaw_broker::ScopeClaim,
 }
 
 /// Everything from the `TASK_RESULT_TOOL` check through the approval gate. `Ok(Err((kind, value)))` is a pre-dispatch refusal:
@@ -1929,6 +1994,95 @@ async fn admit_tool_call<'a>(
     outcome
 }
 
+/// The tool-invocation quota of one call: consumed here; `Some` is the refusal when the quota is exceeded or the sender is anonymous.
+async fn tool_quota_refusal(deps: &TurnDeps, ctx: &TurnContext) -> anyhow::Result<Option<AdmitStop>> {
+    match quota::check_and_consume(
+        &deps.pool,
+        &ctx.principal,
+        Some(&ctx.channel_instance),
+        QuotaKind::ToolInvocation,
+    )
+    .await?
+    {
+        QuotaDecision::Allow => {}
+        QuotaDecision::Exceeded { retry_after_secs } => {
+            return Ok(Some(AdmitStop::Refused((
+                metrics::RefusalKind::Platform,
+                serde_json::json!({
+                    "content": [{"type": "text", "text": format!("quota exceeded for tool_invocation; retry after {retry_after_secs}s")}],
+                    "isError": true,
+                }),
+                failure::FailureCode::QuotaExceeded,
+                None,
+            ))));
+        }
+        // fu-11: never render this as a numeric retry-after -- see
+        // `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc comment.
+        QuotaDecision::AnonymousDenied => {
+            tracing::warn!(reason = ANONYMOUS_NO_BUCKET_REASON, turn_id = %ctx.turn_id.0, instance_id = %ctx.channel_instance, "tool call refused: anonymous sender with no tool_invocation bucket");
+            return Ok(Some(AdmitStop::Refused((
+                metrics::RefusalKind::Platform,
+                serde_json::json!({
+                    "content": [{"type": "text", "text": quota::ANONYMOUS_DENIED_MESSAGE}],
+                    "isError": true,
+                }),
+                failure::FailureCode::QuotaExceeded,
+                None,
+            ))));
+        }
+    }
+    Ok(None)
+}
+
+/// The call's target scope. A scope that cannot be read refuses the call; it is never downgraded to an unscoped one.
+async fn admit_scope(deps: &TurnDeps, ctx: &TurnContext) -> Result<kubeclaw_broker::ScopeClaim, AdmitStop> {
+    match scope::scope_claim_for(deps, ctx).await {
+        scope::ScopeLookup::Claim(claim) => Ok(claim),
+        scope::ScopeLookup::Failed => {
+            crate::target_scope_metrics::record_scoped_refusal(crate::target_scope_metrics::ScopedRefusal::LookupFailed);
+            Err(AdmitStop::Refused((metrics::RefusalKind::Platform, error_result(scope::SCOPE_LOOKUP_REFUSAL), failure::FailureCode::ToolUnavailable, None)))
+        }
+    }
+}
+
+/// A scoped call that would run in an operator-profile pod: refused with `text` before any approval, task or Job, counted under `reason`.
+fn scoped_profile_refusal(ctx: &TurnContext, name: &str, text: &str, reason: crate::target_scope_metrics::ScopedRefusal) -> AdmitStop {
+    tracing::warn!(turn_id = %ctx.turn_id.0, tool = %name, "a task with a target scope may not use an egress profile pod: call refused");
+    crate::target_scope_metrics::record_scoped_refusal(reason);
+    AdmitStop::Refused((metrics::RefusalKind::Policy, error_result(text), failure::FailureCode::NotPermitted, None))
+}
+
+/// P9 for a registry tool: whether its bound profile requires approval. A scoped call to a tool that has a profile (bound, or bound to
+/// another image) is refused `profile_pod` first while the task network policies are off (TS28: the pod's egress is the operator's, not
+/// the task's; with them on the runner confines the pod); an image mismatch fails closed.
+fn registry_egress_gate(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    name: &str,
+    manifest: &crate::jobs::ToolManifestRow,
+    scope: &kubeclaw_broker::ScopeClaim,
+) -> Result<bool, AdmitStop> {
+    let gate = deps.jobs.egress_gate(manifest);
+    if scope::is_scoped(scope) && !matches!(gate, crate::egress::EgressGate::Unbound) {
+        if let Some((text, reason)) = scope::profile_pod_refusal(deps, false) {
+            return Err(scoped_profile_refusal(ctx, name, text, reason));
+        }
+    }
+    match gate {
+        crate::egress::EgressGate::Unbound => Ok(false),
+        crate::egress::EgressGate::Bound { requires_approval, .. } => Ok(requires_approval),
+        crate::egress::EgressGate::ImageMismatch { profile } => {
+            tracing::warn!(turn_id = %ctx.turn_id.0, tool = %name, profile = %profile, "egress profile image mismatch: tool call refused");
+            Err(AdmitStop::Refused((
+                metrics::RefusalKind::Policy,
+                error_result(&crate::egress::mismatch_message(name, &profile)),
+                failure::FailureCode::NotPermitted,
+                None,
+            )))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn admit_tool_call_steps<'a>(
     deps: &TurnDeps,
@@ -1956,40 +2110,8 @@ async fn admit_tool_call_steps<'a>(
             None,
         ))));
     }
-    match quota::check_and_consume(
-        &deps.pool,
-        &ctx.principal,
-        Some(&ctx.channel_instance),
-        QuotaKind::ToolInvocation,
-    )
-    .await?
-    {
-        QuotaDecision::Allow => {}
-        QuotaDecision::Exceeded { retry_after_secs } => {
-            return Ok(Err(AdmitStop::Refused((
-                metrics::RefusalKind::Platform,
-                serde_json::json!({
-                    "content": [{"type": "text", "text": format!("quota exceeded for tool_invocation; retry after {retry_after_secs}s")}],
-                    "isError": true,
-                }),
-                failure::FailureCode::QuotaExceeded,
-                None,
-            ))));
-        }
-        // fu-11: never render this as a numeric retry-after -- see
-        // `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc comment.
-        QuotaDecision::AnonymousDenied => {
-            tracing::warn!(reason = ANONYMOUS_NO_BUCKET_REASON, turn_id = %ctx.turn_id.0, instance_id = %ctx.channel_instance, "tool call refused: anonymous sender with no tool_invocation bucket");
-            return Ok(Err(AdmitStop::Refused((
-                metrics::RefusalKind::Platform,
-                serde_json::json!({
-                    "content": [{"type": "text", "text": quota::ANONYMOUS_DENIED_MESSAGE}],
-                    "isError": true,
-                }),
-                failure::FailureCode::QuotaExceeded,
-                None,
-            ))));
-        }
+    if let Some(stop) = tool_quota_refusal(deps, ctx).await? {
+        return Ok(Err(stop));
     }
 
     let Some(tool) = visible.iter().find(|t| t.name == name) else {
@@ -2067,22 +2189,18 @@ async fn admit_tool_call_steps<'a>(
             } else {
                 metrics::RefusalKind::Platform
             };
-            let by = (refusal.code == failure::FailureCode::NotPermitted)
-                .then_some(activity::RefusedBy::Policy);
-            return Ok(Err(AdmitStop::Refused((
-                kind,
-                error_result(&refusal.text),
-                refusal.code,
-                by,
-            ))));
+            let by = (refusal.code == failure::FailureCode::NotPermitted).then_some(activity::RefusedBy::Policy);
+            return Ok(Err(AdmitStop::Refused((kind, error_result(&refusal.text), refusal.code, by))));
         }
     }
+
+    if let Some(stop) = link_device_precheck(deps, ctx, &tool.source, &arguments).await { return Ok(Err(stop)); }
 
     // #102: the model's arguments are untrusted. A registry or capability tool is only dispatched with arguments
     // that satisfy its declared schema; a violation goes back to the model as a retryable tool error. Built-ins
     // validate their own arguments in `call`, and the agent tools in `agent::admit`.
     if !matches!(tool.source, ToolSource::Builtin(_) | ToolSource::Agent { .. }) {
-        if let Err(message) = tool.args_check.check(name, &tool.input_schema, &arguments) {
+        if let Err(message) = tool.args_check.check(name, &tool.schema_site(SchemaKind::Input), &tool.input_schema, &arguments) {
             return Ok(Err(AdmitStop::Refused((
                 metrics::RefusalKind::Platform,
                 serde_json::json!({
@@ -2094,6 +2212,12 @@ async fn admit_tool_call_steps<'a>(
             ))));
         }
     }
+
+    // The call's target scope is read ONCE, here, before the agent admission takes a run row and before any guard runs.
+    let scope = match admit_scope(deps, ctx).await {
+        Ok(claim) => claim,
+        Err(stop) => return Ok(Err(stop)),
+    };
 
     // Subagent tools: validate the arguments, authorize the profile and take the per-turn slot, the quota and (foreground) the run row.
     // Before the guards, so the guard still sees the call; a guard's rewrite of these arguments is refused (below), so the arguments
@@ -2122,17 +2246,17 @@ async fn admit_tool_call_steps<'a>(
             ),
         };
         // A guard's rewrite is untrusted: it must satisfy the tool's own input schema, and a builtin (no admission-time schema)
-        // cannot be rewritten at all. The text is never shown to anyone; the row just fails.
+        // cannot be rewritten at all (the row just fails). A rewrite over 4 KiB against a patterned capability schema is not validated.
         let rewrite_ok = |new: &serde_json::Value| -> Result<(), String> {
             if matches!(tool.source, ToolSource::Builtin(_) | ToolSource::Agent { .. }) {
                 return Err("rewrite is not valid for a builtin tool".to_string());
             }
             tool.args_check
-                .check(name, &tool.input_schema, new)
+                .check(name, &tool.schema_site(SchemaKind::Input), &tool.input_schema, new)
                 .map_err(|_| "the rewritten arguments do not satisfy the tool's input schema".to_string())
         };
-        let request = hooks::ToolCallRequest { tool: name, source, capability, raw_tool, tool_use_id, arguments: &arguments };
-        let outcome = hooks::run_tool_call_hooks(deps, ctx, &request, guard_authz, &rewrite_ok).await?;
+        let request = hooks::ToolCallRequest { tool: name, source, capability, raw_tool, tool_use_id, arguments: &arguments, scope: Some(&scope) };
+        let outcome = hooks::run_tool_call_hooks(deps, ctx, &request, guard_authz, &rewrite_ok, &scope).await?;
         (outcome.verdict, outcome.asked_by)
     };
     let (verdict, asked_by) = verdict;
@@ -2170,7 +2294,7 @@ async fn admit_tool_call_steps<'a>(
     let mut sandbox_gate: Option<(ToolSource, bool)> = None;
     let mut sandbox_pre: Option<uuid::Uuid> = None;
     if let ToolSource::Sandbox(snapshot) = &tool.source {
-        match admit_sandbox(deps, ctx, snapshot, &arguments).await {
+        match admit_sandbox(deps, ctx, snapshot, &arguments, &scope).await {
             Ok((canon, narrowed, requires, pre)) => {
                 exec_gate_canon_sandbox = Some(canon);
                 sandbox_gate = Some((narrowed, requires));
@@ -2207,23 +2331,9 @@ async fn admit_tool_call_steps<'a>(
     // no prompt, no task, no Job.
     let mut profile_requires_approval = false;
     if let ToolSource::Registry(manifest) = &tool.source {
-        match deps.jobs.egress_gate(manifest) {
-            crate::egress::EgressGate::Unbound => {}
-            crate::egress::EgressGate::Bound { requires_approval, .. } => {
-                profile_requires_approval = requires_approval;
-            }
-            crate::egress::EgressGate::ImageMismatch { profile } => {
-                tracing::warn!(
-                    turn_id = %ctx.turn_id.0, tool = %name, profile = %profile,
-                    "egress profile image mismatch: tool call refused"
-                );
-                return Ok(Err(AdmitStop::Refused((
-                    metrics::RefusalKind::Policy,
-                    error_result(&crate::egress::mismatch_message(name, &profile)),
-                    failure::FailureCode::NotPermitted,
-                    None,
-                ))));
-            }
+        match registry_egress_gate(deps, ctx, name, manifest, &scope) {
+            Ok(requires) => profile_requires_approval = requires,
+            Err(stop) => return Ok(Err(stop)),
         }
     }
     if let Some((_, requires)) = &sandbox_gate {
@@ -2249,7 +2359,17 @@ async fn admit_tool_call_steps<'a>(
             GateOutcome::Parked => return Ok(Err(AdmitStop::Parked)),
         }
     }
-    Ok(Ok(Admitted { tool, arguments, rewritten_by, agent: admission_slot.take(), sandbox_pre }))
+    Ok(Ok(Admitted { tool, arguments, rewritten_by, agent: admission_slot.take(), sandbox_pre, scope }))
+}
+
+/// `kubeclaw/link_device` is refused outright outside a direct inbound turn, before any approval could be raised for it; `None` for
+/// every other tool and for a call that may go on to its approval.
+async fn link_device_precheck(deps: &TurnDeps, ctx: &TurnContext, source: &ToolSource, arguments: &serde_json::Value) -> Option<AdmitStop> {
+    if !matches!(source, ToolSource::Builtin(b) if b.name() == crate::identity_link::LINK_DEVICE_TOOL) {
+        return None;
+    }
+    let text = crate::identity_link::precondition_refusal(&deps.pool, ctx, arguments).await?;
+    Some(AdmitStop::Refused((metrics::RefusalKind::Policy, error_result(text), failure::FailureCode::NotPermitted, None)))
 }
 
 /// The model-visible refusal text of the approval gate. A sandbox call's canonical string carries its stdin and settings, so the generic
@@ -2270,6 +2390,7 @@ async fn admit_sandbox(
     ctx: &TurnContext,
     snapshot: &sandbox::SandboxSnapshot,
     arguments: &serde_json::Value,
+    scope: &kubeclaw_broker::ScopeClaim,
 ) -> Result<(String, ToolSource, bool, Option<uuid::Uuid>), AdmitStop> {
     let refused =
         |kind, text: &str, code| AdmitStop::Refused((kind, error_result(text), code, None));
@@ -2280,6 +2401,15 @@ async fn admit_sandbox(
     if entry.network == crate::jobs::SandboxNetwork::None && !deps.jobs.sandbox_network_ready().await {
         tracing::error!(turn_id = %ctx.turn_id.0, sandbox = %entry.name, "the sandbox network policy is missing or unreadable: the call is refused");
         return Err(refused(metrics::RefusalKind::Platform, sandbox::POLICY_MISSING, failure::FailureCode::ToolUnavailable));
+    }
+    // docs/specs/2026-12-24-v2-task-target-scope.md TS28: a scoped run never reaches an operator-profile pod, per-call or warm, whatever
+    // the binding says: the pod's egress is the operator's, not the task's. Refused before the binding check, any approval or any Job.
+    if scope::is_scoped(scope) && entry.network == crate::jobs::SandboxNetwork::Profile {
+        // A pod shared with other work (a conversation warm sandbox) is refused in both gate states; with the gate on every other profile
+        // sandbox runs under the task's policy (the runner ensures it or refuses).
+        if let Some((text, reason)) = scope::profile_pod_refusal(deps, entry.warm.is_some() && !entry.task_scoped()) {
+            return Err(scoped_profile_refusal(ctx, &entry.name, text, reason));
+        }
     }
     // P9 for a profile sandbox: the binding under `sandbox:<name>` must exist and match the image, before any prompt or Job.
     let mut profile_requires = entry.profile_requires_approval;
@@ -2303,9 +2433,11 @@ async fn admit_sandbox(
     // per-call copy (and returned for dispatch, which fails closed unless it claims that very row).
     let mut narrowed = snapshot.only(&entry.name);
     let mut pre = None;
-    if entry.approval == sandbox::Approval::FirstUse && entry.warm.is_some() {
-        match kubeclaw_store::warm_sandbox::peek(&deps.pool, &entry.name, ctx.principal.0, ctx.conversation.0).await {
-            Ok(Some(row)) if row.fingerprint == entry.fingerprint() && row.approved_commands.iter().any(|c| c == &prepared.argv[0]) => {
+    // A task pod is looked up under the scope task's key, so only a pod of this run's own task can pre-approve its calls.
+    if entry.approval == sandbox::Approval::FirstUse && entry.warm.is_some() && sandbox::task_refusal_for(entry, ctx).is_none() {
+        let scope_task = entry.task_scoped().then(|| ctx.scope_task()).flatten();
+        match kubeclaw_store::warm_sandbox::peek(&deps.pool, &entry.name, ctx.principal.0, ctx.conversation.0, scope_task).await {
+            Ok(Some(row)) if row.fingerprint == scope::warm_fingerprint(entry.fingerprint(), scope, entry.network == crate::jobs::SandboxNetwork::Profile) && row.approved_commands.iter().any(|c| c == &prepared.argv[0]) => {
                 pre = Some(row.id);
                 if let Some(e) = narrowed.entries.get_mut(&entry.name) {
                     e.preapproved_row = Some(row.id);
@@ -2463,6 +2595,7 @@ async fn dispatch_sandbox(
     arguments: serde_json::Value,
     pre: Option<uuid::Uuid>,
     tool_use_id: &str,
+    scope: &kubeclaw_broker::ScopeClaim,
 ) -> anyhow::Result<DispatchResult> {
     let refused = |label: &str, outcome: &'static str, code: failure::FailureCode, text: &str| {
         sandbox::record(label, outcome);
@@ -2471,6 +2604,9 @@ async fn dispatch_sandbox(
     let Some(entry) = sandbox::named(&arguments).and_then(|n| snapshot.entries.get(n)) else {
         return refused("unknown", "refused", failure::FailureCode::InvalidCall, sandbox::NO_SUCH_SANDBOX);
     };
+    if let Some(text) = sandbox::task_refusal_for(entry, ctx) {
+        return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, text);
+    }
     match kubeclaw_store::sandbox::get(&deps.pool, &entry.name).await {
         // Deleted: the name is no longer a registered one, so it counts under `unknown`; changed: the name is still registered, so it is the label.
         Ok(None) => return refused("unknown", "refused", failure::FailureCode::ToolUnavailable, sandbox::NO_SUCH_SANDBOX),
@@ -2489,11 +2625,11 @@ async fn dispatch_sandbox(
     };
     // W5-W11: a warm sandbox (only while warm sandboxes are switched on: `with_warm_switch`) runs in its conversation's pod.
     if entry.warm.is_some() {
-        // V4: a warm sandbox mounts no volumes this cycle (the admin route refuses the pair; a hand-edited row fails closed).
-        if !entry.volumes.is_empty() {
+        // Only a task-scoped warm sandbox mounts volumes (the admin route refuses a conversation-scoped pair; a hand-edited row fails closed).
+        if !entry.volumes.is_empty() && !entry.task_scoped() {
             return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, crate::task::background_text::TOOL_COULD_NOT_BE_RUN);
         }
-        return warm::dispatch(deps, ctx, entry, &prepared, pre).await;
+        return warm::dispatch(deps, ctx, entry, &prepared, pre, scope).await;
     }
     // D0 and the named services, only where the Job may carry credentials at all (`network: none` has none).
     let mut grant = crate::jobs::ServiceGrant::default();
@@ -2532,6 +2668,7 @@ async fn dispatch_sandbox(
         arguments: serde_json::Value::Null,
         turn_id: ctx.turn_id.0.clone(),
         workspace: format!("/workspace/{}", ctx.turn_id.0),
+        scope: scope.clone(),
     };
     // V4-V7: the sandbox's managed volumes are taken (leases, heartbeats) just before the Job; `held` releases them behind the release
     // barrier when this call ends, however it ends. A `/work` volume replaces the emptyDir through its mount.
@@ -2542,7 +2679,8 @@ async fn dispatch_sandbox(
             return Ok(refusal.result());
         }
     };
-    egress::register_job(deps, ctx, &row.name, Some(tool_use_id), &mut invocation).await;
+    // A `network: none` sandbox mints no token, so a registration that fails (logged by `register_job`) does not stop it.
+    if egress::register_job(deps, ctx, &row.name, Some(tool_use_id), &mut invocation).await.is_err() && entry.network != crate::jobs::SandboxNetwork::None { return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, &egress::refusal_text(&row.name)); }
     let ran = deps.jobs.run_with_services(&row, &invocation, &ctx.principal, &[], None, None, &grant);
     let ran = match held.as_mut() {
         Some(h) => match h.guarded(ran).await {
@@ -2558,6 +2696,10 @@ async fn dispatch_sandbox(
         Ok(result) => result,
         Err(e) => {
             tracing::error!(error = ?e, sandbox = %entry.name, "sandbox Job run failed");
+            if scope::is_mint_oversize(&e) {
+                sandbox::record(&entry.name, "refused");
+                return Ok(scope_mint_refusal());
+            }
             return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, crate::task::background_text::TOOL_COULD_NOT_BE_RUN);
         }
     };
@@ -2588,6 +2730,8 @@ async fn dispatch_tool_call(
     model: &str,
     rich: &mut rich::TurnRichState,
     sandbox_pre: Option<uuid::Uuid>,
+    bounds: CallBounds,
+    scope: &kubeclaw_broker::ScopeClaim,
 ) -> anyhow::Result<DispatchResult> {
     match &tool.source {
         ToolSource::Builtin(b) => {
@@ -2620,7 +2764,7 @@ async fn dispatch_tool_call(
             }
         }
         ToolSource::Registry(_) | ToolSource::Capability { .. } | ToolSource::Sandbox(_) => {
-            dispatch_external_tool_call(deps, ctx, tool, name, arguments, meta, tool_use_id, owned_blobs, resolved, window, sandbox_pre).await
+            dispatch_external_tool_call(deps, ctx, tool, name, arguments, meta, tool_use_id, owned_blobs, resolved, window, sandbox_pre, bounds, scope).await
         }
         // The execute closures route an admitted agent call to `agent` before it gets here (P4).
         ToolSource::Agent { .. } => anyhow::bail!("dispatch_tool_call was handed the agent tool {name}"),
@@ -2645,6 +2789,7 @@ fn capability_call_context(
         max_response_bytes: Some(context::response_budget_bytes(window, group_size)),
         agent_run_id: ctx.agent_run().map(|r| r.to_string()),
         user_services: user_creds.map(|u| u.services.clone()).unwrap_or_default(),
+        ..CallContext::default()
     }
 }
 
@@ -2671,6 +2816,86 @@ async fn capability_unavailable(deps: &TurnDeps, ctx: &TurnContext, capability: 
     )
 }
 
+/// How long one `tools/call` may take and whether that is longer than the client's default: the manifest's declared value under the
+/// operator ceiling, cut to what the turn or run has left (an extended call only). docs/specs/2026-12-24-v2-long-running-tools.md LT7.
+fn capability_call_timeout(deps: &TurnDeps, capability: &kubeclaw_store::capability::CapabilityRow, raw_tool_name: &str, bounds: CallBounds) -> (std::time::Duration, bool) {
+    let default = deps.capabilities.default_call_timeout();
+    let effective = crate::capability::effective_call_timeout(
+        capability.tool_timeouts.get(raw_tool_name).map(|s| std::time::Duration::from_secs(u64::from(*s))),
+        deps.turn_control.capability_tool_timeout_max(),
+        default,
+        bounds.call_deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now())),
+    );
+    (effective, effective > default)
+}
+
+/// Spec §4.6: the delegation of a registry tool with a non-empty `uses` (its TTL covers the Job's full lifetime, `timeout_seconds`
+/// plus the slack). A mint failure is this call's model-visible refusal, with a fixed message. No keyring: a tool simply gets none.
+fn registry_delegation(deps: &TurnDeps, ctx: &TurnContext, manifest: &crate::jobs::ToolManifestRow, scope: &kubeclaw_broker::ScopeClaim) -> Result<(Option<String>, Option<live::CallGuard>), DispatchResult> {
+    let Some(keyring) = deps.keyring.as_ref() else { return Ok((None, None)) };
+    delegation::guarded_turn_delegation(
+        &deps.live_turns,
+        keyring,
+        ctx,
+        format!("tool:{}", manifest.name),
+        &manifest.uses, None,
+        std::time::Duration::from_secs(manifest.timeout_seconds as u64)
+            + crate::jobs::k8s::TIMEOUT_SLACK,
+        scope,
+    )
+    .map_err(|e| {
+        tracing::error!(error = ?e, tool = %manifest.name, "minting tool delegation token failed");
+        if scope::is_mint_oversize(&e) {
+            return scope_mint_refusal();
+        }
+        DispatchResult::failed(
+            failure::FailureCode::InternalError,
+            error_result(&format!("tool {} could not be run: delegation unavailable for this turn", manifest.name)),
+        )
+    })
+}
+
+/// The in-line form of a registry tool called in a BACKGROUND run (`bounds.background_task`): a tool that declares `background` and no
+/// `background.reporting` runs as an ordinary foreground Job, so the returned clone has no `background_deadline_seconds` and its
+/// `timeout_seconds` is the in-line timeout (the deadline under the operator maximum, cut to the run time left). `Ok(None)` for every
+/// other call. `Err` is the refusal, decided before any Job, lease or task exists: a tool that mounts volumes (V4: the admin route refuses
+/// the pair, a hand-edited row fails closed), or fewer than 10 s of run time left.
+fn inline_registry_row(config: &crate::config::BackgroundConfig, manifest: &crate::jobs::ToolManifestRow, bounds: CallBounds) -> Result<Option<crate::jobs::ToolManifestRow>, DispatchResult> {
+    let Some(deadline) = manifest.background_deadline_seconds else { return Ok(None) };
+    if bounds.background_task.is_none() || manifest.background_reporting {
+        return Ok(None);
+    }
+    if !manifest.volumes.is_empty() {
+        return Err(DispatchResult::failed(failure::FailureCode::ToolUnavailable, error_result(crate::task::background_text::TOOL_COULD_NOT_BE_RUN)));
+    }
+    let effective = std::time::Duration::from_secs(config.effective_deadline(u32::try_from(deadline).unwrap_or(0)));
+    let left = bounds.call_deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
+    let seconds = agent::inline_timeout(effective, left)
+        .map_err(|_| DispatchResult::failed(failure::FailureCode::ToolUnavailable, error_result(agent::INLINE_REFUSAL)))?;
+    let mut row = manifest.clone();
+    row.timeout_seconds = i32::try_from(seconds).unwrap_or(i32::MAX);
+    row.background_deadline_seconds = None;
+    Ok(Some(row))
+}
+
+/// The failure code and model-visible text of a failed capability `tools/call` (the code only, never the transport detail, which may
+/// name the endpoint; the one exception is the capability's own JSON-RPC `error.message`, text it authored for the model). A call that
+/// hit its timeout is counted and gets `timeout_failure_text`.
+fn capability_failure(e: &anyhow::Error, capability: &str, name: &str, effective: std::time::Duration, extended: bool) -> (failure::FailureCode, String) {
+    let (code, token) = failure::from_capability_error(e);
+    if matches!(crate::capability::classify(e), Some((crate::capability::ErrorClass::Timeout, _))) {
+        // Only a timeout of the `tools/call` request itself ran under the declared timeout; a session setup that timed out earlier did not.
+        let extended = extended && crate::capability::timed_out_in_call(e);
+        crate::capability::metrics::record_call_timeout(capability, extended);
+        return (code, timeout_failure_text(name, effective, extended));
+    }
+    let text = match crate::capability::rpc_message(e) {
+        Some(m) => format!("capability tool {name} failed: {token}: {}", clip_rpc_message(&m)),
+        None => format!("capability tool {name} failed: {token}"),
+    };
+    (code, text)
+}
+
 /// The registry and capability arms of the dispatch. They never touch the turn's `TurnRichState`, so this takes no `&mut`: the form the
 /// parallel segment's stream can hold (docs/specs/2026-11-08-v2-parallel-tool-calls.md D10). Returns the raw MCP result of a dispatched
 /// call and its typed classification. A built-in is not dispatched here.
@@ -2687,12 +2912,21 @@ async fn dispatch_external_tool_call(
     resolved: &HashMap<String, String>,
     window: u32,
     sandbox_pre: Option<uuid::Uuid>,
+    bounds: CallBounds,
+    scope: &kubeclaw_broker::ScopeClaim,
 ) -> anyhow::Result<DispatchResult> {
     match &tool.source {
         ToolSource::Builtin(_) => anyhow::bail!("dispatch_external_tool_call was handed the built-in tool {name}"),
         ToolSource::Agent { .. } => anyhow::bail!("dispatch_external_tool_call was handed the agent tool {name}"),
-        ToolSource::Sandbox(snapshot) => dispatch_sandbox(deps, ctx, snapshot, arguments, sandbox_pre, tool_use_id).await,
+        ToolSource::Sandbox(snapshot) => dispatch_sandbox(deps, ctx, snapshot, arguments, sandbox_pre, tool_use_id, scope).await,
         ToolSource::Registry(manifest) => {
+            // A background run runs a tool that declares `background` in-line: the foreground path below, with a clone whose timeout is
+            // the in-line one (docs/specs/2026-12-24-v2-long-running-tools.md LT21, LT22). Every refusal comes before any Job or lease.
+            let inline_row = match inline_registry_row(&deps.background.config, manifest, bounds) {
+                Ok(row) => row,
+                Err(refused) => return Ok(refused),
+            };
+            let manifest = inline_row.as_ref().unwrap_or(manifest);
             // D0 (spec §5): refuse BEFORE any Job is created. Every declared
             // credential is checked (so every decision is audited); any deny
             // fails only this tool call with an isError naming the ids.
@@ -2771,6 +3005,7 @@ async fn dispatch_external_tool_call(
                 arguments,
                 turn_id: ctx.turn_id.0.clone(),
                 workspace: format!("/workspace/{}", ctx.turn_id.0),
+                scope: scope.clone(),
             };
             // G5c: a tool that declares `background` NEVER runs inside the turn. Every gate above already ran (tool_invocation
             // quota, tool:<name>, D0 credentials, workspace caps). The row, the caps, the tokens and the detached supervisor are
@@ -2790,26 +3025,9 @@ async fn dispatch_external_tool_call(
             // Spec §4.6: a tool with a non-empty `uses` gets a delegation
             // (TTL covers the Job's full lifetime). A mint failure fails only
             // this call, model-visibly, with a fixed message.
-            let delegation = match deps.keyring.as_ref() {
-                Some(keyring) => match delegation::turn_delegation(
-                    keyring,
-                    ctx, deps.live_turns.epoch_or_zero(&ctx.turn_id.0),
-                    format!("tool:{}", manifest.name),
-                    &manifest.uses, None,
-                    std::time::Duration::from_secs(manifest.timeout_seconds as u64)
-                        + crate::jobs::k8s::TIMEOUT_SLACK,
-                ) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        tracing::error!(error = ?e, tool = name, "minting tool delegation token failed");
-                        return Ok(DispatchResult::failed(
-                            failure::FailureCode::InternalError,
-                            error_result(&format!("tool {name} could not be run: delegation unavailable for this turn")),
-                        ));
-                    }
-                },
-                // No keyring: this coordinator cannot sign one, so a tool simply gets none.
-                None => None,
+            let (delegation, _call) = match registry_delegation(deps, ctx, manifest, scope) {
+                Ok(d) => d,
+                Err(refused) => return Ok(refused),
             };
             // Spec §3.5: a tool that declares `identity_claims` gets an identity file.
             // A mint failure (over budget, disabled principal, lookup failure) fails
@@ -2847,7 +3065,7 @@ async fn dispatch_external_tool_call(
                 Ok(h) => h,
                 Err(refusal) => return Ok(refusal.result()),
             };
-            egress::register_job(deps, ctx, &manifest.name, Some(tool_use_id), &mut invocation).await;
+            if egress::register_job(deps, ctx, &manifest.name, Some(tool_use_id), &mut invocation).await.is_err() { return Ok(DispatchResult::failed(failure::FailureCode::ToolUnavailable, error_result(&egress::refusal_text(&manifest.name)))); }
             let ran = deps.jobs.run_with_services(
                 manifest,
                 &invocation,
@@ -2873,6 +3091,9 @@ async fn dispatch_external_tool_call(
                 Ok(result) => result,
                 Err(e) => {
                     tracing::error!(error = ?e, tool = name, "tool Job run failed");
+                    if scope::is_mint_oversize(&e) {
+                        return Ok(scope_mint_refusal());
+                    }
                     return Ok(DispatchResult::failed(
                         failure::FailureCode::ToolUnavailable,
                         error_result(crate::task::background_text::TOOL_COULD_NOT_BE_RUN),
@@ -2956,7 +3177,7 @@ async fn dispatch_external_tool_call(
             let user_creds = if upstream {
                 None
             } else {
-                match capability_user_credentials_coded(deps, keyring, ctx, capability, name).await {
+                match capability_user_credentials_coded(deps, keyring, ctx, capability, name, scope).await {
                     Ok(u) => u,
                     Err((code, failed)) => return Ok(DispatchResult::failed(code, failed)),
                 }
@@ -2972,33 +3193,24 @@ async fn dispatch_external_tool_call(
                 }
             };
 
-            // A mint failure fails only this call, model-visibly, with a fixed message (no internals).
-            let delegation = if upstream {
-                None
+            // How long this call may take (the approval wait is over and is not part of it; docs/specs/2026-12-24-v2-long-running-tools.md LT11).
+            let (effective, extended) = capability_call_timeout(deps, capability, raw_tool_name, bounds);
+
+            // A mint failure fails only this call, model-visibly, with a fixed message (no internals). The token outlives exactly the call.
+            let (delegation, _call) = if upstream {
+                (None, None)
             } else {
-                match delegation::turn_delegation(
-                    keyring,
-                    ctx, deps.live_turns.epoch_or_zero(&ctx.turn_id.0),
-                    format!("capability:{}", capability.name),
-                    &capability.uses, None,
-                    crate::capability::delegation_ttl(),
-                ) {
+                match capability_call_delegation(deps, keyring, ctx, capability, name, effective, scope) {
                     Ok(d) => d,
-                    Err(e) => {
-                        tracing::error!(error = ?e, capability = %capability.name, "minting delegation token failed");
-                        return Ok(DispatchResult::failed(
-                            failure::FailureCode::InternalError,
-                            error_result(&format!(
-                                "capability tool {name} could not be called: delegation unavailable for this turn"
-                            )),
-                        ));
-                    }
+                    Err(failed) => return Ok(failed),
                 }
             };
 
             // A transport error becomes an `isError` result to the model, not a turn error. Fail open per architecture §7.2.
             let epoch = deps.health.epoch(&capability.name);
-            let call_ctx = capability_call_context(upstream, ctx, tool_use_id, window, meta.group_size, user_creds.as_ref());
+            let mut call_ctx = capability_call_context(upstream, ctx, tool_use_id, window, meta.group_size, user_creds.as_ref());
+            call_ctx.call_timeout = Some(effective);
+            call_ctx.progress_task = bounds.background_task;
             // Direct keeps today's `call_tool_with_meta` call EXACTLY; only a broker target uses the new surface (no delegation, no
             // user credentials: `None, None`).
             let called = match &target {
@@ -3029,7 +3241,7 @@ async fn dispatch_external_tool_call(
                     let result_meta = if upstream { None } else { outcome.meta.as_ref() };
                     let mut failure = outcome.result.is_error.then_some(failure::FailureCode::CapabilityError);
                     // C5: validate `structuredContent` against the listed `outputSchema`; render a structured-only result as one JSON text block.
-                    let (mut value, mismatch) = crate::capability::structured::finish_and_render(&format!("{}/{}", capability.name, raw_tool_name), outcome.result, tool.output_schema.as_ref(), &tool.output_check);
+                    let (mut value, mismatch) = crate::capability::structured::finish_and_render(&capability.name, raw_tool_name, outcome.result, tool.output_schema.as_ref(), &tool.output_check);
                     failure = if mismatch { Some(failure::FailureCode::CapabilityError) } else { failure };
                     // G5b: a SUCCESSFUL result may carry a task handle in `_meta`. Hooks
                     // (`hooks.rs`) and the gateway's nested `/mcp` calls keep `call_tool`, which drops
@@ -3076,13 +3288,7 @@ async fn dispatch_external_tool_call(
                 }
                 Err(e) => {
                     tracing::warn!(error = ?e, capability = %capability.name, tool = %raw_tool_name, "capability tool call failed");
-                    let (code, token) = failure::from_capability_error(&e);
-                    // The code only, never the transport detail (it may name the endpoint); the one exception is the
-                    // capability's own JSON-RPC `error.message`, text it authored for the model.
-                    let text = match crate::capability::rpc_message(&e) {
-                        Some(m) => format!("capability tool {name} failed: {token}: {}", clip_rpc_message(&m)),
-                        None => format!("capability tool {name} failed: {token}"),
-                    };
+                    let (code, text) = capability_failure(&e, &capability.name, name, effective, extended);
                     Ok(DispatchResult::failed(code, error_result(&text)))
                 }
             }
@@ -3182,7 +3388,7 @@ async fn execute_call<'a>(
     prepared: Prepared<'a>,
     dispatched: &std::sync::atomic::AtomicBool,
 ) -> CallDone {
-    execute_with(env, prepared, dispatched, |tool, arguments, call, admission, sandbox_pre| async move {
+    execute_with(env, prepared, dispatched, |tool, arguments, call, admission, sandbox_pre, scope| async move {
         if let ToolSource::Agent { mode } = &tool.source {
             return agent_arm(env, tool, *mode, admission).await;
         }
@@ -3200,6 +3406,8 @@ async fn execute_call<'a>(
             env.model,
             rich,
             sandbox_pre,
+            CallBounds::of(&env),
+            &scope,
         )
         .await
     })
@@ -3226,7 +3434,7 @@ fn agent_arm<'a>(
 /// Phase 2 for a registry or capability call: the same body as `execute_call`, but it takes no `&mut` turn state, so it can sit inside
 /// the parallel segment's stream. A built-in reaching it is an internal error (a built-in is never eligible).
 async fn execute_external<'a>(env: CallEnv<'a>, prepared: Prepared<'a>, dispatched: &std::sync::atomic::AtomicBool) -> CallDone {
-    execute_with(env, prepared, dispatched, |tool, arguments, call, admission, sandbox_pre| async move {
+    execute_with(env, prepared, dispatched, |tool, arguments, call, admission, sandbox_pre, scope| async move {
         if let ToolSource::Agent { mode } = &tool.source {
             return agent_arm(env, tool, *mode, admission).await;
         }
@@ -3242,6 +3450,8 @@ async fn execute_external<'a>(env: CallEnv<'a>, prepared: Prepared<'a>, dispatch
             env.resolved,
             env.window,
             sandbox_pre,
+            CallBounds::of(&env),
+            &scope,
         )
         .await
     })
@@ -3257,12 +3467,12 @@ async fn execute_with<'a, F, Fut>(
     dispatch: F,
 ) -> CallDone
 where
-    F: FnOnce(&'a VisibleTool, serde_json::Value, CallRef<'a>, Option<agent::AgentAdmission>, Option<uuid::Uuid>) -> Fut,
+    F: FnOnce(&'a VisibleTool, serde_json::Value, CallRef<'a>, Option<agent::AgentAdmission>, Option<uuid::Uuid>, kubeclaw_broker::ScopeClaim) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<DispatchResult>>,
 {
     match prepared {
         Prepared::Admitted { call, admitted, tool_source, started } => {
-            let Admitted { tool, arguments, rewritten_by, agent, sandbox_pre } = admitted;
+            let Admitted { tool, arguments, rewritten_by, agent, sandbox_pre, scope } = admitted;
             // D8: an inner call holds one permit of its turn's inner semaphore from after admission until its execution (dispatch and
             // result guard) completes. `settle` never waits on a permit, so a finished sibling parked in the stream cannot deadlock.
             // `started` was taken at admission, so `duration_ms` includes the wait for an inner permit.
@@ -3288,7 +3498,7 @@ where
                 let visible_name = failure::sanitize_tool_name(call.name);
                 activity.started(env.deps, env.ctx, env.call_base, call.idx, &visible_name, &arguments).await;
             }
-            let dispatch_result = dispatch(tool, arguments, call, agent, sandbox_pre).await;
+            let dispatch_result = dispatch(tool, arguments, call, agent, sandbox_pre, scope).await;
             finish_call(
                 env,
                 call,
@@ -3556,7 +3766,7 @@ async fn post_call(
     let tool_id = env.transcript.append(env.deps, "tool", &tool_content, None)
         .await
         .context("persisting a real tool_result")?;
-    ctxw.messages.push(StoredMessage { id: tool_id, role: StoreRole::Tool, content: tool_content, prompt_tokens: None });
+    ctxw.messages.push(StoredMessage { id: tool_id, role: StoreRole::Tool, content: tool_content, prompt_tokens: None, sender_principal_id: None, sender_username: None, sender_native_identity: None });
     Ok(())
 }
 
@@ -3640,6 +3850,41 @@ async fn settle(
         // P15: the parked call gets no result row; the park transaction stores the batch.
         CallDone::Parked => Ok(()),
     }
+}
+
+/// Which calls of a reply may overlap their siblings: none when the deployment runs one call at a time (`concurrency` 1).
+pub(crate) fn call_eligibility(deps: &TurnDeps, visible: &[VisibleTool], calls: &[ModelCall], concurrency: usize) -> Vec<bool> {
+    if concurrency > 1 {
+        schedule::eligibility(deps.jobs.as_ref(), visible, calls.iter().map(|c| c.name.as_str()))
+    } else {
+        vec![false; calls.len()]
+    }
+}
+
+/// The calls of one reply of a turn, as segments: a maximal run of opted-in calls is a parallel segment, every other call a serial one of
+/// its own (a run of one takes the plain serial path, spec 7). A call that fails ends the batch (`end_batch_on_failure`) with its error.
+async fn drive_turn_batch(
+    env: CallEnv<'_>,
+    calls: &[ModelCall],
+    ctxw: &mut LoadedContext,
+    rich: &mut rich::TurnRichState,
+    images_enabled: bool,
+) -> anyhow::Result<()> {
+    let dispatched: Vec<std::sync::atomic::AtomicBool> = calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+    let concurrency = env.deps.turn_control.tool_concurrency();
+    let eligible = call_eligibility(env.deps, env.visible, calls, concurrency);
+    for segment in schedule::partition_segments(&eligible) {
+        let range = segment.start..segment.end;
+        let driven = if segment.parallel && range.len() > 1 {
+            drive_parallel_segment(env, calls, range, concurrency, &dispatched, ctxw, rich, images_enabled).await
+        } else {
+            drive_serial_segment(env, calls, range, &dispatched, ctxw, rich, images_enabled).await
+        };
+        if let Err((idx, error)) = driven {
+            return Err(end_batch_on_failure(env, ctxw, calls, idx, error, &dispatched).await);
+        }
+    }
+    Ok(())
 }
 
 /// A serial segment: any non-eligible call, every built-in, every gated call, and every segment when the concurrency is 1. No stream:
@@ -3842,8 +4087,9 @@ async fn capability_user_credentials(
     ctx: &TurnContext,
     capability: &kubeclaw_store::capability::CapabilityRow,
     tool: &str,
+    scope: &kubeclaw_broker::ScopeClaim,
 ) -> Result<Option<CapabilityUserCredentials>, serde_json::Value> {
-    capability_user_credentials_coded(deps, keyring, ctx, capability, tool)
+    capability_user_credentials_coded(deps, keyring, ctx, capability, tool, scope)
         .await
         .map_err(|(_, refusal)| refusal)
 }
@@ -3856,6 +4102,7 @@ async fn capability_user_credentials_coded(
     ctx: &TurnContext,
     capability: &kubeclaw_store::capability::CapabilityRow,
     tool: &str,
+    scope: &kubeclaw_broker::ScopeClaim,
 ) -> Result<Option<CapabilityUserCredentials>, (failure::FailureCode, serde_json::Value)> {
     use failure::FailureCode as F;
     let refusal = |text: String| error_result(&text);
@@ -3919,9 +4166,14 @@ async fn capability_user_credentials_coded(
             &descriptors,
             &ctx.turn_id.0,
             kubeclaw_broker::USER_CREDENTIAL_TTL,
+            scope,
         )
         .map_err(|e| {
             tracing::error!(error = ?e, capability = %capability.name, "minting user-credential token failed");
+            if scope::is_mint_oversize(&e) {
+                crate::target_scope_metrics::record_scoped_refusal(crate::target_scope_metrics::ScopedRefusal::MintOversize);
+                return (F::ToolUnavailable, refusal(scope::SCOPE_MINT_REFUSAL.to_string()));
+            }
             unavailable()
         })?;
     Ok(Some(CapabilityUserCredentials {
@@ -3929,6 +4181,45 @@ async fn capability_user_credentials_coded(
         services,
         names: resolved.into_iter().map(|(n, _)| n).collect(),
     }))
+}
+
+/// The refusal of a call whose scoped credentials do not fit the token ceiling: never retried with an unscoped token.
+fn scope_mint_refusal() -> DispatchResult {
+    crate::target_scope_metrics::record_scoped_refusal(crate::target_scope_metrics::ScopedRefusal::MintOversize);
+    DispatchResult::failed(failure::FailureCode::ToolUnavailable, error_result(scope::SCOPE_MINT_REFUSAL))
+}
+
+/// The delegation of one capability tool call (its TTL is the call's effective timeout). A mint failure is this call's model-visible
+/// refusal, with a fixed message.
+fn capability_call_delegation(
+    deps: &TurnDeps,
+    keyring: &KeyRing,
+    ctx: &TurnContext,
+    capability: &kubeclaw_store::capability::CapabilityRow,
+    name: &str,
+    effective: std::time::Duration,
+    scope: &kubeclaw_broker::ScopeClaim,
+) -> Result<(Option<String>, Option<live::CallGuard>), DispatchResult> {
+    delegation::guarded_turn_delegation(
+        &deps.live_turns,
+        keyring,
+        ctx,
+        format!("capability:{}", capability.name),
+        &capability.uses,
+        None,
+        crate::capability::delegation_ttl_for(effective),
+        scope,
+    )
+    .map_err(|e| {
+        tracing::error!(error = ?e, capability = %capability.name, "minting delegation token failed");
+        if scope::is_mint_oversize(&e) {
+            return scope_mint_refusal();
+        }
+        DispatchResult::failed(
+            failure::FailureCode::InternalError,
+            error_result(&format!("capability tool {name} could not be called: delegation unavailable for this turn")),
+        )
+    })
 }
 
 /// The identity token for one capability tool call, minted from the pinned
@@ -4072,16 +4363,15 @@ pub(crate) fn is_output_truncation(stop_reason: Option<&str>) -> bool {
     stop_reason == Some(MAX_TOKENS_STOP_REASON)
 }
 
-/// Splices `injected` (role User, never persisted -- see `run_turn_body`'s
-/// step 7 comment) into `rendered` immediately before the first tail
-/// message whose id is greater than `hook_mark`, or at the end if there is
-/// none. `hook_mark` is captured once, right after this turn's on_turn_pre
-/// hooks ran and before its loop appends anything, so injected context
-/// always lands next to the turn it was gathered for -- pinned there on
-/// every prompt this turn builds, rather than drifting to the end of a
-/// tail that keeps growing as the tool-call loop appends more rows.
-/// `rendered` must be `context::render(&ctxw.messages, window, _)` for the
-/// same `ctxw` -- index-aligned 1:1, exactly what `render` guarantees.
+/// Splices `injected` (role User, already framed as data by `hook_frame`, never persisted -- see `run_turn_body`'s step 7
+/// comment) into `rendered` immediately BEFORE the newest user-role row with id at most `hook_mark`: the user's own message of
+/// this turn (on a continued turn, the newest such row of that turn's input, never an earlier one). The user's words stay the
+/// last thing the model reads, so a poisoned document does not sit where the model weights most. With no such row (a
+/// compaction folded it away) the old split is kept: before the first row with id above `hook_mark`, or at the end. Rows with
+/// id above `hook_mark` always follow. `hook_mark` is captured once, after this turn's user row is persisted and before its
+/// loop appends anything, so injected context stays pinned to the turn it was gathered for instead of drifting to the end of
+/// a tail that keeps growing. `rendered` must be `context::render(&ctxw.messages, window, _)` for the same `ctxw` --
+/// index-aligned 1:1, exactly what `render` guarantees.
 fn splice_prompt(
     ctxw: &LoadedContext,
     rendered: &[Message],
@@ -4095,7 +4385,8 @@ fn splice_prompt(
     let split = ctxw
         .messages
         .iter()
-        .position(|m| m.id > hook_mark)
+        .rposition(|m| m.role == StoreRole::User && m.id <= hook_mark)
+        .or_else(|| ctxw.messages.iter().position(|m| m.id > hook_mark))
         .unwrap_or(rendered.len());
     prompt.extend(rendered[..split].iter().cloned());
     prompt.extend(injected.iter().map(|v| Message {
@@ -4136,6 +4427,7 @@ async fn build_prompt(
     model_documents: &HashMap<String, Vec<rich::ModelDocument>>,
     held_rows: &held::HeldRows,
     thinking_budget: Option<u32>,
+    speakers: Option<&speaker::Speakers>,
 ) -> anyhow::Result<(Vec<Message>, Option<u32>)> {
     let mut passes: u32 = 0;
     // The stored voice-note transcripts of `ctxw`'s rows: loaded once, and again only after a compaction reloads `ctxw`.
@@ -4154,7 +4446,8 @@ async fn build_prompt(
         // T4: thinking is asked for (and replayed) only while every assistant row of the current loop carries its own thinking block;
         // otherwise this call goes without it and the loop's blocks are stripped. Re-decided per pass: a compaction reloads `ctxw`.
         let call_budget = thinking_budget.filter(|_| context::loop_has_thinking(&ctxw.messages));
-        let (mut rendered, _elided) = context::render(&source_messages, window, call_budget.is_some());
+        let label = |row: &StoredMessage| speakers.and_then(|s| s.label(row));
+        let (mut rendered, _elided) = context::render_with(&source_messages, window, call_budget.is_some(), speakers.map(|_| &label as context::Labeller<'_>));
         // Spec §5.2: this turn's tool images, attached AFTER render, BEFORE estimate.
         context::attach_turn_media(
             &mut rendered,
@@ -4183,7 +4476,7 @@ async fn build_prompt(
             anyhow::bail!(context::IRREDUCIBLE_ERROR);
         }
         // A covered turn's unvetted text is stripped from what the summariser sees, and put back in memory after the reload.
-        compact(deps, ctx, &held::summary_source(ctxw, held_rows), window, e, &transcripts).await?;
+        compact(deps, ctx, &held::summary_source(ctxw, held_rows), window, e, &transcripts, speakers).await?;
         passes += 1;
         *ctxw = load_context(&deps.pool, ctx.conversation).await?;
         held::restore_held(&mut ctxw.messages, held_rows);
@@ -4206,12 +4499,15 @@ async fn compact(
     window: u32,
     estimate: u64,
     transcripts: &HashMap<String, String>,
+    speakers: Option<&speaker::Speakers>,
 ) -> anyhow::Result<()> {
     // A8: a summarization pass never re-sends real image bytes -- message
     // id `0` never matches a real row, so every reference block becomes
     // the historical placeholder.
     let placeholders = context::resolve_attachment_blocks_with(&ctxw.messages, 0, &HashMap::new(), &HashSet::new(), transcripts);
-    let (rendered, elided) = context::render(&placeholders, window, false);
+    // The summariser sees who said what, so a summary of a shared conversation keeps its speakers.
+    let label = |row: &StoredMessage| speakers.and_then(|s| s.label(row));
+    let (rendered, elided) = context::render_with(&placeholders, window, false, speakers.map(|_| &label as context::Labeller<'_>));
     // The previous summary is part of the summariser's input: count it (framed, as it is sent) against the front-chunk budget.
     let prev_summary_tokens = ctxw
         .summary
@@ -4307,6 +4603,12 @@ async fn compact(
     Ok(())
 }
 
+/// The principal recorded as the sender of the turn's user row: the resolved turn principal, and only for an inbound turn. A scheduled
+/// turn's user row is system-written (the prompt of a schedule), so it carries no sender. The anonymous principal is dropped by the store.
+fn sender_principal_for_row(ctx: &TurnContext) -> Option<uuid::Uuid> {
+    (ctx.kind == TurnKind::Inbound).then_some(ctx.principal.0)
+}
+
 /// Persists the turn's user row (bare string, or reference blocks bound to the attachments) and returns its id. Called only
 /// after `on_attachment` and `on_turn_pre` pass, so a refused message never reaches the history (guard-hooks spec 7.2).
 async fn persist_user_row(
@@ -4334,6 +4636,7 @@ async fn persist_user_row(
             content: &content,
             attachment_shas: &shas,
             native_identity: ctx.native_identity.as_deref(),
+            sender_principal: sender_principal_for_row(ctx),
             native_message_id: ctx.native_message_id.as_deref(),
             retained,
         },
@@ -6361,7 +6664,7 @@ mod truncation_marker_tests {
 }
 
 #[cfg(test)]
-mod claims_site_tests {
+pub(crate) mod claims_site_tests {
     use super::*;
     use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
     use std::collections::HashMap;
@@ -6388,7 +6691,7 @@ mod claims_site_tests {
         }
     }
 
-    fn deps(pool: &sqlx::PgPool, ring: &KeyRing) -> TurnDeps {
+    pub(crate) fn deps(pool: &sqlx::PgPool, ring: &KeyRing) -> TurnDeps {
         TurnDeps {
             services: Default::default(),
             usage: Default::default(),
@@ -6420,13 +6723,44 @@ mod claims_site_tests {
             turn_control: Default::default(),
             oidc: None,
             admin_oidc_audience: None,
+            reserved_oidc_issuers: Vec::new(),
             matrix: None,
             signed_webhook: None,
             health: crate::capability::health::CapabilityHealth::disabled(),
         }
     }
 
-    fn ctx_for(principal: uuid::Uuid) -> TurnContext {
+    #[test]
+    fn every_other_turn_kind_has_no_scope_task() {
+        for kind in [TurnKind::Inbound, TurnKind::Scheduled, TurnKind::TaskResult] {
+            let mut c = ctx_for(uuid::Uuid::new_v4());
+            c.kind = kind;
+            assert_eq!(c.scope_task(), None, "{kind:?}");
+        }
+        let scope = uuid::Uuid::new_v4();
+        let mut run = ctx_for(uuid::Uuid::new_v4());
+        run.kind = TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: false, depth: 0, nest: false, scope_task: Some(scope) };
+        assert_eq!(run.scope_task(), Some(scope));
+    }
+
+    #[test]
+    fn only_an_inbound_turn_records_a_sender_and_it_is_the_resolved_principal() {
+        let me = uuid::Uuid::new_v4();
+        let mut c = ctx_for(me);
+        // The adapter-supplied identity names someone else; it never decides the recorded sender.
+        c.native_identity = Some(uuid::Uuid::new_v4().to_string());
+        assert_eq!(sender_principal_for_row(&c), Some(me));
+        for kind in [
+            TurnKind::Scheduled,
+            TurnKind::TaskResult,
+            TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: true, depth: 0, nest: false, scope_task: None },
+        ] {
+            c.kind = kind;
+            assert_eq!(sender_principal_for_row(&c), None, "{kind:?}");
+        }
+    }
+
+    pub(crate) fn ctx_for(principal: uuid::Uuid) -> TurnContext {
         TurnContext {
             started_via: None,
             kind: TurnKind::Inbound,
@@ -6522,7 +6856,7 @@ mod claims_site_tests {
         // An agent run: never, even under a user (its approvals route to the root gate).
         for user_present in [true, false] {
             let mut run = ctx_for(uuid::Uuid::new_v4());
-            run.kind = TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present, depth: 1, nest: false };
+            run.kind = TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present, depth: 1, nest: false, scope_task: None };
             assert!(approval_context_of(&run).is_none(), "agent run, user_present={user_present}");
         }
     }
@@ -6671,6 +7005,42 @@ mod claims_site_tests {
                 handle_exec_meta("t", is_exec, None, &mut r);
             }
         }
+    }
+
+    /// A task-scoped sandbox entry reaching dispatch in a live turn (no scope task) is refused with the exact text before anything starts:
+    /// no warm row, no pod.
+    #[tokio::test]
+    async fn dispatch_refuses_a_task_scoped_sandbox_outside_a_background_run() {
+        let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+        let (_off, on) = seed_users(&pool).await;
+        let ring = KeyRing::generate("k1");
+        let d = deps(&pool, &ring);
+        let ctx = ctx_for(on);
+        assert_eq!(ctx.scope_task(), None);
+        let manifest = kubeclaw_store::sandbox::SandboxManifest {
+            name: "box_task_unit".into(),
+            image: "registry.example/box@sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+            description: "d".into(),
+            commands: serde_json::json!({"mode": "allowlist", "allow": ["/bin/echo"]}),
+            network: "none".into(),
+            credentials: vec![],
+            runtime_class: None,
+            limits: serde_json::json!({"timeout_seconds": 60, "cpu": "1", "memory": "512Mi", "output_max_bytes": 262_144, "work_mib": 256}),
+            approval: "never".into(),
+            warm: Some(serde_json::json!({"idle_seconds": 900, "max_seconds": 3600, "scope": "task"})),
+            run_as: None,
+            volumes: vec![],
+        };
+        let entry = sandbox::SandboxEntry::from_manifest(&manifest).unwrap().with_warm_switch(true);
+        assert!(entry.task_scoped());
+        let snapshot = sandbox::SandboxSnapshot { entries: [(entry.name.clone(), entry)].into() };
+        let args = serde_json::json!({"sandbox": "box_task_unit", "argv": ["/bin/echo", "hi"]});
+        let out = dispatch_sandbox(&d, &ctx, &snapshot, args, None, "tu1", &kubeclaw_broker::ScopeClaim::Unscoped).await.unwrap();
+        assert_eq!(out.failure, Some(failure::FailureCode::ToolUnavailable));
+        assert_eq!(out.result["isError"], true);
+        assert_eq!(out.result["content"][0]["text"], "available only in background runs");
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM warm_sandbox").fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 0, "no warm row");
     }
 
     /// P4: a turn that is not live fails closed, driven through the gate itself: no mutex to wait on, no prompt, no registry entry, no
@@ -6888,7 +7258,7 @@ mod claims_site_tests {
         let pre = PreApproval {
             tool: "gated".into(),
             arguments_sha256: approval::arguments_sha256(&canon),
-            reasons: approval::approval_reasons(&source, false, &[]),
+            reasons: approval::approval_reasons(&source, false, &[], &serde_json::Value::Null),
             rewritten_by: None,
         };
         let mut run = capability_run("preapproved_unit", uuid::Uuid::new_v4(), on, 1);
@@ -6913,7 +7283,7 @@ mod claims_site_tests {
         let pre = PreApproval {
             tool: "gated".into(),
             arguments_sha256: approval::arguments_sha256(&canon),
-            reasons: approval::approval_reasons(&source, false, &[]),
+            reasons: approval::approval_reasons(&source, false, &[], &serde_json::Value::Null),
             rewritten_by: None,
         };
         let approvals = approval::TurnApprovals::default();
@@ -6988,6 +7358,7 @@ mod claims_site_tests {
                 serde_json::from_value(serde_json::json!({"username": true})).unwrap(),
             ),
             hook_config: Default::default(),
+            tool_timeouts: Default::default(),
         };
         let refused = capability_call_identity(&d, &ring, &ctx_for(off), &capability, "echo")
             .await
@@ -7028,6 +7399,7 @@ mod claims_site_tests {
             uses: Default::default(),
             identity_claims: None,
             hook_config: Default::default(),
+            tool_timeouts: Default::default(),
         };
         let ok = deps(&pool, &ring);
         assert!(
@@ -7614,6 +7986,76 @@ mod ending_outcome_tests {
 
 #[cfg(test)]
 mod tests {
+    fn bg_row(volumes: bool, reporting: bool) -> crate::jobs::ToolManifestRow {
+        serde_json::from_value(serde_json::json!({
+            "name": "t", "image": format!("registry.example/t@sha256:{}", "0".repeat(64)), "description": "d",
+            "args_json_schema": {}, "credentials": [], "resources": {}, "timeout_seconds": 30, "needs_workspace": false,
+            "background_deadline_seconds": 100, "background_reporting": reporting,
+            "volumes": if volumes { serde_json::json!([{"class": "c", "path": "/data"}]) } else { serde_json::json!([]) },
+        }))
+        .unwrap()
+    }
+
+    fn bounds(background: bool, left_secs: Option<u64>) -> super::CallBounds {
+        super::CallBounds {
+            call_deadline: left_secs.map(|s| tokio::time::Instant::now() + std::time::Duration::from_secs(s)),
+            background_task: background.then(uuid::Uuid::new_v4),
+        }
+    }
+
+    fn text(r: &super::DispatchResult) -> String {
+        r.result["content"][0]["text"].as_str().unwrap_or_default().to_string()
+    }
+
+    #[tokio::test]
+    async fn inline_registry_row_is_decided_before_any_job() {
+        use super::inline_registry_row;
+        let config = crate::config::BackgroundConfig::default();
+        // A qualifying tool in a background run: a clone that is no background tool and carries the in-line timeout.
+        let row = inline_registry_row(&config, &bg_row(false, false), bounds(true, Some(3000))).ok().flatten().expect("in-line");
+        assert_eq!((row.timeout_seconds, row.background_deadline_seconds), (100, None));
+        let cut = inline_registry_row(&config, &bg_row(false, false), bounds(true, Some(40))).ok().flatten().expect("in-line");
+        assert!((39..=40).contains(&cut.timeout_seconds), "{}", cut.timeout_seconds);
+        // Twins: a foreground run or turn (no background task), a reporting tool and a plain tool keep their path.
+        assert!(inline_registry_row(&config, &bg_row(false, false), bounds(false, Some(3000))).ok().unwrap().is_none());
+        assert!(inline_registry_row(&config, &bg_row(false, true), bounds(true, Some(3000))).ok().unwrap().is_none());
+        let mut plain = bg_row(false, false);
+        plain.background_deadline_seconds = None;
+        assert!(inline_registry_row(&config, &plain, bounds(true, Some(3000))).ok().unwrap().is_none());
+        // Refusals: a tool that mounts volumes stays refused; under 10 s left is the fixed text.
+        let Err(r) = inline_registry_row(&config, &bg_row(true, false), bounds(true, Some(3000))) else { panic!("refused") };
+        assert_eq!((r.failure, text(&r)), (Some(super::failure::FailureCode::ToolUnavailable), "the tool could not be run".to_string()));
+        let Err(r) = inline_registry_row(&config, &bg_row(false, false), bounds(true, Some(9))) else { panic!("refused") };
+        assert_eq!((r.failure, text(&r)), (Some(super::failure::FailureCode::ToolUnavailable), super::agent::INLINE_REFUSAL.to_string()));
+    }
+
+    #[test]
+    fn timeout_failure_text_default_is_unchanged_and_extended_names_the_seconds() {
+        use super::timeout_failure_text;
+        use std::time::Duration;
+        assert_eq!(timeout_failure_text("echo__x", Duration::from_secs(120), false), "capability tool echo__x failed: timeout");
+        assert_eq!(
+            timeout_failure_text("echo__x", Duration::from_secs(200), true),
+            "capability tool echo__x failed: timeout after 200 s; the call may or may not have completed. Check before repeating it."
+        );
+    }
+
+    #[test]
+    fn only_a_timeout_in_the_call_phase_gets_the_extended_text_and_label() {
+        use crate::capability::{CapabilityError, ErrorClass};
+        use std::time::Duration;
+        let early = CapabilityError::err(ErrorClass::Timeout, None, "initialize timed out");
+        let (_, text) = super::capability_failure(&early, "p2early", "echo__x", Duration::from_secs(200), true);
+        assert_eq!(text, "capability tool echo__x failed: timeout", "an earlier phase keeps the default text");
+        let late = crate::capability::mark_call_phase(CapabilityError::err(ErrorClass::Timeout, None, "tools/call timed out"));
+        let (_, text) = super::capability_failure(&late, "p2late", "echo__x", Duration::from_secs(200), true);
+        assert!(text.contains("timeout after 200 s; the call may or may not have completed"), "{text}");
+        let mut out = String::new();
+        crate::capability::metrics::render(&mut out);
+        assert!(out.contains("kubeclaw_capability_call_timeouts_total{capability=\"p2early\",extended=\"false\"} 1"), "{out}");
+        assert!(out.contains("kubeclaw_capability_call_timeouts_total{capability=\"p2late\",extended=\"true\"} 1"), "{out}");
+    }
+
     #[test]
     fn an_unreachable_recheck_of_a_timed_out_write_is_noted_for_the_orphan_sweep_and_the_other_verdicts_are_not() {
         use super::{settle_timed_out, Step};
@@ -7812,5 +8254,95 @@ mod parked_call_debug_tests {
         let shown = format!("{call:?} {:?}", Some(&call));
         assert!(!shown.contains("SECRET-ARG"), "{shown}");
         assert!(shown.contains("mail__send") && shown.contains("<redacted"), "{shown}");
+    }
+}
+
+#[cfg(test)]
+mod hook_splice_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn row(id: i64, role: StoreRole, text: &str) -> StoredMessage {
+        StoredMessage { id, role, content: json!(text), prompt_tokens: None, sender_principal_id: None, sender_username: None, sender_native_identity: None }
+    }
+
+    fn texts(prompt: &[Message]) -> Vec<String> {
+        prompt.iter().map(|m| m.content.as_str().unwrap_or("<blocks>").to_string()).collect()
+    }
+
+    fn splice(messages: Vec<StoredMessage>, hook_mark: i64, injected: &[serde_json::Value]) -> Vec<String> {
+        let ctxw = LoadedContext { summary: None, messages, retraction_epoch: 0 };
+        let (rendered, _) = context::render(&ctxw.messages, 100_000, false);
+        texts(&splice_prompt(&ctxw, &rendered, hook_mark, injected))
+    }
+
+    #[test]
+    fn splice_inserts_before_the_newest_user_row() {
+        let rows = vec![row(1, StoreRole::User, "old"), row(2, StoreRole::Assistant, "ok"), row(3, StoreRole::User, "mine")];
+        let got = splice(rows, 3, &[json!("FRAME")]);
+        assert_eq!(got, ["old", "ok", "FRAME", "mine"]);
+    }
+
+    #[test]
+    fn splice_on_a_continued_turn_uses_the_input_row_not_an_earlier_one() {
+        // Input row 3; the crashed run already appended an assistant row 4 and a user-role row 5 (a later turn's text must not matter).
+        let rows = vec![
+            row(1, StoreRole::User, "old"),
+            row(2, StoreRole::Assistant, "ok"),
+            row(3, StoreRole::User, "input"),
+            row(4, StoreRole::Assistant, "partial"),
+        ];
+        let got = splice(rows, 3, &[json!("FRAME")]);
+        assert_eq!(got, ["old", "ok", "FRAME", "input", "partial"], "before ITS input row, rows above the mark still follow");
+    }
+
+    #[test]
+    fn splice_when_compaction_folded_the_input_row_away_keeps_the_old_split() {
+        // The summary covers rows up to 4 (the turn's input row among them); only later rows remain in the tail. The older
+        // user row 1 is gone too. Context goes after the summary, before the first row above the mark.
+        let summary = kubeclaw_store::conversation::Summary {
+            content: "earlier".into(),
+            covers_through: 4,
+            inserted_after: 4,
+            retained_message_ids: vec![],
+        };
+        let ctxw = LoadedContext {
+            summary: Some(summary),
+            messages: vec![row(5, StoreRole::Assistant, "a"), row(6, StoreRole::Assistant, "b")],
+            retraction_epoch: 0,
+        };
+        let (rendered, _) = context::render(&ctxw.messages, 100_000, false);
+        let got = splice_prompt(&ctxw, &rendered, 4, &[json!("FRAME")]);
+        assert_eq!(got.len(), 4, "summary, frame, a, b");
+        assert_eq!(texts(&got)[1..], ["FRAME", "a", "b"]);
+        // An older user row below the mark is NOT mistaken for the input row only when it is above the summary cut: here
+        // it is the newest user row at or below the mark, so the frame goes before it (the documented rule).
+        let ctxw = LoadedContext { messages: vec![row(3, StoreRole::User, "kept"), row(5, StoreRole::Assistant, "a")], ..ctxw };
+        let (rendered, _) = context::render(&ctxw.messages, 100_000, false);
+        assert_eq!(texts(&splice_prompt(&ctxw, &rendered, 4, &[json!("FRAME")]))[1..], ["FRAME", "kept", "a"]);
+    }
+
+    #[test]
+    fn splice_without_a_user_row_falls_back() {
+        let rows = vec![row(1, StoreRole::Assistant, "a"), row(2, StoreRole::Assistant, "b")];
+        assert_eq!(splice(rows.clone(), 1, &[json!("F")]), ["a", "F", "b"], "before the first row above the mark");
+        assert_eq!(splice(rows, 2, &[json!("F")]), ["a", "b", "F"], "else at the end");
+    }
+
+    #[test]
+    fn no_injection_leaves_the_prompt_unchanged() {
+        let rows = vec![row(1, StoreRole::User, "a"), row(2, StoreRole::Assistant, "b"), row(3, StoreRole::User, "c")];
+        assert_eq!(splice(rows, 3, &[]), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn estimate_counts_the_frame() {
+        let rows = vec![row(1, StoreRole::User, "hello")];
+        let (rendered, _) = context::render(&rows, 100_000, false);
+        let est = |inj: &[serde_json::Value]| context::estimate(None, &rows, &rendered, None, inj, &[], None);
+        let bare = json!("chunk");
+        let framed = hook_frame::frame_injected("rag", bare.clone());
+        assert!(est(std::slice::from_ref(&framed)) > est(std::slice::from_ref(&bare)), "the frame text is counted");
+        assert_eq!(est(&[]) + context::tokens_of(&framed), est(std::slice::from_ref(&framed)), "estimate adds exactly the framed value's tokens");
     }
 }

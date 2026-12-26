@@ -1234,10 +1234,16 @@ pub struct ChildRun {
     /// The approval a `waiting` run is parked on: the id only, never the call. `None` unless the run is `waiting` (a self-refused park
     /// leaves the run `pending`, so a refused request's id is never shown).
     pub pending_approval_id: Option<Uuid>,
+    /// The child task's progress note and when it was written (docs/specs/2026-12-24-v2-long-running-tools.md LT19).
+    pub progress_note: Option<String>,
+    pub progress_at: Option<DateTime<Utc>>,
+    /// The child task's target scope as `(root task id, stored scope)`; `None` for an unscoped task. The stored JSON is not canonical
+    /// (jsonb reorders members): re-derive it through the broker's `TargetScope::parse` before showing or hashing it.
+    pub target_scope: Option<(Uuid, serde_json::Value)>,
 }
 
 const CHILD_RUN_SELECT: &str = "c.deadline_at AS child_deadline_at, p.id AS parent_id, p.external_id AS parent_external_id, \
-     c.result_pruned_at IS NOT NULL AS result_pruned, \
+     c.result_pruned_at IS NOT NULL AS result_pruned, c.progress_note, c.progress_at, c.target_scope, c.target_scope_root, \
      CASE WHEN r.status = 'waiting' THEN r.parked_call->>'approval_id' END AS pending_approval_id";
 
 fn child_run_from(row: &sqlx::postgres::PgRow) -> anyhow::Result<ChildRun> {
@@ -1247,7 +1253,19 @@ fn child_run_from(row: &sqlx::postgres::PgRow) -> anyhow::Result<ChildRun> {
         parent_external_id: row.try_get("parent_external_id")?,
         result_pruned: row.try_get("result_pruned")?,
         pending_approval_id: row.try_get::<Option<String>, _>("pending_approval_id")?.and_then(|s| Uuid::parse_str(&s).ok()),
+        progress_note: row.try_get("progress_note")?,
+        progress_at: row.try_get("progress_at")?,
+        target_scope: scope_pair(row.try_get("target_scope_root")?, row.try_get("target_scope")?)?,
     })
+}
+
+/// The two scope columns as one pair; the table CHECK keeps them both set or both null, so a half-set row is an error, never a guess.
+fn scope_pair(root: Option<Uuid>, scope: Option<serde_json::Value>) -> anyhow::Result<Option<(Uuid, serde_json::Value)>> {
+    match (root, scope) {
+        (Some(root), Some(scope)) => Ok(Some((root, scope))),
+        (None, None) => Ok(None),
+        _ => anyhow::bail!("task target_scope and target_scope_root are not both set"),
+    }
 }
 
 /// Run `id` when its task is a child of `parent_task` AND the run belongs to `principal`; else `None` (one query joining the run, its

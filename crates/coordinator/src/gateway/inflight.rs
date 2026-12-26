@@ -200,6 +200,7 @@ mod tests {
 
     fn claims(mode: DelegationMode, turn: Option<&str>, task: Option<&str>) -> DelegationClaims {
         DelegationClaims {
+            cid: (mode == DelegationMode::Turn).then(DelegationClaims::test_turn_cid),
             agent_run: None,
             guard_hops: None,
             sub: "u".into(),
@@ -211,6 +212,7 @@ mod tests {
             depth: 1,
             epoch: Some(0),
             task_id: task.map(str::to_string),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 

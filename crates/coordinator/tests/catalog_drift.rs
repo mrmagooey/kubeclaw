@@ -65,6 +65,7 @@ fn catalog_with(ids: &[&str]) -> Catalog {
         entries: ids
             .iter()
             .map(|id| CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: id.to_string(),
                 destination: Destination::Host {
@@ -90,6 +91,7 @@ const REAL_DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca4959
 fn verify_only_catalog_with_id(id: &str) -> Catalog {
     Catalog {
         entries: vec![CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Verify {
@@ -211,6 +213,7 @@ async fn find_catalog_drift_reports_only_credential_ids_absent_from_the_catalog(
             hook_config: Default::default(),
             identity_claims: None,
             workload: None,
+            tool_timeouts: Default::default(),
         },
     )
     .await

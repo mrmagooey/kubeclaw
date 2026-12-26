@@ -226,6 +226,8 @@ fn run_mint_workload_token(args: MintWorkloadTokenArgs) -> anyhow::Result<()> {
             &args.principal,
             &creds,
             std::time::Duration::from_secs(args.ttl_secs),
+            // unscoped: offline operator CLI
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .context("minting workload token")?;
     println!("TOKEN={token}");
@@ -429,7 +431,7 @@ async fn load_externals(
     pool: &sqlx::PgPool,
 ) -> anyhow::Result<(kubeclaw_coordinator::server::CatalogAndKeyring, Externals)> {
     let stage = load_catalog_and_keyring(&params.config, pool).await?;
-    let externals = build_externals(&params.config, &stage.catalog, &stage.keyring, &stage.egress_profiles).await?;
+    let externals = build_externals(&params.config, &stage.catalog, &stage.keyring, &stage.egress_profiles, pool).await?;
     Ok((stage, externals))
 }
 
@@ -439,6 +441,7 @@ async fn build_externals(
     catalog: &Catalog,
     keyring: &KeyRing,
     egress_profiles: &Arc<kubeclaw_coordinator::egress::EgressProfiles>,
+    pool: &sqlx::PgPool,
 ) -> anyhow::Result<Externals> {
     // `none` builds no Kubernetes client at all: tool calls are refused and the workload-identity exchange fails closed.
     let (jobs, token_reviewer): (
@@ -463,9 +466,21 @@ async fn build_externals(
             .with_shm_max_mib(config.background.shm_max_mib)
             .with_tool_output_max_bytes(config.tool_output_max_bytes)
             .with_broker_proxy(config.broker_proxy_url.as_ref().map(|p| p.to_string()))
-            .with_egress_profiles(egress_profiles.clone());
+            .with_egress_profiles(egress_profiles.clone())
+            .with_job_registry(Arc::new(kubeclaw_coordinator::jobs::k8s::PgJobRegistry(pool.clone())))
+            .with_task_network_policies(kubeclaw_coordinator::jobs::k8s::TaskPolicyConfig {
+                enabled: config.task_network_policies,
+                deny: config.task_network_policy_deny_cidrs.clone(),
+            });
             // W4: logs once whether the coordinator may exec into pods (the optional warm-sandboxes RBAC component).
             k8s_runner.probe_warm_exec().await;
+            // TS39: with per-task network policies on, whether it may create NetworkPolicies (the optional task-network-policies RBAC component).
+            // A denial is a warning only: scoped starts that need a policy are refused at call time.
+            if config.task_network_policies {
+                k8s_runner.probe_task_policies().await;
+            } else {
+                tracing::info!("KUBECLAW_TASK_NETWORK_POLICIES is off: the NetworkPolicy RBAC probe is skipped at startup");
+            }
             // V13: likewise whether it may create PVCs (the optional managed-volumes RBAC component); cached for `volume_available`.
             // Skipped with the switch off (nothing offers volumes then); `volume_available` probes lazily, which is all the sweep's cleanup needs.
             if config.volumes {

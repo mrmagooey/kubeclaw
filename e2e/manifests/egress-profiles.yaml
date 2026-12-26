@@ -19,13 +19,17 @@ data:
           "dns": "cluster"
         },
         {
+          "name": "e2e-scoped",
+          "tools": [{ "name": "scoped_get", "image": "tool-http-get:e2e" }]
+        },
+        {
           "name": "e2e-mismatch",
           "tools": [{ "name": "mismatch_get", "image": "tool-http-get:e2e-bound" }]
         }
       ]
     }
 ---
-# The operator's own rule (P2): KubeClaw never writes this. It is ADDITIVE to kubeclaw-workload-egress (broker:8443 and
+# The operator's own rule (P2): KubeClaw never writes this (the coordinator's per-task `kc-task-*` policies are a separate, opt-in feature). It is ADDITIVE to kubeclaw-workload-egress (broker:8443 and
 # restricted-dns), so a labelled pod can still reach the broker. Three clauses: the host fixture range-target-ext
 # (192.168.58.10:18080, plain HTTP, reachable only from this policy's pods), the in-cluster echo-upstream Service (the
 # cluster-DNS proof), and kube-dns (the resolver ClusterFirst uses).
@@ -65,3 +69,26 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+---
+# The profile of `scoped_get` (e2e/tests/task_target_scope.rs). Its operator policy selects ONLY the profile label and opens the in-cluster
+# echo-upstream pods (HTTP, 8080) by pod selector: an unscoped call of the tool reaches them (the test's positive control). A scoped pod
+# carries the task-scope label instead of this one, so the policy does not apply to it, and the per-task policy (an ipBlock to the host
+# fixture only) is the only rule that opens its direct connections: it cannot reach echo-upstream.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: e2e-scoped-egress
+spec:
+  podSelector:
+    matchLabels:
+      kubeclaw.io/egress-profile: e2e-scoped
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: echo-upstream
+      ports:
+        - protocol: TCP
+          port: 8080

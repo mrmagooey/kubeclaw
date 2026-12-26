@@ -97,6 +97,7 @@ async fn user_row(w: &World, link: Option<TurnLink>, text: &str) -> i64 {
             content: &content,
             attachment_shas: &[],
             native_identity: None,
+            sender_principal: None,
             native_message_id: None,
             retained: &[],
         },

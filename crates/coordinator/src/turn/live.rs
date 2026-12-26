@@ -109,6 +109,9 @@ struct TurnCounters {
     /// The turn's end signal: never sent on, only dropped with the entry (`LiveTurnGuard::drop`), which makes every receiver's `changed()` return `Err` (`watch::Receiver` has no `closed()`; only `Sender` does).
     end: watch::Sender<()>,
     stop: Arc<StopHandle>,
+    /// The ids of the calls in flight under this turn (`LiveTurns::open_call`): a turn-mode delegation is accepted only while its call
+    /// id is here. Dropped with the entry when the turn ends.
+    calls: std::collections::HashSet<String>,
 }
 
 /// What a nested call's approval prompt needs of its turn (docs/specs/2026-12-07-v2-tool-execution-hardening.md C7): the owner and the
@@ -300,6 +303,7 @@ impl LiveTurns {
                     approval: Arc::new(tokio::sync::Mutex::new(())),
                     end: watch::channel(()).0,
                     stop: stop.clone(),
+                    calls: std::collections::HashSet::new(),
                 });
                 Ok(LiveTurnGuard {
                     turns: self.clone(),
@@ -340,6 +344,19 @@ impl LiveTurns {
         if let Some(c) = self.lock().get_mut(turn_id) {
             c.nested_prompts.declined.insert(key);
         }
+    }
+
+    /// Opens one call of a live turn: a fresh call id is added to the turn's in-flight set and removed again when the returned guard
+    /// drops, whatever ends the call (a return, a cancel, a timeout, a panic). `None` when the turn is not live.
+    pub fn open_call(self: &Arc<Self>, turn_id: &str) -> Option<CallGuard> {
+        let cid = uuid::Uuid::new_v4();
+        self.lock().get_mut(turn_id)?.calls.insert(cid.to_string());
+        Some(CallGuard { turns: self.clone(), turn_id: turn_id.to_string(), cid })
+    }
+
+    /// Whether `cid` names a call in flight under the live turn `turn_id` (`false` for an ended or unknown turn).
+    pub fn call_in_flight(&self, turn_id: &str, cid: &str) -> bool {
+        self.lock().get(turn_id).is_some_and(|c| c.calls.contains(cid))
     }
 
     pub fn is_live(&self, turn_id: &str) -> bool {
@@ -498,6 +515,28 @@ impl LiveTurnGuard {
 impl Drop for LiveTurnGuard {
     fn drop(&mut self) {
         self.turns.lock().remove(&self.turn_id);
+    }
+}
+
+/// One call in flight under a live turn (`LiveTurns::open_call`): holds the call id for as long as the call runs.
+#[must_use = "the call id leaves the in-flight set when the guard drops"]
+pub struct CallGuard {
+    turns: Arc<LiveTurns>,
+    turn_id: String,
+    cid: uuid::Uuid,
+}
+
+impl CallGuard {
+    pub fn cid(&self) -> uuid::Uuid {
+        self.cid
+    }
+}
+
+impl Drop for CallGuard {
+    fn drop(&mut self) {
+        if let Some(c) = self.turns.lock().get_mut(&self.turn_id) {
+            c.calls.remove(&self.cid.to_string());
+        }
     }
 }
 
@@ -1066,5 +1105,79 @@ mod tests {
         assert!(futures::poll!(&mut stopped).is_pending(), "the timer is off");
         turns.fence_turn("t");
         assert_eq!(stopped.await, StopReason::Fenced);
+    }
+
+    // ---- the in-flight call set ----
+
+    fn live(turns: &Arc<LiveTurns>, id: &str) -> LiveTurnGuard {
+        turns.register(id, PrincipalId(uuid::Uuid::nil()), 0, 1).unwrap()
+    }
+
+    #[test]
+    fn call_guard_adds_and_removes_the_cid() {
+        let turns = Arc::new(LiveTurns::default());
+        let _t = live(&turns, "t");
+        let a = turns.open_call("t").expect("a live turn opens a call");
+        let b = turns.open_call("t").unwrap();
+        assert_ne!(a.cid(), b.cid(), "a fresh id per call");
+        assert!(turns.call_in_flight("t", &a.cid().to_string()));
+        assert!(turns.call_in_flight("t", &b.cid().to_string()));
+        let a_id = a.cid().to_string();
+        drop(a);
+        assert!(!turns.call_in_flight("t", &a_id), "dropping the guard ends that call only");
+        assert!(turns.call_in_flight("t", &b.cid().to_string()));
+        assert!(!turns.call_in_flight("t", "not-a-call"));
+        assert!(!turns.call_in_flight("other", &b.cid().to_string()), "another turn does not hold it");
+        assert!(turns.open_call("absent").is_none(), "a turn that is not live opens no call");
+    }
+
+    #[tokio::test]
+    async fn call_guard_removes_on_drop_cancel_and_timeout() {
+        let turns = Arc::new(LiveTurns::default());
+        let _t = live(&turns, "t");
+        // Cancel: the future holding the guard is aborted.
+        let g = turns.open_call("t").unwrap();
+        let cancelled = g.cid().to_string();
+        let task = tokio::spawn(async move {
+            let _g = g;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        assert!(turns.call_in_flight("t", &cancelled));
+        task.abort();
+        let _ = task.await;
+        assert!(!turns.call_in_flight("t", &cancelled), "a cancelled call is gone");
+        // Timeout.
+        let g = turns.open_call("t").unwrap();
+        let timed_out = g.cid().to_string();
+        let r = tokio::time::timeout(std::time::Duration::from_millis(20), async move {
+            let _g = g;
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(r.is_err());
+        assert!(!turns.call_in_flight("t", &timed_out), "a timed-out call is gone");
+        // Panic.
+        let g = turns.open_call("t").unwrap();
+        let panicked = g.cid().to_string();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _g = g;
+            panic!("the call panics");
+        }));
+        assert!(r.is_err());
+        assert!(!turns.call_in_flight("t", &panicked), "a panicking call is gone");
+    }
+
+    #[test]
+    fn turn_end_drops_the_set() {
+        let turns = Arc::new(LiveTurns::default());
+        let t = live(&turns, "t");
+        let g = turns.open_call("t").unwrap();
+        let cid = g.cid().to_string();
+        drop(t);
+        assert!(!turns.call_in_flight("t", &cid), "the turn ended: its calls are gone");
+        drop(g); // a guard outliving its turn drops without effect
+        let _again = live(&turns, "t");
+        assert!(!turns.call_in_flight("t", &cid), "a re-registered turn id does not inherit the old set");
     }
 }

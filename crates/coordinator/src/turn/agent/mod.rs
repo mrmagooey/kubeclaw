@@ -225,6 +225,35 @@ pub struct EffectiveRules {
     pub approval_reachable: bool,
     /// The run is offered `run_agent` (`nests`): only then is a foreground `Agent` tool kept.
     pub nest: bool,
+    /// A BACKGROUND run is being admitted or restarted: a registry tool that declares `background` (without `background.reporting`) is kept,
+    /// because the run executes it in-line (docs/specs/2026-12-24-v2-long-running-tools.md LT20). One that mounts volumes is not kept (LT22; the
+    /// dispatch refuses it too, as a backstop). Never set for a foreground run, a direct
+    /// tool call or discovery.
+    pub inline_background: bool,
+}
+
+/// The run time a background run must have left to start an in-line background tool.
+pub(crate) const INLINE_MIN_RUN_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+/// The model-visible refusal of an in-line background tool called with too little run time left.
+pub(crate) const INLINE_REFUSAL: &str = "This tool needs more run time than is left; it was not started.";
+
+/// An in-line background tool was called with less than [`INLINE_MIN_RUN_TIME`] left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InlineRefusal;
+
+/// The timeout in seconds of an in-line background tool's Job: its effective deadline (the manifest value under the operator maximum) cut
+/// to the run time left, clamped to `i32::MAX`. `Err` when less than [`INLINE_MIN_RUN_TIME`] is left (docs/specs/2026-12-24-v2-long-running-tools.md LT21, LT22).
+pub(crate) fn inline_timeout(effective_deadline: std::time::Duration, run_left: Option<std::time::Duration>) -> Result<u32, InlineRefusal> {
+    if run_left.is_some_and(|left| left < INLINE_MIN_RUN_TIME) {
+        return Err(InlineRefusal);
+    }
+    let t = run_left.map_or(effective_deadline, |left| effective_deadline.min(left));
+    Ok(u32::try_from(t.as_secs().min(i32::MAX as u64)).unwrap_or(i32::MAX as u32))
+}
+
+/// The description of an in-line background tool: the listing's description without the "runs in the background" suffix.
+pub(crate) fn inline_description(description: &str) -> &str {
+    description.strip_suffix(super::tools::BACKGROUND_TOOL_SUFFIX).unwrap_or(description)
 }
 
 /// Whether one profile `tools` item selects a tool: exactly its name, `"*"`, or `"<cap>__*"` for a tool of capability `<cap>`.
@@ -253,15 +282,16 @@ pub(crate) fn user_present(ctx: &TurnContext) -> bool {
 }
 
 /// Q6, P2: the tools a run may call. The parent's visible tools (so a run never widens) minus every built-in and subagent tool, every
-/// background registry tool, and every tool whose egress gate is an image mismatch; then only those a `profile.tools` item selects.
+/// background registry tool (a background run keeps those it runs in-line, unless they mount volumes), and every tool whose egress gate is an image mismatch; then only those a `profile.tools` item selects.
 /// N3: an `Agent` source is kept only when `rules.nest` and only the foreground one (`run_agent`; `start_agent` is never available in a run).
 /// Unless `rules.approval_reachable`, also minus every statically approval-gated tool and every tool whose egress gate requires approval.
 /// `approval_reachable` is true for a run (foreground or background) whose parent turn has a user present (`user_present`); a
+/// capability-started background run whose operator opted in (`approvals: true`) is reachable too and keeps gated tools; a foreground
 /// capability-started run and a run under a scheduled or task-result parent keep the stripped list. A background run re-evaluates it at
 /// a restart with `true` and keeps only the names stored at admission, so a restart only narrows.
 pub fn effective_tools(parent_visible: &[VisibleTool], jobs: &dyn JobRunner, profile: &AgentProfile, rules: EffectiveRules) -> Vec<String> {
     use crate::egress::EgressGate;
-    let EffectiveRules { approval_reachable, nest } = rules;
+    let EffectiveRules { approval_reachable, nest, inline_background } = rules;
     parent_visible
         .iter()
         .filter(|t| {
@@ -274,7 +304,7 @@ pub fn effective_tools(parent_visible: &[VisibleTool], jobs: &dyn JobRunner, pro
                     None
                 }
                 ToolSource::Registry(manifest) => {
-                    if manifest.background_deadline_seconds.is_some() {
+                    if manifest.background_deadline_seconds.is_some() && !(inline_background && !manifest.background_reporting && manifest.volumes.is_empty()) {
                         return false;
                     }
                     None
@@ -532,6 +562,28 @@ pub struct RunBody {
     pub attachments: Vec<String>,
     pub background: bool,
     pub deadline_seconds: Option<u64>,
+    /// The engagement's targets, canonical (docs/specs/2026-12-24-v2-task-target-scope.md TS5); only a background start may carry it.
+    pub target_scope: Option<kubeclaw_broker::TargetScope>,
+}
+
+/// The prefix of the text [`validate_run_body`] returns for a `target_scope` that does not validate: the gateway answers it as
+/// `Reason::TargetScopeInvalid` with the text after the prefix kept.
+pub const TARGET_SCOPE_INVALID_PREFIX: &str = "target_scope_invalid: ";
+
+/// The body's `target_scope` member, removed from `rest` so the shared argument parse never sees it.
+fn take_target_scope(
+    rest: &mut serde_json::Map<String, Value>,
+    background: bool,
+) -> Result<Option<kubeclaw_broker::TargetScope>, String> {
+    let Some(raw) = rest.remove("target_scope") else {
+        return Ok(None);
+    };
+    if !background {
+        return Err("target_scope needs background: true".to_string());
+    }
+    kubeclaw_broker::TargetScope::parse(&raw)
+        .map(Some)
+        .map_err(|e| format!("{TARGET_SCOPE_INVALID_PREFIX}{e}"))
 }
 
 /// Strict body of `POST /v1/agent-runs`: `background` must be a JSON bool (absent is false); `deadline_seconds` is only allowed with
@@ -552,6 +604,7 @@ pub fn validate_run_body(arguments: &Value) -> Result<RunBody, String> {
     }
     let mut rest = map.clone();
     rest.remove("background");
+    let target_scope = take_target_scope(&mut rest, background)?;
     let mode = if background { AgentToolMode::Background } else { AgentToolMode::Foreground };
     let args = parse_args(mode, &Value::Object(rest)).map_err(|(_, result, _, _)| {
         result["content"][0]["text"].as_str().unwrap_or("invalid arguments").to_string()
@@ -565,6 +618,7 @@ pub fn validate_run_body(arguments: &Value) -> Result<RunBody, String> {
         attachments: args.attachments,
         background,
         deadline_seconds: args.deadline_seconds,
+        target_scope,
     })
 }
 
@@ -693,10 +747,19 @@ pub enum AdmitOrigin<'a> {
     /// A capability starting a BACKGROUND run under its own task (`POST /v1/agent-runs` with `background: true`, spec 5.1): like `Api` for the
     /// slotless parts (no turn slot, no end signal, approvals only when the manifest opts in (`approvals`), headroom read-only before the quota) but without the API's per-user cap,
     /// authorizing `tool:kubeclaw/run_agent` first and with `via` on every authorization. `ctx` is the parent task's context.
-    CapabilityTask { via: &'a str, run_id: Uuid, ceiling: Option<&'a [String]>, approvals: bool },
+    /// `scope_task`: the capability's task (the run's parent), the task the run's task-scoped resources belong to.
+    CapabilityTask { via: &'a str, run_id: Uuid, ceiling: Option<&'a [String]>, approvals: bool, scope_task: Uuid },
 }
 
 impl<'a> AdmitOrigin<'a> {
+    /// The scope task of a background run: the capability's task for a capability's run, `own` (the run's own task id) otherwise.
+    fn scope_task_or(&self, own: Uuid) -> Uuid {
+        match *self {
+            AdmitOrigin::CapabilityTask { scope_task, .. } => scope_task,
+            _ => own,
+        }
+    }
+
     /// The `uses.agents` tool ceiling a capability origin carries.
     fn ceiling(&self) -> Option<&'a [String]> {
         match *self {
@@ -859,22 +922,29 @@ fn refusal_text(r: &PreDispatchRefusal) -> String {
     r.1["content"][0]["text"].as_str().unwrap_or("agent profile not available").to_string()
 }
 
+/// What a capability's background start tells admission (`AdmitOrigin::CapabilityTask`).
+pub(super) struct CapabilityTaskStart<'a> {
+    pub via: &'a str,
+    pub run_id: Uuid,
+    pub ceiling: Option<&'a [String]>,
+    pub approvals: bool,
+    pub scope_task: Uuid,
+}
+
 /// The capability-task origin of the admission core (see `AdmitOrigin::CapabilityTask`). `ctx` is the parent task's context
 /// (`TurnKind::Scheduled`, `started_via` = `via`); `arguments` is `{profile, task, deadline_seconds?, attachments?}`.
 pub(super) async fn admit_for_capability_task(
     deps: &TurnDeps,
     ctx: &TurnContext,
-    via: &str,
-    run_id: Uuid,
-    ceiling: Option<&[String]>,
-    approvals: bool,
+    start: CapabilityTaskStart<'_>,
     arguments: &Value,
 ) -> anyhow::Result<CapabilityTaskAdmit> {
+    let CapabilityTaskStart { via, run_id, ceiling, approvals, scope_task } = start;
     match via.strip_prefix("capability:") {
         Some(name) if valid_capability_name(name) => {}
         _ => anyhow::bail!("admit_for_capability_task was handed a malformed via {via:?}; expected capability:<name>"),
     }
-    Ok(match admit_core(deps, ctx, None, AdmitOrigin::CapabilityTask { via, run_id, ceiling, approvals }, "", arguments).await? {
+    Ok(match admit_core(deps, ctx, None, AdmitOrigin::CapabilityTask { via, run_id, ceiling, approvals, scope_task }, "", arguments).await? {
         Ok((admission, _, _)) => CapabilityTaskAdmit::Admitted(Box::new(admission)),
         Err(CoreRefusal::Refused(r)) => CapabilityTaskAdmit::Refused(refusal_text(&r)),
         Err(CoreRefusal::Denied(r)) => CapabilityTaskAdmit::Denied(refusal_text(&r)),
@@ -905,7 +975,7 @@ async fn stored_profile(deps: &TurnDeps, ctx: &TurnContext, name: &str, audit_vi
 /// (`discovery::callable_tools`) both ask exactly this, so a tool is listed if and only if a start would not refuse it as unavailable.
 pub(crate) fn tool_callable(listed: &[VisibleTool], jobs: &dyn JobRunner, tool: &str, approvals: bool, profile: &AgentProfile) -> bool {
     let registry = listed.iter().any(|t| t.name == tool && matches!(t.source, ToolSource::Registry(_)));
-    registry && effective_tools(listed, jobs, profile, EffectiveRules { approval_reachable: approvals, nest: false }).iter().any(|t| t == tool)
+    registry && effective_tools(listed, jobs, profile, EffectiveRules { approval_reachable: approvals, ..EffectiveRules::default() }).iter().any(|t| t == tool)
 }
 
 /// The names of the registry tools of `listed` that [`tool_callable`] accepts, in ONE pass: `effective_tools` for a profile that selects
@@ -915,7 +985,7 @@ pub(crate) fn tool_callable(listed: &[VisibleTool], jobs: &dyn JobRunner, tool: 
 pub(crate) fn callable_registry_names(listed: &[VisibleTool], jobs: &dyn JobRunner, approvals: bool) -> std::collections::HashSet<String> {
     let all = tool_call_profile("*");
     let registry: std::collections::HashSet<&str> = listed.iter().filter(|t| matches!(t.source, ToolSource::Registry(_))).map(|t| t.name.as_str()).collect();
-    effective_tools(listed, jobs, &all, EffectiveRules { approval_reachable: approvals, nest: false })
+    effective_tools(listed, jobs, &all, EffectiveRules { approval_reachable: approvals, ..EffectiveRules::default() })
         .into_iter()
         .filter(|n| registry.contains(n.as_str()))
         .collect()
@@ -924,7 +994,7 @@ pub(crate) fn callable_registry_names(listed: &[VisibleTool], jobs: &dyn JobRunn
 /// The listing of a direct tool call, or `None` when the caller may not use `tool` here ([`tool_callable`]). (`api:tool_calls` itself was
 /// authorized by the start.)
 async fn tool_call_listing(deps: &TurnDeps, ctx: &TurnContext, tool: &str, approvals: bool, profile: &AgentProfile) -> anyhow::Result<Option<Vec<VisibleTool>>> {
-    let listed = list_for(deps, ctx, approvals).await?;
+    let listed = list_for(deps, ctx, approvals, None).await?;
     Ok(tool_callable(&listed, deps.jobs.as_ref(), tool, approvals, profile).then_some(listed))
 }
 
@@ -936,8 +1006,25 @@ pub(crate) fn mode_allowed(profile: &AgentProfile, mode: AgentToolMode) -> bool 
     }
 }
 
+/// A model-started background run lists under the parent's visible tools, which hide the task-scoped ones (the parent is no background
+/// run): adds to `effective` the tools the run's own scope task shows, when the install has any task-scoped sandbox or volume class.
+async fn add_task_scoped(deps: &TurnDeps, ctx: &TurnContext, profile: &AgentProfile, approval_reachable: bool, scope: Uuid, visible: &[VisibleTool], effective: &mut Vec<String>) -> anyhow::Result<()> {
+    if !crate::turn::sandbox::any_task_scoped(&deps.pool).await? {
+        return Ok(());
+    }
+    // This repeats the authorization listing (its audit rows are written twice), and only when task-scoped resources exist.
+    let fresh = list_for(deps, ctx, approval_reachable, Some(scope)).await?;
+    for name in effective_tools(&fresh, deps.jobs.as_ref(), profile, EffectiveRules { approval_reachable, ..EffectiveRules::default() }) {
+        if !visible.iter().any(|v| v.name == name) {
+            effective.push(name);
+        }
+    }
+    Ok(())
+}
+
 /// The tools `ctx` is offered, listed fresh (a listing authorizes and audits every tool).
-async fn list_for(deps: &TurnDeps, ctx: &TurnContext, approval_reachable: bool) -> anyhow::Result<Vec<VisibleTool>> {
+/// `scope_task`: the task a BACKGROUND run being admitted will have (its tools are listed as that run will see them), `None` otherwise.
+async fn list_for(deps: &TurnDeps, ctx: &TurnContext, approval_reachable: bool, scope_task: Option<Uuid>) -> anyhow::Result<Vec<VisibleTool>> {
     Ok(crate::turn::tools::visible_tool_list_detached(
         &deps.pool,
         deps.policy.as_ref(),
@@ -947,7 +1034,7 @@ async fn list_for(deps: &TurnDeps, ctx: &TurnContext, approval_reachable: bool) 
         deps.keyring.as_ref(),
         deps.capability_token_ttl,
         &deps.health,
-        Some(crate::turn::sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable, jobs: deps.jobs.as_ref(), volumes: crate::turn::volume::available(deps) }),
+        Some(crate::turn::sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable, jobs: deps.jobs.as_ref(), volumes: crate::turn::volume::available(deps), scope_task }),
     )
     .await?
     .tools)
@@ -1098,23 +1185,29 @@ async fn admit_core(
         Some(d) => d.approvals,
         None => audit_via.is_none() && user_present(ctx),
     };
+    // The task a background run will have (its own id; its parent task for a capability's): admission lists the run's tools as the run will
+    // see them, so a task-scoped sandbox or volume tool is offered to it. Foreground runs and live turns have none.
+    let run_id = api.map_or_else(Uuid::new_v4, |d| d.run_id);
+    let scope_task = (mode == AgentToolMode::Background).then_some(origin.scope_task_or(run_id));
     let listed: Vec<VisibleTool> = match (given_visible, direct_listed) {
         (Some(_), _) => Vec::new(),
         // A direct tool call listed above, for the same context.
         (None, Some(listed)) => listed,
         // Fresh for this context, as a background run lists; narrowed by the profile just below.
-        (None, None) => list_for(deps, ctx, approval_reachable).await?,
+        (None, None) => list_for(deps, ctx, approval_reachable, scope_task).await?,
     };
     let visible: &[VisibleTool] = given_visible.unwrap_or(&listed);
     // N3: the child may itself nest only when its own depth is below the maximum (so never at the default maximum of 1).
     // Model-started: neither this run (`via`, the capability path) nor the turn it belongs to (`ctx.started_via`) was started by a capability.
     // The two differ (a capability's run has `via` under an ordinary turn context; a capability-started turn's own calls have `ctx.started_via`), so both stay.
     let nest = matches!(origin, AdmitOrigin::Model { .. }) && nests(&profile.tools, ctx.started_via.is_none(), run_depth, limits.max_run_depth);
-    let mut effective = effective_tools(visible, deps.jobs.as_ref(), &profile, EffectiveRules { approval_reachable, nest });
+    let mut effective = effective_tools(visible, deps.jobs.as_ref(), &profile, EffectiveRules { approval_reachable, nest, inline_background: mode == AgentToolMode::Background });
     if let Some(ceiling) = origin.ceiling() {
         effective = apply_ceiling(visible, effective, ceiling);
     }
-    let run_id = api.map_or_else(Uuid::new_v4, |d| d.run_id);
+    if let (AdmitOrigin::Model { .. }, Some(scope)) = (&origin, scope_task) {
+        add_task_scoped(deps, ctx, &profile, approval_reachable, scope, visible, &mut effective).await?;
+    }
     let deadline = (mode == AgentToolMode::Background).then(|| background_deadline(args.deadline_seconds, profile.default_deadline_seconds, limits.max_deadline_seconds));
     let mut guard = None;
     let owner = deps.background.instance_id();
@@ -1456,6 +1549,7 @@ pub(super) async fn dispatch_background(
             refuse,
             origin_tool: Some(START_AGENT_TOOL),
             parent: None,
+            scope_from: ctx.scope_task(),
         },
         fence.as_ref(),
     )
@@ -1479,7 +1573,10 @@ pub(super) async fn dispatch_background(
             | CreateOutcome::ParentDeadlineTooClose
             | CreateOutcome::TooManyChildren
             | CreateOutcome::TaskBudgetExceeded
-            | CreateOutcome::TaskLimit,
+            | CreateOutcome::TaskLimit
+            | CreateOutcome::TargetScopeRequired
+            | CreateOutcome::TargetScopeConflict
+            | CreateOutcome::TargetScopeTooLate,
         ) => return Ok(quota_refused(bg::AGENT_CAPACITY_TEXT)),
         // A fresh UUID cannot be Existing / InUse: an internal error, logged.
         Ok(CreateOutcome::Existing(_) | CreateOutcome::InUse) => {
@@ -1551,7 +1648,7 @@ mod tests {
         let ok = validate_run_body(&json!({"profile": "p", "task": "t", "background": true, "deadline_seconds": 30})).unwrap();
         assert_eq!(
             ok,
-            RunBody { profile: "p".into(), task: "t".into(), attachments: vec![], background: true, deadline_seconds: Some(30) }
+            RunBody { profile: "p".into(), task: "t".into(), attachments: vec![], background: true, deadline_seconds: Some(30), target_scope: None }
         );
         let fg = validate_run_body(&json!({"profile": "p", "task": "t"})).unwrap();
         assert!(!fg.background && fg.deadline_seconds.is_none());
@@ -1589,6 +1686,49 @@ mod tests {
         assert!(body_err(json!({"task": "t", "background": true})).contains("profile must be a string"));
     }
 
+    #[test]
+    fn target_scope_body_table() {
+        let scope = json!({"targets": [{"host": "Api.Example.test."}]});
+        let ok = validate_run_body(&json!({"profile": "p", "task": "t", "background": true, "target_scope": scope})).unwrap();
+        let parsed = ok.target_scope.expect("a valid scope is parsed");
+        // Canonical: lower case, no trailing dot, explicit default ports.
+        assert_eq!(
+            parsed.canonical_json(),
+            json!({"targets": [{"host": "api.example.test", "ports": [80, 443]}]})
+        );
+        assert!(validate_run_body(&json!({"profile": "p", "task": "t", "background": true})).unwrap().target_scope.is_none());
+        // A foreground body, or a body saying `background: false`, refuses the member with the exact text.
+        for fg in [json!({}), json!({"background": false})] {
+            let mut v = json!({"profile": "p", "task": "t", "target_scope": scope});
+            v.as_object_mut().unwrap().extend(fg.as_object().unwrap().clone());
+            assert_eq!(body_err(v), "target_scope needs background: true");
+        }
+        // An invalid scope carries the validator's text behind the prefix, whatever the member's type.
+        for bad in [json!(null), json!("x"), json!({}), json!({"targets": []}), json!({"targets": [{"host": "a"}], "x": 1})] {
+            let e = body_err(json!({"profile": "p", "task": "t", "background": true, "target_scope": bad}));
+            assert!(e.starts_with(TARGET_SCOPE_INVALID_PREFIX), "{bad}: {e}");
+        }
+        assert_eq!(
+            body_err(json!({"profile": "p", "task": "t", "background": true, "target_scope": {"targets": []}})),
+            "target_scope_invalid: targets must be an array of 1 to 16 targets"
+        );
+    }
+
+    #[test]
+    fn model_and_api_starts_cannot_set_a_scope() {
+        let scope = json!({"targets": [{"host": "a.example.test"}]});
+        // The model's run_agent / start_agent arguments go through `parse_args` alone: the member is an unexpected argument.
+        for mode in [AgentToolMode::Foreground, AgentToolMode::Background] {
+            let err = parse_args(mode, &json!({"profile": "p", "task": "t", "target_scope": scope})).err().expect("refused");
+            assert!(err.1["content"][0]["text"].as_str().unwrap().contains("unexpected argument `target_scope`"), "{err:?}");
+        }
+        // The API-key start and the direct tool-call start refuse it too: their runs are never scoped.
+        let e = validate_api_start(&json!({"profile": "p", "task": "t", "target_scope": scope})).expect_err("refused");
+        assert!(e.contains("unexpected argument `target_scope`"), "{e}");
+        let e = validate_tool_call_start(&json!({"tool": "x", "target_scope": scope})).expect_err("refused");
+        assert!(e.contains("target_scope"), "{e}");
+    }
+
     fn cap_tool(cap: &str, name: &str) -> VisibleTool {
         let mut t = agent_tool(name, String::new(), AgentToolMode::Foreground);
         t.source = ToolSource::Capability {
@@ -1604,6 +1744,7 @@ mod tests {
                 hook_config: Default::default(),
                 approval_tools: vec![],
                 parallel_tools: vec![],
+                tool_timeouts: Default::default(),
             },
             raw_tool_name: name.into(),
         };
@@ -1893,5 +2034,71 @@ mod tests {
         assert!(!nests(&tools(&["*"]), true, 0, 1), "`*` selects no built-in");
         assert!(!nests(&tools(&[RUN_AGENT_TOOL]), true, 1, 1), "at the maximum depth");
         assert!(!nests(&tools(&[RUN_AGENT_TOOL]), true, 0, 0), "a maximum of 0 disables nesting");
+    }
+
+    fn registry_tool(name: &str, background: Option<i32>, reporting: bool) -> VisibleTool {
+        let row: crate::jobs::ToolManifestRow = serde_json::from_value(json!({
+            "name": name, "image": format!("registry.example/{name}@sha256:{}", "0".repeat(64)), "description": "d",
+            "args_json_schema": {}, "credentials": [], "resources": {}, "timeout_seconds": 30, "needs_workspace": false,
+            "background_deadline_seconds": background, "background_reporting": reporting,
+        }))
+        .unwrap();
+        VisibleTool {
+            name: name.to_string(),
+            description: "d".to_string(),
+            input_schema: json!({}),
+            source: ToolSource::Registry(row),
+            args_check: Default::default(),
+            output_check: Default::default(),
+            output_schema: None,
+        }
+    }
+
+    #[test]
+    fn effective_tools_keeps_inline_background_only_when_asked() {
+        let jobs = crate::jobs::FakeJobRunner::new(std::collections::HashMap::new());
+        let all = tool_call_profile("*");
+        let listed = [registry_tool("plain", None, false), registry_tool("bg", Some(60), false), registry_tool("rep", Some(60), true)];
+        let names = |inline_background| {
+            let mut v = effective_tools(&listed, &jobs, &all, EffectiveRules { inline_background, ..EffectiveRules::default() });
+            v.sort();
+            v
+        };
+        assert_eq!(names(false), ["plain"], "every background tool stays out unless asked");
+        assert_eq!(names(true), ["bg", "plain"], "a background tool without reporting is kept; a reporting one never");
+    }
+
+    #[test]
+    fn effective_tools_never_offers_a_background_tool_that_mounts_volumes_in_line() {
+        let jobs = crate::jobs::FakeJobRunner::new(std::collections::HashMap::new());
+        let all = tool_call_profile("*");
+        let mut with_volumes = registry_tool("bgvol", Some(60), false);
+        if let ToolSource::Registry(m) = &mut with_volumes.source {
+            m.volumes = vec![kubeclaw_store::volume::VolumeDecl { class: "scratch".into(), path: "/data".into(), read_only: None }];
+        }
+        let listed = [registry_tool("bg", Some(60), false), with_volumes];
+        let mut v = effective_tools(&listed, &jobs, &all, EffectiveRules { inline_background: true, ..EffectiveRules::default() });
+        v.sort();
+        assert_eq!(v, ["bg"], "a background tool with volumes is not offered in-line; the dispatch refusal stays as a backstop");
+    }
+
+    #[test]
+    fn inline_timeout_table() {
+        use std::time::Duration;
+        let s = Duration::from_secs;
+        assert_eq!(inline_timeout(s(100), None), Ok(100), "the manifest value under the operator maximum, no run bound");
+        assert_eq!(inline_timeout(s(3600), Some(s(5000))), Ok(3600), "the operator maximum is applied by the caller's effective deadline");
+        assert_eq!(inline_timeout(s(3600), Some(s(50))), Ok(50), "run time left bounds it");
+        assert_eq!(inline_timeout(s(u64::from(u32::MAX) + 10), None), Ok(i32::MAX as u32), "clamped to i32::MAX");
+        assert_eq!(inline_timeout(s(100), Some(s(9))), Err(InlineRefusal), "under 10 s left");
+        assert_eq!(inline_timeout(s(100), Some(Duration::from_millis(9999))), Err(InlineRefusal));
+        assert_eq!(inline_timeout(s(100), Some(s(10))), Ok(10), "exactly 10 s");
+    }
+
+    #[test]
+    fn inline_tool_description_has_no_background_suffix() {
+        let with = format!("does a thing{}", crate::turn::tools::BACKGROUND_TOOL_SUFFIX);
+        assert_eq!(inline_description(&with), "does a thing");
+        assert_eq!(inline_description("does a thing"), "does a thing", "a description without the suffix is untouched");
     }
 }

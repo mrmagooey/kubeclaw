@@ -452,12 +452,13 @@ pub(crate) fn dynamic_audit_text(
         format!(" turn={}", escape_for_audit_line(tid))
     };
     format!(
-        "kubeclaw-broker: audit principal={} workload={} pri={} entry=svc:{svc} owner={owner} dest={} decision={decision} reason={}{turn}",
+        "kubeclaw-broker: audit principal={} workload={} pri={} entry=svc:{svc} owner={owner} dest={} decision={decision} reason={}{turn}{}",
         escape_for_audit_line(who.principal),
         escape_for_audit_line(who.workload),
         escape_for_audit_line(pri),
         escape_for_audit_line(dest),
         reason_word(reason),
+        who.scope_suffix(),
     )
 }
 
@@ -540,6 +541,16 @@ pub(crate) fn build_dynamic_client<R: Resolve + 'static>(
     dns: Arc<R>,
     extra_roots_pem: Option<&[u8]>,
 ) -> anyhow::Result<reqwest::Client> {
+    build_dynamic_client_with(dns, extra_roots_pem, true)
+}
+
+/// [`build_dynamic_client`] with the connection pool on or off. A one-shot client (`pooled` false) keeps no idle
+/// connection, so a request made with it can only dial what its own pin board lists.
+pub(crate) fn build_dynamic_client_with<R: Resolve + 'static>(
+    dns: Arc<R>,
+    extra_roots_pem: Option<&[u8]>,
+    pooled: bool,
+) -> anyhow::Result<reqwest::Client> {
     let mut builder = crate::proxy::hardened_client_builder_pinned(&[], None)
         .0
         .dns_resolver(dns)
@@ -548,6 +559,9 @@ pub(crate) fn build_dynamic_client<R: Resolve + 'static>(
         // Upstreams are user-chosen: a server that accepts and then stalls must not hold a broker task forever. This bounds the
         // gap between reads, not the whole response, so a long stream that keeps sending is unaffected.
         .read_timeout(DYNAMIC_READ_TIMEOUT);
+    if !pooled {
+        builder = builder.pool_max_idle_per_host(0);
+    }
     if let Some(pem) = extra_roots_pem {
         let certs = reqwest::Certificate::from_pem_bundle(pem)
             .map_err(|e| anyhow::anyhow!("KUBECLAW_DYNAMIC_CA_BUNDLE is not a valid PEM bundle: {e}"))?;
@@ -588,6 +602,8 @@ pub struct DynamicEgress {
     internal_ranges: Vec<ipnet::Ipv4Net>,
     api_server: Option<Ipv4Addr>,
     allow_private: Vec<ipnet::Ipv4Net>,
+    /// The extra trust roots the client was built with, kept to build the one-shot client of a scoped request.
+    extra_roots_pem: Option<Vec<u8>>,
 }
 
 impl DynamicEgress {
@@ -618,6 +634,7 @@ impl DynamicEgress {
             internal_ranges: internal_ranges.to_vec(),
             api_server,
             allow_private,
+            extra_roots_pem: extra_roots_pem.map(<[u8]>::to_vec),
         })
     }
 
@@ -632,6 +649,15 @@ impl DynamicEgress {
     /// The `PinnedResolver` installed in the client.
     pub(crate) fn pins(&self) -> &Arc<PinnedResolver> {
         &self.pins
+    }
+
+    /// A client for ONE scoped request: the same settings and roots as the shared client, its own pin board and no
+    /// connection pool. A scoped request's dial list was filtered by its task scope, so it must neither read a list pinned
+    /// by another request for the same host nor reuse a connection another request opened.
+    pub(crate) fn one_shot(&self) -> Option<(reqwest::Client, Arc<PinnedResolver>)> {
+        let pins = PinnedResolver::new();
+        let client = build_dynamic_client_with(pins.clone(), self.extra_roots_pem.as_deref(), false).ok()?;
+        Some((client, pins))
     }
 
     /// The service policy's `allow_private_cidrs` (empty without a policy).
@@ -716,8 +742,22 @@ pub(crate) async fn handle(
         );
     };
     // The client resolves nothing itself: it dials exactly the list the decision checked, for the whole request.
-    let _pin = dynamic.pins().pin(allow.dial_host(), &allow.dial);
-    match dynamic.client().request(method, url).headers(out_headers).body(body).send().await {
+    let one_shot = allow.is_scoped().then(|| dynamic.one_shot());
+    let (client, pins) = match &one_shot {
+        Some(Some((client, pins))) => (client, pins),
+        // A scoped request with no one-shot client fails closed; it never falls back to the shared pool.
+        Some(None) => {
+            line("error", Some(Reason::UpstreamError));
+            return opaque_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("dynamic service {svc_id}: no one-shot client for a scoped request"),
+                "upstream request failed",
+            );
+        }
+        None => (dynamic.client(), dynamic.pins()),
+    };
+    let _pin = pins.pin(allow.dial_host(), &allow.dial);
+    match client.request(method, url).headers(out_headers).body(body).send().await {
         Ok(resp) => {
             if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
                 line("denied", Some(Reason::UpstreamError));
@@ -1633,6 +1673,7 @@ mod tests {
     fn the_catalog_id_s_is_reserved_for_the_dynamic_route() {
         use crate::catalog::{Catalog, CatalogEntry, CredentialPosition, Destination};
         let entry = |id: &str| CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Host {
@@ -1697,7 +1738,7 @@ mod tests {
         let id = uid(9);
         let owner = uid(1);
         let with = dynamic_audit_text(
-            Who { principal: "sub", workload: "wl-1", turn: "turn-7f3a" },
+            Who { principal: "sub", workload: "wl-1", turn: "turn-7f3a", scope_root: "", note: None },
             &owner.to_string(),
             id,
             Some(owner),
@@ -1721,9 +1762,20 @@ mod tests {
             without.ends_with("decision=allowed reason=-"),
             "prefix matches in tests and e2e still hold: {without}"
         );
-        let evil = dynamic_audit_text(Who { principal: "sub", workload: "-", turn: "t 1\nentry=fake" }, "", id, None, "-", "allowed", None);
+        let evil = dynamic_audit_text(Who { principal: "sub", workload: "-", turn: "t 1\nentry=fake", scope_root: "", note: None }, "", id, None, "-", "allowed", None);
         assert!(!evil.contains('\n'), "{evil}");
         assert!(evil.ends_with("turn=t\\ 1\\nentry\\=fake"), "{evil}");
+    }
+
+    #[test]
+    fn scoped_dynamic_audit_text_ends_with_the_scope_root_after_the_turn() {
+        let id = uid(9);
+        let who = Who { principal: "sub", workload: "wl-1", turn: "turn-7f3a", scope_root: "7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11", note: None };
+        let line = dynamic_audit_text(who, "", id, None, "api.acme.test:443", "allowed", None);
+        assert_eq!(
+            line,
+            format!("kubeclaw-broker: audit principal=sub workload=wl-1 pri=- entry=svc:{id} owner=- dest=api.acme.test:443 decision=allowed reason=- turn=turn-7f3a scope_root=7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11")
+        );
     }
 
     #[test]
@@ -1804,6 +1856,15 @@ mod resolver_tests {
         .unwrap()
     }
 
+    #[test]
+    fn a_one_shot_client_has_its_own_pin_board() {
+        let e = egress(&[("api.acme.test", vec!["93.184.216.34".parse::<IpAddr>().unwrap()])], Vec::new());
+        let (_, a) = e.one_shot().unwrap();
+        let (_, b) = e.one_shot().unwrap();
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, e.pins()));
+    }
+
     fn v4(s: &str) -> IpAddr {
         IpAddr::V4(s.parse().unwrap())
     }
@@ -1818,6 +1879,7 @@ mod resolver_tests {
         match resolve_filtered(e.address_inputs(), e.allow_private(), host, 1).await {
             Err(AddrRefusal::Denied { not_ipv4, .. }) => Some(not_ipv4),
             Err(AddrRefusal::Resolution(_)) => None,
+            Err(AddrRefusal::Scope(_)) => panic!("resolve_filtered applies no scope filter"),
             Ok(addrs) => panic!("{host} must not be reachable in this test: {addrs:?}"),
         }
     }

@@ -9,7 +9,7 @@ use crate::llm::{CompletionRequest, Message, Role, StreamEvent, ToolDef};
 use crate::task::background::AGENT_ATTEMPT_TIMEOUT;
 use crate::turn::tools::{AgentToolMode, CallMeta, ToolSource, VisibleTool};
 use crate::turn::{
-    admit_call, execute_call, settle, CallRef, Prepared, schedule, context, end_batch_on_failure, drive_parallel_segment, drive_serial_segment, is_output_truncation, rationale, rich, approval, hooks, metrics,
+    admit_call, call_eligibility, execute_call, settle, CallRef, Prepared, schedule, context, end_batch_on_failure, drive_parallel_segment, drive_serial_segment, is_output_truncation, rationale, rich, approval, hooks, metrics,
     CallEnv, Disposition, ModelCall, ParkedCall, RunGate, Transcript, TurnContext, TurnDeps, TurnKind, TurnTrail, OUTPUT_LIMIT_MARKER,
 };
 use crate::turn::agent::{run_metrics, AgentAdmission};
@@ -34,6 +34,22 @@ static SUMMARY_TIMEOUT_MILLIS: std::sync::atomic::AtomicU64 = std::sync::atomic:
 pub fn set_summary_timeout_for_test(timeout: Option<std::time::Duration>) {
     let millis = timeout.map_or(0, |t| u64::try_from(t.as_millis()).unwrap_or(u64::MAX).max(1));
     SUMMARY_TIMEOUT_MILLIS.store(millis, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The tools as the model lists them. A background run waits for a background registry tool in-line, so its listing does not say the
+/// tool "runs in the background" (`inline`).
+fn run_tool_defs(visible: &[VisibleTool], inject_rationale: bool, inline: bool) -> Vec<ToolDef> {
+    visible
+        .iter()
+        .map(|t| {
+            let injected = if inject_rationale { rationale::inject(&t.input_schema) } else { None };
+            let description = match &t.source {
+                ToolSource::Registry(m) if inline && m.background_deadline_seconds.is_some() => super::inline_description(&t.description).to_string(),
+                _ => t.description.clone(),
+            };
+            ToolDef { name: t.name.clone(), description, input_schema: injected.unwrap_or_else(|| t.input_schema.clone()) }
+        })
+        .collect()
 }
 
 fn summary_timeout() -> std::time::Duration {
@@ -145,6 +161,11 @@ pub(crate) fn finish_preview(o: &RunOutcome) -> &str {
 /// recomputed here against the CURRENT maximum.
 pub(crate) fn inner_context(deps: &TurnDeps, parent: &TurnContext, adm: &AgentAdmission) -> TurnContext {
     let nest = super::nests(&adm.profile.tools, parent.started_via.is_none(), adm.run_depth, deps.turn_control.agent_run_limits().max_run_depth);
+    inner_context_with(parent, adm, nest)
+}
+
+/// `inner_context` with `nest` decided. A child inherits the parent's scope task (`None` under any other kind).
+fn inner_context_with(parent: &TurnContext, adm: &AgentAdmission, nest: bool) -> TurnContext {
     let run = adm.run_id;
     TurnContext {
         // A capability-started run's inner calls name their starter (hook payloads, G9).
@@ -157,7 +178,7 @@ pub(crate) fn inner_context(deps: &TurnDeps, parent: &TurnContext, adm: &AgentAd
         origin: parent.origin,
         native_identity: parent.native_identity.clone(),
         native_message_id: parent.native_message_id.clone(),
-        kind: TurnKind::AgentRun { run, user_present: super::user_present(parent), depth: adm.run_depth, nest },
+        kind: TurnKind::AgentRun { run, user_present: super::user_present(parent), depth: adm.run_depth, nest, scope_task: parent.scope_task() },
     }
 }
 
@@ -198,6 +219,21 @@ pub(crate) fn result_block_with(run: Uuid, profile: &str, o: &RunOutcome, line_f
 /// Whether a status makes the result an error (and which typed failure it carries).
 pub(crate) fn is_error_status(status: RunStatus) -> bool {
     matches!(status, RunStatus::TimedOut | RunStatus::Cancelled | RunStatus::Failed)
+}
+
+/// A run's model-call limit: the profile's `max_iterations` held to `1..=ceiling` (`KUBECLAW_AGENT_MAX_ITERATIONS`).
+/// Conversation turns keep `MAX_TURN_ITERATIONS`.
+pub(crate) fn run_iteration_limit(profile: u32, ceiling: u32) -> usize {
+    usize::try_from(profile.clamp(1, ceiling.max(1))).unwrap_or(1)
+}
+
+/// [`run_iteration_limit`] for a run, with one WARN per execution when the stored value exceeds a lowered ceiling.
+fn iteration_limit_for(adm: &AgentAdmission, ceiling: u32) -> usize {
+    let stored = u32::try_from(adm.profile.max_iterations).unwrap_or(1);
+    if stored > ceiling {
+        tracing::warn!(profile = %adm.profile.name, run = %adm.run_id, stored, ceiling, "the profile's max_iterations is above the operator ceiling; the run is limited to the ceiling");
+    }
+    run_iteration_limit(stored, ceiling)
 }
 
 fn clip(text: &str) -> String {
@@ -672,7 +708,7 @@ async fn drive(
         }
         None => {}
     }
-    let max_iterations = usize::try_from(adm.profile.max_iterations).unwrap_or(1).clamp(1, crate::turn::MAX_TURN_ITERATIONS);
+    let max_iterations = iteration_limit_for(adm, deps.turn_control.agent_run_limits().max_iterations);
     // The per-model window applies only to a model the profile names; otherwise the run sizes by the coordinator window, as the parent does.
     let window = adm.profile.model.as_deref().map_or(deps.context_window_tokens, |m| {
         deps.turn_control.agent_run_limits().window_for(m, deps.context_window_tokens)
@@ -696,13 +732,7 @@ async fn drive(
     let (own, siblings) = bg.as_deref_mut().map(|b| (std::mem::take(&mut b.declined), std::mem::take(&mut b.siblings))).unwrap_or_default();
     record_declined(approvals, &own, &siblings);
     let capability = CapabilityGate::for_run(bg.as_deref().is_some_and(|b| b.started_by_capability), adm.run_id, inner.principal.0, deps.turn_control.agent_run_limits().capability_park_limits());
-    let tool_defs: Vec<ToolDef> = visible
-        .iter()
-        .map(|t| {
-            let injected = if inject_rationale { rationale::inject(&t.input_schema) } else { None };
-            ToolDef { name: t.name.clone(), description: t.description.clone(), input_schema: injected.unwrap_or_else(|| t.input_schema.clone()) }
-        })
-        .collect();
+    let tool_defs = run_tool_defs(visible, inject_rationale, bg.is_some());
     // A run has no workspace inbound blobs: its passed media live in `state.media` (loaded by `task_row`), so `CallEnv` gets none here.
     let owned_blobs = Vec::new();
     let resolved = HashMap::new();
@@ -724,7 +754,7 @@ async fn drive(
             return (RunStatus::Failed, MODEL_FAILED_TEXT.to_string());
         }
     };
-    state.ctxw.messages.push(StoredMessage { id, role: StoreRole::User, content: task, prompt_tokens: None });
+    state.ctxw.messages.push(StoredMessage { id, role: StoreRole::User, content: task, prompt_tokens: None, sender_principal_id: None, sender_username: None, sender_native_identity: None });
     // T4: the task row is rebuilt at every start and never stored.
     state.seq.push(None);
     state.media = RunMedia { task_row_id: id, ..media };
@@ -814,7 +844,7 @@ async fn drive(
             }
         };
         let assistant_at = state.ctxw.messages.len();
-        state.ctxw.messages.push(StoredMessage { id, role: StoreRole::Assistant, content, prompt_tokens: got.measured });
+        state.ctxw.messages.push(StoredMessage { id, role: StoreRole::Assistant, content, prompt_tokens: got.measured, sender_principal_id: None, sender_username: None, sender_native_identity: None });
         if got.calls.is_empty() {
             // The run ends here and its row's end deletes the transcript: nothing to store.
             return (RunStatus::Completed, got.text);
@@ -849,6 +879,8 @@ async fn drive(
             activity: None,
             call_base: 0,
             tap,
+            call_deadline: Some(deadline),
+            background_task: (mode == "background").then_some(adm.run_id),
         };
         let dispatched: Vec<std::sync::atomic::AtomicBool> = calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         // D8 (reverses Q12): the normal eligibility. A run's list holds no Builtin tool (an opted-in run may hold the foreground `run_agent`, which takes no permit, N4), and a statically gated tool (kept only in a
@@ -857,11 +889,7 @@ async fn drive(
         // turn's inner semaphore, so a call that waits for a decision never holds a permit; each inner dispatch holds one permit, which
         // bounds the turn.
         let concurrency = deps.turn_control.tool_concurrency();
-        let eligible = if concurrency > 1 {
-            schedule::eligibility(deps.jobs.as_ref(), visible, calls.iter().map(|c| c.name.as_str()))
-        } else {
-            vec![false; calls.len()]
-        };
+        let eligible = call_eligibility(deps, visible, &calls, concurrency);
         for segment in schedule::partition_segments(&eligible) {
             let range = segment.start..segment.end;
             let driven = if segment.parallel && range.len() > 1 {
@@ -987,7 +1015,7 @@ async fn compact_run(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunState
     let folded = cut;
     state.ctxw.messages.drain(1..first + cut);
     state.seq.drain(1..first + cut);
-    state.ctxw.messages.insert(1, StoredMessage { id, role: StoreRole::User, content, prompt_tokens: None });
+    state.ctxw.messages.insert(1, StoredMessage { id, role: StoreRole::User, content, prompt_tokens: None, sender_principal_id: None, sender_username: None, sender_native_identity: None });
     state.seq.insert(1, None);
     debug_assert_eq!(state.ctxw.messages.len(), state.seq.len());
     // Every provider-measured prompt size described a prompt that no longer exists.
@@ -1088,7 +1116,7 @@ async fn load_resumed(
             tracing::error!(run = %adm.run_id, "could not load a resumed subagent run's summary; the run fails");
             return failed();
         };
-        state.ctxw.messages.push(StoredMessage { id, role: StoreRole::User, content, prompt_tokens: None });
+        state.ctxw.messages.push(StoredMessage { id, role: StoreRole::User, content, prompt_tokens: None, sender_principal_id: None, sender_username: None, sender_native_identity: None });
         state.seq.push(None);
         state.has_summary = true;
     }
@@ -1117,7 +1145,7 @@ async fn load_resumed(
                 state.last_text = text;
             }
         }
-        state.ctxw.messages.push(StoredMessage { id, role, content: r.content, prompt_tokens: r.prompt_tokens });
+        state.ctxw.messages.push(StoredMessage { id, role, content: r.content, prompt_tokens: r.prompt_tokens, sender_principal_id: None, sender_username: None, sender_native_identity: None });
         state.seq.push(Some(r.seq));
     }
     let answered: HashSet<&str> = state.ctxw.messages.iter().filter(|m| m.role == StoreRole::Tool).filter_map(|m| context::tool_result_id(&m.content)).collect();
@@ -1143,7 +1171,7 @@ async fn load_resumed(
             tracing::error!(run = %adm.run_id, "could not close an orphan tool_use of a resumed subagent run; the run fails");
             return failed();
         };
-        state.ctxw.messages.push(StoredMessage { id: row_id, role: StoreRole::Tool, content, prompt_tokens: None });
+        state.ctxw.messages.push(StoredMessage { id: row_id, role: StoreRole::Tool, content, prompt_tokens: None, sender_principal_id: None, sender_username: None, sender_native_identity: None });
     }
     publish(shared, state, trail);
     persist_from(deps, adm, state, shared, from, None).await?;
@@ -1255,7 +1283,7 @@ async fn parked_step(s: &ParkedStep<'_>, state: &mut RunState, rich: &mut rich::
         tracing::error!(run = %adm.run_id, "could not close a refused parked call; the run fails");
         return Ok(Some((RunStatus::Failed, RESUME_FAILED_TEXT.to_string())));
     };
-    state.ctxw.messages.push(StoredMessage { id: row_id, role: StoreRole::Tool, content, prompt_tokens: None });
+    state.ctxw.messages.push(StoredMessage { id: row_id, role: StoreRole::Tool, content, prompt_tokens: None, sender_principal_id: None, sender_username: None, sender_native_identity: None });
     publish(shared, state, trail);
     persist_from(deps, adm, state, shared, from, Some(p.approval_id)).await?;
     Ok(None)
@@ -1290,6 +1318,9 @@ async fn approved_step(s: &ParkedStep<'_>, state: &mut RunState, rich: &mut rich
         activity: None,
         call_base: 0,
         tap: s.tap,
+        // A parked call resumes only in a background execution; it recomputes what is left of the run (docs/specs/2026-12-24-v2-long-running-tools.md LT11).
+        call_deadline: Some(s.deadline),
+        background_task: Some(adm.run_id),
     };
     let failed = std::sync::atomic::AtomicBool::new(false);
     let dispatched = std::sync::atomic::AtomicBool::new(false);
@@ -1357,7 +1388,7 @@ async fn end_with_report(
     let Ok(id) = transcript.append(deps, "user", &line, None).await else {
         return (status, state.last_text.clone());
     };
-    state.ctxw.messages.push(StoredMessage { id, role: StoreRole::User, content: line, prompt_tokens: None });
+    state.ctxw.messages.push(StoredMessage { id, role: StoreRole::User, content: line, prompt_tokens: None, sender_principal_id: None, sender_username: None, sender_native_identity: None });
     state.seq.resize(state.ctxw.messages.len(), None);
     // Re-estimate before the call (no tools now), dropping the oldest pairs until it fits; none left means skip the call.
     let rendered = loop {
@@ -1398,6 +1429,16 @@ async fn end_with_report(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn run_iteration_limit_table() {
+        assert_eq!(super::run_iteration_limit(10, 25), 10);
+        assert_eq!(super::run_iteration_limit(40, 50), 40);
+        assert_eq!(super::run_iteration_limit(40, 25), 25);
+        assert_eq!(super::run_iteration_limit(100, 100), 100);
+        assert_eq!(super::run_iteration_limit(0, 25), 1);
+        assert_eq!(super::run_iteration_limit(1, 1), 1);
+    }
+
     use super::*;
     use crate::turn::tool_result_block;
 
@@ -1405,7 +1446,7 @@ mod tests {
         (1..=m.len()).map(|i| Some(i32::try_from(i).unwrap())).collect()
     }
     fn row(id: i64, role: StoreRole, content: Value, tokens: Option<i32>) -> StoredMessage {
-        StoredMessage { id, role, content, prompt_tokens: tokens }
+        StoredMessage { id, role, content, prompt_tokens: tokens, sender_principal_id: None, sender_username: None, sender_native_identity: None }
     }
     fn assistant(id: i64, text: &str, tool: &str) -> StoredMessage {
         let mut blocks = vec![];
@@ -1419,6 +1460,43 @@ mod tests {
     }
     fn tool_row(id: i64, tool: &str) -> StoredMessage {
         row(id, StoreRole::Tool, json!([tool_result_block(tool, "r", false)]), None)
+    }
+
+    #[test]
+    fn inner_context_inherits_the_parents_scope_task_and_a_parent_without_one_gives_none() {
+        let adm = AgentAdmission {
+            owner: Uuid::new_v4(),
+            run_id: Uuid::new_v4(),
+            profile: crate::turn::agent::tool_call_profile("t"),
+            effective: Vec::new(),
+            task: String::new(),
+            tool_use_id: String::new(),
+            deadline: None,
+            guard: None,
+            attachments: Vec::new(),
+            run_depth: 1,
+        };
+        let mut parent = TurnContext {
+            started_via: None,
+            kind: TurnKind::Inbound,
+            native_identity: None,
+            native_message_id: None,
+            origin: Default::default(),
+            conversation: crate::ids::ConversationId(Uuid::new_v4()),
+            principal: kubeclaw_store::PrincipalId(Uuid::new_v4()),
+            channel_instance: "chan".into(),
+            conversation_ref: "conv".into(),
+            turn_id: crate::ids::TurnId("t".into()),
+        };
+        let scope = Uuid::new_v4();
+        parent.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: true, scope_task: Some(scope) };
+        assert_eq!(inner_context_with(&parent, &adm, false).scope_task(), Some(scope));
+        parent.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: true, scope_task: None };
+        assert_eq!(inner_context_with(&parent, &adm, false).scope_task(), None);
+        for kind in [TurnKind::Inbound, TurnKind::Scheduled, TurnKind::TaskResult] {
+            parent.kind = kind;
+            assert_eq!(inner_context_with(&parent, &adm, false).scope_task(), None, "{kind:?}");
+        }
     }
 
     #[test]

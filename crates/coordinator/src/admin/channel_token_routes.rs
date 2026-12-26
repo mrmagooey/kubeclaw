@@ -118,7 +118,14 @@ pub(crate) fn mint_for_entries(
     // Explicit three-arm match, not `"local" => mint_tunnel, _ => mint`: this match's own fail-closed behaviour must
     // not depend on the mismatch check above running first.
     match manifest.credential_mode.as_str() {
-        "brokered" => keyring.mint(workload, principal, &creds, ttl),
+        "brokered" => keyring.mint(
+            workload,
+            principal,
+            &creds,
+            ttl,
+            // unscoped: channel broker token
+            &kubeclaw_broker::ScopeClaim::Unscoped,
+        ),
         "local" => keyring.mint_tunnel(workload, principal, &creds, ttl),
         other => {
             tracing::info!(

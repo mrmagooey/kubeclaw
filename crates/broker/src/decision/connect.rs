@@ -6,7 +6,9 @@
 use axum::http::{header, HeaderValue, StatusCode};
 use kubeclaw_proto::TOKEN_HEADER;
 
-use super::address::{check, check_connect, AddrRefusal, AddressPolicy};
+use super::address::{check, check_connect, AddrRefusal, AddressPolicy, DialFilter};
+use super::job::{job_gate, JobRef};
+use super::scope::{gate_connect, refuse_connect, Layer, ScopeRefusal, ScopeView};
 use super::{
     Allow, AuditCtx, CapKind, CapSlot, DecisionCtx, Deny, RequestMeta, Route, Scheme, TimeoutClass,
     Verdict,
@@ -49,7 +51,7 @@ async fn run(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Result<Allow, Deny> {
     let (host, port) = normalize_authority(&meta.target).ok_or_else(internal)?;
     let entry = find_tunnel_entry(&ctx.0.catalog, &host, port).ok_or_else(internal)?;
     let named = format!("{host}:{port}");
-    let claims = authenticate(ctx, meta, entry, &named)?;
+    let (claims, job) = authenticate(ctx, meta, entry, &named).await?;
     let dial = resolve(ctx, entry, &claims, &host, port).await?;
     let addr = dial[0];
     let slot = take_slot(ctx, entry, &claims, addr)?;
@@ -74,6 +76,7 @@ async fn run(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Result<Allow, Deny> {
             kind: "tunnel".to_string(),
             dynamic: None,
         },
+        job,
     })
 }
 
@@ -84,13 +87,13 @@ fn internal() -> Deny {
 
 /// T3/T13(ii)/T19: a tunnel requires a capability token naming the entry, verified with `verify_tunnel`, never
 /// `verify`, so a `typ=broker` token cannot open a tunnel. Only the token header counts: `Proxy-Authorization` is
-/// ignored.
-fn authenticate(
+/// ignored. The job gate follows; a tunnel token is never a Job token, so it passes, and a refusal has no body.
+async fn authenticate(
     ctx: &DecisionCtx<'_>,
     meta: &RequestMeta,
     entry: &CatalogEntry,
     named: &str,
-) -> Result<Claims, Deny> {
+) -> Result<(Claims, Option<JobRef>), Deny> {
     let Some(token) = meta.headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()) else {
         denied(Who::ANON, &entry.id, named, Reason::NoCredential);
         return Err(Deny::empty(StatusCode::UNAUTHORIZED, Reason::NoCredential));
@@ -108,7 +111,13 @@ fn authenticate(
         denied(Who::of(&claims), &entry.id, named, Reason::NotAdmitted);
         return Err(Deny::empty(StatusCode::FORBIDDEN, Reason::NotAdmitted));
     }
-    Ok(claims)
+    match job_gate(ctx, &claims, meta.peer, &entry.id).await {
+        Ok(job) => Ok((claims, job)),
+        Err(deny) => {
+            denied(Who::of(&claims), &entry.id, named, deny.reason);
+            Err(deny.without_body())
+        }
+    }
 }
 
 /// T4/T5: resolve at connect time, check every resolved address, hand back exactly the address that was checked. A
@@ -121,7 +130,7 @@ async fn resolve(
     port: u16,
 ) -> Result<Vec<std::net::SocketAddr>, Deny> {
     let policy = AddressPolicy::Tunnel { exempt: false };
-    let refusal = match check(ctx, policy, host, port).await {
+    let refusal = match check(ctx, policy, host, port, &DialFilter::None).await {
         Ok(dial) => return Ok(dial),
         Err(refusal) => refusal,
     };
@@ -140,6 +149,8 @@ async fn resolve(
             let dest = addr.map_or_else(|| format!("{host}:{port}"), |a| a.to_string());
             (reason, dest)
         }
+        // Only a scope filter produces this and the tunnel route passes none.
+        AddrRefusal::Scope(_) => (Reason::OutOfScope, format!("{host}:{port}")),
     };
     denied(Who::of(claims), &entry.id, &dest, reason);
     Err(Deny::empty(StatusCode::FORBIDDEN, reason))
@@ -190,7 +201,9 @@ fn pc_denied(kind: ConnectKind, who: Who<'_>, entry: &str, hp: &str, dest: &str,
 }
 
 async fn public_run(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Result<Allow, Deny> {
-    let (host, port) = normalize_authority(&meta.target).ok_or_else(internal)?;
+    let Some((host, port)) = normalize_authority(&meta.target) else {
+        return Err(unparsed_authority(ctx, meta).await);
+    };
     let hp = format!("{host}:{port}");
     // T3/T10: a strict IPv4 literal can only be admitted by a tcp entry; every denial of one is kind=tcp.
     let literal = parse_ipv4_literal(&host);
@@ -199,17 +212,44 @@ async fn public_run(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Result<Allow, 
     } else {
         ConnectKind::Public
     };
-    let claims = pc_authenticate(ctx, meta, &hp, denied_kind)?;
+    let (claims, job) = pc_authenticate(ctx, meta, &hp, denied_kind).await?;
     let who = Who::of(&claims);
     let candidates = pc_candidates(ctx, &claims, &host, port, &hp, literal.is_some())?;
     let miss_kind = ConnectKind::denial(literal.is_some(), &candidates);
-    let (entry, addr) = match check_connect(ctx, &candidates, literal, &host, port).await {
+    // The scope's name and CIDR phase, before anything resolves. The canonical host it admits is the one resolved; the
+    // raw authority (normalised differently) is never dialled.
+    let view = ScopeView::of(&claims);
+    let admit = gate_connect(&view, &host, port, who, miss_kind)?;
+    let literal = parse_ipv4_literal(admit.host()).filter(|_| literal.is_some());
+    let filter = DialFilter::Scope(&admit);
+    let picked = check_connect(
+        ctx,
+        &candidates,
+        literal,
+        admit.host(),
+        admit.port(),
+        &filter,
+    )
+    .await;
+    let (entry, addr) = match picked {
         Ok(picked) => picked,
+        Err(AddrRefusal::Scope(refusal)) => {
+            return Err(refuse_connect(
+                who,
+                miss_kind,
+                "unknown",
+                &hp,
+                &refusal,
+                Layer::Scope,
+            ))
+        }
         Err(refusal) => {
             let reason = match refusal {
                 AddrRefusal::Resolution(_) => Reason::DnsFailed,
                 AddrRefusal::Denied { not_ipv4: true, .. } => Reason::NotIpv4,
                 AddrRefusal::Denied { .. } => Reason::DenyList,
+                // The `Scope` arm above already took every scope refusal; kept total, and labelled as one.
+                AddrRefusal::Scope(_) => Reason::OutOfScope,
             };
             pc_denied(miss_kind, who, "unknown", &hp, "-", reason);
             return Err(Deny::empty(StatusCode::FORBIDDEN, reason));
@@ -247,6 +287,7 @@ async fn public_run(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Result<Allow, 
             key,
             permit,
         },
+        job,
     ))
 }
 
@@ -257,6 +298,7 @@ fn pc_allow(
     addr: std::net::SocketAddr,
     kind: ConnectKind,
     slot: CapSlot,
+    job: Option<JobRef>,
 ) -> Allow {
     Allow {
         route: Route::PublicConnect,
@@ -279,18 +321,19 @@ fn pc_allow(
             kind: kind.as_str().to_string(),
             dynamic: None,
         },
+        job,
     }
 }
 
 /// H3/H6/H2: the credential (the token header beats `Proxy-Authorization`), then `verify` (typ broker), never
-/// `verify_tunnel`. No credential is the standard proxy challenge; a valid TUNNEL token on a non-tunnel authority keeps
+/// `verify_tunnel`, then the job gate. No credential is the standard proxy challenge; a valid TUNNEL token on a non-tunnel authority keeps
 /// its 404 and the tunnel-style denial line (plan ruling S4).
-fn pc_authenticate(
+async fn pc_authenticate(
     ctx: &DecisionCtx<'_>,
     meta: &RequestMeta,
     hp: &str,
     denied_kind: ConnectKind,
-) -> Result<Claims, Deny> {
+) -> Result<(Claims, Option<JobRef>), Deny> {
     let Some(token) = connect_credential(&meta.headers) else {
         pc_denied(
             denied_kind,
@@ -311,7 +354,20 @@ fn pc_authenticate(
         return Err(deny);
     };
     match ctx.0.keyring.verify(&token) {
-        Ok(claims) => Ok(claims),
+        Ok(claims) => match job_gate(ctx, &claims, meta.peer, "unknown").await {
+            Ok(job) => Ok((claims, job)),
+            Err(deny) => {
+                pc_denied(
+                    denied_kind,
+                    Who::of(&claims),
+                    "unknown",
+                    hp,
+                    "-",
+                    deny.reason,
+                );
+                Err(deny.without_body())
+            }
+        },
         Err(e) => {
             crate::metrics::token_rejected(&e);
             if ctx.0.keyring.verify_tunnel(&token).is_ok() {
@@ -336,6 +392,47 @@ fn pc_authenticate(
             Err(Deny::empty(StatusCode::FORBIDDEN, Reason::InvalidToken))
         }
     }
+}
+
+/// An authority without a parseable port. An unscoped token keeps the old answer (an internal error); a scoped token's
+/// request is out of its scope, whatever the target says, so the CONNECT refuses like any other out-of-scope one.
+async fn unparsed_authority(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Deny {
+    let scoped = connect_credential(&meta.headers)
+        .and_then(|token| ctx.0.keyring.verify(&token).ok())
+        .filter(|claims| matches!(ScopeView::of(claims), ScopeView::Scoped { .. }));
+    let Some(claims) = scoped else {
+        return internal();
+    };
+    // A revoked or foreign-pod token is refused as such, not as out of scope.
+    if let Err(deny) = job_gate(ctx, &claims, meta.peer, "unknown").await {
+        let target = crate::proxy::escape_for_audit_line(&meta.target);
+        pc_denied(
+            ConnectKind::Public,
+            Who::of(&claims),
+            "unknown",
+            &target,
+            "-",
+            deny.reason,
+        );
+        // The authority is not a `host:port`, so the line above reported nothing.
+        if !crate::egress_report::is_host_port(&target) {
+            crate::egress_report::report(
+                "unknown",
+                super::path::UNKNOWN_DEST,
+                deny.reason,
+                Who::of(&claims),
+            );
+        }
+        return deny.without_body();
+    }
+    refuse_connect(
+        Who::of(&claims),
+        ConnectKind::Public,
+        "unknown",
+        &crate::proxy::escape_for_audit_line(&meta.target),
+        &ScopeRefusal::OutOfScope,
+        Layer::Scope,
+    )
 }
 
 /// T3/T8: a strict IPv4 literal or a valid DNS name, then the public and tcp entries the token's credentials name and

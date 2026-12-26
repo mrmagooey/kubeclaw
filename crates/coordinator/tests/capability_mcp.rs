@@ -335,6 +335,7 @@ async fn tools_call_carries_exactly_the_given_meta_keys() {
         max_response_bytes: Some(4096),
         agent_run_id: None,
         user_services: Default::default(),
+        ..Default::default()
     };
     client
         .call_tool(
@@ -353,7 +354,8 @@ async fn tools_call_carries_exactly_the_given_meta_keys() {
         serde_json::json!({
             "kubeclaw/turn_id": "t-9",
             "kubeclaw/tool_use_id": "toolu_9",
-            "kubeclaw/max_response_bytes": 4096
+            "kubeclaw/max_response_bytes": 4096,
+            "progressToken": body["id"]
         })
     );
     assert_eq!(body["params"]["name"], "search");
@@ -382,12 +384,12 @@ async fn tools_call_with_a_partial_context_omits_the_unknown_keys() {
     let body = the_tools_call_body(&server).await;
     assert_eq!(
         body["params"]["_meta"],
-        serde_json::json!({"kubeclaw/turn_id": "t-9"})
+        serde_json::json!({"kubeclaw/turn_id": "t-9", "progressToken": body["id"]})
     );
 }
 
 #[tokio::test]
-async fn tools_call_with_an_empty_context_has_no_meta() {
+async fn tools_call_with_an_empty_context_has_only_the_progress_token() {
     let server = meta_server().await;
     let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
     client
@@ -402,7 +404,7 @@ async fn tools_call_with_an_empty_context_has_no_meta() {
         .await
         .unwrap();
     let body = the_tools_call_body(&server).await;
-    assert!(body["params"].get("_meta").is_none(), "{body}");
+    assert_eq!(body["params"]["_meta"], serde_json::json!({"progressToken": body["id"]}), "{body}");
 }
 
 fn user_ctx() -> kubeclaw_coordinator::CallContext {
@@ -514,6 +516,7 @@ async fn call_tool_with_meta_sends_the_same_meta() {
         max_response_bytes: Some(4096),
         agent_run_id: None,
         user_services: Default::default(),
+        ..Default::default()
     };
     client
         .call_tool_with_meta(
@@ -533,7 +536,8 @@ async fn call_tool_with_meta_sends_the_same_meta() {
         serde_json::json!({
             "kubeclaw/turn_id": "t-9",
             "kubeclaw/tool_use_id": "toolu_9",
-            "kubeclaw/max_response_bytes": 4096
+            "kubeclaw/max_response_bytes": 4096,
+            "progressToken": body["id"]
         })
     );
 }

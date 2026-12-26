@@ -62,9 +62,9 @@ pub struct Uses {
     pub capabilities: Vec<String>,
 }
 
-/// One `uses.agents` entry: a bare profile name, or `{profile, tools?, approvals?}`. `tools` is a ceiling that narrows the tools
+/// One `uses.agents` entry: a bare profile name, or `{profile, tools?, approvals?, scoped?}`. `tools` is a ceiling that narrows the tools
 /// of capability-started runs (it never widens the profile); `approvals: true` lets a background run the capability starts park
-/// on an approval. The string form re-serialises byte-identically.
+/// on an approval; `scoped: true` makes a target scope mandatory for those runs. The string form re-serialises byte-identically.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AgentUse {
@@ -81,6 +81,9 @@ pub struct ScopedAgentUse {
     pub tools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub approvals: bool,
+    /// `scoped: true`: every run this capability starts needs a target scope on its task (a run without one is refused).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scoped: bool,
 }
 
 impl AgentUse {
@@ -104,6 +107,14 @@ impl AgentUse {
         match self {
             AgentUse::Name(_) => false,
             AgentUse::Scoped(s) => s.approvals,
+        }
+    }
+
+    /// Whether the operator requires a target scope for every background run the capability starts.
+    pub fn scoped(&self) -> bool {
+        match self {
+            AgentUse::Name(_) => false,
+            AgentUse::Scoped(s) => s.scoped,
         }
     }
 }
@@ -430,6 +441,28 @@ pub fn tools_from_db(capability: &str, value: Option<serde_json::Value>) -> Opti
     }
 }
 
+/// Reads `capability_manifest.tool_timeouts` leniently (docs/specs/2026-12-24-v2-long-running-tools.md LT2). A non-object is empty;
+/// an entry whose key is not `^[A-Za-z0-9_-]{1,64}$` or whose value is not an integer in `1..=3600` is skipped with a WARN naming the
+/// capability. A damaged value can only fall back to the default timeout, so leniency is safe.
+pub fn tool_timeouts_from_db(capability: &str, v: &serde_json::Value) -> std::collections::BTreeMap<String, u32> {
+    let Some(map) = v.as_object() else {
+        tracing::warn!(capability, "capability_manifest.tool_timeouts is not an object; ignored");
+        return Default::default();
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for (key, value) in map {
+        let key_ok = (1..=64).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let secs = value.as_u64().filter(|n| (1..=3600).contains(n));
+        match (key_ok, secs) {
+            (true, Some(n)) => {
+                out.insert(key.clone(), n as u32);
+            }
+            _ => tracing::warn!(capability, tool = %key, "capability_manifest.tool_timeouts entry is invalid; ignored"),
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CapabilityManifest {
     pub name: String,
@@ -466,6 +499,10 @@ pub struct CapabilityManifest {
     pub identity_claims: Option<IdentityClaimsDecl>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workload: Option<WorkloadDecl>,
+    /// Per-tool `tools/call` timeout in seconds, keyed by raw tool name (docs/specs/2026-12-24-v2-long-running-tools.md LT1, LT2).
+    /// Omitted from GET when empty. Validated at the admin route; read leniently everywhere else (`tool_timeouts_from_db`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tool_timeouts: std::collections::BTreeMap<String, u32>,
 }
 
 /// Where an externally-deployed capability runs (G6a): the namespace and ServiceAccount whose projected token the
@@ -965,6 +1002,7 @@ pub async fn put_capability_with_principal(
     let old_workload = existing
         .as_ref()
         .and_then(|(_, _, _, ns, sa, _)| workload_from_columns(ns.clone(), sa.clone()));
+    // `tool_timeouts` is deliberately NOT compared: a timeout change must not reset the capability's health.
     // G6c SD12: did the manifest CHANGE? A SQL row comparison inside the transaction (under the advisory lock), so an
     // identical helm re-apply does NOT reset health. Casts keep the parameter types unambiguous.
     let changed: bool = if existing.is_some() {
@@ -994,8 +1032,8 @@ pub async fn put_capability_with_principal(
         false
     };
     let upserted = sqlx::query(
-        "INSERT INTO capability_manifest (name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools, parallel_tools, upstream, tools)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools, parallel_tools, upstream, tools, tool_timeouts)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, endpoint = EXCLUDED.endpoint,
             credentials = EXCLUDED.credentials, user_credentials = EXCLUDED.user_credentials, hooks = EXCLUDED.hooks,
@@ -1003,7 +1041,7 @@ pub async fn put_capability_with_principal(
             workload_namespace = EXCLUDED.workload_namespace,
             workload_service_account = EXCLUDED.workload_service_account,
             hook_config = EXCLUDED.hook_config, approval_tools = EXCLUDED.approval_tools,
-            parallel_tools = EXCLUDED.parallel_tools, upstream = EXCLUDED.upstream, tools = EXCLUDED.tools",
+            parallel_tools = EXCLUDED.parallel_tools, upstream = EXCLUDED.upstream, tools = EXCLUDED.tools, tool_timeouts = EXCLUDED.tool_timeouts",
     )
     .bind(&m.name)
     .bind(&m.image)
@@ -1020,6 +1058,7 @@ pub async fn put_capability_with_principal(
     .bind(serde_json::json!(m.parallel_tools))
     .bind(m.upstream.as_ref().map(serde_json::to_value).transpose()?)
     .bind(tools.as_ref().map(serde_json::to_value).transpose()?)
+    .bind(serde_json::to_value(&m.tool_timeouts)?)
     .execute(&mut *tx)
     .await;
     if let Err(e) = upserted {
@@ -1106,6 +1145,7 @@ type CapabilityRow = (
     serde_json::Value,
     Option<serde_json::Value>,
     Option<serde_json::Value>,
+    serde_json::Value,
 );
 
 fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
@@ -1125,7 +1165,9 @@ fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
         parallel_tools,
         upstream,
         tools,
+        tool_timeouts,
     ) = row;
+    let tool_timeouts = tool_timeouts_from_db(&name, &tool_timeouts);
     let uses = uses_from_db("capability", &name, uses);
     let identity_claims = identity_claims_from_db("capability", &name, identity_claims);
     let hook_config = crate::hook_config::hook_config_from_db("capability", &name, hook_config);
@@ -1148,6 +1190,7 @@ fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
         uses,
         identity_claims,
         workload: workload_from_columns(workload_namespace, workload_service_account),
+        tool_timeouts,
     }
 }
 
@@ -1179,7 +1222,7 @@ fn string_list_from_db(field: &'static str, capability: &str, value: serde_json:
         .collect()
 }
 
-const CAPABILITY_COLUMNS: &str = "name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools, parallel_tools, upstream, tools";
+const CAPABILITY_COLUMNS: &str = "name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools, parallel_tools, upstream, tools, tool_timeouts";
 
 /// One `capability_manifest` x `"user"` row of the exchange mapping (spec §7.7). `principal`/`status`/`token_epoch`
 /// are `None` when the capability's `svc:<name>` principal does not exist.
@@ -1582,13 +1625,80 @@ impl std::fmt::Debug for ChannelInstance {
 pub enum ChannelInstancePutOutcome {
     Created {
         credential: String,
+        /// Group memberships removed in the same transaction because of the instance's `oidc` override (see
+        /// [`put_channel_instance_expecting`]).
+        purged_group_memberships: u64,
     },
     Updated {
         previous_group_policy: crate::GroupPolicy,
         previous_output: crate::OutputSettings,
         /// The stored `conversation_retention_days` before this PUT (`None` = NULL).
         previous_conversation_retention_days: Option<i32>,
+        /// The stored `oidc` override before this PUT (`None` = none).
+        previous_oidc: Option<serde_json::Value>,
+        /// Group memberships removed in the same transaction because of the instance's `oidc` override (see
+        /// [`put_channel_instance_expecting`]).
+        purged_group_memberships: u64,
     },
+}
+
+/// `type, group_policy, output, conversation_retention_days, oidc` of a stored instance, as a PUT reads them under its lock.
+type ExistingInstance = (String, String, serde_json::Value, Option<i32>, Option<serde_json::Value>);
+
+/// What the caller believes the instance's stored `oidc` override is when it writes. The admin routes decide whether the roles
+/// grant is needed from the stored override they read; the write checks it again under the instance lock, so a concurrent change
+/// between the read and the write cannot slip past the guard.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OidcExpectation {
+    /// No expectation (callers that are not guarded by the roles grant).
+    Any,
+    /// The stored override must equal this (`None` = the instance has none or does not exist).
+    Stored(Option<serde_json::Value>),
+}
+
+/// The write was refused because the stored `oidc` override is no longer what the caller read ([`OidcExpectation::Stored`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OidcOverrideChanged;
+
+impl std::fmt::Display for OidcOverrideChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the channel instance's oidc override changed since it was read")
+    }
+}
+impl std::error::Error for OidcOverrideChanged {}
+
+impl OidcExpectation {
+    fn check(&self, stored: Option<&serde_json::Value>) -> anyhow::Result<()> {
+        match self {
+            Self::Stored(expected) if expected.as_ref() != stored => Err(OidcOverrideChanged.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn override_issuer(oidc: Option<&serde_json::Value>) -> Option<&str> {
+    oidc?.get("issuer")?.as_str()
+}
+
+/// Removes, inside `tx`, the group memberships an override can no longer vouch for: those sourced from the previous override's
+/// issuer when the override is cleared or its issuer changed, and those sourced from the new override's issuer unless it opts in
+/// with `groups: true`. Only `oidc:<override issuer>` sources are touched, never the install issuer's or a local one. Returns the
+/// number of memberships removed.
+async fn purge_override_groups(
+    tx: &mut sqlx::PgConnection,
+    previous: Option<&serde_json::Value>,
+    new: Option<&serde_json::Value>,
+) -> anyhow::Result<u64> {
+    let (old_issuer, new_issuer) = (override_issuer(previous), override_issuer(new));
+    let mut purged = 0;
+    if let Some(old) = old_issuer.filter(|o| Some(*o) != new_issuer) {
+        purged += crate::identity::purge_group_source(&mut *tx, &crate::identity::oidc_source(old)).await?;
+    }
+    let opted_in = new.and_then(|n| n.get("groups")).and_then(serde_json::Value::as_bool) == Some(true);
+    if let Some(issuer) = new_issuer.filter(|_| !opted_in) {
+        purged += crate::identity::purge_group_source(&mut *tx, &crate::identity::oidc_source(issuer)).await?;
+    }
+    Ok(purged)
 }
 
 /// `put_channel_instance` was refused because `id` already exists under a
@@ -1661,6 +1771,44 @@ pub async fn put_channel_instance(
     output: &crate::OutputSettings,
     conversation_retention_days: Option<i32>,
 ) -> anyhow::Result<ChannelInstancePutOutcome> {
+    put_channel_instance_expecting(
+        pool,
+        id,
+        type_,
+        config,
+        ceiling_role,
+        verification_credential,
+        verification_namespace,
+        oidc,
+        system_prompt,
+        group_policy,
+        output,
+        conversation_retention_days,
+        &OidcExpectation::Any,
+    )
+    .await
+}
+
+/// [`put_channel_instance`] that first checks, under the instance lock, that the stored `oidc` override is `expected` (else
+/// [`OidcOverrideChanged`]), and that in the same transaction removes the group memberships the override can no longer vouch for:
+/// those sourced from the previous override's issuer when it is cleared or changed, and those sourced from the new override's issuer
+/// unless it carries `groups: true`.
+#[allow(clippy::too_many_arguments)] // the one write behind `put_channel_instance`, plus the stored-override expectation
+pub async fn put_channel_instance_expecting(
+    pool: &PgPool,
+    id: &str,
+    type_: &str,
+    config: &serde_json::Value,
+    ceiling_role: Option<&str>,
+    verification_credential: Option<&str>,
+    verification_namespace: Option<&str>,
+    oidc: Option<&serde_json::Value>,
+    system_prompt: Option<&str>,
+    group_policy: crate::GroupPolicy,
+    output: &crate::OutputSettings,
+    conversation_retention_days: Option<i32>,
+    expected_oidc: &OidcExpectation,
+) -> anyhow::Result<ChannelInstancePutOutcome> {
     // Database constraint refusals are classified into a typed
     // `PutInstanceConflict` payload on the way out (`TypeChanged` and every
     // other error pass through untouched).
@@ -1671,14 +1819,16 @@ pub async fn put_channel_instance(
             .execute(&mut *tx)
             .await?;
 
-        let existing: Option<(String, String, serde_json::Value, Option<i32>)> =
-            sqlx::query_as("SELECT type, group_policy, output, conversation_retention_days FROM channel_instance WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let existing: Option<ExistingInstance> = sqlx::query_as(
+            "SELECT type, group_policy, output, conversation_retention_days, oidc FROM channel_instance WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        expected_oidc.check(existing.as_ref().and_then(|e| e.4.as_ref()))?;
 
         match existing {
-            Some((existing_type, previous_group_policy, previous_output, previous_days)) => {
+            Some((existing_type, previous_group_policy, previous_output, previous_days, previous_oidc)) => {
                 if existing_type != type_ {
                     return Err(TypeChanged {
                         id: id.to_string(),
@@ -1709,12 +1859,15 @@ pub async fn put_channel_instance(
                 .bind(conversation_retention_days)
                 .execute(&mut *tx)
                 .await?;
+                let purged_group_memberships = purge_override_groups(&mut tx, previous_oidc.as_ref(), oidc).await?;
                 crate::registry_generation::bump(&mut tx).await?;
                 tx.commit().await?;
                 Ok(ChannelInstancePutOutcome::Updated {
                     previous_group_policy: crate::GroupPolicy::from_db_str(&previous_group_policy)?,
                     previous_output: crate::OutputSettings::from_stored(&previous_output),
                     previous_conversation_retention_days: previous_days,
+                    previous_oidc,
+                    purged_group_memberships,
                 })
             }
             None => {
@@ -1740,9 +1893,10 @@ pub async fn put_channel_instance(
                 .bind(conversation_retention_days)
                 .execute(&mut *tx)
                 .await?;
+                let purged_group_memberships = purge_override_groups(&mut tx, None, oidc).await?;
                 crate::registry_generation::bump(&mut tx).await?;
                 tx.commit().await?;
-                Ok(ChannelInstancePutOutcome::Created { credential })
+                Ok(ChannelInstancePutOutcome::Created { credential, purged_group_memberships })
             }
         }
     }
@@ -1866,6 +2020,21 @@ pub async fn channel_instance_oidc(
     Ok(row.flatten())
 }
 
+/// The `oidc.issuer` strings (as stored) of every channel instance's override except `except_id`'s own. The caller compares them
+/// by its own rule; an instance without an override, or whose override lacks an issuer, contributes nothing.
+pub async fn other_override_issuers(
+    pool: &PgPool,
+    except_id: &str,
+) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT oidc->>'issuer' FROM channel_instance \
+         WHERE id <> $1 AND oidc IS NOT NULL AND oidc->>'issuer' IS NOT NULL",
+    )
+    .bind(except_id)
+    .fetch_all(pool)
+    .await?)
+}
+
 pub async fn get_channel_instance(
     pool: &PgPool,
     id: &str,
@@ -1954,20 +2123,32 @@ pub async fn rotate_channel_instance_credential(
 /// fire. A *failed* schedule still blocks -- cancel it with
 /// `kubeclaw-admin schedule cancel` first.
 pub async fn delete_channel_instance(pool: &PgPool, id: &str) -> anyhow::Result<bool> {
+    Ok(delete_channel_instance_expecting(pool, id, &OidcExpectation::Any).await?.0)
+}
+
+/// [`delete_channel_instance`] that checks the stored `oidc` override is `expected` under the instance lock (else
+/// [`OidcOverrideChanged`]) and removes, in the same transaction, the group memberships sourced from the override's issuer.
+/// Returns whether the instance existed and how many memberships were removed.
+pub async fn delete_channel_instance_expecting(
+    pool: &PgPool,
+    id: &str,
+    expected_oidc: &OidcExpectation,
+) -> anyhow::Result<(bool, u64)> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("channel_instance:{id}"))
         .execute(&mut *tx)
         .await?;
 
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1)")
+    let stored: Option<Option<serde_json::Value>> =
+        sqlx::query_scalar("SELECT oidc FROM channel_instance WHERE id = $1")
             .bind(id)
-            .fetch_one(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?;
-    if !exists {
-        return Ok(false);
-    }
+    expected_oidc.check(stored.as_ref().and_then(|o| o.as_ref()))?;
+    let Some(previous_oidc) = stored else {
+        return Ok((false, 0));
+    };
 
     let has_schedule: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM schedule WHERE channel_instance_id = $1 AND cancelled_at IS NULL)")
@@ -1989,12 +2170,13 @@ pub async fn delete_channel_instance(pool: &PgPool, id: &str) -> anyhow::Result<
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    let purged = purge_override_groups(&mut tx, previous_oidc.as_ref(), None).await?;
 
     // The cascade removed the instance's sessions and outbound rows; replicas drop their streams on the signal.
     crate::signal::notify(&mut tx, crate::signal::Channel::Revoke, id).await?;
     crate::registry_generation::bump(&mut tx).await?;
     tx.commit().await?;
-    Ok(true)
+    Ok((true, purged))
 }
 
 /// `(id, credential_ref, credential_generation)` of each of `instances` that exists, in one query, ordered by id.

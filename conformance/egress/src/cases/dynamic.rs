@@ -342,6 +342,7 @@ fn dynamic_owner_mismatch_service_not_authorized(plane: &dyn DataPlane) -> BoxFu
         let forged =
             s.fx.keyring
                 .sign_claims_unchecked_for_tests(&Claims {
+                    tsc: None,
                     sub: stranger.to_string(),
                     workload: "job-1".to_string(),
                     creds: vec![],
@@ -351,6 +352,7 @@ fn dynamic_owner_mismatch_service_not_authorized(plane: &dyn DataPlane) -> BoxFu
                     svc: vec![s.desc.clone()],
                     svc_exp: now_secs() + 60,
                     tid: "turn-forged".to_string(),
+                    jid: String::new(),
                 })
                 .expect("signed");
         let secrets = s.fx.secrets.clone();

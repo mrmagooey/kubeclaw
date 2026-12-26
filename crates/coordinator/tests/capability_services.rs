@@ -24,6 +24,7 @@ const BROKER: &str = "http://broker.test:8443";
 fn static_catalog() -> Catalog {
     Catalog {
         entries: vec![CatalogEntry {
+            requests: None,
             websocket: false,
             id: "a".to_string(),
             destination: Destination::Host {
@@ -101,6 +102,7 @@ async fn world_with(credentials: &[&str], broker_origin: &str) -> W {
                 namespace: NS.into(),
                 service_account: SA.into(),
             }),
+            tool_timeouts: Default::default(),
         },
     )
     .await

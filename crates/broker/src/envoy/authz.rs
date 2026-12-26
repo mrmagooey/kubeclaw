@@ -231,6 +231,7 @@ fn slot_of(allow: &Allow) -> SlotInfo {
         principal: who.principal.to_string(),
         workload: who.workload.to_string(),
         turn: (!who.turn.is_empty()).then(|| who.turn.to_string()),
+        scope_root: who.scope_root.to_string(),
         audit: SlotAudit {
             dest: allow.audit.dest.clone(),
             kind: allow.audit.kind.clone(),

@@ -4,6 +4,39 @@
   "type": "object",
   "required": ["entries"],
   "additionalProperties": false,
+  "$defs": {
+    "request_rule": {
+      "type": "object",
+      "required": ["methods", "path"],
+      "additionalProperties": false,
+      "properties": {
+        "methods": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "anyOf": [
+              { "const": "*" },
+              { "type": "string", "pattern": "^[A-Z][A-Z0-9_-]{0,15}$" }
+            ]
+          }
+        },
+        "path": {
+          "type": "string",
+          "description": "The grammar and the 256-byte limit are checked by the broker's shared rule parser at catalog load."
+        }
+      }
+    },
+    "requests": {
+      "type": "object",
+      "additionalProperties": false,
+      "anyOf": [{ "required": ["allow"] }, { "required": ["deny"] }],
+      "properties": {
+        "allow": { "type": "array", "minItems": 1, "maxItems": 64, "items": { "$ref": "#/$defs/request_rule" } },
+        "deny": { "type": "array", "minItems": 1, "maxItems": 64, "items": { "$ref": "#/$defs/request_rule" } }
+      }
+    }
+  },
   "properties": {
     "entries": {
       "type": "array",
@@ -100,7 +133,8 @@
                   }
                 ]
               },
-              "websocket": { "type": "boolean", "default": false }
+              "websocket": { "type": "boolean", "default": false },
+              "requests": { "$ref": "#/$defs/requests" }
             }
           },
           {
@@ -273,7 +307,8 @@
               "base_url_envs": {
                 "type": "object",
                 "additionalProperties": { "type": "string" }
-              }
+              },
+              "requests": { "$ref": "#/$defs/requests" }
             }
           },
           {

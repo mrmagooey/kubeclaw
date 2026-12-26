@@ -742,7 +742,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
             .body(obj(vec![("decision", enum_of(&["approve", "deny"])), ("arguments_sha256", string())]))
             .ok(200, r("DelegatedApproval"))
             .ok(202, r("DelegatedApproval"))
-            .errors(&["session_required", "tool_grant_required", "invalid_decision", "arguments_mismatch", "not_pending"]),
+            .errors(&["session_required", "tool_grant_required", "approval_owner_interactive_only", "invalid_decision", "arguments_mismatch", "not_pending"]),
     ]
 }
 

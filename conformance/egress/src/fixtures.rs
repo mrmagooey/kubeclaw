@@ -182,7 +182,63 @@ impl Fixtures {
 
     pub fn token(&self, workload: &str, principal: &str, creds_: &[&str]) -> String {
         self.keyring
-            .mint(workload, principal, &creds(creds_), Duration::from_secs(60))
+            .mint(
+                workload,
+                principal,
+                &creds(creds_),
+                Duration::from_secs(60),
+                &kubeclaw_broker::ScopeClaim::Unscoped,
+            )
+            .unwrap()
+    }
+
+    /// A `broker-scoped` token (or an ordinary one for `ScopeClaim::Unscoped`).
+    pub fn mint_scoped(
+        &self,
+        workload: &str,
+        principal: &str,
+        creds_: &[&str],
+        claim: &kubeclaw_broker::ScopeClaim,
+    ) -> String {
+        let ttl = Duration::from_secs(60);
+        match claim {
+            kubeclaw_broker::ScopeClaim::Unscoped => self
+                .keyring
+                .mint(workload, principal, &creds(creds_), ttl, claim)
+                .unwrap(),
+            // A scoped token is a Job token: the Job id is the workload.
+            kubeclaw_broker::ScopeClaim::Scoped { .. } => self
+                .keyring
+                .mint_job_with_services(
+                    Uuid::from_u128(1),
+                    principal,
+                    &creds(creds_),
+                    "",
+                    &[],
+                    ttl,
+                    claim,
+                )
+                .unwrap(),
+        }
+    }
+
+    /// `user_token` with a scope claim.
+    pub fn user_token_scoped(
+        &self,
+        pri: Uuid,
+        descs: &[SvcDescriptor],
+        turn: &str,
+        claim: &kubeclaw_broker::ScopeClaim,
+    ) -> String {
+        self.keyring
+            .mint_user_credentials(
+                "capability:crm",
+                &pri.to_string(),
+                descs,
+                turn,
+                Duration::from_secs(60),
+                claim,
+            )
             .unwrap()
     }
 
@@ -200,13 +256,46 @@ impl Fixtures {
                 descs,
                 turn,
                 Duration::from_secs(60),
+                &kubeclaw_broker::ScopeClaim::Unscoped,
             )
             .unwrap()
     }
 }
 
+/// A scope claim over `targets` (the JSON array of the scope's `targets`) with a fresh root.
+pub fn scoped_claim(targets: serde_json::Value) -> kubeclaw_broker::ScopeClaim {
+    let scope = kubeclaw_broker::TargetScope::parse(&serde_json::json!({ "targets": targets }))
+        .expect("the scope parses");
+    kubeclaw_broker::ScopeClaim::Scoped {
+        root: Uuid::new_v4(),
+        scope: Arc::new(scope),
+    }
+}
+
+/// The root of a scoped claim, as it is written on an audit line.
+pub fn root_of(claim: &kubeclaw_broker::ScopeClaim) -> String {
+    match claim {
+        kubeclaw_broker::ScopeClaim::Scoped { root, .. } => root.to_string(),
+        kubeclaw_broker::ScopeClaim::Unscoped => panic!("an unscoped claim has no root"),
+    }
+}
+
+/// `e` with catalog request rules (`{allow?, deny?}`), parsed with the catalog limits.
+pub fn with_requests(mut e: CatalogEntry, rules: serde_json::Value) -> CatalogEntry {
+    e.requests = Some(
+        kubeclaw_broker::scope::RequestRules::parse(
+            &rules,
+            &kubeclaw_broker::scope::RuleLimits::catalog(),
+            "conformance entry",
+        )
+        .expect("the rules parse"),
+    );
+    e
+}
+
 fn entry(id: &str, destination: Destination) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination,

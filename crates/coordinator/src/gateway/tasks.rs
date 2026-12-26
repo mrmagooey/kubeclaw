@@ -525,7 +525,7 @@ async fn delegation_run(
     let token = state
         .keyring
         .mint_delegation(
-            &DelegationClaims {
+            &DelegationClaims { cid: None,
                 agent_run: None,
                 // A guard's own service token -> task delegation must not reset its hop chain (C8).
                 guard_hops: claims.guard_hops,
@@ -538,6 +538,8 @@ async fn delegation_run(
                 depth: 1,
                 epoch: Some(svc_epoch),
                 task_id: Some(live.id.0.to_string()),
+                // unscoped: the capability task's own delegation
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             },
             ttl,
         )

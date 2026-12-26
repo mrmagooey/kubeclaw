@@ -129,7 +129,7 @@ fn the_coordinator_client_section_states_the_values_the_code_uses() {
     assert_mentions(hint, section, &[
         "2025-06-18", "text/event-stream", "never followed", "notifications/initialized", "DELETE",
         "stateless", "matched by JSON-RPC id", "nextCursor", "20 pages", "4 s", "1000 tools",
-        "{1,64}", "120 seconds", "CAPABILITY_CALL_TIMEOUT", "no per-capability setting", "#5g-background-tasks",
+        "{1,64}", "120 seconds", "CAPABILITY_CALL_TIMEOUT", "unless you declare more for a tool", "#5g-background-tasks",
         "1 MiB", "MAX_RESPONSE_BYTES", "cannot be compiled",
     ]);
     assert_const(const_number("crates/broker/src/decision/timeouts.rs", "PUBLIC_READ_GAP"), 60, "DYNAMIC_READ_TIMEOUT (s)", hint);

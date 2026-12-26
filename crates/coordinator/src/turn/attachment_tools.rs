@@ -374,6 +374,7 @@ mod tests {
             hook_config: kubeclaw_store::hook_config::hook_config_from_db("capability", name, hook_config),
             approval_tools: vec![],
             parallel_tools: vec![],
+            tool_timeouts: Default::default(),
         }
     }
 
@@ -455,7 +456,7 @@ mod tests {
     }
 
     fn stored(id: i64, role: kubeclaw_store::conversation::Role, content: serde_json::Value) -> kubeclaw_store::conversation::StoredMessage {
-        kubeclaw_store::conversation::StoredMessage { id, role, content, prompt_tokens: None }
+        kubeclaw_store::conversation::StoredMessage { id, role, content, prompt_tokens: None, sender_principal_id: None, sender_username: None, sender_native_identity: None }
     }
     fn asst_tools(id: i64, ids: &[&str]) -> kubeclaw_store::conversation::StoredMessage {
         let blocks: Vec<_> = ids.iter().map(|t| json!({"type": "tool_use", "id": t, "name": "kubeclaw/read_attachment", "input": {}})).collect();

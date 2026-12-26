@@ -26,13 +26,14 @@ fn a_token_with_sixteen_descriptors_verifies_through_the_public_verifying_ring()
         })
         .collect();
     let token = ring
-        .mint_with_services(
-            "job-1",
+        .mint_job_with_services(
+            uuid::Uuid::from_u128(1),
             &user.to_string(),
             &[CredentialId("anthropic".into())],
             &user.to_string(),
             &svc,
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     // Everything a workload env var or k8s Secret value will have to carry.

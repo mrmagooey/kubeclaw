@@ -147,7 +147,13 @@ fn token_for(rig: &Rig, creds: &[&str]) -> String {
         .map(|c| CredentialId((*c).to_string()))
         .collect();
     rig.ring
-        .mint("job-1", "user:alice", &creds, Duration::from_secs(60))
+        .mint(
+            "job-1",
+            "user:alice",
+            &creds,
+            Duration::from_secs(60),
+            &crate::ScopeClaim::Unscoped,
+        )
         .unwrap()
 }
 
@@ -927,4 +933,544 @@ async fn static_and_range_path_equals_what_the_url_parser_sends() {
     }
     let a = allow(run(&r, meta("/s-ser/a/é/b", None, None)).await);
     assert_eq!(a.path_and_query, "/a/%C3%A9/b");
+}
+
+// ---- the task target scope and catalog request rules ---------------------------------------------------------------
+
+const ROOT: &str = "3f2b6d1e-8a54-4c1f-9d57-0a1b2c3d4e5f";
+
+async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+    let guard = super::super::REFUSAL_SERIAL.lock().await;
+    let _ = crate::proxy::LOG_LINES.get_or_init(Default::default);
+    if crate::egress_report::installed().is_none() {
+        crate::egress_report::install(crate::egress_report::Reporter::new(1024, 256));
+    }
+    guard
+}
+
+fn scope_of(targets: serde_json::Value) -> Arc<crate::TargetScope> {
+    Arc::new(crate::TargetScope::parse(&serde_json::json!({ "targets": targets })).unwrap())
+}
+
+fn scoped_token(rig: &Rig, creds: &[&str], targets: serde_json::Value) -> String {
+    let creds: Vec<CredentialId> = creds
+        .iter()
+        .map(|c| CredentialId((*c).to_string()))
+        .collect();
+    rig.ring
+        .mint_job_with_services(
+            uuid::Uuid::from_u128(1),
+            "user:alice",
+            &creds,
+            "",
+            &[],
+            Duration::from_secs(60),
+            &crate::ScopeClaim::Scoped {
+                root: ROOT.parse().unwrap(),
+                scope: scope_of(targets),
+            },
+        )
+        .unwrap()
+}
+
+fn with_requests(mut entry: serde_json::Value, requests: serde_json::Value) -> serde_json::Value {
+    entry["requests"] = requests;
+    entry
+}
+
+fn meta_with(
+    method: Method,
+    target: &str,
+    token: &str,
+    extra: &[(&'static str, &'static str)],
+) -> RequestMeta {
+    let mut m = meta(target, Some(token), Some(b""));
+    m.method = method;
+    for (k, v) in extra {
+        m.headers
+            .insert(HeaderName::from_static(k), HeaderValue::from_static(v));
+    }
+    m
+}
+
+fn refusals(reason: &str, layer: &str) -> f64 {
+    let series =
+        format!("kubeclaw_broker_scope_refusals_total{{reason=\"{reason}\",layer=\"{layer}\"}}");
+    crate::metrics::render_all()
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{series} ")))
+        .map_or(0.0, |v| v.parse().unwrap())
+}
+
+fn events_for(entry: &str) -> Vec<crate::egress_report::Event> {
+    crate::egress_report::installed()
+        .unwrap()
+        .snapshot()
+        .into_iter()
+        .filter(|e| e.entry == entry)
+        .collect()
+}
+
+fn removed(a: &super::super::Allow) -> Vec<&str> {
+    a.remove_headers.iter().map(|n| n.as_str()).collect()
+}
+
+#[tokio::test]
+async fn a_scoped_token_to_an_in_scope_host_is_allowed() {
+    let _s = serial().await;
+    let r = rig(
+        vec![host_entry("sc-in", "api.test", 443, "header".into(), true)],
+        MapResolver::with("api.test", &["93.184.216.34", "93.184.216.35"]),
+        false,
+    );
+    let scoped = scoped_token(&r, &["sc-in"], serde_json::json!([{"host": "api.test"}]));
+    let a = allow(run(&r, meta("/sc-in/v1/x", Some(&scoped), Some(b""))).await);
+    // The same Allow fields as the unscoped sibling below.
+    let plain = token_for(&r, &["sc-in"]);
+    let b = allow(run(&r, meta("/sc-in/v1/x", Some(&plain), Some(b""))).await);
+    assert_eq!(a.dial, sock(&["93.184.216.34", "93.184.216.35"], 443));
+    assert_eq!(a.dial, b.dial);
+    assert_eq!(a.authority, b.authority);
+    assert_eq!(a.path_and_query, b.path_and_query);
+    assert_eq!(a.set_headers, b.set_headers);
+    assert_eq!(a.actor.as_ref().unwrap().scope_root, ROOT);
+    assert_eq!(b.actor.as_ref().unwrap().scope_root, "");
+}
+
+#[tokio::test]
+async fn unscoped_token_decisions_are_unchanged() {
+    let r = rig(
+        vec![host_entry("sc-un", "api.test", 8443, "header".into(), true)],
+        MapResolver::with("api.test", &["93.184.216.34"]),
+        false,
+    );
+    let t = token_for(&r, &["sc-un"]);
+    let a = allow(run(&r, meta("/sc-un/v1/x?q=1", Some(&t), Some(b""))).await);
+    assert_eq!(a.route, Route::Static);
+    assert_eq!(a.dial, sock(&["93.184.216.34"], 8443));
+    assert_eq!(a.scheme, Scheme::Tls);
+    assert_eq!(a.authority, "api.test:8443");
+    assert_eq!(a.path_and_query, "/v1/x?q=1");
+    assert_eq!(a.audit.dest, "api.test:8443");
+    assert_eq!(a.set_headers.len(), 1);
+    assert!(!removed(&a).contains(&"x-http-method-override"));
+    assert!(audit_lines("sc-un").is_empty());
+}
+
+#[tokio::test]
+async fn a_scoped_token_to_another_host_is_out_of_scope_and_reads_no_secret_and_resolves_nothing() {
+    let _s = serial().await;
+    let r = rig(
+        vec![host_entry("sc-oos", "api.test", 443, "header".into(), true)],
+        MapResolver::with("api.test", &["93.184.216.34"]),
+        false,
+    );
+    let t = scoped_token(
+        &r,
+        &["sc-oos"],
+        serde_json::json!([{"host": "other.example.com"}]),
+    );
+    let before = refusals("out_of_scope", "scope");
+    let d = deny(
+        run(
+            &r,
+            meta("/sc-oos/api/secret-token-123?q=x", Some(&t), Some(b"")),
+        )
+        .await,
+    );
+    assert_eq!(d.status, StatusCode::FORBIDDEN);
+    assert_eq!(d.reason, Reason::OutOfScope);
+    assert_eq!(text_of(&d), "destination outside the task target scope");
+    assert_eq!(r.store.reads(), 0);
+    assert_eq!(r.resolver.lookups.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        audit_lines("sc-oos"),
+        vec![format!("kubeclaw-broker: audit principal=user:alice workload=00000000-0000-0000-0000-000000000001 entry=sc-oos dest=api.test:443 decision=denied reason=out_of_scope scope_root={ROOT}")]
+    );
+    let ev = events_for("sc-oos");
+    assert_eq!((ev.len(), ev[0].reason), (1, "out_of_scope"));
+    assert_eq!(refusals("out_of_scope", "scope") - before, 1.0);
+}
+
+#[tokio::test]
+async fn a_refused_scope_port_is_out_of_scope() {
+    let _s = serial().await;
+    let r = rig(
+        vec![host_entry(
+            "sc-port",
+            "api.test",
+            443,
+            "header".into(),
+            true,
+        )],
+        MapResolver::with("api.test", &["93.184.216.34"]),
+        false,
+    );
+    let t = scoped_token(
+        &r,
+        &["sc-port"],
+        serde_json::json!([{"host": "api.test", "ports": [8443]}]),
+    );
+    let d = deny(run(&r, meta("/sc-port/x", Some(&t), Some(b""))).await);
+    assert_eq!(d.reason, Reason::OutOfScope);
+    assert_eq!(
+        (r.store.reads(), r.resolver.lookups.load(Ordering::SeqCst)),
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn scoped_dial_list_carries_the_dial_port() {
+    let _s = serial().await;
+    let r = rig(
+        vec![host_entry("sc-dp", "api.test", 8443, "header".into(), true)],
+        MapResolver::with("api.test", &["93.184.216.34"]),
+        false,
+    );
+    let t = scoped_token(
+        &r,
+        &["sc-dp"],
+        serde_json::json!([{"host": "api.test", "ports": [8443]}]),
+    );
+    let a = allow(run(&r, meta("/sc-dp/x", Some(&t), Some(b""))).await);
+    assert_eq!(a.dial, sock(&["93.184.216.34"], 8443));
+}
+
+#[tokio::test]
+async fn catalog_and_scope_rules_both_apply() {
+    let _s = serial().await;
+    let catalog_rules = serde_json::json!({"deny": [{"methods": ["*"], "path": "/admin/**"}]});
+    let r = rig(
+        vec![with_requests(
+            host_entry("sc-both", "api.test", 443, "header".into(), true),
+            catalog_rules,
+        )],
+        MapResolver::with("api.test", &["93.184.216.34"]),
+        false,
+    );
+    let scope_rules = serde_json::json!([{"host": "api.test",
+        "requests": {"deny": [{"methods": ["POST"], "path": "/**"}]}}]);
+    let t = scoped_token(&r, &["sc-both"], scope_rules);
+    allow(run(&r, meta("/sc-both/v1/x", Some(&t), Some(b""))).await);
+    let (cat0, scope0) = (
+        refusals("path_not_allowed", "catalog"),
+        refusals("path_not_allowed", "scope"),
+    );
+    // The catalog layer alone refuses a GET of /admin.
+    let d = deny(run(&r, meta("/sc-both/admin/x", Some(&t), Some(b""))).await);
+    assert_eq!(d.reason, Reason::PathNotAllowed);
+    assert_eq!(text_of(&d), "request not allowed by entry policy");
+    assert_eq!(refusals("path_not_allowed", "catalog") - cat0, 1.0);
+    // The scope layer alone refuses a POST the catalog lets through.
+    let d = deny(run(&r, meta_with(Method::POST, "/sc-both/v1/x", &t, &[])).await);
+    assert_eq!(text_of(&d), "request not allowed by the task target scope");
+    // Both refuse a POST of /admin: the scope is read first (TS14).
+    let d = deny(run(&r, meta_with(Method::POST, "/sc-both/admin/x", &t, &[])).await);
+    assert_eq!(text_of(&d), "request not allowed by the task target scope");
+    assert_eq!(refusals("path_not_allowed", "scope") - scope0, 2.0);
+    let lines = audit_lines("sc-both");
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[0].ends_with(&format!(
+        "reason=path_not_allowed scope_root={ROOT} layer=catalog method=GET rule=deny:0"
+    )));
+    assert!(lines[1].ends_with(&format!(
+        "reason=path_not_allowed scope_root={ROOT} layer=scope method=POST rule=deny:0"
+    )));
+    assert!(lines[2].contains("layer=scope method=POST rule=deny:0"));
+    assert_eq!(
+        r.store.reads(),
+        1,
+        "only the allowed request read the secret"
+    );
+}
+
+#[tokio::test]
+async fn hygiene_on_an_entry_with_both_layers_reports_the_scope_layer() {
+    let _s = serial().await;
+    let catalog_rules = serde_json::json!({"deny": [{"methods": ["*"], "path": "/admin/**"}]});
+    let r = rig(
+        vec![with_requests(
+            host_entry("sc-hyg2", "api.test", 443, "header".into(), true),
+            catalog_rules,
+        )],
+        MapResolver::with("api.test", &["93.184.216.34"]),
+        false,
+    );
+    let with_rules = scoped_token(
+        &r,
+        &["sc-hyg2"],
+        serde_json::json!([{"host": "api.test",
+            "requests": {"deny": [{"methods": ["POST"], "path": "/**"}]}}]),
+    );
+    let d = deny(run(&r, meta("/sc-hyg2/a/../b", Some(&with_rules), Some(b""))).await);
+    // A `..` never reaches the matcher: the path route's own traversal check answers first.
+    assert_eq!(d.status, StatusCode::BAD_REQUEST);
+    let d = deny(run(&r, meta("/sc-hyg2/a%2fb", Some(&with_rules), Some(b""))).await);
+    assert_eq!(d.reason, Reason::PathNotAllowed);
+    assert_eq!(text_of(&d), "request not allowed by the task target scope");
+    // A scope without rules leaves the entry's rules as the only layer.
+    let plain = scoped_token(&r, &["sc-hyg2"], serde_json::json!([{"host": "api.test"}]));
+    let d = deny(run(&r, meta("/sc-hyg2/a%2fb", Some(&plain), Some(b""))).await);
+    assert_eq!(text_of(&d), "request not allowed by entry policy");
+}
+
+#[tokio::test]
+async fn a_host_entry_without_a_credential_is_not_scope_enforced() {
+    let _s = serial().await;
+    // No credential_ref: the entry verifies no token, so a scoped token it never reads does not scope the request.
+    let r = rig(
+        vec![host_entry(
+            "sc-nocred",
+            "api.test",
+            443,
+            "header".into(),
+            false,
+        )],
+        MapResolver::with("api.test", &["93.184.216.34"]),
+        false,
+    );
+    let t = scoped_token(
+        &r,
+        &["sc-nocred"],
+        serde_json::json!([{"host": "other.example.com"}]),
+    );
+    let a = allow(run(&r, meta("/sc-nocred/x", Some(&t), Some(b""))).await);
+    assert_eq!(a.dial, sock(&["93.184.216.34"], 443));
+}
+
+#[tokio::test]
+async fn method_override_headers_are_removed_when_rules_apply() {
+    let _s = serial().await;
+    let rules = serde_json::json!({"deny": [{"methods": ["DELETE"], "path": "/**"}]});
+    let r = rig(
+        vec![with_requests(
+            host_entry("sc-ovr", "api.test", 443, "header".into(), true),
+            rules,
+        )],
+        MapResolver::with("api.test", &["93.184.216.34"]),
+        false,
+    );
+    let t = token_for(&r, &["sc-ovr"]);
+    let hdrs = [
+        ("x-http-method-override", "DELETE"),
+        ("x-http-method", "DELETE"),
+        ("x-method-override", "DELETE"),
+    ];
+    let a = allow(run(&r, meta_with(Method::POST, "/sc-ovr/x", &t, &hdrs)).await);
+    let gone = removed(&a);
+    for (name, _) in hdrs {
+        assert!(gone.contains(&name), "{name} not removed: {gone:?}");
+    }
+}
+
+#[tokio::test]
+async fn method_override_headers_are_kept_when_no_rule_applies() {
+    let r = rig(
+        vec![host_entry(
+            "sc-keep",
+            "api.test",
+            443,
+            "header".into(),
+            true,
+        )],
+        MapResolver::with("api.test", &["93.184.216.34"]),
+        false,
+    );
+    let t = token_for(&r, &["sc-keep"]);
+    let hdrs = [("x-http-method-override", "DELETE")];
+    let a = allow(run(&r, meta_with(Method::POST, "/sc-keep/x", &t, &hdrs)).await);
+    assert!(!removed(&a).contains(&"x-http-method-override"));
+}
+
+#[tokio::test]
+async fn hygiene_refusal_precedes_the_secret_read() {
+    let _s = serial().await;
+    let rules = serde_json::json!({"allow": [{"methods": ["*"], "path": "/**"}]});
+    let r = rig(
+        vec![with_requests(
+            host_entry("sc-hyg", "api.test", 443, "header".into(), true),
+            rules,
+        )],
+        MapResolver::with("api.test", &["93.184.216.34"]),
+        false,
+    );
+    let t = scoped_token(&r, &["sc-hyg"], serde_json::json!([{"host": "api.test"}]));
+    let d = deny(run(&r, meta("/sc-hyg/a%2Fb", Some(&t), Some(b""))).await);
+    assert_eq!(d.status, StatusCode::FORBIDDEN);
+    assert_eq!(d.reason, Reason::PathNotAllowed);
+    assert_eq!(
+        (r.store.reads(), r.resolver.lookups.load(Ordering::SeqCst)),
+        (0, 0)
+    );
+    let lines = audit_lines("sc-hyg");
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].ends_with("layer=catalog method=GET rule=hygiene:encoded_separator"),
+        "{lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_checked_list_is_the_dialled_list() {
+    let _s = serial().await;
+    // A resolver whose answer holds an address outside the scope's CIDR: only the in-scope one is dialled, from the one
+    // lookup that was made.
+    let r = rig(
+        vec![host_entry("sc-chk", "api.test", 443, "header".into(), true)],
+        MapResolver::with("api.test", &["93.184.216.34", "8.8.8.8"]),
+        false,
+    );
+    let t = scoped_token(
+        &r,
+        &["sc-chk"],
+        serde_json::json!([{"cidr": "93.184.216.0/24"}]),
+    );
+    let a = allow(run(&r, meta("/sc-chk/x", Some(&t), Some(b""))).await);
+    assert_eq!(a.dial, sock(&["93.184.216.34"], 443));
+    assert_eq!(r.resolver.lookups.load(Ordering::SeqCst), 1);
+    // No survivor in the CIDR: out of scope, after the resolve.
+    let r2 = rig(
+        vec![host_entry(
+            "sc-chk2",
+            "api.test",
+            443,
+            "header".into(),
+            true,
+        )],
+        MapResolver::with("api.test", &["8.8.8.8"]),
+        false,
+    );
+    let t2 = scoped_token(
+        &r2,
+        &["sc-chk2"],
+        serde_json::json!([{"cidr": "93.184.216.0/24"}]),
+    );
+    let d = deny(run(&r2, meta("/sc-chk2/x", Some(&t2), Some(b""))).await);
+    assert_eq!(d.reason, Reason::OutOfScope);
+}
+
+#[tokio::test]
+async fn an_empty_filtered_list_is_out_of_scope_and_a_path_denial_is_path_not_allowed() {
+    let _s = serial().await;
+    let r = rig(
+        vec![host_entry(
+            "sc-empty",
+            "api.test",
+            443,
+            "header".into(),
+            true,
+        )],
+        MapResolver::with("api.test", &["93.184.216.34"]),
+        false,
+    );
+    // The resolved address lies in a CIDR target whose rules deny this request.
+    let t = scoped_token(
+        &r,
+        &["sc-empty"],
+        serde_json::json!([{"cidr": "93.184.216.0/24",
+            "requests": {"deny": [{"methods": ["*"], "path": "/v1/**"}]}}]),
+    );
+    let d = deny(run(&r, meta("/sc-empty/v1/x", Some(&t), Some(b""))).await);
+    assert_eq!(d.reason, Reason::PathNotAllowed);
+    assert_eq!(text_of(&d), "request not allowed by the task target scope");
+}
+
+#[tokio::test]
+async fn range_literal_is_checked_against_cidr_targets() {
+    let _s = serial().await;
+    let r = rig(
+        vec![range_entry("sc-range")],
+        MapResolver::with("x.test", &["93.184.216.34"]),
+        false,
+    );
+    let t = scoped_token(
+        &r,
+        &["sc-range"],
+        serde_json::json!([{"cidr": "203.0.113.0/28", "ports": [8080]}]),
+    );
+    let a = allow(
+        run(
+            &r,
+            meta("/sc-range/203.0.113.5:8080/db", Some(&t), Some(b"")),
+        )
+        .await,
+    );
+    assert_eq!(a.dial, sock(&["203.0.113.5"], 8080));
+    let d = deny(
+        run(
+            &r,
+            meta("/sc-range/203.0.113.200:8080/db", Some(&t), Some(b"")),
+        )
+        .await,
+    );
+    assert_eq!(d.reason, Reason::OutOfScope);
+    assert_eq!(r.resolver.lookups.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn an_ip_literal_host_entry_matches_only_cidr_targets() {
+    let _s = serial().await;
+    let r = rig(
+        vec![host_entry(
+            "sc-lit",
+            "93.184.216.34",
+            443,
+            "header".into(),
+            true,
+        )],
+        MapResolver::with("x.test", &["8.8.8.8"]),
+        false,
+    );
+    let by_name = scoped_token(&r, &["sc-lit"], serde_json::json!([{"host": "api.test"}]));
+    let d = deny(run(&r, meta("/sc-lit/x", Some(&by_name), Some(b""))).await);
+    assert_eq!(d.reason, Reason::OutOfScope);
+    let by_cidr = scoped_token(
+        &r,
+        &["sc-lit"],
+        serde_json::json!([{"cidr": "93.184.216.0/24"}]),
+    );
+    let a = allow(run(&r, meta("/sc-lit/x", Some(&by_cidr), Some(b""))).await);
+    assert_eq!(a.dial, sock(&["93.184.216.34"], 443));
+}
+
+#[tokio::test]
+async fn refusal_audit_lines_never_carry_the_request_path() {
+    let _s = serial().await;
+    let rules = serde_json::json!({"deny": [{"methods": ["*"], "path": "/api/**"}]});
+    let r = rig(
+        vec![
+            host_entry("sc-np-a", "api.test", 443, "header".into(), true),
+            with_requests(
+                host_entry("sc-np-b", "api.test", 443, "header".into(), true),
+                rules,
+            ),
+        ],
+        MapResolver::with("api.test", &["93.184.216.34"]),
+        false,
+    );
+    let t_a = scoped_token(
+        &r,
+        &["sc-np-a"],
+        serde_json::json!([{"host": "no.example.com"}]),
+    );
+    let t_b = scoped_token(&r, &["sc-np-b"], serde_json::json!([{"host": "api.test"}]));
+    for (entry, token) in [("sc-np-a", &t_a), ("sc-np-b", &t_b)] {
+        let target = format!("/{entry}/api/secret-token-123?q=x");
+        let d = deny(run(&r, meta(&target, Some(token), Some(b""))).await);
+        assert_eq!(d.status, StatusCode::FORBIDDEN);
+        let lines = audit_lines(entry);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let ev = events_for(entry);
+        assert_eq!(ev.len(), 1);
+        for text in [
+            lines[0].clone(),
+            ev[0].dest.clone(),
+            format!("{:?}", d.body),
+        ] {
+            assert!(
+                !text.contains("secret-token-123") && !text.contains("q=x"),
+                "{text}"
+            );
+        }
+    }
 }

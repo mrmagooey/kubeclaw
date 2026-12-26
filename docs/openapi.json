@@ -1266,6 +1266,9 @@
           "description": {
             "type": "string"
           },
+          "effective_max_iterations": {
+            "type": "integer"
+          },
           "max_iterations": {
             "type": "integer"
           },
@@ -1333,6 +1336,7 @@
           "model",
           "tools",
           "max_iterations",
+          "effective_max_iterations",
           "max_output_tokens",
           "timeout_secs",
           "default_deadline_secs",
@@ -1350,6 +1354,9 @@
           },
           "description": {
             "type": "string"
+          },
+          "effective_max_iterations": {
+            "type": "integer"
           },
           "max_iterations": {
             "type": "integer"
@@ -1424,6 +1431,7 @@
           "model",
           "tools",
           "max_iterations",
+          "effective_max_iterations",
           "max_output_tokens",
           "timeout_secs",
           "default_deadline_secs",
@@ -2239,13 +2247,17 @@
           "guard": {
             "type": "string"
           },
+          "identity": {
+            "type": "string"
+          },
           "kind": {
             "enum": [
               "requires_approval",
               "approval_tools",
               "egress_profile",
               "sandbox_approval",
-              "guard_ask"
+              "guard_ask",
+              "link_device"
             ],
             "type": "string"
           },
@@ -3126,6 +3138,13 @@
             },
             "type": "array"
           },
+          "tool_timeouts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "propertyNames": {},
+            "type": "object"
+          },
           "tools": {
             "additionalProperties": false,
             "properties": {
@@ -3191,6 +3210,11 @@
                           "required": [
                             "approvals"
                           ]
+                        },
+                        {
+                          "required": [
+                            "scoped"
+                          ]
                         }
                       ],
                       "properties": {
@@ -3199,6 +3223,9 @@
                         },
                         "profile": {
                           "type": "string"
+                        },
+                        "scoped": {
+                          "type": "boolean"
                         },
                         "tools": {
                           "items": {
@@ -3524,6 +3551,18 @@
             "type": "array",
             "uniqueItems": true
           },
+          "tool_timeouts": {
+            "additionalProperties": {
+              "maximum": 3600,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "maxProperties": 256,
+            "propertyNames": {
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            },
+            "type": "object"
+          },
           "tools": {
             "additionalProperties": false,
             "properties": {
@@ -3608,6 +3647,11 @@
                           "required": [
                             "approvals"
                           ]
+                        },
+                        {
+                          "required": [
+                            "scoped"
+                          ]
                         }
                       ],
                       "properties": {
@@ -3619,10 +3663,13 @@
                           "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$",
                           "type": "string"
                         },
+                        "scoped": {
+                          "type": "boolean"
+                        },
                         "tools": {
                           "items": {
                             "maxLength": 128,
-                            "pattern": "^(\\*|kubeclaw/run_agent|[A-Za-z0-9_-]{1,125}__\\*|[A-Za-z0-9_-]{1,128})$",
+                            "pattern": "^(\\*|kubeclaw/run_agent|kubeclaw/sandbox_exec|[A-Za-z0-9_-]{1,125}__\\*|[A-Za-z0-9_-]{1,128})$",
                             "type": "string"
                           },
                           "maxItems": 64,
@@ -3880,6 +3927,13 @@
             },
             "type": "array"
           },
+          "tool_timeouts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "propertyNames": {},
+            "type": "object"
+          },
           "tools": {
             "additionalProperties": false,
             "properties": {
@@ -3945,6 +3999,11 @@
                           "required": [
                             "approvals"
                           ]
+                        },
+                        {
+                          "required": [
+                            "scoped"
+                          ]
                         }
                       ],
                       "properties": {
@@ -3953,6 +4012,9 @@
                         },
                         "profile": {
                           "type": "string"
+                        },
+                        "scoped": {
+                          "type": "boolean"
                         },
                         "tools": {
                           "items": {
@@ -4348,6 +4410,9 @@
               "audience": {
                 "type": "string"
               },
+              "groups": {
+                "type": "boolean"
+              },
               "issuer": {
                 "type": "string"
               },
@@ -4471,6 +4536,9 @@
               "audience": {
                 "minLength": 1,
                 "type": "string"
+              },
+              "groups": {
+                "type": "boolean"
               },
               "issuer": {
                 "minLength": 1,
@@ -4604,6 +4672,9 @@
             "properties": {
               "audience": {
                 "type": "string"
+              },
+              "groups": {
+                "type": "boolean"
               },
               "issuer": {
                 "type": "string"
@@ -8158,15 +8229,22 @@
           },
           "warm": {
             "additionalProperties": false,
-            "description": "Keep one sandbox pod per conversation, so files in /work persist between calls. Not with credentials. Omitted = every call starts a fresh container.",
+            "description": "Keep one sandbox pod per conversation (or per background task, scope task), so files in /work persist between calls. Not with credentials. Omitted = every call starts a fresh container.",
             "properties": {
               "idle_seconds": {
                 "description": "Stop the warm sandbox after this many idle seconds; at most max_seconds. Default 900.",
                 "type": "integer"
               },
               "max_seconds": {
-                "description": "Hard lifetime; at most the operator's KUBECLAW_SANDBOX_WARM_MAX_SECONDS. Default 3600.",
+                "description": "Hard lifetime; at most the operator's KUBECLAW_SANDBOX_WARM_MAX_SECONDS for scope conversation (default 3600) or KUBECLAW_SANDBOX_WARM_TASK_MAX_SECONDS for scope task (default that ceiling).",
                 "type": "integer"
+              },
+              "scope": {
+                "description": "Whose pod it is: one per conversation (default), or one per background task, shared by the sibling runs of that task and stopped when the task ends. Volumes can be combined with warm only for scope task.",
+                "enum": [
+                  "conversation",
+                  "task"
+                ]
               }
             },
             "type": "object"
@@ -8333,7 +8411,7 @@
           },
           "warm": {
             "additionalProperties": false,
-            "description": "Keep one sandbox pod per conversation, so files in /work persist between calls. Not with credentials. Omitted = every call starts a fresh container.",
+            "description": "Keep one sandbox pod per conversation (or per background task, scope task), so files in /work persist between calls. Not with credentials. Omitted = every call starts a fresh container.",
             "properties": {
               "idle_seconds": {
                 "description": "Stop the warm sandbox after this many idle seconds; at most max_seconds. Default 900.",
@@ -8341,9 +8419,16 @@
                 "type": "integer"
               },
               "max_seconds": {
-                "description": "Hard lifetime; at most the operator's KUBECLAW_SANDBOX_WARM_MAX_SECONDS. Default 3600.",
+                "description": "Hard lifetime; at most the operator's KUBECLAW_SANDBOX_WARM_MAX_SECONDS for scope conversation (default 3600) or KUBECLAW_SANDBOX_WARM_TASK_MAX_SECONDS for scope task (default that ceiling).",
                 "minimum": 300,
                 "type": "integer"
+              },
+              "scope": {
+                "description": "Whose pod it is: one per conversation (default), or one per background task, shared by the sibling runs of that task and stopped when the task ends. Volumes can be combined with warm only for scope task.",
+                "enum": [
+                  "conversation",
+                  "task"
+                ]
               }
             },
             "type": "object"
@@ -8487,15 +8572,22 @@
           },
           "warm": {
             "additionalProperties": false,
-            "description": "Keep one sandbox pod per conversation, so files in /work persist between calls. Not with credentials. Omitted = every call starts a fresh container.",
+            "description": "Keep one sandbox pod per conversation (or per background task, scope task), so files in /work persist between calls. Not with credentials. Omitted = every call starts a fresh container.",
             "properties": {
               "idle_seconds": {
                 "description": "Stop the warm sandbox after this many idle seconds; at most max_seconds. Default 900.",
                 "type": "integer"
               },
               "max_seconds": {
-                "description": "Hard lifetime; at most the operator's KUBECLAW_SANDBOX_WARM_MAX_SECONDS. Default 3600.",
+                "description": "Hard lifetime; at most the operator's KUBECLAW_SANDBOX_WARM_MAX_SECONDS for scope conversation (default 3600) or KUBECLAW_SANDBOX_WARM_TASK_MAX_SECONDS for scope task (default that ceiling).",
                 "type": "integer"
+              },
+              "scope": {
+                "description": "Whose pod it is: one per conversation (default), or one per background task, shared by the sibling runs of that task and stopped when the task ends. Volumes can be combined with warm only for scope task.",
+                "enum": [
+                  "conversation",
+                  "task"
+                ]
               }
             },
             "type": "object"
@@ -11343,11 +11435,15 @@
           "name": {
             "type": "string"
           },
+          "retain_seconds": {
+            "type": "integer"
+          },
           "scope": {
             "enum": [
               "deployment",
               "principal",
-              "conversation"
+              "conversation",
+              "task"
             ],
             "type": "string"
           },
@@ -11385,6 +11481,17 @@
           "created_at": {
             "$ref": "#/components/schemas/Timestamp"
           },
+          "holder_warm_id": {
+            "oneOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -11398,7 +11505,8 @@
           "scope": {
             "enum": [
               "principal",
-              "conversation"
+              "conversation",
+              "task"
             ],
             "type": "string"
           },
@@ -11423,6 +11531,17 @@
               }
             ]
           },
+          "task_id": {
+            "oneOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "user": {
             "$ref": "#/components/schemas/UserRef"
           }
@@ -11437,6 +11556,8 @@
           "size_mib",
           "status",
           "stop_reason",
+          "task_id",
+          "holder_warm_id",
           "created_at",
           "last_used_at"
         ],
@@ -14037,7 +14158,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `approval_owner_interactive_only`, `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "404": {
             "content": {
@@ -15804,7 +15925,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `escalation_refused`, `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "404": {
             "content": {
@@ -15844,7 +15965,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `in_use`, `reserved_channel`, `unexpected_conflict` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `in_use`, `oidc_override_changed`, `reserved_channel`, `unexpected_conflict` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "429": {
             "content": {
@@ -16136,7 +16257,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `escalation_refused`, `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "404": {
             "content": {
@@ -16176,7 +16297,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `reserved_channel`, `type_immutable`, `unexpected_conflict`, `verification_credential_in_use` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `oidc_override_changed`, `reserved_channel`, `type_immutable`, `unexpected_conflict`, `verification_credential_in_use` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "413": {
             "content": {
@@ -17636,6 +17757,13 @@
                 "not_ipv4",
                 "network_policy",
                 "unsupported_position",
+                "out_of_scope",
+                "path_not_allowed",
+                "job_ended",
+                "job_unknown",
+                "registry_unavailable",
+                "peer_mismatch",
+                "peer_unregistered",
                 "other"
               ],
               "type": "string"
@@ -34877,11 +35005,15 @@
                   "name": {
                     "type": "string"
                   },
+                  "retain_seconds": {
+                    "type": "integer"
+                  },
                   "scope": {
                     "enum": [
                       "deployment",
                       "principal",
-                      "conversation"
+                      "conversation",
+                      "task"
                     ],
                     "type": "string"
                   },
@@ -35202,7 +35334,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `service_unavailable`, `start_busy` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "504": {
             "content": {
@@ -35560,7 +35692,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `service_unavailable`, `start_busy` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "504": {
             "content": {
@@ -39445,7 +39577,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `approvals_key_required`, `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `approval_owner_interactive_only`, `approvals_key_required`, `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "404": {
             "content": {
@@ -40963,7 +41095,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `forbidden`, `key_scope`, `session_required`, `tool_grant_required` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `approval_owner_interactive_only`, `forbidden`, `key_scope`, `session_required`, `tool_grant_required` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "404": {
             "content": {

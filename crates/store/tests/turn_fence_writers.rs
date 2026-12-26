@@ -114,6 +114,7 @@ async fn finished_job(w: &World) -> TaskId {
     let created = task::create_task(
         &w.pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "job",
             id: Some(id),
@@ -303,6 +304,7 @@ async fn run_all(
         content: &content,
         attachment_shas: &[],
         native_identity: None,
+        sender_principal: None,
         native_message_id: None,
         retained: &[],
     };
@@ -345,6 +347,7 @@ async fn run_all(
     ));
     let ext = Uuid::new_v4().to_string();
     let new = NewTask {
+        scope_from: None,
         chain_depth: 0,
         source: "capability",
         id: None,
@@ -537,6 +540,7 @@ async fn a_fenced_user_row_append_leaves_the_payload_and_resume_record_untouched
         content: &content,
         attachment_shas: &[],
         native_identity: None,
+        sender_principal: None,
         native_message_id: None,
         retained: &[],
     };
@@ -714,6 +718,7 @@ async fn an_append_user_row_for_turn_that_waits_behind_a_taker_is_fenced_and_wri
             content: &content,
             attachment_shas: &[],
             native_identity: None,
+            sender_principal: None,
             native_message_id: None,
             retained: &[],
         };

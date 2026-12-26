@@ -20,6 +20,7 @@ const BOUND: Duration = Duration::from_secs(10);
 
 async fn running_task(pool: &PgPool, principal: Uuid, conv: ConversationId) -> TaskId {
     let nt = NewTask {
+        scope_from: None,
         chain_depth: 0,
         source: "capability",
         id: None,

@@ -5,6 +5,7 @@ Date 2026-11-21. Base: `main`. Closes the remaining core half of `docs/scenario-
 ("web search with subagents"). Builds on parallel tool calls (`2026-11-08-v2-parallel-tool-calls.md`), tool-call ask
 (`2026-11-12-v2-tool-call-ask.md`), background tasks (`2026-10-06-v2-background-tasks.md`), task join
 (`2026-10-30-v2-task-join.md`) and tool-call rationale (`2026-11-21-v2-tool-call-rationale.md`).
+Amended by `docs/specs/2026-12-24-v2-long-running-tools.md` (the run tool set rule): a background registry tool without `background.reporting` is offered to a BACKGROUND run and runs in-line; every other exclusion stands.
 
 User request (verbatim): "I would like proper subagent execution available in kubeclaw core, plan what this would
 look like", then "Deliver this using auto-develop".

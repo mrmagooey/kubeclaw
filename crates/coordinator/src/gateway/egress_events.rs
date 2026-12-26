@@ -528,6 +528,67 @@ mod tests {
     }
 
     #[test]
+    fn ingest_accepts_the_scope_reasons_from_the_broker_only() {
+        let now = Utc::now();
+        let event = |reason: &str| {
+            serde_json::json!({
+                "entry": "web", "dest": "a.example:443", "reason": reason,
+                "at": now.to_rfc3339(), "count": 1
+            })
+        };
+        for reason in ["out_of_scope", "path_not_allowed"] {
+            let got = validate(event(reason), now, Source::Broker).expect(reason);
+            assert_eq!(got.reason, reason);
+            assert_eq!(
+                validate(event(reason), now, Source::Cni).unwrap_err(),
+                "reason"
+            );
+        }
+    }
+
+    #[test]
+    fn ingest_accepts_the_job_reasons_from_the_broker_and_refuses_an_unknown_word() {
+        let now = Utc::now();
+        let event = |reason: &str| {
+            serde_json::json!({
+                "entry": "web", "dest": "a.example:443", "reason": reason,
+                "at": now.to_rfc3339(), "count": 1
+            })
+        };
+        for reason in [
+            "job_ended",
+            "job_unknown",
+            "registry_unavailable",
+            "peer_mismatch",
+            "peer_unregistered",
+        ] {
+            let got = validate(event(reason), now, Source::Broker).expect(reason);
+            assert_eq!(got.reason, reason);
+            assert_eq!(
+                validate(event(reason), now, Source::Cni).unwrap_err(),
+                "reason"
+            );
+        }
+        assert_eq!(
+            validate(event("job_revoked"), now, Source::Broker).unwrap_err(),
+            "reason"
+        );
+    }
+
+    #[test]
+    fn a_host_less_gate_refusal_event_is_stored() {
+        let now = Utc::now();
+        // The destination the broker reports for a job-gate refusal on an entry with no host.
+        let v = serde_json::json!({
+            "entry": "t-db", "dest": "-:1", "reason": "job_ended",
+            "at": now.to_rfc3339(), "count": 1
+        });
+        let got = validate(v, now, Source::Broker).expect("stored");
+        assert_eq!(got.dest, "-:1");
+        assert!(!valid_dest("-:0"));
+    }
+
+    #[test]
     fn each_source_takes_only_its_own_reasons() {
         for r in EgressReason::ALL {
             let cni = r == EgressReason::NetworkPolicy;

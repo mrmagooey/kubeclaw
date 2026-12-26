@@ -42,6 +42,7 @@ pub struct Upstream {
     pub addr: SocketAddr,
     seen: Arc<Mutex<Vec<Seen>>>,
     hits: Arc<AtomicUsize>,
+    accepts: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
 
@@ -61,6 +62,11 @@ impl Upstream {
     }
 
     /// Requests received (HTTP), or connections accepted (echo upstreams).
+    /// TCP connections accepted so far, whatever they carried (a TLS handshake or a bare connect counts).
+    pub fn connections(&self) -> usize {
+        self.accepts.load(Ordering::SeqCst)
+    }
+
     pub fn hits(&self) -> usize {
         self.hits.load(Ordering::SeqCst)
     }
@@ -231,11 +237,26 @@ async fn serve_conn<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 pub async fn spawn_http(reply: Reply) -> Upstream {
-    spawn_server(reply, None).await
+    spawn_server(reply, None, None).await
+}
+
+/// `spawn_http` bound to one address and port (port 0: any) instead of every address, so two upstreams of one port can
+/// live on two addresses of this host and a dial can be told apart by where it landed.
+pub async fn spawn_http_at(reply: Reply, ip: std::net::Ipv4Addr, port: u16) -> Upstream {
+    spawn_server(reply, None, Some((ip, port))).await
+}
+
+/// `spawn_tls` bound as `spawn_http_at` is.
+pub async fn spawn_tls_at(reply: Reply, pki: &Pki, ip: std::net::Ipv4Addr, port: u16) -> Upstream {
+    spawn_server(reply, Some(tls_acceptor(pki)), Some((ip, port))).await
 }
 
 /// A TLS upstream presenting the `Pki` leaf.
 pub async fn spawn_tls(reply: Reply, pki: &Pki) -> Upstream {
+    spawn_server(reply, Some(tls_acceptor(pki)), None).await
+}
+
+fn tls_acceptor(pki: &Pki) -> tokio_rustls::TlsAcceptor {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cert = rustls::pki_types::CertificateDer::from(pki.leaf_der.clone());
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
@@ -247,15 +268,26 @@ pub async fn spawn_tls(reply: Reply, pki: &Pki) -> Upstream {
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
         .unwrap();
-    spawn_server(
-        reply,
-        Some(tokio_rustls::TlsAcceptor::from(Arc::new(config))),
-    )
-    .await
+    tokio_rustls::TlsAcceptor::from(Arc::new(config))
 }
 
-async fn spawn_server(reply: Reply, tls: Option<tokio_rustls::TlsAcceptor>) -> Upstream {
-    let (listener, addr) = bind().await;
+async fn spawn_server(
+    reply: Reply,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    at: Option<(std::net::Ipv4Addr, u16)>,
+) -> Upstream {
+    let (listener, addr) = match at {
+        None => bind().await,
+        Some((ip, port)) => {
+            let l = TcpListener::bind(SocketAddr::new(ip.into(), port))
+                .await
+                .expect("bind upstream");
+            let addr = l.local_addr().unwrap();
+            (l, addr)
+        }
+    };
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts2 = accepts.clone();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let hits = Arc::new(AtomicUsize::new(0));
     let (seen2, hits2) = (seen.clone(), hits.clone());
@@ -264,6 +296,7 @@ async fn spawn_server(reply: Reply, tls: Option<tokio_rustls::TlsAcceptor>) -> U
             let Ok((tcp, _)) = listener.accept().await else {
                 return;
             };
+            accepts2.fetch_add(1, Ordering::SeqCst);
             let (reply, seen, hits, tls) =
                 (reply.clone(), seen2.clone(), hits2.clone(), tls.clone());
             tokio::spawn(async move {
@@ -282,6 +315,7 @@ async fn spawn_server(reply: Reply, tls: Option<tokio_rustls::TlsAcceptor>) -> U
         addr,
         seen,
         hits,
+        accepts,
         task,
     }
 }
@@ -307,6 +341,7 @@ pub async fn spawn_tcp_echo() -> Upstream {
         addr,
         seen: Arc::default(),
         hits,
+        accepts: Arc::default(),
         task,
     }
 }
@@ -368,6 +403,7 @@ pub async fn spawn_ws_echo(extra_101_header: Option<(&'static str, &'static str)
         addr,
         seen,
         hits,
+        accepts: Arc::default(),
         task,
     }
 }

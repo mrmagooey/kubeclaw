@@ -396,6 +396,7 @@ async fn a_crash_right_after_the_input_makes_the_first_model_call_and_replies_on
     // One model call, carrying the stored user message; nothing was injected or re-persisted.
     let reqs = w.llm.requests();
     assert_eq!(reqs.len(), 1);
+    // The fixture's input row has no sender information and is the conversation's only row: one sender, so it carries no label.
     assert_eq!(reqs[0].messages[0].content, json!("do the thing"));
     let rows = lines(&messages(&w.pool, s.conv).await);
     assert_eq!(
@@ -1152,6 +1153,7 @@ async fn an_attachment_turn_re_runs_its_hooks_discards_retained_text_and_charges
             content: &content,
             attachment_shas: std::slice::from_ref(&sha),
             native_identity: Some("alice-native"),
+            sender_principal: None,
             native_message_id: Some("native-1"),
             retained: &[kubeclaw_store::attachment::RetainedText {
                 ord: 0,
@@ -1327,25 +1329,27 @@ async fn a_token_minted_before_the_takeover_is_refused_by_the_gateway_after_the_
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
     let mint = |epoch: Option<i32>| {
+        let mut claims = kubeclaw_broker::DelegationClaims {
+            cid: Some(kubeclaw_broker::DelegationClaims::test_turn_cid()),
+            agent_run: None,
+            guard_hops: None,
+            sub: w.alice.0.to_string(),
+            via: "capability:echo".into(),
+            mode: kubeclaw_broker::DelegationMode::Turn,
+            turn_id: Some(s.id.to_string()),
+            channel_instance: Some(CHAN.into()),
+            conversation_ref: Some("c-epoch".into()),
+            depth: 1,
+            epoch,
+            task_id: None,
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
+        };
+        // Bound to a call opened on the turn as it is live now, under its current execution.
+        common::bind_call(&deps.live_turns, &mut claims);
         deps.keyring
             .as_ref()
             .unwrap()
-            .mint_delegation(
-                &kubeclaw_broker::DelegationClaims {
-                    agent_run: None,
-                    guard_hops: None,
-                    sub: w.alice.0.to_string(),
-                    via: "capability:echo".into(),
-                    mode: kubeclaw_broker::DelegationMode::Turn,
-                    turn_id: Some(s.id.to_string()),
-                    channel_instance: Some(CHAN.into()),
-                    conversation_ref: Some("c-epoch".into()),
-                    depth: 1,
-                    epoch,
-                    task_id: None,
-                },
-                Duration::from_secs(120),
-            )
+            .mint_delegation(&claims, Duration::from_secs(120))
             .unwrap()
     };
     let status = |token: String| {
@@ -1430,6 +1434,7 @@ async fn a_turn_resumed_after_the_model_changed_replays_its_history_and_complete
         "user, assistant and tool rows replayed: {:?}",
         reqs[0].messages
     );
+    // The fixture's input row has no sender information and is the conversation's only row: one sender, so it carries no label.
     assert_eq!(reqs[0].messages[0].content, json!("do the thing"));
     assert_eq!(common::result_text(&reqs[0], "tu-1"), "pong");
     let replayed = reqs[0].messages[1].content.to_string();

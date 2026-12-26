@@ -11,6 +11,8 @@ pub enum Reason {
     ConflictingCredentials,
     BadToken,
     TurnEnded,
+    /// A turn-mode token whose call (its `cid`) is no longer in flight under the live turn.
+    CallEnded,
     TokenRevoked,
     DepthExceeded,
     PrincipalDisabled,
@@ -114,6 +116,15 @@ pub enum Reason {
     StartBusy,
     /// Background runs: a deadlock or lock failure in the start transaction; nothing was written; `Retry-After: 1`.
     DatabaseBusy,
+    /// Background runs: the `target_scope` of the start body is not a valid scope (400; the message carries the exact refusal text).
+    /// The operation renders it with [`Reason::render_with_message`]; the fixed text is only the fallback.
+    TargetScopeInvalid,
+    /// Background runs: the capability's `uses.agents` entry is `scoped: true` and the task has no target scope (400).
+    TargetScopeRequired,
+    /// Background runs: the task already has a different target scope (409).
+    TargetScopeConflict,
+    /// Background runs: the task already started a run without a scope, so one cannot be added now (409).
+    TargetScopeTooLate,
 }
 
 impl Reason {
@@ -155,6 +166,30 @@ impl Reason {
                 S::SERVICE_UNAVAILABLE,
                 "api_error",
                 "database_busy: the database was busy; retry",
+            ),
+            reason => reason.target_scope_parts(),
+        }
+    }
+
+    /// The target-scope start refusals (docs/specs/2026-12-24-v2-task-target-scope.md section 6.2), split out of `background_parts`.
+    fn target_scope_parts(self) -> (StatusCode, &'static str, &'static str) {
+        use StatusCode as S;
+        match self {
+            Reason::TargetScopeInvalid => (S::BAD_REQUEST, "invalid_request_error", "target_scope_invalid: the target scope is not valid"),
+            Reason::TargetScopeRequired => (
+                S::BAD_REQUEST,
+                "invalid_request_error",
+                "target_scope_required: this capability's runs need a target_scope and the task has none",
+            ),
+            Reason::TargetScopeConflict => (
+                S::CONFLICT,
+                "invalid_request_error",
+                "target_scope_conflict: the task already has a different target scope; send the same scope or none",
+            ),
+            Reason::TargetScopeTooLate => (
+                S::CONFLICT,
+                "invalid_request_error",
+                "target_scope_too_late: the task already started a run without a target scope; a scope cannot be added now",
             ),
             _ => unreachable!("not a background-run reason"),
         }
@@ -211,16 +246,9 @@ impl Reason {
                 "authentication_error",
                 "invalid_token: the delegation token was not accepted",
             ),
-            Reason::TurnEnded => (
-                S::UNAUTHORIZED,
-                "authentication_error",
-                "turn_ended: the turn this token was issued for has ended",
-            ),
-            Reason::TokenRevoked => (
-                S::UNAUTHORIZED,
-                "authentication_error",
-                "token_revoked: this service token has been revoked",
-            ),
+            Reason::TurnEnded => (S::UNAUTHORIZED, "authentication_error", "turn_ended: the turn this token was issued for has ended"),
+            Reason::CallEnded => (S::UNAUTHORIZED, "authentication_error", "call_ended: the call this token was issued for has ended"),
+            Reason::TokenRevoked => (S::UNAUTHORIZED, "authentication_error", "token_revoked: this service token has been revoked"),
             Reason::ConflictingCredentials => (
                 S::BAD_REQUEST,
                 "invalid_request_error",
@@ -266,7 +294,7 @@ impl Reason {
             | Reason::ToolPinUnverified
             | Reason::OutsideRunScope
             | Reason::OutsideKeyScope
-            | Reason::ApprovalRequired | Reason::GuardHopsRequired | Reason::TaskDeadlineTooClose | Reason::IdempotencyKeyUsed | Reason::RequestInProgress | Reason::TooManyRuns | Reason::CapacityReached | Reason::StartBusy | Reason::DatabaseBusy => self.tool_gate_parts(),
+            | Reason::ApprovalRequired | Reason::GuardHopsRequired | Reason::TaskDeadlineTooClose | Reason::IdempotencyKeyUsed | Reason::RequestInProgress | Reason::TooManyRuns | Reason::CapacityReached | Reason::StartBusy | Reason::DatabaseBusy | Reason::TargetScopeInvalid | Reason::TargetScopeRequired | Reason::TargetScopeConflict | Reason::TargetScopeTooLate => self.tool_gate_parts(),
             Reason::WrongKind => (
                 S::FORBIDDEN,
                 "permission_error",
@@ -450,7 +478,7 @@ impl Reason {
     fn openai_type(self) -> &'static str {
         use Reason::*;
         match self {
-            NoToken | BadToken | TurnEnded | TokenRevoked | TaskEnded | InvalidWorkloadToken => {
+            NoToken | BadToken | TurnEnded | CallEnded | TokenRevoked | TaskEnded | InvalidWorkloadToken => {
                 "authentication_error"
             }
             ConflictingCredentials
@@ -464,6 +492,10 @@ impl Reason {
             | TaskDeadlineTooClose
             | IdempotencyKeyUsed
             | RequestInProgress
+            | TargetScopeInvalid
+            | TargetScopeRequired
+            | TargetScopeConflict
+            | TargetScopeTooLate
             | AmbiguousHandle => "invalid_request_error",
             DepthExceeded | PrincipalDisabled | ViaUnknown | NotDeclared | NotPermitted
             | HookNotCallable | ToolNotAllowed | ToolPinUnverified | OutsideRunScope | OutsideKeyScope | ApprovalRequired | GuardHopsRequired | WrongKind | AnonymousDenied | TargetUnknown
@@ -1119,6 +1151,11 @@ mod tests {
             (Reason::CapacityReached, S::TOO_MANY_REQUESTS, "rate_limit_error", "capacity_reached"),
             (Reason::StartBusy, S::SERVICE_UNAVAILABLE, "server_error", "start_busy"),
             (Reason::DatabaseBusy, S::SERVICE_UNAVAILABLE, "server_error", "database_busy"),
+            (Reason::TargetScopeInvalid, S::BAD_REQUEST, "invalid_request_error", "target_scope_invalid"),
+            (Reason::TargetScopeRequired, S::BAD_REQUEST, "invalid_request_error", "target_scope_required"),
+            (Reason::TargetScopeConflict, S::CONFLICT, "invalid_request_error", "target_scope_conflict"),
+            (Reason::TargetScopeTooLate, S::CONFLICT, "invalid_request_error", "target_scope_too_late"),
+            (Reason::CallEnded, S::UNAUTHORIZED, "authentication_error", "call_ended"),
             (Reason::UsageBudgetExceeded { retry_after_secs: 60 }, S::TOO_MANY_REQUESTS, "rate_limit_error", "usage_budget_exceeded"),
             (Reason::ServiceBudgetExceeded { retry_after_secs: 9 }, S::TOO_MANY_REQUESTS, "rate_limit_error", "service_budget_exceeded"),
         ];
@@ -1181,12 +1218,17 @@ mod tests {
             Reason::StartBusy => 53,
             Reason::DatabaseBusy => 54,
             Reason::CapacityReached => 55,
+            Reason::TargetScopeInvalid => 56,
+            Reason::TargetScopeRequired => 57,
+            Reason::TargetScopeConflict => 58,
+            Reason::TargetScopeTooLate => 59,
+            Reason::CallEnded => 60,
         };
         let mut covered: Vec<usize> = rows.iter().map(|r| index(&r.0)).collect();
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..56).collect::<Vec<_>>(),
+            (0..61).collect::<Vec<_>>(),
             "every Reason has exactly one row"
         );
         for (reason, status, ty, code) in rows {
@@ -1254,6 +1296,25 @@ mod tests {
         let resp = r.into_response();
         assert_eq!(resp.headers().get(RETRY_AFTER).unwrap(), "37");
         assert_eq!(resp.extensions().get::<super::super::metrics::GatewayOutcome>().map(|o| o.0), Some("service_budget_exceeded"));
+    }
+
+    #[tokio::test]
+    async fn call_ended_renders_401_in_both_error_shapes() {
+        const M: &str = "call_ended: the call this token was issued for has ended";
+        assert_eq!(Reason::CallEnded.code(), "call_ended");
+        assert!(!Reason::CallEnded.is_never_audit_limited(), "a flood code: its audit rows stay rate-limited like turn_ended");
+        for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
+            let resp = Reason::CallEnded.render(shape);
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{shape:?}");
+            assert!(resp.headers().get(RETRY_AFTER).is_none(), "the refusal is final: no retry hint");
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let expect = match shape {
+                ErrorShape::Anthropic => serde_json::json!({"type":"error","error":{"type":"authentication_error","message":M}}),
+                ErrorShape::OpenAi => serde_json::json!({"error":{"message":M,"type":"authentication_error","code":"call_ended"}}),
+            };
+            assert_eq!(v, expect, "{shape:?}");
+        }
     }
 
     #[test]
@@ -1422,6 +1483,38 @@ mod tests {
                 "database_busy: the database was busy; retry",
                 true,
             ),
+            (
+                Reason::TargetScopeInvalid,
+                S::BAD_REQUEST,
+                "invalid_request_error",
+                "target_scope_invalid",
+                "target_scope_invalid: the target scope is not valid",
+                false,
+            ),
+            (
+                Reason::TargetScopeRequired,
+                S::BAD_REQUEST,
+                "invalid_request_error",
+                "target_scope_required",
+                "target_scope_required: this capability's runs need a target_scope and the task has none",
+                false,
+            ),
+            (
+                Reason::TargetScopeConflict,
+                S::CONFLICT,
+                "invalid_request_error",
+                "target_scope_conflict",
+                "target_scope_conflict: the task already has a different target scope; send the same scope or none",
+                false,
+            ),
+            (
+                Reason::TargetScopeTooLate,
+                S::CONFLICT,
+                "invalid_request_error",
+                "target_scope_too_late",
+                "target_scope_too_late: the task already started a run without a target scope; a scope cannot be added now",
+                false,
+            ),
         ] {
             assert_eq!((reason.status(), reason.error_type(), reason.code()), (status, ty, code), "{reason:?}");
             for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
@@ -1432,6 +1525,24 @@ mod tests {
                 let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
                 let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                 assert_eq!(v["error"]["message"], text, "{reason:?} {shape:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_error_tables_cover_the_four_new_reasons() {
+        for (reason, status, code) in [
+            (Reason::TargetScopeInvalid, StatusCode::BAD_REQUEST, "target_scope_invalid"),
+            (Reason::TargetScopeRequired, StatusCode::BAD_REQUEST, "target_scope_required"),
+            (Reason::TargetScopeConflict, StatusCode::CONFLICT, "target_scope_conflict"),
+            (Reason::TargetScopeTooLate, StatusCode::CONFLICT, "target_scope_too_late"),
+        ] {
+            assert_eq!((reason.status(), reason.error_type(), reason.code()), (status, "invalid_request_error", code));
+            assert!(!Reason::code_is_never_audit_limited(code), "a start refusal is not a flood code");
+            for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
+                let resp = reason.render_with_message(shape, &format!("{code}: custom"));
+                assert_eq!(resp.status(), status);
+                assert!(resp.headers().get(RETRY_AFTER).is_none(), "{code}: not retryable as sent");
             }
         }
     }

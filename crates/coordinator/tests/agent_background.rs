@@ -702,23 +702,35 @@ async fn attachment_code(addr: std::net::SocketAddr, token: &str) -> String {
 
 #[tokio::test]
 async fn background_delegations_die_with_the_run() {
-    // The run calls a capability tool (which receives a TURN-mode delegation for the run's own fresh turn id), then blocks in its
-    // second model call. While it runs, the token passes the gateway's liveness check; once the run ends, the same token is refused.
+    // The run calls a capability tool (which receives a TURN-mode delegation for the run's own fresh turn id) and the call stays open
+    // until the test lets it return; the run then blocks in its second model call. While the call runs the token passes the gateway's
+    // liveness check; once the call has returned it is refused call_ended; once the run ends it is refused turn_ended.
     let router = Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started")])
         .run_then_never("go", calls(&[("r1", "echo__ping", json!({}))]));
-    let w = world_full(router, FakeJobRunner::new(HashMap::new()), echo_cap(), &[], None).await;
+    let gate = Arc::new(kubeclaw_coordinator::fake_sync::Gate::new());
+    let w = world_full(router, FakeJobRunner::new(HashMap::new()), echo_cap().with_wait_for("ping", gate.clone()), &[], None).await;
     seed_capability_with_uses(&w.pool, "echo", "http://echo.test/mcp", json!({"attachments": true})).await;
     grant_both(&w.pool, &w.principal, CHAN, "capability:echo").await;
     let (addr, state) = gateway_for(&w).await;
     turn(&w).await;
     start_runs(&w).await;
-    w.router.wait_run_requests(2).await; // the run made its capability call and is inside its second model call
-    let (_, call_ctx) = w.cap.contexts().into_iter().find(|(t, _)| t == "ping").expect("the run called the capability tool");
-    let bg_turn = call_ctx.turn_id.clone().expect("a turn id");
-    let token = w.cap.delegations().into_iter().flatten().next().expect("the run's capability call carried a delegation");
+    let token = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(t) = w.cap.delegations().into_iter().flatten().next() {
+                return t;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the run's capability call carried a delegation");
+    let bg_turn = w.deps.keyring.as_ref().unwrap().verify_delegation(&token).unwrap().turn_id.expect("a turn id");
 
     assert!(state.live_turns.is_live(&bg_turn), "the run's turn id is registered while it runs");
     assert_eq!(attachment_code(addr, &token).await, "attachment_not_found", "positive control: a live run's token passes the liveness check");
+    gate.open();
+    w.router.wait_run_requests(2).await; // the call returned and the run is inside its second model call
+    assert_eq!(attachment_code(addr, &token).await, "call_ended", "the call returned: its delegation is dead while the run lives");
 
     let run = the_run(&w.pool).await;
     sqlx::query("UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:test', cancel_reason = 'test' WHERE id = $1")
@@ -749,7 +761,7 @@ async fn gateway_refuses_task_mode_claims_for_agent_tasks() {
             .as_ref()
             .unwrap()
             .mint_delegation(
-                &DelegationClaims {
+                &DelegationClaims { cid: None,
                     agent_run: None,
                     guard_hops: None,
                     sub: w.principal.0.to_string(),
@@ -761,6 +773,7 @@ async fn gateway_refuses_task_mode_claims_for_agent_tasks() {
                     depth: 1,
                     epoch: Some(0),
                     task_id: Some(task.to_string()),
+                    scope: kubeclaw_broker::ScopeClaim::Unscoped,
                 },
                 Duration::from_secs(120),
             )
@@ -821,6 +834,7 @@ async fn lease_recovery_fails_expired_runs_and_keeps_pending_and_live_ones() {
     let created = store_task::create_task(
         &w.pool,
         &store_task::NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "agent",
             id: Some(running_run),
@@ -1001,6 +1015,7 @@ async fn a_failed_task_completion_in_recovery_is_retried_by_the_sweep() {
     let store_task::CreateOutcome::Created(old) = store_task::create_task(
         &w.pool,
         &store_task::NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "agent",
             id: Some(run),
@@ -1085,17 +1100,23 @@ async fn a_duplicate_in_flight_registration_is_handed_back() {
     start_runs(&w).await; // the claim finds the task already in flight
     // T14: the refusal ends nothing (ending the row would fail the new claim): the claim is handed back, so the row is `pending`
     // with no owner and no lease, its execution and resume count unchanged, and its task stays `running`.
-    let before: (i32, i32) = sqlx::query_as("SELECT execution, resume_count FROM agent_run WHERE task_id IS NOT NULL").fetch_one(&w.pool).await.unwrap();
-    assert_eq!(the_run(&w.pool).await.status, "pending");
-    let (owner, lease): (Option<uuid::Uuid>, Option<chrono::DateTime<chrono::Utc>>) =
-        sqlx::query_as("SELECT owner_instance, lease_until FROM agent_run WHERE task_id IS NOT NULL").fetch_one(&w.pool).await.unwrap();
-    assert!((owner, lease) == (None, None), "handed back without owner or lease");
+    // The pass claimed the row before it refused the duplicate (`started_at` is set by the claim and never cleared), so the wait below is not
+    // vacuous. The hand-back is a detached spawn: wait (bounded) until the row is `pending` with no owner and no lease.
+    let claimed: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar("SELECT started_at FROM agent_run WHERE task_id IS NOT NULL").fetch_one(&w.pool).await.unwrap();
+    assert!(claimed.is_some(), "start_runs claimed the row before refusing it");
+    let handed_back = || async {
+        let (status, owner, lease): (String, Option<uuid::Uuid>, Option<chrono::DateTime<chrono::Utc>>) =
+            sqlx::query_as("SELECT status, owner_instance, lease_until FROM agent_run WHERE task_id IS NOT NULL").fetch_one(&w.pool).await.unwrap();
+        status == "pending" && owner.is_none() && lease.is_none()
+    };
+    eventually("the duplicate claim is handed back", handed_back).await;
+    let counters = || async { sqlx::query_as::<_, (i32, i32)>("SELECT execution, resume_count FROM agent_run WHERE task_id IS NOT NULL").fetch_one(&w.pool).await.unwrap() };
+    let before = counters().await;
     assert_eq!(task_status(&w.pool, task_id.0).await, "running");
     assert!(w.router.run_requests().is_empty(), "the duplicate never ran");
-    start_runs(&w).await; // still held: handed back again, nothing changes
-    let after: (i32, i32) = sqlx::query_as("SELECT execution, resume_count FROM agent_run WHERE task_id IS NOT NULL").fetch_one(&w.pool).await.unwrap();
-    assert_eq!(after, before, "repeated refusals burn no resume and move no execution");
-    assert_eq!(the_run(&w.pool).await.status, "pending");
+    start_runs(&w).await; // still held: claimed and handed back again, nothing changes
+    eventually("the second duplicate claim is handed back", handed_back).await;
+    assert_eq!(counters().await, before, "repeated refusals burn no resume and move no execution");
     drop(held);
     assert!(w.deps.background.register_agent(task_id).is_some(), "the slot is free again once the holder is gone");
 }

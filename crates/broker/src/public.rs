@@ -33,6 +33,8 @@ struct EntryClient {
 
 pub struct PublicEgress {
     clients: HashMap<String, EntryClient>,
+    /// The extra trust roots every public client was built with, kept to build the one-shot client of a scoped request.
+    extra_roots_pem: Option<Vec<u8>>,
     lookup: Arc<dyn Resolver>,
     internal_ranges: Vec<ipnet::Ipv4Net>,
     api_server: Option<Ipv4Addr>,
@@ -69,6 +71,7 @@ impl PublicEgress {
         }
         Ok(PublicEgress {
             clients,
+            extra_roots_pem: extra_roots_pem.map(<[u8]>::to_vec),
             lookup,
             internal_ranges: internal_ranges.to_vec(),
             api_server,
@@ -84,6 +87,16 @@ impl PublicEgress {
     /// The `PinnedResolver` installed in `entry_id`'s client.
     pub(crate) fn pins(&self, entry_id: &str) -> Option<&Arc<PinnedResolver>> {
         self.clients.get(entry_id).map(|c| &c.pins)
+    }
+
+    /// A client for ONE scoped request to `entry_id`: the same settings and roots as the entry's client, its own pin board
+    /// and no connection pool. A scoped request's dial list was filtered by its task scope, so it must neither read a
+    /// list pinned by another request for the same host nor reuse a connection another request opened.
+    pub(crate) fn one_shot(&self, entry_id: &str) -> Option<(reqwest::Client, Arc<PinnedResolver>)> {
+        self.clients.get(entry_id)?;
+        let pins = PinnedResolver::new();
+        let client = crate::dynamic::build_dynamic_client_with(pins.clone(), self.extra_roots_pem.as_deref(), false).ok()?;
+        Some((client, pins))
     }
 
     /// What the public address policy reads: the lookup, internal ranges and API server this egress was built with.
@@ -119,10 +132,15 @@ pub(crate) async fn handle(
     let host = allow.dial_host();
     let port = allow.authority.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok());
     let public = state.public.as_ref();
-    let (Some(client), Some(pins)) = (
-        public.and_then(|p| p.client(id)),
-        public.and_then(|p| p.pins(id)),
-    ) else {
+    let one_shot = if allow.is_scoped() { public.and_then(|p| p.one_shot(id)) } else { None };
+    let shared = (public.and_then(|p| p.client(id)), public.and_then(|p| p.pins(id)));
+    let (client, pins) = match (&one_shot, shared, allow.is_scoped()) {
+        (Some((c, p)), _, true) => (Some(c), Some(p)),
+        // A scoped request with no one-shot client fails closed; it never falls back to the shared pool.
+        (None, _, true) => (None, None),
+        (_, (c, p), false) => (c, p),
+    };
+    let (Some(client), Some(pins)) = (client, pins) else {
         public_audit_line(who, id, host, port, PublicDecision::Error, None, Some(Reason::UpstreamError));
         return opaque_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -231,7 +249,8 @@ pub(crate) fn connect_credential(headers: &HeaderMap) -> Option<String> {
 /// T8: the catalog's `Public` and `Tcp` entries, in catalog order, whose id is in `creds` and which admit `host:port`
 /// by their OWN rule (`public_admits` / `tcp_admits`, the one definition each). A host that is neither a strict IPv4
 /// literal nor a DNS name (single label, trailing dot, `127.1`, `0x7f.1`, upper case) admits nothing. A literal is
-/// only ever admitted by a Tcp entry (a Public entry refuses it, even under `any_public`). `host` must be the
+/// only ever admitted by a Tcp entry (a Public entry refuses it, even under `any_public`). A Public entry that carries
+/// `requests` is never a candidate (path-mode only). `host` must be the
 /// `normalize_authority` output.
 pub(crate) fn connect_candidates<'a>(
     catalog: &'a ServableCatalog,
@@ -248,7 +267,10 @@ pub(crate) fn connect_candidates<'a>(
         .iter()
         .filter(|e| creds.iter().any(|c| c == &e.id))
         .filter(|e| match &e.destination {
-            Destination::Public { .. } => !literal && e.public_admits(host, port).is_ok(),
+            // A Public entry with `requests` is path-mode only: a CONNECT has no path for a rule to read.
+            Destination::Public { .. } => {
+                !literal && !e.has_rules() && e.public_admits(host, port).is_ok()
+            }
             Destination::Tcp { .. } => e.tcp_admits(host, port).is_ok(),
             _ => false,
         })
@@ -320,6 +342,7 @@ mod tests {
 
     fn public_entry(id: &str, allow: &[&str]) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Public {
@@ -339,6 +362,7 @@ mod tests {
 
     fn host_entry(id: &str) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             destination: Destination::Host {
                 host: "example.com".into(),
                 port: 443,
@@ -521,6 +545,7 @@ mod connect_tests {
 
     fn pe(id: &str, hosts: &[&str], any_public: bool, ports: &[u16], allow: &[&str]) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Public {
@@ -540,6 +565,7 @@ mod connect_tests {
 
     fn host_entry(id: &str) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Host {
@@ -555,6 +581,7 @@ mod connect_tests {
 
     fn tunnel_entry(id: &str) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Tunnel {
@@ -823,6 +850,7 @@ mod connect_tests {
 
     fn te(id: &str, hosts: &[&str], cidrs: &[&str], ports: &[u16]) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Tcp {

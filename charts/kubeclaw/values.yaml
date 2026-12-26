@@ -75,6 +75,14 @@ broker:
   # fails the render. Switching replaces the broker pod (one rollout); switching back is the same. A change to the ConfigMap alone does not
   # restart the pod: `kubectl rollout restart deployment/broker`. The same objects as kustomize production + deploy/components/envoy-egress.
   dataPlane: rust
+  # KUBECLAW_BROKER_POD_BINDING: whether a Job's broker token is also tied to the pod that runs the Job. `audit` (default) accepts a
+  # token presented from another pod and counts it in kubeclaw_broker_pod_binding_total; `enforce` refuses it; `off` does not compare.
+  # Scoped task tokens are always bound. Read the counter over a representative period (only outcome="match" should rise) before
+  # switching to `enforce`; a network that hides pod addresses makes `enforce` fail closed. Any other value fails the render.
+  podBinding: audit
+  # KUBECLAW_BROKER_JOB_REGISTRY_GRACE_SECONDS, 0 to 900: how long the broker keeps honouring a Job it has seen live when the
+  # coordinator's Job registry cannot be reached. Jobs it has not seen live are refused at once.
+  jobRegistryGraceSeconds: 60
   # Used only when dataPlane is envoy.
   envoy:
     image:

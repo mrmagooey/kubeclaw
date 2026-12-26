@@ -47,6 +47,40 @@ fn default_max_skew_secs() -> u32 {
     300
 }
 
+/// Smallest and largest `max_skew_secs` the manifest schema accepts. A
+/// stored row outside this range (written before the bound existed, or by
+/// hand) is clamped when the config is loaded, so an accepted delivery can
+/// never be older than twice the largest skew, which stays below the
+/// dedupe retention.
+pub const MIN_SKEW_SECS: u32 = 1;
+pub const MAX_SKEW_SECS: u32 = 900;
+
+/// Clamps a stored skew into `MIN_SKEW_SECS..=MAX_SKEW_SECS`, warning when
+/// it had to change.
+fn clamp_skew_secs(stored: u32, instance_id: &str) -> u32 {
+    let clamped = stored.clamp(MIN_SKEW_SECS, MAX_SKEW_SECS);
+    if clamped != stored {
+        tracing::warn!(
+            instance_id = %instance_id,
+            stored,
+            clamped,
+            "signed_webhook max_skew_secs is outside the allowed range; using the clamped value"
+        );
+    }
+    clamped
+}
+
+/// Decodes a signature header value (prefix already stripped) to bytes.
+/// The broker accepts hex in either case, so every spelling of one
+/// signature must reach the same bytes before anything keys on it. Empty,
+/// odd-length and non-hex values are `SignatureInvalid`.
+pub fn decode_signature_hex(value: &str) -> Result<Vec<u8>, SignedWebhookReject> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(SignedWebhookReject::SignatureInvalid);
+    }
+    hex::decode(value).map_err(|_| SignedWebhookReject::SignatureInvalid)
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct IdentityConfig {
     pub subject_pointer: String,
@@ -322,6 +356,8 @@ impl SignedWebhookVerifier {
                 "coordinator",
                 &[CredentialId(entry_id.to_string())],
                 TOKEN_TTL,
+                // unscoped: signed-webhook /verify call
+                &kubeclaw_broker::ScopeClaim::Unscoped,
             )?;
             request = request.header(kubeclaw_proto::TOKEN_HEADER, token);
         }
@@ -355,6 +391,8 @@ pub struct VerifiedSignedWebhook {
     pub principal: kubeclaw_store::PrincipalId,
     pub text: String,
     pub verification_credential: String,
+    /// Lower-case hex of the decoded signature bytes: one canonical
+    /// spelling however the sender cased the header.
     pub signature: String,
 }
 
@@ -428,8 +466,9 @@ async fn load_signed_webhook_config(
             "this instance's channel type has no verification_config".to_string(),
         )
     })?;
-    let config: VerificationConfig = serde_json::from_value(config_json)
+    let mut config: VerificationConfig = serde_json::from_value(config_json)
         .map_err(|e| SignedWebhookReject::ConfigInvalid(format!("verification_config: {e}")))?;
+    config.max_skew_secs = clamp_skew_secs(config.max_skew_secs, instance_id);
     let credential = credential.ok_or_else(|| {
         SignedWebhookReject::ConfigInvalid("instance has no verification_credential".to_string())
     })?;
@@ -473,9 +512,12 @@ pub async fn verify_signed_webhook(
         .ok_or_else(|| SignedWebhookReject::MissingHeader(config.timestamp_header.clone()))?;
     let signature_raw = get_header_ci(&sr.headers, &config.signature_header)
         .ok_or_else(|| SignedWebhookReject::MissingHeader(config.signature_header.clone()))?;
-    let signature_hex = signature_raw
-        .strip_prefix(config.signature_prefix.as_str())
-        .ok_or(SignedWebhookReject::SignatureInvalid)?;
+    let signature_bytes = decode_signature_hex(
+        signature_raw
+            .strip_prefix(config.signature_prefix.as_str())
+            .ok_or(SignedWebhookReject::SignatureInvalid)?,
+    )?;
+    let signature_hex = hex::encode(&signature_bytes);
 
     let ts: i64 = parse_timestamp(timestamp)?;
     if now_secs().abs_diff(ts) > config.max_skew_secs as u64 {
@@ -505,7 +547,7 @@ pub async fn verify_signed_webhook(
         )
     })?;
     let valid = verifier
-        .verify(&credential, &basestring, signature_hex)
+        .verify(&credential, &basestring, &signature_hex)
         .await
         .map_err(|e| SignedWebhookReject::BrokerVerifyFailed(e.to_string()))?;
     if !valid {
@@ -528,7 +570,7 @@ pub async fn verify_signed_webhook(
         principal,
         text: text.to_string(),
         verification_credential: credential,
-        signature: signature_hex.to_string(),
+        signature: signature_hex,
     })
 }
 
@@ -766,5 +808,92 @@ mod reject_reason_tests {
             reasons.len(),
             "every reject variant must have a distinct reason string"
         );
+    }
+}
+
+#[cfg(test)]
+mod signature_and_skew_tests {
+    use super::*;
+
+    #[test]
+    fn signature_table() {
+        let lower = "00ff1aBc".to_ascii_lowercase();
+        for ok in ["00ff1abc", "00FF1ABC", "00fF1aBc"] {
+            assert_eq!(
+                decode_signature_hex(ok).unwrap(),
+                vec![0x00, 0xff, 0x1a, 0xbc]
+            );
+            assert_eq!(hex::encode(decode_signature_hex(ok).unwrap()), lower);
+        }
+        for bad in [
+            "",
+            "abc",
+            "zz",
+            "0x00",
+            "00 ",
+            " 00",
+            "00\n",
+            "\u{ff10}\u{ff10}",
+            "ab-cd",
+            "+/==",
+        ] {
+            assert!(
+                matches!(
+                    decode_signature_hex(bad),
+                    Err(SignedWebhookReject::SignatureInvalid)
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn skew_is_clamped_to_the_schema_bounds() {
+        assert_eq!(clamp_skew_secs(0, "i"), 1);
+        assert_eq!(clamp_skew_secs(1, "i"), 1);
+        assert_eq!(clamp_skew_secs(300, "i"), 300);
+        assert_eq!(clamp_skew_secs(900, "i"), 900);
+        assert_eq!(clamp_skew_secs(901, "i"), 900);
+        assert_eq!(clamp_skew_secs(u32::MAX, "i"), 900);
+    }
+
+    #[derive(Clone, Default)]
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Capture;
+        fn make_writer(&'a self) -> Capture {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn a_clamp_logs_a_warning_and_an_in_range_value_does_not() {
+        let cap = Capture::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(cap.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(sub, || {
+            clamp_skew_secs(300, "inst-a");
+            assert!(cap.0.lock().unwrap().is_empty());
+            clamp_skew_secs(5000, "inst-b");
+        });
+        let out = String::from_utf8(cap.0.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("WARN") && out.contains("inst-b"), "{out}");
+    }
+
+    #[test]
+    fn twice_the_largest_skew_is_below_the_dedupe_retention() {
+        let twice = std::time::Duration::from_secs(2 * u64::from(MAX_SKEW_SECS));
+        assert!(twice < crate::channel::INBOUND_SEEN_RETENTION);
     }
 }

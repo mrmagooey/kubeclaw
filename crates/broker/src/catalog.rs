@@ -19,6 +19,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::scope::{RequestRules, RuleLimits};
+
 /// The name of a credential a workload is allowed to spend — never the
 /// secret itself. By convention this equals the `id` of the `CatalogEntry`
 /// it authorizes; that equality is the entire fail-closed check in the
@@ -477,9 +479,35 @@ pub struct CatalogEntry {
     /// nothing to stamp into. See the D3 spec for the full rationale.
     #[serde(default)]
     pub websocket: bool,
+    /// Method and path rules (docs/specs/2026-12-24-v2-task-target-scope.md TS21). Host and Public entries only: the
+    /// schema refuses the member on every other arm, because those carry opaque TLS or TCP and the broker never sees a
+    /// path. `None` (the default, and never serialised) means every method and path, as before the member existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<RequestRules>,
+}
+
+/// A catalog's `requests` member round-trips in canonical form and is always parsed with the catalog limits. The
+/// loader (`Catalog::from_json`) parses each entry's block first, naming the entry in the error.
+impl Serialize for RequestRules {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.canonical_json().serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for RequestRules {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        RequestRules::parse(&v, &RuleLimits::catalog(), "request rules")
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl CatalogEntry {
+    /// Whether this entry carries method and path rules (so the request hygiene refusals apply to it).
+    pub fn has_rules(&self) -> bool {
+        self.requests.is_some()
+    }
+
     /// Whether a request to this entry must carry a verified capability
     /// token naming it. Deliberately computed, never a JSON field (spec
     /// E4): a `Range` always requires one (an untokened range would grant
@@ -649,6 +677,7 @@ const CATALOG_ENTRY_ALLOWED_KEYS: &[&str] = &[
     "websocket",
     "public",
     "tcp",
+    "requests",
 ];
 
 /// Builds a precise, operator-facing message for the two catalog schema
@@ -661,6 +690,15 @@ const CATALOG_ENTRY_ALLOWED_KEYS: &[&str] = &[
 fn legible_catalog_entry_error(v: &serde_json::Value, pointer: &str) -> Option<String> {
     let entry = v.pointer(pointer)?.as_object()?;
     let id = entry.get("id")?.as_str()?;
+
+    if entry.contains_key("requests")
+        && !entry.contains_key("public")
+        && !HOST_ONLY_KEYS.iter().any(|k| entry.contains_key(*k))
+    {
+        return Some(format!(
+            "catalog entry {id:?} sets requests, which only a Host or a Public entry may carry (other entries are opaque to the broker)"
+        ));
+    }
 
     if TCP_ONLY_KEYS.iter().any(|k| entry.contains_key(*k)) {
         if entry.contains_key("credential_ref") {
@@ -746,6 +784,38 @@ fn legible_catalog_entry_error(v: &serde_json::Value, pointer: &str) -> Option<S
     }
 
     None
+}
+
+/// The `id` of the entry a schema pointer such as `/entries/3/requests` lies in, if it has one.
+fn entry_id_at<'a>(v: &'a serde_json::Value, pointer: &str) -> Option<&'a str> {
+    let mut parts = pointer.split('/').skip(1);
+    let (first, index) = (parts.next()?, parts.next()?);
+    if first != "entries" {
+        return None;
+    }
+    v.get("entries")?
+        .get(index.parse::<usize>().ok()?)?
+        .get("id")?
+        .as_str()
+}
+
+/// Parse every entry's `requests` block with the shared rule parser (path grammar, byte and count limits, methods), so
+/// a bad rule fails the load naming the entry. The schema has already fixed the block's shape and the entry kinds.
+fn validate_request_rules(v: &serde_json::Value) -> anyhow::Result<()> {
+    let entries = v.get("entries").and_then(|e| e.as_array());
+    for entry in entries.into_iter().flatten() {
+        let Some(block) = entry.get("requests") else {
+            continue;
+        };
+        let id = entry.get("id").and_then(|i| i.as_str()).unwrap_or("?");
+        RequestRules::parse(
+            block,
+            &RuleLimits::catalog(),
+            &format!("catalog entry {id:?}"),
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    Ok(())
 }
 
 /// Catalog-load checks on `position`. A named header must clear the reserved-header list (the schema pins only charset
@@ -852,10 +922,15 @@ impl Catalog {
     /// see `into_servable` and the module doc for why.
     pub fn from_json(v: &serde_json::Value) -> anyhow::Result<Catalog> {
         if let Err(e) = kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::Catalog, v) {
-            let message = legible_catalog_entry_error(v, &e.pointer)
-                .unwrap_or_else(|| format!("catalog failed schema validation: {e}"));
+            let message = legible_catalog_entry_error(v, &e.pointer).unwrap_or_else(|| {
+                let named = entry_id_at(v, &e.pointer)
+                    .map(|id| format!(" (entry {id:?})"))
+                    .unwrap_or_default();
+                format!("catalog failed schema validation: {e}{named}")
+            });
             return Err(anyhow::anyhow!(message));
         }
+        validate_request_rules(v)?;
         let catalog: Catalog = serde_json::from_value(v.clone())?;
         validate_websocket_position(&catalog)?;
         catalog.validate_public_entries()?;
@@ -1558,7 +1633,7 @@ mod tests {
         // union assertion below via `CATALOG_ENTRY_ALLOWED_KEYS`.
         let host_only: BTreeSet<String> = host_keys
             .difference(&range_keys)
-            .filter(|k| k.as_str() != "websocket")
+            .filter(|k| k.as_str() != "websocket" && k.as_str() != "requests")
             .cloned()
             .collect();
         let range_only: BTreeSet<String> = range_keys.difference(&host_keys).cloned().collect();
@@ -2138,6 +2213,7 @@ mod tests {
 
     fn public_policy_entry(hosts: &[&str], any_public: bool, ports: &[u16]) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: "web-public".to_string(),
             destination: Destination::Public {
@@ -2501,6 +2577,7 @@ mod tests {
 
     fn tcp_entry(hosts: &[&str], cidrs: &[&str], ports: &[u16]) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: "db-tcp".to_string(),
             destination: Destination::Tcp {
@@ -2924,6 +3001,154 @@ mod tests {
         assert_eq!(
             (entry.id.as_str(), rest.as_str()),
             ("web-public", "/example.org/x")
+        );
+    }
+
+    // ---- request rules (docs/specs/2026-12-24-v2-task-target-scope.md TS21) ----------------------------------
+
+    fn rules_json() -> serde_json::Value {
+        json!({
+            "allow": [{"methods": ["GET", "HEAD"], "path": "/repos/acme/**"}],
+            "deny": [{"methods": ["*"], "path": "/repos/acme/secrets/**"}]
+        })
+    }
+
+    fn host_with_requests(requests: serde_json::Value) -> serde_json::Value {
+        json!({"entries": [{
+            "id": "gh", "host": "api.example.com", "port": 443, "position": "header",
+            "base_url_envs": {}, "requests": requests
+        }]})
+    }
+
+    #[test]
+    fn a_catalog_with_requests_on_host_and_public_loads() {
+        let catalog = Catalog::from_json(&host_with_requests(rules_json())).unwrap();
+        let entry = &catalog.entries[0];
+        assert!(entry.has_rules());
+        let rules = entry.requests.as_ref().unwrap();
+        assert_eq!(rules.allow.as_ref().unwrap().len(), 1);
+        assert_eq!(rules.deny.as_ref().unwrap().len(), 1);
+
+        let public = json!({"entries": [{
+            "id": "web-public", "public": {"hosts": ["example.org"]}, "requests": rules_json()
+        }]});
+        let catalog = Catalog::from_json(&public).unwrap();
+        assert!(catalog.entries[0].has_rules());
+
+        let plain = Catalog::from_json(&sample_catalog_json()).unwrap();
+        assert!(plain.entries.iter().all(|e| !e.has_rules()));
+    }
+
+    #[test]
+    fn requests_on_a_range_tunnel_tcp_or_verify_entry_fails_the_schema() {
+        let r = rules_json();
+        let range = json!({"entries": [{"id": "r", "cidr": "192.168.49.0/24", "ports": [80],
+            "position": "header", "base_url_envs": {}, "requests": r}]});
+        let tunnel = json!({"entries": [{"id": "t", "tunnel_host": "h.example", "tunnel_port": 9, "requests": r}]});
+        let tcp = json!({"entries": [{"id": "c", "tcp": {"hosts": ["h.example"], "ports": [22]}, "requests": r}]});
+        let verify = json!({"entries": [{"id": "v", "algorithm": "hmac-sha256",
+            "credential_ref": {"kind": "Secret", "name": "s", "key": "k"}, "requests": r}]});
+        for (name, bad) in [
+            ("range", range),
+            ("tunnel", tunnel),
+            ("tcp", tcp),
+            ("verify", verify),
+        ] {
+            assert!(
+                Catalog::from_json(&bad).is_err(),
+                "{name} entry with requests must fail"
+            );
+        }
+        // A range entry names the cause legibly.
+        let err = Catalog::from_json(&range_with_requests())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("requests") && err.contains("\"r\""), "{err}");
+    }
+
+    fn range_with_requests() -> serde_json::Value {
+        json!({"entries": [{"id": "r", "cidr": "192.168.49.0/24", "ports": [80],
+            "position": "header", "base_url_envs": {}, "requests": rules_json()}]})
+    }
+
+    #[test]
+    fn an_empty_allow_or_deny_list_is_a_schema_error() {
+        for bad in [
+            json!({"allow": []}),
+            json!({"deny": []}),
+            json!({}),
+            json!({"allow": [], "deny": [{"methods": ["GET"], "path": "/a"}]}),
+            json!({"permit": [{"methods": ["GET"], "path": "/a"}]}),
+            json!({"allow": [{"methods": [], "path": "/a"}]}),
+            json!({"allow": [{"methods": ["get"], "path": "/a"}]}),
+            json!({"allow": [{"methods": ["GET"]}]}),
+            json!({"allow": [{"methods": ["GET"], "path": "/a", "host": "x"}]}),
+        ] {
+            assert!(
+                Catalog::from_json(&host_with_requests(bad.clone())).is_err(),
+                "{bad}"
+            );
+        }
+        for bad in [json!({"allow": []}), json!({"deny": []})] {
+            let err = Catalog::from_json(&host_with_requests(bad))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("\"gh\""), "{err}");
+        }
+        let too_many: Vec<_> = (0..65)
+            .map(|i| json!({"methods": ["GET"], "path": format!("/p{i}")}))
+            .collect();
+        assert!(Catalog::from_json(&host_with_requests(json!({"allow": too_many}))).is_err());
+        let sixty_four: Vec<_> = (0..64)
+            .map(|i| json!({"methods": ["GET"], "path": format!("/p{i}")}))
+            .collect();
+        assert!(Catalog::from_json(&host_with_requests(json!({"allow": sixty_four}))).is_ok());
+    }
+
+    #[test]
+    fn a_bad_rule_path_fails_the_load_with_the_entry_named() {
+        for path in [
+            "no-slash",
+            "/a*",
+            "/a/**/b/**/c/**",
+            "/a%2f",
+            "/a/./b",
+            "/a/../b",
+            "/a//b",
+            "//a",
+            "/.",
+        ] {
+            let bad = host_with_requests(json!({"deny": [{"methods": ["GET"], "path": path}]}));
+            let err = Catalog::from_json(&bad).unwrap_err().to_string();
+            assert!(err.contains("gh"), "{path}: {err}");
+        }
+        let long = format!("/{}", "a".repeat(256));
+        let bad = host_with_requests(json!({"allow": [{"methods": ["GET"], "path": long}]}));
+        assert!(Catalog::from_json(&bad).is_err());
+        let ok_len = format!("/{}", "a".repeat(255));
+        let ok = host_with_requests(json!({"allow": [{"methods": ["GET"], "path": ok_len}]}));
+        assert!(Catalog::from_json(&ok).is_ok());
+    }
+
+    #[test]
+    fn a_catalog_without_requests_serialises_byte_identically() {
+        // Golden text of a catalog that predates the member: no `requests` key, same member order.
+        let catalog = Catalog::from_json(&sample_catalog_json()).unwrap();
+        let golden = concat!(
+            r#"{"entries":[{"id":"anthropic","host":"api.anthropic.com","port":443,"scheme":"https","#,
+            r#""position":"header","base_url_envs":{"ANTHROPIC_BASE_URL":"http://broker/anthropic"},"#,
+            r#""credential_ref":{"kind":"Secret","name":"anthropic-key","key":"api-key"},"websocket":false},"#,
+            r#"{"id":"web","host":"example.com","port":443,"scheme":"https","position":"header","#,
+            r#""base_url_envs":{},"credential_ref":null,"websocket":false}]}"#
+        );
+        assert_eq!(serde_json::to_string(&catalog).unwrap(), golden);
+        // With rules the member round-trips in canonical form.
+        let with = Catalog::from_json(&host_with_requests(rules_json())).unwrap();
+        let back: Catalog = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(with, back);
+        assert_eq!(
+            serde_json::to_value(&with).unwrap()["entries"][0]["requests"],
+            with.entries[0].requests.as_ref().unwrap().canonical_json()
         );
     }
 }

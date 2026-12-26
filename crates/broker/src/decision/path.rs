@@ -7,8 +7,10 @@ use std::net::SocketAddr;
 use axum::body::Bytes;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 
-use super::address::{check, AddrRefusal, AddressPolicy};
-use super::headers::removal_list;
+use super::address::{check, AddrRefusal, AddressPolicy, DialFilter};
+use super::headers::{removal_list, remove_method_overrides};
+use super::job::{job_gate, JobRef};
+use super::scope::{gate_http, refuse, Admit, Layer, ScopeView};
 use super::stamp::{needs_body, stamp_static};
 use super::token::{verify_capability, TokenDeny};
 use super::{
@@ -17,6 +19,7 @@ use super::{
 use crate::catalog::{CatalogEntry, Destination, UpstreamScheme};
 use crate::egress_report::{host_port, literal_denial_reason, Actor, Reason};
 use crate::proxy::{audit_line, has_dotdot_segment};
+use crate::token::Claims;
 
 /// Decides a request whose path routed to the Host or Range entry `entry` (`upstream_path` is what follows the
 /// entry's prefix).
@@ -46,25 +49,50 @@ async fn run(
             Reason::NotAdmitted,
         ));
     }
-    let actor = authenticate(ctx, meta, entry, &upstream_path)?;
+    let (claims, job) = authenticate(ctx, meta, entry, &upstream_path).await?;
+    let actor = claims.as_ref().map(Actor::of);
+    let view = ScopeView::of_claims(claims.as_ref());
     let (dial_host, dial_port, rest) = destination(entry, upstream_path, &actor)?;
-    refuse_literal(ctx, entry, &actor, &dial_host, dial_port)?;
-    let stamped = stamp(ctx, meta, entry, &actor, &dial_host, dial_port).await?;
     let dest = format!("{dial_host}:{dial_port}");
+    let url_scheme = match entry.scheme {
+        UpstreamScheme::Http => "http",
+        UpstreamScheme::Https => "https",
+    };
+    // The path as it will go on the wire, computed before anything is stamped: what the rules match.
+    let serialised = url_serialised(url_scheme, &dest, &rest);
+    let serialised_path = serialised.split('?').next().unwrap_or("");
+    let gate = gate_http(
+        &view,
+        entry,
+        &meta.method,
+        &rest,
+        serialised_path,
+        &dial_host,
+        dial_port,
+        Actor::who(&actor),
+        Route::Static,
+    )?;
+    refuse_literal(ctx, entry, &actor, &dial_host, dial_port)?;
+    let stamped = stamp(
+        ctx,
+        meta,
+        entry,
+        &actor,
+        &dial_host,
+        dial_port,
+        gate.rules_apply,
+    )
+    .await?;
     let dial = if stamped.needs_body {
         Vec::new()
     } else {
-        resolve(ctx, entry, &actor, &dial_host, dial_port).await?
+        resolve(ctx, entry, &actor, &gate.admit, meta.method.as_str()).await?
     };
     let mut path_and_query = rest;
     if let Some(query) = stamped.query.as_deref() {
         path_and_query.push('?');
         path_and_query.push_str(query);
     }
-    let url_scheme = match entry.scheme {
-        UpstreamScheme::Http => "http",
-        UpstreamScheme::Https => "https",
-    };
     let path_and_query = url_serialised(url_scheme, &dest, &path_and_query);
     Ok(Allow {
         route: Route::Static,
@@ -90,6 +118,7 @@ async fn run(
         needs_body: stamped.needs_body,
         cap: None,
         timeout: TimeoutClass::None,
+        job,
     })
 }
 
@@ -135,40 +164,58 @@ pub(super) fn remove_dot_segments(path: &str) -> String {
     kept.join("/")
 }
 
-/// Token verification, gated by `auth_required()` (not by `credential_ref`). A refusal is audited here.
-fn authenticate(
+/// Token verification, gated by `auth_required()` (not by `credential_ref`), then the job gate. A refusal is audited here.
+async fn authenticate(
     ctx: &DecisionCtx<'_>,
     meta: &RequestMeta,
     entry: &CatalogEntry,
     upstream_path: &str,
-) -> Result<Option<Actor>, Deny> {
+) -> Result<(Option<Claims>, Option<JobRef>), Deny> {
     if !entry.auth_required() {
-        return Ok(None);
+        return Ok((None, None));
     }
-    match verify_capability(&meta.headers, &ctx.0.keyring, &entry.id) {
-        Ok(claims) => Ok(Some(Actor::of(&claims))),
+    let (deny, actor, gated) = match verify_capability(&meta.headers, &ctx.0.keyring, &entry.id) {
+        Ok(claims) => match job_gate(ctx, &claims, meta.peer, &entry.id).await {
+            Ok(job) => return Ok((Some(claims), job)),
+            Err(deny) => (deny, Some(Actor::of(&claims)), true),
+        },
         Err(refusal) => {
             let TokenDeny { deny, actor } = *refusal;
-            // Destination resolution has not run yet: a Host entry's dest is its static host:port, a Range entry's the
-            // raw requested target. Other shapes were never audited here.
-            let dest = match &entry.destination {
-                Destination::Range { .. } => Some(raw_range_target(upstream_path).to_string()),
-                Destination::Host { host, port } => Some(format!("{host}:{port}")),
-                _ => None,
-            };
-            if let Some(dest) = dest {
-                audit_line(
-                    Actor::who(&actor),
-                    &entry.id,
-                    &dest,
-                    "denied",
-                    Some(deny.reason),
-                );
-            }
-            Err(deny)
+            (deny, actor, false)
         }
+    };
+    // Destination resolution has not run yet: a Host entry's dest is its static host:port, a Range entry's the
+    // raw requested target. Other shapes were never audited here.
+    let dest = match &entry.destination {
+        Destination::Range { .. } => Some(raw_range_target(upstream_path).to_string()),
+        Destination::Host { host, port } => Some(format!("{host}:{port}")),
+        // A job-gate refusal is always audited and reported, whatever the entry's shape.
+        _ if gated => Some(UNKNOWN_DEST.to_string()),
+        _ => None,
+    };
+    // A range target that is not `ip:port` would be dropped by the reporter; a gate refusal is reported all the same.
+    let dest = dest.map(|d| {
+        if gated && !crate::egress_report::is_host_port(&d) {
+            UNKNOWN_DEST.to_string()
+        } else {
+            d
+        }
+    });
+    if let Some(dest) = dest {
+        audit_line(
+            Actor::who(&actor),
+            &entry.id,
+            &dest,
+            "denied",
+            Some(deny.reason),
+        );
     }
+    Err(deny)
 }
+
+/// The destination reported for a job-gate refusal where none is known: a host-less `host:port` the coordinator's event
+/// validation accepts (port 0 would be dropped).
+pub(super) const UNKNOWN_DEST: &str = "-:1";
 
 /// Best-effort leading `<ip>:<port>` segment of a Range request, for a denial audit line only.
 fn raw_range_target(upstream_path: &str) -> &str {
@@ -321,8 +368,12 @@ async fn stamp(
     actor: &Option<Actor>,
     dial_host: &str,
     dial_port: u16,
+    rules_apply: bool,
 ) -> Result<Stamped, Deny> {
     let mut remove_headers = removal_list(&meta.headers, Mode::Path);
+    if rules_apply {
+        remove_method_overrides(&meta.headers, &mut remove_headers);
+    }
     let mut scratch = meta.headers.clone();
     for name in &remove_headers {
         scratch.remove(name);
@@ -374,11 +425,24 @@ async fn resolve(
     ctx: &DecisionCtx<'_>,
     entry: &CatalogEntry,
     actor: &Option<Actor>,
-    host: &str,
-    port: u16,
+    admit: &Admit<'_>,
+    method: &str,
 ) -> Result<Vec<SocketAddr>, Deny> {
-    match check(ctx, AddressPolicy::StaticHttp, host, port).await {
+    // The canonical host the scope admitted is the one resolved and dialled, never the raw authority.
+    let host = admit.host();
+    let port = admit.port();
+    let filter = DialFilter::Scope(admit);
+    match check(ctx, AddressPolicy::StaticHttp, host, port, &filter).await {
         Ok(dial) => Ok(dial),
+        Err(AddrRefusal::Scope(refusal)) => Err(refuse(
+            Actor::who(actor),
+            Route::Static,
+            &entry.id,
+            &host_port(host, port),
+            &refusal,
+            Layer::Scope,
+            method,
+        )),
         Err(AddrRefusal::Resolution(e)) => {
             audit_line(
                 Actor::who(actor),

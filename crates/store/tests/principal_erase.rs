@@ -27,6 +27,7 @@ async fn populate(pool: &PgPool, u: Uuid, conv: Uuid, tag: &str, identity_subjec
     for (ext, complete) in [("run-1", false), ("done-1", true)] {
         let ext = format!("{tag}-{ext}");
         let nt = NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "capability",
             id: None,
@@ -184,7 +185,7 @@ async fn erase_principal_rows_removes_the_erased_list_keeps_the_retained_list_an
     assert!(tasks
         .iter()
         .any(|t| t.1 == "completed" && t.4.as_deref() == Some("[erased]")));
-    // the victim's shared-room message stays, only its label is gone; the bystander's label is intact
+    // the victim's shared-room message stays, its identity is replaced by the fixed erased marker; the bystander's label is intact
     let msgs: Vec<Option<String>> = sqlx::query_scalar(
         "SELECT native_identity FROM message WHERE conversation_id = $1 ORDER BY id",
     )
@@ -192,7 +193,25 @@ async fn erase_principal_rows_removes_the_erased_list_keeps_the_retained_list_an
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(msgs, vec![None, Some("U8".to_string())]);
+    assert_eq!(
+        msgs,
+        vec![
+            Some(kubeclaw_store::ERASED_NATIVE_IDENTITY.to_string()),
+            Some("U8".to_string())
+        ]
+    );
+    // a re-run changes nothing
+    erase_principal_rows(&pool, victim, PrincipalId(bystander), "admin")
+        .await
+        .unwrap();
+    let again: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT native_identity FROM message WHERE conversation_id = $1 ORDER BY id",
+    )
+    .bind(shared_conv)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(again, msgs);
     // tombstone
     let (status, email, pw): (String, Option<String>, Option<String>) =
         sqlx::query_as(r#"SELECT status, email, password_hash FROM "user" WHERE id = $1"#)
@@ -582,11 +601,11 @@ fn egress_event(principal: Option<Uuid>, workload: Option<Uuid>, dest: &str) -> 
 /// (the token's, or the registered workload's) is erased. An event for a job that was registered before the erase is the "late backfill".
 #[tokio::test]
 async fn principal_erase_removes_egress_rows_including_a_late_backfill() {
-    use kubeclaw_store::egress::{ingest, register_workload, Workload};
+    use kubeclaw_store::egress::{ingest, register_live_workload, Workload};
     let (pool, _g, victim, bystander, _shared) = populated().await;
     let (job_v, job_b) = (Uuid::new_v4(), Uuid::new_v4());
     for (job, who) in [(job_v, victim), (job_b, bystander)] {
-        register_workload(&pool, &Workload { job_id: job, principal: who, turn_id: Some("t1".into()), call_id: None, tool: Some("fetch".into()), task_id: None, agent_run_id: None }).await.unwrap();
+        register_live_workload(&pool, &Workload { job_id: job, principal: who, turn_id: Some("t1".into()), call_id: None, tool: Some("fetch".into()), task_id: None, agent_run_id: None }).await.unwrap();
     }
     // Stored before the erase: one under the victim's job, one with only the victim's principal, one under a not-yet-registered workload of the
     // victim, and the bystander's.
@@ -614,7 +633,7 @@ async fn principal_erase_removes_egress_rows_including_a_late_backfill() {
     // Late: the broker still reports for the victim's (already registered, now deleted) job and for the victim's turn (both dropped), and for a job
     // the victim tries to register after the erase (refused, so its event is parked unattributed). The bystander's event is stored.
     let late_job = Uuid::new_v4();
-    register_workload(&pool, &Workload { job_id: late_job, principal: victim, turn_id: Some("t2".into()), call_id: None, tool: None, task_id: None, agent_run_id: None }).await.unwrap();
+    register_live_workload(&pool, &Workload { job_id: late_job, principal: victim, turn_id: Some("t2".into()), call_id: None, tool: None, task_id: None, agent_run_id: None }).await.unwrap();
     let got = ingest(
         &pool,
         &[
@@ -643,7 +662,7 @@ async fn principal_erase_removes_egress_rows_including_a_late_backfill() {
 /// ingest for the job neither backfills nor stores anything under the erased user.
 #[tokio::test]
 async fn an_erased_users_parked_rows_are_not_backfilled_and_no_late_registration_lands() {
-    use kubeclaw_store::egress::{ingest, register_workload, Workload};
+    use kubeclaw_store::egress::{ingest, register_live_workload, Workload};
     let (pool, _g, victim, bystander, _shared) = populated().await;
     let job = Uuid::new_v4();
     // Parked: the event names the job, carries no user and no mapping exists yet.
@@ -651,7 +670,7 @@ async fn an_erased_users_parked_rows_are_not_backfilled_and_no_late_registration
     assert_eq!(got.stored, 1);
     erase_principal_rows(&pool, victim, PrincipalId(bystander), "admin").await.unwrap();
     let wl = Workload { job_id: job, principal: victim, turn_id: Some("t".into()), call_id: None, tool: None, task_id: None, agent_run_id: None };
-    register_workload(&pool, &wl).await.unwrap();
+    register_live_workload(&pool, &wl).await.unwrap();
     let registered: i64 = sqlx::query_scalar("SELECT count(*) FROM egress_workload WHERE job_id = $1").bind(job).fetch_one(&pool).await.unwrap();
     assert_eq!(registered, 0, "no registration for an erased user");
     // Even if a row existed (registered in the window before the erase committed), the ingest drops the event before it moves anything.

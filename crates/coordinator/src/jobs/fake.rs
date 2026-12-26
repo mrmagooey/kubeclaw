@@ -103,6 +103,16 @@ pub struct FakeWarmPod {
     pub hide_warm_id: bool,
 }
 
+/// The fake's per-task NetworkPolicies: name to (hash, labels), the ordered call log and the failure toggles.
+#[derive(Default)]
+struct Policies {
+    objects: std::collections::BTreeMap<String, (String, std::collections::BTreeMap<String, String>)>,
+    /// (op, name) in call order: `create`, `exists`, `replace`, `delete`, `list`.
+    ops: Vec<(String, String)>,
+    fail_ensure: bool,
+    forbidden: bool,
+}
+
 /// The fake's warm state: pods by name, counters, scripts and failure toggles.
 #[derive(Default)]
 struct Warm {
@@ -115,6 +125,7 @@ struct Warm {
     fail_start: bool,
     /// `warm_start` fails with a 403-shaped API error (the `warm-sandboxes` component is not installed).
     forbid_start: bool,
+    policy_failed_start: bool,
     fail_wait: bool,
     unavailable: bool,
     /// `warm_delete` marks the pod `deleting` and leaves it present ("stopping but not yet gone").
@@ -169,6 +180,7 @@ struct Vols {
     inflight: Vec<(u64, Vec<uuid::Uuid>)>,
     next_inflight: u64,
     barriers: Vec<(String, Vec<uuid::Uuid>)>,
+    pod_counts: usize,
 }
 
 /// Removes a run's in-flight mounts when `run` returns or is dropped.
@@ -180,6 +192,21 @@ struct InFlightMounts<'a> {
 impl Drop for InFlightMounts<'_> {
     fn drop(&mut self) {
         self.vols.lock().unwrap().inflight.retain(|(k, _)| *k != self.key);
+    }
+}
+
+/// Records a `run` future that was dropped before it answered: the real runner deletes the Job when its future is dropped.
+struct DropRecord<'a> {
+    dropped: &'a Mutex<Vec<String>>,
+    tool: &'a str,
+    answered: bool,
+}
+
+impl Drop for DropRecord<'_> {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.dropped.lock().unwrap().push(self.tool.to_string());
+        }
     }
 }
 
@@ -221,6 +248,8 @@ pub struct FakeJobRunner {
     fed: Mutex<Vec<(String, serde_json::Value)>>,
     /// (tool name, delegation) recorded on every call.
     delegations: Mutex<Vec<(String, Option<String>)>>,
+    /// (tool name, the call's target scope claim) recorded on every call.
+    scopes: Mutex<Vec<(String, kubeclaw_broker::ScopeClaim)>>,
     /// (tool name, identity) recorded on every call.
     identities: Mutex<Vec<(String, Option<String>)>>,
     /// (tool name, grant) of every `run_with_services` call.
@@ -237,19 +266,34 @@ pub struct FakeJobRunner {
     waits: HashMap<String, Arc<Gate>>,
     /// Per tool name: the gate opens right after `run` answered.
     opens: HashMap<String, Arc<Gate>>,
+    /// Per tool name: `run` records the call, then fails with this error text (a runner whose mint or create failed).
+    run_errors: HashMap<String, Arc<dyn Fn() -> anyhow::Error + Send + Sync>>,
     /// Per tool name: `run` stays in flight this long (after its rendezvous and gate) before it answers.
     holds: HashMap<String, std::time::Duration>,
     /// Warm sandbox pods (W3/W4).
     warm: Mutex<Warm>,
+    /// Per-task NetworkPolicies (TS35 to TS38).
+    policies: Mutex<Policies>,
+    /// The namespace's tool Jobs as `tool_jobs` answers them: `None` = an error, else (complete, jobs).
+    tool_jobs: Mutex<Option<crate::jobs::ToolJobList>>,
+    /// How many times `tool_jobs` was called.
+    tool_jobs_calls: std::sync::atomic::AtomicUsize,
     /// Managed volumes (V12).
     vols: Mutex<Vols>,
     /// Test hook: awaited by every `sandbox_network_ready` call with its 1-based call number (to change the world between the turn's
     /// listing, an admission and a dispatch).
     ready_hook: Mutex<Option<ReadyHook>>,
     ready_calls: std::sync::atomic::AtomicUsize,
+    /// Test hook: awaited at the start of every `task_policies` call, before the list is read (to change the world between the
+    /// policy sweep's list and its store read).
+    policy_list_hook: Mutex<Option<PolicyListHook>>,
     /// (tool name, the Job id the call carried, whether its `egress_workload` row existed when `run` was entered). The second is checked only
     /// when `probe_egress_workloads` gave this fake a pool.
     job_ids: Mutex<Vec<RecordedJobId>>,
+    /// (tool name, `timeout_seconds` of the manifest row the call ran with) of every `run`.
+    timeouts: Mutex<Vec<(String, i32)>>,
+    /// The tool name of every `run` future dropped before it answered (a cancelled call: the real runner deletes the Job then).
+    dropped: Mutex<Vec<String>>,
     workload_probe: Mutex<Option<sqlx::PgPool>>,
 }
 
@@ -258,6 +302,19 @@ type RecordedJobId = (String, Option<uuid::Uuid>, Option<bool>);
 
 /// The type of the `sandbox_network_ready` test hook.
 pub type ReadyHook = Arc<dyn Fn(usize) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+/// The type of the `task_policies` test hook.
+pub type PolicyListHook = Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+/// A 403-shaped API error, as the API server answers a verb the coordinator's Role does not grant.
+fn forbidden_error(message: &str) -> anyhow::Error {
+    anyhow::Error::new(kube::Error::Api(kube::core::ErrorResponse {
+        status: "Failure".into(),
+        message: message.into(),
+        reason: "Forbidden".into(),
+        code: 403,
+    }))
+}
 
 impl FakeJobRunner {
     /// From now on every `run` checks whether the call's `egress_workload` row exists (see `job_ids_for`).
@@ -268,14 +325,59 @@ impl FakeJobRunner {
     pub fn job_ids_for(&self, tool_name: &str) -> Vec<(Option<uuid::Uuid>, Option<bool>)> {
         self.job_ids.lock().unwrap().iter().filter(|(n, ..)| n == tool_name).map(|(_, j, r)| (*j, *r)).collect()
     }
+    /// The `timeout_seconds` of the manifest row of every call to `tool_name`, in call order (the Job's deadline derives from it).
+    pub fn timeouts_for(&self, tool_name: &str) -> Vec<i32> {
+        self.timeouts.lock().unwrap().iter().filter(|(n, _)| n == tool_name).map(|(_, t)| *t).collect()
+    }
+    /// How many calls to `tool_name` were dropped before they answered (a cancelled call).
+    pub fn dropped_for(&self, tool_name: &str) -> usize {
+        self.dropped.lock().unwrap().iter().filter(|n| *n == tool_name).count()
+    }
     /// Installs (or removes) the `sandbox_network_ready` hook; the call counter restarts at zero.
     pub fn set_sandbox_ready_hook(&self, hook: Option<ReadyHook>) {
         self.ready_calls.store(0, std::sync::atomic::Ordering::SeqCst);
         *self.ready_hook.lock().unwrap() = hook;
     }
+    /// Installs (or removes) the hook awaited at the start of every `task_policies` call.
+    pub fn set_policy_list_hook(&self, hook: Option<PolicyListHook>) {
+        *self.policy_list_hook.lock().unwrap() = hook;
+    }
     /// Scripts the next `warm_exec` result (consumed in order; once the queue is empty the default echoes the spec's argv).
     pub fn script_warm_exec(&self, r: Result<Vec<u8>, WarmExecError>) {
         self.warm.lock().unwrap().exec_script.push_back(r);
+    }
+    /// Test hook: what `tool_jobs` lists from now on (`None` makes it fail).
+    pub fn set_tool_jobs(&self, list: Option<crate::jobs::ToolJobList>) {
+        *self.tool_jobs.lock().unwrap() = list;
+    }
+    /// How many times the Job list was read.
+    pub fn tool_jobs_calls(&self) -> usize {
+        self.tool_jobs_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// Every per-task policy call so far as (op, name), in order.
+    pub fn policy_ops(&self) -> Vec<(String, String)> {
+        self.policies.lock().unwrap().ops.clone()
+    }
+    /// The hash annotation of the policy `name`, if it exists.
+    pub fn policy_hash(&self, name: &str) -> Option<String> {
+        self.policies.lock().unwrap().objects.get(name).map(|(h, _)| h.clone())
+    }
+    /// The labels of the policy `name`, if it exists.
+    pub fn policy_labels(&self, name: &str) -> Option<std::collections::BTreeMap<String, String>> {
+        self.policies.lock().unwrap().objects.get(name).map(|(_, l)| l.clone())
+    }
+    /// `task_policy_ensure` fails from now on (nothing is created).
+    pub fn set_policy_ensure_fails(&self, fail: bool) {
+        self.policies.lock().unwrap().fail_ensure = fail;
+    }
+    /// `task_policy_ensure`, `task_policies` and `task_policy_delete` fail with a 403 API error (`k8s::policy_forbidden` is true for it).
+    pub fn set_policy_forbidden(&self, forbidden: bool) {
+        self.policies.lock().unwrap().forbidden = forbidden;
+    }
+    /// Test hook: puts a policy in the namespace as if another actor created it.
+    pub fn seed_policy(&self, name: &str, hash: &str, labels: &[(&str, &str)]) {
+        let l = labels.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        self.policies.lock().unwrap().objects.insert(name.to_string(), (hash.to_string(), l));
     }
     /// `warm_start` fails from now on (until reset).
     pub fn set_warm_start_fails(&self, fail: bool) {
@@ -284,6 +386,10 @@ impl FakeJobRunner {
     /// `warm_start` fails with a 403 API error from now on (`k8s::warm_forbidden` is true for it).
     pub fn set_warm_start_forbidden(&self, forbidden: bool) {
         self.warm.lock().unwrap().forbid_start = forbidden;
+    }
+    /// `warm_start` fails as a scoped refusal of the task's network policy from now on (until reset): no pod is created.
+    pub fn set_warm_start_policy_failed(&self, fail: bool) {
+        self.warm.lock().unwrap().policy_failed_start = fail;
     }
     /// `warm_wait_running` fails from now on (until reset).
     pub fn set_warm_wait_fails(&self, fail: bool) {
@@ -327,6 +433,11 @@ impl FakeJobRunner {
         if let Some(p) = self.warm.lock().unwrap().pods.get_mut(pod) {
             p.created = created;
         }
+    }
+    /// Warm pods (any phase, `deleting` ones included) whose mounts hold the managed volume `id`.
+    fn warm_pods_mounting(&self, id: uuid::Uuid) -> usize {
+        let w = self.warm.lock().unwrap();
+        w.pods.values().filter(|p| p.spec.mounts.iter().any(|m| m.volume_id == Some(id))).count()
     }
     /// Test hook: adds a pod as if it had been created out of band (no start counted).
     pub fn insert_warm_pod(&self, spec: WarmPodSpec, phase: WarmPhase, created: chrono::DateTime<chrono::Utc>) {
@@ -409,6 +520,10 @@ impl FakeJobRunner {
     pub fn volume_jobs(&self) -> Vec<RecordedMounts> {
         self.vols.lock().unwrap().jobs.clone()
     }
+    /// How many times `pods_with_volume` was asked.
+    pub fn pods_with_volume_calls(&self) -> usize {
+        self.vols.lock().unwrap().pod_counts
+    }
     /// The `(job name, ids)` of every `volume_release_barrier` call.
     pub fn volume_barriers(&self) -> Vec<(String, Vec<uuid::Uuid>)> {
         self.vols.lock().unwrap().barriers.clone()
@@ -422,6 +537,8 @@ impl FakeJobRunner {
             received_changed: tokio::sync::Notify::new(),
             fed: Mutex::new(Vec::new()),
             delegations: Mutex::new(Vec::new()),
+            scopes: Mutex::new(Vec::new()),
+            run_errors: HashMap::new(),
             identities: Mutex::new(Vec::new()),
             grants: Mutex::new(Vec::new()),
             egress: Mutex::new(Default::default()),
@@ -432,12 +549,24 @@ impl FakeJobRunner {
             opens: HashMap::new(),
             holds: HashMap::new(),
             warm: Mutex::new(Warm::default()),
+            policies: Mutex::new(Policies::default()),
+            tool_jobs: Mutex::new(Some(crate::jobs::ToolJobList { complete: true, jobs: vec![] })),
+            tool_jobs_calls: std::sync::atomic::AtomicUsize::new(0),
             vols: Mutex::new(Vols::default()),
             ready_hook: Mutex::new(None),
+            policy_list_hook: Mutex::new(None),
             ready_calls: std::sync::atomic::AtomicUsize::new(0),
             job_ids: Mutex::new(Vec::new()),
+            timeouts: Mutex::new(Vec::new()),
+            dropped: Mutex::new(Vec::new()),
             workload_probe: Mutex::new(None),
         }
+    }
+
+    /// `run` of `tool` records the call, then fails with the error `make` builds (a runner whose mint or create failed).
+    pub fn with_run_error(mut self, tool: &str, make: impl Fn() -> anyhow::Error + Send + Sync + 'static) -> Self {
+        self.run_errors.insert(tool.to_string(), Arc::new(make));
+        self
     }
 
     /// `run` of `tool` stays in flight for `hold` before it answers: calls that wrongly overlap then do so inside the window a
@@ -581,6 +710,11 @@ impl FakeJobRunner {
             .collect()
     }
 
+    /// The target scope claims this runner was handed for `tool_name`, in call order.
+    pub fn scopes_for(&self, tool_name: &str) -> Vec<kubeclaw_broker::ScopeClaim> {
+        self.scopes.lock().unwrap().iter().filter(|(name, _)| name == tool_name).map(|(_, s)| s.clone()).collect()
+    }
+
     /// The identity tokens this runner was handed for `tool_name`, in call order.
     pub fn identities_for(&self, tool_name: &str) -> Vec<Option<String>> {
         self.identities
@@ -641,6 +775,84 @@ impl JobRunner for FakeJobRunner {
         crate::jobs::k8s::egress_gate_of(&self.egress.lock().unwrap(), tool)
     }
 
+    async fn task_policy_ensure(&self, root: uuid::Uuid, set: &crate::jobs::k8s::scope_policy::PolicySet) -> anyhow::Result<()> {
+        use crate::jobs::k8s::scope_policy as sp;
+        let mut p = self.policies.lock().unwrap();
+        if p.forbidden {
+            return Err(forbidden_error("networkpolicies is forbidden"));
+        }
+        if p.fail_ensure {
+            anyhow::bail!("FakeJobRunner: task_policy_ensure is scripted to fail");
+        }
+        for np in set.egress.iter().chain(set.dns.iter()) {
+            let name = np.metadata.name.clone().unwrap_or_default();
+            let labels = np.metadata.labels.clone().unwrap_or_default();
+            anyhow::ensure!(sp::parse_policy_name(&name).map(|(r, _)| r) == Some(root), "FakeJobRunner: policy '{name}' does not belong to root {root}");
+            let op = match p.objects.get(&name) {
+                None => "create",
+                Some((h, _)) if *h == set.hash => "exists",
+                Some(_) => "replace",
+            };
+            if op != "exists" {
+                p.objects.insert(name.clone(), (set.hash.clone(), labels));
+            }
+            p.ops.push((op.to_string(), name));
+        }
+        Ok(())
+    }
+
+    async fn tool_jobs(&self) -> anyhow::Result<crate::jobs::ToolJobList> {
+        self.tool_jobs_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.tool_jobs.lock().unwrap().clone().ok_or_else(|| anyhow::anyhow!("the tool job list failed"))
+    }
+
+    async fn task_policies(&self) -> anyhow::Result<Vec<crate::jobs::TaskPolicy>> {
+        let hook = self.policy_list_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+        use crate::jobs::k8s::scope_policy as sp;
+        use crate::jobs::{TaskPolicy, TaskPolicyKind};
+        let mut p = self.policies.lock().unwrap();
+        if p.forbidden {
+            return Err(forbidden_error("networkpolicies is forbidden"));
+        }
+        p.ops.push(("list".to_string(), String::new()));
+        Ok(p.objects
+            .iter()
+            .filter(|(_, (_, l))| l.get(sp::LABEL_MANAGED_BY).map(String::as_str) == Some("kubeclaw") && l.contains_key(sp::LABEL_SCOPE))
+            .map(|(name, (hash, l))| TaskPolicy {
+                name: name.clone(),
+                root: l.get(sp::LABEL_SCOPE).and_then(|v| uuid::Uuid::parse_str(v).ok()),
+                kind: match l.get(sp::LABEL_SCOPE_POLICY).map(String::as_str) {
+                    Some("egress") => TaskPolicyKind::Egress,
+                    Some("dns") => TaskPolicyKind::Dns,
+                    _ => TaskPolicyKind::Unknown,
+                },
+                hash: Some(hash.clone()),
+            })
+            .collect())
+    }
+
+    async fn task_policy_delete(&self, name: &str) -> anyhow::Result<()> {
+        use crate::jobs::k8s::scope_policy as sp;
+        let Some((root, _)) = sp::parse_policy_name(name) else {
+            anyhow::bail!("refusing to delete '{name}': not a per-task network policy name");
+        };
+        let mut p = self.policies.lock().unwrap();
+        if p.forbidden {
+            return Err(forbidden_error("networkpolicies is forbidden"));
+        }
+        let ours = p.objects.get(name).is_some_and(|(_, l)| {
+            l.get(sp::LABEL_MANAGED_BY).map(String::as_str) == Some("kubeclaw") && l.get(sp::LABEL_SCOPE) == Some(&root.to_string())
+        });
+        if ours {
+            p.objects.remove(name);
+            p.ops.push(("delete".to_string(), name.to_string()));
+        }
+        Ok(())
+    }
+
     async fn warm_start(&self, spec: &WarmPodSpec) -> anyhow::Result<()> {
         crate::jobs::check_sandbox_row(&spec.tool, &ServiceGrant::default())?;
         self.require_sandbox_ready(&spec.tool).await?;
@@ -653,9 +865,16 @@ impl JobRunner for FakeJobRunner {
                 code: 403,
             })));
         }
+        if w.policy_failed_start {
+            return Err(crate::jobs::k8s::warm_policy_failed());
+        }
         if w.fail_start {
             anyhow::bail!("FakeJobRunner: warm_start is scripted to fail");
         }
+        let work_mounted = spec.mounts.iter().any(|m| m.path == "/work");
+        anyhow::ensure!(work_mounted == (spec.work == crate::jobs::WorkSource::Pvc), "FakeJobRunner: /work source and mounts disagree");
+        let mut paths = std::collections::HashSet::new();
+        anyhow::ensure!(spec.mounts.iter().all(|m| paths.insert(m.path.as_str())), "FakeJobRunner: two volume mounts share a path");
         if w.pods.contains_key(&spec.pod_name) {
             anyhow::bail!("FakeJobRunner: pod '{}' already exists", spec.pod_name);
         }
@@ -840,7 +1059,8 @@ impl JobRunner for FakeJobRunner {
 
     async fn pods_with_volume(&self, id: uuid::Uuid) -> anyhow::Result<usize> {
         let mut v = self.vols.lock().unwrap();
-        let running = v.inflight.iter().filter(|(_, ids)| ids.contains(&id)).count();
+        v.pod_counts += 1;
+        let running = v.inflight.iter().filter(|(_, ids)| ids.contains(&id)).count() + self.warm_pods_mounting(id);
         let Some((n, left)) = v.pods.get_mut(&id) else { return Ok(running) };
         let answer = *n;
         match left {
@@ -929,6 +1149,8 @@ impl JobRunner for FakeJobRunner {
             _ => None,
         };
         self.job_ids.lock().unwrap().push((tool.name.clone(), inv.job_id, registered));
+        self.timeouts.lock().unwrap().push((tool.name.clone(), tool.timeout_seconds));
+        let mut answered = DropRecord { dropped: &self.dropped, tool: &tool.name, answered: false };
         let document = match (&tool.exec, &inv.exec_spec) {
             (Some(_), Some(spec)) => spec.clone(),
             (Some(_), None) => anyhow::bail!("a command-template tool was dispatched without its executor spec"),
@@ -970,6 +1192,10 @@ impl JobRunner for FakeJobRunner {
             .lock()
             .unwrap()
             .push((tool.name.clone(), delegation.map(str::to_string)));
+        self.scopes.lock().unwrap().push((tool.name.clone(), inv.scope.clone()));
+        if let Some(make) = self.run_errors.get(&tool.name) {
+            return Err(make());
+        }
         self.received
             .lock()
             .unwrap()
@@ -994,6 +1220,7 @@ impl JobRunner for FakeJobRunner {
         for entry in in_flight {
             entry.finish();
         }
+        answered.answered = true;
         answer
     }
 
@@ -1112,6 +1339,39 @@ mod tests {
     use kubeclaw_store::PrincipalId;
     use std::collections::HashMap;
 
+    #[tokio::test]
+    async fn fake_records_ensure_in_order_and_replaces_on_a_different_hash() {
+        use crate::jobs::k8s::scope_policy::{build, policy_names};
+        let root = uuid::Uuid::from_u128(9);
+        let scope = |c: &str| kubeclaw_broker::TargetScope::parse(&serde_json::json!({"targets": [{"cidr": c}]})).unwrap();
+        let (main, dns) = policy_names(root);
+        let f = FakeJobRunner::new(HashMap::new());
+        let a = build(root, &scope("10.0.0.0/24"), &[], true).unwrap();
+        f.task_policy_ensure(root, &a).await.unwrap();
+        f.task_policy_ensure(root, &a).await.unwrap();
+        let b = build(root, &scope("10.0.1.0/24"), &[], false).unwrap();
+        f.task_policy_ensure(root, &b).await.unwrap();
+        let short = |n: &str| if n == main { "main" } else if n == dns { "dns" } else { "other" }.to_string();
+        let ops: Vec<(String, String)> = f.policy_ops().iter().map(|(o, n)| (o.clone(), short(n))).collect();
+        let want = [("create", "main"), ("create", "dns"), ("exists", "main"), ("exists", "dns"), ("replace", "main")];
+        assert_eq!(ops, want.map(|(o, n)| (o.to_string(), n.to_string())));
+        assert_eq!(f.policy_hash(&main), Some(b.hash.clone()));
+        assert_eq!(f.policy_hash(&dns), Some(a.hash.clone()), "the dns policy of the older set is left as it was");
+        assert_eq!(f.policy_labels(&main).unwrap()["kubeclaw.io/task-scope"], root.to_string());
+        let listed = f.task_policies().await.unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|p| p.root == Some(root)));
+        f.task_policy_delete(&main).await.unwrap();
+        assert!(f.policy_hash(&main).is_none());
+        assert!(f.task_policy_delete("other").await.is_err());
+        f.set_policy_forbidden(true);
+        let e = f.task_policy_ensure(root, &a).await.unwrap_err();
+        assert!(crate::jobs::k8s::policy_forbidden(&e));
+        f.set_policy_forbidden(false);
+        f.set_policy_ensure_fails(true);
+        assert!(f.task_policy_ensure(root, &a).await.is_err());
+    }
+
     fn tool(name: &str) -> ToolManifestRow {
         ToolManifestRow {
             sandbox: None,
@@ -1147,6 +1407,7 @@ mod tests {
             arguments: serde_json::json!({}),
             turn_id: "turn-1".to_string(),
             workspace: "/workspace".to_string(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -1705,5 +1966,30 @@ mod tests {
         assert_eq!(rec[0].mounts, [m]);
         assert_eq!(rec[0].pod_labels["kubeclaw.io/volumes"], "true");
         assert_eq!(rec[0].job_name.as_deref(), Some(crate::jobs::k8s::tool_job_name("t", "turn-1", vid(9)).as_str()));
+    }
+
+    #[tokio::test]
+    async fn the_fake_counts_warm_pods_that_mount_a_volume_until_they_are_gone() {
+        let f = FakeJobRunner::new(HashMap::new());
+        let id = vid(5);
+        let s = crate::jobs::WarmPodSpec {
+            pod_name: "kc-warm-a".into(),
+            warm_id: vid(1),
+            tool: tool("t"),
+            lifetime: std::time::Duration::from_secs(60),
+            work: crate::jobs::WorkSource::Pvc,
+            mounts: vec![VolumeMount { claim: crate::jobs::volume_pvc_name(id), path: "/work".into(), read_only: false, volume_id: Some(id) }],
+            // unscoped: warm pod spec fixture
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
+        };
+        f.insert_warm_pod(s, WarmPhase::Running, chrono::Utc::now());
+        assert_eq!(f.pods_with_volume(id).await.unwrap(), 1);
+        assert_eq!(f.pods_with_volume(vid(6)).await.unwrap(), 0);
+        f.set_warm_delete_leaves_pod(true);
+        f.warm_delete("kc-warm-a").await.unwrap();
+        assert_eq!(f.pods_with_volume(id).await.unwrap(), 1, "a deleting pod still counts");
+        f.set_warm_delete_leaves_pod(false);
+        f.warm_delete("kc-warm-a").await.unwrap();
+        assert_eq!(f.pods_with_volume(id).await.unwrap(), 0);
     }
 }

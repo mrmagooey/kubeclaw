@@ -68,6 +68,8 @@ pub struct SlotInfo {
     pub principal: String,
     pub workload: String,
     pub turn: Option<String>,
+    /// The task scope root of a scoped token, empty when unscoped: it labels the audit lines of the stream.
+    pub scope_root: String,
     pub audit: SlotAudit,
 }
 
@@ -82,6 +84,8 @@ struct Wire {
     workload: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turn: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    scope_root: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     dest: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -174,6 +178,8 @@ impl SlotInfo {
                 String::new()
             },
             turn: if with_turn { self.turn.clone() } else { None },
+            // Never dropped by the size reductions: it is what ties the stream's audit lines to the engagement.
+            scope_root: self.scope_root.clone(),
             dest: keep(with_audit, &a.dest),
             akind: keep(with_audit, &a.kind),
             hp: keep(with_audit, &a.authority),
@@ -243,6 +249,7 @@ impl SlotInfo {
             principal: w.principal,
             workload: w.workload,
             turn: w.turn,
+            scope_root: w.scope_root,
             audit: SlotAudit {
                 dest: w.dest,
                 kind: w.akind,
@@ -486,6 +493,7 @@ mod tests {
             principal,
             workload: "wl".into(),
             turn: Some("turn-1".into()),
+            scope_root: String::new(),
             audit: SlotAudit {
                 dest: "10.1.2.3:5432".into(),
                 kind: "tunnel".into(),

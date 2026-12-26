@@ -186,6 +186,11 @@ pub const CODES: &[CodeSpec] = &[
         "a tool-call key used outside `/v1/tool-calls`, or for a tool it does not name",
     ),
     c(
+        "approval_owner_interactive_only",
+        403,
+        "the approval can only be decided by its owner in their own session (a channel session or the approval UI session), not by an API key, an operator or a delegate",
+    ),
+    c(
         "approvals_key_required",
         403,
         "the route needs an API key with the approvals flag",
@@ -621,6 +626,11 @@ pub const CODES: &[CodeSpec] = &[
         "verification_credential_in_use",
         409,
         "the verification credential is bound to another instance",
+    ),
+    c(
+        "oidc_override_changed",
+        409,
+        "the channel instance's OIDC override changed while this request was processed; read it again and retry",
     ),
     c(
         "invalid_subject",

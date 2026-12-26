@@ -26,6 +26,7 @@ const HANG: Duration = Duration::from_secs(30);
 
 fn entry(id: &str, destination: Destination) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination,
@@ -100,6 +101,7 @@ fn manifest(
             namespace: namespace.into(),
             service_account: service_account.into(),
         }),
+        tool_timeouts: Default::default(),
     }
 }
 

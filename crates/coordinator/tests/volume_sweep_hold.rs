@@ -159,6 +159,7 @@ async fn an_orphan_is_kept_while_held_and_deleted_after_release_and_the_other_st
             idle_days: Some(30),
             claim: None,
             description: String::new(),
+            retain_seconds: 0,
         },
     )
     .await
@@ -170,6 +171,7 @@ async fn an_orphan_is_kept_while_held_and_deleted_after_release_and_the_other_st
         Uuid::new_v4(),
         "v_hold",
         owner.0,
+        None,
         None,
         w.deps.turn_control.volume_caps(),
         me,
@@ -391,6 +393,7 @@ async fn the_list_uses_the_sweeps_predicate_and_shows_the_hold() {
         idle_days: None,
         claim: Some(name(5)),
         description: String::new(),
+        retain_seconds: 0,
     };
     claimed.description = "claim".into();
     vol::put_class(&w.pool, &claimed).await.unwrap();

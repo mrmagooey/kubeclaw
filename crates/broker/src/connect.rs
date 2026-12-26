@@ -14,7 +14,9 @@
 //! reaches either `Router::call` or this module's `handle` -- that branch
 //! is the whole reason `BrokerService` exists instead of an ordinary axum
 //! route.
+use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -299,8 +301,9 @@ pub(crate) fn audit_tunnel(
     let workload = escape_for_audit_line(who.workload);
     let dest_escaped = escape_for_audit_line(dest);
     let reason_word = reason_word(reason);
+    let scope = who.scope_suffix();
     emit(format!(
-        "kubeclaw-broker: tunnel_audit event={event} principal={principal} workload={workload} entry={entry_id} dest={dest_escaped} decision={decision} reason={reason_word}"
+        "kubeclaw-broker: tunnel_audit event={event} principal={principal} workload={workload} entry={entry_id} dest={dest_escaped} decision={decision} reason={reason_word}{scope}"
     ));
     if let Some(reason) = reason {
         crate::egress_report::report(entry_id, dest, reason, who);
@@ -332,8 +335,9 @@ pub(crate) fn audit_tunnel_close(
     let principal = escape_for_audit_line(who.principal);
     let workload = escape_for_audit_line(who.workload);
     let dest = escape_for_audit_line(dest);
+    let scope = who.scope_suffix();
     emit(format!(
-        "kubeclaw-broker: tunnel_audit event=close principal={principal} workload={workload} entry={entry_id} dest={dest} bytes_sent={bytes_sent} bytes_received={bytes_received} duration_ms={duration_ms} decision=closed reason=-"
+        "kubeclaw-broker: tunnel_audit event=close principal={principal} workload={workload} entry={entry_id} dest={dest} bytes_sent={bytes_sent} bytes_received={bytes_received} duration_ms={duration_ms} decision=closed reason=-{scope}"
     ));
 }
 
@@ -396,8 +400,9 @@ pub(crate) fn audit_public_connect(
     let (principal, workload) = (escape_for_audit_line(who.principal), escape_for_audit_line(who.workload));
     let (entry_escaped, host_escaped, dest) = (escape_for_audit_line(entry_id), escape_for_audit_line(host), escape_for_audit_line(dest));
     let reason_word = reason_word(reason);
+    let scope = who.scope_suffix();
     emit(format!(
-        "kubeclaw-broker: tunnel_audit event=connect kind={} principal={principal} workload={workload} entry={entry_escaped} host={host_escaped} dest={dest} decision={decision} reason={reason_word}",
+        "kubeclaw-broker: tunnel_audit event=connect kind={} principal={principal} workload={workload} entry={entry_escaped} host={host_escaped} dest={dest} decision={decision} reason={reason_word}{scope}",
         kind.as_str()
     ));
     if let Some(reason) = reason {
@@ -420,8 +425,9 @@ pub(crate) fn audit_public_close(
     let (principal, workload) = (escape_for_audit_line(who.principal), escape_for_audit_line(who.workload));
     let entry_id = escape_for_audit_line(entry_id);
     let (host, dest) = (escape_for_audit_line(host), escape_for_audit_line(dest));
+    let scope = who.scope_suffix();
     emit(format!(
-        "kubeclaw-broker: tunnel_audit event=close kind={} principal={principal} workload={workload} entry={entry_id} host={host} dest={dest} bytes_sent={bytes_sent} bytes_received={bytes_received} duration_ms={duration_ms} decision=closed reason=-",
+        "kubeclaw-broker: tunnel_audit event=close kind={} principal={principal} workload={workload} entry={entry_id} host={host} dest={dest} bytes_sent={bytes_sent} bytes_received={bytes_received} duration_ms={duration_ms} decision=closed reason=-{scope}",
         kind.as_str()
     ));
 }
@@ -567,6 +573,7 @@ pub(crate) async fn copy_with_idle_timeout<A, B>(
     upgraded: &mut A,
     upstream: &mut B,
     idle: Duration,
+    mut recheck: Option<Recheck>,
 ) -> (u64, u64)
 where
     A: AsyncRead + AsyncWrite + Unpin,
@@ -578,40 +585,55 @@ where
     let mut received: u64 = 0;
     let mut client_open = true;
     let mut upstream_open = true;
+    // Only a completed read moves the idle deadline: a re-check tick must not keep a silent tunnel alive.
+    let mut deadline = tokio::time::Instant::now() + idle;
+    let mut ticker = recheck.as_ref().map(Recheck::ticker);
+    let mut in_flight: Option<RecheckFuture> = None;
 
     while client_open || upstream_open {
         tokio::select! {
             res = upgraded.read(&mut buf_client), if client_open => {
+                deadline = tokio::time::Instant::now() + idle;
                 match res {
                     Ok(0) | Err(_) => {
                         client_open = false;
-                        let _ = upstream.shutdown().await;
+                        let _ = tokio::time::timeout(idle, upstream.shutdown()).await;
                     }
-                    Ok(n) => {
-                        if upstream.write_all(&buf_client[..n]).await.is_err() {
-                            client_open = false;
-                        } else {
-                            sent += n as u64;
-                        }
-                    }
+                    Ok(n) => match tokio::time::timeout(idle, upstream.write_all(&buf_client[..n])).await {
+                        Ok(Ok(())) => sent += n as u64,
+                        Ok(Err(_)) => client_open = false,
+                        // The peer took nothing for a whole idle period: the tunnel is stalled, not busy.
+                        Err(_) => break,
+                    },
                 }
             }
             res = upstream.read(&mut buf_upstream), if upstream_open => {
+                deadline = tokio::time::Instant::now() + idle;
                 match res {
                     Ok(0) | Err(_) => {
                         upstream_open = false;
-                        let _ = upgraded.shutdown().await;
+                        let _ = tokio::time::timeout(idle, upgraded.shutdown()).await;
                     }
-                    Ok(n) => {
-                        if upgraded.write_all(&buf_upstream[..n]).await.is_err() {
-                            upstream_open = false;
-                        } else {
-                            received += n as u64;
-                        }
-                    }
+                    Ok(n) => match tokio::time::timeout(idle, upgraded.write_all(&buf_upstream[..n])).await {
+                        Ok(Ok(())) => received += n as u64,
+                        Ok(Err(_)) => upstream_open = false,
+                        Err(_) => break,
+                    },
                 }
             }
-            _ = tokio::time::sleep(idle) => {
+            verdict = finish_check(&mut in_flight), if in_flight.is_some() => {
+                in_flight = None;
+                if verdict.is_some() {
+                    // The Job behind the tunnel is gone (or no longer the pod's): close both halves.
+                    break;
+                }
+            }
+            _ = next_tick(&mut ticker), if in_flight.is_none() => {
+                if let Some(r) = recheck.as_mut() {
+                    in_flight = Some((r.check)());
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
                 // No read completed on either side within `idle`: this IS
                 // the idle timeout firing, as opposed to either side
                 // reporting a clean close above.
@@ -619,9 +641,88 @@ where
             }
         }
     }
-    let _ = upstream.shutdown().await;
-    let _ = upgraded.shutdown().await;
+    // A side that takes nothing can stall its own close as well (a TLS close is a write); the pipe is dropped either way.
+    let close = idle.min(CLOSE_TIMEOUT);
+    let _ = tokio::time::timeout(close, upstream.shutdown()).await;
+    let _ = tokio::time::timeout(close, upgraded.shutdown()).await;
     (sent, received)
+}
+
+/// The longest a closing pipe waits for each side's shutdown to be written.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often an open Job tunnel asks the registry whether its Job still lives (and still has this pod).
+pub(crate) const TUNNEL_RECHECK: Duration = Duration::from_secs(10);
+
+pub(crate) type RecheckFuture = Pin<Box<dyn Future<Output = Option<&'static str>> + Send>>;
+
+/// A periodic question put to a running tunnel: `check` answers `Some(reason)` when the tunnel must close. Only the
+/// tunnels of Job tokens get one; the check runs beside the copy, never in the way of it.
+pub(crate) struct Recheck {
+    pub every: Duration,
+    pub check: Box<dyn FnMut() -> RecheckFuture + Send>,
+}
+
+impl Recheck {
+    fn ticker(&self) -> tokio::time::Interval {
+        let mut t = tokio::time::interval_at(tokio::time::Instant::now() + self.every, self.every);
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        t
+    }
+}
+
+async fn next_tick(ticker: &mut Option<tokio::time::Interval>) {
+    match ticker {
+        Some(t) => {
+            t.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+async fn finish_check(in_flight: &mut Option<RecheckFuture>) -> Option<&'static str> {
+    match in_flight {
+        Some(f) => f.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// [`job_recheck`] for the tunnel an `Allow` opens.
+pub(crate) fn recheck_for(state: &AppState, allow: &Allow, peer: Option<SocketAddr>) -> Option<Recheck> {
+    job_recheck(state, allow.job, peer, &allow.entry_id, &allow.dial[0].to_string(), &allow.actor)
+}
+
+/// The re-check of a tunnel opened by a Job token: the same registry cache the gate uses, so it adds no load beyond one
+/// cached lookup per `TUNNEL_RECHECK`. A refusal is counted, logged and reported like the gate's own. `None` for any
+/// other token (tunnel tokens and tokens without a Job are never re-checked).
+pub(crate) fn job_recheck(
+    state: &AppState,
+    job: Option<crate::decision::JobRef>,
+    peer: Option<SocketAddr>,
+    entry: &str,
+    dest: &str,
+    actor: &Option<Actor>,
+) -> Option<Recheck> {
+    let job = job?;
+    let registry = state.job_gate.registry()?.clone();
+    let (entry, dest, actor) = (entry.to_string(), dest.to_string(), actor.clone());
+    Some(Recheck {
+        every: TUNNEL_RECHECK,
+        check: Box::new(move || {
+            let (registry, entry, dest, actor) = (registry.clone(), entry.clone(), dest.clone(), actor.clone());
+            Box::pin(async move {
+                let reason = crate::decision::recheck_job(&registry, &job, peer).await?;
+                emit(format!(
+                    "kubeclaw-broker: tunnel_revoked job={} reason={} entry={entry}",
+                    job.jid,
+                    reason.as_str()
+                ));
+                crate::metrics::job_token_refused(reason.as_str());
+                crate::egress_report::report(&entry, &dest, reason, Actor::who(&actor));
+                Some(reason.as_str())
+            })
+        }),
+    })
 }
 
 /// The CONNECT handler proper. Reached only via `BrokerService::call`
@@ -649,13 +750,14 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
     if let Some(id) = &tunnel_id {
         label.clone_from(id);
     }
+    let peer = crate::decision::capture_peer(Mode::Connect, &authority, req.extensions());
     let meta = RequestMeta {
         mode: Mode::Connect,
         method: Method::CONNECT,
         target: authority,
         headers: req.headers().clone(),
         body: None,
-        peer: None,
+        peer,
     };
     let mut allow = match decide(&DecisionCtx::new(&state), meta).await {
         Verdict::Allow(allow) => allow,
@@ -668,7 +770,7 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
     };
     if allow.route == Route::PublicConnect {
         label.clone_from(&allow.audit.entry_label);
-        return public_connect(state, req, allow).await;
+        return public_connect(state, req, allow, peer).await;
     }
     let entry_id = allow.entry_id.clone();
     let dial_addr = allow.dial[0];
@@ -684,6 +786,7 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
 
     audit_tunnel("connect", who, &entry_id, &dial_addr.to_string(), "allowed", None);
     let permit = allow.cap.take().map(|slot| slot.permit);
+    let recheck = recheck_for(&state, &allow, peer);
     let actor = allow.actor.take().unwrap_or_default();
     let idle_timeout = state.tunnel_idle_timeout;
     let open = crate::metrics::TunnelGauge::open();
@@ -694,9 +797,10 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
     // spawned task) only after the response below has already been
     // returned to the caller -- the upgrade resolves once the connection
     // driver has written that response and handed the raw IO back.
-    // T3/T8: the token was already checked once, above; nothing about it
-    // is re-checked once the pipe is open, so an open tunnel survives its
-    // token's later expiry or revocation by design.
+    // The token was checked once, above, and expires on its own clock without
+    // closing the pipe. The tunnel of a Job's token is the exception to "never
+    // again": `recheck` asks the Job registry every `TUNNEL_RECHECK` and closes the
+    // pipe once the Job has ended. Tunnel tokens and tokens with no Job have none.
     tokio::spawn(async move {
         let _open = open;
         let started = Instant::now();
@@ -721,7 +825,7 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
         // T8: a true idle timeout, not a disguised max lifetime -- see
         // `copy_with_idle_timeout`'s doc comment.
         let (sent, received) =
-            copy_with_idle_timeout(&mut upgraded, &mut upstream, idle_timeout).await;
+            copy_with_idle_timeout(&mut upgraded, &mut upstream, idle_timeout, recheck).await;
         drop(permit);
         audit_tunnel_close(
             Who::of_actor(&actor),
@@ -744,7 +848,7 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
 /// Responses are `plain_response(status)` as Tunnel's, plus the 407 header. Every denial writes exactly one
 /// `audit_public_connect` line; an allowed open writes one, and its close writes one `audit_public_close`. `kind=` per
 /// T10.
-async fn public_connect(state: Arc<AppState>, req: Request, mut allow: Box<Allow>) -> Response {
+async fn public_connect(state: Arc<AppState>, req: Request, mut allow: Box<Allow>, peer: Option<SocketAddr>) -> Response {
     // The decision picked the entry and the one pinned address and took the cap slot (H9/T9: RAII permit, held until the
     // pipe closes; every early return below drops `allow` and with it the permit). The same counter for both kinds.
     let kind = ConnectKind::from_word(&allow.audit.kind);
@@ -759,9 +863,10 @@ async fn public_connect(state: Arc<AppState>, req: Request, mut allow: Box<Allow
             return plain_response(StatusCode::BAD_GATEWAY);
         }
     };
-    // (h) The 200 is the upgrade signal; the token is not re-checked once the pipe is open (T8/H10).
+    // (h) The 200 is the upgrade signal. A Job's token is asked about again while the pipe is open (see `job_recheck`).
     audit_public_connect(kind, who, &entry_id, &hp, &dest, "allowed", None);
     let permit = allow.cap.take().map(|slot| slot.permit);
+    let recheck = recheck_for(&state, &allow, peer);
     let actor = allow.actor.take().unwrap_or_default();
     let idle_timeout = state.tunnel_idle_timeout;
     let open = crate::metrics::TunnelGauge::open();
@@ -780,7 +885,7 @@ async fn public_connect(state: Arc<AppState>, req: Request, mut allow: Box<Allow
         };
         let mut upgraded = hyper_util::rt::TokioIo::new(upgraded);
         let mut upstream = upstream;
-        let (sent, received) = copy_with_idle_timeout(&mut upgraded, &mut upstream, idle_timeout).await;
+        let (sent, received) = copy_with_idle_timeout(&mut upgraded, &mut upstream, idle_timeout, recheck).await;
         drop(permit);
         audit_public_close(kind, Who::of_actor(&actor), &entry_id, &hp, &dest, sent, received, started.elapsed().as_millis());
     });
@@ -794,6 +899,7 @@ async fn public_connect(state: Arc<AppState>, req: Request, mut allow: Box<Allow
 /// `crates/broker/tests/proxy.rs`'s `connect_tests` module is the only
 /// caller.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn spawn_test_broker(
     catalog: ServableCatalog,
     keyring: crate::token::KeyRing,
@@ -815,11 +921,33 @@ pub async fn spawn_test_broker(
 /// (`kubeclaw-broker.rs`'s `main()`) always uses `TokioResolver` and
 /// `DEFAULT_IDLE_TIMEOUT`; only tests reach for this directly.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn spawn_test_broker_with(
     catalog: ServableCatalog,
     keyring: crate::token::KeyRing,
     resolver: Arc<dyn Resolver>,
     idle_timeout: Duration,
+) -> SocketAddr {
+    spawn_test_broker_gated(
+        catalog,
+        keyring,
+        resolver,
+        idle_timeout,
+        crate::decision::JobGate::test_bypass(),
+    )
+    .await
+}
+
+/// As [`spawn_test_broker_with`], with a real job gate (a registry behind it) in place of the bypass: what the tests of
+/// Job tokens, pod binding and the tunnel re-check run against.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
+pub async fn spawn_test_broker_gated(
+    catalog: ServableCatalog,
+    keyring: crate::token::KeyRing,
+    resolver: Arc<dyn Resolver>,
+    idle_timeout: Duration,
+    job_gate: crate::decision::JobGate,
 ) -> SocketAddr {
     let (http_builder, static_pins) = crate::proxy::hardened_client_builder_pinned(&[], None);
     let state = Arc::new(AppState {
@@ -840,6 +968,7 @@ pub async fn spawn_test_broker_with(
         ws_tls_config: crate::websocket::production_client_config(),
         dynamic: None,
         public: None,
+        job_gate: Arc::new(job_gate),
     });
     let router = crate::proxy::build_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -847,7 +976,7 @@ pub async fn spawn_test_broker_with(
     tokio::spawn(async move {
         let _ = axum::serve(
             listener,
-            tower::make::Shared::new(crate::broker_service(state, router)),
+            crate::broker_make_service(state, router),
         )
         .await;
     });
@@ -868,6 +997,7 @@ mod tests {
     fn find_tunnel_entry_never_matches_a_verify_entry() {
         let catalog = crate::catalog::Catalog {
             entries: vec![CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: "slack-verify".to_string(),
                 destination: Destination::Verify {
@@ -935,6 +1065,7 @@ mod tests {
                 &mut client_near,
                 &mut upstream_near,
                 Duration::from_millis(300),
+                None,
             )
             .await
         });
@@ -976,6 +1107,7 @@ mod tests {
                 &mut client_near,
                 &mut upstream_near,
                 Duration::from_millis(300),
+                None,
             )
             .await
         });
@@ -1007,7 +1139,7 @@ mod tests {
         let (mut upstream_near, mut upstream_far) = tokio::io::duplex(1024);
 
         let copy = tokio::spawn(async move {
-            copy_with_idle_timeout(&mut client_near, &mut upstream_near, idle).await
+            copy_with_idle_timeout(&mut client_near, &mut upstream_near, idle, None).await
         });
 
         let mut buf = [0u8; 8];
@@ -1042,7 +1174,7 @@ mod tests {
         let (mut upstream_near, mut upstream_far) = tokio::io::duplex(1024);
 
         let copy = tokio::spawn(async move {
-            copy_with_idle_timeout(&mut client_near, &mut upstream_near, idle).await
+            copy_with_idle_timeout(&mut client_near, &mut upstream_near, idle, None).await
         });
 
         client_far.write_all(b"only-this-much").await.unwrap();
@@ -1059,6 +1191,32 @@ mod tests {
             .unwrap();
         assert_eq!(sent, "only-this-much".len() as u64);
         assert_eq!(received, 0);
+    }
+
+    /// A write the other side never takes is not activity: once it has stalled for the idle timeout the pipe is torn
+    /// down, with or without a re-check, and only what was delivered is counted.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_stalled_for_the_idle_timeout_tears_the_pipe_down() {
+        let idle = Duration::from_secs(30);
+        let (mut client_near, mut client_far) = tokio::io::duplex(64);
+        // The upstream takes 8 bytes and then nothing: `upstream_far` is never read.
+        let (mut upstream_near, _upstream_far) = tokio::io::duplex(8);
+        let recheck = Recheck {
+            every: Duration::from_secs(10),
+            check: Box::new(|| Box::pin(async { None })),
+        };
+        let copy = tokio::spawn(async move {
+            copy_with_idle_timeout(&mut client_near, &mut upstream_near, idle, Some(recheck)).await
+        });
+        client_far.write_all(&[7u8; 32]).await.unwrap();
+        let started = tokio::time::Instant::now();
+        let (sent, received) = tokio::time::timeout(Duration::from_secs(3600), copy)
+            .await
+            .expect("a stalled write must not hold the pipe open for ever")
+            .unwrap();
+        assert_eq!((sent, received), (0, 0), "the stalled chunk was never delivered whole");
+        let took = started.elapsed();
+        assert!(took >= idle && took < idle * 2, "closed {took:?} after the stall began");
     }
 
     /// Review Focus 3 / H9: a key whose count reaches 0 is removed, so the map cannot grow without bound.
@@ -1117,6 +1275,7 @@ mod tests {
 
     fn pub_entry<S: AsRef<str>>(id: &str, hosts: &[&str], any_public: bool, ports: &[u16], allow: &[S]) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Public {
@@ -1136,6 +1295,7 @@ mod tests {
 
     fn tcp_entry<S: AsRef<str>>(id: &str, hosts: &[&str], cidrs: &[S], ports: &[u16]) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Tcp {
@@ -1184,6 +1344,7 @@ mod tests {
             ws_tls_config: crate::websocket::client_config_with_roots(rustls::RootCertStore::empty()),
             dynamic: None,
             public: None,
+            job_gate: Arc::new(crate::decision::JobGate::test_bypass()),
         });
         (state, keyring)
     }
@@ -1214,7 +1375,7 @@ mod tests {
 
     fn tok(keyring: &KeyRing, sub: &str, creds: &[&str]) -> String {
         let creds: Vec<CredentialId> = creds.iter().map(|c| CredentialId(c.to_string())).collect();
-        keyring.mint("job-1", sub, &creds, Duration::from_secs(60)).unwrap()
+        keyring.mint("job-1", sub, &creds, Duration::from_secs(60), &crate::ScopeClaim::Unscoped).unwrap()
     }
 
     fn basic_header(token: &str) -> String {
@@ -1239,7 +1400,7 @@ mod tests {
         crate::proxy::LOG_LINES.get_or_init(|| Mutex::new(Vec::new()));
         audit_public_connect(ConnectKind::Public, Who::named("fmt-p1"), "fmt-e", "a.b.test:443", "1.2.3.4:443", "allowed", None);
         audit_public_connect(ConnectKind::Public, Who::ANON, "unknown", "fmt-evil\n.test:443", "-", "denied", Some(Reason::NoCredential));
-        audit_public_close(ConnectKind::Public, Who { principal: "fmt-p1", workload: "job-3", turn: "" }, "fmt-e", "a.b.test:443", "1.2.3.4:443", 3, 4, 5);
+        audit_public_close(ConnectKind::Public, Who { principal: "fmt-p1", workload: "job-3", turn: "", scope_root: "", note: None }, "fmt-e", "a.b.test:443", "1.2.3.4:443", 3, 4, 5);
         audit_public_connect(ConnectKind::Tcp, Who::named("fmt-p2"), "fmt-t", "10.1.2.3:22", "10.1.2.3:22", "allowed", None);
         audit_public_close(ConnectKind::Tcp, Who::named("fmt-p2"), "fmt-t", "10.1.2.3:22", "10.1.2.3:22", 6, 7, 8);
         let all = audit_lines_with("fmt-");
@@ -1248,6 +1409,26 @@ mod tests {
         assert!(all.contains(&"kubeclaw-broker: tunnel_audit event=close kind=public principal=fmt-p1 workload=job-3 entry=fmt-e host=a.b.test:443 dest=1.2.3.4:443 bytes_sent=3 bytes_received=4 duration_ms=5 decision=closed reason=-".to_string()), "{all:#?}");
         assert!(all.contains(&"kubeclaw-broker: tunnel_audit event=connect kind=tcp principal=fmt-p2 workload=- entry=fmt-t host=10.1.2.3:22 dest=10.1.2.3:22 decision=allowed reason=-".to_string()), "{all:#?}");
         assert!(all.contains(&"kubeclaw-broker: tunnel_audit event=close kind=tcp principal=fmt-p2 workload=- entry=fmt-t host=10.1.2.3:22 dest=10.1.2.3:22 bytes_sent=6 bytes_received=7 duration_ms=8 decision=closed reason=-".to_string()), "{all:#?}");
+    }
+
+    #[test]
+    fn scoped_tunnel_lines_end_with_scope_root() {
+        crate::proxy::LOG_LINES.get_or_init(|| Mutex::new(Vec::new()));
+        let mut who = Who::named("sfmt-p1");
+        who.scope_root = "7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11";
+        audit_tunnel("connect", who, "sfmt-t", "10.1.2.3:22", "allowed", None);
+        audit_tunnel_close(who, "sfmt-t", "10.1.2.3:22", 1, 2, 3);
+        audit_public_connect(ConnectKind::Public, who, "sfmt-e", "a.b.test:443", "1.2.3.4:443", "allowed", None);
+        audit_public_close(ConnectKind::Tcp, who, "sfmt-e2", "a.b.test:22", "1.2.3.4:22", 4, 5, 6);
+        let all = audit_lines_with("sfmt-");
+        for want in [
+            "kubeclaw-broker: tunnel_audit event=connect principal=sfmt-p1 workload=- entry=sfmt-t dest=10.1.2.3:22 decision=allowed reason=- scope_root=7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11",
+            "kubeclaw-broker: tunnel_audit event=close principal=sfmt-p1 workload=- entry=sfmt-t dest=10.1.2.3:22 bytes_sent=1 bytes_received=2 duration_ms=3 decision=closed reason=- scope_root=7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11",
+            "kubeclaw-broker: tunnel_audit event=connect kind=public principal=sfmt-p1 workload=- entry=sfmt-e host=a.b.test:443 dest=1.2.3.4:443 decision=allowed reason=- scope_root=7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11",
+            "kubeclaw-broker: tunnel_audit event=close kind=tcp principal=sfmt-p1 workload=- entry=sfmt-e2 host=a.b.test:22 dest=1.2.3.4:22 bytes_sent=4 bytes_received=5 duration_ms=6 decision=closed reason=- scope_root=7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11",
+        ] {
+            assert!(all.contains(&want.to_string()), "{want}: {all:#?}");
+        }
     }
 
     /// A refused CONNECT queues exactly one event, shaped for the coordinator, and an allowed one queues none.

@@ -928,12 +928,34 @@ fn mint_broker_token(
             &pri,
             &svc,
             exp,
+            // unscoped: capability pod egress
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .map(Some)
         .map_err(|e| {
             tracing::error!(error = ?e, "minting the broker token failed");
             Reason::Internal
         })
+}
+
+/// The service-mode delegation an exchange mints (no turn, channel, conversation or task).
+fn exchanged_claims(principal: Uuid, capability: &str, epoch: i32) -> DelegationClaims {
+    DelegationClaims {
+        cid: None,
+        agent_run: None,
+        guard_hops: None,
+        sub: principal.to_string(),
+        via: format!("capability:{capability}"),
+        mode: DelegationMode::Service,
+        turn_id: None,
+        channel_instance: None,
+        conversation_ref: None,
+        depth: 1,
+        epoch: Some(epoch),
+        task_id: None,
+        // unscoped: service mode
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
+    }
 }
 
 async fn run(
@@ -1114,22 +1136,7 @@ async fn run(
     };
     let delegation = state
         .keyring
-        .mint_delegation(
-            &DelegationClaims {
-                agent_run: None,
-                guard_hops: None,
-                sub: principal.to_string(),
-                via: format!("capability:{capability}"),
-                mode: DelegationMode::Service,
-                turn_id: None,
-                channel_instance: None,
-                conversation_ref: None,
-                depth: 1,
-                epoch: Some(epoch),
-                task_id: None,
-            },
-            window.ttl,
-        )
+        .mint_delegation(&exchanged_claims(principal, &capability, epoch), window.ttl)
         .map_err(|e| {
             tracing::error!(error = ?e, "minting the exchanged delegation failed");
             Reason::Internal

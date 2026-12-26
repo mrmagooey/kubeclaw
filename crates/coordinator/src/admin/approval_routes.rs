@@ -14,13 +14,13 @@ use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::approval_api::{not_pending_as, check_status_admin, decide_parked_route, internal, not_found, pending_rows_page, row_view, to_json, undecided};
+use super::approval_api::{owner_interactive_only_row, not_pending_as, check_status_admin, decide_parked_route, internal, not_found, pending_rows_page, row_view, to_json, undecided};
 use super::error::AdminError;
 use super::userref::UserRefs;
 use super::strict::{NoBody, AdminPath, NoParams, StrictPage, StrictQuery, strict_page};
 use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::Authed;
-use super::{AdminState};
+use super::{AdminState, Credential};
 use crate::turn::approval::{ApprovalView, Decision, Surface};
 
 
@@ -133,6 +133,8 @@ async fn operator_deny(state: &AdminState, id: Uuid, operator: PrincipalId) -> R
         return Err(not_found());
     };
     let surface = Surface::Admin(operator);
+    // Before any state change: an operator may not decide an approval that only its owner may decide.
+    owner_interactive_only_row(&row, &surface, &Credential::Session)?;
     let fields = crate::turn::approval_decide::Fields::of(Decision::Deny, &surface, "");
     let live = fields.live(id, Decider::Operator, Check::Admin, Some(&row.arguments_sha256));
     match approval_request::decide_live(&state.pool, &live).await.map_err(internal)? {
@@ -153,7 +155,7 @@ async fn parked_deny(state: &AdminState, id: Uuid, operator: PrincipalId) -> Res
     let Some(row) = approval_request::get(&state.pool, id).await.map_err(internal)? else {
         return Ok(None);
     };
-    decide_parked_route(state, id, Decision::Deny, Decider::Operator, &row.arguments_sha256, Surface::Admin(operator)).await
+    decide_parked_route(state, id, Decision::Deny, Decider::Operator, &row.arguments_sha256, Surface::Admin(operator), &Credential::Session).await
 }
 
 /// The deny response object; a failed user lookup leaves `user` unresolved instead of failing a decided approval.
@@ -180,7 +182,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
         doc("POST", "/admin/approvals/:id/deny", "Refuse a pending approval as an operator (200 with the recorded approval; 202 is declared but no longer produced).", "approvals")
             .ok(200, r("AdminApproval"))
             .ok(202, r("AdminApproval"))
-            .errors(&["not_pending", "arguments_mismatch"]),
+            .errors(&["approval_owner_interactive_only", "not_pending", "arguments_mismatch"]),
     ]
 }
 

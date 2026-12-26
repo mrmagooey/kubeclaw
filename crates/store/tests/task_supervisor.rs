@@ -20,6 +20,7 @@ async fn job(pool: &PgPool, principal: PrincipalId, supervisor: Option<Uuid>) ->
     let id = Uuid::new_v4();
     let ext = task::job_external_id(id);
     let new = NewTask {
+        scope_from: None,
         chain_depth: 0,
         source: "job",
         id: Some(id),

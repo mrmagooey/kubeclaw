@@ -798,6 +798,7 @@ async fn a_workload_rotate_ignores_ttl_secs_and_a_legacy_rotate_still_validates_
 
 fn host_entry(id: &str) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Host {
@@ -923,6 +924,7 @@ async fn a_stored_over_cap_manifest_loads_but_must_be_trimmed_on_re_put() {
                 namespace: "acme-docs".into(),
                 service_account: "docs-index".into(),
             }),
+            tool_timeouts: Default::default(),
         },
     )
     .await

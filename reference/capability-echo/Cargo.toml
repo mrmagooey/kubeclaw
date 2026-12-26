@@ -23,6 +23,7 @@ anyhow = { workspace = true }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 base64 = "0.22"
+futures-util = "0.3"
 
 [dev-dependencies]
 # Tests mint tokens (the broker does this in production).

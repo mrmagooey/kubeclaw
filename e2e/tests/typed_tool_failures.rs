@@ -221,7 +221,9 @@ fn an_unavailable_capability_is_noted_in_the_system_prompt_only_never_in_a_messa
         assert_eq!(done["text"].as_str(), Some(format!("echo: {text}").as_str()), "{label}: {done}");
         for c in calls {
             let system = c["system"].as_str().unwrap_or_default();
-            assert!(system.ends_with(GHOST_NOTE), "{label}: the system prompt ends with the ghost note: {c}");
+            // The note is the operational paragraph of the system prompt; the speaker-label paragraph of an adapter that does not declare
+            // its conversations direct (channel-http here) follows it.
+            assert!(system.contains(GHOST_NOTE), "{label}: the system prompt carries the ghost note: {c}");
             assert!(!system.contains("capability echo is currently unavailable"), "{label}: a healthy capability gets no note: {c}");
         }
     };

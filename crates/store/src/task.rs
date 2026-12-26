@@ -404,6 +404,10 @@ pub struct NewTask<'a> {
     /// `Some` for a background agent run started by a capability under its own running task (spec 5.2): the start is then atomic with
     /// the parent's state, deadline, child count and nested-call budget. `None` for everything else.
     pub parent: Option<ParentLink<'a>>,
+    /// The task whose target scope and scope root this task copies (docs/specs/2026-12-24-v2-task-target-scope.md TS8): the INSERT
+    /// reads both columns of that row, so `None` or an unscoped or missing row leaves the task unscoped. Mandatory, no default: every
+    /// constructor decides. `None` only for a start by an API key.
+    pub scope_from: Option<uuid::Uuid>,
 }
 
 /// The parent a child task is started under, and the limits the start enforces atomically (lock order in [`lock_parent`]).
@@ -417,6 +421,21 @@ pub struct ParentLink<'a> {
     pub max_nested_calls: i32,
     /// The parent must have at least this many seconds left (30).
     pub min_remaining_secs: i64,
+    /// What the start does with the parent's target scope, decided under the parent row lock
+    /// (docs/specs/2026-12-24-v2-task-target-scope.md TS6).
+    pub scope: ScopeStart<'a>,
+}
+
+/// The target scope decision of a parent-linked start. `Set` carries the canonical scope as JSON: the store never sees the broker's
+/// types, and equality is `serde_json::Value` equality (jsonb reorders object members).
+#[derive(Debug, Clone, Copy)]
+pub enum ScopeStart<'a> {
+    /// The body carried no scope: a scoped parent is inherited; an unscoped one stays unscoped unless `required` (a `scoped: true`
+    /// entry), which refuses with [`CreateOutcome::TargetScopeRequired`].
+    Inherit { required: bool },
+    /// The body carried this canonical scope: set it on an unscoped parent that has no agent child row yet, accept it when equal to
+    /// the parent's, refuse a different one.
+    Set(&'a serde_json::Value),
 }
 
 /// The parent's remaining time suffices: exact, `left >= min`.
@@ -460,6 +479,12 @@ pub enum CreateOutcome {
     TaskBudgetExceeded,
     /// `parent` set: the user's running cap is reached; nothing was written (a born-cancelled row would burn the key).
     TaskLimit,
+    /// `parent` set: the entry needs a target scope and the parent has none; nothing was written or spent.
+    TargetScopeRequired,
+    /// `parent` set: the parent has a different target scope; nothing was written or spent.
+    TargetScopeConflict,
+    /// `parent` set: a scope was sent for an unscoped parent that already has an agent child row; nothing was written or spent.
+    TargetScopeTooLate,
 }
 
 /// The only `origin_tool` an agent task may carry unfiltered (D11): a constant, not a model-influenced name.
@@ -584,14 +609,15 @@ async fn create_task_inner(
     let inserted: Option<TaskRowRaw> = sqlx::query_as(&format!(
         "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
             conversation_ref, conversation_id, origin_turn_id, description, deadline_at, \
-            status, ended_at, cancelled_by, cancel_reason, job_reaped_at, origin_tool, chain_depth, supervisor_instance, parent_task_id) \
+            status, ended_at, cancelled_by, cancel_reason, job_reaped_at, origin_tool, chain_depth, supervisor_instance, parent_task_id, target_scope, target_scope_root) \
          VALUES (COALESCE($12::uuid, gen_random_uuid()), $13::text, $1, $2, $11, $3, $4, $5, $6, $7, $8, \
             LEAST(now() + $9::bigint * interval '1 second', $18::timestamptz), \
             CASE WHEN $10::text IS NULL THEN 'running' ELSE 'cancelled' END, \
             CASE WHEN $10::text IS NULL THEN NULL ELSE now() END, \
             CASE WHEN $10::text IS NULL THEN NULL ELSE 'system:' || $10::text END, \
             $10::text, \
-            CASE WHEN $13::text = 'job' AND $10::text IS NOT NULL THEN now() END, $14::text, $15::int, $16::uuid, $17::uuid) \
+            CASE WHEN $13::text = 'job' AND $10::text IS NOT NULL THEN now() END, $14::text, $15::int, $16::uuid, $17::uuid, \
+            (SELECT target_scope FROM task WHERE id = $19::uuid), (SELECT target_scope_root FROM task WHERE id = $19::uuid)) \
          ON CONFLICT (source, capability, external_key) DO NOTHING \
          RETURNING {COLS}"
     ))
@@ -613,6 +639,7 @@ async fn create_task_inner(
     .bind(supervisor)
     .bind(new.parent.as_ref().map(|p| p.id.0))
     .bind(parent_deadline)
+    .bind(new.scope_from)
     .fetch_optional(&mut *tx)
     .await?;
     let outcome = match inserted {
@@ -698,6 +725,7 @@ struct ParentState {
     nested_calls: i32,
     chain_depth: i32,
     principal: uuid::Uuid,
+    target_scope: Option<serde_json::Value>,
 }
 
 /// Where a child is started: the conversation and channel the parent must be in.
@@ -721,7 +749,7 @@ impl ParentState {
 }
 
 const PARENT_STATE_SQL: &str = "SELECT status, source, capability, channel_instance_id, conversation_ref, conversation_id, deadline_at, \
-                extract(epoch from deadline_at - now())::float8 AS left_secs, nested_calls, chain_depth, principal \
+                extract(epoch from deadline_at - now())::float8 AS left_secs, nested_calls, chain_depth, principal, target_scope \
          FROM task WHERE id = $1";
 
 /// A READ-ONLY look at the parent of a start, before anything is spent: the same refusals, in the same order, that [`lock_parent`] answers
@@ -746,6 +774,9 @@ pub async fn precheck_parent(
     };
     if !enough_time_left(state.left_secs, link.min_remaining_secs) {
         return Ok(Err(CreateOutcome::ParentDeadlineTooClose));
+    }
+    if let Some(refused) = scope_refusal(pool, &state, link).await? {
+        return Ok(Err(refused));
     }
     let kids: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE parent_task_id = $1 AND status = 'running'")
         .bind(link.id.0)
@@ -800,6 +831,10 @@ async fn lock_parent(
     if !enough_time_left(state.left_secs, link.min_remaining_secs) {
         return refused(CreateOutcome::ParentDeadlineTooClose);
     }
+    // (c2) the target scope, decided under the same lock (docs/specs/2026-12-24-v2-task-target-scope.md TS6): a refusal here has written and spent nothing.
+    if let Some(out) = apply_scope_start(tx, new, link, &state).await? {
+        return refused(out);
+    }
     // (d) the running children, exact because the parent row is locked.
     let kids: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM task WHERE parent_task_id = $1 AND status = 'running'",
@@ -822,6 +857,99 @@ async fn lock_parent(
         return refused(CreateOutcome::TaskBudgetExceeded);
     }
     Ok(Ok(state.deadline_at))
+}
+
+/// The start rule on the parent's row (docs/specs/2026-12-24-v2-task-target-scope.md TS6): `None` lets the start go on (scope absent, equal or settable). `has_agent_child` is
+/// only read for a `Set` on an unscoped parent.
+async fn scope_refusal(
+    ex: impl sqlx::PgExecutor<'_>,
+    state: &ParentState,
+    link: &ParentLink<'_>,
+) -> anyhow::Result<Option<CreateOutcome>> {
+    Ok(match (&state.target_scope, link.scope) {
+        (None, ScopeStart::Inherit { required: true }) => Some(CreateOutcome::TargetScopeRequired),
+        (None, ScopeStart::Set(_)) if has_agent_child(ex, link.id).await? => Some(CreateOutcome::TargetScopeTooLate),
+        (Some(have), ScopeStart::Set(sent)) if have != sent => Some(CreateOutcome::TargetScopeConflict),
+        _ => None,
+    })
+}
+
+/// Any agent child row of the task, ended or not (docs/specs/2026-12-24-v2-task-target-scope.md TS6). Job and capability tasks are not child rows (no `parent_task_id`).
+async fn has_agent_child(ex: impl sqlx::PgExecutor<'_>, id: TaskId) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM task WHERE parent_task_id = $1 AND source = 'agent')")
+        .bind(id.0)
+        .fetch_one(ex)
+        .await?)
+}
+
+/// The locked parent's scope step: refuse as [`scope_refusal`] says, else set the scope of an unscoped parent. The child insert
+/// then copies it in this transaction, which needs `scope_from` to name the parent.
+async fn apply_scope_start(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    new: &NewTask<'_>,
+    link: &ParentLink<'_>,
+    state: &ParentState,
+) -> anyhow::Result<Option<CreateOutcome>> {
+    if let Some(refused) = scope_refusal(&mut **tx, state, link).await? {
+        return Ok(Some(refused));
+    }
+    // The parent may be a scoped copy (a capability task a scoped run created): its root is an ancestor and the copy preserves it.
+    if state.target_scope.is_some() || matches!(link.scope, ScopeStart::Set(_)) {
+        anyhow::ensure!(new.scope_from == Some(link.id.0), "a start under a scoped parent copies the scope from the parent");
+    }
+    if let (None, ScopeStart::Set(scope)) = (&state.target_scope, link.scope) {
+        let set = sqlx::query("UPDATE task SET target_scope = $2, target_scope_root = id WHERE id = $1 AND target_scope IS NULL")
+            .bind(link.id.0)
+            .bind(scope)
+            .execute(&mut **tx)
+            .await?;
+        anyhow::ensure!(set.rows_affected() == 1, "the locked parent's scope was not set");
+    }
+    Ok(None)
+}
+
+/// The scope task `id` carries: `(root, canonical value as stored)`, `None` when the row is unscoped or missing. The value is jsonb
+/// as stored: re-canonicalise before it is shown, hashed or put in a token.
+pub async fn target_scope_of(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<(uuid::Uuid, serde_json::Value)>> {
+    Ok(target_scope_lookup(pool, id).await?.flatten())
+}
+
+/// [`target_scope_of`] that tells a missing row (`None`) from an unscoped one (`Some(None)`): a call that needs the answer to be
+/// certain refuses on the first.
+pub async fn target_scope_lookup(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<Option<(uuid::Uuid, serde_json::Value)>>> {
+    let row: Option<(Option<uuid::Uuid>, Option<serde_json::Value>)> =
+        sqlx::query_as("SELECT target_scope_root, target_scope FROM task WHERE id = $1")
+            .bind(id.0)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|r| match r {
+        (Some(root), Some(scope)) => Some((root, scope)),
+        _ => None,
+    }))
+}
+
+/// Which of `roots` have a task row that is still running with that `target_scope_root` (the root's own row or any copy that inherited
+/// its scope). The policy sweep keeps the per-task policies of exactly these (docs/specs/2026-12-24-v2-task-target-scope.md TS38). Uses
+/// `task_target_scope_root_idx`.
+pub async fn roots_with_running_tasks(pool: &PgPool, roots: &[uuid::Uuid]) -> anyhow::Result<std::collections::HashSet<uuid::Uuid>> {
+    if roots.is_empty() {
+        return Ok(Default::default());
+    }
+    let rows: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT DISTINCT target_scope_root FROM task WHERE target_scope_root = ANY($1) AND status = 'running'")
+        .bind(roots)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// The canonical scope carried by any running task row of `root` (the root's own row or a copy that inherited it), `None` when no row of
+/// the root runs. The policy sweep rebuilds a root's policies from it, so a root row that ended or was purged while a copy runs does not
+/// hide the scope.
+pub async fn running_scope_of_root(pool: &PgPool, root: uuid::Uuid) -> anyhow::Result<Option<serde_json::Value>> {
+    Ok(sqlx::query_scalar("SELECT target_scope FROM task WHERE target_scope_root = $1 AND status = 'running' AND target_scope IS NOT NULL LIMIT 1")
+        .bind(root)
+        .fetch_optional(pool)
+        .await?)
 }
 
 /// D1: the largest `chain_depth` among the given task rows (any source), `None` when none of them exists. A follow-up turn's depth is
@@ -1028,6 +1156,7 @@ pub async fn complete_task_in_tx(
     .await?
     .rows_affected();
     if timed_out == 1 {
+        end_job_row_in_tx(tx, source, row.id.0).await?;
         // A system transition is audited too (spec R9): principal NULL = the coordinator itself.
         sqlx::query(
             "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
@@ -1066,6 +1195,7 @@ pub async fn complete_task_in_tx(
     .bind(filtered.as_str())
     .fetch_one(&mut **tx)
     .await?;
+    end_job_row_in_tx(tx, source, row.id.0).await?;
     let (result_text, result_truncated) = crate::task_event_outbox::result_text_of(
         content,
         crate::task_event_outbox::RESULT_MAX_CHARS,
@@ -1077,6 +1207,15 @@ pub async fn complete_task_in_tx(
     )
     .await?;
     Ok((CompleteOutcome::Completed(TaskRow::try_from(done)?), true))
+}
+
+/// Ends the egress registry row of a `job` task in the transaction that moved the task out of `running`, so a crash cannot leave
+/// a finished task with a live row. Other sources have no such row.
+async fn end_job_row_in_tx(tx: &mut Transaction<'_, Postgres>, source: &str, id: Uuid) -> anyhow::Result<()> {
+    if source == "job" {
+        crate::egress::end_jobs(&mut **tx, &[id]).await?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1099,9 +1238,12 @@ async fn finish_cancel(
         return Ok(CancelTaskOutcome::AlreadyFinished(status));
     }
     sqlx::query(
-        "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = $2, \
-                cancel_reason = 'cancelled' \
-         WHERE id = $1 AND status = 'running'",
+        "WITH upd AS ( \
+             UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = $2, \
+                    cancel_reason = 'cancelled' \
+             WHERE id = $1 AND status = 'running' RETURNING id, source) \
+         UPDATE egress_workload w SET ended_at = now() FROM upd \
+         WHERE upd.source = 'job' AND w.job_id = upd.id AND w.ended_at IS NULL",
     )
     .bind(id.0)
     .bind(cancelled_by)
@@ -1246,6 +1388,12 @@ pub async fn running_task(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<Ru
     ))
 }
 
+/// The task a run's task-scoped resources (warm sandbox, volumes) belong to: the parent task of a child run, else the task itself.
+/// `None` when the task does not exist.
+pub async fn scope_task_of(pool: &PgPool, task: TaskId) -> anyhow::Result<Option<Uuid>> {
+    Ok(sqlx::query_scalar("SELECT COALESCE(parent_task_id, id) FROM task WHERE id = $1").bind(task.0).fetch_optional(pool).await?)
+}
+
 /// The capability's SERVICE principal `svc:<capability>`: `(status, token_epoch)`, `None` when it does not exist
 /// (the caller refuses: a task delegation whose service principal is gone must not be admitted).
 pub async fn service_principal_state(
@@ -1321,6 +1469,7 @@ pub async fn task_budget_remaining(
 
 /// Sweeper step 1: times out up to `limit` overdue running tasks (delivery `pending`, due now), auditing each and writing its
 /// `on_task_complete` outbox rows (one `event_id` per task, no result) in the same statement.
+/// Ends the registry rows of the `job` tasks it moves in the same statement; `limit` is silently clamped to `egress::MAX_END_BATCH`.
 pub async fn timeout_overdue(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<TaskId>> {
     let hooks = crate::task_event_outbox::hook_names();
     let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
@@ -1336,6 +1485,8 @@ pub async fn timeout_overdue(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<Ta
              SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
                     'task timed out: deadline passed', \
                     CASE WHEN source = 'job' THEN 'tool:' WHEN source = 'agent' THEN 'agent:' ELSE 'capability:' END || capability FROM upd), \
+         ended AS (UPDATE egress_workload w SET ended_at = now() FROM upd \
+                   WHERE upd.source = 'job' AND w.job_id = upd.id AND w.ended_at IS NULL), \
          ev AS (SELECT id, gen_random_uuid() AS event_id FROM upd), \
          ins AS ( \
              INSERT INTO task_event_outbox (event_id, task_id, principal, capability, status, occurred_at) \
@@ -1344,7 +1495,7 @@ pub async fn timeout_overdue(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<Ta
              WHERE upd.parent_task_id IS NULL) \
          SELECT id FROM upd",
     )
-    .bind(limit)
+    .bind(limit.min(crate::egress::MAX_END_BATCH as i64))
     .bind(&hooks[..])
     .fetch_all(pool)
     .await?;
@@ -1542,6 +1693,7 @@ pub async fn mark_job_reaped(pool: &PgPool, id: TaskId) -> anyhow::Result<bool> 
 /// declares `background` (`system:background_undeclared`). Batched, `SKIP LOCKED`, audited with a NULL principal in
 /// the same statement, exactly like `cancel_removed_capabilities`. A re-registration with a new digest or narrowed
 /// `uses` does NOT cancel (D7): only the declaration matters.
+/// Ends the registry rows of the `job` tasks it moves in the same statement; `limit` is silently clamped to `egress::MAX_END_BATCH`.
 pub async fn cancel_removed_tools(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
     let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
         "WITH due AS ( \
@@ -1558,13 +1710,15 @@ pub async fn cancel_removed_tools(pool: &PgPool, limit: i64) -> anyhow::Result<u
                                          THEN 'background_undeclared' ELSE 'tool_removed' END \
              FROM due WHERE task.id = due.id \
              RETURNING task.id, task.capability, task.cancel_reason), \
+         ended AS (UPDATE egress_workload w SET ended_at = now() FROM upd \
+                   WHERE w.job_id = upd.id AND w.ended_at IS NULL), \
          aud AS ( \
              INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
              SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
                     'task cancelled by system: ' || cancel_reason, 'tool:' || capability FROM upd) \
          SELECT id FROM upd",
     )
-    .bind(limit)
+    .bind(limit.min(crate::egress::MAX_END_BATCH as i64))
     .fetch_all(pool)
     .await?;
     Ok(ids.len() as u64)
@@ -1575,6 +1729,7 @@ pub async fn cancel_removed_tools(pool: &PgPool, limit: i64) -> anyhow::Result<u
 /// them instead of running to its deadline, and what stops a background subagent run (its watcher re-reads the row). Batched,
 /// `SKIP LOCKED`, audited with a NULL principal in the same
 /// statement, exactly like `cancel_removed_tools`. Capability rows are not touched (their delivery is refused).
+/// Ends the registry rows of the `job` tasks it moves in the same statement; `limit` is silently clamped to `egress::MAX_END_BATCH`.
 pub async fn cancel_disabled_principal_jobs(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
     let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
         "WITH due AS ( \
@@ -1587,13 +1742,15 @@ pub async fn cancel_disabled_principal_jobs(pool: &PgPool, limit: i64) -> anyhow
                     cancelled_by = 'system:principal_disabled', cancel_reason = 'principal_disabled' \
              FROM due WHERE task.id = due.id \
              RETURNING task.id, task.capability, task.source, task.cancel_reason), \
+         ended AS (UPDATE egress_workload w SET ended_at = now() FROM upd \
+                   WHERE upd.source = 'job' AND w.job_id = upd.id AND w.ended_at IS NULL), \
          aud AS ( \
              INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
              SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
                     'task cancelled by system: ' || cancel_reason, CASE WHEN source = 'agent' THEN 'agent:' ELSE 'tool:' END || capability FROM upd) \
          SELECT id FROM upd",
     )
-    .bind(limit)
+    .bind(limit.min(crate::egress::MAX_END_BATCH as i64))
     .fetch_all(pool)
     .await?;
     Ok(ids.len() as u64)
@@ -1602,16 +1759,19 @@ pub async fn cancel_disabled_principal_jobs(pool: &PgPool, limit: i64) -> anyhow
 /// Ends ONE running task as cancelled by the system (`system:<reason>`), unaudited: the caller is undoing its own half-finished
 /// start (an agent run whose `agent_run` row could not be written), so the task never runs or delivers. `true` when it moved.
 pub async fn cancel_task_system(pool: &PgPool, id: TaskId, reason: &'static str) -> anyhow::Result<bool> {
-    Ok(sqlx::query(
-        "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:' || $2::text, cancel_reason = $2 \
-         WHERE id = $1 AND status = 'running'",
+    let moved: i64 = sqlx::query_scalar(
+        "WITH upd AS ( \
+             UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:' || $2::text, cancel_reason = $2 \
+             WHERE id = $1 AND status = 'running' RETURNING id, source), \
+         ended AS (UPDATE egress_workload w SET ended_at = now() FROM upd \
+                   WHERE upd.source = 'job' AND w.job_id = upd.id AND w.ended_at IS NULL) \
+         SELECT count(*) FROM upd",
     )
     .bind(id.0)
     .bind(reason)
-    .execute(pool)
-    .await?
-    .rows_affected()
-        == 1)
+    .fetch_one(pool)
+    .await?;
+    Ok(moved == 1)
 }
 
 /// One round trip for a background subagent run's watcher: the task is still `running` and not past its deadline AND the principal is
@@ -2092,6 +2252,54 @@ pub async fn record_progress(
     }
     Ok(ProgressOutcome::RateLimited {
         retry_after_secs: wait.unwrap_or(1).max(1) as u64,
+    })
+}
+
+/// The result of [`set_run_progress_note`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunProgress {
+    Recorded,
+    /// The previous note on this task is younger than `PROGRESS_MIN_INTERVAL_SECS`.
+    RateLimited,
+    /// Not `running`, past its deadline, or no such row.
+    NotRunning,
+}
+
+/// Stores a progress note on a background run's own task (docs/specs/2026-12-24-v2-long-running-tools.md LT18). ONE guarded
+/// `UPDATE`: still running, deadline in the future, previous note older than the interval (the database clock decides). No
+/// transaction and no row lock. Only a task some `agent_run` row names (a run's own task) is written. Zero rows: one read tells a
+/// task that is not running (or missing, past its deadline, or no run's) from one that was rate limited. It never writes `status` and never moves `deadline_at`. A NUL in `note` becomes U+FFFD.
+pub async fn set_run_progress_note(
+    pool: &PgPool,
+    task_id: Uuid,
+    note: &str,
+) -> anyhow::Result<RunProgress> {
+    let note = scrub_nul_str(note);
+    let updated = sqlx::query(
+        "UPDATE task SET progress_note = $2, progress_at = now() \
+         WHERE id = $1 AND status = 'running' AND deadline_at > now() \
+           AND EXISTS (SELECT 1 FROM agent_run WHERE task_id = task.id) \
+           AND (progress_at IS NULL OR progress_at <= now() - $3::bigint * interval '1 second')",
+    )
+    .bind(task_id)
+    .bind(note.as_ref())
+    .bind(PROGRESS_MIN_INTERVAL_SECS)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if updated == 1 {
+        return Ok(RunProgress::Recorded);
+    }
+    let running: Option<bool> = sqlx::query_scalar(
+        "SELECT status = 'running' AND deadline_at > now() FROM task \
+         WHERE id = $1 AND EXISTS (SELECT 1 FROM agent_run WHERE task_id = task.id)",
+    )
+    .bind(task_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(match running {
+        Some(true) => RunProgress::RateLimited,
+        _ => RunProgress::NotRunning,
     })
 }
 

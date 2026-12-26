@@ -52,7 +52,13 @@ fn golden_tokens_are_byte_stable() {
     assert_eq!(ring.sign(&full_claims()).unwrap(), GOLDEN_FULL);
     assert_eq!(ring.sign(&probe_claims()).unwrap(), GOLDEN_PROBE);
     let broker = ring
-        .mint_until("w", "p", &[CredentialId("c1".to_string())], GOLDEN_EXP)
+        .mint_until(
+            "w",
+            "p",
+            &[CredentialId("c1".to_string())],
+            GOLDEN_EXP,
+            &kubeclaw_broker::ScopeClaim::Unscoped,
+        )
         .unwrap();
     assert_eq!(broker, GOLDEN_BROKER);
 }

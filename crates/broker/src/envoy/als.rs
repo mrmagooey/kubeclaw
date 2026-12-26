@@ -137,6 +137,8 @@ fn who_of(info: &SlotInfo) -> Who<'_> {
         principal: &info.principal,
         workload: &info.workload,
         turn: info.turn.as_deref().unwrap_or(""),
+        scope_root: &info.scope_root,
+        note: None,
     }
 }
 

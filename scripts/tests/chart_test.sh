@@ -74,6 +74,7 @@ cat >"$T/rows.want" <<'ROWS'
 23 envoy-broker-probes-ports
 24 envoy-broker-containers
 25 envoy-broker-volumes
+26 broker-binding-env
 ROWS
 find scripts/chart -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
 diff -u "$T/rows.want" "$T/rows" >/dev/null; check "the substitution table is in the pinned execution order" $?
@@ -105,6 +106,7 @@ allowed = re.compile(
     r"|\.Values\.broker\.envoy\.image\.(?:repository|tag)"
     r"|if \.Values\.coordinator\.ha\.enabled|include \"kubeclaw\.coordinator\.(?:drain|replicas)\" \.(?: \| quote)?"
     r"|add \(include \"kubeclaw\.coordinator\.drain\" \. \| int\) 45"
+    r"|include \"kubeclaw\.broker\.(?:podBinding|jobRegistryGrace)\" \. \| quote"
     r"|\.Release\.Namespace(?: \| quote)?"
     r"|\.Values\.(?:image|network|postgres\.storage|oidc|broker\.catalogJson)\b.*"
     r") -?\}\}$"
@@ -252,6 +254,13 @@ def load(name):
             continue
         md = o["metadata"]
         out[f'{o["kind"]}/{md.get("namespace", "")}/{md["name"]}'] = o
+    if not name.startswith("kustomize"):
+        # The chart always renders the broker's two binding variables (their defaults equal the broker's built-in ones); the kustomize
+        # base sets neither, so they are dropped from every chart-side render before any comparison with it.
+        bd = [o for o in out.values() if o["kind"] == "Deployment" and o["metadata"]["name"] == "broker"][0]
+        for c in bd["spec"]["template"]["spec"]["containers"]:
+            if c["name"] == "broker":
+                c["env"] = [e for e in c["env"] if not e["name"].startswith(("KUBECLAW_BROKER_POD_BINDING", "KUBECLAW_BROKER_JOB_REGISTRY_GRACE"))]
     return out
 
 def flat(o, p=""):

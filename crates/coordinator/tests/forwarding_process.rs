@@ -1,8 +1,9 @@
 //! Cross-replica forwarding with REAL `kubeclaw-coordinator` binaries on one database and one shared keyring (HA R10, Task 8).
 //!
 //! The model is a gated stub Anthropic server in this process: every request of a turn is held until released, while a gateway call
-//! of a test (its body carries [`MARKER`]) is answered at once and counted apart. Replica A runs a real inbound turn held in the model,
-//! so it owns a live turn at execution 0; tokens for that turn are minted with the shared keyring.
+//! of a test (its body carries [`MARKER`]) is answered at once and counted apart. Replica A runs a real inbound turn held INSIDE a call
+//! of the capability `rag` that parks, so it owns a live turn at execution 0 with a call in flight; a delegation of that call is what a
+//! test presents to the gateway (the one the capability received, re-signed with the shared keyring when a test changes its `via`).
 //!
 //! Nothing here sleeps for synchronisation: every wait is an `until` on a table, a route or a metric with a deadline. Freezes are
 //! SIGSTOP/SIGCONT, death is SIGKILL, and a lapsed lease is a SQL backdate. The only fixed windows are "nothing further happens" checks.
@@ -14,8 +15,8 @@ use common::binary::Coordinator;
 use common::llm_stub::LlmStub;
 use common::mcp_stub::McpStub;
 use common::process::{
-    connect, count, facts, gateway_post, insert_instance_and_user, mint_turn_token, replica_id,
-    send_inbound, until, Adapter, GatewayReply, START,
+    connect, count, facts, gateway_post, insert_instance_and_user, replica_id, send_inbound, until,
+    Adapter, GatewayReply, START,
 };
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -48,6 +49,10 @@ struct Rig {
     stub: LlmStub,
     ring: String,
     user: Uuid,
+    /// The capability `rag`: a turn of [`Rig::new`] is held in its parked `lookup` call.
+    callee: McpStub,
+    /// The turn is held in a call (not in the model or an approval).
+    in_call: bool,
     reps: Vec<Coordinator>,
     ids: Vec<Uuid>,
     adapter: Option<Adapter>,
@@ -67,16 +72,23 @@ impl Drop for Rig {
 
 impl Rig {
     async fn new() -> Rig {
-        Self::with_stub(LlmStub::gated_except(MARKER).await).await
+        let stub = LlmStub::gated_except_calling(MARKER, "rag__lookup", json!({"q": 1}), 2).await;
+        Self::build(stub, true).await
     }
 
     async fn with_stub(stub: LlmStub) -> Rig {
+        Self::build(stub, false).await
+    }
+
+    async fn build(stub: LlmStub, in_call: bool) -> Rig {
         use kubeclaw_test_support::fixtures::grant_role;
         let (url, g) = kubeclaw_test_support::fresh_db_url().await;
         let pool = PgPool::connect(&url).await.unwrap();
         let user = insert_instance_and_user(&pool, CHAN).await;
-        sqlx::query("INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses) VALUES ('rag', $1, 'http://rag:8080/mcp', '{}', '{}', '{\"llm\": true}'::jsonb)")
+        let callee = McpStub::start().await;
+        sqlx::query("INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses) VALUES ('rag', $1, $2, '{}', '{}', '{\"llm\": true}'::jsonb)")
             .bind(format!("registry.example/rag@sha256:{}", "0".repeat(64)))
+            .bind(callee.endpoint())
             .execute(&pool)
             .await
             .unwrap();
@@ -103,6 +115,8 @@ impl Rig {
             stub,
             ring: kubeclaw_broker::KeyRing::generate("k1").to_json().unwrap(),
             user,
+            callee,
+            in_call,
             reps: Vec::new(),
             ids: Vec::new(),
             adapter: None,
@@ -160,18 +174,40 @@ impl Rig {
         send_inbound(&adapter, CONV, "k-1").await;
         self.adapter = Some(adapter);
         self.stub.wait_calls(1).await;
+        if self.in_call {
+            until("the turn's call is parked in the capability", || async {
+                (self.callee.dialled() >= 1).then_some(())
+            })
+            .await;
+        }
         let owner = self.ids[at];
         let (id, f) = until("the running turn row", || async { facts(&self.pool).await }).await;
         assert_eq!((f.0.as_str(), f.2), ("running", owner), "{f:?}");
         (id.to_string(), f.3)
     }
 
-    fn token(&self, turn: &str, epoch: i32) -> String {
-        self.token_via("capability:rag", turn, epoch)
+    async fn token(&self, turn: &str, epoch: i32) -> String {
+        self.token_via("capability:rag", turn, epoch).await
     }
 
-    fn token_via(&self, via: &str, turn: &str, epoch: i32) -> String {
-        mint_turn_token(&self.ring, self.user, via, CHAN, CONV, turn, epoch)
+    /// A delegation of the turn's call in flight at `epoch` (waits for the replica running that execution to dial the capability),
+    /// presented as `via`.
+    async fn token_via(&self, via: &str, turn: &str, epoch: i32) -> String {
+        let ring = kubeclaw_broker::KeyRing::from_json(&self.ring).unwrap();
+        let mut claims = until(
+            "a call of the turn at that execution is in flight",
+            || async {
+                self.callee.delegations().iter().rev().find_map(|d| {
+                    let c = ring.verify_delegation(d).ok()?;
+                    (c.turn_id.as_deref() == Some(turn) && c.epoch.unwrap_or(0) == epoch)
+                        .then_some(c)
+                })
+            },
+        )
+        .await;
+        claims.via = via.to_string();
+        ring.mint_delegation(&claims, std::time::Duration::from_secs(300))
+            .unwrap()
     }
 
     /// The owner row of the turn: `(owner, execution)`.
@@ -201,7 +237,7 @@ async fn a_gateway_call_sent_to_the_non_owner_is_served_by_the_owner() {
     let a = r.launch().await;
     let b = r.launch().await;
     let (turn, epoch) = r.hold_turn_on(a).await;
-    let token = r.token(&turn, epoch);
+    let token = r.token(&turn, epoch).await;
     let (a_ok, b_fwd) = (r.n(a, MSG_OK), r.n(b, FWD_OK));
 
     let reply = r.message(b, &token).await;
@@ -240,7 +276,7 @@ async fn a_thawed_ex_owner_refuses_a_call_through_a_stale_cache_entry_and_the_ne
     assert_eq!(e0, 0);
 
     // C forwards one call to A and so caches A as the owner of the turn.
-    let reply = r.message(c, &r.token(&turn, 0)).await;
+    let reply = r.message(c, &r.token(&turn, 0).await).await;
     assert_eq!(reply.status, 200, "{}", reply.text);
     assert_eq!(r.n(c, FWD_OK), 1.0);
     assert_eq!(r.stub.marked_calls(), 1);
@@ -256,7 +292,7 @@ async fn a_thawed_ex_owner_refuses_a_call_through_a_stale_cache_entry_and_the_ne
     r.reps[a].sigcont();
 
     // The call carries B's execution. C's cached entry still names A: A answers 421 before applying anything and C looks up again.
-    let reply = r.message(c, &r.token(&turn, 1)).await;
+    let reply = r.message(c, &r.token(&turn, 1).await).await;
     assert_eq!(reply.status, 200, "{}", reply.text);
     assert_eq!(r.n(c, FWD_RETRIED), 1.0, "served after one 421");
     assert_eq!(r.n(c, FWD_CHANGED), 0.0);
@@ -296,7 +332,7 @@ async fn a_call_to_a_replica_killed_with_kill9_answers_503_until_the_row_ages_ou
     r.reps[a].kill9();
 
     // A's row still reads alive (its heartbeat has not aged): C dials it, is refused twice and answers 503, not turn_ended.
-    let reply = r.message(c, &r.token(&turn, 0)).await;
+    let reply = r.message(c, &r.token(&turn, 0).await).await;
     assert_eq!(reply.status, 503, "{}", reply.text);
     assert!(reply.text.contains("owner_unavailable"), "{}", reply.text);
     assert_eq!(r.n(c, FWD_UNREACHABLE), 1.0);
@@ -308,7 +344,7 @@ async fn a_call_to_a_replica_killed_with_kill9_answers_503_until_the_row_ages_ou
         (r.owner_of(&turn).await == (r.ids[b], 1)).then_some(())
     })
     .await;
-    let reply = r.message(c, &r.token(&turn, 1)).await;
+    let reply = r.message(c, &r.token(&turn, 1).await).await;
     assert_eq!(reply.status, 200, "{}\n", reply.text);
     assert_eq!(r.stub.marked_calls(), 1, "the new owner served it");
     assert_eq!(r.n(c, FWD_NO_OWNER), 0.0);
@@ -332,7 +368,7 @@ async fn a_call_after_the_killed_owners_row_aged_out_with_no_takeover_answers_tu
     .execute(&r.pool)
     .await
     .unwrap();
-    let reply = r.message(c, &r.token(&turn, 0)).await;
+    let reply = r.message(c, &r.token(&turn, 0).await).await;
     assert_eq!(
         (reply.status, reply.code().as_str()),
         (401, "turn_ended"),
@@ -348,16 +384,10 @@ async fn a_call_after_the_killed_owners_row_aged_out_with_no_takeover_answers_tu
 async fn a_turn_scope_cancel_through_the_non_owner_cancels_the_owners_call() {
     let _s = SERIAL.lock().await;
     let mut r = Rig::new().await;
-    let callee = McpStub::start().await;
-    sqlx::query("UPDATE capability_manifest SET endpoint = $1 WHERE name = 'rag'")
-        .bind(callee.endpoint())
-        .execute(&r.pool)
-        .await
-        .unwrap();
     let a = r.launch().await;
     let b = r.launch().await;
     let (turn, epoch) = r.hold_turn_on(a).await;
-    let token = r.token_via("capability:summarise", &turn, epoch);
+    let token = r.token_via("capability:summarise", &turn, epoch).await;
     let call = json!({"jsonrpc": "2.0", "id": 41, "method": "tools/call", "params": {"name": "rag__lookup", "arguments": {"q": 1}}});
 
     // The call goes to B, is forwarded to A, and parks in the capability.
@@ -367,8 +397,9 @@ async fn a_turn_scope_cancel_through_the_non_owner_cancels_the_owners_call() {
         tokio::spawn(
             async move { gateway_post(&b_gateway, "/mcp", &call_token, &call, &[]).await },
         );
+    // The turn's own parked call is the first dial; the test's call is the second.
     until("A dials the capability", || async {
-        (callee.dialled() == 1).then_some(())
+        (r.callee.dialled() == 2).then_some(())
     })
     .await;
     // The cancel is posted to B too: the forward step carries it to A, which holds the call.
@@ -386,10 +417,14 @@ async fn a_turn_scope_cancel_through_the_non_owner_cancels_the_owners_call() {
         "{v}"
     );
     until("the capability saw its call dropped", || async {
-        callee.dropped().then_some(())
+        r.callee.dropped().then_some(())
     })
     .await;
-    assert_eq!(callee.dialled(), 1, "only A dialled");
+    assert_eq!(
+        r.callee.dialled(),
+        2,
+        "only A dialled: the turn's call and the test's"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -458,7 +493,7 @@ async fn single_mode_process_serves_a_turn_call_with_no_forward_series_movement(
     let mut r = Rig::new().await;
     let s = r.launch_as(false, &[]).await;
     let (turn, epoch) = r.hold_turn_on(s).await;
-    let reply = r.message(s, &r.token(&turn, epoch)).await;
+    let reply = r.message(s, &r.token(&turn, epoch).await).await;
     assert_eq!(reply.status, 200, "{}", reply.text);
     assert_eq!(r.n(s, MSG_OK), 1.0);
     assert_eq!(r.stub.marked_calls(), 1);

@@ -52,6 +52,7 @@ fn manifest(name: &str, endpoint: &str) -> CapabilityManifest {
         uses: Default::default(),
         identity_claims: None,
         workload: None,
+        tool_timeouts: Default::default(),
     }
 }
 
@@ -1116,6 +1117,7 @@ async fn gateway(fake: Arc<FakeCapability>, health: CapabilityHealth) -> Gw {
     let app = router(Arc::new(state));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let claims = DelegationClaims {
+        cid: None,
         agent_run: None,
         guard_hops: None,
         sub: svc.to_string(),
@@ -1127,6 +1129,7 @@ async fn gateway(fake: Arc<FakeCapability>, health: CapabilityHealth) -> Gw {
         depth: 1,
         epoch: Some(0),
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
     let token = ring
         .mint_delegation(&claims, Duration::from_secs(120))

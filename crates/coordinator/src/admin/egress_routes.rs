@@ -179,3 +179,19 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     .ok(200, page(r("EgressEvent")))
     .errors(&["invalid_reason", "invalid_source"])]
 }
+
+#[cfg(test)]
+mod reason_filter_tests {
+    #[test]
+    fn the_reason_filter_accepts_the_scope_reasons() {
+        let all = super::reasons();
+        for r in ["out_of_scope", "path_not_allowed", "other"] {
+            assert!(all.contains(&r), "{r}: {all:?}");
+        }
+        // Every reason the coordinator stores, then `other`; a new reason is added to the list, not to this count.
+        assert_eq!(all.len(), super::EgressReason::ALL.len() + 1);
+        for r in ["job_ended", "job_unknown", "peer_mismatch"] {
+            assert!(all.contains(&r), "{r}: {all:?}");
+        }
+    }
+}

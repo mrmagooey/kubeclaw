@@ -138,6 +138,7 @@ mod tests {
     fn the_catalog_id_s_is_reserved_for_the_broker_route_prefix() {
         use kubeclaw_broker::{CatalogEntry, CredentialPosition, Destination};
         let entry = |id: &str| CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Host {

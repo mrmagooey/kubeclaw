@@ -169,6 +169,7 @@ fn token(rig: &Rig, pri: &str, svc: Vec<SvcDescriptor>) -> String {
         .unwrap()
         .as_secs() as i64;
     let claims = Claims {
+        tsc: None,
         sub: "user:alice".to_string(),
         workload: "job-1".to_string(),
         creds: Vec::new(),
@@ -178,6 +179,7 @@ fn token(rig: &Rig, pri: &str, svc: Vec<SvcDescriptor>) -> String {
         svc,
         svc_exp: now + 300,
         tid: String::new(),
+        jid: String::new(),
     };
     rig.ring.sign_claims_unchecked_for_tests(&claims).unwrap()
 }
@@ -679,5 +681,204 @@ async fn dynamic_path_equals_what_the_url_parser_sends() {
             sent.push_str(q);
         }
         assert_eq!(a.path_and_query, sent, "{rest}");
+    }
+}
+
+const SCOPE_ROOT: &str = "3f2b6d1e-8a54-4c1f-9d57-0a1b2c3d4e5f";
+
+fn scoped_token(rig: &Rig, targets: serde_json::Value, svc: Vec<SvcDescriptor>) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let scope = crate::TargetScope::parse(&serde_json::json!({ "targets": targets })).unwrap();
+    let claims = Claims {
+        tsc: Some(crate::token::TaskScopeClaim {
+            root: SCOPE_ROOT.to_string(),
+            scope,
+        }),
+        sub: "user:alice".to_string(),
+        workload: uuid::Uuid::from_u128(1).to_string(),
+        creds: Vec::new(),
+        exp: now + 300,
+        typ: crate::token::TYP_BROKER_SCOPED.to_string(),
+        pri: String::new(),
+        svc,
+        svc_exp: now + 300,
+        tid: String::new(),
+        jid: uuid::Uuid::from_u128(1).to_string(),
+    };
+    rig.ring.sign_claims_unchecked_for_tests(&claims).unwrap()
+}
+
+#[tokio::test]
+async fn dynamic_host_outside_the_scope() {
+    let _s = super::super::REFUSAL_SERIAL.lock().await;
+    let r = rig(GOOD, None, Outcome::Value("sk-1", None));
+    let id = Uuid::new_v4();
+    let t = scoped_token(
+        &r,
+        serde_json::json!([{"host": "other.acme.test"}]),
+        vec![operator_desc(id, ServicePosition::Bearer)],
+    );
+    let d = deny(run(&r, meta(&format!("/s/{id}/x"), Some(&t), Some(b"{}"))).await);
+    assert_eq!(d.status, StatusCode::FORBIDDEN);
+    assert_eq!(d.reason, Reason::OutOfScope);
+    assert_eq!(text_of(&d), "destination outside the task target scope");
+    assert_eq!(r.store.reads(), 0, "a refusal reads no secret");
+    let lines = audit_lines(id);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("reason=out_of_scope scope_root="),
+        "{lines:?}"
+    );
+    // A port outside the target's ports is outside as well.
+    let t = scoped_token(
+        &r,
+        serde_json::json!([{"host": "api.acme.test", "ports": [8443]}]),
+        vec![operator_desc(id, ServicePosition::Bearer)],
+    );
+    let d = deny(run(&r, meta(&format!("/s/{id}/x"), Some(&t), Some(b"{}"))).await);
+    assert_eq!(d.reason, Reason::OutOfScope);
+    assert_eq!(r.store.reads(), 0);
+}
+
+#[tokio::test]
+async fn dynamic_service_inside_the_scope_is_allowed_and_path_rules_apply_to_the_forwarded_path() {
+    let _s = super::super::REFUSAL_SERIAL.lock().await;
+    let r = rig(GOOD, None, Outcome::Value("sk-1", None));
+    let id = Uuid::new_v4();
+    let svc = || vec![operator_desc(id, ServicePosition::Bearer)];
+    // In scope by name, no rules: allowed, dialled address is the resolved one.
+    let t = scoped_token(&r, serde_json::json!([{"host": "*.acme.test"}]), svc());
+    let a = allow(run(&r, meta(&format!("/s/{id}/x"), Some(&t), None)).await);
+    assert_eq!(a.dial, sock(&["93.184.216.34"], 443));
+    assert!(a.is_scoped());
+    // The rules see the path as forwarded upstream, `/v1` prefix included.
+    let rules = |path: &str| {
+        serde_json::json!([{
+            "host": "api.acme.test",
+            "requests": {"allow": [{"methods": ["POST"], "path": path}]}
+        }])
+    };
+    let t = scoped_token(&r, rules("/v1/ok/**"), svc());
+    let a = allow(run(&r, meta(&format!("/s/{id}/ok/deep/er"), Some(&t), None)).await);
+    assert!(a.is_scoped());
+    let t = scoped_token(&r, rules("/ok/**"), svc());
+    let d = deny(run(&r, meta(&format!("/s/{id}/ok/x"), Some(&t), None)).await);
+    assert_eq!(d.reason, Reason::PathNotAllowed);
+    assert_eq!(text_of(&d), "request not allowed by the task target scope");
+    let lines = audit_lines(id);
+    let line = lines.last().unwrap();
+    assert!(line.contains("reason=path_not_allowed"), "{line}");
+    assert!(!line.contains("/ok/x"), "never the path: {line}");
+    // Hygiene on the raw forwarded path.
+    let t = scoped_token(&r, rules("/v1/**"), svc());
+    let d = deny(run(&r, meta(&format!("/s/{id}/a%2fb"), Some(&t), None)).await);
+    assert_eq!(d.reason, Reason::PathNotAllowed);
+    // A rule applies, so the method override headers are removed.
+    let mut m = meta(&format!("/s/{id}/x"), Some(&t), None);
+    m.headers
+        .insert("x-http-method-override", HeaderValue::from_static("DELETE"));
+    let a = allow(run(&r, m).await);
+    assert!(a
+        .remove_headers
+        .contains(&HeaderName::from_static("x-http-method-override")));
+}
+
+#[tokio::test]
+async fn a_scoped_dynamic_refusal_reads_no_secret_and_resolves_nothing() {
+    let _s = super::super::REFUSAL_SERIAL.lock().await;
+    // No answers at all: any lookup would fail with a DNS error, not a scope refusal.
+    let r = rig(&[], None, Outcome::Value("sk-1", None));
+    let id = Uuid::new_v4();
+    let t = scoped_token(
+        &r,
+        serde_json::json!([{"host": "elsewhere.test"}]),
+        vec![operator_desc(id, ServicePosition::Bearer)],
+    );
+    let d = deny(run(&r, meta(&format!("/s/{id}/x"), Some(&t), None)).await);
+    assert_eq!(d.reason, Reason::OutOfScope);
+    assert_eq!(r.store.reads(), 0);
+}
+
+#[tokio::test]
+async fn a_cidr_scope_filters_the_dynamic_dial_list() {
+    let _s = super::super::REFUSAL_SERIAL.lock().await;
+    let r = rig(
+        &[("api.acme.test", &["93.184.216.34", "198.51.100.7"])],
+        None,
+        Outcome::Value("sk-1", None),
+    );
+    let id = Uuid::new_v4();
+    let svc = || vec![operator_desc(id, ServicePosition::Bearer)];
+    let t = scoped_token(
+        &r,
+        serde_json::json!([{"cidr": "198.51.100.0/24", "ports": [443]}]),
+        svc(),
+    );
+    let a = allow(run(&r, meta(&format!("/s/{id}/x"), Some(&t), None)).await);
+    assert_eq!(
+        a.dial,
+        sock(&["198.51.100.7"], 443),
+        "only the in-scope address"
+    );
+    let t = scoped_token(
+        &r,
+        serde_json::json!([{"cidr": "203.0.113.0/24", "ports": [443]}]),
+        svc(),
+    );
+    let d = deny(run(&r, meta(&format!("/s/{id}/x"), Some(&t), None)).await);
+    assert_eq!(d.reason, Reason::OutOfScope);
+    assert_eq!(text_of(&d), "destination outside the task target scope");
+}
+
+#[tokio::test]
+async fn a_scoped_token_without_the_descriptor_is_unchanged() {
+    let r = rig(GOOD, None, Outcome::Value("sk-1", None));
+    let id = Uuid::new_v4();
+    let t = scoped_token(&r, serde_json::json!([{"host": "*.acme.test"}]), Vec::new());
+    let d = deny(run(&r, meta(&format!("/s/{id}/x"), Some(&t), None)).await);
+    assert_eq!(d.status, StatusCode::FORBIDDEN);
+    assert_eq!(d.reason, Reason::NotAdmitted);
+    assert_eq!(r.store.reads(), 0);
+}
+
+#[tokio::test]
+async fn a_scoped_dynamic_refusal_line_never_carries_the_path_or_query() {
+    let _s = super::super::REFUSAL_SERIAL.lock().await;
+    let r = rig(GOOD, None, Outcome::Value("sk-1", None));
+    let id = Uuid::new_v4();
+    let svc = || vec![operator_desc(id, ServicePosition::Bearer)];
+    let denying = serde_json::json!([{
+        "host": "api.acme.test",
+        "requests": {"deny": [{"methods": ["*"], "path": "/v1/api/**"}]}
+    }]);
+    let outside = serde_json::json!([{"host": "elsewhere.test"}]);
+    for targets in [denying, outside] {
+        let t = scoped_token(&r, targets, svc());
+        let d = deny(
+            run(
+                &r,
+                meta(
+                    &format!("/s/{id}/api/secret-token-123?q=abc"),
+                    Some(&t),
+                    None,
+                ),
+            )
+            .await,
+        );
+        assert!(matches!(
+            d.reason,
+            Reason::PathNotAllowed | Reason::OutOfScope
+        ));
+    }
+    let lines = audit_lines(id);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for line in &lines {
+        assert!(
+            !line.contains("secret-token-123") && !line.contains("q=abc") && !line.contains("/api"),
+            "{line}"
+        );
     }
 }

@@ -442,12 +442,14 @@ async fn warm_row(pool: &PgPool, jobs: &FakeJobRunner, principal: Uuid, conv: Uu
             sandbox: "box",
             principal,
             conversation_id: conv,
+            task_id: None,
             pod_name: &pod,
             fingerprint: "fp",
             lifetime: Duration::from_secs(3600),
         },
         Caps {
             per_principal: 5,
+            task_per_principal: 5,
             total: 50,
         },
         Uuid::new_v4(),
@@ -477,6 +479,9 @@ async fn warm_row(pool: &PgPool, jobs: &FakeJobRunner, principal: Uuid, conv: Uu
             tool: entry.job_row("/", 60),
             lifetime: Duration::from_secs(3600),
             work: WorkSource::EmptyDir,
+            mounts: Vec::new(),
+            // unscoped: warm pod spec fixture
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         },
         WarmPhase::Running,
         chrono::Utc::now(),
@@ -496,6 +501,7 @@ async fn volume_row(w: &W, principal: PrincipalId, conv: Uuid) -> String {
             idle_days: Some(30),
             claim: None,
             description: String::new(),
+            retain_seconds: 0,
         },
     )
     .await
@@ -507,6 +513,7 @@ async fn volume_row(w: &W, principal: PrincipalId, conv: Uuid) -> String {
         "scratch",
         principal.0,
         Some(conv),
+        None,
         Caps {
             per_principal: 10,
             principal_mib: 10_000,

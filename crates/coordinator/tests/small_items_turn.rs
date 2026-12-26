@@ -1062,7 +1062,7 @@ pub async fn serve_gateway(w: &W, f: &Fetching) -> String {
 
 /// A turn-mode delegation for alice acting through capability `via` on turn `turn` of conversation `conv`.
 fn turn_delegation(w: &W, via: &str, turn: &str, conv: &str) -> String {
-    let claims = kubeclaw_broker::DelegationClaims {
+    let mut claims = kubeclaw_broker::DelegationClaims { cid: Some(kubeclaw_broker::DelegationClaims::test_turn_cid()),
         agent_run: None,
         guard_hops: None,
         sub: w.alice.0.to_string(),
@@ -1074,7 +1074,9 @@ fn turn_delegation(w: &W, via: &str, turn: &str, conv: &str) -> String {
         depth: 1,
         epoch: None,
         task_id: None,
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     };
+    common::bind_call(&w.deps.live_turns, &mut claims);
     w.deps.keyring.as_ref().unwrap().mint_delegation(&claims, Duration::from_secs(60)).unwrap()
 }
 async fn fetch_status(base: &str, handle: &str, token: String) -> (u16, usize) {

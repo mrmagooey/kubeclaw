@@ -239,6 +239,7 @@ async fn spawn_dynamic_broker(
     // One credentialled catalog entry so a catalog-credential request can be told apart from a service request.
     let catalog = Catalog {
         entries: vec![CatalogEntry {
+            requests: None,
             websocket: false,
             id: "up".to_string(),
             destination: Destination::Host {
@@ -275,6 +276,7 @@ async fn spawn_dynamic_broker(
         ),
         dynamic: Some(Arc::new(dynamic)),
         public: None,
+        job_gate: Arc::new(kubeclaw_broker::decision::JobGate::test_bypass()),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -417,6 +419,7 @@ impl Fixture {
     ) -> String {
         self.keyring
             .sign_claims_unchecked_for_tests(&Claims {
+                tsc: None,
                 sub: "user:alice".to_string(),
                 workload: "job-1".to_string(),
                 creds,
@@ -426,6 +429,7 @@ impl Fixture {
                 svc: descs.to_vec(),
                 svc_exp,
                 tid: String::new(),
+                jid: String::new(),
             })
             .unwrap()
     }
@@ -1024,13 +1028,14 @@ async fn missing_invalid_or_unrelated_tokens_are_refused() {
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     // A token from a different keyring.
     let foreign = KeyRing::generate("k9")
-        .mint_with_services(
-            "w",
+        .mint_job_with_services(
+            uuid::Uuid::from_u128(1),
             "p",
             &[],
             &f.owner.to_string(),
             std::slice::from_ref(&f.desc),
             Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let resp = send(f.broker, Method::GET, Some(&foreign), f.svc, "/x", |b| b).await;
@@ -1100,6 +1105,7 @@ async fn a_minted_user_credential_token_stamps_the_users_secret_and_the_audit_li
             std::slice::from_ref(&d),
             "turn-7f3a",
             USER_CREDENTIAL_TTL,
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
     let (status, v) = get_json(
@@ -1146,13 +1152,14 @@ async fn a_minted_user_credential_token_stamps_the_users_secret_and_the_audit_li
             &other.to_string(),
             std::slice::from_ref(&d),
             "turn-x",
-            USER_CREDENTIAL_TTL
+            USER_CREDENTIAL_TTL, &kubeclaw_broker::ScopeClaim::Unscoped
         )
         .is_err());
     // ... and, forged past the mint, by the broker exactly as today (owner != pri).
     let forged = f
         .keyring
         .sign_claims_unchecked_for_tests(&Claims {
+            tsc: None,
             sub: other.to_string(),
             workload: "capability:crm".to_string(),
             creds: vec![],
@@ -1162,6 +1169,7 @@ async fn a_minted_user_credential_token_stamps_the_users_secret_and_the_audit_li
             svc: vec![d.clone()],
             svc_exp: now_secs() + 60,
             tid: "turn-forged".to_string(),
+            jid: String::new(),
         })
         .unwrap();
     let resp = send(f.broker, Method::GET, Some(&forged), f.svc, "/x", |b| b).await;
@@ -1194,6 +1202,7 @@ async fn a_broker_without_dynamic_egress_answers_404_for_the_route() {
         ),
         dynamic: None,
         public: None,
+        job_gate: Arc::new(kubeclaw_broker::decision::JobGate::test_bypass()),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

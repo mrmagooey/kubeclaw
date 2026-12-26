@@ -105,6 +105,11 @@ fn init() {
 }
 
 fn rig() -> Rig {
+    rig_with(None)
+}
+
+/// [`rig`] with a real job gate instead of the harness bypass.
+fn rig_with(gate: Option<crate::decision::JobGate>) -> Rig {
     init();
     let entries = vec![
         host_entry(
@@ -183,6 +188,10 @@ fn rig() -> Rig {
         Arc::new(MapResolver(Mutex::new(answers))),
         store.clone(),
     );
+    let state = match gate {
+        Some(gate) => testkit::with_gate(state, gate),
+        None => state,
+    };
     let book = Arc::new(SlotBook::new(Instant::now, Duration::from_secs(6)));
     let svc = AuthzService::new(state.clone(), book.clone());
     Rig {
@@ -201,7 +210,13 @@ impl Rig {
             .map(|c| CredentialId((*c).to_string()))
             .collect();
         self.ring
-            .mint("job-1", sub, &creds, Duration::from_secs(60))
+            .mint(
+                "job-1",
+                sub,
+                &creds,
+                Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
+            )
             .unwrap()
     }
 
@@ -769,6 +784,7 @@ fn base_allow() -> Allow {
             principal: "p".into(),
             workload: "w".into(),
             turn: "t1".into(),
+            scope_root: String::new(),
         }),
         dial: vec!["93.184.216.34:443".parse().unwrap()],
         scheme: Scheme::Tls,
@@ -778,6 +794,7 @@ fn base_allow() -> Allow {
         remove_headers: vec![],
         body: None,
         needs_body: false,
+        job: None,
         cap: None,
         timeout: TimeoutClass::None,
         audit: AuditCtx {
@@ -1373,4 +1390,323 @@ async fn adapter_level_400s_are_counted_as_the_rust_plane_counts_them() {
         before + 1.0,
         "a request line hyper refuses is not counted"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The task target scope and catalog rules: one decision, two planes
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn scoped_requests_decide_identically_through_the_adapter() {
+    const ROOT: &str = "3f2b6d1e-8a54-4c1f-9d57-0a1b2c3d4e5f";
+    let _serial = crate::decision::REFUSAL_SERIAL.lock().await;
+    init();
+    let mut entry = host_entry(
+        "s-adp-sc",
+        "api.test",
+        443,
+        "https",
+        serde_json::json!("header"),
+    );
+    entry["requests"] = serde_json::json!({"deny": [{"methods": ["*"], "path": "/admin/**"}]});
+    let catalog = Catalog::from_json(&serde_json::json!({ "entries": [entry] })).unwrap();
+    let ring = KeyRing::generate("k1");
+    let store = Arc::new(CountingStore(AtomicUsize::new(0)));
+    let mut answers: HashMap<String, Vec<IpAddr>> = HashMap::new();
+    answers.insert("api.test".into(), vec!["93.184.216.34".parse().unwrap()]);
+    let state = testkit::state_with_ranges(
+        catalog.entries,
+        &["10.96.0.0/12".parse().unwrap()],
+        ring.clone(),
+        Arc::new(MapResolver(Mutex::new(answers))),
+        store.clone(),
+    );
+    let book = Arc::new(SlotBook::new(Instant::now, Duration::from_secs(6)));
+    let svc = AuthzService::new(state.clone(), book.clone());
+    let mint = |targets: serde_json::Value| {
+        let scope = crate::TargetScope::parse(&serde_json::json!({ "targets": targets })).unwrap();
+        ring.mint_job_with_services(
+            uuid::Uuid::from_u128(1),
+            "user:adp",
+            &[CredentialId("s-adp-sc".into())],
+            "",
+            &[],
+            Duration::from_secs(60),
+            &crate::ScopeClaim::Scoped {
+                root: ROOT.parse().unwrap(),
+                scope: Arc::new(scope),
+            },
+        )
+        .unwrap()
+    };
+    let in_scope = mint(serde_json::json!([{"host": "api.test"}]));
+    let elsewhere = mint(serde_json::json!([{"host": "other.example.com"}]));
+    let lines = || audit_lines("entry=s-adp-sc ");
+    // Each request goes through `decide` and through the adapter; deny status and body, and the audit line, are equal.
+    for (path, token, expect_status) in [
+        ("/s-adp-sc/admin/x?q=1", &in_scope, 403u16),
+        ("/s-adp-sc/v1/x", &elsewhere, 403),
+    ] {
+        let headers = [("x-kubeclaw-token", token.as_bytes())];
+        let req = get(path, &headers);
+        let meta = to_request_meta(&req).unwrap();
+        let before = lines().len();
+        let direct =
+            crate::decision::decide(&crate::decision::DecisionCtx::new(&state), meta).await;
+        let crate::decision::Verdict::Deny(deny) = direct else {
+            panic!("expected a Deny for {path}");
+        };
+        let resp = svc.check(Request::new(req)).await.unwrap().into_inner();
+        let (status, body) = deny_status(&resp);
+        assert_eq!(status, deny.status.as_u16());
+        assert_eq!(status, expect_status);
+        let crate::decision::DenyBody::Text(text) = &deny.body else {
+            panic!("text body expected");
+        };
+        assert_eq!(&body, text);
+        let new = lines()[before..].to_vec();
+        assert_eq!(new.len(), 2, "{new:?}");
+        assert_eq!(new[0], new[1]);
+        assert!(new[0].contains(&format!("scope_root={ROOT}")));
+        assert!(!new[0].contains("q=1") && !new[0].contains("/x"));
+    }
+    // An allowed request carries the method-override header removals on the adapter response.
+    let headers = [
+        ("x-kubeclaw-token", in_scope.as_bytes()),
+        ("x-http-method-override", b"DELETE".as_slice()),
+    ];
+    let resp = svc
+        .check(Request::new(get("/s-adp-sc/v1/x", &headers)))
+        .await
+        .unwrap()
+        .into_inner();
+    let ok = ok_of(&resp);
+    assert!(
+        ok.headers_to_remove
+            .iter()
+            .any(|h| h == "x-http-method-override"),
+        "{:?}",
+        ok.headers_to_remove
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The job gate on the Envoy plane
+// ---------------------------------------------------------------------------
+
+use crate::decision::{BindingMode, JobGate};
+use crate::job_registry::{Fetch, JobRegistry, RegistryTransport};
+
+struct FixedRegistry(Fetch);
+
+impl RegistryTransport for FixedRegistry {
+    fn fetch(
+        &self,
+        _jid: uuid::Uuid,
+        _timeout: Duration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Fetch> + Send + '_>> {
+        let answer = self.0;
+        Box::pin(async move { answer })
+    }
+}
+
+fn gated(answer: Fetch, mode: BindingMode) -> Rig {
+    let registry = JobRegistry::new(Arc::new(FixedRegistry(answer)), Duration::from_secs(60));
+    rig_with(Some(JobGate::new(Some(Arc::new(registry)), mode)))
+}
+
+impl Rig {
+    fn job_token(&self, n: u128, creds: &[&str]) -> String {
+        let creds: Vec<CredentialId> = creds
+            .iter()
+            .map(|c| CredentialId((*c).to_string()))
+            .collect();
+        self.ring
+            .mint_job_with_services(
+                uuid::Uuid::from_u128(n),
+                "user:alice",
+                &creds,
+                "",
+                &[],
+                Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
+            )
+            .unwrap()
+    }
+}
+
+/// `req` with its source address replaced (or removed).
+fn from_source(mut req: CheckRequest, source: Option<(&str, u32)>) -> CheckRequest {
+    let attrs = req.attributes.as_mut().unwrap();
+    attrs.source = source.map(|(ip, port)| Peer {
+        address: Some(Address {
+            address: Some(AddrKind::SocketAddress(SocketAddress {
+                address: ip.into(),
+                port_specifier: Some(PortSpecifier::PortValue(port)),
+                ..Default::default()
+            })),
+        }),
+        ..Default::default()
+    });
+    req
+}
+
+fn binding_count(mode: &str, outcome: &str) -> u64 {
+    let want =
+        format!("kubeclaw_broker_pod_binding_total{{mode=\"{mode}\",outcome=\"{outcome}\"}} ");
+    crate::metrics::render_all()
+        .lines()
+        .find_map(|l| l.strip_prefix(&want))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn source_address_becomes_the_peer() {
+    let _g = crate::decision::JOB_SERIAL.lock().await;
+    let r = gated(
+        Fetch::Live(Some("10.1.2.3".parse().unwrap())),
+        BindingMode::Enforce,
+    );
+    let token = r.job_token(0xe1, &["s-hdr"]);
+    let headers = [("x-kubeclaw-token", token.as_bytes())];
+    let req = || get("/s-hdr/v1/x", &headers);
+    // The source Envoy reports is the pod: the registered address matches and the request is admitted.
+    let resp = r
+        .check(from_source(req(), Some(("10.1.2.3", 40_000))))
+        .await;
+    ok_of(&resp);
+    // The port never matters, and an IPv4-mapped IPv6 source is the IPv4 address.
+    ok_of(&r.check(from_source(req(), Some(("10.1.2.3", 1)))).await);
+    ok_of(
+        &r.check(from_source(req(), Some(("::ffff:10.1.2.3", 7))))
+            .await,
+    );
+    // Another pod is refused with the pod-binding text.
+    let resp = r
+        .check(from_source(req(), Some(("10.1.2.9", 40_000))))
+        .await;
+    let denied = denied_of(&resp);
+    assert_eq!(denied.status.as_ref().unwrap().code, 403);
+    assert_eq!(denied.body, "this token cannot be used from this pod");
+}
+
+/// A forged `x-forwarded-for`, `forwarded` or `x-real-ip` header (any client can send one) never changes the peer: only
+/// `attributes.source` does.
+#[tokio::test]
+async fn a_forged_forwarded_header_does_not_change_the_peer() {
+    let _g = crate::decision::JOB_SERIAL.lock().await;
+    let r = gated(
+        Fetch::Live(Some("10.1.2.3".parse().unwrap())),
+        BindingMode::Enforce,
+    );
+    let token = r.job_token(0xe4, &["s-hdr"]);
+    let forged = |ip: &str| {
+        let forwarded = format!("for={ip};proto=http");
+        let mut h: Vec<(&'static str, Vec<u8>)> =
+            vec![("x-kubeclaw-token", token.clone().into_bytes())];
+        h.push(("x-forwarded-for", ip.as_bytes().to_vec()));
+        h.push(("forwarded", forwarded.into_bytes()));
+        h.push(("x-real-ip", ip.as_bytes().to_vec()));
+        h
+    };
+    let build = |ip: &str, source: Option<(&str, u32)>| {
+        let owned = forged(ip);
+        let headers: Vec<(&str, &[u8])> = owned.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+        from_source(get("/s-hdr/v1/x", &headers), source)
+    };
+    // The real source is the registered pod; the headers name another address: admitted.
+    ok_of(&r.check(build("10.9.9.9", Some(("10.1.2.3", 40_000)))).await);
+    // The real source is another pod; the headers name the registered address: refused.
+    let resp = r.check(build("10.1.2.3", Some(("10.1.2.9", 40_000)))).await;
+    assert_eq!(denied_of(&resp).status.as_ref().unwrap().code, 403);
+    // No source at all: the headers are not a substitute.
+    let before = binding_count("enforce", "peer_missing");
+    let resp = r.check(build("10.1.2.3", None)).await;
+    assert_eq!(denied_of(&resp).status.as_ref().unwrap().code, 403);
+    assert_eq!(binding_count("enforce", "peer_missing"), before + 1);
+}
+
+#[tokio::test]
+async fn a_missing_source_address_is_peer_missing() {
+    let _g = crate::decision::JOB_SERIAL.lock().await;
+    let r = gated(
+        Fetch::Live(Some("10.1.2.3".parse().unwrap())),
+        BindingMode::Enforce,
+    );
+    let token = r.job_token(0xe2, &["s-hdr"]);
+    let headers = [("x-kubeclaw-token", token.as_bytes())];
+    let before = binding_count("enforce", "peer_missing");
+    let resp = r
+        .check(from_source(get("/s-hdr/v1/x", &headers), None))
+        .await;
+    let denied = denied_of(&resp);
+    assert_eq!(denied.status.as_ref().unwrap().code, 403);
+    assert_eq!(denied.body, "this token cannot be used from this pod");
+    assert_eq!(binding_count("enforce", "peer_missing"), before + 1);
+    // An unparsable address is no address either.
+    let before = binding_count("enforce", "peer_missing");
+    let resp = r
+        .check(from_source(
+            get("/s-hdr/v1/x", &headers),
+            Some(("not-an-ip", 1)),
+        ))
+        .await;
+    assert_eq!(denied_of(&resp).status.as_ref().unwrap().code, 403);
+    assert_eq!(binding_count("enforce", "peer_missing"), before + 1);
+    // Audit lets an unscoped token through and counts it.
+    let r = gated(
+        Fetch::Live(Some("10.1.2.3".parse().unwrap())),
+        BindingMode::Audit,
+    );
+    let token = r.job_token(0xe3, &["s-hdr"]);
+    let headers = [("x-kubeclaw-token", token.as_bytes())];
+    let before = binding_count("audit", "peer_missing");
+    ok_of(
+        &r.check(from_source(get("/s-hdr/v1/x", &headers), None))
+            .await,
+    );
+    assert_eq!(binding_count("audit", "peer_missing"), before + 1);
+}
+
+/// The ext_authz timeout in every shipped Envoy configuration stays at or above two seconds and above the registry
+/// step budget (so a slow registry is answered by the broker, not cut off by Envoy), and a failed check never admits.
+#[test]
+fn the_shipped_ext_authz_timeout_is_at_least_two_seconds_and_above_the_refetch_budget() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let copies = [
+        "envoy/envoy.yaml",
+        "../../deploy/components/envoy-egress/envoy.yaml",
+        "../../charts/kubeclaw/files/envoy.yaml",
+    ];
+    for copy in copies {
+        let text = std::fs::read_to_string(manifest.join(copy)).unwrap();
+        let at = text
+            .find("name: envoy.filters.http.ext_authz")
+            .unwrap_or_else(|| panic!("{copy}: no ext_authz filter"));
+        let block: String = text[at..].lines().take(14).collect::<Vec<_>>().join("\n");
+        let timeout = block
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("timeout:"))
+            .unwrap_or_else(|| panic!("{copy}: no timeout in the ext_authz block"))
+            .trim()
+            .to_string();
+        let timeout = if let Some(ms) = timeout.strip_suffix("ms") {
+            Duration::from_millis(ms.parse().unwrap())
+        } else {
+            let secs = timeout
+                .strip_suffix('s')
+                .unwrap_or_else(|| panic!("{copy}: {timeout}"));
+            Duration::from_secs_f64(secs.parse().unwrap())
+        };
+        assert!(timeout >= Duration::from_secs(2), "{copy}: {timeout:?}");
+        assert!(
+            timeout > crate::job_registry::REGISTRY_STEP_BUDGET,
+            "{copy}: {timeout:?}"
+        );
+        assert!(
+            block.contains("failure_mode_allow: false"),
+            "{copy}: a failed check must refuse"
+        );
+    }
 }

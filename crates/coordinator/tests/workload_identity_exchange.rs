@@ -39,6 +39,7 @@ struct W {
 
 fn manifest(name: &str, ns: &str, sa: &str) -> CapabilityManifest {
     CapabilityManifest {
+        tool_timeouts: Default::default(),
         upstream: None,
         tools: None,
         approval_tools: Vec::new(),
@@ -758,6 +759,7 @@ async fn adding_workload_to_a_capability_with_a_minted_token_revokes_that_token_
         .ring
         .mint_delegation(
             &kubeclaw_broker::DelegationClaims {
+                cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: w.svc.to_string(),
@@ -769,6 +771,7 @@ async fn adding_workload_to_a_capability_with_a_minted_token_revokes_that_token_
                 depth: 1,
                 epoch: Some(w.epoch().await),
                 task_id: None,
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             },
             Duration::from_secs(3600),
         )

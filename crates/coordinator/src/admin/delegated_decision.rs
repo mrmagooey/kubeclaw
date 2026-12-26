@@ -30,7 +30,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::approval_api::{
-    decide_and_answer, internal, not_found, not_pending, parse_decision, parse_id, row_view,
+    decide_and_answer, internal, not_found, not_pending, parse_decision, parse_id, row_view, Caller,
 };
 use super::delegated_approvals::{delegated_json, required_resources};
 use super::strict::{AdminPath, NoParams, StrictJson, StrictQuery};
@@ -212,7 +212,8 @@ pub(crate) async fn decision_route(
         grant_id: grant.id,
     };
     pause_for_test(id).await;
-    // The LAST statement before the in-memory hand-off (`decide_and_answer` starts with the row's conditional write, no await before it).
+    // An early check only: `decide_and_answer` reads the row before its conditional write, and the store's SQL re-checks the grant
+    // atomically with that write, so a grant revoked in between still cannot decide.
     if !access_grant::decider_grant_holds(&state.pool, grant.id, caller.0, owner.0)
         .await
         .map_err(internal)?
@@ -226,7 +227,11 @@ pub(crate) async fn decision_route(
         decision,
         &body.arguments_sha256,
         decider,
-        Surface::Delegate(by),
+        // The surface decides for a delegate; no key or session of the delegate's own is involved.
+        Caller {
+            surface: Surface::Delegate(by),
+            credential: &crate::admin::Credential::Session,
+        },
     )
     .await;
     log_decision(

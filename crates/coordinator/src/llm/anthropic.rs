@@ -110,6 +110,8 @@ impl AnthropicProvider {
             "coordinator",
             &[CredentialId(self.entry.clone())],
             TOKEN_TTL,
+            // unscoped: model provider call
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
     }
 }

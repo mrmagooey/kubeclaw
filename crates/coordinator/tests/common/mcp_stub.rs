@@ -21,6 +21,8 @@ pub struct Inner {
     pub dropped: AtomicBool,
     /// `send` calls answered.
     pub sent: AtomicUsize,
+    /// The `x-kubeclaw-delegation` header of every `tools/call` that arrived, in arrival order.
+    pub delegations: std::sync::Mutex<Vec<String>>,
 }
 
 pub struct McpStub {
@@ -41,7 +43,12 @@ fn json_response(v: Value) -> Response {
     ([(header::CONTENT_TYPE, "application/json")], v.to_string()).into_response()
 }
 
-async fn handle(State(s): State<Arc<Inner>>, method: Method, body: Bytes) -> Response {
+async fn handle(
+    State(s): State<Arc<Inner>>,
+    method: Method,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
     if method == Method::DELETE {
         return StatusCode::OK.into_response();
     }
@@ -64,6 +71,12 @@ async fn handle(State(s): State<Arc<Inner>>, method: Method, body: Bytes) -> Res
             ]}}))
         }
         Some("tools/call") => {
+            if let Some(d) = headers
+                .get("x-kubeclaw-delegation")
+                .and_then(|v| v.to_str().ok())
+            {
+                s.delegations.lock().unwrap().push(d.to_string());
+            }
             s.dialled.fetch_add(1, Ordering::SeqCst);
             if v["params"]["name"] == "lookup" {
                 let _flag = DropFlag(s.clone());
@@ -97,6 +110,11 @@ impl McpStub {
 
     pub fn dialled(&self) -> usize {
         self.inner.dialled.load(Ordering::SeqCst)
+    }
+
+    /// The delegations the calls that arrived carried.
+    pub fn delegations(&self) -> Vec<String> {
+        self.inner.delegations.lock().unwrap().clone()
     }
 
     pub fn dropped(&self) -> bool {

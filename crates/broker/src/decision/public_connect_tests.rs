@@ -74,6 +74,7 @@ impl SecretStore for NoStore {
 
 fn entry(id: &str, destination: Destination) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination,
@@ -132,7 +133,13 @@ fn rig(entries: Vec<CatalogEntry>, answers: &[(&str, &[&str])]) -> Rig {
 fn tok(rig: &Rig, sub: &str, ids: &[&str]) -> String {
     let creds: Vec<CredentialId> = ids.iter().map(|c| CredentialId((*c).to_string())).collect();
     rig.ring
-        .mint("job-1", sub, &creds, Duration::from_secs(60))
+        .mint(
+            "job-1",
+            sub,
+            &creds,
+            Duration::from_secs(60),
+            &crate::ScopeClaim::Unscoped,
+        )
         .unwrap()
 }
 
@@ -540,4 +547,262 @@ fn deny_status(v: &Verdict) -> StatusCode {
         Verdict::Deny(d) => d.status,
         Verdict::Allow(a) => panic!("expected a Deny, got {a:?}"),
     }
+}
+
+const SCOPE_ROOT: &str = "3f2b6d1e-8a54-4c1f-9d57-0a1b2c3d4e5f";
+
+fn scoped_tok(rig: &Rig, ids: &[&str], targets: serde_json::Value) -> String {
+    let scope = crate::TargetScope::parse(&serde_json::json!({ "targets": targets })).unwrap();
+    let creds: Vec<CredentialId> = ids.iter().map(|c| CredentialId((*c).to_string())).collect();
+    rig.ring
+        .mint_job_with_services(
+            uuid::Uuid::from_u128(1),
+            "user:alice",
+            &creds,
+            "",
+            &[],
+            Duration::from_secs(60),
+            &crate::ScopeClaim::Scoped {
+                root: SCOPE_ROOT.parse().unwrap(),
+                scope: Arc::new(scope),
+            },
+        )
+        .unwrap()
+}
+
+/// The `scope_root=` lines of one requested `host:port`.
+fn scoped_lines(hp: &str) -> Vec<String> {
+    lines_for(&format!(" host={hp} "))
+        .into_iter()
+        .filter(|l| l.contains("scope_root="))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_scoped_connect_inside_the_scope_is_allowed_and_outside_is_refused() {
+    let _s = super::super::REFUSAL_SERIAL.lock().await;
+    let r = rig(
+        vec![public("pc-in", &["api.pc.test", "other.pc.test"], &[])],
+        &[
+            ("api.pc.test", &["93.184.216.34"]),
+            ("other.pc.test", &["93.184.216.35"]),
+        ],
+    );
+    let t = scoped_tok(
+        &r,
+        &["pc-in"],
+        serde_json::json!([{"host": "api.pc.test", "ports": [443]}]),
+    );
+    let a = allow(run(&r, "api.pc.test:443", &[token_header(&t)]).await);
+    assert_eq!(a.dial, vec!["93.184.216.34:443".parse().unwrap()]);
+    assert_eq!(a.entry_id, "pc-in");
+    assert!(a.is_scoped());
+    let wrong_port = scoped_tok(
+        &r,
+        &["pc-in"],
+        serde_json::json!([{"host": "api.pc.test", "ports": [8443]}]),
+    );
+    for (token, authority, why) in [
+        (&t, "other.pc.test:443", "name outside"),
+        (&wrong_port, "api.pc.test:443", "port outside"),
+    ] {
+        let d = deny(run(&r, authority, &[token_header(token)]).await);
+        assert_eq!(d.status, StatusCode::FORBIDDEN, "{why}");
+        assert_eq!(d.body, DenyBody::Empty, "{why}");
+        assert_eq!(d.reason, Reason::OutOfScope, "{why}");
+    }
+}
+
+#[tokio::test]
+async fn a_target_with_requests_needs_connect_for_connect() {
+    let _s = super::super::REFUSAL_SERIAL.lock().await;
+    let r = rig(
+        vec![public("pc-rq", &["rq.pc.test"], &[])],
+        &[("rq.pc.test", &["93.184.216.34"])],
+    );
+    let rules = serde_json::json!({"allow": [{"methods": ["GET"], "path": "/**"}]});
+    let without = scoped_tok(
+        &r,
+        &["pc-rq"],
+        serde_json::json!([{"host": "rq.pc.test", "ports": [443], "requests": rules}]),
+    );
+    let d = deny(run(&r, "rq.pc.test:443", &[token_header(&without)]).await);
+    assert_eq!(d.status, StatusCode::FORBIDDEN);
+    assert_eq!(d.body, DenyBody::Empty);
+    assert_eq!(d.reason, Reason::OutOfScope);
+    let with = scoped_tok(
+        &r,
+        &["pc-rq"],
+        serde_json::json!([{"host": "rq.pc.test", "ports": [443], "requests": rules, "connect": true}]),
+    );
+    let a = allow(run(&r, "rq.pc.test:443", &[token_header(&with)]).await);
+    assert_eq!(
+        a.dial,
+        vec!["93.184.216.34:443".parse().unwrap()],
+        "rules are not applied to a CONNECT"
+    );
+}
+
+#[tokio::test]
+async fn public_path_host_and_connect_authority_are_canonicalised() {
+    let _s = super::super::REFUSAL_SERIAL.lock().await;
+    let r = rig(
+        vec![public("pc-cn", &["api.pc.test"], &[])],
+        &[("api.pc.test", &["93.184.216.34"])],
+    );
+    let t = scoped_tok(
+        &r,
+        &["pc-cn"],
+        serde_json::json!([{"host": "API.pc.test", "ports": [443]}]),
+    );
+    for authority in ["API.PC.test.:443", "api.pc.test:443", "Api.Pc.Test:443"] {
+        let a = allow(run(&r, authority, &[token_header(&t)]).await);
+        assert_eq!(
+            a.dial,
+            vec!["93.184.216.34:443".parse().unwrap()],
+            "{authority}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn connect_cidr_filters_candidates_before_the_pick() {
+    let _s = super::super::REFUSAL_SERIAL.lock().await;
+    let r = rig(
+        vec![public("pc-cf", &["db.pc.test"], &[])],
+        &[
+            ("db.pc.test", &["93.184.216.34", "198.51.100.7"]),
+            ("away.pc.test", &["93.184.216.34"]),
+        ],
+    );
+    let t = scoped_tok(
+        &r,
+        &["pc-cf"],
+        serde_json::json!([{"cidr": "198.51.100.0/24", "ports": [443]}]),
+    );
+    let a = allow(run(&r, "db.pc.test:443", &[token_header(&t)]).await);
+    assert_eq!(
+        a.dial,
+        vec!["198.51.100.7:443".parse().unwrap()],
+        "the first answer is outside and is not picked"
+    );
+    // Every answer outside: out_of_scope, empty body, `-` dest.
+    let r2 = rig(
+        vec![public("pc-cg", &["db.pc.test"], &[])],
+        &[("db.pc.test", &["93.184.216.34", "93.184.216.35"])],
+    );
+    let t = scoped_tok(
+        &r2,
+        &["pc-cg"],
+        serde_json::json!([{"cidr": "198.51.100.0/24", "ports": [443]}]),
+    );
+    let d = deny(run(&r2, "db.pc.test:443", &[token_header(&t)]).await);
+    assert_eq!(d.status, StatusCode::FORBIDDEN);
+    assert_eq!(d.body, DenyBody::Empty);
+    assert_eq!(d.reason, Reason::OutOfScope);
+    let lines = scoped_lines("db.pc.test:443");
+    let line = lines.last().expect("a scoped refusal line");
+    assert!(
+        line.contains(" dest=- ") && line.contains("reason=out_of_scope scope_root="),
+        "{line}"
+    );
+}
+
+#[tokio::test]
+async fn a_literal_connect_is_checked_against_cidr_targets() {
+    let _s = super::super::REFUSAL_SERIAL.lock().await;
+    let r = rig(vec![tcp("pc-lt", &[], &["93.184.216.0/24"])], &[]);
+    let inside = scoped_tok(
+        &r,
+        &["pc-lt"],
+        serde_json::json!([{"cidr": "93.184.216.0/24", "ports": [22]}]),
+    );
+    let a = allow(run(&r, "93.184.216.34:22", &[token_header(&inside)]).await);
+    assert_eq!(a.dial, vec!["93.184.216.34:22".parse().unwrap()]);
+    let outside = scoped_tok(
+        &r,
+        &["pc-lt"],
+        serde_json::json!([{"cidr": "198.51.100.0/24", "ports": [22]}]),
+    );
+    let d = deny(run(&r, "93.184.216.34:22", &[token_header(&outside)]).await);
+    assert_eq!(d.reason, Reason::OutOfScope);
+    assert_eq!(d.body, DenyBody::Empty);
+    let wrong_port = scoped_tok(
+        &r,
+        &["pc-lt"],
+        serde_json::json!([{"cidr": "93.184.216.0/24", "ports": [2222]}]),
+    );
+    let d = deny(run(&r, "93.184.216.34:22", &[token_header(&wrong_port)]).await);
+    assert_eq!(d.reason, Reason::OutOfScope);
+}
+
+#[tokio::test]
+async fn a_missing_connect_port_is_out_of_scope() {
+    let _s = super::super::REFUSAL_SERIAL.lock().await;
+    let r = rig(
+        vec![public("pc-mp", &["api.pc.test"], &[])],
+        &[("api.pc.test", &["93.184.216.34"])],
+    );
+    let t = scoped_tok(&r, &["pc-mp"], serde_json::json!([{"host": "api.pc.test"}]));
+    let d = deny(run(&r, "api.pc.test", &[token_header(&t)]).await);
+    assert_eq!(d.status, StatusCode::FORBIDDEN);
+    assert_eq!(d.body, DenyBody::Empty);
+    assert_eq!(d.reason, Reason::OutOfScope);
+    // An unscoped token keeps the old answer for an authority without a port.
+    let u = tok(&r, "user:alice", &["pc-mp"]);
+    let d = deny(run(&r, "api.pc.test", &[token_header(&u)]).await);
+    assert_eq!(d.status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn unscoped_connect_decisions_are_unchanged() {
+    let r = rig(
+        vec![public("pc-un", &["api.pc.test"], &[])],
+        &[("api.pc.test", &["93.184.216.34"])],
+    );
+    let u = tok(&r, "user:unscoped-connect", &["pc-un"]);
+    let a = allow(run(&r, "api.pc.test:443", &[token_header(&u)]).await);
+    assert_eq!(a.dial, vec!["93.184.216.34:443".parse().unwrap()]);
+    assert!(!a.is_scoped());
+    let d = deny(run(&r, "unknown.pc.test:443", &[token_header(&u)]).await);
+    assert_eq!(d.reason, Reason::NotAdmitted);
+    assert!(lines_for("principal=user:unscoped-connect")
+        .iter()
+        .all(|l| !l.contains("scope_root=")));
+}
+
+/// A catalog entry with `requests` is path-mode only: a CONNECT has no path, so it is never offered that entry. This
+/// holds for an unscoped token and a scoped one; a rule-less entry still tunnels.
+#[tokio::test]
+async fn a_public_entry_with_requests_is_not_reachable_by_connect() {
+    let _s = super::super::REFUSAL_SERIAL.lock().await;
+    let mut ruled = public("pc-ruled", &["ruled.pc.test"], &[]);
+    ruled.requests = Some(
+        crate::scope::RequestRules::parse(
+            &serde_json::json!({"deny": [{"methods": ["*"], "path": "/admin/**"}]}),
+            &crate::scope::RuleLimits::catalog(),
+            "test entry",
+        )
+        .unwrap(),
+    );
+    let r = rig(
+        vec![ruled, public("pc-plain", &["plain.pc.test"], &[])],
+        &[
+            ("ruled.pc.test", &["93.184.216.34"]),
+            ("plain.pc.test", &["93.184.216.35"]),
+        ],
+    );
+    let unscoped = tok(&r, "user:alice", &["pc-ruled", "pc-plain"]);
+    let d = deny(run(&r, "ruled.pc.test:443", &[token_header(&unscoped)]).await);
+    assert_eq!(d.status, StatusCode::FORBIDDEN);
+    assert_eq!(d.reason, Reason::NotAdmitted);
+    let a = allow(run(&r, "plain.pc.test:443", &[token_header(&unscoped)]).await);
+    assert_eq!(a.entry_id, "pc-plain");
+    let scoped = scoped_tok(
+        &r,
+        &["pc-ruled"],
+        serde_json::json!([{"host": "ruled.pc.test", "ports": [443]}]),
+    );
+    let d = deny(run(&r, "ruled.pc.test:443", &[token_header(&scoped)]).await);
+    assert_eq!(d.status, StatusCode::FORBIDDEN);
 }

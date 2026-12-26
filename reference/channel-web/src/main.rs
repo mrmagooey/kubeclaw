@@ -40,7 +40,8 @@
 //!   Token expiry is enforced only by the coordinator.
 //! - **Conversation ownership check**: does not verify the caller owns the
 //!   conversation they are writing to (see `build_inbound`).
-//! - **`conversation_kind`**: never set (remains 0, see `build_inbound`).
+//! - **`conversation_kind`**: always DIRECT (see `build_inbound`): a web conversation is owned by the signed-in user and the
+//!   coordinator refuses any other user in it, so it is one-person by construction.
 //! - **Attachments**: not declared in Features (see `register`), not accepted in
 //!   `post_message`.
 //! - **Error rendering**: no typed error codes or localized user-facing messages
@@ -71,7 +72,7 @@ use tonic::Request;
 
 use kubeclaw_proto::channel::{
     channel_msg, channel_service_client::ChannelServiceClient, coordinator_msg, Ack, ChannelMsg,
-    CoordinatorMsg, Features, Inbound, Register,
+    ConversationKind, CoordinatorMsg, Features, Inbound, Register,
 };
 
 const CRED_HEADER: &str = "x-kubeclaw-channel-credential";
@@ -191,6 +192,11 @@ fn now_millis() -> i64 {
 /// `verify_and_resolve_oidc_principal`) and never consults
 /// `native_identity` on this path -- there is no separate native identity
 /// this adapter could assert that would mean anything.
+///
+/// Every conversation is declared DIRECT: a web conversation belongs to the
+/// signed-in user (each message carries that user's own ID token, the first
+/// principal claims the conversation) and the coordinator refuses any other
+/// user in it, so it is one-person by construction.
 fn build_inbound(
     conversation: &str,
     text: &str,
@@ -208,7 +214,7 @@ fn build_inbound(
         signed_payload,
         signed_request: None,
         control: 0,
-        conversation_kind: 0,
+        conversation_kind: ConversationKind::Direct as i32,
         attested_fingerprint: String::new(),
         native_message_id: String::new(),
         approval_id: String::new(),
@@ -1538,6 +1544,13 @@ mod tests {
         // Positive control: the payload is not silently dropped -- it's
         // non-empty and exactly what was passed in.
         assert!(!inbound.signed_payload.is_empty());
+    }
+
+    #[test]
+    fn build_inbound_declares_every_conversation_direct() {
+        let inbound = build_inbound("conv-1", "hello", "idem-1", b"the-id-token".to_vec());
+        assert_eq!(inbound.conversation_kind, ConversationKind::Direct as i32);
+        assert_ne!(inbound.conversation_kind, ConversationKind::Unspecified as i32);
     }
 
     #[test]

@@ -100,8 +100,8 @@ pub fn uses_name_errors(own_name: &str, uses: &Uses) -> Vec<String> {
         }
         if let Some(tools) = entry.ceiling() {
             agent_ceiling_errors(tools, &mut errs);
-        } else if matches!(entry, kubeclaw_store::registry::AgentUse::Scoped(_)) && !entry.approvals() {
-            errs.push("uses.agents object entries must set tools, approvals: true or both".to_string());
+        } else if matches!(entry, kubeclaw_store::registry::AgentUse::Scoped(_)) && !entry.approvals() && !entry.scoped() {
+            errs.push("uses.agents object entries must set tools, approvals: true, scoped: true or a combination".to_string());
         }
     }
     errs
@@ -655,6 +655,46 @@ pub fn tools_errors(manifest: &CapabilityManifest) -> Option<String> {
         .keys()
         .find(|n| !allow.contains(n))
         .map(|name| format!("tools.descriptions names {name}, which tools.allow does not list"))
+}
+
+/// Admin PUT check for `tool_timeouts` (docs/specs/2026-12-24-v2-long-running-tools.md section 7): with an `allow` present, the
+/// FIRST key (in name order) that `allow` omits is the error; with no `allow` there is nothing to check against.
+pub fn tool_timeouts_errors(manifest: &CapabilityManifest) -> Option<String> {
+    let allow = manifest.tools.as_ref()?.allow.as_ref()?;
+    manifest
+        .tool_timeouts
+        .keys()
+        .find(|n| !allow.contains(n))
+        .map(|name| format!("tool_timeouts names {name}, which tools.allow does not list"))
+}
+
+/// Warnings for `tool_timeouts`, per name in name order: a value above the operator `ceiling_secs` (stored as submitted, clamped
+/// at dispatch) and a name the stored `surface` does not contain (none when the surface is absent or partial, as
+/// `tools_surface_warnings`); then, once, the upstream-routed note when any timeout is declared.
+pub fn tool_timeouts_warnings(
+    manifest: &CapabilityManifest,
+    ceiling_secs: u64,
+    surface: Option<&crate::capability::tool_policy::ToolSurface>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let known_surface = surface.filter(|s| !s.partial);
+    for (name, value) in &manifest.tool_timeouts {
+        if u64::from(*value) > ceiling_secs {
+            out.push(format!(
+                "tool_timeouts.{name} is {value} s, above the operator ceiling {ceiling_secs} s; calls are limited to {ceiling_secs} s"
+            ));
+        }
+        if known_surface.is_some_and(|s| !s.contains(name)) {
+            out.push(format!("tool_timeouts.{name} names a tool the last listing does not contain"));
+        }
+    }
+    if manifest.upstream.is_some() && !manifest.tool_timeouts.is_empty() {
+        out.push(
+            "tool_timeouts on an upstream capability: the broker cuts a call that sends no data for 60 s; send progress notifications at least that often"
+                .to_string(),
+        );
+    }
+    out
 }
 
 /// Always-on warnings (no surface needed): an `approval_tools` or `parallel_tools` item that `allow` excludes can never apply.
@@ -1277,13 +1317,15 @@ pub struct AgentLimits {
     pub max_output_tokens: u32,
     /// The parsed deployment thinking budget (`KUBECLAW_THINKING_BUDGET_TOKENS`); `None` = thinking off.
     pub thinking_budget_tokens: Option<u32>,
+    /// `KUBECLAW_AGENT_MAX_ITERATIONS` (`1..=100`): the ceiling of a profile's `max_iterations`.
+    pub max_iterations: u32,
 }
 
 impl AgentLimits {
     /// For test fixtures only (not compiled into a shipped binary). Placeholder values for `AdminState::new` (tests): model `coordinator-model`, no extra allowed models, 4096 tokens.
     #[cfg(any(test, feature = "test-fakes"))]
     pub fn default_for_tests() -> Self {
-        Self { coordinator_model: "coordinator-model".to_string(), allowed_models: Vec::new(), max_output_tokens: 4096, thinking_budget_tokens: None }
+        Self { coordinator_model: "coordinator-model".to_string(), allowed_models: Vec::new(), max_output_tokens: 4096, thinking_budget_tokens: None, max_iterations: 25 }
     }
 }
 
@@ -1410,7 +1452,7 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
                     }
                     _ => errs.push((
                         "tools",
-                        "every tools item must be \"*\", a tool name, \"<capability>__<tool>\", \"<capability>__*\" or \"kubeclaw/run_agent\": 1 to 128 characters of A-Z, a-z, 0-9, _ and -".to_string(),
+                        "every tools item must be \"*\", a tool name, \"<capability>__<tool>\", \"<capability>__*\", \"kubeclaw/run_agent\" or \"kubeclaw/sandbox_exec\": 1 to 128 characters of A-Z, a-z, 0-9, _ and -".to_string(),
                     )),
                 }
             }
@@ -1425,7 +1467,7 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
             _ => errs.push((field, format!("{field} must be an integer from {lo} to {hi}"))),
         },
     };
-    int_field("max_iterations", 1, 25, &mut errs);
+    int_field("max_iterations", 1, i64::from(limits.max_iterations), &mut errs);
     int_field("timeout_secs", 10, 600, &mut errs);
     int_field("default_deadline_secs", 30, 86400, &mut errs);
     match obj.get("max_output_tokens") {
@@ -1474,9 +1516,14 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
 /// `<cap>__<raw>` and the raw MCP name may be `[A-Za-z0-9_-]{1,64}`), optionally ending in `__*` after a non-empty prefix.
 fn agent_tool_item_ok(s: &str) -> bool {
     let name_chars = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    // Nested runs (spec N3): the one built-in a profile may name is `kubeclaw/run_agent`, the explicit opt-in to nesting;
-    // no other `kubeclaw/` name is accepted.
-    s == "*" || s == crate::turn::agent::RUN_AGENT_TOOL || (s.len() <= 128 && (name_chars(s) || s.strip_suffix("__*").is_some_and(name_chars)))
+    // The built-ins a profile may name are `kubeclaw/run_agent` (the explicit opt-in to nesting) and `kubeclaw/sandbox_exec` (selected
+    // by its exact name only, never by `*`); no other `kubeclaw/` name is accepted.
+    s == "*" || agent_builtin_item(s) || (s.len() <= 128 && (name_chars(s) || s.strip_suffix("__*").is_some_and(name_chars)))
+}
+
+/// The two built-in tools a profile (or a `uses.agents` ceiling) may name exactly.
+fn agent_builtin_item(s: &str) -> bool {
+    s == crate::turn::agent::RUN_AGENT_TOOL || s == crate::turn::sandbox::SANDBOX_EXEC_TOOL
 }
 
 /// Spec 4.2: a profile `tools` item that matches no registered tool name and no capability prefix. `"*"` always matches.
@@ -1485,8 +1532,9 @@ pub fn agent_profile_tool_warnings(tools: &[String], tool_names: &[String], capa
     tools
         .iter()
         .filter(|t| {
-            // N3: `kubeclaw/run_agent` is the one built-in a run's profile may name (opt-in to nesting); `kubeclaw/start_agent` is not.
-            if t.as_str() == "*" || t.as_str() == "kubeclaw/run_agent" {
+            // N3: `kubeclaw/run_agent` (opt-in to nesting) and `kubeclaw/sandbox_exec` are the built-ins a run's profile may name;
+            // `kubeclaw/start_agent` is not.
+            if t.as_str() == "*" || agent_builtin_item(t) {
                 return false;
             }
             match t.strip_suffix("__*") {
@@ -2193,6 +2241,7 @@ mod tests {
             hook_config: Default::default(),
             identity_claims: None,
             workload: None,
+            tool_timeouts: Default::default(),
         }
     }
 
@@ -2493,6 +2542,7 @@ mod tests {
 
     fn entry(id: &str, envs: &[(&str, &str)]) -> CatalogEntry {
         CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: Destination::Host {
@@ -2551,7 +2601,7 @@ mod tests {
     #[test]
     fn uses_agents_object_form_errors() {
         let with = |agents: Vec<AgentUse>| Uses { agents, ..Uses::default() };
-        let scoped = |p: &str, t: &[&str]| AgentUse::Scoped(ScopedAgentUse { profile: p.into(), tools: Some(t.iter().map(|s| s.to_string()).collect()), approvals: false });
+        let scoped = |p: &str, t: &[&str]| AgentUse::Scoped(ScopedAgentUse { profile: p.into(), tools: Some(t.iter().map(|s| s.to_string()).collect()), approvals: false, scoped: false });
         assert!(uses_name_errors("c", &with(vec![AgentUse::from("a"), scoped("b", &["echo__*", "*", "kubeclaw/run_agent", "nomatch"])])).is_empty(), "positive control; a no-match item is fine");
         let dup = uses_name_errors("c", &with(vec![AgentUse::from("a"), scoped("a", &["t"])]));
         assert_eq!(dup, vec!["uses.agents names an entry more than once".to_string()]);
@@ -2571,12 +2621,24 @@ mod tests {
     }
 
     #[test]
+    fn uses_name_errors_accepts_scoped_as_a_third_form() {
+        let with = |agents: Vec<AgentUse>| Uses { agents, ..Uses::default() };
+        let entry = |tools: Option<Vec<String>>, approvals: bool, scoped: bool| AgentUse::Scoped(ScopedAgentUse { profile: "a".into(), tools, approvals, scoped });
+        assert!(uses_name_errors("c", &with(vec![entry(None, false, true)])).is_empty());
+        assert!(uses_name_errors("c", &with(vec![entry(Some(vec!["t".into()]), true, true)])).is_empty());
+        let msg = "uses.agents object entries must set tools, approvals: true, scoped: true or a combination".to_string();
+        assert_eq!(uses_name_errors("c", &with(vec![entry(None, false, false)])), vec![msg]);
+    }
+
+    #[test]
     fn uses_agents_object_matrix() {
         let with = |agents: Vec<AgentUse>| Uses { agents, ..Uses::default() };
         let entry = |p: &str, tools: Option<&[&str]>, approvals: bool| {
-            AgentUse::Scoped(ScopedAgentUse { profile: p.into(), tools: tools.map(|t| t.iter().map(|s| s.to_string()).collect()), approvals })
+            AgentUse::Scoped(ScopedAgentUse { profile: p.into(), tools: tools.map(|t| t.iter().map(|s| s.to_string()).collect()), approvals, scoped: false })
         };
-        let neither = "uses.agents object entries must set tools, approvals: true or both".to_string();
+        let scoped_only = |p: &str| AgentUse::Scoped(ScopedAgentUse { profile: p.into(), tools: None, approvals: false, scoped: true });
+        assert!(uses_name_errors("c", &with(vec![scoped_only("a")])).is_empty(), "scoped: true alone is a complete object entry");
+        let neither = "uses.agents object entries must set tools, approvals: true, scoped: true or a combination".to_string();
         assert_eq!(uses_name_errors("c", &with(vec![entry("a", None, false)])), vec![neither.clone()], "neither key");
         assert_eq!(uses_name_errors("c", &with(vec![entry("a", None, false), entry("b", None, true)])), vec![neither], "approvals: false alone, with a clean twin");
         let count_msg = "uses.agents tools must hold 1 to 64 distinct tool patterns".to_string();
@@ -2748,6 +2810,7 @@ mod tests {
         Catalog {
             entries: vec![
                 CatalogEntry {
+                    requests: None,
                     websocket: false,
                     id: "tunnel-echo".to_string(),
                     destination: Destination::Tunnel {
@@ -2760,6 +2823,7 @@ mod tests {
                     credential_ref: None,
                 },
                 CatalogEntry {
+                    requests: None,
                     websocket: false,
                     id: "anthropic".to_string(),
                     destination: Destination::Host {
@@ -2782,6 +2846,7 @@ mod tests {
 
         let mut catalog = catalog_with_a_tunnel_and_a_host_entry();
         catalog.entries.push(CatalogEntry {
+            requests: None,
             websocket: false,
             id: "web-public".to_string(),
             destination: Destination::Public {
@@ -2837,6 +2902,7 @@ mod tests {
 
         let mut catalog = catalog_with_a_tunnel_and_a_host_entry();
         catalog.entries.push(CatalogEntry {
+            requests: None,
             websocket: false,
             id: "slack-verify".to_string(),
             destination: Destination::Verify {
@@ -3467,6 +3533,7 @@ mod tests {
             uses: Default::default(),
             identity_claims: None,
             workload: None,
+            tool_timeouts: Default::default(),
         }
     }
 
@@ -4084,6 +4151,7 @@ mod workload_tests {
             uses: Default::default(),
             identity_claims: None,
             workload: None,
+            tool_timeouts: Default::default(),
         };
         m.tools = Some(kubeclaw_store::registry::ToolPolicy {
             allow: allow.map(|a| a.iter().map(|s| s.to_string()).collect()),
@@ -4170,6 +4238,65 @@ mod workload_tests {
         assert!(tools_surface_warnings(m2.tools.as_ref(), Some(&s)).is_empty());
         assert!(tools_surface_warnings(None, Some(&s)).is_empty());
     }
+
+    fn with_timeouts(allow: Option<&[&str]>, timeouts: &[(&str, u32)]) -> CapabilityManifest {
+        let mut m = tools_manifest(allow, &[], &[], &[], &[]);
+        m.tool_timeouts = timeouts.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        m
+    }
+
+    #[test]
+    fn tool_timeouts_errors_name_the_first_key_allow_omits() {
+        let m = with_timeouts(Some(&["a"]), &[("b", 5), ("a", 5), ("c", 5)]);
+        assert_eq!(tool_timeouts_errors(&m).unwrap(), "tool_timeouts names b, which tools.allow does not list");
+        let m = with_timeouts(Some(&["a", "b"]), &[("b", 5), ("a", 5)]);
+        assert_eq!(tool_timeouts_errors(&m), None, "positive control: all listed");
+        let m = with_timeouts(None, &[("anything", 5)]);
+        assert_eq!(tool_timeouts_errors(&m), None, "no allow: nothing to check against");
+        let mut m = with_timeouts(None, &[("anything", 5)]);
+        m.tools = None;
+        assert_eq!(tool_timeouts_errors(&m), None, "no tools member at all");
+        let m = with_timeouts(Some(&["a"]), &[]);
+        assert_eq!(tool_timeouts_errors(&m), None, "empty");
+        let m = with_timeouts(Some(&[]), &[("a", 5)]);
+        assert_eq!(tool_timeouts_errors(&m).unwrap(), "tool_timeouts names a, which tools.allow does not list", "allow: [] lists nothing");
+    }
+
+    #[test]
+    fn tool_timeouts_warning_texts() {
+        let real = "b".repeat(64);
+        let m = with_timeouts(None, &[("slow", 500), ("fast", 120), ("gone", 60)]);
+        let s = surface(false, &[("slow", &real, "admitted", None), ("fast", &real, "admitted", None)]);
+        assert_eq!(
+            tool_timeouts_warnings(&m, 120, Some(&s)),
+            vec![
+                "tool_timeouts.gone names a tool the last listing does not contain".to_string(),
+                "tool_timeouts.slow is 500 s, above the operator ceiling 120 s; calls are limited to 120 s".to_string(),
+            ],
+            "name order per name: the over-ceiling and the missing-tool warnings; 120 is not above a 120 ceiling"
+        );
+        assert_eq!(
+            tool_timeouts_warnings(&m, 600, None),
+            Vec::<String>::new(),
+            "value under the ceiling and no surface: nothing"
+        );
+        assert_eq!(tool_timeouts_warnings(&m, 120, None).len(), 1, "no surface: only the ceiling warning");
+        let partial = surface(true, &[]);
+        assert_eq!(tool_timeouts_warnings(&m, 600, Some(&partial)), Vec::<String>::new(), "a partial surface proves nothing");
+        let none = with_timeouts(None, &[]);
+        assert!(tool_timeouts_warnings(&none, 120, Some(&s)).is_empty());
+    }
+
+    #[test]
+    fn tool_timeouts_upstream_warning_appears_once_and_only_with_timeouts() {
+        let up = "tool_timeouts on an upstream capability: the broker cuts a call that sends no data for 60 s; send progress notifications at least that often";
+        let mut m = with_timeouts(None, &[("a", 300), ("b", 300)]);
+        m.upstream = Some(kubeclaw_store::registry::Upstream { credential: "gh".to_string() });
+        assert_eq!(tool_timeouts_warnings(&m, 3600, None), vec![up.to_string()]);
+        let mut empty = with_timeouts(None, &[]);
+        empty.upstream = m.upstream.clone();
+        assert!(tool_timeouts_warnings(&empty, 3600, None).is_empty(), "nothing declared, nothing to warn about");
+    }
 }
 
 #[cfg(test)]
@@ -4178,7 +4305,7 @@ mod agent_profile_tests {
     use serde_json::json;
 
     fn limits() -> AgentLimits {
-        AgentLimits { coordinator_model: "m".into(), allowed_models: vec!["ok".into()], max_output_tokens: 100, thinking_budget_tokens: Some(2000) }
+        AgentLimits { coordinator_model: "m".into(), allowed_models: vec!["ok".into()], max_output_tokens: 100, thinking_budget_tokens: Some(2000), max_iterations: 25 }
     }
     fn fields(name: &str, body: serde_json::Value) -> Vec<&'static str> {
         agent_profile_errors(name, &body, &limits()).into_iter().map(|(f, _)| f).collect()
@@ -4194,6 +4321,21 @@ mod agent_profile_tests {
             "max_iterations": 25, "max_output_tokens": 100, "timeout_secs": 10, "default_deadline_secs": 86400, "modes": "both"});
         assert!(fields("p", full).is_empty());
         assert!(fields("a_b1", good()).is_empty());
+    }
+
+    #[test]
+    fn profile_max_iterations_bound_follows_the_ceiling() {
+        let with = |n: i64, ceiling: u32| {
+            let mut b = good();
+            b["max_iterations"] = json!(n);
+            agent_profile_errors("p", &b, &AgentLimits { max_iterations: ceiling, ..limits() })
+        };
+        assert_eq!(with(26, 25), vec![("max_iterations", "max_iterations must be an integer from 1 to 25".to_string())]);
+        assert!(with(25, 25).is_empty());
+        assert!(with(100, 100).is_empty());
+        assert_eq!(with(101, 100), vec![("max_iterations", "max_iterations must be an integer from 1 to 100".to_string())]);
+        assert_eq!(with(51, 50)[0].1, "max_iterations must be an integer from 1 to 50");
+        assert!(with(0, 25)[0].1.ends_with("from 1 to 25"));
     }
 
     #[test]
@@ -4294,7 +4436,7 @@ mod agent_profile_tests {
 
     #[test]
     fn inherited_thinking_warning_uses_the_runs_effective_max() {
-        let l = |dep: u32, b: Option<u32>| AgentLimits { coordinator_model: "m".into(), allowed_models: vec![], max_output_tokens: dep, thinking_budget_tokens: b };
+        let l = |dep: u32, b: Option<u32>| AgentLimits { coordinator_model: "m".into(), allowed_models: vec![], max_output_tokens: dep, thinking_budget_tokens: b, max_iterations: 25 };
         // Inherit, deployment budget 4000 vs effective max.
         assert_eq!(agent_profile_thinking_warnings(None, None, &l(8000, Some(4000))), Vec::<String>::new());
         assert_eq!(agent_profile_thinking_warnings(None, Some(4000), &l(8000, Some(4000))), vec![INHERITED_THINKING_WARNING.to_string()]);
@@ -4330,15 +4472,31 @@ mod agent_profile_tests {
     }
 
     #[test]
-    fn the_run_agent_opt_in_is_the_only_accepted_built_in() {
+    fn only_the_run_agent_and_sandbox_exec_built_ins_are_accepted() {
         assert!(agent_tool_item_ok("kubeclaw/run_agent"));
+        assert!(agent_tool_item_ok("kubeclaw/sandbox_exec"));
         for bad in ["kubeclaw/start_agent", "kubeclaw/run_agent2", "kubeclaw/", "other/run_agent", "a/b"] {
             assert!(!agent_tool_item_ok(bad), "{bad}");
         }
     }
 
     #[test]
-    fn tool_warnings_exempt_run_agent_only() {
+    fn the_sandbox_tool_is_accepted_by_exact_name_in_a_profile_and_a_ceiling() {
+        assert!(agent_tool_item_ok("kubeclaw/sandbox_exec"));
+        for bad in ["kubeclaw/sandbox_exec2", "kubeclaw/sandbox", "kubeclaw/sandbox_exec__*", "other/sandbox_exec", "kubeclaw/read_attachment"] {
+            assert!(!agent_tool_item_ok(bad), "{bad}");
+        }
+        let mut errs = Vec::new();
+        agent_ceiling_errors(&["kubeclaw/sandbox_exec".to_string()], &mut errs);
+        assert!(errs.is_empty(), "{errs:?}");
+        agent_ceiling_errors(&["kubeclaw/start_agent".to_string()], &mut errs);
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        let tools = vec!["kubeclaw/sandbox_exec".to_string()];
+        assert!(agent_profile_tool_warnings(&tools, &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn tool_warnings_exempt_the_run_agent_and_sandbox_exec_built_ins_only() {
         let tools: Vec<String> = ["kubeclaw/run_agent", "kubeclaw/start_agent", "kubeclaw/run_agent2"].iter().map(|s| s.to_string()).collect();
         let w = agent_profile_tool_warnings(&tools, &[], &[]);
         assert_eq!(w.len(), 2, "{w:?}");

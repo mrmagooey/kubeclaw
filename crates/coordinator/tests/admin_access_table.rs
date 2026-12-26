@@ -245,13 +245,16 @@ async fn unknown_paths_are_404_and_unlisted_methods_are_405_with_allow() {
 type Route = (&'static str, &'static str);
 
 /// Grant routes whose handler makes a second authorize call after the middleware's one: the mandatory-scope role check
-/// (`admin:roles`, registry capabilities put and delete) and the volume-class check (`admin:volumes`, only when the manifest names
+/// (`admin:roles`, registry capabilities put and delete; channel instance put and delete when an OIDC override is involved) and the volume-class check (`admin:volumes`, only when the manifest names
 /// volume classes: registry tools and sandboxes put). A principal with no grants never gets that far.
 const SECOND_CHECK_ROUTES: &[Route] = &[
     ("PUT", "/admin/registry/capabilities/:name"),
     ("DELETE", "/admin/registry/capabilities/:name"),
     ("PUT", "/admin/registry/tools/:name"),
     ("PUT", "/admin/sandboxes/:name"),
+    // `admin:roles` too, whenever the body or the stored instance carries an `oidc` override.
+    ("PUT", "/admin/channel-instances/:id"),
+    ("DELETE", "/admin/channel-instances/:id"),
     // `read admin:roles` in the table; the handler also needs `read admin:users` and `read admin:groups` (and the two channel reads with a channel).
     ("GET", "/admin/users/:username/effective-permissions"),
     ("POST", "/admin/authz/check"),

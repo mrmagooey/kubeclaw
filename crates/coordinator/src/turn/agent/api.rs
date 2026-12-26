@@ -475,6 +475,7 @@ impl TurnAgentLauncher {
                 refuse: None,
                 origin_tool: Some(START_AGENT_TOOL),
                 parent: None,
+                scope_from: None,
             },
             None, // class X (W47): started by an API key, no owning turn, so no fence
         )
@@ -698,6 +699,9 @@ fn capacity_refusal(outcome: &CreateOutcome) -> ApiRefusal {
         | CreateOutcome::TooManyChildren
         | CreateOutcome::TaskBudgetExceeded
         | CreateOutcome::TaskLimit
+        | CreateOutcome::TargetScopeRequired
+        | CreateOutcome::TargetScopeConflict
+        | CreateOutcome::TargetScopeTooLate
         | CreateOutcome::Created(_)
         | CreateOutcome::Existing(_)
         | CreateOutcome::InUse

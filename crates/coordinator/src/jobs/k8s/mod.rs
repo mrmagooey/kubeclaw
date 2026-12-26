@@ -47,6 +47,13 @@ use tokio::time::{sleep, timeout};
 pub(crate) const TIMEOUT_SLACK: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
+/// The per-task NetworkPolicy settings of the runner (TS32, TS33): the gate and the ranges a policy never allows (built-ins included).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskPolicyConfig {
+    pub enabled: bool,
+    pub deny: Vec<ipnet::IpNet>,
+}
+
 pub struct K8sJobRunner {
     client: kube::Client,
     namespace: String,
@@ -76,6 +83,12 @@ pub struct K8sJobRunner {
     warm_probe: std::sync::Arc<AccessProbe>,
     /// V13: the `create persistentvolumeclaims` probe's answer (same cache rules as `warm_probe`).
     volume_probe: std::sync::Arc<AccessProbe>,
+    /// `KUBECLAW_TASK_NETWORK_POLICIES` and the deny ranges (TS32, TS33); off by default.
+    task_policies: TaskPolicyConfig,
+    /// TS35: which `(root, hash, dns)` this process ensured within the last 60 s.
+    policy_cache: scope_policy_ops::EnsureCache,
+    /// Where a token-bearing Job's pod address and end are written; `None` refuses every such Job (fail closed).
+    job_registry: Option<std::sync::Arc<dyn JobRegistry>>,
 }
 
 impl K8sJobRunner {
@@ -102,7 +115,38 @@ impl K8sJobRunner {
             sandbox_ready: ReadyCache::default(),
             warm_probe: Default::default(),
             volume_probe: Default::default(),
+            task_policies: TaskPolicyConfig::default(),
+            policy_cache: Default::default(),
+            job_registry: None,
         }
+    }
+
+    /// The registry that records each token-bearing Job's pod address before anything is fed to it and ends its row.
+    pub fn with_job_registry(mut self, registry: std::sync::Arc<dyn JobRegistry>) -> Self {
+        self.job_registry = Some(registry);
+        self
+    }
+
+    /// Sets the per-task NetworkPolicy gate and deny ranges (`KUBECLAW_TASK_NETWORK_POLICIES`, `KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS`).
+    pub fn with_task_network_policies(mut self, cfg: TaskPolicyConfig) -> Self {
+        self.task_policies = cfg;
+        self
+    }
+
+    /// TS39: asks the API server (a `SelfSubjectAccessReview`) whether the coordinator may `create networkpolicies` in its namespace and logs the answer.
+    /// `main` calls this once at startup with the gate on. A denial is a warning, not a startup failure: scoped starts that need a policy are then refused
+    /// ("the task's network rules could not be applied"). A timeout or API error is logged by `probe_access` and returns `None`.
+    pub async fn probe_task_policies(&self) -> Option<bool> {
+        let answer = probe_access(self.client.clone(), &self.namespace, "networkpolicies", None).await;
+        match answer {
+            Some(true) => tracing::info!(namespace = %self.namespace, "the coordinator may create networkpolicies; per-task network policies are available"),
+            Some(false) => tracing::warn!(
+                namespace = %self.namespace,
+                "KUBECLAW_TASK_NETWORK_POLICIES is on but the coordinator may not create networkpolicies (is the task-network-policies component installed?); scoped tools that need a policy will be refused"
+            ),
+            None => {}
+        }
+        answer
     }
 
     /// W4: asks the API server (a `SelfSubjectAccessReview`, which needs no RBAC of its own) whether the coordinator may
@@ -169,7 +213,9 @@ impl JobRunner for K8sJobRunner {
         if sandbox_no_network(tool) && !self.sandbox_network_ready().await {
             anyhow::bail!("the sandbox network policy is not ready");
         }
-        let egress = self.egress_for(tool)?;
+        // The spec's claim decides the pod's egress: a task-scoped warm pod of a scoped run is labelled with the root's task scope and
+        // runs under its policy; every other warm pod is unscoped. A refusal (`TargetDenied`, `PolicyFailed`) starts no pod.
+        let egress = self.egress_for_scope(tool, &spec.scope).await.map_err(EgressRefusal::into_error)?;
         let pod = build_warm_pod(
             &self.namespace,
             spec,
@@ -314,6 +360,22 @@ impl JobRunner for K8sJobRunner {
 
     fn warm_available(&self) -> bool {
         self.warm_probe.available(&self.client, &self.namespace, "pods", Some("exec"))
+    }
+
+    async fn task_policy_ensure(&self, root: uuid::Uuid, set: &scope_policy::PolicySet) -> anyhow::Result<()> {
+        self.ensure_policies_at(root, set, std::time::Instant::now()).await
+    }
+
+    async fn task_policies(&self) -> anyhow::Result<Vec<crate::jobs::TaskPolicy>> {
+        self.list_policies().await
+    }
+
+    async fn task_policy_delete(&self, name: &str) -> anyhow::Result<()> {
+        self.delete_policy(name).await
+    }
+
+    async fn tool_jobs(&self) -> anyhow::Result<crate::jobs::ToolJobList> {
+        self.list_tool_jobs().await
     }
 
     async fn volume_create(&self, spec: &crate::jobs::VolumeSpec) -> anyhow::Result<()> {
@@ -563,10 +625,9 @@ impl JobRunner for K8sJobRunner {
             Err(kube::Error::Api(e)) if e.code == 404 => None,
             Err(e) => return Err(anyhow::Error::new(e).context("reading the background Job")), // never a state
         };
-        let pods = if job.is_some() {
-            self.pods_of(&name).await?
-        } else {
-            Vec::new()
+        let pods = match job.as_ref().and_then(|j| j.metadata.uid.as_deref()) {
+            Some(uid) => self.pods_of(&name, uid).await?,
+            None => Vec::new(),
         };
         let mut obs = classify_background(job.as_ref(), &pods);
         let mut evicted = (obs == BgObservation::PodLost)
@@ -592,7 +653,16 @@ impl JobRunner for K8sJobRunner {
 
     async fn collect_background(&self, task: TaskId) -> anyhow::Result<JobResult> {
         let name = bg_job_name(task);
-        let pods = self.pods_of(&name).await?;
+        let jobs: Api<K8sJob> = Api::namespaced(self.client.clone(), &self.namespace);
+        let uid = match jobs.get(&name).await {
+            Ok(j) => j.metadata.uid,
+            Err(kube::Error::Api(e)) if e.code == 404 => None,
+            Err(e) => return Err(anyhow::Error::new(e).context("reading the background Job")),
+        };
+        let pods = match uid {
+            Some(uid) => self.pods_of(&name, &uid).await?,
+            None => Vec::new(),
+        };
         let Some(pod) = pods.first() else {
             return Ok(JobResult::Error {
                 exit_code: 1,
@@ -638,7 +708,17 @@ mod egress;
 mod env;
 mod exit;
 mod foreground;
+#[cfg(test)]
+mod guard_tests;
+mod pod_record;
 mod probe;
+#[cfg(test)]
+mod scope_egress_tests;
+#[cfg(test)]
+mod scope_sweep_tests;
+pub mod scope_policy;
+mod scope_policy_ops;
+mod tool_jobs;
 mod spec;
 mod volumes;
 mod warm;
@@ -653,8 +733,12 @@ use volumes::*;
 use warm::*;
 
 pub use env::tool_job_name;
+pub use pod_record::{JobRegistry, PgJobRegistry};
+pub use egress::EgressChoice;
 pub use spec::{build_job_spec, build_job_spec_with, build_warm_pod, BackgroundSpec};
+pub use scope_policy_ops::{policy_forbidden, render as render_policy_metrics};
+pub(crate) use scope_policy_ops::set_active as set_policies_active;
 pub use warm::warm_forbidden;
-pub(crate) use egress::egress_gate_of;
+pub(crate) use egress::{egress_gate_of, warm_policy_failed, warm_scope_refusal};
 pub(crate) use exit::tool_job_failed;
 pub(crate) use warm::warm_exec_line;

@@ -256,18 +256,18 @@ pub async fn prune_egress_events_batch(pool: &PgPool, older_than: Duration, limi
     Ok(r.rows_affected())
 }
 
-/// Deletes up to `limit` `egress_workload` rows created more than `older_than` ago AND that no `egress_event` row still names (by
-/// `job_id`, or by `workload` for rows stored before the registration), oldest first. The workload row outlives the events it attributes
-/// (spec V7): an event is swept on its own `last_seen`, which can be much later than the row's `created_at` for a job that keeps
+/// Deletes up to `limit` `egress_workload` rows that ended more than `older_than` plus 604,860 s (a token's lifetime and a minute) ago AND that no `egress_event` row still names (by
+/// `job_id`, or by `workload` for rows stored before the registration), oldest first. A live row (not ended) is never pruned. The workload row outlives the events it attributes
+/// An event is swept on its own `last_seen`, which can be much later than the row's end for a job that keeps
 /// retrying, and only then does the row go.
 pub async fn prune_egress_workloads_batch(pool: &PgPool, older_than: Duration, limit: i64) -> anyhow::Result<u64> {
     let mut tx = begin_batch(pool).await?;
     let r = sqlx::query(
         "WITH picked AS MATERIALIZED ( \
-             SELECT w.job_id FROM egress_workload w WHERE w.created_at < now() - $1 \
+             SELECT w.job_id FROM egress_workload w WHERE w.ended_at IS NOT NULL AND w.ended_at < now() - ($1 + interval '604860 seconds') \
                AND NOT EXISTS (SELECT 1 FROM egress_event e WHERE e.job_id = w.job_id OR e.workload = w.job_id::text) \
              ORDER BY w.created_at, w.job_id LIMIT $2 FOR UPDATE OF w SKIP LOCKED) \
-         DELETE FROM egress_workload w USING picked p WHERE w.job_id = p.job_id AND w.created_at < now() - $1",
+         DELETE FROM egress_workload w USING picked p WHERE w.job_id = p.job_id AND w.ended_at IS NOT NULL AND w.ended_at < now() - ($1 + interval '604860 seconds')",
     )
     .bind(older_than)
     .bind(limit)

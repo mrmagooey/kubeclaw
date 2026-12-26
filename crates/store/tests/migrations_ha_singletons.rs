@@ -46,6 +46,7 @@ async fn the_ha_singletons_migration_adds_nullable_supervisor_instance_and_write
     let created = create_task(
         &pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "capability",
             id: None,
@@ -124,5 +125,6 @@ fn capability(name: &str) -> CapabilityManifest {
         uses: Default::default(),
         identity_claims: None,
         workload: None,
+        tool_timeouts: Default::default(),
     }
 }

@@ -27,6 +27,7 @@ fn catalog() -> Catalog {
         entries: ["anthropic", "embed-up", "chat-up", "github"]
             .iter()
             .map(|id| CatalogEntry {
+                requests: None,
                 websocket: false,
                 id: id.to_string(),
                 destination: Destination::Host {

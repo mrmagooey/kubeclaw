@@ -27,6 +27,16 @@ pub fn render_all() -> String {
     crate::outbox_metrics::render(&mut out);
     crate::retention::render(&mut out);
     crate::self_erase::render(&mut out);
+    crate::capability::metrics::render(&mut out);
+    crate::target_scope_metrics::render(&mut out);
+    crate::schema_guard::render(&mut out);
+    crate::oidc_issuer::render(&mut out);
+    crate::channel::render_override_groups_dropped(&mut out);
+    crate::turn::hook_frame::render(&mut out);
+    crate::turn::speaker::render(&mut out);
+    crate::identity_link::render_refused(&mut out);
+    crate::admin::approval_api::render_decisions_refused(&mut out);
+    crate::jobs::k8s::render_policy_metrics(&mut out);
     crate::usage::render(&mut out);
     crate::turn::metrics::render(&mut out);
     crate::gateway::metrics::render(&mut out);
@@ -76,6 +86,8 @@ mod tests {
             ("kubeclaw_sandbox_exec_total", "counter"),
             ("kubeclaw_sandbox_warm_starts_total", "counter"),
             ("kubeclaw_sandbox_warm_stops_total", "counter"),
+            ("kubeclaw_sandbox_warm_waits_total", "counter"),
+            ("kubeclaw_sandbox_warm_wait_seconds_total", "counter"),
             ("kubeclaw_sandbox_warm_active", "gauge"),
             ("kubeclaw_volume_created_total", "counter"),
             ("kubeclaw_volume_deleted_total", "counter"),
@@ -105,6 +117,12 @@ mod tests {
             ("kubeclaw_channel_frames_waiting", "gauge"),
             ("kubeclaw_channel_frames_oldest_age_seconds", "gauge"),
             ("kubeclaw_retention_deleted_total", "counter"),
+            ("kubeclaw_channel_oidc_override_refused_total", "counter"),
+            ("kubeclaw_oidc_override_groups_dropped_total", "counter"),
+            ("kubeclaw_hook_context_framed_total", "counter"),
+            ("kubeclaw_speaker_labelled_turns_total", "counter"),
+            ("kubeclaw_link_device_refused_total", "counter"),
+            ("kubeclaw_approval_decisions_refused_total", "counter"),
             ("kubeclaw_turns_total", "counter"),
             ("kubeclaw_turns_recovered_total", "counter"),
             ("kubeclaw_turn_resumes_total", "counter"),
@@ -121,6 +139,9 @@ mod tests {
             ("kubeclaw_usage_write_failures_total", "counter"),
             ("kubeclaw_budget_check_failures_total", "counter"),
             ("kubeclaw_llm_usage_unmeasured_total", "counter"),
+            ("kubeclaw_capability_call_timeouts_total", "counter"),
+            ("kubeclaw_capability_schema_unvalidated_total", "counter"),
+            ("kubeclaw_capability_progress_total", "counter"),
             ("kubeclaw_gateway_requests_total", "counter"),
             ("kubeclaw_gateway_request_seconds", "histogram"),
             ("kubeclaw_gateway_in_flight", "gauge"),
@@ -130,6 +151,8 @@ mod tests {
             ("kubeclaw_gateway_not_owner_total", "counter"),
             ("kubeclaw_admin_forwarded_total", "counter"),
             ("kubeclaw_peer_reachable", "gauge"),
+            ("kubeclaw_task_network_policy_ops_total", "counter"),
+            ("kubeclaw_task_network_policies_active", "gauge"),
         ] {
             assert!(text.contains(&format!("# HELP {name} ")), "{name}: {text}");
             assert!(text.contains(&format!("# TYPE {name} {kind}\n")), "{name}: {text}");

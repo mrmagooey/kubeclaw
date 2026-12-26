@@ -84,6 +84,19 @@ mod warm_tests {
             tool: sandbox_row(network, Some("gvisor")),
             lifetime: Duration::from_secs(3600),
             work: WorkSource::EmptyDir,
+            mounts: Vec::new(),
+            // unscoped: warm pod spec fixture
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
+        }
+    }
+
+    fn mount(path: &str, read_only: bool, id: Option<u128>) -> crate::jobs::VolumeMount {
+        let volume_id = id.map(uuid::Uuid::from_u128);
+        crate::jobs::VolumeMount {
+            claim: volume_id.map_or_else(|| "operator-claim".to_string(), crate::jobs::volume_pvc_name),
+            path: path.into(),
+            read_only,
+            volume_id,
         }
     }
 
@@ -96,6 +109,7 @@ mod warm_tests {
             arguments: json!({}),
             turn_id: "turn-1".into(),
             workspace: "/workspace/turn-1".into(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -116,7 +130,7 @@ mod warm_tests {
             crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
             crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
             None,
-            None,
+            EgressChoice::None,
         )
         .unwrap();
         serde_json::to_value(j).unwrap()
@@ -130,10 +144,79 @@ mod warm_tests {
             "img:init",
             crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
             crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
-            None,
+            EgressChoice::None,
         )
         .unwrap();
         serde_json::to_value(p).unwrap()
+    }
+
+    /// `/work` is mounted exactly once, from the volume named `work`, and the root filesystem stays read-only.
+    fn assert_one_work_mount(pod: &Value) {
+        let c = &pod["spec"]["containers"][0];
+        let work: Vec<&Value> = c["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["mountPath"] == "/work")
+            .collect();
+        assert_eq!(work.len(), 1, "{work:?}");
+        assert_eq!(work[0]["name"], "work");
+        assert_eq!(c["securityContext"]["readOnlyRootFilesystem"], true);
+    }
+
+    #[test]
+    fn a_warm_pod_with_a_work_mount_replaces_the_empty_dir_and_labels_the_volume_ids() {
+        let mut s = spec(SandboxNetwork::None);
+        s.work = WorkSource::Pvc;
+        s.mounts = vec![mount("/work", false, Some(0xab)), mount("/data", false, Some(0xcd))];
+        let pod = warm_pod(&s);
+        let vols = pod["spec"]["volumes"].as_array().unwrap();
+        let work = vols.iter().find(|v| v["name"] == "work").unwrap();
+        assert_eq!(work["persistentVolumeClaim"]["claimName"], crate::jobs::volume_pvc_name(uuid::Uuid::from_u128(0xab)));
+        assert!(work.get("emptyDir").is_none());
+        assert_eq!(vols.iter().filter(|v| v["name"] == "work").count(), 1);
+        assert_one_work_mount(&pod);
+        let l = &pod["metadata"]["labels"];
+        assert_eq!(l["kubeclaw.io/volumes"], "true");
+        assert_eq!(l["kubeclaw.io/volume-id-0"], uuid::Uuid::from_u128(0xab).to_string());
+        assert_eq!(l["kubeclaw.io/volume-id-1"], uuid::Uuid::from_u128(0xcd).to_string());
+        assert_eq!(pod["spec"]["securityContext"]["fsGroupChangePolicy"], "OnRootMismatch");
+        assert!(pod["spec"]["securityContext"]["fsGroup"].is_number());
+    }
+
+    #[test]
+    fn a_deployment_mount_on_a_warm_pod_is_read_only_and_unlabelled() {
+        let mut s = spec(SandboxNetwork::None);
+        s.mounts = vec![mount("/ref", true, None)];
+        let pod = warm_pod(&s);
+        let vols = pod["spec"]["volumes"].as_array().unwrap();
+        let v = vols.iter().find(|v| v["name"] == "vol-0").unwrap();
+        assert_eq!(v["persistentVolumeClaim"], json!({"claimName": "operator-claim", "readOnly": true}));
+        let work = vols.iter().find(|v| v["name"] == "work").unwrap();
+        assert!(work.get("emptyDir").is_some(), "/work stays the emptyDir");
+        assert_one_work_mount(&pod);
+        let labels = pod["metadata"]["labels"].as_object().unwrap();
+        assert!(labels.keys().all(|k| !k.starts_with("kubeclaw.io/volume")), "{labels:?}");
+    }
+
+    #[test]
+    fn a_warm_pod_without_mounts_is_byte_identical_to_before() {
+        let s = spec(SandboxNetwork::None);
+        let pod = warm_pod(&s).to_string();
+        assert!(!pod.contains("persistentVolumeClaim") && !pod.contains("fsGroupChangePolicy") && !pod.contains("kubeclaw.io/volume"));
+    }
+
+    #[test]
+    fn work_source_pvc_requires_a_work_mount_and_the_reverse() {
+        let build = |s: &WarmPodSpec| build_warm_pod("ns", s, "d", "i", 256, 64, EgressChoice::None);
+        let mut s = spec(SandboxNetwork::None);
+        s.work = WorkSource::Pvc;
+        assert!(build(&s).is_err(), "Pvc without a /work mount");
+        let mut s = spec(SandboxNetwork::None);
+        s.mounts = vec![mount("/work", false, Some(1))];
+        assert!(build(&s).is_err(), "a /work mount with an emptyDir source");
+        s.work = WorkSource::Pvc;
+        assert!(build(&s).is_ok());
     }
 
     fn drop_token(pod_spec: &mut Value) {
@@ -222,7 +305,7 @@ mod warm_tests {
     fn a_non_sandbox_row_is_refused_and_the_per_call_job_keeps_its_shape() {
         let mut s = spec(SandboxNetwork::None);
         s.tool.sandbox = None;
-        assert!(build_warm_pod("ns", &s, "d", "i", 256, 64, None).is_err());
+        assert!(build_warm_pod("ns", &s, "d", "i", 256, 64, EgressChoice::None).is_err());
         for network in [SandboxNetwork::None, SandboxNetwork::Broker, SandboxNetwork::Profile] {
             let t = sandbox_row(network, None);
             let job = per_call_job(&t);
@@ -472,7 +555,7 @@ mod warm_tests {
     fn a_warm_pod_needs_a_lifetime_of_at_least_a_second() {
         let mut s = spec(SandboxNetwork::None);
         s.lifetime = Duration::from_millis(900);
-        assert!(build_warm_pod("ns", &s, "d", "i", 256, 64, None).is_err());
+        assert!(build_warm_pod("ns", &s, "d", "i", 256, 64, EgressChoice::None).is_err());
         s.lifetime = Duration::from_secs(1);
         assert_eq!(warm_pod(&s)["spec"]["activeDeadlineSeconds"], 1);
     }

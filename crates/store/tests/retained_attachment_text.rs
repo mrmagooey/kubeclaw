@@ -55,6 +55,7 @@ async fn send(pool: &PgPool, conv: ConversationId, conv_ref: &str, shas: &[Strin
             content: &content,
             attachment_shas: shas,
             native_identity: None,
+            sender_principal: None,
             native_message_id: nid,
             retained,
         },

@@ -13,6 +13,8 @@ pub mod store_result;
 pub mod supervision;
 pub mod sweep;
 pub mod tools;
+pub mod job_registry_sweep;
+pub mod scope_policy_sweep;
 pub mod volume_sweep;
 pub mod warm_sweep;
 
@@ -257,10 +259,14 @@ pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) -> crate::s
             result = result.worse(PassResult::Panicked);
         }
     }
-    // Warm sandbox sweep (W6): Kubernetes work too, so after the deliveries; every process runs it, at most every 30 s.
+    // Warm sandbox sweep (W6): Kubernetes work too, so after the deliveries; only the leader sweeps, at most every 30 s.
     warm_sweep::tick(deps).await;
-    // Managed volume sweep (V11): the same shape, at most every 60 s per process.
+    // Managed volume sweep (V11): the same shape (leader only), at most every 60 s.
     volume_sweep::tick(deps).await;
+    // Per-task NetworkPolicy sweep (TS38): the same shape, only with the gate on.
+    scope_policy_sweep::tick(deps).await;
+    // Job registry sweep: ends the rows the end paths missed; the same shape (leader only, at most every 30 s).
+    job_registry_sweep::tick(deps).await;
     result
 }
 

@@ -59,10 +59,174 @@ pub(crate) fn egress_gate_of(profiles: &crate::egress::EgressProfiles, tool: &To
     }
 }
 
+/// docs/specs/2026-12-24-v2-task-target-scope.md TS28: a call of a scoped task would run under an operator egress profile, whose pod
+/// the task's target scope cannot confine. The turn layer refuses first; this is the runner's own lock.
+#[derive(Debug)]
+pub(crate) struct ScopedProfilePod {
+    pub(crate) key: String,
+}
+
+impl std::fmt::Display for ScopedProfilePod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "'{}' resolves to an egress profile, which a task with a target scope may not use", self.key)
+    }
+}
+
+impl std::error::Error for ScopedProfilePod {}
+
+/// What a call's pod runs under, as far as egress goes (docs/specs/2026-12-24-v2-task-target-scope.md TS34).
+#[derive(Debug, Clone, Copy)]
+pub enum EgressChoice<'a> {
+    /// No operator egress profile applies.
+    None,
+    /// An operator egress profile applies to an unscoped call: the pod carries the `kubeclaw.io/egress-profile` label.
+    Profile(&'a crate::egress::Profile),
+    /// A scoped call with a profile: the pod follows the profile's pod-level changes but carries the task-scope labels of `root`
+    /// (never the profile label), so the coordinator-written `kc-task-<root>` policy governs it.
+    Scoped { profile: &'a crate::egress::Profile, root: uuid::Uuid },
+}
+
+impl<'a> EgressChoice<'a> {
+    /// The profile whose pod-level changes apply, scoped or not.
+    pub fn profile(&self) -> Option<&'a crate::egress::Profile> {
+        match *self {
+            Self::None => None,
+            Self::Profile(p) | Self::Scoped { profile: p, .. } => Some(p),
+        }
+    }
+}
+
+impl<'a> From<Option<&'a crate::egress::Profile>> for EgressChoice<'a> {
+    fn from(p: Option<&'a crate::egress::Profile>) -> Self {
+        p.map_or(Self::None, Self::Profile)
+    }
+}
+
+/// The pod template labels an egress choice adds: the profile label, or the task-scope labels (TS34). `kubeclaw.io/workload` stays
+/// for both: the base policy that selects it is what confines a scoped pod whose own policy is missing.
+pub(super) fn apply_egress_labels(job_json: &mut serde_json::Value, egress: &EgressChoice<'_>) {
+    let labels = &mut job_json["spec"]["template"]["metadata"]["labels"];
+    match egress {
+        EgressChoice::None => {}
+        EgressChoice::Profile(p) => labels["kubeclaw.io/egress-profile"] = serde_json::json!(p.name),
+        EgressChoice::Scoped { profile, root } => {
+            let dns = profile.dns == crate::egress::DnsMode::Cluster;
+            for (k, v) in super::scope_policy::pod_labels(*root, dns) {
+                labels[k] = serde_json::json!(v);
+            }
+        }
+    }
+}
+
+/// Why a call's egress could not be decided or applied. Everything but `Other` is a scoped call refused before anything exists.
+#[derive(Debug)]
+pub(crate) enum EgressRefusal {
+    /// The gate is off and the call would run under an operator profile (the turn layer normally refuses first).
+    GateOff(ScopedProfilePod),
+    /// A `cidr` target lies inside the operator's deny ranges.
+    TargetDenied,
+    /// The task's network policies could not be ensured (an API error, a 403, or a foreign object in the way).
+    PolicyFailed,
+    /// An image mismatch, a missing binding or any other configuration error.
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for EgressRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::GateOff(e) => e.fmt(f),
+            Self::TargetDenied => f.write_str("a target of the task's scope is inside the operator's network deny ranges"),
+            Self::PolicyFailed => f.write_str("the task's network policies could not be applied"),
+            Self::Other(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for EgressRefusal {}
+
+/// The result of a call refused by `egress_for_scope`. `TargetDenied` and `PolicyFailed` count `kubeclaw_scoped_calls_refused_total`
+/// once and carry their fixed model-visible text for every kind of row; the others keep their text (a sandbox row says it was refused).
+pub(super) fn egress_refusal_result(
+    job_name: &str,
+    tool: &ToolManifestRow,
+    inv: &ToolInvocation,
+    refusal: EgressRefusal,
+) -> crate::jobs::JobResult {
+    use crate::target_scope_metrics::{record_scoped_refusal, ScopedRefusal};
+    let (reason, text) = match &refusal {
+        EgressRefusal::TargetDenied => (ScopedRefusal::TargetDenied, crate::turn::SCOPE_TARGET_DENIED_REFUSAL),
+        EgressRefusal::PolicyFailed => (ScopedRefusal::PolicyFailed, crate::turn::SCOPE_POLICY_FAILED_REFUSAL),
+        _ if tool.sandbox.is_some() => {
+            return sandbox_refused(job_name, tool, inv, refusal.into_error(), crate::jobs::SANDBOX_REFUSED)
+        }
+        _ => return tool_job_failed(job_name, tool, inv, refusal.into_error()),
+    };
+    record_scoped_refusal(reason);
+    sandbox_refused(job_name, tool, inv, refusal.into_error(), text)
+}
+
+/// The warm-start counterpart of `egress_refusal_result`: when `e` (from `warm_start`) is a scoped refusal of the task's network
+/// rules, counts `kubeclaw_scoped_calls_refused_total` once and returns the fixed model-visible text. No pod was created.
+pub(crate) fn warm_scope_refusal(e: &anyhow::Error) -> Option<&'static str> {
+    use crate::target_scope_metrics::{record_scoped_refusal, ScopedRefusal};
+    let (reason, text) = match e.chain().find_map(|c| c.downcast_ref::<EgressRefusal>())? {
+        EgressRefusal::TargetDenied => (ScopedRefusal::TargetDenied, crate::turn::SCOPE_TARGET_DENIED_REFUSAL),
+        EgressRefusal::PolicyFailed => (ScopedRefusal::PolicyFailed, crate::turn::SCOPE_POLICY_FAILED_REFUSAL),
+        _ => return None,
+    };
+    record_scoped_refusal(reason);
+    Some(text)
+}
+
+/// What `warm_start` returns when the task's network policy could not be applied (for the fake runner, which has no apiserver).
+pub(crate) fn warm_policy_failed() -> anyhow::Error {
+    anyhow::Error::new(EgressRefusal::PolicyFailed)
+}
+
+impl EgressRefusal {
+    pub(crate) fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Other(e) => e,
+            other => anyhow::Error::new(other),
+        }
+    }
+}
+
 impl K8sJobRunner {
-    /// P4/P9: the profile `tool`'s Job runs under. A bound name whose registered image differs is refused here too (the
-    /// tool-call gate refuses first; this is the second lock before anything is created).
-    pub(super) fn egress_for(&self, tool: &ToolManifestRow) -> anyhow::Result<Option<&crate::egress::Profile>> {
+    /// P4/P9 and TS32 to TS36: what `tool`'s per-call pod runs under. A bound name whose registered image differs is refused here too
+    /// (the tool-call gate refuses first; this is the second lock before anything is created). An unscoped call, and a scoped call with
+    /// no profile, behave as before. A scoped call with a profile is refused when the gate is off; with it on, the targets are checked
+    /// against the deny ranges, the task's policies are ensured, and only then is the pod labelled with the task scope. A failure never
+    /// downgrades to an unconfined or profile-labelled pod.
+    pub(super) async fn egress_for_scope(
+        &self,
+        tool: &ToolManifestRow,
+        scope: &kubeclaw_broker::ScopeClaim,
+    ) -> Result<EgressChoice<'_>, EgressRefusal> {
+        let Some(profile) = self.egress_for_unscoped(tool).map_err(EgressRefusal::Other)? else {
+            return Ok(EgressChoice::None);
+        };
+        let kubeclaw_broker::ScopeClaim::Scoped { root, scope } = scope else {
+            return Ok(EgressChoice::Profile(profile));
+        };
+        if !self.task_policies.enabled {
+            let key = egress_key(tool).unwrap_or_default().to_string();
+            return Err(EgressRefusal::GateOff(ScopedProfilePod { key }));
+        }
+        let dns_cluster = profile.dns == crate::egress::DnsMode::Cluster;
+        let set = super::scope_policy::build(*root, scope, &self.task_policies.deny, dns_cluster)
+            .map_err(|e| {
+                tracing::warn!(root = %root, error = %e, "a scoped call's target lies inside the network deny ranges");
+                EgressRefusal::TargetDenied
+            })?;
+        if let Err(e) = self.ensure_policies_at(*root, &set, std::time::Instant::now()).await {
+            tracing::error!(root = %root, forbidden = super::policy_forbidden(&e), error = ?e, "the task's network policies could not be ensured; the call is refused");
+            return Err(EgressRefusal::PolicyFailed);
+        }
+        Ok(EgressChoice::Scoped { profile, root: *root })
+    }
+
+    fn egress_for_unscoped(&self, tool: &ToolManifestRow) -> anyhow::Result<Option<&crate::egress::Profile>> {
         // S6/S18: a sandbox row never applies a profile unless `network: profile`, which then REQUIRES a binding under
         // `sandbox:<name>`.
         let Some(key) = egress_key(tool) else { return Ok(None) };

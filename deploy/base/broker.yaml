@@ -106,6 +106,10 @@ spec:
             # Egress events (cycle E1): where denied and failed attempts are posted. Unset (as here) derives
             # http://coordinator.<ns>.svc.cluster.local:9003/v1/egress-events from the `kubeclaw-gateway` catalog entry,
             # so overlays that rewrite that entry's host need no change; set it to an empty string to turn reporting off.
+            # Job token binding (no entry here: the broker's built-in defaults apply). KUBECLAW_BROKER_POD_BINDING is off|audit|enforce, default
+            # audit: a Job's token presented from another pod is counted in kubeclaw_broker_pod_binding_total and, under enforce, refused
+            # (scoped task tokens are always bound). KUBECLAW_BROKER_JOB_REGISTRY_GRACE_SECONDS is 0..=900, default 60: how long a Job seen
+            # live stays honoured while the coordinator's Job registry is unreachable. Add an `- name:`/`value:` pair here to change either.
           volumeMounts:
             # Scratch for the read-only root filesystem (#103); nothing in the process writes here today.
             - name: tmp

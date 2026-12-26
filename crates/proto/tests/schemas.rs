@@ -1108,6 +1108,9 @@ fn uses_agents_accepts_object_form() {
     let obj = |tools: serde_json::Value| json!({"profile": "general", "tools": tools});
     assert!(cap(json!([obj(json!(["echo__*", "http_get"]))])).is_ok());
     assert!(cap(json!(["a", obj(json!(["*", "kubeclaw/run_agent"]))])).is_ok(), "mixed");
+    assert!(cap(json!([obj(json!(["kubeclaw/sandbox_exec"]))])).is_ok(), "the sandbox tool by its exact name");
+    assert!(cap(json!([obj(json!(["kubeclaw/start_agent"]))])).is_err(), "no other kubeclaw/ name");
+    assert!(cap(json!([obj(json!(["kubeclaw/sandbox_exec2"]))])).is_err());
     assert!(cap(json!([obj(json!([]))])).is_err(), "empty tools");
     let sixty_four: Vec<String> = (0..64).map(|i| format!("t{i}")).collect();
     assert!(cap(json!([obj(json!(sixty_four))])).is_ok(), "64 is the limit");
@@ -1120,6 +1123,11 @@ fn uses_agents_accepts_object_form() {
     assert!(cap(json!([{"profile": "general", "tools": ["a"], "approvals": true}])).is_ok());
     assert!(cap(json!([{"profile": "general", "approvals": false}])).is_ok(), "the key is present; validation refuses it");
     assert!(cap(json!([{"profile": "general", "approvals": "yes"}])).is_err());
+    assert!(cap(json!([{"profile": "general", "scoped": true}])).is_ok());
+    assert!(cap(json!([{"profile": "general", "tools": ["a"], "approvals": true, "scoped": true}])).is_ok());
+    assert!(cap(json!([{"profile": "general", "scoped": false}])).is_ok(), "the key is present; validation refuses it");
+    assert!(cap(json!([{"profile": "general", "scoped": "yes"}])).is_err());
+    assert!(cap(json!([{"profile": "general", "tools": ["a"], "scoped": null}])).is_err());
     assert!(cap(json!([{"profile": "general", "tools": ["a"], "approvals": null}])).is_err());
     assert!(cap(json!([{"tools": ["a"]}])).is_err());
     assert!(cap(json!([obj(json!(["a b"]))])).is_err(), "bad item");
@@ -2479,6 +2487,27 @@ fn on_tool_call_args_accept_turn_kind_gateway() {
 }
 
 #[test]
+fn on_tool_call_args_carry_the_target_scope_both_or_neither() {
+    let ok = |v: serde_json::Value| validate(SchemaKind::HookOnToolCallArgs, &v).is_ok();
+    let base = json!({"tool": "t", "source": "registry", "turn_kind": "agent_run", "arguments": {"a": 1}});
+    let with = |members: &[(&str, serde_json::Value)]| {
+        let mut v = base.clone();
+        for (k, val) in members {
+            v[*k] = val.clone();
+        }
+        v
+    };
+    let id = json!("6f1b3a52-0c0e-4a52-9b53-0d1d6a3f4e11");
+    let scope = json!({"targets": [{"host": "a.example.com", "ports": [80, 443]}]});
+    assert!(ok(base.clone()), "neither is valid");
+    assert!(ok(with(&[("task_id", id.clone()), ("target_scope", scope.clone())])), "both are valid");
+    assert!(!ok(with(&[("task_id", id.clone())])), "task_id alone");
+    assert!(!ok(with(&[("target_scope", scope.clone())])), "target_scope alone");
+    assert!(!ok(with(&[("task_id", json!(7)), ("target_scope", scope.clone())])), "task_id is a string");
+    assert!(!ok(with(&[("task_id", id), ("target_scope", json!("x"))])), "target_scope is an object");
+}
+
+#[test]
 fn on_tool_call_args_accept_the_documented_shapes_and_refuse_drift() {
     let ok = |v: serde_json::Value| validate(SchemaKind::HookOnToolCallArgs, &v).is_ok();
     let base = |source: &str| json!({"tool": "t", "source": source, "turn_kind": "inbound", "arguments": {"a": 1}});
@@ -2556,4 +2585,54 @@ fn hook_result_schema_describes_kubeclaw_retain() {
     assert_eq!(doc["properties"]["_meta"]["properties"]["kubeclaw/retain"]["type"], "array");
     assert!(doc["description"].as_str().unwrap().contains("kubeclaw/retain"), "the description names the key");
     assert!(doc.get("additionalProperties").is_none(), "the schema stays open");
+}
+
+#[test]
+fn warm_scope_accepts_conversation_and_task_only() {
+    let sandbox = |warm: serde_json::Value| {
+        json!({"name":"s","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+               "description":"d","commands":{"mode":"any"},"warm":warm})
+    };
+    for scope in ["conversation", "task"] {
+        let r = validate(SchemaKind::ManifestSandbox, &sandbox(json!({"scope": scope, "idle_seconds": 60, "max_seconds": 300})));
+        assert!(r.is_ok(), "{scope}: {:?}", r.err().map(|e| e.message));
+    }
+    assert!(validate(SchemaKind::ManifestSandbox, &sandbox(json!({"idle_seconds": 60}))).is_ok(), "scope is optional");
+    for bad in [json!("pod"), json!(""), json!(1), json!(null)] {
+        assert!(validate(SchemaKind::ManifestSandbox, &sandbox(json!({"scope": bad}))).is_err(), "{bad}");
+    }
+}
+
+// ---------- capability `tool_timeouts` ----------
+
+#[test]
+fn manifest_schema_accepts_tool_timeouts_within_bounds() {
+    for ok in [json!({"slow": 1}), json!({"slow": 3600}), json!({"a": 5, "b_c-d": 600}), json!({})] {
+        let mut m = capability_with(json!({}));
+        m["tool_timeouts"] = ok.clone();
+        assert!(validate(SchemaKind::ManifestCapability, &m).is_ok(), "tool_timeouts {ok}");
+    }
+}
+
+#[test]
+fn manifest_schema_rejects_bad_tool_timeouts() {
+    let too_many: serde_json::Map<String, serde_json::Value> = (0..257).map(|i| (format!("t{i}"), json!(5))).collect();
+    let exactly_max: serde_json::Map<String, serde_json::Value> = (0..256).map(|i| (format!("t{i}"), json!(5))).collect();
+    let mut ok = capability_with(json!({}));
+    ok["tool_timeouts"] = json!(exactly_max);
+    assert!(validate(SchemaKind::ManifestCapability, &ok).is_ok(), "256 entries is the bound");
+    for (why, bad) in [
+        ("zero", json!({"slow": 0})),
+        ("above 3600", json!({"slow": 3601})),
+        ("a float", json!({"slow": 1.5})),
+        ("a key with a space", json!({"a b": 5})),
+        ("a key of 65 characters", json!({"a".repeat(65): 5})),
+        ("257 entries", json!(too_many)),
+        ("a string value", json!({"slow": "5"})),
+        ("not an object", json!([5])),
+    ] {
+        let mut m = capability_with(json!({}));
+        m["tool_timeouts"] = bad;
+        assert!(validate(SchemaKind::ManifestCapability, &m).is_err(), "must refuse: {why}");
+    }
 }

@@ -12,6 +12,7 @@ pub mod headers;
 pub mod observe;
 pub mod path;
 pub mod public;
+pub mod scope;
 pub mod websocket;
 
 /// Every case of every area.
@@ -28,6 +29,7 @@ pub fn all() -> Vec<Case> {
     v.extend(envoy_caps::cases());
     v.extend(headers::cases());
     v.extend(observe::cases());
+    v.extend(scope::cases());
     v
 }
 
@@ -56,5 +58,6 @@ pub const SOURCES: &[&str] = &[
     include_str!("observe.rs"),
     include_str!("path.rs"),
     include_str!("public.rs"),
+    include_str!("scope.rs"),
     include_str!("websocket.rs"),
 ];

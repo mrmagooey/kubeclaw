@@ -438,6 +438,8 @@ pub struct TurnControl {
     code_generator: fn() -> String,
     /// `KUBECLAW_TURN_TOOL_CONCURRENCY`: how many opted-in tool calls of one turn run at once (`1..=MAX_TURN_TOOL_CONCURRENCY`).
     tool_concurrency: usize,
+    /// `KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS`: the operator ceiling of a capability's per-tool call timeout.
+    capability_tool_timeout_max: Duration,
     /// `KUBECLAW_TOOL_RATIONALE`: whether tool definitions sent to the model carry `kubeclaw_rationale`.
     tool_rationale: bool,
     /// `KUBECLAW_SANDBOX_EXEC`: whether `kubeclaw/sandbox_exec` is offered (docs/specs/2026-11-26-v2-sandbox-exec.md S13).
@@ -446,7 +448,11 @@ pub struct TurnControl {
     sandbox_warm: SandboxWarm,
     /// `KUBECLAW_VOLUMES` and the volume caps (docs/specs/2026-11-26-v2-managed-volumes.md V8, V13).
     volumes: ManagedVolumes,
+    /// `KUBECLAW_TASK_NETWORK_POLICIES` and the deny ranges (docs/specs/2026-12-24-v2-task-target-scope.md TS32, TS33).
+    task_network_policies: TaskNetworkPolicies,
     volume_barrier: Duration,
+    /// How long a warm pod start waits for the pod to run (default 120 s).
+    warm_start_wait: Duration,
     /// The subagent limits (`KUBECLAW_AGENT_*`, docs/specs/2026-11-21-v2-subagents.md Q12).
     agent_run_limits: AgentRunLimits,
     /// The tool output rules (docs/specs/2026-11-29-v2-tool-output-rules.md); empty until the binary installs the loaded handle.
@@ -503,11 +509,15 @@ pub struct SandboxWarm {
     pub max_seconds: u64,
     pub per_principal: u32,
     pub total: u32,
+    /// The ceiling of a task-scoped warm pod's lifetime (`KUBECLAW_SANDBOX_WARM_TASK_MAX_SECONDS`).
+    pub task_max_seconds: u64,
+    /// Task-scoped warm rows per principal (`KUBECLAW_SANDBOX_WARM_TASK_PER_PRINCIPAL`).
+    pub task_per_principal: u32,
 }
 
 impl Default for SandboxWarm {
     fn default() -> Self {
-        SandboxWarm { enabled: false, max_seconds: 3600, per_principal: 2, total: 50 }
+        SandboxWarm { enabled: false, max_seconds: 3600, per_principal: 2, total: 50, task_max_seconds: 86_400, task_per_principal: 4 }
     }
 }
 
@@ -524,6 +534,13 @@ impl Default for ManagedVolumes {
     }
 }
 
+/// The `KUBECLAW_TASK_NETWORK_POLICIES` gate and the ranges a per-task policy never allows (TS32, TS33; built-ins included).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TaskNetworkPolicies {
+    pub enabled: bool,
+    pub deny: Vec<ipnet::IpNet>,
+}
+
 /// Defaults of the `KUBECLAW_AGENT_*` knobs.
 pub const DEFAULT_AGENT_MAX_PER_TURN: u32 = 8;
 pub const DEFAULT_AGENT_MAX_DEADLINE_SECONDS: u64 = 3600;
@@ -532,6 +549,10 @@ pub const DEFAULT_AGENT_RUN_APPROVAL_SECONDS: u64 = 3600;
 pub const DEFAULT_AGENT_MAX_BACKGROUND: u32 = 50;
 /// Default of `KUBECLAW_AGENT_MAX_PER_TASK`: running capability-started background runs one task may have.
 pub const DEFAULT_AGENT_MAX_PER_TASK: u32 = 4;
+/// `KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS` default: the operator ceiling of a per-tool call timeout (the old fixed call timeout).
+pub const DEFAULT_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS: u64 = 120;
+/// `KUBECLAW_AGENT_MAX_ITERATIONS` default: the ceiling of a run's iteration limit.
+pub const DEFAULT_AGENT_MAX_ITERATIONS: u32 = 25;
 pub const DEFAULT_AGENT_MAX_CHAIN_DEPTH: u32 = 3;
 /// The ceiling of `KUBECLAW_AGENT_MAX_CHAIN_DEPTH`.
 pub const MAX_AGENT_CHAIN_DEPTH: u32 = 10;
@@ -563,6 +584,8 @@ pub struct AgentRunLimits {
     pub max_background: u32,
     /// `KUBECLAW_AGENT_MAX_PER_TASK`: running capability-started background runs one parent task may have.
     pub max_per_task: u32,
+    /// `KUBECLAW_AGENT_MAX_ITERATIONS` (`1..=100`): the ceiling of a run's iteration limit.
+    pub max_iterations: u32,
     pub allowed_models: Vec<String>,
     pub max_chain_depth: u32,
     /// `KUBECLAW_AGENT_MAX_RUN_DEPTH` (N2): a run is offered `run_agent` only while its `run_depth` is below this; `0` disables nesting.
@@ -602,6 +625,7 @@ impl Default for AgentRunLimits {
             max_deadline_seconds: DEFAULT_AGENT_MAX_DEADLINE_SECONDS,
             max_background: DEFAULT_AGENT_MAX_BACKGROUND,
             max_per_task: DEFAULT_AGENT_MAX_PER_TASK,
+            max_iterations: DEFAULT_AGENT_MAX_ITERATIONS,
             allowed_models: Vec::new(),
             max_chain_depth: DEFAULT_AGENT_MAX_CHAIN_DEPTH,
             max_run_depth: DEFAULT_AGENT_MAX_RUN_DEPTH,
@@ -642,11 +666,14 @@ impl TurnControl {
             parked_notices: super::approval::ParkedNoticeSettings::default(),
             code_generator: super::approval::generate_code,
             tool_concurrency: crate::config::DEFAULT_TURN_TOOL_CONCURRENCY,
+            capability_tool_timeout_max: Duration::from_secs(DEFAULT_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS),
             tool_rationale: true,
             sandbox_exec: false,
             sandbox_warm: SandboxWarm::default(),
             volumes: ManagedVolumes::default(),
+            task_network_policies: TaskNetworkPolicies::default(),
             volume_barrier: crate::turn::volume::BARRIER_TIMEOUT,
+            warm_start_wait: Duration::from_secs(120),
             agent_run_limits: AgentRunLimits::default(),
             output_rules: crate::output_rules::OutputRules::empty(),
             stt: None,
@@ -678,6 +705,7 @@ impl TurnControl {
                 ui_url: config.approval_ui_url.clone(),
             })
             .with_tool_concurrency(config.turn_tool_concurrency)
+            .with_capability_tool_timeout_max(Duration::from_secs(config.capability_tool_timeout_max_seconds))
             .with_tool_rationale(config.tool_rationale)
             .with_activity(crate::activity::ActivityHub::new(crate::activity::ActivityConfig {
                 enabled: config.activity,
@@ -689,6 +717,8 @@ impl TurnControl {
                 max_seconds: config.sandbox_warm_max_seconds,
                 per_principal: config.sandbox_warm_per_principal,
                 total: config.sandbox_warm_total,
+                task_max_seconds: config.sandbox_warm_task_max_seconds,
+                task_per_principal: config.sandbox_warm_task_per_principal,
             })
             .with_volumes(ManagedVolumes {
                 enabled: config.volumes,
@@ -698,11 +728,16 @@ impl TurnControl {
                     total: config.volume_total,
                 },
             })
+            .with_task_network_policies(TaskNetworkPolicies {
+                enabled: config.task_network_policies,
+                deny: config.task_network_policy_deny_cidrs.clone(),
+            })
             .with_agent_run_limits(AgentRunLimits {
                 max_per_turn: config.agent_max_per_turn,
                 max_deadline_seconds: config.agent_max_deadline_seconds,
                 max_background: config.agent_max_background,
                 max_per_task: config.agent_max_per_task,
+                max_iterations: config.agent_max_iterations,
                 allowed_models: config.profile_allowed_models(),
                 max_chain_depth: config.agent_max_chain_depth,
                 max_run_depth: config.agent_max_run_depth,
@@ -817,7 +852,7 @@ impl TurnControl {
         self.sandbox_exec
     }
 
-    /// Sets the warm sandbox knobs (`KUBECLAW_SANDBOX_WARM`, `_MAX_SECONDS`, `_PER_PRINCIPAL`, `_TOTAL`).
+    /// Sets the warm sandbox knobs (`KUBECLAW_SANDBOX_WARM`, `_MAX_SECONDS`, `_PER_PRINCIPAL`, `_TOTAL`, `_TASK_MAX_SECONDS`, `_TASK_PER_PRINCIPAL`).
     pub fn with_sandbox_warm(mut self, warm: SandboxWarm) -> Self {
         self.sandbox_warm = warm;
         self
@@ -838,6 +873,22 @@ impl TurnControl {
         self
     }
 
+    /// Sets the per-task NetworkPolicy gate and deny ranges (`KUBECLAW_TASK_NETWORK_POLICIES`, `KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS`).
+    pub fn with_task_network_policies(mut self, policies: TaskNetworkPolicies) -> Self {
+        self.task_network_policies = policies;
+        self
+    }
+
+    /// `KUBECLAW_TASK_NETWORK_POLICIES`: whether a scoped task's profile pods run under a per-task NetworkPolicy instead of being refused (TS32).
+    pub fn task_network_policies(&self) -> bool {
+        self.task_network_policies.enabled
+    }
+
+    /// The ranges a per-task policy never allows: the operator's list and the built-in ones, sorted (TS33).
+    pub fn task_network_policy_deny(&self) -> &[ipnet::IpNet] {
+        &self.task_network_policies.deny
+    }
+
     /// `KUBECLAW_VOLUMES`: whether tools and sandboxes declaring volumes may be offered and run (the runner's probe is checked too).
     pub fn volumes_enabled(&self) -> bool {
         self.volumes.enabled
@@ -851,6 +902,17 @@ impl TurnControl {
     #[doc(hidden)]
     pub fn with_volume_barrier_timeout(mut self, timeout: Duration) -> Self {
         self.volume_barrier = timeout;
+        self
+    }
+
+    /// How long a warm pod start waits for the pod to run.
+    pub fn warm_start_wait(&self) -> Duration {
+        self.warm_start_wait
+    }
+
+    #[doc(hidden)]
+    pub fn with_warm_start_wait(mut self, wait: Duration) -> Self {
+        self.warm_start_wait = wait;
         self
     }
 
@@ -921,6 +983,16 @@ impl TurnControl {
 
     pub fn tool_concurrency(&self) -> usize {
         self.tool_concurrency
+    }
+
+    /// Sets the operator ceiling of a capability's per-tool call timeout (`KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS`).
+    pub fn with_capability_tool_timeout_max(mut self, d: Duration) -> Self {
+        self.capability_tool_timeout_max = d;
+        self
+    }
+
+    pub fn capability_tool_timeout_max(&self) -> Duration {
+        self.capability_tool_timeout_max
     }
 
     /// The pending tool-approval entries, one per conversation slot.
@@ -1528,6 +1600,26 @@ impl TurnControl {
 mod tests {
     use super::*;
 
+    #[test]
+    fn task_network_policies_are_off_with_no_deny_ranges_until_set() {
+        let control = TurnControl::new(Duration::from_secs(60));
+        assert!(!control.task_network_policies() && control.task_network_policy_deny().is_empty());
+        let deny: Vec<ipnet::IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
+        let control = control.with_task_network_policies(TaskNetworkPolicies { enabled: true, deny: deny.clone() });
+        assert!(control.task_network_policies());
+        assert_eq!(control.task_network_policy_deny(), deny.as_slice());
+    }
+
+    #[test]
+    fn sandbox_warm_defaults_carry_the_task_knobs() {
+        let warm = SandboxWarm::default();
+        assert_eq!((warm.task_max_seconds, warm.task_per_principal), (86_400, 4));
+        let control = TurnControl::default();
+        assert_eq!(control.warm_start_wait(), Duration::from_secs(120));
+        let control = control.with_warm_start_wait(Duration::from_millis(50));
+        assert_eq!(control.warm_start_wait(), Duration::from_millis(50));
+    }
+
     fn secs(n: i64) -> chrono::Duration {
         chrono::Duration::seconds(n)
     }
@@ -1628,9 +1720,33 @@ mod tests {
     #[test]
     fn agent_run_limits_default_and_builder() {
         let d = TurnControl::default();
-        assert_eq!(d.agent_run_limits(), &AgentRunLimits { max_per_turn: 8, max_deadline_seconds: 3600, max_background: 50, max_per_task: 4, allowed_models: vec![], max_chain_depth: 3, max_run_depth: 1, api_max_per_principal: 5, capability_parked_per_task: 1, capability_parked_per_user: 3, capability_parks_per_hour: 10, model_windows: Default::default() });
-        let l = AgentRunLimits { max_per_turn: 2, max_deadline_seconds: 60, max_background: 3, max_per_task: 2, allowed_models: vec!["m".into()], max_chain_depth: 1, max_run_depth: 0, api_max_per_principal: 2, capability_parked_per_task: 2, capability_parked_per_user: 4, capability_parks_per_hour: 20, model_windows: [("m".to_string(), 64_000)].into() };
+        assert_eq!(d.agent_run_limits(), &AgentRunLimits { max_per_turn: 8, max_deadline_seconds: 3600, max_background: 50, max_per_task: 4, max_iterations: 25, allowed_models: vec![], max_chain_depth: 3, max_run_depth: 1, api_max_per_principal: 5, capability_parked_per_task: 1, capability_parked_per_user: 3, capability_parks_per_hour: 10, model_windows: Default::default() });
+        let l = AgentRunLimits { max_per_turn: 2, max_deadline_seconds: 60, max_background: 3, max_per_task: 2, max_iterations: 10, allowed_models: vec!["m".into()], max_chain_depth: 1, max_run_depth: 0, api_max_per_principal: 2, capability_parked_per_task: 2, capability_parked_per_user: 4, capability_parks_per_hour: 20, model_windows: [("m".to_string(), 64_000)].into() };
         assert_eq!(TurnControl::default().with_agent_run_limits(l.clone()).agent_run_limits(), &l);
+    }
+
+    #[test]
+    fn capability_tool_timeout_max_defaults_to_120_and_comes_from_config() {
+        assert_eq!(TurnControl::default().capability_tool_timeout_max(), Duration::from_secs(120));
+        let config = crate::config::CoordinatorConfig::from_lookup(&|k| {
+            let v = match k {
+                "KUBECLAW_DATABASE_URL" => "postgres://u:p@postgres:5432/k",
+                "KUBECLAW_NAMESPACE" => "ns",
+                "KUBECLAW_CATALOG_PATH" => "/c.json",
+                "KUBECLAW_KEYRING_PATH" => "/k.json",
+                "KUBECLAW_BROKER_ANTHROPIC_BASE_URL" => "http://b/anthropic",
+                "KUBECLAW_RESTRICTED_DNS_IP" => "10.0.0.1",
+                "KUBECLAW_WORKSPACE_INIT_IMAGE" => "img",
+                "KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS" => "900",
+                "KUBECLAW_AGENT_MAX_ITERATIONS" => "40",
+                _ => return None,
+            };
+            Some(v.into())
+        })
+        .unwrap();
+        let control = TurnControl::from_config(&config);
+        assert_eq!(control.capability_tool_timeout_max(), Duration::from_secs(900));
+        assert_eq!(control.agent_run_limits().max_iterations, 40);
     }
 
     #[test]

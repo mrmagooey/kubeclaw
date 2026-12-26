@@ -19,6 +19,10 @@ pub enum Area {
     Errors,
     Headers,
     Observability,
+    /// The task target scope and catalog request rules on every route.
+    Scope,
+    /// Scope cases that count connections to a second local address (ignored by default: they need one).
+    ScopeSecondAddress,
     /// Cases only the Envoy plane can be asked (Envoy-only security cases and pins).
     Envoy,
 }

@@ -177,3 +177,31 @@ fn a_hostname_api_server_stops_a_public_only_catalog_and_not_an_empty_one() {
         .env("KUBERNETES_SERVICE_HOST", "kubernetes.default.svc");
     let _ = run_expecting_serving(c, &addr);
 }
+
+#[test]
+fn a_bad_pod_binding_or_grace_setting_refuses_to_start_and_the_default_says_what_it_chose() {
+    let e = env_with_catalog(r#"{"entries":[]}"#);
+    for (var, value) in [
+        ("KUBECLAW_BROKER_POD_BINDING", "Enforce"),
+        ("KUBECLAW_BROKER_POD_BINDING", "yes"),
+        ("KUBECLAW_BROKER_JOB_REGISTRY_GRACE_SECONDS", "901"),
+        ("KUBECLAW_BROKER_JOB_REGISTRY_GRACE_SECONDS", "ten"),
+    ] {
+        let mut c = base_command(&e, &free_addr());
+        c.env(var, value);
+        let (ok, stderr) = run_expecting_exit(c);
+        assert!(!ok, "{var}={value}");
+        assert!(stderr.contains(var), "{var}={value}: {stderr}");
+    }
+    // The default (audit, no gateway entry) starts and says so, once each.
+    let addr = free_addr();
+    let mut c = base_command(&e, &addr);
+    c.env_remove("KUBECLAW_BROKER_POD_BINDING")
+        .env_remove("KUBECLAW_BROKER_JOB_REGISTRY_GRACE_SECONDS");
+    let (_, stderr) = run_expecting_serving(c, &addr);
+    assert!(
+        stderr.contains("kubeclaw-broker: no job registry URL: the catalog has no kubeclaw-gateway entry; job tokens are refused until it has one"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("kubeclaw-broker: pod binding is audit: an unscoped job token presented from another pod is accepted"), "{stderr}");
+}

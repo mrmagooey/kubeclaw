@@ -1,6 +1,7 @@
 //! Foreground tool Jobs: the stdin document, the attach+feed step and per-attempt run/wait/read/reap.
 
 use super::*;
+use super::pod_record::owned_pods;
 
 /// A11: bounds the attach+feed step for the workspace init container
 /// specifically, independent of the per-attempt outer timeout -- a
@@ -20,7 +21,7 @@ pub(super) fn stdin_document(tool: &ToolManifestRow, inv: &ToolInvocation) -> an
     }
 }
 
-/// Guarantees the Job and its token Secret are reaped no matter how
+/// Guarantees the Job's registry row is ended and the Job and its token Secret are reaped no matter how
 /// `attempt()` exits — success, an early `?` (a catalog mismatch, a bad
 /// spec), an early `Ok(tool_job_failed(..))` return (Task 1: a failed
 /// `create`), or the pod's whole future being dropped
@@ -30,9 +31,11 @@ pub(super) fn stdin_document(tool: &ToolManifestRow, inv: &ToolInvocation) -> an
 /// timeout` is dropped without running anything sequenced after its next
 /// await point, so nothing "at the end" ever executes at all. `Drop` runs
 /// on every one of those paths, so it's the only place this can live.
-/// `Drop::drop` can't `.await`, so it hands the actual deletes to a
-/// detached task — best-effort, same as the reap this replaces (both
-/// discard the `Result`), but now unconditional rather than
+/// `Drop::drop` can't `.await`, so it hands the work to a detached task.
+/// The task ends the Job's registry row FIRST (three attempts, one second
+/// apart; a row that stays live is ended by the leader sweep), so the
+/// Job's token stops working before the pod goes away, and then deletes
+/// the Job and the Secret, best-effort and unconditional rather than
 /// happy-path-only. Architecture spec §7.2 requires a timed-out attempt to
 /// end in "Job reaped"; this is what makes that true.
 pub(super) struct JobCleanupGuard {
@@ -44,6 +47,8 @@ pub(super) struct JobCleanupGuard {
     /// V7: a Job with a managed mount is deleted with Foreground propagation (the Job object stays until its pods are gone, so
     /// "Job 404" in the release barrier means the pods are gone); never a Background delete for these.
     foreground: bool,
+    /// The registry and the Job's id when the Job carries a token: its row is ended before the Job is deleted.
+    registry: Option<(std::sync::Arc<dyn JobRegistry>, uuid::Uuid)>,
 }
 
 impl Drop for JobCleanupGuard {
@@ -57,7 +62,11 @@ impl Drop for JobCleanupGuard {
         let secrets = self.secrets.clone();
         let job_name = self.job_name.take();
         let secret_name = self.secret_name.take();
+        let registry = self.registry.take();
         tokio::spawn(async move {
+            if let Some((registry, job)) = registry {
+                end_row_with_retries(registry.as_ref(), job).await;
+            }
             if let Some(job_name) = job_name {
                 let _ = jobs.delete(&job_name, &job_params).await;
             }
@@ -66,6 +75,24 @@ impl Drop for JobCleanupGuard {
             }
         });
     }
+}
+
+/// Attempts to end a Job's registry row, and the pause between them.
+const END_ATTEMPTS: u32 = 3;
+const END_RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+/// Ends the row, retrying a failed write; after the last failure the sweep is left to end it.
+pub(super) async fn end_row_with_retries(registry: &dyn JobRegistry, job: uuid::Uuid) {
+    for attempt in 1..=END_ATTEMPTS {
+        match registry.end(job).await {
+            Ok(()) => return,
+            Err(e) => tracing::debug!(job = %job, attempt, error = ?e, "ending a job's registry row failed"),
+        }
+        if attempt < END_ATTEMPTS {
+            sleep(END_RETRY_PAUSE).await;
+        }
+    }
+    tracing::warn!(job = %job, "ending a job's registry row failed after 3 attempts; the sweep ends it");
 }
 
 /// Upper bound on awaiting the attach websocket task after stdin is closed (see `attach_and_feed_stdin`).
@@ -105,7 +132,8 @@ impl K8sJobRunner {
         identity: Option<&str>,
         services: &ServiceGrant,
     ) -> anyhow::Result<JobResult> {
-        let job_id = inv.job_id.unwrap_or_else(uuid::Uuid::new_v4).to_string();
+        let job_uuid = inv.job_id.unwrap_or_else(uuid::Uuid::new_v4);
+        let job_id = job_uuid.to_string();
         let secret_name = format!("kubeclaw-tool-token-{job_id}");
         let managed = inv.mounts.iter().any(|m| m.volume_id.is_some());
         // Fix round 1 (R-G1-2): computed early and independently of
@@ -139,16 +167,19 @@ impl K8sJobRunner {
             tracing::error!(tool = %tool.name, "sandbox network policy missing; refusing a network: none sandbox Job");
             return Ok(sandbox_refused(&job_name_for_log, tool, inv, anyhow::anyhow!("the sandbox network policy is not ready"), crate::jobs::SANDBOX_POLICY_MISSING));
         }
+        // A token-bearing Job needs the id its registration used; with none, no token is minted and nothing is created.
+        let no_token = sandbox_no_network(tool);
+        if let Some(e) = self.token_job_refusal(no_token, inv.job_id) {
+            return Ok(tool_job_failed(&job_name_for_log, tool, inv, e));
+        }
         let base_url_envs = match self.resolved_envs(tool, services) {
             Ok(envs) => envs,
             Err(e) => return Ok(tool_job_failed(&job_name_for_log, tool, inv, e)),
         };
-        let egress = match self.egress_for(tool) {
-            Ok(p) => p,
-            Err(e) if tool.sandbox.is_some() => {
-                return Ok(sandbox_refused(&job_name_for_log, tool, inv, e, crate::jobs::SANDBOX_REFUSED))
-            }
-            Err(e) => return Ok(tool_job_failed(&job_name_for_log, tool, inv, e)),
+        // Ensures the task's network policies before any Secret or Job exists; a refusal here starts nothing.
+        let egress = match self.egress_for_scope(tool, &inv.scope).await {
+            Ok(c) => c,
+            Err(r) => return Ok(egress_refusal_result(&job_name_for_log, tool, inv, r)),
         };
 
         // Mint naming exactly the manifest's declared credentials (Step 2's
@@ -156,7 +187,6 @@ impl K8sJobRunner {
         // `build_job_spec` mounts read-only at the fixed token path.
         // S6: a `network: none` sandbox mints nothing and creates no Secret; whatever credentials, delegation or identity the
         // caller passed are ignored.
-        let no_token = sandbox_no_network(tool);
         let (delegation, identity) = if no_token { (None, None) } else { (delegation, identity) };
         let creds: Vec<CredentialId> = if no_token {
             Vec::new()
@@ -167,13 +197,14 @@ impl K8sJobRunner {
         let token = if no_token {
             None
         } else {
-            Some(self.keyring.mint_with_services(
-                &job_id,
+            Some(self.keyring.mint_job_with_services(
+                job_uuid,
                 &principal.0.to_string(),
                 &creds,
                 &token_pri(principal, services),
                 &services.descriptors,
                 Duration::from_secs(tool.timeout_seconds as u64 + TIMEOUT_SLACK.as_secs()),
+                &inv.scope,
             )?)
         };
 
@@ -200,7 +231,7 @@ impl K8sJobRunner {
             egress,
         )?;
         // P11: logged at spawn decision, before the Job is created.
-        if let Some(p) = egress {
+        if let Some(p) = egress.profile() {
             tracing::info!("{}", crate::egress::spawn_line(&p.name, &tool.name, &tool.image, &job_name_for_log));
         }
         let job_name = job_spec
@@ -223,6 +254,7 @@ impl K8sJobRunner {
             job_name: Some(job_name.clone()),
             secret_name: None,
             foreground: managed,
+            registry: self.job_registry.clone().filter(|_| token.is_some()).map(|r| (r, job_uuid)),
         };
         // Task 1: every failure from here on is ordinary Kubernetes orchestration mechanics with no real exit code to
         // report -- fails only this tool call (`tool_job_failed`), never the whole turn.
@@ -236,11 +268,17 @@ impl K8sJobRunner {
                 if is_conflict(&e) {
                     // A live Job of that name belongs to an earlier call (a reused `job_id`): never delete it.
                     guard.job_name = None;
+                    guard.registry = None;
                 }
                 return Ok(tool_job_failed(&job_name, tool, inv, e));
             }
         };
 
+        // The pods this call feeds and observes are the ones this Job (by uid) controls.
+        let job_uid = match created.metadata.uid.clone() {
+            Some(u) => u,
+            None => return Ok(tool_job_failed(&job_name, tool, inv, anyhow::anyhow!("the created Job has no uid"))),
+        };
         // C1: the Job FIRST, so the Secret can name it as its owner (the TTL controller then reaps both). The pod waits
         // in ContainerCreating (the kubelet retries the required Secret mount) until the Secret exists. A coordinator
         // crash between the two creates is bounded by the Job's activeDeadlineSeconds and the TTL.
@@ -267,7 +305,14 @@ impl K8sJobRunner {
             }
         }
 
-        self.run_and_collect(&job_name, tool, inv, attachments)
+        // The pod's address is recorded before anything is fed to it (a tokenless sandbox has no registry row).
+        if token.is_some() {
+            let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+            if let Err(e) = self.record_pod_address(&pods, &job_name, &job_uid, job_uuid).await {
+                return Ok(tool_job_failed(&job_name, tool, inv, e));
+            }
+        }
+        self.run_and_collect(&job_name, &job_uid, tool, inv, attachments)
             .await
     }
 
@@ -282,6 +327,7 @@ impl K8sJobRunner {
     pub(super) async fn run_and_collect(
         &self,
         job_name: &str,
+        job_uid: &str,
         tool: &ToolManifestRow,
         inv: &ToolInvocation,
         attachments: &[WorkspaceAttachment],
@@ -290,7 +336,7 @@ impl K8sJobRunner {
 
         if !attachments.is_empty() {
             if let Some(failure) = self
-                .feed_workspace(&pods, job_name, tool, inv, attachments)
+                .feed_workspace(&pods, job_name, job_uid, tool, inv, attachments)
                 .await
             {
                 return Ok(failure);
@@ -302,7 +348,7 @@ impl K8sJobRunner {
         // `wait_for_init_container` erroring in `feed_workspace` above --
         // fails only this tool call, same as that one, instead of a bare
         // `?` ending the whole turn.
-        let pod_name = match self.wait_for_pod(&pods, job_name).await {
+        let pod_name = match self.wait_for_pod(&pods, job_name, job_uid).await {
             Ok(PodWait::Running(name)) => name,
             Ok(PodWait::InstallFailed(reason)) => return Ok(install_failed(job_name, tool, inv, &reason)),
             // Final-review finding 1: the init container was already fed
@@ -412,11 +458,12 @@ impl K8sJobRunner {
         &self,
         pods: &Api<Pod>,
         job_name: &str,
+        job_uid: &str,
         tool: &ToolManifestRow,
         inv: &ToolInvocation,
         attachments: &[WorkspaceAttachment],
     ) -> Option<JobResult> {
-        let init_wait = match self.wait_for_init_container(pods, job_name).await {
+        let init_wait = match self.wait_for_init_container(pods, job_name, job_uid).await {
             Ok(w) => w,
             Err(e) => return Some(workspace_failed(job_name, tool, inv, e)),
         };
@@ -504,12 +551,13 @@ impl K8sJobRunner {
         &self,
         pods: &Api<Pod>,
         job_name: &str,
+        job_uid: &str,
     ) -> anyhow::Result<InitWait> {
         loop {
             let list = pods
                 .list(&kube::api::ListParams::default().labels(&format!("job-name={job_name}")))
                 .await?;
-            if let Some(pod) = list.items.into_iter().next() {
+            if let Some(pod) = owned_pods(list.items, job_name, job_uid).into_iter().next() {
                 let pod_name = pod.metadata.name.clone();
                 if let Some(reason) = install_failure(&pod) {
                     return Ok(InitWait::InstallFailed(reason));
@@ -558,12 +606,12 @@ impl K8sJobRunner {
     /// see `classify_pod_wait`, which this loop delegates every decision
     /// to, and `PodWait`'s own doc comment for why the second case needs
     /// catching here at all.
-    pub(super) async fn wait_for_pod(&self, pods: &Api<Pod>, job_name: &str) -> anyhow::Result<PodWait> {
+    pub(super) async fn wait_for_pod(&self, pods: &Api<Pod>, job_name: &str, job_uid: &str) -> anyhow::Result<PodWait> {
         loop {
             let list = pods
                 .list(&kube::api::ListParams::default().labels(&format!("job-name={job_name}")))
                 .await?;
-            if let Some(pod) = list.items.into_iter().next() {
+            if let Some(pod) = owned_pods(list.items, job_name, job_uid).into_iter().next() {
                 if let Some(outcome) =
                     classify_pod_wait(&pod, super::WORKSPACE_INIT_CONTAINER_NAME)?
                 {
@@ -732,11 +780,12 @@ mod mock_apiserver_tests {
         ToolInvocation {
             exec_spec: None,
             mounts: Vec::new(),
-            job_id: None,
+            job_id: Some(uuid::Uuid::from_u128(0x42)),
             tool: "http_get".to_string(),
             arguments: serde_json::json!({}),
             turn_id: "turn-00000001".to_string(),
             workspace: "/workspace/turn-00000001".to_string(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -835,6 +884,7 @@ mod mock_apiserver_tests {
 
     fn catalog_entry(id: &str, envs: &[(&str, &str)]) -> kubeclaw_broker::CatalogEntry {
         kubeclaw_broker::CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: kubeclaw_broker::Destination::Host {
@@ -860,6 +910,7 @@ mod mock_apiserver_tests {
             "10.96.0.53".to_string(),
             "kubeclaw-coordinator:test".to_string(),
         )
+        .with_job_registry(crate::jobs::k8s::pod_record::fake::FakeRegistry::arc())
     }
 
     fn principal() -> PrincipalId {
@@ -1519,7 +1570,8 @@ mod mock_apiserver_tests {
             Catalog::default(),
             "10.96.0.53".to_string(),
             "kubeclaw-coordinator:test".to_string(),
-        );
+        )
+        .with_job_registry(crate::jobs::k8s::pod_record::fake::FakeRegistry::arc());
         let p = principal();
         let d = a_descriptor(Some(p.0));
         let mut t = tool();
@@ -1718,11 +1770,12 @@ mod exec_tests {
         ToolInvocation {
             exec_spec: spec,
             mounts: Vec::new(),
-            job_id: None,
+            job_id: Some(uuid::Uuid::from_u128(0x42)),
             tool: "x_tool".into(),
             arguments: json!({"a": 1}),
             turn_id: "turn-1".into(),
             workspace: "/workspace/turn-1".into(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -1935,7 +1988,7 @@ mod exec_tests {
 #[cfg(test)]
 mod job_then_secret_tests {
     use super::*;
-    use crate::jobs::k8s::background::background_tests::{path_of, route_client, runner, status_json, Seen};
+    use crate::jobs::k8s::background::background_tests::{path_of, route_client, runner, status_json, Seen, pod_owner};
     use crate::jobs::{JobResult, ToolInvocation, ToolManifestRow};
     use serde_json::{json, Value};
 
@@ -1959,6 +2012,7 @@ mod job_then_secret_tests {
             arguments: json!({}),
             turn_id: "turn-00000001".into(),
             workspace: "/workspace/turn-00000001".into(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -1966,10 +2020,19 @@ mod job_then_secret_tests {
         tool_job_name(&t.name, "turn-00000001", uuid::Uuid::from_u128(JOB_ID))
     }
 
-    /// Job POST `job_status`/Secret POST `secret_status`; the pod list always fails so the attempt ends right after the creates.
+    /// Job POST `job_status`/Secret POST `secret_status`; every pod list after the recorder's first fails so the attempt ends right after the creates.
     /// A `job_status` of 200 answers the Job create WITHOUT a uid (a response the Secret's ownerReference cannot be built from).
     fn client_with(job_status: u16, secret_status: u16) -> (kube::Client, Seen) {
+        // The first pod list is the address recorder's and finds an addressed pod; later lists fail.
+        let lists = std::sync::atomic::AtomicUsize::new(0);
         route_client(move |method, path, body| match (method, path_of(path)) {
+            ("GET", p) if p.ends_with("/pods") && lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => (
+                200,
+                json!({"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": [
+                    {"metadata": {"name": "p1", "uid": "pod-uid-1", "ownerReferences": [pod_owner()]},
+                     "status": {"phase": "Pending", "podIP": "10.1.2.3"}}]})
+                .to_string(),
+            ),
             ("POST", p) if p.ends_with("/jobs") => {
                 if job_status == 200 {
                     (200, String::from_utf8_lossy(body).to_string())
@@ -2232,6 +2295,7 @@ mod foreground_cap_tests {
     use super::*;
     use crate::jobs::{JobResult, SandboxJob, SandboxNetwork, ToolInvocation, ToolManifestRow};
     use crate::task::background_text::{TOOL_COULD_NOT_BE_RUN, TOOL_OUTPUT_TOO_LARGE};
+    use crate::jobs::k8s::background::background_tests::pod_owner;
     use futures::StreamExt;
     use serde_json::{json, Value};
     use std::sync::{Arc, Mutex};
@@ -2459,7 +2523,7 @@ mod foreground_cap_tests {
     }
 
     fn pod_body(phase: &str, state: Value) -> Value {
-        json!({"metadata": {"name": "p1"}, "status": {"phase": phase, "containerStatuses": [
+        json!({"metadata": {"name": "p1", "uid": "pod-uid-1", "ownerReferences": [pod_owner()]}, "status": {"phase": phase, "podIP": "10.1.2.3", "containerStatuses": [
             {"name": "tool", "ready": false, "restartCount": 0, "image": "i", "imageID": "", "state": state}]}})
     }
 
@@ -2547,15 +2611,16 @@ mod foreground_cap_tests {
         t
     }
 
-    fn invocation(tool: &str) -> ToolInvocation {
+    fn invocation(tool: &str, job_id: Option<uuid::Uuid>) -> ToolInvocation {
         ToolInvocation {
             exec_spec: Some(json!({"v": 1, "argv": ["/bin/true"], "stdin": "", "cwd": "/tmp", "timeout_ms": 25000, "output_max_bytes": 262144})),
             mounts: Vec::new(),
-            job_id: None,
+            job_id,
             tool: tool.to_string(),
             arguments: json!({}),
             turn_id: "turn-00000001".to_string(),
             workspace: "/workspace/turn-00000001".to_string(),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 
@@ -2568,14 +2633,19 @@ mod foreground_cap_tests {
             "10.96.0.53".into(),
             "kubeclaw-coordinator:test".into(),
         )
+        .with_job_registry(crate::jobs::k8s::pod_record::fake::FakeRegistry::arc())
         .with_tool_output_max_bytes(cap)
     }
 
     async fn run(tool: &ToolManifestRow, status: u16, log: String, cap: usize) -> (JobResult, Seen) {
+        run_with(tool, Some(uuid::Uuid::from_u128(0x77)), status, log, cap).await
+    }
+
+    async fn run_with(tool: &ToolManifestRow, job_id: Option<uuid::Uuid>, status: u16, log: String, cap: usize) -> (JobResult, Seen) {
         let (client, seen) = fake_apiserver(pod_routes(status, log)).await;
         let res = tokio::time::timeout(
             Duration::from_secs(30),
-            runner(client, cap).attempt(tool, &invocation(&tool.name), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None),
+            runner(client, cap).attempt(tool, &invocation(&tool.name, job_id), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None),
         )
         .await
         .expect("the attempt hung")
@@ -2617,10 +2687,36 @@ mod foreground_cap_tests {
         }
     }
 
-    /// C1: a `network: none` sandbox has no token, so the Job is created and no Secret ever is.
+    /// A `network: none` sandbox has no token and no registry row, so a runner without a registry still starts it and
+    /// never lists pods for an address.
     #[tokio::test]
-    async fn a_no_network_sandbox_creates_a_job_without_a_secret() {
-        let (_, seen) = run(&sandbox_tool(), 200, "x".to_string(), 1024).await;
+    async fn a_network_none_sandbox_needs_no_registry() {
+        let (client, seen) = fake_apiserver(pod_routes(200, "x".to_string())).await;
+        let bare = K8sJobRunner::new(
+            client,
+            "kubeclaw".into(),
+            KeyRing::generate("k1"),
+            Catalog::default(),
+            "10.96.0.53".into(),
+            "kubeclaw-coordinator:test".into(),
+        );
+        let t = sandbox_tool();
+        let res = tokio::time::timeout(
+            Duration::from_secs(30),
+            bare.attempt(&t, &invocation(&t.name, None), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None),
+        )
+        .await
+        .expect("the attempt hung")
+        .unwrap();
+        assert_ne!(res, JobResult::Error { exit_code: 1, stderr_tail: "the tool could not be run".into() }, "not refused");
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().any(|(m, p)| m == "POST" && p.split('?').next().unwrap().ends_with("/jobs")), "{seen:?}");
+    }
+
+    /// A `network: none` sandbox has no token, so the Job is created and no Secret ever is, and it needs no registered id.
+    #[tokio::test]
+    async fn a_network_none_sandbox_still_starts_without_registration() {
+        let (_, seen) = run_with(&sandbox_tool(), None, 200, "x".to_string(), 1024).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         let seen = seen.lock().unwrap();
         let post = |what: &str| seen.iter().any(|(m, p)| m == "POST" && p.split('?').next().unwrap().ends_with(what));

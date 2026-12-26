@@ -208,6 +208,7 @@ fn test_deps(pool: PgPool, capabilities: Arc<FakeCapability>, keyring: KeyRing) 
         turn_control: Default::default(),
         oidc: None,
         admin_oidc_audience: None,
+        reserved_oidc_issuers: Vec::new(),
         matrix: None,
         signed_webhook: None,
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
@@ -507,7 +508,8 @@ async fn a_hook_call_carries_the_turn_id_only() {
             tool_use_id: None,
             max_response_bytes: None,
             agent_run_id: None,
-            user_services: Default::default()
+            user_services: Default::default(),
+            ..Default::default()
         }
     );
 }

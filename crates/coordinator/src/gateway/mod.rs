@@ -9,6 +9,7 @@
 pub mod agent_runs;
 mod agent_runs_bg;
 pub mod attachments;
+pub mod broker_jobs;
 pub mod chat;
 pub mod credentials;
 pub mod egress_events;
@@ -556,6 +557,8 @@ pub struct GatewayState {
     pub(crate) flow_reader: Option<String>,
     /// D12: the service-mode call rate window per (`sub`, `via`), in memory (single replica).
     pub(crate) service_window: service_window::ServiceWindow,
+    /// `KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS`: the operator ceiling of a capability's per-tool call timeout (default 120 s).
+    pub(crate) capability_tool_timeout_max: std::time::Duration,
 }
 
 impl GatewayState {
@@ -572,6 +575,11 @@ impl GatewayState {
     /// Sets the turn control the peer live-approval route reads once; a second call is ignored.
     pub fn set_turn_control(&self, turn_control: Arc<crate::turn::control::TurnControl>) {
         let _ = self.turn_control.set(turn_control);
+    }
+
+    /// The turn control of this process, once wired (`None` before, and in tests that never set it).
+    pub(crate) fn turn_control(&self) -> Option<&Arc<crate::turn::control::TurnControl>> {
+        self.turn_control.get()
     }
 
     /// The approval registry of this process, as the peer live-approval route reads it.
@@ -713,6 +721,7 @@ impl GatewayState {
             service_guards,
             flow_reader: crate::config::parse_flow_reader_service_account(std::env::var("KUBECLAW_FLOW_READER_SERVICE_ACCOUNT").ok().as_deref())?,
             service_window: service_window::ServiceWindow::new(exchange::system_clock()),
+            capability_tool_timeout_max: std::time::Duration::from_secs(120),
         })
     }
 
@@ -745,6 +754,17 @@ impl GatewayState {
     pub fn with_pending_attachments(mut self, pending: Arc<crate::turn::live::PendingAttachments>) -> Self {
         self.pending_attachments = pending;
         self
+    }
+
+    /// Sets the operator ceiling of a capability's per-tool call timeout (`KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS`).
+    pub fn with_capability_tool_timeout_max(mut self, d: std::time::Duration) -> Self {
+        self.capability_tool_timeout_max = d;
+        self
+    }
+
+    /// The operator ceiling of a capability's per-tool call timeout, as set by `with_capability_tool_timeout_max`.
+    pub fn capability_tool_timeout_max(&self) -> std::time::Duration {
+        self.capability_tool_timeout_max
     }
 
     /// The large-read semaphore (production: the SAME Arc as `BlobState.large_reads`, so both listeners share one bound).
@@ -1105,6 +1125,24 @@ async fn require_active_principal(
     Err(refuse(state, principal, via, audit_resource, Reason::PrincipalDisabled, run_of(claims)).await)
 }
 
+/// A turn-mode delegation is accepted only while the call it was minted for is in flight under its live turn: otherwise `401
+/// call_ended`, audited, logged and counted. A token with no `cid` never gets here (verification refuses it).
+async fn require_call_in_flight(
+    state: &GatewayState,
+    principal: PrincipalId,
+    via: &str,
+    audit_resource: &str,
+    claims: &DelegationClaims,
+) -> Result<(), Reason> {
+    let turn_id = claims.turn_id.as_deref().unwrap_or_default();
+    if claims.cid.as_deref().is_some_and(|cid| state.live_turns.call_in_flight(turn_id, cid)) {
+        return Ok(());
+    }
+    tracing::info!(turn_id, reason = "call_ended", "gateway call refused: the call is not in flight");
+    metrics::record_delegation_refused("call_ended");
+    Err(refuse(state, principal, via, audit_resource, Reason::CallEnded, run_of(claims)).await)
+}
+
 /// Steps 4-5: depth and the mode check. Split from steps 6-9 because `/mcp`'s
 /// target-less methods (`initialize`, `ping`, `notifications/*`) stop here and
 /// `tools/list` runs steps 6-7 once per listed capability. `audit_resource` is
@@ -1154,6 +1192,7 @@ pub(crate) async fn admit_session(
                     refuse(state, principal, &via, audit_resource, Reason::TurnEnded, run_of(claims)).await,
                 );
             }
+            require_call_in_flight(state, principal, &via, audit_resource, claims).await?;
             // C9-2: a disabled user's live turn stops on its next gateway request.
             require_active_principal(state, principal, &via, audit_resource, claims).await?;
         }
@@ -1604,6 +1643,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             get(attachments::handler).fallback(method_not_allowed),
         )
         .route(
+            "/v1/broker/jobs/:jid",
+            get(broker_jobs::handler).fallback(method_not_allowed),
+        )
+        .route(
             "/v1/egress-events",
             post(egress_events::handler).fallback(method_not_allowed),
         )
@@ -1658,6 +1701,7 @@ mod tests {
 
     fn entry(id: &str) -> kubeclaw_broker::CatalogEntry {
         kubeclaw_broker::CatalogEntry {
+            requests: None,
             websocket: false,
             id: id.to_string(),
             destination: kubeclaw_broker::Destination::Host {
@@ -1773,6 +1817,7 @@ mod tests {
     #[test]
     fn a_public_entry_is_refused_as_a_model_provider_upstream_with_the_new_message() {
         let public = kubeclaw_broker::CatalogEntry {
+            requests: None,
             destination: kubeclaw_broker::Destination::Public {
                 public: kubeclaw_broker::PublicPolicy {
                     hosts: vec!["example.org".into()],
@@ -2358,7 +2403,7 @@ mod pipeline_unit_tests {
         .execute(&pool)
         .await
         .unwrap();
-        let claims = DelegationClaims {
+        let claims = DelegationClaims { cid: None,
             agent_run: None,
             guard_hops: None,
             sub: user.to_string(),
@@ -2370,6 +2415,7 @@ mod pipeline_unit_tests {
             depth: 1,
             epoch: Some(0),
             task_id: None,
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         };
         let target = Target::Capability("b".into());
         let principal = PrincipalId(user);
@@ -2410,7 +2456,7 @@ mod task_admission_tests {
     }
 
     fn claims(sub: PrincipalId, via: &str, depth: u8, channel: &str) -> DelegationClaims {
-        DelegationClaims {
+        DelegationClaims { cid: None,
             agent_run: None,
             guard_hops: None,
             sub: sub.0.to_string(),
@@ -2422,6 +2468,7 @@ mod task_admission_tests {
             depth,
             epoch: Some(0),
             task_id: Some(uuid::Uuid::new_v4().to_string()),
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
         }
     }
 

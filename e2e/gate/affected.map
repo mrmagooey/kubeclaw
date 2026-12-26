@@ -27,10 +27,10 @@ e2e/manifests/fake-llm.yaml turn context findings websocket
 e2e/manifests/capability-*.yaml capability capability_conformance capability_credentials hook_extensions guard_hooks mandatory_hook_scope capability_tools
 e2e/manifests/vault.yaml secret_backends
 e2e/manifests/service-policy.yaml secret_backends
-e2e/manifests/egress-profiles.yaml egress egress_profiles
+e2e/manifests/egress-profiles.yaml egress egress_profiles task_target_scope
 e2e/manifests/broker-egress-patch.yaml egress egress_profiles capability_upstream
 e2e/manifests/upstream-mcp.yaml capability_upstream
-e2e/manifests/broker-catalog-patch.yaml capability_upstream llm_routing voice
+e2e/manifests/broker-catalog-patch.yaml capability_upstream llm_routing voice task_target_scope
 e2e/manifests/dex.yaml tool_approval identity conversation_ownership admin_login registration_policy
 e2e/manifests/channel-*.yaml irc matrix device_identity channel_delivery_ack channel_limits group_policy
 e2e/manifests/kustomization.yaml @full
@@ -56,12 +56,12 @@ crates/broker/src/tcp* egress egress_profiles public_egress https_proxy tcp_entr
 crates/broker/src/public* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket
 crates/broker/src/egress* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket
 ~crates/broker/* cred_positions secret_backends capability_credentials capability_user_credentials capability_auth_proxy turn workload_identity triage_batch_a task_complete_hook conversation_context capability_upstream egress_events
-crates/coordinator/src/turn/* turn turn_control oidc_cancel context findings session_pin tool_argument_validation tool_call_meta rich_results websocket attachment_handles task_complete_hook small_interface_items guard_hooks typed_tool_failures hook_notices task_progress_output task_join mandatory_hook_scope conversation_context parallel_tool_calls retained_attachment_text capability_upstream capability_tools hook_extensions tool_approval subagents agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec warm_sandboxes managed_volumes tool_output_rules llm_routing voice
+crates/coordinator/src/turn/* turn turn_control oidc_cancel context findings session_pin tool_argument_validation tool_call_meta rich_results websocket attachment_handles task_complete_hook small_interface_items guard_hooks typed_tool_failures hook_notices task_progress_output task_join mandatory_hook_scope conversation_context parallel_tool_calls retained_attachment_text capability_upstream capability_tools hook_extensions tool_approval subagents agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec warm_sandboxes managed_volumes tool_output_rules llm_routing voice task_workspaces task_target_scope
 crates/coordinator/src/llm/* turn turn_control oidc_cancel context findings session_pin tool_argument_validation tool_call_meta rich_results websocket attachment_handles small_interface_items llm_routing voice
 crates/coordinator/src/capability/* capability capability_conformance capability_credentials capability_health capability_composition capability_auth_proxy workload_identity hook_extensions guard_hooks system_prompt_turn_pre_args turn_post_text background_tasks typed_tool_failures mandatory_hook_scope parallel_tool_calls capability_upstream capability_tools attachment_hook_contract
-crates/coordinator/src/gateway/* capability capability_conformance capability_credentials capability_health capability_composition capability_auth_proxy workload_identity hook_extensions guard_hooks system_prompt_turn_pre_args turn_post_text background_tasks attachment_handles task_complete_hook small_interface_items task_progress_output mandatory_hook_scope capability_upstream capability_tools tool_approval subagents activity tool_output_rules gateway_gaps
-crates/coordinator/src/jobs/* background_jobs background_tasks tool_scratch tool_pod_small graceful_shutdown oidc_cancel egress_profiles tool_approval attachment_handles typed_tool_failures task_progress_output task_join parallel_tool_calls subagents sandbox_exec warm_sandboxes managed_volumes tool_output_rules tool_direct_egress https_proxy tcp_entries exec_templates
-crates/coordinator/src/task/* background_jobs background_tasks tool_scratch tool_pod_small graceful_shutdown oidc_cancel egress_profiles tool_approval task_complete_hook typed_tool_failures hook_notices task_progress_output task_join conversation_context subagents agent_run_approvals parked_approval_notices nested_agent_runs activity tool_output_rules
+crates/coordinator/src/gateway/* capability capability_conformance capability_credentials capability_health capability_composition capability_auth_proxy workload_identity hook_extensions guard_hooks system_prompt_turn_pre_args turn_post_text background_tasks attachment_handles task_complete_hook small_interface_items task_progress_output mandatory_hook_scope capability_upstream capability_tools tool_approval subagents activity tool_output_rules gateway_gaps task_target_scope
+crates/coordinator/src/jobs/* background_jobs background_tasks tool_scratch tool_pod_small graceful_shutdown oidc_cancel egress_profiles tool_approval attachment_handles typed_tool_failures task_progress_output task_join parallel_tool_calls subagents sandbox_exec warm_sandboxes managed_volumes tool_output_rules tool_direct_egress https_proxy tcp_entries exec_templates task_target_scope
+crates/coordinator/src/task/* background_jobs background_tasks tool_scratch tool_pod_small graceful_shutdown oidc_cancel egress_profiles tool_approval task_complete_hook typed_tool_failures hook_notices task_progress_output task_join conversation_context subagents agent_run_approvals parked_approval_notices nested_agent_runs activity tool_output_rules task_target_scope
 crates/coordinator/src/admin/approval_* structured_approvals tool_approval admin_api_keys admin_errors agent_run_approvals parked_approval_notices nested_agent_runs
 crates/coordinator/src/turn/approval* structured_approvals tool_approval agent_run_approvals parked_approval_notices nested_agent_runs sandbox_exec warm_sandboxes activity
 crates/coordinator/src/turn/rationale.rs structured_approvals tool_approval agent_run_approvals parked_approval_notices nested_agent_runs
@@ -77,7 +77,7 @@ crates/coordinator/src/channel/mod.rs parked_approval_notices tool_approval stru
 crates/coordinator/src/channel/sink.rs hook_notices parked_approval_notices
 crates/policy/* structured_approvals
 reference/capability-echo/* structured_approvals gateway_gaps
-crates/coordinator/src/admin/* admin_api_keys admin_errors admin_item_routes admin_login admin_pagination admin_read_only registry registry_addon identity conversation_ownership principal_lifecycle quota_admin audit_admin user_disable secret_backends signed_webhook unverified_ceiling triage_batch_a registration_policy task_complete_hook small_interface_items guard_hooks task_join mandatory_hook_scope parallel_tool_calls retained_attachment_text capability_upstream capability_tools hook_extensions group_policy subagents agent_run_approvals parked_approval_notices nested_agent_runs exec_templates
+crates/coordinator/src/admin/* admin_api_keys admin_errors admin_item_routes admin_login admin_pagination admin_read_only registry registry_addon identity conversation_ownership principal_lifecycle quota_admin audit_admin user_disable secret_backends signed_webhook unverified_ceiling triage_batch_a registration_policy task_complete_hook small_interface_items guard_hooks task_join mandatory_hook_scope parallel_tool_calls retained_attachment_text capability_upstream capability_tools hook_extensions group_policy subagents agent_run_approvals parked_approval_notices nested_agent_runs exec_templates task_workspaces
 crates/coordinator/src/auth/* admin_api_keys admin_login identity conversation_ownership signed_webhook oidc_cancel registration_policy
 crates/coordinator/src/identity* admin_login identity conversation_ownership principal_lifecycle user_disable registration_policy typed_tool_failures
 crates/coordinator/src/registration.rs registration_policy identity
@@ -104,13 +104,13 @@ reference/tool-slow/* tool_scratch tool_pod_small background_jobs oidc_cancel at
 reference/echo-args/* exec_templates
 crates/exec/* exec_templates sandbox_exec warm_sandboxes
 crates/coordinator/src/jobs/exec_template.rs exec_templates sandbox_exec warm_sandboxes
-crates/coordinator/src/jobs/k8s/* exec_templates sandbox_exec warm_sandboxes managed_volumes https_proxy tcp_entries egress_profiles
+crates/coordinator/src/jobs/k8s/* exec_templates sandbox_exec warm_sandboxes managed_volumes https_proxy tcp_entries egress_profiles task_target_scope
 reference/tool-http-get/* turn egress cred_positions turn_control session_pin
 reference/tool-http-request/* secret_backends
 reference/tool-workspace-read/* attachments
 reference/tcp-echo/* tcp_entries tunnel
 reference/fake-llm/* turn context findings attachments websocket capability_composition attachment_handles small_interface_items parallel_tool_calls subagents llm_routing voice gateway_gaps
-conformance/* capability capability_conformance hook_extensions task_complete_hook guard_hooks
+conformance/* capability capability_conformance hook_extensions task_complete_hook guard_hooks task_target_scope
 deploy/components/metrics/* metrics_endpoint runtime_visibility install_render deploy_ops_render
 crates/coordinator/src/metrics.rs metrics_endpoint
 crates/coordinator/src/turn/agent/run_metrics.rs metrics_endpoint
@@ -125,25 +125,28 @@ crates/coordinator/src/db_metrics.rs runtime_visibility
 crates/coordinator/src/outbox_metrics.rs runtime_visibility
 crates/coordinator/src/turn/metrics.rs runtime_visibility
 crates/broker/src/metrics.rs runtime_visibility install_render
-crates/coordinator/src/turn/sandbox.rs sandbox_exec warm_sandboxes managed_volumes
+crates/coordinator/src/turn/sandbox.rs sandbox_exec warm_sandboxes managed_volumes task_workspaces
 crates/coordinator/src/admin/mod.rs sandbox_exec warm_sandboxes managed_volumes
-crates/coordinator/src/admin/sandbox_routes.rs sandbox_exec warm_sandboxes managed_volumes
+crates/coordinator/src/admin/sandbox_routes.rs sandbox_exec warm_sandboxes managed_volumes task_workspaces
 crates/store/src/sandbox.rs sandbox_exec warm_sandboxes managed_volumes
 deploy/components/warm-sandboxes/* warm_sandboxes install_render
-crates/coordinator/src/turn/warm.rs warm_sandboxes
-crates/coordinator/src/task/warm_sweep.rs warm_sandboxes
-crates/store/src/warm_sandbox.rs warm_sandboxes
+crates/coordinator/src/turn/warm.rs warm_sandboxes task_workspaces
+crates/coordinator/src/task/warm_sweep.rs warm_sandboxes task_workspaces
+crates/store/src/warm_sandbox.rs warm_sandboxes task_workspaces task_target_scope
 deploy/components/managed-volumes/* managed_volumes install_render
+deploy/components/task-network-policies/* install_render task_target_scope
 deploy/components/postgres-backup/* postgres_backup install_render sweep_hold
 deploy/reference/postgres-restore-job.yaml postgres_backup install_render
 deploy/base/postgres.yaml postgres_backup install_render
-crates/store/src/volume.rs managed_volumes
-crates/coordinator/src/admin/volume_routes.rs managed_volumes
-crates/coordinator/src/turn/volume*.rs managed_volumes
-crates/coordinator/src/task/volume_sweep.rs managed_volumes
-e2e/manifests/kustomization.yaml warm_sandboxes sandbox_exec managed_volumes
+crates/store/src/volume.rs managed_volumes task_workspaces
+crates/coordinator/src/admin/volume_routes.rs managed_volumes task_workspaces
+crates/coordinator/src/turn/volume*.rs managed_volumes task_workspaces
+crates/coordinator/src/task/volume_sweep.rs managed_volumes task_workspaces
+crates/coordinator/src/task/scope_policy_sweep.rs task_target_scope
+crates/store/src/task.rs task_target_scope
+e2e/manifests/kustomization.yaml warm_sandboxes sandbox_exec managed_volumes install_render task_target_scope
 crates/coordinator/src/config.rs warm_sandboxes managed_volumes
-crates/coordinator/src/metrics.rs warm_sandboxes managed_volumes
+crates/coordinator/src/metrics.rs warm_sandboxes managed_volumes task_workspaces
 crates/coordinator/src/task/mod.rs warm_sandboxes managed_volumes
 crates/coordinator/src/task/background.rs warm_sandboxes managed_volumes replica_singletons
 crates/coordinator/src/admin/user_routes.rs warm_sandboxes managed_volumes
@@ -234,10 +237,10 @@ crates/store/migrations/0096_agent_run_api.sql @full
 crates/coordinator/src/admin/agent_run_api.rs agent_run_api
 crates/coordinator/src/turn/agent/api.rs agent_run_api
 crates/coordinator/src/turn/agent/mod.rs agent_run_api
-crates/coordinator/src/task/agent.rs agent_run_api
+crates/coordinator/src/task/agent.rs agent_run_api task_workspaces
 crates/coordinator/src/task/delivery.rs agent_run_api
 crates/store/src/agent_run.rs agent_run_api
-crates/store/src/task.rs agent_run_api
+crates/store/src/task.rs agent_run_api task_target_scope
 crates/store/src/registry.rs agent_run_api
 crates/store/src/conversation.rs agent_run_api
 crates/coordinator/src/admin/registry_routes.rs agent_run_api
@@ -354,7 +357,7 @@ crates/coordinator/src/turn/approval.rs replica_approvals
 crates/coordinator/src/turn/approval_row.rs replica_approvals
 crates/coordinator/src/turn/approval_wait.rs replica_approvals
 crates/coordinator/src/turn/mod.rs replica_approvals
-crates/coordinator/src/server/wiring.rs replica_approvals
+crates/coordinator/src/server/wiring.rs replica_approvals task_workspaces
 crates/coordinator/src/server/loops.rs replica_approvals
 crates/coordinator/src/admin/approval_api.rs replica_approvals
 crates/coordinator/src/admin/approval_routes.rs replica_approvals
@@ -418,14 +421,15 @@ crates/store/src/access_grant.rs ha_cross
 crates/store/migrations/0120_capability_background_runs.sql @full
 crates/store/migrations/0121* @full
 crates/store/migrations/0122* @full
+crates/store/migrations/0123_task_workspaces.sql @full
 crates/coordinator/src/gateway/agent_runs.rs capability_background_runs
 crates/coordinator/src/gateway/agent_runs_bg.rs capability_background_runs
 crates/coordinator/src/gateway/* capability_background_runs
-crates/coordinator/src/turn/agent/capability_bg.rs capability_background_runs
+crates/coordinator/src/turn/agent/capability_bg.rs capability_background_runs task_workspaces
 crates/coordinator/src/turn/agent/mod.rs capability_background_runs
 crates/coordinator/src/task/agent.rs capability_background_runs
 crates/coordinator/src/task/delivery.rs capability_background_runs
-crates/store/src/task.rs capability_background_runs
+crates/store/src/task.rs capability_background_runs task_workspaces
 crates/store/src/agent_run.rs capability_background_runs
 crates/store/src/approval_request.rs capability_background_runs
 crates/store/src/registry.rs capability_background_runs
@@ -440,3 +444,60 @@ crates/coordinator/src/usage.rs capability_background_runs
 crates/store/src/usage.rs capability_background_runs
 crates/store/src/conversation.rs capability_background_runs
 reference/fake-llm/* capability_background_runs
+crates/coordinator/src/turn/warm_*.rs warm_sandboxes managed_volumes task_workspaces
+crates/coordinator/src/jobs/* task_workspaces
+# docs/specs/2026-12-24-v2-long-running-tools.md: per-tool capability call timeouts (migration 0124).
+crates/store/migrations/0124* @full
+# docs/specs/2026-12-24-v2-task-target-scope.md: the target scope columns of task (migration 0125).
+crates/store/migrations/0125* @full
+# docs/specs/2026-12-24-v2-security-fixes.md: the verified sender of an inbound user message (migration 0126).
+crates/store/migrations/0126* @full
+# docs/specs/2026-12-25-v2-token-binding.md: the live-Job registry columns of egress_workload (migration 0127).
+crates/store/migrations/0127* @full
+crates/coordinator/src/capability/* long_running_tools
+crates/coordinator/src/turn/mod.rs long_running_tools
+crates/coordinator/src/turn/agent/* long_running_tools
+crates/coordinator/src/gateway/mcp.rs long_running_tools
+crates/store/src/registry.rs long_running_tools
+crates/store/src/task.rs long_running_tools
+reference/capability-echo/* long_running_tools
+e2e/manifests/capability-echo.yaml long_running_tools task_target_scope
+crates/coordinator/src/gateway/agent_runs_bg.rs long_running_tools
+crates/store/src/agent_run.rs long_running_tools
+crates/store/src/capability.rs long_running_tools
+crates/coordinator/src/gateway/mod.rs long_running_tools
+crates/coordinator/src/server/wiring.rs long_running_tools
+crates/coordinator/src/turn/body.rs long_running_tools
+crates/coordinator/src/turn/control.rs long_running_tools
+crates/coordinator/src/task/agent.rs long_running_tools
+crates/coordinator/src/admin/registry_routes.rs long_running_tools
+crates/coordinator/src/admin/validation.rs long_running_tools
+crates/coordinator/src/admin/agent_routes.rs long_running_tools
+# Tokens of the task target scope cluster file. The broker paths are fallbacks so they add to, and never replace, the broker-wide set.
+~crates/broker/src/decision/* task_target_scope
+~crates/broker/src/token.rs task_target_scope
+~crates/broker/src/catalog.rs task_target_scope
+crates/proto/schemas/* task_target_scope
+reference/capability-echo/* task_target_scope
+# docs/specs/2026-12-24-v2-security-fixes.md: the cluster file of the security fixes (crates/proto/* stays @full).
+crates/coordinator/src/turn/* security_fixes
+crates/coordinator/src/channel/* security_fixes
+crates/coordinator/src/auth/* security_fixes
+crates/coordinator/src/admin/* security_fixes
+crates/coordinator/src/capability/* security_fixes
+crates/coordinator/src/gateway/* security_fixes
+crates/coordinator/src/identity_link.rs security_fixes device_identity
+crates/store/src/* security_fixes
+reference/capability-echo/* security_fixes
+reference/fake-llm/* security_fixes
+# docs/specs/2026-12-25-v2-token-binding.md: the cluster file of token binding and revocation (migration 0127 stays @full). The broker lines
+# below the fallback name the files that carry the gate (proxy.rs holds AppState.job_gate); the fallback adds to, and never replaces, the
+# broker-wide set.
+~crates/broker/src/* token_binding
+crates/broker/src/proxy* token_binding
+crates/broker/src/egress_report.rs token_binding
+crates/coordinator/src/jobs/* token_binding
+crates/coordinator/src/task/* token_binding
+crates/coordinator/src/gateway/* token_binding
+crates/coordinator/src/turn/* token_binding
+crates/store/src/* token_binding

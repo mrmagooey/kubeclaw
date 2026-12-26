@@ -368,6 +368,7 @@ async fn fill_running_tasks(w: &W, n: usize) {
         let created = store_task::create_task(
             &w.pool,
             &store_task::NewTask {
+                scope_from: None,
                 chain_depth: 0,
                 source: "capability",
                 id: None,
@@ -1122,6 +1123,7 @@ async fn dead_start(w: &W, key: &str) -> (Uuid, Uuid) {
     store_task::create_task(
         &w.pool,
         &store_task::NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "agent",
             id: Some(id),

@@ -88,6 +88,8 @@ impl OpenAiChatProvider {
             "coordinator",
             &[CredentialId(self.entry.clone())],
             TOKEN_TTL,
+            // unscoped: chat provider call
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
     }
 

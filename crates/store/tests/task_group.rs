@@ -29,6 +29,7 @@ async fn job_in(pool: &PgPool, principal: PrincipalId, conv: ConversationId, con
     match task::create_task(
         pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "job",
             id: Some(id),
@@ -989,6 +990,7 @@ async fn persist_matching_pending_vs_inject_group_results_on_a_shared_blob_does_
                 content: &content,
                 attachment_shas: &shas,
                 native_identity: None,
+                sender_principal: None,
                 native_message_id: Some("n1"),
                 retained: &[],
             },

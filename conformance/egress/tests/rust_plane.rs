@@ -63,3 +63,20 @@ async fn rust_plane_observability() {
     assert!(r.failed.is_empty(), "{:#?}", r.failed);
     assert!(!r.passed.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rust_plane_scope() {
+    let _serial = serial().await;
+    let r = run_area(&RustPlane::new(), Area::Scope).await;
+    assert!(r.failed.is_empty(), "{:#?}", r.failed);
+    assert!(!r.passed.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a second non-loopback IPv4 address on the host"]
+async fn rust_plane_scope_second_address() {
+    let _serial = serial().await;
+    let r = run_area(&RustPlane::new(), Area::ScopeSecondAddress).await;
+    assert!(r.failed.is_empty(), "{:#?}", r.failed);
+    assert!(!r.passed.is_empty());
+}

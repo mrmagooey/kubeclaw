@@ -186,6 +186,7 @@ async fn spawn_plain_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
 
 fn entry(id: &str, hosts: &[&str], any_public: bool, ports: &[u16], allow: Vec<ipnet::Ipv4Net>) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Public {
@@ -244,6 +245,7 @@ async fn spawn_broker(
         ws_tls_config: kubeclaw_broker::websocket::client_config_with_roots(rustls::RootCertStore::empty()),
         dynamic: None,
         public: Some(Arc::new(public)),
+        job_gate: Arc::new(kubeclaw_broker::decision::JobGate::test_bypass()),
     });
     let router = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -263,7 +265,7 @@ async fn spawn_broker(
 
 fn token(keyring: &KeyRing, who: &str, creds: &[&str]) -> String {
     let creds: Vec<CredentialId> = creds.iter().map(|c| CredentialId(c.to_string())).collect();
-    keyring.mint("job-1", who, &creds, Duration::from_secs(60)).unwrap()
+    keyring.mint("job-1", who, &creds, Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped).unwrap()
 }
 
 struct Reply {

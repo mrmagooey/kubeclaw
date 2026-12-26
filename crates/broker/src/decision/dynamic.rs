@@ -6,9 +6,11 @@ use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode};
 use uuid::Uuid;
 
-use super::address::{check, AddrRefusal, AddressPolicy};
-use super::headers::removal_list;
+use super::address::{check, AddrRefusal, AddressPolicy, DialFilter};
+use super::headers::{removal_list, remove_method_overrides};
+use super::job::{job_gate, JobRef};
 use super::path::header_changes;
+use super::scope::{gate_dynamic, refuse_dynamic, Admit, DynamicIds, Layer, ScopeView};
 use super::stamp::{stamp_dynamic, StampError};
 use super::{
     Allow, AuditCtx, DecisionCtx, Deny, DynamicAudit, Mode, RequestMeta, Route, Scheme,
@@ -19,7 +21,7 @@ use crate::dynamic::{
     DescriptorRefusal, DynamicEgress, CODE_BINDING_MISMATCH, CODE_DESTINATION_DENIED,
     CODE_SECRET_MISSING, CODE_SECRET_STORE_UNAVAILABLE, MAX_SVC_ON_VERIFY,
 };
-use crate::egress_report::{Actor, Reason};
+use crate::egress_report::{Actor, Reason, Who};
 use crate::proxy::has_dotdot_segment;
 use crate::secrets::SecretError;
 use crate::token::{Claims, ServicePosition, SvcDescriptor};
@@ -95,7 +97,7 @@ async fn run(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Result<Allow, Deny> {
     let path = meta.target.split('?').next().unwrap_or("");
     let query = meta.target.split_once('?').map(|(_, q)| q);
     let (svc_id, rest) = split_dynamic_path(path).ok_or_else(not_found)?;
-    let claims = authenticate(ctx, meta, svc_id)?;
+    let (claims, job) = authenticate(ctx, meta, svc_id).await?;
     let desc = find_descriptor(&claims, svc_id)?;
     let svc = Svc {
         claims: &claims,
@@ -104,7 +106,27 @@ async fn run(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Result<Allow, Deny> {
     };
     let authorized = authorize(&svc, dynamic)?;
     let url = checked_url(&svc, rest, query)?;
-    let remove_headers = removal_list(&meta.headers, Mode::Path);
+    // The scope's name, port and path rules (and hygiene on the raw forwarded path) run before the secret is read and
+    // before anything resolves; the admitted canonical host is the one resolved.
+    let view = ScopeView::of(&claims);
+    let gate = gate_dynamic(
+        &view,
+        &meta.method,
+        &join_upstream_path(&desc.path_prefix, rest),
+        url.path(),
+        &desc.host,
+        desc.port,
+        Who::of(&claims),
+        &format!("svc:{}", desc.id),
+        DynamicIds {
+            pri: &claims.pri,
+            owner: desc.owner,
+        },
+    )?;
+    let mut remove_headers = removal_list(&meta.headers, Mode::Path);
+    if gate.rules_apply {
+        remove_method_overrides(&meta.headers, &mut remove_headers);
+    }
     let mut scratch = meta.headers.clone();
     for name in &remove_headers {
         scratch.remove(name);
@@ -133,9 +155,9 @@ async fn run(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Result<Allow, Deny> {
     let dial = if needs_body {
         Vec::new()
     } else {
-        resolve(&svc, dynamic, ctx).await?
+        resolve(&svc, dynamic, ctx, &gate.admit, meta.method.as_str()).await?
     };
-    Ok(allow(&svc, &claims, stamped, dial, needs_body))
+    Ok(allow(&svc, &claims, stamped, dial, needs_body, job))
 }
 
 fn allow(
@@ -144,6 +166,7 @@ fn allow(
     stamped: Stamped,
     dial: Vec<std::net::SocketAddr>,
     needs_body: bool,
+    job: Option<JobRef>,
 ) -> Allow {
     let actor = Some(Actor::of(claims));
     Allow {
@@ -171,6 +194,7 @@ fn allow(
         needs_body,
         cap: None,
         timeout: TimeoutClass::Public,
+        job,
     }
 }
 
@@ -182,8 +206,13 @@ fn needs_body(position: &ServicePosition) -> bool {
     )
 }
 
-/// Token verification: a missing or invalid token is the plain 401 (no audit line, as ever).
-fn authenticate(ctx: &DecisionCtx<'_>, meta: &RequestMeta, svc_id: Uuid) -> Result<Claims, Deny> {
+/// Token verification: a missing or invalid token is the plain 401 (no audit line, as ever); a verified Job token then
+/// passes the job gate, whose refusal is audited with `dest=-`.
+async fn authenticate(
+    ctx: &DecisionCtx<'_>,
+    meta: &RequestMeta,
+    svc_id: Uuid,
+) -> Result<(Claims, Option<JobRef>), Deny> {
     let token = meta
         .headers
         .get(kubeclaw_proto::TOKEN_HEADER)
@@ -195,7 +224,7 @@ fn authenticate(ctx: &DecisionCtx<'_>, meta: &RequestMeta, svc_id: Uuid) -> Resu
             Reason::NoCredential,
         ));
     };
-    ctx.0.keyring.verify(token).map_err(|e| {
+    let claims = ctx.0.keyring.verify(token).map_err(|e| {
         crate::metrics::token_rejected(&e);
         Deny::opaque(
             StatusCode::UNAUTHORIZED,
@@ -203,7 +232,21 @@ fn authenticate(ctx: &DecisionCtx<'_>, meta: &RequestMeta, svc_id: Uuid) -> Resu
             "invalid token",
             Reason::InvalidToken,
         )
-    })
+    })?;
+    match job_gate(ctx, &claims, meta.peer, crate::metrics::ENTRY_DYNAMIC).await {
+        Ok(job) => Ok((claims, job)),
+        Err(deny) => {
+            audit(&claims, svc_id, None, "-", "denied", Some(deny.reason));
+            // `dest=-` is not a destination the reporter takes; the refusal of a verified Job is reported all the same.
+            crate::egress_report::report(
+                &format!("svc:{svc_id}"),
+                super::path::UNKNOWN_DEST,
+                deny.reason,
+                Who::of(&claims),
+            );
+            Err(deny)
+        }
+    }
 }
 
 /// The descriptor the token carries for `svc_id`. A refusal is audited with `dest=-` and no owner.
@@ -454,12 +497,17 @@ async fn resolve(
     svc: &Svc<'_>,
     dynamic: &DynamicEgress,
     ctx: &DecisionCtx<'_>,
+    admit: &Admit<'_>,
+    method: &str,
 ) -> Result<Vec<std::net::SocketAddr>, Deny> {
     let desc = svc.desc;
     let policy = AddressPolicy::DynamicHttp {
         allow_private: dynamic.allow_private(),
     };
-    match check(ctx, policy, &desc.host, desc.port).await {
+    // The canonical host the scope admitted is the one resolved (unscoped: the descriptor's host as it was), and the
+    // filter leaves exactly the list that may be dialled.
+    let filter = DialFilter::Scope(admit);
+    match check(ctx, policy, admit.host(), admit.port(), &filter).await {
         Ok(dial) => Ok(dial),
         Err(AddrRefusal::Resolution(e)) => {
             svc.audit("error", Reason::DnsFailed);
@@ -490,6 +538,18 @@ async fn resolve(
                 reason,
             ))
         }
+        Err(AddrRefusal::Scope(refusal)) => Err(refuse_dynamic(
+            Who::of(svc.claims),
+            &format!("svc:{}", desc.id),
+            DynamicIds {
+                pri: &svc.claims.pri,
+                owner: desc.owner,
+            },
+            &svc.dest,
+            &refusal,
+            Layer::Scope,
+            method,
+        )),
     }
 }
 

@@ -1510,8 +1510,8 @@ fn docs_project_state_records_conversation_deletion_and_accepted_risks_264_to_27
         );
     }
     assert!(
-        !doc.lines().any(|l| l.starts_with("531. **")),
-        "unexpected risk 531: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs, 362-368 in docs_warm_sandboxes.rs, 369-374 in docs_managed_volumes.rs, 375-380 in docs_channel_output.rs, 381-385 in docs_thinking.rs, 386-389 in docs_subagent_thinking.rs, 390-394 in docs_activity.rs, 395-397 in docs_activity_roster.rs, 398-404 in docs_tool_output_rules.rs, 405-410 in docs_usage_budgets.rs, 411-420 in docs_turn_resume.rs, 421-428 in docs_data_governance.rs, 429-433 in docs_ecosystem.rs, 434-440 in docs_agent_run_api.rs, 441-444 in docs_runtime_safety.rs, 445-448 in docs_governance.rs, 449 in docs_governance.rs, 450, 451-452 in docs_ecosystem.rs, 453-461 in docs_multi_llm.rs, 462-468 in docs_multi_install.rs, 469-475 in docs_voice.rs, 476-480 in docs_scenario_review.rs, 481-530 in docs_governance.rs)"
+        !doc.lines().any(|l| l.starts_with("576. **")),
+        "unexpected risk 576: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs, 362-368 in docs_warm_sandboxes.rs, 369-374 in docs_managed_volumes.rs, 375-380 in docs_channel_output.rs, 381-385 in docs_thinking.rs, 386-389 in docs_subagent_thinking.rs, 390-394 in docs_activity.rs, 395-397 in docs_activity_roster.rs, 398-404 in docs_tool_output_rules.rs, 405-410 in docs_usage_budgets.rs, 411-420 in docs_turn_resume.rs, 421-428 in docs_data_governance.rs, 429-433 in docs_ecosystem.rs, 434-440 in docs_agent_run_api.rs, 441-444 in docs_runtime_safety.rs, 445-448 in docs_governance.rs, 449 in docs_governance.rs, 450, 451-452 in docs_ecosystem.rs, 453-461 in docs_multi_llm.rs, 462-468 in docs_multi_install.rs, 469-475 in docs_voice.rs, 476-480 in docs_scenario_review.rs, 481-549 in docs_governance.rs, 550-562 in docs_task_target_scope.rs, 563-569 in docs_security_fixes.rs, 570-575 in docs_token_binding.rs)"
     );
 }
 
@@ -2065,6 +2065,192 @@ fn warm_sandboxes_component_adds_exactly_one_namespaced_role_and_binding_with_an
             );
         }
     }
+}
+
+// ---- per-task network policies: the opt-in RBAC component (deploy/components/task-network-policies) ----
+
+#[test]
+fn task_network_policies_component_adds_exactly_one_namespaced_role_and_binding_with_and_without_single_namespace(
+) {
+    for (name, components) in [
+        ("tnp", vec!["task-network-policies"]),
+        (
+            "tnp-single-ns",
+            vec!["task-network-policies", "single-namespace"],
+        ),
+    ] {
+        let base = render_warm_overlay(&format!("{name}-base"), &components[1..]);
+        let rendered = render_warm_overlay(name, &components);
+        let docs = render_docs(&rendered);
+        let role = doc_of(&docs, "Role", "kubeclaw-coordinator-task-network-policies")
+            .expect("the task-network-policies Role");
+        assert!(role.contains("namespace: warm-ns"), "{role}");
+        for needle in [
+            "- networkpolicies\n",
+            "- networking.k8s.io\n",
+            "- get\n",
+            "- list\n",
+            "- create\n",
+            "- delete",
+        ] {
+            assert!(role.contains(needle), "role lacks {needle:?}: {role}");
+        }
+        for forbidden in [
+            "secrets",
+            "pods",
+            "- '*'",
+            "- patch",
+            "- update",
+            "- watch",
+            "- deletecollection",
+        ] {
+            assert!(
+                !role.contains(forbidden),
+                "role must not carry {forbidden:?}: {role}"
+            );
+        }
+        // Exactly one rule, exactly the four verbs.
+        let value: Value = serde_yaml::from_str(role).expect("role yaml");
+        let rules = value["rules"].as_sequence().expect("rules");
+        assert_eq!(rules.len(), 1, "{role}");
+        assert_eq!(
+            rules[0]["resources"],
+            serde_yaml::from_str::<Value>("[networkpolicies]").unwrap(),
+            "{role}"
+        );
+        assert_eq!(
+            rules[0]["apiGroups"],
+            serde_yaml::from_str::<Value>("[networking.k8s.io]").unwrap(),
+            "{role}"
+        );
+        let verbs: Vec<&str> = rules[0]["verbs"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(verbs, ["get", "list", "create", "delete"], "{role}");
+        let binding = doc_of(
+            &docs,
+            "RoleBinding",
+            "kubeclaw-coordinator-task-network-policies",
+        )
+        .expect("the task-network-policies RoleBinding");
+        assert!(
+            binding.contains("name: coordinator\n") && binding.contains("namespace: warm-ns"),
+            "{binding}"
+        );
+        assert_eq!(
+            rendered
+                .matches("kubeclaw-coordinator-task-network-policies")
+                .count(),
+            3,
+            "Role + RoleBinding names and roleRef"
+        );
+        assert!(
+            !base.contains("task-network-policies"),
+            "a render without the component carries no task policy RBAC"
+        );
+        assert_eq!(render_docs(&rendered).len(), render_docs(&base).len() + 2);
+        if components.contains(&"single-namespace") {
+            assert!(
+                !rendered.contains("\nkind: ClusterRole\n"),
+                "the component must not bring cluster-scoped RBAC"
+            );
+        }
+    }
+}
+
+#[test]
+fn deployer_role_may_read_the_task_policy_role_by_name() {
+    let docs = yaml_docs(&kustomize("deploy/reference/deployer"));
+    let role = find(&docs, "Role", "kubeclaw-deployer");
+    let rules = role["rules"].as_sequence().unwrap();
+    let read = rules
+        .iter()
+        .find(|r| r["resources"][0] == "roles")
+        .expect("the roles/rolebindings read rule");
+    let names: Vec<&str> = read["resourceNames"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"kubeclaw-coordinator-task-network-policies"),
+        "{names:?}"
+    );
+    let verbs: Vec<&str> = read["verbs"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(verbs, ["get"]);
+    // The deployer only ever reads the Role: its networkpolicies rule is the one the overlay itself needs
+    // (no delete) and no rule names the task policy objects.
+    for rule in rules
+        .iter()
+        .filter(|r| r["resources"][0] == "networkpolicies")
+    {
+        let verbs: Vec<&str> = rule["verbs"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(verbs, ["get", "list", "create", "patch"]);
+        assert!(rule.get("resourceNames").is_none());
+    }
+}
+
+#[test]
+fn the_task_policy_admission_reference_is_audit_by_default_and_in_no_kustomization() {
+    let text = std::fs::read_to_string(
+        repo_root().join("deploy/reference/task-network-policy-admission.yaml"),
+    )
+    .expect("read the reference");
+    let docs = yaml_docs(&text);
+    let kinds: Vec<&str> = docs.iter().map(|d| d["kind"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "ValidatingAdmissionPolicy",
+            "ValidatingAdmissionPolicyBinding"
+        ]
+    );
+    assert_eq!(
+        docs[1]["spec"]["validationActions"],
+        serde_yaml::from_str::<Value>("[Audit]").unwrap(),
+        "the shipped reference starts in Audit"
+    );
+    // It is a template: no kustomization under deploy/ or e2e/ may list it.
+    fn walk(dir: &std::path::Path, hits: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).expect("read dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|n| n == "target") {
+                    continue;
+                }
+                walk(&path, hits);
+            } else if path.file_name().is_some_and(|n| n == "kustomization.yaml")
+                && std::fs::read_to_string(&path)
+                    .unwrap_or_default()
+                    .lines()
+                    .any(|l| {
+                        !l.trim_start().starts_with('#')
+                            && l.contains("task-network-policy-admission")
+                    })
+            {
+                hits.push(path.display().to_string());
+            }
+        }
+    }
+    let mut hits = Vec::new();
+    for root in ["deploy", "e2e"] {
+        walk(&repo_root().join(root), &mut hits);
+    }
+    assert!(hits.is_empty(), "referenced by a kustomization: {hits:?}");
 }
 
 // ---- v2 managed volumes: the opt-in RBAC component (deploy/components/managed-volumes) ----
@@ -5230,4 +5416,322 @@ fn metrics_component_broker_port_carries_no_explicit_protocol_and_nothing_else_c
         env_value(broker, "KUBECLAW_BROKER_METRICS_BIND").unwrap()["value"].as_str(),
         Some("0.0.0.0:9005")
     );
+}
+
+// ---- broker job-token pod binding: the two environment variables ----
+
+fn helm_bin() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|d| d.join("helm"))
+            .find(|c| c.is_file())
+    }) {
+        return p;
+    }
+    let home = std::env::var_os("HOME").expect("HOME is set");
+    let p = std::path::Path::new(&home).join(".local/bin/helm");
+    assert!(
+        p.is_file(),
+        "helm is not on PATH or in ~/.local/bin (scripts/install-helm.sh ~/.local/bin)"
+    );
+    p
+}
+
+/// `helm template` of the chart with `args`; `show_only` limits the output to one template.
+fn helm_render(args: &[&str], show_only: Option<&str>) -> String {
+    let mut cmd = std::process::Command::new(helm_bin());
+    cmd.args(["template", "kubeclaw", "charts/kubeclaw", "-n", "kubeclaw"]);
+    if let Some(t) = show_only {
+        cmd.args(["--show-only", t]);
+    }
+    let out = cmd
+        .args(args)
+        .current_dir(repo_root())
+        .output()
+        .expect("spawn helm");
+    assert!(
+        out.status.success(),
+        "helm template {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("helm output is UTF-8")
+}
+
+fn broker_container(rendered: &str) -> serde_yaml::Value {
+    let docs = yaml_docs(rendered);
+    let spec = pod_spec(&find_obj(&docs, "Deployment", "broker"));
+    named(&spec["containers"], "broker").clone()
+}
+
+fn env_str(c: &serde_yaml::Value, name: &str) -> Option<String> {
+    env_value(c, name).map(|e| e["value"].as_str().expect("a string value").to_string())
+}
+
+#[test]
+fn broker_env_carries_pod_binding_and_the_grace_default() {
+    const BINDING: &str = "KUBECLAW_BROKER_POD_BINDING";
+    const GRACE: &str = "KUBECLAW_BROKER_JOB_REGISTRY_GRACE_SECONDS";
+    // The kustomize base documents both variables in comments only and renders no entry: the broker's own defaults
+    // (audit, 60 seconds) apply. The built-in defaults are pinned in the broker source, which the base comment cites.
+    let kz = broker_container(&kustomize("deploy/overlays/production"));
+    assert!(env_value(&kz, BINDING).is_none(), "the base sets no entry");
+    assert!(env_value(&kz, GRACE).is_none(), "the base sets no entry");
+    let base = std::fs::read_to_string(repo_root().join("deploy/base/broker.yaml")).unwrap();
+    assert!(
+        base.contains(BINDING) && base.contains(GRACE),
+        "the base comments name both"
+    );
+    let bin = std::fs::read_to_string(repo_root().join("crates/broker/src/bin/kubeclaw-broker.rs"))
+        .unwrap();
+    assert!(bin.contains(BINDING) && bin.contains(GRACE));
+    // The chart renders both explicitly, with the same defaults.
+    let chart = broker_container(&helm_render(&[], None));
+    assert_eq!(env_str(&chart, BINDING).as_deref(), Some("audit"));
+    assert_eq!(env_str(&chart, GRACE).as_deref(), Some("60"));
+    let set = broker_container(&helm_render(
+        &[
+            "--set",
+            "broker.podBinding=enforce",
+            "--set",
+            "broker.jobRegistryGraceSeconds=900",
+        ],
+        None,
+    ));
+    assert_eq!(env_str(&set, BINDING).as_deref(), Some("enforce"));
+    assert_eq!(env_str(&set, GRACE).as_deref(), Some("900"));
+}
+
+#[test]
+fn chart_refuses_an_unknown_binding_mode_and_an_out_of_range_grace() {
+    for args in [
+        &["--set", "broker.podBinding=strict"][..],
+        &["--set", "broker.podBinding="][..],
+        &["--set", "broker.jobRegistryGraceSeconds=901"][..],
+        &["--set", "broker.jobRegistryGraceSeconds=-1"][..],
+        &["--set", "broker.jobRegistryGraceSeconds=null"][..],
+        &["--set", "broker.jobRegistryGraceSeconds=true"][..],
+        &["--set", "broker.podBinding=null"][..],
+        &["--set", "broker.podBinding=true"][..],
+    ] {
+        let out = std::process::Command::new(helm_bin())
+            .args(["template", "kubeclaw", "charts/kubeclaw", "-n", "kubeclaw"])
+            .args(args)
+            .current_dir(repo_root())
+            .output()
+            .expect("spawn helm");
+        assert!(!out.status.success(), "{args:?} must fail the render");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("broker.podBinding") || err.contains("broker.jobRegistryGraceSeconds"),
+            "{err}"
+        );
+    }
+    for ok in ["0", "900"] {
+        helm_render(
+            &["--set", &format!("broker.jobRegistryGraceSeconds={ok}")],
+            None,
+        );
+    }
+}
+
+/// The NOTES.txt text as the chart renders it. `helm template` never prints NOTES.txt, so the chart is copied to a scratch
+/// directory and the REAL NOTES.txt is embedded, byte for byte, as a named template that an extra ConfigMap template emits.
+fn rendered_notes(args: &[&str]) -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let target = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_dir(&e.path(), &target);
+            } else {
+                std::fs::copy(e.path(), &target).unwrap();
+            }
+        }
+    }
+    let dir = repo_root().join("target").join(format!(
+        "notes-probe-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    copy_dir(&repo_root().join("charts/kubeclaw"), &dir.join("kubeclaw"));
+    let notes =
+        std::fs::read_to_string(repo_root().join("charts/kubeclaw/templates/NOTES.txt")).unwrap();
+    std::fs::write(
+        dir.join("kubeclaw/templates/notes-probe.yaml"),
+        format!(
+            "{{{{- define \"probe.notes\" -}}}}\n{notes}{{{{- end -}}}}\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: notes-probe\ndata:\n  text: {{{{ include \"probe.notes\" . | toJson }}}}\n"
+        ),
+    )
+    .unwrap();
+    let out = std::process::Command::new(helm_bin())
+        .args(["template", "kubeclaw"])
+        .arg(dir.join("kubeclaw"))
+        .args([
+            "-n",
+            "kubeclaw",
+            "--show-only",
+            "templates/notes-probe.yaml",
+        ])
+        .args(args)
+        .output()
+        .expect("spawn helm");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let docs = yaml_docs(&String::from_utf8(out.stdout).unwrap());
+    docs[0]["data"]["text"].as_str().expect("text").to_string()
+}
+
+#[test]
+fn notes_warn_only_when_task_policies_are_on_and_binding_is_not_enforce() {
+    let on = [
+        "--set",
+        "coordinator.extraEnv[0].name=KUBECLAW_TASK_NETWORK_POLICIES",
+        "--set-string",
+        "coordinator.extraEnv[0].value=true",
+    ];
+    let warn = |mode: &str| {
+        format!(
+            "Task network policies are on but broker.podBinding is \"{mode}\": scoped tasks are always bound to their pod, \
+             other job tokens only when it is \"enforce\". Read kubeclaw_broker_pod_binding_total before switching."
+        )
+    };
+    // policies on, binding audit (the default) or off: the warning, naming the mode
+    assert!(rendered_notes(&on).contains(&warn("audit")));
+    let mut off_args = on.to_vec();
+    off_args.extend(["--set", "broker.podBinding=off"]);
+    assert!(rendered_notes(&off_args).contains(&warn("off")));
+    // policies on, enforce: silent
+    let mut enforce_args = on.to_vec();
+    enforce_args.extend(["--set", "broker.podBinding=enforce"]);
+    assert!(!rendered_notes(&enforce_args).contains("Task network policies are on"));
+    // policies off (unset, or false), any mode: silent
+    assert!(!rendered_notes(&[]).contains("Task network policies are on"));
+    let false_args = [
+        "--set",
+        "coordinator.extraEnv[0].name=KUBECLAW_TASK_NETWORK_POLICIES",
+        "--set-string",
+        "coordinator.extraEnv[0].value=false",
+    ];
+    assert!(!rendered_notes(&false_args).contains("Task network policies are on"));
+}
+
+/// A key-sorted text form of a YAML value (maps ordered by key), so renderers that order keys differently agree.
+fn canonical_yaml(v: &serde_yaml::Value) -> String {
+    match v {
+        serde_yaml::Value::Mapping(m) => {
+            let mut items: Vec<(String, String)> = m
+                .iter()
+                .map(|(k, v)| (canonical_yaml(k), canonical_yaml(v)))
+                .collect();
+            items.sort();
+            format!(
+                "{{{}}}",
+                items
+                    .iter()
+                    .map(|(k, v)| format!("{k}:{v}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        }
+        serde_yaml::Value::Sequence(s) => format!(
+            "[{}]",
+            s.iter().map(canonical_yaml).collect::<Vec<_>>().join(",")
+        ),
+        other => format!("{other:?}"),
+    }
+}
+
+const RULES_SHA256: &str = "10ee85783bd335f559ef0c8c16f767a2aaa045f2c7983b3e14d4bfbd87b740d0";
+
+#[test]
+fn no_new_rbac_or_network_policy_rule() {
+    use sha2::Digest;
+    // The Role, ClusterRole, binding and NetworkPolicy objects the install ships. This task adds environment variables only:
+    // the set of names is pinned, and neither new variable appears in any of these objects.
+    const KINDS: [&str; 5] = [
+        "Role",
+        "ClusterRole",
+        "RoleBinding",
+        "ClusterRoleBinding",
+        "NetworkPolicy",
+    ];
+    const PINNED: [&str; 20] = [
+        "ClusterRole/kubeclaw-broker-dns",
+        "ClusterRole/kubeclaw-restricted-dns",
+        "ClusterRoleBinding/kubeclaw-broker-dns",
+        "ClusterRoleBinding/kubeclaw-coordinator-auth-delegator",
+        "ClusterRoleBinding/kubeclaw-restricted-dns",
+        "NetworkPolicy/broker-dns-egress",
+        "NetworkPolicy/broker-dns-ingress",
+        "NetworkPolicy/broker-egress",
+        "NetworkPolicy/broker-ingress",
+        "NetworkPolicy/coordinator-egress",
+        "NetworkPolicy/coordinator-gateway-ingress",
+        "NetworkPolicy/kubeclaw-sandbox-deny",
+        "NetworkPolicy/kubeclaw-workload-egress",
+        "NetworkPolicy/kubeclaw-workload-t1-egress",
+        "NetworkPolicy/postgres-egress",
+        "NetworkPolicy/postgres-ingress",
+        "NetworkPolicy/restricted-dns-egress",
+        "NetworkPolicy/restricted-dns-ingress",
+        "Role/coordinator-jobs",
+        "RoleBinding/coordinator-jobs",
+    ];
+    let set_of = |rendered: &str| -> (Vec<String>, String) {
+        let docs: Vec<_> = yaml_docs(rendered)
+            .into_iter()
+            .filter(|d| KINDS.contains(&d["kind"].as_str().unwrap_or("")))
+            .collect();
+        let mut names: Vec<String> = docs
+            .iter()
+            .map(|d| {
+                format!(
+                    "{}/{}",
+                    d["kind"].as_str().unwrap(),
+                    d["metadata"]["name"].as_str().unwrap()
+                )
+            })
+            .collect();
+        names.sort();
+        let mut parts: Vec<String> = docs
+            .iter()
+            .map(|d| {
+                let mut s = format!(
+                    "{}/{}",
+                    d["kind"].as_str().unwrap(),
+                    d["metadata"]["name"].as_str().unwrap()
+                );
+                for k in ["rules", "roleRef", "subjects", "spec"] {
+                    s.push_str(&format!("|{k}={}", canonical_yaml(&d[k])));
+                }
+                s
+            })
+            .collect();
+        parts.sort();
+        (names, parts.join("\n"))
+    };
+    for (label, rendered) in [
+        ("kustomize", kustomize("deploy/overlays/production")),
+        ("chart", helm_render(&[], None)),
+    ] {
+        let (names, text) = set_of(&rendered);
+        assert_eq!(names, PINNED, "{label}");
+        assert!(
+            !text.contains("POD_BINDING") && !text.contains("GRACE_SECONDS"),
+            "{label}"
+        );
+        // The rules, role references, subjects and policy specs themselves: any added or changed rule moves the digest.
+        let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
+        assert_eq!(
+            digest, RULES_SHA256,
+            "{label}: the RBAC and NetworkPolicy rules changed"
+        );
+    }
 }

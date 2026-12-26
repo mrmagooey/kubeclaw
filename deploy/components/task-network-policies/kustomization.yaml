@@ -1,0 +1,27 @@
+# Opt-in: the RBAC that per-task network policies need (docs/specs/2026-12-24-v2-task-target-scope.md section 6.9). With
+# KUBECLAW_TASK_NETWORK_POLICIES=true the coordinator writes a `kc-task-<root>` NetworkPolicy (and a `kc-task-<root>-dns` one)
+# for each scoped task whose tool runs under an egress profile, and its sweep removes the policies of ended engagements.
+# Enable from an overlay:
+#
+#   components:
+#     - ../../components/task-network-policies
+#
+# Also set KUBECLAW_TASK_NETWORK_POLICIES=true and KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS on the coordinator (docs/INSTALL.md).
+# The coordinator refuses to start with the gate on and no deny list.
+#
+# The Role grants `get`, `list`, `create` and `delete` on `networkpolicies` in the install namespace: exactly the verbs the coordinator
+# calls. A changed policy is replaced by delete then create, so there is no `update` or `patch`.
+#
+# ACCEPTED RISK: RBAC cannot restrict `create` by object name, so with this component the coordinator ServiceAccount can create (and, by
+# name, delete) ANY NetworkPolicy of its namespace, including one that widens what a pod may reach. A compromised coordinator already holds
+# the broker's reachable secrets and the database credentials. deploy/reference/task-network-policy-admission.yaml is a reference
+# ValidatingAdmissionPolicy that limits the coordinator account to `kc-task-*` names; it is not part of this component.
+#
+# The Role is namespaced, so it works as is with deploy/components/single-namespace; the subject carries no namespace, kustomize's
+# namespace transformer supplies it (as for the base bindings). In the least-privilege flow the cluster admin applies it through
+# admin-bootstrap.sh (which holds `escalate`); the deployer (deploy/reference/deployer/deployer-rbac.yaml) only reads the Role by name and
+# gets no `networkpolicies` delete.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - rbac.yaml

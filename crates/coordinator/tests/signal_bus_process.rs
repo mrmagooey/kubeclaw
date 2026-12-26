@@ -609,6 +609,7 @@ async fn mcp_rig() -> McpRig {
 fn claims(sub: Uuid, mode: DelegationMode, task: Option<Uuid>) -> DelegationClaims {
     let service = matches!(mode, DelegationMode::Service);
     DelegationClaims {
+        cid: (mode == DelegationMode::Turn).then(DelegationClaims::test_turn_cid),
         agent_run: None,
         guard_hops: None,
         sub: sub.to_string(),
@@ -620,6 +621,7 @@ fn claims(sub: Uuid, mode: DelegationMode, task: Option<Uuid>) -> DelegationClai
         depth: 1,
         epoch: Some(0),
         task_id: task.map(|t| t.to_string()),
+        scope: kubeclaw_broker::ScopeClaim::Unscoped,
     }
 }
 

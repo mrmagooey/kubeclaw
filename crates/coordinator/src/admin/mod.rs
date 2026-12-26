@@ -239,8 +239,12 @@ pub struct AdminState {
     pub background_max_seconds: u64,
     /// The operator ceiling `put_tool_route` warns `scratch_mib` against (`KUBECLAW_TOOL_SCRATCH_MAX_MIB`).
     pub tool_scratch_max_mib: u32,
+    /// The operator ceiling a capability's `tool_timeouts` warn against (`KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS`).
+    pub capability_tool_timeout_max_seconds: u64,
     /// The ceiling `warm.max_seconds` of a sandbox is validated against (`KUBECLAW_SANDBOX_WARM_MAX_SECONDS`).
     pub sandbox_warm_max_seconds: u64,
+    /// The ceiling `warm.max_seconds` of a task-scoped sandbox is validated against (`KUBECLAW_SANDBOX_WARM_TASK_MAX_SECONDS`).
+    pub sandbox_warm_task_max_seconds: u64,
     /// The ceiling a volume class's `size_mib` is validated against (`KUBECLAW_VOLUME_MAX_MIB`).
     pub volume_max_mib: u64,
     /// The job runner, for deleting the warm sandbox pods of an erased conversation or user after its transaction commits (W8). `None`
@@ -267,6 +271,8 @@ pub struct AdminState {
     /// `KUBECLAW_ADMIN_OIDC_AUDIENCE`, when configured: a channel-instance `oidc` override
     /// with this audience is refused at PUT (it would make that channel's tokens admin logins).
     pub admin_oidc_audience: Option<String>,
+    /// The normalised install channel OIDC issuer and admin login issuer; an override naming one is refused.
+    pub reserved_oidc_issuers: Vec<String>,
     /// The model prices and the deployment's own models (`KUBECLAW_MODEL_PRICES`): the agent profile WARN reads them, and the usage
     /// budget routes' `PUT` guard (`UsageSettings::unpriced_models`). `Default` (no prices, no models) until `with_usage`.
     pub usage: Arc<crate::usage::UsageSettings>,
@@ -348,7 +354,9 @@ impl AdminState {
             loop_health: crate::supervise::LoopHealth::global(),
             background_max_seconds: crate::config::BackgroundConfig::default().max_deadline_seconds,
             tool_scratch_max_mib: crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
+            capability_tool_timeout_max_seconds: 120,
             sandbox_warm_max_seconds: crate::config::DEFAULT_SANDBOX_WARM_MAX_SECONDS,
+            sandbox_warm_task_max_seconds: crate::config::DEFAULT_SANDBOX_WARM_TASK_MAX_SECONDS,
             volume_max_mib: crate::config::DEFAULT_VOLUME_MAX_MIB,
             conversation_retention_days: 0,
             jobs: None,
@@ -360,6 +368,7 @@ impl AdminState {
             secret_writer: Arc::new(crate::secrets::writer::UnconfiguredSecretWriter),
             secrets: Arc::new(crate::secrets::SecretsConfig::default()),
             admin_oidc_audience: None,
+            reserved_oidc_issuers: Vec::new(),
             usage: Default::default(),
             channel_token_max_ttl_secs: crate::config::DEFAULT_CHANNEL_TOKEN_MAX_TTL_SECS,
             access_grant_max_ttl_secs: None,
@@ -498,6 +507,12 @@ impl AdminState {
         self
     }
 
+    /// The reserved OIDC issuers (see the field's doc).
+    pub fn with_reserved_oidc_issuers(mut self, issuers: Vec<String>) -> Self {
+        self.reserved_oidc_issuers = issuers;
+        self
+    }
+
     /// The configured admin OIDC audience (see the field's doc).
     pub fn with_admin_oidc_audience(mut self, audience: Option<String>) -> Self {
         self.admin_oidc_audience = audience;
@@ -557,6 +572,12 @@ impl AdminState {
         self
     }
 
+    /// The ceiling `warm.max_seconds` of a task-scoped sandbox is validated against (`KUBECLAW_SANDBOX_WARM_TASK_MAX_SECONDS`).
+    pub fn with_sandbox_warm_task_max_seconds(mut self, seconds: u64) -> Self {
+        self.sandbox_warm_task_max_seconds = seconds;
+        self
+    }
+
     /// The ceiling a volume class's `size_mib` is validated against (`KUBECLAW_VOLUME_MAX_MIB`).
     pub fn with_volume_max_mib(mut self, mib: u64) -> Self {
         self.volume_max_mib = mib;
@@ -566,6 +587,12 @@ impl AdminState {
     /// The operator ceiling `put_tool_route` warns `scratch_mib` against (`KUBECLAW_TOOL_SCRATCH_MAX_MIB`).
     pub fn with_tool_scratch_max_mib(mut self, mib: u32) -> Self {
         self.tool_scratch_max_mib = mib;
+        self
+    }
+
+    /// The operator ceiling a capability's `tool_timeouts` warn against (`KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS`).
+    pub fn with_capability_tool_timeout_max_seconds(mut self, secs: u64) -> Self {
+        self.capability_tool_timeout_max_seconds = secs;
         self
     }
 

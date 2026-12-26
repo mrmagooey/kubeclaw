@@ -2,6 +2,8 @@
 
 Status: draft, not started. Follows the Envoy egress programme (`programme/envoy-egress`, spec `docs/specs/2026-12-19-v2-envoy-egress.md`), which split the broker's request decision into a shared module (`crates/broker/src/decision/`) used by both the Rust plane and the Envoy plane.
 
+Amended by `docs/specs/2026-12-24-v2-task-target-scope.md`: sections 1 to 5 are built there as decided (no path in logs or events; the dynamic-service rules and the manifest scopes of section 6a stay deferred); this draft stays as the record.
+
 ## 1. Problem
 
 Today the broker decides per catalog entry, not per request path. A request `/<entry-id>/<rest>` is allowed when the entry exists, the caller's token names the entry (`Claims.creds`), and the entry's destination policy admits the resolved address (host patterns, ports, deny-list, service policy for `/s/`). `<rest>` and the HTTP method are forwarded unchecked (only `.` segments are removed).

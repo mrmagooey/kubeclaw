@@ -26,14 +26,17 @@
 
 use super::api::{RACE_PAUSE, RACE_READS};
 use super::launcher::TurnAgentLauncher;
-use super::{admit_for_capability_task, profile_snapshot, CapabilityTaskAdmit};
+use super::{
+    admit_for_capability_task, profile_snapshot, CapabilityTaskAdmit, CapabilityTaskStart,
+};
 use crate::quota::{self, QuotaDecision, QuotaKind};
+use crate::target_scope_metrics::{record_start, StartOutcome};
 use crate::turn::{TurnContext, TurnDeps, TurnKind};
 use kubeclaw_store::agent_run::{
     self, ApiRun, ChildRun, ChildRunState, NewRun, RunStatus, StartLockTimeout, StartedBy,
 };
 use kubeclaw_store::conversation::ConversationId;
-use kubeclaw_store::task::{self, CreateOutcome, NewTask, ParentLink, TaskId, TaskRow};
+use kubeclaw_store::task::{self, CreateOutcome, NewTask, ParentLink, ScopeStart, TaskId, TaskRow};
 use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -85,6 +88,10 @@ pub struct BackgroundRunRequest {
     pub approvals: bool,
     /// `GatewayConfig.max_nested_calls_per_task`: the parent's nested-call budget (a start spends one).
     pub max_nested_calls: u32,
+    /// The body's `target_scope`, canonical. Only the capability start path carries one; the model and API-key starts never do.
+    pub target_scope: Option<kubeclaw_broker::TargetScope>,
+    /// The manifest entry's `scoped: true`: a task with no scope refuses this start.
+    pub scope_required: bool,
 }
 
 /// How a start ended.
@@ -118,6 +125,12 @@ pub enum BackgroundRunOutcome {
     DatabaseBusy,
     /// No launcher is wired.
     Unavailable,
+    /// 400 `target_scope_required`: the entry is `scoped: true` and the task has no scope.
+    TargetScopeRequired,
+    /// 409 `target_scope_conflict`: the task has a different scope.
+    TargetScopeConflict,
+    /// 409 `target_scope_too_late`: an unscoped run already started under the task.
+    TargetScopeTooLate,
     /// 500: an internal failure (logged); nothing is left running.
     Internal,
 }
@@ -180,7 +193,7 @@ impl TurnAgentLauncher {
             Err(outcome) => return Ok(outcome),
         };
         let ctx = parent_context(req, parent);
-        let adm = match admit(deps, &ctx, req, run_id).await? {
+        let adm = match admit(deps, &ctx, req, parent, run_id).await? {
             Ok(adm) => adm,
             Err(outcome) => return Ok(outcome),
         };
@@ -188,6 +201,11 @@ impl TurnAgentLauncher {
             return Ok(outcome);
         }
         let new_run = pending_run(req, parent, &ctx, &adm, depth);
+        // The start lock serialises this principal's starts, so the parent's scope cannot change between this read and the create.
+        let sets_scope = req.target_scope.is_some()
+            && task::target_scope_of(&deps.pool, parent.id)
+                .await?
+                .is_none();
         let child = match self
             .create_child(req, parent, &ctx, &adm, &new_run, depth)
             .await?
@@ -195,7 +213,9 @@ impl TurnAgentLauncher {
             Ok(row) => row,
             Err(outcome) => return Ok(outcome),
         };
-        let run = self.finish_start(req, parent, &adm, &child, &new_run).await;
+        let run = self
+            .finish_start(req, parent, (&adm, &child, &new_run), sets_scope)
+            .await;
         Ok(BackgroundRunOutcome::Started(Box::new(run)))
     }
 
@@ -208,7 +228,8 @@ impl TurnAgentLauncher {
         parent: &TaskRow,
     ) -> anyhow::Result<Result<u32, BackgroundRunOutcome>> {
         let limits = self.deps.turn_control.agent_run_limits();
-        let link = parent_link(req, parent, limits)?;
+        let scope_json = scope_json(req);
+        let link = parent_link(req, parent, limits, scope_json.as_ref())?;
         let checked = task::precheck_parent(
             &self.deps.pool,
             req.principal,
@@ -300,6 +321,7 @@ impl TurnAgentLauncher {
         };
         let external_id = task::agent_external_id(run_id);
         let description = crate::task::agent::agent_description(&adm.profile.name, &adm.task);
+        let scope_json = scope_json(req);
         let created = task::create_task_with_run(
             &deps.pool,
             &NewTask {
@@ -318,7 +340,8 @@ impl TurnAgentLauncher {
                 deadline_seconds,
                 refuse: None,
                 origin_tool: None,
-                parent: Some(parent_link(req, parent, limits)?),
+                parent: Some(parent_link(req, parent, limits, scope_json.as_ref())?),
+                scope_from: Some(parent.id.0),
             },
             // class X (W47): started through the gateway, no owning turn, so no fence; the run row goes in the same transaction
             new_run,
@@ -365,28 +388,73 @@ impl TurnAgentLauncher {
         &self,
         req: &BackgroundRunRequest,
         parent: &TaskRow,
-        adm: &super::AgentAdmission,
-        child: &TaskRow,
-        new_run: &NewRun,
+        (adm, child, new_run): (&super::AgentAdmission, &TaskRow, &NewRun),
+        sets_scope: bool,
     ) -> ChildRun {
         let deps = &*self.deps;
         crate::task::audit_task(&deps.pool, child, "allow", "task created").await;
+        if let (true, Some(scope)) = (sets_scope, &req.target_scope) {
+            let text = format!(
+                "target scope set: {} targets, {}",
+                scope.targets.len(),
+                scope.hash12()
+            );
+            crate::task::audit_task(&deps.pool, parent, "allow", &text).await;
+        }
         deps.background.wake_agents();
         // A failed read after the run exists must not turn into a 500: the view falls back to one built from the insert's inputs.
-        match agent_run::child_run_owned(&deps.pool, adm.run_id, parent.id.0, req.principal.0).await
-        {
-            Ok(Some(run)) => run,
+        let run =
+            agent_run::child_run_owned(&deps.pool, adm.run_id, parent.id.0, req.principal.0).await;
+        match run {
+            Ok(Some(run)) => {
+                record_start(started_outcome(sets_scope, run.target_scope.is_some()));
+                run
+            }
             other => {
                 tracing::warn!(?other, run = %adm.run_id, "reading back the run just started failed; answering from the insert's inputs");
                 let run = ApiRun::fresh(new_run, adm.run_id, child.created_at, child.deadline_at);
+                let target_scope = fallback_scope(&deps.pool, req, parent, adm.run_id).await;
+                record_start(started_outcome(sets_scope, target_scope.is_some()));
                 ChildRun {
                     run,
                     parent_id: parent.id.0,
                     parent_external_id: parent.external_id.clone(),
                     result_pruned: false,
                     pending_approval_id: None,
+                    progress_note: None,
+                    progress_at: None,
+                    target_scope,
                 }
             }
+        }
+    }
+}
+
+/// How a created start decided the scope: the body set it, the run took the task's, or there is none.
+fn started_outcome(sets_scope: bool, scoped: bool) -> StartOutcome {
+    match (sets_scope, scoped) {
+        (true, _) => StartOutcome::Set,
+        (false, true) => StartOutcome::Inherited,
+        (false, false) => StartOutcome::Unscoped,
+    }
+}
+
+/// The scope of the child just started, for the view built from the insert's inputs: the stored pair, or, when that read fails too,
+/// what this start sent (the scope it set, rooted at the parent) so a failed read never shows a scoped run as unscoped when the
+/// body named the scope.
+async fn fallback_scope(
+    pool: &sqlx::PgPool,
+    req: &BackgroundRunRequest,
+    parent: &TaskRow,
+    run_id: Uuid,
+) -> Option<(Uuid, Value)> {
+    match task::target_scope_of(pool, TaskId(run_id)).await {
+        Ok(stored) => stored,
+        Err(error) => {
+            tracing::warn!(?error, run = %run_id, "reading the scope of the run just started failed");
+            req.target_scope
+                .as_ref()
+                .map(|scope| (parent.id.0, scope.canonical_json()))
         }
     }
 }
@@ -396,6 +464,7 @@ fn parent_link<'a>(
     req: &'a BackgroundRunRequest,
     parent: &TaskRow,
     limits: &crate::turn::control::AgentRunLimits,
+    scope_json: Option<&'a Value>,
 ) -> anyhow::Result<ParentLink<'a>> {
     Ok(ParentLink {
         id: parent.id,
@@ -403,7 +472,20 @@ fn parent_link<'a>(
         max_children: i64::from(limits.max_per_task),
         max_nested_calls: i32::try_from(req.max_nested_calls).unwrap_or(i32::MAX),
         min_remaining_secs: MIN_PARENT_REMAINING_SECS,
+        scope: match scope_json {
+            Some(scope) => ScopeStart::Set(scope),
+            None => ScopeStart::Inherit {
+                required: req.scope_required,
+            },
+        },
     })
+}
+
+/// The body's scope as the canonical JSON the store compares and stores.
+fn scope_json(req: &BackgroundRunRequest) -> Option<Value> {
+    req.target_scope
+        .as_ref()
+        .map(kubeclaw_broker::TargetScope::canonical_json)
 }
 
 /// The capability name of a `capability:<name>` via; anything else is a programming error of the caller.
@@ -447,6 +529,7 @@ async fn admit(
     deps: &TurnDeps,
     ctx: &TurnContext,
     req: &BackgroundRunRequest,
+    parent: &TaskRow,
     run_id: Uuid,
 ) -> anyhow::Result<Result<super::AgentAdmission, BackgroundRunOutcome>> {
     let mut arguments = json!({"profile": req.profile, "task": req.task});
@@ -459,10 +542,13 @@ async fn admit(
     let admitted = admit_for_capability_task(
         deps,
         ctx,
-        &req.via,
-        run_id,
-        req.ceiling.as_deref(),
-        req.approvals,
+        CapabilityTaskStart {
+            via: &req.via,
+            run_id,
+            ceiling: req.ceiling.as_deref(),
+            approvals: req.approvals,
+            scope_task: parent.parent_task_id.unwrap_or(parent.id.0),
+        },
         &arguments,
     )
     .await?;
@@ -521,6 +607,18 @@ fn refused_create(outcome: CreateOutcome) -> BackgroundRunOutcome {
         )),
         CreateOutcome::CapacityReached => {
             BackgroundRunOutcome::Capacity(crate::task::agent::AGENT_CAPACITY_TEXT.to_string())
+        }
+        CreateOutcome::TargetScopeRequired => {
+            record_start(StartOutcome::Required);
+            BackgroundRunOutcome::TargetScopeRequired
+        }
+        CreateOutcome::TargetScopeConflict => {
+            record_start(StartOutcome::Conflict);
+            BackgroundRunOutcome::TargetScopeConflict
+        }
+        CreateOutcome::TargetScopeTooLate => {
+            record_start(StartOutcome::TooLate);
+            BackgroundRunOutcome::TargetScopeTooLate
         }
         // `Created` and `Existing` are decided by the caller; a born-cancelled row never comes back for a start with a parent.
         CreateOutcome::Created(_) | CreateOutcome::Existing(_) | CreateOutcome::Refused { .. } => {

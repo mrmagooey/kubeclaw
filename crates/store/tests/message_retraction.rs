@@ -460,6 +460,7 @@ async fn running_job(pool: &PgPool, conv: ConversationId) -> uuid::Uuid {
     match task::create_task(
         pool,
         &NewTask {
+            scope_from: None,
             chain_depth: 0,
             source: "job",
             id: Some(id),
@@ -550,6 +551,7 @@ pub(crate) async fn persist(pool: &PgPool, conv: ConversationId, text: &str, nid
             content: &serde_json::json!(text),
             attachment_shas: &[],
             native_identity: Some("U1"),
+            sender_principal: None,
             native_message_id: nid,
             retained: &[],
         },
@@ -592,6 +594,7 @@ async fn a_valid_id_with_an_invalid_ref_stores_the_id_and_takes_no_lock_and_cons
                 content: &serde_json::json!("kept"),
                 attachment_shas: &[],
                 native_identity: None,
+                sender_principal: None,
                 native_message_id: Some("n1"),
                 retained: &[],
             },
@@ -638,6 +641,7 @@ async fn a_matched_pending_persist_deletes_attachment_bindings_and_unreferenced_
             content: &content,
             attachment_shas: &[s.clone()],
             native_identity: None,
+            sender_principal: None,
             native_message_id: Some("n1"),
             retained: &[],
         },

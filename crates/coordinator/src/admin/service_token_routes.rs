@@ -54,7 +54,7 @@ fn mint(
     let token = state
         .keyring
         .mint_delegation(
-            &DelegationClaims {
+            &DelegationClaims { cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: id.to_string(),
@@ -66,6 +66,8 @@ fn mint(
                 depth: 1,
                 epoch: Some(epoch),
                 task_id: None,
+                // unscoped: service mode
+                scope: kubeclaw_broker::ScopeClaim::Unscoped,
             },
             ttl,
         )

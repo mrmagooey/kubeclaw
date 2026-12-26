@@ -18,9 +18,10 @@ use common::approvals_world::{seed_password, PASSWORD};
 use common::binary::{http_get, Coordinator};
 use common::delegated_http::Sse;
 use common::llm_stub::LlmStub;
+use common::mcp_stub::McpStub;
 use common::process::{
-    connect, count, gateway_post, insert_instance_and_user, mint_turn_token, replica_id,
-    send_inbound, until, Adapter, GatewayReply, START,
+    connect, count, gateway_post, insert_instance_and_user, replica_id, send_inbound, until,
+    Adapter, GatewayReply, START,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -62,6 +63,9 @@ struct Rig {
     stub: LlmStub,
     ring: String,
     users: Vec<Uuid>,
+    /// The capability `rag` of a rig whose turns are held INSIDE a parked call ([`Rig::new_in_call`]); its calls carry the delegations
+    /// the gateway tests present.
+    callee: Option<McpStub>,
     reps: Vec<Coordinator>,
     ids: Vec<Uuid>,
     adapters: Vec<Adapter>,
@@ -84,11 +88,32 @@ impl Rig {
         Self::with_stub(channels, LlmStub::gated_except(MARKER).await).await
     }
 
+    /// A rig whose every turn is held in a call of `rag` that parks (its first model request answers with that call), so a turn has a
+    /// call in flight whose delegation a test can present.
+    async fn new_in_call(channels: usize) -> Rig {
+        let stub =
+            LlmStub::gated_except_calling(MARKER, "rag__lookup", json!({"q": 1}), usize::MAX).await;
+        Self::build(channels, stub, true).await
+    }
+
     async fn with_stub(channels: usize, stub: LlmStub) -> Rig {
+        Self::build(channels, stub, false).await
+    }
+
+    async fn build(channels: usize, stub: LlmStub, in_call: bool) -> Rig {
+        let callee = if in_call {
+            Some(McpStub::start().await)
+        } else {
+            None
+        };
+        let endpoint = callee
+            .as_ref()
+            .map_or_else(|| "http://rag:8080/mcp".to_string(), McpStub::endpoint);
         let (url, g) = kubeclaw_test_support::fresh_db_url().await;
         let pool = PgPool::connect(&url).await.unwrap();
-        sqlx::query("INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses) VALUES ('rag', $1, 'http://rag:8080/mcp', '{}', '{}', '{\"llm\": true}'::jsonb)")
+        sqlx::query("INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses) VALUES ('rag', $1, $2, '{}', '{}', '{\"llm\": true}'::jsonb)")
             .bind(format!("registry.example/rag@sha256:{}", "0".repeat(64)))
+            .bind(endpoint)
             .execute(&pool)
             .await
             .unwrap();
@@ -109,6 +134,7 @@ impl Rig {
             stub,
             ring: kubeclaw_broker::KeyRing::generate("k1").to_json().unwrap(),
             users,
+            callee,
             reps: Vec::new(),
             ids: Vec::new(),
             adapters: Vec::new(),
@@ -206,21 +232,34 @@ impl Rig {
     /// A real inbound turn of channel `ch`, conversation `conv`, through adapter `ad`, held in the model on replica `at`.
     async fn hold(&self, ad: usize, ch: usize, conv: &str, at: usize) -> TurnFacts {
         let calls = self.stub.calls();
+        let dials = self.callee.as_ref().map_or(0, McpStub::dialled);
         send_inbound(&self.adapters[ad], conv, &format!("k-{conv}")).await;
         self.stub.wait_calls(calls + 1).await;
+        if let Some(callee) = &self.callee {
+            until("the turn's call is parked in the capability", || async {
+                (callee.dialled() > dials).then_some(())
+            })
+            .await;
+        }
         self.running_on(ch, conv, at).await
     }
 
-    fn token(&self, ch: usize, conv: &str, turn: &TurnFacts) -> String {
-        mint_turn_token(
-            &self.ring,
-            self.users[ch],
-            "capability:rag",
-            &chan(ch),
-            conv,
-            &turn.id.to_string(),
-            turn.execution,
-        )
+    /// A delegation of the turn's call in flight: the one its capability call carried (only a rig that holds turns in a call has any).
+    async fn token(&self, turn: &TurnFacts) -> String {
+        let callee = self
+            .callee
+            .as_ref()
+            .expect("a rig that holds its turns in a call");
+        let ring = kubeclaw_broker::KeyRing::from_json(&self.ring).unwrap();
+        until("a call of the turn is in flight", || async {
+            callee.delegations().into_iter().rev().find(|d| {
+                ring.verify_delegation(d).is_ok_and(|c| {
+                    c.turn_id.as_deref() == Some(turn.id.to_string().as_str())
+                        && c.epoch.unwrap_or(0) == turn.execution
+                })
+            })
+        })
+        .await
     }
 
     /// A `POST /v1/messages` of a test through replica `via`.
@@ -448,7 +487,7 @@ async fn a_single_mode_sigterm_with_a_drain_value_has_no_drain() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_forwarded_call_through_a_draining_replica_still_reaches_the_owner() {
     let _s = SERIAL.lock().await;
-    let mut r = Rig::new(2).await;
+    let mut r = Rig::new_in_call(2).await;
     let a = r.launch(&[]).await;
     let b = r
         .launch(&[("KUBECLAW_COORDINATOR_DRAIN_SECONDS", "60")])
@@ -461,7 +500,7 @@ async fn a_forwarded_call_through_a_draining_replica_still_reaches_the_owner() {
     r.drain(b).await;
 
     let (a_ok, b_fwd) = (r.n(a, MSG_OK), r.n(b, FWD_OK));
-    let reply = r.message(b, &r.token(0, "conv-1", &owned)).await;
+    let reply = r.message(b, &r.token(&owned).await).await;
     assert_eq!(reply.status, 200, "{}", reply.text);
     assert_eq!(r.n(b, FWD_OK), b_fwd + 1.0, "B forwarded it");
     until("A counts the served call", || async {
@@ -629,7 +668,7 @@ const WATCHERS: usize = 5;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_replicas_under_load_stay_within_pool_plus_five_and_never_starve() {
     let _s = SERIAL.lock().await;
-    let mut r = Rig::new(REPLICAS).await;
+    let mut r = Rig::new_in_call(REPLICAS).await;
     // Declared after the rig, so dropped first: while the database is still there.
     let mut roles = Roles {
         url: r.url.clone(),
@@ -647,7 +686,7 @@ async fn three_replicas_under_load_stay_within_pool_plus_five_and_never_starve()
         roles.names.push(role.clone());
         r.launch_on(&url, true, &env).await;
     }
-    // 12 held turns: 4 conversations of each replica's own channel, all held in the model at once.
+    // 12 held turns: 4 conversations of each replica's own channel, all held at once (each in a parked capability call).
     let mut held = Vec::new();
     for at in 0..REPLICAS {
         let ad = r.adapter(at, at).await;
@@ -682,8 +721,8 @@ async fn three_replicas_under_load_stay_within_pool_plus_five_and_never_starve()
             200,
             "replica {at}: activity list"
         );
-        let (_, conv, turn) = held.iter().find(|(o, _, _)| *o == at).unwrap();
-        let reply = r.message(at, &r.token(at, conv, turn)).await;
+        let (_, _, turn) = held.iter().find(|(o, _, _)| *o == at).unwrap();
+        let reply = r.message(at, &r.token(turn).await).await;
         assert_eq!(
             reply.status, 200,
             "replica {at}: gateway call: {}",

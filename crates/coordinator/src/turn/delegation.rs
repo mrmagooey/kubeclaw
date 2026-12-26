@@ -2,29 +2,32 @@
 //! (spec §4.6): only if the callee's live `uses` is non-empty, and always from
 //! the pinned `TurnContext`, never from model arguments.
 use super::TurnContext;
-use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing};
+use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing, ScopeClaim};
 use kubeclaw_store::registry::Uses;
 use kubeclaw_store::task::TaskId;
 use std::time::Duration;
 
 /// `epoch` is the turn's execution epoch (`LiveTurns::epoch`, 0 for a first execution and for a turn that is not live): the token carries it
 /// (absent when 0) and the gateway refuses a token whose epoch is not the live turn's, so a token of an attempt cut by a restart dies
-/// with it (S3-1).
-pub(crate) fn turn_delegation(
+/// with it. `cid` is the id of the call the token is minted for.
+#[allow(clippy::too_many_arguments)]
+fn turn_delegation(
     keyring: &KeyRing,
     ctx: &TurnContext,
     epoch: i32,
     via: String,
     uses: &Uses,
     guard_hops: Option<u8>,
+    cid: uuid::Uuid,
     ttl: Duration,
+    scope: &ScopeClaim,
 ) -> anyhow::Result<Option<String>> {
     if uses.is_empty() {
         return Ok(None);
     }
     keyring
         .mint_delegation(
-            &DelegationClaims {
+            &DelegationClaims { cid: Some(cid.to_string()),
                 agent_run: ctx.agent_run().map(|u| u.to_string()),
                 guard_hops,
                 sub: ctx.principal.0.to_string(),
@@ -36,10 +39,33 @@ pub(crate) fn turn_delegation(
                 depth: 1,
                 epoch: (epoch > 0).then_some(epoch),
                 task_id: None,
+                scope: scope.clone(),
             },
             ttl,
         )
         .map(Some)
+}
+
+/// [`turn_delegation`] for a call of a live turn: opens the call on the turn's in-flight set first and mints the delegation with the
+/// call's id. The returned guard must be held until the call ends (its drop is what ends the delegation); it is `None` exactly when no
+/// token was minted (a callee without `uses`). A turn that is not live cannot mint: an error, never a token without a call.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn guarded_turn_delegation(
+    live: &std::sync::Arc<super::live::LiveTurns>,
+    keyring: &KeyRing,
+    ctx: &TurnContext,
+    via: String,
+    uses: &Uses,
+    guard_hops: Option<u8>,
+    ttl: Duration,
+    scope: &ScopeClaim,
+) -> anyhow::Result<(Option<String>, Option<super::live::CallGuard>)> {
+    if uses.is_empty() {
+        return Ok((None, None));
+    }
+    let call = live.open_call(&ctx.turn_id.0).ok_or_else(|| anyhow::anyhow!("the turn is not live: no call to bind a delegation to"))?;
+    let token = turn_delegation(keyring, ctx, live.epoch_or_zero(&ctx.turn_id.0), via, uses, guard_hops, call.cid(), ttl, scope)?;
+    Ok((token, Some(call)))
 }
 
 /// G5c: the delegation of a BACKGROUND tool Job. Task mode (the turn is gone by the time the Job runs), `via =
@@ -48,6 +74,7 @@ pub(crate) fn turn_delegation(
 /// + 60 s: the Job cannot refresh it, so it lives as long as the task; every request re-checks the row (spec §12).
 /// `reporting` (the manifest's `background.reporting`) mints for an empty `uses` too: the Job needs the token for the
 /// `tasks/self` routes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn job_task_delegation(
     keyring: &KeyRing,
     ctx: &TurnContext,
@@ -56,13 +83,14 @@ pub(crate) fn job_task_delegation(
     uses: &Uses,
     reporting: bool,
     ttl: Duration,
+    scope: &ScopeClaim,
 ) -> anyhow::Result<Option<String>> {
     if uses.is_empty() && !reporting {
         return Ok(None);
     }
     keyring
         .mint_delegation(
-            &DelegationClaims {
+            &DelegationClaims { cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: ctx.principal.0.to_string(),
@@ -74,6 +102,7 @@ pub(crate) fn job_task_delegation(
                 depth: 1,
                 epoch: Some(0),
                 task_id: Some(task.0.to_string()),
+                scope: scope.clone(),
             },
             ttl,
         )
@@ -104,7 +133,7 @@ pub(crate) async fn service_delegation(
     }
     keyring
         .mint_delegation(
-            &DelegationClaims {
+            &DelegationClaims { cid: None,
                 agent_run: None,
                 guard_hops,
                 sub: id.to_string(),
@@ -116,6 +145,8 @@ pub(crate) async fn service_delegation(
                 depth: 1,
                 epoch: Some(epoch),
                 task_id: None,
+                // unscoped: service mode
+                scope: ScopeClaim::Unscoped,
             },
             crate::capability::delegation_ttl(),
         )
@@ -154,7 +185,9 @@ mod tests {
             "capability:x".into(),
             &Uses::default(),
             None,
+            uuid::Uuid::new_v4(),
             Duration::from_secs(35),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
         assert_eq!(none, None, "empty uses -> no token");
@@ -189,7 +222,9 @@ mod tests {
                 "capability:x".into(),
                 &uses,
                 None,
+                uuid::Uuid::new_v4(),
                 Duration::from_secs(35),
+                &kubeclaw_broker::ScopeClaim::Unscoped,
             )
             .unwrap()
             .expect("non-empty uses -> token");
@@ -205,11 +240,55 @@ mod tests {
     }
 
     #[test]
+    fn turn_delegation_mints_the_given_cid() {
+        let ring = KeyRing::generate("k1");
+        let uses = Uses { llm: true, ..Default::default() };
+        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let cid_of = |cid: uuid::Uuid| {
+            let tok = turn_delegation(&ring, &ctx(), 0, "capability:x".into(), &uses, None, cid, Duration::from_secs(35), &kubeclaw_broker::ScopeClaim::Unscoped).unwrap().unwrap();
+            ring.verify_delegation(&tok).unwrap().cid
+        };
+        assert_eq!(cid_of(a), Some(a.to_string()));
+        assert_eq!(cid_of(b), Some(b.to_string()));
+    }
+
+    /// Every turn-mode mint site takes its call id from an in-flight call guard (`guarded_turn_delegation`): none calls
+    /// `turn_delegation` itself, and the one place that does passes the guard's id, never a fresh one.
+    #[test]
+    fn turn_mode_cids_come_from_a_live_call_guard() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/turn");
+        let mut sites = 0;
+        let mut files = Vec::new();
+        let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") && p.file_name().is_some_and(|n| n != "delegation.rs") {
+                    files.push(p);
+                }
+            }
+        }
+        for file in files {
+            let src = std::fs::read_to_string(&file).unwrap();
+            sites += src.matches("delegation::guarded_turn_delegation(").count();
+            assert!(!src.contains("delegation::turn_delegation("), "{}: a mint site mints without a call guard", file.display());
+        }
+        assert_eq!(sites, 3, "the three turn-mode mint sites each open a call guard");
+        let src = std::fs::read_to_string(root.join("delegation.rs")).unwrap();
+        let prod = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert_eq!(prod.matches("turn_delegation(keyring, ctx").count(), 1, "one call, inside the guarded helper");
+        assert!(prod.contains("live.open_call(&ctx.turn_id.0)") && prod.contains("call.cid()"));
+        assert!(!prod.contains("Uuid::new_v4()"), "a production mint never invents a call id");
+    }
+
+    #[test]
     fn the_execution_epoch_rides_in_the_claim_and_zero_is_omitted() {
         let ring = KeyRing::generate("k1");
         let uses = Uses { llm: true, ..Default::default() };
         let epoch_of = |e: i32| {
-            let tok = turn_delegation(&ring, &ctx(), e, "capability:x".into(), &uses, None, Duration::from_secs(35)).unwrap().unwrap();
+            let tok = turn_delegation(&ring, &ctx(), e, "capability:x".into(), &uses, None, uuid::Uuid::new_v4(), Duration::from_secs(35), &kubeclaw_broker::ScopeClaim::Unscoped).unwrap().unwrap();
             ring.verify_delegation(&tok).unwrap().epoch
         };
         assert_eq!(epoch_of(0), None, "a first execution mints no epoch claim");
@@ -221,12 +300,12 @@ mod tests {
         let ring = KeyRing::generate("k1");
         let uses = Uses { llm: true, ..Default::default() };
         let mint = |ctx: &TurnContext| {
-            let tok = turn_delegation(&ring, ctx, 0, "capability:x".into(), &uses, None, Duration::from_secs(35)).unwrap().unwrap();
+            let tok = turn_delegation(&ring, ctx, 0, "capability:x".into(), &uses, None, uuid::Uuid::new_v4(), Duration::from_secs(35), &kubeclaw_broker::ScopeClaim::Unscoped).unwrap().unwrap();
             ring.verify_delegation(&tok).unwrap().agent_run
         };
         let run = uuid::Uuid::new_v4();
         let mut inner = ctx();
-        inner.kind = crate::turn::TurnKind::AgentRun { run, user_present: false, depth: 0, nest: false };
+        inner.kind = crate::turn::TurnKind::AgentRun { run, user_present: false, depth: 0, nest: false, scope_task: None };
         assert_eq!(mint(&inner), Some(run.to_string()));
         assert_eq!(mint(&ctx()), None, "the parent turn's token carries no run");
     }
@@ -246,7 +325,8 @@ mod tests {
                 "scan",
                 &Uses::default(),
                 false,
-                Duration::from_secs(60)
+                Duration::from_secs(60),
+                &kubeclaw_broker::ScopeClaim::Unscoped,
             )
             .unwrap(),
             None,
@@ -258,7 +338,7 @@ mod tests {
         };
         for deadline in [1u64, 86_400, 604_800] {
             let ttl = Duration::from_secs(deadline) + crate::config::BACKGROUND_TOKEN_SLACK;
-            let tok = job_task_delegation(&ring, &ctx, task, "scan", &uses, false, ttl)
+            let tok = job_task_delegation(&ring, &ctx, task, "scan", &uses, false, ttl, &kubeclaw_broker::ScopeClaim::Unscoped)
                 .unwrap()
                 .expect("non-empty uses -> token");
             let c = ring
@@ -288,7 +368,7 @@ mod tests {
         let mut bad = self::ctx();
         bad.conversation_ref = String::new();
         assert!(
-            job_task_delegation(&ring, &bad, task, "scan", &uses, false, Duration::from_secs(60)).is_err()
+            job_task_delegation(&ring, &bad, task, "scan", &uses, false, Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped).is_err()
         );
     }
 
@@ -299,8 +379,8 @@ mod tests {
         let ctx = ctx();
         let task = TaskId(uuid::Uuid::new_v4());
         let ttl = Duration::from_secs(3600) + crate::config::BACKGROUND_TOKEN_SLACK;
-        assert_eq!(job_task_delegation(&ring, &ctx, task, "scan", &Uses::default(), false, ttl).unwrap(), None);
-        let tok = job_task_delegation(&ring, &ctx, task, "scan", &Uses::default(), true, ttl)
+        assert_eq!(job_task_delegation(&ring, &ctx, task, "scan", &Uses::default(), false, ttl, &kubeclaw_broker::ScopeClaim::Unscoped).unwrap(), None);
+        let tok = job_task_delegation(&ring, &ctx, task, "scan", &Uses::default(), true, ttl, &kubeclaw_broker::ScopeClaim::Unscoped)
             .unwrap()
             .expect("reporting alone mints");
         let c = ring.verify_delegation(&tok).unwrap();

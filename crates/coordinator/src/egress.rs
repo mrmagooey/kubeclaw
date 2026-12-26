@@ -1,7 +1,8 @@
 //! Operator egress profiles (docs/specs/2026-10-26-v2-egress-profiles.md): the operator binds tool images, by exact
 //! `{name, image}`, to a named profile in a ConfigMap-mounted JSON file. A bound Job gains a label the operator's own
 //! NetworkPolicy selects, and optionally cluster DNS, ICMP echo, `NET_RAW` and a forced approval. KubeClaw never writes
-//! a NetworkPolicy (P2). The file is loaded once at startup (P3).
+//! a NetworkPolicy for a profile (P2); the per-task `kc-task-*` policies of a scoped task are separate and gated
+//! (docs/specs/2026-12-24-v2-task-target-scope.md section 6.9). The file is loaded once at startup (P3).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

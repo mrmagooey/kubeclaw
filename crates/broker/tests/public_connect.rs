@@ -113,6 +113,7 @@ async fn spawn_tls_upstream(pki: &Pki) -> u16 {
 
 fn pub_entry(id: &str, hosts: &[&str], any_public: bool, port: u16, allow: Vec<ipnet::Ipv4Net>) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Public {
@@ -132,6 +133,7 @@ fn pub_entry(id: &str, hosts: &[&str], any_public: bool, port: u16, allow: Vec<i
 
 fn tunnel_entry(id: &str, host: &str, port: u16) -> CatalogEntry {
     CatalogEntry {
+        requests: None,
         websocket: false,
         id: id.to_string(),
         destination: Destination::Tunnel { tunnel_host: host.to_string(), tunnel_port: port },
@@ -169,6 +171,7 @@ async fn spawn_broker(entries: Vec<CatalogEntry>, resolver: Arc<dyn Resolver>) -
         ws_tls_config: kubeclaw_broker::websocket::client_config_with_roots(rustls::RootCertStore::empty()),
         dynamic: None,
         public: None,
+        job_gate: Arc::new(kubeclaw_broker::decision::JobGate::test_bypass()),
     });
     let router = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -183,7 +186,7 @@ async fn spawn_broker(entries: Vec<CatalogEntry>, resolver: Arc<dyn Resolver>) -
 
 fn token(keyring: &KeyRing, who: &str, creds: &[&str]) -> String {
     let creds: Vec<CredentialId> = creds.iter().map(|c| CredentialId(c.to_string())).collect();
-    keyring.mint("job-1", who, &creds, Duration::from_secs(60)).unwrap()
+    keyring.mint("job-1", who, &creds, Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped).unwrap()
 }
 
 fn basic(token: &str) -> String {

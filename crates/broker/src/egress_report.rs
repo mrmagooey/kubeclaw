@@ -57,11 +57,27 @@ pub enum Reason {
     /// A credential position (body, basic, json_body) the data plane cannot stamp. Only the Envoy plane's adapter reports it, per request
     /// (403 `credential position not supported by this data plane`); the Rust plane can stamp bodies and never constructs it.
     UnsupportedPosition,
+    /// A scoped token's destination (name, address or port) lies outside its task target scope
+    /// (docs/specs/2026-12-24-v2-task-target-scope.md TS24). Written only by `decision::scope::refuse`.
+    OutOfScope,
+    /// A request's method or path is refused by the request rules of the entry (layer `catalog`) or of the task target scope
+    /// (layer `scope`). Written only by `decision::scope::refuse`.
+    PathNotAllowed,
+    /// A Job token whose Job has ended (the registry says it is no longer live).
+    JobEnded,
+    /// A Job token whose Job the registry does not know.
+    JobUnknown,
+    /// The job registry could not be reached and no recent answer covers the token.
+    RegistryUnavailable,
+    /// A Job token presented from a pod other than the one registered for its Job.
+    PeerMismatch,
+    /// A Job token whose Job is live but whose pod address is not registered yet.
+    PeerUnregistered,
 }
 
 impl Reason {
     /// Every value, for the tests.
-    pub const ALL: [Reason; 13] = [
+    pub const ALL: [Reason; 20] = [
         Reason::NotAdmitted,
         Reason::InvalidToken,
         Reason::NoCredential,
@@ -75,6 +91,13 @@ impl Reason {
         Reason::NotIpv4,
         Reason::NetworkPolicy,
         Reason::UnsupportedPosition,
+        Reason::OutOfScope,
+        Reason::PathNotAllowed,
+        Reason::JobEnded,
+        Reason::JobUnknown,
+        Reason::RegistryUnavailable,
+        Reason::PeerMismatch,
+        Reason::PeerUnregistered,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -92,6 +115,13 @@ impl Reason {
             Reason::NotIpv4 => "not_ipv4",
             Reason::NetworkPolicy => "network_policy",
             Reason::UnsupportedPosition => "unsupported_position",
+            Reason::OutOfScope => "out_of_scope",
+            Reason::PathNotAllowed => "path_not_allowed",
+            Reason::JobEnded => "job_ended",
+            Reason::JobUnknown => "job_unknown",
+            Reason::RegistryUnavailable => "registry_unavailable",
+            Reason::PeerMismatch => "peer_mismatch",
+            Reason::PeerUnregistered => "peer_unregistered",
         }
     }
 }
@@ -101,12 +131,27 @@ pub(crate) fn reason_word(reason: Option<Reason>) -> &'static str {
     reason.map_or("-", Reason::as_str)
 }
 
-/// Who an audit line is about, borrowed from a verified token or the anonymous placeholders. An empty `turn` is none.
+/// Why a request was refused by request rules: the fields a `path_not_allowed` audit line adds after `scope_root`
+/// (docs/specs/2026-12-24-v2-task-target-scope.md TS25). There is deliberately no slot for a path or query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusalNote {
+    /// `scope` or `catalog`: whose rules refused.
+    pub layer: &'static str,
+    /// The request method (request-influenced: escaped when written).
+    pub method: String,
+    /// `deny:<n>`, `allow-miss` or `hygiene:<kind>`.
+    pub rule: String,
+}
+
+/// Who an audit line is about, borrowed from a verified token or the anonymous placeholders. An empty `turn` is none;
+/// an empty `scope_root` is an unscoped token.
 #[derive(Debug, Clone, Copy)]
 pub struct Who<'a> {
     pub principal: &'a str,
     pub workload: &'a str,
     pub turn: &'a str,
+    pub scope_root: &'a str,
+    pub note: Option<&'a RefusalNote>,
 }
 
 impl<'a> Who<'a> {
@@ -115,6 +160,8 @@ impl<'a> Who<'a> {
         principal: "anonymous",
         workload: "-",
         turn: "",
+        scope_root: "",
+        note: None,
     };
 
     pub fn of(c: &'a Claims) -> Who<'a> {
@@ -122,6 +169,8 @@ impl<'a> Who<'a> {
             principal: &c.sub,
             workload: &c.workload,
             turn: &c.tid,
+            scope_root: c.tsc.as_ref().map_or("", |t| t.root.as_str()),
+            note: None,
         }
     }
 
@@ -131,6 +180,8 @@ impl<'a> Who<'a> {
             principal,
             workload: "-",
             turn: "",
+            scope_root: "",
+            note: None,
         }
     }
 
@@ -139,7 +190,37 @@ impl<'a> Who<'a> {
             principal: &a.principal,
             workload: &a.workload,
             turn: &a.turn,
+            scope_root: &a.scope_root,
+            note: None,
         }
+    }
+
+    /// This identity with a refusal note, for the one audit line of a request-rule refusal.
+    pub fn with_note(self, note: &'a RefusalNote) -> Who<'a> {
+        Who {
+            note: Some(note),
+            ..self
+        }
+    }
+
+    /// The tail every audit line ends with: `""` for an unscoped token without a note (an unscoped line is byte-identical to
+    /// today's), else ` scope_root=<uuid>` and, for a request-rule refusal, ` layer=.. method=.. rule=..`.
+    pub(crate) fn scope_suffix(&self) -> String {
+        use crate::proxy::escape_for_audit_line as esc;
+        let mut out = String::new();
+        if !self.scope_root.is_empty() {
+            out.push_str(" scope_root=");
+            out.push_str(&esc(self.scope_root));
+        }
+        if let Some(n) = self.note {
+            out.push_str(&format!(
+                " layer={} method={} rule={}",
+                n.layer,
+                esc(&n.method),
+                esc(&n.rule)
+            ));
+        }
+        out
     }
 }
 
@@ -149,6 +230,8 @@ pub struct Actor {
     pub principal: String,
     pub workload: String,
     pub turn: String,
+    /// The task scope root of a scoped token, empty when unscoped.
+    pub scope_root: String,
 }
 
 impl Actor {
@@ -157,6 +240,7 @@ impl Actor {
             principal: c.sub.clone(),
             workload: c.workload.clone(),
             turn: c.tid.clone(),
+            scope_root: c.tsc.as_ref().map_or_else(String::new, |t| t.root.clone()),
         }
     }
 
@@ -541,16 +625,20 @@ pub fn resolve_url(env: Option<&str>, entries: &[CatalogEntry]) -> Option<String
     match env {
         Some("") => None,
         Some(u) => Some(u.to_string()),
-        None => entries
-            .iter()
-            .find(|e| e.id == kubeclaw_proto::GATEWAY_CATALOG_ID)
-            .and_then(|e| match &e.destination {
-                Destination::Host { host, port } => {
-                    Some(format!("{}://{host}:{port}/v1/egress-events", e.scheme))
-                }
-                _ => None,
-            }),
+        None => gateway_base(entries).map(|base| format!("{base}/v1/egress-events")),
     }
+}
+
+/// `<scheme>://<host>:<port>` of the catalog's `kubeclaw-gateway` entry: how the broker reaches the coordinator's gateway
+/// listener. `None` when the catalog has no such entry or it is not a host entry.
+pub(crate) fn gateway_base(entries: &[CatalogEntry]) -> Option<String> {
+    entries
+        .iter()
+        .find(|e| e.id == kubeclaw_proto::GATEWAY_CATALOG_ID)
+        .and_then(|e| match &e.destination {
+            Destination::Host { host, port } => Some(format!("{}://{host}:{port}", e.scheme)),
+            _ => None,
+        })
 }
 
 /// Starts the reporter task when a URL resolves. Called once at broker startup.
@@ -1048,6 +1136,8 @@ mod tests {
             principal: &long,
             workload: "w",
             turn: &long,
+            scope_root: "",
+            note: None,
         };
         push_to(
             &r,
@@ -1100,6 +1190,7 @@ mod tests {
         assert!(r.is_empty());
         push_to(&r, "web", "a.test:443", Reason::NotAdmitted, Who::ANON);
         let claims = Claims {
+            tsc: None,
             sub: "user:alice".into(),
             workload: "job-1".into(),
             creds: vec![],
@@ -1109,6 +1200,7 @@ mod tests {
             svc: vec![],
             svc_exp: 0,
             tid: "turn-9".into(),
+            jid: String::new(),
         };
         push_to(&r, "web", "b.test:443", Reason::DenyList, Who::of(&claims));
         let evs = r.take_batch();
@@ -1164,6 +1256,7 @@ mod tests {
                 "p",
                 &[crate::catalog::CredentialId("other".into())],
                 Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
             )
             .unwrap();
         let refusal = |token: Option<&str>| {
@@ -1262,6 +1355,12 @@ mod tests {
                 "destination not admitted by the entry or token",
                 Reason::NotAdmitted,
             ),
+            // The job gate (`decision::job`) refuses with exactly these; its tests pin every status and text.
+            ("job gate: the job has ended", Reason::JobEnded),
+            ("job gate: the job is unknown", Reason::JobUnknown),
+            ("job gate: no registry answer", Reason::RegistryUnavailable),
+            ("job gate: another pod", Reason::PeerMismatch),
+            ("job gate: pod not registered", Reason::PeerUnregistered),
         ];
         let expect = [
             Reason::NoCredential,
@@ -1280,6 +1379,11 @@ mod tests {
             Reason::TlsFailed,
             Reason::CapReached,
             Reason::NotAdmitted,
+            Reason::JobEnded,
+            Reason::JobUnknown,
+            Reason::RegistryUnavailable,
+            Reason::PeerMismatch,
+            Reason::PeerUnregistered,
         ];
         for ((site, got), want) in table.iter().zip(expect) {
             assert_eq!(*got, want, "{site}");
@@ -1301,10 +1405,17 @@ mod tests {
                 "tls_failed",
                 "not_ipv4",
                 "network_policy",
-                "unsupported_position"
+                "unsupported_position",
+                "out_of_scope",
+                "path_not_allowed",
+                "job_ended",
+                "job_unknown",
+                "registry_unavailable",
+                "peer_mismatch",
+                "peer_unregistered"
             ]
         );
-        assert_eq!(Reason::ALL.len(), 13);
+        assert_eq!(Reason::ALL.len(), 20);
         let covered: std::collections::HashSet<Reason> = table.iter().map(|(_, r)| *r).collect();
         for r in Reason::ALL {
             // `redirect_refused` is reserved: the broker returns a 3xx to the caller unfollowed and has no refusing site.
@@ -1314,10 +1425,127 @@ mod tests {
                 covered.contains(&r)
                     || r == Reason::RedirectRefused
                     || r == Reason::NetworkPolicy
-                    || r == Reason::UnsupportedPosition,
+                    || r == Reason::UnsupportedPosition
+                    // The two scope reasons are written only by `decision::scope::refuse`.
+                    || r == Reason::OutOfScope
+                    || r == Reason::PathNotAllowed,
                 "{r:?} has no site"
             );
         }
+    }
+
+    #[test]
+    fn reason_all_has_twenty_values_and_each_word_is_snake_case() {
+        assert_eq!(Reason::ALL.len(), 20);
+        for r in Reason::ALL {
+            let w = r.as_str();
+            assert!(
+                !w.is_empty()
+                    && w.split('_').all(|p| !p.is_empty()
+                        && p.bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())),
+                "{w}"
+            );
+        }
+        assert_eq!(Reason::JobEnded.as_str(), "job_ended");
+        assert_eq!(Reason::JobUnknown.as_str(), "job_unknown");
+        assert_eq!(Reason::RegistryUnavailable.as_str(), "registry_unavailable");
+        assert_eq!(Reason::PeerMismatch.as_str(), "peer_mismatch");
+        assert_eq!(Reason::PeerUnregistered.as_str(), "peer_unregistered");
+        assert_eq!(Reason::OutOfScope.as_str(), "out_of_scope");
+        assert_eq!(Reason::PathNotAllowed.as_str(), "path_not_allowed");
+        // Exhaustive on purpose: a new variant stops compiling until `ALL` and this table know it.
+        let index = |r: Reason| match r {
+            Reason::NotAdmitted => 0,
+            Reason::InvalidToken => 1,
+            Reason::NoCredential => 2,
+            Reason::DenyList => 3,
+            Reason::DnsFailed => 4,
+            Reason::RedirectRefused => 5,
+            Reason::CapReached => 6,
+            Reason::DialFailed => 7,
+            Reason::UpstreamError => 8,
+            Reason::TlsFailed => 9,
+            Reason::NotIpv4 => 10,
+            Reason::NetworkPolicy => 11,
+            Reason::UnsupportedPosition => 12,
+            Reason::OutOfScope => 13,
+            Reason::PathNotAllowed => 14,
+            Reason::JobEnded => 15,
+            Reason::JobUnknown => 16,
+            Reason::RegistryUnavailable => 17,
+            Reason::PeerMismatch => 18,
+            Reason::PeerUnregistered => 19,
+        };
+        let indexes: Vec<usize> = Reason::ALL.iter().map(|r| index(*r)).collect();
+        assert_eq!(indexes, (0..20).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn actor_and_who_carry_the_scope_root() {
+        const ROOT: &str = "7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11";
+        let scope = crate::scope::TargetScope::parse(
+            &serde_json::json!({"targets": [{"host": "a.example.com"}]}),
+        )
+        .unwrap();
+        let mut c = Claims {
+            sub: "s".into(),
+            workload: "w".into(),
+            creds: vec![],
+            exp: 0,
+            typ: "broker".into(),
+            pri: String::new(),
+            svc: vec![],
+            svc_exp: 0,
+            tid: String::new(),
+            tsc: None,
+            jid: String::new(),
+        };
+        assert_eq!(Who::of(&c).scope_root, "");
+        assert_eq!(Actor::of(&c).scope_root, "");
+        c.tsc = Some(crate::token::TaskScopeClaim {
+            root: ROOT.into(),
+            scope,
+        });
+        assert_eq!(Who::of(&c).scope_root, ROOT);
+        let actor = Actor::of(&c);
+        assert_eq!(actor.scope_root, ROOT);
+        assert_eq!(Who::of_actor(&actor).scope_root, ROOT);
+        assert_eq!(Actor::who(&Some(actor)).scope_root, ROOT);
+        assert_eq!(Who::ANON.scope_root, "");
+        assert_eq!(Who::named("p").scope_root, "");
+        assert!(Who::named("p").note.is_none());
+    }
+
+    #[test]
+    fn scope_suffix_is_empty_unscoped_and_ends_with_the_root_and_the_note() {
+        const ROOT: &str = "7d0b6a52-5f0e-4f6c-9d57-0a1f6d3c2b11";
+        assert_eq!(Who::named("p").scope_suffix(), "");
+        let mut who = Who::named("p");
+        who.scope_root = ROOT;
+        assert_eq!(who.scope_suffix(), format!(" scope_root={ROOT}"));
+        let note = RefusalNote {
+            layer: "scope",
+            method: "GE T=".into(),
+            rule: "deny:2".into(),
+        };
+        who.note = Some(&note);
+        assert_eq!(
+            who.scope_suffix(),
+            format!(" scope_root={ROOT} layer=scope method=GE\\ T\\= rule=deny:2")
+        );
+        // A catalog-layer note on an unscoped token still reports layer, method and rule.
+        let catalog = RefusalNote {
+            layer: "catalog",
+            method: "GET".into(),
+            rule: "allow-miss".into(),
+        };
+        let mut unscoped = Who::named("p");
+        unscoped.note = Some(&catalog);
+        assert_eq!(
+            unscoped.scope_suffix(),
+            " layer=catalog method=GET rule=allow-miss"
+        );
     }
 
     /// E3: `network_policy` belongs to the CNI flow reader. No broker source file names the variant in production code outside the enum's own two arms (`ALL` and `as_str`).
