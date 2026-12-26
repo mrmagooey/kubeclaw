@@ -346,7 +346,7 @@ impl JobGate {
     fn log_missing_peer(&self) {
         if !self.peer_logged.swap(true, Ordering::Relaxed) {
             crate::proxy::log_line(
-                "kubeclaw-broker: a scoped token was refused because the request has no peer address; the data plane or the \
+                "kubeclaw-broker: a job token was refused because the request has no peer address; the data plane or the \
                  network hides pod addresses (kubeclaw_broker_pod_binding_total{outcome=\"peer_missing\"})"
                     .to_string(),
             );

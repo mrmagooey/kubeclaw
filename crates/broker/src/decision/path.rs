@@ -174,14 +174,14 @@ async fn authenticate(
     if !entry.auth_required() {
         return Ok((None, None));
     }
-    let (deny, actor) = match verify_capability(&meta.headers, &ctx.0.keyring, &entry.id) {
+    let (deny, actor, gated) = match verify_capability(&meta.headers, &ctx.0.keyring, &entry.id) {
         Ok(claims) => match job_gate(ctx, &claims, meta.peer, &entry.id).await {
             Ok(job) => return Ok((Some(claims), job)),
-            Err(deny) => (deny, Some(Actor::of(&claims))),
+            Err(deny) => (deny, Some(Actor::of(&claims)), true),
         },
         Err(refusal) => {
             let TokenDeny { deny, actor } = *refusal;
-            (deny, actor)
+            (deny, actor, false)
         }
     };
     // Destination resolution has not run yet: a Host entry's dest is its static host:port, a Range entry's the
@@ -189,6 +189,8 @@ async fn authenticate(
     let dest = match &entry.destination {
         Destination::Range { .. } => Some(raw_range_target(upstream_path).to_string()),
         Destination::Host { host, port } => Some(format!("{host}:{port}")),
+        // A job-gate refusal is always audited and reported, whatever the entry's shape; `-:0` is the shape of an event destination with no host.
+        _ if gated => Some("-:0".to_string()),
         _ => None,
     };
     if let Some(dest) = dest {

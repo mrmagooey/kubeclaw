@@ -403,7 +403,7 @@ async fn peer_missing_is_peer_mismatch_in_enforce() {
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|l| {
-                l.contains("a scoped token was refused because the request has no peer address")
+                l.contains("a job token was refused because the request has no peer address")
             })
             .count()
     };
@@ -1272,4 +1272,43 @@ fn the_verify_scan_sees_what_it_should_miss_nothing_of() {
     assert!(ungated_verifies(probe).is_empty());
     let tunnel = "fn h() { ctx.0.keyring.verify_tunnel(t); }";
     assert_eq!(ungated_verifies(tunnel), ["h"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gate_refusal_on_a_verify_entry_over_a_path_is_audited_and_reported() {
+    let _g = serial().await;
+    let reporter = crate::egress_report::installed().unwrap().clone();
+    let ring = KeyRing::generate("k1");
+    let entries = Catalog::from_json(&serde_json::json!({ "entries": [
+        {"id": "t-db", "algorithm": "hmac_sha256",
+         "credential_ref": {"kind": "Secret", "name": "s", "key": "k"}}
+    ]}))
+    .unwrap()
+    .entries;
+    let state = testkit::with_gate(
+        testkit::state_with_ranges(
+            entries,
+            &["10.96.0.0/12".parse().unwrap()],
+            ring.clone(),
+            Arc::new(FixedResolver),
+            Arc::new(Store),
+        ),
+        gate(Fetch::Ended, BindingMode::Audit),
+    );
+    let r = Rig { state, ring };
+    // A path request to a verify entry is refused by the entry shape anyway; the gate runs first and must leave a trace.
+    let token = job_token(&r.ring, 0x6001, false, &["t-db"]);
+    let d = denied(decide(&r, path_meta(&token, "/t-db/x", peer("10.1.2.3"))).await);
+    assert_eq!(d.reason, Reason::JobEnded);
+    let workload = Uuid::from_u128(0x6001).to_string();
+    let mine: Vec<_> = reporter
+        .snapshot()
+        .into_iter()
+        .filter(|e| e.workload.as_deref() == Some(workload.as_str()))
+        .collect();
+    assert_eq!(mine.len(), 1, "{mine:?}");
+    assert_eq!(
+        (mine[0].entry.as_str(), mine[0].reason),
+        ("t-db", "job_ended")
+    );
 }
