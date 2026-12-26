@@ -200,6 +200,7 @@ mod tests {
 
     fn claims(mode: DelegationMode, turn: Option<&str>, task: Option<&str>) -> DelegationClaims {
         DelegationClaims {
+            tree: None,
             cid: (mode == DelegationMode::Turn).then(DelegationClaims::test_turn_cid),
             agent_run: None,
             guard_hops: None,

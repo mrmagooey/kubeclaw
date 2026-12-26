@@ -170,6 +170,9 @@ pub struct CoordinatorConfig {
     pub agent_max_deadline_seconds: u64,
     /// `KUBECLAW_AGENT_MAX_BACKGROUND` (default 50, `1..=1000`): pending plus running background runs, all principals.
     pub agent_max_background: u32,
+    /// `KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL` (default 20, `1..=500`): running background tasks (capability tasks, background tool
+    /// Jobs and subagent runs) one user may have at once.
+    pub task_max_running_per_principal: u32,
     /// `KUBECLAW_AGENT_MAX_PER_TASK` (default 4, `1..=20`): running capability-started background runs one task may have.
     pub agent_max_per_task: u32,
     /// `KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS` (default 120, `120..=3600`): the operator ceiling of a capability's per-tool call timeout.
@@ -387,6 +390,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("db_max_connections", &self.db_max_connections)
             .field("agent_max_deadline_seconds", &self.agent_max_deadline_seconds)
             .field("agent_max_background", &self.agent_max_background)
+            .field("task_max_running_per_principal", &self.task_max_running_per_principal)
             .field("agent_max_per_task", &self.agent_max_per_task)
             .field("capability_tool_timeout_max_seconds", &self.capability_tool_timeout_max_seconds)
             .field("agent_max_iterations", &self.agent_max_iterations)
@@ -827,7 +831,7 @@ impl CoordinatorConfig {
             db_max_connections,
             agent_max_deadline_seconds,
             agent_max_background,
-            agent_max_per_task, capability_tool_timeout_max_seconds, agent_max_iterations,
+            agent_max_per_task, capability_tool_timeout_max_seconds, agent_max_iterations, task_max_running_per_principal: parse_task_max_running_per_principal(lookup("KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL").as_deref())?,
             capability_parked_per_task,
             capability_parked_per_user,
             capability_parks_per_hour,
@@ -1449,6 +1453,18 @@ pub fn parse_agent_max_background(raw: Option<&std::ffi::OsStr>) -> anyhow::Resu
     Ok(u32::try_from(n)?)
 }
 
+/// Parses `KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL`: unset = 20; otherwise ASCII digits only within `1..=500`.
+pub fn parse_task_max_running_per_principal(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u32> {
+    let n = parse_bounded_seconds(
+        "KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL",
+        raw,
+        u64::from(crate::turn::control::DEFAULT_TASK_MAX_RUNNING_PER_PRINCIPAL),
+        1,
+        500,
+    )?;
+    Ok(u32::try_from(n)?)
+}
+
 /// Parses `KUBECLAW_AGENT_MAX_PER_TASK`: unset = 4; otherwise ASCII digits only within `1..=20`.
 pub fn parse_agent_max_per_task(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u32> {
     let n = parse_bounded_seconds(
@@ -1915,6 +1931,7 @@ mod tests {
         "KUBECLAW_AGENT_MAX_PER_TURN",
         "KUBECLAW_AGENT_MAX_DEADLINE_SECONDS",
         "KUBECLAW_AGENT_MAX_BACKGROUND",
+        "KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL",
         "KUBECLAW_AGENT_MAX_PER_TASK",
         "KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS",
         "KUBECLAW_AGENT_MAX_ITERATIONS",
@@ -2536,6 +2553,7 @@ mod tests {
             db_max_connections: DEFAULT_DB_MAX_CONNECTIONS,
             agent_max_deadline_seconds: crate::turn::control::DEFAULT_AGENT_MAX_DEADLINE_SECONDS,
             agent_max_background: crate::turn::control::DEFAULT_AGENT_MAX_BACKGROUND,
+            task_max_running_per_principal: crate::turn::control::DEFAULT_TASK_MAX_RUNNING_PER_PRINCIPAL,
             agent_max_per_task: crate::turn::control::DEFAULT_AGENT_MAX_PER_TASK,
             capability_tool_timeout_max_seconds: crate::turn::control::DEFAULT_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS,
             agent_max_iterations: crate::turn::control::DEFAULT_AGENT_MAX_ITERATIONS,
@@ -3417,6 +3435,22 @@ mod tests {
             let e = parse_agent_max_background(os(bad)).unwrap_err().to_string();
             assert!(e.contains("KUBECLAW_AGENT_MAX_BACKGROUND"), "{bad:?}: {e}");
         }
+    }
+
+    #[test]
+    fn task_max_running_per_principal_defaults_and_bounds() {
+        use std::os::unix::ffi::OsStrExt;
+        let os = |s: &'static str| Some(std::ffi::OsStr::new(s));
+        assert_eq!(parse_task_max_running_per_principal(None).unwrap(), 20);
+        assert_eq!(parse_task_max_running_per_principal(os("1")).unwrap(), 1);
+        assert_eq!(parse_task_max_running_per_principal(os("500")).unwrap(), 500);
+        for bad in ["0", "501", "+5", " 5", "", "5.0"] {
+            let e = parse_task_max_running_per_principal(os(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL"), "{bad:?}: {e}");
+        }
+        let bad = std::ffi::OsStr::from_bytes(&[0xff, 0xfe]);
+        let e = parse_task_max_running_per_principal(Some(bad)).unwrap_err().to_string();
+        assert!(e.contains("KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL"), "{e}");
     }
 
     #[test]

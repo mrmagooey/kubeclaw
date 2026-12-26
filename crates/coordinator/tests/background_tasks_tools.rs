@@ -595,6 +595,8 @@ async fn list_tasks_progress_is_null_for_a_job_task_and_for_a_task_with_no_note(
         &t.pool,
         &task::NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "job",
             id: Some(job_id),
@@ -659,6 +661,8 @@ async fn list_tasks_shows_a_job_tasks_progress_note_as_the_self_route_records_it
         &t.pool,
         &task::NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "job", id: Some(job_id), global_cap: Some(100), capability: "scan", external_id: &ext, principal: t.alice,
             channel_instance: "chan-1", conversation_ref: "c1", conversation_id: t.conv.0, origin_turn_id: "turn-1",
@@ -681,4 +685,20 @@ async fn list_tasks_shows_a_job_tasks_progress_note_as_the_self_route_records_it
     let x = v["tasks"].as_array().unwrap().iter().find(|x| x["id"] == job_id.to_string()).expect("the job is listed").clone();
     assert_eq!(x["progress"], "scanned 3 of 12", "{x}");
     assert!(x["progress_at"].as_str().is_some(), "{x}");
+}
+
+#[tokio::test]
+async fn the_model_task_list_does_not_show_the_budget() {
+    let t = world().await;
+    let row = make(&t, t.alice, "c1", "budgeted", None).await;
+    sqlx::query("UPDATE task SET budget_tokens = 1000, budget_cost_microusd = 5, spent_tokens = 3 WHERE id = $1")
+        .bind(row.id.0)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let v = ListTasksBuiltin::new(t.pool.clone()).call(&ctx_for(t.alice, "c1", t.conv), json!({}), META).await.unwrap();
+    let item = v["tasks"][0].as_object().unwrap();
+    assert_eq!(item["id"], row.id.0.to_string(), "positive control: the budgeted task is listed");
+    let keys: Vec<&str> = item.keys().map(String::as_str).collect();
+    assert!(!keys.iter().any(|k| k.contains("budget") || k.contains("spent")), "{keys:?}");
 }

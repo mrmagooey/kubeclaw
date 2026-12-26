@@ -75,7 +75,7 @@ async fn start_on(
 }
 
 fn svc_claims(svc: Uuid, capability: &str, epoch: i32) -> DelegationClaims {
-    DelegationClaims { cid: None,
+    DelegationClaims { tree: None, cid: None,
         agent_run: None,
         guard_hops: None,
         sub: svc.to_string(),
@@ -419,7 +419,7 @@ async fn pre_lookup_refusals_never_write_into_a_task_trail_chosen_by_the_caller(
     let turn = gw
         .ring
         .mint_delegation(
-            &DelegationClaims { cid: Some(DelegationClaims::test_turn_cid()),
+            &DelegationClaims { tree: None, cid: Some(DelegationClaims::test_turn_cid()),
                 agent_run: None,
                 guard_hops: None,
                 sub: gw.user.to_string(),
@@ -527,7 +527,7 @@ async fn only_the_capabilitys_own_live_service_token_may_call_the_task_routes() 
     let turn = gw
         .ring
         .mint_delegation(
-            &DelegationClaims { cid: Some(DelegationClaims::test_turn_cid()),
+            &DelegationClaims { tree: None, cid: Some(DelegationClaims::test_turn_cid()),
                 agent_run: None,
                 guard_hops: None,
                 sub: gw.user.to_string(),
@@ -547,7 +547,7 @@ async fn only_the_capabilitys_own_live_service_token_may_call_the_task_routes() 
     let task_tok = gw
         .ring
         .mint_delegation(
-            &DelegationClaims { cid: None,
+            &DelegationClaims { tree: None, cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: gw.user.to_string(),
@@ -837,7 +837,7 @@ async fn a_wrong_kind_or_via_token_takes_no_completion_permit_and_forces_no_body
     let turn = gw
         .ring
         .mint_delegation(
-            &DelegationClaims { cid: Some(DelegationClaims::test_turn_cid()),
+            &DelegationClaims { tree: None, cid: Some(DelegationClaims::test_turn_cid()),
                 agent_run: None,
                 guard_hops: None,
                 sub: gw.user.to_string(),
@@ -961,6 +961,52 @@ async fn a_task_delegation_is_minted_with_the_exact_claims_clamped_to_the_deadli
     let audit: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1 AND reason = 'task delegation minted' AND via = 'capability:echo'")
         .bind(format!("task:{}", id.0)).fetch_one(&gw.pool).await.unwrap();
     assert_eq!(audit, 1);
+}
+
+#[tokio::test]
+async fn a_budgeted_capability_task_token_carries_its_own_id_as_tree() {
+    let gw = world(None).await;
+    let id = new_task(&gw, "echo", "budgeted").await;
+    sqlx::query("UPDATE task SET budget_tokens = 1000 WHERE id = $1").bind(id.0).execute(&gw.pool).await.unwrap();
+    let (s, b, _) = post(&gw, "/v1/tasks/budgeted/delegation", Some(&gw.svc_token), "").await;
+    assert_eq!(s, 200, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    let claims = gw.ring.verify_delegation(v["delegation"].as_str().unwrap()).unwrap();
+    assert_eq!(claims.tree, Some(id.0.to_string()));
+    assert_eq!(claims.task_id, Some(id.0.to_string()));
+}
+
+#[tokio::test]
+async fn an_unbudgeted_capability_task_token_carries_none() {
+    let gw = world(None).await;
+    new_task(&gw, "echo", "plain").await;
+    let (s, b, _) = post(&gw, "/v1/tasks/plain/delegation", Some(&gw.svc_token), "").await;
+    assert_eq!(s, 200, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    let claims = gw.ring.verify_delegation(v["delegation"].as_str().unwrap()).unwrap();
+    assert_eq!(claims.tree, None);
+}
+
+#[tokio::test]
+async fn the_delegation_response_shows_budget_and_spent() {
+    let gw = world(None).await;
+    let id = new_task(&gw, "echo", "shown").await;
+    sqlx::query("UPDATE task SET budget_tokens = 1000, spent_tokens = 40, spent_cost_microusd = 6 WHERE id = $1")
+        .bind(id.0)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let (s, b, _) = post(&gw, "/v1/tasks/shown/delegation", Some(&gw.svc_token), "").await;
+    assert_eq!(s, 200, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["budget"], json!({"tokens": 1000, "cost_microusd": null}));
+    assert_eq!(v["spent"], json!({"tokens": 40, "cost_microusd": 6}));
+    new_task(&gw, "echo", "unshown").await;
+    let (s, b, _) = post(&gw, "/v1/tasks/unshown/delegation", Some(&gw.svc_token), "").await;
+    assert_eq!(s, 200, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert!(v["budget"].is_null() && v["spent"].is_null(), "{v}");
+    assert!(v.as_object().unwrap().contains_key("budget") && v.as_object().unwrap().contains_key("spent"));
 }
 
 /// C8: a guard's own service token -> task delegation must not reset the guard hop chain.
@@ -1350,7 +1396,7 @@ async fn progress_with_a_turn_token_is_wrong_kind_without_uses_tasks_is_not_decl
     let turn = gw
         .ring
         .mint_delegation(
-            &DelegationClaims { cid: Some(DelegationClaims::test_turn_cid()),
+            &DelegationClaims { tree: None, cid: Some(DelegationClaims::test_turn_cid()),
                 agent_run: None,
                 guard_hops: None,
                 sub: gw.user.to_string(),
@@ -1420,6 +1466,8 @@ async fn progress_on_an_unknown_foreign_or_job_id_is_the_same_empty_404_and_one_
         &gw.pool,
         &task::NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "job",
             id: Some(job_id),
@@ -1668,7 +1716,7 @@ async fn a_completion_for_an_unknown_task_takes_no_permit() {
 fn task_token(gw: &Gw, id: TaskId, epoch: i32) -> String {
     gw.ring
         .mint_delegation(
-            &DelegationClaims { cid: None,
+            &DelegationClaims { tree: None, cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: gw.user.to_string(),

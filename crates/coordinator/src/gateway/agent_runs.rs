@@ -331,6 +331,19 @@ async fn run(state: &Arc<GatewayState>, headers: HeaderMap, body: Body) -> Resul
     foreground(state, launcher, claims, token_exp, principal, body, &uses).await
 }
 
+/// The root of the budgeted tree a verified delegation names (its `tree` claim): `Ok(None)` for a claim without one. A value that is not a
+/// canonical lowercase hyphenated UUID cannot occur after verification; it is an error here, never read as "no tree" (that would let the
+/// run escape the ceiling).
+pub(super) fn tree_of(claims: &DelegationClaims) -> Result<Option<uuid::Uuid>, ()> {
+    let Some(raw) = claims.tree.as_deref() else {
+        return Ok(None);
+    };
+    match uuid::Uuid::parse_str(raw) {
+        Ok(id) if id.hyphenated().to_string() == raw => Ok(Some(id)),
+        _ => Err(()),
+    }
+}
+
 /// The synchronous run of a Turn token (steps 7 to 9 of the module doc).
 async fn foreground(
     state: &Arc<GatewayState>,
@@ -363,6 +376,13 @@ async fn foreground(
             return Err(refuse(state, principal, &via, &resource, Reason::TurnEnded, agent_run).await)
         }
     }
+    let tree = match tree_of(&claims) {
+        Ok(tree) => tree,
+        Err(()) => {
+            state.live_turns.refund_budget(&turn_id);
+            return Err(refuse(state, principal, &via, &resource, Reason::BadToken, agent_run).await);
+        }
+    };
     let ceiling = uses.agent_entry(&body.profile).and_then(kubeclaw_store::registry::AgentUse::ceiling).map(<[String]>::to_vec);
     // The launcher: identity and conversation come from the verified claims only.
     let refund = || state.live_turns.refund_budget(&turn_id);
@@ -378,6 +398,7 @@ async fn foreground(
             task: body.task,
             attachments: body.attachments,
             ceiling,
+            tree,
         })
         .await;
     match outcome {
@@ -413,5 +434,39 @@ async fn foreground(
             unavailable(state, principal, &via, &resource, agent_run).await
         }
         AgentRunOutcome::Internal => Err(Reason::Internal),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claims(tree: Option<&str>) -> DelegationClaims {
+        DelegationClaims {
+            tree: tree.map(str::to_string),
+            cid: None,
+            agent_run: None,
+            guard_hops: None,
+            sub: uuid::Uuid::nil().to_string(),
+            via: "capability:echo".into(),
+            mode: DelegationMode::Turn,
+            turn_id: None,
+            channel_instance: None,
+            conversation_ref: None,
+            depth: 1,
+            epoch: None,
+            task_id: None,
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
+        }
+    }
+
+    #[test]
+    fn the_tree_claim_is_none_a_canonical_uuid_or_an_error() {
+        let id = uuid::Uuid::from_u128(0xabcdef);
+        assert_eq!(tree_of(&claims(None)), Ok(None));
+        assert_eq!(tree_of(&claims(Some(&id.to_string()))), Ok(Some(id)));
+        for bad in ["garbage", "", &id.to_string().to_uppercase(), &format!("{{{id}}}"), &id.simple().to_string(), &format!("urn:uuid:{id}")] {
+            assert_eq!(tree_of(&claims(Some(bad))), Err(()), "{bad:?}");
+        }
     }
 }

@@ -369,6 +369,8 @@ async fn fill_running_tasks(w: &W, n: usize) {
             &w.pool,
             &store_task::NewTask {
                 scope_from: None,
+                budget: None,
+                max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
                 chain_depth: 0,
                 source: "capability",
                 id: None,
@@ -1124,6 +1126,8 @@ async fn dead_start(w: &W, key: &str) -> (Uuid, Uuid) {
         &w.pool,
         &store_task::NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "agent",
             id: Some(id),
@@ -1355,7 +1359,7 @@ async fn a_dropped_start_future_still_leaves_a_whole_run() {
 
 #[test]
 fn a_lost_running_cap_race_is_a_capacity_429_that_names_the_cap_and_the_new_key() {
-    let with_key = lost_cap_refusal(true);
+    let with_key = lost_cap_refusal(true, 20);
     assert_eq!(
         (
             with_key.status(),
@@ -1369,7 +1373,7 @@ fn a_lost_running_cap_race_is_a_capacity_429_that_names_the_cap_and_the_new_key(
         "{}",
         with_key.text()
     );
-    let keyless = lost_cap_refusal(false);
+    let keyless = lost_cap_refusal(false, 20);
     assert_eq!(
         (keyless.status(), keyless.code()),
         (429, "capacity_reached")

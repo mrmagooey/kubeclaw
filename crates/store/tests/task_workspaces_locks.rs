@@ -437,6 +437,8 @@ async fn capability_task(w: &World, conv: Uuid) -> (Uuid, String) {
     let conv_ref = conv.to_string();
     let nt = task::NewTask {
         scope_from: None,
+        budget: None,
+        max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
         chain_depth: 0,
         source: "capability",
         id: None,

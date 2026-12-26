@@ -65,6 +65,7 @@ pub mod service;
 pub mod service_notice;
 pub mod signal;
 pub mod task;
+pub mod task_budget;
 pub mod task_group;
 pub mod task_output;
 pub mod task_event_outbox;

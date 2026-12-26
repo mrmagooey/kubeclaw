@@ -30,8 +30,10 @@ pub const TASK_SUMMARY_CHARS: usize = 120;
 /// The fixed refusals of the start (the capacity text is the spec's; the others mirror the background Job texts).
 pub const AGENT_CAPACITY_TEXT: &str = "too many subagents are running; try later";
 pub const AGENT_QUOTA_TEXT: &str = "subagent could not be started: quota exceeded for task_create";
-/// The "(limit 20)" is `MAX_RUNNING_TASKS_PER_PRINCIPAL`; a unit test pins the two together.
-pub const AGENT_LIMIT_TEXT: &str = "subagent could not be started: too many running background tasks (limit 20)";
+/// The refusal of a subagent start past the per-user running-task limit.
+pub fn agent_limit_text(limit: i64) -> String {
+    format!("subagent could not be started: too many running background tasks (limit {limit})")
+}
 pub const AGENT_ANONYMOUS_TEXT: &str = "subagent could not be started: this identity may not start background tasks";
 pub const AGENT_REGISTRATION_FAILED_TEXT: &str = "subagent could not be started";
 /// What the task of a run whose owner stopped (a crash, a restart, a lost lease) completes with: lease recovery writes it (Q17).
@@ -71,10 +73,10 @@ pub fn agent_started(task_id: &str, profile: &str, task: &str) -> String {
 ///
 /// N3: `nest` (whether the run is offered `run_agent`) is computed by the caller from the profile snapshot and the CURRENT maximum depth;
 /// the run's own depth is the row's.
-pub(crate) fn background_context(row: &RunRow, nest: bool, scope_task: Option<Uuid>) -> TurnContext {
+pub(crate) fn background_context(row: &RunRow, nest: bool, scope_task: Option<Uuid>, budget_root: Option<Uuid>) -> TurnContext {
     TurnContext {
         started_via: row.started_via.as_deref().map(Arc::from),
-        kind: TurnKind::AgentRun { run: row.id, user_present: false, depth: row.run_depth, nest, scope_task },
+        kind: TurnKind::AgentRun { run: row.id, user_present: false, depth: row.run_depth, nest, scope_task, budget_root },
         native_identity: None,
         native_message_id: None,
         origin: crate::secrets::resolve::TurnOrigin::not_direct(),
@@ -86,14 +88,16 @@ pub(crate) fn background_context(row: &RunRow, nest: bool, scope_task: Option<Uu
     }
 }
 
-/// The task the run's task-scoped resources belong to (the parent task of a child run, else its own task), resolved once per execution.
-/// A store error or a vanished task is logged and gives `None`.
+/// The task the run's task-scoped resources belong to (the parent task of a child run, else its own task) and the root of its budgeted
+/// task tree (that scope task when it carries a ceiling), resolved once per execution in ONE read. A store error or a vanished task is
+/// logged and gives `None`.
 ///
 /// A failure here ENDS the run (the caller fails it): the run's task may carry a target scope that its calls must then keep, and a
 /// context without a scope task reads as unscoped (docs/specs/2026-12-24-v2-task-target-scope.md TS11), so continuing would fail open.
-async fn resolve_scope_task(deps: &TurnDeps, run: Uuid, task_id: TaskId) -> Option<Uuid> {
-    match task::scope_task_of(&deps.pool, task_id).await {
-        Ok(Some(scope)) => Some(scope),
+/// The same holds for the budget root: a context without it would escape the ceiling, so it is never built with `None` on an error.
+async fn resolve_scope_task(deps: &TurnDeps, run: Uuid, task_id: TaskId) -> Option<(Uuid, Option<Uuid>)> {
+    match kubeclaw_store::task_budget::scope_and_budget_root_of(&deps.pool, task_id.0).await {
+        Ok(Some(found)) => Some(found),
         Ok(None) => {
             tracing::warn!(run = %run, task = %task_id.0, "a background run's task is gone: the run is ended");
             None
@@ -109,7 +113,7 @@ async fn resolve_scope_task(deps: &TurnDeps, run: Uuid, task_id: TaskId) -> Opti
 /// [`resolve_scope_task`]).
 async fn run_context_or_end(deps: &TurnDeps, row: &RunRow, nest: bool, (owner, task_id): (Uuid, TaskId), guard: &mut RunRowGuard) -> Option<TurnContext> {
     match resolve_scope_task(deps, row.id, task_id).await {
-        Some(scope_task) => Some(background_context(row, nest, Some(scope_task))),
+        Some((scope_task, budget_root)) => Some(background_context(row, nest, Some(scope_task), budget_root)),
         None => {
             end_failed(deps, row.id, owner, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
             None
@@ -1121,9 +1125,9 @@ mod tests {
     fn background_context_carries_started_via() {
         let mut row = row_with_depth(0);
         row.started_via = Some("capability:echo".into());
-        assert_eq!(background_context(&row, false, None).started_via.as_deref(), Some("capability:echo"));
+        assert_eq!(background_context(&row, false, None, None).started_via.as_deref(), Some("capability:echo"));
         row.started_via = None;
-        assert_eq!(background_context(&row, false, None).started_via, None);
+        assert_eq!(background_context(&row, false, None, None).started_via, None);
     }
 
     struct NullSink;
@@ -1192,11 +1196,19 @@ mod tests {
     }
 
     #[test]
+    fn background_context_carries_the_budget_root() {
+        let row = row_with_depth(0);
+        let root = Uuid::new_v4();
+        assert_eq!(background_context(&row, false, Some(root), Some(root)).budget_root(), Some(root));
+        assert_eq!(background_context(&row, false, Some(root), None).budget_root(), None);
+    }
+
+    #[test]
     fn background_context_carries_the_scope_task() {
         let row = row_with_depth(0);
         let scope = Uuid::new_v4();
-        assert_eq!(background_context(&row, false, Some(scope)).scope_task(), Some(scope));
-        assert_eq!(background_context(&row, true, None).scope_task(), None);
+        assert_eq!(background_context(&row, false, Some(scope), None).scope_task(), Some(scope));
+        assert_eq!(background_context(&row, true, None, None).scope_task(), None);
     }
 
     #[test]
@@ -1254,10 +1266,9 @@ mod tests {
     }
 
     #[test]
-    fn the_capacity_text_is_the_spec_one_and_the_limit_text_names_the_real_limit() {
+    fn the_capacity_text_is_the_spec_one_and_the_limit_text_names_the_given_limit() {
         assert_eq!(AGENT_CAPACITY_TEXT, "too many subagents are running; try later");
-        let limit = format!("(limit {})", kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL);
-        assert!(AGENT_LIMIT_TEXT.ends_with(&limit), "{AGENT_LIMIT_TEXT}");
+        assert!(agent_limit_text(7).ends_with("(limit 7)"));
     }
 
     #[test]

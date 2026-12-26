@@ -404,6 +404,7 @@ async fn agent_world(pool: &PgPool, w: &Wiring) -> AgentWorld {
         .unwrap();
     let ring = w.keyring.clone();
     let claims = DelegationClaims {
+        tree: None,
         cid: Some(DelegationClaims::test_turn_cid()),
         agent_run: None,
         guard_hops: None,

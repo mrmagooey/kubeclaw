@@ -38,6 +38,8 @@ async fn job(w: &World, tool: &str) -> TaskId {
         &w.pool,
         &NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "job",
             id: Some(id),
@@ -467,6 +469,8 @@ async fn conversation_erase_clears_output_columns_deletes_chunks_and_lifts_the_o
         let ext = task::job_external_id(id);
         match task::create_task(&w.pool, &NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "job", id: Some(id), global_cap: Some(1000), capability: "scan", external_id: &ext, principal: w.principal,
             channel_instance: "chan-1", conversation_ref: "c2", conversation_id: conv2.0, origin_turn_id: "t", description: "d",
@@ -520,6 +524,8 @@ async fn conversation_erase_keeps_a_blob_another_conversations_pending_task_outp
     let ext = task::job_external_id(id);
     let b = match task::create_task(&w.pool, &NewTask {
         scope_from: None,
+        budget: None,
+        max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
         chain_depth: 0,
         source: "job", id: Some(id), global_cap: Some(1000), capability: "scan", external_id: &ext, principal: w.principal,
         channel_instance: "chan-1", conversation_ref: "c2", conversation_id: conv2.0, origin_turn_id: "t", description: "d",

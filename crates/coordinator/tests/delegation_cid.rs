@@ -576,6 +576,7 @@ async fn a_token_for_a_turn_that_is_not_live_is_turn_ended_not_call_ended() {
 fn a_turn_delegation_without_a_cid_cannot_be_minted() {
     let ring = kubeclaw_broker::KeyRing::generate("k1");
     let claims = DelegationClaims {
+        tree: None,
         cid: None,
         agent_run: None,
         guard_hops: None,

@@ -1533,3 +1533,28 @@ async fn an_all_on_tool_call_guard_sees_join_tasks_as_a_builtin_with_unvalidated
         }
     }
 }
+
+/// A granted guard's hook delegation inside a budgeted run carries the run's tree; the same guard in a plain turn carries none.
+#[tokio::test]
+async fn a_guard_hook_delegation_in_a_budgeted_run_carries_tree() {
+    let root = uuid::Uuid::new_v4();
+    let mut trees = Vec::new();
+    for budget_root in [Some(root), None] {
+        let cap = peek_cap(text("peeked"), false).with_endpoint_answer(&ep("gb"), RES, ok(json!([])), None);
+        let gb = GuardSpec { granted: true, ..scoped("gb", RES, None) };
+        let w = world(peek_script(), &[gb], cap).await;
+        sqlx::query(r#"UPDATE capability_manifest SET uses = '{"llm": true}'::jsonb WHERE name = 'gb'"#).execute(&w.pool).await.unwrap();
+        let mut ctx = turn_ctx(&w.pool, w.alice, CHAN, "c1").await;
+        ctx.kind = kubeclaw_coordinator::turn::TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: false, depth: 0, nest: false, scope_task: None, budget_root };
+        let _ = run_turn(&w.deps, ctx, Some("go".to_string()), Vec::new()).await;
+        let d = w
+            .cap
+            .calls_with_delegation()
+            .into_iter()
+            .find(|((e, _, t), _)| e == &ep("gb") && t == RES)
+            .and_then(|(_, d)| d)
+            .expect("the guard got a delegation");
+        trees.push(w.deps.keyring.as_ref().unwrap().verify_delegation(&d).unwrap().tree);
+    }
+    assert_eq!(trees, vec![Some(root.to_string()), None]);
+}

@@ -342,6 +342,8 @@ fn task_props() -> Vec<(&'static str, Value)> {
         ("result_pruned_at", ts_or_null()),
         ("nested_calls", integer()),
         ("parent_task", nullable(r("ParentTask"))),
+        ("budget", nullable(r("TaskBudget"))),
+        ("spent", nullable(r("TaskSpent"))),
     ]
 }
 
@@ -670,6 +672,14 @@ fn volume_orphans() -> Value {
     ])
 }
 
+/// The ceiling of a task tree: a token count and a cost, each `null` when that measure is not capped.
+fn task_budget_schema() -> Value {
+    obj(vec![
+        ("tokens", nullable(integer())),
+        ("cost_microusd", nullable(integer())),
+    ])
+}
+
 /// The operator components, by name.
 pub fn schemas() -> Vec<(&'static str, Value)> {
     vec![
@@ -707,6 +717,11 @@ pub fn schemas() -> Vec<(&'static str, Value)> {
         (
             "ParentTask",
             obj(vec![("id", uuid()), ("external_id", string())]),
+        ),
+        ("TaskBudget", task_budget_schema()),
+        (
+            "TaskSpent",
+            obj(vec![("tokens", integer()), ("cost_microusd", integer())]),
         ),
         ("Task", obj(task_props())),
         (

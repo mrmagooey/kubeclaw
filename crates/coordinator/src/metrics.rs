@@ -38,6 +38,7 @@ pub fn render_all() -> String {
     crate::admin::approval_api::render_decisions_refused(&mut out);
     crate::jobs::k8s::render_policy_metrics(&mut out);
     crate::usage::render(&mut out);
+    crate::task_budget::render(&mut out);
     crate::turn::metrics::render(&mut out);
     crate::gateway::metrics::render(&mut out);
     out
@@ -139,6 +140,8 @@ mod tests {
             ("kubeclaw_usage_write_failures_total", "counter"),
             ("kubeclaw_budget_check_failures_total", "counter"),
             ("kubeclaw_llm_usage_unmeasured_total", "counter"),
+            ("kubeclaw_task_budget_record_failures_total", "counter"),
+            ("kubeclaw_task_budget_refusals_total", "counter"),
             ("kubeclaw_capability_call_timeouts_total", "counter"),
             ("kubeclaw_capability_schema_unvalidated_total", "counter"),
             ("kubeclaw_capability_progress_total", "counter"),

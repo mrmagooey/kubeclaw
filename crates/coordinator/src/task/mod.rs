@@ -52,9 +52,10 @@ pub const NO_SUCH_TASK: &str = "no such task in this conversation";
 pub const TASK_ID_IN_USE_TEXT: &str = "task could not be created: external_id already in use";
 pub const TASK_QUOTA_TEXT: &str =
     "task could not be created: quota exceeded for task_create; the capability may still be working";
-/// The "(limit 20)" is `MAX_RUNNING_TASKS_PER_PRINCIPAL`; a unit test pins the two together.
-pub const TASK_LIMIT_TEXT: &str =
-    "task could not be created: too many running background tasks (limit 20)";
+/// The refusal of a capability task create past the per-user running-task limit.
+pub fn task_limit_text(limit: i64) -> String {
+    format!("task could not be created: too many running background tasks (limit {limit})")
+}
 pub const TASK_ANONYMOUS_TEXT: &str =
     "task could not be created: this identity may not start background tasks";
 pub const TASK_REGISTRATION_FAILED_TEXT: &str = "task could not be registered";
@@ -106,9 +107,12 @@ pub mod background_text {
     pub const JOB_CAPACITY_TEXT: &str = "background capacity reached, try later";
     pub const JOB_QUOTA_TEXT: &str =
         "background tool could not be started: quota exceeded for task_create";
-    /// The "(limit 20)" is `MAX_RUNNING_TASKS_PER_PRINCIPAL`; a unit test pins the two together.
-    pub const JOB_LIMIT_TEXT: &str =
-        "background tool could not be started: too many running background tasks (limit 20)";
+    /// The fixed start of the job limit text; the failure classifier matches it at any configured limit.
+    pub const JOB_LIMIT_PREFIX: &str =
+        "background tool could not be started: too many running background tasks (limit ";
+    pub fn job_limit_text(limit: i64) -> String {
+        format!("{JOB_LIMIT_PREFIX}{limit})")
+    }
     pub const JOB_ANONYMOUS_TEXT: &str =
         "background tool could not be started: this identity may not start background tasks";
     pub const JOB_REGISTRATION_FAILED_TEXT: &str = "background tool could not be started";
@@ -429,19 +433,25 @@ mod tests {
         );
     }
 
-    /// The "(limit N)" in the texts is a literal (a `const` cannot format); this pins it to the one real limit.
     #[test]
-    fn the_limit_texts_name_the_real_per_principal_limit() {
-        let limit = format!(
-            "(limit {})",
-            kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL
+    fn the_limit_texts_follow_the_configured_limit() {
+        let store = kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL;
+        assert_eq!(store, 20);
+        assert_eq!(
+            task_limit_text(store),
+            "task could not be created: too many running background tasks (limit 20)"
         );
-        assert!(TASK_LIMIT_TEXT.ends_with(&limit), "{TASK_LIMIT_TEXT}");
-        assert!(
-            background_text::JOB_LIMIT_TEXT.ends_with(&limit),
-            "{}",
-            background_text::JOB_LIMIT_TEXT
+        assert_eq!(
+            background_text::job_limit_text(store),
+            "background tool could not be started: too many running background tasks (limit 20)"
         );
+        assert_eq!(
+            crate::task::agent::agent_limit_text(store),
+            "subagent could not be started: too many running background tasks (limit 20)"
+        );
+        assert!(task_limit_text(7).ends_with("(limit 7)"));
+        assert!(background_text::job_limit_text(7).ends_with("(limit 7)"));
+        assert!(crate::task::agent::agent_limit_text(7).ends_with("(limit 7)"));
     }
 
     #[test]
@@ -453,7 +463,7 @@ mod tests {
             "background tool could not be started: quota exceeded for task_create"
         );
         assert_eq!(
-            JOB_LIMIT_TEXT,
+            job_limit_text(20),
             "background tool could not be started: too many running background tasks (limit 20)"
         );
         assert_eq!(
@@ -515,9 +525,9 @@ mod tests {
         assert!(background_text::job_started("1", "t").ends_with(JOIN_HINT));
         // none of the refusal / error texts of the start sequences carries the sentence
         for t in [
-            background_text::JOB_CAPACITY_TEXT, background_text::JOB_QUOTA_TEXT, background_text::JOB_LIMIT_TEXT,
+            background_text::JOB_CAPACITY_TEXT, background_text::JOB_QUOTA_TEXT, &background_text::job_limit_text(20),
             background_text::JOB_ANONYMOUS_TEXT, background_text::JOB_REGISTRATION_FAILED_TEXT,
-            TASK_ID_IN_USE_TEXT, TASK_QUOTA_TEXT, TASK_LIMIT_TEXT, TASK_ANONYMOUS_TEXT, TASK_REGISTRATION_FAILED_TEXT,
+            TASK_ID_IN_USE_TEXT, TASK_QUOTA_TEXT, &task_limit_text(20), TASK_ANONYMOUS_TEXT, TASK_REGISTRATION_FAILED_TEXT,
         ] {
             assert!(!t.contains("join_tasks"), "{t}");
         }

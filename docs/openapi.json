@@ -3261,6 +3261,18 @@
               "llm": {
                 "type": "boolean"
               },
+              "task_budget": {
+                "additionalProperties": false,
+                "properties": {
+                  "cost_microusd": {
+                    "type": "integer"
+                  },
+                  "tokens": {
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
               "tasks": {
                 "type": "boolean"
               }
@@ -3710,6 +3722,23 @@
               "llm": {
                 "type": "boolean"
               },
+              "task_budget": {
+                "additionalProperties": false,
+                "minProperties": 1,
+                "properties": {
+                  "cost_microusd": {
+                    "maximum": 1000000000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "tokens": {
+                    "maximum": 1000000000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
               "tasks": {
                 "type": "boolean"
               }
@@ -4049,6 +4078,18 @@
               },
               "llm": {
                 "type": "boolean"
+              },
+              "task_budget": {
+                "additionalProperties": false,
+                "properties": {
+                  "cost_microusd": {
+                    "type": "integer"
+                  },
+                  "tokens": {
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
               },
               "tasks": {
                 "type": "boolean"
@@ -9204,6 +9245,16 @@
       "Task": {
         "additionalProperties": false,
         "properties": {
+          "budget": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskBudget"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "cancelled_by": {
             "oneOf": [
               {
@@ -9349,6 +9400,16 @@
           "source": {
             "type": "string"
           },
+          "spent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskSpent"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "status": {
             "enum": [
               "running",
@@ -9388,13 +9449,55 @@
           "result_filtered",
           "result_pruned_at",
           "nested_calls",
-          "parent_task"
+          "parent_task",
+          "budget",
+          "spent"
+        ],
+        "type": "object"
+      },
+      "TaskBudget": {
+        "additionalProperties": false,
+        "properties": {
+          "cost_microusd": {
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tokens": {
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "tokens",
+          "cost_microusd"
         ],
         "type": "object"
       },
       "TaskDetail": {
         "additionalProperties": false,
         "properties": {
+          "budget": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskBudget"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "cancelled_by": {
             "oneOf": [
               {
@@ -9541,6 +9644,16 @@
           "source": {
             "type": "string"
           },
+          "spent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskSpent"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "status": {
             "enum": [
               "running",
@@ -9581,13 +9694,41 @@
           "result_pruned_at",
           "nested_calls",
           "parent_task",
+          "budget",
+          "spent",
           "result_content"
+        ],
+        "type": "object"
+      },
+      "TaskSpent": {
+        "additionalProperties": false,
+        "properties": {
+          "cost_microusd": {
+            "type": "integer"
+          },
+          "tokens": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "tokens",
+          "cost_microusd"
         ],
         "type": "object"
       },
       "TaskToolCall": {
         "additionalProperties": false,
         "properties": {
+          "budget": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskBudget"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "cancelled_by": {
             "oneOf": [
               {
@@ -9720,6 +9861,16 @@
           "source": {
             "type": "string"
           },
+          "spent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskSpent"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "status": {
             "enum": [
               "running",
@@ -9757,7 +9908,9 @@
           "result_filtered",
           "result_pruned_at",
           "nested_calls",
-          "parent_task"
+          "parent_task",
+          "budget",
+          "spent"
         ],
         "type": "object"
       },

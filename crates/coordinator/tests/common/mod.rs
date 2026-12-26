@@ -1059,6 +1059,8 @@ pub async fn create_task_row(
         pool,
         &NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "capability",
             id: None,
@@ -1165,6 +1167,8 @@ pub async fn create_job_row(
         pool,
         &NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "job",
             id: Some(id),
@@ -1399,6 +1403,7 @@ pub fn task_token(
     use kubeclaw_broker::{DelegationClaims, DelegationMode};
     ring.mint_delegation(
         &DelegationClaims {
+            tree: None,
             cid: None,
             agent_run: None,
             guard_hops: None,

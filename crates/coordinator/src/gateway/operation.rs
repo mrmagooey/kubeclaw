@@ -131,9 +131,16 @@ async fn run<Op: Operation>(
     let parsed = Op::validate(&state.config, &bytes)?;
     // Steps 4-9.
     let admitted = admit(state, claims, Op::target(), Some(Op::quota_kind()), false).await?;
+    // The task budget check, for a token that carries a tree: after admission, before the usage budget reservation and before
+    // anything goes upstream. It fails closed (`task_spend_gate`).
+    task_spend_gate(state, &admitted.claims).await?;
+    let ledger = Ledger::of(state, &admitted.claims, &admitted.via, Op::model(&parsed));
+    if admitted.claims.tree.is_some() && ledger.is_none() {
+        // A call that is checked but cannot be counted would let the tree spend unseen.
+        return Err(spend_refusal(crate::task_budget::Refusal::Unavailable));
+    }
     // The usage budget check (after authentication, the model allow-list and admission; before anything goes upstream). A refusal is a
     // 429 carrying the budget's reset; a failing budget read fails open (`usage::check`).
-    let ledger = Ledger::of(state, &admitted.claims, &admitted.via, Op::model(&parsed));
     let reservation = match &ledger {
         Some(l) => {
             let estimate = Op::reserve_estimate(&parsed, bytes.len());
@@ -154,6 +161,34 @@ async fn run<Op: Operation>(
         (permit, ledger.map(|l| l.into_guard(reservation))),
     )
     .await
+}
+
+/// The task-spend gate: a token with a `tree` claim may call a model only while its tree is under its ceiling. A token without one is
+/// `Ok` with no read. A tree claim that does not parse, a missing row and a read error are all `Unavailable` (fail closed).
+async fn task_spend_gate(
+    state: &Arc<GatewayState>,
+    claims: &kubeclaw_broker::DelegationClaims,
+) -> Result<(), Reason> {
+    let root = match super::agent_runs::tree_of(claims) {
+        Ok(None) => return Ok(()),
+        Ok(Some(root)) => root,
+        Err(()) => return Err(spend_refusal(crate::task_budget::Refusal::Unavailable)),
+    };
+    crate::task_budget::check(&state.pool, root)
+        .await
+        .map_err(|refusal| {
+            tracing::info!(target: "gateway.usage", sub = %claims.sub, via = %claims.via, tree = %root, "gateway request refused: {refusal}");
+            spend_refusal(refusal)
+        })
+}
+
+/// Counts a task-spend refusal and maps it to its gateway reason.
+fn spend_refusal(refusal: crate::task_budget::Refusal) -> Reason {
+    crate::task_budget::count_refusal(&refusal);
+    match refusal {
+        crate::task_budget::Refusal::Exceeded(metric) => Reason::TaskSpendExceeded(metric),
+        crate::task_budget::Refusal::Unavailable => Reason::TaskSpendUnavailable,
+    }
 }
 
 /// The budget gate (D11): checks every budget that applies against `spent + the other in-flight calls' reservations` and, if all
@@ -218,6 +253,7 @@ impl Ledger {
                 agent_run_id: super::run_of(claims),
                 source: kubeclaw_store::usage::Source::Gateway,
                 via: Some(via.to_string()),
+                tree: super::agent_runs::tree_of(claims).ok().flatten(),
             },
             model: model.to_string(),
         })

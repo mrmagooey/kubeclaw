@@ -34,6 +34,10 @@ means nothing is declared):
 - `attachments`: boolean, allows `GET /v1/attachments/:handle` (section 5e).
 - `tasks`: boolean, capabilities only (a tool manifest cannot): lets you report and complete
   **background tasks** (section 5g). Removing it later cancels your running tasks on the next sweep.
+- `task_budget`: capabilities only (a tool manifest cannot): `{"tokens": <n>, "cost_microusd": <n>}`, each member an integer
+  from 1 to 1000000000000, at least one member, no other member: `tokens` caps the tokens counted and `cost_microusd` the priced cost in millionths of a US dollar. The operator's ceiling on the model spend of each task you
+  start and everything started inside it (section 5q, "Task budgets"). You cannot raise it; you may narrow it per task with `budget`
+  in the task metadata (section 5g). A manifest edit changes no task that is already running.
 - `agents`: capabilities only: up to 20 agent profile names (validated like profile names, no duplicates). Each entry is a profile name or an object `{"profile": "<name>", "tools": [..], "approvals": true, "scoped": true}` where `tools` (1 to 64 patterns, optional) narrow what runs of that profile may call and `approvals: true` (optional, background runs only; the operator sets it) lets those runs park on an approval the user decides (section 5q, "Approvals inside background runs"). Lets you start subagent runs through `POST /v1/agent-runs` for exactly those profiles: foreground runs from a live turn, and background runs under a task of yours with a Task-mode delegation (section 5q). `scoped: true` (optional; the operator sets it) makes a target scope mandatory: a background run of that profile is refused with `400 target_scope_required` while the task has none. An object entry must set `tools`, `approvals: true`, `scoped: true` or a combination. `uses.agents.profile`, `uses.agents.tools`, `uses.agents.approvals` and `uses.agents.scoped` are the members of the object form. Listing a profile hands this capability that profile's whole tool set (section 5q, "Reach"). An older coordinator replica refuses a manifest that carries it (INSTALL "Operating subagents", rollout).
 - `capabilities`: at most 32 unique names matching `^[a-z0-9_]+$`; each must be registered
   at `put` time, must not be your own name and must not be a reserved name
@@ -1141,6 +1145,7 @@ Return your normal result, plus the MCP `_meta` member (only on a SUCCESSFUL res
 | `external_id` | YOU choose it. 1 to 128 ASCII characters of `[A-Za-z0-9._:-]`, the first one a letter or digit. **Unique per capability for ever**, compared case-insensitively after ASCII lowercasing (`Scan-1` and `scan-1` are one id): never reuse an id after the task ended, and treat ids as single-use. Ids beginning with `job:` (any case) are reserved for background tool Jobs: such a `_meta` is treated as malformed (the call behaves as a normal result and one warning is logged). |
 | `deadline_seconds` | a JSON **integer** from 1 to 604800 (7 days). A float, a string or a larger number makes the `_meta` malformed. After the deadline the task times out. |
 | `description` | 1 to 200 characters after leading and trailing whitespace is trimmed, no control characters, newlines or U+2028/U+2029. The model sees it, so write it for the model. |
+| `budget` | optional: `{"tokens": <n>, "cost_microusd": <n>}`, each member a JSON integer from 1 to 1000000000000, at least one member, no other member. It only NARROWS the operator's `uses.task_budget` (the smaller value per member wins, a member the operator did not set is unlimited unless you set it) and can never raise it. A `budget` that is null, empty, not an object, has an unknown member or a member out of range makes the `_meta` malformed: no task is created, and the one warning line names the rule `budget`. Only a capability task carries a budget (section 5q, "Task budgets"). |
 
 A malformed `_meta` is ignored: the call behaves as a normal result and the coordinator logs one warning (it
 never logs your description). The model sees your content plus `task <id> started: <description>; to receive several tasks' results in one reply, call kubeclaw/join_tasks with their ids`; `<id>` is
@@ -1150,7 +1155,7 @@ the coordinator's id for the task (a UUID), not yours.
   CURRENT state (`task <id> is running: ...`), never a second task. The same `external_id` from another
   conversation is refused (`external_id already in use`), and you must not start work for it.
 - The coordinator may refuse the task even though your `_meta` is valid (the user's `task_create` quota, the
-  user already having 20 running tasks (the 21st is refused), an anonymous user). The refusal still records the task (already cancelled), so your `external_id` is burned, the model sees an
+  user already at the running-task limit (20 by default, set by the operator with `KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL`: the 21st is refused at the default), an anonymous user). The refusal still records the task (already cancelled), so your `external_id` is burned, the model sees an
   error, and any completion you send is a final 409 (below). You are told best-effort (see "Cancellation").
 - Only a call made for the model starts a task. A hook result or a nested `/mcp` call carrying `_meta` is ignored.
 
@@ -1227,8 +1232,10 @@ ceiling, charged to the user. You ask for a **task delegation**:
 
 ```
 POST <gateway route>/v1/tasks/<external_id>/delegation        (service token)
--> {"delegation": "<jwt>", "expires_in_seconds": 842, "deadline_at": "<rfc3339>"}
+-> {"delegation": "<jwt>", "expires_in_seconds": 842, "deadline_at": "<rfc3339>", "budget": null, "spent": null}
 ```
+
+`budget` and `spent` are `null` for a task with no model-spend ceiling. For a task with one, `budget` is `{"tokens": <n or null>, "cost_microusd": <n or null>}` and `spent` is `{"tokens": <n>, "cost_microusd": <n>}`: the totals at the moment of the call, for the task and everything started inside it (section 5q, "Task budgets"). Each call of the route mints a fresh delegation and reads the current numbers; the counter can lag the real spend.
 
 Present the task delegation as `x-kubeclaw-delegation` to `/v1/messages`, `/v1/embeddings`,
 `/v1/chat/completions` and `/mcp`. It lives at most 15 minutes and never past the task's deadline, so **use
@@ -1324,7 +1331,7 @@ already in flight may complete, so make them idempotent or compensating.
 
 | Limit | Value |
 |---|---|
-| running tasks per user | 20 (and the `task_create` quota, if the operator set one) |
+| running tasks per user | 20 by default (the operator sets `KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL`, `1..=500`), and the `task_create` quota, if the operator set one |
 | `deadline_seconds` | 1 to 604800 |
 | result size | 16 MiB decoded; model text 16 000 characters |
 | progress note | 200 characters, 4 KiB body, one update per task per 10 s |
@@ -2841,7 +2848,7 @@ Declare the profile in `uses.agents` ([section 1](#1-declare-uses)) and `uses.ta
 4. The per-user start lock, then the idempotency lookup: **a replay returns the existing run of your own task without authorizing again** (it is a read of your own run); a new start continues.
 5. A read-only pre-check of your task, BEFORE any user-grant check, quota token or tool listing, answers the same refusals the transaction would: `409 task_not_running`, `409 task_deadline_too_close`, `429 too_many_runs`, `429 task_budget_exceeded`, in that order. It also applies the chain limit: a task created by a follow-up turn deeper than `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` cannot start a run (`403`, `subagent chain limit reached`), and a run started under it carries the task's chain depth. These refusals spend no quota token and write no authorization row (the gateway writes the one deny row).
 6. The user holds `invoke tool:kubeclaw/run_agent` and `invoke agent:<profile>` (and `tool:kubeclaw/read_attachment`), under the channel ceiling, each audited with `via` `capability:<name>` (`403 agent profile not available`, `attachment not available`); the `agent_run` and `task_create` quotas (`403 quota exceeded for agent_run; retry after <n>s`). A refusal after the quota check keeps the quota token spent (risk 517).
-7. One transaction, the authoritative re-check, locks the user, conversation and your task row, then checks again: the task is still running (`409 task_not_running`), at least 30 seconds are left (`409 task_deadline_too_close`), fewer than `KUBECLAW_AGENT_MAX_PER_TASK` children are running (`429 too_many_runs`), the task's nested-call budget has a unit (`429 task_budget_exceeded`), then the per-user cap of 20 running background tasks and the global cap `KUBECLAW_AGENT_MAX_BACKGROUND` (`429 capacity_reached`, text `capacity_reached: too many running background tasks (limit 20)` or `capacity_reached: too many subagents are running; try later`, with `Retry-After: 5`, audited with the code `capacity_reached`; amended in final review). A refusal inside the transaction writes no row, burns no `Idempotency-Key` and charges no nested-call unit, so the same key works when the cause clears; it reaches here only for a change after the pre-check read or for the capacity caps, and then the `agent_run` and `task_create` quota tokens consumed before the transaction stay spent.
+7. One transaction, the authoritative re-check, locks the user, conversation and your task row, then checks again: the task is still running (`409 task_not_running`), at least 30 seconds are left (`409 task_deadline_too_close`), fewer than `KUBECLAW_AGENT_MAX_PER_TASK` children are running (`429 too_many_runs`), the task's nested-call budget has a unit (`429 task_budget_exceeded`), then the per-user running-task limit (20 by default) and the global cap `KUBECLAW_AGENT_MAX_BACKGROUND` (`429 capacity_reached`, text `capacity_reached: too many running background tasks (limit 20)` or `capacity_reached: too many subagents are running; try later`, with `Retry-After: 5`, audited with the code `capacity_reached`; amended in final review). A refusal inside the transaction writes no row, burns no `Idempotency-Key` and charges no nested-call unit, so the same key works when the cause clears; it reaches here only for a change after the pre-check read or for the capacity caps, and then the `agent_run` and `task_create` quota tokens consumed before the transaction stay spent.
 
 Every refusal after the principal is known writes a deny row with `via` `capability:<name>`; the exceptions are the 429 of the route and waiter permit pools (`concurrency_cap` from a permit), which are not audited. A capacity refusal (the per-user or global cap) IS audited, with the code `capacity_reached`.
 
@@ -2867,9 +2874,11 @@ Every refusal after the principal is known writes a deny row with `via` `capabil
 | 409 | `idempotency_key_used` | start | the key's run no longer exists; use a new key |
 | 409 | `request_in_progress` | start | another start of this user held the start lock for 10 seconds; retry with the same key |
 | 429 | `task_budget_exceeded` | start | the task's nested-call budget is used up (`KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK`); PERMANENT for this task |
+| 429 | `task_spend_exceeded` | model calls | the task's model-spend ceiling (`budget`) is reached; PERMANENT for this task, no `Retry-After`; a different code from `task_budget_exceeded`; see "Task budgets" |
+| 503 | `task_spend_unavailable` | model calls | the task's ceiling could not be checked (a store error); `Retry-After: 1`; retry |
 | 429 | `too_many_runs` | start | the task already has `KUBECLAW_AGENT_MAX_PER_TASK` running children; clears when one ends; `Retry-After: 5` |
 | 429 | `concurrency_cap` | all | a route permit pool or the waiter permits is full (`Retry-After: 1`, not audited) |
-| 429 | `capacity_reached` | start | the user's cap of 20 running background tasks or the global `KUBECLAW_AGENT_MAX_BACKGROUND`; the message is `capacity_reached: too many running background tasks (limit 20)` or `capacity_reached: too many subagents are running; try later`; `Retry-After: 5`; audited with the code `capacity_reached`; clears when a run ends. Children share the user's cap of 20 with the user's model-started background tasks |
+| 429 | `capacity_reached` | start | the user's running-task limit (20 by default, `KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL`) or the global `KUBECLAW_AGENT_MAX_BACKGROUND`; the message is `capacity_reached: too many running background tasks (limit 20)` or `capacity_reached: too many subagents are running; try later`; `Retry-After: 5`; audited with the code `capacity_reached`; clears when a run ends. Children share the user's limit (20 by default) with the user's model-started background tasks |
 | 503 | `start_busy` | start | every start slot is held by other users' starts; retry (`Retry-After: 1`) |
 | 503 | `database_busy` | start | a deadlock or lock failure in the start transaction; nothing was written; retry (`Retry-After: 1`) |
 | 503 | `agent_runs_unavailable` | start | no launcher in this coordinator |
@@ -2886,7 +2895,18 @@ The child's deadline is `deadline_seconds` (30 to 86400; default the profile's d
 
 ### Cap and accounting
 
-One start costs one unit of your task's nested-call budget (`KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK`, default 256; the unit is charged only by a start that succeeds; a refusal charges nothing), at most `KUBECLAW_AGENT_MAX_PER_TASK` (default 4) of your children run at once, and each child counts toward the user's 20 running background tasks, `KUBECLAW_AGENT_MAX_BACKGROUND` and the `agent_run` and `task_create` quotas. Reads, lists and cancels spend nothing.
+One start costs one unit of your task's nested-call budget (`KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK`, default 256; the unit is charged only by a start that succeeds; a refusal charges nothing), at most `KUBECLAW_AGENT_MAX_PER_TASK` (default 4) of your children run at once, and each child counts toward the user's running-task limit (20 by default, `KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL`), `KUBECLAW_AGENT_MAX_BACKGROUND` and the `agent_run` and `task_create` quotas. Reads, lists and cancels spend nothing.
+
+### Task budgets
+
+A task budget is a ceiling on the model spend of one of your tasks, tokens or cost or both, that the OPERATOR sets in your manifest as `uses.task_budget` ([section 1](#1-declare-uses)) and that you may narrow for a single task with `budget` in the task metadata ([5g](#5g-background-tasks)). With neither, nothing changes for you.
+
+- **What it bounds.** The model calls of the whole TREE of the task: your own calls with the task delegation, every background run you start under it, every foreground run started inside the tree, and every capability, tool and sandbox call made inside those runs that reaches a model through the gateway. It is checked before every model call: the runs' loops, compaction and final report, and `/v1/messages`, `/v1/chat/completions` and `/v1/embeddings` for you.
+- **What is counted.** Per call: uncached input, cache creation, cache reads and output tokens added together (cache reads count at full weight, so a token ceiling is reached sooner than the bill suggests), and the call's priced cost in micro-USD (a model without a price counts 0; use a token ceiling when the install has no price table). A call that ends with no usage block adds nothing.
+- **What you see.** The model call is refused with `429 task_spend_exceeded`, message `task_spend_exceeded: task budget reached (tokens); the task can make no more model calls` (or `(cost)`), and no `Retry-After`, because a task budget never resets: treat it as final for the task. The refusal is `503 task_spend_unavailable`, `Retry-After: 1`, when the ceiling could not be read; retry it. Both codes are DISTINCT from `429 task_budget_exceeded`, the cap on your task's nested calls (`KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK`), which keeps its code and message: do not treat them as one. A model call of a run you started that is refused ends that run `failed` with the same text as its reason. A gateway call refused for a spent task budget has already used one nested-call count and one `llm_call` quota unit, because admission runs first, so a loop that keeps calling after `task_spend_exceeded` burns both: stop at the first one.
+- **Nothing is cancelled.** Exceeding the budget ends no task and no run. You can still read results, cancel children, make calls that use no model and complete the task with what you have.
+- **Read it.** The delegation response carries `budget` and `spent` ([5g](#5g-background-tasks)): stop starting work when little is left. The counter is written after a call ends, so it can lag, and the ceiling can be overshot by the calls in flight across all coordinator replicas when it is crossed.
+- **Honest limits.** It guards against your own loop bugs, not against a capability that chooses to escape it, and it is not a security boundary: a call made with your service token (the workload-identity exchange or an admin-minted token) or a guard's or hook's service token carries no tree and is bounded only by the user, group and channel budgets. A task you create while inside a tree starts its own, independent budget, so the operator's running-task limit and the user's budgets are what bound the total. Fail-closed applies to budgeted trees only: if the root row cannot be read, their model calls are refused (`task_spend_unavailable`) while every other call carries on. If you start a run and the coordinator cannot read the run's scope and budget at its start, the run ends `failed` with the existing text `the subagent could not be run`, not with a budget text.
 
 ### Lifecycle: cascade and the unread result
 
@@ -2931,6 +2951,73 @@ Reach is evaluated at start: the live manifest decides. A running child is not s
 The run's context is `origin: not_direct`, so per-user service credentials are not available to its tools, the same as for background runs.
 
 The run's tools are the profile's tools narrowed by the user's grants and the channel ceiling, exactly as for a model-started run. They are NOT bounded by your own `uses`, but the optional `tools` ceiling of your `uses.agents` entry narrows them (below). Listing a profile in `uses.agents` therefore lets your capability drive that profile's whole tool set with task text of its own choosing, as the user, so operators must review the profile's tools before listing it (risk 312). Declare only the profiles you need, and say in your own documentation what task text you send.
+
+## Orchestration recipes
+
+These recipes show how a capability coordinates many runs for one task. Each uses only what this guide already defines and names the section that defines it. The plan (which units of work exist, in what order, what counts as done) stays in your code. The recipes add no platform feature.
+
+### 1. What the platform gives you, and what it does not do
+
+The platform gives you: a background task with your own `external_id`, a deadline and a task delegation ([5g](#5g-background-tasks)); child agent runs under that task, started with `POST /v1/agent-runs` and `background: true`, with idempotent starts, reads, a long-poll `wait`, a list and cancel ([5q](#background-runs-task-token)); the caps that bound them ([5q, "Cap and accounting"](#cap-and-accounting)); an optional model-spend ceiling ([5q, "Task budgets"](#task-budgets)); and cancellation of every child when the parent ends ([5q, "Lifecycle"](#lifecycle-cascade-and-the-unread-result)).
+
+It deliberately does NOT: start a conversation turn on its own for you (a task ending is announced to the user, [5g](#5g-background-tasks), and to you out of band, [5o](#5o-task-completion-hook-out-of-band-notification), and that is all); let a run start further runs (a run of yours is one level deep, [5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)); hold shared state between your runs for you; or start a run again after it failed. Dependency graphs, queues, retries, shared context and judging a result are your code.
+
+### 2. Fan-out and fan-in
+
+1. Get the task delegation and refresh it before `expires_in_seconds` runs out ([5g](#5g-background-tasks)).
+2. For each unit of work, start one run under your task with a STABLE `Idempotency-Key`, for example `<external_id>:<unit id>` ([5q, "Idempotency"](#idempotency)). A replayed start answers `200` with the current state of the same run, so a restarted engine that repeats the loop finds its runs instead of starting a second set.
+3. List your runs with `GET /v1/agent-runs` ([5q](#read-wait-list-and-cancel-your-own-runs-only)) to see what already exists after a restart.
+4. Wait for each run with `GET /v1/agent-runs/<id>?wait=25` and read its `result` once it is `terminal`.
+5. Read EVERY result before you complete the parent: completing the task cancels the children that still run, and your token is then refused with `401 task_ended` ([5q, "Lifecycle"](#lifecycle-cascade-and-the-unread-result)).
+
+### 3. A worker pool inside the caps
+
+At most `KUBECLAW_AGENT_MAX_PER_TASK` of your children run at once (4 by default), and they share the user's running-task limit and the install's global cap with everything else the user and the install run ([5q, "Cap and accounting"](#cap-and-accounting)). A start beyond a cap is refused and writes nothing: `429 too_many_runs` (a child of yours must end first) and `429 capacity_reached` (the user's or the install's limit) both carry `Retry-After: 5` ([5q errors](#errors-at-a-glance-background-routes)). Write the pool as a refilling loop: keep a queue of units in your own memory or store, start units until a start answers `429`, wait on the runs you hold, and each time one ends start the next unit with its own key. Honour `Retry-After` and back off where none is sent. Size the pool to the cap, not above it: a start refused for capacity can keep the quota tokens it consumed.
+
+### 4. Waking up
+
+There is no platform timer and no callback into your engine. You wake on one of these, all of which you drive:
+
+- **A child ends.** Block on `GET /v1/agent-runs/<id>?wait=25`, or list your runs and look at `terminal` ([5q](#read-wait-list-and-cancel-your-own-runs-only)).
+- **A child needs the user.** A run of an opted-in profile that parks on an approval moves to `waiting`, and a transition-wait returns when it does ([5q, "Approvals inside background runs"](#approvals-inside-background-runs)). Do nothing for the approval itself: the user decides it.
+- **Your own clock.** Keep your own timer. The task delegation refresh is a natural tick, and your task's deadline bounds the whole thing ([5g](#5g-background-tasks)). You cannot create a schedule ([5d](#5d-turn-schedules-and-capabilities)).
+- **Your task ends.** The completion hook ([5o](#5o-task-completion-hook-out-of-band-notification)) tells you the outcome, for example to notify a user who is offline.
+
+### 5. Shared context
+
+The platform holds no shared state between your runs for you. Two places exist: the warm sandbox and task volume the operator can register for an engine that runs shell commands, where the runs of one task share `/work` ([porting checklist, item 14](#checklist)), and your own store keyed by your task's `external_id` (and the user, never across users: [porting checklist, items 1 and 2](#checklist)). Put what a run must know in its `task` text, at most 16000 characters ([5q](#start-post-v1agent-runs-with-background-true)), and read what it found from its `result`; keep anything larger in your store and pass a key.
+
+### 6. Retries
+
+A failed run is not started again by the platform. Retry in your own loop and bound it:
+
+- The SAME `Idempotency-Key` for the SAME unit means "that run": a start with it finds the existing run, whatever its outcome ([5q, "Idempotency"](#idempotency)). So a lost answer is safe to repeat.
+- A DELIBERATE new attempt at a unit whose run ended badly needs a NEW key, for example `<external_id>:<unit id>:attempt-2`.
+- Bound the attempts per unit, and back off on `429` and `503` (honour `Retry-After`). `task_spend_exceeded`, `task_budget_exceeded`, `401 task_ended` and `409 task_not_running` are final: do not retry them.
+- A refused start burns no key, but it can keep the quota tokens it spent ([5q errors](#errors-at-a-glance-background-routes)), so a tight retry loop pays quota for every attempt.
+
+### 7. A coverage loop bounded by a task budget
+
+A loop that starts a run per item until everything is covered can run away through your own bug. Bound it:
+
+1. Ask the operator for `uses.task_budget` ([section 1](#1-declare-uses)), and send a smaller `budget` in the task metadata when this task needs less ([5g](#5g-background-tasks)).
+2. Each time you refresh the task delegation, read `budget` and `spent` from the response ([5g](#5g-background-tasks)). Stop starting runs when what is left is smaller than one run is likely to use; the numbers lag a little and the ceiling can be overshot by the calls in flight.
+3. Treat `task_spend_exceeded` as final for the task ([5q, "Task budgets"](#task-budgets)): read every result you already have, cancel what still runs, and complete the task with the coverage you reached. Do not retry it: each refused call has already used a nested-call count and a quota unit.
+4. Remember what the budget does not bound: calls made with your service token or a guard's carry no tree, and a task you create inside the tree starts its own budget ([5q, "Task budgets"](#task-budgets)). The ceiling guards against your own loop bugs, not against a capability that chooses to escape it.
+
+### 8. An evaluator
+
+To judge a result, start a second run (a profile you declared in `uses.agents`) whose `task` text holds the first run's `result` and the question, or judge it in your own code. Either way the decision is yours: read the verdict from the second run's `result`, then decide whether to accept the unit, start a new attempt under a new key (recipe 6) or leave it out. The second run is one more child under the same task, so it counts toward the caps and the budget. A result is untrusted model output ([porting checklist, item 11](#checklist)); parse it strictly and treat anything else as "not accepted".
+
+### 9. A failure checklist
+
+- **Your engine restarts.** Repeat the loop with the same keys: starts find their runs ([recipe 2](#2-fan-out-and-fan-in)). Keep no state that cannot be rebuilt from your store and `GET /v1/agent-runs`.
+- **You lose the delegation.** Ask for another with your service token ([5g](#5g-background-tasks)). `409 task_not_running` means the task is over: stop.
+- **The parent's deadline comes.** Your task and its children end together; a start with under 30 seconds left is `409 task_deadline_too_close` ([5q, "Deadline"](#deadline)). Plan to finish before it.
+- **The parent is cancelled.** The children are cancelled with it and your token answers `401 task_ended`: final ([5q, "Lifecycle"](#lifecycle-cascade-and-the-unread-result)).
+- **The budget is spent.** `task_spend_exceeded`: finish with what you have (recipe 7).
+- **A cap is full.** Wait and refill (recipe 3); do not start more than the pool allows.
+- **A run is `waiting`.** It waits for the user; it is not failed ([5q, "Approvals inside background runs"](#approvals-inside-background-runs)).
 
 ## Porting an agent framework
 
@@ -3175,7 +3262,7 @@ the checks on `PUT /admin/registry/capabilities/<name>` (`kubeclaw-admin registr
 | `hook_config` | object keyed by a declared hook name | no | `{}` | Per-hook settings (below). A key must name a hook that `hooks` declares, once. |
 | `approval_tools` | array of at most 64 unique tool names or `"*"` | no | `[]` | Tools whose calls wait for the user's approval (section 5f-1). |
 | `parallel_tools` | array of at most 64 unique tool names or `"*"` | no | `[]` | Tools whose calls may overlap within a turn (section 5f-2); an item also in `approval_tools` is gated and runs alone (warning). |
-| `uses` | object | no | `{}` | Spend and reach declared for the delegation token: `llm`, `embeddings`, `chat`, `attachments`, `tasks` (booleans), `agents` (at most 20 entries, each a profile name or `{profile, tools}`, section 5q), `capabilities` (names of other capabilities). Section 1. |
+| `uses` | object | no | `{}` | Spend and reach declared for the delegation token: `llm`, `embeddings`, `chat`, `attachments`, `tasks` (booleans), `task_budget` (capabilities only: `{tokens, cost_microusd}`, each an integer from 1 to 1000000000000, at least one member; the operator's model-spend ceiling of each task, section 5q "Task budgets"), `agents` (at most 20 entries, each a profile name or `{profile, tools}`, section 5q), `capabilities` (names of other capabilities). Section 1. |
 | `identity_claims` | object | no | none (no claim is disclosed) | What the identity token discloses about the user: `username`, `email`, `conversation_kind` (booleans) and `groups` (`true`, or an object `{prefixes, sources}`, at least one of the two, `prefixes` 1 or more strings of at most 128 characters, `sources` `local`, `oidc:*` or `oidc:<issuer>`). Section 5c. |
 | `workload` | object `{namespace, service_account}` | no | none | The Kubernetes ServiceAccount the capability runs as, so it can exchange its pod token for a delegation (section 5h "The exchange"). `namespace` must not be the KubeClaw namespace; the pair may be declared by one capability only. Setting or changing it needs the actor to dominate the capability's service principal's grants. |
 | `upstream` | object `{credential}` | no | none | Registers a third-party MCP server the coordinator reaches through the broker (section 5k-1). |
@@ -3266,6 +3353,7 @@ Common causes:
 | 404 with an empty body on `/v1/tasks/...` | unknown id or another capability's id; right after `tools/call` retry for 30 s ([section 5g](#5g-background-tasks)). The probe is audited under `task-probe:<your capability>` (at most one row per minute) |
 | 401 `task_ended` | the task ended: stop using its task delegation; ask the operator (`kubeclaw-admin task get <id>`) why |
 | 429 `task_budget_exceeded` | the task made `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK` nested calls |
+| 429 `task_spend_exceeded` / 503 `task_spend_unavailable` | the task's model-spend ceiling is reached (final, no `Retry-After`) / could not be checked (retry after 1 s); not the nested-call code above (section 5q, "Task budgets") |
 | 429 `service_budget_exceeded` | a service-mode caller made `KUBECLAW_GATEWAY_MAX_SERVICE_CALLS_PER_MINUTE` charged calls in the current 60 s window (all call kinds share it); wait `Retry-After` seconds. No audit row of its own is written by the charge |
 | 401 `invalid_workload_token` on the token exchange | the exchange refused the token; every cause renders this one body. The operator finds the cause with `kubeclaw-admin audit authz --resource service-token:<cap>` (or `service-token:unknown`); the reasons are `precheck_*`, `review_*` and `mapping_missing`. Causes: wrong audience (must be `kubeclaw`); expired or under 5 s left; not pod-bound (use a projected volume, not a Secret token or a bare `kubectl create token`); a ServiceAccount no manifest declares; a manifest whose `workload` was removed |
 | 403 `principal_disabled` on the token exchange | `svc:<cap>` is disabled: `kubeclaw-admin user enable svc:<cap>` |

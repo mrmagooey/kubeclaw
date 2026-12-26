@@ -615,6 +615,8 @@ mod calls {
             &w.pool,
             &NewTask {
                 scope_from: Some(w.parent.id.0),
+                budget: None,
+                max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
                 chain_depth: 0,
                 source: "capability",
                 id: None,
@@ -778,6 +780,7 @@ mod calls {
             depth: 0,
             nest: false,
             scope_task: Some(w.parent.id.0),
+            budget_root: None,
         };
         ctx
     }
@@ -1002,6 +1005,7 @@ mod calls {
             depth: 0,
             nest: false,
             scope_task: Some(other),
+            budget_root: None,
         };
         let pool = w.pool.clone();
         drive_sabotaged(&w, ctx, async move {
@@ -1183,6 +1187,7 @@ mod calls {
             depth: 0,
             nest: false,
             scope_task: Some(task.id.0),
+            budget_root: None,
         };
         run_turn(&deps, ctx, Some("go".into()), Vec::new())
             .await

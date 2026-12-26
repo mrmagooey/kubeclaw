@@ -583,6 +583,7 @@ fn guard_ctx(principal: Uuid, source: Source) -> usage::UsageContext {
         agent_run_id: None,
         source,
         via: None,
+        tree: None,
     }
 }
 
@@ -1078,6 +1079,7 @@ async fn turn_world(gw: &Gw) -> (Uuid, String) {
             .unwrap(),
     );
     let claims = DelegationClaims {
+        tree: None,
         cid: Some(DelegationClaims::test_turn_cid()),
         agent_run: None,
         guard_hops: None,
@@ -1102,6 +1104,7 @@ async fn service_token(gw: &Gw) -> (Uuid, String) {
         gw_grant(&gw.pool, "user", &svc.to_string(), r).await;
     }
     let claims = DelegationClaims {
+        tree: None,
         cid: None,
         agent_run: None,
         guard_hops: None,
@@ -1615,6 +1618,7 @@ async fn a_stream_cut_by_the_turn_ending_records_its_scanned_usage_exactly_once(
         .register("t-end", PrincipalId(Uuid::nil()), 0, 4)
         .unwrap();
     let tok = gw.mint(DelegationClaims {
+        tree: None,
         cid: Some(DelegationClaims::test_turn_cid()),
         agent_run: None,
         guard_hops: None,
@@ -1697,6 +1701,7 @@ async fn a_chat_stream_cut_by_the_turn_ending_records_its_scanned_usage_exactly_
         .register("t-end", PrincipalId(Uuid::nil()), 0, 4)
         .unwrap();
     let claims = DelegationClaims {
+        tree: None,
         cid: Some(DelegationClaims::test_turn_cid()),
         agent_run: None,
         guard_hops: None,
@@ -2156,6 +2161,7 @@ async fn a_stream_holds_its_reservation_until_it_ends_and_a_turn_end_cut_release
         .register("t-end", PrincipalId(Uuid::nil()), 0, 4)
         .unwrap();
     let tok = gw.mint(DelegationClaims {
+        tree: None,
         cid: Some(DelegationClaims::test_turn_cid()),
         agent_run: None,
         guard_hops: None,
@@ -2382,6 +2388,7 @@ async fn a_non_streaming_call_cut_by_the_turn_ending_releases_its_reservation() 
         .register("t-end", PrincipalId(Uuid::nil()), 0, 4)
         .unwrap();
     let tok = gw.mint(DelegationClaims {
+        tree: None,
         cid: Some(DelegationClaims::test_turn_cid()),
         agent_run: None,
         guard_hops: None,
@@ -2448,4 +2455,111 @@ async fn a_failing_budget_read_inserts_no_reservation() {
     };
     let ((s, text, _), ()) = tokio::join!(call, peek);
     assert_eq!(s, 200, "{text}");
+}
+
+async fn budgeted_root(pool: &PgPool, principal: PrincipalId) -> Uuid {
+    use kubeclaw_store::task::{self, CreateOutcome, NewTask, MAX_RUNNING_TASKS_PER_PRINCIPAL};
+    use kubeclaw_store::task_budget::TaskBudgetValues;
+    kubeclaw_test_support::fixtures::insert_channel(pool, "chan-tb", "none").await;
+    let conv = kubeclaw_store::conversation::load_or_create_conversation(pool, "chan-tb", "c1")
+        .await
+        .unwrap();
+    let nt = NewTask {
+        scope_from: None,
+        chain_depth: 0,
+        source: "capability",
+        id: None,
+        global_cap: None,
+        capability: "echo",
+        external_id: "e1",
+        principal,
+        channel_instance: "chan-tb",
+        conversation_ref: "c1",
+        conversation_id: conv.0,
+        origin_turn_id: "turn-1",
+        description: "scan",
+        deadline_seconds: 3600,
+        refuse: None,
+        origin_tool: None,
+        parent: None,
+        budget: Some(TaskBudgetValues {
+            tokens: Some(1_000_000),
+            cost_microusd: Some(1_000_000),
+        }),
+        max_running_per_principal: MAX_RUNNING_TASKS_PER_PRINCIPAL,
+    };
+    match task::create_task(pool, &nt).await.unwrap() {
+        CreateOutcome::Created(r) => r.id.0,
+        other => panic!("expected Created, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_recorder_adds_to_the_root_row_for_a_tree_context_and_not_otherwise() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice").await;
+    let root = budgeted_root(&pool, alice).await;
+    let st = settings(PRICES);
+    let m = usage::Measured {
+        model: MODEL.into(),
+        split: usage::Split {
+            uncached_input: 5,
+            cache_creation: 2,
+            cache_read: 3,
+            output: 4,
+        },
+    };
+    let spent = |pool: PgPool| async move {
+        let r = kubeclaw_store::task_budget::read_spend(&pool, root)
+            .await
+            .unwrap()
+            .unwrap();
+        (r.spent_tokens, r.spent_cost_microusd)
+    };
+    usage::record(&pool, &st, &guard_ctx(alice.0, Source::Turn), &m).await;
+    assert_eq!(
+        spent(pool.clone()).await,
+        (0, 0),
+        "no tree: no counter write"
+    );
+    let ctx = usage::UsageContext {
+        tree: Some(root),
+        ..guard_ctx(alice.0, Source::Turn)
+    };
+    usage::record(&pool, &st, &ctx, &m).await;
+    let cost = st.prices.cost_microusd(MODEL, &m.split).unwrap();
+    assert_eq!(spent(pool.clone()).await, (14, cost));
+    // the counter runs when the ledger write fails
+    sqlx::query("ALTER TABLE llm_usage RENAME TO llm_usage_x")
+        .execute(&pool)
+        .await
+        .unwrap();
+    usage::record(&pool, &st, &ctx, &m).await;
+    assert_eq!(spent(pool.clone()).await, (28, 2 * cost));
+}
+
+#[tokio::test]
+async fn a_counter_write_for_a_deleted_task_is_not_an_error() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice").await;
+    let st = settings(PRICES);
+    let before = kubeclaw_coordinator::task_budget::RECORD_FAILURES.get();
+    let ctx = usage::UsageContext {
+        tree: Some(Uuid::new_v4()),
+        ..guard_ctx(alice.0, Source::Turn)
+    };
+    let m = usage::Measured {
+        model: MODEL.into(),
+        split: usage::Split {
+            uncached_input: 1,
+            cache_creation: 0,
+            cache_read: 0,
+            output: 1,
+        },
+    };
+    usage::record(&pool, &st, &ctx, &m).await;
+    assert_eq!(
+        kubeclaw_coordinator::task_budget::RECORD_FAILURES.get(),
+        before
+    );
 }

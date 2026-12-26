@@ -1,5 +1,6 @@
 //! The `_meta["kubeclaw/task"]` contract (spec §3). Pure: no database, no logging of attacker text.
 
+use kubeclaw_store::registry::TaskBudgetDecl;
 use serde_json::Value;
 
 pub const META_KEY: &str = "kubeclaw/task";
@@ -9,6 +10,8 @@ pub struct TaskMeta {
     pub external_id: String,
     pub deadline_seconds: u64,
     pub description: String,
+    /// The optional narrowing `budget` member (spec TQ4); validated, never clamped.
+    pub budget: Option<TaskBudgetDecl>,
 }
 
 /// The rule a malformed `_meta` violated (named in the one warn line; never the value).
@@ -20,6 +23,7 @@ pub enum MetaError {
     Description,
     ReservedPrefix,
     ReservedId,
+    Budget,
 }
 
 impl MetaError {
@@ -31,6 +35,7 @@ impl MetaError {
             MetaError::Description => "description",
             MetaError::ReservedPrefix => "external_id (the job: prefix is reserved)",
             MetaError::ReservedId => "external_id (the self id is reserved)",
+            MetaError::Budget => "budget",
         }
     }
 }
@@ -72,11 +77,28 @@ pub fn parse_task_meta(meta: &Value) -> Result<Option<TaskMeta>, MetaError> {
         .filter(|d| kubeclaw_store::task::valid_description(d))
         .ok_or(MetaError::Description)?
         .to_string();
+    let budget = parse_budget(obj.get("budget"))?;
     Ok(Some(TaskMeta {
         external_id,
         deadline_seconds,
         description,
+        budget,
     }))
+}
+
+/// `budget`: absent is no budget; present must be an object of JSON integers (`tokens`, `cost_microusd`), at least one,
+/// each in range, nothing else. `null` is present and invalid.
+fn parse_budget(raw: Option<&Value>) -> Result<Option<TaskBudgetDecl>, MetaError> {
+    let Some(raw) = raw else { return Ok(None) };
+    let obj = raw.as_object().ok_or(MetaError::Budget)?;
+    if obj.keys().any(|k| k != "tokens" && k != "cost_microusd") {
+        return Err(MetaError::Budget);
+    }
+    let member = |k: &str| -> Result<Option<u64>, MetaError> {
+        obj.get(k).map(|v| v.as_u64().ok_or(MetaError::Budget)).transpose()
+    };
+    let decl = TaskBudgetDecl { tokens: member("tokens")?, cost_microusd: member("cost_microusd")? };
+    decl.valid().then_some(Some(decl)).ok_or(MetaError::Budget)
 }
 
 #[cfg(test)]
@@ -295,5 +317,48 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    fn with_budget(b: Value) -> Value {
+        let mut m = good();
+        m[META_KEY]["budget"] = b;
+        m
+    }
+
+    #[test]
+    fn a_valid_budget_parses() {
+        let m = parse_task_meta(&with_budget(json!({"tokens": 5, "cost_microusd": 1_000_000_000_000u64}))).unwrap().unwrap();
+        assert_eq!(m.budget, Some(TaskBudgetDecl { tokens: Some(5), cost_microusd: Some(1_000_000_000_000) }));
+        let m = parse_task_meta(&with_budget(json!({"cost_microusd": 1}))).unwrap().unwrap();
+        assert_eq!(m.budget, Some(TaskBudgetDecl { tokens: None, cost_microusd: Some(1) }));
+    }
+
+    #[test]
+    fn a_malformed_budget_is_a_budget_error_each_case() {
+        for bad in [
+            json!(null),
+            json!(5),
+            json!("x"),
+            json!([]),
+            json!({}),
+            json!({"tokens": 0}),
+            json!({"tokens": -1}),
+            json!({"tokens": 1.5}),
+            json!({"tokens": 5.0}),
+            json!({"tokens": "5"}),
+            json!({"tokens": null}),
+            json!({"tokens": 1_000_000_000_001u64}),
+            json!({"cost_microusd": 0}),
+            json!({"tokens": 5, "extra": 1}),
+            json!({"tokens": 5, "cost_microusd": 0}),
+        ] {
+            assert_eq!(parse_task_meta(&with_budget(bad.clone())), Err(MetaError::Budget), "{bad}");
+        }
+        assert_eq!(MetaError::Budget.rule(), "budget");
+    }
+
+    #[test]
+    fn no_budget_member_is_no_budget() {
+        assert_eq!(parse_task_meta(&good()).unwrap().unwrap().budget, None);
     }
 }

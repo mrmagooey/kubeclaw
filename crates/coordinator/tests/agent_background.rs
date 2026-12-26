@@ -358,6 +358,22 @@ async fn start_agent_charges_task_create_and_a_refusal_leaves_no_run() {
 }
 
 #[tokio::test]
+async fn the_configured_limit_is_enforced_for_subagent_runs() {
+    let router = Router::new(vec![calls(&[start_call("c1", "a"), start_call("c2", "b"), start_call("c3", "c"), start_call("c4", "d")]), text_turn("done")]);
+    let mut w = world(router).await;
+    Arc::get_mut(&mut w.deps).expect("the deps are not shared yet").turn_control =
+        Arc::new(TurnControl::new(Duration::from_secs(60)).with_max_running_tasks_per_principal(3));
+    turn(&w).await;
+    for id in ["c1", "c2", "c3"] {
+        assert!(parent_saw(&w, id).contains("started: subagent general"), "{}", parent_saw(&w, id));
+    }
+    assert_eq!(parent_saw(&w, "c4"), kubeclaw_coordinator::task::agent::agent_limit_text(3));
+    assert!(parent_saw(&w, "c4").ends_with("(limit 3)"));
+    let tasks: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE source = 'agent' AND status <> 'cancelled'").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(tasks, 3);
+}
+
+#[tokio::test]
 async fn global_cap_refuses_the_fifty_first() {
     // R3: the cap is lowered instead of inserting 50 rows. Three starts against a cap of two.
     let limits = AgentRunLimits { max_background: 2, ..AgentRunLimits::default() };
@@ -761,7 +777,7 @@ async fn gateway_refuses_task_mode_claims_for_agent_tasks() {
             .as_ref()
             .unwrap()
             .mint_delegation(
-                &DelegationClaims { cid: None,
+                &DelegationClaims { tree: None, cid: None,
                     agent_run: None,
                     guard_hops: None,
                     sub: w.principal.0.to_string(),
@@ -835,6 +851,8 @@ async fn lease_recovery_fails_expired_runs_and_keeps_pending_and_live_ones() {
         &w.pool,
         &store_task::NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "agent",
             id: Some(running_run),
@@ -1016,6 +1034,8 @@ async fn a_failed_task_completion_in_recovery_is_retried_by_the_sweep() {
         &w.pool,
         &store_task::NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "agent",
             id: Some(run),

@@ -164,7 +164,7 @@ async fn gw_world(rules: Option<Arc<OutputRules>>) -> Gw {
     kubeclaw_store::conversation::load_or_create_conversation(&pool, "chan", "conv").await.unwrap();
     let token = ring
         .mint_delegation(
-            &DelegationClaims { cid: None,
+            &DelegationClaims { tree: None, cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: svc.to_string(),
@@ -192,6 +192,8 @@ async fn cap_task(gw: &Gw, ext: &str, origin: Option<&str>) -> TaskRow {
         &gw.pool,
         &NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "capability",
             id: None,
@@ -493,6 +495,8 @@ async fn ended_run_with_open_task(pool: &PgPool, principal: PrincipalId, name: &
         pool,
         &task::NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "agent",
             id: Some(run),
@@ -599,7 +603,7 @@ async fn launcher_preview_is_filtered() {
         token_exp: Utc::now().timestamp() + 125,
         profile: "general".into(),
         task: "go".into(),
-        attachments: vec![], ceiling: None,
+        attachments: vec![], ceiling: None, tree: None,
     };
     let outcome = tokio::time::timeout(HANG, launcher.start(req)).await.unwrap();
     assert!(matches!(outcome, AgentRunOutcome::Ok(_)), "{outcome:?}");

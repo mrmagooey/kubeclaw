@@ -191,7 +191,7 @@ async fn world(o: Opts) -> W {
 impl W {
     /// Turn-mode claims bound to a call opened now on the world's live turn (held for the rest of the test).
     fn claims(&self, via: &str) -> DelegationClaims {
-        let mut c = DelegationClaims { cid: Some(DelegationClaims::test_turn_cid()),
+        let mut c = DelegationClaims { tree: None, cid: Some(DelegationClaims::test_turn_cid()),
             agent_run: None,
             guard_hops: None,
             sub: self.principal.0.to_string(),
@@ -342,7 +342,7 @@ async fn only_turn_capability_tokens_start_runs() {
     let w = world(Opts::default()).await;
     // A Service token: the capability's own service principal.
     let svc = seed_service_principal(&w.pool, "echo").await;
-    let service = DelegationClaims { cid: None,
+    let service = DelegationClaims { tree: None, cid: None,
         agent_run: None,
         guard_hops: None,
         sub: svc.0.to_string(),
@@ -358,7 +358,7 @@ async fn only_turn_capability_tokens_start_runs() {
     };
     // A Task token: a running task of `echo`, whose principal is the user.
     let task = common::create_task_row(&w.pool, w.principal, CHAN, CONV, "echo", "ext-1", None).await;
-    let task_claims = DelegationClaims { cid: None,
+    let task_claims = DelegationClaims { tree: None, cid: None,
         agent_run: None,
         guard_hops: None,
         sub: w.principal.0.to_string(),
@@ -967,4 +967,17 @@ async fn a_client_that_disconnects_cancels_the_run_and_frees_its_permits() {
     // The permits came back: a later request is accepted and runs (its model answers at once).
     let (status, v) = w.go().await;
     assert_eq!(status, 200, "the permits were released: {v}");
+}
+
+#[tokio::test]
+async fn a_gateway_started_foreground_run_takes_its_root_from_the_claim_tree() {
+    let script = Script::new(ok_result());
+    let w = world(Opts { launcher: Some(script.clone()), ..Opts::default() }).await;
+    let root = Uuid::new_v4();
+    let mut with_tree = w.claims(VIA);
+    with_tree.tree = Some(root.to_string());
+    assert_eq!(w.post(&w.token(&with_tree), &go()).await.0, 200);
+    assert_eq!(w.post(&w.token(&w.claims(VIA)), &go()).await.0, 200);
+    let seen = script.seen.lock().unwrap();
+    assert_eq!(seen.iter().map(|r| r.tree).collect::<Vec<_>>(), vec![Some(root), None], "the root is the verified claim's tree, and none without one");
 }

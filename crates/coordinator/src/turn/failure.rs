@@ -218,7 +218,8 @@ pub fn from_background_start(result: &serde_json::Value) -> Option<FailureCode> 
         return None;
     }
     let text = result["content"][0]["text"].as_str().unwrap_or("");
-    if [bt::JOB_CAPACITY_TEXT, bt::JOB_QUOTA_TEXT, bt::JOB_LIMIT_TEXT, bt::JOB_ANONYMOUS_TEXT].contains(&text) {
+    let limit_text = text.starts_with(bt::JOB_LIMIT_PREFIX) && text.ends_with(')');
+    if limit_text || [bt::JOB_CAPACITY_TEXT, bt::JOB_QUOTA_TEXT, bt::JOB_ANONYMOUS_TEXT].contains(&text) {
         Some(FailureCode::QuotaExceeded)
     } else {
         Some(FailureCode::ToolUnavailable)
@@ -356,10 +357,21 @@ mod tests {
         use FailureCode as F;
         let e = |t: &str| json!({"content": [{"type": "text", "text": t}], "isError": true});
         assert_eq!(from_background_start(&json!({"content": [{"type": "text", "text": bt::job_started("1", "x")}], "isError": false})), None);
-        for t in [bt::JOB_CAPACITY_TEXT, bt::JOB_QUOTA_TEXT, bt::JOB_LIMIT_TEXT, bt::JOB_ANONYMOUS_TEXT] {
+        for t in [bt::JOB_CAPACITY_TEXT, bt::JOB_QUOTA_TEXT, bt::JOB_ANONYMOUS_TEXT] {
             assert_eq!(from_background_start(&e(t)), Some(F::QuotaExceeded), "{t}");
         }
+        assert_eq!(from_background_start(&e(&bt::job_limit_text(20))), Some(F::QuotaExceeded));
         assert_eq!(from_background_start(&e(bt::JOB_REGISTRATION_FAILED_TEXT)), Some(F::ToolUnavailable));
+    }
+
+    #[test]
+    fn the_failure_classifier_matches_the_job_limit_prefix_at_any_limit() {
+        use crate::task::background_text as bt;
+        let e = |t: &str| json!({"content": [{"type": "text", "text": t}], "isError": true});
+        for limit in [1, 7, 20, 500] {
+            assert_eq!(from_background_start(&e(&bt::job_limit_text(limit))), Some(FailureCode::QuotaExceeded), "{limit}");
+        }
+        assert_eq!(from_background_start(&e(bt::JOB_LIMIT_PREFIX)), Some(FailureCode::ToolUnavailable), "an unterminated text is not the limit text");
     }
 
     #[test]

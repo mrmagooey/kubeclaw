@@ -525,7 +525,8 @@ async fn delegation_run(
     let token = state
         .keyring
         .mint_delegation(
-            &DelegationClaims { cid: None,
+            // A budgeted capability task is the root of its tree: its own token is counted against it.
+            &DelegationClaims { tree: live.budgeted.then(|| live.id.0.to_string()), cid: None,
                 agent_run: None,
                 // A guard's own service token -> task delegation must not reset its hop chain (C8).
                 guard_hops: claims.guard_hops,
@@ -545,6 +546,11 @@ async fn delegation_run(
         )
         .map_err(internal("minting a task delegation failed"))?;
     crate::task::audit_task(&state.pool, &row, "allow", "task delegation minted").await;
+    let (budget, spent) = crate::task_budget::views(
+        kubeclaw_store::task_budget::TaskBudgetValues { tokens: live.budget_tokens, cost_microusd: live.budget_cost_microusd },
+        live.spent_tokens,
+        live.spent_cost_microusd,
+    );
     // (never log `token` -- a bearer credential.)
     Ok((
         [(CACHE_CONTROL, "no-store")],
@@ -552,6 +558,8 @@ async fn delegation_run(
             "delegation": token,
             "expires_in_seconds": ttl.as_secs(),
             "deadline_at": live.deadline_at.to_rfc3339(),
+            "budget": budget,
+            "spent": spent,
         })),
     )
         .into_response())

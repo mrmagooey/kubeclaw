@@ -42,6 +42,8 @@ async fn world() -> World {
 async fn capability_task(w: &World, ext: &str) -> TaskRow {
     let nt = NewTask {
         scope_from: None,
+        budget: None,
+        max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
         chain_depth: 0,
         source: "capability",
         id: None,
@@ -471,6 +473,8 @@ async fn start_child_on(
     let ext = format!("agent:{id}");
     let nt = NewTask {
         scope_from: None,
+        budget: None,
+        max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
         chain_depth: 0,
         source: "agent",
         id: Some(id),
@@ -745,6 +749,8 @@ async fn race(w: &World, parent: &TaskRow, max_children: i64, max_nested: i32) -
             let ext = format!("agent:{id}");
             let nt = NewTask {
                 scope_from: None,
+                budget: None,
+                max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
                 chain_depth: 0,
                 source: "agent",
                 id: Some(id),
@@ -1806,6 +1812,8 @@ fn atomic_task<'a>(
 ) -> NewTask<'a> {
     NewTask {
         scope_from: None,
+        budget: None,
+        max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
         chain_depth: 0,
         source: "agent",
         id: Some(id),

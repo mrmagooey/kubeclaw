@@ -62,6 +62,18 @@ async fn call_on(
     channel: &str,
     conv_ref: &str,
 ) -> String {
+    call_limited(w, f, principal, channel, conv_ref, None).await
+}
+
+/// `call_on` with the per-user running-task limit set (`None` keeps the default).
+async fn call_limited(
+    w: &W,
+    f: Arc<FakeCapability>,
+    principal: PrincipalId,
+    channel: &str,
+    conv_ref: &str,
+    limit: Option<u32>,
+) -> String {
     // A UNIQUE tool_use id per call: `result_text` returns the first match in the request, and a conversation's
     // history keeps every earlier call's result.
     let id = format!("call-{}", uuid::Uuid::new_v4().simple());
@@ -69,12 +81,18 @@ async fn call_on(
         tool_call(&id, "echo__slow_task", json!({})),
         done(),
     ]));
-    let deps: TurnDeps = rich_deps(
+    let mut deps: TurnDeps = rich_deps(
         w.pool.clone(),
         llm.clone(),
         f,
         Arc::new(RecordingSink::default()),
     );
+    if let Some(limit) = limit {
+        deps.turn_control = Arc::new(
+            kubeclaw_coordinator::turn::control::TurnControl::default()
+                .with_max_running_tasks_per_principal(limit),
+        );
+    }
     let ctx = turn_ctx(&w.pool, principal, channel, conv_ref).await;
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
@@ -448,6 +466,35 @@ async fn task_create_quota_is_charged_to_the_original_principal_and_exhaustion_b
 }
 
 #[tokio::test]
+async fn the_configured_limit_is_enforced_for_capability_tasks() {
+    let w = world(json!({"tasks": true}), true).await;
+    let bob = insert_user(&w.pool, "bob").await;
+    grant_both(&w.pool, &bob, "chan-1", "capability:echo").await;
+    for i in 0..3 {
+        let seen = call_limited(&w, fake(Some(slow_task_meta(&format!("t-{i}"), 3600, "d")), false), w.principal, "chan-1", "c1", Some(3)).await;
+        assert!(seen.contains("started"), "{seen}");
+    }
+    let seen = call_limited(&w, fake(Some(slow_task_meta("t-3", 3600, "d")), false), w.principal, "chan-1", "c1", Some(3)).await;
+    assert_eq!(seen, kubeclaw_coordinator::task::task_limit_text(3));
+    assert!(seen.ends_with("(limit 3)"), "{seen}");
+    // Another user is unaffected.
+    let seen = call_limited(&w, fake(Some(slow_task_meta("b-0", 3600, "d")), false), bob, "chan-1", "cb", Some(3)).await;
+    assert!(seen.contains("started"), "{seen}");
+}
+
+#[tokio::test]
+async fn a_limit_above_twenty_admits_more_than_twenty_running_tasks() {
+    let w = world(json!({"tasks": true}), true).await;
+    for i in 0..25 {
+        let seen = call_limited(&w, fake(Some(slow_task_meta(&format!("t-{i}"), 3600, "d")), false), w.principal, "chan-1", "c1", Some(25)).await;
+        assert!(seen.contains("started"), "{i}: {seen}");
+    }
+    assert_eq!(count(&w.pool).await, 25);
+    let seen = call_limited(&w, fake(Some(slow_task_meta("t-25", 3600, "d")), false), w.principal, "chan-1", "c1", Some(25)).await;
+    assert_eq!(seen, kubeclaw_coordinator::task::task_limit_text(25));
+}
+
+#[tokio::test]
 async fn the_twenty_first_running_task_is_refused_and_an_anonymous_principal_cannot_start_one() {
     let w = world(json!({"tasks": true}), true).await;
     for i in 0..20 {
@@ -467,7 +514,7 @@ async fn the_twenty_first_running_task_is_refused_and_an_anonymous_principal_can
         "c1",
     )
     .await;
-    assert_eq!(seen, kubeclaw_coordinator::task::TASK_LIMIT_TEXT);
+    assert_eq!(seen, kubeclaw_coordinator::task::task_limit_text(20));
     assert_eq!(
         task::find_by_external_id(&w.pool, "capability", "echo", "t-20")
             .await
@@ -712,4 +759,65 @@ async fn the_task_row_records_the_raw_originating_tool_and_null_for_an_unsafe_na
         .unwrap()
         .expect("a task row for the unsafe-named tool");
     assert_eq!(row.origin_tool, None);
+}
+
+fn meta_with_budget(ext: &str, budget: serde_json::Value) -> serde_json::Value {
+    let mut m = slow_task_meta(ext, 3600, "budgeted");
+    m["kubeclaw/task"]["budget"] = budget;
+    m
+}
+
+async fn stored_budget(pool: &PgPool, ext: &str) -> (Option<i64>, Option<i64>) {
+    let row = task::find_by_external_id(pool, "capability", "echo", ext)
+        .await
+        .unwrap()
+        .expect("a task row");
+    (row.budget_tokens, row.budget_cost_microusd)
+}
+
+#[tokio::test]
+async fn a_task_created_with_both_members_stores_the_minimum() {
+    let w = world(
+        json!({"tasks": true, "task_budget": {"tokens": 1000, "cost_microusd": 500}}),
+        true,
+    )
+    .await;
+    call(&w, fake(Some(meta_with_budget("narrow", json!({"tokens": 400, "cost_microusd": 900}))), false), w.principal, "c1").await;
+    assert_eq!(stored_budget(&w.pool, "narrow").await, (Some(400), Some(500)));
+    // A body above the manifest never widens it; a body member alone fills only that member.
+    call(&w, fake(Some(meta_with_budget("wide", json!({"tokens": 5000}))), false), w.principal, "c2").await;
+    assert_eq!(stored_budget(&w.pool, "wide").await, (Some(1000), Some(500)));
+    // The manifest alone applies when the body names no budget.
+    call(&w, fake(Some(slow_task_meta("plain", 3600, "d")), false), w.principal, "c3").await;
+    assert_eq!(stored_budget(&w.pool, "plain").await, (Some(1000), Some(500)));
+}
+
+#[tokio::test]
+async fn a_task_with_no_budget_members_stores_null() {
+    let w = world(json!({"tasks": true}), true).await;
+    call(&w, fake(Some(slow_task_meta("none", 3600, "d")), false), w.principal, "c1").await;
+    assert_eq!(stored_budget(&w.pool, "none").await, (None, None));
+    // A body budget alone (no manifest ceiling) is the capability's own narrowing.
+    call(&w, fake(Some(meta_with_budget("body", json!({"cost_microusd": 7}))), false), w.principal, "c2").await;
+    assert_eq!(stored_budget(&w.pool, "body").await, (None, Some(7)));
+    // A malformed budget creates no task and leaves the result unchanged.
+    let before = count(&w.pool).await;
+    let seen = call(&w, fake(Some(meta_with_budget("bad", json!({"tokens": 0}))), false), w.principal, "c3").await;
+    assert_eq!(count(&w.pool).await, before);
+    assert_eq!(seen, "scan started");
+}
+
+#[tokio::test]
+async fn a_manifest_edit_does_not_change_a_running_task() {
+    let w = world(json!({"tasks": true, "task_budget": {"tokens": 1000}}), true).await;
+    call(&w, fake(Some(slow_task_meta("first", 3600, "d")), false), w.principal, "c1").await;
+    assert_eq!(stored_budget(&w.pool, "first").await, (Some(1000), None));
+    sqlx::query("UPDATE capability_manifest SET uses = $1 WHERE name = 'echo'")
+        .bind(json!({"llm": false, "capabilities": [], "tasks": true, "task_budget": {"tokens": 10}}))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    call(&w, fake(Some(slow_task_meta("second", 3600, "d")), false), w.principal, "c2").await;
+    assert_eq!(stored_budget(&w.pool, "first").await, (Some(1000), None), "the running task keeps its ceiling");
+    assert_eq!(stored_budget(&w.pool, "second").await, (Some(10), None));
 }

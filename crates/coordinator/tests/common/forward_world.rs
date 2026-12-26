@@ -469,6 +469,7 @@ impl World {
         cid: &str,
     ) -> String {
         self.mint(&DelegationClaims {
+            tree: None,
             cid: Some(cid.to_string()),
             agent_run: agent_run.map(|r| r.to_string()),
             guard_hops: None,

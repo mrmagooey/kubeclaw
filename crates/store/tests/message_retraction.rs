@@ -461,6 +461,8 @@ async fn running_job(pool: &PgPool, conv: ConversationId) -> uuid::Uuid {
         pool,
         &NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "job",
             id: Some(id),

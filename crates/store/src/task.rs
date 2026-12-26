@@ -13,6 +13,7 @@ use uuid::Uuid;
 pub const MAX_EXTERNAL_ID_LEN: usize = 128;
 pub const MAX_DESCRIPTION_CHARS: usize = 200;
 pub const MAX_DEADLINE_SECONDS: u64 = 604_800;
+/// The default per-principal running-task limit.
 pub const MAX_RUNNING_TASKS_PER_PRINCIPAL: i64 = 20;
 pub const DELIVERY_BACKOFF_BASE_SECS: i64 = 5;
 pub const DELIVERY_BACKOFF_MAX_SECS: i64 = 1800;
@@ -271,6 +272,12 @@ pub struct TaskRow {
     pub result_pruned_at: Option<DateTime<Utc>>,
     /// The capability task a background agent run was started under (`source = 'agent'` only); NULL for every other row.
     pub parent_task_id: Option<uuid::Uuid>,
+    /// The tree ceilings (spec TQ): set on a capability task only; NULL means no ceiling on that measure.
+    pub budget_tokens: Option<i64>,
+    pub budget_cost_microusd: Option<i64>,
+    /// Model spend counted on this row by the tree's usage recorder.
+    pub spent_tokens: i64,
+    pub spent_cost_microusd: i64,
     /// Filled by the admin list only (a join); `None` everywhere else.
     pub username: Option<String>,
 }
@@ -312,6 +319,10 @@ pub(crate) struct TaskRowRaw {
     group_id: Option<uuid::Uuid>,
     result_pruned_at: Option<DateTime<Utc>>,
     parent_task_id: Option<uuid::Uuid>,
+    budget_tokens: Option<i64>,
+    budget_cost_microusd: Option<i64>,
+    spent_tokens: i64,
+    spent_cost_microusd: i64,
     #[sqlx(default)]
     username: Option<String>,
 }
@@ -359,6 +370,10 @@ impl TryFrom<TaskRowRaw> for TaskRow {
             group_id: r.group_id,
             result_pruned_at: r.result_pruned_at,
             parent_task_id: r.parent_task_id,
+            budget_tokens: r.budget_tokens,
+            budget_cost_microusd: r.budget_cost_microusd,
+            spent_tokens: r.spent_tokens,
+            spent_cost_microusd: r.spent_cost_microusd,
             username: r.username,
         })
     }
@@ -369,7 +384,8 @@ const COLS: &str = "id, source, capability, external_id, principal, channel_inst
     delivery_attempts, delivery_reason, next_attempt_at, created_at, deadline_at, ended_at, \
     delivered_at, cancelled_by, cancel_reason, result_is_error, result_preview, result_content, \
     result_filtered, nested_calls, cap_notified_at, cap_notify_attempts, notice_sent_at, \
-    progress_note, progress_at, origin_tool, group_id, result_pruned_at, parent_task_id";
+    progress_note, progress_at, origin_tool, group_id, result_pruned_at, parent_task_id, \
+    budget_tokens, budget_cost_microusd, spent_tokens, spent_cost_microusd";
 
 pub(crate) fn rows(raw: Vec<TaskRowRaw>) -> anyhow::Result<Vec<TaskRow>> {
     raw.into_iter().map(TaskRow::try_from).collect()
@@ -408,6 +424,10 @@ pub struct NewTask<'a> {
     /// reads both columns of that row, so `None` or an unscoped or missing row leaves the task unscoped. Mandatory, no default: every
     /// constructor decides. `None` only for a start by an API key.
     pub scope_from: Option<uuid::Uuid>,
+    /// The tree ceilings written in the INSERT (capability tasks only; `None` stores NULL, NULL). Mandatory, no default.
+    pub budget: Option<crate::task_budget::TaskBudgetValues>,
+    /// The per-principal running-task limit enforced under the principal lock ([`MAX_RUNNING_TASKS_PER_PRINCIPAL`] is the default).
+    pub max_running_per_principal: i64,
 }
 
 /// The parent a child task is started under, and the limits the start enforces atomically (lock order in [`lock_parent`]).
@@ -571,6 +591,10 @@ async fn create_task_inner(
             "an agent task's external_id is agent:<its id>"
         );
     }
+    anyhow::ensure!(
+        new.budget.is_none() || new.source == "capability",
+        "a task budget belongs to a capability task only"
+    );
     anyhow::ensure!(valid_external_id(new.external_id), "invalid external_id");
     anyhow::ensure!(
         (1..=MAX_DEADLINE_SECONDS).contains(&new.deadline_seconds),
@@ -597,7 +621,7 @@ async fn create_task_inner(
         .execute(&mut *tx)
         .await?;
     let mut refuse = new.refuse;
-    if refuse.is_none() && principal_at_cap(&mut tx, new.principal).await? {
+    if refuse.is_none() && principal_at_cap(&mut tx, new.principal, new.max_running_per_principal).await? {
         if new.parent.is_some() {
             return Ok(CreateOutcome::TaskLimit);
         }
@@ -609,7 +633,7 @@ async fn create_task_inner(
     let inserted: Option<TaskRowRaw> = sqlx::query_as(&format!(
         "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
             conversation_ref, conversation_id, origin_turn_id, description, deadline_at, \
-            status, ended_at, cancelled_by, cancel_reason, job_reaped_at, origin_tool, chain_depth, supervisor_instance, parent_task_id, target_scope, target_scope_root) \
+            status, ended_at, cancelled_by, cancel_reason, job_reaped_at, origin_tool, chain_depth, supervisor_instance, parent_task_id, target_scope, target_scope_root, budget_tokens, budget_cost_microusd) \
          VALUES (COALESCE($12::uuid, gen_random_uuid()), $13::text, $1, $2, $11, $3, $4, $5, $6, $7, $8, \
             LEAST(now() + $9::bigint * interval '1 second', $18::timestamptz), \
             CASE WHEN $10::text IS NULL THEN 'running' ELSE 'cancelled' END, \
@@ -617,7 +641,7 @@ async fn create_task_inner(
             CASE WHEN $10::text IS NULL THEN NULL ELSE 'system:' || $10::text END, \
             $10::text, \
             CASE WHEN $13::text = 'job' AND $10::text IS NOT NULL THEN now() END, $14::text, $15::int, $16::uuid, $17::uuid, \
-            (SELECT target_scope FROM task WHERE id = $19::uuid), (SELECT target_scope_root FROM task WHERE id = $19::uuid)) \
+            (SELECT target_scope FROM task WHERE id = $19::uuid), (SELECT target_scope_root FROM task WHERE id = $19::uuid), $20::bigint, $21::bigint) \
          ON CONFLICT (source, capability, external_key) DO NOTHING \
          RETURNING {COLS}"
     ))
@@ -640,6 +664,8 @@ async fn create_task_inner(
     .bind(new.parent.as_ref().map(|p| p.id.0))
     .bind(parent_deadline)
     .bind(new.scope_from)
+    .bind(new.budget.and_then(|b| b.tokens))
+    .bind(new.budget.and_then(|b| b.cost_microusd))
     .fetch_optional(&mut *tx)
     .await?;
     let outcome = match inserted {
@@ -681,17 +707,18 @@ async fn create_task_inner(
     Ok(outcome)
 }
 
-/// The principal's running tasks (all sources) have reached [`MAX_RUNNING_TASKS_PER_PRINCIPAL`]; under the principal lock.
+/// The principal's running tasks (all sources) have reached `limit`; under the principal lock.
 async fn principal_at_cap(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     principal: PrincipalId,
+    limit: i64,
 ) -> anyhow::Result<bool> {
     let running: i64 =
         sqlx::query_scalar("SELECT count(*) FROM task WHERE principal = $1 AND status = 'running'")
             .bind(principal.0)
             .fetch_one(&mut **tx)
             .await?;
-    Ok(running >= MAX_RUNNING_TASKS_PER_PRINCIPAL)
+    Ok(running >= limit)
 }
 
 /// Takes the global lock and reports whether the source's own cap is reached. Counted from the database, never an in-process counter:
@@ -1361,20 +1388,29 @@ pub struct RunningTask {
     pub channel_instance: String,
     pub conversation_ref: String,
     pub deadline_at: DateTime<Utc>,
+    /// The row carries a tree ceiling (either budget column set).
+    pub budgeted: bool,
+    /// The row's ceilings and counters (the same read as `budgeted`).
+    pub budget_tokens: Option<i64>,
+    pub budget_cost_microusd: Option<i64>,
+    pub spent_tokens: i64,
+    pub spent_cost_microusd: i64,
 }
 
 /// `Some` only while `status = running AND deadline_at > now()` (the database clock). A database
 /// failure is an `Err`, never `None`: the caller must not read it as "the task ended".
 pub async fn running_task(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<RunningTask>> {
-    let row: Option<(uuid::Uuid, String, String, String, String, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT principal, capability, source, channel_instance_id, conversation_ref, deadline_at \
+    type Row = (uuid::Uuid, String, String, String, String, DateTime<Utc>, Option<i64>, Option<i64>, i64, i64);
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT principal, capability, source, channel_instance_id, conversation_ref, deadline_at, \
+                budget_tokens, budget_cost_microusd, spent_tokens, spent_cost_microusd \
          FROM task WHERE id = $1 AND status = 'running' AND deadline_at > now()",
     )
     .bind(id.0)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(
-        |(principal, capability, source, channel_instance, conversation_ref, deadline_at)| {
+        |(principal, capability, source, channel_instance, conversation_ref, deadline_at, budget_tokens, budget_cost_microusd, spent_tokens, spent_cost_microusd)| {
             RunningTask {
                 id,
                 principal: PrincipalId(principal),
@@ -1383,15 +1419,14 @@ pub async fn running_task(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<Ru
                 channel_instance,
                 conversation_ref,
                 deadline_at,
+                budgeted: budget_tokens.is_some() || budget_cost_microusd.is_some(),
+                budget_tokens,
+                budget_cost_microusd,
+                spent_tokens,
+                spent_cost_microusd,
             }
         },
     ))
-}
-
-/// The task a run's task-scoped resources (warm sandbox, volumes) belong to: the parent task of a child run, else the task itself.
-/// `None` when the task does not exist.
-pub async fn scope_task_of(pool: &PgPool, task: TaskId) -> anyhow::Result<Option<Uuid>> {
-    Ok(sqlx::query_scalar("SELECT COALESCE(parent_task_id, id) FROM task WHERE id = $1").bind(task.0).fetch_optional(pool).await?)
 }
 
 /// The capability's SERVICE principal `svc:<capability>`: `(status, token_epoch)`, `None` when it does not exist
@@ -1824,7 +1859,7 @@ pub async fn api_result_text(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<Op
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Headroom {
     Ok,
-    /// The principal has [`MAX_RUNNING_TASKS_PER_PRINCIPAL`] running tasks (all sources).
+    /// The principal's running tasks (all sources) have reached the `principal_cap` the caller passed.
     PrincipalCap,
     /// `global_cap` running agent tasks exist.
     GlobalCap,
@@ -1832,12 +1867,12 @@ pub enum Headroom {
 
 /// Read-only: the counts [`create_task`] checks for an agent task, per-principal first. Not a reservation: a concurrent create can
 /// still take the last slot, and `create_task` decides finally.
-pub async fn agent_headroom(pool: &PgPool, principal: uuid::Uuid, global_cap: i64) -> anyhow::Result<Headroom> {
+pub async fn agent_headroom(pool: &PgPool, principal: uuid::Uuid, global_cap: i64, principal_cap: i64) -> anyhow::Result<Headroom> {
     let running: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE principal = $1 AND status = 'running'")
         .bind(principal)
         .fetch_one(pool)
         .await?;
-    if running >= MAX_RUNNING_TASKS_PER_PRINCIPAL {
+    if running >= principal_cap {
         return Ok(Headroom::PrincipalCap);
     }
     let global: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE source = 'agent' AND status = 'running'")

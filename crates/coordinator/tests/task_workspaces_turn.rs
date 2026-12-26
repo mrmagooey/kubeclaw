@@ -274,6 +274,7 @@ async fn ctx_of(w: &W, scope_task: Option<Uuid>) -> TurnContext {
             depth: 0,
             nest: false,
             scope_task,
+            budget_root: None,
         };
     } else {
         ctx.kind = TurnKind::Inbound;
@@ -2052,6 +2053,7 @@ async fn key_isolation_across_users_conversations_tasks_and_sandboxes() {
             depth: 0,
             nest: false,
             scope_task: Some(task),
+            budget_root: None,
         },
         native_identity: Some("native".into()),
         ..ctx

@@ -395,3 +395,49 @@ async fn admin_tasks_parent_filter_and_view() {
     let (st, v) = get("/admin/tasks?parent_task=nope".into()).await;
     assert_eq!((st, v["code"].as_str(), v["field"].as_str()), (400, Some("invalid_id"), Some("parent_task")), "{v}");
 }
+
+#[tokio::test]
+async fn the_admin_task_view_shows_budget_and_spent() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice", None, "active").await;
+    insert_channel(&pool, "chan-a", "none").await;
+    let both = task_for(&pool, alice, "c1", "b-both").await;
+    let one = task_for(&pool, alice, "c1", "b-one").await;
+    let plain = task_for(&pool, alice, "c1", "b-none").await;
+    let job = common::create_job_row(&pool, PrincipalId(alice), "chan-a", "c1", "scan", None).await;
+    for (id, tokens, cost, st, sc) in [(both.id.0, Some(1000_i64), Some(2000_i64), 7_i64, 9_i64), (one.id.0, Some(500), None, 3, 0)] {
+        sqlx::query("UPDATE task SET budget_tokens = $2, budget_cost_microusd = $3, spent_tokens = $4, spent_cost_microusd = $5 WHERE id = $1")
+            .bind(id)
+            .bind(tokens)
+            .bind(cost)
+            .bind(st)
+            .bind(sc)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    seed_admin(&pool, "root", "pw-root-admin-1").await.unwrap();
+    let addr = spawn_admin_server(pool.clone()).await;
+    let tok = http_login(addr, "root", "pw-root-admin-1").await;
+    let c = reqwest::Client::new();
+    let get = |path: String| {
+        let (tok, c) = (tok.clone(), c.clone());
+        async move { c.get(format!("http://{addr}{path}")).bearer_auth(tok).send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let v = get(format!("/admin/tasks/{}", both.id.0)).await;
+    assert_eq!(v["budget"], json!({"tokens": 1000, "cost_microusd": 2000}));
+    assert_eq!(v["spent"], json!({"tokens": 7, "cost_microusd": 9}));
+    let v = get(format!("/admin/tasks/{}", one.id.0)).await;
+    assert_eq!(v["budget"], json!({"tokens": 500, "cost_microusd": null}), "one member NULL stays null");
+    assert_eq!(v["spent"], json!({"tokens": 3, "cost_microusd": 0}));
+    for id in [plain.id.0, job.id.0] {
+        let v = get(format!("/admin/tasks/{id}")).await;
+        assert!(v["budget"].is_null() && v["spent"].is_null(), "{v}");
+        assert!(v.as_object().unwrap().contains_key("budget") && v.as_object().unwrap().contains_key("spent"), "the members are present as null");
+    }
+    // The list items are the same object.
+    let list = get("/admin/tasks?limit=50".to_string()).await;
+    let item = list["items"].as_array().unwrap().iter().find(|i| i["id"] == both.id.0.to_string()).expect("listed");
+    assert_eq!(item["budget"], json!({"tokens": 1000, "cost_microusd": 2000}));
+    assert_eq!(item["spent"], json!({"tokens": 7, "cost_microusd": 9}));
+}

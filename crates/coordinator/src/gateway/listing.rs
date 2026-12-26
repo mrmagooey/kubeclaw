@@ -680,6 +680,7 @@ mod tests {
     }
     fn claims() -> DelegationClaims {
         DelegationClaims {
+            tree: None,
             cid: None,
             agent_run: None,
             guard_hops: None,

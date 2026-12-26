@@ -3,7 +3,7 @@
 //! and parses; everything here is derived from the delegation's claims plus the body's `{profile, task, attachments}`.
 
 use super::{
-    admit_for_capability, capability_not_forwarded_line, inner_context, result_block_with, run, settle_foreground, CapabilityAdmit, RunOutcome, RunRowGuard,
+    admit_for_capability, capability_not_forwarded_line, inner_context_rooted, result_block_with, run, settle_foreground, CapabilityAdmit, RunOutcome, RunRowGuard,
 };
 pub use super::capability_bg::{BackgroundRunOutcome, BackgroundRunRequest};
 use crate::turn::{TurnContext, TurnDeps, TurnKind};
@@ -35,6 +35,8 @@ pub struct AgentRunRequest {
     pub attachments: Vec<String>,
     /// The manifest's `uses.agents` `{profile, tools}` ceiling for this profile; `None` for a plain-name entry.
     pub ceiling: Option<Vec<String>>,
+    /// The root task of the budgeted tree the delegation belongs to (its verified `tree` claim); `None` outside one.
+    pub tree: Option<Uuid>,
 }
 
 /// A run that reached an end.
@@ -191,7 +193,7 @@ impl TurnAgentLauncher {
         // The window shrinks by what listing and admission took; the deadline covers the turn's inner-semaphore wait too (it is inside `run`).
         let budget = run_budget(adm.profile.timeout_seconds, window.saturating_sub(begun.elapsed()));
         let deadline = tokio::time::Instant::now() + budget;
-        let inner = inner_context(deps, &ctx, &adm);
+        let inner = inner_context_rooted(deps, &ctx, &adm, req.tree);
         let counts = adm.guard.as_ref().map(RunRowGuard::counts).unwrap_or_default();
         // The run's own activity entry (spec 4.2, E1): a fresh key (the context keeps the parent's turn id), the parent's turn as its
         // parent, opened after admission so a refused start publishes none. Dropped without `end` (any early exit) it closes as cancelled.
@@ -233,7 +235,7 @@ impl TurnAgentLauncher {
             for n in notices {
                 buffer.add_at(n, (0, 0));
             }
-            let notice_ctx = TurnContext { turn_id: crate::TurnId(Uuid::new_v4().to_string()), ..inner_context(deps, &ctx, &adm) };
+            let notice_ctx = TurnContext { turn_id: crate::TurnId(Uuid::new_v4().to_string()), ..inner_context_rooted(deps, &ctx, &adm, req.tree) };
             crate::turn::notice::enqueue_buffered(deps, &notice_ctx, &buffer).await;
         }
         // G8: the run's files are dropped, never delivered; the fixed line says how many.

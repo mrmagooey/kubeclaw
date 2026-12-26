@@ -241,7 +241,12 @@ impl TurnAgentLauncher {
         .await?;
         let depth = match checked {
             Ok(depth) => depth,
-            Err(refused) => return Ok(Err(refused_create(refused))),
+            Err(refused) => {
+                return Ok(Err(refused_create(
+                    refused,
+                    self.deps.turn_control.max_running_tasks_per_principal(),
+                )))
+            }
         };
         // D1 (subagent hardening): the child carries the depth of the turn that created the parent, and a parent past the limit starts
         // nothing, as `start_agent` refuses a turn past it, so a follow-up chain cannot reach a run through a capability's task.
@@ -342,6 +347,8 @@ impl TurnAgentLauncher {
                 origin_tool: None,
                 parent: Some(parent_link(req, parent, limits, scope_json.as_ref())?),
                 scope_from: Some(parent.id.0),
+                budget: None,
+                max_running_per_principal: deps.turn_control.max_running_tasks_per_principal(),
             },
             // class X (W47): started through the gateway, no owning turn, so no fence; the run row goes in the same transaction
             new_run,
@@ -353,7 +360,10 @@ impl TurnAgentLauncher {
             CreateOutcome::Created(row) => Ok(row),
             // A concurrent start with the same key won the id.
             CreateOutcome::Existing(_) => Err(self.resolve_key_race(req, parent, run_id).await?),
-            other => Err(refused_create(other)),
+            other => Err(refused_create(
+                other,
+                self.deps.turn_control.max_running_tasks_per_principal(),
+            )),
         })
     }
 
@@ -594,7 +604,7 @@ async fn consume_task_quota(
 }
 
 /// The refusal of a store start that did not create a row. Explicit for every variant, so a new one must be placed.
-fn refused_create(outcome: CreateOutcome) -> BackgroundRunOutcome {
+fn refused_create(outcome: CreateOutcome, limit: i64) -> BackgroundRunOutcome {
     match outcome {
         CreateOutcome::ParentNotRunning => BackgroundRunOutcome::ParentNotRunning,
         CreateOutcome::ParentDeadlineTooClose => BackgroundRunOutcome::DeadlineTooClose,
@@ -602,8 +612,7 @@ fn refused_create(outcome: CreateOutcome) -> BackgroundRunOutcome {
         CreateOutcome::TaskBudgetExceeded => BackgroundRunOutcome::TaskBudget,
         CreateOutcome::InUse => BackgroundRunOutcome::KeyUsed,
         CreateOutcome::TaskLimit => BackgroundRunOutcome::Capacity(format!(
-            "too many running background tasks (limit {})",
-            task::MAX_RUNNING_TASKS_PER_PRINCIPAL
+            "too many running background tasks (limit {limit})"
         )),
         CreateOutcome::CapacityReached => {
             BackgroundRunOutcome::Capacity(crate::task::agent::AGENT_CAPACITY_TEXT.to_string())

@@ -27,7 +27,7 @@ fn turn_delegation(
     }
     keyring
         .mint_delegation(
-            &DelegationClaims { cid: Some(cid.to_string()),
+            &DelegationClaims { tree: ctx.budget_root().map(|r| r.to_string()), cid: Some(cid.to_string()),
                 agent_run: ctx.agent_run().map(|u| u.to_string()),
                 guard_hops,
                 sub: ctx.principal.0.to_string(),
@@ -90,7 +90,7 @@ pub(crate) fn job_task_delegation(
     }
     keyring
         .mint_delegation(
-            &DelegationClaims { cid: None,
+            &DelegationClaims { tree: ctx.budget_root().map(|r| r.to_string()), cid: None,
                 agent_run: None,
                 guard_hops: None,
                 sub: ctx.principal.0.to_string(),
@@ -133,7 +133,8 @@ pub(crate) async fn service_delegation(
     }
     keyring
         .mint_delegation(
-            &DelegationClaims { cid: None,
+            // A service-mode token never carries a tree (the shape rule refuses it).
+            &DelegationClaims { tree: None, cid: None,
                 agent_run: None,
                 guard_hops,
                 sub: id.to_string(),
@@ -305,7 +306,7 @@ mod tests {
         };
         let run = uuid::Uuid::new_v4();
         let mut inner = ctx();
-        inner.kind = crate::turn::TurnKind::AgentRun { run, user_present: false, depth: 0, nest: false, scope_task: None };
+        inner.kind = crate::turn::TurnKind::AgentRun { run, user_present: false, depth: 0, nest: false, scope_task: None, budget_root: None };
         assert_eq!(mint(&inner), Some(run.to_string()));
         assert_eq!(mint(&ctx()), None, "the parent turn's token carries no run");
     }
@@ -370,6 +371,41 @@ mod tests {
         assert!(
             job_task_delegation(&ring, &bad, task, "scan", &uses, false, Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped).is_err()
         );
+    }
+
+    fn budgeted_ctx(root: Option<uuid::Uuid>) -> TurnContext {
+        let mut c = ctx();
+        c.kind = crate::turn::TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: false, depth: 0, nest: false, scope_task: None, budget_root: root };
+        c
+    }
+
+    #[test]
+    fn turn_delegation_mints_tree_from_the_budget_root() {
+        let ring = KeyRing::generate("k1");
+        let uses = Uses { llm: true, ..Default::default() };
+        let tree_of = |ctx: &TurnContext| {
+            let tok = turn_delegation(&ring, ctx, 0, "capability:x".into(), &uses, None, uuid::Uuid::new_v4(), Duration::from_secs(35), &kubeclaw_broker::ScopeClaim::Unscoped).unwrap().unwrap();
+            ring.verify_delegation(&tok).unwrap().tree
+        };
+        let root = uuid::Uuid::new_v4();
+        assert_eq!(tree_of(&budgeted_ctx(Some(root))), Some(root.to_string()));
+        assert_eq!(tree_of(&budgeted_ctx(None)), None, "an unbudgeted run mints no tree");
+        assert_eq!(tree_of(&ctx()), None, "a plain turn mints no tree");
+    }
+
+    #[test]
+    fn job_task_delegation_mints_tree_from_the_budget_root() {
+        use kubeclaw_store::task::TaskId;
+        let ring = KeyRing::generate("k1");
+        let uses = Uses { llm: true, ..Default::default() };
+        let tree_of = |ctx: &TurnContext| {
+            let tok = job_task_delegation(&ring, ctx, TaskId(uuid::Uuid::new_v4()), "scan", &uses, false, Duration::from_secs(60), &kubeclaw_broker::ScopeClaim::Unscoped).unwrap().unwrap();
+            ring.verify_delegation(&tok).unwrap().tree
+        };
+        let root = uuid::Uuid::new_v4();
+        assert_eq!(tree_of(&budgeted_ctx(Some(root))), Some(root.to_string()));
+        assert_eq!(tree_of(&budgeted_ctx(None)), None);
+        assert_eq!(tree_of(&ctx()), None);
     }
 
     #[test]

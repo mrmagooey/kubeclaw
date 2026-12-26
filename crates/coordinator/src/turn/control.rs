@@ -455,6 +455,8 @@ pub struct TurnControl {
     warm_start_wait: Duration,
     /// The subagent limits (`KUBECLAW_AGENT_*`, docs/specs/2026-11-21-v2-subagents.md Q12).
     agent_run_limits: AgentRunLimits,
+    /// `KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL`: the running background tasks one user may have (default 20).
+    max_running_tasks_per_principal: u32,
     /// The tool output rules (docs/specs/2026-11-29-v2-tool-output-rules.md); empty until the binary installs the loaded handle.
     output_rules: Arc<crate::output_rules::OutputRules>,
     /// The speech-to-text fallback handle (docs/specs/2026-12-03-v2-voice.md E3); `None` unless `KUBECLAW_STT_UPSTREAM` is set.
@@ -547,6 +549,8 @@ pub const DEFAULT_AGENT_MAX_DEADLINE_SECONDS: u64 = 3600;
 /// Default of `KUBECLAW_AGENT_RUN_APPROVAL_SECONDS` (P9).
 pub const DEFAULT_AGENT_RUN_APPROVAL_SECONDS: u64 = 3600;
 pub const DEFAULT_AGENT_MAX_BACKGROUND: u32 = 50;
+/// Default for `KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL`: the store's per-user running-task limit.
+pub const DEFAULT_TASK_MAX_RUNNING_PER_PRINCIPAL: u32 = 20;
 /// Default of `KUBECLAW_AGENT_MAX_PER_TASK`: running capability-started background runs one task may have.
 pub const DEFAULT_AGENT_MAX_PER_TASK: u32 = 4;
 /// `KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS` default: the operator ceiling of a per-tool call timeout (the old fixed call timeout).
@@ -675,6 +679,7 @@ impl TurnControl {
             volume_barrier: crate::turn::volume::BARRIER_TIMEOUT,
             warm_start_wait: Duration::from_secs(120),
             agent_run_limits: AgentRunLimits::default(),
+            max_running_tasks_per_principal: DEFAULT_TASK_MAX_RUNNING_PER_PRINCIPAL,
             output_rules: crate::output_rules::OutputRules::empty(),
             stt: None,
             db_slots: None,
@@ -732,6 +737,7 @@ impl TurnControl {
                 enabled: config.task_network_policies,
                 deny: config.task_network_policy_deny_cidrs.clone(),
             })
+            .with_max_running_tasks_per_principal(config.task_max_running_per_principal)
             .with_agent_run_limits(AgentRunLimits {
                 max_per_turn: config.agent_max_per_turn,
                 max_deadline_seconds: config.agent_max_deadline_seconds,
@@ -754,6 +760,17 @@ impl TurnControl {
     pub fn with_agent_run_limits(mut self, limits: AgentRunLimits) -> Self {
         self.agent_run_limits = limits;
         self
+    }
+
+    /// Sets the per-user running-task limit (`KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL`).
+    pub fn with_max_running_tasks_per_principal(mut self, limit: u32) -> Self {
+        self.max_running_tasks_per_principal = limit;
+        self
+    }
+
+    /// The per-user running-task limit, in the store's parameter type.
+    pub fn max_running_tasks_per_principal(&self) -> i64 {
+        i64::from(self.max_running_tasks_per_principal)
     }
 
     pub fn agent_run_limits(&self) -> &AgentRunLimits {
@@ -1715,6 +1732,13 @@ mod tests {
         assert_eq!((p.per_task, p.per_user, p.per_hour), (2, 7, 40));
         let d = AgentRunLimits::default().capability_park_limits();
         assert_eq!((d.per_task, d.per_user, d.per_hour), (1, 3, 10));
+    }
+
+    #[test]
+    fn the_running_task_limit_defaults_to_the_store_limit_and_follows_the_builder() {
+        let d = TurnControl::default();
+        assert_eq!(d.max_running_tasks_per_principal(), kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL);
+        assert_eq!(d.with_max_running_tasks_per_principal(7).max_running_tasks_per_principal(), 7);
     }
 
     #[test]

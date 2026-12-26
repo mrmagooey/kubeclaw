@@ -977,6 +977,7 @@ async fn service_token_and_tool_via_refused() {
         .await
         .unwrap();
     let service = DelegationClaims {
+        tree: None,
         cid: None,
         agent_run: None,
         guard_hops: None,
@@ -1026,6 +1027,7 @@ async fn token_claiming_agent_task_is_bad_token() {
     // The child's own row-consistent `via`, so only the `source = 'agent'` rule can refuse it.
     let via = kubeclaw_store::task::via_label(&row.source, &row.capability);
     let claims = DelegationClaims {
+        tree: None,
         cid: None,
         agent_run: None,
         guard_hops: None,
@@ -1055,6 +1057,7 @@ async fn agent_run_claim_refused() {
     let (w, h) = http_world().await;
     // A Task token cannot carry an agent_run claim at all (shape-guarded at mint).
     let mut claims = DelegationClaims {
+        tree: None,
         cid: None,
         agent_run: Some(Uuid::new_v4().to_string()),
         guard_hops: None,
@@ -2065,6 +2068,7 @@ async fn read_routes_refuse_turn_and_service_tokens() {
         .await
         .unwrap();
     let service = DelegationClaims {
+        tree: None,
         cid: None,
         agent_run: None,
         guard_hops: None,
@@ -3938,6 +3942,7 @@ async fn the_waiter_permit_is_released_on_the_early_return() {
 /// The Task token `mint_child` makes for a callee capability: the caller's task, `sub` and mode at depth 2, the callee's `via`.
 fn nested_task_token(w: &W, h: &Http, callee: &str) -> String {
     let own = DelegationClaims {
+        tree: None,
         cid: None,
         agent_run: None,
         guard_hops: None,
@@ -4224,4 +4229,48 @@ async fn a_parent_past_the_chain_limit_starts_nothing_and_spends_nothing() {
         (agent_tasks(&w.pool).await, parent_nested_calls(&w).await),
         (0, 0)
     );
+}
+
+// ------------------------------------------------------------------------------------------------ the budget root of a run
+
+fn measured_reply(text: &str) -> Vec<StreamEvent> {
+    let mut events = vec![StreamEvent::usage(10, Some(5))];
+    events.extend(reply(text));
+    events
+}
+
+async fn spent_tokens(w: &W) -> i64 {
+    sqlx::query_scalar("SELECT spent_tokens FROM task WHERE id = $1")
+        .bind(w.parent.id.0)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_capability_started_run_under_a_budgeted_parent_has_the_root_and_one_without_has_none() {
+    for budgeted in [true, false] {
+        let w = world_opts(Opts {
+            events: vec![measured_reply("REPORT")],
+            ..Opts::default()
+        })
+        .await;
+        if budgeted {
+            sqlx::query("UPDATE task SET budget_tokens = 1000000 WHERE id = $1")
+                .bind(w.parent.id.0)
+                .execute(&w.pool)
+                .await
+                .unwrap();
+        }
+        let id = child(&w, "scan").await;
+        run_pending(&w).await;
+        let status: String = sqlx::query_scalar("SELECT status FROM agent_run WHERE id = $1")
+            .bind(id)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "completed");
+        // The run's model call is counted on the parent: its context carries the parent as the root of the tree.
+        assert_eq!(spent_tokens(&w).await, if budgeted { 15 } else { 0 });
+    }
 }

@@ -36,6 +36,8 @@ async fn world() -> World {
 fn nt<'a>(w: &'a World, capability: &'a str, external_id: &'a str) -> NewTask<'a> {
     NewTask {
         scope_from: None,
+        budget: None,
+        max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
         chain_depth: 0,
         source: "capability",
         id: None,
@@ -211,6 +213,8 @@ async fn concurrent_creates_never_exceed_the_running_cap() {
             let id = format!("c-{i}");
             let new = NewTask {
                 scope_from: None,
+                budget: None,
+                max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
                 chain_depth: 0,
                 source: "capability",
                 id: None,
@@ -1546,6 +1550,8 @@ fn jnt<'a>(
 ) -> NewTask<'a> {
     NewTask {
         scope_from: None,
+        budget: None,
+        max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
         chain_depth: 0,
         source: "job",
         id: Some(id),
@@ -1833,6 +1839,8 @@ async fn concurrent_job_starts_across_principals_never_exceed_the_global_cap() {
                 let ext = task::job_external_id(id);
                 let new = NewTask {
                     scope_from: None,
+                    budget: None,
+                    max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
                     chain_depth: 0,
                     source: "job",
                     id: Some(id),
@@ -1892,6 +1900,8 @@ async fn a_job_create_and_a_capability_create_for_one_principal_never_deadlock()
                 let ext = task::job_external_id(id);
                 let new = NewTask {
                     scope_from: None,
+                    budget: None,
+                    max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
                     chain_depth: 0,
                     source: "job",
                     id: Some(id),
@@ -1916,6 +1926,8 @@ async fn a_job_create_and_a_capability_create_for_one_principal_never_deadlock()
                 let ext = format!("lock-{i}");
                 let new = NewTask {
                     scope_from: None,
+                    budget: None,
+                    max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
                     chain_depth: 0,
                     source: "capability",
                     id: None,
@@ -2475,6 +2487,8 @@ async fn agent_with(
         &w.pool,
         &NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "agent",
             id: Some(id),
@@ -3012,23 +3026,6 @@ async fn insert_agent_task(w: &World, parent: Option<TaskId>) -> TaskId {
     TaskId(id)
 }
 
-#[tokio::test]
-async fn scope_task_of_is_the_parent_for_a_child_and_the_own_id_otherwise() {
-    let w = world().await;
-    let parent = created(&w, "scanner", "parent-1").await;
-    let child = insert_agent_task(&w, Some(parent.id)).await;
-    assert_eq!(task::scope_task_of(&w.pool, child).await.unwrap(), Some(parent.id.0));
-    assert_eq!(task::scope_task_of(&w.pool, parent.id).await.unwrap(), Some(parent.id.0));
-    let lone = insert_agent_task(&w, None).await;
-    assert_eq!(task::scope_task_of(&w.pool, lone).await.unwrap(), Some(lone.0));
-}
-
-#[tokio::test]
-async fn a_missing_task_has_no_scope_task() {
-    let w = world().await;
-    assert_eq!(task::scope_task_of(&w.pool, TaskId(uuid::Uuid::new_v4())).await.unwrap(), None);
-}
-
 /// Gives the running task `id` a target scope rooted at itself (the way the store sets it on the first scoped run).
 async fn scope_root_of_self(w: &World, id: TaskId) {
     sqlx::query("UPDATE task SET target_scope = $2, target_scope_root = id WHERE id = $1")
@@ -3120,4 +3117,42 @@ async fn running_scope_of_root_reads_a_running_copy_when_the_root_row_is_gone() 
     end_with(&w, copy, "cancelled").await;
     assert_eq!(task::running_scope_of_root(&w.pool, root.0).await.unwrap(), None);
     assert_eq!(task::running_scope_of_root(&w.pool, uuid::Uuid::new_v4()).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn the_per_principal_cap_is_the_parameter() {
+    let w = world().await;
+    for i in 0..3 {
+        let ext = format!("p-{i}");
+        let mut n = nt(&w, "echo", &ext);
+        n.max_running_per_principal = 3;
+        assert!(matches!(task::create_task(&w.pool, &n).await.unwrap(), CreateOutcome::Created(_)));
+    }
+    let mut fourth = nt(&w, "echo", "p-3");
+    fourth.max_running_per_principal = 3;
+    match task::create_task(&w.pool, &fourth).await.unwrap() {
+        CreateOutcome::Refused { reason, .. } => assert_eq!(reason, "task_limit"),
+        other => panic!("the fourth must be refused at limit 3: {other:?}"),
+    }
+    // A larger limit admits more than the default.
+    let w = world().await;
+    for i in 0..25 {
+        let ext = format!("q-{i}");
+        let mut n = nt(&w, "echo", &ext);
+        n.max_running_per_principal = 25;
+        assert!(matches!(task::create_task(&w.pool, &n).await.unwrap(), CreateOutcome::Created(_)), "task {i}");
+    }
+    let mut over = nt(&w, "echo", "q-25");
+    over.max_running_per_principal = 25;
+    assert!(matches!(task::create_task(&w.pool, &over).await.unwrap(), CreateOutcome::Refused { .. }));
+}
+
+#[tokio::test]
+async fn agent_headroom_uses_the_principal_cap_parameter() {
+    let w = world().await;
+    for i in 0..3 {
+        created(&w, "echo", &format!("h-{i}")).await;
+    }
+    assert_eq!(task::agent_headroom(&w.pool, w.principal.0, 100, 3).await.unwrap(), task::Headroom::PrincipalCap);
+    assert_eq!(task::agent_headroom(&w.pool, w.principal.0, 100, 4).await.unwrap(), task::Headroom::Ok);
 }

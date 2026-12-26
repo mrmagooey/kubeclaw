@@ -54,6 +54,7 @@ pub mod singletons;
 pub mod supervise;
 pub mod target_scope_metrics;
 pub mod task;
+pub mod task_budget;
 pub mod turn;
 pub mod usage;
 pub mod workspace_frame;

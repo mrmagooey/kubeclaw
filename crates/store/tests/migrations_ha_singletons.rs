@@ -47,6 +47,8 @@ async fn the_ha_singletons_migration_adds_nullable_supervisor_instance_and_write
         &pool,
         &NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "capability",
             id: None,

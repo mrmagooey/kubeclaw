@@ -941,6 +941,8 @@ fn mint_broker_token(
 /// The service-mode delegation an exchange mints (no turn, channel, conversation or task).
 fn exchanged_claims(principal: Uuid, capability: &str, epoch: i32) -> DelegationClaims {
     DelegationClaims {
+        // A service-mode token never carries a tree (the shape rule refuses it).
+        tree: None,
         cid: None,
         agent_run: None,
         guard_hops: None,

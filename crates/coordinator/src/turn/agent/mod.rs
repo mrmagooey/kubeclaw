@@ -17,7 +17,7 @@ mod run;
 pub mod capability_bg;
 
 pub(crate) use run::{RESULT_HEADER_PREFIX, RESULT_HEADER_SUFFIX};
-pub(crate) use run::{capability_not_forwarded_line, finish_preview, inner_context, result_block, result_block_with, run, run_with, Background, ParkedOutcome, ResumeParked, SharedCounts};
+pub(crate) use run::{capability_not_forwarded_line, finish_preview, inner_context, inner_context_rooted, result_block, result_block_with, run, run_with, Background, ParkedOutcome, ResumeParked, SharedCounts};
 pub use run::{set_summary_timeout_for_test, ParkOutcome, MAX_RUN_APPROVALS, RunOutcome, RUN_SUMMARY_TIMEOUT, FINAL_REPORT_LINE, RESUME_FAILED_TEXT, RESUME_ORPHAN_TEXT, SYSTEM_PREFIX};
 
 use super::tools::{authorize_agent, authorize_agent_via, authorize_tool, authorize_tool_via, AgentToolMode, ToolSource, VisibleTool};
@@ -1047,9 +1047,9 @@ async fn detached_gate(deps: &TurnDeps, ctx: &TurnContext, limits: &super::contr
     if api_cap && agent_run::count_active_api_runs(&deps.pool, ctx.principal.0).await? >= i64::from(limits.api_max_per_principal) {
         return Ok(Err(CoreRefusal::ApiCapped));
     }
-    Ok(match kubeclaw_store::task::agent_headroom(&deps.pool, ctx.principal.0, i64::from(limits.max_background)).await? {
+    Ok(match kubeclaw_store::task::agent_headroom(&deps.pool, ctx.principal.0, i64::from(limits.max_background), deps.turn_control.max_running_tasks_per_principal()).await? {
         kubeclaw_store::task::Headroom::Ok => Ok(()),
-        kubeclaw_store::task::Headroom::PrincipalCap => Err(CoreRefusal::ApiCapacity(format!("too many running background tasks (limit {})", kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL))),
+        kubeclaw_store::task::Headroom::PrincipalCap => Err(CoreRefusal::ApiCapacity(format!("too many running background tasks (limit {})", deps.turn_control.max_running_tasks_per_principal()))),
         kubeclaw_store::task::Headroom::GlobalCap => Err(CoreRefusal::ApiCapacity(crate::task::agent::AGENT_CAPACITY_TEXT.to_string())),
     })
 }
@@ -1550,6 +1550,8 @@ pub(super) async fn dispatch_background(
             origin_tool: Some(START_AGENT_TOOL),
             parent: None,
             scope_from: ctx.scope_task(),
+            budget: None,
+            max_running_per_principal: deps.turn_control.max_running_tasks_per_principal(),
         },
         fence.as_ref(),
     )
@@ -1560,10 +1562,10 @@ pub(super) async fn dispatch_background(
         Ok(CreateOutcome::Created(row)) => row,
         Ok(CreateOutcome::Refused { row, reason }) => {
             crate::task::audit_task(&deps.pool, &row, "deny", &format!("task creation refused: {reason}")).await;
-            return Ok(quota_refused(match reason {
-                "quota" => bg::AGENT_QUOTA_TEXT,
-                "anonymous" => bg::AGENT_ANONYMOUS_TEXT,
-                _ => bg::AGENT_LIMIT_TEXT,
+            return Ok(quota_refused(&match reason {
+                "quota" => bg::AGENT_QUOTA_TEXT.to_string(),
+                "anonymous" => bg::AGENT_ANONYMOUS_TEXT.to_string(),
+                _ => bg::agent_limit_text(deps.turn_control.max_running_tasks_per_principal()),
             }));
         }
         // `parent` is None for a model-started run, so a parent refusal cannot occur; fail closed as capacity.

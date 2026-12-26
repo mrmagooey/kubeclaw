@@ -63,6 +63,11 @@ pub enum Reason {
     TaskNotRunning,
     /// The task's own nested-call budget is used up.
     TaskBudgetExceeded,
+    /// The task tree's model-spend ceiling is reached (docs/specs/2026-12-26-v2-task-budgets.md): the call is refused before it goes
+    /// upstream. Carries the measure that is spent; no `Retry-After` (the ceiling does not clear).
+    TaskSpendExceeded(crate::task_budget::Metric),
+    /// The task tree's spend could not be checked (its row could not be read, or the token has no usage ledger); `Retry-After: 1`.
+    TaskSpendUnavailable,
     /// G6a: a workload-identity exchange refused BEFORE or AT the token's verification. One uniform 401 body: the
     /// specific cause lives only in the audit row and the coordinator log (SD2).
     InvalidWorkloadToken,
@@ -132,6 +137,21 @@ impl Reason {
     fn background_parts(self) -> (StatusCode, &'static str, &'static str) {
         use StatusCode as S;
         match self {
+            Reason::TaskSpendExceeded(crate::task_budget::Metric::Tokens) => (
+                S::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "task_spend_exceeded: task budget reached (tokens); the task can make no more model calls",
+            ),
+            Reason::TaskSpendExceeded(crate::task_budget::Metric::Cost) => (
+                S::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "task_spend_exceeded: task budget reached (cost); the task can make no more model calls",
+            ),
+            Reason::TaskSpendUnavailable => (
+                S::SERVICE_UNAVAILABLE,
+                "api_error",
+                "task_spend_unavailable: the task budget could not be checked; try again",
+            ),
             Reason::TaskDeadlineTooClose => (
                 S::CONFLICT,
                 "invalid_request_error",
@@ -294,7 +314,8 @@ impl Reason {
             | Reason::ToolPinUnverified
             | Reason::OutsideRunScope
             | Reason::OutsideKeyScope
-            | Reason::ApprovalRequired | Reason::GuardHopsRequired | Reason::TaskDeadlineTooClose | Reason::IdempotencyKeyUsed | Reason::RequestInProgress | Reason::TooManyRuns | Reason::CapacityReached | Reason::StartBusy | Reason::DatabaseBusy | Reason::TargetScopeInvalid | Reason::TargetScopeRequired | Reason::TargetScopeConflict | Reason::TargetScopeTooLate => self.tool_gate_parts(),
+            | Reason::ApprovalRequired | Reason::GuardHopsRequired | Reason::TaskDeadlineTooClose | Reason::IdempotencyKeyUsed | Reason::RequestInProgress | Reason::TooManyRuns | Reason::CapacityReached | Reason::StartBusy | Reason::DatabaseBusy | Reason::TargetScopeInvalid | Reason::TargetScopeRequired | Reason::TargetScopeConflict | Reason::TargetScopeTooLate
+            | Reason::TaskSpendExceeded(_) | Reason::TaskSpendUnavailable => self.tool_gate_parts(),
             Reason::WrongKind => (
                 S::FORBIDDEN,
                 "permission_error",
@@ -505,6 +526,7 @@ impl Reason {
             NotFound | OperationNotConfigured | AttachmentNotFound => "not_found_error",
             BudgetExceeded
             | TaskBudgetExceeded
+            | TaskSpendExceeded(_)
             | QuotaExceeded { .. }
             | ServiceBudgetExceeded { .. }
             | UsageBudgetExceeded { .. }
@@ -519,6 +541,7 @@ impl Reason {
             | Internal
             | TokenReviewUnavailable
             | CredentialCheckUnavailable
+            | TaskSpendUnavailable
             | StartBusy
             | DatabaseBusy
             | OutputBusy => "server_error",
@@ -570,7 +593,10 @@ impl Reason {
         if matches!(self, Reason::OutputBusy | Reason::CapacityReached | Reason::TooManyRuns) {
             resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from(5u64));
         }
-        if matches!(self, Reason::ConcurrencyCap | Reason::StartBusy | Reason::DatabaseBusy) {
+        if matches!(
+            self,
+            Reason::ConcurrencyCap | Reason::StartBusy | Reason::DatabaseBusy | Reason::TaskSpendUnavailable
+        ) {
             resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from(1u64));
         }
         resp.extensions_mut().insert(super::metrics::GatewayOutcome(self.code()));
@@ -723,6 +749,8 @@ mod tests {
             (Reason::OutputTooLarge, S::PAYLOAD_TOO_LARGE, "request_too_large"),
             (Reason::OutputBusy, S::SERVICE_UNAVAILABLE, "api_error"),
             (Reason::CapacityReached, S::TOO_MANY_REQUESTS, "rate_limit_error"),
+            (Reason::TaskSpendExceeded(crate::task_budget::Metric::Tokens), S::TOO_MANY_REQUESTS, "rate_limit_error"),
+            (Reason::TaskSpendUnavailable, S::SERVICE_UNAVAILABLE, "api_error"),
             (
                 Reason::UsageBudgetExceeded { retry_after_secs: 1 },
                 S::TOO_MANY_REQUESTS,
@@ -1156,6 +1184,8 @@ mod tests {
             (Reason::TargetScopeConflict, S::CONFLICT, "invalid_request_error", "target_scope_conflict"),
             (Reason::TargetScopeTooLate, S::CONFLICT, "invalid_request_error", "target_scope_too_late"),
             (Reason::CallEnded, S::UNAUTHORIZED, "authentication_error", "call_ended"),
+            (Reason::TaskSpendExceeded(crate::task_budget::Metric::Cost), S::TOO_MANY_REQUESTS, "rate_limit_error", "task_spend_exceeded"),
+            (Reason::TaskSpendUnavailable, S::SERVICE_UNAVAILABLE, "server_error", "task_spend_unavailable"),
             (Reason::UsageBudgetExceeded { retry_after_secs: 60 }, S::TOO_MANY_REQUESTS, "rate_limit_error", "usage_budget_exceeded"),
             (Reason::ServiceBudgetExceeded { retry_after_secs: 9 }, S::TOO_MANY_REQUESTS, "rate_limit_error", "service_budget_exceeded"),
         ];
@@ -1223,12 +1253,14 @@ mod tests {
             Reason::TargetScopeConflict => 58,
             Reason::TargetScopeTooLate => 59,
             Reason::CallEnded => 60,
+            Reason::TaskSpendExceeded(_) => 61,
+            Reason::TaskSpendUnavailable => 62,
         };
         let mut covered: Vec<usize> = rows.iter().map(|r| index(&r.0)).collect();
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..61).collect::<Vec<_>>(),
+            (0..63).collect::<Vec<_>>(),
             "every Reason has exactly one row"
         );
         for (reason, status, ty, code) in rows {
@@ -1250,6 +1282,7 @@ mod tests {
                         | Reason::StartBusy
                         | Reason::DatabaseBusy
                         | Reason::ConcurrencyCap
+                        | Reason::TaskSpendUnavailable
                 ),
                 "{reason:?}"
             );
@@ -1321,6 +1354,75 @@ mod tests {
     fn the_task_reasons_have_stable_codes() {
         assert_eq!(Reason::TaskEnded.code(), "task_ended");
         assert_eq!(Reason::TaskNotRunning.code(), "task_not_running");
+        assert_eq!(Reason::TaskBudgetExceeded.code(), "task_budget_exceeded");
+    }
+
+    #[tokio::test]
+    async fn the_two_new_reasons_render_in_both_error_shapes() {
+        use crate::task_budget::Metric;
+        let cases = [
+            (
+                Reason::TaskSpendExceeded(Metric::Tokens),
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "task_spend_exceeded: task budget reached (tokens); the task can make no more model calls",
+                None,
+            ),
+            (
+                Reason::TaskSpendExceeded(Metric::Cost),
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "task_spend_exceeded: task budget reached (cost); the task can make no more model calls",
+                None,
+            ),
+            (
+                Reason::TaskSpendUnavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "api_error",
+                "task_spend_unavailable: the task budget could not be checked; try again",
+                Some("1"),
+            ),
+        ];
+        for (reason, status, ty, message, retry) in cases {
+            for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
+                let resp = reason.render(shape);
+                assert_eq!(resp.status(), status, "{reason:?}");
+                assert_eq!(resp.headers().get("retry-after").and_then(|v| v.to_str().ok()), retry, "{reason:?}");
+                let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(v["error"]["message"], message);
+                if shape == ErrorShape::Anthropic {
+                    assert_eq!(v["error"]["type"], ty);
+                } else {
+                    assert_eq!(v["error"]["code"], reason.code());
+                }
+            }
+        }
+        assert_eq!(Reason::TaskSpendExceeded(Metric::Cost).code(), "task_spend_exceeded");
+        assert_eq!(Reason::TaskSpendUnavailable.code(), "task_spend_unavailable");
+    }
+
+    #[test]
+    fn reason_indexes_are_unique_and_cover_the_new_reasons() {
+        use crate::task_budget::Metric;
+        // The exhaustive index table of `the_openai_mapping_is_total_and_matches_the_spec_table` has one row per reason and fails to
+        // compile for a missing variant; here the three task-budget codes are pairwise distinct.
+        let codes = [
+            Reason::TaskBudgetExceeded.code(),
+            Reason::TaskSpendExceeded(Metric::Tokens).code(),
+            Reason::TaskSpendUnavailable.code(),
+        ];
+        let unique: std::collections::BTreeSet<_> = codes.iter().collect();
+        assert_eq!(unique.len(), codes.len());
+    }
+
+    #[tokio::test]
+    async fn the_nested_call_budget_reason_still_renders_its_own_message() {
+        let resp = Reason::TaskBudgetExceeded.render(ErrorShape::Anthropic);
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["error"]["message"], "task_budget_exceeded: this task's nested call budget is used up");
         assert_eq!(Reason::TaskBudgetExceeded.code(), "task_budget_exceeded");
     }
 

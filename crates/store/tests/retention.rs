@@ -138,6 +138,8 @@ async fn event_row(pool: &PgPool, task_id: Uuid, user: Uuid, cap: &str, state: &
 async fn running_task(w: &World, ext: &str) -> Uuid {
     let nt = NewTask {
         scope_from: None,
+        budget: None,
+        max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
         chain_depth: 0,
         source: "capability",
         id: None,
