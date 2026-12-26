@@ -391,6 +391,7 @@ impl TurnAgentLauncher {
         api_key: Option<(Uuid, String)>,
     ) -> anyhow::Result<ApiStartOutcome> {
         let deps = &*self.deps;
+        let limit = deps.turn_control.max_running_tasks_per_principal();
         use ApiStartOutcome::Refused;
         // 3. Idempotency, before anything is spent or written. A key-less start has a fresh id and cannot collide.
         if key_sent {
@@ -398,7 +399,6 @@ impl TurnAgentLauncher {
                 return Ok(outcome);
             }
         }
-
         // 4 to 7. Profile, mode and model; the API cap; the task caps (read-only); the `agent_run` quota; the tools the run may call.
         let adm = match admit_for_api(deps, ctx, start, run_id).await? {
             ApiAdmit::Admitted(adm) => *adm,
@@ -476,7 +476,7 @@ impl TurnAgentLauncher {
                 parent: None,
                 scope_from: None,
                 budget: None,
-                max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
+                max_running_per_principal: limit,
             },
             None, // class X (W47): started by an API key, no owning turn, so no fence
         )
@@ -500,7 +500,7 @@ impl TurnAgentLauncher {
                 )
                 .await;
                 drop_created_conversation(deps, conversation_id, created_conversation).await;
-                return Ok(Refused(lost_cap_refusal(key_sent)));
+                return Ok(Refused(lost_cap_refusal(key_sent, limit)));
             }
             Ok(refused) => {
                 drop_created_conversation(deps, conversation_id, created_conversation).await;
@@ -609,11 +609,8 @@ impl TurnAgentLauncher {
 
 /// The refusal of a `create_task` that lost the per-user running cap to a concurrent start of a non-API source after the headroom read:
 /// the task row was born cancelled, so a key that was sent is burned.
-pub fn lost_cap_refusal(key_sent: bool) -> ApiRefusal {
-    let mut text = format!(
-        "too many running background tasks (limit {})",
-        task::MAX_RUNNING_TASKS_PER_PRINCIPAL
-    );
+pub fn lost_cap_refusal(key_sent: bool, limit: i64) -> ApiRefusal {
+    let mut text = format!("too many running background tasks (limit {limit})");
     if key_sent {
         text.push_str("; this Idempotency-Key is used up, so a retry needs a new Idempotency-Key");
     }

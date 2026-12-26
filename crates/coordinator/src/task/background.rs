@@ -1286,7 +1286,7 @@ async fn start_inner(
             parent: None,
             scope_from: ctx.scope_task(),
             budget: None,
-            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
+            max_running_per_principal: deps.turn_control.max_running_tasks_per_principal(),
         },
         fence.as_ref(),
         Some(deps.background.instance_id()),
@@ -1335,10 +1335,10 @@ async fn start_inner(
                 &format!("task creation refused: {reason}"),
             )
             .await;
-            tool_error(match reason {
-                "quota" => JOB_QUOTA_TEXT,
-                "anonymous" => JOB_ANONYMOUS_TEXT,
-                _ => JOB_LIMIT_TEXT,
+            tool_error(&match reason {
+                "quota" => JOB_QUOTA_TEXT.to_string(),
+                "anonymous" => JOB_ANONYMOUS_TEXT.to_string(),
+                _ => job_limit_text(deps.turn_control.max_running_tasks_per_principal()),
             })
         }
         // `parent` is always None here, so a parent refusal cannot occur; fail closed like the global cap.

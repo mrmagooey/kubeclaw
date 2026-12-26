@@ -4,7 +4,7 @@
 
 use super::meta::{parse_task_meta, TaskMeta};
 use super::{
-    audit_task, TASK_ANONYMOUS_TEXT, TASK_ID_IN_USE_TEXT, TASK_LIMIT_TEXT, TASK_QUOTA_TEXT,
+    audit_task, task_limit_text, TASK_ANONYMOUS_TEXT, TASK_ID_IN_USE_TEXT, TASK_QUOTA_TEXT,
     TASK_REGISTRATION_FAILED_TEXT,
 };
 use crate::quota::{self, QuotaDecision, QuotaKind};
@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 enum Attach {
     Started(TaskRow),
     Existing(TaskRow),
-    Replace(&'static str),
+    Replace(String),
     Ignore,
 }
 
@@ -93,7 +93,7 @@ pub async fn attach_task(
                 row.description
             ),
         ),
-        Ok(Attach::Replace(text)) => *result = error_result(text),
+        Ok(Attach::Replace(text)) => *result = error_result(&text),
         Ok(Attach::Ignore) => {}
         Err(e) => {
             tracing::error!(error = ?e, capability = ?capability.name, "registering a background task failed");
@@ -128,7 +128,7 @@ async fn run(
         return Ok(if same_conversation(&existing, ctx) {
             Attach::Existing(existing)
         } else {
-            Attach::Replace(TASK_ID_IN_USE_TEXT)
+            Attach::Replace(TASK_ID_IN_USE_TEXT.to_string())
         });
     }
     // (3) Quota is charged to the ORIGINAL principal, never to the service principal. The decision selects
@@ -175,7 +175,7 @@ async fn run(
             parent: None,
             scope_from: ctx.scope_task(),
             budget,
-            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
+            max_running_per_principal: deps.turn_control.max_running_tasks_per_principal(),
         },
         fence.as_ref(),
     )
@@ -188,7 +188,7 @@ async fn run(
         }
         // Lost a race with an identical retry: it is the same conversation by construction.
         CreateOutcome::Existing(row) => Attach::Existing(row),
-        CreateOutcome::InUse => Attach::Replace(TASK_ID_IN_USE_TEXT),
+        CreateOutcome::InUse => Attach::Replace(TASK_ID_IN_USE_TEXT.to_string()),
         // Only job creates pass a global cap and only an agent start sets `parent`; fail closed.
         CreateOutcome::CapacityReached
         | CreateOutcome::ParentNotRunning
@@ -198,7 +198,7 @@ async fn run(
         | CreateOutcome::TaskLimit
         | CreateOutcome::TargetScopeRequired
         | CreateOutcome::TargetScopeConflict
-        | CreateOutcome::TargetScopeTooLate => Attach::Replace(TASK_LIMIT_TEXT),
+        | CreateOutcome::TargetScopeTooLate => Attach::Replace(task_limit_text(deps.turn_control.max_running_tasks_per_principal())),
         CreateOutcome::Refused { row, reason } => {
             audit_task(
                 &deps.pool,
@@ -208,9 +208,9 @@ async fn run(
             )
             .await;
             Attach::Replace(match reason {
-                "quota" => TASK_QUOTA_TEXT,
-                "anonymous" => TASK_ANONYMOUS_TEXT,
-                _ => TASK_LIMIT_TEXT,
+                "quota" => TASK_QUOTA_TEXT.to_string(),
+                "anonymous" => TASK_ANONYMOUS_TEXT.to_string(),
+                _ => task_limit_text(deps.turn_control.max_running_tasks_per_principal()),
             })
         }
     })

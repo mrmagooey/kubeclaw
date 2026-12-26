@@ -401,7 +401,7 @@ async fn the_task_create_quota_the_per_principal_limit_and_the_global_cap_each_r
             .unwrap();
     assert!(reaped && w.fake.started().is_empty());
 
-    // The 21st running task of a principal (capability tasks count) -> JOB_LIMIT_TEXT.
+    // The 21st running task of a principal (capability tasks count) -> the job limit text.
     let w = world().await;
     for i in 0..20 {
         running_task(&w.pool, w.principal, "c1", &format!("cap-{i}")).await;
@@ -409,7 +409,7 @@ async fn the_task_create_quota_the_per_principal_limit_and_the_global_cap_each_r
     let llm = script(&calls);
     let d = deps(&w, llm.clone(), cfg(32, 86_400));
     let ran = turn(&w, &d, &llm, "c1", &calls).await;
-    assert_eq!(ran.texts[0], JOB_LIMIT_TEXT);
+    assert_eq!(ran.texts[0], job_limit_text(20));
     assert_eq!(w.sink.last_end().rich.tool_failures.iter().map(|f| f.code.as_str()).collect::<Vec<_>>(), ["quota_exceeded"]);
     assert!(w.fake.started().is_empty());
     idle(&d).await;
@@ -815,4 +815,20 @@ async fn a_reporting_only_background_tool_is_started_with_a_task_delegation_and_
     assert_eq!((claims.via.as_str(), claims.depth, claims.mode), ("tool:reporter", 1, DelegationMode::Task));
     assert_eq!(claims.task_id, Some(row.id.0.to_string()));
     assert_eq!(by("slow").delegation, None, "positive control: empty uses without reporting gets no delegation");
+}
+
+#[tokio::test]
+async fn the_configured_limit_is_enforced_for_background_tool_jobs() {
+    let calls = [("j1", "slow", json!({}))];
+    let w = world().await;
+    for i in 0..3 {
+        running_task(&w.pool, w.principal, "c1", &format!("cap-{i}")).await;
+    }
+    let llm = script(&calls);
+    let mut d = deps(&w, llm.clone(), cfg(32, 86_400));
+    d.turn_control = Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default().with_max_running_tasks_per_principal(3));
+    let ran = turn(&w, &d, &llm, "c1", &calls).await;
+    assert_eq!(ran.texts[0], job_limit_text(3));
+    assert!(ran.texts[0].ends_with("(limit 3)"), "{}", ran.texts[0]);
+    assert!(w.fake.started().is_empty());
 }

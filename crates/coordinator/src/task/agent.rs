@@ -30,8 +30,10 @@ pub const TASK_SUMMARY_CHARS: usize = 120;
 /// The fixed refusals of the start (the capacity text is the spec's; the others mirror the background Job texts).
 pub const AGENT_CAPACITY_TEXT: &str = "too many subagents are running; try later";
 pub const AGENT_QUOTA_TEXT: &str = "subagent could not be started: quota exceeded for task_create";
-/// The "(limit 20)" is `MAX_RUNNING_TASKS_PER_PRINCIPAL`; a unit test pins the two together.
-pub const AGENT_LIMIT_TEXT: &str = "subagent could not be started: too many running background tasks (limit 20)";
+/// The refusal of a subagent start past the per-user running-task limit.
+pub fn agent_limit_text(limit: i64) -> String {
+    format!("subagent could not be started: too many running background tasks (limit {limit})")
+}
 pub const AGENT_ANONYMOUS_TEXT: &str = "subagent could not be started: this identity may not start background tasks";
 pub const AGENT_REGISTRATION_FAILED_TEXT: &str = "subagent could not be started";
 /// What the task of a run whose owner stopped (a crash, a restart, a lost lease) completes with: lease recovery writes it (Q17).
@@ -1264,10 +1266,9 @@ mod tests {
     }
 
     #[test]
-    fn the_capacity_text_is_the_spec_one_and_the_limit_text_names_the_real_limit() {
+    fn the_capacity_text_is_the_spec_one_and_the_limit_text_names_the_given_limit() {
         assert_eq!(AGENT_CAPACITY_TEXT, "too many subagents are running; try later");
-        let limit = format!("(limit {})", kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL);
-        assert!(AGENT_LIMIT_TEXT.ends_with(&limit), "{AGENT_LIMIT_TEXT}");
+        assert!(agent_limit_text(7).ends_with("(limit 7)"));
     }
 
     #[test]

@@ -62,6 +62,18 @@ async fn call_on(
     channel: &str,
     conv_ref: &str,
 ) -> String {
+    call_limited(w, f, principal, channel, conv_ref, None).await
+}
+
+/// `call_on` with the per-user running-task limit set (`None` keeps the default).
+async fn call_limited(
+    w: &W,
+    f: Arc<FakeCapability>,
+    principal: PrincipalId,
+    channel: &str,
+    conv_ref: &str,
+    limit: Option<u32>,
+) -> String {
     // A UNIQUE tool_use id per call: `result_text` returns the first match in the request, and a conversation's
     // history keeps every earlier call's result.
     let id = format!("call-{}", uuid::Uuid::new_v4().simple());
@@ -69,12 +81,18 @@ async fn call_on(
         tool_call(&id, "echo__slow_task", json!({})),
         done(),
     ]));
-    let deps: TurnDeps = rich_deps(
+    let mut deps: TurnDeps = rich_deps(
         w.pool.clone(),
         llm.clone(),
         f,
         Arc::new(RecordingSink::default()),
     );
+    if let Some(limit) = limit {
+        deps.turn_control = Arc::new(
+            kubeclaw_coordinator::turn::control::TurnControl::default()
+                .with_max_running_tasks_per_principal(limit),
+        );
+    }
     let ctx = turn_ctx(&w.pool, principal, channel, conv_ref).await;
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
@@ -448,6 +466,35 @@ async fn task_create_quota_is_charged_to_the_original_principal_and_exhaustion_b
 }
 
 #[tokio::test]
+async fn the_configured_limit_is_enforced_for_capability_tasks() {
+    let w = world(json!({"tasks": true}), true).await;
+    let bob = insert_user(&w.pool, "bob").await;
+    grant_both(&w.pool, &bob, "chan-1", "capability:echo").await;
+    for i in 0..3 {
+        let seen = call_limited(&w, fake(Some(slow_task_meta(&format!("t-{i}"), 3600, "d")), false), w.principal, "chan-1", "c1", Some(3)).await;
+        assert!(seen.contains("started"), "{seen}");
+    }
+    let seen = call_limited(&w, fake(Some(slow_task_meta("t-3", 3600, "d")), false), w.principal, "chan-1", "c1", Some(3)).await;
+    assert_eq!(seen, kubeclaw_coordinator::task::task_limit_text(3));
+    assert!(seen.ends_with("(limit 3)"), "{seen}");
+    // Another user is unaffected.
+    let seen = call_limited(&w, fake(Some(slow_task_meta("b-0", 3600, "d")), false), bob, "chan-1", "cb", Some(3)).await;
+    assert!(seen.contains("started"), "{seen}");
+}
+
+#[tokio::test]
+async fn a_limit_above_twenty_admits_more_than_twenty_running_tasks() {
+    let w = world(json!({"tasks": true}), true).await;
+    for i in 0..25 {
+        let seen = call_limited(&w, fake(Some(slow_task_meta(&format!("t-{i}"), 3600, "d")), false), w.principal, "chan-1", "c1", Some(25)).await;
+        assert!(seen.contains("started"), "{i}: {seen}");
+    }
+    assert_eq!(count(&w.pool).await, 25);
+    let seen = call_limited(&w, fake(Some(slow_task_meta("t-25", 3600, "d")), false), w.principal, "chan-1", "c1", Some(25)).await;
+    assert_eq!(seen, kubeclaw_coordinator::task::task_limit_text(25));
+}
+
+#[tokio::test]
 async fn the_twenty_first_running_task_is_refused_and_an_anonymous_principal_cannot_start_one() {
     let w = world(json!({"tasks": true}), true).await;
     for i in 0..20 {
@@ -467,7 +514,7 @@ async fn the_twenty_first_running_task_is_refused_and_an_anonymous_principal_can
         "c1",
     )
     .await;
-    assert_eq!(seen, kubeclaw_coordinator::task::TASK_LIMIT_TEXT);
+    assert_eq!(seen, kubeclaw_coordinator::task::task_limit_text(20));
     assert_eq!(
         task::find_by_external_id(&w.pool, "capability", "echo", "t-20")
             .await

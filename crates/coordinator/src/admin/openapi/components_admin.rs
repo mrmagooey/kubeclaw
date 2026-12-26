@@ -673,6 +673,14 @@ fn volume_orphans() -> Value {
 }
 
 /// The operator components, by name.
+/// The ceiling of a task tree: a token count and a cost, each absent when not capped.
+fn task_budget_schema() -> Value {
+    obj(vec![
+        ("tokens", nullable(integer())),
+        ("cost_microusd", nullable(integer())),
+    ])
+}
+
 pub fn schemas() -> Vec<(&'static str, Value)> {
     vec![
         ("User", user()),
@@ -710,10 +718,7 @@ pub fn schemas() -> Vec<(&'static str, Value)> {
             "ParentTask",
             obj(vec![("id", uuid()), ("external_id", string())]),
         ),
-        (
-            "TaskBudget",
-            obj(vec![("tokens", nullable(integer())), ("cost_microusd", nullable(integer()))]),
-        ),
+        ("TaskBudget", task_budget_schema()),
         (
             "TaskSpent",
             obj(vec![("tokens", integer()), ("cost_microusd", integer())]),
