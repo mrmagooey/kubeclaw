@@ -69,7 +69,7 @@ pub fn append_note(text: &mut String, found: &DeniedSummary) {
 }
 
 /// The closed reason set and the fixed phrase of each (V9). `other` is the fold's reason and the reading of anything unknown.
-const PHRASES: [(&str, &str); 16] = [
+const PHRASES: [(&str, &str); 21] = [
     ("not_admitted", "destination not permitted for this tool"),
     ("invalid_token", "credential token rejected"),
     ("no_credential", "no credential available"),
@@ -91,6 +91,11 @@ const PHRASES: [(&str, &str); 16] = [
         "destination outside the task's target scope",
     ),
     ("path_not_allowed", "request not allowed by path rules"),
+    ("job_ended", "the tool's job has ended"),
+    ("job_unknown", "the tool's job is not known"),
+    ("registry_unavailable", "job registry unavailable"),
+    ("peer_mismatch", "credential used from the wrong pod"),
+    ("peer_unregistered", "the tool's pod is not registered yet"),
     (OTHER, "other refusals"),
 ];
 
@@ -226,7 +231,7 @@ mod tests {
 
     #[test]
     fn reason_phrase_table_names_both_new_reasons() {
-        assert_eq!(PHRASES.len(), 16);
+        assert_eq!(PHRASES.len(), 21);
         assert_eq!(
             entry("out_of_scope").1,
             "destination outside the task's target scope"
@@ -244,6 +249,20 @@ mod tests {
             note(&s),
             "[network: outbound connections were refused (destination outside the task's target scope; request not allowed by path rules)]"
         );
+    }
+
+    #[test]
+    fn the_job_reasons_have_plain_phrases() {
+        for (r, phrase) in [
+            ("job_ended", "the tool's job has ended"),
+            ("job_unknown", "the tool's job is not known"),
+            ("registry_unavailable", "job registry unavailable"),
+            ("peer_mismatch", "credential used from the wrong pod"),
+            ("peer_unregistered", "the tool's pod is not registered yet"),
+        ] {
+            assert_eq!(entry(r).0, r);
+            assert_eq!(entry(r).1, phrase);
+        }
     }
 
     #[test]

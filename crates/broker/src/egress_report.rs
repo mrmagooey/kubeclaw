@@ -63,11 +63,21 @@ pub enum Reason {
     /// A request's method or path is refused by the request rules of the entry (layer `catalog`) or of the task target scope
     /// (layer `scope`). Written only by `decision::scope::refuse`.
     PathNotAllowed,
+    /// A Job token whose Job has ended (the registry says it is no longer live).
+    JobEnded,
+    /// A Job token whose Job the registry does not know.
+    JobUnknown,
+    /// The job registry could not be reached and no recent answer covers the token.
+    RegistryUnavailable,
+    /// A Job token presented from a pod other than the one registered for its Job.
+    PeerMismatch,
+    /// A Job token whose Job is live but whose pod address is not registered yet.
+    PeerUnregistered,
 }
 
 impl Reason {
     /// Every value, for the tests.
-    pub const ALL: [Reason; 15] = [
+    pub const ALL: [Reason; 20] = [
         Reason::NotAdmitted,
         Reason::InvalidToken,
         Reason::NoCredential,
@@ -83,6 +93,11 @@ impl Reason {
         Reason::UnsupportedPosition,
         Reason::OutOfScope,
         Reason::PathNotAllowed,
+        Reason::JobEnded,
+        Reason::JobUnknown,
+        Reason::RegistryUnavailable,
+        Reason::PeerMismatch,
+        Reason::PeerUnregistered,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -102,6 +117,11 @@ impl Reason {
             Reason::UnsupportedPosition => "unsupported_position",
             Reason::OutOfScope => "out_of_scope",
             Reason::PathNotAllowed => "path_not_allowed",
+            Reason::JobEnded => "job_ended",
+            Reason::JobUnknown => "job_unknown",
+            Reason::RegistryUnavailable => "registry_unavailable",
+            Reason::PeerMismatch => "peer_mismatch",
+            Reason::PeerUnregistered => "peer_unregistered",
         }
     }
 }
@@ -1376,10 +1396,15 @@ mod tests {
                 "network_policy",
                 "unsupported_position",
                 "out_of_scope",
-                "path_not_allowed"
+                "path_not_allowed",
+                "job_ended",
+                "job_unknown",
+                "registry_unavailable",
+                "peer_mismatch",
+                "peer_unregistered"
             ]
         );
-        assert_eq!(Reason::ALL.len(), 15);
+        assert_eq!(Reason::ALL.len(), 20);
         let covered: std::collections::HashSet<Reason> = table.iter().map(|(_, r)| *r).collect();
         for r in Reason::ALL {
             // `redirect_refused` is reserved: the broker returns a 3xx to the caller unfollowed and has no refusing site.
@@ -1392,15 +1417,39 @@ mod tests {
                     || r == Reason::UnsupportedPosition
                     // The two scope reasons are written only by `decision::scope::refuse`.
                     || r == Reason::OutOfScope
-                    || r == Reason::PathNotAllowed,
+                    || r == Reason::PathNotAllowed
+                    // The five job reasons are written only by the job gate.
+                    || matches!(
+                        r,
+                        Reason::JobEnded
+                            | Reason::JobUnknown
+                            | Reason::RegistryUnavailable
+                            | Reason::PeerMismatch
+                            | Reason::PeerUnregistered
+                    ),
                 "{r:?} has no site"
             );
         }
     }
 
     #[test]
-    fn reason_all_has_fifteen_values_and_the_new_words() {
-        assert_eq!(Reason::ALL.len(), 15);
+    fn reason_all_has_twenty_values_and_each_word_is_snake_case() {
+        assert_eq!(Reason::ALL.len(), 20);
+        for r in Reason::ALL {
+            let w = r.as_str();
+            assert!(
+                !w.is_empty()
+                    && w.split('_').all(|p| !p.is_empty()
+                        && p.bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())),
+                "{w}"
+            );
+        }
+        assert_eq!(Reason::JobEnded.as_str(), "job_ended");
+        assert_eq!(Reason::JobUnknown.as_str(), "job_unknown");
+        assert_eq!(Reason::RegistryUnavailable.as_str(), "registry_unavailable");
+        assert_eq!(Reason::PeerMismatch.as_str(), "peer_mismatch");
+        assert_eq!(Reason::PeerUnregistered.as_str(), "peer_unregistered");
         assert_eq!(Reason::OutOfScope.as_str(), "out_of_scope");
         assert_eq!(Reason::PathNotAllowed.as_str(), "path_not_allowed");
         // Exhaustive on purpose: a new variant stops compiling until `ALL` and this table know it.
@@ -1420,9 +1469,14 @@ mod tests {
             Reason::UnsupportedPosition => 12,
             Reason::OutOfScope => 13,
             Reason::PathNotAllowed => 14,
+            Reason::JobEnded => 15,
+            Reason::JobUnknown => 16,
+            Reason::RegistryUnavailable => 17,
+            Reason::PeerMismatch => 18,
+            Reason::PeerUnregistered => 19,
         };
         let indexes: Vec<usize> = Reason::ALL.iter().map(|r| index(*r)).collect();
-        assert_eq!(indexes, (0..15).collect::<Vec<_>>());
+        assert_eq!(indexes, (0..20).collect::<Vec<_>>());
     }
 
     #[test]

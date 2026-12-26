@@ -17759,6 +17759,11 @@
                 "unsupported_position",
                 "out_of_scope",
                 "path_not_allowed",
+                "job_ended",
+                "job_unknown",
+                "registry_unavailable",
+                "peer_mismatch",
+                "peer_unregistered",
                 "other"
               ],
               "type": "string"
