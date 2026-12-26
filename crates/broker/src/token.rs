@@ -214,6 +214,11 @@ pub const SERVICE_TOKEN_MAX_TTL: Duration = Duration::from_secs(15 * 60);
 /// pure bearer sent to a capability for ONE `tools/call`, so it must outlive the call by seconds, not minutes.
 pub const USER_CREDENTIAL_TTL: Duration = Duration::from_secs(120);
 
+/// How far short of `USER_CREDENTIAL_TTL` a scoped user-credential token is minted. The verifier bounds that token's `exp`
+/// by its own clock, so this is the clock difference between the minter and the verifier the token tolerates when it is
+/// first presented.
+pub const SCOPED_USER_CREDENTIAL_SKEW: Duration = Duration::from_secs(5);
+
 /// How the secret is placed on the outbound request (mirrors the `service.position` JSON in the registry).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -793,7 +798,8 @@ impl KeyRing {
     /// `USER_CREDENTIAL_TTL`, an empty `svc`, an empty or non-uuid `pri`, an empty `turn_id`, and any descriptor whose
     /// `owner` is not exactly `Some(pri)` (the coordinator can never sign another user's, or a shared, descriptor into a
     /// per-user token; the broker re-checks `owner == pri` on every `/s/` request). Duplicate ids and more than
-    /// `MAX_SVC_DESCRIPTORS` are refused by `check_service_descriptors`.
+    /// `MAX_SVC_DESCRIPTORS` are refused by `check_service_descriptors`. A scoped token lives at most
+    /// `USER_CREDENTIAL_TTL` less `SCOPED_USER_CREDENTIAL_SKEW`, whatever `ttl` says.
     pub fn mint_user_credentials(
         &self,
         workload: &str,
@@ -827,6 +833,12 @@ impl KeyRing {
             svc.iter().all(|d| d.owner == Some(owner)),
             "every descriptor in a user-credential token must be owned by its principal"
         );
+        // `verify` holds a scoped token of this shape to `USER_CREDENTIAL_TTL` past ITS clock, so one minted at the full
+        // lifetime would be refused by a verifier whose clock is a moment behind the minter's. Mint it short of the bound.
+        let ttl = match scope {
+            ScopeClaim::Scoped { .. } => ttl.min(USER_CREDENTIAL_TTL.saturating_sub(SCOPED_USER_CREDENTIAL_SKEW)),
+            ScopeClaim::Unscoped => ttl,
+        };
         let exp = kubeclaw_capability_sdk::KeyRing::expiry_secs(ttl)?;
         self.mint_services_signed(workload, pri, &[], pri, svc, exp, exp, turn_id, scope, "")
     }
@@ -3236,6 +3248,36 @@ mod tests {
         let json: serde_json::Value =
             serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
         assert_eq!(json["tid"], "turn-9");
+    }
+
+    /// The verifier bounds a scoped user-credential token against its own clock (the token has no `iat`), so the mint stays
+    /// `SCOPED_USER_CREDENTIAL_SKEW` short of that bound: a verifier whose clock runs that far behind the minter's still
+    /// accepts a token minted a moment ago. An unscoped one has no such bound and keeps the full lifetime.
+    #[test]
+    fn a_scoped_user_credential_token_is_minted_inside_the_verifiers_bound() {
+        let ring = KeyRing::generate("k1");
+        let pri = uuid::Uuid::from_u128(7);
+        let svc = vec![owned_desc(1, pri)];
+        let mint = |scope: &ScopeClaim| {
+            let before = sdk_expiry_secs(Duration::ZERO).unwrap();
+            let tok = ring
+                .mint_user_credentials("capability:crm", &pri.to_string(), &svc, "turn-1", USER_CREDENTIAL_TTL, scope)
+                .unwrap();
+            let c = ring.verify(&tok).unwrap();
+            assert_eq!(c.svc_exp, c.exp);
+            (c, before)
+        };
+        let ttl = USER_CREDENTIAL_TTL.as_secs() as i64;
+        let skew = SCOPED_USER_CREDENTIAL_SKEW.as_secs() as i64;
+        assert!(skew >= 5, "a margin below the usual clock tolerance of a cluster is no margin");
+        let (c, before) = mint(&scoped(&["api.test"]));
+        assert_eq!(c.typ, TYP_BROKER_SCOPED);
+        // `before + 1` allows the second to turn over between the two clock reads.
+        assert!(c.exp <= before + 1 + ttl - skew, "scoped: {} s", c.exp - before);
+        assert!(c.exp >= before + ttl - skew);
+        let (c, before) = mint(&ScopeClaim::Unscoped);
+        assert_eq!(c.typ, TYP_BROKER);
+        assert!(c.exp >= before + ttl, "unscoped: {} s", c.exp - before);
     }
 
     #[test]
