@@ -30,6 +30,10 @@ struct S {
 }
 
 async fn world(replies: usize) -> S {
+    world_with(replies, true).await
+}
+
+async fn world_with(replies: usize, keyring: bool) -> S {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let t = task_world(&pool, json!({"tasks": true}), true).await;
     let (principal, conv) = (t.principal, t.conv);
@@ -55,12 +59,11 @@ async fn world(replies: usize) -> S {
         },
     );
     let cap = Arc::new(FakeCapability::new(vec![], results));
-    let deps = Arc::new(rich_deps(
-        pool.clone(),
-        llm.clone(),
-        cap.clone(),
-        sink.clone(),
-    ));
+    let mut deps = rich_deps(pool.clone(), llm.clone(), cap.clone(), sink.clone());
+    if !keyring {
+        deps.keyring = None;
+    }
+    let deps = Arc::new(deps);
     S {
         pool,
         _g: g,
@@ -351,6 +354,11 @@ async fn deleting_the_conversation_cancels_its_running_tasks() {
             .collect::<Vec<_>>(),
         vec!["doomed".to_string()]
     );
+    assert_eq!(
+        s.cap.task_notice_causes(),
+        vec![("conversation_deleted".to_string(), "user".to_string())],
+        "the notice is still sent, with its cause"
+    );
 }
 
 #[tokio::test]
@@ -457,4 +465,258 @@ async fn an_overdue_task_of_an_upstream_capability_sends_no_notification() {
     assert_eq!(fresh(&s, late.id).await.status, TaskStatus::TimedOut);
     assert!(s.cap.task_notices().is_empty(), "{:?}", s.cap.task_notices());
     assert!(fresh(&s, late.id).await.cap_notified_at.is_some(), "marked notified, not left to retry");
+}
+
+/// A task that ended and whose notice is owed: cancelled by its user.
+async fn cancelled(s: &S, ext: &str) -> TaskRow {
+    let t = running(s, ext).await;
+    task::cancel_owned_task(&s.pool, s.principal, "chan-1", "c1", t.id)
+        .await
+        .unwrap();
+    fresh(s, t.id).await
+}
+
+async fn due_now(s: &S, id: task::TaskId) {
+    sqlx::query("UPDATE task SET cap_notify_next_at = now() - interval '1 second' WHERE id = $1")
+        .bind(id.0)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+}
+
+async fn ended_hours_ago(s: &S, id: task::TaskId, hours: i32) {
+    sqlx::query("UPDATE task SET ended_at = now() - make_interval(hours => $2) WHERE id = $1")
+        .bind(id.0)
+        .bind(hours)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_capability_down_for_several_attempts_then_up_still_gets_the_notice() {
+    let s = world(0).await;
+    s.cap.set_notices_failing(true);
+    let t = cancelled(&s, "down").await;
+    for n in 1..=4 {
+        tick(&s).await;
+        let row = fresh(&s, t.id).await;
+        assert_eq!(row.cap_notify_attempts, n);
+        assert!(row.cap_notified_at.is_none());
+        due_now(&s, t.id).await;
+    }
+    assert_eq!(s.cap.task_notices().len(), 4, "four failed attempts");
+    s.cap.set_notices_failing(false);
+    tick(&s).await;
+    assert_eq!(s.cap.task_notices().len(), 5, "one more call, which was accepted");
+    let row = fresh(&s, t.id).await;
+    assert!(row.cap_notified_at.is_some());
+    assert_eq!(row.cap_notify_attempts, 4);
+    tick(&s).await;
+    assert_eq!(s.cap.task_notices().len(), 5, "a closed row is not called again");
+}
+
+#[tokio::test]
+async fn the_delay_grows_and_is_capped() {
+    let s = world(0).await;
+    s.cap.set_notices_failing(true);
+    for (ext, attempts, expect) in [("d0", 0, 5.0), ("d1", 1, 10.0), ("d7", 7, 600.0), ("d40", 40, 600.0)] {
+        let t = cancelled(&s, ext).await;
+        sqlx::query("UPDATE task SET cap_notify_attempts = $2 WHERE id = $1")
+            .bind(t.id.0)
+            .bind(attempts)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        tick(&s).await;
+        let (n, wait): (i32, f64) = sqlx::query_as(
+            "SELECT cap_notify_attempts, extract(epoch FROM cap_notify_next_at - now())::float8 FROM task WHERE id = $1",
+        )
+        .bind(t.id.0)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(n, attempts + 1, "{ext}");
+        assert!((wait - expect).abs() < 5.0, "{ext}: waits {wait} s, expected about {expect}");
+    }
+}
+
+#[tokio::test]
+async fn one_unreachable_capability_does_not_starve_another() {
+    let s = world(0).await;
+    seed_capability_with_uses(&s.pool, "other", "http://other.test/mcp", json!({"tasks": true})).await;
+    s.cap.set_notices_failing_for("http://echo.test/mcp", true);
+    for i in 0..11 {
+        cancelled(&s, &format!("bad-{i}")).await;
+    }
+    let good = create_task_row(&s.pool, s.principal, "chan-1", "c1", "other", "good", Some("quota")).await;
+    // The 11 older rows of the failing capability come first: the first tick takes 10 of them (all fail and move
+    // to the future), so the good row and the 11th are due on the second tick at the latest.
+    tick(&s).await;
+    tick(&s).await;
+    assert!(
+        fresh(&s, good.id).await.cap_notified_at.is_some(),
+        "the good capability was reached within two ticks"
+    );
+    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE external_id LIKE 'bad-%' AND cap_notified_at IS NULL")
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(open, 11, "the unreachable capability's rows stay open for their retries");
+}
+
+#[tokio::test]
+async fn the_notice_carries_end_reason_and_actor() {
+    let s = world(0).await;
+    // A user cancel.
+    cancelled(&s, "by-user").await;
+    // An operator cancel.
+    let op = running(&s, "by-operator").await;
+    task::admin_cancel_task(&s.pool, op.id, s.principal).await.unwrap();
+    // A timeout.
+    let late = running(&s, "late").await;
+    overdue(&s, late.id).await;
+    tick(&s).await;
+    let mut got: Vec<(String, String, String)> = s
+        .cap
+        .task_notices()
+        .into_iter()
+        .zip(s.cap.task_notice_causes())
+        .map(|(n, (r, a))| (n.2, r, a))
+        .collect();
+    got.sort();
+    let want = |e: &str, r: &str, a: &str| (e.to_string(), r.to_string(), a.to_string());
+    assert_eq!(
+        got,
+        vec![
+            want("by-operator", "cancelled", "operator"),
+            want("by-user", "cancelled", "user"),
+            want("late", "deadline", "system"),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn a_capability_that_stops_declaring_tasks_is_told_why() {
+    let s = world(0).await;
+    running(&s, "undeclared").await;
+    sqlx::query(r#"UPDATE capability_manifest SET uses = '{"llm": true}' WHERE name = 'echo'"#)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    tick(&s).await;
+    assert_eq!(
+        s.cap.task_notice_causes(),
+        vec![("tasks_undeclared".to_string(), "operator".to_string())]
+    );
+}
+
+async fn rows_past_the_window(keyring: bool) {
+    let s = world_with(0, keyring).await;
+    let old = cancelled(&s, "old").await;
+    ended_hours_ago(&s, old.id, 25).await;
+    let recent = cancelled(&s, "recent").await;
+    ended_hours_ago(&s, recent.id, 23).await;
+    tick(&s).await;
+    let row = fresh(&s, old.id).await;
+    assert!(row.cap_notified_at.is_some(), "the old row is closed");
+    assert_eq!(row.cap_notify_attempts, 0, "without an attempt");
+    let called: Vec<String> = s.cap.task_notices().into_iter().map(|n| n.2).collect();
+    if keyring {
+        assert_eq!(called, vec!["recent".to_string()], "positive control: 23 hours is still notified");
+        assert!(fresh(&s, recent.id).await.cap_notified_at.is_some());
+    } else {
+        assert!(called.is_empty());
+        assert!(fresh(&s, recent.id).await.cap_notified_at.is_none(), "no keyring: still due");
+    }
+    let closed_at = row.cap_notified_at;
+    tick(&s).await;
+    assert_eq!(fresh(&s, old.id).await.cap_notified_at, closed_at, "a second tick changes nothing");
+    assert_eq!(s.cap.task_notices().len(), called.len());
+}
+
+#[tokio::test]
+async fn rows_past_the_window_expire_once() {
+    rows_past_the_window(true).await;
+    rows_past_the_window(false).await;
+}
+
+#[tokio::test]
+async fn with_no_keyring_the_rows_stay_due_and_are_closed_only_by_expiry() {
+    let s = world_with(0, false).await;
+    let t = cancelled(&s, "waiting").await;
+    tick(&s).await;
+    tick(&s).await;
+    let row = fresh(&s, t.id).await;
+    assert!(row.cap_notified_at.is_none());
+    assert_eq!(row.cap_notify_attempts, 0);
+    assert!(row.cap_notify_next_at.is_none(), "untouched");
+    assert!(s.cap.task_notices().is_empty());
+    ended_hours_ago(&s, t.id, 25).await;
+    tick(&s).await;
+    assert!(fresh(&s, t.id).await.cap_notified_at.is_some());
+}
+
+#[tokio::test]
+async fn an_erased_principals_task_is_closed_without_a_token() {
+    let s = world(0).await;
+    let by_system = cancelled(&s, "erased-system").await;
+    sqlx::query("UPDATE task SET cancelled_by = 'system:principal_erased' WHERE id = $1")
+        .bind(by_system.id.0)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let by_self = cancelled(&s, "erased-self").await;
+    sqlx::query("UPDATE task SET cancelled_by = $2 WHERE id = $1")
+        .bind(by_self.id.0)
+        .bind(format!("self:{}", s.principal.0))
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let scrubbed = cancelled(&s, "erased-ref").await;
+    sqlx::query("UPDATE task SET conversation_ref = 'erased:principal' WHERE id = $1")
+        .bind(scrubbed.id.0)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let operator = running(&s, "operator").await;
+    task::admin_cancel_task(&s.pool, operator.id, s.principal).await.unwrap();
+    tick(&s).await;
+    let called: Vec<String> = s.cap.task_notices().into_iter().map(|n| n.2).collect();
+    assert_eq!(
+        called,
+        vec!["operator".to_string()],
+        "only the positive control was called, so no token was minted for the erased principals"
+    );
+    for id in [by_system.id, by_self.id, scrubbed.id, operator.id] {
+        assert!(fresh(&s, id).await.cap_notified_at.is_some());
+    }
+}
+
+#[tokio::test]
+async fn a_disabled_principals_task_is_still_notified() {
+    let s = world(0).await;
+    let t = cancelled(&s, "disabled").await;
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(s.principal.0)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    tick(&s).await;
+    assert_eq!(s.cap.task_notices().len(), 1);
+    assert!(fresh(&s, t.id).await.cap_notified_at.is_some());
+}
+
+#[tokio::test]
+async fn a_removed_capability_is_closed_without_a_call() {
+    let s = world(0).await;
+    seed_capability_with_uses(&s.pool, "gone", "http://gone.test/mcp", json!({"tasks": true})).await;
+    let t = create_task_row(&s.pool, s.principal, "chan-1", "c1", "gone", "orphan", Some("quota")).await;
+    sqlx::query("DELETE FROM capability_manifest WHERE name = 'gone'")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    tick(&s).await;
+    assert!(s.cap.task_notices().is_empty());
+    assert!(fresh(&s, t.id).await.cap_notified_at.is_some());
 }

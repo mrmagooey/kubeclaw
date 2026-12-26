@@ -4,7 +4,53 @@
 //! row's status, `cancel_reason` and the PREFIX of `cancelled_by` (the text before the first `:`); the id after the colon
 //! is never read and never forwarded.
 
+use kubeclaw_metrics::CounterVec;
 use kubeclaw_store::task::TaskRow;
+
+/// Capability task-ended notices by outcome (docs/specs/2026-12-26-v2-guard-coverage.md GC19).
+pub static NOTICES: CounterVec = CounterVec::new(
+    "kubeclaw_capability_cancel_notices_total",
+    "Capability task-ended notices by outcome: delivered, retried (a failed attempt that was rescheduled), expired (older than 24 hours and never delivered), skipped (closed without a call).",
+    &["outcome"],
+);
+
+/// What became of one notice (the closed `outcome` label).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Delivered,
+    Retried,
+    Expired,
+    Skipped,
+}
+
+impl Outcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Outcome::Delivered => "delivered",
+            Outcome::Retried => "retried",
+            Outcome::Expired => "expired",
+            Outcome::Skipped => "skipped",
+        }
+    }
+}
+
+/// Adds `n` to the series of `outcome`.
+pub fn count(outcome: Outcome, n: u64) {
+    NOTICES.add(&[outcome.label()], n);
+}
+
+/// Appends the family to a `/metrics` body; the four closed series exist at 0.
+pub fn render(out: &mut String) {
+    for o in [
+        Outcome::Delivered,
+        Outcome::Retried,
+        Outcome::Expired,
+        Outcome::Skipped,
+    ] {
+        NOTICES.with(&[o.label()]);
+    }
+    NOTICES.render(out);
+}
 
 /// Why a task ended without a completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +158,25 @@ mod tests {
 
     fn m(s: &str, r: Option<&str>, b: Option<&str>) -> (R, A) {
         end_reason_and_actor(s, r, b)
+    }
+
+    #[test]
+    fn the_outcome_counter_renders_four_closed_series_at_zero() {
+        let mut out = String::new();
+        render(&mut out);
+        assert!(
+            out.contains("# TYPE kubeclaw_capability_cancel_notices_total counter\n"),
+            "{out}"
+        );
+        for o in ["delivered", "retried", "expired", "skipped"] {
+            let line = format!("kubeclaw_capability_cancel_notices_total{{outcome=\"{o}\"}} ");
+            assert!(out.contains(&line), "{o}: {out}");
+        }
+        let series = out
+            .lines()
+            .filter(|l| l.starts_with("kubeclaw_capability_cancel_notices_total{"))
+            .count();
+        assert_eq!(series, 4, "{out}");
     }
 
     #[test]
