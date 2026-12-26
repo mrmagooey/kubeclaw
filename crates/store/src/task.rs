@@ -2189,15 +2189,17 @@ pub async fn pending_capability_notices(pool: &PgPool, limit: i64) -> anyhow::Re
     rows(raw)
 }
 
-/// Closes a notice: the capability was told, or nothing is owed any more (expired or skipped).
-pub async fn mark_capability_notified(pool: &PgPool, id: TaskId) -> anyhow::Result<()> {
-    sqlx::query(
+/// Closes a notice: the capability was told, or nothing is owed any more (expired or skipped). Returns whether THIS call
+/// closed the row (`false`: it was already closed, nothing changed).
+pub async fn mark_capability_notified(pool: &PgPool, id: TaskId) -> anyhow::Result<bool> {
+    Ok(sqlx::query(
         "UPDATE task SET cap_notified_at = now() WHERE id = $1 AND cap_notified_at IS NULL",
     )
     .bind(id.0)
     .execute(pool)
-    .await?;
-    Ok(())
+    .await?
+    .rows_affected()
+        == 1)
 }
 
 /// Records a failed notification and the next attempt time (`delay_secs` from the database clock); returns the new

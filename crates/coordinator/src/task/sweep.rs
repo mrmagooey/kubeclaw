@@ -87,7 +87,10 @@ async fn notify_capabilities(deps: &TurnDeps) -> anyhow::Result<usize> {
         return Ok(0);
     }
     // Expiry needs no keyring and runs before anything else: a notice older than the window is closed once and counted.
-    expire_stale(deps).await?;
+    if let Err(e) = expire_stale(deps).await {
+        // Delivery does not depend on expiry: the next tick expires again.
+        tracing::error!(error = ?e, "expiring capability task-ended notices failed");
+    }
     // Without a signing key this coordinator cannot authenticate to a capability: nobody is notified and nothing is
     // counted here. The rows stay due and are counted once, as `expired`, when they pass the window (the capability
     // still learns from the 409 of a late completion).
@@ -131,7 +134,10 @@ async fn record_failed_attempt(deps: &TurnDeps, row: &TaskRow) -> i32 {
     let delay = task::cap_notify_delay_secs(row.cap_notify_attempts);
     match task::record_capability_notify_failure(&deps.pool, row.id, delay).await {
         Ok(attempts) => {
-            cap_notice::count(Outcome::Retried, 1);
+            // 0: the row was closed meanwhile (delivered, expired or skipped elsewhere); nothing was rescheduled.
+            if attempts > 0 {
+                cap_notice::count(Outcome::Retried, 1);
+            }
             attempts
         }
         Err(e) => {
@@ -143,8 +149,9 @@ async fn record_failed_attempt(deps: &TurnDeps, row: &TaskRow) -> i32 {
 
 /// Closes a row that owes no call and counts it `skipped`.
 async fn close_skipped(deps: &TurnDeps, row: &TaskRow) -> anyhow::Result<bool> {
-    task::mark_capability_notified(&deps.pool, row.id).await?;
-    cap_notice::count(Outcome::Skipped, 1);
+    if task::mark_capability_notified(&deps.pool, row.id).await? {
+        cap_notice::count(Outcome::Skipped, 1);
+    }
     Ok(false)
 }
 
@@ -187,8 +194,10 @@ async fn notify_one(deps: &TurnDeps, keyring: &KeyRing, row: &TaskRow) -> anyhow
     .await;
     match sent {
         Ok(Ok(())) => {
-            task::mark_capability_notified(&deps.pool, row.id).await?;
-            cap_notice::count(Outcome::Delivered, 1);
+            // Counted only when this call closed the row (another replica or the expiry may have closed it first).
+            if task::mark_capability_notified(&deps.pool, row.id).await? {
+                cap_notice::count(Outcome::Delivered, 1);
+            }
             Ok(true)
         }
         failed => {

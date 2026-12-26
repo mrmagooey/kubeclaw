@@ -1055,7 +1055,8 @@ async fn notice_claims_and_capability_notifications_are_once_and_bounded() {
         1,
         "positive control: a next_at in the past is due again"
     );
-    task::mark_capability_notified(&w.pool, t.id).await.unwrap();
+    assert!(task::mark_capability_notified(&w.pool, t.id).await.unwrap());
+    assert!(!task::mark_capability_notified(&w.pool, t.id).await.unwrap(), "a second close changes nothing");
     let u = created(&w, "echo", "u").await;
     task::admin_cancel_task(&w.pool, u.id, w.principal)
         .await
@@ -1067,7 +1068,7 @@ async fn notice_claims_and_capability_notifications_are_once_and_bounded() {
             .len(),
         1
     );
-    task::mark_capability_notified(&w.pool, u.id).await.unwrap();
+    assert!(task::mark_capability_notified(&w.pool, u.id).await.unwrap());
     assert!(task::pending_capability_notices(&w.pool, 10)
         .await
         .unwrap()
