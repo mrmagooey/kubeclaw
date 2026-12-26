@@ -116,6 +116,27 @@ impl JobGate {
     }
 }
 
+/// What an open Job tunnel asks again every few seconds: whether the Job still lives and, when binding applied at the
+/// open, whether the registered address is still the connection's. `None` keeps the tunnel; a reason closes it. It reads
+/// the same cache as the gate (stale grace included), and an answer the gate would refuse is refused here too.
+pub(crate) async fn recheck_job(
+    registry: &JobRegistry,
+    job: &JobRef,
+    peer: Option<SocketAddr>,
+) -> Option<Reason> {
+    match registry.lookup(job.jid, job.exp).await {
+        Lookup::Ended => Some(Reason::JobEnded),
+        Lookup::Unknown => Some(Reason::JobUnknown),
+        Lookup::Unavailable => Some(Reason::RegistryUnavailable),
+        Lookup::Live { pod_ip } if job.binds => match compare(peer, pod_ip) {
+            Outcome::Match => None,
+            Outcome::Mismatch | Outcome::PeerMissing => Some(Reason::PeerMismatch),
+            Outcome::Unregistered => Some(Reason::PeerUnregistered),
+        },
+        Lookup::Live { .. } => None,
+    }
+}
+
 /// Builds the production gate from the raw settings and the catalog: the mode (`KUBECLAW_BROKER_POD_BINDING`), the stale
 /// grace (`KUBECLAW_BROKER_JOB_REGISTRY_GRACE_SECONDS`) and the registry URL derived from the catalog's gateway entry.
 /// Returns the gate and the operator lines to print at start (stderr, without the `kubeclaw-broker: ` prefix).

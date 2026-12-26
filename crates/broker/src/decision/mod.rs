@@ -27,10 +27,11 @@ mod verdict;
 mod websocket;
 
 pub use cluster::Cluster;
+pub(crate) use job::recheck_job;
 pub use job::{BindingMode, JobGate, JobRef};
 #[cfg(any(test, feature = "test-support"))]
 pub use meta::PEER_PROBE;
-pub(crate) use meta::{capture_peer, probe_peer};
+pub(crate) use meta::{capture_peer, peer_of, probe_peer};
 pub use meta::{is_websocket_handshake, Mode, RequestMeta};
 pub use pinned::{PinGuard, PinnedResolver};
 pub use verdict::{

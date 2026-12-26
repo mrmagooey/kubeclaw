@@ -18,7 +18,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
 use crate::catalog::UpstreamScheme;
-use crate::connect::{audit_tunnel, audit_tunnel_close, copy_with_idle_timeout, emit};
+use crate::connect::{audit_tunnel, audit_tunnel_close, copy_with_idle_timeout, emit, recheck_for};
 use crate::decision::{decide, DecisionCtx, Mode, RequestMeta, Scheme, Verdict};
 use crate::egress_report::{Actor, Reason};
 use crate::proxy::{opaque_error, strip_hop_by_hop_and_ws_header_names, AppState};
@@ -511,6 +511,7 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
         None,
     );
     let pipe_actor = allow.actor.clone();
+    let recheck = recheck_for(&state, &allow, crate::decision::peer_of(req.extensions()));
     // Only the cap slot outlives the handler: the rest of the `Allow` (the stamped secret included) drops on return.
     let pipe_cap = allow.cap.take();
 
@@ -536,7 +537,7 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
         let mut client_io = hyper_util::rt::TokioIo::new(client_upgraded);
         let mut upstream_io = hyper_util::rt::TokioIo::new(upstream_upgraded);
         let (sent, received) =
-            copy_with_idle_timeout(&mut client_io, &mut upstream_io, idle_timeout).await;
+            copy_with_idle_timeout(&mut client_io, &mut upstream_io, idle_timeout, recheck).await;
         drop(pipe_cap);
         audit_tunnel_close(
             Actor::who(&pipe_actor),

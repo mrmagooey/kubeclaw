@@ -82,6 +82,12 @@ pub(crate) fn capture_peer(
     probe_peer(mode, target, ext.get::<crate::PeerAddr>().map(|p| p.0))
 }
 
+/// The connection's peer as the request extensions carry it, without recording a probe: for a data plane that needs the
+/// address again after the decision.
+pub(crate) fn peer_of(ext: &axum::http::Extensions) -> Option<SocketAddr> {
+    ext.get::<crate::PeerAddr>().map(|p| p.0)
+}
+
 /// Where each `RequestMeta` gets its peer. Under test-support every call is also recorded in `PEER_PROBE`.
 pub(crate) fn probe_peer(mode: Mode, target: &str, peer: Option<SocketAddr>) -> Option<SocketAddr> {
     #[cfg(any(test, feature = "test-support"))]

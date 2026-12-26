@@ -1312,3 +1312,179 @@ async fn a_gate_refusal_on_a_verify_entry_over_a_path_is_audited_and_reported() 
         ("t-db", "job_ended")
     );
 }
+
+// ---- the re-check of an open tunnel (paused clock, in-memory pipes: no real I/O to jump the clock) ----
+
+/// A registry the test can change while a tunnel is open.
+fn switchable(answer: Fetch, mode: BindingMode, grace: u64) -> (Arc<Fake>, JobGate) {
+    let fake = Fake::new(answer);
+    let registry = JobRegistry::new(fake.clone(), Duration::from_secs(grace));
+    (fake, JobGate::new(Some(Arc::new(registry)), mode))
+}
+
+struct Pipe {
+    copy: tokio::task::JoinHandle<(u64, u64)>,
+    client: tokio::io::DuplexStream,
+    upstream: tokio::io::DuplexStream,
+}
+
+/// Admits `token` through the gate, then runs a copy loop over two in-memory pipes with the re-check the data planes
+/// would build for it.
+async fn open_pipe(r: &Rig, token: &str, from: Option<SocketAddr>, idle: Duration) -> Pipe {
+    let job = run_gate(r, token, from).await.unwrap();
+    let who = Some(crate::egress_report::Actor {
+        principal: "user:alice".into(),
+        workload: r.ring.verify(token).unwrap().workload,
+        turn: String::new(),
+        scope_root: String::new(),
+    });
+    let recheck = crate::connect::job_recheck(&r.state, job, from, "e", "93.184.216.34:443", &who);
+    let (client, mut near_client) = tokio::io::duplex(1024);
+    let (upstream, mut near_upstream) = tokio::io::duplex(1024);
+    let copy = tokio::spawn(async move {
+        crate::connect::copy_with_idle_timeout(&mut near_client, &mut near_upstream, idle, recheck)
+            .await
+    });
+    Pipe {
+        copy,
+        client,
+        upstream,
+    }
+}
+
+async fn moves_bytes(p: &mut Pipe) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    p.client.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    p.upstream.read_exact(&mut buf).await.is_ok() && &buf == b"ping"
+}
+
+fn logged(needle: &str) -> bool {
+    crate::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|l| l.contains(needle))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_job_tunnel_is_closed_by_the_first_recheck_after_its_job_ends() {
+    let _g = serial().await;
+    let reporter = crate::egress_report::installed().unwrap().clone();
+    let (fake, g) = switchable(Fetch::Live(Some(ip("10.1.2.3"))), BindingMode::Audit, 60);
+    let r = rig(g);
+    let token = job_token(&r.ring, 0x9001, false, &["s-bearer"]);
+    let mut p = open_pipe(&r, &token, peer("10.1.2.3"), Duration::from_secs(3600)).await;
+    assert!(moves_bytes(&mut p).await);
+
+    let refused_before = series(REFUSED);
+    *fake.answer.lock().unwrap() = Fetch::Ended;
+    tokio::time::sleep(Duration::from_millis(9_900)).await;
+    assert!(!p.copy.is_finished(), "nothing is cut between re-checks");
+    assert!(
+        moves_bytes(&mut p).await,
+        "an exchange in flight is not cut"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        p.copy.is_finished(),
+        "the re-check at ten seconds closed the tunnel"
+    );
+
+    let jid = Uuid::from_u128(0x9001);
+    assert!(logged(&format!(
+        "tunnel_revoked job={jid} reason=job_ended entry=e"
+    )));
+    assert_eq!(
+        moved(&refused_before, &series(REFUSED)),
+        vec![(refused_series("job_ended"), 1)]
+    );
+    let mine: Vec<_> = reporter
+        .snapshot()
+        .into_iter()
+        .filter(|e| e.workload.as_deref() == Some(jid.to_string().as_str()))
+        .collect();
+    assert_eq!(mine.len(), 1, "{mine:?}");
+    assert_eq!((mine[0].entry.as_str(), mine[0].reason), ("e", "job_ended"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recheck_never_keeps_a_silent_tunnel_open_past_its_idle_timeout() {
+    let _g = serial().await;
+    let (_fake, g) = switchable(Fetch::Live(Some(ip("10.1.2.3"))), BindingMode::Audit, 60);
+    let r = rig(g);
+    let token = job_token(&r.ring, 0x9002, false, &["s-bearer"]);
+    let p = open_pipe(&r, &token, peer("10.1.2.3"), Duration::from_secs(25)).await;
+    // Re-checks at 10 s and 20 s find the Job alive; the tunnel still idles out at 25 s.
+    tokio::time::sleep(Duration::from_secs(24)).await;
+    assert!(!p.copy.is_finished());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        p.copy.is_finished(),
+        "ticks must not push the idle deadline"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_the_registry_down_a_job_tunnel_survives_the_grace_then_closes() {
+    let _g = serial().await;
+    let (fake, g) = switchable(Fetch::Live(Some(ip("10.1.2.3"))), BindingMode::Audit, 60);
+    let r = rig(g);
+    let token = job_token(&r.ring, 0x9003, false, &["s-bearer"]);
+    let mut p = open_pipe(&r, &token, peer("10.1.2.3"), Duration::from_secs(3600)).await;
+    *fake.answer.lock().unwrap() = Fetch::Unavailable;
+    tokio::time::sleep(Duration::from_secs(50)).await;
+    assert!(
+        moves_bytes(&mut p).await && !p.copy.is_finished(),
+        "inside the grace"
+    );
+    tokio::time::sleep(Duration::from_secs(21)).await;
+    assert!(p.copy.is_finished(), "beyond the grace");
+    assert!(logged(&format!(
+        "tunnel_revoked job={} reason=registry_unavailable entry=e",
+        Uuid::from_u128(0x9003)
+    )));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bound_tunnel_is_closed_when_its_address_stops_matching_and_an_unbound_one_is_not() {
+    let _g = serial().await;
+    for (mode, closes) in [(BindingMode::Enforce, true), (BindingMode::Audit, false)] {
+        let (fake, g) = switchable(Fetch::Live(Some(ip("10.1.2.3"))), mode, 60);
+        let r = rig(g);
+        let token = job_token(&r.ring, 0x9004, false, &["s-bearer"]);
+        let p = open_pipe(&r, &token, peer("10.1.2.3"), Duration::from_secs(3600)).await;
+        *fake.answer.lock().unwrap() = Fetch::Live(Some(ip("10.1.2.4")));
+        tokio::time::sleep(Duration::from_secs(25)).await;
+        assert_eq!(p.copy.is_finished(), closes, "{mode:?}");
+        p.copy.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_job_token_with_a_registry_gets_a_recheck() {
+    let _g = serial().await;
+    let (_fake, g) = switchable(Fetch::Live(None), BindingMode::Audit, 60);
+    let r = rig(g);
+    let job = JobRef {
+        jid: Uuid::from_u128(0x9005),
+        exp: i64::MAX,
+        binds: false,
+        kind: JobTokenKind::Unscoped,
+    };
+    let none = crate::connect::job_recheck(&r.state, None, None, "e", "1.2.3.4:5", &None);
+    assert!(
+        none.is_none(),
+        "a tunnel token or a token without a job is never re-checked"
+    );
+    let some = crate::connect::job_recheck(&r.state, Some(job), None, "e", "1.2.3.4:5", &None);
+    assert_eq!(some.unwrap().every, Duration::from_secs(10));
+    // The harness bypass has no registry to ask.
+    let bypass = rig(JobGate::test_bypass());
+    assert!(
+        crate::connect::job_recheck(&bypass.state, Some(job), None, "e", "1.2.3.4:5", &None)
+            .is_none()
+    );
+}
