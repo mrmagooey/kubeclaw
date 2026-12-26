@@ -4,6 +4,8 @@ mod common;
 
 use common::*;
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
+use kubeclaw_coordinator::principal_erase::{erase_principal, EraseActor, EraseDeps, EraseError};
+use kubeclaw_coordinator::turn::control::{Admission, Entered, Owner, SlotKey};
 use kubeclaw_coordinator::task::delivery::DeliveryOutcome;
 use kubeclaw_coordinator::task::task_tick_and_wait;
 use kubeclaw_coordinator::turn::TurnDeps;
@@ -290,10 +292,13 @@ async fn a_failing_notification_is_retried_after_its_delay_and_not_before() {
     let row = fresh(&s, t.id).await;
     assert_eq!(row.cap_notify_attempts, 1);
     assert!(row.cap_notified_at.is_none(), "a failed notification is NOT closed");
-    assert!(
-        row.cap_notify_next_at.is_some_and(|at| at > chrono::Utc::now()),
-        "the next attempt is in the future"
-    );
+    let in_future: bool =
+        sqlx::query_scalar("SELECT cap_notify_next_at > now() FROM task WHERE id = $1")
+            .bind(t.id.0)
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+    assert!(in_future, "the next attempt is in the future");
     tick(&s).await;
     assert_eq!(s.cap.task_notices().len(), 1, "an immediate second tick makes no attempt");
     sqlx::query("UPDATE task SET cap_notify_next_at = now() - interval '1 second' WHERE id = $1")
@@ -719,4 +724,70 @@ async fn a_removed_capability_is_closed_without_a_call() {
     tick(&s).await;
     assert!(s.cap.task_notices().is_empty());
     assert!(fresh(&s, t.id).await.cap_notified_at.is_some());
+}
+
+/// An erase that stops before its scrub (a busy conversation): the user's tasks are already cancelled, and the leader's next
+/// sweep must neither call the capability nor mint an identity token for the user being erased.
+async fn erase_stopped_before_the_scrub(s: &S, actor: EraseActor, ext: &str) -> TaskRow {
+    let t = running(s, ext).await;
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(s.principal.0)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE conversation SET owner_principal = $2 WHERE id = $1")
+        .bind(s.conv.0)
+        .bind(s.principal.0)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let Entered::Running(_held) = s.deps.turn_control.enter(
+        SlotKey::new("chan-1", "c1"),
+        Admission {
+            turn_id: "t-stuck".into(),
+            owner: Owner::new(PrincipalId(uuid::Uuid::new_v4()), ""),
+            idempotency_key: None,
+        },
+    ) else {
+        panic!("the slot is free")
+    };
+    let deps = EraseDeps {
+        pool: s.pool.clone(),
+        turns: s.deps.turn_control.clone(),
+        jobs: None,
+        secret_writer: Arc::new(kubeclaw_coordinator::secrets::writer::UnconfiguredSecretWriter),
+        busy_wait: Duration::from_millis(200),
+        request_conversation: None,
+    };
+    let err = erase_principal(&deps, s.principal, actor).await.unwrap_err();
+    assert!(matches!(err, EraseError::ConversationBusy), "{err:?}");
+    let row = fresh(s, t.id).await;
+    assert_eq!(row.status, TaskStatus::Cancelled);
+    assert_eq!(row.conversation_ref, "c1", "the scrub has not run");
+    row
+}
+
+#[tokio::test]
+async fn an_operator_erase_closes_the_notice_before_the_scrub() {
+    let s = world(0).await;
+    let operator = insert_user(&s.pool, "operator").await;
+    let row = erase_stopped_before_the_scrub(&s, EraseActor::Admin(operator), "op-erase").await;
+    assert!(row.cancelled_by.as_deref().unwrap().starts_with("admin:"));
+    assert!(row.cap_notified_at.is_some(), "closed by the erase");
+    tick(&s).await;
+    assert!(
+        s.cap.task_notices().is_empty(),
+        "no call and so no token for the erased user: {:?}",
+        s.cap.task_notices()
+    );
+}
+
+#[tokio::test]
+async fn a_self_erase_closes_the_notice_before_the_scrub() {
+    let s = world(0).await;
+    let row = erase_stopped_before_the_scrub(&s, EraseActor::SelfErase(s.principal), "self-erase").await;
+    assert!(row.cancelled_by.as_deref().unwrap().starts_with("self:"));
+    assert!(row.cap_notified_at.is_some(), "closed by the erase");
+    tick(&s).await;
+    assert!(s.cap.task_notices().is_empty(), "{:?}", s.cap.task_notices());
 }

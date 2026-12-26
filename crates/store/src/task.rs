@@ -2202,6 +2202,20 @@ pub async fn mark_capability_notified(pool: &PgPool, id: TaskId) -> anyhow::Resu
         == 1)
 }
 
+/// Closes the notice of a capability task without a call (its principal is being erased). Returns whether THIS call closed
+/// it; `false` for a task of another source or one already closed.
+pub async fn close_capability_notice_for_erase(pool: &PgPool, id: TaskId) -> anyhow::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE task SET cap_notified_at = now() \
+         WHERE id = $1 AND source = 'capability' AND cap_notified_at IS NULL",
+    )
+    .bind(id.0)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
 /// Records a failed notification and the next attempt time (`delay_secs` from the database clock); returns the new
 /// failure count, or `0` when the row is already closed (nothing changed).
 pub async fn record_capability_notify_failure(
