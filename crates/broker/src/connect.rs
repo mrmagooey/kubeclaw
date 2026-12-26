@@ -847,6 +847,7 @@ pub async fn spawn_test_broker_with(
         ws_tls_config: crate::websocket::production_client_config(),
         dynamic: None,
         public: None,
+        job_gate: Arc::new(crate::decision::JobGate::test_bypass()),
     });
     let router = crate::proxy::build_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1194,6 +1195,7 @@ mod tests {
             ws_tls_config: crate::websocket::client_config_with_roots(rustls::RootCertStore::empty()),
             dynamic: None,
             public: None,
+            job_gate: Arc::new(crate::decision::JobGate::test_bypass()),
         });
         (state, keyring)
     }

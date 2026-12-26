@@ -76,7 +76,7 @@ pub(crate) fn coded_refusal(
 }
 
 /// Writes one operator log line (stderr, and the test sink when installed); the same sink `opaque_error` uses.
-fn log_line(line: String) {
+pub(crate) fn log_line(line: String) {
     if let Some(sink) = LOG_LINES.get() {
         sink.lock().unwrap().push(line.clone());
     }
@@ -182,6 +182,8 @@ pub struct AppState {
     /// (test harnesses that never exercise a public entry) or a missing entry client answers a public request with a 500
     /// opaque error -- never a fallback to `http`. The shipped binary always builds `Some`.
     pub public: Option<Arc<crate::public::PublicEgress>>,
+    /// The job gate: the registry client and the pod binding mode every Job token passes through.
+    pub job_gate: Arc<crate::decision::JobGate>,
 }
 
 /// Largest request body the credential proxy (the router fallback, `/s/<uuid>` dynamic egress included)
@@ -981,6 +983,7 @@ mod tests {
             remove_headers: vec![],
             body: None,
             needs_body: false,
+            job: None,
             cap: None,
             timeout: TimeoutClass::None,
             audit: AuditCtx {
@@ -1442,6 +1445,7 @@ mod verify_handler_tests {
             ),
             dynamic: None,
             public: None,
+            job_gate: Arc::new(crate::decision::JobGate::test_bypass()),
         });
         (build_router(state), keyring, dir)
     }

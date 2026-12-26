@@ -103,6 +103,7 @@ fn app(catalog_json: serde_json::Value, store: Arc<dyn SecretStore>) -> (axum::R
         ),
         dynamic: None,
         public: None,
+        job_gate: Arc::new(kubeclaw_broker::decision::JobGate::test_bypass()),
     });
     (build_router(state), keyring)
 }

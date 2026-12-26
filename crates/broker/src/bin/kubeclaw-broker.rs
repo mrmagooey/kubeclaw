@@ -181,6 +181,18 @@ fn start_egress_reporting(catalog: &Catalog, keyring: &KeyRing) -> anyhow::Resul
     Ok(())
 }
 
+/// Builds the job gate from `KUBECLAW_BROKER_POD_BINDING`, `KUBECLAW_BROKER_JOB_REGISTRY_GRACE_SECONDS` and the catalog's
+/// gateway entry, and says what it chose.
+fn start_job_gate(catalog: &Catalog, keyring: &KeyRing) -> anyhow::Result<Arc<kubeclaw_broker::decision::JobGate>> {
+    let mode = env_opt("KUBECLAW_BROKER_POD_BINDING")?;
+    let grace = env_opt("KUBECLAW_BROKER_JOB_REGISTRY_GRACE_SECONDS")?;
+    let (gate, lines) = kubeclaw_broker::decision::job::startup(mode.as_deref(), grace.as_deref(), &catalog.entries, keyring)?;
+    for line in lines {
+        eprintln!("kubeclaw-broker: {line}");
+    }
+    Ok(Arc::new(gate))
+}
+
 /// The future serving the data plane, listeners already bound: the Rust plane's 8443 (`BrokerService` over `router`),
 /// or, when `envoy_binds` is `Some`, the Envoy plane's loopback services (`envoy::serve::run`), which binds no 8443.
 async fn serve_data_plane(
@@ -333,6 +345,7 @@ async fn main() -> anyhow::Result<()> {
     // Cycle E1: denied/failed attempts are reported to the coordinator (KUBECLAW_EGRESS_REPORT_URL; unset derives it from the
     // `kubeclaw-gateway` catalog entry, empty turns reporting off). The stderr audit lines are written either way.
     start_egress_reporting(&public_catalog, &keyring)?;
+    let job_gate = start_job_gate(&public_catalog, &keyring)?;
 
     let cache_ttl = parse_cache_ttl(env_opt("KUBECLAW_SECRET_CACHE_SECONDS")?.as_deref())?;
     let secrets = build_secret_store(backend, &secrets_dir, cache_ttl).await?;
@@ -353,10 +366,7 @@ async fn main() -> anyhow::Result<()> {
             })?),
             None => None,
         };
-    println!(
-        "{}",
-        kubeclaw_broker::dynamic::describe_policy(policy.as_ref())
-    );
+    println!("{}", kubeclaw_broker::dynamic::describe_policy(policy.as_ref()));
     let dynamic = kubeclaw_broker::DynamicEgress::new(
         policy,
         &internal_ranges,
@@ -391,6 +401,7 @@ async fn main() -> anyhow::Result<()> {
         ws_tls_config: kubeclaw_broker::websocket::production_client_config(),
         dynamic: Some(Arc::new(dynamic)),
         public: Some(Arc::new(public)),
+        job_gate,
     });
 
     let router = build_router(state.clone());
@@ -705,6 +716,7 @@ mod tests {
             ws_tls_config: kubeclaw_broker::websocket::production_client_config(),
             dynamic: None,
             public: None,
+            job_gate: Arc::new(kubeclaw_broker::decision::JobGate::test_bypass()),
         };
     }
 

@@ -105,6 +105,11 @@ fn init() {
 }
 
 fn rig() -> Rig {
+    rig_with(None)
+}
+
+/// [`rig`] with a real job gate instead of the harness bypass.
+fn rig_with(gate: Option<crate::decision::JobGate>) -> Rig {
     init();
     let entries = vec![
         host_entry(
@@ -183,6 +188,10 @@ fn rig() -> Rig {
         Arc::new(MapResolver(Mutex::new(answers))),
         store.clone(),
     );
+    let state = match gate {
+        Some(gate) => testkit::with_gate(state, gate),
+        None => state,
+    };
     let book = Arc::new(SlotBook::new(Instant::now, Duration::from_secs(6)));
     let svc = AuthzService::new(state.clone(), book.clone());
     Rig {
@@ -785,6 +794,7 @@ fn base_allow() -> Allow {
         remove_headers: vec![],
         body: None,
         needs_body: false,
+        job: None,
         cap: None,
         timeout: TimeoutClass::None,
         audit: AuditCtx {
@@ -1478,4 +1488,189 @@ async fn scoped_requests_decide_identically_through_the_adapter() {
         "{:?}",
         ok.headers_to_remove
     );
+}
+
+// ---------------------------------------------------------------------------
+// The job gate on the Envoy plane
+// ---------------------------------------------------------------------------
+
+use crate::decision::{BindingMode, JobGate};
+use crate::job_registry::{Fetch, JobRegistry, RegistryTransport};
+
+struct FixedRegistry(Fetch);
+
+impl RegistryTransport for FixedRegistry {
+    fn fetch(
+        &self,
+        _jid: uuid::Uuid,
+        _timeout: Duration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Fetch> + Send + '_>> {
+        let answer = self.0;
+        Box::pin(async move { answer })
+    }
+}
+
+fn gated(answer: Fetch, mode: BindingMode) -> Rig {
+    let registry = JobRegistry::new(Arc::new(FixedRegistry(answer)), Duration::from_secs(60));
+    rig_with(Some(JobGate::new(Some(Arc::new(registry)), mode)))
+}
+
+impl Rig {
+    fn job_token(&self, n: u128, creds: &[&str]) -> String {
+        let creds: Vec<CredentialId> = creds
+            .iter()
+            .map(|c| CredentialId((*c).to_string()))
+            .collect();
+        self.ring
+            .mint_job_with_services(
+                uuid::Uuid::from_u128(n),
+                "user:alice",
+                &creds,
+                "",
+                &[],
+                Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
+            )
+            .unwrap()
+    }
+}
+
+/// `req` with its source address replaced (or removed).
+fn from_source(mut req: CheckRequest, source: Option<(&str, u32)>) -> CheckRequest {
+    let attrs = req.attributes.as_mut().unwrap();
+    attrs.source = source.map(|(ip, port)| Peer {
+        address: Some(Address {
+            address: Some(AddrKind::SocketAddress(SocketAddress {
+                address: ip.into(),
+                port_specifier: Some(PortSpecifier::PortValue(port)),
+                ..Default::default()
+            })),
+        }),
+        ..Default::default()
+    });
+    req
+}
+
+fn binding_count(mode: &str, outcome: &str) -> u64 {
+    let want =
+        format!("kubeclaw_broker_pod_binding_total{{mode=\"{mode}\",outcome=\"{outcome}\"}} ");
+    crate::metrics::render_all()
+        .lines()
+        .find_map(|l| l.strip_prefix(&want))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn source_address_becomes_the_peer() {
+    let _g = crate::decision::JOB_SERIAL.lock().await;
+    let r = gated(
+        Fetch::Live(Some("10.1.2.3".parse().unwrap())),
+        BindingMode::Enforce,
+    );
+    let token = r.job_token(0xe1, &["s-hdr"]);
+    let headers = [("x-kubeclaw-token", token.as_bytes())];
+    let req = || get("/s-hdr/v1/x", &headers);
+    // The source Envoy reports is the pod: the registered address matches and the request is admitted.
+    let resp = r
+        .check(from_source(req(), Some(("10.1.2.3", 40_000))))
+        .await;
+    ok_of(&resp);
+    // The port never matters, and an IPv4-mapped IPv6 source is the IPv4 address.
+    ok_of(&r.check(from_source(req(), Some(("10.1.2.3", 1)))).await);
+    ok_of(
+        &r.check(from_source(req(), Some(("::ffff:10.1.2.3", 7))))
+            .await,
+    );
+    // Another pod is refused with the pod-binding text.
+    let resp = r
+        .check(from_source(req(), Some(("10.1.2.9", 40_000))))
+        .await;
+    let denied = denied_of(&resp);
+    assert_eq!(denied.status.as_ref().unwrap().code, 403);
+    assert_eq!(denied.body, "this token cannot be used from this pod");
+}
+
+#[tokio::test]
+async fn a_missing_source_address_is_peer_missing() {
+    let _g = crate::decision::JOB_SERIAL.lock().await;
+    let r = gated(
+        Fetch::Live(Some("10.1.2.3".parse().unwrap())),
+        BindingMode::Enforce,
+    );
+    let token = r.job_token(0xe2, &["s-hdr"]);
+    let headers = [("x-kubeclaw-token", token.as_bytes())];
+    let before = binding_count("enforce", "peer_missing");
+    let resp = r
+        .check(from_source(get("/s-hdr/v1/x", &headers), None))
+        .await;
+    let denied = denied_of(&resp);
+    assert_eq!(denied.status.as_ref().unwrap().code, 403);
+    assert_eq!(denied.body, "this token cannot be used from this pod");
+    assert_eq!(binding_count("enforce", "peer_missing"), before + 1);
+    // An unparsable address is no address either.
+    let before = binding_count("enforce", "peer_missing");
+    let resp = r
+        .check(from_source(
+            get("/s-hdr/v1/x", &headers),
+            Some(("not-an-ip", 1)),
+        ))
+        .await;
+    assert_eq!(denied_of(&resp).status.as_ref().unwrap().code, 403);
+    assert_eq!(binding_count("enforce", "peer_missing"), before + 1);
+    // Audit lets an unscoped token through and counts it.
+    let r = gated(
+        Fetch::Live(Some("10.1.2.3".parse().unwrap())),
+        BindingMode::Audit,
+    );
+    let token = r.job_token(0xe3, &["s-hdr"]);
+    let headers = [("x-kubeclaw-token", token.as_bytes())];
+    let before = binding_count("audit", "peer_missing");
+    ok_of(
+        &r.check(from_source(get("/s-hdr/v1/x", &headers), None))
+            .await,
+    );
+    assert_eq!(binding_count("audit", "peer_missing"), before + 1);
+}
+
+/// The ext_authz timeout in every shipped Envoy configuration stays at or above two seconds and above the registry
+/// step budget (so a slow registry is answered by the broker, not cut off by Envoy), and a failed check never admits.
+#[test]
+fn the_shipped_ext_authz_timeout_is_at_least_two_seconds_and_above_the_refetch_budget() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let copies = [
+        "envoy/envoy.yaml",
+        "../../deploy/components/envoy-egress/envoy.yaml",
+        "../../charts/kubeclaw/files/envoy.yaml",
+    ];
+    for copy in copies {
+        let text = std::fs::read_to_string(manifest.join(copy)).unwrap();
+        let at = text
+            .find("name: envoy.filters.http.ext_authz")
+            .unwrap_or_else(|| panic!("{copy}: no ext_authz filter"));
+        let block: String = text[at..].lines().take(14).collect::<Vec<_>>().join("\n");
+        let timeout = block
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("timeout:"))
+            .unwrap_or_else(|| panic!("{copy}: no timeout in the ext_authz block"))
+            .trim()
+            .to_string();
+        let timeout = if let Some(ms) = timeout.strip_suffix("ms") {
+            Duration::from_millis(ms.parse().unwrap())
+        } else {
+            let secs = timeout
+                .strip_suffix('s')
+                .unwrap_or_else(|| panic!("{copy}: {timeout}"));
+            Duration::from_secs_f64(secs.parse().unwrap())
+        };
+        assert!(timeout >= Duration::from_secs(2), "{copy}: {timeout:?}");
+        assert!(
+            timeout > crate::job_registry::REGISTRY_STEP_BUDGET,
+            "{copy}: {timeout:?}"
+        );
+        assert!(
+            block.contains("failure_mode_allow: false"),
+            "{copy}: a failed check must refuse"
+        );
+    }
 }

@@ -6,6 +6,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kubeclaw_broker::decision::{BindingMode, JobGate};
+use kubeclaw_broker::job_registry::{Fetch, JobRegistry, RegistryTransport};
+
+/// Both tests move process-global counters.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 use kubeclaw_broker::catalog::{Catalog, CredentialId};
 use kubeclaw_broker::connect::Resolver;
 use kubeclaw_broker::decision::testkit;
@@ -118,6 +124,7 @@ fn counts(entry: &str, outcome: &str) -> (u64, u64) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn one_denied_check_moves_the_request_counter_by_exactly_one() {
+    let _serial = SERIAL.lock().await;
     let entries = vec![
         serde_json::json!({"id": "s-hdr", "host": "api.test", "port": 443, "position": "header",
             "base_url_envs": {}, "credential_ref": {"kind": "Secret", "name": "s", "key": "k"}}),
@@ -269,4 +276,233 @@ async fn one_denied_check_moves_the_request_counter_by_exactly_one() {
     assert_eq!(resp.status.as_ref().unwrap().code, 7);
     let after = counts("t-db", "error");
     assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
+}
+
+struct FixedRegistry(Fetch);
+
+impl RegistryTransport for FixedRegistry {
+    fn fetch(
+        &self,
+        _jid: uuid::Uuid,
+        _timeout: Duration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Fetch> + Send + '_>> {
+        let answer = self.0;
+        Box::pin(async move { answer })
+    }
+}
+
+fn counter(family: &str, labels: &str) -> u64 {
+    let want = format!("{family}{{{labels}}} ");
+    kubeclaw_broker::metrics::render_all()
+        .lines()
+        .find_map(|l| l.strip_prefix(&want))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap()
+}
+
+/// A Job token refused by the gate is answered on the Envoy plane exactly as on the Rust plane (status, text, and the
+/// `Retry-After` of the two 503 answers), counted under its reason, and never touches a tunnel that is already open.
+#[tokio::test(start_paused = true)]
+async fn job_token_refusals_through_the_envoy_decision() {
+    let _serial = SERIAL.lock().await;
+    let entries = vec![
+        serde_json::json!({"id": "s-hdr", "host": "api.test", "port": 443, "position": "header",
+            "base_url_envs": {}, "credential_ref": {"kind": "Secret", "name": "s", "key": "k"}}),
+        serde_json::json!({"id": "t-db", "tunnel_host": "db.t.test", "tunnel_port": 5432}),
+        serde_json::json!({"id": "p-pub", "public": {"hosts": ["api.pub.test"], "ports": [443], "allow_private_cidrs": []}}),
+    ];
+    let catalog = Catalog::from_json(&serde_json::json!({ "entries": entries })).unwrap();
+    let ring = KeyRing::generate("k1");
+    let creds = |ids: &[&str]| {
+        ids.iter()
+            .map(|c| CredentialId((*c).to_string()))
+            .collect::<Vec<_>>()
+    };
+    let job_token = |n: u128| {
+        ring.mint_job_with_services(
+            uuid::Uuid::from_u128(n),
+            "user:m",
+            &creds(&["s-hdr", "p-pub"]),
+            "",
+            &[],
+            Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
+        )
+        .unwrap()
+    };
+    let tunnel = ring
+        .mint_tunnel(
+            "job-1",
+            "user:m",
+            &creds(&["t-db"]),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    // (registry answer, mode, peer ip, reason, status, text, retry-after)
+    type Case = (
+        Fetch,
+        BindingMode,
+        &'static str,
+        &'static str,
+        u32,
+        &'static str,
+        bool,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            Fetch::Ended,
+            BindingMode::Audit,
+            "10.1.2.3",
+            "job_ended",
+            403,
+            "this token belongs to a job that has ended",
+            false,
+        ),
+        (
+            Fetch::NotFound,
+            BindingMode::Audit,
+            "10.1.2.3",
+            "job_unknown",
+            403,
+            "this token belongs to a job the platform does not know",
+            false,
+        ),
+        (
+            Fetch::Live(Some("10.1.2.3".parse().unwrap())),
+            BindingMode::Enforce,
+            "10.9.9.9",
+            "peer_mismatch",
+            403,
+            "this token cannot be used from this pod",
+            false,
+        ),
+        (
+            Fetch::Live(None),
+            BindingMode::Enforce,
+            "10.1.2.3",
+            "peer_unregistered",
+            503,
+            "this job's pod is not registered yet; retry",
+            true,
+        ),
+        (
+            Fetch::Unavailable,
+            BindingMode::Audit,
+            "10.1.2.3",
+            "registry_unavailable",
+            503,
+            "the job registry is unavailable; retry",
+            true,
+        ),
+    ];
+    for (n, (answer, mode, from, reason, status, text, retry)) in cases.into_iter().enumerate() {
+        let registry = JobRegistry::new(Arc::new(FixedRegistry(answer)), Duration::from_secs(60));
+        let state = testkit::with_gate(
+            testkit::state_with_ranges(
+                catalog.entries.clone(),
+                &["10.96.0.0/12".parse().unwrap()],
+                ring.clone(),
+                Arc::new(Fixed),
+                Arc::new(Store),
+            ),
+            JobGate::new(Some(Arc::new(registry)), mode),
+        );
+        let book = Arc::new(SlotBook::new(Instant::now, Duration::from_secs(600)));
+        let svc = AuthzService::new(state, book.clone());
+        let source = |req: CheckRequest| {
+            use kubeclaw_broker::envoy::api::envoy::config::core::v3::{
+                address::Address as Kind, socket_address::PortSpecifier, Address, SocketAddress,
+            };
+            use kubeclaw_broker::envoy::api::envoy::service::auth::v3::attribute_context::Peer;
+            let mut req = req;
+            req.attributes.as_mut().unwrap().source = Some(Peer {
+                address: Some(Address {
+                    address: Some(Kind::SocketAddress(SocketAddress {
+                        address: from.into(),
+                        port_specifier: Some(PortSpecifier::PortValue(40_000)),
+                        ..Default::default()
+                    })),
+                }),
+                ..Default::default()
+            });
+            req
+        };
+        // An already open tunnel (a tunnel token is never a Job token).
+        let open = svc
+            .check(tonic::Request::new(source(request(
+                "CONNECT",
+                "",
+                "db.t.test:5432",
+                &[("x-kubeclaw-token", tunnel.clone())],
+            ))))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(open.status.as_ref().unwrap().code, 0, "{reason}");
+        assert_eq!(book.open_count(), 1);
+        let token = job_token(0xf000 + n as u128);
+        let before = counter(
+            "kubeclaw_broker_job_token_refused_total",
+            &format!("reason=\"{reason}\""),
+        );
+        for (plane, req) in [
+            (
+                "path",
+                request(
+                    "GET",
+                    "/s-hdr/x",
+                    "b",
+                    &[("x-kubeclaw-token", token.clone())],
+                ),
+            ),
+            (
+                "connect",
+                request(
+                    "CONNECT",
+                    "",
+                    "api.pub.test:443",
+                    &[("x-kubeclaw-token", token.clone())],
+                ),
+            ),
+        ] {
+            let resp = svc
+                .check(tonic::Request::new(source(req)))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(resp.status.as_ref().unwrap().code, 7, "{plane} {reason}");
+            let Some(kubeclaw_broker::envoy::api::envoy::service::auth::v3::check_response::HttpResponse::DeniedResponse(d)) =
+                resp.http_response.as_ref()
+            else {
+                panic!("{plane} {reason}: not a denied response");
+            };
+            assert_eq!(
+                d.status.as_ref().unwrap().code,
+                status as i32,
+                "{plane} {reason}"
+            );
+            // A CONNECT answer has no body; a path answer says why.
+            let want_body = if plane == "connect" { "" } else { text };
+            assert_eq!(d.body, want_body, "{plane} {reason}");
+            let retry_after: Vec<_> = d
+                .headers
+                .iter()
+                .filter_map(|h| h.header.as_ref())
+                .filter(|h| h.key.eq_ignore_ascii_case("retry-after"))
+                .map(|h| String::from_utf8_lossy(&h.raw_value).to_string() + &h.value)
+                .collect();
+            assert_eq!(
+                retry_after,
+                if retry { vec!["1".to_string()] } else { vec![] },
+                "{plane} {reason}"
+            );
+        }
+        let after = counter(
+            "kubeclaw_broker_job_token_refused_total",
+            &format!("reason=\"{reason}\""),
+        );
+        assert_eq!(after - before, 2, "{reason}");
+        // The tunnel that was already open is still open, and the refusals took no slot.
+        assert_eq!(book.open_count(), 1, "{reason}");
+    }
 }

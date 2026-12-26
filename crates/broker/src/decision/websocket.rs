@@ -9,6 +9,7 @@ use axum::http::StatusCode;
 
 use super::address::{check, AddrRefusal, AddressPolicy, DialFilter};
 use super::headers::{removal_list, remove_method_overrides};
+use super::job::{job_gate, JobRef};
 use super::path::header_changes;
 use super::scope::{gate_http, refuse, Admit, Layer, ScopeView};
 use super::stamp::stamp_static;
@@ -54,7 +55,7 @@ async fn run(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Result<Allow, Deny> {
     }
     let (host, port) = check_entry(entry, path)?;
     let dest = format!("{host}:{port}");
-    let claims = authenticate(ctx, meta, entry, &dest)?;
+    let (claims, job) = authenticate(ctx, meta, entry, &dest).await?;
     let actor = claims.as_ref().map(Actor::of);
     let who = Actor::who(&actor);
     let view = ScopeView::of_claims(claims.as_ref());
@@ -102,6 +103,7 @@ async fn run(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Result<Allow, Deny> {
         needs_body: false,
         cap: Some(slot),
         timeout: TimeoutClass::None,
+        job,
     })
 }
 
@@ -137,24 +139,29 @@ fn check_entry<'a>(entry: &'a CatalogEntry, path: &str) -> Result<(&'a str, u16)
     Ok((host, *port))
 }
 
-/// Token verification, gated by `auth_required()`. A refusal is audited here with the identity it carries.
-fn authenticate(
+/// Token verification, gated by `auth_required()`, then the job gate. A refusal is audited here with the identity it
+/// carries.
+async fn authenticate(
     ctx: &DecisionCtx<'_>,
     meta: &RequestMeta,
     entry: &CatalogEntry,
     dest: &str,
-) -> Result<Option<Claims>, Deny> {
+) -> Result<(Option<Claims>, Option<JobRef>), Deny> {
     if !entry.auth_required() {
-        return Ok(None);
+        return Ok((None, None));
     }
-    match verify_capability(&meta.headers, &ctx.0.keyring, &entry.id) {
-        Ok(claims) => Ok(Some(claims)),
+    let (deny, actor) = match verify_capability(&meta.headers, &ctx.0.keyring, &entry.id) {
+        Ok(claims) => match job_gate(ctx, &claims, meta.peer, &entry.id).await {
+            Ok(job) => return Ok((Some(claims), job)),
+            Err(deny) => (deny, Some(Actor::of(&claims))),
+        },
         Err(refusal) => {
             let TokenDeny { deny, actor } = *refusal;
-            denied(Actor::who(&actor), &entry.id, dest, deny.reason);
-            Err(deny)
+            (deny, actor)
         }
-    }
+    };
+    denied(Actor::who(&actor), &entry.id, dest, deny.reason);
+    Err(deny)
 }
 
 /// I10/T4/T5: the tunnel pattern, with the entry's own `.svc.cluster.local` exemption (spec W1: a WebSocket resolves

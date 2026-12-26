@@ -566,6 +566,7 @@ async fn spawn_broker(
         ),
         dynamic: None,
         public: None,
+        job_gate: Arc::new(kubeclaw_broker::decision::JobGate::test_bypass()),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let broker_addr = listener.local_addr().unwrap();

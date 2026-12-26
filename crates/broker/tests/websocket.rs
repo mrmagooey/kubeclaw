@@ -339,6 +339,7 @@ async fn spawn_ws_broker_with_extra_entries(
         ws_tls_config: client_config_with_roots(roots),
         dynamic: None,
         public: None,
+        job_gate: Arc::new(kubeclaw_broker::decision::JobGate::test_bypass()),
     });
     let router = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1307,6 +1308,7 @@ async fn spawn_custom_ws_broker(
         ws_tls_config: client_config_with_roots(roots),
         dynamic: None,
         public: None,
+        job_gate: Arc::new(kubeclaw_broker::decision::JobGate::test_bypass()),
     });
     let router = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

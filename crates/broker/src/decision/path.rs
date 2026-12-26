@@ -9,6 +9,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 
 use super::address::{check, AddrRefusal, AddressPolicy, DialFilter};
 use super::headers::{removal_list, remove_method_overrides};
+use super::job::{job_gate, JobRef};
 use super::scope::{gate_http, refuse, Admit, Layer, ScopeView};
 use super::stamp::{needs_body, stamp_static};
 use super::token::{verify_capability, TokenDeny};
@@ -48,7 +49,7 @@ async fn run(
             Reason::NotAdmitted,
         ));
     }
-    let claims = authenticate(ctx, meta, entry, &upstream_path)?;
+    let (claims, job) = authenticate(ctx, meta, entry, &upstream_path).await?;
     let actor = claims.as_ref().map(Actor::of);
     let view = ScopeView::of_claims(claims.as_ref());
     let (dial_host, dial_port, rest) = destination(entry, upstream_path, &actor)?;
@@ -117,6 +118,7 @@ async fn run(
         needs_body: stamped.needs_body,
         cap: None,
         timeout: TimeoutClass::None,
+        job,
     })
 }
 
@@ -162,39 +164,43 @@ pub(super) fn remove_dot_segments(path: &str) -> String {
     kept.join("/")
 }
 
-/// Token verification, gated by `auth_required()` (not by `credential_ref`). A refusal is audited here.
-fn authenticate(
+/// Token verification, gated by `auth_required()` (not by `credential_ref`), then the job gate. A refusal is audited here.
+async fn authenticate(
     ctx: &DecisionCtx<'_>,
     meta: &RequestMeta,
     entry: &CatalogEntry,
     upstream_path: &str,
-) -> Result<Option<Claims>, Deny> {
+) -> Result<(Option<Claims>, Option<JobRef>), Deny> {
     if !entry.auth_required() {
-        return Ok(None);
+        return Ok((None, None));
     }
-    match verify_capability(&meta.headers, &ctx.0.keyring, &entry.id) {
-        Ok(claims) => Ok(Some(claims)),
+    let (deny, actor) = match verify_capability(&meta.headers, &ctx.0.keyring, &entry.id) {
+        Ok(claims) => match job_gate(ctx, &claims, meta.peer, &entry.id).await {
+            Ok(job) => return Ok((Some(claims), job)),
+            Err(deny) => (deny, Some(Actor::of(&claims))),
+        },
         Err(refusal) => {
             let TokenDeny { deny, actor } = *refusal;
-            // Destination resolution has not run yet: a Host entry's dest is its static host:port, a Range entry's the
-            // raw requested target. Other shapes were never audited here.
-            let dest = match &entry.destination {
-                Destination::Range { .. } => Some(raw_range_target(upstream_path).to_string()),
-                Destination::Host { host, port } => Some(format!("{host}:{port}")),
-                _ => None,
-            };
-            if let Some(dest) = dest {
-                audit_line(
-                    Actor::who(&actor),
-                    &entry.id,
-                    &dest,
-                    "denied",
-                    Some(deny.reason),
-                );
-            }
-            Err(deny)
+            (deny, actor)
         }
+    };
+    // Destination resolution has not run yet: a Host entry's dest is its static host:port, a Range entry's the
+    // raw requested target. Other shapes were never audited here.
+    let dest = match &entry.destination {
+        Destination::Range { .. } => Some(raw_range_target(upstream_path).to_string()),
+        Destination::Host { host, port } => Some(format!("{host}:{port}")),
+        _ => None,
+    };
+    if let Some(dest) = dest {
+        audit_line(
+            Actor::who(&actor),
+            &entry.id,
+            &dest,
+            "denied",
+            Some(deny.reason),
+        );
     }
+    Err(deny)
 }
 
 /// Best-effort leading `<ip>:<port>` segment of a Range request, for a denial audit line only.

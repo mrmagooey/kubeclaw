@@ -1355,6 +1355,12 @@ mod tests {
                 "destination not admitted by the entry or token",
                 Reason::NotAdmitted,
             ),
+            // The job gate (`decision::job`) refuses with exactly these; its tests pin every status and text.
+            ("job gate: the job has ended", Reason::JobEnded),
+            ("job gate: the job is unknown", Reason::JobUnknown),
+            ("job gate: no registry answer", Reason::RegistryUnavailable),
+            ("job gate: another pod", Reason::PeerMismatch),
+            ("job gate: pod not registered", Reason::PeerUnregistered),
         ];
         let expect = [
             Reason::NoCredential,
@@ -1373,6 +1379,11 @@ mod tests {
             Reason::TlsFailed,
             Reason::CapReached,
             Reason::NotAdmitted,
+            Reason::JobEnded,
+            Reason::JobUnknown,
+            Reason::RegistryUnavailable,
+            Reason::PeerMismatch,
+            Reason::PeerUnregistered,
         ];
         for ((site, got), want) in table.iter().zip(expect) {
             assert_eq!(*got, want, "{site}");
@@ -1417,16 +1428,7 @@ mod tests {
                     || r == Reason::UnsupportedPosition
                     // The two scope reasons are written only by `decision::scope::refuse`.
                     || r == Reason::OutOfScope
-                    || r == Reason::PathNotAllowed
-                    // The five job reasons are written only by the job gate.
-                    || matches!(
-                        r,
-                        Reason::JobEnded
-                            | Reason::JobUnknown
-                            | Reason::RegistryUnavailable
-                            | Reason::PeerMismatch
-                            | Reason::PeerUnregistered
-                    ),
+                    || r == Reason::PathNotAllowed,
                 "{r:?} has no site"
             );
         }

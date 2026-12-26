@@ -208,19 +208,16 @@ pub(crate) fn scope_refusal(reason: &'static str, layer: &'static str) {
 }
 
 /// Counts one Job token refused by the job gate with one of [`JOB_REFUSAL_REASONS`].
-#[allow(dead_code)]
 pub(crate) fn job_token_refused(reason: &'static str) {
     JOB_TOKEN_REFUSED.inc(&[reason]);
 }
 
 /// Counts one pod binding check: `mode` is one of [`BINDING_MODES`], `outcome` one of [`BINDING_OUTCOMES`].
-#[allow(dead_code)]
 pub(crate) fn pod_binding(mode: &'static str, outcome: &'static str) {
     POD_BINDING.inc(&[mode, outcome]);
 }
 
 /// Counts an accepted Job token that carries no Job id.
-#[allow(dead_code)]
 pub(crate) fn legacy_job_token() {
     LEGACY_JOB_TOKEN.inc();
 }
@@ -278,7 +275,14 @@ pub fn rejection_reason(err: &anyhow::Error) -> &'static str {
         "wrong_type"
     } else if msg.contains("has expired") {
         "expired"
-    } else if msg.starts_with("secret-admin token") || msg.starts_with("broker token") {
+    } else if msg.starts_with("secret-admin token")
+        || msg.starts_with("broker token")
+        || msg.starts_with("a broker token must")
+        || msg.starts_with("a broker-job token must")
+        || msg.starts_with("a broker-scoped token must")
+        || msg.starts_with("a tunnel token must")
+        || msg.starts_with("token job id")
+    {
         "malformed"
     } else {
         "other"
@@ -510,6 +514,16 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1100));
         assert_eq!(rejection_reason(&ring.verify(&expired).unwrap_err()), "expired");
         assert_eq!(rejection_reason(&anyhow::anyhow!("something else")), "other");
+        // The job-id shape refusals of a verified token are typed, not `other`.
+        for msg in [
+            "a broker token must not carry a job id",
+            "a broker-job token must not carry a target scope",
+            "token job id 'X' is not a canonical uuid",
+            "token job id differs from its workload",
+            "a tunnel token must not carry a job id",
+        ] {
+            assert_eq!(rejection_reason(&anyhow::anyhow!(msg)), "malformed", "{msg}");
+        }
         for r in ["expired", "bad_signature", "wrong_audience", "unknown_key", "wrong_type", "malformed", "other"] {
             assert!(REJECTION_REASONS.contains(&r));
         }
