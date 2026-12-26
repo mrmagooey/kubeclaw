@@ -615,6 +615,8 @@ mod calls {
             &w.pool,
             &NewTask {
                 scope_from: Some(w.parent.id.0),
+                budget: None,
+                max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
                 chain_depth: 0,
                 source: "capability",
                 id: None,

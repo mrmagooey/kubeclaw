@@ -1359,6 +1359,10 @@ mod tests {
             group_id: None,
             result_pruned_at: None,
             parent_task_id: None,
+            budget_tokens: None,
+            budget_cost_microusd: None,
+            spent_tokens: 0,
+            spent_cost_microusd: 0,
             username: None,
         }
     }

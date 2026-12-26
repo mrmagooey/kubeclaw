@@ -192,6 +192,8 @@ async fn cap_task(gw: &Gw, ext: &str, origin: Option<&str>) -> TaskRow {
         &gw.pool,
         &NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "capability",
             id: None,
@@ -493,6 +495,8 @@ async fn ended_run_with_open_task(pool: &PgPool, principal: PrincipalId, name: &
         pool,
         &task::NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "agent",
             id: Some(run),

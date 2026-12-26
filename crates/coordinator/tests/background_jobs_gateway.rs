@@ -91,6 +91,8 @@ async fn new_job(gw: &Gw, tool: &str) -> TaskId {
         &gw.pool,
         &NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "job",
             id: Some(id),
@@ -396,6 +398,8 @@ async fn a_same_named_capability_neither_admits_nor_refuses_a_job_task_token() {
         &gw.pool,
         &NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "capability",
             id: None,
@@ -537,6 +541,8 @@ async fn a_job_delegation_cannot_complete_or_mint_anything_and_the_row_is_left_b
         &gw.pool,
         &NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "capability",
             id: None,

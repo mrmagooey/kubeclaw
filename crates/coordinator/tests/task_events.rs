@@ -142,6 +142,8 @@ async fn finished(w: &World, channel: &str, ext: &str, text: &str, is_error: boo
         &w.pool,
         &NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "capability",
             id: None,
@@ -898,6 +900,8 @@ async fn a_row_whose_task_is_not_terminal_gives_up_defensively() {
         &w.pool,
         &NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "capability",
             id: None,
@@ -1429,6 +1433,8 @@ async fn a_job_completed_by_its_output_sends_the_replacement_text_to_an_include_
         &w.pool,
         &NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "job",
             id: Some(id),

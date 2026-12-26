@@ -407,9 +407,8 @@ impl TurnAgentLauncher {
             ApiAdmit::Quota(text) => return Ok(Refused(ApiRefusal::Quota(text))),
             ApiAdmit::Capacity(text) => return Ok(Refused(ApiRefusal::Capacity(text))),
         };
-        let Some(deadline_seconds) = adm.deadline else {
-            anyhow::bail!("an API admission carries its deadline");
-        };
+        let deadline_seconds =
+            anyhow::Context::context(adm.deadline, "an API admission carries its deadline")?;
         let limits = deps.turn_control.agent_run_limits();
 
         // 8. `task_create` quota. Charged like any task start, and refused here, before the task row, so nothing is burned. Every read-only
@@ -476,6 +475,8 @@ impl TurnAgentLauncher {
                 origin_tool: Some(START_AGENT_TOOL),
                 parent: None,
                 scope_from: None,
+                budget: None,
+                max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             },
             None, // class X (W47): started by an API key, no owning turn, so no fence
         )

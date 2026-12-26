@@ -454,6 +454,8 @@ crates/store/migrations/0125* @full
 crates/store/migrations/0126* @full
 # docs/specs/2026-12-25-v2-token-binding.md: the live-Job registry columns of egress_workload (migration 0127).
 crates/store/migrations/0127* @full
+# docs/specs/2026-12-26-v2-task-budgets.md: the budget and spend columns of task (migration 0128).
+crates/store/migrations/0128* @full
 crates/coordinator/src/capability/* long_running_tools
 crates/coordinator/src/turn/mod.rs long_running_tools
 crates/coordinator/src/turn/agent/* long_running_tools

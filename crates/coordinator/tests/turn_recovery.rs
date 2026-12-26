@@ -989,6 +989,8 @@ async fn a_running_follow_up_row_is_interrupted_never_rerun_and_its_task_stays_p
         &pool,
         &NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "job",
             id: Some(task_id),

@@ -2452,6 +2452,7 @@ mod task_admission_tests {
             channel_instance: "chan".into(),
             conversation_ref: "conv".into(),
             deadline_at: chrono::Utc::now(),
+            budgeted: false,
         }
     }
 

@@ -115,6 +115,8 @@ async fn finished_job(w: &World) -> TaskId {
         &w.pool,
         &NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "job",
             id: Some(id),
@@ -348,6 +350,8 @@ async fn run_all(
     let ext = Uuid::new_v4().to_string();
     let new = NewTask {
         scope_from: None,
+        budget: None,
+        max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
         chain_depth: 0,
         source: "capability",
         id: None,

@@ -52,6 +52,8 @@ async fn mk(pool: &PgPool, principal: PrincipalId, source: &str, cap_name: &str,
     };
     match task::create_task(pool, &NewTask {
         scope_from: None,
+        budget: None,
+        max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
         chain_depth: 0,
         source, id: fixed_id, global_cap, capability: cap_name, external_id, principal, channel_instance: "chan-1",
         conversation_ref: conv_ref, conversation_id: conv.0, origin_turn_id: "t1", description: "scan example.org",

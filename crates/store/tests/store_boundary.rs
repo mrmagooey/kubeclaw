@@ -21,6 +21,8 @@ const BOUND: Duration = Duration::from_secs(10);
 async fn running_task(pool: &PgPool, principal: Uuid, conv: ConversationId) -> TaskId {
     let nt = NewTask {
         scope_from: None,
+        budget: None,
+        max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
         chain_depth: 0,
         source: "capability",
         id: None,

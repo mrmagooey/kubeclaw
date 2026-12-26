@@ -49,6 +49,8 @@ fn nt<'a>(w: &'a World, external_id: &'a str, scope_from: Option<Uuid>) -> NewTa
         origin_tool: None,
         parent: None,
         scope_from,
+        budget: None,
+        max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
     }
 }
 
@@ -264,6 +266,8 @@ async fn start(
     let ext = format!("agent:{id}");
     let nt = NewTask {
         scope_from: Some(parent.id.0),
+        budget: None,
+        max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
         chain_depth: 0,
         source: "agent",
         id: Some(id),

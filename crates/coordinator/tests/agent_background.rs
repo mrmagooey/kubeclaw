@@ -835,6 +835,8 @@ async fn lease_recovery_fails_expired_runs_and_keeps_pending_and_live_ones() {
         &w.pool,
         &store_task::NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "agent",
             id: Some(running_run),
@@ -1016,6 +1018,8 @@ async fn a_failed_task_completion_in_recovery_is_retried_by_the_sweep() {
         &w.pool,
         &store_task::NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "agent",
             id: Some(run),

@@ -342,6 +342,8 @@ impl TurnAgentLauncher {
                 origin_tool: None,
                 parent: Some(parent_link(req, parent, limits, scope_json.as_ref())?),
                 scope_from: Some(parent.id.0),
+                budget: None,
+                max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             },
             // class X (W47): started through the gateway, no owning turn, so no fence; the run row goes in the same transaction
             new_run,

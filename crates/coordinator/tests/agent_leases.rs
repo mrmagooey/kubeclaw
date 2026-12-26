@@ -795,6 +795,8 @@ async fn background_run_with(w: &World, owner: Uuid, name: &str, status: RunStat
         &w.pool,
         &store_task::NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "agent",
             id: Some(run),

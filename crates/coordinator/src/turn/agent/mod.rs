@@ -1047,7 +1047,7 @@ async fn detached_gate(deps: &TurnDeps, ctx: &TurnContext, limits: &super::contr
     if api_cap && agent_run::count_active_api_runs(&deps.pool, ctx.principal.0).await? >= i64::from(limits.api_max_per_principal) {
         return Ok(Err(CoreRefusal::ApiCapped));
     }
-    Ok(match kubeclaw_store::task::agent_headroom(&deps.pool, ctx.principal.0, i64::from(limits.max_background)).await? {
+    Ok(match kubeclaw_store::task::agent_headroom(&deps.pool, ctx.principal.0, i64::from(limits.max_background), kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL).await? {
         kubeclaw_store::task::Headroom::Ok => Ok(()),
         kubeclaw_store::task::Headroom::PrincipalCap => Err(CoreRefusal::ApiCapacity(format!("too many running background tasks (limit {})", kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL))),
         kubeclaw_store::task::Headroom::GlobalCap => Err(CoreRefusal::ApiCapacity(crate::task::agent::AGENT_CAPACITY_TEXT.to_string())),
@@ -1550,6 +1550,8 @@ pub(super) async fn dispatch_background(
             origin_tool: Some(START_AGENT_TOOL),
             parent: None,
             scope_from: ctx.scope_task(),
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
         },
         fence.as_ref(),
     )

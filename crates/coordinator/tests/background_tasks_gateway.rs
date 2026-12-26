@@ -1420,6 +1420,8 @@ async fn progress_on_an_unknown_foreign_or_job_id_is_the_same_empty_404_and_one_
         &gw.pool,
         &task::NewTask {
             scope_from: None,
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
             chain_depth: 0,
             source: "job",
             id: Some(job_id),

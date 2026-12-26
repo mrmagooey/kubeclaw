@@ -172,6 +172,8 @@ async fn run(
             origin_tool: Some(origin_tool),
             parent: None,
             scope_from: ctx.scope_task(),
+            budget: None,
+            max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
         },
         fence.as_ref(),
     )

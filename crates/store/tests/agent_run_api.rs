@@ -322,7 +322,9 @@ async fn count_active_api_runs_counts_only_unfinished_api_runs() {
 async fn agent_headroom_reports_the_caps_without_writing() {
     let w = world().await;
     assert_eq!(
-        task::agent_headroom(&w.pool, w.alice, 100).await.unwrap(),
+        task::agent_headroom(&w.pool, w.alice, 100, task::MAX_RUNNING_TASKS_PER_PRINCIPAL)
+            .await
+            .unwrap(),
         Headroom::Ok
     );
     // bob holds 3 running agent tasks: the global cap of 3 is reached for alice, the principal cap is not
@@ -331,11 +333,15 @@ async fn agent_headroom_reports_the_caps_without_writing() {
         agent_task(&w, Uuid::new_v4(), w.bob, conv, "chat").await;
     }
     assert_eq!(
-        task::agent_headroom(&w.pool, w.alice, 3).await.unwrap(),
+        task::agent_headroom(&w.pool, w.alice, 3, task::MAX_RUNNING_TASKS_PER_PRINCIPAL)
+            .await
+            .unwrap(),
         Headroom::GlobalCap
     );
     assert_eq!(
-        task::agent_headroom(&w.pool, w.alice, 4).await.unwrap(),
+        task::agent_headroom(&w.pool, w.alice, 4, task::MAX_RUNNING_TASKS_PER_PRINCIPAL)
+            .await
+            .unwrap(),
         Headroom::Ok
     );
     // 20 running tasks of any source for one principal
@@ -344,11 +350,20 @@ async fn agent_headroom_reports_the_caps_without_writing() {
         agent_task(&w, Uuid::new_v4(), w.alice, conv, "chat").await;
     }
     assert_eq!(
-        task::agent_headroom(&w.pool, w.alice, 1000).await.unwrap(),
+        task::agent_headroom(
+            &w.pool,
+            w.alice,
+            1000,
+            task::MAX_RUNNING_TASKS_PER_PRINCIPAL
+        )
+        .await
+        .unwrap(),
         Headroom::PrincipalCap
     );
     assert_eq!(
-        task::agent_headroom(&w.pool, w.alice, 1).await.unwrap(),
+        task::agent_headroom(&w.pool, w.alice, 1, task::MAX_RUNNING_TASKS_PER_PRINCIPAL)
+            .await
+            .unwrap(),
         Headroom::PrincipalCap,
         "principal cap is checked first"
     );
