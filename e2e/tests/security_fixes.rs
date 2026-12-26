@@ -810,7 +810,10 @@ struct RevokeOwnerKeys {
 impl Drop for RevokeOwnerKeys {
     fn drop(&mut self) {
         let sent = reqwest::blocking::Client::new()
-            .delete(format!("{}/admin/users/{}/api-keys", self.addr, self.username))
+            .delete(format!(
+                "{}/admin/users/{}/api-keys",
+                self.addr, self.username
+            ))
             .bearer_auth(&self.token)
             .timeout(Duration::from_secs(30))
             .send();
@@ -830,7 +833,10 @@ fn approval_object(env: &DeviceEnv, token: &str, id: &str) -> Result<Value> {
         .context("GET /v1/approvals/:id with the owner's session")?;
     let status = resp.status().as_u16();
     let body: Value = resp.json().unwrap_or(Value::Null);
-    ensure!(status == 200, "GET /v1/approvals/{id}: HTTP {status} {body}");
+    ensure!(
+        status == 200,
+        "GET /v1/approvals/{id}: HTTP {status} {body}"
+    );
     Ok(body)
 }
 
@@ -925,7 +931,10 @@ fn link_device_needs_the_owners_approval() -> Result<()> {
 
     // 4. The owner approves with their login session; the turn ends with the link code.
     let (status, body) = decide_with_session(env, &owner.login_token, &approval, &sha, "approve")?;
-    ensure!(status == 200, "the owner's session approving: HTTP {status} {body}");
+    ensure!(
+        status == 200,
+        "the owner's session approving: HTTP {status} {body}"
+    );
     let result = turn
         .join()
         .map_err(|_| anyhow::anyhow!("the link request thread panicked"))??;
@@ -952,8 +961,12 @@ fn link_device_needs_the_owners_approval() -> Result<()> {
             .contains(&other_identity),
         "the second approval names the second identity"
     );
-    let (status, body) = decide_with_session(env, &owner.login_token, &second, &second_sha, "deny")?;
-    ensure!(status == 200, "the owner's session denying: HTTP {status} {body}");
+    let (status, body) =
+        decide_with_session(env, &owner.login_token, &second, &second_sha, "deny")?;
+    ensure!(
+        status == 200,
+        "the owner's session denying: HTTP {status} {body}"
+    );
     let declined = turn
         .join()
         .map_err(|_| anyhow::anyhow!("the second link request thread panicked"))??;
