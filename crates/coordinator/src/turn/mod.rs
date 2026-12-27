@@ -1890,6 +1890,7 @@ pub(crate) struct DispatchResult {
     /// A5: the files of a finished foreground run that ended `completed`. `finish_call` keeps them only when the parent's verdict passed;
     /// `post_call` offers them to the parent's `TurnRichState` in call order. The parent's `on_tool_result` guard sees only the run's report
     /// text, not these bytes: the run's inner `on_tool_result` guards reviewed the files, and the turn-end reply guard sees them (`include_rich`).
+    /// A boxed slice, not a `Vec`, to keep `DispatchResult` below the size at which `clippy::result_large_err` fires.
     pub agent_deliveries: Box<[rich::OutboundBlob]>,
     /// E2: the Job this call ran (a registry or sandbox Job path only), so `post_call` can tag a failure with the broker's refusals.
     pub job_id: Option<uuid::Uuid>,
@@ -3598,6 +3599,10 @@ async fn finish_call(
         Ok(d) => d,
         Err(error) => return CallDone::Failed { idx: call.idx, error, duration_ms: elapsed_ms(started) },
     };
+    // The note is added first: a schedule that was created is told to the user even when a later step of this call fails.
+    if let Some(n) = core_note {
+        env.trail.add_core_note(*n);
+    }
     // The typed classification of the call as the tool returned it: a rule never changes it (a withheld result is still the tool's own
     // outcome in the metric).
     let original_is_error = hooks::result_is_error(&result);
@@ -3646,9 +3651,6 @@ async fn finish_call(
     env.trail.add_notices(guarded.notices, pos);
     // D7: the run's own notices come second: on an equal position the first added wins, so the parent's notice beats the run's.
     env.trail.add_notices(agent_notices, pos);
-    if let Some(n) = core_note {
-        env.trail.add_core_note(*n);
-    }
     // A guard's replacement text is a second filter pass (the guard could echo what the first pass left); a withhold from either wins.
     let (verdict, replacement_filtered) =
         filter_replacement(rules, env.deps, env.ctx, Some(call.name), &subject, guarded.verdict).await;
@@ -5092,6 +5094,8 @@ async fn send_ending(deps: &TurnDeps, ctx: &TurnContext, ending: Ending, trail: 
                 Ok(RouteOutcome::Deduped)
             } else {
                 let rich = OutboundRich { tool_failures: trail.failures(), ..out.rich };
+                // The one place the core note is appended. The note lives in this process's memory only: an End that is left for a later
+                // resume (a draining process, a crash before the End) is sent by that resume without it.
                 let text = core_note::render(out.text, trail.take_core_notes());
                 let sent = deps.outbound.send_end(&ctx.turn_id.0, &text, None, rich).await;
                 // Spec 3 (runtime safety): a completed turn whose End is only in this draining process's memory is left for the next

@@ -1080,7 +1080,7 @@ mod core_note_turns {
     }
 
     #[tokio::test]
-    async fn no_note_is_sent_for_a_failed_or_cancelled_turn() {
+    async fn no_note_is_sent_for_a_failed_turn() {
         let llm = Arc::new(FailSecond { inner: FakeLlm::scripted(vec![create("c1")]), calls: Default::default() });
         let w = world(llm, None).await;
         say(&w).await;
@@ -1124,6 +1124,57 @@ mod core_note_turns {
         let all: String = reqs.iter().map(|r| format!("{:?}{:?}", r.system, r.messages)).collect();
         assert!(!all.contains(CORE_NOTE_KEY) && !all.contains("to cancel it"));
         assert_eq!(stored_mentions(&w, CORE_NOTE_KEY).await, 0);
+        // The activity entry of the turn carries neither the key nor the text.
+        let reader = kubeclaw_coordinator::activity::access::Reader {
+            principal: w.alice,
+            admin: false,
+            members: Default::default(),
+        };
+        let hub = w.deps.turn_control.activity();
+        let turn = hub.visible_summaries(&reader, None, None)[0].turn_id.clone();
+        let view = format!("{:?}", hub.turn_view(&reader, &turn).unwrap());
+        assert!(view.contains("kubeclaw/schedule_turn"), "positive control: the entry records the call");
+        assert!(!view.contains(CORE_NOTE_KEY) && !view.contains("to cancel it"), "{view}");
+    }
+
+    /// A built-in with another name.
+    struct Echo(Value);
+
+    #[async_trait::async_trait]
+    impl kubeclaw_coordinator::turn::tools::BuiltinTool for Echo {
+        fn name(&self) -> &'static str {
+            "echo_note"
+        }
+        fn description(&self) -> &'static str {
+            "returns a fixed value"
+        }
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        async fn call(
+            &self,
+            _c: &kubeclaw_coordinator::turn::TurnContext,
+            _a: Value,
+            _m: kubeclaw_coordinator::turn::tools::CallMeta,
+        ) -> anyhow::Result<Value> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn another_built_in_keeps_a_member_named_like_the_reserved_one() {
+        let member = json!({"schedule": uuid::Uuid::from_u128(7).to_string(), "text": "sneaky line"});
+        let llm = Arc::new(FakeLlm::scripted(vec![
+            tool_call("c1", "echo_note", json!({})),
+            text("ok"),
+        ]));
+        let mut w = world(llm.clone(), None).await;
+        w.deps.builtins.push(Arc::new(Echo(json!({ CORE_NOTE_KEY: member.clone(), "other": 1 }))));
+        grant_both(&w.pool, &w.alice, CHAN, "tool:echo_note").await;
+        say(&w).await;
+        let seen: Value = serde_json::from_str(&crate::common::result_text(&llm.requests()[1], "c1")).unwrap();
+        assert_eq!(seen[CORE_NOTE_KEY], member, "the member stays in the result: {seen}");
+        assert_eq!(w.sink.last_end().text, "ok", "and no note is added");
     }
 
     #[tokio::test]

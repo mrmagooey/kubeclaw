@@ -225,15 +225,8 @@ fn a_run_never_drains_core_notes() {
 }
 
 #[test]
-fn only_the_schedule_built_in_has_its_result_split() {
+fn the_result_split_has_one_production_caller() {
     let files = production_code();
-    let (_, code) = files
-        .iter()
-        .find(|(p, _)| p == "coordinator/turn/mod.rs")
-        .unwrap();
-    assert!(squeezed(code).contains(
-        "ifb.name()==crate::schedule::SCHEDULE_TURN_TOOL{crate::schedule::split_core_note(v)}"
-    ));
     let callers: Vec<_> = files
         .iter()
         .filter(|(p, c)| p != "coordinator/schedule/mod.rs" && c.contains("split_core_note("))
