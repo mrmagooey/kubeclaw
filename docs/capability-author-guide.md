@@ -3183,7 +3183,7 @@ What the cells that are not obvious mean:
 | `KUBECLAW_GATEWAY_SERVICE_GUARDS=off` reopens service-mode calls | Leave it unset; risk 499 |
 | `on_error: open` on an asking guard drops its `ask` when it crashes | Use `on_error: closed` for guards that ask |
 | A background task's output file preview reaches the model without an `on_tool_result` guard | Output rules filter the preview; do not rely on a guard for large output (5n-4, "What mandatory does not cover", item 11) |
-| The capability pod's own traffic is not scoped or guarded | The egress catalog and profile; the optional per-task NetworkPolicy (its cluster test has not been run) |
+| The capability pod's own traffic is not scoped or guarded | The egress catalog and profile; the optional per-task NetworkPolicy (its cluster test has run and passed on Cilium with the Envoy data plane; other CNIs are untested) |
 | A guard's own rewrite is not shown to that guard | The other guards judge a rewrite once; the rewriting guard is not asked about its own output, so a guard that rewrites must validate its own output; risk 598 |
 | The rewritten arguments are judged once, by the peers that ran on the first pass | A guard that was not called on the first pass (not authorized, out of scope) is not called on the second; bind guards to every principal or use `scope: "all"` |
 | A guard cannot tell whether its `ask` is answerable | An `ask` where nobody can be asked is refused and the call does not run; ask only for runs the operator opted in with `approvals: true`, and deny instead of asking elsewhere |
