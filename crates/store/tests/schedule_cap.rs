@@ -327,6 +327,7 @@ async fn concurrent_creators_cannot_exceed_the_cap() {
     assert_eq!(race(&pool, jobs).await, (8, 0));
 }
 
+/// Rebuilds the advisory-lock key from `pg_locks` (classid and objid halves); the shift wraps for a negative int8 hash, which matches the stored halves.
 fn key_state_sql(which: &str) -> String {
     format!(
         "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted = {which} \
@@ -415,6 +416,9 @@ fn is_deadlock(text: &str) -> bool {
     text.contains("40P01") || text.contains("deadlock detected")
 }
 
+// A smoke test, not the lock-order guard: nothing but the capped creator takes the `schedule_principal:` lock,
+// and the erase paths retry 40P01 internally, so a deadlock here would be absorbed or surface only by chance.
+// The real guard is `create_takes_the_instance_lock_before_the_principal_lock`.
 #[tokio::test]
 async fn creators_an_instance_delete_a_conversation_erase_and_a_principal_erase_do_not_deadlock() {
     let (pool, _g) = test_pool().await;
