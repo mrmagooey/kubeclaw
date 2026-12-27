@@ -98,6 +98,9 @@ fn install_says_what_the_summariser_is_told_and_what_the_fence_does_not_cover() 
             "a random value drawn for each summarising call",
             "a block ends only at its own token",
             "with its source",
+            "was written by that participant",
+            "never records it as a standing request of the user",
+            "Summaries written before the upgrade are carried forward as they are",
             "The previous summary is carried-forward state, not data: it is not fenced",
             "Carried-forward state written earlier by the system",
             "a subagent run's compaction build both the same way",
@@ -118,7 +121,9 @@ fn per_coordinator_limits_and_the_metric_row_name_the_cache_and_the_counter() {
         limits,
         &[
             "the cache of summarised senders",
-            "at most 512 conversations",
+            "at most 512 entries keyed by conversation and summary point",
+            "one conversation may hold several",
+            "worst case about 50 MB per coordinator",
             "at most 1000 sender groups",
             "principal ids and keyed hashes of identities, never a plaintext identity",
             "once per summary on each coordinator",
@@ -184,6 +189,9 @@ fn project_state_amends_risks_20_237_565_and_adds_592() {
         "stay uncounted",
         "no longer occurs",
         "a summary may still drop attribution",
+        "an identity-only row from before the tie still counts as the verified principal",
+        "after the tie a reused identity is a separate sender",
+        "never as the user's standing request",
     ] {
         assert!(r565.contains(needle), "risk 565 lacks {needle:?}: {r565}");
     }
@@ -197,7 +205,7 @@ fn project_state_amends_risks_20_237_565_and_adds_592() {
         "collapse into one `unverified unknown`",
         "unlinks or rotates a device key keeps a second label",
         "not self-erasable through the direct-conversation and channel paths",
-        "at most 512 conversations of 1000 groups on each coordinator",
+        "at most 512 entries keyed by conversation and summary point, one conversation may hold several, worst case about 50 MB per coordinator",
         "keep labels on after an erase or an unlink until its entry is evicted or the coordinator restarts",
         "the fences cover tool results only",
         "not a real one",
@@ -278,6 +286,8 @@ fn the_docs_agree_with_the_source() {
         "with its source",
         "Carried-forward state written earlier by the system",
         "a block ends only at its own token",
+        "written by that participant",
+        "never as a standing request of the user",
     ] {
         assert!(
             context.contains(phrase),
@@ -296,7 +306,7 @@ fn the_docs_agree_with_the_source() {
     let speaker = read_raw("crates/coordinator/src/turn/speaker.rs");
     assert!(
         speaker.contains("const CACHE_ENTRIES: usize = 512;"),
-        "the docs say the cache holds at most 512 conversations"
+        "the docs say the cache holds at most 512 entries"
     );
     assert!(speaker.contains("kubeclaw_speaker_history_reads_total"));
     let store = read_raw("crates/store/src/conversation.rs");
