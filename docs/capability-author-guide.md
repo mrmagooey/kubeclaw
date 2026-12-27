@@ -2678,7 +2678,7 @@ users the capability the usual way.
 6. Return a result without `isError`.
 
 The reference capability `reference/capability-echo` records the events it receives (and fences tokens as above) so you can see a real call. Not built: routing to the
-user's other chat channels, a notification on cancel, and any relaxation of the unverified-channel rule (the follow-ups are listed in `docs/PROJECT-STATE.md`).
+user's other chat channels and any relaxation of the unverified-channel rule (the follow-ups are listed in `docs/PROJECT-STATE.md`). A cancel is still reported, and no hook fires on it, by design: a capability learns of a cancel through the retried `notifications/cancelled` notice ([5g, "Cancellation and timeouts"](#cancellation-and-timeouts)), through `GET /v1/tasks` and the task read ([List your tasks](#list-your-tasks), [Read your task](#read-your-task)), which show `end_reason` and `actor`, and through the final `409 task_not_running` that answers a late completion, after which the read says how the task ended.
 
 The hook's result can also tell the user something, in the conversation the task was started in: see section 5o-1.
 
