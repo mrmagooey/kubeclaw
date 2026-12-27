@@ -3372,3 +3372,39 @@ async fn tree_children_are_the_direct_children_oldest_first_and_limited() {
     assert_eq!(two.len(), 2, "the limit applies");
     assert!(task::tree_children(&w.pool, TaskId(ids[0]), 10).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn tree_children_list_a_child_task_once_when_it_has_two_runs() {
+    let w = world().await;
+    let root = created(&w, "echo", "root").await;
+    let id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
+         conversation_ref, conversation_id, origin_turn_id, description, deadline_at, parent_task_id) \
+         VALUES ($1, 'agent', 'general', $2, $2, $3, 'chan-1', 'c1', $4, 't0', 'child', now() + interval '1 hour', $5)",
+    )
+    .bind(id)
+    .bind(format!("agent:{id}"))
+    .bind(w.principal.0)
+    .bind(w.conv.0)
+    .bind(root.id.0)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        sqlx::query(
+            "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
+             parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, task_text) \
+             VALUES (gen_random_uuid(), 'general', 'background', $1, $2, 'chan-1', 'c1', 't0', 'tu', $3, 'pending', '{}', '[]', 'x')",
+        )
+        .bind(w.principal.0)
+        .bind(w.conv.0)
+        .bind(id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    }
+    let kids = task::tree_children(&w.pool, root.id, 10).await.unwrap();
+    assert_eq!(kids.len(), 1);
+    assert!(kids[0].run_id.is_some());
+}

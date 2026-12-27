@@ -452,7 +452,7 @@ mod tests {
 
     #[test]
     fn parse_extend_body_table() {
-        let bad = |b: &str| {
+        let refused_body = |b: &str| {
             assert!(
                 matches!(
                     parse_extend_body(b.as_bytes()),
@@ -461,11 +461,11 @@ mod tests {
                 "{b}"
             )
         };
-        bad("nope");
-        bad("[1]");
-        bad(r#"{"deadline_seconds": 1, "deadline_seconds": 2}"#);
-        bad("{}");
-        bad(r#"{"other": 1}"#);
+        refused_body("nope");
+        refused_body("[1]");
+        refused_body(r#"{"deadline_seconds": 1, "deadline_seconds": 2}"#);
+        refused_body("{}");
+        refused_body(r#"{"other": 1}"#);
         assert_eq!(
             parse_extend_body(br#"{"deadline_seconds": 3600}"#).unwrap(),
             json!(3600)

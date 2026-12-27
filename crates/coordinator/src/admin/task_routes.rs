@@ -271,6 +271,7 @@ pub async fn task_tree_route(
     AdminPath(id): AdminPath<uuid::Uuid>,
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
+    // The path id is parsed before this check (400 before 403), as on the other second-check routes.
     require_admin_grant(state.policy.as_ref(), principal, "admin:agent_runs", Verb::Read).await?;
     let id = TaskId(id);
     let row = task::get_task(&state.pool, id)

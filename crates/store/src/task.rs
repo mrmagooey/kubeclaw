@@ -1039,7 +1039,7 @@ type TreeChildRaw = (
 pub async fn tree_children(pool: &PgPool, root: TaskId, limit: i64) -> anyhow::Result<Vec<TreeChild>> {
     let rows: Vec<TreeChildRaw> = sqlx::query_as(
         "SELECT t.id, r.id, t.capability, t.status, r.status, t.progress_note, t.progress_at, t.cancel_reason, t.created_at, t.ended_at \
-         FROM task t LEFT JOIN agent_run r ON r.task_id = t.id WHERE t.parent_task_id = $1 ORDER BY t.created_at, t.id LIMIT $2",
+         FROM task t LEFT JOIN LATERAL (SELECT id, status FROM agent_run WHERE task_id = t.id ORDER BY created_at DESC, id LIMIT 1) r ON true WHERE t.parent_task_id = $1 ORDER BY t.created_at, t.id LIMIT $2",
     )
     .bind(root.0)
     .bind(limit)
