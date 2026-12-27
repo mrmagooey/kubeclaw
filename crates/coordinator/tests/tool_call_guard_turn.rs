@@ -1281,6 +1281,22 @@ async fn a_closed_failure_on_the_second_pass_refuses() {
     assert_eq!(reasons(&guard_audit(&w).await), vec![("guard:zz", "allow", "call_rewritten"), ("guard:zz", "allow", DIGEST)]);
 }
 
+/// An `on_error: open` peer that times out on the second pass contributes nothing: the call runs with the rewritten arguments and
+/// that peer writes no row (risk 598).
+#[tokio::test]
+async fn an_open_peer_that_times_out_on_the_second_pass_lets_the_rewritten_call_run_and_writes_no_row() {
+    let cap = judges_rewrite(zz_rewrites(mail_cap()), "dlp", &rewritten(), Responded::failing(kubeclaw_coordinator::capability::ErrorClass::Timeout));
+    let w = peek_world(cap, json!({"on_error": "open"})).await;
+    run(&w).await;
+    assert_eq!(guard_calls(&w, "dlp"), 2, "the peer was asked on the second pass and failed there");
+    let (text, is_error) = seen(&w, 1, "c1");
+    assert!(!is_error && text.starts_with("arguments were modified by guard zz") && text.contains("peeked"), "{text}");
+    assert_eq!(mail_args_seen(&w), vec![rewritten()], "the call ran with the rewritten arguments");
+    let rows = guard_audit(&w).await;
+    assert_eq!(reasons(&rows), vec![("guard:zz", "allow", "call_rewritten"), ("guard:zz", "allow", DIGEST)]);
+    assert!(rows.iter().all(|r| r.0 != "guard:dlp"), "the open peer wrote no row: {rows:?}");
+}
+
 #[tokio::test]
 async fn a_failed_digest_insert_does_not_fail_the_call() {
     let cap = judges_rewrite(zz_rewrites(mail_cap()), "dlp", &rewritten(), Responded::meta(None));

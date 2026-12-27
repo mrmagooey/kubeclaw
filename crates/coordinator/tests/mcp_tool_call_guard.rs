@@ -1608,6 +1608,43 @@ async fn a_granted_guard_gets_one_invoke_audit_row_per_call() {
     assert_eq!(invokes, 1, "the second pass reuses the first pass's authorization");
 }
 
+/// A second rewrite on the second pass is a refusal: the callee is never dialled and no rewritten arguments run.
+#[tokio::test]
+async fn a_second_rewrite_on_the_second_pass_is_refused_as_disagreement() {
+    let fake = zz_rewrites(base()).with_responder(
+        &ep("dlp"),
+        CALL,
+        Arc::new(|payload, _| if payload["arguments"] == rewritten() { Responded::meta(rewrite(json!({"text": "z"}))) } else { Responded::meta(None) }),
+    );
+    let w = world(&[all("dlp"), all("zz")], fake, true).await;
+    let (status, v) = call(&w, &w.turn_token, "echo__echo", orig()).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(is_error(&v), "{v}");
+    assert_eq!(v["result"]["content"][0]["text"], "tool call refused: guards disagree");
+    assert_eq!(callee_dials(&w), 0, "neither rewrite ran");
+    assert_eq!(guard_dials(&w, "dlp"), 2, "positive control: the peer judged both passes");
+}
+
+/// A closed failure of a peer on the second pass refuses the call, whether the peer answers `isError` or times out.
+#[tokio::test]
+async fn a_closed_failure_of_a_peer_on_the_second_pass_refuses_the_call() {
+    for how in ["isError", "timeout"] {
+        let answered = if how == "isError" {
+            Responded { result: CallResult { content: json!([]), is_error: true, structured_content: None }, ..Responded::meta(None) }
+        } else {
+            Responded::failing(kubeclaw_coordinator::capability::ErrorClass::Timeout)
+        };
+        let fake = judges_rewrite(zz_rewrites(base()), "dlp", answered);
+        let w = world(&[all("dlp"), all("zz")], fake, true).await;
+        let (status, v) = call(&w, &w.turn_token, "echo__echo", orig()).await;
+        assert_eq!(status, 200, "{how}: {v}");
+        assert!(is_error(&v), "{how}: {v}");
+        assert_eq!(v["result"]["content"][0]["text"], "tool call refused: guard dlp unavailable", "{how}");
+        assert_eq!(callee_dials(&w), 0, "{how}");
+        assert_eq!(guard_dials(&w, "dlp"), 2, "{how}: the failure was on the second pass");
+    }
+}
+
 /// A peer's ask on the rewritten arguments is a workload ask: refused, never dialled.
 #[tokio::test]
 async fn an_ask_on_the_rewritten_arguments_is_refused_for_a_workload() {
