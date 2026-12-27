@@ -134,20 +134,40 @@ pub fn row_label(m: &StoredMessage, conversation: uuid::Uuid) -> Option<String> 
     if m.role != StoreRole::User {
         return None;
     }
-    // An erased sender's rows and an anonymous sender's rows without an identity carry a fixed marker, never an identity: they read as
-    // no sender information.
-    let native = m.sender_native_identity.as_deref().filter(|n| {
-        *n != kubeclaw_store::ERASED_NATIVE_IDENTITY
-            && *n != kubeclaw_store::ANONYMOUS_NATIVE_IDENTITY
-    });
     Some(format!(
         "[from {}]:",
         sender_label(
             m.sender_username.as_deref(),
-            native,
+            visible_native(m),
             m.sender_principal_id,
             conversation
         )
+    ))
+}
+
+/// The row's stored identity, unless it is one of the fixed markers (an erased sender, an anonymous sender without an identity): a
+/// marker is never shown and reads as no identity.
+fn visible_native(m: &StoredMessage) -> Option<&str> {
+    m.sender_native_identity.as_deref().filter(|n| {
+        *n != kubeclaw_store::ERASED_NATIVE_IDENTITY
+            && *n != kubeclaw_store::ANONYMOUS_NATIVE_IDENTITY
+    })
+}
+
+/// The sender label of a stored row for a `read_message` page header, without brackets (the same text [`row_label`] puts in
+/// `[from ...]:`). `None` for a non-user row and for a user row with neither a principal nor an identity (nothing is known about its
+/// sender, so no claim is made).
+pub fn header_label(m: &StoredMessage, conversation: uuid::Uuid) -> Option<String> {
+    if m.role != StoreRole::User
+        || (m.sender_principal_id.is_none() && m.sender_native_identity.is_none())
+    {
+        return None;
+    }
+    Some(sender_label(
+        m.sender_username.as_deref(),
+        visible_native(m),
+        m.sender_principal_id,
+        conversation,
     ))
 }
 
@@ -404,6 +424,28 @@ mod tests {
     }
     fn user(text: &str, who: Option<(&str, bool)>, native: Option<&str>) -> StoredMessage {
         row(StoreRole::User, json!(text), who, native)
+    }
+
+    #[test]
+    fn header_label_table() {
+        let alice = header_label(&user("x", Some(("alice", true)), Some("+1")), CONV);
+        assert_eq!(alice.as_deref(), Some("\"alice\""));
+        let anon = header_label(&user("x", None, Some("irc-1")), CONV).unwrap();
+        assert_eq!(anon, format!("unverified #{}", identity_tag(CONV, "irc-1")));
+        let unknown = Some("unverified unknown".to_string());
+        assert_eq!(header_label(&user("x", None, Some(MARKER)), CONV), unknown);
+        let erased = Some(kubeclaw_store::ERASED_NATIVE_IDENTITY);
+        assert_eq!(header_label(&user("x", None, erased), CONV), unknown);
+        assert_eq!(header_label(&user("x", None, None), CONV), None);
+        let assistant = row(
+            StoreRole::Assistant,
+            json!("x"),
+            Some(("a", true)),
+            Some("+1"),
+        );
+        assert_eq!(header_label(&assistant, CONV), None);
+        let tool = row(StoreRole::Tool, json!("x"), None, Some("+1"));
+        assert_eq!(header_label(&tool, CONV), None);
     }
 
     #[test]
