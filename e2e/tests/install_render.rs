@@ -10,6 +10,14 @@ use support::kustomize;
 
 use kubeclaw_broker::Catalog;
 
+/// A render directory name no other test in this process (or another process) shares: tests run on parallel threads
+/// of one process, so the pid alone is not unique and a same-named directory would be deleted by a sibling's cleanup.
+fn unique_render_id(name: &str) -> String {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("render-{name}-{}-{seq}", std::process::id())
+}
+
 fn repo_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -1796,9 +1804,8 @@ fn docs_install_documents_the_9000_9001_label_rule_and_the_changelog_records_it(
 // under e2e/target (git-ignored) that composes it over the production overlay, with relative paths as kustomize requires.
 
 fn render_metrics_overlay(name: &str, components: &[&str]) -> String {
-    let dir = repo_root()
-        .join("e2e/target")
-        .join(format!("render-{name}-{}", std::process::id()));
+    let id = unique_render_id(name);
+    let dir = repo_root().join("e2e/target").join(&id);
     let _cleanup = RemoveDir(dir.clone());
     std::fs::create_dir_all(&dir).expect("fixture dir");
     let mut k = String::from("resources:\n  - ../../../deploy/overlays/production\ncomponents:\n");
@@ -1806,7 +1813,7 @@ fn render_metrics_overlay(name: &str, components: &[&str]) -> String {
         k.push_str(&format!("  - ../../../deploy/components/{c}\n"));
     }
     std::fs::write(dir.join("kustomization.yaml"), k).expect("write fixture");
-    kustomize(&format!("e2e/target/render-{name}-{}", std::process::id()))
+    kustomize(&format!("e2e/target/{id}"))
 }
 
 /// Removes the throwaway render dir on drop, including when kustomize or an assertion panics.
@@ -2002,9 +2009,8 @@ fn metrics_component_composes_with_single_namespace_without_touching_its_policy(
 
 /// Like `render_metrics_overlay`, plus a `namespace:` so the Role and binding are namespaced as they are when an overlay includes the component.
 fn render_warm_overlay(name: &str, components: &[&str]) -> String {
-    let dir = repo_root()
-        .join("e2e/target")
-        .join(format!("render-{name}-{}", std::process::id()));
+    let id = unique_render_id(name);
+    let dir = repo_root().join("e2e/target").join(&id);
     let _cleanup = RemoveDir(dir.clone());
     std::fs::create_dir_all(&dir).expect("fixture dir");
     let mut k = String::from(
@@ -2014,7 +2020,7 @@ fn render_warm_overlay(name: &str, components: &[&str]) -> String {
         k.push_str(&format!("  - ../../../deploy/components/{c}\n"));
     }
     std::fs::write(dir.join("kustomization.yaml"), k).expect("write fixture");
-    kustomize(&format!("e2e/target/render-{name}-{}", std::process::id()))
+    kustomize(&format!("e2e/target/{id}"))
 }
 
 #[test]
@@ -2332,7 +2338,7 @@ fn render_custom_overlay(name: &str, text: &str) -> String {
 /// As `render_custom_overlay`, also writing `(file name, contents)` pairs beside the kustomization (kustomize refuses
 /// resource files outside its own directory).
 fn render_custom_overlay_with(name: &str, text: &str, extra: &[(&str, &str)]) -> String {
-    let id = format!("render-{name}-{}", std::process::id());
+    let id = unique_render_id(name);
     let dir = repo_root().join("e2e/target").join(&id);
     let _cleanup = RemoveDir(dir.clone());
     std::fs::create_dir_all(&dir).expect("fixture dir");
@@ -3931,7 +3937,7 @@ fn flow_reader_layer(components: &[&str]) -> String {
 }
 
 fn try_render_layer(name: &str, text: &str) -> Result<String, String> {
-    let id = format!("render-{name}-{}", std::process::id());
+    let id = unique_render_id(name);
     let dir = repo_root().join("e2e/target").join(&id);
     let _cleanup = RemoveDir(dir.clone());
     std::fs::create_dir_all(&dir).expect("fixture dir");
@@ -4213,7 +4219,7 @@ fn admin_bootstrap_refuses_a_render_with_the_flow_reader_namespace() {
     use std::os::unix::fs::PermissionsExt;
     let dir = repo_root()
         .join("e2e/target")
-        .join(format!("stub-kubectl-{}", std::process::id()));
+        .join(unique_render_id("stub-kubectl"));
     let _cleanup = RemoveDir(dir.clone());
     std::fs::create_dir_all(&dir).unwrap();
     let stub = dir.join(["kube", "ctl"].concat());
@@ -4497,9 +4503,8 @@ fn the_component_includes_the_peer_rules_and_the_pod_ip() {
 #[test]
 fn the_component_adds_a_pdb_with_max_unavailable_one() {
     // The component listed in the kustomization that sets `namespace:` (INSTALL): the PDB gets that namespace.
-    let dir = repo_root()
-        .join("e2e/target")
-        .join(format!("render-ha-pdb-ns-{}", std::process::id()));
+    let pdb_ns_id = unique_render_id("ha-pdb-ns");
+    let dir = repo_root().join("e2e/target").join(&pdb_ns_id);
     let _cleanup = RemoveDir(dir.clone());
     std::fs::create_dir_all(&dir).expect("fixture dir");
     std::fs::write(
@@ -4507,10 +4512,7 @@ fn the_component_adds_a_pdb_with_max_unavailable_one() {
         "namespace: kubeclaw\nresources:\n  - ../../../deploy/overlays/production\ncomponents:\n  - ../../../deploy/components/coordinator-ha\n",
     )
     .expect("write fixture");
-    let docs = yaml_docs(&kustomize(&format!(
-        "e2e/target/render-ha-pdb-ns-{}",
-        std::process::id()
-    )));
+    let docs = yaml_docs(&kustomize(&format!("e2e/target/{pdb_ns_id}")));
     let pdb = find(&docs, "PodDisruptionBudget", "coordinator");
     assert_eq!(pdb["metadata"]["namespace"], "kubeclaw", "{pdb:?}");
     // Attached one level above the kustomization that sets the namespace, the PDB has none: hence the INSTALL rule.
