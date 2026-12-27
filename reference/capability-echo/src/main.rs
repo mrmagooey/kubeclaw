@@ -24,7 +24,7 @@
 //! test can assert *which* principal actually arrived rather than merely
 //! that a call succeeded.
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -209,7 +209,11 @@ const RICH_DENY_MESSAGE: &str = "the echo guard declined this attachment";
 const CREDENTIALS_HEADER_KEY: &str = "_echo_user_credentials_header";
 
 /// `on_tool_call` triggers (docs/specs/2026-10-30-v2-tool-call-guard.md 5): matched against every string anywhere in `arguments.arguments`.
+/// The private params key under which the HTTP layer marks a peer guard: the endpoint was registered with `?peer=1`.
+const PEER_KEY: &str = "_echo_peer";
 const GUARD_CALL_DENY: &str = "guard-call-deny";
+const GUARD_CALL_EVADE: &str = "guard-call-evade";
+const GUARD_CALL_EVADED: &str = "guard-call-evaded";
 const GUARD_CALL_REWRITE: &str = "guard-call-rewrite";
 const GUARD_CALL_REWRITTEN: &str = "guard-call-rewritten";
 const GUARD_CALL_BAD_REWRITE: &str = "guard-call-bad-rewrite";
@@ -348,6 +352,12 @@ fn tag_strings(v: &Value) -> Value {
     map_strings(v, &|s| if s.contains(GUARD_CALL_TAG) { format!("{s}{GUARD_CALL_TAG_SUFFIX}") } else { s.to_string() })
 }
 
+/// `guard-call-evade`: every occurrence becomes `guard-call-evaded`. The result still contains the trigger as a prefix, so the
+/// default mode checks for `guard-call-evaded` first and rewrites only once.
+fn evade_strings(v: &Value) -> Value {
+    map_strings(v, &|s| s.replace(GUARD_CALL_EVADE, GUARD_CALL_EVADED))
+}
+
 /// `guard-call-ask-rewrite`: like `rewrite_strings`, but for its own trigger: every occurrence becomes `guard-call-ask-rewritten`, which
 /// no longer matches the rewrite-and-ask trigger (a later pass over the call plain-asks).
 fn ask_rewrite_strings(v: &Value) -> Value {
@@ -359,16 +369,25 @@ fn ask_rewrite_strings(v: &Value) -> Value {
 /// the trigger survives so every pass rewrites again), `guard-call-fail` (isError). Order matters: `guard-call-bad-rewrite` does not
 /// contain `guard-call-rewrite`, and deny is checked first. The ask triggers (docs/specs/2026-11-12-v2-tool-call-ask.md section 5) come
 /// next: `guard-call-ask-reason` and `guard-call-ask-rewrite` are checked before their prefix `guard-call-ask`, and all three before
-/// `guard-call-fail`.
-fn on_tool_call_result(args: &OnToolCallArgs, raw: &Value) -> Value {
+/// `guard-call-fail`. `guard-call-evade` (rewrite to `guard-call-evaded`, a one-shot) comes right after the bad-rewrite check. In peer
+/// mode (`peer`) the guard never rewrites or asks: it denies `guard-call-evaded` and passes everything else.
+fn on_tool_call_result(args: &OnToolCallArgs, raw: &Value, peer: bool) -> Value {
     let h = guard_haystack("kubeclaw/on_tool_call", raw);
     let call_args = &args.arguments;
     let rewrite = |v: Value| verdict("rewrite", |m| m.arguments = Some(v));
-    let r = if h.contains(GUARD_CALL_DENY) {
+    let r = if peer {
+        if h.contains(GUARD_CALL_EVADED) {
+            verdict("deny", |m| m.user_message = Some(GUARD_CALL_DENY_MESSAGE.to_string()))
+        } else {
+            pass()
+        }
+    } else if h.contains(GUARD_CALL_DENY) {
         verdict("deny", |m| m.user_message = Some(GUARD_CALL_DENY_MESSAGE.to_string()))
     } else if h.contains(GUARD_CALL_BAD_REWRITE) {
         // `{}` lacks every required property: schema-invalid for echo (`text` is required)
         rewrite(json!({}))
+    } else if h.contains(GUARD_CALL_EVADE) && !h.contains(GUARD_CALL_EVADED) {
+        rewrite(evade_strings(call_args))
     } else if h.contains(GUARD_CALL_REWRITE) {
         rewrite(rewrite_strings(call_args))
     } else if h.contains(GUARD_CALL_TAG) {
@@ -390,7 +409,12 @@ fn on_tool_call_result(args: &OnToolCallArgs, raw: &Value) -> Value {
 /// Parses the `on_tool_call` arguments ONCE into the SDK's typed value (the raw value stays the guard haystack and the sleep trigger's
 /// source) and answers. A payload missing a member the contract requires, or naming a source or turn kind this version of the SDK does not
 /// know, is an `isError` result, as an unknown event is for the lifecycle hooks.
+#[cfg(test)]
 fn handle_on_tool_call(raw: &Value) -> Value {
+    handle_on_tool_call_as(raw, false)
+}
+
+fn handle_on_tool_call_as(raw: &Value, peer: bool) -> Value {
     let args = match serde_json::from_value::<OnToolCallArgs>(raw.clone()) {
         Ok(a) => a,
         Err(e) => return error_result(format!("on_tool_call: unusable arguments: {e}")),
@@ -398,7 +422,7 @@ fn handle_on_tool_call(raw: &Value) -> Value {
     if args.source == ToolSource::Unknown || args.turn_kind == TurnKind::Unknown {
         return error_result("on_tool_call: unknown source or turn_kind".into());
     }
-    on_tool_call_result(&args, raw)
+    on_tool_call_result(&args, raw, peer)
 }
 
 fn guard_sleep(tool: &str, arguments: &Value) -> Option<Duration> {
@@ -937,7 +961,7 @@ fn slash_tools_list() -> Value {
             },
             {
                 "name": "kubeclaw/on_tool_call",
-                "description": "Reserved hook (tool-call guard): sees a tool call's validated arguments before the approval prompt and may pass, deny, rewrite or hold them for approval through `_meta[\"kubeclaw/verdict\"]`. Triggers (anywhere in the arguments): guard-call-deny (deny with a message), guard-call-rewrite (rewrite, replacing each occurrence with guard-call-rewritten), guard-call-tag (rewrite, appending \" [tagged]\" to each string containing it; the trigger survives), guard-call-bad-rewrite (a schema-invalid rewrite), guard-call-ask (hold the call for the turn sender's approval), guard-call-ask-reason (ask with the reason \"echo asks for confirmation\"), guard-call-ask-rewrite (rewrite and ask, replacing each occurrence with guard-call-ask-rewritten), guard-call-fail (isError, no verdict), guard-call-sleep (outlasts the budget). Never offered to the model as a callable tool.",
+                "description": "Reserved hook (tool-call guard): sees a tool call's validated arguments before the approval prompt and may pass, deny, rewrite or hold them for approval through `_meta[\"kubeclaw/verdict\"]`. Triggers (anywhere in the arguments): guard-call-deny (deny with a message), guard-call-rewrite (rewrite, replacing each occurrence with guard-call-rewritten), guard-call-evade (rewrite once, replacing each occurrence with guard-call-evaded; a peer guard registered with ?peer=1 denies guard-call-evaded and passes everything else), guard-call-tag (rewrite, appending \" [tagged]\" to each string containing it; the trigger survives), guard-call-bad-rewrite (a schema-invalid rewrite), guard-call-ask (hold the call for the turn sender's approval), guard-call-ask-reason (ask with the reason \"echo asks for confirmation\"), guard-call-ask-rewrite (rewrite and ask, replacing each occurrence with guard-call-ask-rewritten), guard-call-fail (isError, no verdict), guard-call-sleep (outlasts the budget). Never offered to the model as a callable tool.",
                 "inputSchema": {"type": "object"}
             },
             {
@@ -1108,7 +1132,7 @@ fn handle_tools_call_for(
         "kubeclaw/on_attachment" => Ok(on_attachment_result(&arguments)),
         "kubeclaw/on_tool_result" => Ok(on_tool_result_result(&arguments)),
         "kubeclaw/on_turn_reply" => Ok(on_turn_reply_result(&arguments)),
-        "kubeclaw/on_tool_call" => Ok(handle_on_tool_call(&arguments)),
+        "kubeclaw/on_tool_call" => Ok(handle_on_tool_call_as(&arguments, params.get(PEER_KEY).and_then(Value::as_bool).unwrap_or(false))),
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -1605,6 +1629,7 @@ async fn chat(state: &AppState, delegation: Option<String>, arguments: &Value) -
 async fn mcp_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
     Json(req): Json<Value>,
 ) -> Response {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
@@ -1790,6 +1815,10 @@ async fn mcp_handler(
             if tool == "kubeclaw/on_turn_pre" {
                 // Overwritten on every call so a request body can never spoof it.
                 call_params[CREDENTIALS_HEADER_KEY] = json!(headers.contains_key("x-kubeclaw-user-credentials"));
+            }
+            if tool == "kubeclaw/on_tool_call" {
+                // Overwritten on every call so a request body can never spoof it; set from the endpoint's `?peer=1`.
+                call_params[PEER_KEY] = json!(query.get("peer").is_some_and(|v| v == "1"));
             }
             handle_tools_call_for(tool, &call_params, &claims.principal, &claims_value, &claims.conversation_ref)
         }
@@ -3213,7 +3242,7 @@ mod tests {
         session: Option<&str>,
         body: Value,
     ) -> (StatusCode, Option<String>, Value) {
-        let resp = mcp_handler(State(state.clone()), headers(token, session), Json(body)).await;
+        let resp = mcp_handler(State(state.clone()), headers(token, session), Query(HashMap::new()), Json(body)).await;
         let status = resp.status();
         let sid = resp
             .headers()
@@ -3939,6 +3968,45 @@ mod tests {
                                      "arguments": {"text": "notice-me notice-me-long"}, "capability": "echo", "raw_tool": "echo"}));
             assert_eq!(r, json!({"content": [], "isError": false}), "{name}: a pass with no _meta");
         }
+    }
+
+    fn call_args_for(t: &str) -> Value {
+        json!({"tool": "echo__echo", "source": "capability", "turn_kind": "inbound", "arguments": {"text": t}, "capability": "echo", "raw_tool": "echo"})
+    }
+
+    #[test]
+    fn evade_rewrites_once_in_default_mode() {
+        let r = handle_on_tool_call(&call_args_for("x guard-call-evade y"));
+        assert_eq!(r["_meta"]["kubeclaw/verdict"], "rewrite");
+        assert_eq!(r["_meta"]["kubeclaw/arguments"], json!({"text": "x guard-call-evaded y"}));
+        assert_eq!(handle_on_tool_call(&call_args_for("x guard-call-evaded y")), json!({"content": [], "isError": false}));
+    }
+
+    #[test]
+    fn peer_mode_denies_evaded_and_passes_everything_else() {
+        let r = handle_on_tool_call_as(&call_args_for("x guard-call-evaded y"), true);
+        assert_eq!(r["_meta"]["kubeclaw/verdict"], "deny");
+        assert_eq!(r["_meta"]["kubeclaw/user_message"], "the echo call guard declined this call");
+        for t in ["guard-call-evade", "guard-call-rewrite", "guard-call-tag", "guard-call-ask", "guard-call-deny"] {
+            assert_eq!(handle_on_tool_call_as(&call_args_for(t), true), json!({"content": [], "isError": false}), "{t}");
+        }
+    }
+
+    #[test]
+    fn existing_triggers_are_unchanged_in_default_mode() {
+        let v = |t: &str| handle_on_tool_call(&call_args_for(t))["_meta"]["kubeclaw/verdict"].clone();
+        assert_eq!(v("guard-call-deny"), "deny");
+        assert_eq!(v("guard-call-bad-rewrite"), "rewrite");
+        assert_eq!(v("guard-call-rewrite"), "rewrite");
+        assert_eq!(v("guard-call-tag"), "rewrite");
+        assert_eq!(v("guard-call-ask-reason"), "ask");
+        assert_eq!(v("guard-call-ask-rewrite"), "ask");
+        assert_eq!(v("guard-call-ask"), "ask");
+        assert_eq!(handle_on_tool_call(&call_args_for("guard-call-fail"))["isError"], true);
+        // deny wins over the new trigger, and the new trigger is checked before rewrite
+        assert_eq!(v("guard-call-evade guard-call-deny"), "deny");
+        let both = handle_on_tool_call(&call_args_for("guard-call-evade guard-call-rewrite"));
+        assert_eq!(both["_meta"]["kubeclaw/arguments"], json!({"text": "guard-call-evaded guard-call-rewrite"}));
     }
 
     #[test]
