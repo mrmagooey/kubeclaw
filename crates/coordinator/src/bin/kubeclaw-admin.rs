@@ -1975,11 +1975,20 @@ enum TaskAction {
         /// running | completed | failed | cancelled | timed_out
         #[arg(long)]
         status: Option<String>,
+        /// Only the tasks the named capability started (the API's `capability` filter).
+        #[arg(long)]
+        capability: Option<String>,
         #[command(flatten)]
         token: TokenArg,
     },
     /// Show one task, including its raw result while it is retained.
     Get {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Show a task with its direct child tasks and runs as JSON (needs read on admin:tasks and on admin:agent_runs).
+    Tree {
         id: uuid::Uuid,
         #[command(flatten)]
         token: TokenArg,
@@ -2732,6 +2741,43 @@ fn api_key_create_body(name: &str, expires_in_secs: Option<u64>, approvals: bool
 /// honest rendering.
 fn render_manifest_json(body: &serde_json::Value) -> String {
     serde_json::to_string_pretty(body).unwrap_or_else(|_| body.to_string())
+}
+
+/// The `GET /admin/tasks` URL for `task list`: only the keys that are set, in the order user, status, capability.
+fn task_list_url(
+    base: &str,
+    user: Option<&str>,
+    status: Option<&str>,
+    capability: Option<&str>,
+) -> anyhow::Result<reqwest::Url> {
+    let mut url = admin_url(base, &["tasks"])?;
+    {
+        let mut q = url.query_pairs_mut();
+        for (key, value) in [("user", user), ("status", status), ("capability", capability)] {
+            if let Some(v) = value {
+                q.append_pair(key, v);
+            }
+        }
+    }
+    Ok(url)
+}
+
+/// `GET /admin/tasks/<id>/tree`, returned as pretty JSON. The text is not made terminal-safe: it stays JSON, whose
+/// string escaping covers control characters.
+async fn task_tree(
+    client: &reqwest::Client,
+    base_url: &str,
+    id: uuid::Uuid,
+    token: &str,
+) -> anyhow::Result<String> {
+    let url = admin_url(base_url, &["tasks", &id.to_string(), "tree"])?;
+    let resp = client.get(url).bearer_auth(token).send().await?;
+    let st = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !st.is_success() {
+        anyhow::bail!(rbac_error_message(st, &body));
+    }
+    Ok(render_manifest_json(&serde_json::from_str(&body)?))
 }
 
 /// The `POST /v1/session` body for a local account. A function, not an
@@ -5889,21 +5935,22 @@ async fn run() -> anyhow::Result<()> {
             TaskAction::List {
                 user,
                 status,
+                capability,
                 token: TokenArg { token },
             } => {
-                let mut url = admin_url(&base_url, &["tasks"])?;
-                {
-                    let mut q = url.query_pairs_mut();
-                    if let Some(u) = &user {
-                        q.append_pair("user", u);
-                    }
-                    if let Some(s) = &status {
-                        q.append_pair("status", s);
-                    }
-                }
+                let url = task_list_url(
+                    &base_url,
+                    user.as_deref(),
+                    status.as_deref(),
+                    capability.as_deref(),
+                )?;
                 let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
                 println!("{}", render_manifest_json(&all));
             }
+            TaskAction::Tree {
+                id,
+                token: TokenArg { token },
+            } => println!("{}", task_tree(&client, &base_url, id, &token).await?),
             TaskAction::Get {
                 id,
                 token: TokenArg { token },
@@ -6592,6 +6639,129 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(capped, serde_json::json!([1]));
+    }
+
+    async fn recording_server(
+        answer: (axum::http::StatusCode, String),
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>, Option<String>)>>>,
+    ) {
+        use axum::{extract::State, http::Request, routing::get, Router};
+        type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>, Option<String>)>>>;
+        let seen: Seen = Default::default();
+        let app = Router::new()
+            .fallback(get(
+                |State((seen, answer)): State<(Seen, (axum::http::StatusCode, String))>,
+                 req: Request<axum::body::Body>| async move {
+                    let auth = req
+                        .headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    seen.lock().unwrap().push((
+                        req.uri().path().to_string(),
+                        req.uri().query().map(str::to_string),
+                        auth,
+                    ));
+                    answer
+                },
+            ))
+            .with_state((seen.clone(), answer));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (addr, seen)
+    }
+
+    #[tokio::test]
+    async fn task_list_sends_the_capability_key() {
+        let page = r#"{"items":[],"next_cursor":null}"#.to_string();
+        let (addr, seen) = recording_server((axum::http::StatusCode::OK, page)).await;
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+        for (u, s, c) in [
+            (None, None, Some("echo")),
+            (Some("u"), Some("running"), Some("echo")),
+            (None, None, None),
+            (Some("u"), None, None),
+            (None, None, Some("a&b=c")),
+        ] {
+            let url = task_list_url(&base, u, s, c).unwrap();
+            list_all(&client, url, "t", None, rbac_error_message)
+                .await
+                .unwrap();
+        }
+        let q: Vec<Option<String>> = seen.lock().unwrap().iter().map(|r| r.1.clone()).collect();
+        assert_eq!(q[0].as_deref(), Some("capability=echo"));
+        assert_eq!(
+            q[1].as_deref(),
+            Some("user=u&status=running&capability=echo")
+        );
+        // The same URL as before this flag existed (an empty query, as `query_pairs_mut` leaves it).
+        assert_eq!(q[2].as_deref().unwrap_or(""), "");
+        assert_eq!(q[3].as_deref(), Some("user=u"));
+        let parsed = reqwest::Url::parse(&format!("http://x/?{}", q[4].as_deref().unwrap())).unwrap();
+        let pairs: Vec<_> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(pairs, vec![("capability".to_string(), "a&b=c".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn tree_prints_the_route_answer_as_json() {
+        let tree = serde_json::json!({
+            "task": {"id": "x", "progress": "a\u{202e}b\u{1b}[31m"},
+            "children": [], "runs": []
+        });
+        let (addr, _) = recording_server((axum::http::StatusCode::OK, tree.to_string())).await;
+        let id = uuid::Uuid::nil();
+        let out = task_tree(&reqwest::Client::new(), &format!("http://{addr}"), id, "t")
+            .await
+            .unwrap();
+        assert_eq!(out, render_manifest_json(&tree));
+        // Bidi characters pass through as data (no outline is printed); controls are escaped by serde.
+        assert!(out.contains('\u{202e}'));
+        assert!(!out.contains('\u{1b}'));
+    }
+
+    #[tokio::test]
+    async fn tree_surfaces_core_s_403_message() {
+        let (addr, _) = recording_server((
+            axum::http::StatusCode::FORBIDDEN,
+            "missing read on admin:agent_runs".to_string(),
+        ))
+        .await;
+        let err = task_tree(
+            &reqwest::Client::new(),
+            &format!("http://{addr}"),
+            uuid::Uuid::nil(),
+            "t",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            rbac_error_message(
+                reqwest::StatusCode::FORBIDDEN,
+                "missing read on admin:agent_runs"
+            )
+        );
+        assert!(err.to_string().contains("missing read on admin:agent_runs"));
+    }
+
+    #[tokio::test]
+    async fn tree_path_is_admin_tasks_id_tree() {
+        let (addr, seen) =
+            recording_server((axum::http::StatusCode::OK, "{}".to_string())).await;
+        let id = uuid::Uuid::parse_str("0b9f6f0e-6f58-4b47-9a53-5d7a2f4b7c11").unwrap();
+        task_tree(&reqwest::Client::new(), &format!("http://{addr}"), id, "tok")
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen[0].0,
+            "/admin/tasks/0b9f6f0e-6f58-4b47-9a53-5d7a2f4b7c11/tree"
+        );
+        assert_eq!(seen[0].2.as_deref(), Some("Bearer tok"));
     }
 
     #[test]
