@@ -461,16 +461,15 @@ pub(crate) fn secret_allowed(weak: bool, capped: &kubeclaw_policy::PermissionSet
 }
 
 /// `Ok(true)` = honour. Reads the ceiling only when `weak`; nothing is cached.
-async fn channel_may_set_keys(
-    deps: &TurnDeps,
+pub(crate) async fn channel_may_set_keys(
+    policy: &(dyn kubeclaw_policy::PolicyEngine + Send + Sync),
     instance_id: &str,
     weak: bool,
 ) -> anyhow::Result<bool> {
     if !weak {
         return Ok(true);
     }
-    let report = deps
-        .policy
+    let report = policy
         .channel_ceiling(&kubeclaw_store::ChannelInstanceId(instance_id.to_string()))
         .await?;
     // Only a weak attempt reaches here (the early return above), so the predicate is asked as weak.
@@ -548,7 +547,7 @@ pub async fn handle_attempt(
         redaction_declared,
     };
     // 1b. weakly authenticated channel: the instance's capped ceiling must hold the grant.
-    match channel_may_set_keys(deps, instance_id, weak).await {
+    match channel_may_set_keys(deps.policy.as_ref(), instance_id, weak).await {
         Ok(true) => {}
         Ok(false) => {
             tracing::info!(outcome = "channel_not_verified", "/secret consumed");
@@ -790,8 +789,8 @@ async fn unwind(c: &Ctx<'_>, svc: &ServiceRow) {
 
 #[cfg(test)]
 mod tests {
-    use kubeclaw_policy::{Grant, PermissionSet, Verb};
     use super::*;
+    use kubeclaw_policy::{Grant, PermissionSet, Verb};
 
     fn set(grants: &[(Verb, &str)]) -> PermissionSet {
         PermissionSet(

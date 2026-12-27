@@ -803,3 +803,150 @@ async fn f1_removing_an_own_service_via_the_real_lifecycle_on_a_read_only_backen
         .unwrap();
     assert_eq!(n, 0);
 }
+
+// ---- weakly authenticated channels: the service tools that change a user's services or keys follow the `/secret` rule ----
+
+impl World {
+    /// Moves the channel's scheme and gives the matching cap role the tool grants, so that only the secret grant decides.
+    async fn weak_channel(&self, scheme: &str) -> &'static str {
+        let cap = if scheme == "none" { "unverified-ceiling" } else { "attested-ceiling" };
+        sqlx::query("UPDATE channel_manifest SET verification = $1 WHERE type = 'test-channel'")
+            .bind(scheme)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        for t in ["service_add", "service_remove"] {
+            self.cap_grant(cap, &format!("tool:kubeclaw/{t}")).await;
+        }
+        for r in ["services:create_own", "services:propose"] {
+            self.cap_grant(cap, r).await;
+        }
+        cap
+    }
+    async fn cap_grant(&self, cap: &str, resource: &str) {
+        sqlx::query("INSERT INTO role_permission (role_id, verb, resource) SELECT id, 'invoke', $2 FROM role WHERE name = $1")
+            .bind(cap)
+            .bind(resource)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+    async fn deny_rows(&self, resource: &str) -> Vec<String> {
+        sqlx::query_scalar("SELECT reason FROM authz_audit WHERE resource = $1 AND verdict = 'deny' ORDER BY id")
+            .bind(resource)
+            .fetch_all(&self.pool)
+            .await
+            .unwrap()
+    }
+}
+
+const WEAK_SCHEMES: [&str; 2] = ["none", "adapter_attested"];
+const CHANNEL_REFUSAL: &str = "Keys cannot be set from this channel.";
+
+#[tokio::test]
+async fn on_a_weak_channel_without_the_secret_grant_service_remove_and_add_are_refused() {
+    for scheme in WEAK_SCHEMES {
+        let w = world().await;
+        w.grant_tools().await;
+        w.grant(&w.alice, "services:create_own").await;
+        w.weak_channel(scheme).await;
+        let own = w.seed(Some(w.alice.0), "mine", "per_user", "active").await;
+        let out = remove(&w, "mine").await;
+        assert!(out.contains(CHANNEL_REFUSAL), "{scheme}: {out}");
+        assert!(w.deleter.removed.lock().unwrap().is_empty(), "{scheme}: nothing deleted");
+        assert_eq!(w.count(w.alice.0).await, 1, "{scheme}");
+        let _ = own;
+        let out = add(&w, w.ctx(Some(policy(5)), &[]), true, add_args("evil")).await;
+        assert!(out.contains(CHANNEL_REFUSAL), "{scheme}: {out}");
+        assert_eq!(w.count(w.alice.0).await, 1, "{scheme}: nothing added");
+        // One deny row per refused call, in the shape of the `/secret` gate.
+        for res in ["service:remove", "service:add"] {
+            assert_eq!(
+                w.deny_rows(res).await,
+                vec!["refused;reason=channel_not_verified".to_string()],
+                "{scheme} {res}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn on_a_weak_channel_one_half_of_the_secret_grant_is_not_enough() {
+    let w = world().await;
+    w.grant_tools().await;
+    w.grant(&w.alice, "services:create_own").await;
+    let cap = w.weak_channel("adapter_attested").await;
+    w.seed(Some(w.alice.0), "mine", "per_user", "active").await;
+    // The instance role holds it (via `grant`), the cap role does not.
+    w.grant(&w.alice, "secret:user").await;
+    let out = remove(&w, "mine").await;
+    assert!(out.contains(CHANNEL_REFUSAL), "{out}");
+    assert_eq!(w.count(w.alice.0).await, 1);
+    // Now both halves.
+    w.cap_grant(cap, "secret:user").await;
+    let out = remove(&w, "mine").await;
+    assert!(out.contains("\"removed\":true"), "{out}");
+    let out = add(&w, w.ctx(Some(policy(5)), &[]), true, add_args("again")).await;
+    assert!(out.contains("\"name\":\"again\""), "{out}");
+}
+
+/// Real authorization, but no ceiling report (the trait default, `Unsupported`).
+struct NoCeiling(kubeclaw_policy::SqlPolicyEngine);
+#[async_trait::async_trait]
+impl kubeclaw_policy::PolicyEngine for NoCeiling {
+    async fn authorize(
+        &self,
+        req: &kubeclaw_policy::AuthzRequest,
+    ) -> anyhow::Result<kubeclaw_policy::Decision> {
+        self.0.authorize(req).await
+    }
+    async fn effective_grants(
+        &self,
+        p: PrincipalId,
+    ) -> anyhow::Result<kubeclaw_policy::PermissionSet> {
+        self.0.effective_grants(p).await
+    }
+}
+
+#[tokio::test]
+async fn on_a_weak_channel_a_failed_ceiling_read_refuses() {
+    let w = world().await;
+    w.grant_tools().await;
+    w.grant(&w.alice, "secret:user").await;
+    let cap = w.weak_channel("none").await;
+    w.cap_grant(cap, "secret:user").await;
+    w.seed(Some(w.alice.0), "mine", "per_user", "active").await;
+    let c = Arc::new(UserServicesCtx::new(
+        w.pool.clone(),
+        Arc::new(NoCeiling(kubeclaw_policy::SqlPolicyEngine::new(w.pool.clone()))),
+        Some(policy(5)),
+        Arc::new(kubeclaw_broker::Catalog::from_json(&serde_json::json!({"entries": []})).unwrap()),
+        w.writer.clone(),
+        w.deleter.clone(),
+        BackendKind::Kubernetes,
+    ));
+    let id = call_id();
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call(&id, "kubeclaw/service_remove", serde_json::json!({"name": "mine"})),
+        done(),
+    ]));
+    let d = deps(&w.pool, llm.clone(), vec![Arc::new(ServiceRemoveBuiltin::new(c))]);
+    run(&d, w.tc(true).await).await;
+    let out = result_text(&llm.requests()[1], &id);
+    assert!(out.contains("temporarily unavailable"), "{out}");
+    assert!(w.deleter.removed.lock().unwrap().is_empty());
+    assert_eq!(w.count(w.alice.0).await, 1);
+}
+
+#[tokio::test]
+async fn on_a_verified_channel_the_service_tools_need_no_secret_grant() {
+    let w = world().await;
+    w.grant_tools().await;
+    w.grant(&w.alice, "services:create_own").await;
+    w.seed(Some(w.alice.0), "mine", "per_user", "active").await;
+    let out = remove(&w, "mine").await;
+    assert!(out.contains("\"removed\":true"), "{out}");
+    let out = add(&w, w.ctx(Some(policy(5)), &[]), true, add_args("fresh")).await;
+    assert!(out.contains("\"name\":\"fresh\""), "{out}");
+    assert!(w.deny_rows("service:remove").await.is_empty());
+}

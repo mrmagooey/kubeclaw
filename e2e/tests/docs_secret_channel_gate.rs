@@ -172,6 +172,7 @@ fn the_keep_bullet_states_the_grants_and_the_commands() {
             "kubeclaw-admin binding create --role signal-secret --subject-kind channel_instance --subject signal-main",
             "risk 592",
             "refused;reason=channel_not_verified",
+            "`kubeclaw/service_add` and `kubeclaw/service_remove` tools on that instance",
         ],
     );
     let install = read_norm(INSTALL);
@@ -194,6 +195,7 @@ fn the_upgrade_note_is_in_the_upgrading_list() {
             "stops working on Signal-like attested channels",
             "`invoke secret:user` to both the instance's role and the cap role",
             "Keys already stored keep working",
+            "`kubeclaw/service_add` and `kubeclaw/service_remove` tools follow the same rule",
         ],
     );
 }
@@ -263,6 +265,8 @@ fn project_state_has_the_row_the_bullet_and_risks_249_and_592() {
         "The default is off",
         "risk 424",
         "`secret:*` in both roles",
+        "`kubeclaw/service_add` and `kubeclaw/service_remove`",
+        "remove a linked user's services and stored keys",
     ] {
         assert!(
             normalise(&r592).contains(&normalise(needle)),
