@@ -68,7 +68,7 @@ struct RestoreEcho<'a> {
     /// `Some(None)` = confirmed absent (delete on drop); `Some(Some(m))` = put `m` back; `None` = the snapshot
     /// failed, so restore nothing rather than delete a registration that may exist.
     original: Option<Option<Value>>,
-    /// Also delete the `echo-peer` registration on drop (the peer pair test).
+    /// Also delete the `echo_peer` registration on drop (the peer pair test).
     peer: bool,
 }
 
@@ -91,7 +91,7 @@ impl<'a> RestoreEcho<'a> {
         RestoreEcho { admin, original, peer: false }
     }
 
-    /// Marks that this test also registers `echo-peer`, which is deleted on drop.
+    /// Marks that this test also registers `echo_peer`, which is deleted on drop.
     fn with_peer(mut self) -> Self {
         self.peer = true;
         self
@@ -118,11 +118,11 @@ impl Drop for RestoreEcho<'_> {
             let gone = run_admin_cli(
                 &self.admin.binary,
                 &self.admin.addr,
-                &["registry", "delete", "capability", "--name", "echo-peer", "--token", &self.admin.token],
+                &["registry", "delete", "capability", "--name", "echo_peer", "--token", &self.admin.token],
                 None,
             );
             if let Err(e) = gone {
-                eprintln!("RestoreEcho: deleting echo-peer failed: {e:#}");
+                eprintln!("RestoreEcho: deleting echo_peer failed: {e:#}");
             }
         }
     }
@@ -576,11 +576,11 @@ fn ensure_ok(ok: bool, what: &str, stderr: &str) -> Result<()> {
 /// The peer guard: the SAME image and digest as `echo`, its endpoint carrying `?peer=1` so the echo router serves the peer
 /// behaviour (never rewrites, denies `guard-call-evaded`), declaring only the tool-call guard with `scope: "all"`.
 fn echo_peer_manifest() -> Value {
-    json!({"name": "echo-peer", "image": format!("ghcr.io/kubeclaw/echo@sha256:{DIGEST}"), "endpoint": format!("{ECHO_ENDPOINT}?peer=1"),
+    json!({"name": "echo_peer", "image": format!("ghcr.io/kubeclaw/echo@sha256:{DIGEST}"), "endpoint": format!("{ECHO_ENDPOINT}?peer=1"),
            "credentials": [], "hooks": [CALL], "hook_config": {CALL: {"scope": "all", "budget_secs": 10}}})
 }
 
-/// Like `register_call`, and also registers `echo-peer` (the `all` scope needs the session to hold `admin:roles`).
+/// Like `register_call`, and also registers `echo_peer` (the `all` scope needs the session to hold `admin:roles`).
 fn register_peer_pair(admin: &AdminSession, tag: &str, grants: &[&str], cfg: Value) -> Result<(ChannelHttpProcess, PortForward)> {
     let started = register_call(admin, tag, grants, cfg)?;
     admin_put(admin, &["registry", "put", "capability"], &echo_peer_manifest())?;
@@ -628,15 +628,15 @@ fn a_rewrite_is_judged_by_the_other_guard_and_keeps_its_note() -> Result<()> {
     let call = |t: &str| format!("CALL_TOOL:echo__echo:{{\"text\":\"{t}\"}}");
     let row = |who: &str, verdict: &str, reason: &str| (format!("guard:{who}"), verdict.to_string(), reason.to_string());
 
-    // 1. echo rewrites `evade` to `evaded`; echo-peer passed the original and denies the rewrite on the second pass.
+    // 1. echo rewrites `evade` to `evaded`; echo_peer passed the original and denies the rewrite on the second pass.
     let (conv, hw) = (unique("gh-pe"), audit_high_water()?);
     let out = adapter.say(USER, &conv, &call("x guard-call-evade y"), &unique("k"))?;
-    assert!(out.contains("tool call refused by echo-peer"), "{out}");
+    assert!(out.contains("tool call refused by echo_peer"), "{out}");
     assert_eq!(rows_containing(&conv, "tool", DIALLED)?, 0, "echo was never dialled");
     let digest = format!("call_rewritten_digest;args_sha256={}", digest16(&json!({"text": "x guard-call-evaded y"})));
     assert_eq!(
         audit_rows_for(hw, "guard:%")?,
-        vec![row("echo", "allow", "call_rewritten"), row("echo", "allow", &digest), row("echo-peer", "deny", "call_denied")]
+        vec![row("echo", "allow", "call_rewritten"), row("echo", "allow", &digest), row("echo_peer", "deny", "call_denied")]
     );
 
     // 2. control: echo's one-shot rewrite is not denied by the peer; the call runs with the note and one digest row
