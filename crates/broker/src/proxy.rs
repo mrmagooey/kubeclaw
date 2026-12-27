@@ -209,7 +209,11 @@ fn control_routes() -> Router<Arc<AppState>> {
 /// The control routes only, with no proxy fallback: what the Envoy data plane routes `control` traffic to (loopback
 /// 18443). Anything else is a plain 404.
 pub fn build_control_router(state: Arc<AppState>) -> Router {
-    control_routes().with_state(state)
+    let limits = Limits::default();
+    control_routes()
+        .with_state(state)
+        .layer(axum::Extension(BodyBudget::new(&limits)))
+        .layer(axum::Extension(Arc::new(limits)))
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -261,6 +265,9 @@ async fn keys_jwks_handler(State(state): State<Arc<AppState>>) -> Json<serde_jso
 /// own 2 MiB default request-body limit.
 const MAX_VERIFY_MESSAGE_BYTES: usize = 1_048_576 + 4_096;
 
+/// The most of a `/verify` request body read (what axum's default JSON limit allowed before the body was read by hand).
+const VERIFY_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(serde::Deserialize)]
 struct VerifyRequest {
     message: String,   // base64, standard alphabet
@@ -290,9 +297,11 @@ struct VerifyResponse {
 /// `jobs::credential_ids`'s own independent-of-registration gate.
 async fn verify_handler(
     State(state): State<Arc<AppState>>,
+    axum::Extension(budget): axum::Extension<BodyBudget>,
+    axum::Extension(limits): axum::Extension<Arc<Limits>>,
     Path(entry_id): Path<String>,
     headers: HeaderMap,
-    Json(body): Json<VerifyRequest>,
+    body: Body,
 ) -> Response {
     // R-SW6: authenticate FIRST, using only the `entry_id` path string --
     // `verify_capability_token` never needs a resolved `CatalogEntry` to do
@@ -323,6 +332,36 @@ async fn verify_handler(
             "not authorized",
         );
     }
+
+    // The body is read only now: nothing of it is buffered for a caller that has not authenticated. It is read under
+    // the same budget, deadline and rate floor as a proxied body, capped at what `/verify` has always accepted.
+    let verify_limits = Limits {
+        body_max_bytes: limits.body_max_bytes.min(VERIFY_MAX_BODY_BYTES),
+        ..(*limits).clone()
+    };
+    let key = TokenKey::Identity {
+        workload: claims.workload.clone(),
+        principal: claims.sub.clone(),
+    };
+    let (bytes, _reservation) = match read_request_body(&budget, &verify_limits, &headers, key, body).await {
+        Ok(read) => read,
+        Err(refusal) => {
+            audit_line(Who::of(&claims), &entry_id, "verify", "denied", Some(Reason::NotAdmitted));
+            return refusal.into_response();
+        }
+    };
+    let body: VerifyRequest = match serde_json::from_slice(&bytes) {
+        Ok(b) => b,
+        Err(e) => {
+            audit_line(Who::of(&claims), &entry_id, "verify", "denied", Some(Reason::NotAdmitted));
+            let status = if e.is_data() {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return opaque_error(status, format!("verify body refused: {e}"), "malformed request body");
+        }
+    };
 
     let Some(entry) = state.catalog.entries().iter().find(|e| e.id == entry_id) else {
         audit_line(Who::of(&claims), &entry_id, "verify", "denied", Some(Reason::NotAdmitted));
@@ -1922,6 +1961,81 @@ mod verify_handler_tests {
 
         let status = post_verify_status(&app, "slack-verify", &token, b"x", "not-hex").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// A request body of the declared length whose bytes stop after a prefix: the stream never ends and never errors.
+    fn stalled_body() -> ReqBody {
+        let prefix = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from(vec![b'a'; 1024]))]);
+        ReqBody::from_stream(futures_util::StreamExt::chain(prefix, futures_util::stream::pending()))
+    }
+
+    #[tokio::test]
+    async fn a_tokenless_verify_with_a_stalled_body_is_refused_without_the_body_being_read() {
+        let (app, _keyring, _dir) = test_app_with_verify_entry("v0secret").await;
+        let req = Request::builder()
+            .method("POST")
+            .uri("/verify/slack-verify")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, 2 * 1024 * 1024)
+            .body(stalled_body())
+            .unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(3), app.clone().oneshot(req))
+            .await
+            .expect("the refusal does not wait for the body")
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_workload_verify_with_a_stalled_body_is_refused_without_the_body_being_read() {
+        let (app, keyring, _dir) = test_app_with_verify_entry("v0secret").await;
+        let token = keyring
+            .mint(
+                "job-1",
+                "user:alice",
+                &[CredentialId("slack-verify".into())],
+                Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
+            )
+            .unwrap();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/verify/slack-verify")
+            .header(HeaderName::from_static(TOKEN_HEADER), &token)
+            .header(header::CONTENT_LENGTH, 2 * 1024 * 1024)
+            .body(stalled_body())
+            .unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(3), app.clone().oneshot(req))
+            .await
+            .expect("the refusal does not wait for the body")
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn an_authenticated_verify_over_the_two_mib_cap_is_refused_413() {
+        let (app, keyring, _dir) = test_app_with_verify_entry("v0secret").await;
+        let token = keyring
+            .mint(
+                "coordinator",
+                "coordinator",
+                &[CredentialId("slack-verify".into())],
+                Duration::from_secs(60),
+                &crate::ScopeClaim::Unscoped,
+            )
+            .unwrap();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/verify/slack-verify")
+            .header(HeaderName::from_static(TOKEN_HEADER), &token)
+            .header(header::CONTENT_LENGTH, 2 * 1024 * 1024 + 1)
+            .body(stalled_body())
+            .unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(3), app.clone().oneshot(req))
+            .await
+            .expect("an oversized declared length is refused before the read")
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     async fn post_raw(app: &Router, path: &str, len: usize) -> Response {
