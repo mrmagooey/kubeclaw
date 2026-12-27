@@ -435,7 +435,7 @@ fn a_fired_schedule_reaches_the_model_framed() -> Result<()> {
 
     // The stored user row of the fired turn is the frame line, a line feed and the payload.
     let stored = psql_scalar(&format!(
-        "SELECT m.content->0->>'text' FROM message m JOIN conversation c ON c.id = m.conversation_id \
+        "SELECT m.content #>> '{{}}' FROM message m JOIN conversation c ON c.id = m.conversation_id \
          WHERE c.channel_instance_id = '{CHANNEL}' AND c.conversation_ref = '{conv}' \
          AND m.role = 'user' ORDER BY m.id DESC LIMIT 1"
     ))?;
