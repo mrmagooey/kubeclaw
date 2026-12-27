@@ -34,6 +34,7 @@ struct World {
     sink: Arc<RecordingSink>,
     started: tokio::sync::mpsc::UnboundedReceiver<usize>,
     release: Arc<tokio::sync::Semaphore>,
+    clock: Arc<LeaseClock>,
     owner: Uuid,
     ctx: TurnContext,
     alice: kubeclaw_store::PrincipalId,
@@ -53,7 +54,7 @@ async fn world_with(clock: Arc<LeaseClock>, llm: Option<Arc<dyn LlmProvider>>) -
         Arc::new(FakeCapability::new(vec![], Default::default())),
         sink.clone(),
     );
-    deps.live_turns = Arc::new(LiveTurns::with_lease_clock(clock));
+    deps.live_turns = Arc::new(LiveTurns::with_lease_clock(clock.clone()));
     let ctx = turn_ctx(&pool, alice, CHAN, "c1").await;
     let owner = deps.background.instance_id();
     World {
@@ -63,6 +64,7 @@ async fn world_with(clock: Arc<LeaseClock>, llm: Option<Arc<dyn LlmProvider>>) -
         sink,
         started,
         release,
+        clock,
         owner,
         ctx,
         alice,
@@ -71,6 +73,34 @@ async fn world_with(clock: Arc<LeaseClock>, llm: Option<Arc<dyn LlmProvider>>) -
 
 async fn world() -> World {
     world_with(Arc::new(LeaseClock::default()), None).await
+}
+
+/// Waits until the turn has called the model, keeping `clock` confirmed meanwhile so that a short test clock cannot lapse (and fence
+/// or stop the turn) before the model call on a loaded runner. Bounded: panics if the turn ends first or the deadline passes.
+async fn reached_model(
+    started: &mut tokio::sync::mpsc::UnboundedReceiver<usize>,
+    clock: &LeaseClock,
+    turn: &tokio::task::JoinHandle<anyhow::Result<RouteOutcome>>,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        clock.confirm(tokio::time::Instant::now());
+        match tokio::time::timeout(Duration::from_millis(20), started.recv()).await {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                panic!("the model's start channel closed before the turn reached the model")
+            }
+            Err(_) => {}
+        }
+        assert!(
+            !turn.is_finished(),
+            "the turn ended before it reached the model"
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the turn did not reach the model within 60 s"
+        );
+    }
 }
 
 fn turn_id(w: &World) -> Uuid {
@@ -113,6 +143,9 @@ fn spawn_turn(
     ctx: TurnContext,
 ) -> tokio::task::JoinHandle<anyhow::Result<RouteOutcome>> {
     let deps = w.deps.clone();
+    // A short test clock is created before the database is cloned and the fixture seeded, which can take seconds on a loaded
+    // runner: start its allowance now, as a renewal that has just succeeded.
+    w.clock.confirm(tokio::time::Instant::now());
     tokio::spawn(async move { run_turn(&deps, ctx, Some("go".into()), Vec::new()).await })
 }
 
@@ -148,7 +181,7 @@ async fn a_fenced_turn_writes_no_transcript_or_end_row_and_the_successor_turn_is
     let mut w = world().await;
     insert_row(&w, 0).await;
     let turn = spawn_turn(&w, ctx_again(&w).await);
-    w.started.recv().await.expect("the turn reached the model");
+    reached_model(&mut w.started, &w.clock, &turn).await;
     // A's own user row is written already. The successor takes the row over and writes its own assistant row.
     let taker = Uuid::new_v4();
     assert!(turn_store::take_over(&w.pool, turn_id(&w), taker, LEASE)
@@ -205,7 +238,7 @@ async fn a_guarded_write_rejects_after_takeover_when_self_stop_and_renewals_are_
     let mut w = world_with(clock, None).await;
     insert_row(&w, 0).await;
     let turn = spawn_turn(&w, ctx_again(&w).await);
-    w.started.recv().await.expect("the turn reached the model");
+    reached_model(&mut w.started, &w.clock, &turn).await;
     let taker = Uuid::new_v4();
     assert!(turn_store::take_over(&w.pool, turn_id(&w), taker, LEASE)
         .await
@@ -243,7 +276,7 @@ async fn a_resumed_turn_writes_with_its_announced_epoch_and_the_old_execution_is
     insert_row(&w, 1).await; // the row recovery took over: execution 1, owned by this process
     w.deps.live_turns.expect_epoch(&w.ctx.turn_id.0, 1);
     let turn = spawn_turn(&w, ctx_again(&w).await);
-    w.started.recv().await.expect("the turn reached the model");
+    reached_model(&mut w.started, &w.clock, &turn).await;
     w.release.add_permits(1);
     tokio::time::timeout(Duration::from_secs(10), turn)
         .await
@@ -541,7 +574,7 @@ async fn no_quota_audit_notice_or_task_row_is_written_by_a_turn_refused_at_admis
         .unwrap();
     insert_row(&w, 0).await;
     let turn = spawn_turn(&w, ctx_again(&w).await);
-    started.recv().await.expect("the turn reached the model");
+    reached_model(&mut started, &w.clock, &turn).await;
     tokio::time::sleep(Duration::from_millis(400)).await; // the lease clock is stale now
     let tables = ["quota_bucket", "authz_audit", "hook_notice", "task"];
     let mut before = Vec::new();
@@ -617,7 +650,7 @@ async fn a_turn_fenced_at_the_end_admission_sends_no_typing_false_frame_and_no_e
     w.deps = Arc::new(deps);
     insert_row(&w, 0).await;
     let turn = spawn_turn(&w, ctx_again(&w).await);
-    w.started.recv().await.expect("the turn reached the model");
+    reached_model(&mut w.started, &w.clock, &turn).await;
     // Taken over: the stale clock now says the truth, and the turn stays silent.
     assert!(
         turn_store::take_over(&w.pool, turn_id(&w), Uuid::new_v4(), LEASE)
@@ -656,7 +689,7 @@ async fn a_turn_stopped_only_by_a_stale_clock_at_the_end_with_its_row_still_ours
     let mut w = world_with(clock, None).await;
     insert_row(&w, 0).await;
     let turn = spawn_turn(&w, ctx_again(&w).await);
-    w.started.recv().await.expect("the turn reached the model");
+    reached_model(&mut w.started, &w.clock, &turn).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     w.release.add_permits(1);
     let out = tokio::time::timeout(Duration::from_secs(10), turn)
@@ -728,7 +761,7 @@ async fn a_fenced_live_turn_enqueues_no_end() {
         },
     );
     let turn = spawn_turn(&w, ctx_again(&w).await);
-    w.started.recv().await.expect("the turn reached the model");
+    reached_model(&mut w.started, &w.clock, &turn).await;
     let taker = Uuid::new_v4();
     assert!(turn_store::take_over(&w.pool, turn_id(&w), taker, LEASE)
         .await
@@ -831,7 +864,7 @@ async fn the_live_end_is_sent_after_the_row_ended() {
     w.deps = Arc::new(deps);
     insert_row(&w, 0).await;
     let turn = spawn_turn(&w, ctx_again(&w).await);
-    w.started.recv().await.unwrap();
+    reached_model(&mut w.started, &w.clock, &turn).await;
     w.release.add_permits(1);
     tokio::time::timeout(Duration::from_secs(10), turn)
         .await
@@ -997,7 +1030,7 @@ async fn a_takeover_between_the_body_and_the_end_stores_no_outbox_row_and_sends_
     insert_row(&w, 0).await;
     real.bind_turn(&w.ctx.turn_id.0, CHAN);
     let turn = spawn_turn(&w, ctx_again(&w).await);
-    w.started.recv().await.unwrap();
+    reached_model(&mut w.started, &w.clock, &turn).await;
     w.release.add_permits(1);
     let e = tokio::time::timeout(Duration::from_secs(10), turn)
         .await
@@ -1070,7 +1103,7 @@ async fn a_turn_whose_renewals_stalled_while_its_row_is_still_ours_ends_interrup
     .await;
     insert_row(&w, 0).await;
     let turn = spawn_turn(&w, ctx_again(&w).await);
-    w.started.recv().await.expect("the turn reached the model");
+    reached_model(&mut w.started, &w.clock, &turn).await;
     let out = tokio::time::timeout(Duration::from_secs(10), turn)
         .await
         .expect("the turn ends")
@@ -1103,7 +1136,7 @@ async fn a_self_stopped_turn_whose_row_was_taken_over_still_ends_silently() {
     .await;
     insert_row(&w, 0).await;
     let turn = spawn_turn(&w, ctx_again(&w).await);
-    w.started.recv().await.expect("the turn reached the model");
+    reached_model(&mut w.started, &w.clock, &turn).await;
     let taker = Uuid::new_v4();
     assert!(turn_store::take_over(&w.pool, turn_id(&w), taker, LEASE)
         .await
@@ -1133,7 +1166,7 @@ async fn a_self_stopped_turn_whose_database_never_answers_is_left_to_the_orphan_
     .await;
     insert_row(&w, 0).await;
     let turn = spawn_turn(&w, ctx_again(&w).await);
-    w.started.recv().await.expect("the turn reached the model");
+    reached_model(&mut w.started, &w.clock, &turn).await;
     // The database goes away: every row check fails until the bound.
     w.pool.close().await;
     let e = tokio::time::timeout(Duration::from_secs(15), turn)
@@ -1179,7 +1212,7 @@ async fn a_guarded_write_that_times_out_while_the_row_is_still_ours_is_a_plain_f
     w.deps = Arc::new(deps);
     insert_row(&w, 0).await;
     let turn = spawn_turn(&w, ctx_again(&w).await);
-    w.started.recv().await.expect("the turn reached the model");
+    reached_model(&mut w.started, &w.clock, &turn).await;
     // Another connection holds the turn row (a writer that is slow, not a taker): every guarded write of the turn times out.
     let mut blocker = w.pool.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM turn WHERE id = $1 FOR UPDATE")
