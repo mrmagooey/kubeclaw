@@ -843,9 +843,12 @@ pub(crate) fn declared_length(headers: &HeaderMap) -> Result<Option<u64>, ReadEr
     text.parse::<u64>().map(Some).map_err(|_| ReadError::Malformed)
 }
 
-/// Whether the request sends a body at all: a positive declared length or a `Transfer-Encoding`.
-fn sends_a_body(headers: &HeaderMap, declared: Option<u64>) -> bool {
-    headers.contains_key(header::TRANSFER_ENCODING) || declared.is_some_and(|n| n > 0)
+/// Whether the request sends a body at all: a positive declared length, a `Transfer-Encoding`, or (no length
+/// declared, as an HTTP/2 request may do) a body that is not already at its end.
+fn sends_a_body(headers: &HeaderMap, declared: Option<u64>, body: &Body) -> bool {
+    use axum::body::HttpBody as _;
+    headers.contains_key(header::TRANSFER_ENCODING)
+        || declared.map_or(!body.is_end_stream(), |n| n > 0)
 }
 
 /// Why the request's body was not taken.
@@ -901,7 +904,7 @@ async fn read_request_body(
     body: Body,
 ) -> Result<(Bytes, Option<BodyReservation>), BodyRefusal> {
     let declared = declared_length(headers)?;
-    if !sends_a_body(headers, declared) {
+    if !sends_a_body(headers, declared, &body) {
         return Ok((Bytes::new(), None));
     }
     if declared.is_some_and(|n| n > limits.body_max_bytes as u64) {
@@ -959,7 +962,11 @@ async fn proxy_inner(state: Arc<AppState>, mut input: ProxyInput) -> Response {
     let allow = if first.needs_body || first.route == Route::Dynamic {
         match decide(&ctx, meta(Some(bytes.clone()))).await {
             Verdict::Deny(deny) => return deny.into_response(),
-            Verdict::Allow(allow) => *allow,
+            Verdict::Allow(allow) => {
+                // Only the second verdict is acted on; the first is dropped before anything is sent.
+                drop(first);
+                *allow
+            }
         }
     } else {
         first
@@ -1986,7 +1993,9 @@ mod verify_handler_tests {
         // A Transfer-Encoding request has no declared length, whatever else it says.
         let chunked = with(&[("transfer-encoding", "chunked"), ("content-length", "5")]);
         assert_eq!(declared_length(&chunked), Ok(None));
-        assert!(sends_a_body(&chunked, None));
+        assert!(sends_a_body(&chunked, None, &Body::empty()));
+        assert!(sends_a_body(&HeaderMap::new(), None, &Body::from("x")));
+        assert!(!sends_a_body(&HeaderMap::new(), None, &Body::empty()));
         assert_eq!(
             reserve_kib(None, &Limits::default()),
             Limits::default().chunked_reserve_kib
@@ -1998,10 +2007,7 @@ mod verify_handler_tests {
         let budget = BodyBudget::new(&Limits::default());
         let full = budget.available_kib();
         let key = TokenKey::Entry { entry: "e".into(), peer: Ipv4Addr::LOCALHOST.into() };
-        // A body that would fail the moment it is polled: it is never touched.
-        let poisoned = Body::from_stream(futures_util::stream::once(async {
-            Err::<Bytes, std::io::Error>(std::io::Error::other("polled"))
-        }));
+        let poisoned = Body::empty();
         let (bytes, reservation) =
             read_request_body(&budget, &Limits::default(), &HeaderMap::new(), key.clone(), poisoned)
                 .await

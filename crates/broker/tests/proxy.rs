@@ -4550,3 +4550,67 @@ async fn a_dial_failure_releases_the_budget() {
     assert_eq!(budget.keys_in_flight(), 0);
     assert_eq!(budget.available_kib(), full);
 }
+
+/// One HTTP/2 (prior knowledge) request to the broker; the request body is a stream of unknown length.
+async fn h2c_request(broker: SocketAddr, method: &str, path: &str, body: Option<&'static str>) -> (u16, String) {
+    use http_body_util::{BodyExt, StreamBody};
+    let tcp = TcpStream::connect(broker).await.unwrap();
+    let (mut send, conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(tcp),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(conn);
+    let frames = body
+        .into_iter()
+        .map(|b| Ok::<_, std::io::Error>(hyper::body::Frame::data(Bytes::from_static(b.as_bytes()))));
+    let req = hyper::Request::builder()
+        .method(method)
+        .uri(format!("http://broker{path}"))
+        .body(StreamBody::new(futures_util::stream::iter(frames)))
+        .unwrap();
+    let resp = send.send_request(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+#[tokio::test]
+async fn an_h2c_request_with_a_body_and_no_length_is_read_under_the_budget() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (broker, budget) = spawn_limited(upstream, dir.path(), KeyRing::generate("k1"), Limits::default()).await;
+    let full = budget.available_kib();
+    let (status, text) = h2c_request(broker, "POST", "/open/x", Some("h2-payload")).await;
+    assert_eq!(status, 200, "{text}");
+    let echoed: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(echoed["body"], "h2-payload", "the upstream received the body");
+    available_becomes(&budget, full).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    // A bodyless request over h2c still works and reads nothing.
+    let (status, _) = h2c_request(broker, "GET", "/open/x", None).await;
+    assert_eq!(status, 200);
+    available_becomes(&budget, full).await;
+}
+
+#[tokio::test]
+async fn an_h2c_body_without_a_length_reserves_the_chunked_amount() {
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    // A pool smaller than the chunked reserve: a body with no declared length cannot be admitted.
+    let (broker, budget) = spawn_limited(
+        upstream,
+        dir.path(),
+        KeyRing::generate("k1"),
+        lim(|l| {
+            l.budget_kib = 4;
+            l.share_kib = 4;
+            l.chunked_reserve_kib = 8;
+        }),
+    )
+    .await;
+    let (status, text) = h2c_request(broker, "POST", "/open/x", Some("x")).await;
+    assert_eq!((status, text.as_str()), (503, "body budget exhausted"));
+    assert_eq!(budget.available_kib(), 4);
+}
