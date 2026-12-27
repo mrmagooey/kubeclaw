@@ -143,10 +143,17 @@ fn a_group_secret_on_the_weak_instance_gets_the_refusal_and_the_revoke_note() ->
     let env = device_env();
     let _grants = GrantGuard(env);
     clear_secret_grants(env)?;
-    let reply = say_kind(env, "group", "/secret")?;
+    // A store form: a value may have been pasted into the group, so the revoke note follows the refusal.
+    let reply = say_kind(env, "group", "/secret acme sk-e2e-group")?;
     ensure!(
         reply.text == format!("{REFUSAL}{REVOKE_NOTE}"),
-        "a group message gets the refusal and the revoke note: {reply:?}"
+        "a group store form gets the refusal and the revoke note: {reply:?}"
+    );
+    // The bare usage form carries no value, so it gets the refusal alone.
+    let reply = say_kind(env, "group", "/secret")?;
+    ensure!(
+        reply.text == REFUSAL,
+        "a bare group /secret gets the refusal alone: {reply:?}"
     );
     Ok(())
 }
