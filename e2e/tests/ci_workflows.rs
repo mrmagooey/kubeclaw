@@ -477,8 +477,9 @@ fn e2e_workflow_sizes_the_minikube_node_for_a_hosted_runner_and_lets_variables_o
 }
 
 #[test]
-fn the_coordinator_test_jobs_build_with_two_jobs_and_the_others_with_the_ci_sh_default() {
-    // The coordinator's test binaries link at 2.8-3.9 GB each; two at once fit a 7 GB runner, four would not.
+fn the_test_jobs_build_with_two_jobs_and_the_others_with_the_ci_sh_default() {
+    // The coordinator's test binaries link at 2.8-3.9 GB each; two at once fit a 7 GB runner, four would not. test-core's cold build
+    // peaked at 5.3 GB of process memory with four jobs, too close to the same 7 GB.
     let doc = parse(".github/workflows/ci.yml");
     for (name, job) in jobs(&doc) {
         let v = get(job, "env").and_then(|e| get(e, "CARGO_BUILD_JOBS"));
@@ -487,7 +488,7 @@ fn the_coordinator_test_jobs_build_with_two_jobs_and_the_others_with_the_ci_sh_d
                 panic!("job {name}: CARGO_BUILD_JOBS must be an integer, got {v:?}")
             })
         });
-        if name == "test-coordinator-lib" || name == "test-coordinator-it" {
+        if name == "test-core" || name == "test-coordinator-lib" || name == "test-coordinator-it" {
             assert_eq!(n, Some(2), "job {name} must set CARGO_BUILD_JOBS: 2");
         } else {
             assert!(

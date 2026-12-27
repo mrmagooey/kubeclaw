@@ -328,13 +328,16 @@ async fn oversized_body_is_413_and_not_forwarded() {
 
 #[tokio::test]
 async fn upstream_down_is_502() {
-    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // A socket that is bound but never listens: connecting is refused, and nothing else can be given the port while it is held
+    // (a dropped listener frees the port, and a parallel test's fixture may be bound to it by the time the proxy connects).
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let port = closed.local_addr().unwrap().port();
-    drop(closed);
     let rig = Rig::with_upstream(Some(format!("http://127.0.0.1:{port}/mcp"))).await;
     let r = post(&rig, whoami_call(), Some(&rig.token()), &[]).await;
     assert_eq!(r.status(), 502);
     assert_eq!(rig.fixture.requests(), 0);
+    drop(closed);
 }
 
 #[tokio::test]

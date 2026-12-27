@@ -986,6 +986,14 @@ async fn resume_is_bounded_by_max_resumes() {
             .await
             .unwrap();
         agent_pass(&w.a).await;
+        // The hand-back runs in a detached spawn, so the row may still read `running` right after the pass: wait for it.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while execution_state(&w.pool).await.0 != "pending" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("requeue {expected}: the claim was never handed back"));
         let (status, execution, resume_count, owner, ..) = execution_state(&w.pool).await;
         assert_eq!((status.as_str(), execution, resume_count, owner), ("pending", expected, expected, None), "requeue {expected}");
         assert_eq!(resumes() - resumes_before, expected as u64, "exactly one resume metric per requeue");

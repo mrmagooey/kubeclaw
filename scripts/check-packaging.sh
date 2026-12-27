@@ -13,6 +13,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:$PATH"
+# cargo tree colours its (*) marker when CARGO_TERM_COLOR=always (hosted runners set it); the greps below need plain text.
+export CARGO_TERM_COLOR=never
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
 CRATES=(kubeclaw-proto kubeclaw-capability-sdk kubeclaw-channel-sdk kubeclaw-conformance-channel kubeclaw-conformance-capability)
