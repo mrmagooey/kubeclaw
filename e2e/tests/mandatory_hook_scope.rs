@@ -264,7 +264,14 @@ fn an_on_tool_call_guard_guards_a_capability_to_capability_mcp_call() -> Result<
         1,
         "the /mcp pass guarded summarise's call to echo (the tag keeps the trigger, so it fires again)"
     );
-    assert_eq!(guard_rows_total(hw, &principal)?, 2, "exactly the turn-path row and the gateway row");
+    let digest_rows: i64 = psql_scalar(&format!(
+        "SELECT count(*) FROM authz_audit WHERE id > {hw} AND principal = '{principal}' AND resource = 'guard:echo' \
+         AND reason LIKE 'call_rewritten_digest;args_sha256=%' AND via = 'gateway:capability:summarise'"
+    ))?
+    .parse()
+    .context("digest rows")?;
+    assert_eq!(digest_rows, 1, "the /mcp rewrite also left its digest row");
+    assert_eq!(guard_rows_total(hw, &principal)?, 4, "the turn-path row and the gateway row, each with its digest row");
     assert!(rows_containing(&conv1, "tool", "[tagged] [tagged]")? >= 1, "the nested echo call ran on text tagged by both passes: {conv1}");
 
     // 2. Control: no guard declared. The same turn writes no guard row at all, and the nested echo call really happens (the

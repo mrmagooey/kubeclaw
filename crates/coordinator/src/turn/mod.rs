@@ -3649,6 +3649,9 @@ async fn finish_call(
     if filtered == crate::output_rules::Filtered::Withheld {
         result = crate::output_rules::withheld_value(crate::output_rules::Shape::McpResult);
     }
+    if let Some(by) = &rewritten_by {
+        hooks::prepend_modified_note(&mut result, by);
+    }
     if let Some(run) = agent_run {
         // D4: what `admin:agent_runs` shows is what the parent model was allowed to see: the text AFTER the rules and the guard's verdict.
         // Derived from a result both already filtered: no second scan (and no second count).

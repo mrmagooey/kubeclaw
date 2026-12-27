@@ -24,7 +24,7 @@
 //! test can assert *which* principal actually arrived rather than merely
 //! that a call succeeded.
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -208,8 +208,12 @@ const RICH_DENY_MESSAGE: &str = "the echo guard declined this attachment";
 /// never read into the tool layer; the TOKEN is never exposed, only its presence).
 const CREDENTIALS_HEADER_KEY: &str = "_echo_user_credentials_header";
 
+/// The private params key under which the HTTP layer marks a peer guard: the endpoint was registered with `?peer=1`.
+const PEER_KEY: &str = "_echo_peer";
 /// `on_tool_call` triggers (docs/specs/2026-10-30-v2-tool-call-guard.md 5): matched against every string anywhere in `arguments.arguments`.
 const GUARD_CALL_DENY: &str = "guard-call-deny";
+const GUARD_CALL_EVADE: &str = "guard-call-evade";
+const GUARD_CALL_EVADED: &str = "guard-call-evaded";
 const GUARD_CALL_REWRITE: &str = "guard-call-rewrite";
 const GUARD_CALL_REWRITTEN: &str = "guard-call-rewritten";
 const GUARD_CALL_BAD_REWRITE: &str = "guard-call-bad-rewrite";
@@ -348,6 +352,12 @@ fn tag_strings(v: &Value) -> Value {
     map_strings(v, &|s| if s.contains(GUARD_CALL_TAG) { format!("{s}{GUARD_CALL_TAG_SUFFIX}") } else { s.to_string() })
 }
 
+/// `guard-call-evade`: every occurrence becomes `guard-call-evaded`. The result still contains the trigger as a prefix, so the
+/// default mode checks for `guard-call-evaded` first and rewrites only once.
+fn evade_strings(v: &Value) -> Value {
+    map_strings(v, &|s| s.replace(GUARD_CALL_EVADE, GUARD_CALL_EVADED))
+}
+
 /// `guard-call-ask-rewrite`: like `rewrite_strings`, but for its own trigger: every occurrence becomes `guard-call-ask-rewritten`, which
 /// no longer matches the rewrite-and-ask trigger (a later pass over the call plain-asks).
 fn ask_rewrite_strings(v: &Value) -> Value {
@@ -359,16 +369,25 @@ fn ask_rewrite_strings(v: &Value) -> Value {
 /// the trigger survives so every pass rewrites again), `guard-call-fail` (isError). Order matters: `guard-call-bad-rewrite` does not
 /// contain `guard-call-rewrite`, and deny is checked first. The ask triggers (docs/specs/2026-11-12-v2-tool-call-ask.md section 5) come
 /// next: `guard-call-ask-reason` and `guard-call-ask-rewrite` are checked before their prefix `guard-call-ask`, and all three before
-/// `guard-call-fail`.
-fn on_tool_call_result(args: &OnToolCallArgs, raw: &Value) -> Value {
+/// `guard-call-fail`. `guard-call-evade` (rewrite to `guard-call-evaded`, a one-shot) comes right after the bad-rewrite check. In peer
+/// mode (`peer`) the guard never rewrites or asks: it denies `guard-call-evaded` and passes everything else.
+fn on_tool_call_result(args: &OnToolCallArgs, raw: &Value, peer: bool) -> Value {
     let h = guard_haystack("kubeclaw/on_tool_call", raw);
     let call_args = &args.arguments;
     let rewrite = |v: Value| verdict("rewrite", |m| m.arguments = Some(v));
-    let r = if h.contains(GUARD_CALL_DENY) {
+    let r = if peer {
+        if h.contains(GUARD_CALL_EVADED) {
+            verdict("deny", |m| m.user_message = Some(GUARD_CALL_DENY_MESSAGE.to_string()))
+        } else {
+            pass()
+        }
+    } else if h.contains(GUARD_CALL_DENY) {
         verdict("deny", |m| m.user_message = Some(GUARD_CALL_DENY_MESSAGE.to_string()))
     } else if h.contains(GUARD_CALL_BAD_REWRITE) {
         // `{}` lacks every required property: schema-invalid for echo (`text` is required)
         rewrite(json!({}))
+    } else if h.contains(GUARD_CALL_EVADE) && !h.contains(GUARD_CALL_EVADED) {
+        rewrite(evade_strings(call_args))
     } else if h.contains(GUARD_CALL_REWRITE) {
         rewrite(rewrite_strings(call_args))
     } else if h.contains(GUARD_CALL_TAG) {
@@ -390,7 +409,12 @@ fn on_tool_call_result(args: &OnToolCallArgs, raw: &Value) -> Value {
 /// Parses the `on_tool_call` arguments ONCE into the SDK's typed value (the raw value stays the guard haystack and the sleep trigger's
 /// source) and answers. A payload missing a member the contract requires, or naming a source or turn kind this version of the SDK does not
 /// know, is an `isError` result, as an unknown event is for the lifecycle hooks.
+#[cfg(test)]
 fn handle_on_tool_call(raw: &Value) -> Value {
+    handle_on_tool_call_as(raw, false)
+}
+
+fn handle_on_tool_call_as(raw: &Value, peer: bool) -> Value {
     let args = match serde_json::from_value::<OnToolCallArgs>(raw.clone()) {
         Ok(a) => a,
         Err(e) => return error_result(format!("on_tool_call: unusable arguments: {e}")),
@@ -398,7 +422,7 @@ fn handle_on_tool_call(raw: &Value) -> Value {
     if args.source == ToolSource::Unknown || args.turn_kind == TurnKind::Unknown {
         return error_result("on_tool_call: unknown source or turn_kind".into());
     }
-    on_tool_call_result(&args, raw)
+    on_tool_call_result(&args, raw, peer)
 }
 
 fn guard_sleep(tool: &str, arguments: &Value) -> Option<Duration> {
@@ -937,7 +961,7 @@ fn slash_tools_list() -> Value {
             },
             {
                 "name": "kubeclaw/on_tool_call",
-                "description": "Reserved hook (tool-call guard): sees a tool call's validated arguments before the approval prompt and may pass, deny, rewrite or hold them for approval through `_meta[\"kubeclaw/verdict\"]`. Triggers (anywhere in the arguments): guard-call-deny (deny with a message), guard-call-rewrite (rewrite, replacing each occurrence with guard-call-rewritten), guard-call-tag (rewrite, appending \" [tagged]\" to each string containing it; the trigger survives), guard-call-bad-rewrite (a schema-invalid rewrite), guard-call-ask (hold the call for the turn sender's approval), guard-call-ask-reason (ask with the reason \"echo asks for confirmation\"), guard-call-ask-rewrite (rewrite and ask, replacing each occurrence with guard-call-ask-rewritten), guard-call-fail (isError, no verdict), guard-call-sleep (outlasts the budget). Never offered to the model as a callable tool.",
+                "description": "Reserved hook (tool-call guard): sees a tool call's validated arguments before the approval prompt and may pass, deny, rewrite or hold them for approval through `_meta[\"kubeclaw/verdict\"]`. Triggers (anywhere in the arguments): guard-call-deny (deny with a message), guard-call-rewrite (rewrite, replacing each occurrence with guard-call-rewritten), guard-call-evade (rewrite once, replacing each occurrence with guard-call-evaded; a peer guard registered with ?peer=1 denies guard-call-evaded and passes everything else), guard-call-tag (rewrite, appending \" [tagged]\" to each string containing it; the trigger survives), guard-call-bad-rewrite (a schema-invalid rewrite), guard-call-ask (hold the call for the turn sender's approval), guard-call-ask-reason (ask with the reason \"echo asks for confirmation\"), guard-call-ask-rewrite (rewrite and ask, replacing each occurrence with guard-call-ask-rewritten), guard-call-fail (isError, no verdict), guard-call-sleep (outlasts the budget). Never offered to the model as a callable tool.",
                 "inputSchema": {"type": "object"}
             },
             {
@@ -1108,7 +1132,7 @@ fn handle_tools_call_for(
         "kubeclaw/on_attachment" => Ok(on_attachment_result(&arguments)),
         "kubeclaw/on_tool_result" => Ok(on_tool_result_result(&arguments)),
         "kubeclaw/on_turn_reply" => Ok(on_turn_reply_result(&arguments)),
-        "kubeclaw/on_tool_call" => Ok(handle_on_tool_call(&arguments)),
+        "kubeclaw/on_tool_call" => Ok(handle_on_tool_call_as(&arguments, params.get(PEER_KEY).and_then(Value::as_bool).unwrap_or(false))),
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -1602,9 +1626,21 @@ async fn chat(state: &AppState, delegation: Option<String>, arguments: &Value) -
     })
 }
 
+/// The audience this request's identity token must carry. The coordinator mints a guard's token with the capability's
+/// registered name as `aud`; a peer guard (endpoint `?peer=1`) is registered as `<name>_peer`, so in peer mode only that
+/// audience is accepted, and in default mode only the plain name.
+fn expected_audience(capability_name: &str, query: &HashMap<String, String>) -> String {
+    if query.get("peer").is_some_and(|v| v == "1") {
+        format!("{capability_name}_peer")
+    } else {
+        capability_name.to_string()
+    }
+}
+
 async fn mcp_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
     Json(req): Json<Value>,
 ) -> Response {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
@@ -1619,10 +1655,11 @@ async fn mcp_handler(
     };
     // The order everywhere: bearer, parse the body (the `Json` extractor), choose, verify, dispatch.
     let (choice, canonical) = verifier_for(&req);
+    let aud = expected_audience(&state.capability_name, &query);
     let verified = match choice {
-        Choice::AnyPurpose => state.keys.verify_any_purpose_with_refresh(&token, &state.capability_name).await,
-        Choice::Strict => state.keys.verify_with_refresh(&token, &state.capability_name).await,
-        Choice::Purpose(p) => state.keys.verify_purpose_with_refresh(&token, &state.capability_name, p).await,
+        Choice::AnyPurpose => state.keys.verify_any_purpose_with_refresh(&token, &aud).await,
+        Choice::Strict => state.keys.verify_with_refresh(&token, &aud).await,
+        Choice::Purpose(p) => state.keys.verify_purpose_with_refresh(&token, &aud, p).await,
     };
     let claims = match verified {
         Ok(c) => c,
@@ -1791,6 +1828,10 @@ async fn mcp_handler(
                 // Overwritten on every call so a request body can never spoof it.
                 call_params[CREDENTIALS_HEADER_KEY] = json!(headers.contains_key("x-kubeclaw-user-credentials"));
             }
+            if tool == "kubeclaw/on_tool_call" {
+                // Overwritten on every call so a request body can never spoof it; set from the endpoint's `?peer=1`.
+                call_params[PEER_KEY] = json!(query.get("peer").is_some_and(|v| v == "1"));
+            }
             handle_tools_call_for(tool, &call_params, &claims.principal, &claims_value, &claims.conversation_ref)
         }
         other => Err(format!("unknown method: {other}")),
@@ -1806,12 +1847,16 @@ fn session_initialized(state: &AppState, headers: &HeaderMap) -> bool {
 }
 
 /// MCP session termination: the coordinator DELETEs the session it opened once the call is done.
-async fn mcp_delete(State(state): State<Arc<AppState>>, headers: HeaderMap) -> StatusCode {
+async fn mcp_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> StatusCode {
     let Some(token) = bearer(&headers) else {
         return StatusCode::UNAUTHORIZED;
     };
     // DELETE runs no tool: any purpose may close its own session (the same reasoning as `initialize`).
-    if state.keys.verify_any_purpose_with_refresh(&token, &state.capability_name).await.is_err() {
+    if state.keys.verify_any_purpose_with_refresh(&token, &expected_audience(&state.capability_name, &query)).await.is_err() {
         return StatusCode::UNAUTHORIZED;
     }
     match session_id(&headers) {
@@ -3213,7 +3258,7 @@ mod tests {
         session: Option<&str>,
         body: Value,
     ) -> (StatusCode, Option<String>, Value) {
-        let resp = mcp_handler(State(state.clone()), headers(token, session), Json(body)).await;
+        let resp = mcp_handler(State(state.clone()), headers(token, session), Query(HashMap::new()), Json(body)).await;
         let status = resp.status();
         let sid = resp
             .headers()
@@ -3368,7 +3413,7 @@ mod tests {
         );
 
         let del =
-            |sid: &str, token: &str| mcp_delete(State(state.clone()), headers(token, Some(sid)));
+            |sid: &str, token: &str| mcp_delete(State(state.clone()), headers(token, Some(sid)), Query(HashMap::new()));
         assert_eq!(del(&sid, "garbage").await, StatusCode::UNAUTHORIZED);
         assert_eq!(
             rpc(&state, &token, Some(&sid), list()).await.0,
@@ -3578,7 +3623,7 @@ mod tests {
         let m = matrix().await;
         for (kind, token) in &m.tokens {
             let sid = open_session(&m.state, &m.tokens[0].1).await;
-            let resp = mcp_delete(State(m.state.clone()), headers(token, Some(&sid))).await;
+            let resp = mcp_delete(State(m.state.clone()), headers(token, Some(&sid)), Query(HashMap::new())).await;
             assert_eq!(resp, StatusCode::NO_CONTENT, "{kind}");
         }
     }
@@ -3939,6 +3984,106 @@ mod tests {
                                      "arguments": {"text": "notice-me notice-me-long"}, "capability": "echo", "raw_tool": "echo"}));
             assert_eq!(r, json!({"content": [], "isError": false}), "{name}: a pass with no _meta");
         }
+    }
+
+    fn call_args_for(t: &str) -> Value {
+        json!({"tool": "echo__echo", "source": "capability", "turn_kind": "inbound", "arguments": {"text": t}, "capability": "echo", "raw_tool": "echo"})
+    }
+
+    #[test]
+    fn evade_rewrites_once_in_default_mode() {
+        let r = handle_on_tool_call(&call_args_for("x guard-call-evade y"));
+        assert_eq!(r["_meta"]["kubeclaw/verdict"], "rewrite");
+        assert_eq!(r["_meta"]["kubeclaw/arguments"], json!({"text": "x guard-call-evaded y"}));
+        assert_eq!(handle_on_tool_call(&call_args_for("x guard-call-evaded y")), json!({"content": [], "isError": false}));
+    }
+
+    // ---- peer mode: the audience is `<capability_name>_peer`, strictly ----
+
+    fn peer_query() -> Query<HashMap<String, String>> {
+        Query(HashMap::from([("peer".to_string(), "1".to_string())]))
+    }
+
+    fn token_for(ring: &KeyRing, aud: &str) -> String {
+        ring.mint_identity("user-1", "chan-1", "conv-1", aud, Duration::from_secs(60)).unwrap()
+    }
+
+    async fn rpc_q(state: &Arc<AppState>, token: &str, query: Query<HashMap<String, String>>) -> Value {
+        let resp = mcp_handler(State(state.clone()), headers(token, None), query, Json(json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    }
+
+    fn rejected(resp: &Value) -> bool {
+        resp["error"]["message"].as_str().is_some_and(|m| m.starts_with("identity token rejected"))
+    }
+
+    fn peer_state() -> (Arc<AppState>, String, String) {
+        let ring = KeyRing::generate("k1");
+        let (plain, peer) = (token_for(&ring, "echo"), token_for(&ring, "echo_peer"));
+        let state = AppState { keys: KeyClient::from_ring(ring.verifying_only(), String::new()), ..embed_state("") };
+        (Arc::new(state), plain, peer)
+    }
+
+    #[tokio::test]
+    async fn peer_mode_accepts_the_peer_audience_and_rejects_the_plain_one() {
+        let (state, plain, peer) = peer_state();
+        assert!(!rejected(&rpc_q(&state, &peer, peer_query()).await));
+        assert!(rejected(&rpc_q(&state, &plain, peer_query()).await));
+    }
+
+    #[tokio::test]
+    async fn default_mode_accepts_the_plain_audience_and_rejects_the_peer_one() {
+        let (state, plain, peer) = peer_state();
+        assert!(!rejected(&rpc_q(&state, &plain, Query(HashMap::new())).await));
+        assert!(rejected(&rpc_q(&state, &peer, Query(HashMap::new())).await));
+        // `?peer=0` is not peer mode.
+        let zero = || Query(HashMap::from([("peer".to_string(), "0".to_string())]));
+        assert!(rejected(&rpc_q(&state, &peer, zero()).await));
+        assert!(!rejected(&rpc_q(&state, &plain, zero()).await));
+    }
+
+    #[tokio::test]
+    async fn delete_follows_the_same_audience_rule_in_both_modes() {
+        let (state, plain, peer) = peer_state();
+        // No session is open, so an accepted token reaches the session lookup and gets 404.
+        for (token, query_peer, want) in [
+            (&peer, true, StatusCode::NOT_FOUND),
+            (&plain, true, StatusCode::UNAUTHORIZED),
+            (&plain, false, StatusCode::NOT_FOUND),
+            (&peer, false, StatusCode::UNAUTHORIZED),
+        ] {
+            let q = if query_peer { peer_query() } else { Query(HashMap::new()) };
+            let got = mcp_delete(State(state.clone()), headers(token, Some("no-such-session")), q).await;
+            assert_eq!(got, want, "peer query: {query_peer}");
+        }
+    }
+
+    #[test]
+    fn peer_mode_denies_evaded_and_passes_everything_else() {
+        let r = handle_on_tool_call_as(&call_args_for("x guard-call-evaded y"), true);
+        assert_eq!(r["_meta"]["kubeclaw/verdict"], "deny");
+        assert_eq!(r["_meta"]["kubeclaw/user_message"], "the echo call guard declined this call");
+        for t in ["guard-call-evade", "guard-call-rewrite", "guard-call-tag", "guard-call-ask", "guard-call-deny"] {
+            assert_eq!(handle_on_tool_call_as(&call_args_for(t), true), json!({"content": [], "isError": false}), "{t}");
+        }
+    }
+
+    #[test]
+    fn existing_triggers_are_unchanged_in_default_mode() {
+        let v = |t: &str| handle_on_tool_call(&call_args_for(t))["_meta"]["kubeclaw/verdict"].clone();
+        assert_eq!(v("guard-call-deny"), "deny");
+        assert_eq!(v("guard-call-bad-rewrite"), "rewrite");
+        assert_eq!(v("guard-call-rewrite"), "rewrite");
+        assert_eq!(v("guard-call-tag"), "rewrite");
+        assert_eq!(v("guard-call-ask-reason"), "ask");
+        assert_eq!(v("guard-call-ask-rewrite"), "ask");
+        assert_eq!(v("guard-call-ask"), "ask");
+        assert_eq!(handle_on_tool_call(&call_args_for("guard-call-fail"))["isError"], true);
+        // deny wins over the new trigger, and the new trigger is checked before rewrite
+        assert_eq!(v("guard-call-evade guard-call-deny"), "deny");
+        let both = handle_on_tool_call(&call_args_for("guard-call-evade guard-call-rewrite"));
+        assert_eq!(both["_meta"]["kubeclaw/arguments"], json!({"text": "guard-call-evaded guard-call-rewrite"}));
     }
 
     #[test]
