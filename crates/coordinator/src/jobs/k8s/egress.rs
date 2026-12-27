@@ -214,9 +214,13 @@ impl K8sJobRunner {
             return Err(EgressRefusal::GateOff(ScopedProfilePod { key }));
         }
         let dns_cluster = profile.dns == crate::egress::DnsMode::Cluster;
-        let set = super::scope_policy::build(*root, scope, &self.task_policies.deny, dns_cluster)
-            .map_err(|e| {
-                tracing::warn!(root = %root, error = %e, "a scoped call's target lies inside the network deny ranges");
+        let set = super::scope_policy::build(*root, scope, &self.task_policies.deny, &self.task_policies.allow, dns_cluster)
+            .map_err(|refused| {
+                let rule = match &refused {
+                    super::scope_policy::TargetRefused::Denied(_) => "denied",
+                    super::scope_policy::TargetRefused::NotAllowed(_) => "not_allowed",
+                };
+                tracing::warn!(root = %root, rule, error = %refused, "a scoped call's target is refused by the operator's network ranges");
                 EgressRefusal::TargetDenied
             })?;
         if let Err(e) = self.ensure_policies_at(*root, &set, std::time::Instant::now()).await {

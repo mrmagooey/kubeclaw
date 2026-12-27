@@ -42,6 +42,9 @@ fn deny(list: &[&str]) -> Vec<IpNet> {
     list.iter().map(|c| c.parse().unwrap()).collect()
 }
 
+/// The allow-list most tests run under: it covers the scope of `scope_value()`.
+const DEFAULT_ALLOW: &[&str] = &["10.0.0.0/8"];
+
 fn deps_with(
     pool: &PgPool,
     fake: &Arc<FakeJobRunner>,
@@ -49,24 +52,50 @@ fn deps_with(
     on: bool,
     deny: Vec<IpNet>,
 ) -> Arc<TurnDeps> {
+    deps_with_allow(pool, fake, gate, on, deny, self::deny(DEFAULT_ALLOW))
+}
+
+fn deps_with_allow(
+    pool: &PgPool,
+    fake: &Arc<FakeJobRunner>,
+    gate: LeaderGate,
+    on: bool,
+    deny: Vec<IpNet>,
+    allow: Vec<IpNet>,
+) -> Arc<TurnDeps> {
+    deps_sharing(pool, fake, gate, on, deny, allow, None)
+}
+
+/// `background` carries the owed set; pass the one of an earlier pass to continue it.
+fn deps_sharing(
+    pool: &PgPool,
+    fake: &Arc<FakeJobRunner>,
+    gate: LeaderGate,
+    on: bool,
+    deny: Vec<IpNet>,
+    allow: Vec<IpNet>,
+    background: Option<Arc<BackgroundJobs>>,
+) -> Arc<TurnDeps> {
     let mut d = test_deps(pool.clone());
     d.jobs = fake.clone();
     d.turn_control = Arc::new(
         TurnControl::new(Duration::from_secs(60)).with_task_network_policies(TaskNetworkPolicies {
             enabled: on,
             deny,
-            allow: Vec::new(),
+            allow,
         }),
     );
-    d.background = Arc::new(
-        BackgroundJobs::new(BackgroundConfig::default())
-            .with_instance_id(Uuid::new_v4())
-            .with_singletons(Singletons::new(
-                gate,
-                CoordinatorMode::Active,
-                Arc::new(NoProbe),
-            )),
-    );
+    d.background = background.unwrap_or_else(|| {
+        Arc::new(
+            BackgroundJobs::new(BackgroundConfig::default())
+                .with_instance_id(Uuid::new_v4())
+                .with_singletons(Singletons::new(
+                    gate,
+                    CoordinatorMode::Active,
+                    Arc::new(NoProbe),
+                )),
+        )
+    });
     Arc::new(d)
 }
 
@@ -157,7 +186,14 @@ async fn complete(w: &W, id: Uuid) {
 }
 
 fn set_for(root: Uuid, dns: bool, deny_list: &[&str]) -> PolicySet {
-    build(root, &scope(), &self::deny(deny_list), dns).unwrap()
+    build(
+        root,
+        &scope(),
+        &self::deny(deny_list),
+        &self::deny(DEFAULT_ALLOW),
+        dns,
+    )
+    .unwrap()
 }
 
 /// The policies of `root` as the operator's deny ranges at pod start made them.
@@ -807,4 +843,153 @@ async fn a_root_row_purged_while_a_copy_runs_is_still_judged_against_the_current
     );
     let want = set_for(root, false, &["169.254.0.0/16", "10.20.30.128/25"]);
     assert_eq!(w.fake.policy_hash(&policy_names(root).0), Some(want.hash));
+}
+
+/// A leader whose allow-list is `allow`, with the world's deny list.
+fn allowing(w: &W, allow: &[&str]) -> Arc<TurnDeps> {
+    deps_with_allow(
+        &w.pool,
+        &w.fake,
+        LeaderGate::always(),
+        true,
+        deny(&["169.254.0.0/16"]),
+        deny(allow),
+    )
+}
+
+#[tokio::test]
+async fn a_policy_whose_target_the_list_no_longer_allows_is_deleted() {
+    let w = world().await;
+    let root = running_root(&w).await;
+    ensure(&w, root, true).await;
+    // Controls: the same list, and a wider one, keep both policies and replace nothing.
+    for list in [
+        DEFAULT_ALLOW,
+        &["10.20.30.0/24"][..],
+        &["10.0.0.0/8", "192.0.2.0/24"][..],
+    ] {
+        let before = ops(&w).len();
+        let report = scope_policy_sweep::sweep_once(&allowing(&w, list))
+            .await
+            .unwrap();
+        assert_eq!(
+            (report.deleted, report.replaced, report.kept),
+            (0, 0, 2),
+            "{list:?}"
+        );
+        assert!(ops(&w).split_off(before).is_empty(), "{list:?}");
+    }
+    // A warm row of the root's task and one of an unrelated task.
+    let other = create_task_row(
+        &w.pool,
+        w.t.principal,
+        "chan-1",
+        "c1",
+        "echo",
+        "other",
+        None,
+    )
+    .await
+    .id
+    .0;
+    for (task, pod) in [(root, "warm-root"), (other, "warm-other")] {
+        sqlx::query(
+            "INSERT INTO warm_sandbox (id, sandbox, principal, conversation_id, task_id, pod_name, fingerprint, state, expires_at, generation) \
+             VALUES (gen_random_uuid(), 'sb', $1, $2, $3, $4, 'fp', 'ready', now() + interval '1 hour', 1)",
+        )
+        .bind(w.t.principal.0)
+        .bind(w.t.conv.0)
+        .bind(task)
+        .bind(pod)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    }
+    // The operator narrows the list so it no longer covers the target (a neighbour range, then an empty list).
+    for list in [&["10.20.31.0/24"][..], &[][..]] {
+        ensure(&w, root, true).await;
+        let before = ops(&w).len();
+        let report = scope_policy_sweep::sweep_once(&allowing(&w, list))
+            .await
+            .unwrap();
+        assert_eq!(
+            (report.deleted, report.replaced, report.kept),
+            (2, 0, 0),
+            "{list:?}"
+        );
+        assert!(names(&w).await.is_empty(), "{list:?}");
+        assert!(
+            ops(&w)
+                .split_off(before)
+                .iter()
+                .all(|(op, _)| op == "delete"),
+            "a target no longer allowed is deleted, never re-created"
+        );
+    }
+    let states: Vec<(String, String)> =
+        sqlx::query_as("SELECT pod_name, state FROM warm_sandbox ORDER BY pod_name")
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        states,
+        vec![
+            ("warm-other".to_string(), "ready".to_string()),
+            ("warm-root".to_string(), "stopping".to_string())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_owed_entry_the_list_no_longer_allows_is_dropped() {
+    let w = world().await;
+    let root = running_root(&w).await;
+    ensure(&w, root, false).await;
+    // The deny list changed, the replacement's create failed: the policy is owed.
+    let changed = deps_with(
+        &w.pool,
+        &w.fake,
+        LeaderGate::always(),
+        true,
+        deny(&["169.254.0.0/16", "10.20.30.128/25"]),
+    );
+    w.fake.set_policy_ensure_fails(true);
+    let report = scope_policy_sweep::sweep_once(&changed).await.unwrap();
+    assert_eq!((report.replaced, report.errors), (0, 1));
+    w.fake.set_policy_ensure_fails(false);
+    // The next pass runs under a list that no longer covers the target: the owed entry is dropped, nothing is created.
+    let narrowed = deps_sharing(
+        &w.pool,
+        &w.fake,
+        LeaderGate::always(),
+        true,
+        deny(&["169.254.0.0/16", "10.20.30.128/25"]),
+        deny(&["192.0.2.0/24"]),
+        Some(changed.background.clone()),
+    );
+    let before = ops(&w).len();
+    let report = scope_policy_sweep::sweep_once(&narrowed).await.unwrap();
+    assert_eq!((report.replaced, report.errors), (0, 0));
+    assert!(ops(&w).split_off(before).is_empty(), "{:?}", ops(&w));
+    // Allowed again: were the entry still owed, this pass would create it.
+    let report = scope_policy_sweep::sweep_once(&changed).await.unwrap();
+    assert_eq!((report.replaced, report.errors), (0, 0));
+    assert!(
+        names(&w).await.is_empty(),
+        "the dropped entry was not created"
+    );
+}
+
+#[tokio::test]
+async fn an_ended_roots_policy_is_deleted_as_before() {
+    let w = world().await;
+    let root = running_root(&w).await;
+    ensure(&w, root, true).await;
+    cancel(&w, root).await;
+    // Whatever the allow-list says, an ended root's policies go.
+    let report = scope_policy_sweep::sweep_once(&allowing(&w, &["10.0.0.0/8"]))
+        .await
+        .unwrap();
+    assert_eq!((report.deleted, report.kept), (2, 0));
+    assert!(names(&w).await.is_empty());
 }

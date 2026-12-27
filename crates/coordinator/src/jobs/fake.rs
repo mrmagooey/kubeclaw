@@ -1346,10 +1346,10 @@ mod tests {
         let scope = |c: &str| kubeclaw_broker::TargetScope::parse(&serde_json::json!({"targets": [{"cidr": c}]})).unwrap();
         let (main, dns) = policy_names(root);
         let f = FakeJobRunner::new(HashMap::new());
-        let a = build(root, &scope("10.0.0.0/24"), &[], true).unwrap();
+        let a = build(root, &scope("10.0.0.0/24"), &[], &["0.0.0.0/0".parse().unwrap()], true).unwrap();
         f.task_policy_ensure(root, &a).await.unwrap();
         f.task_policy_ensure(root, &a).await.unwrap();
-        let b = build(root, &scope("10.0.1.0/24"), &[], false).unwrap();
+        let b = build(root, &scope("10.0.1.0/24"), &[], &["0.0.0.0/0".parse().unwrap()], false).unwrap();
         f.task_policy_ensure(root, &b).await.unwrap();
         let short = |n: &str| if n == main { "main" } else if n == dns { "dns" } else { "other" }.to_string();
         let ops: Vec<(String, String)> = f.policy_ops().iter().map(|(o, n)| (o.clone(), short(n))).collect();

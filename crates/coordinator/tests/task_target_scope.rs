@@ -350,13 +350,19 @@ async fn an_invalid_scope_is_400_before_any_start() {
     assert!(denied >= 1, "a deny row names the refusal");
 }
 
-/// A world and gateway whose per-task network policy gate is `enabled` with the single deny range `deny`.
+/// A world and gateway whose per-task network policy gate is `enabled` with the single deny range `deny` and an allow-list that
+/// covers the whole `10.0.0.0/8` the fixtures use.
 async fn deny_http(enabled: bool, deny: &str) -> (W, Http) {
+    ranges_http(enabled, deny, &["10.0.0.0/8"]).await
+}
+
+/// A world and gateway whose gate is `enabled` with the single deny range `deny` and the allow-list `allow`.
+async fn ranges_http(enabled: bool, deny: &str, allow: &[&str]) -> (W, Http) {
     let w = world_opts(Opts {
         task_network_policies: Some(kubeclaw_coordinator::turn::control::TaskNetworkPolicies {
             enabled,
             deny: vec![deny.parse().unwrap()],
-            allow: Vec::new(),
+            allow: allow.iter().map(|a| a.parse().unwrap()).collect(),
         }),
         ..Opts::default()
     })
@@ -398,6 +404,95 @@ async fn gate_on_refuses_a_cidr_target_inside_a_deny_range_at_start() {
             .iter()
             .any(|(_, r)| r == "target_scope_invalid"));
     }
+}
+
+const NOT_ALLOWED_TEXT: &str = "target_scope_invalid: cidr target 10.1.0.0/16 is not inside a range the operator allows for task scopes";
+
+#[tokio::test]
+async fn a_cidr_target_outside_the_allow_list_is_refused_at_the_start() {
+    let _m = METRICS.lock().await;
+    // A neighbouring range, a narrower range and a range of the other family cover nothing of the target.
+    for allow in [&["10.2.0.0/16"][..], &["10.1.0.0/24"][..], &["::/0"][..]] {
+        let (w, h) = ranges_http(true, "169.254.0.0/16", allow).await;
+        let nested = nested_calls(&w).await;
+        let before = starts("invalid");
+        let (status, v) = h
+            .post(&h.token(&w), None, &body_with(&cidr_scope("10.1.0.0/16")))
+            .await;
+        assert_eq!(status, 400, "{allow:?}: {v}");
+        assert_eq!(code(&v), "target_scope_invalid", "{v}");
+        assert_eq!(v["error"]["message"], NOT_ALLOWED_TEXT, "{allow:?}");
+        assert_eq!(starts("invalid") - before, 1.0);
+        assert!(denies(&w)
+            .await
+            .iter()
+            .any(|(_, r)| r == "target_scope_invalid"));
+        // Nothing is stored: no task row, no run row, no scope on the parent.
+        assert_eq!(
+            (
+                agent_tasks(&w.pool).await,
+                run_rows(&w.pool).await,
+                nested_calls(&w).await
+            ),
+            (0, 0, nested)
+        );
+        assert_eq!(stored(&w, w.parent.id.0).await, (None, None));
+    }
+    // Control: the same scope with the range listed (equal, or a wider one) starts.
+    for allow in [&["10.1.0.0/16"][..], &["10.0.0.0/8"][..]] {
+        let (w, h) = ranges_http(true, "169.254.0.0/16", allow).await;
+        let (status, v) = h
+            .post(&h.token(&w), None, &body_with(&cidr_scope("10.1.0.0/16")))
+            .await;
+        assert_eq!(status, 202, "{allow:?}: {v}");
+    }
+}
+
+#[tokio::test]
+async fn an_empty_allow_list_refuses_every_cidr_target() {
+    let _m = METRICS.lock().await;
+    let (w, h) = ranges_http(true, "169.254.0.0/16", &[]).await;
+    let (status, v) = h
+        .post(&h.token(&w), None, &body_with(&cidr_scope("10.1.0.0/16")))
+        .await;
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(v["error"]["message"], NOT_ALLOWED_TEXT);
+}
+
+#[tokio::test]
+async fn a_host_only_scope_ignores_the_allow_list() {
+    let _m = METRICS.lock().await;
+    let (w, h) = ranges_http(true, "169.254.0.0/16", &[]).await;
+    let (status, v) = h
+        .post(
+            &h.token(&w),
+            None,
+            &body_with(&json!({"targets": [{"host": "api.example.test"}]})),
+        )
+        .await;
+    assert_eq!(status, 202, "{v}");
+}
+
+#[tokio::test]
+async fn a_denied_target_keeps_its_own_text() {
+    let _m = METRICS.lock().await;
+    // Inside a deny range and outside the allow-list: the deny text, not the allow text.
+    let (w, h) = ranges_http(true, "10.0.0.0/8", &[]).await;
+    let (status, v) = h
+        .post(&h.token(&w), None, &body_with(&cidr_scope("10.1.0.0/16")))
+        .await;
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(v["error"]["message"], DENY_TEXT);
+}
+
+#[tokio::test]
+async fn gate_off_ignores_the_allow_list() {
+    let _m = METRICS.lock().await;
+    let (w, h) = ranges_http(false, "169.254.0.0/16", &[]).await;
+    let (status, v) = h
+        .post(&h.token(&w), None, &body_with(&cidr_scope("10.1.0.0/16")))
+        .await;
+    assert_eq!(status, 202, "{v}");
 }
 
 #[tokio::test]

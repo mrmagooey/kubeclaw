@@ -48,6 +48,44 @@ impl std::fmt::Display for TargetInsideDeny {
 
 impl std::error::Error for TargetInsideDeny {}
 
+/// A `cidr` target that no allow-list entry contains. `index` is the 1-based position of the target in the scope's canonical
+/// (sorted) target order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetNotAllowed {
+    pub index: usize,
+    pub target: IpNet,
+}
+
+impl std::fmt::Display for TargetNotAllowed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "targets[{}] {} is not inside a range the operator allows",
+            self.index, self.target
+        )
+    }
+}
+
+impl std::error::Error for TargetNotAllowed {}
+
+/// Why the operator's ranges refuse a scope: a target inside a deny range, or a target outside the allow-list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetRefused {
+    Denied(TargetInsideDeny),
+    NotAllowed(TargetNotAllowed),
+}
+
+impl std::fmt::Display for TargetRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(d) => d.fmt(f),
+            Self::NotAllowed(n) => n.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for TargetRefused {}
+
 /// The objects one root needs. `egress` is `None` for a scope with no `cidr` target (a host-only
 /// scope: the pod is broker-only), `dns` is `Some` only when the pod asked for cluster DNS.
 /// `hash` covers the scope, the deny ranges and `FORMAT_VERSION`, not the dns flag: a cache or an
@@ -140,6 +178,33 @@ fn check_sorted(scope: &TargetScope, sorted: &[IpNet]) -> Result<(), TargetInsid
         }
     }
     Ok(())
+}
+
+/// Refuses a `cidr` target that no allow-list entry equals or contains. An empty list refuses every `cidr` target; host and
+/// wildcard targets are not checked. The list never enters the policy hash.
+pub fn check_allowed(scope: &TargetScope, allow: &[IpNet]) -> Result<(), TargetNotAllowed> {
+    for (i, t) in scope.targets.iter().enumerate() {
+        let TargetKind::Cidr(net) = &t.kind else {
+            continue;
+        };
+        if !allow.iter().any(|a| a.contains(net)) {
+            return Err(TargetNotAllowed {
+                index: i + 1,
+                target: *net,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The deny check, then the allow check, without building.
+pub fn check_ranges(
+    scope: &TargetScope,
+    deny: &[IpNet],
+    allow: &[IpNet],
+) -> Result<(), TargetRefused> {
+    check_targets(scope, deny).map_err(TargetRefused::Denied)?;
+    check_allowed(scope, allow).map_err(TargetRefused::NotAllowed)
 }
 
 fn labels(root: Uuid, kind: &str) -> BTreeMap<String, String> {
@@ -272,16 +337,19 @@ fn dns_policy(root: Uuid, hash: &str) -> NetworkPolicy {
     }
 }
 
-/// Builds the policies of one root. Refuses a target inside a deny range (`check_targets`).
+/// Builds the policies of one root. Refuses a target inside a deny range (`check_targets`), then a target outside the allow-list
+/// (`check_allowed`); the allow-list is not part of the hash.
 /// A host-only scope has no main policy; `dns_cluster` still builds the DNS policy.
 pub fn build(
     root: Uuid,
     scope: &TargetScope,
     deny: &[IpNet],
+    allow: &[IpNet],
     dns_cluster: bool,
-) -> Result<PolicySet, TargetInsideDeny> {
+) -> Result<PolicySet, TargetRefused> {
     let sorted = sorted_deny(deny);
-    check_sorted(scope, &sorted)?;
+    check_sorted(scope, &sorted).map_err(TargetRefused::Denied)?;
+    check_allowed(scope, allow).map_err(TargetRefused::NotAllowed)?;
     let hash = hash_sorted(scope, &sorted);
     Ok(PolicySet {
         egress: egress_policy(root, scope, &sorted, &hash),
@@ -310,7 +378,19 @@ mod tests {
     }
 
     fn built(s: &TargetScope, deny: &[&str], dns: bool) -> PolicySet {
-        build(ROOT, s, &nets(deny), dns).expect("builds")
+        build(ROOT, s, &nets(deny), &everything(), dns).expect("builds")
+    }
+
+    /// An allow-list that admits any target.
+    fn everything() -> Vec<IpNet> {
+        nets(&["0.0.0.0/0", "::/0"])
+    }
+
+    fn denied(r: TargetRefused) -> TargetInsideDeny {
+        match r {
+            TargetRefused::Denied(d) => d,
+            TargetRefused::NotAllowed(n) => panic!("expected a deny refusal, got {n}"),
+        }
     }
 
     #[test]
@@ -380,7 +460,8 @@ mod tests {
             .iter()
             .position(|t| matches!(t.kind, TargetKind::Cidr(_)))
             .unwrap();
-        let eq = build(ROOT, &s, &nets(&["10.20.30.0/24"]), false).unwrap_err();
+        let eq =
+            denied(build(ROOT, &s, &nets(&["10.20.30.0/24"]), &everything(), false).unwrap_err());
         assert_eq!(
             (eq.index, eq.target, eq.deny),
             (
@@ -389,19 +470,23 @@ mod tests {
                 "10.20.30.0/24".parse().unwrap()
             )
         );
-        let inside = build(ROOT, &s, &nets(&["10.20.0.0/16"]), false).unwrap_err();
+        let inside =
+            denied(build(ROOT, &s, &nets(&["10.20.0.0/16"]), &everything(), false).unwrap_err());
         assert_eq!(inside.deny, "10.20.0.0/16".parse::<IpNet>().unwrap());
         assert!(check_targets(&s, &nets(&["10.20.0.0/16"])).is_err());
         // A wider deny range than the target is a refusal too: the target is inside it.
         assert!(check_targets(&s, &nets(&["10.0.0.0/8"])).is_err());
         let builtin = scope(json!([{"cidr": "169.254.169.0/24"}]));
-        let e = build(
-            ROOT,
-            &builtin,
-            &nets(&["169.254.0.0/16", "127.0.0.0/8"]),
-            false,
-        )
-        .unwrap_err();
+        let e = denied(
+            build(
+                ROOT,
+                &builtin,
+                &nets(&["169.254.0.0/16", "127.0.0.0/8"]),
+                &everything(),
+                false,
+            )
+            .unwrap_err(),
+        );
         assert_eq!(e.index, 1);
         assert!(e.to_string().contains("169.254.0.0/16"));
         // A neighbour of the deny range is fine.
@@ -618,5 +703,107 @@ mod tests {
         ] {
             assert_eq!(parse_policy_name(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn check_allowed_table() {
+        let s = scope(json!([{"cidr": "10.20.30.0/24"}]));
+        // Equal, and inside a wider entry.
+        assert!(check_allowed(&s, &nets(&["10.20.30.0/24"])).is_ok());
+        assert!(check_allowed(&s, &nets(&["10.20.0.0/16"])).is_ok());
+        // A target wider than every entry is refused.
+        let wide = scope(json!([{"cidr": "10.0.0.0/8"}]));
+        assert!(check_allowed(&wide, &nets(&["10.20.0.0/16"])).is_err());
+        // An empty list refuses every cidr target, and only those.
+        assert!(check_allowed(&s, &[]).is_err());
+        let hosts = scope(json!([{"host": "example.com"}, {"host": "*.example.org"}]));
+        assert!(check_allowed(&hosts, &[]).is_ok());
+        // Families never match across.
+        assert!(check_allowed(&s, &nets(&["::/0"])).is_err());
+        let ipv6_scope = scope(json!([{"cidr": "2001:db8::/32"}]));
+        assert!(check_allowed(&ipv6_scope, &nets(&["0.0.0.0/0"])).is_err());
+        assert!(check_allowed(&ipv6_scope, &nets(&["2001:db8::/16"])).is_ok());
+        // The first refused target in canonical order is reported with its 1-based index.
+        let two = scope(json!([{"cidr": "10.1.0.0/16"}, {"cidr": "10.2.0.0/16"}]));
+        let e = check_allowed(&two, &nets(&["192.168.0.0/16"])).unwrap_err();
+        assert_eq!(
+            (e.index, e.target),
+            (1, "10.1.0.0/16".parse::<IpNet>().unwrap())
+        );
+        let partial = check_allowed(&two, &nets(&["10.1.0.0/16"])).unwrap_err();
+        assert_eq!(partial.index, 2);
+    }
+
+    #[test]
+    fn build_refuses_a_target_outside_the_allow_list() {
+        let s = scope(json!([{"cidr": "10.20.30.0/24"}]));
+        let e = build(ROOT, &s, &[], &nets(&["10.99.0.0/16"]), false).unwrap_err();
+        assert!(matches!(e, TargetRefused::NotAllowed(ref n) if n.index == 1));
+        assert!(e.to_string().contains("10.20.30.0/24"));
+        assert!(build(ROOT, &s, &[], &[], false).is_err());
+        assert!(build(ROOT, &s, &[], &nets(&["10.20.0.0/16"]), false).is_ok());
+    }
+
+    #[test]
+    fn an_allowed_scope_builds_the_same_hash_and_objects_whatever_the_allow_list() {
+        let s = scope(json!([{"cidr": "10.20.30.0/24", "ports": [443]}]));
+        let deny = nets(&["10.20.30.0/26"]);
+        let a = build(ROOT, &s, &deny, &nets(&["10.20.0.0/16"]), true).unwrap();
+        let b = build(
+            ROOT,
+            &s,
+            &deny,
+            &nets(&["10.0.0.0/8", "10.20.30.0/24"]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.hash, scope_hash(&s, &deny));
+    }
+
+    #[test]
+    fn deny_is_reported_before_allow() {
+        let s = scope(json!([{"cidr": "10.20.30.0/24"}]));
+        let e = build(ROOT, &s, &nets(&["10.20.0.0/16"]), &[], false).unwrap_err();
+        assert!(matches!(e, TargetRefused::Denied(_)));
+        // A scope with one denied and one unlisted target also reports the deny.
+        let two = scope(json!([{"cidr": "10.1.0.0/16"}, {"cidr": "10.2.0.0/16"}]));
+        let e = build(
+            ROOT,
+            &two,
+            &nets(&["10.2.0.0/16"]),
+            &nets(&["10.1.0.0/16"]),
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(e, TargetRefused::Denied(ref d) if d.index == 2));
+    }
+
+    #[test]
+    fn check_ranges_is_the_two_checks_in_order() {
+        let s = scope(json!([{"cidr": "10.20.30.0/24"}]));
+        assert!(check_ranges(&s, &[], &nets(&["10.20.0.0/16"])).is_ok());
+        assert!(matches!(
+            check_ranges(&s, &[], &[]),
+            Err(TargetRefused::NotAllowed(_))
+        ));
+        assert!(matches!(
+            check_ranges(&s, &nets(&["10.20.30.0/24"]), &[]),
+            Err(TargetRefused::Denied(_))
+        ));
+    }
+
+    #[test]
+    fn an_allow_entry_inside_a_deny_range_admits_nothing() {
+        let s = scope(json!([{"cidr": "10.20.30.0/24"}]));
+        let e = build(
+            ROOT,
+            &s,
+            &nets(&["10.20.0.0/16"]),
+            &nets(&["10.20.30.0/24"]),
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(e, TargetRefused::Denied(_)));
     }
 }

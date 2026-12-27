@@ -65,7 +65,7 @@ async fn the_sweep_deletes_a_managed_policy_and_leaves_an_unmanaged_one_with_a_t
         // Same name shape and task-scope label, but not labelled managed-by=kubeclaw: not ours, whoever made it.
         np(&format!("kc-task-{foreign}"), foreign, false),
     ]);
-    let report = sweep_policies(&runner(client), &pool, &[], &Default::default())
+    let report = sweep_policies(&runner(client), &pool, &[], &[], &Default::default())
         .await
         .unwrap();
     assert_eq!(
@@ -89,7 +89,7 @@ async fn the_sweep_never_deletes_a_managed_object_whose_scope_label_disagrees_wi
         labelled,
         true,
     )]);
-    let report = sweep_policies(&runner(client), &pool, &[], &Default::default())
+    let report = sweep_policies(&runner(client), &pool, &[], &[], &Default::default())
         .await
         .unwrap();
     assert!(deletes(&seen).is_empty(), "{:?}", deletes(&seen));

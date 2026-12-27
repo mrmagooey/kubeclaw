@@ -1,10 +1,11 @@
 //! The per-task NetworkPolicy sweep (docs/specs/2026-12-24-v2-task-target-scope.md): the leader runs it from the task tick, at
 //! most every 30 s, and once at the first leader tick after process start. It keeps the policies of a root while any task row with that
 //! `target_scope_root` runs, deletes the policies of every other root (an ended engagement, a deleted row, a crash), and replaces a
-//! policy whose hash no longer matches the scope and the current deny ranges.
+//! policy whose hash no longer matches the scope and the current deny ranges. A policy whose targets the allow-list no longer covers is
+//! deleted like one inside a deny range.
 //!
 //! It never creates a policy. The one exception is the same-named replacement (delete, then create) of an existing policy whose root is
-//! still running; a target the current deny ranges no longer allow deletes instead, after the root's warm rows stop (so the next call of
+//! still running; a target the current deny ranges or allow-list no longer admit deletes instead, after the root's warm rows stop (so the next call of
 //! the task starts a pod again and is refused at the start check). Pods only ever lose access in the gap: a missing policy leaves a pod with the
 //! broker alone.
 //!
@@ -27,7 +28,7 @@ use kubeclaw_broker::TargetScope;
 use kubeclaw_store::{task as task_store, warm_sandbox};
 use uuid::Uuid;
 
-use crate::jobs::k8s::scope_policy::{build, parse_policy_name, PolicySet};
+use crate::jobs::k8s::scope_policy::{build, parse_policy_name, PolicySet, TargetRefused};
 use crate::jobs::{JobRunner, TaskPolicy, TaskPolicyKind, TASK_POLICIES_NOT_AVAILABLE};
 use crate::turn::TurnDeps;
 
@@ -41,7 +42,7 @@ pub const MAX_CHANGES: usize = 100;
 /// What one sweep did, for tests and the log.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PolicySweepReport {
-    /// Policies deleted: of a root with no running task, or of a root whose scope the deny ranges no longer allow.
+    /// Policies deleted: of a root with no running task, or of a root whose scope the deny ranges or the allow-list no longer admit.
     pub deleted: usize,
     /// Policies deleted and created again because their hash differed, plus owed policies created on a retry.
     pub replaced: usize,
@@ -96,6 +97,7 @@ pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<PolicySweepRepor
         deps.jobs.as_ref(),
         &deps.pool,
         deps.turn_control.task_network_policy_deny(),
+        deps.turn_control.task_network_policy_allow(),
         deps.background.scope_policy_owed(),
     )
     .await
@@ -109,12 +111,13 @@ pub(crate) async fn sweep_policies(
     jobs: &dyn JobRunner,
     pool: &sqlx::PgPool,
     deny: &[ipnet::IpNet],
+    allow: &[ipnet::IpNet],
     owed: &Owed,
 ) -> anyhow::Result<PolicySweepReport> {
     let mut report = PolicySweepReport::default();
     let mut changes = 0;
     // 0. Retry what an earlier pass owes, before anything else is judged.
-    retry_owed(jobs, pool, deny, owed, &mut report, &mut changes).await;
+    retry_owed(jobs, pool, deny, allow, owed, &mut report, &mut changes).await;
     // 1. The API list, FIRST (see the module comment).
     let listed = match jobs.task_policies().await {
         Ok(l) => l,
@@ -155,7 +158,7 @@ pub(crate) async fn sweep_policies(
                 continue;
             }
             let outcome = if running.contains(&root) {
-                judge_running(jobs, pool, deny, owed, &mut scopes, root, &p).await
+                judge_running(jobs, pool, (deny, allow), owed, &mut scopes, root, &p).await
             } else {
                 if delete(jobs, &p.name).await {
                     Change::Deleted
@@ -205,12 +208,13 @@ fn only_kind(set: PolicySet, dns: bool) -> PolicySet {
 }
 
 /// Retries the create of every owed `(root, dns)` whose root still runs; an owed entry whose root ended, whose scope is unreadable or
-/// whose target is now denied is dropped (nothing is owed to a root that may not have the policy). At most [`MAX_CHANGES`] per pass in
+/// whose target is now refused (denied or no longer allowed) is dropped (nothing is owed to a root that may not have the policy). At most [`MAX_CHANGES`] per pass in
 /// total, the rest stay owed.
 async fn retry_owed(
     jobs: &dyn JobRunner,
     pool: &sqlx::PgPool,
     deny: &[ipnet::IpNet],
+    allow: &[ipnet::IpNet],
     owed: &Owed,
     report: &mut PolicySweepReport,
     changes: &mut usize,
@@ -244,8 +248,8 @@ async fn retry_owed(
             owed.lock().unwrap().remove(&(root, dns));
             continue;
         };
-        let Ok(set) = build(root, &scope, deny, dns) else {
-            // A denied target is never given a policy; the start check refuses the pods.
+        let Ok(set) = build(root, &scope, deny, allow, dns) else {
+            // A refused target is never given a policy; the start check refuses the pods.
             owed.lock().unwrap().remove(&(root, dns));
             continue;
         };
@@ -290,11 +294,11 @@ async fn scope_of(pool: &sqlx::PgPool, root: Uuid) -> Option<TargetScope> {
 }
 
 /// A policy of a root with a running task: kept when its hash matches the rebuild, replaced when it differs, deleted (and the root's
-/// warm rows stopped) when a target is now inside a deny range.
+/// warm rows stopped) when a target is now inside a deny range or outside the allow-list. The first pair is `(deny, allow)`.
 async fn judge_running(
     jobs: &dyn JobRunner,
     pool: &sqlx::PgPool,
-    deny: &[ipnet::IpNet],
+    (deny, allow): (&[ipnet::IpNet], &[ipnet::IpNet]),
     owed: &Owed,
     scopes: &mut HashMap<Uuid, Option<TargetScope>>,
     root: Uuid,
@@ -307,10 +311,10 @@ async fn judge_running(
         return Change::Kept;
     };
     let dns = p.kind == TaskPolicyKind::Dns;
-    let set = match build(root, scope, deny, dns) {
+    let set = match build(root, scope, deny, allow, dns) {
         Ok(set) => set,
-        Err(denied) => {
-            tracing::info!(%root, policy = %p.name, %denied, "a target is now inside a deny range; the task network policy is deleted");
+        Err(refused @ (TargetRefused::Denied(_) | TargetRefused::NotAllowed(_))) => {
+            tracing::info!(%root, policy = %p.name, %refused, "a target is no longer allowed or is now inside a deny range; the task network policy is deleted");
             // The warm rows stop BEFORE the delete: if that fails nothing is deleted and the next sweep retries both, so a row never
             // outlives the policy it was admitted under.
             if let Err(e) = warm_sandbox::stop_scope_root(pool, root).await {

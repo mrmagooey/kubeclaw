@@ -25,11 +25,16 @@ fn cidr_scope() -> (kubeclaw_broker::ScopeClaim, uuid::Uuid) {
     scoped(json!([{"cidr": "198.51.100.0/24", "ports": [443]}]))
 }
 
+/// The gate on, with an allow-list that covers `cidr_scope()`'s target.
 fn gated(r: K8sJobRunner) -> K8sJobRunner {
+    gated_allowing(r, &["198.51.100.0/24"])
+}
+
+fn gated_allowing(r: K8sJobRunner, allow: &[&str]) -> K8sJobRunner {
     r.with_task_network_policies(TaskPolicyConfig {
         enabled: true,
         deny: crate::config::builtin_deny_cidrs(),
-        allow: Vec::new(),
+        allow: allow.iter().map(|a| a.parse().unwrap()).collect(),
     })
 }
 
@@ -442,6 +447,69 @@ async fn a_target_inside_a_deny_range_refuses_with_the_no_longer_fits_text() {
 }
 
 #[tokio::test]
+async fn a_call_outside_the_allow_list_is_refused_before_any_policy() {
+    let _g = COUNTERS.lock().await;
+    let t = tool();
+    let (claim, _) = cidr_scope();
+    let profiles = profiles_for(&t.name, &t.image);
+    let want = JobResult::Error {
+        exit_code: 1,
+        stderr_tail: crate::turn::SCOPE_TARGET_DENIED_REFUSAL.to_string(),
+    };
+    // An empty list, a neighbouring range and a narrower range cover nothing of the target.
+    for allow in [&[][..], &["198.51.101.0/24"][..], &["198.51.100.0/25"][..]] {
+        for background in [false, true] {
+            let before = refused_count(ScopedRefusal::TargetDenied);
+            let policy_before = refused_count(ScopedRefusal::PolicyFailed);
+            let (client, seen) = api(201);
+            let r = gated_allowing(egress_runner(client, &profiles), allow);
+            if background {
+                let mut req = start_req();
+                req.tool = t.clone();
+                req.inv = invocation(claim.clone());
+                assert!(
+                    matches!(r.start_background(&req).await.unwrap(), StartOutcome::Failed(got) if got == want),
+                    "{allow:?}"
+                );
+            } else {
+                assert_eq!(
+                    r.attempt(&t, &invocation(claim.clone()), &who(), &[], None, None)
+                        .await
+                        .unwrap(),
+                    want,
+                    "{allow:?}"
+                );
+            }
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "no policy request ({allow:?}, bg={background})"
+            );
+            assert_eq!(
+                refused_count(ScopedRefusal::TargetDenied),
+                before + 1,
+                "{allow:?}"
+            );
+            assert_eq!(
+                refused_count(ScopedRefusal::PolicyFailed),
+                policy_before,
+                "{allow:?}"
+            );
+        }
+    }
+    // Control: with the range listed the call ensures the policy and starts the Job.
+    let (client, seen) = api(201);
+    let r = gated_allowing(egress_runner(client, &profiles), &["198.51.100.0/24"]);
+    let _ = r
+        .attempt(&t, &invocation(claim.clone()), &who(), &[], None, None)
+        .await;
+    assert!(
+        order(&seen).iter().any(|o| o == "POST networkpolicies"),
+        "{:?}",
+        order(&seen)
+    );
+}
+
+#[tokio::test]
 async fn egress_for_scope_with_the_gate_off_still_refuses_with_the_typed_error() {
     let _g = COUNTERS.lock().await;
     let t = tool();
@@ -597,6 +665,29 @@ async fn a_denied_target_starts_no_warm_pod() {
         client,
         &profiles_for(&t.sandbox.as_ref().unwrap().egress_name, &t.image),
     ));
+    let e = r.warm_start(&warm_spec(&t, claim)).await.unwrap_err();
+    assert!(seen.lock().unwrap().is_empty(), "{:?}", order(&seen));
+    assert_eq!(
+        crate::jobs::k8s::warm_scope_refusal(&e),
+        Some(crate::turn::SCOPE_TARGET_DENIED_REFUSAL)
+    );
+    assert_eq!(refused_count(ScopedRefusal::TargetDenied), before + 1);
+}
+
+#[tokio::test]
+async fn a_target_outside_the_allow_list_starts_no_warm_pod() {
+    let _g = COUNTERS.lock().await;
+    let t = sandbox_tool(SandboxNetwork::Profile);
+    let (claim, _) = cidr_scope();
+    let before = refused_count(ScopedRefusal::TargetDenied);
+    let (client, seen) = warm_api(201);
+    let r = gated_allowing(
+        egress_runner(
+            client,
+            &profiles_for(&t.sandbox.as_ref().unwrap().egress_name, &t.image),
+        ),
+        &[],
+    );
     let e = r.warm_start(&warm_spec(&t, claim)).await.unwrap_err();
     assert!(seen.lock().unwrap().is_empty(), "{:?}", order(&seen));
     assert_eq!(
