@@ -1445,7 +1445,7 @@ pub(super) async fn dispatch_foreground(
     dispatched.agent_run = Some(adm.run_id);
     dispatched.agent_notices = agent_notices;
     // A5: only a run that ended `completed` still holds files; `finish_call` drops them unless the parent's verdict passes.
-    dispatched.agent_deliveries = deliveries;
+    dispatched.agent_deliveries = deliveries.into_boxed_slice();
     Ok(dispatched)
 }
 

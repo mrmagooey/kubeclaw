@@ -54,6 +54,54 @@ pub fn framed_payload(payload: &str) -> String {
     format!("{SCHEDULED_FRAME}\n{payload}")
 }
 
+/// The member of `kubeclaw/schedule_turn`'s result that carries the core note; the dispatcher removes it before anything else sees the result.
+pub const CORE_NOTE_KEY: &str = "kubeclaw_core_note";
+
+/// How a trigger reads in the note. A cron expression is shown only when it is short and made of cron characters, so the line never
+/// carries free model text; anything else reads `cron (custom expression)`.
+fn render_trigger(trigger: &Trigger) -> String {
+    match trigger {
+        Trigger::Cron(expr) => {
+            let collapsed = expr.split_whitespace().collect::<Vec<_>>().join(" ");
+            let plain = collapsed.chars().count() <= 100
+                && collapsed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '*' | '/' | ',' | '?' | '#' | '-' | ' '));
+            if plain && !collapsed.is_empty() {
+                format!("cron {collapsed}")
+            } else {
+                "cron (custom expression)".to_string()
+            }
+        }
+        Trigger::OneShot(at) => format!("once at {}", at.format("%Y-%m-%dT%H:%M:%SZ")),
+    }
+}
+
+/// The line a creation adds to the End of the turn.
+pub fn note_line(id: uuid::Uuid, trigger: &Trigger, active: i64) -> String {
+    let count = if active == 1 { "1 active schedule".to_string() } else { format!("{active} active schedules") };
+    format!(
+        "Scheduled {id}: {}. You have {count} (limit {}); to cancel it, ask me to cancel schedule {id}.",
+        render_trigger(trigger),
+        kubeclaw_store::schedule::MAX_ACTIVE_SCHEDULES
+    )
+}
+
+/// Takes the core note out of a `kubeclaw/schedule_turn` result: the rest of the value, and the note when it was there and well formed.
+pub fn split_core_note(value: serde_json::Value) -> (serde_json::Value, Option<crate::turn::core_note::CoreNote>) {
+    let mut value = value;
+    let Some(member) = value.as_object_mut().and_then(|o| o.remove(CORE_NOTE_KEY)) else {
+        return (value, None);
+    };
+    let note = member
+        .get("schedule")
+        .and_then(|v| v.as_str())
+        .and_then(|s| uuid::Uuid::parse_str(s).ok())
+        .zip(member.get("text").and_then(|v| v.as_str()))
+        .map(|(schedule, text)| crate::turn::core_note::CoreNote { schedule, text: text.to_string() });
+    (value, note)
+}
+
 const SCHEDULE_TURN_DESCRIPTION: &str =
     "Schedule a future turn in THIS conversation, running as yourself, \
      either once at a specific time or on a cron schedule. Provide \
@@ -171,6 +219,7 @@ pub async fn handle_schedule_turn(
     // `ctx`, never from `args`. `args` contributed nothing but `payload` and
     // the trigger above -- there was never an opportunity for the model's
     // JSON to reach this call.
+    let note_trigger = trigger.clone();
     let (id, active) = match kubeclaw_store::schedule::create_schedule_capped(
         pool,
         ctx.principal,
@@ -185,6 +234,7 @@ pub async fn handle_schedule_turn(
         CreateOutcome::CapReached => user_bail!("{SCHEDULE_CAP_REACHED}"),
     };
     tracing::debug!(active, "schedule created");
+    let note = note_line(id.0, &note_trigger, active);
 
     // Without this, `fire_one`'s fire-time `authorize()` call (below) would
     // deny every schedule the instant it fires: `schedule:<id>` is a brand
@@ -193,7 +243,10 @@ pub async fn handle_schedule_turn(
     kubeclaw_store::schedule::grant_schedule_invoke(pool, id, ctx.principal, &ctx.channel_instance)
         .await?;
 
-    Ok(serde_json::json!({ "schedule_id": id.0.to_string() }))
+    Ok(serde_json::json!({
+        "schedule_id": id.0.to_string(),
+        CORE_NOTE_KEY: { "schedule": id.0.to_string(), "text": note },
+    }))
 }
 
 /// The outcome of one firing attempt. `PartialEq`/`Eq` so tests can assert
@@ -657,5 +710,58 @@ mod cap_tests {
         };
         assert!(t.offered_in(&ctx_of(run(true), None)));
         assert!(!t.offered_in(&ctx_of(run(false), None)));
+    }
+}
+
+#[cfg(test)]
+mod note_tests {
+    use super::*;
+
+    fn id() -> uuid::Uuid {
+        uuid::Uuid::from_u128(0x11111111_2222_3333_4444_555555555555)
+    }
+
+    #[test]
+    fn note_line_table() {
+        let cron = Trigger::Cron("0 0 9 * * *".into());
+        assert_eq!(
+            note_line(id(), &cron, 1),
+            "Scheduled 11111111-2222-3333-4444-555555555555: cron 0 0 9 * * *. You have 1 active schedule (limit 32); to cancel it, ask me to cancel schedule 11111111-2222-3333-4444-555555555555."
+        );
+        let at = chrono::DateTime::parse_from_rfc3339("2027-01-02T03:04:05Z").unwrap().with_timezone(&chrono::Utc);
+        assert_eq!(
+            note_line(id(), &Trigger::OneShot(at), 5),
+            "Scheduled 11111111-2222-3333-4444-555555555555: once at 2027-01-02T03:04:05Z. You have 5 active schedules (limit 32); to cancel it, ask me to cancel schedule 11111111-2222-3333-4444-555555555555."
+        );
+    }
+
+    #[test]
+    fn render_trigger_table() {
+        let c = |s: &str| render_trigger(&Trigger::Cron(s.to_string()));
+        assert_eq!(c("0  9 *   * *"), "cron 0 9 * * *");
+        assert_eq!(c("0 9 * * *"), "cron 0 9 * * *");
+        assert_eq!(c("0 0 9 * * MON"), "cron 0 0 9 * * MON");
+        assert_eq!(c("0 0 9 * * *; drop"), "cron (custom expression)");
+        assert_eq!(c("0 0 9 * * * \u{e9}"), "cron (custom expression)");
+        assert_eq!(c(&"1".repeat(100)), format!("cron {}", "1".repeat(100)));
+        assert_eq!(c(&"1".repeat(101)), "cron (custom expression)");
+        let at = chrono::DateTime::parse_from_rfc3339("2027-01-02T05:04:05.678+02:00").unwrap().with_timezone(&chrono::Utc);
+        assert_eq!(render_trigger(&Trigger::OneShot(at)), "once at 2027-01-02T03:04:05Z");
+    }
+
+    #[test]
+    fn split_core_note_removes_only_the_reserved_member_of_the_schedule_built_in() {
+        let value = serde_json::json!({
+            "schedule_id": "x",
+            "other": 1,
+            CORE_NOTE_KEY: { "schedule": id().to_string(), "text": "line" },
+        });
+        let (rest, note) = split_core_note(value);
+        assert_eq!(rest, serde_json::json!({ "schedule_id": "x", "other": 1 }));
+        let note = note.unwrap();
+        assert_eq!((note.schedule, note.text.as_str()), (id(), "line"));
+        let (rest, note) = split_core_note(serde_json::json!({ "schedule_id": "x" }));
+        assert_eq!(rest, serde_json::json!({ "schedule_id": "x" }));
+        assert!(note.is_none());
     }
 }

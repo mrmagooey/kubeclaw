@@ -166,3 +166,78 @@ fn the_schedule_builtin_overrides_offered_in() {
         "impl crate::turn::tools::BuiltinTool for ScheduleTurnBuiltin {\n    fn name(&self) {}\n}\n"
     ));
 }
+
+/// The lines of `code` that call `take_core_notes` (its definition is not a call).
+fn core_note_drains(code: &str) -> Vec<&str> {
+    code.lines()
+        .map(str::trim_start)
+        .filter(|l| {
+            !l.starts_with("//")
+                && l.contains("take_core_notes(")
+                && !l.contains("fn take_core_notes")
+        })
+        .collect()
+}
+
+#[test]
+fn the_end_text_is_extended_in_one_place() {
+    let files = production_code();
+    let callers: Vec<(&str, usize)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), core_note_drains(c).len()))
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    assert_eq!(
+        callers,
+        [("coordinator/turn/mod.rs", 1)],
+        "one production caller"
+    );
+    let (_, code) = files
+        .iter()
+        .find(|(p, _)| p == "coordinator/turn/mod.rs")
+        .unwrap();
+    let send = &code[code.find("async fn send_ending(").expect("send_ending")..];
+    let end = send.find("\nasync fn ").unwrap_or(send.len());
+    assert_eq!(
+        core_note_drains(&send[..end]).len(),
+        1,
+        "the drain is inside send_ending"
+    );
+    // Positive control: the scan sees a call and ignores the definition and a comment.
+    assert_eq!(
+        core_note_drains("let n = trail.take_core_notes();").len(),
+        1
+    );
+    assert!(
+        core_note_drains("fn take_core_notes(&self) {}\n// trail.take_core_notes()").is_empty()
+    );
+}
+
+#[test]
+fn a_run_never_drains_core_notes() {
+    let files = production_code();
+    let agent: Vec<_> = files
+        .iter()
+        .filter(|(p, _)| p.starts_with("coordinator/turn/agent/"))
+        .collect();
+    assert!(!agent.is_empty(), "the scan sees the run sources");
+    assert!(agent.iter().all(|(_, c)| core_note_drains(c).is_empty()));
+}
+
+#[test]
+fn only_the_schedule_built_in_has_its_result_split() {
+    let files = production_code();
+    let (_, code) = files
+        .iter()
+        .find(|(p, _)| p == "coordinator/turn/mod.rs")
+        .unwrap();
+    assert!(squeezed(code).contains(
+        "ifb.name()==crate::schedule::SCHEDULE_TURN_TOOL{crate::schedule::split_core_note(v)}"
+    ));
+    let callers: Vec<_> = files
+        .iter()
+        .filter(|(p, c)| p != "coordinator/schedule/mod.rs" && c.contains("split_core_note("))
+        .map(|(p, _)| p.as_str())
+        .collect();
+    assert_eq!(callers, ["coordinator/turn/mod.rs"]);
+}

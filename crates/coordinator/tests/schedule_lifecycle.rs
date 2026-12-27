@@ -919,3 +919,242 @@ async fn a_fired_prompt_is_framed_in_the_stored_row_and_the_model_request() {
         .unwrap();
     assert_eq!(admin[0].payload, "check the fare");
 }
+
+/// The creation note: appended once to the End of a completed turn, never stored, never seen by a guard or the model.
+mod core_note_turns {
+    use crate::common::{
+        done, grant_both, insert_channel, insert_user, rich_deps, tool_call, turn_ctx, RecordingSink,
+    };
+    use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, StreamEvent};
+    use kubeclaw_coordinator::schedule::{note_line, ScheduleTurnBuiltin, CORE_NOTE_KEY};
+    use kubeclaw_coordinator::{run_turn, CallResult, FakeCapability, LlmProvider, McpTool, TurnDeps};
+    use kubeclaw_store::schedule::Trigger;
+    use serde_json::{json, Value};
+    use sqlx::PgPool;
+    use std::sync::Arc;
+
+    const CHAN: &str = "chan-1";
+    const REPLY: &str = "kubeclaw.on_turn_reply";
+    const POST: &str = "kubeclaw.on_turn_post";
+    const RES: &str = "kubeclaw.on_tool_result";
+    const CRON: &str = "0 0 9 * * *";
+
+    struct W {
+        pool: PgPool,
+        _g: kubeclaw_test_support::Guard,
+        sink: Arc<RecordingSink>,
+        cap: Arc<FakeCapability>,
+        deps: TurnDeps,
+        alice: kubeclaw_store::PrincipalId,
+    }
+
+    fn peek() -> McpTool {
+        McpTool { name: "peek".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }
+    }
+
+    fn text(s: &str) -> Vec<StreamEvent> {
+        vec![StreamEvent::TextDelta(s.to_string()), StreamEvent::End { stop_reason: "end_turn".into() }]
+    }
+
+    fn create(id: &str) -> Vec<StreamEvent> {
+        tool_call(id, "kubeclaw/schedule_turn", json!({"payload": "later", "cron": CRON}))
+    }
+
+    /// `guard` answers the reply hook with this verdict (and content); the notifier also observes `on_turn_post` with its text.
+    async fn world(llm: Arc<dyn LlmProvider>, guard: Option<(&str, Value)>) -> W {
+        world_with(llm, guard, None).await
+    }
+
+    /// `res` is the verdict the notifier gives every tool result (a guard that withholds the schedule built-in's result).
+    async fn world_with(llm: Arc<dyn LlmProvider>, guard: Option<(&str, Value)>, res: Option<&str>) -> W {
+        let (pool, g) = kubeclaw_test_support::fresh_db().await;
+        let alice = insert_user(&pool, "alice").await;
+        insert_channel(&pool, CHAN).await;
+        grant_both(&pool, &alice, CHAN, "tool:kubeclaw/schedule_turn").await;
+        crate::common::seed_capability(&pool, "nf", "http://nf.test/mcp", &[REPLY, POST, RES]).await;
+        sqlx::query("UPDATE capability_manifest SET hook_config = $1 WHERE name = 'nf'")
+            .bind(json!({ REPLY: {"include_text": true}, POST: {"include_text": true}, RES: {} }))
+            .execute(&pool)
+            .await
+            .unwrap();
+        grant_both(&pool, &alice, CHAN, "capability:nf").await;
+        let ok = || CallResult { content: json!([]), is_error: false, structured_content: None };
+        let mut cap = FakeCapability::new(vec![peek()], Default::default());
+        cap = cap.with_endpoint_answer("http://nf.test/mcp", POST, ok(), None);
+        cap = cap.with_endpoint_answer("http://nf.test/mcp", RES, ok(), res.map(|v| json!({"kubeclaw/verdict": v})));
+        cap = match guard {
+            Some((verdict, content)) => cap.with_endpoint_answer(
+                "http://nf.test/mcp",
+                REPLY,
+                CallResult { content, is_error: false, structured_content: None },
+                Some(json!({"kubeclaw/verdict": verdict})),
+            ),
+            None => cap.with_endpoint_answer("http://nf.test/mcp", REPLY, ok(), None),
+        };
+        let cap = Arc::new(cap);
+        let sink = Arc::new(RecordingSink::default());
+        let mut deps = rich_deps(pool.clone(), llm, cap.clone(), sink.clone());
+        deps.builtins = vec![Arc::new(ScheduleTurnBuiltin::new(pool.clone()))];
+        W { pool, _g: g, sink, cap, deps, alice }
+    }
+
+    async fn say(w: &W) {
+        let ctx = turn_ctx(&w.pool, w.alice, CHAN, "thread-1").await;
+        run_turn(&w.deps, ctx, Some("remind me".to_string()), Vec::new()).await.unwrap();
+    }
+
+    async fn ids(w: &W) -> Vec<uuid::Uuid> {
+        sqlx::query_scalar("SELECT id FROM schedule ORDER BY created_at, id").fetch_all(&w.pool).await.unwrap()
+    }
+
+    fn line(id: uuid::Uuid, active: i64) -> String {
+        note_line(id, &Trigger::Cron(CRON.into()), active)
+    }
+
+    async fn stored_mentions(w: &W, needle: &str) -> i64 {
+        sqlx::query_scalar(&format!("SELECT count(*) FROM message WHERE content::text LIKE '%{needle}%'"))
+            .fetch_one(&w.pool)
+            .await
+            .unwrap()
+    }
+
+    fn guard_saw(w: &W, needle: &str) -> bool {
+        let calls = w.cap.calls();
+        assert!(calls.iter().any(|c| c.2 == REPLY) && calls.iter().any(|c| c.2 == POST), "both hooks ran: {}", calls.len());
+        w.cap.arguments().iter().any(|(_, a)| a.to_string().contains(needle))
+    }
+
+    #[tokio::test]
+    async fn the_note_is_appended_to_the_end_once() {
+        let w = world(Arc::new(FakeLlm::scripted(vec![create("c1"), text("all set")])), None).await;
+        say(&w).await;
+        let id = ids(&w).await[0];
+        let ends = w.sink.ends();
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0].text, format!("all set\n\n{}", line(id, 1)));
+        assert_eq!(ends[0].error, None);
+        // Not stored, not seen by the reply guard or the post hook.
+        assert_eq!(stored_mentions(&w, "to cancel it").await, 0);
+        assert!(!guard_saw(&w, "to cancel it"), "{:?}", w.cap.arguments());
+        assert!(guard_saw(&w, "all set"), "positive control: the guards saw the reply");
+    }
+
+    #[tokio::test]
+    async fn the_note_follows_a_replaced_withheld_or_empty_reply() {
+        for (label, guard, reply, want_prefix) in [
+            ("replaced", Some(("replace", json!([{"type": "text", "text": "[replaced]"}]))), "all set", "[replaced]\n\n"),
+            ("withheld", Some(("deny", json!([]))), "all set", "nf: reply declined\n\n"),
+            ("empty", None, "", ""),
+        ] {
+            let script = if reply.is_empty() {
+                vec![create("c1"), vec![StreamEvent::End { stop_reason: "end_turn".into() }]]
+            } else {
+                vec![create("c1"), text(reply)]
+            };
+            let w = world(Arc::new(FakeLlm::scripted(script)), guard).await;
+            say(&w).await;
+            let id = ids(&w).await[0];
+            let end = w.sink.last_end();
+            assert!(end.text.starts_with(want_prefix), "{label}: {}", end.text);
+            assert!(end.text.ends_with(&line(id, 1)), "{label}: {}", end.text);
+            if reply.is_empty() {
+                assert_eq!(end.text, line(id, 1), "{label}: the block stands alone");
+            }
+        }
+    }
+
+    /// A model that answers its first call from the script and fails the second.
+    struct FailSecond {
+        inner: FakeLlm,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for FailSecond {
+        async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return self.inner.complete(req).await;
+            }
+            anyhow::bail!("the model is down")
+        }
+    }
+
+    #[tokio::test]
+    async fn no_note_is_sent_for_a_failed_or_cancelled_turn() {
+        let llm = Arc::new(FailSecond { inner: FakeLlm::scripted(vec![create("c1")]), calls: Default::default() });
+        let w = world(llm, None).await;
+        say(&w).await;
+        assert_eq!(ids(&w).await.len(), 1, "the schedule was created");
+        let end = w.sink.last_end();
+        assert!(end.error.is_some(), "the turn failed: {end:?}");
+        assert!(!end.text.contains("Scheduled "), "{end:?}");
+        // Control: the same creation in a completed turn sends it.
+        let w = world(Arc::new(FakeLlm::scripted(vec![create("c1"), done()])), None).await;
+        say(&w).await;
+        assert!(w.sink.last_end().text.contains("to cancel it"));
+    }
+
+    #[tokio::test]
+    async fn nine_creations_in_one_turn_give_eight_lines_and_the_overflow_line() {
+        let mut batch: Vec<StreamEvent> = (1..=9)
+            .map(|i| StreamEvent::ToolCall {
+                id: format!("c{i}"),
+                name: "kubeclaw/schedule_turn".into(),
+                arguments: json!({"payload": format!("p{i}"), "cron": CRON}),
+            })
+            .collect();
+        batch.push(StreamEvent::End { stop_reason: "tool_use".into() });
+        let w = world(Arc::new(FakeLlm::scripted(vec![batch, text("ok")])), None).await;
+        say(&w).await;
+        assert_eq!(ids(&w).await.len(), 9);
+        let t = w.sink.last_end().text;
+        assert_eq!(t.matches("to cancel it").count(), 8, "{t}");
+        assert!(t.ends_with("and 1 more schedules were created in this turn."), "{t}");
+    }
+
+    #[tokio::test]
+    async fn the_model_never_sees_the_reserved_member() {
+        let llm = Arc::new(FakeLlm::scripted(vec![create("c1"), text("ok")]));
+        let w = world(llm.clone(), None).await;
+        say(&w).await;
+        let id = ids(&w).await[0];
+        let reqs = llm.requests();
+        let seen = crate::common::result_text(&reqs[1], "c1");
+        assert_eq!(serde_json::from_str::<Value>(&seen).unwrap(), json!({"schedule_id": id.to_string()}));
+        let all: String = reqs.iter().map(|r| format!("{:?}{:?}", r.system, r.messages)).collect();
+        assert!(!all.contains(CORE_NOTE_KEY) && !all.contains("to cancel it"));
+        assert_eq!(stored_mentions(&w, CORE_NOTE_KEY).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_guard_that_withholds_the_schedule_result_does_not_drop_the_note() {
+        let llm = Arc::new(FakeLlm::scripted(vec![create("c1"), text("ok")]));
+        let w = world_with(llm.clone(), None, Some("deny")).await;
+        say(&w).await;
+        let id = ids(&w).await[0];
+        let seen = crate::common::result_text(&llm.requests()[1], "c1");
+        assert!(!seen.contains(&id.to_string()), "positive control: the guard withheld the result: {seen}");
+        assert!(w.sink.last_end().text.ends_with(&line(id, 1)), "{}", w.sink.last_end().text);
+    }
+
+    #[tokio::test]
+    async fn a_note_for_a_schedule_in_a_replaced_batch_is_kept() {
+        // A failed sibling in the same batch: the creation still happened and its note stays.
+        let mut batch = vec![
+            StreamEvent::ToolCall { id: "c1".into(), name: "kubeclaw/schedule_turn".into(), arguments: json!({"payload": "p", "cron": CRON}) },
+            StreamEvent::ToolCall { id: "c2".into(), name: "no/such_tool".into(), arguments: json!({}) },
+        ];
+        batch.push(StreamEvent::End { stop_reason: "tool_use".into() });
+        let w = world(Arc::new(FakeLlm::scripted(vec![batch, text("ok")])), None).await;
+        say(&w).await;
+        let id = ids(&w).await[0];
+        assert!(w.sink.last_end().text.ends_with(&line(id, 1)), "{}", w.sink.last_end().text);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_created_no_schedule_ends_byte_identical() {
+        let w = world(Arc::new(FakeLlm::scripted(vec![text("plain reply")])), None).await;
+        say(&w).await;
+        assert_eq!(w.sink.last_end().text, "plain reply");
+    }
+}
