@@ -2065,6 +2065,7 @@ async fn a_user_with_queued_starts_does_not_delay_another_user_when_there_are_tw
 
 #[tokio::test]
 async fn a_start_writes_no_deny_row_for_the_agent_tools_it_never_uses() {
+    let _s = SERIAL.lock().await;
     // The API owner holds no `kubeclaw/run_agent` or `kubeclaw/start_agent` grant: the start's tool listing must not ask for either.
     let w = world(vec![]).await;
     run_of(start(&w, None, "scan").await);
