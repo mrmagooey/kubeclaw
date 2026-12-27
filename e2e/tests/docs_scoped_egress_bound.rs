@@ -223,6 +223,14 @@ fn the_variable_row_states_the_default_and_the_meaning() {
             "See \"Per-task network policies\".",
         ],
     );
+    let metric = normalise(line_starting(
+        &raw,
+        "| `kubeclaw_scoped_calls_refused_total{reason}` |",
+    ));
+    assert!(
+        metric.contains("`target_denied` (a `cidr` target is inside the operator's deny ranges or outside its allow-list;"),
+        "the metric row says target_denied also counts a target outside the allow-list"
+    );
     let gate = line_starting(&raw, "| `KUBECLAW_TASK_NETWORK_POLICIES` |");
     assert!(
         normalise(gate).contains(&format!("`{VAR}` to accept any `cidr` target")),
@@ -296,7 +304,7 @@ fn the_scopes_section_and_the_subagents_section_state_the_exact_name_rule() {
             "- **Capability tools in a scoped run.**",
             EXACT_NAME,
             "Registry tools selected by `*` stay",
-            "A failed scope lookup counts as scoped.",
+            "A failed scope lookup refuses the admission of a nested run, and counts as scoped at a restart.",
             "| unscoped | `echo__echo`, `echo__fetch` |",
             "| scoped, `tools: [\"*\"]` or `[\"echo__*\"]` | none |",
             "| scoped, `tools: [\"echo__echo\"]` | `echo__echo` |",
@@ -499,7 +507,8 @@ fn project_state_has_the_row_the_bullet_and_the_risks() {
             "no migration; one new environment variable (`KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS`, default empty); one startup warning",
             "no metric (the `target_denied` reason is reused), no RBAC rule, no manifest member and no chart value",
             "highest accepted risk 598 (next is 599)",
-            "a failed scope lookup counts as scoped, and a restart only narrows",
+            "a failed scope lookup refuses the admission of a nested run and counts as scoped only at a restart, which only narrows",
+            "a scoped warm pod that a later call reuses never re-runs the deny, allow-list and ensure checks",
         ],
     );
 }

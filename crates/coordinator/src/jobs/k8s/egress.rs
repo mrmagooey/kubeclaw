@@ -123,7 +123,7 @@ pub(super) fn apply_egress_labels(job_json: &mut serde_json::Value, egress: &Egr
 pub(crate) enum EgressRefusal {
     /// The gate is off and the call would run under an operator profile (the turn layer normally refuses first).
     GateOff(ScopedProfilePod),
-    /// A `cidr` target lies inside the operator's deny ranges.
+    /// A `cidr` target lies inside the operator's deny ranges or outside its allow-list.
     TargetDenied,
     /// The task's network policies could not be ensured (an API error, a 403, or a foreign object in the way).
     PolicyFailed,
@@ -135,7 +135,7 @@ impl std::fmt::Display for EgressRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::GateOff(e) => e.fmt(f),
-            Self::TargetDenied => f.write_str("a target of the task's scope is inside the operator's network deny ranges"),
+            Self::TargetDenied => f.write_str("a target of the task's scope is inside the operator's deny ranges or outside its allow-list"),
             Self::PolicyFailed => f.write_str("the task's network policies could not be applied"),
             Self::Other(e) => e.fmt(f),
         }
@@ -196,7 +196,7 @@ impl K8sJobRunner {
     /// What `tool`'s per-call pod runs under. A bound name whose registered image differs is refused here too
     /// (the tool-call gate refuses first; this is the second lock before anything is created). An unscoped call, and a scoped call with
     /// no profile, behave as before. A scoped call with a profile is refused when the gate is off; with it on, the targets are checked
-    /// against the deny ranges, the task's policies are ensured, and only then is the pod labelled with the task scope. A failure never
+    /// against the deny ranges and the allow-list, the task's policies are ensured, and only then is the pod labelled with the task scope. A failure never
     /// downgrades to an unconfined or profile-labelled pod.
     pub(super) async fn egress_for_scope(
         &self,
