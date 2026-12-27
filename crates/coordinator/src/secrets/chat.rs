@@ -22,9 +22,14 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::service_spec::valid_service_name;
+use crate::turn::TurnDeps;
 use super::writer::{SecretWriteError, SecretWriter};
 
 const COMMAND: &str = "/secret";
+/// The resource a `/secret` attempt is audited against and the weak-channel gate asks for.
+pub(crate) const SECRET_RESOURCE: &str = "secret:user";
+pub(crate) const CHANNEL_REFUSAL: &str =
+    "Keys cannot be set from this channel. Use a verified channel or ask your operator.";
 /// Spec 5.2 step 3: `value = rest of message trimmed, 1..=8192 bytes`.
 pub const MAX_VALUE_BYTES: usize = 8192;
 /// Spec 5.2 step 5: a preview authorises a store for ten minutes.
@@ -390,6 +395,7 @@ pub struct SecretAttempt {
     command: Result<SecretCommand, &'static str>,
     principal: PrincipalId,
     direct: bool,
+    weak: bool,
     pub(crate) conversation_ref: String,
     native_message_id: String,
     pub(crate) idem: Option<String>,
@@ -400,6 +406,7 @@ impl SecretAttempt {
         command: Result<SecretCommand, &'static str>,
         principal: PrincipalId,
         direct: bool,
+        weak: bool,
         inbound: &Inbound,
         idem: Option<String>,
     ) -> Self {
@@ -407,10 +414,15 @@ impl SecretAttempt {
             command,
             principal,
             direct,
+            weak,
             conversation_ref: inbound.conversation_ref.clone(),
             native_message_id: inbound.native_message_id.clone(),
             idem,
         }
+    }
+    /// True when the instance's scheme is `none` or `adapter_attested`.
+    pub(crate) fn weak(&self) -> bool {
+        self.weak
     }
     /// The adapter's id of the message to redact; `None` when the adapter sent none.
     pub fn native_message_id(&self) -> Option<&str> {
@@ -443,12 +455,33 @@ struct Ctx<'a> {
     redaction_declared: bool,
 }
 
+/// A `/secret` message on a weak scheme is honoured only when the instance's capped ceiling holds `invoke secret:user`.
+pub(crate) fn secret_allowed(weak: bool, capped: &kubeclaw_policy::PermissionSet) -> bool {
+    !weak || capped.allows(kubeclaw_policy::Verb::Invoke, SECRET_RESOURCE)
+}
+
+/// `Ok(true)` = honour. Reads the ceiling only when `weak`; nothing is cached.
+async fn channel_may_set_keys(
+    deps: &TurnDeps,
+    instance_id: &str,
+    weak: bool,
+) -> anyhow::Result<bool> {
+    if !weak {
+        return Ok(true);
+    }
+    let report = deps
+        .policy
+        .channel_ceiling(&kubeclaw_store::ChannelInstanceId(instance_id.to_string()))
+        .await?;
+    Ok(secret_allowed(weak, &report.capped))
+}
+
 async fn audit(c: &Ctx<'_>, verdict: &str, reason: &str) {
     let via = format!("channel:{}", c.instance_id);
     if let Err(e) = insert_identity_audit(
         c.pool,
         Some(c.user),
-        "secret:user",
+        SECRET_RESOURCE,
         verdict,
         reason,
         Some(&via),
@@ -463,11 +496,12 @@ async fn audit(c: &Ctx<'_>, verdict: &str, reason: &str) {
 /// Every path ends in a coordinator-authored reply; no path echoes the value or the typed name.
 pub async fn handle_attempt(
     chat: Option<&SecretChat>,
-    pool: &PgPool,
+    deps: &TurnDeps,
     instance_id: &str,
     redaction_declared: bool,
     attempt: SecretAttempt,
 ) -> SecretReply {
+    let weak = attempt.weak();
     let SecretAttempt {
         command,
         principal,
@@ -493,7 +527,7 @@ pub async fn handle_attempt(
         return refuse(NOT_CONFIGURED);
     };
     // 1. linked, non-anonymous, enabled.
-    match user_is_enabled_human(pool, principal.0).await {
+    match user_is_enabled_human(&deps.pool, principal.0).await {
         Ok(true) => {}
         Ok(false) => {
             tracing::info!(outcome = "not_linked", "/secret consumed");
@@ -505,13 +539,26 @@ pub async fn handle_attempt(
         }
     }
     let c = Ctx {
-        pool,
+        pool: &deps.pool,
         chat,
         user: principal.0,
         instance_id,
         conversation_ref: &conversation_ref,
         redaction_declared,
     };
+    // 1b. weakly authenticated channel: the instance's capped ceiling must hold the grant.
+    match channel_may_set_keys(deps, instance_id, weak).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::info!(outcome = "channel_not_verified", "/secret consumed");
+            audit(&c, "deny", "refused;reason=channel_not_verified").await;
+            return refuse(CHANNEL_REFUSAL);
+        }
+        Err(e) => {
+            tracing::error!(error = %e, outcome = "ceiling_unavailable", "reading the channel ceiling for /secret failed");
+            return refuse(TRY_AGAIN);
+        }
+    }
     // 2. DIRECT only.
     if !direct {
         tracing::info!(outcome = "group", "/secret consumed");
@@ -532,7 +579,7 @@ pub async fn handle_attempt(
         SecretCommand::Store { name, value } => (name, Some(value)),
     };
     // 4. resolve: own service by name, else an operator per_user template.
-    let svc = match resolve_service(pool, c.user, &name).await {
+    let svc = match resolve_service(&deps.pool, c.user, &name).await {
         Ok(Some(s)) => s,
         Ok(None) => {
             tracing::info!(outcome = "unknown_service", "/secret consumed");
@@ -742,7 +789,62 @@ async fn unwind(c: &Ctx<'_>, svc: &ServiceRow) {
 
 #[cfg(test)]
 mod tests {
+    use kubeclaw_policy::{Grant, PermissionSet, Verb};
     use super::*;
+
+    fn set(grants: &[(Verb, &str)]) -> PermissionSet {
+        PermissionSet(
+            grants
+                .iter()
+                .map(|(v, r)| Grant {
+                    verb: *v,
+                    resource: kubeclaw_policy::ResourceRef(r.to_string()),
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn secret_allowed_table() {
+        let empty = set(&[]);
+        let su = set(&[(Verb::Invoke, "secret:user")]);
+        let unrelated = set(&[(Verb::Invoke, "tool:web")]);
+        for c in [&empty, &su, &unrelated] {
+            assert!(secret_allowed(false, c), "a non-weak attempt ignores the ceiling");
+        }
+        assert!(!secret_allowed(true, &empty));
+        assert!(secret_allowed(true, &su));
+        assert!(secret_allowed(true, &set(&[(Verb::Invoke, "secret:*")])));
+        assert!(!secret_allowed(true, &set(&[(Verb::Read, "secret:user")])));
+        assert!(!secret_allowed(true, &set(&[(Verb::Invoke, "secret:other")])));
+        assert!(!secret_allowed(true, &set(&[(Verb::Invoke, "tool:*")])));
+        assert!(!secret_allowed(true, &set(&[(Verb::Invoke, "admin:*")])));
+        assert!(secret_allowed(
+            true,
+            &set(&[(Verb::Invoke, "tool:*"), (Verb::Invoke, "secret:user")])
+        ));
+    }
+
+    #[test]
+    fn channel_refusal_text_is_fixed() {
+        assert_eq!(
+            CHANNEL_REFUSAL,
+            "Keys cannot be set from this channel. Use a verified channel or ask your operator."
+        );
+        assert!(!CHANNEL_REFUSAL.contains('{'));
+    }
+
+    #[test]
+    fn secret_resource_is_the_audit_resource() {
+        assert_eq!(SECRET_RESOURCE, "secret:user");
+        let src = include_str!("chat.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        let literal = concat!("\"secret", ":user\"");
+        assert_eq!(code.matches(literal).count(), 1, "only the constant spells the resource");
+        let audit = code.split("async fn audit(").nth(1).unwrap();
+        let audit = audit.split("\n}\n").next().unwrap();
+        assert!(audit.contains("SECRET_RESOURCE,"), "the audit helper uses the constant");
+    }
 
     #[tokio::test]
     async fn a_pending_user_is_not_an_enabled_human() {

@@ -1394,3 +1394,42 @@ async fn put_rejects_unknown_admin_resources_and_accepts_canonical_ones() {
         .unwrap();
     assert!(good.status().is_success(), "{}", good.status());
 }
+
+/// `secret:user` and `secret:*` are ordinary resource strings: an operator can put them in a role (the weak-channel `/secret` opt-in).
+#[tokio::test]
+async fn a_role_with_secret_user_is_accepted() {
+    let (pool, _c) = test_pool().await;
+    let principal = seed_local_user(&pool, "secret-admin", "correct-horse-battery-31").await;
+    grant(&pool, &principal, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "secret-admin", "correct-horse-battery-31").await;
+    for resource in ["secret:user", "secret:*"] {
+        let name = format!("sc-{}", resource.replace([':', '*'], "x"));
+        let put = client
+            .put(format!("http://{addr}/admin/roles/{name}"))
+            .bearer_auth(&token)
+            .json(&json!({"permissions": [{"verb": "invoke", "resource": resource}]}))
+            .send()
+            .await
+            .unwrap();
+        assert!(put.status().is_success(), "{resource}: {}", put.status());
+        let got: Value = client
+            .get(format!("http://{addr}/admin/roles/{name}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            got["permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["verb"] == "invoke" && p["resource"] == resource),
+            "{resource} reads back: {got}"
+        );
+    }
+}

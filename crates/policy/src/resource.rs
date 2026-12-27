@@ -91,6 +91,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn secret_user_matching() {
+        assert!(matches_pattern("secret:user", "secret:user"));
+        assert!(matches_pattern("secret:*", "secret:user"));
+        assert!(!matches_pattern("secret:other", "secret:user"));
+        assert!(!matches_pattern("tool:*", "secret:user"));
+        assert!(!matches_pattern("*", "secret:user"));
+    }
+
+    #[test]
     fn wildcard_matches_any_name_under_kind() {
         assert!(matches_pattern("tool:*", "tool:web_search"));
         assert!(matches_pattern("tool:*", "tool:file_write"));
