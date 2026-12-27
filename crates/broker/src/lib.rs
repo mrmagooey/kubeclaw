@@ -114,8 +114,8 @@ impl Default for Limits {
 /// T1/T15: the broker's real, top-level request dispatch on the 8443
 /// listener -- a hand-rolled `tower::Service`, not an axum route, so that a
 /// CONNECT request is branched off *before* axum's `Router` (and therefore
-/// its extractor stack) ever sees it. `proxy_handler` consumes the request
-/// body as `Bytes`; once that has happened `hyper::upgrade::on` can never
+/// its extractor stack) ever sees it. `proxy_handler` reads the request
+/// body to the end (after its header-only decision); once that has happened `hyper::upgrade::on` can never
 /// fire, because the upgrade must be taken from the request the
 /// connection driver hands out, before any extractor has consumed it. The
 /// same reasoning applies to a WebSocket upgrade handshake, D3,

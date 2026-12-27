@@ -949,6 +949,46 @@ pub async fn spawn_test_broker_gated(
     idle_timeout: Duration,
     job_gate: crate::decision::JobGate,
 ) -> SocketAddr {
+    spawn_test_broker_with_limits(
+        catalog,
+        keyring,
+        resolver,
+        idle_timeout,
+        job_gate,
+        &crate::Limits::default(),
+    )
+    .await
+}
+
+/// As [`spawn_test_broker`], with the request limits (body budget, share, deadlines, cap) set by the caller so a test
+/// can shrink them.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
+pub async fn spawn_test_broker_limited(
+    catalog: ServableCatalog,
+    keyring: crate::token::KeyRing,
+    limits: &crate::Limits,
+) -> SocketAddr {
+    spawn_test_broker_with_limits(
+        catalog,
+        keyring,
+        Arc::new(TokioResolver),
+        DEFAULT_IDLE_TIMEOUT,
+        crate::decision::JobGate::test_bypass(),
+        limits,
+    )
+    .await
+}
+
+#[cfg(any(test, feature = "test-support"))]
+async fn spawn_test_broker_with_limits(
+    catalog: ServableCatalog,
+    keyring: crate::token::KeyRing,
+    resolver: Arc<dyn Resolver>,
+    idle_timeout: Duration,
+    job_gate: crate::decision::JobGate,
+    limits: &crate::Limits,
+) -> SocketAddr {
     let (http_builder, static_pins) = crate::proxy::hardened_client_builder_pinned(&[], None);
     let state = Arc::new(AppState {
         catalog,
@@ -970,7 +1010,7 @@ pub async fn spawn_test_broker_gated(
         public: None,
         job_gate: Arc::new(job_gate),
     });
-    let router = crate::proxy::build_router(state.clone());
+    let router = crate::proxy::build_router_with(state.clone(), limits);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {

@@ -25,14 +25,14 @@
 //! percent-decoded path so neither a bare `..`, a percent-encoded form
 //! (`%2e%2e`, any case), nor a `%2f`-smuggled extra segment slips past.
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use base64::Engine;
 
-use axum::handler::Handler;
 use axum::{
     body::{Body, Bytes},
-    extract::{rejection::BytesRejection, DefaultBodyLimit, Path, State},
+    extract::{Path, State},
     http::{header, HeaderMap, HeaderName, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -41,7 +41,10 @@ use axum::{
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
+use crate::body_budget::{reserve_kib, BodyBudget, BodyReservation, TokenKey};
+use crate::body_read::{read_body, ReadError};
 use crate::decision::{decide, DecisionCtx, Mode, RequestMeta, Route, Scheme, Verdict};
+use crate::Limits;
 use crate::catalog::{Destination, ServableCatalog};
 use crate::egress_report::{reason_word, Actor, Reason, Who};
 use crate::decision::stamp::read_static_secret;
@@ -187,8 +190,9 @@ pub struct AppState {
 }
 
 /// Largest request body the credential proxy (the router fallback, `/s/<uuid>` dynamic egress included)
-/// accepts: the 5 MiB blob cap plus multipart overhead. Applied to the fallback ONLY -- `/verify` keeps its own
-/// (axum default 2 MiB JSON, plus `MAX_VERIFY_MESSAGE_BYTES`) cap.
+/// accepts: the 5 MiB blob cap plus multipart overhead. Enforced by the bounded body reader (`Limits::body_max_bytes`,
+/// by the declared length before any reservation and again while reading) and applied to the fallback ONLY --
+/// `/verify` keeps its own (axum default 2 MiB JSON, plus `MAX_VERIFY_MESSAGE_BYTES`) cap.
 pub const PROXY_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// The control routes (`/keys`, `/keys.jwks`, `/healthz`, `/verify/:entry_id`), shared by the Rust plane's router and the
@@ -209,9 +213,28 @@ pub fn build_control_router(state: Arc<AppState>) -> Router {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
+    build_router_with(state, &Limits::default())
+}
+
+/// The router with explicit limits: the body budget and the limits themselves travel as extensions the fallback
+/// reads. `build_router` is this with the shipped limits.
+pub fn build_router_with(state: Arc<AppState>, limits: &Limits) -> Router {
+    router_with_budget(state, limits, BodyBudget::new(limits))
+}
+
+/// As `build_router_with`, over a budget the caller keeps a handle on, so a test can watch what is reserved.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_router_with_budget(state: Arc<AppState>, limits: &Limits, budget: BodyBudget) -> Router {
+    router_with_budget(state, limits, budget)
+}
+
+fn router_with_budget(state: Arc<AppState>, limits: &Limits, budget: BodyBudget) -> Router {
     control_routes()
-        .fallback(proxy_handler.layer(DefaultBodyLimit::max(PROXY_MAX_BODY_BYTES)))
+        .fallback(proxy_handler)
         .with_state(state)
+        .layer(axum::Extension(budget))
+        .layer(axum::Extension(Arc::new(limits.clone())))
 }
 
 /// `GET /keys`: publishes the broker's verify-only key set (JWKS-style).
@@ -768,68 +791,184 @@ pub(crate) fn entry_label(state: &AppState, path: &str) -> String {
     crate::decision::path_entry_label(state, path)
 }
 
-/// The request-counting front door of the fallback proxy route; the decision logic is `proxy_inner`.
+/// The request-counting front door of the fallback proxy route; the decision logic is `proxy_inner`. One parameter per
+/// extractor, as axum builds a handler.
+#[allow(clippy::too_many_arguments)]
 async fn proxy_handler(
     State(state): State<Arc<AppState>>,
+    axum::Extension(budget): axum::Extension<BodyBudget>,
+    axum::Extension(limits): axum::Extension<Arc<Limits>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     peer: Option<axum::Extension<crate::PeerAddr>>,
-    body: Result<Bytes, BytesRejection>,
+    body: Body,
 ) -> Response {
     let entry = entry_label(&state, uri.path());
-    let resp = proxy_inner(State(state), method, uri, headers, peer, body).await;
+    let input = ProxyInput { budget, limits, method, uri, headers, peer, body };
+    let resp = proxy_inner(state, input).await;
     crate::metrics::record_response(&entry, &resp);
     resp
 }
 
-async fn proxy_inner(
-    State(state): State<Arc<AppState>>,
+/// Everything `proxy_inner` takes from the request and the router's extensions.
+struct ProxyInput {
+    budget: BodyBudget,
+    limits: Arc<Limits>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     peer: Option<axum::Extension<crate::PeerAddr>>,
-    body: Result<Bytes, BytesRejection>,
-) -> Response {
-    // A body over `PROXY_MAX_BODY_BYTES` (or one that fails mid-read) is refused with the broker's opaque error
-    // shape, not axum's default rejection text.
-    let body = match body {
-        Ok(b) => b,
-        Err(rejection) => {
-            let status = rejection.status();
-            let public = if status == StatusCode::PAYLOAD_TOO_LARGE {
-                "request too large"
-            } else {
-                "bad request body"
-            };
-            return opaque_error(
-                status,
-                format!("proxy request body refused: {rejection}"),
-                public,
-            );
-        }
+    body: Body,
+}
+
+/// The length a request declares for its body: `None` when it sends no `Content-Length` or sends a
+/// `Transfer-Encoding` (the body then has no declared length). A repeated or non-numeric `Content-Length` is
+/// malformed, as hyper treats it.
+pub(crate) fn declared_length(headers: &HeaderMap) -> Result<Option<u64>, ReadError> {
+    if headers.contains_key(header::TRANSFER_ENCODING) {
+        return Ok(None);
+    }
+    let mut values = headers.get_all(header::CONTENT_LENGTH).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
     };
-    let target = uri
+    if values.next().is_some() {
+        return Err(ReadError::Malformed);
+    }
+    let text = first.to_str().map_err(|_| ReadError::Malformed)?;
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ReadError::Malformed);
+    }
+    text.parse::<u64>().map(Some).map_err(|_| ReadError::Malformed)
+}
+
+/// Whether the request sends a body at all: a positive declared length or a `Transfer-Encoding`.
+fn sends_a_body(headers: &HeaderMap, declared: Option<u64>) -> bool {
+    headers.contains_key(header::TRANSFER_ENCODING) || declared.is_some_and(|n| n > 0)
+}
+
+/// Why the request's body was not taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyRefusal {
+    Read(ReadError),
+    Budget(crate::body_budget::Refusal),
+}
+
+impl From<ReadError> for BodyRefusal {
+    fn from(e: ReadError) -> Self {
+        BodyRefusal::Read(e)
+    }
+}
+
+impl BodyRefusal {
+    fn into_response(self) -> Response {
+        match self {
+            BodyRefusal::Read(e) => body_refusal(e),
+            BodyRefusal::Budget(reason) => budget_refusal(reason),
+        }
+    }
+}
+
+fn body_refusal(e: ReadError) -> Response {
+    opaque_error(
+        e.status(),
+        format!("proxy request body refused: {e:?}"),
+        e.public(),
+    )
+}
+
+fn budget_refusal(reason: crate::body_budget::Refusal) -> Response {
+    crate::metrics::body_budget_refused(reason.label());
+    let mut resp = opaque_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        format!("request body budget refused: {}", reason.label()),
+        "body budget exhausted",
+    );
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    resp
+}
+
+/// Reserves budget for the request's body and reads it. A request that sends no body reserves nothing and reads
+/// nothing. A declared length over the cap is refused before any reservation. The reservation lives until the caller
+/// drops it.
+async fn read_request_body(
+    budget: &BodyBudget,
+    limits: &Limits,
+    headers: &HeaderMap,
+    key: TokenKey,
+    body: Body,
+) -> Result<(Bytes, Option<BodyReservation>), BodyRefusal> {
+    let declared = declared_length(headers)?;
+    if !sends_a_body(headers, declared) {
+        return Ok((Bytes::new(), None));
+    }
+    if declared.is_some_and(|n| n > limits.body_max_bytes as u64) {
+        return Err(ReadError::TooLarge.into());
+    }
+    let reservation = budget
+        .reserve(key, reserve_kib(declared, limits))
+        .map_err(BodyRefusal::Budget)?;
+    let bytes = read_body(body, declared, limits).await?;
+    Ok((bytes, Some(reservation)))
+}
+
+/// The decision, then the request. Pass one decides on the headers alone: a `Deny` answers without a body ever being
+/// read. An `Allow` reads the body under a reservation; one that needs the body (a body credential position, or the
+/// dynamic route) is decided again with it and only that second verdict is acted on; the others are sent with the
+/// pass-one `Allow`.
+async fn proxy_inner(state: Arc<AppState>, mut input: ProxyInput) -> Response {
+    let target = input
+        .uri
         .path_and_query()
-        .map_or_else(|| uri.path().to_string(), |pq| pq.as_str().to_string());
-    let peer = crate::decision::probe_peer(Mode::Path, &target, peer.map(|axum::Extension(p)| p.0));
-    let meta = RequestMeta {
+        .map_or_else(|| input.uri.path().to_string(), |pq| pq.as_str().to_string());
+    let peer = crate::decision::probe_peer(
+        Mode::Path,
+        &target,
+        input.peer.take().map(|axum::Extension(p)| p.0),
+    );
+    let peer_ip = peer.map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |p| p.ip());
+    let meta = |body: Option<Bytes>| RequestMeta {
         mode: Mode::Path,
-        method: method.clone(),
-        target,
-        headers: headers.clone(),
-        body: Some(body.clone()),
+        method: input.method.clone(),
+        target: target.clone(),
+        headers: input.headers.clone(),
+        body,
         peer,
     };
-    match decide(&DecisionCtx::new(&state), meta).await {
-        Verdict::Deny(deny) => deny.into_response(),
-        Verdict::Allow(allow) if allow.route == Route::Public => {
-            crate::public::handle(&state, method, headers, body, *allow).await
+    let ctx = DecisionCtx::new(&state);
+    let first = match decide(&ctx, meta(None)).await {
+        Verdict::Deny(deny) => return deny.into_response(),
+        Verdict::Allow(allow) => *allow,
+    };
+    let body = std::mem::take(&mut input.body);
+    let (bytes, reservation) =
+        match read_request_body(
+            &input.budget,
+            &input.limits,
+            &input.headers,
+            TokenKey::of(&first, peer_ip),
+            body,
+        )
+        .await
+        {
+            Ok(read) => read,
+            Err(refusal) => return refusal.into_response(),
+        };
+    let allow = if first.needs_body || first.route == Route::Dynamic {
+        match decide(&ctx, meta(Some(bytes.clone()))).await {
+            Verdict::Deny(deny) => return deny.into_response(),
+            Verdict::Allow(allow) => *allow,
         }
-        Verdict::Allow(allow) if allow.route == Route::Dynamic => {
-            crate::dynamic::handle(&state, method, headers, body, *allow).await
-        }
-        Verdict::Allow(allow) => send_static(&state, method, headers, body, *allow).await,
+    } else {
+        first
+    };
+    let ProxyInput { method, headers, .. } = input;
+    match allow.route {
+        Route::Public => crate::public::handle(&state, method, headers, bytes, reservation, allow).await,
+        Route::Dynamic => crate::dynamic::handle(&state, method, headers, bytes, reservation, allow).await,
+        _ => send_static(&state, method, headers, bytes, reservation, allow).await,
     }
 }
 
@@ -839,6 +978,7 @@ async fn send_static(
     method: Method,
     headers: HeaderMap,
     body: Bytes,
+    reservation: Option<BodyReservation>,
     allow: crate::decision::Allow,
 ) -> Response {
     let who = Actor::who(&allow.actor);
@@ -878,7 +1018,10 @@ async fn send_static(
         .headers(out_headers)
         .body(body);
 
-    match upstream_req.send().await {
+    let sent = upstream_req.send().await;
+    // The upload has gone out: its budget returns before the response is relayed, however long that takes.
+    drop(reservation);
+    match sent {
         Ok(resp) => {
             if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
                 // This path has no upgrade machinery, so a 101 here is always a denial-shaped event, never a
@@ -1023,6 +1166,7 @@ mod tests {
             Method::GET,
             HeaderMap::new(),
             Bytes::new(),
+            None,
             plain_allow(port, &[outside], ""),
         )
         .await;
@@ -1035,6 +1179,7 @@ mod tests {
             Method::GET,
             HeaderMap::new(),
             Bytes::new(),
+            None,
             plain_allow(port, &[inside], "3f2b6d1e-8a54-4c1f-9d57-0a1b2c3d4e5f"),
         )
         .await;
@@ -1379,6 +1524,7 @@ mod tests {
 #[cfg(test)]
 mod verify_handler_tests {
     use super::*;
+    use axum::http::HeaderValue;
     use crate::catalog::{Catalog, CredentialId};
     use crate::token::KeyRing;
     use axum::body::Body as ReqBody;
@@ -1776,6 +1922,7 @@ mod verify_handler_tests {
             .method("POST")
             .uri(path)
             .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CONTENT_LENGTH, len)
             .body(ReqBody::from(vec![b'a'; len]))
             .unwrap();
         app.clone().oneshot(req).await.unwrap()
@@ -1783,22 +1930,102 @@ mod verify_handler_tests {
 
     #[tokio::test]
     async fn proxy_fallback_accepts_3_mib_and_refuses_9_mib_with_the_opaque_shape() {
-        let (app, _keyring, _dir) = test_app_with_verify_entry("v0secret").await;
-        // 3 MiB is over axum's 2 MiB default but under the proxy cap: it reaches routing (no such entry -> 404).
-        let ok = post_raw(&app, "/no-such-entry/x", 3 * 1024 * 1024).await;
-        assert_eq!(ok.status(), StatusCode::NOT_FOUND);
-        // The cap is exactly PROXY_MAX_BODY_BYTES.
-        let at_cap = post_raw(&app, "/no-such-entry/x", PROXY_MAX_BODY_BYTES).await;
-        assert_eq!(at_cap.status(), StatusCode::NOT_FOUND);
-        let over = post_raw(&app, "/no-such-entry/x", PROXY_MAX_BODY_BYTES + 1).await;
+        let catalog = Catalog::from_json(&serde_json::json!({
+            "entries": [{
+                "id": "open",
+                "host": "93.184.216.34",
+                "port": 443,
+                "position": "header",
+                "base_url_envs": {}
+            }]
+        }))
+        .unwrap();
+        let (app, _keyring, _dir) = test_app_with_catalog(catalog).await;
+        // The cap is exactly PROXY_MAX_BODY_BYTES: a declared length over it is refused after the decision allowed
+        // the request and before any body byte is read or any budget is reserved.
+        let over = post_raw(&app, "/open/x", PROXY_MAX_BODY_BYTES + 1).await;
         assert_eq!(over.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let big = post_raw(&app, "/no-such-entry/x", 9 * 1024 * 1024).await;
+        let big = post_raw(&app, "/open/x", 9 * 1024 * 1024).await;
         assert_eq!(big.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let bytes = http_body_util::BodyExt::collect(big.into_body())
             .await
             .unwrap()
             .to_bytes();
         assert_eq!(&bytes[..], b"request too large");
+        // A request the decision denies is answered from its headers, whatever length it declares.
+        let denied = post_raw(&app, "/no-such-entry/x", 9 * 1024 * 1024).await;
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn the_declared_length_header_parses_strictly() {
+        let with = |pairs: &[(&str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.append(
+                    HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    HeaderValue::from_str(v).unwrap(),
+                );
+            }
+            h
+        };
+        assert_eq!(declared_length(&with(&[])), Ok(None));
+        assert_eq!(declared_length(&with(&[("content-length", "0")])), Ok(Some(0)));
+        assert_eq!(declared_length(&with(&[("content-length", "1234")])), Ok(Some(1234)));
+        for bad in ["", "-1", "+5", "12a", " 5", "0x10", "99999999999999999999999"] {
+            assert_eq!(
+                declared_length(&with(&[("content-length", bad)])),
+                Err(ReadError::Malformed),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            declared_length(&with(&[("content-length", "5"), ("content-length", "5")])),
+            Err(ReadError::Malformed)
+        );
+        // A Transfer-Encoding request has no declared length, whatever else it says.
+        let chunked = with(&[("transfer-encoding", "chunked"), ("content-length", "5")]);
+        assert_eq!(declared_length(&chunked), Ok(None));
+        assert!(sends_a_body(&chunked, None));
+        assert_eq!(
+            reserve_kib(None, &Limits::default()),
+            Limits::default().chunked_reserve_kib
+        );
+    }
+
+    #[tokio::test]
+    async fn a_get_without_a_body_reserves_nothing_and_reads_nothing() {
+        let budget = BodyBudget::new(&Limits::default());
+        let full = budget.available_kib();
+        let key = TokenKey::Entry { entry: "e".into(), peer: Ipv4Addr::LOCALHOST.into() };
+        // A body that would fail the moment it is polled: it is never touched.
+        let poisoned = Body::from_stream(futures_util::stream::once(async {
+            Err::<Bytes, std::io::Error>(std::io::Error::other("polled"))
+        }));
+        let (bytes, reservation) =
+            read_request_body(&budget, &Limits::default(), &HeaderMap::new(), key.clone(), poisoned)
+                .await
+                .unwrap();
+        assert!(bytes.is_empty() && reservation.is_none());
+        assert_eq!(budget.available_kib(), full);
+        let mut zero = HeaderMap::new();
+        zero.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        let (bytes, reservation) =
+            read_request_body(&budget, &Limits::default(), &zero, key.clone(), Body::empty())
+                .await
+                .unwrap();
+        assert!(bytes.is_empty() && reservation.is_none());
+        // Positive control: a declared body reserves while its guard lives.
+        let mut five = HeaderMap::new();
+        five.insert(header::CONTENT_LENGTH, HeaderValue::from_static("5"));
+        let (bytes, reservation) =
+            read_request_body(&budget, &Limits::default(), &five, key, Body::from("hello"))
+                .await
+                .unwrap();
+        assert_eq!(&bytes[..], b"hello");
+        assert_eq!(budget.available_kib(), full - 1);
+        drop(reservation);
+        assert_eq!(budget.available_kib(), full);
     }
 
     #[tokio::test]

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use kubeclaw_broker::connect::{Resolver, TunnelConcurrency};
 use kubeclaw_broker::dynamic::{private_shared_space, HostMapResolver};
-use kubeclaw_broker::proxy::{build_router, AppState, LOG_LINES};
+use kubeclaw_broker::proxy::{AppState, LOG_LINES};
 use kubeclaw_broker::{
     Catalog, CatalogEntry, CredentialId, CredentialPosition, Destination, FileSecretStore, KeyRing, PublicPolicy,
     TcpPolicy,
@@ -141,6 +141,15 @@ fn dns(pairs: &[(&str, Vec<IpAddr>)]) -> Arc<dyn Resolver> {
 }
 
 async fn spawn_broker(entries: Vec<CatalogEntry>, resolver: Arc<dyn Resolver>) -> (SocketAddr, KeyRing) {
+    let (addr, keyring, _budget) = spawn_broker_with_budget(entries, resolver).await;
+    (addr, keyring)
+}
+
+/// As `spawn_broker`, also returning the body budget the router reserves from.
+async fn spawn_broker_with_budget(
+    entries: Vec<CatalogEntry>,
+    resolver: Arc<dyn Resolver>,
+) -> (SocketAddr, KeyRing, kubeclaw_broker::body_budget::BodyBudget) {
     ensure_crypto_provider();
     init_log_sink();
     let internal: Vec<ipnet::Ipv4Net> = vec!["203.0.113.0/24".parse().unwrap(), "10.96.0.0/12".parse().unwrap()];
@@ -166,7 +175,9 @@ async fn spawn_broker(entries: Vec<CatalogEntry>, resolver: Arc<dyn Resolver>) -
         public: None,
         job_gate: Arc::new(kubeclaw_broker::decision::JobGate::test_bypass()),
     });
-    let router = build_router(state.clone());
+    let limits = kubeclaw_broker::Limits::default();
+    let budget = kubeclaw_broker::body_budget::BodyBudget::new(&limits);
+    let router = kubeclaw_broker::proxy::build_router_with_budget(state.clone(), &limits, budget.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -177,7 +188,7 @@ async fn spawn_broker(entries: Vec<CatalogEntry>, resolver: Arc<dyn Resolver>) -
         .await
         .unwrap();
     });
-    (addr, keyring)
+    (addr, keyring, budget)
 }
 
 fn token(keyring: &KeyRing, who: &str, creds: &[&str]) -> String {
@@ -683,4 +694,22 @@ async fn the_cap_is_shared_by_literal_and_name_connections_of_one_entry() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(freed, "closing a pipe must free its slot");
+}
+
+#[tokio::test]
+async fn connect_is_not_counted_against_the_body_budget() {
+    let port = spawn_banner_upstream().await;
+    let (broker, keyring, budget) = spawn_broker_with_budget(
+        vec![tcp_entry("tc-budget", &["db.tcp.test"], local_cidrs(), &[port])],
+        dns(&[("db.tcp.test", vec![local()])]),
+    )
+    .await;
+    let full = budget.available_kib();
+    let tok = token(&keyring, "tc-budget-p", &["tc-budget"]);
+    let authority = format!("{}:{port}", local());
+    let (head, mut sock) = connect_raw(broker, &authority, &[("Proxy-Authorization", basic(&tok))]).await;
+    assert_eq!(status(&head), 200, "{head}");
+    assert_eq!(read_banner(&mut sock).await, BANNER);
+    assert_eq!(budget.available_kib(), full, "an open tunnel holds no body budget");
+    assert_eq!(budget.keys_in_flight(), 0);
 }

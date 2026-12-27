@@ -1422,6 +1422,26 @@ async fn json_body_position_refuses_a_malformed_request_before_the_secret_store_
 }
 
 #[tokio::test]
+async fn a_dynamic_request_runs_its_json_precheck_with_the_body() {
+    // The secret is absent: a body that passes the precheck reaches the secret read (424), one that fails it is
+    // refused 400 before it. The verdict depends on the body, so it is decided with the body in hand.
+    let f = Fixture::new(Opts {
+        position: ServicePosition::JsonBody { field: "api_key".into() },
+        secret_present: false,
+        ..Opts::bearer()
+    }).await;
+    let refused = send(f.broker, Method::POST, Some(&f.token()), f.svc, "/x", |b| {
+        b.header("content-type", "application/json").body("[1]")
+    }).await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let passed = send(f.broker, Method::POST, Some(&f.token()), f.svc, "/x", |b| {
+        b.header("content-type", "application/json").body(r#"{"a":1}"#)
+    }).await;
+    assert_eq!(passed.status(), StatusCode::FAILED_DEPENDENCY);
+    assert_eq!(f.upstream_hits(), 0);
+}
+
+#[tokio::test]
 async fn query_position_redirect_is_returned_unfollowed() {
     let evil_pki = make_pki();
     let (_evil, evil_hits) = spawn_tls_upstream(&evil_pki, None).await;

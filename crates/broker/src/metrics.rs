@@ -228,7 +228,6 @@ pub(crate) fn pod_binding(mode: &'static str, outcome: &'static str) {
 }
 
 /// Counts one request refused by the body budget: `reason` is `token` (the identity's share) or `global`.
-#[allow(dead_code)] // consumed by the proxy handler
 pub(crate) fn body_budget_refused(reason: &'static str) {
     BODY_BUDGET_REFUSED.inc(&[reason]);
 }

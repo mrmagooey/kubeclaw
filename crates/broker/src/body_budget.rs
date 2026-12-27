@@ -23,7 +23,6 @@ pub enum TokenKey {
 
 impl TokenKey {
     /// The key of a decided request: its actor when it has one, else its entry and the connection's peer address.
-    #[allow(dead_code)] // consumed by the proxy handler
     pub(crate) fn of(allow: &crate::decision::Allow, peer: IpAddr) -> TokenKey {
         match &allow.actor {
             Some(a) => TokenKey::Identity {
