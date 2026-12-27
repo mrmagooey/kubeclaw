@@ -109,7 +109,7 @@ reference/tool-http-get/* turn egress cred_positions turn_control session_pin
 reference/tool-http-request/* secret_backends
 reference/tool-workspace-read/* attachments
 reference/tcp-echo/* tcp_entries tunnel
-reference/fake-llm/* turn context findings attachments websocket capability_composition attachment_handles small_interface_items parallel_tool_calls subagents llm_routing voice gateway_gaps
+reference/fake-llm/* turn context findings attachments websocket capability_composition attachment_handles small_interface_items parallel_tool_calls subagents llm_routing voice gateway_gaps schedule_lifecycle background_jobs
 conformance/* capability capability_conformance hook_extensions task_complete_hook guard_hooks task_target_scope
 deploy/components/metrics/* metrics_endpoint runtime_visibility install_render deploy_ops_render
 crates/coordinator/src/metrics.rs metrics_endpoint
