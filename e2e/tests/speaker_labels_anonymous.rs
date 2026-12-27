@@ -178,6 +178,11 @@ fn labels_survive_a_compaction() -> Result<()> {
 
     h.say(NATIVE_USER, &conv, "hello first")?;
     h.say(NO_IDENTITY, &conv, "hello from nobody")?;
+    // Large linked messages after the anonymous row: the kept tail must hold more than a quarter of the window, so the cut moves past
+    // the anonymous row (a few short rows would fold only the first one). Each is under the render cap and the adapter limit.
+    for i in 0..3 {
+        h.say(NATIVE_USER, &conv, &format!("{i}{}", "y".repeat(90_000)))?;
+    }
     // Reported input tokens past the compaction threshold: the compaction runs before the next LLM call.
     h.say(NATIVE_USER, &conv, "PAD_TOKENS:200000 padded")?;
     h.say(NATIVE_USER, &conv, "second")?;
@@ -189,6 +194,26 @@ fn labels_survive_a_compaction() -> Result<()> {
     ensure!(
         summaries.trim().parse::<i64>().unwrap_or(0) >= 1,
         "the conversation did not compact: {summaries:?}"
+    );
+    // The summary must cover the anonymous row, so only the summarised-sender read can keep the labels on.
+    let (anon, covers) = (
+        psql_scalar(&format!(
+            "SELECT m.id FROM message m JOIN conversation c ON c.id = m.conversation_id \
+             WHERE c.channel_instance_id = '{}' AND c.conversation_ref = '{conv}' AND m.role = 'user' \
+             AND m.content #>> '{{}}' = 'hello from nobody' ORDER BY m.id LIMIT 1",
+            h.channel
+        ))?,
+        psql_scalar(&format!(
+            "SELECT coalesce(max(s.covers_through_message_id), 0) FROM conversation_summary s \
+             JOIN conversation c ON c.id = s.conversation_id \
+             WHERE c.channel_instance_id = '{}' AND c.conversation_ref = '{conv}'",
+            h.channel
+        ))?,
+    );
+    let (anon, covers): (i64, i64) = (anon.trim().parse()?, covers.trim().parse()?);
+    ensure!(
+        anon > 0 && covers >= anon,
+        "the summary (covers through {covers}) does not reach the anonymous row ({anon}): the test would not exercise the summarised-sender read"
     );
     let after = h.say(NATIVE_USER, &conv, "SHOW_TRAILING_USER")?;
     ensure!(
