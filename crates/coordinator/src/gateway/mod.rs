@@ -1577,7 +1577,7 @@ async fn peer_method_fallback(axum::extract::State(state): axum::extract::State<
 /// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `POST /v1/chat/completions`,
 /// `GET /healthz`, `POST /mcp`, `POST /v1/agent-runs` (a background start), `GET /v1/agent-runs`, `GET /v1/agent-runs/:id`,
 /// `POST /v1/agent-runs/:id/cancel` (the read, list and cancel routes of capability-started runs), `POST /v1/tasks/:external_id/complete` and
-/// `POST /v1/tasks/:external_id/delegation`, `POST /v1/tasks/:external_id/progress`, `GET /v1/tasks/:external_id` (a capability's read of its own task), `POST /v1/egress-events` (the broker's egress reports), the Job-side routes
+/// `POST /v1/tasks/:external_id/delegation`, `POST /v1/tasks/:external_id/progress`, `GET /v1/tasks/:external_id` (a capability's read of its own task), `POST /v1/tasks/:external_id/extend` (it moves the deadline of its own running task later), `POST /v1/egress-events` (the broker's egress reports), the Job-side routes
 /// `POST /v1/tasks/self/progress`, `POST /v1/tasks/self/output` and `POST /v1/tasks/self/output/finish`
 /// (keyed by the delegation's own task id; the static `self` segment wins for these three paths only: matchit
 /// backtracks to `:external_id` for `/v1/tasks/self/complete` and `/self/delegation`. `self` is still a reserved
@@ -1630,6 +1630,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route(
             "/v1/tasks/:external_id/progress",
             post(tasks::progress_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/tasks/:external_id/extend",
+            post(task_state::extend_handler).fallback(method_not_allowed),
         )
         .route(
             "/v1/tasks/self/progress",
@@ -1753,6 +1757,7 @@ mod tests {
             ("attachments", "GET", "/v1/attachments/h"),
             ("tasks", "POST", "/v1/tasks/t1/complete"),
             ("tasks", "GET", "/v1/tasks/t1"),
+            ("tasks", "POST", "/v1/tasks/t1/extend"),
             ("task_self", "POST", "/v1/tasks/self/progress"),
             ("agent_runs", "POST", "/v1/agent-runs"),
             ("agent_runs", "GET", "/v1/agent-runs"),

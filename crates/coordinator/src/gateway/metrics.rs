@@ -574,6 +574,7 @@ mod tests {
             ("/v1/service-token", "exchange"),
             ("/v1/tasks/x/complete", "tasks"),
             ("/v1/tasks/x", "tasks"),
+            ("/v1/tasks/x/extend", "tasks"),
             ("/v1/tasks/self/output", "task_self"),
             ("/v1/agent-runs", "agent_runs"),
             ("/v1/broker/jobs/abc", "broker_jobs"),

@@ -3202,3 +3202,110 @@ async fn own_view_reads_status_and_overdue_on_the_database_clock() {
         .unwrap();
     assert!(task::own_view(&w.pool, "echo", "t-a").await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn extend_deadline_outcomes() {
+    use kubeclaw_store::task::ExtendOutcome;
+    let w = world().await;
+    let row = created(&w, "echo", "x-1").await;
+    // Extended: the row comes back with created_at + n.
+    match task::extend_deadline(&w.pool, row.id, 7200).await.unwrap() {
+        ExtendOutcome::Extended(r) => {
+            assert_eq!(r.deadline_at, row.created_at + chrono::Duration::seconds(7200));
+            assert_eq!(r.status, TaskStatus::Running);
+        }
+        other => panic!("{other:?}"),
+    }
+    // Equal is a no-op that still answers Extended; smaller is Earlier (the task is live).
+    assert!(matches!(
+        task::extend_deadline(&w.pool, row.id, 7200).await.unwrap(),
+        ExtendOutcome::Extended(_)
+    ));
+    assert!(matches!(
+        task::extend_deadline(&w.pool, row.id, 7199).await.unwrap(),
+        ExtendOutcome::Earlier
+    ));
+    // Not live: completed, cancelled, timed out, overdue.
+    for state in ["completed", "cancelled", "timed_out", "overdue"] {
+        let r = created(&w, "echo", &format!("nl-{state}")).await;
+        match state {
+            "completed" => {
+                task::complete_task(
+                    &w.pool,
+                    "capability",
+                    "echo",
+                    &r.external_id,
+                    &json!([{"type": "text", "text": "x"}]),
+                    false,
+                    ResultFiltered::None,
+                )
+                .await
+                .unwrap();
+            }
+            "cancelled" => {
+                task::admin_cancel_task(&w.pool, r.id, w.principal).await.unwrap();
+            }
+            _ => {
+                sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = $1")
+                    .bind(r.id.0)
+                    .execute(&w.pool)
+                    .await
+                    .unwrap();
+                if state == "timed_out" {
+                    assert!(task::timeout_overdue(&w.pool, 100).await.unwrap().contains(&r.id));
+                }
+            }
+        }
+        let before = task::get_task(&w.pool, r.id).await.unwrap().unwrap().deadline_at;
+        assert!(
+            matches!(task::extend_deadline(&w.pool, r.id, 7200).await.unwrap(), ExtendOutcome::NotLive),
+            "{state}"
+        );
+        assert_eq!(task::get_task(&w.pool, r.id).await.unwrap().unwrap().deadline_at, before);
+    }
+    // Only capability rows are touched: an agent row and a job row of the same shape are NotLive.
+    for (i, source) in ["agent", "job"].iter().enumerate() {
+        let r = created(&w, "echo", &format!("src-{i}")).await;
+        sqlx::query("UPDATE task SET source = $2, external_id = $2 || ':' || id::text, external_key = $2 || ':' || id::text WHERE id = $1")
+            .bind(r.id.0)
+            .bind(*source)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        let before = task::get_task(&w.pool, r.id).await.unwrap().unwrap().deadline_at;
+        assert!(
+            matches!(task::extend_deadline(&w.pool, r.id, 7200).await.unwrap(), ExtendOutcome::NotLive),
+            "{source}"
+        );
+        assert_eq!(task::get_task(&w.pool, r.id).await.unwrap().unwrap().deadline_at, before);
+    }
+    // An unknown id is NotLive.
+    assert!(matches!(
+        task::extend_deadline(&w.pool, TaskId(uuid::Uuid::new_v4()), 7200).await.unwrap(),
+        ExtendOutcome::NotLive
+    ));
+}
+
+#[tokio::test]
+async fn an_extension_after_the_task_ended_is_not_live_never_extended() {
+    use kubeclaw_store::task::ExtendOutcome;
+    let w = world().await;
+    let row = created(&w, "echo", "race-1").await;
+    task::complete_task(
+        &w.pool,
+        "capability",
+        "echo",
+        "race-1",
+        &json!([{"type": "text", "text": "x"}]),
+        false,
+        ResultFiltered::None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        task::extend_deadline(&w.pool, row.id, 7200).await.unwrap(),
+        ExtendOutcome::NotLive
+    ));
+    let after = task::get_task(&w.pool, row.id).await.unwrap().unwrap();
+    assert_eq!((after.status, after.deadline_at), (TaskStatus::Completed, row.deadline_at));
+}

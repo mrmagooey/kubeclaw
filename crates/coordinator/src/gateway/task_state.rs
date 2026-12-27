@@ -1,20 +1,26 @@
-//! `GET /v1/tasks/:external_id`: a capability reads the state of its own task.
+//! `GET /v1/tasks/:external_id` (a capability reads the state of its own task) and `POST /v1/tasks/:external_id/extend`
+//! (it moves the deadline of its own running task later).
 //!
 //! The handler reuses the pipeline pieces of [`super::tasks`], so an unknown id, another capability's id and an erased
 //! row all leave through the one shared empty 404. The answer carries the EFFECTIVE status (a running row past its
 //! deadline reads `timed_out` before the sweep writes it) and a closed end vocabulary; it never carries the cancel
 //! cause, the actor identity, the description, the result or the progress note.
 
+use super::error::Reason;
 use super::permits::Pool;
 use super::tasks::{admit_caller, check_id, check_kind_and_via, not_found, Refusal};
+use super::wire::{has_duplicate_top_level_key, read_capped_body_with};
 use super::{authenticate, internal, GatewayState};
 use crate::task::cap_notice;
+use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{header::CACHE_CONTROL, HeaderMap};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
-use kubeclaw_store::task::{self, OwnTaskView, TaskStatus};
+use kubeclaw_store::task::{
+    self, ExtendOutcome, OwnTaskView, TaskRow, TaskStatus, MAX_DEADLINE_SECONDS,
+};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -62,6 +68,7 @@ pub(crate) fn state_view(v: &OwnTaskView) -> Option<TaskState> {
             end_reason: None,
             actor: None,
         },
+        // The sweep has written the row: its `ended_at` is real. The overdue-running arm above stays null until then.
         TaskStatus::TimedOut => deadline(v.ended_at),
         TaskStatus::Completed => TaskState {
             status: "completed",
@@ -142,6 +149,123 @@ async fn get_run(
         "end_reason": s.end_reason,
         "actor": s.actor,
     });
+    Ok(([(CACHE_CONTROL, "no-store")], Json(body)).into_response())
+}
+
+/// Body cap of `extend`: one small member.
+pub(crate) const EXTEND_BODY_CAP_BYTES: usize = 1024;
+
+const DEADLINE_RANGE: &str =
+    "invalid_deadline: deadline_seconds must be an integer from 1 to 604800";
+const DEADLINE_EARLIER: &str =
+    "invalid_deadline: the new deadline cannot be earlier than the current one";
+
+/// The shape of the extend body, in memory, before any database access: a JSON object with no repeated top-level key and a
+/// `deadline_seconds` member, returned untyped (its value is judged by [`check_deadline`] only after the task is found and
+/// known to be running). Order: not JSON, not an object, duplicate key, missing member.
+pub(crate) fn parse_extend_body(body: &[u8]) -> Result<Value, Reason> {
+    let v: Value = serde_json::from_slice(body)
+        .map_err(|_| Reason::InvalidRequest("invalid_request_error: body is not valid JSON"))?;
+    let obj = v.as_object().ok_or(Reason::InvalidRequest(
+        "invalid_request_error: body must be a JSON object",
+    ))?;
+    if has_duplicate_top_level_key(body) {
+        return Err(Reason::InvalidRequest(
+            "invalid_request_error: duplicate keys in the request body",
+        ));
+    }
+    obj.get("deadline_seconds")
+        .cloned()
+        .ok_or(Reason::InvalidRequest(
+            "invalid_request_error: deadline_seconds is required",
+        ))
+}
+
+/// The requested number of seconds since creation: a JSON integer in `1..=MAX_DEADLINE_SECONDS` whose deadline
+/// (`created_at + n`) is not earlier than the current one.
+pub(crate) fn check_deadline(
+    created_at: DateTime<Utc>,
+    current: DateTime<Utc>,
+    member: &Value,
+) -> Result<u64, Reason> {
+    let n = member
+        .as_u64()
+        .filter(|n| (1..=MAX_DEADLINE_SECONDS).contains(n))
+        .ok_or(Reason::InvalidRequest(DEADLINE_RANGE))?;
+    let secs = i64::try_from(n).map_err(|_| Reason::InvalidRequest(DEADLINE_RANGE))?;
+    if created_at + chrono::Duration::seconds(secs) < current {
+        return Err(Reason::InvalidRequest(DEADLINE_EARLIER));
+    }
+    Ok(n)
+}
+
+/// The answer to the guarded write: the extended row, or the refusal for a task that ended (409) or whose deadline a
+/// concurrent extension moved past this value (400).
+pub(crate) fn extend_response(outcome: ExtendOutcome) -> Result<TaskRow, Reason> {
+    match outcome {
+        ExtendOutcome::Extended(row) => Ok(row),
+        ExtendOutcome::NotLive => Err(Reason::TaskNotRunning),
+        ExtendOutcome::Earlier => Err(Reason::InvalidRequest(DEADLINE_EARLIER)),
+    }
+}
+
+pub(crate) async fn extend_handler(
+    State(state): State<Arc<GatewayState>>,
+    Path(external_id): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    match extend_run(&state, &external_id, headers, body).await {
+        Ok(resp) => resp,
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// Refusal order: the body shape (400, no row read), unknown or foreign or erased (404), not running (409), the value (400).
+async fn extend_run(
+    state: &Arc<GatewayState>,
+    external_id: &str,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, Refusal> {
+    let pre_auth = state.take_pre_auth()?;
+    let claims = authenticate(state, &headers).inspect_err(|r| {
+        tracing::warn!(
+            reason = r.code(),
+            "gateway task extend refused before a verified principal"
+        );
+    })?;
+    let _permit = state.take_route(Pool::Other, &claims)?;
+    drop(pre_auth);
+    check_id(external_id)?;
+    let identity = check_kind_and_via(state, &claims).await?;
+    let bytes = read_capped_body_with(state, &headers, body, EXTEND_BODY_CAP_BYTES).await?;
+    let member = parse_extend_body(&bytes)?;
+    let caller = admit_caller(state, &claims, identity).await?;
+    let view = task::own_view(&state.pool, &caller.capability, external_id)
+        .await
+        .map_err(internal("gateway task extend failed"))?;
+    let Some(view) = view.filter(|v| state_view(v).is_some()) else {
+        return Err(not_found(state, &claims, &caller).await);
+    };
+    if view.status != TaskStatus::Running || view.overdue {
+        return Err(Reason::TaskNotRunning.into());
+    }
+    let seconds = check_deadline(view.created_at, view.deadline_at, &member)?;
+    let outcome = task::extend_deadline(&state.pool, view.id, seconds)
+        .await
+        .map_err(internal("gateway task extend failed"))?;
+    let row = extend_response(outcome)?;
+    if row.deadline_at != view.deadline_at {
+        crate::task::audit_task(
+            &state.pool,
+            &row,
+            "allow",
+            &format!("task deadline extended by capability {}", row.capability),
+        )
+        .await;
+    }
+    let body = json!({"deadline_at": row.deadline_at.to_rfc3339()});
     Ok(([(CACHE_CONTROL, "no-store")], Json(body)).into_response())
 }
 
@@ -324,5 +448,90 @@ mod tests {
             assert!(READ_END_REASONS.contains(&r.as_str()), "{}", r.as_str());
         }
         assert!(!READ_ACTORS.contains(&"capability"));
+    }
+
+    #[test]
+    fn parse_extend_body_table() {
+        let bad = |b: &str| {
+            assert!(
+                matches!(
+                    parse_extend_body(b.as_bytes()),
+                    Err(Reason::InvalidRequest(_))
+                ),
+                "{b}"
+            )
+        };
+        bad("nope");
+        bad("[1]");
+        bad(r#"{"deadline_seconds": 1, "deadline_seconds": 2}"#);
+        bad("{}");
+        bad(r#"{"other": 1}"#);
+        assert_eq!(
+            parse_extend_body(br#"{"deadline_seconds": 3600}"#).unwrap(),
+            json!(3600)
+        );
+        assert_eq!(
+            parse_extend_body(br#"{"deadline_seconds": 3600, "extra": true}"#).unwrap(),
+            json!(3600)
+        );
+        // The member stays untyped here.
+        assert_eq!(
+            parse_extend_body(br#"{"deadline_seconds": "x"}"#).unwrap(),
+            json!("x")
+        );
+    }
+
+    #[test]
+    fn check_deadline_table() {
+        let created = Utc::now() - Duration::hours(2);
+        let current = created + Duration::seconds(3600);
+        for n in [3600, 3601, 604_800] {
+            assert_eq!(check_deadline(created, current, &json!(n)), Ok(n as u64));
+        }
+        let range = Err(Reason::InvalidRequest(DEADLINE_RANGE));
+        for v in [
+            json!(0),
+            json!(604_801),
+            json!(3600.0),
+            json!("3600"),
+            json!(null),
+            json!(-1),
+            json!(true),
+        ] {
+            assert_eq!(check_deadline(created, current, &v), range, "{v}");
+        }
+        assert_eq!(
+            check_deadline(created, current, &json!(3599)),
+            Err(Reason::InvalidRequest(DEADLINE_EARLIER))
+        );
+        // 1 and the maximum are accepted when not earlier than the current deadline.
+        assert_eq!(
+            check_deadline(created, created + Duration::seconds(1), &json!(1)),
+            Ok(1)
+        );
+    }
+
+    #[test]
+    fn the_two_deadline_refusals_have_the_code_invalid_deadline() {
+        assert_eq!(
+            Reason::InvalidRequest(DEADLINE_RANGE).code(),
+            "invalid_deadline"
+        );
+        assert_eq!(
+            Reason::InvalidRequest(DEADLINE_EARLIER).code(),
+            "invalid_deadline"
+        );
+    }
+
+    #[test]
+    fn extend_response_maps_every_outcome() {
+        assert_eq!(
+            extend_response(ExtendOutcome::NotLive).unwrap_err(),
+            Reason::TaskNotRunning
+        );
+        assert_eq!(
+            extend_response(ExtendOutcome::Earlier).unwrap_err(),
+            Reason::InvalidRequest(DEADLINE_EARLIER)
+        );
     }
 }

@@ -1090,6 +1090,55 @@ pub async fn own_view(
     .transpose()
 }
 
+/// What [`extend_deadline`] did.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // a short-lived value, like the other task outcomes
+pub enum ExtendOutcome {
+    /// The deadline is now `created_at + seconds` (the row is returned; an equal value is a no-op that still answers this).
+    Extended(TaskRow),
+    /// The task is not running, or its deadline has passed (or it is not a capability task): nothing was written.
+    NotLive,
+    /// A concurrent extension already moved the deadline past the requested value: nothing was written.
+    Earlier,
+}
+
+/// Moves the deadline of a live capability task to `created_at + seconds`, never earlier. One guarded `UPDATE` on the
+/// database clock: the row must still be a running capability task with a future deadline, and the new value must not be
+/// before the stored one. Zero rows: one read tells a task that is no longer live from one that a concurrent extension
+/// moved past the requested value.
+pub async fn extend_deadline(
+    pool: &PgPool,
+    id: TaskId,
+    seconds: u64,
+) -> anyhow::Result<ExtendOutcome> {
+    let seconds = i64::try_from(seconds)?;
+    let updated: Option<TaskRowRaw> = sqlx::query_as(&format!(
+        "UPDATE task SET deadline_at = created_at + $2::bigint * interval '1 second' \
+         WHERE id = $1 AND source = 'capability' AND status = 'running' AND deadline_at > now() \
+           AND deadline_at <= created_at + $2::bigint * interval '1 second' \
+         RETURNING {COLS}"
+    ))
+    .bind(id.0)
+    .bind(seconds)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(raw) = updated {
+        return Ok(ExtendOutcome::Extended(TaskRow::try_from(raw)?));
+    }
+    let live: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM task WHERE id = $1 AND source = 'capability' \
+         AND status = 'running' AND deadline_at > now())",
+    )
+    .bind(id.0)
+    .fetch_one(pool)
+    .await?;
+    Ok(if live {
+        ExtendOutcome::Earlier
+    } else {
+        ExtendOutcome::NotLive
+    })
+}
+
 /// The tasks of ONE conversation (model view): running first, then ended, newest first within each.
 /// Every ownership field is a required parameter.
 pub async fn list_conversation_tasks(

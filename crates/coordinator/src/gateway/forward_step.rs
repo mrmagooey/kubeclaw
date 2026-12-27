@@ -338,6 +338,7 @@ mod tests {
         );
         for other in [
             "/v1/tasks/x",
+            "/v1/tasks/x/extend",
             "/v1/tasks/x/complete",
             "/v1/tasks/self/progress",
             "/v1/egress-events",
