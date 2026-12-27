@@ -1921,6 +1921,14 @@ mod tests {
     /// no colon at all) must still be rejected -- the fix widens the NAME
     /// charset, not the grammar.
     #[test]
+    fn valid_resource_string_accepts_secret_user_and_secret_wildcard() {
+        assert!(valid_resource_string("secret:user"));
+        assert!(valid_resource_string("secret:*"));
+        assert!(!valid_resource_string("secret:"));
+        assert!(!valid_resource_string("*"));
+    }
+
+    #[test]
     fn valid_resource_string_accepts_slash_namespaced_builtin_tool_names_and_rejects_malformed_ones(
     ) {
         assert!(valid_resource_string("tool:kubeclaw/read_message"));

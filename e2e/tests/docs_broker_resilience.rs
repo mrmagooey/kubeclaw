@@ -1,7 +1,7 @@
 //! Docs gate for broker resilience (docs/specs/2026-12-27-v2-broker-resilience.md section 8.5): INSTALL's Rust data plane limits
 //! subsection, the `broker_jobs` pool and its two variables, the health bind row, the broker resources paragraph, the Envoy
-//! differences and the metric row, PROJECT-STATE (the status row, the bullet, risks 126 and 496 corrected, risks 592 to 595, highest
-//! 595, next 596), the changelog, the doc test list, the manifests and the chart, the figures compared with `Limits::default()`
+//! differences and the metric row, PROJECT-STATE (the status row, the bullet, risks 126 and 496 corrected, risks 593 to 596, highest
+//! 596, next 597), the changelog, the doc test list, the manifests and the chart, the figures compared with `Limits::default()`
 //! in the source, and the words and identifiers the public docs avoid. No cluster: string presence in the shipped docs and
 //! manifests, whitespace-normalised.
 mod support_docs;
@@ -147,7 +147,7 @@ fn install_states_broker_memory_sizing_and_the_residual_limits() {
             "needs a valid token and an allowed target",
             "A reader that takes more than 60 s to read a frame",
             "A static route's token is not checked again after the body window (up to 60 s)",
-            "runs two decision passes (risk 595)",
+            "runs two decision passes (risk 596)",
             "Tokenless requests share one budget per (entry, peer address)",
             "Four or more colluding tokens can still use all of the global budget",
             "An unauthenticated pod can still hold proxy-port connection slots",
@@ -214,9 +214,9 @@ fn install_resources_paragraph_names_the_broker_figures_and_the_patch() {
 }
 
 #[test]
-fn project_state_has_risks_592_to_595_and_the_corrections() {
+fn project_state_has_risks_593_to_596_and_the_corrections() {
     let raw = read_raw(STATE);
-    for n in 592..=595 {
+    for n in 593..=596 {
         assert_risk_exists(n);
         let line = risk_text(&raw, n);
         assert!(
@@ -226,7 +226,7 @@ fn project_state_has_risks_592_to_595_and_the_corrections() {
     }
     let want: [(u32, &[&str]); 4] = [
         (
-            592,
+            593,
             &[
                 "no per-source connection limit and no request timeout",
                 "`request_headers_timeout` (10 s)",
@@ -234,7 +234,7 @@ fn project_state_has_risks_592_to_595_and_the_corrections() {
             ],
         ),
         (
-            593,
+            594,
             &[
                 "bounds memory, not fairness across colluding holders",
                 "one identity holds at most 32 MiB",
@@ -243,7 +243,7 @@ fn project_state_has_risks_592_to_595_and_the_corrections() {
             ],
         ),
         (
-            594,
+            595,
             &[
                 "256Mi requested and 1Gi limit",
                 "no production load was measured",
@@ -251,7 +251,7 @@ fn project_state_has_risks_592_to_595_and_the_corrections() {
             ],
         ),
         (
-            595,
+            596,
             &[
                 "verify an ed25519 token before any permit",
                 "`/verify/:entry_id` buffers up to 2 MiB before authenticating",
@@ -269,10 +269,10 @@ fn project_state_has_risks_592_to_595_and_the_corrections() {
             );
         }
     }
-    assert_eq!(highest_risk(&raw), 595, "the highest accepted risk is 595");
+    assert_eq!(highest_risk(&raw), 596, "the highest accepted risk is 596");
     assert!(
-        !raw.lines().any(|l| l.starts_with("596. **")),
-        "596 is the next free number"
+        !raw.lines().any(|l| l.starts_with("597. **")),
+        "597 is the next free number"
     );
     // Risk 126 no longer says only nested calls are affected; risk 496 names the two routes' own pools.
     let r126 = risk_text(&raw, 126);
@@ -309,7 +309,7 @@ fn project_state_has_the_row_and_the_bullet() {
         &read_norm(STATE),
         &[
             "docs/specs/2026-12-27-v2-broker-resilience.md",
-            "highest accepted risk 595 (next is 596; risks 592 to 595, risks 126 and 496 corrected)",
+            "highest accepted risk 596 (next is 597; risks 593 to 596, risks 126 and 496 corrected)",
             "no migration; no proto change; no new broker variable",
             "`KUBECLAW_GATEWAY_MAX_IN_FLIGHT_BROKER_JOBS`",
             "the broker Deployment rolls once",
@@ -332,7 +332,7 @@ fn the_changelog_doc_tests_and_gate_list_the_work() {
     assert_mentions(
         "docs/DOC-TESTS.md",
         &read_norm("docs/DOC-TESTS.md"),
-        &["`docs_broker_resilience.rs`", "risks 592-595"],
+        &["`docs_broker_resilience.rs`", "risks 593-596"],
     );
     let gate = read_raw("e2e/gate/no-cluster.txt");
     assert!(
@@ -445,7 +445,7 @@ fn new_text() -> Vec<(&'static str, String)> {
     let log = read_raw("CHANGELOG.md");
     let mut out = vec![("install rust plane", rust_section(&install).to_string())];
     let mut risks = String::new();
-    for n in [592, 593, 594, 595] {
+    for n in [593, 594, 595, 596] {
         risks.push_str(&risk_text(&state, n));
         risks.push('\n');
     }

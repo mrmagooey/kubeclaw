@@ -22,7 +22,7 @@ use serde::Deserialize;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::chat::user_is_enabled_human;
+use super::chat::{channel_may_set_keys, user_is_enabled_human, CHANNEL_REFUSAL};
 use super::lifecycle::{self, LifecycleDeps, LifecycleError};
 use super::names::{self, NameRefusal};
 use super::service_spec::{self, valid_service_name, ServiceTarget};
@@ -260,6 +260,29 @@ impl UserServicesCtx {
         }
         Ok(())
     }
+
+    /// The gate for the tools that change a user's services or keys. On a weakly authenticated channel (`none` or
+    /// `adapter_attested`) the sender's identity is only what the adapter asserts, so the same rule as `/secret` applies: the
+    /// instance's capped ceiling must hold `invoke secret:user`. A failed read of either fact refuses (fail closed).
+    async fn gate_mutation(&self, ctx: &TurnContext, resource: &str) -> anyhow::Result<()> {
+        self.gate(ctx).await?;
+        let weak = kubeclaw_store::channel_verification(&self.pool, &ctx.channel_instance)
+            .await
+            .fixed("reading the channel scheme")?;
+        let weak = matches!(
+            weak,
+            kubeclaw_store::Verification::None | kubeclaw_store::Verification::AdapterAttested
+        );
+        let allowed = channel_may_set_keys(self.policy.as_ref(), &ctx.channel_instance, weak)
+            .await
+            .fixed("reading the channel ceiling")?;
+        if !allowed {
+            self.audit(ctx, "deny", resource, "refused;reason=channel_not_verified")
+                .await;
+            user_bail!(CHANNEL_REFUSAL);
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------- services_list
@@ -407,7 +430,7 @@ this direct chat to see where the key would go, then send it; never ask them to 
         _meta: CallMeta,
     ) -> anyhow::Result<serde_json::Value> {
         let c = &self.0;
-        c.gate(ctx).await?;
+        c.gate_mutation(ctx, "service:add").await?;
         let args: AddArgs =
             serde_json::from_value(arguments).map_err(|_| user_err!(BAD_ARGS))?;
         let user = ctx.principal.0;
@@ -557,7 +580,7 @@ user's stored key for it. Argument: name."
         _meta: CallMeta,
     ) -> anyhow::Result<serde_json::Value> {
         let c = &self.0;
-        c.gate(ctx).await?;
+        c.gate_mutation(ctx, "service:remove").await?;
         let args: RemoveArgs = serde_json::from_value(arguments)
             .map_err(|_| user_err!("invalid arguments: expected {{name}}"))?;
         if !valid_service_name(&args.name) {

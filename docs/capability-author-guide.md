@@ -1673,7 +1673,7 @@ platform hands each call a short-lived token for THAT user's key. You never see 
    The limit is on DISTINCT names (repeats are ignored), and the manifest schema's looser outer bound of 64 entries is not the limit you will hit.
 2. **The operator** creates each template as a `per_user` service (`kubeclaw-admin service add <name> --url <https url> --auth bearer
    --per-user`) and grants `credential:<name>` to the users who may use it. **The user** keys it once, in a direct message:
-   `/secret <name>` (and `/secret <name> <value>`). `--auth` takes `bearer`, `header:<Name>`, `basic:<username>`, `body:<field>`,
+   `/secret <name>` (and `/secret <name> <value>`; on a Signal-like attested channel (a `none` or `adapter_attested` instance) `/secret` needs the operator's grant of `invoke secret:user` first (INSTALL, section 11a)). `--auth` takes `bearer`, `header:<Name>`, `basic:<username>`, `body:<field>`,
    `query:<param>` or `json:<field>`. With `query:<param>` the key is in the request URL and can come back in responses (a
    `Location` header, an error body); your capability must not log or show it. `json:<field>` sets that top-level member of a JSON
    object body.

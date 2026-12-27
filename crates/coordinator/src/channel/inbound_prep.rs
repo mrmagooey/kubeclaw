@@ -169,8 +169,8 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
                 command,
                 verified.principal,
                 device::conversation_is_direct(inbound.conversation_kind),
-                inbound,
-                idem.clone(),
+                verified.weak,
+                inbound, idem.clone(),
             ));
         }
     }
@@ -420,6 +420,27 @@ mod tests {
             ordinary.text, "hello there",
             "an ordinary message is untouched"
         );
+    }
+
+    /// The attempt carries the instance's weakness, read by the handler's channel gate.
+    #[tokio::test]
+    async fn a_weak_instance_marks_the_attempt_weak_and_a_verified_one_does_not() {
+        for scheme in ["none", "adapter_attested"] {
+            let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+            insert_channel(&pool, "chan", scheme).await;
+            set_credential(&pool).await;
+            let alice = insert_user(&pool, "alice", None, "active").await;
+            sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ('channel:chan', 'alice-native', $1)")
+                .bind(alice)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let mut i = inbound("/secret acme");
+            match prepare_admit(&deps(&pool), "chan", HASH, &mut i).await {
+                Admit::Secret(a) => assert!(a.weak(), "{scheme} is weak"),
+                _ => panic!("{scheme}: the message must be intercepted"),
+            }
+        }
     }
 
     /// The owner check precedes `/secret` interception: a non-owner's `/secret` is refused, never `Admit::Secret`.

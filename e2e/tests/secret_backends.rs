@@ -58,6 +58,7 @@ const CEILING: &[&str] = &[
     "tool:kubeclaw/schedule_turn",
     "services:propose",
     "services:create_own",
+    "secret:user",
 ];
 
 fn acme_url() -> String {
@@ -284,6 +285,7 @@ fn set_mode(user_id: &str, who: &str, mode: Mode) -> Result<()> {
         "tool:kubeclaw/service_add",
         "tool:kubeclaw/service_remove",
         "tool:kubeclaw/schedule_turn",
+        "secret:user",
     ];
     match mode {
         Mode::A => {}
@@ -947,6 +949,50 @@ fn k8s_06_template_needs_your_key_then_works_and_cascades() -> Result<()> {
     Ok(())
 }
 
+/// Puts `secret:user` back on the attested ceiling when dropped, so the file's other tests still key services.
+/// Done in SQL: the admin port-forward of the device fixture is dead after this file's coordinator restarts.
+fn set_secret_user_cap(granted: bool) -> Result<()> {
+    let role = "SELECT id FROM role WHERE name = 'attested-ceiling'";
+    psql_scalar(&format!("DELETE FROM role_permission WHERE verb = 'invoke' AND resource = 'secret:user' AND role_id IN ({role})"))?;
+    if granted {
+        psql_scalar("INSERT INTO role_permission (role_id, verb, resource) SELECT id, 'invoke', 'secret:user' FROM role WHERE name = 'attested-ceiling'")?;
+    }
+    Ok(())
+}
+
+struct GrantRestore;
+impl Drop for GrantRestore {
+    fn drop(&mut self) {
+        let _ = set_secret_user_cap(true);
+    }
+}
+
+/// A key stored while the channel was granted keeps working after the grant is removed: the gate governs setting keys, not using them.
+#[test]
+fn a_key_stored_while_granted_keeps_working_when_the_grant_is_removed() -> Result<()> {
+    let (s, _g) = prep("kubernetes")?;
+    let _restore = GrantRestore;
+    set_mode(&s.uid_a, "a", Mode::A)?;
+    admin_ok(&["service", "add", "ssb-gate-tmpl", "--url", &acme_url(), "--auth", "bearer", "--per-user"])?;
+    let conv = unique("conv-gate");
+    let key = unique("sk-gate");
+    let stored = s.say(WHO_A, &conv, &format!("/secret ssb-gate-tmpl {key}"))?;
+    ensure!(stored.text.contains("Stored your key"), "store while granted: {}", scrub(&stored.text));
+    let text = s.call(WHO_A, &conv, "ssb-gate-tmpl", json!({"path": "/headers"}))?;
+    ensure!(echoed_header(&echoed(&text)?, "Authorization") == bearer(&key), "keyed call before the removal: {}", scrub(&text));
+
+    set_secret_user_cap(false)?;
+    let refused = s.say(WHO_A, &conv, &format!("/secret ssb-gate-tmpl {}", unique("sk-gate-new")))?;
+    ensure!(
+        refused.text == "Keys cannot be set from this channel. Use a verified channel or ask your operator.",
+        "a further /secret is refused once the grant is gone: {}",
+        scrub(&refused.text)
+    );
+    let again = s.call(WHO_A, &conv, "ssb-gate-tmpl", json!({"path": "/headers"}))?;
+    ensure!(echoed_header(&echoed(&again)?, "Authorization") == bearer(&key), "the stored key still works: {}", scrub(&again));
+    Ok(())
+}
+
 /// P6: a service whose host resolves to a cluster IP (inside KUBECLAW_INTERNAL_RANGES) or to private space that the policy does not
 /// admit is denied by the broker (`destination_denied`), whatever the policy says about the NAME. Control: the admitted fixture works.
 #[test]
@@ -1415,6 +1461,14 @@ fn k8s_13_file_backend_answers_backend_read_only() -> Result<()> {
 fn zz_restore_default_cluster() -> Result<()> {
     let s = ssb();
     sweep(s);
+    // The per-user roles bound to the device instance and the cap's secret grant are removed (SQL: the admin port-forward may
+    // be dead after the restarts above), so a later file does not inherit the secret grant.
+    psql_scalar("DELETE FROM role WHERE name IN ('ssb-role-a', 'ssb-role-b')")?;
+    // Only the grant the secret gate needs is taken back; the rest of CEILING stays as earlier runs of this file left it, which
+    // files that run later may rely on.
+    psql_scalar(
+        "DELETE FROM role_permission WHERE verb = 'invoke' AND resource = 'secret:user' AND role_id IN (SELECT id FROM role WHERE name = 'attested-ceiling')",
+    )?;
     ensure_backend("file")?;
     ensure_policy(true)?;
     ensure!(

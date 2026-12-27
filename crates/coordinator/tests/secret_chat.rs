@@ -11,6 +11,8 @@ use kubeclaw_coordinator::channel::ChannelServiceImpl;
 use kubeclaw_coordinator::secrets::chat::SecretChat;
 use kubeclaw_coordinator::secrets::writer::{SecretWriteError, SecretWriter};
 use kubeclaw_coordinator::turn::TurnDeps;
+use kubeclaw_policy::{AuthzRequest, Decision, PermissionSet, PolicyEngine, SqlPolicyEngine};
+use kubeclaw_store::PrincipalId;
 use kubeclaw_coordinator::{ConnectionRegistry, FakeLlm, RegistryOutboundSink};
 use kubeclaw_proto::channel::channel_service_client::ChannelServiceClient;
 use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
@@ -132,6 +134,70 @@ impl SecretWriter for TestWriter {
     }
 }
 
+// ---- policy doubles ----
+
+/// How the ceiling read of a `PolicyEngine` double behaves.
+#[derive(Clone, Copy)]
+enum CeilingMode {
+    /// Delegate to the real engine and count the call.
+    Count,
+    /// Fail with a database-style error.
+    Fail,
+    /// Keep the trait default (`Unsupported`).
+    Unsupported,
+}
+
+struct CeilingProbe {
+    inner: SqlPolicyEngine,
+    mode: CeilingMode,
+    ceiling_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl PolicyEngine for CeilingProbe {
+    async fn authorize(&self, req: &AuthzRequest) -> anyhow::Result<Decision> {
+        self.inner.authorize(req).await
+    }
+    async fn effective_grants(&self, p: PrincipalId) -> anyhow::Result<PermissionSet> {
+        self.inner.effective_grants(p).await
+    }
+    async fn channel_ceiling(
+        &self,
+        channel: &kubeclaw_store::ChannelInstanceId,
+    ) -> anyhow::Result<kubeclaw_policy::CeilingReport> {
+        self.ceiling_calls.fetch_add(1, Ordering::SeqCst);
+        match self.mode {
+            CeilingMode::Count => self.inner.channel_ceiling(channel).await,
+            CeilingMode::Fail => anyhow::bail!("simulated ceiling read failure"),
+            CeilingMode::Unsupported => Err(kubeclaw_policy::Unsupported("no ceiling report").into()),
+        }
+    }
+}
+
+/// The `/secret` grants of a weak instance: the role bound to the instance, the cap role, and whether the resource is `secret:*`.
+#[derive(Clone, Copy)]
+struct Grants {
+    instance_role: bool,
+    cap_role: bool,
+    wildcard: bool,
+}
+impl Grants {
+    fn both() -> Grants {
+        Grants { instance_role: true, cap_role: true, wildcard: false }
+    }
+    fn none() -> Grants {
+        Grants { instance_role: false, cap_role: false, wildcard: false }
+    }
+}
+
+fn cap_role_for(verification: &str) -> &'static str {
+    match verification {
+        "none" => "unverified-ceiling",
+        "adapter_attested" => "attested-ceiling",
+        other => panic!("no cap role for {other}"),
+    }
+}
+
 // ---- harness ----
 
 fn ok_script(n: usize) -> Arc<FakeLlm> {
@@ -163,12 +229,27 @@ struct H {
 impl H {
     /// `redaction`: the adapter declares `Features.redaction`. `configured`: a `SecretChat` is attached.
     async fn start(redaction: bool, configured: bool) -> H {
+        H::start_with(redaction, configured, "none", Grants::both()).await
+    }
+
+    async fn start_with(redaction: bool, configured: bool, verification: &str, grants: Grants) -> H {
+        H::start_probed(redaction, configured, verification, grants, None).await
+    }
+
+    /// `probe`: replaces the policy engine of the coordinator (a ceiling-read double).
+    async fn start_probed(
+        redaction: bool,
+        configured: bool,
+        verification: &str,
+        grants: Grants,
+        probe: Option<(CeilingMode, Arc<std::sync::atomic::AtomicUsize>)>,
+    ) -> H {
         log_buf();
         let (pool, guard) = kubeclaw_test_support::fresh_db().await;
         let instance = format!("sc-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let cred = format!("cred-{instance}");
-        sqlx::query("INSERT INTO channel_manifest (type, image, credential_mode, verification, features) VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb)")
-            .bind(format!("{instance}-type")).bind(format!("registry.example/chan@sha256:{}", "0".repeat(64))).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO channel_manifest (type, image, credential_mode, verification, features) VALUES ($1, $2, 'brokered', $3, '{}'::jsonb)")
+            .bind(format!("{instance}-type")).bind(format!("registry.example/chan@sha256:{}", "0".repeat(64))).bind(verification).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO channel_instance (id, type, config, credential_ref) VALUES ($1, $2, '{}'::jsonb, $3)")
             .bind(&instance).bind(format!("{instance}-type")).bind(kubeclaw_store::registry::hash_credential(&cred)).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second, updated_at) VALUES (NULL, $1, 'llm_turn', 100.0, 100.0, 1.0, now())")
@@ -191,18 +272,26 @@ impl H {
         let writer = Arc::new(TestWriter::default());
         let registry = Arc::new(ConnectionRegistry::new());
         let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
-        let deps = Arc::new(TurnDeps {
+        let mut deps = TurnDeps {
             llm: llm.clone(),
             outbound: sink.clone(),
             ..common::test_deps(pool.clone())
-        });
+        };
+        if let Some((mode, ceiling_calls)) = probe {
+            deps.policy = Arc::new(CeilingProbe {
+                inner: SqlPolicyEngine::new(pool.clone()),
+                mode,
+                ceiling_calls,
+            });
+        }
+        let deps = Arc::new(deps);
         let mut service = ChannelServiceImpl::new(registry, deps, sink);
         if configured {
             service = service.with_secret_chat(Arc::new(SecretChat::new(writer.clone())));
         }
         let addr = serve(service).await;
         let (tx, stream) = connect(addr, &instance, &cred, redaction).await;
-        H {
+        let h = H {
             pool,
             _guard: guard,
             instance,
@@ -211,7 +300,49 @@ impl H {
             tx,
             stream,
             alice,
+        };
+        h.set_grants(verification, grants).await;
+        h
+    }
+
+    fn instance_role(&self) -> String {
+        format!("sc-ceiling-{}", self.instance)
+    }
+
+    /// Replaces every permission of the harness role (bound to the instance) and of `cap_role` with the given
+    /// `(verb, resource)` pairs. The roles are created on first use; the binding is made once.
+    async fn set_perms(&self, instance: &[(&str, &str)], cap_role: &str, cap: &[(&str, &str)]) {
+        let role = self.instance_role();
+        sqlx::query("INSERT INTO role (name) VALUES ($1) ON CONFLICT (name) DO NOTHING")
+            .bind(&role).execute(&self.pool).await.unwrap();
+        sqlx::query("INSERT INTO role_binding (role_id, subject_kind, subject_id) SELECT id, 'channel_instance', $2 FROM role WHERE name = $1 \
+                     AND NOT EXISTS (SELECT 1 FROM role_binding b WHERE b.role_id = role.id AND b.subject_kind = 'channel_instance' AND b.subject_id = $2)")
+            .bind(&role).bind(&self.instance).execute(&self.pool).await.unwrap();
+        sqlx::query("INSERT INTO role (name) VALUES ($1) ON CONFLICT (name) DO NOTHING")
+            .bind(cap_role).execute(&self.pool).await.unwrap();
+        for (name, perms) in [(role.as_str(), instance), (cap_role, cap)] {
+            sqlx::query("DELETE FROM role_permission WHERE role_id = (SELECT id FROM role WHERE name = $1)")
+                .bind(name).execute(&self.pool).await.unwrap();
+            for (verb, resource) in perms {
+                sqlx::query("INSERT INTO role_permission (role_id, verb, resource) SELECT id, $2, $3 FROM role WHERE name = $1")
+                    .bind(name).bind(*verb).bind(*resource).execute(&self.pool).await.unwrap();
+            }
         }
+    }
+
+    /// Removes every `invoke secret:user` / `invoke secret:*` row of the harness role and the cap role of `verification`, then
+    /// inserts per `grants`.
+    async fn set_grants(&self, verification: &str, grants: Grants) {
+        let resource = if grants.wildcard { "secret:*" } else { "secret:user" };
+        let inst: &[(&str, &str)] = if grants.instance_role { &[("invoke", resource)] } else { &[] };
+        let cap: &[(&str, &str)] = if grants.cap_role { &[("invoke", resource)] } else { &[] };
+        self.set_perms(inst, cap_role_for(verification), cap).await;
+    }
+
+    /// `(verdict, reason, via)` of every `secret:user` audit row.
+    async fn secret_audit_rows(&self) -> Vec<(String, String, String)> {
+        sqlx::query_as("SELECT verdict, reason, COALESCE(via, '') FROM authz_audit WHERE resource = 'secret:user' ORDER BY id")
+            .fetch_all(&self.pool).await.unwrap()
     }
 
     /// An operator-free own service of `alice`.
@@ -1235,4 +1366,287 @@ async fn a_secret_inbound_leaves_no_trace_in_messages_prompts_or_outbound_frames
         !format!("{reqs:?}").contains(SECRET),
         "(b) the prompt holds the secret"
     );
+}
+
+// ---- the weak-channel gate: `/secret` needs the instance's capped ceiling on `none` and `adapter_attested` ----
+
+const REFUSAL: &str = "Keys cannot be set from this channel. Use a verified channel or ask your operator.";
+const REVOKE: &str = " If you pasted a key in a group conversation, revoke it at the provider.";
+const TRY_AGAIN_TEXT: &str = "Not stored. Something went wrong; try again later.";
+const WEAK: [&str; 2] = ["none", "adapter_attested"];
+
+fn denied_row(instance: &str) -> (String, String, String) {
+    ("deny".into(), "refused;reason=channel_not_verified".into(), format!("channel:{instance}"))
+}
+
+fn is_gate_row(r: &(String, String, String)) -> bool {
+    r.1 == "refused;reason=channel_not_verified"
+}
+
+#[tokio::test]
+async fn a_weak_instance_without_the_grant_refuses_and_stores_nothing() {
+    for scheme in WEAK {
+        let mut h = H::start_with(true, true, scheme, Grants::none()).await;
+        let svc = h.own_service("acme", "active").await;
+        let e = h.say(NATIVE, "c1", "k1", "/secret acme sk-test-123").await;
+        assert_eq!(e.error.as_ref().unwrap().code, "secret_refused", "{scheme}");
+        assert_eq!(reply(&e), REFUSAL, "{scheme}");
+        assert!(!reply(&e).contains("sk-test-123") && !reply(&e).contains("acme"));
+        assert!(h.writer.calls.lock().unwrap().is_empty(), "{scheme}: nothing was written");
+        assert_eq!(h.meta_version(svc).await, None, "{scheme}");
+        assert_eq!(h.llm.requests().len(), 0, "{scheme}: the model saw nothing");
+        assert_eq!(h.user_messages().await, 0, "{scheme}");
+        assert_eq!(h.secret_audit_rows().await, vec![denied_row(&h.instance)], "{scheme}");
+        // Control: the same message stores once both halves hold the grant.
+        h.set_grants(scheme, Grants::both()).await;
+        let p = h.say(NATIVE, "c1", "k2", "/secret acme").await;
+        assert!(p.error.is_none(), "{scheme}: {}", reply(&p));
+        let s = h.say(NATIVE, "c1", "k3", "/secret acme sk-test-123").await;
+        assert!(s.error.is_none(), "{scheme}: {}", reply(&s));
+        assert_eq!(h.writer.calls.lock().unwrap().len(), 1, "{scheme}");
+        assert_eq!(h.meta_version(svc).await, Some(1), "{scheme}");
+        assert_eq!(h.secret_audit_rows().await.iter().filter(|r| is_gate_row(r)).count(), 1, "{scheme}: no extra gate row");
+    }
+}
+
+#[tokio::test]
+async fn the_refusal_hides_the_service_and_records_no_preview() {
+    let mut h = H::start_with(true, true, "none", Grants::none()).await;
+    h.own_service("acme", "active").await;
+    for (k, text) in [("k1", "/secret acme"), ("k2", "/secret"), ("k3", "/secret nosuch")] {
+        let e = h.say(NATIVE, "c1", k, text).await;
+        assert_eq!(e.error.as_ref().unwrap().code, "secret_refused");
+        assert_eq!(reply(&e), REFUSAL, "{text}");
+        assert!(!reply(&e).contains("api.acme.test") && !reply(&e).contains("To store a key"));
+    }
+    assert_eq!(h.secret_audit_rows().await.len(), 3, "one deny row per refused message");
+    // The refused preview recorded nothing: with the grant restored the store still needs its own preview.
+    h.set_grants("none", Grants::both()).await;
+    let early = h.say(NATIVE, "c1", "k4", "/secret acme sk-1").await;
+    assert!(reply(&early).contains("first send `/secret acme`"), "{}", reply(&early));
+    // Granted: the preview works and a store succeeds.
+    let p = h.say(NATIVE, "c1", "k5", "/secret acme").await;
+    assert!(reply(&p).contains("api.acme.test"), "{}", reply(&p));
+    let s = h.say(NATIVE, "c1", "k6", "/secret acme sk-1").await;
+    assert!(s.error.is_none(), "{}", reply(&s));
+    assert_eq!(h.writer.calls.lock().unwrap().len(), 1);
+    // Grant, preview, remove the grant, store: refused, no further call.
+    let p2 = h.say(NATIVE, "c2", "k7", "/secret acme").await;
+    assert!(p2.error.is_none(), "{}", reply(&p2));
+    h.set_grants("none", Grants::none()).await;
+    let e = h.say(NATIVE, "c2", "k8", "/secret acme sk-2").await;
+    assert_eq!(reply(&e), REFUSAL);
+    assert_eq!(h.writer.calls.lock().unwrap().len(), 1, "the live preview did not open the gate");
+}
+
+#[tokio::test]
+async fn a_weak_group_paste_gets_the_refusal_and_the_revoke_note() {
+    let mut h = H::start_with(true, true, "none", Grants::none()).await;
+    let svc = h.own_service("acme", "active").await;
+    let mut i = H::inb(NATIVE, "grp", "k1", "/secret acme sk-leaked-1");
+    i.conversation_kind = ConversationKind::Group as i32;
+    i.native_message_id = "evt-9".into();
+    h.send(i).await;
+    let (redacts, end) = h.next().await;
+    assert_eq!(end.error.as_ref().unwrap().code, "secret_refused");
+    assert_eq!(reply(&end), format!("{REFUSAL}{REVOKE}"));
+    assert!(!reply(&end).contains("sk-leaked-1"));
+    assert_eq!(redacts.len(), 1, "the paste is still redacted");
+    assert!(h.writer.calls.lock().unwrap().is_empty());
+    assert_eq!(h.meta_version(svc).await, None);
+    assert_eq!(h.secret_audit_rows().await, vec![denied_row(&h.instance)]);
+    // A group preview carries no value: the refusal alone.
+    let mut p = H::inb(NATIVE, "grp", "k2", "/secret acme");
+    p.conversation_kind = ConversationKind::Group as i32;
+    h.send(p).await;
+    let (_, end) = h.next().await;
+    assert_eq!(reply(&end), REFUSAL);
+}
+
+/// Sends a preview on a fresh conversation and says whether it was honoured.
+async fn previews(h: &mut H, n: &mut u32) -> bool {
+    *n += 1;
+    let e = h.say(NATIVE, &format!("m{n}"), &format!("mk{n}"), "/secret acme").await;
+    if e.error.is_some() {
+        assert_eq!(reply(&e), REFUSAL);
+        false
+    } else {
+        assert!(e.text.contains("api.acme.test"), "{}", e.text);
+        true
+    }
+}
+
+#[tokio::test]
+async fn both_halves_of_the_ceiling_are_needed() {
+    let mut n = 0;
+    for scheme in WEAK {
+        let cap = cap_role_for(scheme);
+        let other = if scheme == "none" { "attested-ceiling" } else { "unverified-ceiling" };
+        let mut h = H::start_with(true, true, scheme, Grants::none()).await;
+        h.own_service("acme", "active").await;
+        let g = |instance_role, cap_role, wildcard| Grants { instance_role, cap_role, wildcard };
+        for (grants, want) in [
+            (g(true, false, false), false),
+            (g(false, true, false), false),
+            (g(true, true, false), true),
+            (g(true, true, true), true),
+        ] {
+            h.set_grants(scheme, grants).await;
+            assert_eq!(previews(&mut h, &mut n).await, want, "{scheme}: instance={} cap={} wildcard={}", grants.instance_role, grants.cap_role, grants.wildcard);
+        }
+        // The other scheme's cap holding the grant does not open this scheme.
+        let grant = [("invoke", "secret:user")];
+        h.set_perms(&grant, cap, &[]).await;
+        h.set_perms(&grant, other, &grant).await;
+        assert!(!previews(&mut h, &mut n).await, "{scheme}: the other cap opened it");
+        h.set_perms(&grant, cap, &grant).await;
+        assert!(previews(&mut h, &mut n).await, "{scheme}: control");
+    }
+    // The instance's own `ceiling_role` replaces the install-wide cap role.
+    let grant = [("invoke", "secret:user")];
+    let mut h = H::start_with(true, true, "adapter_attested", Grants::none()).await;
+    h.own_service("acme", "active").await;
+    sqlx::query("INSERT INTO role (name) VALUES ('sc-override') ON CONFLICT (name) DO NOTHING").execute(&h.pool).await.unwrap();
+    sqlx::query("UPDATE channel_instance SET ceiling_role = 'sc-override' WHERE id = $1").bind(&h.instance).execute(&h.pool).await.unwrap();
+    h.set_perms(&grant, "sc-override", &grant).await;
+    assert!(previews(&mut h, &mut n).await, "the override role holds the grant and the install-wide cap is empty");
+    h.set_perms(&grant, "sc-override", &[]).await;
+    h.set_perms(&grant, "attested-ceiling", &grant).await;
+    assert!(!previews(&mut h, &mut n).await, "the install-wide cap holds the grant but the override role does not");
+}
+
+#[tokio::test]
+async fn a_wrong_grant_does_not_open_it() {
+    let mut n = 0;
+    for scheme in WEAK {
+        let cap = cap_role_for(scheme);
+        let mut h = H::start_with(true, true, scheme, Grants::none()).await;
+        h.own_service("acme", "active").await;
+        for wrong in [("invoke", "secret:other"), ("read", "secret:user"), ("invoke", "tool:*")] {
+            h.set_perms(&[wrong], cap, &[wrong]).await;
+            assert!(!previews(&mut h, &mut n).await, "{scheme}: {wrong:?} opened it");
+        }
+        h.set_perms(&[("invoke", "secret:user")], cap, &[("invoke", "secret:user")]).await;
+        assert!(previews(&mut h, &mut n).await, "{scheme}: control");
+    }
+}
+
+#[tokio::test]
+async fn a_non_weak_attempt_ignores_the_ceiling() {
+    use kubeclaw_coordinator::secrets::chat::{handle_attempt, parse_secret_command, SecretAttempt, SecretReply};
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let alice = kubeclaw_test_support::fixtures::insert_user(&pool, "alice", None, "active").await;
+    let writer = Arc::new(TestWriter::default());
+    let chat = SecretChat::new(writer.clone());
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let deps = TurnDeps {
+        policy: Arc::new(CeilingProbe { inner: SqlPolicyEngine::new(pool.clone()), mode: CeilingMode::Count, ceiling_calls: calls.clone() }),
+        ..common::test_deps(pool.clone())
+    };
+    let svc = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO service (id, name, owner_user_id, scope, host, port, path_prefix, position, status, created_by, created_at, updated_at) \
+         VALUES ($1, 'acme', $2, 'per_user', 'api.acme.test', 443, '/v1', '{\"type\":\"header\",\"name\":\"X-Api-Key\"}'::jsonb, 'active', 'test', now(), now())",
+    )
+    .bind(svc).bind(alice).execute(&pool).await.unwrap();
+    let attempt = |text: &str, weak: bool| {
+        let inbound = H::inb(NATIVE, "c1", "k", text);
+        SecretAttempt::new(parse_secret_command(text).unwrap(), PrincipalId(alice), true, weak, &inbound, None)
+    };
+    let p = handle_attempt(Some(&chat), &deps, "inst-x", true, attempt("/secret acme", false)).await;
+    assert!(matches!(p, SecretReply::Ack(_)));
+    let s = handle_attempt(Some(&chat), &deps, "inst-x", true, attempt("/secret acme sk-1", false)).await;
+    assert!(matches!(s, SecretReply::Ack(ref t) if t.starts_with("Stored")), "stored with an empty ceiling");
+    assert_eq!(writer.calls.lock().unwrap().len(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "a non-weak attempt never reads the ceiling");
+    let rows: Vec<String> = sqlx::query_scalar("SELECT reason FROM authz_audit WHERE resource = 'secret:user'").fetch_all(&pool).await.unwrap();
+    assert!(rows.iter().all(|r| !r.contains("channel_not_verified")), "{rows:?}");
+    // Control: the same message as a weak attempt does read the ceiling and is refused.
+    let w = handle_attempt(Some(&chat), &deps, "inst-x", true, attempt("/secret acme sk-2", true)).await;
+    assert!(matches!(w, SecretReply::Refused(_)));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(writer.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_unlinked_sender_still_gets_not_linked_first() {
+    const NOT_LINKED: &str = "Not stored. This account is not linked to an enabled KubeClaw user.";
+    let mut h = H::start_with(true, true, "none", Grants::none()).await;
+    h.own_service("acme", "active").await;
+    let e = h.say(OTHER_NATIVE, "c9", "k1", "/secret acme sk-1").await;
+    assert_eq!(reply(&e), NOT_LINKED, "unlinked");
+    for status in ["pending", "disabled"] {
+        sqlx::query(r#"UPDATE "user" SET status = $2 WHERE id = $1"#).bind(h.alice).bind(status).execute(&h.pool).await.unwrap();
+        let e = h.say(NATIVE, &format!("c-{status}"), &format!("k-{status}"), "/secret acme").await;
+        assert_eq!(reply(&e), NOT_LINKED, "{status}");
+    }
+    assert!(h.secret_audit_rows().await.is_empty(), "no gate row for a sender that is not eligible");
+    let mut u = H::start_with(true, false, "none", Grants::none()).await;
+    let e = u.say(NATIVE, "c1", "k1", "/secret acme sk-1").await;
+    assert!(reply(&e).contains("not configured"), "{}", reply(&e));
+}
+
+#[tokio::test]
+async fn a_ceiling_read_failure_fails_closed() {
+    for mode in [CeilingMode::Fail, CeilingMode::Unsupported] {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // The grant is in place in both halves: only the failed read keeps the message from storing.
+        let mut h = H::start_probed(true, true, "none", Grants::both(), Some((mode, calls.clone()))).await;
+        let svc = h.own_service("acme", "active").await;
+        let e = h.say(NATIVE, "c1", "k1", "/secret acme sk-1").await;
+        assert_eq!(e.error.as_ref().unwrap().code, "secret_refused");
+        assert_eq!(reply(&e), TRY_AGAIN_TEXT);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(h.secret_audit_rows().await.is_empty(), "no audit row");
+        assert!(h.writer.calls.lock().unwrap().is_empty());
+        assert_eq!(h.meta_version(svc).await, None);
+    }
+    // Control: the plain engine with the same grants stores.
+    let mut h = H::start_with(true, true, "none", Grants::both()).await;
+    let svc = h.own_service("acme", "active").await;
+    h.say(NATIVE, "c1", "k1", "/secret acme").await;
+    let s = h.say(NATIVE, "c1", "k2", "/secret acme sk-1").await;
+    assert!(s.error.is_none(), "{}", reply(&s));
+    assert_eq!(h.meta_version(svc).await, Some(1));
+}
+
+#[tokio::test]
+async fn the_grant_takes_effect_on_the_next_message_and_its_removal_too() {
+    let mut h = H::start_with(true, true, "none", Grants::none()).await;
+    let svc = h.own_service("acme", "active").await;
+    assert_eq!(reply(&h.say(NATIVE, "c1", "k1", "/secret acme").await), REFUSAL);
+    h.set_grants("none", Grants::both()).await;
+    let p = h.say(NATIVE, "c1", "k2", "/secret acme").await;
+    assert!(p.error.is_none(), "{}", reply(&p));
+    let s = h.say(NATIVE, "c1", "k3", "/secret acme sk-1").await;
+    assert!(s.error.is_none(), "{}", reply(&s));
+    assert_eq!(h.meta_version(svc).await, Some(1));
+    h.set_grants("none", Grants::none()).await;
+    assert_eq!(reply(&h.say(NATIVE, "c1", "k4", "/secret acme").await), REFUSAL);
+    assert_eq!(h.writer.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn stored_keys_keep_working_after_the_gate_closes() {
+    let mut h = H::start_with(true, true, "adapter_attested", Grants::both()).await;
+    let svc = h.own_service("acme", "active").await;
+    h.say(NATIVE, "c1", "k1", "/secret acme").await;
+    let s = h.say(NATIVE, "c1", "k2", "/secret acme sk-1").await;
+    assert!(s.error.is_none(), "{}", reply(&s));
+    let row = |h: &H| {
+        let pool = h.pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, String, i32, String, chrono::DateTime<chrono::Utc>)>(
+                "SELECT name, host, port, status, updated_at FROM service WHERE id = $1",
+            )
+            .bind(svc).fetch_one(&pool).await.unwrap()
+        }
+    };
+    let before = row(&h).await;
+    h.set_grants("adapter_attested", Grants::none()).await;
+    assert_eq!(h.meta_version(svc).await, Some(1), "the stored key's metadata is unchanged");
+    assert_eq!(row(&h).await, before, "the service row is unchanged");
+    assert_eq!(reply(&h.say(NATIVE, "c1", "k3", "/secret acme sk-2").await), REFUSAL);
+    assert_eq!(h.writer.calls.lock().unwrap().len(), 1);
+    assert_eq!(h.meta_version(svc).await, Some(1));
 }
