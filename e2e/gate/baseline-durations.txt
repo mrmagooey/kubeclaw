@@ -120,6 +120,7 @@
 0.00 docs_deferred_adapter_issues 5
 0.00 docs_egress_profiles 5
 0.00 docs_guard_hooks 6
+0.00 docs_guard_rewrite_rejudge 4
 0.00 docs_hook_extensions 7
 0.00 docs_hook_notices 5
 0.00 docs_https_proxy 4

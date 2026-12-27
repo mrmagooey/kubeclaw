@@ -1,7 +1,7 @@
 //! Docs gate for the scoped egress bound (docs/specs/2026-12-27-v2-scoped-egress-bound.md, SE1 to SE16, mainly SE2, SE3, SE7, SE9,
 //! SE11, SE14 and SE15): INSTALL's variable row, the allow-list paragraph with its recipe, the scopes-section row, bullet and table,
 //! the subagents sentence and the upgrade note, the capability author guide, the admin API sentence, the kustomization comment, the
-//! task target scope spec's cross-reference, the changelog, PROJECT-STATE (status row, "Current numbers", risks 550, 561 and 598),
+//! task target scope spec's cross-reference, the changelog, PROJECT-STATE (status row, "Current numbers", risks 550, 561 and 599),
 //! the doc test list and the gate list, the refusal texts and the startup warnings compared with the source, and the words the public
 //! docs avoid. No cluster: string presence in the shipped docs, whitespace-normalised.
 mod support_docs;
@@ -155,7 +155,7 @@ fn new_text() -> Vec<(&'static str, String)> {
         "\n- A scope is set once",
     );
     let mut risks = String::new();
-    for n in [550, 561, 598] {
+    for n in [550, 561, 599] {
         risks.push_str(&risk_line(&state, n));
         risks.push('\n');
     }
@@ -262,7 +262,7 @@ fn the_per_task_policy_section_carries_the_paragraph_and_the_recipe() {
             INSIDE_DENY_HEAD,
             INSIDE_DENY_TAIL,
             "roll the coordinators together",
-            "PROJECT-STATE risk 598",
+            "PROJECT-STATE risk 599",
         ],
     );
     for line in [
@@ -458,7 +458,7 @@ fn the_changelog_has_the_security_and_the_changed_entries() {
         &normalise(&sec),
         &[
             "bounded by an operator allow-list when per-task network policies are on",
-            "(PROJECT-STATE risk 561 reworded, risk 598)",
+            "(PROJECT-STATE risk 561 reworded, risk 599)",
             "`*` and `<capability>__*` handed the run's model every tool of the capability",
             "(risk 550 reworded)",
         ],
@@ -470,16 +470,16 @@ fn project_state_has_the_row_the_bullet_and_the_risks() {
     let raw = read_raw(STATE);
     for n in [550, 561] {
         let line = risk_line(&raw, n);
-        assert!(line.contains("risk 598"), "risk {n} names risk 598: {line}");
+        assert!(line.contains("risk 599"), "risk {n} names risk 599: {line}");
     }
     assert!(
         normalise(&risk_line(&raw, 561)).contains(&format!("`{VAR}` (default: nothing)")),
         "risk 561 names the variable"
     );
-    let r598 = normalise(&risk_line(&raw, 598));
+    let r599 = normalise(&risk_line(&raw, 599));
     assert_mentions(
-        "risk 598",
-        &r598,
+        "risk 599",
+        &r599,
         &[
             "(scoped egress bound)",
             "Naming a capability tool exactly in a scoped profile, and listing a range in the allow-list, are the operator's acceptances",
@@ -490,8 +490,8 @@ fn project_state_has_the_row_the_bullet_and_the_risks() {
         ],
     );
     assert!(
-        highest_risk(&raw) >= 598,
-        "the highest accepted risk is at least 598"
+        highest_risk(&raw) >= 599,
+        "the highest accepted risk is at least 599"
     );
     assert_table_row(
         STATE,
@@ -506,7 +506,7 @@ fn project_state_has_the_row_the_bullet_and_the_risks() {
             "docs/specs/2026-12-27-v2-scoped-egress-bound.md",
             "no migration; one new environment variable (`KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS`, default empty); one startup warning",
             "no metric (the `target_denied` reason is reused), no RBAC rule, no manifest member and no chart value",
-            "highest accepted risk 598 (next is 599)",
+            "highest accepted risk 599 (next is 600)",
             "a failed scope lookup refuses the admission of a nested run and counts as scoped only at a restart, which only narrows",
             "a scoped warm pod that a later call reuses never re-runs the deny, allow-list and ensure checks",
         ],
@@ -519,7 +519,7 @@ fn doc_tests_and_the_gate_list_name_the_file() {
     assert_mentions(
         "docs/DOC-TESTS.md",
         &doc_tests,
-        &["`docs_scoped_egress_bound.rs`", "risk 598"],
+        &["`docs_scoped_egress_bound.rs`", "risk 599"],
     );
     let gate = read_raw("e2e/gate/no-cluster.txt");
     assert!(

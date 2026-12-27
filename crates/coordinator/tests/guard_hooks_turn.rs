@@ -1577,3 +1577,84 @@ async fn a_hook_call_carries_no_tasks_key() {
         assert!(c.meta().is_none_or(|m| m.get("kubeclaw/tasks_allowed").is_none()));
     }
 }
+
+// ---------- the note naming the rewriting guard survives every result verdict ----------
+
+const NOTE: &str = "arguments were modified by guard ga";
+
+/// `ga`: an `on_tool_call` guard that rewrites every call to `{"k": "new"}`; with `also_result` it serves `on_tool_result` too.
+fn rewriter(also_result: bool) -> GuardSpec {
+    GuardSpec {
+        name: "ga",
+        hooks: if also_result { &[CALL, RES] } else { &[CALL] },
+        hook_config: json!({ CALL: {}, RES: {} }),
+        granted: true,
+    }
+}
+fn rewrite_to_new() -> Option<Value> {
+    Some(json!({"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": {"k": "new"}}))
+}
+/// What the stored `tool` rows of the conversation say, joined.
+async fn tool_rows(w: &W) -> Vec<String> {
+    rows(w, "c1").await.into_iter().filter(|r| r.0 == "tool").map(|r| r.1).collect()
+}
+fn kind_of_rule(action: &str) -> kubeclaw_store::tool_output_rule::ToolOutputRule {
+    kubeclaw_store::tool_output_rule::ToolOutputRule {
+        name: "r".to_string(),
+        matcher: kubeclaw_store::tool_output_rule::Matcher { kind: "regex".to_string(), value: "SECRET-[0-9]+".to_string() },
+        action: action.to_string(),
+        tools: vec!["*".to_string()],
+        label: None,
+        rich: "keep".to_string(),
+        enabled: true,
+        apply_to_nested: false,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    }
+}
+
+#[tokio::test]
+async fn the_note_survives_a_replace_and_a_withhold() {
+    // (label, the result guard's verdict meta, its replacement content, an output rule action, what must follow the note)
+    type Case = (&'static str, Option<Value>, Value, Option<&'static str>, &'static str);
+    let cases: [Case; 5] = [
+        ("replace", replace_meta(), text("[redacted by rg]"), None, "[redacted by rg]"),
+        ("withhold", deny_meta(), json!([]), None, "tool result withheld by rg"),
+        ("output rule withholds", None, json!([]), Some("withhold"), kubeclaw_coordinator::output_rules::WITHHELD),
+        ("a passing guard", None, json!([]), None, "mail says SECRET-1"),
+        ("a replace over a rule's withhold", replace_meta(), text("[redacted by rg]"), Some("withhold"), kubeclaw_coordinator::output_rules::WITHHELD),
+    ];
+    for (label, meta, replacement, rule_action, then) in cases {
+        let cap = peek_cap(text("mail says SECRET-1"), false)
+            .with_endpoint_answer(&ep("ga"), CALL, ok(json!([])), rewrite_to_new())
+            .with_endpoint_answer(&ep("rg"), RES, ok(replacement), meta);
+        let rules = kubeclaw_coordinator::output_rules::OutputRules::empty();
+        rules.install_rows(rule_action.map(kind_of_rule).into_iter().collect());
+        let w = world_with(peek_script(), &[rewriter(false), guard("rg", json!({}))], cap, |d| {
+            d.turn_control = Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default().with_output_rules(rules));
+        })
+        .await;
+        say(&w, "c1", "t-1", "go").await.unwrap();
+        let (text_seen, _) = seen(&w);
+        assert_eq!(text_seen, format!("{NOTE}\n{then}"), "{label}: the model's result leads with the note, once");
+        let history = tool_rows(&w).await.join("\n");
+        assert_eq!(history.matches(NOTE).count(), 1, "{label}: the stored row has the note once: {history}");
+        assert!(history.find(NOTE).unwrap() < history.find(then).unwrap(), "{label}: the note comes first: {history}");
+        assert_eq!(args_to(&w, &ep("mail")), vec![json!({"k": "new"})], "{label}: the rewritten arguments dispatched");
+    }
+}
+
+#[tokio::test]
+async fn the_rewriter_can_not_erase_its_own_note() {
+    // `ga` rewrites the call and, as its own result guard, replaces the result: the note still comes first, once
+    let cap = peek_cap(text("mail says hi"), false)
+        .with_endpoint_answer(&ep("ga"), CALL, ok(json!([])), rewrite_to_new())
+        .with_endpoint_answer(&ep("ga"), RES, ok(text("[ga's replacement]")), replace_meta());
+    let w = world(peek_script(), &[rewriter(true)], cap).await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert_eq!(seen(&w).0, format!("{NOTE}\n[ga's replacement]"));
+    let history = tool_rows(&w).await.join("\n");
+    assert_eq!(history.matches(NOTE).count(), 1, "{history}");
+    assert!(history.contains("[ga's replacement]"));
+    assert_eq!(res_calls(&w), 1, "positive control: the rewriter really served the result hook");
+}

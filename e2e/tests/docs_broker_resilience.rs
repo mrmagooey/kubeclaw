@@ -276,9 +276,14 @@ fn project_state_has_risks_593_to_596_and_the_corrections() {
             );
         }
     }
+    assert_eq!(
+        highest_risk(&raw),
+        599,
+        "the highest accepted risk is 599 (scoped egress bound, docs_scoped_egress_bound.rs; 598 is the guard rewrites risk)"
+    );
     assert!(
-        highest_risk(&raw) >= 597,
-        "the highest accepted risk is at least 597"
+        !raw.lines().any(|l| l.starts_with("600. **")),
+        "600 is the next free number"
     );
     // Risk 126 no longer says only nested calls are affected; risk 496 names the two routes' own pools.
     let r126 = risk_text(&raw, 126);
