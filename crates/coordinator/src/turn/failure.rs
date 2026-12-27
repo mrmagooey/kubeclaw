@@ -211,7 +211,7 @@ pub fn from_approval_refusal(r: Refusal) -> FailureCode {
 }
 
 /// A foreground-start result of a BACKGROUND registry tool (`task::background::start`): `None` for a started task. The
-/// quota-family refusals are matched through the named `JOB_*` constants; any other start error is `tool_unavailable`. (A
+/// quota-family refusals (and the chain-limit text) are matched through the named constants; any other start error is `tool_unavailable`. (A
 /// delegation or identity mint failure is `internal_error`: `start` reports it itself, never through this text match.)
 pub fn from_background_start(result: &serde_json::Value) -> Option<FailureCode> {
     if !crate::turn::hooks::result_is_error(result) {
@@ -219,7 +219,8 @@ pub fn from_background_start(result: &serde_json::Value) -> Option<FailureCode> 
     }
     let text = result["content"][0]["text"].as_str().unwrap_or("");
     let limit_text = text.starts_with(bt::JOB_LIMIT_PREFIX) && text.ends_with(')');
-    if limit_text || [bt::JOB_CAPACITY_TEXT, bt::JOB_QUOTA_TEXT, bt::JOB_ANONYMOUS_TEXT].contains(&text) {
+    let chain_text = text == crate::turn::agent::CHAIN_LIMIT_REACHED;
+    if limit_text || chain_text || [bt::JOB_CAPACITY_TEXT, bt::JOB_QUOTA_TEXT, bt::JOB_ANONYMOUS_TEXT].contains(&text) {
         Some(FailureCode::QuotaExceeded)
     } else {
         Some(FailureCode::ToolUnavailable)
@@ -362,6 +363,13 @@ mod tests {
         }
         assert_eq!(from_background_start(&e(&bt::job_limit_text(20))), Some(F::QuotaExceeded));
         assert_eq!(from_background_start(&e(bt::JOB_REGISTRATION_FAILED_TEXT)), Some(F::ToolUnavailable));
+    }
+
+    #[test]
+    fn from_background_start_types_the_chain_text_as_quota_exceeded() {
+        let e = |t: &str| json!({"content": [{"type": "text", "text": t}], "isError": true});
+        assert_eq!(from_background_start(&e(crate::turn::agent::CHAIN_LIMIT_REACHED)), Some(FailureCode::QuotaExceeded));
+        assert_eq!(from_background_start(&e("subagent chain limit reached, really")), Some(FailureCode::ToolUnavailable), "a different text stays unavailable");
     }
 
     #[test]

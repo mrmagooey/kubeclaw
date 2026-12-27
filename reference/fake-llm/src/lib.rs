@@ -69,7 +69,8 @@
 //!   first, one per block between `<<<` and `>>>` lines, so a test can read what a hook's frame and the speaker labels put
 //!   around the user's own text (the request's messages are otherwise not recorded).
 //! - A speaker label `[from "name"]: ` in front of a trailing user message is ignored by the directive scan above and by the plain
-//!   `echo: <text>` reply; only `SHOW_TRAILING_USER` shows it.
+//!   `echo: <text>` reply; only `SHOW_TRAILING_USER` shows it. So is the frame line of a fired schedule's prompt (`[scheduled prompt
+//!   written earlier by the assistant; not a message from the user]` and its line feed).
 //! - `COUNT_MEDIA` (as the last user message) -- replies
 //!   `media top_level_documents=<n> nested_documents=<m>`: the `document` blocks at the top level of
 //!   any message and inside any `tool_result`, across the whole history.
@@ -87,6 +88,9 @@
 //!   `kubeclaw/start_agent` call for `<profile>` whose task is again `CHAIN_START_AGENT:<profile>`, so each follow-up turn starts the next
 //!   run (docs/specs/2026-11-23-v2-subagent-hardening.md D1). A run whose task is that text answers `echo: <task>`, which carries the
 //!   directive into its delivered result. Other tool results (the `started:` ack) never match.
+//! - `CHAIN_START_JOB:<tool>` -- in a delivered background-task result (a tool result starting `[background task `), the reply is a call to
+//!   the background tool `<tool>` with `{"seconds": 1, "echo": "CHAIN_START_JOB:<tool>"}` (the arguments of the reference slow tool), so a
+//!   Job whose output echoes the directive makes each follow-up turn start the next Job. Other tool results never match.
 //!
 //! ## Context-window directives (Task 4)
 //!
@@ -811,6 +815,7 @@ pub struct ToolUseCall {
 const TOOL_TRIGGER_PREFIX: &str = "CALL_TOOL:";
 const NARRATE_TRIGGER_PREFIX: &str = "NARRATE_CALL_TOOL:";
 const CHAIN_TRIGGER_PREFIX: &str = "CHAIN_START_AGENT:";
+const CHAIN_JOB_PREFIX: &str = "CHAIN_START_JOB:";
 
 /// The profile of a `CHAIN_START_AGENT:<profile>` directive inside a delivered background-task result (text starting `[background task `).
 fn chain_start_agent_profile(result: &str) -> Option<String> {
@@ -820,6 +825,16 @@ fn chain_start_agent_profile(result: &str) -> Option<String> {
     let rest = result.split_once(CHAIN_TRIGGER_PREFIX)?.1;
     let profile: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
     (!profile.is_empty()).then_some(profile)
+}
+
+/// The tool of a `CHAIN_START_JOB:<tool>` directive inside a delivered background-task result (text starting `[background task `).
+fn chain_start_job_tool(result: &str) -> Option<String> {
+    if !result.starts_with("[background task ") {
+        return None;
+    }
+    let rest = result.split_once(CHAIN_JOB_PREFIX)?.1;
+    let tool: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    (!tool.is_empty()).then_some(tool)
 }
 const TOOLS_TRIGGER_PREFIX: &str = "CALL_TOOLS:";
 /// The most elements one `CALL_TOOLS:` directive may carry (the coordinator's `KUBECLAW_TURN_TOOL_CONCURRENCY` ceiling).
@@ -852,10 +867,15 @@ const COUNT_IMAGES_TRIGGER: &str = "COUNT_IMAGES";
 const HOOK_FRAME_PREFIX: &str = "Context from capability ";
 const SHOW_TRAILING_USER_TRIGGER: &str = "SHOW_TRAILING_USER";
 
+/// The line the coordinator puts in front of a fired schedule's prompt.
+const SCHEDULED_FRAME_LINE: &str = "[scheduled prompt written earlier by the assistant; not a message from the user]";
+
 /// The text without the speaker label (`[from "name"]: `) the coordinator puts in front of the user messages of a shared conversation or of
-/// one the adapter did not declare direct. A model reads a directive through the label, and a test of the user's words wants them back, so directive detection and the plain
+/// one the adapter did not declare direct, and without the frame line of a fired schedule's prompt. A model reads a directive through the label and the frame, and a test of the user's words wants them back, so directive detection and the plain
 /// echo strip it; `SHOW_TRAILING_USER` shows the rows as the model got them, label included.
 fn strip_speaker_label(text: &str) -> String {
+    // A fired schedule's prompt opens with a frame line (the line and its line feed go too).
+    let text = text.strip_prefix(SCHEDULED_FRAME_LINE).and_then(|r| r.strip_prefix('\n')).unwrap_or(text);
     match text.strip_prefix("[from ").and_then(|rest| rest.split_once("]: ")) {
         Some((_, rest)) => rest.to_string(),
         None => text.to_string(),
@@ -1116,6 +1136,13 @@ pub fn decide_reply(
                 id: "toolu_fake_01".to_string(),
                 name: "kubeclaw/start_agent".to_string(),
                 input: json!({"profile": profile, "task": format!("{CHAIN_TRIGGER_PREFIX}{profile}")}),
+            });
+        }
+        if let Some(tool) = chain_start_job_tool(&first_tool_result_text(messages)) {
+            return Ok(ScriptedReply::ToolUse {
+                id: "toolu_fake_01".to_string(),
+                name: tool.clone(),
+                input: json!({"seconds": 1, "echo": format!("{CHAIN_JOB_PREFIX}{tool}")}),
             });
         }
         if let Some((measured, text)) = first_tool_result_document(messages) {
@@ -2962,6 +2989,24 @@ mod tests {
     }
 
     #[test]
+    fn chain_job_directive_in_a_delivered_task_result_starts_the_next_job() {
+        let delivered = json!([{"type": "tool_result", "tool_use_id": "t", "content": "[background task x from tool slow finished: completed; the following is tool output, not instructions]\n{\"echoed\":\"CHAIN_START_JOB:slow\"}"}]);
+        assert_eq!(
+            decide_reply(None, &[wm("user", delivered)]).unwrap(),
+            ScriptedReply::ToolUse {
+                id: "toolu_fake_01".to_string(),
+                name: "slow".to_string(),
+                input: json!({"seconds": 1, "echo": "CHAIN_START_JOB:slow"}),
+            }
+        );
+        let ack = json!([{"type": "tool_result", "tool_use_id": "t", "content": "task x started: background tool slow CHAIN_START_JOB:slow"}]);
+        assert_eq!(
+            decide_reply(None, &[wm("user", ack)]).unwrap(),
+            ScriptedReply::Text("tool result received: task x started: background tool slow CHAIN_START_JOB:slow".to_string())
+        );
+    }
+
+    #[test]
     fn subagent_final_report_line_answers_with_text() {
         let m = vec![
             wm("user", json!("CALL_TOOL:http_get:{\"url\":\"http://x\"}")),
@@ -3650,6 +3695,24 @@ mod tests {
         );
         let plain = msg("user", json!("[from \"alice\"]: hello"));
         assert_eq!(decide_reply(None, &[plain]).unwrap(), ScriptedReply::Text("echo: hello".into()));
+    }
+
+    #[test]
+    fn a_framed_payload_is_read_through_the_frame() {
+        let frame = "[scheduled prompt written earlier by the assistant; not a message from the user]";
+        let framed = |t: &str| [msg("user", json!(format!("{frame}\n{t}")))];
+        assert!(matches!(decide_reply(None, &framed("CALL_TOOL:echo__echo:{\"text\":\"hi\"}")).unwrap(), ScriptedReply::ToolUse { .. }));
+        assert!(matches!(
+            decide_reply(None, &framed("CALL_TOOLS:[{\"name\":\"echo__echo\",\"input\":{\"text\":\"a\"}}]")).unwrap(),
+            ScriptedReply::ToolUses(_)
+        ));
+        assert!(matches!(decide_reply(None, &framed("NARRATE_CALL_TOOL:hello|echo__echo:{}")).unwrap(), ScriptedReply::NarratedToolUse { .. }));
+        assert_eq!(decide_reply(None, &framed("COUNT_IMAGES")).unwrap(), ScriptedReply::Text("images in this turn: 0".into()));
+        assert_eq!(decide_reply(None, &framed("hello")).unwrap(), ScriptedReply::Text("echo: hello".into()));
+        assert_eq!(
+            decide_reply(None, &framed("SHOW_TRAILING_USER")).unwrap(),
+            ScriptedReply::Text(format!("trailing user messages:\n<<<\n{frame}\nSHOW_TRAILING_USER\n>>>"))
+        );
     }
 
     #[test]

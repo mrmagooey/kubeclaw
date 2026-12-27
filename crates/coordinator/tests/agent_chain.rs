@@ -80,6 +80,7 @@ struct W {
     deps: Arc<TurnDeps>,
     model: Arc<Model>,
     principal: PrincipalId,
+    sink: Arc<RecordingSink>,
 }
 
 fn limits(max_chain_depth: u32) -> AgentRunLimits {
@@ -101,11 +102,12 @@ async fn world(script: Vec<Vec<StreamEvent>>, limits: AgentRunLimits) -> W {
         HashMap::from([("slow_task".to_string(), CallResult { content: json!([{"type": "text", "text": "scan started"}]), is_error: false, structured_content: None })]),
     )
     .with_meta("slow_task", slow_task_meta("Inner-1", 3600, "inner scan"));
-    let mut deps = rich_deps(pool.clone(), model.clone(), Arc::new(cap), Arc::new(RecordingSink::default()));
+    let sink = Arc::new(RecordingSink::default());
+    let mut deps = rich_deps(pool.clone(), model.clone(), Arc::new(cap), sink.clone());
     deps.jobs = Arc::new(FakeJobRunner::new(HashMap::new()));
     deps.background = Arc::new(BackgroundJobs::new(Default::default()));
     deps.turn_control = Arc::new(TurnControl::new(Duration::from_secs(60)).with_agent_run_limits(limits));
-    W { pool, _g: g, deps: Arc::new(deps), model, principal: t.principal }
+    W { pool, _g: g, deps: Arc::new(deps), model, principal: t.principal, sink }
 }
 
 async fn inbound(w: &W) {
@@ -325,6 +327,127 @@ async fn a_capability_task_started_in_a_follow_up_records_the_depth() {
         .await
         .unwrap();
     assert_eq!(started, [2]);
+}
+
+/// `(tool, code)` failures on the End of the last turn.
+fn failures(w: &W) -> Vec<(String, String)> {
+    w.sink.last_end().rich.tool_failures.iter().map(|f| (f.tool.clone(), f.code.clone())).collect()
+}
+
+async fn jobs(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM task WHERE source = 'job'").fetch_one(pool).await.unwrap()
+}
+
+async fn chain_audits(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE verdict = 'deny' AND reason = 'chain_limit_reached' AND resource = 'capability:echo' AND verb = 'invoke'")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn capability_tasks(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM task WHERE source = 'capability'").fetch_one(pool).await.unwrap()
+}
+
+/// One `task_create` token for alice, so a spent token is visible.
+async fn one_task_create_token(w: &W) {
+    sqlx::query(
+        "INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second, updated_at) \
+         VALUES ($1, NULL, 'task_create', 1, 1, 0, now())",
+    )
+    .bind(w.principal.0)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+}
+
+async fn task_create_tokens(w: &W) -> f64 {
+    sqlx::query_scalar("SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'task_create'")
+        .bind(w.principal.0)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_job_start_from_a_follow_up_past_the_limit_is_refused_before_quota_and_row() {
+    // Limit 3, follow-up of a depth-3 task is depth 4.
+    let w = world(vec![calls(&[("j1", "slow", json!({}))]), text_turn("ok")], limits(3)).await;
+    one_task_create_token(&w).await;
+    seeded(&w, "t1", 3).await;
+    tick(&w).await;
+    assert_eq!(parent_saw(&w, "j1"), CHAIN_LIMIT_REACHED);
+    assert_eq!(jobs(&w.pool).await, 0, "no row");
+    assert_eq!(task_create_tokens(&w).await, 1.0, "no token spent");
+    assert_eq!(failures(&w), [("slow".to_string(), "quota_exceeded".to_string())]);
+
+    // Twin: a depth-3 follow-up (seeded depth 2) starts the Job and spends the token.
+    let twin = world(vec![calls(&[("j1", "slow", json!({}))]), text_turn("ok")], limits(3)).await;
+    one_task_create_token(&twin).await;
+    seeded(&twin, "t1", 2).await;
+    tick(&twin).await;
+    assert_ne!(parent_saw(&twin, "j1"), CHAIN_LIMIT_REACHED);
+    assert_eq!(jobs(&twin.pool).await, 1);
+    assert_eq!(task_create_tokens(&twin).await, 0.0);
+    assert!(failures(&twin).is_empty());
+}
+
+#[tokio::test]
+async fn the_limit_zero_refuses_every_follow_up_and_allows_an_inbound_start() {
+    let w = world(vec![calls(&[("j1", "slow", json!({}))]), text_turn("ok"), calls(&[("j2", "slow", json!({}))]), text_turn("ok")], limits(0)).await;
+    inbound(&w).await;
+    assert_eq!(jobs(&w.pool).await, 1, "an inbound turn (depth 0) starts a Job at limit 0");
+    assert_ne!(parent_saw(&w, "j1"), CHAIN_LIMIT_REACHED);
+    seeded(&w, "t1", 0).await;
+    tick(&w).await;
+    assert_eq!(parent_saw(&w, "j2"), CHAIN_LIMIT_REACHED);
+    assert_eq!(jobs(&w.pool).await, 1, "the follow-up started nothing");
+}
+
+#[tokio::test]
+async fn a_capability_task_past_the_limit_is_refused_and_the_result_is_replaced() {
+    let script = || vec![calls(&[("c1", "echo__slow_task", json!({}))]), text_turn("ok")];
+    let w = world(script(), limits(3)).await;
+    one_task_create_token(&w).await;
+    seeded(&w, "t1", 3).await;
+    tick(&w).await;
+    assert_eq!(parent_saw(&w, "c1"), CHAIN_LIMIT_REACHED, "the whole result is replaced");
+    assert_eq!(capability_tasks(&w.pool).await, 1, "only the seeded task exists");
+    assert_eq!(task_create_tokens(&w).await, 1.0, "no token spent");
+    assert_eq!(failures(&w), [("echo__slow_task".to_string(), "quota_exceeded".to_string())]);
+    assert_eq!(chain_audits(&w.pool).await, 1, "exactly one deny row for the refused start");
+
+    // Twin: at the limit the task starts and the call is not a failure.
+    let twin = world(script(), limits(3)).await;
+    seeded(&twin, "t1", 2).await;
+    tick(&twin).await;
+    assert!(parent_saw(&twin, "c1").contains("started"), "{}", parent_saw(&twin, "c1"));
+    assert_eq!(capability_tasks(&twin.pool).await, 2);
+    assert_eq!(chain_audits(&twin.pool).await, 0, "no chain row at the limit");
+    assert!(failures(&twin).is_empty());
+}
+
+#[tokio::test]
+async fn a_duplicate_capability_retry_past_the_limit_answers_its_state() {
+    let w = world(vec![calls(&[("c1", "echo__slow_task", json!({}))]), text_turn("ok"), calls(&[("c2", "echo__slow_task", json!({}))]), text_turn("ok")], limits(3)).await;
+    seeded(&w, "t1", 1).await;
+    tick(&w).await; // depth 2: starts task Inner-1
+    assert!(parent_saw(&w, "c1").contains("started"));
+    seeded(&w, "t2", 4).await;
+    tick(&w).await; // depth 5: the same external id is a duplicate, answered before the chain check
+    let saw = parent_saw(&w, "c2");
+    assert!(saw.contains(" is ") && saw != CHAIN_LIMIT_REACHED, "{saw}");
+}
+
+#[tokio::test]
+async fn one_follow_up_refuses_both_a_job_and_a_capability_start_past_the_limit() {
+    // The depth comes from the stored rows: a world built after the rows were written (an empty `LiveTurns`) refuses.
+    let w = world(vec![calls(&[("j1", "slow", json!({})), ("c1", "echo__slow_task", json!({}))]), text_turn("ok")], limits(1)).await;
+    seeded(&w, "t1", 1).await;
+    tick(&w).await;
+    assert_eq!(parent_saw(&w, "j1"), CHAIN_LIMIT_REACHED);
+    assert_eq!(parent_saw(&w, "c1"), CHAIN_LIMIT_REACHED);
+    assert_eq!(chain_audits(&w.pool).await, 1, "the Job refusal wrote none; the capability one wrote one");
 }
 
 #[test]

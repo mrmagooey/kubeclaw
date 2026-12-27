@@ -858,7 +858,7 @@ fn catalog_path_rules_refuse_with_path_not_allowed() -> Result<()> {
                 && l.contains("layer=catalog")
                 && l.contains(&format!("rule={rule_prefix}"))
         };
-        let before = count_matching_log_lines("broker", &this_rule)?;
+        let before = count_matching_log_lines("broker", this_rule)?;
         let (turn, reply, conv) = call(path)?;
         ensure!(
             !reply.contains("\"headers\""),

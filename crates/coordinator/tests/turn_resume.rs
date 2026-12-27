@@ -965,7 +965,12 @@ async fn a_scheduled_pre_input_turn_runs_from_scratch_with_the_current_prompt_an
     assert_eq!(resumes_total("scheduled", "resumed"), resumed + 1);
     let reqs = w.llm.requests();
     assert_eq!(reqs.len(), 1);
-    assert_eq!(reqs[0].messages[0].content, json!("the NEW prompt"));
+    assert_eq!(
+        reqs[0].messages[0].content,
+        json!(kubeclaw_coordinator::schedule::framed_payload(
+            "the NEW prompt"
+        ))
+    );
     // The usual user row now exists and the record moved on to `input`.
     let rows = messages(&w.pool, s.conv).await;
     assert_eq!(rows.first().map(|r| r.1.as_str()), Some("user"), "{rows:?}");

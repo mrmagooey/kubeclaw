@@ -16,6 +16,7 @@ pub mod db_slots;
 pub(crate) mod channel_output;
 pub use channel_output::render_reply_summaries;
 pub mod context;
+pub(crate) mod core_note;
 pub mod control;
 pub mod claim_gate;
 pub mod dead_owner;
@@ -1889,11 +1890,14 @@ pub(crate) struct DispatchResult {
     /// A5: the files of a finished foreground run that ended `completed`. `finish_call` keeps them only when the parent's verdict passed;
     /// `post_call` offers them to the parent's `TurnRichState` in call order. The parent's `on_tool_result` guard sees only the run's report
     /// text, not these bytes: the run's inner `on_tool_result` guards reviewed the files, and the turn-end reply guard sees them (`include_rich`).
-    pub agent_deliveries: Vec<rich::OutboundBlob>,
+    /// A boxed slice, not a `Vec`, to keep `DispatchResult` below the size at which `clippy::result_large_err` fires.
+    pub agent_deliveries: Box<[rich::OutboundBlob]>,
     /// E2: the Job this call ran (a registry or sandbox Job path only), so `post_call` can tag a failure with the broker's refusals.
     pub job_id: Option<uuid::Uuid>,
     /// E2: the tool declares egress (credentials, services or a network), so a failed call is worth the short wait for broker events.
     pub declares_egress: bool,
+    /// The core note of a `kubeclaw/schedule_turn` creation: taken out of the result before anything else sees it.
+    pub core_note: Option<Box<core_note::CoreNote>>,
 }
 
 impl DispatchResult {
@@ -1904,9 +1908,10 @@ impl DispatchResult {
             failure,
             agent_run: None,
             agent_notices: Vec::new(),
-            agent_deliveries: Vec::new(),
+            agent_deliveries: Box::default(),
             job_id: None,
             declares_egress: false,
+            core_note: None,
         }
     }
     /// A result with no typed failure.
@@ -2754,7 +2759,13 @@ async fn dispatch_tool_call(
                 window,
             };
             match b.call_with_media(ctx, arguments, meta, &mut media).await {
-                Ok(v) => Ok(DispatchResult::ok(rich::wrap_non_mcp(v))),
+                Ok(v) => {
+                    // Only the schedule built-in's result carries the reserved member; it is removed here, before any rule, guard or the model.
+                    let (v, core_note) = if b.name() == crate::schedule::SCHEDULE_TURN_TOOL { crate::schedule::split_core_note(v) } else { (v, None) };
+                    let mut done = DispatchResult::ok(rich::wrap_non_mcp(v));
+                    done.core_note = core_note.map(Box::new);
+                    Ok(done)
+                }
                 Err(e) => {
                     // Full detail to the log; the model sees only a marked (user-facing) message, else an opaque one.
                     tracing::warn!(
@@ -3268,15 +3279,7 @@ async fn dispatch_external_tool_call(
                             );
                         }
                     } else {
-                        crate::task::attach_task(
-                            deps,
-                            ctx,
-                            capability,
-                            &mut value,
-                            result_meta,
-                            raw_tool_name,
-                        )
-                        .await;
+                        failure = crate::task::attach_task(deps, ctx, capability, &mut value, result_meta, raw_tool_name).await.or(failure);
                     }
                     apply_truncation_marker(&mut value, result_meta);
                     // A broker refusal the capability relayed (`secret_missing`, `binding_mismatch`) gains the same
@@ -3584,10 +3587,14 @@ async fn finish_call(
     started: std::time::Instant,
     dispatched: anyhow::Result<DispatchResult>,
 ) -> CallDone {
-    let DispatchResult { result, failure, agent_run, agent_notices, agent_deliveries, job_id, declares_egress } = match dispatched {
+    let DispatchResult { result, failure, agent_run, agent_notices, agent_deliveries, job_id, declares_egress, core_note } = match dispatched {
         Ok(d) => d,
         Err(error) => return CallDone::Failed { idx: call.idx, error, duration_ms: elapsed_ms(started) },
     };
+    // The note is added first: a schedule that was created is told to the user even when a later step of this call fails.
+    if let Some(n) = core_note {
+        env.trail.add_core_note(*n);
+    }
     // The typed classification of the call as the tool returned it: a rule never changes it (a withheld result is still the tool's own
     // outcome in the metric).
     let original_is_error = hooks::result_is_error(&result);
@@ -3672,7 +3679,7 @@ async fn finish_call(
         // own tool_use_id: a capability's result never staged attachment media, so there is nothing to refund.
         withheld_read: call.name == attachment_tools::READ_ATTACHMENT_TOOL && !passed,
         // A5: withheld, rewritten and held results forward nothing: the buffer is dropped here.
-        agent_deliveries: if passed { agent_deliveries } else { Vec::new() },
+        agent_deliveries: if passed { agent_deliveries.into_vec() } else { Vec::new() },
         filtered,
         job_id,
         declares_egress,
@@ -5082,7 +5089,10 @@ async fn send_ending(deps: &TurnDeps, ctx: &TurnContext, ending: Ending, trail: 
                 Ok(RouteOutcome::Deduped)
             } else {
                 let rich = OutboundRich { tool_failures: trail.failures(), ..out.rich };
-                let sent = deps.outbound.send_end(&ctx.turn_id.0, &out.text, None, rich).await;
+                // The one place the core note is appended. The note lives in this process's memory only: an End that is left for a later
+                // resume (a draining process, a crash before the End) is sent by that resume without it.
+                let text = core_note::render(out.text, trail.take_core_notes());
+                let sent = deps.outbound.send_end(&ctx.turn_id.0, &text, None, rich).await;
                 // Spec 3 (runtime safety): a completed turn whose End is only in this draining process's memory is left for the next
                 // process's resume to resend (TR state 2): no `end_routed_at`, and the row stays `running` below.
                 drain_left = matches!(sent, Ok(RouteOutcome::Buffered)) && drain_end_left(deps, ctx).await;
@@ -6178,9 +6188,18 @@ struct TurnTrail {
     /// Hook notices read from `on_tool_result` and `on_turn_post` (docs/specs/2026-10-30-v2-hook-notices.md 4.5): first per (hook,
     /// capability) wins; enqueued once, after `run_turn_post_hooks`. Outlives a dropped body.
     notices: notice::NoticeBuffer,
+    /// The schedules this turn created: appended once to a completed turn's End (`send_ending`), never stored.
+    core_notes: core_note::CoreNoteBuffer,
 }
 
 impl TurnTrail {
+    fn add_core_note(&self, n: core_note::CoreNote) {
+        self.core_notes.add(n);
+    }
+    fn take_core_notes(&self) -> Vec<core_note::CoreNote> {
+        self.core_notes.take()
+    }
+
     fn drop_notices_after(&self, batch: u32, call: u32) {
         self.notices.drop_after(batch, call);
     }

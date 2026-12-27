@@ -424,3 +424,37 @@ fn progress_is_refused_for_a_tool_job_task() -> Result<()> {
     env.adapter.say(NATIVE_USER, &conv, &format!("CALL_TOOL:kubeclaw/cancel_task:{{\"task_id\":\"{id}\"}}"), &unique("k"))?;
     Ok(())
 }
+
+/// A chain of Job starts, each started by the follow-up turn of the one before, stops at `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` (default 3):
+/// the inbound turn is depth 0 and starts Job 0; follow-ups at depths 1, 2 and 3 start Jobs 1, 2 and 3; the follow-up at depth 4 delivers
+/// Job 3 and its start is refused before any quota or slot. fake-llm answers a delivered `CHAIN_START_JOB:slow` result with another
+/// `slow` call whose `echo` is the same directive.
+#[test]
+fn a_follow_up_chain_of_job_starts_stops_at_the_limit() -> Result<()> {
+    let env = env()?;
+    let conv = unique("bgjob-conv");
+    let started = env.start(&conv, json!({"seconds": 1, "echo": "CHAIN_START_JOB:slow"}))?;
+    Env::handle(&started)?;
+    let conv_rows = format!(
+        "FROM message m JOIN conversation c ON c.id = m.conversation_id \
+         WHERE c.channel_instance_id = '{CHANNEL}' AND c.conversation_ref = '{conv}' AND m.role = 'tool'"
+    );
+    wait_for(
+        "the chain refusal",
+        || format!("{:?}", psql_scalar(&format!("SELECT string_agg(m.content->0->>'content', ' | ' ORDER BY m.id) {conv_rows}"))),
+        || Ok((psql_scalar(&format!("SELECT count(*) {conv_rows} AND m.content->0->>'content' LIKE '%subagent chain limit reached%'"))? != "0").then_some(())),
+    )?;
+    let depths = psql_scalar(&format!(
+        "SELECT COALESCE(string_agg(t.chain_depth::text, ',' ORDER BY t.created_at, t.id), '') FROM task t JOIN conversation c ON c.id = t.conversation_id \
+         WHERE t.source = 'job' AND c.channel_instance_id = '{CHANNEL}' AND c.conversation_ref = '{conv}'"
+    ))?;
+    assert_eq!(depths, "0,1,2,3", "four Job tasks, one per depth up to the limit");
+    // The refused start spent nothing: no fifth row appears.
+    std::thread::sleep(Duration::from_secs(10));
+    let rows = psql_scalar(&format!(
+        "SELECT count(*) FROM task t JOIN conversation c ON c.id = t.conversation_id \
+         WHERE t.source = 'job' AND c.channel_instance_id = '{CHANNEL}' AND c.conversation_ref = '{conv}'"
+    ))?;
+    assert_eq!(rows, "4", "the refused start created no task row");
+    Ok(())
+}

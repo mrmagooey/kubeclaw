@@ -1338,3 +1338,242 @@ async fn the_owner_cancelling_a_scheduled_turn_ends_it_and_the_schedule_fires_ag
 async fn an_admin_cancelling_a_scheduled_turn_ends_it_and_the_schedule_fires_again() {
     cancel_a_scheduled_turn(true).await;
 }
+
+/// The 33rd active schedule of one principal is refused with the fixed model-facing text, spends the creation token, and
+/// writes nothing.
+#[tokio::test]
+async fn the_cap_error_is_model_facing_and_spends_the_token() {
+    let (pool, _db) = test_pool().await;
+    let principal = insert_user(&pool, "cap-user").await;
+    insert_channel(&pool, "cap-channel").await;
+    let conversation = load_or_create_conversation(&pool, "cap-channel", "cap-conv")
+        .await
+        .expect("load_or_create_conversation");
+    insert_principal_bucket(&pool, principal.0, "schedule_create", 5.0).await;
+    for _ in 0..31 {
+        kubeclaw_store::schedule::create_schedule(
+            &pool,
+            principal,
+            "cap-channel",
+            "cap-conv",
+            "filler",
+            kubeclaw_store::schedule::Trigger::Cron("0 0 * * * *".to_string()),
+        )
+        .await
+        .expect("uncapped filler");
+    }
+    let ctx = TurnContext {
+        started_via: None,
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
+        native_identity: None,
+        native_message_id: None,
+        origin: Default::default(),
+        conversation,
+        principal,
+        channel_instance: "cap-channel".to_string(),
+        conversation_ref: "cap-conv".to_string(),
+        turn_id: TurnId("turn-cap".to_string()),
+    };
+    let args = serde_json::json!({ "payload": "p", "cron": "0 0 * * * *" });
+    // Control: the 32nd is created.
+    handle_schedule_turn(&pool, &ctx, args.clone())
+        .await
+        .expect("the 32nd schedule is created");
+    let tokens = |pool: &PgPool| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, f64>("SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'schedule_create'")
+                .bind(principal.0)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let before = tokens(&pool).await;
+    let err = handle_schedule_turn(&pool, &ctx, args)
+        .await
+        .expect_err("the 33rd is refused");
+    assert_eq!(
+        err.to_string(),
+        kubeclaw_coordinator::schedule::SCHEDULE_CAP_REACHED
+    );
+    assert!(err.to_string().contains("32"));
+    assert!(
+        err.downcast_ref::<kubeclaw_coordinator::turn::tools::ToolError>()
+            .is_some(),
+        "the refusal is a user-facing tool error"
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM schedule")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 32);
+    assert!(
+        tokens(&pool).await < before,
+        "the refused call spent its creation token"
+    );
+}
+
+/// A context of `kind` in `conversation`, optionally started by a capability.
+fn kind_ctx(
+    kind: kubeclaw_coordinator::turn::TurnKind,
+    started_via: Option<&str>,
+    principal: PrincipalId,
+    conversation: kubeclaw_coordinator::ids::ConversationId,
+) -> TurnContext {
+    TurnContext {
+        started_via: started_via.map(Into::into),
+        kind,
+        native_identity: None,
+        native_message_id: None,
+        origin: Default::default(),
+        conversation,
+        principal,
+        channel_instance: "offer-channel".to_string(),
+        conversation_ref: "offer-conv".to_string(),
+        turn_id: TurnId("turn-offer".to_string()),
+    }
+}
+
+/// `schedule_turn` is offered only in a turn a person started; `list_schedules` and `cancel_schedule` keep their offer rules.
+#[tokio::test]
+async fn schedule_turn_is_offered_only_in_a_person_turn() {
+    use kubeclaw_coordinator::schedule::lifecycle::{
+        CancelScheduleBuiltin, ListSchedulesBuiltin, CANCEL_SCHEDULE_TOOL, LIST_SCHEDULES_TOOL,
+    };
+    use kubeclaw_coordinator::schedule::SCHEDULE_TURN_TOOL;
+    use kubeclaw_coordinator::turn::TurnKind;
+    let (pool, _db) = test_pool().await;
+    let user = insert_user(&pool, "offer-user").await;
+    insert_channel(&pool, "offer-channel").await;
+    let conversation = load_or_create_conversation(&pool, "offer-channel", "offer-conv")
+        .await
+        .expect("load_or_create_conversation");
+    for tool in [
+        SCHEDULE_TURN_TOOL,
+        LIST_SCHEDULES_TOOL,
+        CANCEL_SCHEDULE_TOOL,
+    ] {
+        let resource = format!("tool:{tool}");
+        grant_role(&pool, "user", &user.0.to_string(), "invoke", &resource).await;
+        grant_role(
+            &pool,
+            "channel_instance",
+            "offer-channel",
+            "invoke",
+            &resource,
+        )
+        .await;
+    }
+    let policy = SqlPolicyEngine::new(pool.clone());
+    let builtins: Vec<Arc<dyn kubeclaw_coordinator::turn::tools::BuiltinTool>> = vec![
+        Arc::new(kubeclaw_coordinator::schedule::ScheduleTurnBuiltin::new(
+            pool.clone(),
+        )),
+        Arc::new(ListSchedulesBuiltin::new(pool.clone())),
+        Arc::new(CancelScheduleBuiltin::new(pool.clone())),
+    ];
+    let none = kubeclaw_coordinator::FakeCapability::new(vec![], HashMap::new());
+    let names = |ctx: TurnContext| {
+        let (pool, policy, builtins, none) = (pool.clone(), &policy, &builtins, &none);
+        async move {
+            kubeclaw_coordinator::turn::tools::visible_tool_list(
+                &pool,
+                policy,
+                &ctx,
+                builtins,
+                none,
+                None,
+                std::time::Duration::from_secs(60),
+                &kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
+            )
+            .await
+            .expect("visible_tool_list")
+            .into_iter()
+            .map(|t| t.name)
+            .collect::<Vec<_>>()
+        }
+    };
+    let ctx = |kind, via| kind_ctx(kind, via, user, conversation);
+    let person = names(ctx(TurnKind::Inbound, None)).await;
+    assert!(person.iter().any(|n| n == SCHEDULE_TURN_TOOL), "{person:?}");
+    for (label, listed) in [
+        ("scheduled", names(ctx(TurnKind::Scheduled, None)).await),
+        ("task result", names(ctx(TurnKind::TaskResult, None)).await),
+        (
+            "capability-started",
+            names(ctx(TurnKind::Inbound, Some("capability:echo"))).await,
+        ),
+    ] {
+        assert!(
+            !listed.iter().any(|n| n == SCHEDULE_TURN_TOOL),
+            "{label}: schedule_turn must not be offered: {listed:?}"
+        );
+        for keep in [LIST_SCHEDULES_TOOL, CANCEL_SCHEDULE_TOOL] {
+            assert!(
+                listed.iter().any(|n| n == keep),
+                "{label}: {keep} keeps its offer rule: {listed:?}"
+            );
+        }
+    }
+}
+
+/// A call in a turn no person started gets the fixed refusal, before the quota, and creates nothing.
+#[tokio::test]
+async fn a_call_in_a_scheduled_turn_gets_the_fixed_refusal_and_creates_nothing() {
+    use kubeclaw_coordinator::turn::TurnKind;
+    let (pool, _db) = test_pool().await;
+    let user = insert_user(&pool, "refuse-user").await;
+    insert_channel(&pool, "offer-channel").await;
+    let conversation = load_or_create_conversation(&pool, "offer-channel", "offer-conv")
+        .await
+        .expect("load_or_create_conversation");
+    insert_principal_bucket(&pool, user.0, "schedule_create", 5.0).await;
+    let args = serde_json::json!({ "payload": "p", "cron": "0 0 * * * *" });
+    let tokens = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, f64>(
+            "SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'schedule_create'",
+        )
+        .bind(user.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let count = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM schedule WHERE principal = $1")
+            .bind(user.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let before = tokens(pool.clone()).await;
+    for (kind, via) in [
+        (TurnKind::Scheduled, None),
+        (TurnKind::TaskResult, None),
+        (TurnKind::Inbound, Some("capability:echo")),
+    ] {
+        let ctx = kind_ctx(kind, via, user, conversation);
+        let err = handle_schedule_turn(&pool, &ctx, args.clone())
+            .await
+            .expect_err("refused");
+        assert_eq!(
+            err.to_string(),
+            kubeclaw_coordinator::schedule::SCHEDULE_NOT_AVAILABLE
+        );
+        assert!(err
+            .downcast_ref::<kubeclaw_coordinator::turn::tools::ToolError>()
+            .is_some());
+    }
+    assert_eq!(count(pool.clone()).await, 0, "nothing was created");
+    assert_eq!(
+        tokens(pool.clone()).await,
+        before,
+        "the refusal is before the quota"
+    );
+    // Control: the same call in a person's turn creates a row.
+    let ctx = kind_ctx(TurnKind::Inbound, None, user, conversation);
+    handle_schedule_turn(&pool, &ctx, args)
+        .await
+        .expect("a person's turn creates the schedule");
+    assert_eq!(count(pool.clone()).await, 1);
+}

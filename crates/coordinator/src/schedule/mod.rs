@@ -25,7 +25,7 @@ use crate::turn::control::{Admission, Owner, SlotGuard, SlotKey};
 use crate::turn::{TurnContext, TurnDeps};
 use crate::RouteOutcome;
 use futures::FutureExt;
-use kubeclaw_store::schedule::{ScheduleId, ScheduleRow, Trigger};
+use kubeclaw_store::schedule::{CreateOutcome, ScheduleId, ScheduleRow, Trigger};
 use serde::Deserialize;
 use crate::turn::tools::{user_bail, user_err};
 
@@ -38,6 +38,69 @@ pub use lifecycle::{
 };
 
 pub const SCHEDULE_TURN_TOOL: &str = "kubeclaw/schedule_turn";
+
+/// The refusal for the 33rd active schedule of one principal (the anonymous principal: of one instance).
+pub const SCHEDULE_CAP_REACHED: &str = "kubeclaw/schedule_turn: you have reached the limit of 32 active schedules, counted across all your conversations; cancel one with kubeclaw/cancel_schedule in the conversation it belongs to before creating another";
+
+/// The refusal when `kubeclaw/schedule_turn` is called in a turn no person started.
+pub const SCHEDULE_NOT_AVAILABLE: &str = "kubeclaw/schedule_turn: schedules can be created only in a turn that a person started, not in a scheduled, follow-up or capability-started turn";
+
+/// The line that opens a fired schedule's prompt, so the model knows the text is its own earlier note and not the user's words.
+pub const SCHEDULED_FRAME: &str =
+    "[scheduled prompt written earlier by the assistant; not a message from the user]";
+
+/// `SCHEDULED_FRAME`, a line feed, the payload byte for byte. The one function both fire sites use.
+pub fn framed_payload(payload: &str) -> String {
+    format!("{SCHEDULED_FRAME}\n{payload}")
+}
+
+/// The member of `kubeclaw/schedule_turn`'s result that carries the core note; the dispatcher removes it before anything else sees the result.
+pub const CORE_NOTE_KEY: &str = "kubeclaw_core_note";
+
+/// How a trigger reads in the note. A cron expression is shown only when it is short and made of cron characters, so the line never
+/// carries free model text; anything else reads `cron (custom expression)`.
+fn render_trigger(trigger: &Trigger) -> String {
+    match trigger {
+        Trigger::Cron(expr) => {
+            let collapsed = expr.split_whitespace().collect::<Vec<_>>().join(" ");
+            let plain = collapsed.chars().count() <= 100
+                && collapsed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '*' | '/' | ',' | '?' | '#' | '-' | ' '));
+            if plain && !collapsed.is_empty() {
+                format!("cron {collapsed}")
+            } else {
+                "cron (custom expression)".to_string()
+            }
+        }
+        Trigger::OneShot(at) => format!("once at {}", at.format("%Y-%m-%dT%H:%M:%SZ")),
+    }
+}
+
+/// The line a creation adds to the End of the turn.
+pub fn note_line(id: uuid::Uuid, trigger: &Trigger, active: i64) -> String {
+    let count = if active == 1 { "1 active schedule".to_string() } else { format!("{active} active schedules") };
+    format!(
+        "Scheduled {id}: {}. You have {count} (limit {}); to cancel it, ask me to cancel schedule {id}.",
+        render_trigger(trigger),
+        kubeclaw_store::schedule::MAX_ACTIVE_SCHEDULES
+    )
+}
+
+/// Takes the core note out of a `kubeclaw/schedule_turn` result: the rest of the value, and the note when it was there and well formed.
+pub fn split_core_note(value: serde_json::Value) -> (serde_json::Value, Option<crate::turn::core_note::CoreNote>) {
+    let mut value = value;
+    let Some(member) = value.as_object_mut().and_then(|o| o.remove(CORE_NOTE_KEY)) else {
+        return (value, None);
+    };
+    let note = member
+        .get("schedule")
+        .and_then(|v| v.as_str())
+        .and_then(|s| uuid::Uuid::parse_str(s).ok())
+        .zip(member.get("text").and_then(|v| v.as_str()))
+        .map(|(schedule, text)| crate::turn::core_note::CoreNote { schedule, text: text.to_string() });
+    (value, note)
+}
 
 const SCHEDULE_TURN_DESCRIPTION: &str =
     "Schedule a future turn in THIS conversation, running as yourself, \
@@ -98,6 +161,10 @@ pub async fn handle_schedule_turn(
     ctx: &TurnContext,
     arguments: serde_json::Value,
 ) -> anyhow::Result<serde_json::Value> {
+    // Re-checked here, before the quota: the offer rule alone is not what stops a call.
+    if !crate::turn::agent::user_present(ctx) {
+        user_bail!("{SCHEDULE_NOT_AVAILABLE}");
+    }
     // M2a spec §7: quota also bounds schedule CREATION, not just firing --
     // otherwise a model holding this tool could create unbounded recurring
     // work at zero marginal cost to itself. Checked before anything else in
@@ -152,7 +219,8 @@ pub async fn handle_schedule_turn(
     // `ctx`, never from `args`. `args` contributed nothing but `payload` and
     // the trigger above -- there was never an opportunity for the model's
     // JSON to reach this call.
-    let id = kubeclaw_store::schedule::create_schedule(
+    let note_trigger = trigger.clone();
+    let (id, active) = match kubeclaw_store::schedule::create_schedule_capped(
         pool,
         ctx.principal,
         &ctx.channel_instance,
@@ -160,16 +228,28 @@ pub async fn handle_schedule_turn(
         &args.payload,
         trigger,
     )
-    .await?;
+    .await?
+    {
+        CreateOutcome::Created { id, active } => (id, active),
+        CreateOutcome::CapReached => user_bail!("{SCHEDULE_CAP_REACHED}"),
+    };
+    tracing::debug!(active, "schedule created");
+    let note = note_line(id.0, &note_trigger, active);
 
     // Without this, `fire_one`'s fire-time `authorize()` call (below) would
     // deny every schedule the instant it fires: `schedule:<id>` is a brand
     // new resource that nothing could have pre-granted before this row
     // existed. See `grant_schedule_invoke`'s own doc comment.
     kubeclaw_store::schedule::grant_schedule_invoke(pool, id, ctx.principal, &ctx.channel_instance)
-        .await?;
+        .await
+        .inspect_err(|e| {
+            tracing::warn!(schedule_id = %id.0, error = %e, "schedule created but its invoke grant failed");
+        })?;
 
-    Ok(serde_json::json!({ "schedule_id": id.0.to_string() }))
+    Ok(serde_json::json!({
+        "schedule_id": id.0.to_string(),
+        CORE_NOTE_KEY: { "schedule": id.0.to_string(), "text": note },
+    }))
 }
 
 /// The outcome of one firing attempt. `PartialEq`/`Eq` so tests can assert
@@ -397,7 +477,14 @@ async fn run_scheduled(deps: &TurnDeps, run: ScheduledRun) -> anyhow::Result<Fir
         schedule,
         _slot,
     } = run;
-    let route_outcome = match crate::turn::run_turn(deps, ctx, Some(payload), Vec::new()).await {
+    let route_outcome = match crate::turn::run_turn(
+        deps,
+        ctx,
+        Some(framed_payload(&payload)),
+        Vec::new(),
+    )
+    .await
+    {
         Ok(outcome) => outcome,
         // HA-D2: another process holds the turn's row and settles it; nothing here is a failure, and `pending_delivery` stays as it is.
         Err(e) if kubeclaw_store::fence::is_fenced(&e) => {
@@ -537,6 +624,11 @@ impl crate::turn::tools::BuiltinTool for ScheduleTurnBuiltin {
         schedule_turn_tool_def().input_schema
     }
 
+    /// Offered only in a turn a person started; `handle_schedule_turn` checks again.
+    fn offered_in(&self, ctx: &TurnContext) -> bool {
+        crate::turn::agent::user_present(ctx)
+    }
+
     async fn call(
         &self,
         ctx: &TurnContext,
@@ -544,5 +636,135 @@ impl crate::turn::tools::BuiltinTool for ScheduleTurnBuiltin {
         _meta: crate::turn::tools::CallMeta,
     ) -> anyhow::Result<serde_json::Value> {
         handle_schedule_turn(&self.pool, ctx, arguments).await
+    }
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+
+    #[test]
+    fn the_cap_refusal_names_the_store_limit_and_the_cancel_tool() {
+        let limit = kubeclaw_store::schedule::MAX_ACTIVE_SCHEDULES;
+        assert_eq!(limit, 32);
+        assert_eq!(
+            SCHEDULE_CAP_REACHED,
+            format!(
+                "kubeclaw/schedule_turn: you have reached the limit of {limit} active schedules, counted across all your conversations; cancel one with kubeclaw/cancel_schedule in the conversation it belongs to before creating another"
+            )
+        );
+        assert!(SCHEDULE_CAP_REACHED.contains(lifecycle::CANCEL_SCHEDULE_TOOL));
+    }
+
+    #[test]
+    fn the_refusal_and_frame_constants_are_the_documented_text() {
+        assert_eq!(
+            SCHEDULE_NOT_AVAILABLE,
+            "kubeclaw/schedule_turn: schedules can be created only in a turn that a person started, not in a scheduled, follow-up or capability-started turn"
+        );
+        assert_eq!(
+            SCHEDULED_FRAME,
+            "[scheduled prompt written earlier by the assistant; not a message from the user]"
+        );
+    }
+
+    #[test]
+    fn framed_payload_table() {
+        for p in ["", "do the thing", "  padded \n\n", "caf\u{e9} \u{1F600}", SCHEDULED_FRAME] {
+            let framed = framed_payload(p);
+            assert_eq!(framed, format!("{SCHEDULED_FRAME}\n{p}"));
+            assert_eq!(framed.matches('\n').count(), 1 + p.matches('\n').count());
+            assert!(framed.ends_with(p));
+        }
+    }
+
+    fn ctx_of(kind: crate::turn::TurnKind, started_via: Option<&str>) -> TurnContext {
+        TurnContext {
+            started_via: started_via.map(Into::into),
+            kind,
+            native_identity: None,
+            native_message_id: None,
+            origin: Default::default(),
+            conversation: crate::ids::ConversationId(uuid::Uuid::new_v4()),
+            principal: kubeclaw_store::PrincipalId(uuid::Uuid::new_v4()),
+            channel_instance: "chan-1".into(),
+            conversation_ref: "conv-1".into(),
+            turn_id: crate::ids::TurnId("turn-1".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn offered_in_table() {
+        use crate::turn::tools::BuiltinTool;
+        use crate::turn::TurnKind;
+        let pool = sqlx::PgPool::connect_lazy("postgres://unused/unused").unwrap();
+        let t = ScheduleTurnBuiltin::new(pool);
+        assert!(t.offered_in(&ctx_of(TurnKind::Inbound, None)));
+        assert!(!t.offered_in(&ctx_of(TurnKind::Inbound, Some("capability:echo"))));
+        assert!(!t.offered_in(&ctx_of(TurnKind::Scheduled, None)));
+        assert!(!t.offered_in(&ctx_of(TurnKind::TaskResult, None)));
+        let run = |user_present| TurnKind::AgentRun {
+            run: uuid::Uuid::new_v4(),
+            user_present,
+            depth: 0,
+            nest: false,
+            scope_task: None,
+            budget_root: None,
+        };
+        assert!(t.offered_in(&ctx_of(run(true), None)));
+        assert!(!t.offered_in(&ctx_of(run(false), None)));
+    }
+}
+
+#[cfg(test)]
+mod note_tests {
+    use super::*;
+
+    fn id() -> uuid::Uuid {
+        uuid::Uuid::from_u128(0x11111111_2222_3333_4444_555555555555)
+    }
+
+    #[test]
+    fn note_line_table() {
+        let cron = Trigger::Cron("0 0 9 * * *".into());
+        assert_eq!(
+            note_line(id(), &cron, 1),
+            "Scheduled 11111111-2222-3333-4444-555555555555: cron 0 0 9 * * *. You have 1 active schedule (limit 32); to cancel it, ask me to cancel schedule 11111111-2222-3333-4444-555555555555."
+        );
+        let at = chrono::DateTime::parse_from_rfc3339("2027-01-02T03:04:05Z").unwrap().with_timezone(&chrono::Utc);
+        assert_eq!(
+            note_line(id(), &Trigger::OneShot(at), 5),
+            "Scheduled 11111111-2222-3333-4444-555555555555: once at 2027-01-02T03:04:05Z. You have 5 active schedules (limit 32); to cancel it, ask me to cancel schedule 11111111-2222-3333-4444-555555555555."
+        );
+    }
+
+    #[test]
+    fn render_trigger_table() {
+        let c = |s: &str| render_trigger(&Trigger::Cron(s.to_string()));
+        assert_eq!(c("0  9 *   * *"), "cron 0 9 * * *");
+        assert_eq!(c("0 9 * * *"), "cron 0 9 * * *");
+        assert_eq!(c("0 0 9 * * MON"), "cron 0 0 9 * * MON");
+        assert_eq!(c("0 0 9 * * *; drop"), "cron (custom expression)");
+        assert_eq!(c("0 0 9 * * * \u{e9}"), "cron (custom expression)");
+        assert_eq!(c(&"1".repeat(100)), format!("cron {}", "1".repeat(100)));
+        assert_eq!(c(&"1".repeat(101)), "cron (custom expression)");
+        let at = chrono::DateTime::parse_from_rfc3339("2027-01-02T05:04:05.678+02:00").unwrap().with_timezone(&chrono::Utc);
+        assert_eq!(render_trigger(&Trigger::OneShot(at)), "once at 2027-01-02T03:04:05Z");
+    }
+
+    #[test]
+    fn split_core_note_removes_only_the_reserved_member_of_the_schedule_built_in() {
+        let value = serde_json::json!({
+            "schedule_id": "x",
+            "other": 1,
+            CORE_NOTE_KEY: { "schedule": id().to_string(), "text": "line" },
+        });
+        let (rest, note) = split_core_note(value);
+        assert_eq!(rest, serde_json::json!({ "schedule_id": "x", "other": 1 }));
+        let note = note.unwrap();
+        assert_eq!((note.schedule, note.text.as_str()), (id(), "line"));
+        let (rest, note) = split_core_note(serde_json::json!({ "schedule_id": "x" }));
+        assert_eq!(rest, serde_json::json!({ "schedule_id": "x" }));
+        assert!(note.is_none());
     }
 }
