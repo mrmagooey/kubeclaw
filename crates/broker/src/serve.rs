@@ -134,6 +134,9 @@ pub(crate) async fn accept_loop<A: AcceptSource>(
     Ok(())
 }
 
+/// The most one connection may buffer of a request head (hyper's own default is about 408 KiB).
+pub(crate) const MAX_HEAD_BUFFER: usize = 64 * 1024;
+
 async fn serve_connection(
     stream: TcpStream,
     permit: OwnedSemaphorePermit,
@@ -152,6 +155,9 @@ async fn serve_connection(
         .http1()
         .timer(TokioTimer::new())
         .keep_alive(true)
+        // A request head larger than this is refused (431) and the connection closed: the default of about 408 KiB per
+        // connection times the connection cap would exceed the pod's memory limit.
+        .max_buf_size(MAX_HEAD_BUFFER)
         // Past every deadline of `HeadGuard`, which owns them (see the module comment).
         .header_read_timeout(limits.idle_timeout + limits.header_timeout);
     builder
@@ -881,6 +887,27 @@ mod tests {
             late.expect("served once a slot freed"),
             Some((200, "ok".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_request_head_is_refused_and_frees_its_slot() {
+        let r = rig(limits(5000, 20_000, 1)).await;
+        let mut s = TcpStream::connect(r.addr).await.unwrap();
+        let mut head = b"GET /get HTTP/1.1\r\nHost: t\r\nX-Pad: ".to_vec();
+        head.extend(std::iter::repeat(b'a').take(100 * 1024));
+        head.extend_from_slice(b"\r\n\r\n");
+        // The server may close before the whole head is written; that is fine.
+        let _ = s.write_all(&head).await;
+        let (_, got) = closed_after(&mut s, Duration::from_secs(3))
+            .await
+            .expect("the connection is closed");
+        let text = String::from_utf8_lossy(&got).to_string();
+        assert!(text.starts_with("HTTP/1.1 431"), "431 expected, got {text:?}");
+        drop(s);
+        // The only slot is free again.
+        let mut again = TcpStream::connect(r.addr).await.unwrap();
+        let ok = tokio::time::timeout(Duration::from_secs(3), fetch(&mut again, "/get")).await;
+        assert_eq!(ok.expect("slot freed"), Some((200, "ok".into())));
     }
 
     #[tokio::test]
