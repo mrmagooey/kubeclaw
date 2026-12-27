@@ -1295,9 +1295,10 @@ fn a_voice_conversation_hears_a_note_uses_a_tool_and_answers_aloud() -> Result<(
     let opening = format!("I will send you a voice note {}", unique("jr"));
     ensure!(stage.say(&conv, &opening)? == format!("echo: {opening}"));
 
-    // 1. The voice note: the model is given its transcript, not the bytes.
+    // 1. The voice note: the model is given its transcript, not the bytes. The transcript is its own user row in front of the
+    // user's message (the user's words stay last), which the plain echo does not repeat, so the message asks for the trailing rows.
     let transcript = format!("fake transcript of {} bytes", WAV.len());
-    let heard = stage.done_with(&conv, "please listen", "audio/wav", WAV)?;
+    let heard = stage.done_with(&conv, "SHOW_TRAILING_USER", "audio/wav", WAV)?;
     ensure!(
         heard["text"]
             .as_str()
