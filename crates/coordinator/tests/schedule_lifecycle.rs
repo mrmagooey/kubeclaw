@@ -1116,6 +1116,13 @@ mod core_note_turns {
     async fn the_model_never_sees_the_reserved_member() {
         let llm = Arc::new(FakeLlm::scripted(vec![create("c1"), text("ok")]));
         let w = world(llm.clone(), None).await;
+        // Result detail is kept in the activity entry only when the instance allows it.
+        sqlx::query("UPDATE channel_instance SET output = $2 WHERE id = $1")
+            .bind(CHAN)
+            .bind(json!({"activity_detail": true, "activity_members": false}))
+            .execute(&w.pool)
+            .await
+            .unwrap();
         say(&w).await;
         let id = ids(&w).await[0];
         let reqs = llm.requests();
@@ -1133,7 +1140,7 @@ mod core_note_turns {
         let hub = w.deps.turn_control.activity();
         let turn = hub.visible_summaries(&reader, None, None)[0].turn_id.clone();
         let view = format!("{:?}", hub.turn_view(&reader, &turn).unwrap());
-        assert!(view.contains("kubeclaw/schedule_turn"), "positive control: the entry records the call");
+        assert!(view.contains(&id.to_string()), "positive control: the entry holds the result's schedule_id: {view}");
         assert!(!view.contains(CORE_NOTE_KEY) && !view.contains("to cancel it"), "{view}");
     }
 
