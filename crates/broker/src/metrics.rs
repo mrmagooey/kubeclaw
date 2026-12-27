@@ -24,6 +24,9 @@
 //!   that is always bound counts under `enforce`), `outcome` is `match`, `mismatch`, `peer_missing` or `unregistered`.
 //! * `kubeclaw_broker_legacy_job_token_total`: accepted tokens of the older form that carry no Job id.
 //!
+//! * `kubeclaw_broker_body_budget_refused_total{reason}`: requests refused because the request-body budget could not be
+//!   reserved; `reason` is `token` (the identity's share is held) or `global` (the pool is exhausted).
+//!
 //! All label sets of the three families render from the start.
 //!
 //! `outcome` is a closed set decided at ONE point per front door (the wrapper around the handler), from whether an
@@ -99,6 +102,14 @@ static LEGACY_JOB_TOKEN: Counter = Counter::new(
     "Accepted Job tokens of the older form that carry no Job id.",
 );
 
+static BODY_BUDGET_REFUSED: CounterVec = CounterVec::new(
+    "kubeclaw_broker_body_budget_refused_total",
+    "Requests refused because the request-body budget could not be reserved, by reason.",
+    &["reason"],
+);
+
+/// The closed `reason` set of `kubeclaw_broker_body_budget_refused_total`.
+pub const BODY_BUDGET_REASONS: [&str; 2] = ["token", "global"];
 /// The closed `reason` set of `kubeclaw_broker_job_token_refused_total`.
 pub const JOB_REFUSAL_REASONS: [&str; 5] =
     ["job_ended", "job_unknown", "registry_unavailable", "peer_mismatch", "peer_unregistered"];
@@ -215,6 +226,12 @@ pub(crate) fn job_token_refused(reason: &'static str) {
 /// Counts one pod binding check: `mode` is one of [`BINDING_MODES`], `outcome` one of [`BINDING_OUTCOMES`].
 pub(crate) fn pod_binding(mode: &'static str, outcome: &'static str) {
     POD_BINDING.inc(&[mode, outcome]);
+}
+
+/// Counts one request refused by the body budget: `reason` is `token` (the identity's share) or `global`.
+#[allow(dead_code)] // consumed by the proxy handler
+pub(crate) fn body_budget_refused(reason: &'static str) {
+    BODY_BUDGET_REFUSED.inc(&[reason]);
 }
 
 /// Counts an accepted Job token that carries no Job id.
@@ -339,6 +356,10 @@ pub fn render_all() -> String {
     }
     POD_BINDING.render(&mut out);
     LEGACY_JOB_TOKEN.render(&mut out);
+    for reason in BODY_BUDGET_REASONS {
+        let _ = BODY_BUDGET_REFUSED.with(&[reason]);
+    }
+    BODY_BUDGET_REFUSED.render(&mut out);
     out
 }
 
@@ -462,6 +483,26 @@ mod tests {
         scope_refusal("out_of_scope", "catalog");
         scope_refusal("out_of_scope", "catalog");
         assert_eq!(read() - before, 2);
+    }
+
+    #[test]
+    fn body_budget_series_exist_at_zero_and_count() {
+        let text = render_all();
+        assert!(text.contains("# TYPE kubeclaw_broker_body_budget_refused_total counter\n"), "{text}");
+        for reason in BODY_BUDGET_REASONS {
+            let series = format!("kubeclaw_broker_body_budget_refused_total{{reason=\"{reason}\"}} ");
+            assert!(text.contains(&series), "{series}: {text}");
+        }
+        let read = || {
+            render_all()
+                .lines()
+                .find_map(|l| l.strip_prefix("kubeclaw_broker_body_budget_refused_total{reason=\"global\"} "))
+                .map(|v| v.parse::<u64>().unwrap())
+                .unwrap()
+        };
+        let before = read();
+        body_budget_refused("global");
+        assert_eq!(read() - before, 1);
     }
 
     #[test]

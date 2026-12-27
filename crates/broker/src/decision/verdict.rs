@@ -318,7 +318,7 @@ impl Deny {
 
 /// A fixture Allow for the unit tests of this module and its siblings.
 #[cfg(test)]
-pub(super) fn sample_allow() -> Allow {
+pub(crate) fn sample_allow() -> Allow {
     let secret = HeaderValue::from_static("Bearer sk-secret");
     Allow {
         route: Route::Static,

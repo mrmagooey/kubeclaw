@@ -7,12 +7,15 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::extract::Request;
 use axum::response::Response;
 use axum::Router;
 use tower::{Service, ServiceExt};
 
+pub mod body_budget;
+pub mod body_read;
 pub mod catalog;
 pub mod connect;
 pub mod decision;
@@ -65,6 +68,48 @@ pub use token::{
     TYP_TUNNEL, USER_CREDENTIAL_TTL,
 };
 pub use websocket::production_client_config;
+
+/// Every limit the Rust data plane applies to a request, per process. `Default` is the shipped value of each.
+#[derive(Clone, Debug)]
+pub struct Limits {
+    /// The global body budget, in KiB.
+    pub budget_kib: u32,
+    /// The most of the budget one identity may hold, in KiB.
+    pub share_kib: u32,
+    /// What a body of unknown length reserves, in KiB.
+    pub chunked_reserve_kib: u32,
+    /// The largest request body read, in bytes.
+    pub body_max_bytes: usize,
+    /// The total time allowed to read one body.
+    pub body_deadline: Duration,
+    /// The slowest accepted body transfer rate.
+    pub rate_floor_bytes_per_s: u64,
+    /// How long a body transfer runs before the rate floor applies.
+    pub rate_floor_after: Duration,
+    /// The time a connection has to send its request headers.
+    pub header_timeout: Duration,
+    /// How long an idle connection is kept.
+    pub idle_timeout: Duration,
+    /// The most connections served at once.
+    pub conn_cap: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            budget_kib: 196_608,
+            share_kib: 32_768,
+            chunked_reserve_kib: 8_192,
+            body_max_bytes: proxy::PROXY_MAX_BODY_BYTES,
+            body_deadline: Duration::from_secs(60),
+            rate_floor_bytes_per_s: 65_536,
+            rate_floor_after: Duration::from_secs(5),
+            header_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(60),
+            conn_cap: 4096,
+        }
+    }
+}
 
 /// T1/T15: the broker's real, top-level request dispatch on the 8443
 /// listener -- a hand-rolled `tower::Service`, not an axum route, so that a
