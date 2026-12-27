@@ -24,7 +24,7 @@ admin:
       path: /sock/admin.sock # @path:admin
       mode: 384 # @mode:admin
 overload_manager:
-  refresh_interval: 0.25s
+  refresh_interval: 0.25s # @secs:overload_refresh
   resource_monitors:
   - name: envoy.resource_monitors.fixed_heap
     typed_config:
