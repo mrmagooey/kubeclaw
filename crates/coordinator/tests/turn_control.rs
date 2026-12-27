@@ -399,7 +399,20 @@ async fn cancelling_a_turn_held_open_by_fake_llm_delay_ms_ends_it() {
         let _slot = guard;
         run_turn(&d, ctx, Some("DELAY_MS:600000 hold".into()), vec![]).await
     });
-    // Let the request reach the fake and start its delay (the turn has no other signal to await).
+    // Let the request reach the fake and start its delay. The turn has no signal to await, but it stores the user message first: wait
+    // (bounded) for that row, so a slow runner cannot cancel the turn before it has written it, then give the request time to start.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while load_context(&pool, conversation)
+            .await
+            .unwrap()
+            .messages
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the turn never stored the user message");
     tokio::time::sleep(Duration::from_millis(500)).await;
     let key = SlotKey::new(CHAN, "conv-1");
     assert!(
