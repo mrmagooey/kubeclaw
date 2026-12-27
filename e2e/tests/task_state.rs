@@ -792,7 +792,7 @@ fn the_cli_prints_the_tree_and_the_capability_filtered_list() -> Result<()> {
     );
     let none = w
         .admin
-        .json(&["task", "list", "--capability", "tsv-nobody"])?;
+        .json(&["task", "list", "--capability", "tsv_nobody"])?;
     ensure!(
         none.as_array().is_some_and(Vec::is_empty),
         "an unknown capability lists nothing: {none}"
