@@ -22,6 +22,19 @@
 //   * `policy_removed_after_the_task_ends`: `kc-task-<root>` exists while the task runs and is gone within one sweep interval after the task is
 //     cancelled.
 //
+//   * `a_cidr_scope_outside_the_allow_list_is_refused_and_leaves_no_policy` (gate on, no fixture, no connection): a start whose scope holds a
+//     `cidr` target outside `KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS` answers 400 `target_scope_invalid` with the allow-list text, stores no
+//     run and leaves no per-task policy; a start inside the listed range is accepted; with an empty list the same start is refused.
+//   * `narrowing_the_allow_list_removes_the_policy_of_a_running_engagement` (needs the fixture and Cilium): the sweep deletes the policy of
+//     a running task once the list no longer covers its target, and a further call is refused with the fixed text.
+//   * `a_scoped_run_is_offered_only_exact_capability_names` (no gate): under a target scope a profile's `*` selects no capability tool; a
+//     profile naming `echo__echo` is offered it; the same profile without a scope is offered it too.
+//
+// The gate cases set the allow-list on the coordinator Deployment through the same temporary overlay as the gate itself (the fixture's `/32`
+// for the two cases that dial the fixture, a documentation range for the refusal cases) and restore the profile's overlay on drop. The
+// cases that dial the fixture need Cilium and the host fixture; the refusal cases and the exact-name case dial nothing and do not depend on
+// the data plane.
+//
 // The test process plays the model's user through a channel-http adapter. fake-llm scripts the model: `CALL_TOOL:<name>:<json>` makes a turn call a
 // tool, and a run's task text is its script (`CALL_TOOLS:[..]`).
 //
@@ -59,6 +72,11 @@ const RULES_TOOL: &str = "rules_get";
 /// per-task policy when the run is scoped and the gate is on.
 const PROFILE_TOOL: &str = "scoped_get";
 const PROFILE: &str = "general";
+/// The two profiles of the exact-name case: one selects with `*`, one names the capability tool; both sit under the echo ceiling.
+const STAR_PROFILE: &str = "tts-star";
+const EXACT_PROFILE: &str = "tts-exact";
+/// The echo capability's ordinary tool, as the model sees it.
+const ECHO_TOOL: &str = "echo__echo";
 /// The host of the echo upstream: the one target of the scope.
 const UPSTREAM_HOST: &str = "echo-upstream.kubeclaw-e2e.svc.cluster.local";
 /// The Secret that hands the echo pod its own service token (read by `start_scoped_run` from the pod environment).
@@ -111,6 +129,7 @@ impl Cleanup {
             format!("DELETE FROM task WHERE external_id LIKE '{EXT_PREFIX}%'"),
             format!("DELETE FROM conversation WHERE channel_instance_id = '{CHANNEL}'"),
             format!("DELETE FROM tool_manifest WHERE name IN ('{IN_SCOPE_TOOL}', '{OTHER_TOOL}', '{RULES_TOOL}', '{PROFILE_TOOL}')"),
+            format!("DELETE FROM agent_profile WHERE name IN ('{STAR_PROFILE}', '{EXACT_PROFILE}')"),
         ] {
             if let Err(e) = psql_scalar(&sql) {
                 eprintln!("task_target_scope cleanup failed ({sql}): {e:#}");
@@ -141,25 +160,37 @@ struct GateOverlay {
 }
 
 impl GateOverlay {
-    fn apply() -> Result<GateOverlay> {
+    /// Switches the gate on with `allow` as the allow-list (a comma-separated list of ranges, possibly empty) and waits for the coordinator.
+    fn apply(allow: &str) -> Result<GateOverlay> {
         let overlay = ensure_overlay_matches_live_mode()?;
-        let ranges = internal_ranges()?;
         let guard = GateOverlay { overlay };
+        guard.reapply(allow)?;
+        Ok(guard)
+    }
+
+    /// Renders the profile's overlay with the gate on and `allow` as the allow-list, applies it and waits for the coordinator to roll.
+    fn reapply(&self, allow: &str) -> Result<()> {
+        let ranges = internal_ranges()?;
         let id = format!("task-scope-gate-{}", std::process::id());
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join(&id);
         std::fs::create_dir_all(&dir)?;
-        let rel = overlay
+        let rel = self
+            .overlay
             .strip_prefix("e2e/")
             .context("the profile overlay lives under e2e/")?;
-        let patch = ["KUBECLAW_TASK_NETWORK_POLICIES", "KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS"]
-            .iter()
-            .zip(["true", ranges.as_str()])
-            .map(|(name, value)| {
-                format!("      - op: add\n        path: /spec/template/spec/containers/0/env/-\n        value:\n          name: {name}\n          value: \"{value}\"\n")
-            })
-            .collect::<String>();
+        let patch = [
+            "KUBECLAW_TASK_NETWORK_POLICIES",
+            "KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS",
+            "KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS",
+        ]
+        .iter()
+        .zip(["true", ranges.as_str(), allow])
+        .map(|(name, value)| {
+            format!("      - op: add\n        path: /spec/template/spec/containers/0/env/-\n        value:\n          name: {name}\n          value: \"{value}\"\n")
+        })
+        .collect::<String>();
         std::fs::write(
             dir.join("kustomization.yaml"),
             format!(
@@ -171,12 +202,12 @@ impl GateOverlay {
         let _ = std::fs::remove_dir(&dir);
         let rendered = rendered?;
         ensure!(
-            rendered.contains("KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS"),
+            rendered.contains("KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS")
+                && rendered.contains("KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS"),
             "the render lacks the gate patch"
         );
         apply_rendered(&rendered)?;
-        wait_coordinator()?;
-        Ok(guard)
+        wait_coordinator()
     }
 }
 
@@ -274,22 +305,23 @@ struct World {
 
 impl World {
     fn new() -> Result<World> {
-        World::build(false)
+        World::build(None)
     }
 
     /// A world whose coordinator runs with the per-task network policy gate on.
     fn new_gated() -> Result<World> {
-        World::build(true)
+        World::new_gated_with(&format!("{FIXTURE_IP}/32"))
     }
 
-    fn build(gated: bool) -> Result<World> {
+    /// The same with `allow` as the operator's allow-list of `cidr` targets (empty: none accepted).
+    fn new_gated_with(allow: &str) -> Result<World> {
+        World::build(Some(allow))
+    }
+
+    fn build(gated: Option<&str>) -> Result<World> {
         let serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let _ring = shared_ring();
-        let gate = if gated {
-            Some(GateOverlay::apply()?)
-        } else {
-            None
-        };
+        let gate = gated.map(GateOverlay::apply).transpose()?;
         ensure_control_plane()?;
         Cleanup::sweep();
         let cleanup = Cleanup;
@@ -301,7 +333,11 @@ impl World {
         let profile_tool = format!("{PROFILE_TOOL}:{IMAGE}:echo-passthrough");
         let uses = format!(
             "echo:{}",
-            json!({"tasks": true, "agents": [{"profile": PROFILE, "tools": [IN_SCOPE_TOOL, OTHER_TOOL, PROFILE_TOOL]}]})
+            json!({"tasks": true, "agents": [
+                {"profile": PROFILE, "tools": [IN_SCOPE_TOOL, OTHER_TOOL, PROFILE_TOOL, "echo__*"]},
+                {"profile": STAR_PROFILE, "tools": ["echo__*"]},
+                {"profile": EXACT_PROFILE, "tools": ["echo__*"]},
+            ]})
         );
         let credential = seed_e2e_fixture_with_capability_and(
             CHANNEL,
@@ -310,6 +346,8 @@ impl World {
                 "capability:echo",
                 "tool:kubeclaw/run_agent",
                 "agent:general",
+                &format!("agent:{STAR_PROFILE}"),
+                &format!("agent:{EXACT_PROFILE}"),
                 &format!("tool:{IN_SCOPE_TOOL}"),
                 &format!("tool:{OTHER_TOOL}"),
                 &format!("tool:{RULES_TOOL}"),
@@ -404,9 +442,21 @@ impl World {
         scope: Option<&Value>,
         key: &str,
     ) -> Result<(u16, Value)> {
+        self.start_run_as(PROFILE, ext, script, scope, key)
+    }
+
+    /// `start_run` under the agent profile `profile`.
+    fn start_run_as(
+        &self,
+        profile: &str,
+        ext: &str,
+        script: &str,
+        scope: Option<&Value>,
+        key: &str,
+    ) -> Result<(u16, Value)> {
         let mut args = json!({
             "external_id": ext,
-            "profile": PROFILE,
+            "profile": profile,
             "task": script,
             "idempotency_key": key,
         });
@@ -1006,5 +1056,230 @@ fn policy_removed_after_the_task_ends() -> Result<()> {
         || Ok(task_policy(&parent)?.is_none().then_some(())),
         || format!("{:?}", task_policy(&parent)),
     )?;
+    Ok(())
+}
+
+/// A documentation range the allow-list cases list, and one they start outside it. Neither is ever dialled.
+const LISTED_RANGE: &str = "198.51.100.0/24";
+const UNLISTED_RANGE: &str = "203.0.113.0/24";
+
+/// The 400 text of a `cidr` target outside the operator's allow-list.
+fn not_allowed_text(cidr: &str) -> String {
+    format!("cidr target {cidr} is not inside a range the operator allows for task scopes")
+}
+
+/// A scope holding only the `cidr` target `cidr` (no host: nothing is dialled, so no fixture is needed).
+fn documentation_scope(cidr: &str) -> Value {
+    json!({"targets": [{"cidr": cidr, "ports": [443]}]})
+}
+
+/// The number of per-task policies of any root.
+fn scope_policies() -> Result<usize> {
+    let out = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "networkpolicy",
+        "-l",
+        "kubeclaw.io/task-scope",
+        "-o",
+        "name",
+    ])?;
+    Ok(out.lines().filter(|l| !l.trim().is_empty()).count())
+}
+
+/// With the gate on, a start whose scope holds a `cidr` target outside the allow-list answers 400 `target_scope_invalid`, stores nothing and
+/// leaves no policy; the control with the listed range is accepted (and its parent is cancelled at the end).
+fn check_refused_outside_the_list(w: &World, tag: &str, accepts_listed: bool) -> Result<()> {
+    let ext = unique(&format!("{EXT_PREFIX}{tag}"));
+    let parent = w.start_parent(&ext)?;
+    let (status, body) = w.start_run(
+        &ext,
+        &one_call_script(IN_SCOPE_TOOL, "/get"),
+        Some(&documentation_scope(UNLISTED_RANGE)),
+        &format!("{ext}:0"),
+    )?;
+    ensure!(status == 400, "the start outside the list: {status} {body}");
+    let text = body.to_string();
+    ensure!(
+        text.contains("target_scope_invalid"),
+        "the refusal code: {text}"
+    );
+    ensure!(
+        text.contains(&not_allowed_text(UNLISTED_RANGE)),
+        "the refusal text: {text}"
+    );
+    ensure!(
+        psql_scalar(&format!(
+            "SELECT count(*) FROM task WHERE parent_task_id = '{parent}'"
+        ))? == "0",
+        "a refused start created a run"
+    );
+    ensure!(
+        psql_scalar(&format!(
+            "SELECT count(*) FROM task WHERE id = '{parent}' AND target_scope_root IS NOT NULL"
+        ))? == "0",
+        "a refused start stored a scope on the parent"
+    );
+    ensure!(
+        scope_policies()? == 0,
+        "a per-task policy exists after a refused start"
+    );
+
+    // The listed range: accepted with the allow-list, refused with an empty one.
+    let (status, body) = w.start_run(
+        &ext,
+        &one_call_script(IN_SCOPE_TOOL, "/get"),
+        Some(&documentation_scope(LISTED_RANGE)),
+        &format!("{ext}:1"),
+    )?;
+    if accepts_listed {
+        ensure!(status == 202, "the start inside the list: {status} {body}");
+        w.admin.json(&["task", "cancel", &parent])?;
+    } else {
+        ensure!(
+            status == 400 && body.to_string().contains(&not_allowed_text(LISTED_RANGE)),
+            "an empty list accepted or mis-refused a cidr target: {status} {body}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cidr_scope_outside_the_allow_list_is_refused_and_leaves_no_policy() -> Result<()> {
+    {
+        let w = World::new_gated_with(LISTED_RANGE)?;
+        check_refused_outside_the_list(&w, "allow", true)?;
+    }
+    // An empty list accepts no `cidr` target at all (the gate's default).
+    let w = World::new_gated_with("")?;
+    check_refused_outside_the_list(&w, "empty", false)
+}
+
+#[test]
+fn narrowing_the_allow_list_removes_the_policy_of_a_running_engagement() -> Result<()> {
+    if let Some(why) = cidr_skip_reason()? {
+        eprintln!(
+            "SKIPPED narrowing_the_allow_list_removes_the_policy_of_a_running_engagement: {why}"
+        );
+        return Ok(());
+    }
+    let w = World::new_gated()?;
+    let ext = unique(&format!("{EXT_PREFIX}narrow"));
+    let parent = w.start_parent(&ext)?;
+    run_to_result(
+        &w,
+        &ext,
+        &direct_call_script(&format!("http://{FIXTURE_IP}:{FIXTURE_PORT}/get")),
+        Some(&cidr_scope()),
+        0,
+    )?;
+    ensure!(
+        task_policy(&parent)?.is_some(),
+        "the per-task policy is missing while the root task runs"
+    );
+
+    // The operator narrows the list to a range that no longer covers the target; the parent keeps running.
+    w._gate
+        .as_ref()
+        .context("a gated world holds its overlay")?
+        .reapply(LISTED_RANGE)?;
+    wait_until(
+        &format!("the policy kc-task-{parent} to be removed after the list narrowed"),
+        SWEEP_WAIT,
+        Duration::from_secs(2),
+        || Ok(task_policy(&parent)?.is_none().then_some(())),
+        || format!("{:?}", task_policy(&parent)),
+    )?;
+    ensure!(
+        psql_scalar(&format!("SELECT status FROM task WHERE id = '{parent}'"))? == "running",
+        "the task must still be running: the sweep removes the policy, not the task"
+    );
+
+    // A further call of the same task is refused with the fixed text and never connects.
+    let (_, refused) = run_to_result(
+        &w,
+        &ext,
+        &direct_call_script(&format!("http://{FIXTURE_IP}:{FIXTURE_PORT}/get")),
+        None,
+        1,
+    )?;
+    ensure!(
+        refused.contains(
+            "The task's target scope no longer fits the operator's network rules; the tool was not started."
+        ),
+        "the further call lacks the refusal text: {refused}"
+    );
+    ensure!(
+        !refused.contains("\"headers\""),
+        "the refused call reached the fixture: {refused}"
+    );
+    Ok(())
+}
+
+/// Stores the agent profile `name` selecting `tools`.
+fn put_profile(admin: &AdminSession, name: &str, tools: &[&str]) -> Result<()> {
+    let body = json!({
+        "description": format!("e2e exact-name profile {name}"),
+        "system_prompt": "Complete the task you are given, then reply with a concise report.",
+        "tools": tools,
+        "modes": "both",
+    });
+    let file = std::env::temp_dir().join(format!("{name}-{}.json", std::process::id()));
+    std::fs::write(&file, body.to_string()).context("writing the profile file")?;
+    let path = file.to_string_lossy().to_string();
+    let out = admin.json(&["agent-profile", "put", name, "--file", &path]);
+    let _ = std::fs::remove_file(&file);
+    ensure!(out?["name"] == name, "the profile {name} was not stored");
+    Ok(())
+}
+
+#[test]
+fn a_scoped_run_is_offered_only_exact_capability_names() -> Result<()> {
+    let w = World::new()?;
+    put_profile(&w.admin, STAR_PROFILE, &["*"])?;
+    put_profile(&w.admin, EXACT_PROFILE, &[ECHO_TOOL])?;
+    let marker = unique("tts-marker");
+    let script = format!(
+        "CALL_TOOLS:{}",
+        json!([{"name": ECHO_TOOL, "input": {"text": marker}}])
+    );
+    let scope = json!({"targets": [{"host": UPSTREAM_HOST, "ports": [8080]}]});
+    // One run of `profile` on a fresh parent, under the scope or without; returns the run's result text.
+    let run = |profile: &str, tag: &str, scoped: bool| -> Result<String> {
+        let ext = unique(&format!("{EXT_PREFIX}{tag}"));
+        w.start_parent(&ext)?;
+        let (status, view) = w.start_run_as(
+            profile,
+            &ext,
+            &script,
+            scoped.then_some(&scope),
+            &format!("{ext}:0"),
+        )?;
+        ensure!(status == 202, "the {tag} start: {status} {view}");
+        let id = view["id"].as_str().context("no run id")?.to_string();
+        let end = wait_run_terminal(&id)?;
+        ensure!(end == "completed", "run {id} ended {end}, not completed");
+        run_result(&id)
+    };
+
+    // A `*` profile in a scoped run is offered no capability tool: the call is refused as unknown and the capability never answers.
+    let star = run(STAR_PROFILE, "star", true)?;
+    ensure!(
+        star.contains(&format!("unknown tool {ECHO_TOOL}")) && !star.contains("verified principal"),
+        "a scoped run under `*` was offered a capability tool: {star}"
+    );
+    // The profile that names the tool exactly is offered it in the same scoped run.
+    let exact = run(EXACT_PROFILE, "exact", true)?;
+    ensure!(
+        exact.contains(&marker) && exact.contains("verified principal"),
+        "a scoped run naming the tool was not answered: {exact}"
+    );
+    // Positive control: the `*` profile without a scope is offered the tool as before.
+    let unscoped = run(STAR_PROFILE, "unscoped", false)?;
+    ensure!(
+        unscoped.contains(&marker) && unscoped.contains("verified principal"),
+        "an unscoped run under `*` lost the capability tool: {unscoped}"
+    );
     Ok(())
 }
