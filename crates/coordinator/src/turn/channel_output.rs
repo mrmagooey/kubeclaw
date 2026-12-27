@@ -409,7 +409,7 @@ pub(super) async fn deliver(
 
 /// A random token that fences each untrusted segment of the summary input: text inside a segment cannot close it (it cannot know the
 /// token), so `<<<`, `>>>` or a fake header in a user's message or a tool result does nothing.
-fn fence() -> String {
+pub(crate) fn fence() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 

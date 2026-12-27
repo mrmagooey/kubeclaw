@@ -1089,7 +1089,12 @@ async fn a_compaction_after_a_park_folds_the_parked_tool_use_with_its_late_resul
     assert_paired(&sums[0]);
     let folded: Vec<String> = sums[0].messages.iter().flat_map(|m| m.content.as_array().cloned().unwrap_or_default()).filter(|b| b["type"] == "tool_result").map(|b| b["tool_use_id"].as_str().unwrap_or_default().to_string()).collect();
     assert_eq!(folded, ["a", "b", "g"], "the batch's results as stored (the `Not run` of b at the park, the late result of g at the resume), each paired");
-    assert_eq!(request_results(&sums[0], "g"), vec!["mail-sent".to_string()]);
+    // the summariser's copy of a tool result is fenced as data
+    let fenced = request_results(&sums[0], "g");
+    assert_eq!(fenced.len(), 1);
+    let lines: Vec<&str> = fenced[0].lines().collect();
+    let token = lines[0].strip_prefix("BEGIN DATA ").expect("a fence token");
+    assert_eq!(lines[1..], ["mail-sent".to_string(), format!("END DATA {token}")]);
     let reqs = w.a.router.requests();
     assert_eq!(reqs.len(), 3);
     for r in &reqs {

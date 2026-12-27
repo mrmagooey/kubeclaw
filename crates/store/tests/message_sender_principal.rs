@@ -33,6 +33,7 @@ async fn put(pool: &PgPool, c: ConversationId, sender: Option<Uuid>) -> i64 {
             content: &serde_json::json!("hi"),
             attachment_shas: &[],
             native_identity: Some("someone"),
+            anonymous_inbound: false,
             sender_principal: sender,
             native_message_id: None,
             retained: &[],
@@ -220,4 +221,141 @@ async fn erasing_a_principal_leaves_the_fixed_erased_marker_and_no_personal_iden
         .unwrap()
         .unwrap();
     assert_eq!(got.sender_native_identity, None);
+}
+
+async fn put_flagged(
+    pool: &PgPool,
+    c: ConversationId,
+    flag: bool,
+    sender: Option<Uuid>,
+    identity: Option<&str>,
+) -> i64 {
+    append_user_row(
+        pool,
+        NewUserRow {
+            conversation: c,
+            instance: "chan",
+            conversation_ref: "r",
+            content: &serde_json::json!("hi"),
+            attachment_shas: &[],
+            native_identity: identity,
+            anonymous_inbound: flag,
+            sender_principal: sender,
+            native_message_id: None,
+            retained: &[],
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn stored_identity(pool: &PgPool, id: i64) -> Option<String> {
+    sqlx::query_scalar("SELECT native_identity FROM message WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_anonymous_inbound_row_with_no_identity_stores_the_marker() {
+    let (pool, _g) = db().await;
+    let c = conv(&pool).await;
+    let id = put_flagged(&pool, c, true, Some(ANONYMOUS_PRINCIPAL), None).await;
+    assert_eq!(
+        stored_identity(&pool, id).await.as_deref(),
+        Some(kubeclaw_store::ANONYMOUS_NATIVE_IDENTITY)
+    );
+    assert!(kubeclaw_store::ANONYMOUS_NATIVE_IDENTITY
+        .chars()
+        .any(char::is_control));
+}
+
+#[tokio::test]
+async fn the_flag_changes_nothing_else() {
+    let (pool, _g) = db().await;
+    let c = conv(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let unflagged = put_flagged(&pool, c, false, Some(ANONYMOUS_PRINCIPAL), None).await;
+    assert_eq!(stored_identity(&pool, unflagged).await, None);
+    let with_identity = put_flagged(&pool, c, true, None, Some("someone")).await;
+    assert_eq!(
+        stored_identity(&pool, with_identity).await.as_deref(),
+        Some("someone")
+    );
+    let linked = put_flagged(&pool, c, true, Some(alice), None).await;
+    assert_eq!(stored_identity(&pool, linked).await, None);
+    let principal: Option<Uuid> =
+        sqlx::query_scalar("SELECT sender_principal_id FROM message WHERE id = $1")
+            .bind(linked)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(principal, Some(alice));
+}
+
+#[tokio::test]
+async fn an_adapter_value_equal_to_either_marker_is_not_stored() {
+    let (pool, _g) = db().await;
+    let c = conv(&pool).await;
+    for marker in [
+        kubeclaw_store::ERASED_NATIVE_IDENTITY,
+        kubeclaw_store::ANONYMOUS_NATIVE_IDENTITY,
+    ] {
+        let plain = put_flagged(&pool, c, false, None, Some(marker)).await;
+        assert_eq!(stored_identity(&pool, plain).await, None, "{marker:?}");
+        let flagged = put_flagged(&pool, c, true, None, Some(marker)).await;
+        assert_eq!(
+            stored_identity(&pool, flagged).await.as_deref(),
+            Some(kubeclaw_store::ANONYMOUS_NATIVE_IDENTITY),
+            "{marker:?}"
+        );
+        let via_append = kubeclaw_store::conversation::append_message_from(
+            &pool,
+            c,
+            "user",
+            &serde_json::json!("x"),
+            None,
+            Some(marker),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored_identity(&pool, via_append).await, None, "{marker:?}");
+    }
+}
+
+#[tokio::test]
+async fn history_never_returns_either_marker() {
+    let (pool, _g) = db().await;
+    let c = conv(&pool).await;
+    let anon = put_flagged(&pool, c, true, None, None).await;
+    let erased = put_flagged(&pool, c, false, None, Some("gone")).await;
+    sqlx::query("UPDATE message SET native_identity = $2 WHERE id = $1")
+        .bind(erased)
+        .bind(kubeclaw_store::ERASED_NATIVE_IDENTITY)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let named = put_flagged(&pool, c, false, None, Some("someone")).await;
+    let (rows, _) = kubeclaw_store::conversation::history_page(
+        &pool,
+        "chan",
+        "r",
+        None,
+        50,
+        kubeclaw_store::ReplyLevel::Narrated,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let native = |id: i64| {
+        rows.iter()
+            .find(|r| r.id == id)
+            .unwrap()
+            .native_identity
+            .clone()
+    };
+    assert_eq!(native(anon), None);
+    assert_eq!(native(erased), None);
+    assert_eq!(native(named).as_deref(), Some("someone"));
 }

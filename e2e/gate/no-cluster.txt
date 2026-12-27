@@ -94,4 +94,5 @@ docs_token_binding
 docs_task_budgets
 docs_guard_coverage
 docs_task_state_visibility
+docs_speaker_labels_summaries
 docs_secret_channel_gate

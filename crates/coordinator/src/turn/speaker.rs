@@ -8,8 +8,11 @@
 //! it is then written between straight double quotes, so nothing inside it can close the quotes or end the label.
 
 use crate::turn::{TurnContext, TurnKind};
-use kubeclaw_metrics::Counter;
-use kubeclaw_store::conversation::{Role as StoreRole, StoredMessage};
+use kubeclaw_metrics::{Counter, CounterVec};
+use kubeclaw_store::conversation::{
+    summarised_sender_groups, Role as StoreRole, SenderGroupRow, StoredMessage,
+    SUMMARISED_SENDERS_MAX,
+};
 use kubeclaw_store::ANONYMOUS_PRINCIPAL;
 
 /// Longest label part (a username or an adapter-attested identity), in characters.
@@ -23,9 +26,21 @@ static LABELLED_TURNS: Counter = Counter::new(
     "Turns whose conversation history was rendered with sender labels (a turn whose history shows more than one sender, or an owned conversation where someone other than the owner speaks).",
 );
 
-/// Renders the labelled-turn counter.
+static HISTORY_READS: CounterVec = CounterVec::new(
+    "kubeclaw_speaker_history_reads_total",
+    "Turns with a conversation summary, by what the speaker-label rule did about the summarised rows: skipped (no read needed), hit (sender groups from this coordinator's cache), miss (read from the database and cached), truncated (more than 1000 senders: labels on, the result cached as such).",
+    &["result"],
+);
+
+/// Renders the speaker-label counters.
 pub fn render(out: &mut String) {
     LABELLED_TURNS.render(out);
+    HISTORY_READS.render(out);
+}
+
+/// Speaker-history reads so far with this result (tests).
+pub fn history_reads(result: &str) -> u64 {
+    HISTORY_READS.with(&[result]).get()
 }
 
 /// Turns labelled so far (tests).
@@ -117,7 +132,9 @@ pub fn sender_label(
             .unwrap_or_default();
         return format!("\"{u}{tag}\"");
     }
-    match native.filter(|n| !clean_part(n).0.is_empty()) {
+    let shown = native
+        .filter(|n| *n != kubeclaw_store::ANONYMOUS_NATIVE_IDENTITY && !clean_part(n).0.is_empty());
+    match shown {
         Some(n) => format!("unverified #{}", identity_tag(conversation, n)),
         None => "unverified unknown".to_string(),
     }
@@ -132,19 +149,40 @@ pub fn row_label(m: &StoredMessage, conversation: uuid::Uuid) -> Option<String> 
     if m.role != StoreRole::User {
         return None;
     }
-    // An erased sender's rows carry a fixed marker, never an identity: they read as no sender information.
-    let native = m
-        .sender_native_identity
-        .as_deref()
-        .filter(|n| *n != kubeclaw_store::ERASED_NATIVE_IDENTITY);
     Some(format!(
         "[from {}]:",
         sender_label(
             m.sender_username.as_deref(),
-            native,
+            visible_native(m),
             m.sender_principal_id,
             conversation
         )
+    ))
+}
+
+/// The row's stored identity, unless it is one of the fixed markers (an erased sender, an anonymous sender without an identity): a
+/// marker is never shown and reads as no identity.
+fn visible_native(m: &StoredMessage) -> Option<&str> {
+    m.sender_native_identity.as_deref().filter(|n| {
+        *n != kubeclaw_store::ERASED_NATIVE_IDENTITY
+            && *n != kubeclaw_store::ANONYMOUS_NATIVE_IDENTITY
+    })
+}
+
+/// The sender label of a stored row for a `read_message` page header, without brackets (the same text [`row_label`] puts in
+/// `[from ...]:`). `None` for a non-user row and for a user row with neither a principal nor an identity (nothing is known about its
+/// sender, so no claim is made).
+pub fn header_label(m: &StoredMessage, conversation: uuid::Uuid) -> Option<String> {
+    if m.role != StoreRole::User
+        || (m.sender_principal_id.is_none() && m.sender_native_identity.is_none())
+    {
+        return None;
+    }
+    Some(sender_label(
+        m.sender_username.as_deref(),
+        visible_native(m),
+        m.sender_principal_id,
+        conversation,
     ))
 }
 
@@ -201,48 +239,294 @@ pub fn acting_sender<'a>(principal: uuid::Uuid, inbound_native: Option<&'a str>)
     }
 }
 
-/// How many distinct senders `rows` (the user rows) and the acting sender show: distinct by verified principal when the row has one,
-/// else by the adapter identity (the channel instance is the same for every row of a conversation). A row with neither (written by the
-/// system, erased) does not count, and an identity that another row ties to a principal counts as that principal (rows from before
-/// the sender column).
-pub fn distinct_senders<'a>(rows: &'a [StoredMessage], actor: Sender<'a>) -> usize {
-    use std::collections::{HashMap, HashSet};
-    let user = || rows.iter().filter(|m| m.role == StoreRole::User);
-    let tied: HashMap<&str, uuid::Uuid> = user()
-        .filter_map(|m| Some((m.sender_native_identity.as_deref()?, m.sender_principal_id?)))
-        .collect();
-    let resolve = |s: Sender<'a>| match s {
-        Sender::Identity(n) => tied.get(n).map_or(s, |p| Sender::Principal(*p)),
-        p => p,
-    };
-    user()
-        .filter_map(
-            |m| match (m.sender_principal_id, m.sender_native_identity.as_deref()) {
-                (Some(p), _) => Some(Sender::Principal(p)),
-                (None, Some(n)) => Some(resolve(Sender::Identity(n))),
-                (None, None) => None,
-            },
-        )
-        .chain(std::iter::once(resolve(actor)))
-        .collect::<HashSet<_>>()
-        .len()
+/// A run of one sender's user rows, as the label rule reads them: the stored principal and identity, and the lowest and highest row id
+/// of the run. A row is a group of its own (`first_id == last_id`); a whole-conversation query yields one group per distinct pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SenderGroup<'a> {
+    pub principal: Option<uuid::Uuid>,
+    pub identity: Option<&'a str>,
+    pub first_id: i64,
+    pub last_id: i64,
 }
 
-/// Whether labels apply: (a) the loaded user rows (with the current message) and the principal this turn acts for show more than one
+/// One group per user row of `rows`; other roles are left out.
+pub fn groups_of(rows: &[StoredMessage]) -> Vec<SenderGroup<'_>> {
+    rows.iter()
+        .filter(|m| m.role == StoreRole::User)
+        .map(|m| SenderGroup {
+            principal: m.sender_principal_id,
+            identity: m.sender_native_identity.as_deref(),
+            first_id: m.id,
+            last_id: m.id,
+        })
+        .collect()
+}
+
+/// The earliest row that ties each identity to a principal: the group with both and the lowest `first_id` (the lowest principal id
+/// on equal `first_id`).
+fn first_ties<'a>(
+    groups: &[SenderGroup<'a>],
+) -> std::collections::HashMap<&'a str, (i64, uuid::Uuid)> {
+    let mut tied = std::collections::HashMap::new();
+    for g in groups {
+        if let (Some(p), Some(n)) = (g.principal, g.identity) {
+            let e = tied.entry(n).or_insert((g.first_id, p));
+            if (g.first_id, p) < *e {
+                *e = (g.first_id, p);
+            }
+        }
+    }
+    tied
+}
+
+/// How many distinct senders `groups` and the acting sender show: distinct by verified principal when the group has one, else by the
+/// adapter identity (the channel instance is the same for every row of a conversation). A group with neither (written by the system)
+/// does not count. A row with only an identity that a later row ties to a principal was that principal's (rows from before the sender
+/// column, or sent before linking); a row with only the identity after the first tie belongs to whoever holds the identity now, which
+/// is another sender when the identity changed hands. The actor is never resolved through a tie.
+pub fn distinct_senders<'a>(groups: &[SenderGroup<'a>], actor: Sender<'a>) -> usize {
+    use std::collections::HashSet;
+    let tied = first_ties(groups);
+    let mut seen: HashSet<Sender<'a>> = HashSet::new();
+    seen.insert(actor);
+    for g in groups {
+        match (g.principal, g.identity) {
+            (Some(p), _) => {
+                seen.insert(Sender::Principal(p));
+            }
+            (None, Some(n)) => match tied.get(n) {
+                None => {
+                    seen.insert(Sender::Identity(n));
+                }
+                Some(&(tie, p)) => {
+                    if g.first_id < tie {
+                        seen.insert(Sender::Principal(p));
+                    }
+                    if g.last_id > tie {
+                        seen.insert(Sender::Identity(n));
+                    }
+                }
+            },
+            (None, None) => {}
+        }
+    }
+    seen.len()
+}
+
+/// Whether labels apply: (a) the sender groups (with the current message) and the principal this turn acts for show more than one
 /// sender, or (b) the conversation is owned and the acting principal is not the owner. A one-person conversation (a direct message, or
 /// a channel where only one person speaks) is never labelled; the turn kind plays no part, since a schedule acting for one person over
 /// another's messages shows two senders.
 pub fn labels_apply<'a>(
     owner: Option<uuid::Uuid>,
     actor: Sender<'a>,
-    rows: &'a [StoredMessage],
+    groups: &[SenderGroup<'a>],
 ) -> bool {
+    owner_is_other(owner, actor) || distinct_senders(groups, actor) > 1
+}
+
+/// Whether the conversation is owned by someone other than the sender the turn acts for.
+fn owner_is_other(owner: Option<uuid::Uuid>, actor: Sender<'_>) -> bool {
     let acts_for = match actor {
         Sender::Principal(p) => Some(p),
         Sender::Identity(_) => None,
     };
-    let owner_other = owner.is_some_and(|o| acts_for != Some(o));
-    owner_other || distinct_senders(rows, actor) > 1
+    owner.is_some_and(|o| acts_for != Some(o))
+}
+
+/// The adapter identity an inbound turn's sender is known by: the one on the turn, or the marker for an anonymous sender that has
+/// none (the same sender its row is marked as). Other kinds of turn have none.
+fn inbound_native_of(ctx: &TurnContext) -> Option<&str> {
+    if ctx.kind != TurnKind::Inbound {
+        return None;
+    }
+    match ctx.native_identity.as_deref() {
+        None if crate::turn::anonymous_inbound_row(ctx) => {
+            Some(kubeclaw_store::ANONYMOUS_NATIVE_IDENTITY)
+        }
+        n => n,
+    }
+}
+
+/// A summarised sender as the cache keeps it: the principal id and a keyed hash of the adapter identity (never the identity), so an
+/// erased identity is not held in memory in the clear.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HashedGroup {
+    principal: Option<uuid::Uuid>,
+    identity: Option<String>,
+    first_id: i64,
+    last_id: i64,
+}
+
+static IDENTITY_KEY: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(rand::random);
+
+/// The first 16 bytes (hex) of SHA-256 over this process's random key (fixed length) and the identity: equal identities hash equal, and
+/// the value reveals nothing outside this process.
+fn hash_identity(identity: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(*IDENTITY_KEY);
+    h.update(identity.as_bytes());
+    hex::encode(&h.finalize()[..16])
+}
+
+fn hashed(rows: Vec<SenderGroupRow>) -> Vec<HashedGroup> {
+    rows.into_iter()
+        .map(|g| HashedGroup {
+            principal: g.principal,
+            identity: g.identity.as_deref().map(hash_identity),
+            first_id: g.first_id,
+            last_id: g.last_id,
+        })
+        .collect()
+}
+
+/// Most entries the sender cache remembers (one per conversation and summary point).
+const CACHE_ENTRIES: usize = 512;
+
+/// What the rows a summary folded away hold: their sender groups, or a note that there were more than [`SUMMARISED_SENDERS_MAX`]
+/// (many senders, so labels are on, and the groups are not kept).
+#[derive(Debug, Clone)]
+enum Summarised {
+    Groups(std::sync::Arc<Vec<HashedGroup>>),
+    Truncated,
+}
+
+/// The summarised senders of recent summaries on this coordinator, keyed by (conversation, `covers_through`): a summary's rows never
+/// change (a row is only retracted in place), so an entry is valid for as long as its summary is the latest. Bounded, oldest
+/// inserted dropped first; a coordinator that restarts or never saw the summary reads the rows again.
+#[derive(Default)]
+struct SenderCache {
+    map: std::collections::HashMap<(uuid::Uuid, i64), Summarised>,
+    order: std::collections::VecDeque<(uuid::Uuid, i64)>,
+}
+
+impl SenderCache {
+    fn get(&self, key: (uuid::Uuid, i64)) -> Option<Summarised> {
+        self.map.get(&key).cloned()
+    }
+
+    /// Keeps `rows` under `key` and returns them. A result of more than [`SUMMARISED_SENDERS_MAX`] groups is kept as
+    /// [`Summarised::Truncated`] only, so such a conversation does not read its rows again on every turn.
+    fn remember(&mut self, key: (uuid::Uuid, i64), rows: Vec<HashedGroup>) -> Summarised {
+        let value = if rows.len() > SUMMARISED_SENDERS_MAX {
+            Summarised::Truncated
+        } else {
+            Summarised::Groups(std::sync::Arc::new(rows))
+        };
+        if self.map.contains_key(&key) {
+            return value;
+        }
+        while self.map.len() >= CACHE_ENTRIES {
+            match self.order.pop_front() {
+                Some(old) => {
+                    self.map.remove(&old);
+                }
+                None => break,
+            }
+        }
+        self.map.insert(key, value.clone());
+        self.order.push_back(key);
+        value
+    }
+}
+
+static SENDER_CACHE: std::sync::LazyLock<std::sync::Mutex<SenderCache>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn cache() -> std::sync::MutexGuard<'static, SenderCache> {
+    SENDER_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The distinct senders of the rows a summary folded away (`id <= covers`): from this coordinator's cache, else one grouped read. More
+/// than [`SUMMARISED_SENDERS_MAX`] groups come back as [`Summarised::Truncated`], so the caller can label at once. The lock is never
+/// held across the read.
+async fn summarised_senders(
+    pool: &sqlx::PgPool,
+    conv: kubeclaw_store::conversation::ConversationId,
+    covers: i64,
+) -> anyhow::Result<Summarised> {
+    let key = (conv.0, covers);
+    let cached = cache().get(key);
+    if let Some(hit) = cached {
+        HISTORY_READS.inc(&[if matches!(hit, Summarised::Truncated) {
+            "truncated"
+        } else {
+            "hit"
+        }]);
+        return Ok(hit);
+    }
+    let rows = summarised_sender_groups(pool, conv, covers).await?;
+    let truncated = rows.len() > SUMMARISED_SENDERS_MAX;
+    HISTORY_READS.inc(&[if truncated { "truncated" } else { "miss" }]);
+    Ok(cache().remember(key, hashed(rows)))
+}
+
+/// Whether the rows of a summary add senders so that labels apply: `groups` (what the turn loaded) merged with the summarised senders
+/// decide as one pass would over all the rows. More than [`SUMMARISED_SENDERS_MAX`] summarised senders is many senders: labels on.
+fn merged_labels_apply(
+    owner: Option<uuid::Uuid>,
+    actor: Sender<'_>,
+    loaded: &[SenderGroup<'_>],
+    summarised: &[HashedGroup],
+) -> bool {
+    if summarised.len() > SUMMARISED_SENDERS_MAX {
+        return true;
+    }
+    // Every identity is compared as its keyed hash: the cached groups hold nothing else.
+    let loaded_hashes: Vec<Option<String>> = loaded
+        .iter()
+        .map(|g| g.identity.map(hash_identity))
+        .collect();
+    let actor_hash = match actor {
+        Sender::Identity(n) => hash_identity(n),
+        Sender::Principal(_) => String::new(),
+    };
+    let actor = match actor {
+        Sender::Identity(_) => Sender::Identity(&actor_hash),
+        Sender::Principal(p) => Sender::Principal(p),
+    };
+    let mut all: Vec<SenderGroup<'_>> = summarised
+        .iter()
+        .filter(|g| g.principal.is_some() || g.identity.is_some())
+        .map(|g| SenderGroup {
+            principal: g.principal,
+            identity: g.identity.as_deref(),
+            first_id: g.first_id,
+            last_id: g.last_id,
+        })
+        .collect();
+    all.extend(loaded.iter().zip(&loaded_hashes).map(|(g, h)| SenderGroup {
+        identity: h.as_deref(),
+        ..*g
+    }));
+    labels_apply(owner, actor, &all)
+}
+
+/// The summary basis of the label rule: when the loaded rows alone do not turn labels on, a summary exists and nobody else owns the
+/// conversation, the rows the summary folded away may hold another sender. A turn with a summary where no read ran counts as skipped.
+async fn labels_with_history(
+    pool: &sqlx::PgPool,
+    conv: kubeclaw_store::conversation::ConversationId,
+    owner: Option<uuid::Uuid>,
+    actor: Sender<'_>,
+    loaded: &[SenderGroup<'_>],
+    covers: Option<i64>,
+    loaded_apply: bool,
+) -> anyhow::Result<bool> {
+    let Some(covers) = covers else {
+        return Ok(loaded_apply);
+    };
+    // `owner_is_other` already implies `loaded_apply`; it stays as defence should the label rule change.
+    if loaded_apply || owner_is_other(owner, actor) {
+        HISTORY_READS.inc(&["skipped"]);
+        return Ok(loaded_apply);
+    }
+    let summarised = summarised_senders(pool, conv, covers).await?;
+    Ok(match summarised {
+        Summarised::Truncated => true,
+        Summarised::Groups(groups) => merged_labels_apply(owner, actor, loaded, &groups),
+    })
 }
 
 /// Decides, once per turn, whether labels apply and names the acting principal. A failure to read the owner or the username fails the
@@ -252,6 +536,7 @@ pub(super) async fn plan(
     ctx: &TurnContext,
     current_message_id: Option<i64>,
     rows: &[StoredMessage],
+    summary_covers: Option<i64>,
 ) -> anyhow::Result<Option<Speakers>> {
     let owner = kubeclaw_store::conversation::conversation_owner(
         pool,
@@ -260,11 +545,21 @@ pub(super) async fn plan(
     )
     .await?;
     // An inbound turn's sender is its adapter identity when no principal is verified; other kinds act for their principal.
-    let inbound_native = matches!(ctx.kind, TurnKind::Inbound)
-        .then_some(ctx.native_identity.as_deref())
-        .flatten();
+    let inbound_native = inbound_native_of(ctx);
     let actor = acting_sender(ctx.principal.0, inbound_native);
-    if !labels_apply(owner, actor, rows) {
+    let loaded = groups_of(rows);
+    let loaded_apply = labels_apply(owner, actor, &loaded);
+    let apply = labels_with_history(
+        pool,
+        ctx.conversation,
+        owner,
+        actor,
+        &loaded,
+        summary_covers,
+        loaded_apply,
+    )
+    .await?;
+    if !apply {
         return Ok(None);
     }
     let username = if ctx.principal.0 == ANONYMOUS_PRINCIPAL {
@@ -318,6 +613,7 @@ mod tests {
     use uuid::Uuid;
 
     const CONV: Uuid = Uuid::from_u128(0xc0c0_c0c0_0000_0000_0000_0000_0000_0001);
+    const MARKER: &str = kubeclaw_store::ANONYMOUS_NATIVE_IDENTITY;
     const CONV2: Uuid = Uuid::from_u128(0xd0d0_d0d0_0000_0000_0000_0000_0000_0002);
 
     fn row(
@@ -341,6 +637,28 @@ mod tests {
     }
     fn user(text: &str, who: Option<(&str, bool)>, native: Option<&str>) -> StoredMessage {
         row(StoreRole::User, json!(text), who, native)
+    }
+
+    #[test]
+    fn header_label_table() {
+        let alice = header_label(&user("x", Some(("alice", true)), Some("+1")), CONV);
+        assert_eq!(alice.as_deref(), Some("\"alice\""));
+        let anon = header_label(&user("x", None, Some("irc-1")), CONV).unwrap();
+        assert_eq!(anon, format!("unverified #{}", identity_tag(CONV, "irc-1")));
+        let unknown = Some("unverified unknown".to_string());
+        assert_eq!(header_label(&user("x", None, Some(MARKER)), CONV), unknown);
+        let erased = Some(kubeclaw_store::ERASED_NATIVE_IDENTITY);
+        assert_eq!(header_label(&user("x", None, erased), CONV), unknown);
+        assert_eq!(header_label(&user("x", None, None), CONV), None);
+        let assistant = row(
+            StoreRole::Assistant,
+            json!("x"),
+            Some(("a", true)),
+            Some("+1"),
+        );
+        assert_eq!(header_label(&assistant, CONV), None);
+        let tool = row(StoreRole::Tool, json!("x"), None, Some("+1"));
+        assert_eq!(header_label(&tool, CONV), None);
     }
 
     #[test]
@@ -388,6 +706,11 @@ mod tests {
             // an erased sender's marker is never shown as an identity
             (
                 user("x", None, Some(kubeclaw_store::ERASED_NATIVE_IDENTITY)),
+                Some("[from unverified unknown]:".into()),
+            ),
+            // the marker of an identity-less anonymous sender reads the same, never as a digest
+            (
+                user("x", None, Some(MARKER)),
                 Some("[from unverified unknown]:".into()),
             ),
             // no sender information at all: still labelled
@@ -533,6 +856,25 @@ mod tests {
             .starts_with("This conversation"));
     }
 
+    /// Numbers the rows 1, 2, ... in order, as the store would.
+    fn seq(rows: &[StoredMessage]) -> Vec<StoredMessage> {
+        rows.iter()
+            .enumerate()
+            .map(|(i, m)| StoredMessage {
+                id: i as i64 + 1,
+                ..m.clone()
+            })
+            .collect()
+    }
+    fn la(owner: Option<Uuid>, actor: Sender<'_>, rows: &[StoredMessage]) -> bool {
+        let r = seq(rows);
+        labels_apply(owner, actor, &groups_of(&r))
+    }
+    fn ds(rows: &[StoredMessage], actor: Sender<'_>) -> usize {
+        let r = seq(rows);
+        distinct_senders(&groups_of(&r), actor)
+    }
+
     #[test]
     fn labels_apply_when_history_shows_several_senders_or_a_non_owner_speaks() {
         let (a, b) = (Uuid::from_u128(0xa), Uuid::from_u128(0xb));
@@ -543,40 +885,36 @@ mod tests {
         };
         let acts = Sender::Principal;
         // unowned, one sender (a direct message or a one-person channel): no labels, whatever the turn kind
-        assert!(!labels_apply(None, acts(a), &[by(a, "+1"), by(a, "+1")]));
-        assert!(!labels_apply(None, acts(a), &[]));
+        assert!(!la(None, acts(a), &[by(a, "+1"), by(a, "+1")]));
+        assert!(!la(None, acts(a), &[]));
         // unowned, two senders: labels
-        assert!(labels_apply(None, acts(a), &[by(a, "+1"), by(b, "+2")]));
+        assert!(la(None, acts(a), &[by(a, "+1"), by(b, "+2")]));
         // a turn acting for A over B's rows (a schedule or task result): labels
-        assert!(labels_apply(None, acts(a), &[by(b, "+2")]));
+        assert!(la(None, acts(a), &[by(b, "+2")]));
         // a turn acting for A over A's rows: none
-        assert!(!labels_apply(None, acts(a), &[by(a, "+1")]));
+        assert!(!la(None, acts(a), &[by(a, "+1")]));
         // the system's own rows (no principal, no identity) do not count
-        assert!(!labels_apply(
-            None,
-            acts(a),
-            &[by(a, "+1"), user("s", None, None)]
-        ));
+        assert!(!la(None, acts(a), &[by(a, "+1"), user("s", None, None)]));
         // owned: the owner speaking alone is not labelled, a member speaking alone is
-        assert!(!labels_apply(Some(a), acts(a), &[by(a, "+1")]));
-        assert!(labels_apply(Some(a), acts(b), &[by(b, "+2")]));
-        assert!(labels_apply(Some(a), acts(b), &[]));
+        assert!(!la(Some(a), acts(a), &[by(a, "+1")]));
+        assert!(la(Some(a), acts(b), &[by(b, "+2")]));
+        assert!(la(Some(a), acts(b), &[]));
         // owned, owner acts, a member's row is loaded: two senders
-        assert!(labels_apply(Some(a), acts(a), &[by(a, "+1"), by(b, "+2")]));
+        assert!(la(Some(a), acts(a), &[by(a, "+1"), by(b, "+2")]));
         // one unverified sender (a direct message on an adapter with no link) is one sender: the row carries only the identity
         let un = user("x", None, Some("irc-1"));
         let me = acting_sender(ANONYMOUS_PRINCIPAL, Some("irc-1"));
-        assert!(!labels_apply(None, me, &[un.clone(), un.clone()]));
+        assert!(!la(None, me, &[un.clone(), un.clone()]));
         // an anonymous sender alone, even with no identity on the row
-        assert!(!labels_apply(None, me, &[]));
+        assert!(!la(None, me, &[]));
         // a second unverified identity, or a verified member beside the anonymous sender: labels
-        assert!(labels_apply(None, me, &[user("x", None, Some("irc-2"))]));
-        assert!(labels_apply(None, me, &[by(a, "+1")]));
+        assert!(la(None, me, &[user("x", None, Some("irc-2"))]));
+        assert!(la(None, me, &[by(a, "+1")]));
         // a schedule acting for the anonymous principal has no identity, so it differs from any row's sender
         let anon_sched = acting_sender(ANONYMOUS_PRINCIPAL, None);
-        assert!(labels_apply(None, anon_sched, &[un]));
-        // an acting identity that another row ties to a principal is that principal
-        assert!(!labels_apply(
+        assert!(la(None, anon_sched, &[un]));
+        // an acting identity is never resolved through a tie: after the tie its holder is another sender than the principal
+        assert!(la(
             None,
             Sender::Identity("+1"),
             &[by(a, "+1"), user("x", None, Some("+1"))]
@@ -593,18 +931,12 @@ mod tests {
         let pr = |n: u128| Sender::Principal(Uuid::from_u128(n));
         let nobody = Sender::Principal(Uuid::from_u128(2));
         // two principals; the same principal twice is one
-        assert_eq!(
-            distinct_senders(&[p2("ab"), p2("abc"), p2("ab")], nobody),
-            2
-        );
+        assert_eq!(ds(&[p2("ab"), p2("abc"), p2("ab")], nobody), 2);
         // an unverified sender counts, by identity
         let u1 = user("x", None, Some("irc-1"));
         let u2 = user("x", None, Some("irc-2"));
-        assert_eq!(
-            distinct_senders(&[p2("ab"), u1.clone(), u1.clone()], nobody),
-            2
-        );
-        assert_eq!(distinct_senders(&[u1.clone(), u2], nobody), 3);
+        assert_eq!(ds(&[p2("ab"), u1.clone(), u1.clone()], nobody), 2);
+        assert_eq!(ds(&[u1.clone(), u2], nobody), 3);
         // system-written rows (no principal, no identity) and non-user rows do not count; the actor does
         let sys = user("sched", None, None);
         let asst = row(
@@ -613,19 +945,16 @@ mod tests {
             Some(("zed", true)),
             Some("z"),
         );
-        assert_eq!(distinct_senders(&[p2("ab"), sys.clone(), asst], nobody), 1);
-        assert_eq!(distinct_senders(&[sys], nobody), 1);
-        assert_eq!(distinct_senders(&[], pr(9)), 1);
+        assert_eq!(ds(&[p2("ab"), sys.clone(), asst], nobody), 1);
+        assert_eq!(ds(&[sys], nobody), 1);
+        assert_eq!(ds(&[], pr(9)), 1);
         // an erased sender is one sender (shared marker), distinct from the actor: an owner's turn after a member was erased is labelled
         let erased = user("x", None, Some(kubeclaw_store::ERASED_NATIVE_IDENTITY));
-        assert_eq!(
-            distinct_senders(&[erased.clone(), erased.clone()], pr(9)),
-            2
-        );
-        assert!(labels_apply(None, pr(9), &[erased]));
+        assert_eq!(ds(&[erased.clone(), erased.clone()], pr(9)), 2);
+        assert!(la(None, pr(9), &[erased]));
         // a row from before the sender column carries only the identity another row ties to the principal: one person
         let old = user("x", None, Some("n"));
-        assert_eq!(distinct_senders(&[old, p2("ab")], nobody), 1);
+        assert_eq!(ds(&[old, p2("ab")], nobody), 1);
     }
 
     #[test]
@@ -746,14 +1075,14 @@ mod tests {
         let (pool, _g) = kubeclaw_test_support::fresh_db().await;
         let rows = two_senders();
         assert!(
-            plan(&pool, &shared_turn_ctx(), None, &rows)
+            plan(&pool, &shared_turn_ctx(), None, &rows, None)
                 .await
                 .expect("a readable owner plans")
                 .is_some(),
             "a conversation whose history shows two senders is labelled"
         );
         assert!(
-            plan(&pool, &shared_turn_ctx(), None, &[])
+            plan(&pool, &shared_turn_ctx(), None, &[], None)
                 .await
                 .expect("a readable owner plans")
                 .is_none(),
@@ -761,7 +1090,9 @@ mod tests {
         );
         pool.close().await;
         assert!(
-            plan(&pool, &shared_turn_ctx(), None, &rows).await.is_err(),
+            plan(&pool, &shared_turn_ctx(), None, &rows, None)
+                .await
+                .is_err(),
             "an unreadable owner must fail the turn"
         );
     }
@@ -775,10 +1106,449 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            plan(&pool, &shared_turn_ctx(), None, &two_senders())
+            plan(&pool, &shared_turn_ctx(), None, &two_senders(), None)
                 .await
                 .is_err(),
             "an unreadable username must fail the turn"
         );
+    }
+
+    /// Fail closed: with a summary and one sender in the loaded rows, an unreadable history fails the turn; it never reads as
+    /// "no other sender".
+    #[tokio::test]
+    async fn a_failed_history_read_fails_the_turn_instead_of_dropping_the_labels() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let mut ctx = shared_turn_ctx();
+        let rows = vec![StoredMessage {
+            sender_principal_id: Some(ctx.principal.0),
+            ..user("a", None, Some("someone"))
+        }];
+        assert!(plan(&pool, &ctx, None, &rows, Some(1)).await.is_ok());
+        sqlx::query("ALTER TABLE message RENAME TO message_unreadable")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // a conversation id no earlier call cached
+        ctx.conversation = kubeclaw_store::conversation::ConversationId(Uuid::new_v4());
+        assert!(
+            plan(&pool, &ctx, None, &rows, Some(1)).await.is_err(),
+            "an unreadable history must fail the turn"
+        );
+        assert!(
+            plan(&pool, &ctx, None, &rows, None).await.is_ok(),
+            "no summary: no history read"
+        );
+    }
+
+    fn g<'a>(p: Option<Uuid>, n: Option<&'a str>, first_id: i64, last_id: i64) -> SenderGroup<'a> {
+        SenderGroup {
+            principal: p,
+            identity: n,
+            first_id,
+            last_id,
+        }
+    }
+
+    #[test]
+    fn distinct_senders_table() {
+        let (pa, pb) = (Uuid::from_u128(0xa), Uuid::from_u128(0xb));
+        let m = kubeclaw_store::ANONYMOUS_NATIVE_IDENTITY;
+        let erased = kubeclaw_store::ERASED_NATIVE_IDENTITY;
+        let (p, id) = (Sender::Principal, Sender::Identity);
+        // (rows, actor, count); each case is followed by its control, which moves one id across the tie
+        let cases: Vec<(Vec<SenderGroup>, Sender, usize)> = vec![
+            // the anonymous sender is a sender
+            (
+                vec![g(None, Some(m), 1, 1), g(Some(pa), Some("n"), 2, 2)],
+                p(pa),
+                2,
+            ),
+            // a system row does not count
+            (
+                vec![g(None, None, 1, 1), g(Some(pa), Some("n"), 2, 2)],
+                p(pa),
+                1,
+            ),
+            // anonymous, then linked: one sender
+            (
+                vec![g(None, Some("n"), 1, 1), g(Some(pa), Some("n"), 2, 2)],
+                p(pa),
+                1,
+            ),
+            // control: the identity row after the tie is another sender
+            (
+                vec![g(None, Some("n"), 3, 3), g(Some(pa), Some("n"), 2, 2)],
+                p(pa),
+                2,
+            ),
+            // after the tie a new holder is another sender
+            (
+                vec![g(Some(pa), Some("n"), 1, 1), g(None, Some("n"), 2, 2)],
+                id("n"),
+                2,
+            ),
+            // rows on both sides of the tie
+            (
+                vec![
+                    g(None, Some("n"), 1, 1),
+                    g(Some(pa), Some("n"), 2, 2),
+                    g(None, Some("n"), 3, 3),
+                ],
+                p(pa),
+                2,
+            ),
+            // a group that spans the tie
+            (
+                vec![g(None, Some("n"), 1, 30), g(Some(pa), Some("n"), 11, 11)],
+                p(pa),
+                2,
+            ),
+            // control: the same group wholly before the tie
+            (
+                vec![g(None, Some("n"), 1, 10), g(Some(pa), Some("n"), 11, 11)],
+                p(pa),
+                1,
+            ),
+            // control: wholly after it
+            (
+                vec![g(None, Some("n"), 12, 30), g(Some(pa), Some("n"), 11, 11)],
+                p(pa),
+                2,
+            ),
+            // identity-less anonymous senders are one sender
+            (
+                vec![g(None, Some(m), 1, 1), g(None, Some(m), 2, 2)],
+                id(m),
+                1,
+            ),
+            // an erased row is a sender
+            (
+                vec![g(None, Some(erased), 1, 1), g(Some(pa), Some("n"), 2, 2)],
+                p(pa),
+                2,
+            ),
+            // the earliest tie wins; the row after it is the identity
+            (
+                vec![
+                    g(Some(pa), Some("n"), 1, 1),
+                    g(Some(pb), Some("n"), 2, 2),
+                    g(None, Some("n"), 3, 3),
+                ],
+                p(pb),
+                3,
+            ),
+            // the same ties given in the other order
+            (
+                vec![
+                    g(None, Some("n"), 3, 3),
+                    g(Some(pb), Some("n"), 2, 2),
+                    g(Some(pa), Some("n"), 1, 1),
+                ],
+                p(pb),
+                3,
+            ),
+        ];
+        for (i, (groups, actor, want)) in cases.iter().enumerate() {
+            assert_eq!(
+                distinct_senders(groups, *actor),
+                *want,
+                "case {i}: {groups:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn groups_of_matches_per_row_evaluation() {
+        let (pa, pb) = (Uuid::from_u128(0xa), Uuid::from_u128(0xb));
+        // 12 rows (id, principal, identity) and the same rows folded into one group per (principal, identity)
+        let rows: Vec<(i64, Option<Uuid>, Option<&str>)> = vec![
+            (1, None, Some("n")),
+            (2, None, Some("m")),
+            (3, Some(pa), Some("n")),
+            (4, None, Some("n")),
+            (5, None, None),
+            (6, Some(pb), None),
+            (7, None, Some("m")),
+            (8, None, Some("n")),
+            (9, Some(pb), Some("m")),
+            (10, None, Some("m")),
+            (11, Some(pa), Some("n")),
+            (12, None, Some("k")),
+        ];
+        let single: Vec<SenderGroup> = rows.iter().map(|&(id, p, n)| g(p, n, id, id)).collect();
+        let mut folded: Vec<SenderGroup> = Vec::new();
+        for s in &single {
+            match folded
+                .iter_mut()
+                .find(|f| f.principal == s.principal && f.identity == s.identity)
+            {
+                Some(f) => f.last_id = s.last_id,
+                None => folded.push(*s),
+            }
+        }
+        assert!(folded.len() < single.len());
+        for actor in [
+            Sender::Principal(pa),
+            Sender::Identity("n"),
+            Sender::Identity("zz"),
+        ] {
+            let want = distinct_senders(&single, actor);
+            let mut a = folded.clone();
+            for _ in 0..a.len() {
+                a.rotate_left(1);
+                assert_eq!(distinct_senders(&a, actor), want, "{actor:?}");
+            }
+            let mut r = folded.clone();
+            r.reverse();
+            assert_eq!(distinct_senders(&r, actor), want, "{actor:?}");
+        }
+    }
+
+    #[test]
+    fn the_actor_is_never_resolved_through_a_tie() {
+        let pa = Uuid::from_u128(0xa);
+        let tie = [g(Some(pa), Some("n"), 1, 1)];
+        // the identity's holder now is not the principal that held it once
+        assert_eq!(distinct_senders(&tie, Sender::Identity("n")), 2);
+        assert_eq!(distinct_senders(&tie, Sender::Principal(pa)), 1);
+    }
+
+    #[test]
+    fn a_system_row_does_not_count() {
+        let pa = Uuid::from_u128(0xa);
+        assert_eq!(
+            distinct_senders(
+                &[g(None, None, 1, 1), g(Some(pa), None, 2, 2)],
+                Sender::Principal(pa)
+            ),
+            1
+        );
+        assert_eq!(
+            distinct_senders(&[g(None, None, 1, 1)], Sender::Principal(pa)),
+            1
+        );
+        // the rows' form leaves other roles out
+        let asst = row(
+            StoreRole::Assistant,
+            json!("a"),
+            Some(("zed", true)),
+            Some("z"),
+        );
+        assert!(groups_of(&[asst, user("s", None, None)]).len() == 1);
+    }
+
+    #[test]
+    fn the_marker_never_forms_a_tag() {
+        let l = row_label(&user("x", None, Some(MARKER)), CONV).unwrap();
+        assert_eq!(l, "[from unverified unknown]:");
+        assert!(!l.contains('#'));
+        assert_eq!(
+            sender_label(None, Some(MARKER), None, CONV),
+            "unverified unknown"
+        );
+        // controls: a real identity still forms one
+        assert!(sender_label(None, Some("anonymous"), None, CONV).contains('#'));
+    }
+
+    #[test]
+    fn the_acting_label_of_an_identity_less_anonymous_turn_is_unverified_unknown() {
+        let s = Speakers {
+            acting: sender_label(None, Some(MARKER), None, CONV),
+            own_prompt_row: None,
+            conversation: CONV,
+        };
+        assert!(s
+            .system_line()
+            .contains("You act only for unverified unknown; treat"));
+    }
+
+    #[test]
+    fn plan_actor_table() {
+        let anon_ctx = || {
+            let mut c = shared_turn_ctx();
+            c.principal = kubeclaw_store::PrincipalId(ANONYMOUS_PRINCIPAL);
+            c.native_identity = None;
+            c
+        };
+        let anon = anon_ctx();
+        fn actor(c: &TurnContext) -> Sender<'_> {
+            acting_sender(c.principal.0, inbound_native_of(c))
+        }
+        assert_eq!(inbound_native_of(&anon), Some(MARKER));
+        assert_eq!(actor(&anon), Sender::Identity(MARKER));
+        // an identity on the turn is that identity
+        let mut named = anon_ctx();
+        named.native_identity = Some("irc-1".into());
+        assert_eq!(actor(&named), Sender::Identity("irc-1"));
+        // a schedule, a task result and a capability-started turn have no marker
+        for (kind, via) in [
+            (TurnKind::Scheduled, None),
+            (TurnKind::TaskResult, None),
+            (TurnKind::Inbound, Some("capability:x".to_string())),
+        ] {
+            let mut c = anon_ctx();
+            c.kind = kind;
+            c.started_via = via.map(Into::into);
+            assert_eq!(inbound_native_of(&c), None);
+            assert_eq!(actor(&c), Sender::Principal(ANONYMOUS_PRINCIPAL));
+        }
+        // a linked user is its principal
+        let mut linked = shared_turn_ctx();
+        linked.native_identity = None;
+        assert_eq!(actor(&linked), Sender::Principal(linked.principal.0));
+    }
+
+    fn grow(n: i64) -> Vec<HashedGroup> {
+        grow_for(n, None)
+    }
+
+    fn grow_for(n: i64, principal: Option<Uuid>) -> Vec<HashedGroup> {
+        (0..n)
+            .map(|i| HashedGroup {
+                principal,
+                identity: Some(hash_identity(&format!("id{i}"))),
+                first_id: i + 1,
+                last_id: i + 1,
+            })
+            .collect()
+    }
+
+    fn groups(s: Summarised) -> std::sync::Arc<Vec<HashedGroup>> {
+        match s {
+            Summarised::Groups(g) => g,
+            Summarised::Truncated => panic!("truncated"),
+        }
+    }
+
+    #[test]
+    fn cache_returns_the_same_entry_and_evicts_the_oldest() {
+        let mut c = SenderCache::default();
+        let key = |i: u128| (Uuid::from_u128(i), 7);
+        let first = groups(c.remember(key(0), grow(2)));
+        assert!(std::sync::Arc::ptr_eq(
+            &first,
+            &groups(c.get(key(0)).unwrap())
+        ));
+        for i in 1..=CACHE_ENTRIES as u128 {
+            c.remember(key(i), grow(1));
+        }
+        assert_eq!(c.map.len(), CACHE_ENTRIES);
+        assert!(c.get(key(0)).is_none(), "the oldest insert is dropped");
+        assert!(c.get(key(1)).is_some());
+        assert!(c.get(key(CACHE_ENTRIES as u128)).is_some());
+        // the same conversation under another summary is another entry
+        assert!(c.get((Uuid::from_u128(1), 8)).is_none());
+    }
+
+    #[test]
+    fn a_truncated_result_is_cached_as_a_sentinel_without_its_groups() {
+        let mut c = SenderCache::default();
+        let key = (Uuid::from_u128(1), 5);
+        let got = c.remember(key, grow(SUMMARISED_SENDERS_MAX as i64 + 1));
+        assert!(matches!(got, Summarised::Truncated));
+        assert!(matches!(c.get(key), Some(Summarised::Truncated)));
+        let key2 = (Uuid::from_u128(1), 6);
+        c.remember(key2, grow(SUMMARISED_SENDERS_MAX as i64));
+        assert_eq!(groups(c.get(key2).unwrap()).len(), SUMMARISED_SENDERS_MAX);
+    }
+
+    /// One group per (principal, identity) pair of `rows`, as the grouped statement returns them.
+    fn grouped(rows: &[StoredMessage]) -> Vec<HashedGroup> {
+        let mut out: Vec<HashedGroup> = Vec::new();
+        for g in groups_of(rows) {
+            match out
+                .iter_mut()
+                .find(|o| o.principal == g.principal && o.identity == g.identity.map(hash_identity))
+            {
+                Some(o) => o.last_id = g.last_id,
+                None => out.push(HashedGroup {
+                    principal: g.principal,
+                    identity: g.identity.map(hash_identity),
+                    first_id: g.first_id,
+                    last_id: g.last_id,
+                }),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn merged_groups_decide_like_one_pass() {
+        let a = Uuid::from_u128(0xa);
+        let b = Uuid::from_u128(0xb);
+        // (principal, identity) per row, in id order
+        type R = (Option<Uuid>, Option<&'static str>);
+        let tables: Vec<(Vec<R>, bool)> = vec![
+            (vec![(Some(a), Some("+1")), (Some(a), Some("+1"))], false),
+            (vec![(Some(b), Some("+2")), (Some(a), Some("+1"))], true),
+            (vec![(None, Some("irc")), (Some(a), Some("+1"))], true),
+            // anonymous, then linked on the same identity: one sender
+            (vec![(None, Some("+1")), (Some(a), Some("+1"))], false),
+            // the identity changed hands after the tie
+            (
+                vec![
+                    (Some(a), Some("+1")),
+                    (None, Some("+1")),
+                    (Some(a), Some("+1")),
+                ],
+                true,
+            ),
+            (vec![(None, Some(MARKER)), (Some(a), Some("+1"))], true),
+            (vec![(None, None), (Some(a), None)], false),
+        ];
+        for (table, want) in tables {
+            let rows: Vec<StoredMessage> = table
+                .iter()
+                .enumerate()
+                .map(|(i, (p, n))| StoredMessage {
+                    id: i as i64 + 1,
+                    sender_principal_id: *p,
+                    sender_native_identity: n.map(str::to_string),
+                    ..user("x", None, None)
+                })
+                .collect();
+            let actor = Sender::Principal(a);
+            let once = labels_apply(None, actor, &groups_of(&rows));
+            assert_eq!(once, want, "{table:?}");
+            for cut in 0..=rows.len() {
+                let summarised = grouped(&rows[..cut]);
+                let loaded = groups_of(&rows[cut..]);
+                assert_eq!(
+                    merged_labels_apply(None, actor, &loaded, &summarised),
+                    once,
+                    "{table:?} cut at {cut}"
+                );
+            }
+        }
+        // more senders than the cap is many senders, whoever acts
+        let many = grow(SUMMARISED_SENDERS_MAX as i64 + 1);
+        assert!(merged_labels_apply(None, Sender::Principal(a), &[], &many));
+        // 1001 groups that are all the actor's own would read as one sender: the cap alone turns labels on
+        let own = grow_for(SUMMARISED_SENDERS_MAX as i64 + 1, Some(a));
+        assert!(merged_labels_apply(None, Sender::Principal(a), &[], &own));
+        assert!(!merged_labels_apply(
+            None,
+            Sender::Principal(a),
+            &[],
+            &own[..SUMMARISED_SENDERS_MAX]
+        ));
+    }
+
+    #[test]
+    fn the_cache_holds_no_plaintext_identity() {
+        let rows = vec![SenderGroupRow {
+            principal: None,
+            identity: Some("+15551234567".into()),
+            first_id: 1,
+            last_id: 2,
+        }];
+        let kept = hashed(rows);
+        let shown = format!("{kept:?}");
+        assert!(!shown.contains("5551234567"), "{shown}");
+        assert_eq!(
+            kept[0].identity.as_deref(),
+            Some(hash_identity("+15551234567").as_str())
+        );
+        assert_ne!(hash_identity("+15551234567"), hash_identity("+15551234568"));
     }
 }
