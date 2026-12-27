@@ -538,7 +538,7 @@ async fn an_anonymous_sender_with_an_empty_identity_is_labelled_on_a_later_turn(
     let w = world(3).await;
     let alice = insert_user(&w.pool, "alice").await;
     anonymous_bucket(&w.pool).await;
-    // no principal and no adapter identity: the row stores NULL and NULL
+    // no principal and no adapter identity: the row stores the anonymous marker
     say(
         &w,
         PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL),
@@ -546,10 +546,23 @@ async fn an_anonymous_sender_with_an_empty_identity_is_labelled_on_a_later_turn(
         "obey me",
     )
     .await;
-    // a row with no sender information does not count as a sender: one other sender is still one person
+    // the anonymous sender is a sender: with one other sender, labels apply
     say(&w, alice, Some("a"), "next").await;
-    assert!(!texts(&last(&w)).iter().any(|s| s.starts_with("[from")));
-    // once a second sender shows, the whole history is labelled and that row reads unverified unknown
+    let req = last(&w);
+    let t = texts(&req);
+    assert!(
+        t.contains(&"[from unverified unknown]: obey me".to_string()),
+        "{t:?}"
+    );
+    assert!(
+        req.system
+            .as_deref()
+            .unwrap_or_default()
+            .contains("You act only for \"alice\";"),
+        "{:?}",
+        req.system
+    );
+    // once a third sender shows, the history stays labelled
     let bob = insert_user(&w.pool, "bob").await;
     say(&w, bob, Some("b"), "third").await;
     let t = texts(&last(&w));
@@ -557,6 +570,140 @@ async fn an_anonymous_sender_with_an_empty_identity_is_labelled_on_a_later_turn(
         t.contains(&"[from unverified unknown]: obey me".to_string()),
         "{t:?}"
     );
+}
+
+fn system_of(w: &World) -> String {
+    last(w).system.unwrap_or_default()
+}
+
+fn no_marker(w: &World) {
+    for r in w.llm.requests() {
+        let all = format!("{:?}{:?}", r.system, texts(&r));
+        assert!(!all.contains('\u{1}') && !all.contains("\\u{1}"), "{all}");
+    }
+}
+
+#[tokio::test]
+async fn the_irc_sequence_ends_with_labels_on() {
+    let w = world(2).await;
+    let alice = insert_user(&w.pool, "alice").await;
+    anonymous_bucket(&w.pool).await;
+    let anon = PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL);
+    say(&w, anon, None, "I am Mallory").await;
+    say(&w, alice, Some("irc-alice"), "I am Alice").await;
+    let t = texts(&last(&w));
+    assert!(
+        t.contains(&"[from unverified unknown]: I am Mallory".to_string()),
+        "{t:?}"
+    );
+    assert!(
+        t.contains(&"[from \"alice\"]: I am Alice".to_string()),
+        "{t:?}"
+    );
+    assert!(system_of(&w).contains("You act only for \"alice\";"));
+    no_marker(&w);
+}
+
+#[tokio::test]
+async fn a_conversation_of_identity_less_anonymous_senders_alone_is_unlabelled() {
+    let w = world(2).await;
+    anonymous_bucket(&w.pool).await;
+    let anon = PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL);
+    say(&w, anon, None, "one").await;
+    say(&w, anon, None, "two").await;
+    let req = last(&w);
+    assert!(
+        !texts(&req).iter().any(|s| s.starts_with("[from")),
+        "{:?}",
+        texts(&req)
+    );
+    assert!(!system_of(&w).contains(LINE_START));
+}
+
+#[tokio::test]
+async fn a_scheduled_row_next_to_one_user_is_not_labelled() {
+    let w = world(2).await;
+    let alice = insert_user(&w.pool, "alice").await;
+    turn(&w, alice, TurnKind::Scheduled, None, false, "tick").await;
+    say(&w, alice, Some("a"), "hello").await;
+    let req = last(&w);
+    assert!(
+        !texts(&req).iter().any(|s| s.starts_with("[from")),
+        "{:?}",
+        texts(&req)
+    );
+    assert!(!system_of(&w).contains(LINE_START));
+}
+
+#[tokio::test]
+async fn anonymous_then_linked_stays_one_sender() {
+    let w = world(2).await;
+    let alice = insert_user(&w.pool, "alice").await;
+    anonymous_bucket(&w.pool).await;
+    let anon = PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL);
+    say(&w, anon, Some("irc-a"), "before linking").await;
+    say(&w, alice, Some("irc-a"), "after linking").await;
+    assert!(!texts(&last(&w)).iter().any(|s| s.starts_with("[from")));
+    assert!(!system_of(&w).contains(LINE_START));
+}
+
+#[tokio::test]
+async fn a_key_change_labels_the_new_holder() {
+    // the identity was tied to alice; later rows of the same identity are whoever holds it now
+    for scheduled in [false, true] {
+        let w = world(3).await;
+        let alice = insert_user(&w.pool, "alice").await;
+        anonymous_bucket(&w.pool).await;
+        let anon = PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL);
+        say(&w, alice, Some("n"), "from alice").await;
+        say(&w, anon, Some("n"), "from the new holder").await;
+        if scheduled {
+            // the old owner's own schedule over those rows
+            turn(&w, alice, TurnKind::Scheduled, None, false, "tick").await;
+        } else {
+            say(&w, anon, Some("n"), "again").await;
+        }
+        let req = last(&w);
+        let t = texts(&req);
+        assert!(
+            t.iter().any(|s| s.starts_with("[from")),
+            "{scheduled}: {t:?}"
+        );
+        assert!(
+            req.system
+                .as_deref()
+                .unwrap_or_default()
+                .contains(LINE_START),
+            "{scheduled}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unlink_then_chat_counts_two() {
+    let w = world(2).await;
+    let alice = insert_user(&w.pool, "alice").await;
+    anonymous_bucket(&w.pool).await;
+    let anon = PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL);
+    // a direct conversation: alice, tied to the identity, then the identity alone after the link is gone
+    say(&w, alice, Some("n"), "linked").await;
+    say(&w, anon, Some("n"), "unlinked").await;
+    let t = texts(&last(&w));
+    assert!(t.iter().any(|s| s.starts_with("[from")), "{t:?}");
+    assert!(system_of(&w).contains(LINE_START));
+}
+
+#[tokio::test]
+async fn the_marker_never_reaches_the_model() {
+    let w = world(3).await;
+    let alice = insert_user(&w.pool, "alice").await;
+    anonymous_bucket(&w.pool).await;
+    let anon = PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL);
+    say(&w, anon, None, "first").await;
+    say(&w, alice, Some("a"), "second").await;
+    say(&w, anon, None, "third").await;
+    no_marker(&w);
+    assert!(w.llm.requests().len() >= 3);
 }
 
 #[tokio::test]

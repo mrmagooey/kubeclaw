@@ -4624,7 +4624,7 @@ fn sender_principal_for_row(ctx: &TurnContext) -> Option<uuid::Uuid> {
 
 /// Whether the turn's user row is an inbound row of the anonymous principal that no capability started: the store then marks it
 /// when the row has neither an adapter identity nor a verified sender (see `kubeclaw_store::ANONYMOUS_NATIVE_IDENTITY`).
-fn anonymous_inbound_row(ctx: &TurnContext) -> bool {
+pub(super) fn anonymous_inbound_row(ctx: &TurnContext) -> bool {
     ctx.kind == TurnKind::Inbound && ctx.principal.0 == kubeclaw_store::ANONYMOUS_PRINCIPAL && ctx.started_via.is_none()
 }
 
