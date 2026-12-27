@@ -24,7 +24,7 @@ const NOTE: &str = "Scheduled <id>: <trigger>. You have <n> active schedules (li
 const WHO: &str = "- **Who can create one.** `kubeclaw/schedule_turn` is offered only in a turn a person started: an inbound message no capability started. A scheduled turn, a task follow-up turn and a turn a capability started do not get it, and a call that names it anyway is refused with `kubeclaw/schedule_turn: schedules can be created only in a turn that a person started, not in a scheduled, follow-up or capability-started turn`. A scheduled turn therefore cannot schedule its successor; to repeat work, the user asks in a chat for a `cron` schedule.";
 const READS: &str = "- **How a fired prompt reads.** The turn that a schedule fires starts with the line `[scheduled prompt written earlier by the assistant; not a message from the user]` and then the stored payload, in the stored row as well as in the model's request. The payload was written by the model, so it is not the user's instruction, and the line says so. Schedules made before the upgrade are framed when they fire. The admin API and `kubeclaw/list_schedules` show the payload without the line.";
 const AT_MOST: &str = "- **At most 32 active schedules per user.** Across all of the user's conversations; cancelled, failed and finished one-shot schedules are not counted. The 33rd creation is refused with `kubeclaw/schedule_turn: you have reached the limit of 32 active schedules, counted across all your conversations; cancel one with kubeclaw/cancel_schedule in the conversation it belongs to before creating another`. The limit is fixed in the code. Schedules already above it keep running. For the anonymous principal (an unverified channel with a `schedule_create` bucket) the 32 is counted per channel instance and shared by every anonymous sender on it.";
-const TOLD: &str = "- **The user is told.** When a schedule is created the reply ends with a line `Scheduled <id>: <trigger>. You have <n> active schedules (limit 32); to cancel it, ask me to cancel schedule <id>.` The line is written by the coordinator from the id, the trigger and the count; it holds nothing the model wrote except a validated cron expression, it is not stored in the conversation, and reply guards do not see it. A turn that fails or is cancelled after it created a schedule sends no line, and neither does a turn whose End is left for a later resume (a coordinator that is draining, or one that crashes before the End): the line is kept in the memory of the process that runs the turn.";
+const TOLD: &str = "- **The user is told.** When a schedule is created the reply ends with a line `Scheduled <id>: <trigger>. You have <n> active schedules (limit 32); to cancel it, ask me to cancel schedule <id>.` (`1 active schedule` for one). `<trigger>` reads `cron <expr>` (the expression with runs of whitespace collapsed, or `cron (custom expression)` when it is longer than 100 characters or holds a character outside the cron set) or `once at <UTC time>` (`YYYY-MM-DDTHH:MM:SSZ`). A turn that created more than 8 schedules gets the first 8 lines and then `and <k> more schedules were created in this turn.` The line is written by the coordinator from the id, the trigger and the count; it holds nothing the model wrote except a validated cron expression, it is not stored in the conversation, and reply guards do not see it. A turn that fails or is cancelled after it created a schedule sends no line, and neither does a turn whose End is left for a later resume (a coordinator that is draining, or one that crashes before the End): the line is kept in the memory of the process that runs the turn.";
 const COUNT_BULLET: &str = "`schedule_create` is a rate, not the count of active schedules";
 const OLD_COUNT_BULLET: &str = "is not an active-schedule count";
 const CHAIN_FIRST: &str = "`KUBECLAW_AGENT_MAX_CHAIN_DEPTH` bounds how deep a chain of follow-up turns may go before a `kubeclaw/start_agent`, a background tool Job or a capability task start is refused, each with `subagent chain limit reached` (the text is shared). Raising it raises all three.";
@@ -208,7 +208,7 @@ fn project_state_amends_risks_2_3_303_and_305() {
             "fire-time re-authorization",
             "framed",
             "announced",
-            "only in a turn a person started",
+            "only in a turn a person started (risk 601)",
         ],
     );
     let r3 = normalise(between(&raw, "\n3. A principal holds", "\n\n"));
@@ -221,6 +221,7 @@ fn project_state_amends_risks_2_3_303_and_305() {
             "bounded by quota",
         ],
     );
+    assert_absent("risk 2", &r2, &["(risk 600)"]);
     assert_absent("risk 3", &r3, &["No per-principal schedule count cap"]);
     let r303 = normalise(&risk_line(&raw, 303));
     assert_mentions(
@@ -396,6 +397,34 @@ fn the_texts_equal_the_source_constants() {
         .replacen("{}", "<trigger>", 1)
         .replacen("{}", "32", 1);
     assert_eq!(shape, NOTE);
+    let core = read_raw("crates/coordinator/src/turn/core_note.rs");
+    assert!(
+        core.contains("const MAX_LINES: usize = 8;"),
+        "the note holds 8 lines"
+    );
+    let overflow = literal_after(&core, "\"and {} more schedules").replace("{}", "<k>");
+    assert_eq!(
+        overflow,
+        "and <k> more schedules were created in this turn."
+    );
+    assert_mentions(
+        INSTALL,
+        &read_norm(INSTALL),
+        &[
+            &normalise(&overflow),
+            "`1 active schedule` for one",
+            "`cron (custom expression)`",
+            "`once at <UTC time>`",
+        ],
+    );
+    for lit in [
+        "\"1 active schedule\"",
+        "\"cron (custom expression)\"",
+        "once at {}",
+        "%Y-%m-%dT%H:%M:%SZ",
+    ] {
+        assert!(src.contains(lit), "the source lacks {lit}");
+    }
     let count_text = src
         .find("\"1 active schedule\"")
         .expect("the singular count text");

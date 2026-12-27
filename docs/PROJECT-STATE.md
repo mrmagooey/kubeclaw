@@ -469,7 +469,7 @@ bugs** — they were decided deliberately.
 2. A schedule's payload is model-supplied and therefore injectable, and it acts
    with the creator's grants, bounded by fire-time re-authorization; it is now
    framed (it reads as written earlier by the assistant), announced to the user
-   on creation, and creatable only in a turn a person started (risk 600).
+   on creation, and creatable only in a turn a person started (risk 601).
 3. A principal holds at most 32 active schedules (risk 599); the rate is still
    bounded by quota.
 
