@@ -197,10 +197,10 @@ async fn follow_up_depth_is_one_plus_the_max_of_delivered_tasks() {
 
 #[tokio::test]
 async fn start_agent_is_refused_above_the_max_with_the_fixed_text() {
-    assert_eq!(CHAIN_LIMIT_REACHED, "subagent chain limit reached");
+    assert_eq!(CHAIN_LIMIT_REACHED, "follow-up chain limit reached");
     // Max 3: a follow-up at depth 4 (a depth-3 task delivered) is refused, a follow-up at depth 3 is accepted.
     let refused = follow_up_starting_agent(3, 3).await;
-    assert_eq!(parent_saw(&refused, "s1"), "subagent chain limit reached");
+    assert_eq!(parent_saw(&refused, "s1"), "follow-up chain limit reached");
     assert!(task_depths(&refused.pool, "agent").await.is_empty(), "a refused chain creates no task");
     assert!(run_depths(&refused.pool, "background").await.is_empty(), "and no run");
     let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = 'agent:general' AND principal = $1")

@@ -442,7 +442,7 @@ fn a_follow_up_chain_of_job_starts_stops_at_the_limit() -> Result<()> {
     wait_for(
         "the chain refusal",
         || format!("{:?}", psql_scalar(&format!("SELECT string_agg(m.content->0->>'content', ' | ' ORDER BY m.id) {conv_rows}"))),
-        || Ok((psql_scalar(&format!("SELECT count(*) {conv_rows} AND m.content->0->>'content' LIKE '%subagent chain limit reached%'"))? != "0").then_some(())),
+        || Ok((psql_scalar(&format!("SELECT count(*) {conv_rows} AND m.content->0->>'content' LIKE '%follow-up chain limit reached%'"))? != "0").then_some(())),
     )?;
     let depths = psql_scalar(&format!(
         "SELECT COALESCE(string_agg(t.chain_depth::text, ',' ORDER BY t.created_at, t.id), '') FROM task t JOIN conversation c ON c.id = t.conversation_id \
