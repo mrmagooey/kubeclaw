@@ -154,7 +154,12 @@ async fn serve_connection(
         .keep_alive(true)
         // Past every deadline of `HeadGuard`, which owns them (see the module comment).
         .header_read_timeout(limits.idle_timeout + limits.header_timeout);
-    builder.http2().timer(TokioTimer::new());
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Some(limits.h2_keepalive_interval))
+        .keep_alive_timeout(limits.h2_keepalive_timeout)
+        .max_concurrent_streams(limits.h2_max_streams);
     // A connection-level error (reset, a deadline of ours) is routine and not worth a line per connection.
     let conn = builder.serve_connection_with_upgrades(TokioIo::new(guard), service);
     tokio::pin!(conn);
@@ -185,6 +190,8 @@ struct Inner {
     /// A request has been seen on this connection (so a wait is an idle wait, not a first-byte wait).
     started: bool,
     h2: bool,
+    /// The first bytes of the connection, until three are known (the HTTP/2 preface check).
+    sniff: Vec<u8>,
     waker: Option<Waker>,
 }
 
@@ -197,12 +204,17 @@ impl Shared {
             in_flight: 0,
             started: false,
             h2: false,
+            sniff: Vec::new(),
             waker: None,
         }))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_upgraded(&self) -> bool {
+        matches!(self.lock().phase, Phase::Upgraded)
     }
 
     fn upgraded(&self) {
@@ -250,6 +262,8 @@ struct HeadGuard {
     header_timeout: Duration,
     idle_timeout: Duration,
     sleep: Option<(Instant, Pin<Box<Sleep>>)>,
+    /// Armed while a write has been pending; cleared by any progress.
+    stall: Option<Pin<Box<Sleep>>>,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -266,22 +280,31 @@ impl HeadGuard {
             header_timeout: limits.header_timeout,
             idle_timeout: limits.idle_timeout,
             sleep: None,
+            stall: None,
             _permit: permit,
         }
     }
 
-    /// Bytes arrived: the start of a request head when none is in flight.
+    /// Bytes arrived: the start of a request head when none is in flight. The HTTP/2 prior-knowledge preface starts
+    /// with `PRI`; until three bytes are known the connection is treated as a head in progress (so a stalled
+    /// preface is still cut at the head deadline).
     fn note_bytes(&self, bytes: &[u8]) {
         let mut g = self.shared.lock();
-        if g.in_flight > 0 || g.h2 || !matches!(g.phase, Phase::Waiting(_)) {
+        if !g.started && !g.h2 && g.sniff.len() < 3 {
+            let take = (3 - g.sniff.len()).min(bytes.len());
+            g.sniff.extend_from_slice(&bytes[..take]);
+            if g.sniff == b"PRI" {
+                // There is no request head to wait for on HTTP/2; only idleness applies.
+                g.h2 = true;
+                g.started = true;
+                g.phase = Phase::Waiting(Instant::now());
+                return;
+            }
+        }
+        if g.in_flight > 0 || g.h2 {
             return;
         }
-        if !g.started && bytes.starts_with(b"PRI") {
-            // The HTTP/2 prior-knowledge preface: there is no request head to wait for; only idleness applies.
-            g.h2 = true;
-            g.started = true;
-            g.phase = Phase::Waiting(Instant::now());
-        } else {
+        if matches!(g.phase, Phase::Waiting(_)) {
             g.phase = Phase::Head(Instant::now());
         }
     }
@@ -307,8 +330,35 @@ impl HeadGuard {
         }
     }
 
+    /// A write that makes no progress for the idle timeout ends the connection (a peer that stopped reading holds
+    /// its request in flight for ever otherwise). Never applied after an upgrade: a tunnel's byte stream is not
+    /// ours to cut.
+    fn write_deadline<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        r: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        if r.is_ready() || self.shared.is_upgraded() {
+            self.stall = None;
+            return r;
+        }
+        let idle = self.idle_timeout;
+        let sleep = self
+            .stall
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(idle)));
+        if sleep.as_mut().poll(cx).is_ready() {
+            self.stall = None;
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "write stalled",
+            )));
+        }
+        Poll::Pending
+    }
+
     fn late(&mut self, answer_408: bool) -> io::Error {
         if answer_408 {
+            // Called for its log line only (the response is written below, by hand).
             let _ = opaque_error(
                 StatusCode::REQUEST_TIMEOUT,
                 "request head not complete before the header deadline",
@@ -366,10 +416,13 @@ impl AsyncWrite for HeadGuard {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        let this = self.get_mut();
+        let r = Pin::new(&mut this.inner).poll_write(cx, buf);
+        this.write_deadline(cx, r)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // A flush of a socket is a no-op that is always ready: it is not progress, and must not clear a stall.
         Pin::new(&mut self.get_mut().inner).poll_flush(cx)
     }
 
@@ -382,7 +435,9 @@ impl AsyncWrite for HeadGuard {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+        let this = self.get_mut();
+        let r = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        this.write_deadline(cx, r)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -519,6 +574,8 @@ mod tests {
                     "slow-done"
                 }),
             )
+            .route("/big", get(|| async { big_body(BIG) }))
+            .route("/big_paused", get(|| async { big_body_after_head(BIG) }))
             .route(
                 "/post",
                 post(|body: axum::body::Bytes| async move { body.len().to_string() }),
@@ -796,6 +853,162 @@ mod tests {
             .await
             .expect("the loop ended");
         assert!(ended.unwrap().is_ok());
+    }
+
+    /// A streamed response of `total` bytes in 64 KiB chunks.
+    fn big_body(total: usize) -> axum::body::Body {
+        let chunks = total / 65_536;
+        axum::body::Body::from_stream(futures_util::stream::iter((0..chunks).map(|_| {
+            Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(vec![7u8; 65_536]))
+        })))
+    }
+
+    /// As `big_body`, but the first chunk goes out at once and the rest after a pause, so a client has its response
+    /// head before the flood starts.
+    fn big_body_after_head(total: usize) -> axum::body::Body {
+        use futures_util::StreamExt;
+        let chunks = total / 65_536;
+        axum::body::Body::from_stream(futures_util::stream::iter(0..chunks).then(|i| async move {
+            if i == 1 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(vec![7u8; 65_536]))
+        }))
+    }
+
+    const BIG: usize = 64 * 1024 * 1024;
+
+    #[tokio::test]
+    async fn an_http1_client_that_never_reads_a_large_response_is_closed_after_the_idle_window() {
+        let r = rig(limits(500, 1500, 100)).await;
+        // Control: a client that reads promptly gets every byte.
+        let mut ok = TcpStream::connect(r.addr).await.unwrap();
+        ok.write_all(b"GET /big HTTP/1.1\r\nHost: t\r\n\r\n")
+            .await
+            .unwrap();
+        let mut total = 0usize;
+        let mut buf = vec![0u8; 1 << 20];
+        while total < BIG {
+            match ok.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => total += n,
+            }
+        }
+        assert!(
+            total >= BIG,
+            "a reading client gets the whole body ({total})"
+        );
+        // A client that stops reading is cut once the write has been stuck for the idle window.
+        let mut s = TcpStream::connect(r.addr).await.unwrap();
+        s.write_all(b"GET /big HTTP/1.1\r\nHost: t\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        let mut total = 0usize;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => total += n,
+                _ => break,
+            }
+        }
+        assert!(
+            total < BIG,
+            "the connection was closed before the body finished ({total})"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_h2c_stream_held_open_by_a_client_that_stops_reading_is_closed() {
+        let r = rig(limits(500, 1500, 100)).await;
+        let mut s = TcpStream::connect(r.addr).await.unwrap();
+        // Hand-built h2: the preface, SETTINGS with a 1 GiB stream window, a connection window update and one GET.
+        let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        out.extend_from_slice(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0x40, 0, 0, 0]);
+        out.extend_from_slice(&[0, 0, 4, 8, 0, 0, 0, 0, 0, 0x3f, 0xff, 0, 0]);
+        let mut block = vec![0x82, 0x86, 0x44, 11];
+        block.extend_from_slice(b"/big_paused");
+        block.extend_from_slice(&[0x41, 1, b't']);
+        out.extend_from_slice(&[0, 0, block.len() as u8, 1, 0x5, 0, 0, 0, 1]);
+        out.extend_from_slice(&block);
+        s.write_all(&out).await.unwrap();
+        // Never read while the server floods the socket: the write stalls and the server cuts the connection.
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        let mut total = 0usize;
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => total += n,
+                Ok(_) => break,
+                Err(_) => panic!("never closed"),
+            }
+        }
+        assert!(
+            total < BIG,
+            "the stalled connection was cut before the body finished ({total})"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_h2_connection_with_no_stream_in_flight_closes_at_idle() {
+        let r = rig(limits(500, 1500, 100)).await;
+        let stream = TcpStream::connect(r.addr).await.unwrap();
+        let (_send, conn) = hyper::client::conn::http2::handshake::<
+            _,
+            _,
+            http_body_util::Empty<axum::body::Bytes>,
+        >(TokioExecutor::new(), TokioIo::new(stream))
+        .await
+        .unwrap();
+        let start = StdInstant::now();
+        let _ = tokio::time::timeout(Duration::from_secs(6), conn)
+            .await
+            .expect("closed at idle");
+        let after = start.elapsed();
+        assert!(
+            after >= Duration::from_millis(1400) && after < Duration::from_millis(2600),
+            "{after:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_h2_stream_in_flight_past_the_idle_window_is_not_idle() {
+        let r = rig(limits(300, 500, 100)).await; // /slow takes 800 ms
+        let stream = TcpStream::connect(r.addr).await.unwrap();
+        let (mut send, conn) = hyper::client::conn::http2::handshake::<
+            _,
+            _,
+            http_body_util::Empty<axum::body::Bytes>,
+        >(TokioExecutor::new(), TokioIo::new(stream))
+        .await
+        .unwrap();
+        tokio::spawn(conn);
+        let req = hyper::Request::get("http://t/slow")
+            .body(http_body_util::Empty::new())
+            .unwrap();
+        assert_eq!(send.send_request(req).await.unwrap().status(), 200);
+    }
+
+    #[tokio::test]
+    async fn a_split_h2_preface_is_still_h2() {
+        let r = rig(limits(500, 20_000, 100)).await;
+        let mut s = TcpStream::connect(r.addr).await.unwrap();
+        s.write_all(b"P").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        s.write_all(b"RI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .await
+            .unwrap();
+        s.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap(); // an empty SETTINGS frame
+                                                                  // Past the head deadline: an h2 connection is not answered with an HTTP/1 408.
+        let got = closed_after(&mut s, Duration::from_millis(1200)).await;
+        assert!(got.is_none(), "the connection stays open");
+        let mut buf = [0u8; 512];
+        let n = tokio::time::timeout(Duration::from_millis(300), s.read(&mut buf)).await;
+        if let Ok(Ok(n)) = n {
+            assert!(
+                !String::from_utf8_lossy(&buf[..n]).contains("HTTP/1.1"),
+                "no HTTP/1 answer on an h2 connection"
+            );
+        }
     }
 
     #[tokio::test]

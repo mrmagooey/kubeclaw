@@ -346,7 +346,14 @@ async fn spawn_ws_broker_with_extra_entries(
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let (_trigger, shutdown) = kubeclaw_broker::shutdown::Shutdown::channel();
-        let _ = kubeclaw_broker::serve::run(listener, state, router, std::sync::Arc::new(kubeclaw_broker::Limits::default()), shutdown).await;
+        let _ = kubeclaw_broker::serve::run(
+            listener,
+            state,
+            router,
+            std::sync::Arc::new(kubeclaw_broker::Limits::default()),
+            shutdown,
+        )
+        .await;
     });
     addr
 }
@@ -1312,7 +1319,14 @@ async fn spawn_custom_ws_broker(
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let (_trigger, shutdown) = kubeclaw_broker::shutdown::Shutdown::channel();
-        let _ = kubeclaw_broker::serve::run(listener, state, router, std::sync::Arc::new(kubeclaw_broker::Limits::default()), shutdown).await;
+        let _ = kubeclaw_broker::serve::run(
+            listener,
+            state,
+            router,
+            std::sync::Arc::new(kubeclaw_broker::Limits::default()),
+            shutdown,
+        )
+        .await;
     });
     addr
 }

@@ -759,3 +759,51 @@ async fn a_tunnel_keeps_its_slot_for_its_whole_life() {
         .unwrap();
     assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 "), "got a response");
 }
+
+/// The write-stall rule is for plain requests only: a tunnel whose client stops reading for longer than the idle value
+/// is not closed, and the data it was holding arrives when the client reads again.
+#[tokio::test]
+async fn a_tunnel_whose_client_stops_reading_is_not_closed_by_the_write_stall_rule() {
+    const TOTAL: usize = 64 * 1024 * 1024;
+    let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            tokio::spawn(async move {
+                let chunk = vec![9u8; 1 << 20];
+                for _ in 0..TOTAL / chunk.len() {
+                    if sock.write_all(&chunk).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let limits = kubeclaw_broker::Limits {
+        idle_timeout: Duration::from_millis(1000),
+        header_timeout: Duration::from_millis(500),
+        ..kubeclaw_broker::Limits::default()
+    };
+    let (broker, keyring, _budget) = spawn_broker_with_limits(
+        vec![tcp_entry("tc-stall", &["db.tcp.test"], local_cidrs(), &[port])],
+        dns(&[("db.tcp.test", vec![local()])]),
+        limits,
+    )
+    .await;
+    let tok = token(&keyring, "tc-stall-p", &["tc-stall"]);
+    let authority = format!("{}:{port}", local());
+    let (head, mut tunnel) = connect_raw(broker, &authority, &[("Proxy-Authorization", basic(&tok))]).await;
+    assert_eq!(status(&head), 200, "{head}");
+    tokio::time::sleep(Duration::from_millis(3000)).await; // well past the idle value, not reading
+    let mut total = 0usize;
+    let mut buf = vec![0u8; 1 << 20];
+    while total < TOTAL {
+        match tokio::time::timeout(Duration::from_secs(10), tunnel.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => total += n,
+            other => panic!("the tunnel ended after {total} bytes: {other:?}"),
+        }
+    }
+}
