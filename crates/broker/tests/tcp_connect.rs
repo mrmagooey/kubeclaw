@@ -785,6 +785,51 @@ async fn a_tunnel_keeps_its_slot_for_its_whole_life() {
     assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 "), "got a response");
 }
 
+/// A tunnel counts against its peer address for its whole life: with a per-peer cap of one, a second connection from the
+/// same address is closed at once while the tunnel is open, and a new one is served once the tunnel has closed.
+#[tokio::test]
+async fn a_tunnel_counts_against_its_peers_cap_for_its_whole_life() {
+    let port = spawn_banner_upstream().await;
+    let limits = kubeclaw_broker::Limits {
+        peer_cap: 1,
+        ..kubeclaw_broker::Limits::default()
+    };
+    let (broker, keyring, _budget) = spawn_broker_with_limits(
+        vec![tcp_entry("tc-peer", &["db.tcp.test"], local_cidrs(), &[port])],
+        dns(&[("db.tcp.test", vec![local()])]),
+        limits,
+    )
+    .await;
+    let tok = token(&keyring, "tc-peer-p", &["tc-peer"]);
+    let authority = format!("{}:{port}", local());
+    let (head, mut tunnel) = connect_raw(broker, &authority, &[("Proxy-Authorization", basic(&tok))]).await;
+    assert_eq!(status(&head), 200, "{head}");
+    assert_eq!(read_banner(&mut tunnel).await, BANNER);
+
+    let mut second = TcpStream::connect(broker).await.unwrap();
+    let _ = second.write_all(b"GET /nothing HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(2), second.read(&mut buf))
+        .await
+        .expect("closed at once, not left waiting");
+    assert!(matches!(n, Ok(0) | Err(_)), "nothing is served to it: {n:?}");
+
+    drop(tunnel);
+    let mut served = false;
+    for _ in 0..50 {
+        let mut third = TcpStream::connect(broker).await.unwrap();
+        let _ = third.write_all(b"GET /nothing HTTP/1.1\r\nHost: t\r\n\r\n").await;
+        if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(1), third.read(&mut buf)).await {
+            if n > 0 && String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 ") {
+                served = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(served, "a connection is served once the tunnel is gone");
+}
+
 /// The write-stall rule is for plain requests only: a tunnel whose client stops reading for longer than the idle value
 /// is not closed, and the data it was holding arrives when the client reads again.
 #[tokio::test]

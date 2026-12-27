@@ -93,6 +93,8 @@ pub struct Limits {
     pub idle_timeout: Duration,
     /// The most connections served at once.
     pub conn_cap: usize,
+    /// The most connections served at once for one peer IP address.
+    pub peer_cap: usize,
     /// How often an HTTP/2 connection is pinged to find a vanished peer.
     pub h2_keepalive_interval: Duration,
     /// How long an HTTP/2 ping may go unanswered before the connection is closed.
@@ -114,6 +116,7 @@ impl Default for Limits {
             header_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(60),
             conn_cap: 4096,
+            peer_cap: 512,
             h2_keepalive_interval: Duration::from_secs(20),
             h2_keepalive_timeout: Duration::from_secs(10),
             h2_max_streams: 64,

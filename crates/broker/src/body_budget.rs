@@ -360,5 +360,6 @@ mod tests {
         assert_eq!(l.header_timeout, std::time::Duration::from_secs(10));
         assert_eq!(l.idle_timeout, std::time::Duration::from_secs(60));
         assert_eq!(l.conn_cap, 4096);
+        assert_eq!(l.peer_cap, 512);
     }
 }

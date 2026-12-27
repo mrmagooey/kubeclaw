@@ -9,6 +9,9 @@
 //!   cap leaves new connections in the kernel backlog and never closes an established one. The permit lives in the
 //!   socket wrapper, so a CONNECT tunnel or a WebSocket (which owns the socket after the upgrade) keeps its slot for
 //!   its whole life.
+//! * At most `Limits::peer_cap` connections are served for one peer IP address (a tunnel counts while it lives). A
+//!   connection over it is closed at once after `accept`, without waiting, so one pod cannot take every slot. Behind a
+//!   node-level SNAT the pods of a node share one address and so share the cap.
 //!
 //! hyper's own header timer starts when the connection begins waiting for a request head, not at the first byte, and
 //! it starts again after every response. Used alone with the head value it would reset an idle pooled connection at
@@ -18,7 +21,8 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
@@ -97,6 +101,7 @@ pub(crate) async fn accept_loop<A: AcceptSource>(
     shutdown: Shutdown,
 ) -> io::Result<()> {
     let cap = Arc::new(Semaphore::new(limits.conn_cap));
+    let peers: PeerCounts = Arc::new(Mutex::new(HashMap::new()));
     // Every connection task holds a clone of `drained_tx`; `recv` returns once the last is gone.
     let (drained_tx, mut drained_rx) = tokio::sync::mpsc::channel::<()>(1);
     loop {
@@ -114,6 +119,11 @@ pub(crate) async fn accept_loop<A: AcceptSource>(
         let Some((stream, peer)) = accepted else {
             continue;
         };
+        // Over its share the connection is closed at once; the loop goes straight on to the next accept.
+        let Some(slot) = Slot::take(permit, &peers, peer.ip(), limits.peer_cap) else {
+            drop(stream);
+            continue;
+        };
         let service = BrokerService {
             state: state.clone(),
             router: router.clone(),
@@ -124,7 +134,7 @@ pub(crate) async fn accept_loop<A: AcceptSource>(
         let limits = limits.clone();
         tokio::spawn(async move {
             let _drain_guard = drain_guard;
-            serve_connection(stream, permit, service, &limits, conn_shutdown).await;
+            serve_connection(stream, slot, service, &limits, conn_shutdown).await;
         });
     }
     // Close the listening socket now: new connections are refused while the open ones drain.
@@ -134,12 +144,54 @@ pub(crate) async fn accept_loop<A: AcceptSource>(
     Ok(())
 }
 
+type PeerCounts = Arc<Mutex<HashMap<IpAddr, usize>>>;
+
+/// A connection's claim on the cap: the global permit and a count against its peer address. Both are given back when it
+/// drops, which is when the socket (or the tunnel that took it over) is gone.
+struct Slot {
+    _permit: OwnedSemaphorePermit,
+    peers: PeerCounts,
+    ip: IpAddr,
+}
+
+impl Slot {
+    /// `None` (the permit is released) when `ip` already has `peer_cap` connections.
+    fn take(permit: OwnedSemaphorePermit, peers: &PeerCounts, ip: IpAddr, peer_cap: usize) -> Option<Slot> {
+        let ip = ip.to_canonical();
+        {
+            let mut m = peers.lock().unwrap_or_else(|e| e.into_inner());
+            let n = m.entry(ip).or_insert(0);
+            if *n >= peer_cap {
+                return None;
+            }
+            *n += 1;
+        }
+        Some(Slot {
+            _permit: permit,
+            peers: peers.clone(),
+            ip,
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut m = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.ip);
+            }
+        }
+    }
+}
+
 /// The most one connection may buffer of a request head (hyper's own default is about 408 KiB).
 pub(crate) const MAX_HEAD_BUFFER: usize = 64 * 1024;
 
 async fn serve_connection(
     stream: TcpStream,
-    permit: OwnedSemaphorePermit,
+    permit: Slot,
     service: BrokerService,
     limits: &Limits,
     shutdown: Shutdown,
@@ -316,14 +368,14 @@ struct HeadGuard {
     sleep: Option<(Instant, Pin<Box<Sleep>>)>,
     /// Armed while a write has been pending; cleared by any progress.
     stall: Option<Pin<Box<Sleep>>>,
-    _permit: OwnedSemaphorePermit,
+    _permit: Slot,
 }
 
 impl HeadGuard {
     fn new(
         inner: TcpStream,
         shared: Arc<Shared>,
-        permit: OwnedSemaphorePermit,
+        permit: Slot,
         limits: &Limits,
     ) -> Self {
         HeadGuard {
@@ -908,6 +960,42 @@ mod tests {
         let mut again = TcpStream::connect(r.addr).await.unwrap();
         let ok = tokio::time::timeout(Duration::from_secs(3), fetch(&mut again, "/get")).await;
         assert_eq!(ok.expect("slot freed"), Some((200, "ok".into())));
+    }
+
+    async fn connect_from(local: &str, to: SocketAddr) -> TcpStream {
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.bind(format!("{local}:0").parse().unwrap()).unwrap();
+        sock.connect(to).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn one_peer_cannot_take_more_than_its_share_of_the_slots() {
+        let r = rig(Limits {
+            peer_cap: 2,
+            ..limits(5000, 20_000, 10)
+        })
+        .await;
+        let mut a = connect_from("127.0.0.1", r.addr).await;
+        let mut b = connect_from("127.0.0.1", r.addr).await;
+        assert_eq!(fetch(&mut a, "/get").await, Some((200, "ok".into())));
+        assert_eq!(fetch(&mut b, "/get").await, Some((200, "ok".into())));
+        // The third from the same address is closed at once, not left waiting.
+        let mut third = connect_from("127.0.0.1", r.addr).await;
+        let _ = third.write_all(b"GET /get HTTP/1.1\r\nHost: t\r\n\r\n").await;
+        let (after, got) = closed_after(&mut third, Duration::from_secs(2))
+            .await
+            .expect("closed");
+        assert!(after < Duration::from_secs(1), "closed after {after:?}");
+        assert!(got.is_empty(), "nothing is served to it: {got:?}");
+        // Another address is served meanwhile (the accept loop was not blocked) and the first two are untouched.
+        let mut other = connect_from("127.0.0.2", r.addr).await;
+        assert_eq!(fetch(&mut other, "/get").await, Some((200, "ok".into())));
+        assert_eq!(fetch(&mut a, "/get").await, Some((200, "ok".into())));
+        // A freed slot of the capped address is usable again.
+        drop(b);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut again = connect_from("127.0.0.1", r.addr).await;
+        assert_eq!(fetch(&mut again, "/get").await, Some((200, "ok".into())));
     }
 
     #[tokio::test]
