@@ -1258,14 +1258,16 @@ The refusal order is: a malformed body (`400`, before any row is read), empty `4
 |---|---|---|
 | 200 `{"deadline_at": "<time>"}` | the deadline is now this (also when it was already this) | done |
 | 404, empty body | unknown id, an id of another capability, or a task that is not yours to extend (indistinguishable on purpose) | as for the read |
-| 409 `task_not_running` | finished, cancelled, timed out or past its deadline; a race with the end answers this too | **final: stop** |
+| 409 `task_not_running` | finished, cancelled, timed out or past its deadline; the task's user is disabled or no longer holds `invoke` on your capability; a race with the end answers this too | **final: stop** |
 | 400 `invalid_deadline` | `deadline_seconds` is not an integer from 1 to 604800, or the new deadline would be earlier than the current one (another extension may have moved it meanwhile) | read the task, then send a later value |
 | 400 `invalid_request_error` | the body is not a JSON object, repeats a key, or has no `deadline_seconds` | fix the request |
 | 413 | the body is over 1 KiB | fix the request |
 | 429 `concurrency_cap`, 5xx, a network error | the coordinator is busy or restarting | retry with the same body (a repeat is a `200`) |
 | 401 / 403 | no or bad token; `wrong_kind`, `not_declared`, `principal_disabled`, `token_revoked` as above | fix the request |
 
-There is no limit on how often you extend, only the seven-day ceiling and the running slot the task keeps for its whole life; extending also keeps its target scope and volumes.
+There is no limit on how often you extend, only the seven-day ceiling and the running slot the task keeps for its whole life; extending also keeps its target scope and volumes. The extension itself always applies, but at most one audit row per task per minute is written for it.
+
+Extending is refused with `409 task_not_running` when the task's user has been disabled or no longer holds `invoke` on your capability (the deadline does not move); a disabled user's task is otherwise left to end at its deadline. The empty `404` is the same on every task route (read, extend, `complete`, `progress` and `delegation`): an id whose user was erased answers it everywhere, so a `complete` on an erased task that had finished is now a `404`, not a `200 already_completed`.
 
 ### What the model sees
 

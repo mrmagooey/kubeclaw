@@ -2936,7 +2936,7 @@ async fn a_nested_call_carries_the_delegations_turn_id_only() {
 }
 
 #[tokio::test]
-async fn a_hook_call_and_a_nested_mcp_call_carry_no_key() {
+async fn a_nested_mcp_call_carries_no_tasks_key() {
     // A nested call to a capability that declares `uses.tasks` carries no `kubeclaw/tasks_allowed`, whatever the caller's `_meta` says.
     let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
     insert_channel(&gw.pool, "chan", "oidc_jwt").await;

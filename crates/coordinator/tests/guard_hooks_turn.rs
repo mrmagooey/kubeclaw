@@ -1560,7 +1560,7 @@ async fn a_guard_hook_delegation_in_a_budgeted_run_carries_tree() {
 }
 
 #[tokio::test]
-async fn a_hook_call_and_a_nested_mcp_call_carry_no_key() {
+async fn a_hook_call_carries_no_tasks_key() {
     // The hook call of a capability that declares `uses.tasks` carries no `kubeclaw/tasks_allowed`: only a model-visible call does.
     let script = vec![tool_call("c1", "mail__peek", json!({})), done()];
     let cap = peek_cap(text("body"), false).with_endpoint_answer(&ep("ga"), RES, ok(json!([])), None);

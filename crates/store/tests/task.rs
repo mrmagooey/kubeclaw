@@ -3391,20 +3391,24 @@ async fn tree_children_list_a_child_task_once_when_it_has_two_runs() {
     .execute(&w.pool)
     .await
     .unwrap();
-    for _ in 0..2 {
-        sqlx::query(
+    let mut run_ids = Vec::new();
+    for age in [60, 5] {
+        let run: uuid::Uuid = sqlx::query_scalar(
             "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
-             parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, task_text) \
-             VALUES (gen_random_uuid(), 'general', 'background', $1, $2, 'chan-1', 'c1', 't0', 'tu', $3, 'pending', '{}', '[]', 'x')",
+             parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, task_text, created_at) \
+             VALUES (gen_random_uuid(), 'general', 'background', $1, $2, 'chan-1', 'c1', 't0', 'tu', $3, 'pending', '{}', '[]', 'x', \
+             now() - make_interval(secs => $4)) RETURNING id",
         )
         .bind(w.principal.0)
         .bind(w.conv.0)
         .bind(id)
-        .execute(&w.pool)
+        .bind(f64::from(age))
+        .fetch_one(&w.pool)
         .await
         .unwrap();
+        run_ids.push(run);
     }
     let kids = task::tree_children(&w.pool, root.id, 10).await.unwrap();
     assert_eq!(kids.len(), 1);
-    assert!(kids[0].run_id.is_some());
+    assert_eq!(kids[0].run_id, Some(run_ids[1]), "the newest run is the one shown");
 }
