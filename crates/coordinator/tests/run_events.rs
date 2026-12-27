@@ -151,7 +151,15 @@ async fn status_sequence(kind: RunKind) {
     assert!(
         resolved.data.get("arguments").is_none() && !resolved.data.to_string().contains(MARKER)
     );
-    let f = sse.next().await;
+    // `unpark` writes the decision and then the status as two statements, and the stream reports the states it observes: a look
+    // between them sees the run still `waiting` with nothing pending, one more `run.updated` before the one that shows it running.
+    let mut f = sse.next().await;
+    if f.name == "run.updated"
+        && f.data["status"].as_str() == Some("waiting")
+        && f.data["pending_approval_id"].is_null()
+    {
+        f = sse.next().await;
+    }
     assert_eq!(
         (
             f.name.as_str(),
