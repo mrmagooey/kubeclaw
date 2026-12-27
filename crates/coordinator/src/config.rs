@@ -1838,10 +1838,11 @@ fn parse_task_network_policy(
     Ok((gate, merge_deny_cidrs(listed), allow))
 }
 
-/// The startup warning of the gate on with an empty allow list (every `cidr` target is then refused), `None` otherwise. Not an error.
+/// The text of the startup warning for the gate on with an empty allow list.
 pub const ALLOW_LIST_EMPTY_WARNING: &str =
     "KUBECLAW_TASK_NETWORK_POLICIES is on and KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS is empty: every cidr target of a task scope is refused until you list the ranges a scope may name";
 
+/// The startup warning of the gate on with an empty allow list (every `cidr` target is then refused), `None` otherwise. Not an error.
 pub fn allow_list_warning(gate: bool, allow: &[ipnet::IpNet]) -> Option<&'static str> {
     (gate && allow.is_empty()).then_some(ALLOW_LIST_EMPTY_WARNING)
 }
