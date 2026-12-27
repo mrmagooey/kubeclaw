@@ -315,3 +315,84 @@ async fn a_direct_row_is_erased_with_the_principal_and_with_its_conversation() {
     assert_eq!(c.hook_notices_removed, 1, "the direct row of the principal");
     assert_eq!(count(&pool, "SELECT count(*) FROM hook_notice").await, 0);
 }
+
+async fn direct(pool: &PgPool, n: &NewNotice) -> hn::DirectOutcome {
+    let mut tx = pool.begin().await.unwrap();
+    let out = hn::enqueue_direct(&mut tx, n).await.unwrap();
+    tx.commit().await.unwrap();
+    out
+}
+
+fn direct_notice(principal: Uuid, cap: &str, key: &str) -> NewNotice {
+    NewNotice {
+        hook: "direct".into(),
+        turn_ref: None,
+        dedupe_key: hn::direct_dedupe_key(cap, principal, key),
+        ..notice(principal, cap, key)
+    }
+}
+
+#[tokio::test]
+async fn direct_rows_share_the_hourly_budget_with_hook_rows() {
+    let (pool, _g, alice) = world().await;
+    let hook_rows: Vec<NewNotice> = (0..19).map(|i| notice(alice, "echo", &format!("h{i}"))).collect();
+    assert!(hn::enqueue(&pool, &hook_rows).await.unwrap().iter().all(|o| *o == Enqueued::Queued));
+    assert_eq!(direct(&pool, &direct_notice(alice, "echo", "d1")).await, hn::DirectOutcome::Queued);
+    match direct(&pool, &direct_notice(alice, "echo", "d2")).await {
+        hn::DirectOutcome::RateLimited { oldest_age_secs } => assert!(oldest_age_secs >= 0),
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+    assert_eq!(count(&pool, "SELECT count(*) FROM hook_notice").await, 20);
+    assert_eq!(count(&pool, "SELECT count(*) FROM authz_audit WHERE reason = 'notice_rate_limited'").await, 1);
+    let turn_ids = count(&pool, "SELECT count(*) FROM hook_notice WHERE hook = 'direct' AND turn_id IS NOT NULL").await;
+    assert_eq!(turn_ids, 0, "a direct row has no turn id");
+}
+
+#[tokio::test]
+async fn concurrent_hook_and_direct_enqueues_cannot_exceed_twenty() {
+    let (pool, _g, alice) = world().await;
+    let mut tasks = Vec::new();
+    for i in 0..30 {
+        let pool = pool.clone();
+        tasks.push(tokio::spawn(async move {
+            if i % 2 == 0 {
+                hn::enqueue(&pool, &[notice(alice, "echo", &format!("h{i}"))]).await.unwrap();
+            } else {
+                direct(&pool, &direct_notice(alice, "echo", &format!("d{i}"))).await;
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert_eq!(count(&pool, "SELECT count(*) FROM hook_notice").await, 20);
+}
+
+#[tokio::test]
+async fn the_same_key_for_two_users_is_two_rows() {
+    let (pool, _g, alice) = world().await;
+    let bob = insert_user(&pool, "bob", None, "active").await;
+    assert_eq!(direct(&pool, &direct_notice(alice, "echo", "same")).await, hn::DirectOutcome::Queued);
+    assert_eq!(direct(&pool, &direct_notice(bob, "echo", "same")).await, hn::DirectOutcome::Queued);
+    assert_eq!(count(&pool, "SELECT count(*) FROM hook_notice").await, 2);
+}
+
+#[tokio::test]
+async fn a_repeated_direct_key_is_a_duplicate_with_no_row_audit_or_count() {
+    let (pool, _g, alice) = world().await;
+    let n = direct_notice(alice, "echo", "once");
+    assert_eq!(direct(&pool, &n).await, hn::DirectOutcome::Queued);
+    assert_eq!(direct(&pool, &n).await, hn::DirectOutcome::Duplicate);
+    assert_eq!(count(&pool, "SELECT count(*) FROM hook_notice").await, 1);
+    assert_eq!(count(&pool, "SELECT count(*) FROM authz_audit WHERE reason = 'notice_queued'").await, 1);
+}
+
+#[tokio::test]
+async fn an_existing_hook_enqueue_is_unchanged() {
+    let (pool, _g, alice) = world().await;
+    let turn = notice(alice, "echo", &hn::turn_dedupe_key("t-1", "kubeclaw/on_tool_result", "echo"));
+    let event = notice(alice, "echo", &hn::event_dedupe_key(Uuid::new_v4(), "echo"));
+    let first = hn::enqueue(&pool, &[turn.clone(), event, turn]).await.unwrap();
+    assert_eq!(first, [Enqueued::Queued, Enqueued::Queued, Enqueued::Duplicate]);
+    assert_eq!(count(&pool, "SELECT count(*) FROM hook_notice WHERE hook <> 'direct'").await, 2);
+}

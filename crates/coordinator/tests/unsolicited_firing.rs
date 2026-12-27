@@ -561,9 +561,13 @@ async fn each_notice_loop_selects_only_instances_whose_session_is_here() {
     assert_eq!(a.sink.filter_session_here(all()).await, ["c1"]);
     assert_eq!(b.sink.filter_session_here(all()).await, ["c2"]);
     assert_eq!(
-        run_hook_notice_pass(&w.pool, a.sink.as_ref())
-            .await
-            .unwrap(),
+        run_hook_notice_pass(
+            &w.pool,
+            a.sink.as_ref(),
+            &kubeclaw_policy::SqlPolicyEngine::new(w.pool.clone())
+        )
+        .await
+        .unwrap(),
         1
     );
     assert_eq!(
@@ -573,9 +577,13 @@ async fn each_notice_loop_selects_only_instances_whose_session_is_here() {
     );
     assert_eq!(run_notice_pass(&w.pool, a.sink.as_ref()).await.unwrap(), 1);
     assert_eq!(
-        run_hook_notice_pass(&w.pool, b.sink.as_ref())
-            .await
-            .unwrap(),
+        run_hook_notice_pass(
+            &w.pool,
+            b.sink.as_ref(),
+            &kubeclaw_policy::SqlPolicyEngine::new(w.pool.clone())
+        )
+        .await
+        .unwrap(),
         1
     );
     assert_eq!(run_notice_pass(&w.pool, b.sink.as_ref()).await.unwrap(), 1);

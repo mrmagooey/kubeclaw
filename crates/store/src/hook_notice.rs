@@ -30,6 +30,13 @@ pub fn event_dedupe_key(event_id: Uuid, capability: &str) -> String {
     format!("event:{event_id}:{capability}")
 }
 
+/// `direct:<cap>:<principal>:<key>` for a notice a capability sent through the gateway. The principal is rendered from the `Uuid`
+/// (lower-case, hyphenated), so differently cased input maps to one key; the leading parts have fixed shapes, so a caller's key may
+/// contain colons.
+pub fn direct_dedupe_key(capability: &str, principal: Uuid, key: &str) -> String {
+    format!("direct:{capability}:{}:{key}", principal.as_hyphenated())
+}
+
 /// One notice to queue. `text` is the sanitised capability text WITHOUT the `<cap>: ` prefix.
 #[derive(Debug, Clone)]
 pub struct NewNotice {
@@ -56,6 +63,45 @@ pub enum Enqueued {
     RateLimited,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectOutcome {
+    Queued,
+    Duplicate,
+    /// The pair already had 20 rows in the hour; `oldest_age_secs` is the age in whole seconds of the oldest row counted.
+    RateLimited { oldest_age_secs: i64 },
+}
+
+/// Queues one `direct` notice on `conn` (a transaction): takes the pair's advisory lock, then the same steps as `enqueue`. The row has
+/// no `turn_id`. On `RateLimited` the `notice_rate_limited` audit row is already written on `conn`.
+pub async fn enqueue_direct(conn: &mut PgConnection, n: &NewNotice) -> anyhow::Result<DirectOutcome> {
+    lock_pair(&mut *conn, n.principal, &n.capability).await?;
+    match enqueue_one(&mut *conn, n).await? {
+        Enqueued::Queued => Ok(DirectOutcome::Queued),
+        Enqueued::Duplicate => Ok(DirectOutcome::Duplicate),
+        Enqueued::RateLimited => {
+            let oldest: Option<f64> = sqlx::query_scalar(
+                "SELECT EXTRACT(EPOCH FROM now() - min(created_at))::float8 FROM hook_notice \
+                 WHERE principal = $1 AND capability = $2 AND created_at > now() - interval '1 hour'",
+            )
+            .bind(n.principal)
+            .bind(&n.capability)
+            .fetch_one(&mut *conn)
+            .await
+            .context("hook_notice enqueue_direct: oldest age")?;
+            Ok(DirectOutcome::RateLimited { oldest_age_secs: oldest.unwrap_or(0.0).max(0.0) as i64 })
+        }
+    }
+}
+
+async fn lock_pair(conn: &mut PgConnection, principal: Uuid, capability: &str) -> anyhow::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("hook_notice:{principal}:{capability}"))
+        .execute(conn)
+        .await
+        .context("hook_notice enqueue: advisory lock")?;
+    Ok(())
+}
+
 /// Queues a batch (the notices of one turn or one event) in ONE transaction, returning the outcomes in input order. Advisory locks
 /// are taken per distinct (capability, principal) in sorted order (no lock-order cycle between concurrent batches); the count and the
 /// insert then see each other's committed rows.
@@ -68,11 +114,7 @@ pub async fn enqueue(pool: &PgPool, notices: &[NewNotice]) -> anyhow::Result<Vec
     locks.sort();
     locks.dedup();
     for (capability, principal) in locks {
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(format!("hook_notice:{principal}:{capability}"))
-            .execute(&mut *tx)
-            .await
-            .context("hook_notice enqueue: advisory lock")?;
+        lock_pair(&mut tx, principal, capability).await?;
     }
     let mut out = Vec::with_capacity(notices.len());
     for n in notices {
@@ -155,17 +197,19 @@ pub struct DueNotice {
     pub channel_instance: String,
     pub conversation_ref: String,
     pub text: String,
+    /// The hook spelling the row was queued under; `direct` for a notice sent through the gateway.
+    pub hook: String,
 }
 
-type DueRow = (Uuid, Uuid, String, String, String, String);
+type DueRow = (Uuid, Uuid, String, String, String, String, String);
 
 impl From<DueRow> for DueNotice {
-    fn from((id, principal, capability, channel_instance, conversation_ref, text): DueRow) -> Self {
-        DueNotice { id, principal, capability, channel_instance, conversation_ref, text }
+    fn from((id, principal, capability, channel_instance, conversation_ref, text, hook): DueRow) -> Self {
+        DueNotice { id, principal, capability, channel_instance, conversation_ref, text, hook }
     }
 }
 
-const DUE_COLS: &str = "id, principal, capability, channel_instance, conversation_ref, text";
+const DUE_COLS: &str = "id, principal, capability, channel_instance, conversation_ref, text, hook";
 
 /// Deletes rows older than 24 hours by the DATABASE clock, sent or not. Returns how many.
 pub async fn prune(pool: &PgPool) -> anyhow::Result<u64> {
@@ -280,6 +324,13 @@ mod tests {
         assert_ne!(t, turn_dedupe_key("t-1", "kubeclaw/on_turn_post", "echo"));
         let e = Uuid::parse_str("6f1d2c3b-4a5d-4e52-8a3e-0b9a1f9e1c5e").unwrap();
         assert_eq!(event_dedupe_key(e, "notifier"), "event:6f1d2c3b-4a5d-4e52-8a3e-0b9a1f9e1c5e:notifier");
+    }
+
+    #[test]
+    fn direct_dedupe_key_builder() {
+        let p = Uuid::parse_str("6F1D2C3B-4A5D-4E52-8A3E-0B9A1F9E1C5E").unwrap();
+        assert_eq!(direct_dedupe_key("echo", p, "k"), "direct:echo:6f1d2c3b-4a5d-4e52-8a3e-0b9a1f9e1c5e:k");
+        assert_eq!(direct_dedupe_key("echo", p, "a:b:c"), "direct:echo:6f1d2c3b-4a5d-4e52-8a3e-0b9a1f9e1c5e:a:b:c");
     }
 }
 
