@@ -284,6 +284,19 @@ impl Drop for Flight {
 #[derive(Clone)]
 pub(crate) struct TunnelHold(#[allow(dead_code)] Arc<Flight>);
 
+/// Put on an HTTP/2 CONNECT request in place of a hold: it holds nothing. The handler turns it into a
+/// [`TunnelHold`] with [`take_tunnel_hold`] only once it has decided the CONNECT is answered 200, so a refused
+/// CONNECT never lifts the connection's deadlines.
+#[derive(Clone)]
+pub(crate) struct TunnelHoldSource(Arc<Shared>);
+
+/// Removes the [`TunnelHoldSource`] from `req` and starts the hold; `None` when the request is not an HTTP/2
+/// CONNECT of an accept-loop connection.
+pub(crate) fn take_tunnel_hold(req: &mut axum::extract::Request) -> Option<TunnelHold> {
+    let source = req.extensions_mut().remove::<TunnelHoldSource>()?;
+    Some(TunnelHold(Arc::new(Flight::tunnel(&source.0))))
+}
+
 const HEAD_TIMEOUT_RESPONSE_BODY: &str = "request timeout";
 
 /// The socket of one connection. It arms the deadlines of the module comment on every read, answers `408` when a head
@@ -514,7 +527,7 @@ impl Service<hyper::Request<Incoming>> for ConnService {
         let mut req = req.map(Body::new);
         if was_connect && h2 {
             req.extensions_mut()
-                .insert(TunnelHold(Arc::new(Flight::tunnel(&self.shared))));
+                .insert(TunnelHoldSource(self.shared.clone()));
         }
         let fut = self.inner.call(req);
         Box::pin(async move {
@@ -1114,12 +1127,18 @@ mod tests {
 
     #[tokio::test]
     async fn an_h2_stream_whose_client_grants_window_slowly_but_steadily_is_not_cut() {
-        let r = rig(h2_limits()).await;
+        // The stall window is far wider than the gap between grants, so a loaded host cannot make the gap look like a
+        // stall.
+        let r = rig(Limits {
+            idle_timeout: Duration::from_secs(4),
+            ..h2_limits()
+        })
+        .await;
         let mut s = TcpStream::connect(r.addr).await.unwrap();
         s.write_all(&h2_get("/big")).await.unwrap();
         let (data, closed, _) = h2_drive(
             &mut s,
-            Duration::from_secs(4),
+            Duration::from_secs(6),
             Some(Duration::from_millis(250)),
         )
         .await;

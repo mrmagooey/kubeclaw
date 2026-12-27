@@ -790,6 +790,10 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
     let actor = allow.actor.take().unwrap_or_default();
     let idle_timeout = state.tunnel_idle_timeout;
     let open = crate::metrics::TunnelGauge::open();
+    // The CONNECT is decided 200: over HTTP/2 the accept loop's per-connection deadlines are lifted from here for as
+    // long as the tunnel task lives.
+    let mut req = req;
+    let hold = crate::serve::take_tunnel_hold(&mut req);
 
     // T9: the 200 response IS the upgrade signal -- everything after this
     // point is a pure byte copy, never inspected; the broker never touches
@@ -803,9 +807,7 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
     // pipe once the Job has ended. Tunnel tokens and tokens with no Job have none.
     tokio::spawn(async move {
         let _open = open;
-        let mut req = req;
-        // Over HTTP/2 the accept loop's per-connection deadlines are lifted for as long as this task lives.
-        let _hold = req.extensions_mut().remove::<crate::serve::TunnelHold>();
+        let _hold = hold;
         let started = Instant::now();
         let upgraded = match hyper::upgrade::on(req).await {
             Ok(u) => u,
@@ -873,11 +875,13 @@ async fn public_connect(state: Arc<AppState>, req: Request, mut allow: Box<Allow
     let actor = allow.actor.take().unwrap_or_default();
     let idle_timeout = state.tunnel_idle_timeout;
     let open = crate::metrics::TunnelGauge::open();
+    // The CONNECT is decided 200: over HTTP/2 the accept loop's per-connection deadlines are lifted from here for as
+    // long as the tunnel task lives.
+    let mut req = req;
+    let hold = crate::serve::take_tunnel_hold(&mut req);
     tokio::spawn(async move {
         let _open = open;
-        let mut req = req;
-        // Over HTTP/2 the accept loop's per-connection deadlines are lifted for as long as this task lives.
-        let _hold = req.extensions_mut().remove::<crate::serve::TunnelHold>();
+        let _hold = hold;
         let started = Instant::now();
         let upgraded = match hyper::upgrade::on(req).await {
             Ok(u) => u,

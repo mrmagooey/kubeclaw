@@ -76,6 +76,31 @@ async fn spawn_banner_upstream() -> u16 {
     port
 }
 
+/// As `spawn_banner_upstream`, but it echoes every byte it receives, so a test can tell the server saw its data.
+async fn spawn_echo_banner_upstream() -> u16 {
+    let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let _ = sock.write_all(BANNER).await;
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
 fn tcp_entry(id: &str, hosts: &[&str], cidrs: Vec<ipnet::Ipv4Net>, ports: &[u16]) -> CatalogEntry {
     CatalogEntry {
         requests: None,
@@ -813,7 +838,7 @@ async fn a_tunnel_whose_client_stops_reading_is_not_closed_by_the_write_stall_ru
 #[tokio::test]
 async fn an_h2_connect_tunnel_is_carried_and_survives_the_idle_window() {
     use hyper_util::rt::{TokioExecutor, TokioIo};
-    let port = spawn_banner_upstream().await;
+    let port = spawn_echo_banner_upstream().await;
     let limits = kubeclaw_broker::Limits {
         idle_timeout: Duration::from_millis(1000),
         header_timeout: Duration::from_millis(500),
@@ -852,4 +877,49 @@ async fn an_h2_connect_tunnel_is_carried_and_survives_the_idle_window() {
     tokio::time::sleep(Duration::from_millis(2500)).await;
     io.write_all(b"HELO\r\n").await.unwrap();
     io.flush().await.unwrap();
+    // The upstream saw the data: it comes back.
+    let mut echoed = vec![0u8; 6];
+    tokio::time::timeout(Duration::from_secs(5), io.read_exact(&mut echoed)).await.unwrap().unwrap();
+    assert_eq!(echoed, b"HELO\r\n");
+}
+
+/// A CONNECT over HTTP/2 that is refused holds nothing: the connection is an ordinary idle one and is closed at the
+/// idle deadline, not kept for ever as if a tunnel lived on it.
+#[tokio::test]
+async fn a_refused_h2_connect_holds_nothing() {
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    let port = spawn_banner_upstream().await;
+    let limits = kubeclaw_broker::Limits {
+        idle_timeout: Duration::from_millis(1000),
+        header_timeout: Duration::from_millis(500),
+        ..kubeclaw_broker::Limits::default()
+    };
+    let (broker, _keyring, _budget) = spawn_broker_with_limits(
+        vec![tcp_entry("tc-h2-no", &["db.tcp.test"], local_cidrs(), &[port])],
+        dns(&[("db.tcp.test", vec![local()])]),
+        limits,
+    )
+    .await;
+    let authority = format!("{}:{port}", local());
+    let stream = TcpStream::connect(broker).await.unwrap();
+    let (mut send, conn) = hyper::client::conn::http2::handshake::<_, _, http_body_util::Empty<axum::body::Bytes>>(
+        TokioExecutor::new(),
+        TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    let conn = tokio::spawn(conn);
+    let req = hyper::Request::builder()
+        .method(hyper::Method::CONNECT)
+        .uri(authority.as_str())
+        .body(http_body_util::Empty::new())
+        .unwrap();
+    let resp = send.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), 407);
+    drop(resp);
+    let start = Instant::now();
+    let _ = tokio::time::timeout(Duration::from_secs(8), conn)
+        .await
+        .expect("the idle connection is closed after a refused CONNECT");
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
 }
