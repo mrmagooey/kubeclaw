@@ -881,17 +881,22 @@ async fn new_member_flag_reload_at_keepalive() {
     t.tap().tool_started("c1", None, "echo__a", Some("why"), &json!({}));
     assert!(sse.try_next(Duration::from_millis(200)).await.is_none());
     aw.members.set(aw.bob, &[conv]);
-    for _ in 0..2 {
-        loop {
-            let frame = sse.frame(HANG).await.expect("stream ended");
-            if frame.starts_with(':') {
-                break;
-            }
-        }
-    }
+    // The first keepalive that sees the new roster is followed by a fresh snapshot. Wait for that frame itself: counting keepalives
+    // is racy, because one that ticked before the roster changed can still be in flight when the roster is set.
+    let (name, snap) = sse.event().await;
+    assert_eq!(name, "snapshot", "the roster change is followed by a snapshot: {snap}");
+    assert!(
+        !snap["items"].as_array().unwrap().is_empty(),
+        "the member now sees the entry: {snap}"
+    );
     t.tap().tool_started("c2", None, "echo__a", Some("why"), &json!({}));
     let f = sse.next().await;
-    assert_eq!((f.name.as_str(), f.data["call_id"].as_str()), ("tool.started", Some("c2")));
+    assert_eq!(
+        (f.name.as_str(), f.data["call_id"].as_str()),
+        ("tool.started", Some("c2")),
+        "{}",
+        f.data
+    );
     assert!(f.data.get("rationale").is_none(), "members see status only");
 }
 
