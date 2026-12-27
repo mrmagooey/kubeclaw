@@ -1873,7 +1873,13 @@ async fn health_and_stats_listeners_ignore_the_global_connection_limit() {
     let t = targets(&plain, &tls, 0, echo);
     let env = start_env(
         token_handler(t),
-        |o| o.conn_limit = Some(8),
+        |o| {
+            o.conn_limit = Some(8);
+            // The monitor refuses the 9th connection at accept by itself. Its periodic sampling would also start
+            // the reject-incoming-connections action, which every listener without a bypass obeys (health and
+            // stats included), at a moment the test cannot pin down. Sampling is pushed out of the test's reach.
+            o.secs_overload_refresh = Some("3600s".into());
+        },
         pki.ca_pem.clone(),
         2,
     )
@@ -1886,22 +1892,28 @@ async fn health_and_stats_listeners_ignore_the_global_connection_limit() {
                 .expect("connect"),
         );
     }
-    // The overload manager samples every 0.25 s; a 9th connection is refused or reset once it has seen 8.
-    let end = Instant::now() + Duration::from_secs(10);
-    loop {
-        let refused = send(
-            env.ports.http,
-            req("GET", "/x", &[("x-kubeclaw-token", "plain")], None),
-            Duration::from_secs(3),
-        )
-        .await
-        .is_err();
-        if refused {
-            break;
-        }
-        assert!(Instant::now() < end, "the 9th connection was never refused");
-        tokio::time::sleep(Duration::from_millis(250)).await;
+    // Envoy counts a connection only once a worker has accepted it. Until all 8 held connections are counted,
+    // a probe is itself one of the first 8 and is served, so wait for the count before probing.
+    let end = Instant::now() + Duration::from_secs(30);
+    while admin_stat(&env.envoy.exec_stats(), "http.http.downstream_cx_active") != Some(8) {
+        assert!(
+            Instant::now() < end,
+            "envoy never counted the 8 held connections:\n{}",
+            env.envoy.exec_stats()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // With 8 counted, the 9th is refused at accept by the connection monitor.
+    let refused = send(
+        env.ports.http,
+        req("GET", "/x", &[("x-kubeclaw-token", "plain")], None),
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(
+        refused.is_err(),
+        "the 9th connection was served: {refused:?}"
+    );
     assert_eq!(get(env.ports.health, "/live", &[]).await.status, 200);
     assert_eq!(
         get(env.ports.stats, "/stats/prometheus", &[]).await.status,

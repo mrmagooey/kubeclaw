@@ -785,6 +785,7 @@ fn every_tag_renders_and_a_missing_tag_panics() {
         "secs:stream_idle",
         "bytes:heap",
         "n:conn_limit",
+        "secs:overload_refresh",
     ];
     for line in ENVOY_YAML.lines().filter(|l| l.contains(" # @")) {
         let tag = line.rsplit(" # @").next().unwrap();

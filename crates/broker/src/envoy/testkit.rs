@@ -178,6 +178,7 @@ pub struct Overrides {
     pub secs_stream_idle: Option<String>,
     pub bytes_heap: Option<u64>,
     pub conn_limit: Option<u32>,
+    pub secs_overload_refresh: Option<String>,
 }
 
 impl Overrides {
@@ -218,6 +219,7 @@ impl Overrides {
             ("secs:stream_idle", self.secs_stream_idle.clone()),
             ("bytes:heap", self.bytes_heap.map(|v| v.to_string())),
             ("n:conn_limit", self.conn_limit.map(|v| v.to_string())),
+            ("secs:overload_refresh", self.secs_overload_refresh.clone()),
         ]
     }
 }
