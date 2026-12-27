@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::Json;
-use kubeclaw_store::task::{self, CancelTaskOutcome, TaskId, TaskRow, TaskStatus};
+use kubeclaw_store::task::{self, CancelTaskOutcome, TaskId, TaskRow, TaskStatus, TreeChild};
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 
@@ -18,7 +18,8 @@ use super::userref::UserRefs;
 use super::strict::{AdminPath, NoBody, NoParams, StrictPage, StrictQuery, strict_page};
 use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::Authed;
-use super::{AdminState};
+use super::{require_admin_grant, AdminState};
+use kubeclaw_policy::Verb;
 
 
 /// A store failure becomes a bodiless 500; the cause is logged, never sent to the client.
@@ -259,6 +260,56 @@ pub async fn cancel_task_route(
     Ok(Json(full_view_after_effect(&state, &row).await))
 }
 
+/// The most children a tree shows.
+const TREE_CHILD_CAP: usize = 256;
+
+/// `GET /admin/tasks/:id/tree`: the task and its child tasks with their runs. The middleware checked `read admin:tasks`; the runs are a
+/// second resource, so `read admin:agent_runs` is checked here BEFORE any row is read.
+pub async fn task_tree_route(
+    State(state): State<Arc<AdminState>>,
+    Authed { principal, .. }: Authed,
+    AdminPath(id): AdminPath<uuid::Uuid>,
+    StrictQuery(_): StrictQuery<NoParams>,
+) -> Result<Json<serde_json::Value>, AdminError> {
+    require_admin_grant(state.policy.as_ref(), principal, "admin:agent_runs", Verb::Read).await?;
+    let id = TaskId(id);
+    let row = task::get_task(&state.pool, id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| AdminError::not_found(format!("no task with id `{}`", id.0)))?;
+    let mut kids = task::tree_children(&state.pool, id, TREE_CHILD_CAP as i64 + 1).await.map_err(internal)?;
+    let truncated = kids.len() > TREE_CHILD_CAP;
+    kids.truncate(TREE_CHILD_CAP);
+    let users = users_of(&state, std::slice::from_ref(&row)).await?;
+    let parents = parents_of(&state.pool, std::slice::from_ref(&row)).await?;
+    Ok(Json(serde_json::json!({
+        "task": task_json(&row, &users, &parents),
+        "children": kids.iter().map(tree_child_json).collect::<Vec<_>>(),
+        "truncated": truncated,
+    })))
+}
+
+/// One child of a tree. A direct tool call's child shows no progress note (the note may quote the call).
+fn tree_child_json(c: &TreeChild) -> serde_json::Value {
+    let tool_call = c.profile == kubeclaw_store::agent_run::TOOL_CALL_PROFILE;
+    let mut v = serde_json::json!({
+        "task_id": c.task_id.to_string(),
+        "run_id": c.run_id.map(|r| r.to_string()),
+        "kind": if tool_call { "tool_call" } else { "agent_run" },
+        "profile": c.profile,
+        "status": c.status.as_str(),
+        "run_status": c.run_status,
+        "cancel_reason": c.cancel_reason,
+        "created_at": timefmt::rfc3339(c.created_at),
+        "ended_at": timefmt::value(c.ended_at),
+    });
+    if !tool_call {
+        v["progress"] = serde_json::json!(c.progress_note);
+        v["progress_at"] = timefmt::value(c.progress_at);
+    }
+    v
+}
+
 /// The declarations of these routes.
 pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     use super::openapi::doc;
@@ -274,6 +325,40 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
             .errors(&["invalid_id"])
             .ok(200, page(item())),
         doc("GET", "/admin/tasks/:id", "One task.", "tasks").ok(200, full()),
+        doc("GET", "/admin/tasks/:id/tree", "A task with its child tasks and their runs (also needs read on agent runs; at most 256 children).", "tasks")
+            .errors(&["invalid_id"])
+            .ok(200, r("TaskTree")),
         doc("POST", "/admin/tasks/:id/cancel", "Cancel a task (200 with the task as it is now; a finished task is unchanged).", "tasks").ok(200, full()),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn child(profile: &str) -> TreeChild {
+        let now = chrono::Utc::now();
+        TreeChild {
+            task_id: uuid::Uuid::new_v4(),
+            run_id: None,
+            profile: profile.into(),
+            status: TaskStatus::Running,
+            run_status: None,
+            progress_note: Some("note".into()),
+            progress_at: Some(now),
+            cancel_reason: None,
+            created_at: now,
+            ended_at: None,
+        }
+    }
+
+    #[test]
+    fn tree_child_json_omits_progress_for_a_tool_call() {
+        let v = tree_child_json(&child(kubeclaw_store::agent_run::TOOL_CALL_PROFILE));
+        assert_eq!(v["kind"], "tool_call");
+        assert!(v.get("progress").is_none() && v.get("progress_at").is_none(), "{v}");
+        let v = tree_child_json(&child("general"));
+        assert_eq!(v["kind"], "agent_run");
+        assert_eq!(v["progress"], "note");
+    }
 }

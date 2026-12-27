@@ -1007,6 +1007,52 @@ pub async fn get_task(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<TaskRo
     raw.map(TaskRow::try_from).transpose()
 }
 
+/// One child task of a task with its run, for the admin task tree.
+#[derive(Debug, Clone)]
+pub struct TreeChild {
+    pub task_id: uuid::Uuid,
+    pub run_id: Option<uuid::Uuid>,
+    pub profile: String,
+    pub status: TaskStatus,
+    pub run_status: Option<String>,
+    pub progress_note: Option<String>,
+    pub progress_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub cancel_reason: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+type TreeChildRaw = (
+    uuid::Uuid,
+    Option<uuid::Uuid>,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<chrono::DateTime<chrono::Utc>>,
+    Option<String>,
+    chrono::DateTime<chrono::Utc>,
+    Option<chrono::DateTime<chrono::Utc>>,
+);
+
+/// The child tasks of `root` with their runs, oldest first (`limit` rows at most).
+pub async fn tree_children(pool: &PgPool, root: TaskId, limit: i64) -> anyhow::Result<Vec<TreeChild>> {
+    let rows: Vec<TreeChildRaw> = sqlx::query_as(
+        "SELECT t.id, r.id, t.capability, t.status, r.status, t.progress_note, t.progress_at, t.cancel_reason, t.created_at, t.ended_at \
+         FROM task t LEFT JOIN agent_run r ON r.task_id = t.id WHERE t.parent_task_id = $1 ORDER BY t.created_at, t.id LIMIT $2",
+    )
+    .bind(root.0)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter()
+        .map(|(task_id, run_id, profile, status, run_status, progress_note, progress_at, cancel_reason, created_at, ended_at)| {
+            let status = TaskStatus::parse(&status).ok_or_else(|| anyhow::anyhow!("unknown task status `{status}`"))?;
+            Ok(TreeChild { task_id, run_id, profile, status, run_status, progress_note, progress_at, cancel_reason, created_at, ended_at })
+        })
+        .collect()
+}
+
 /// Lookup by the capability's own id: case-insensitive, scoped to the CALLER's capability. This lookup
 /// key is what makes another capability's id indistinguishable from an unknown one.
 pub async fn find_by_external_id(

@@ -3340,3 +3340,35 @@ async fn nested_cap_member_reads_only_capability_rows() {
     assert_eq!(task::nested_cap_member(&w.pool, plain_task).await.unwrap(), None, "no member");
     assert_eq!(task::nested_cap_member(&w.pool, TaskId(uuid::Uuid::new_v4())).await.unwrap(), None, "no row");
 }
+
+#[tokio::test]
+async fn tree_children_are_the_direct_children_oldest_first_and_limited() {
+    let w = world().await;
+    let root = created(&w, "echo", "root").await;
+    let mut ids = Vec::new();
+    for age in [30, 20, 10] {
+        let id = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
+             conversation_ref, conversation_id, origin_turn_id, description, deadline_at, parent_task_id, created_at) \
+             VALUES ($1, 'agent', 'general', $2, $2, $3, 'chan-1', 'c1', $4, 't0', 'child', now() + interval '1 hour', $5, \
+             now() - make_interval(secs => $6))",
+        )
+        .bind(id)
+        .bind(format!("agent:{id}"))
+        .bind(w.principal.0)
+        .bind(w.conv.0)
+        .bind(root.id.0)
+        .bind(f64::from(age))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    let all = task::tree_children(&w.pool, root.id, 10).await.unwrap();
+    assert_eq!(all.iter().map(|c| c.task_id).collect::<Vec<_>>(), ids);
+    assert!(all.iter().all(|c| c.run_id.is_none() && c.profile == "general" && c.status == TaskStatus::Running));
+    let two = task::tree_children(&w.pool, root.id, 2).await.unwrap();
+    assert_eq!(two.len(), 2, "the limit applies");
+    assert!(task::tree_children(&w.pool, TaskId(ids[0]), 10).await.unwrap().is_empty());
+}

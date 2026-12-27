@@ -817,6 +817,7 @@ fn router_routes() -> AdminRoutes {
         .post("/admin/approvals/:id/deny", approval_routes::deny_approval_route, Access::admin("admin:approvals"))
         .get("/admin/tasks", task_routes::list_tasks_route, Access::read("admin:tasks"))
         .get("/admin/tasks/:id", task_routes::get_task_route, Access::read("admin:tasks"))
+        .get("/admin/tasks/:id/tree", task_routes::task_tree_route, Access::read("admin:tasks"))
         .post("/admin/tasks/:id/cancel", task_routes::cancel_task_route, Access::admin("admin:tasks"))
         .get("/admin/turns", turn_routes::list_turns_route, Access::read("admin:turns"))
         .get("/admin/turns/:turn_id", turn_routes::get_turn_route, Access::read("admin:turns"))

@@ -355,6 +355,7 @@ fn instances_runtime_views() -> Vec<R> {
         r("POST", "/admin/schedules/:id/cancel", Root, Item),
         r("GET", "/admin/tasks", Root, LIST).collection(),
         r("GET", "/admin/tasks/:id", Root, Item),
+        r("GET", "/admin/tasks/:id/tree", Root, Item),
         r("POST", "/admin/tasks/:id/cancel", Root, Item),
         r("GET", "/admin/turns", Root, LIST).collection(),
         r("GET", "/admin/turns/:turn_id", Root, Item),
