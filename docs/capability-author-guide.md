@@ -340,8 +340,8 @@ token (`x-api-key` or `x-kubeclaw-delegation`).
 
 - The principal is `svc:<capability>` and it starts with **no grants**. The
   operator must bind `invoke llm:messages` and/or `invoke llm:embeddings` and/or `invoke llm:chat` and any `capability:<Y>` you call
-  (otherwise every call is 403 `not_permitted`). It has default 60/h
-  `llm_call`, `tool_invocation` and `embedding_call` buckets (`llm_call` is also what
+  (otherwise every call is 403 `not_permitted`). It has default
+  `llm_call`, `tool_invocation` and `embedding_call` buckets, each of capacity 60 and refilling 60 per hour (so a burst of 60 calls is allowed, then about one a minute; `llm_call` is also what
   `/v1/chat/completions` spends).
 - Your manifest's `uses` still applies: anything not declared is refused even
   if the principal is granted it.

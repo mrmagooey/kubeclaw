@@ -1767,7 +1767,7 @@ against a real Conduit homeserver:
 116. **Service tokens are bearer credentials until rotated or expired.**
      Anyone holding one can act as `svc:<cap>` within that principal's
      grants and buckets for up to 90 days; mitigations are rotate-on-demand,
-     disable, short `--ttl-secs`, and the default 60/h buckets.
+     disable, short `--ttl-secs`, and the default buckets (capacity 60, refilling 60 per hour).
 117. **The D9 migration grants nested-LLM spend broadly.** Every role that
      could use any tool or capability can, after upgrade, let a *declared*
      capability spend LLM calls on its users' behalf. It is explicit, visible

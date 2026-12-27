@@ -3383,8 +3383,8 @@ none` channels is denied by default.
    what it needs as for a human, bound directly: `kubeclaw-admin role put
    <role> --file ...` then `kubeclaw-admin binding create --role <role>
    --subject-kind user --subject svc:<cap>`. It needs `invoke llm:messages`
-   and any `capability:<Y>` it calls. It ships with default 60/h `llm_call`,
-   `tool_invocation` and `embedding_call` buckets (ensured on every mint/rotate, never
+   and any `capability:<Y>` it calls. It ships with default `llm_call`,
+   `tool_invocation` and `embedding_call` buckets, each of capacity 60 refilling 60 per hour (ensured on every mint/rotate, never
    overwriting values you tuned).
 3. **Gateway settings** (coordinator environment):
 
@@ -4968,7 +4968,7 @@ capability can make LLM calls as the original user. Migration `0029_background_t
    ```
 
 2. **Mint its service token.** This also creates `svc:echo` and its default `llm_call`, `tool_invocation` and
-   `embedding_call` buckets (60 per hour, never overwriting tuned values):
+   `embedding_call` buckets (capacity 60, refilling 60 per hour, never overwriting tuned values):
 
    ```bash
    kubeclaw-admin capability service-token mint echo --credential-out /tmp/echo.token
