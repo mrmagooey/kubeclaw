@@ -8,6 +8,10 @@ ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 CI="$ROOT/scripts/ci.sh"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 FAILS=0
+# This test runs under `ci.sh docs`, and on a GitHub runner that already has GITHUB_ACTIONS=true and, from the outer ci.sh's
+# own failure-annotation re-run, CI_SH_TEEING=1 (which would make every nested ci.sh skip its tee and annotate nothing). Each
+# check below sets what it needs itself.
+unset GITHUB_ACTIONS CI_SH_TEEING
 
 ok()   { echo "ok   - $1"; }
 bad()  { echo "FAIL - $1"; FAILS=$((FAILS+1)); }

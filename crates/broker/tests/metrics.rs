@@ -142,6 +142,17 @@ async fn rejected_tokens_count_by_reason_and_the_request_by_outcome() {
     assert_eq!(requests("m-cred", "unauthenticated"), unauth + 1.0);
 }
 
+/// Waits until `kubeclaw_broker_tunnels_active` reads `want`. The gauge lowers on the broker's tunnel task, after the client
+/// has dropped its socket, so a test that has just closed tunnels sees them leave a moment later; it is process-global, so
+/// the next test must not take its baseline until they are gone.
+async fn wait_for_active_tunnels(want: f64) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while sample("kubeclaw_broker_tunnels_active") != want {
+        assert!(std::time::Instant::now() < deadline, "the gauge never settled at {want}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 fn sample_sum(prefix: &str) -> f64 {
     render_all().lines().filter(|l| l.starts_with(prefix)).map(|l| l.rsplit(' ').next().unwrap().parse::<f64>().unwrap()).sum()
 }
@@ -189,6 +200,8 @@ async fn a_connect_tunnel_raises_then_lowers_the_active_gauge() {
         .mint_tunnel("probe", "channel:x", &[CredentialId("m-tunnel".into())], Duration::from_secs(60))
         .unwrap();
 
+    // Tunnels another test dropped may still be closing: they would lower the gauge under this test's baseline.
+    wait_for_active_tunnels(0.0).await;
     let (active, ok) = (sample("kubeclaw_broker_tunnels_active"), requests("m-tunnel", "ok"));
     let mut sock = tokio::net::TcpStream::connect(broker).await.unwrap();
     let authority = format!("{ip}:{echo_port}");
@@ -232,9 +245,12 @@ async fn a_cap_refused_tcp_connect_counts_under_its_chosen_entry() {
     let echo = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
     let port = echo.local_addr().unwrap().port();
     tokio::spawn(async move {
-        let mut held = Vec::new();
-        while let Ok((s, _)) = echo.accept().await {
-            held.push(s);
+        // Hold each pipe open until its client closes, then close it too, so the broker's tunnel ends with the test.
+        while let Ok((mut s, _)) = echo.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {}
+            });
         }
     });
     let entry = CatalogEntry {
@@ -273,4 +289,5 @@ async fn a_cap_refused_tcp_connect_counts_under_its_chosen_entry() {
     assert_eq!(sample_sum("kubeclaw_broker_requests_total{entry=\"m-cap\""), chosen + 1.0);
     assert_eq!(sample_sum("kubeclaw_broker_requests_total{entry=\"none\""), none_all);
     drop(held);
+    wait_for_active_tunnels(0.0).await;
 }
