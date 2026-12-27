@@ -1,7 +1,7 @@
 //! Docs gate for the schedule controls (docs/specs/2026-12-27-v2-schedule-controls.md, SC1 to SC19, mainly SC16): INSTALL's four
 //! "Operating schedules" bullets, the corrected `schedule_create` bullet, the chain paragraph, the variable row and the upgrade
 //! note, the author guide's sentences, PROJECT-STATE (the status row, "Current numbers", risks 2, 3, 303 and 305 amended, risks
-//! 599 to 601), the changelog, the doc test list and the gate list, the frame, the two refusals, the cap text and the note's shape
+//! 600 to 602), the changelog, the doc test list and the gate list, the frame, the two refusals, the cap text and the note's shape
 //! compared with the source constants, and the words the public docs avoid. No cluster: string presence in the shipped docs,
 //! whitespace-normalised.
 mod support_docs;
@@ -136,7 +136,11 @@ fn install_has_the_chain_paragraph_the_variable_row_and_the_upgrade_note() {
     assert_mentions(
         INSTALL,
         &install,
-        &[&normalise(CHAIN_FIRST), &normalise(CHAIN_AUDIT)],
+        &[
+            &normalise(CHAIN_FIRST),
+            &normalise(CHAIN_AUDIT),
+            "the check runs before the `task_create` quota, a slot, a delegation and a task row",
+        ],
     );
     let raw = read_raw(INSTALL);
     assert_table_row(INSTALL, &raw, "| `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` | `3` |");
@@ -164,7 +168,7 @@ fn install_has_the_chain_paragraph_the_variable_row_and_the_upgrade_note() {
             "cannot create another",
             "`KUBECLAW_AGENT_MAX_CHAIN_DEPTH` now also refuses a tool Job start and a capability task start",
             "rolling upgrade",
-            "risks 599 to 601",
+            "risks 600 to 602",
         ],
     );
 }
@@ -208,7 +212,7 @@ fn project_state_amends_risks_2_3_303_and_305() {
             "fire-time re-authorization",
             "framed",
             "announced",
-            "only in a turn a person started (risk 601)",
+            "only in a turn a person started (risk 602)",
         ],
     );
     let r3 = normalise(between(&raw, "\n3. A principal holds", "\n\n"));
@@ -217,17 +221,17 @@ fn project_state_amends_risks_2_3_303_and_305() {
         &r3,
         &[
             "at most 32 active schedules",
-            "(risk 599)",
+            "(risk 600)",
             "bounded by quota",
         ],
     );
-    assert_absent("risk 2", &r2, &["(risk 600)"]);
+    assert_absent("risk 2", &r2, &["(risk 601)"]);
     assert_absent("risk 3", &r3, &["No per-principal schedule count cap"]);
     let r303 = normalise(&risk_line(&raw, 303));
     assert_mentions(
         "risk 303",
         &r303,
-        &["a tool Job start and a capability task start", "risk 601"],
+        &["a tool Job start and a capability task start", "risk 602"],
     );
     let r305 = normalise(&risk_line(&raw, 305));
     assert!(
@@ -245,11 +249,11 @@ fn project_state_amends_risks_2_3_303_and_305() {
 }
 
 #[test]
-fn project_state_has_risks_599_to_601_the_row_and_the_bullet() {
+fn project_state_has_risks_600_to_602_the_row_and_the_bullet() {
     let raw = read_raw(STATE);
     let want: [(u32, &[&str]); 3] = [
         (
-            599,
+            600,
             &[
                 "(schedule controls)",
                 "32 active schedules per user across conversations",
@@ -261,7 +265,7 @@ fn project_state_has_risks_599_to_601_the_row_and_the_bullet() {
             ],
         ),
         (
-            600,
+            601,
             &[
                 "(schedule controls)",
                 "best-effort",
@@ -272,7 +276,7 @@ fn project_state_has_risks_599_to_601_the_row_and_the_bullet() {
             ],
         ),
         (
-            601,
+            602,
             &[
                 "(schedule controls)",
                 "narrow, they do not remove, the model-written prompt",
@@ -293,8 +297,8 @@ fn project_state_has_risks_599_to_601_the_row_and_the_bullet() {
         }
     }
     assert!(
-        highest_risk(&raw) >= 601,
-        "the highest accepted risk is at least 601"
+        highest_risk(&raw) >= 602,
+        "the highest accepted risk is at least 602"
     );
     let (row, bullet) = state_texts(&raw);
     assert_table_row(STATE, &raw, ROW_TITLE);
@@ -304,7 +308,7 @@ fn project_state_has_risks_599_to_601_the_row_and_the_bullet() {
         "`schedule_principal:<id>`",
         "one deny audit row, `chain_limit_reached`",
         "a Job refusal writes none",
-        "Risks 599 to 601",
+        "Risks 600 to 602",
     ] {
         assert!(
             normalise(&row).contains(&normalise(needle)),
@@ -317,7 +321,7 @@ fn project_state_has_risks_599_to_601_the_row_and_the_bullet() {
         "one constant (`MAX_ACTIVE_SCHEDULES`, 32)",
         "one fixed refusal text for the offer rule and one for the cap",
         "one core-written creation note",
-        "highest accepted risk 601 (next is 602",
+        "highest accepted risk 602 (next is 603",
     ] {
         assert!(
             normalise(&bullet).contains(&normalise(needle)),
@@ -339,7 +343,7 @@ fn the_changelog_doc_tests_and_gate_list_the_work() {
     assert_mentions(
         "docs/DOC-TESTS.md",
         &read_norm("docs/DOC-TESTS.md"),
-        &["`docs_schedule_controls.rs`", "risks 599-601"],
+        &["`docs_schedule_controls.rs`", "risks 600-602"],
     );
     assert!(
         read_raw("e2e/gate/no-cluster.txt")
@@ -496,7 +500,7 @@ fn new_text() -> Vec<(&'static str, String)> {
         ("status row", row),
         ("bullet", bullet),
     ];
-    for n in [2, 3, 303, 305, 599, 600, 601] {
+    for n in [2, 3, 303, 305, 600, 601, 602] {
         v.push(("risk", risk_line(&state, n)));
     }
     let install = read_raw(INSTALL);

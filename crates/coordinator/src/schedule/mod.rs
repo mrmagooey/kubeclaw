@@ -241,7 +241,10 @@ pub async fn handle_schedule_turn(
     // new resource that nothing could have pre-granted before this row
     // existed. See `grant_schedule_invoke`'s own doc comment.
     kubeclaw_store::schedule::grant_schedule_invoke(pool, id, ctx.principal, &ctx.channel_instance)
-        .await?;
+        .await
+        .inspect_err(|e| {
+            tracing::warn!(schedule_id = %id.0, error = %e, "schedule created but its invoke grant failed");
+        })?;
 
     Ok(serde_json::json!({
         "schedule_id": id.0.to_string(),
