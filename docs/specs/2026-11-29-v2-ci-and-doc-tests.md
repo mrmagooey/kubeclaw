@@ -147,7 +147,7 @@ Each is one commit on this branch; none weakens a doc-test assertion or a gate c
     `TERM=dumb`.
 12. `ci_workflows.rs`: every `uses:` names `v<major>` or `v<major>.<minor>.<patch>`, except `dtolnay/rust-toolchain@stable`
     with `with.toolchain` equal to rust-toolchain.toml's channel; `azure/setup-kubectl` passes an explicit `version`
-    (`v1.31.4`, a stable release from December 2024, chosen offline).
+    (`v1.37.2`; kubectl older than 1.36 bundles a kustomize that fails `install_render`).
 13. `support_docs` prints a forbidden needle longer than 120 characters as its first 120 characters and `…` inside its
     context when the window exceeds the cap; CHANGELOG names the four helper files in three crates; the channel-irc comment
     indent is restored.

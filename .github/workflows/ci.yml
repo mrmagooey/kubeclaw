@@ -112,10 +112,10 @@ jobs:
         with:
           toolchain: 1.98.1
       # The hosted image ships kubectl; this step makes the dependency explicit (the render tests run `kubectl kustomize`) and pins
-      # its version (v1.31.4, a stable release from December 2024; chosen offline, not checked against the release list today).
+      # its version (v1.37.2; kustomize before 5.8 renders the single-namespace component differently, so older kubectl fails install_render).
       - uses: azure/setup-kubectl@v4
         with:
-          version: v1.31.4
+          version: v1.37.2
       - name: Install helm (pinned version, sha256 verified)
         run: scripts/install-helm.sh "$RUNNER_TEMP/bin" && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Install PyYAML for the chart render test
