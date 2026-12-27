@@ -113,7 +113,7 @@ fn guide_ceiling_paragraph(raw: &str) -> &str {
 }
 
 fn guide_checklist_line(raw: &str) -> &str {
-    line_starting(raw, "14. **Select your callee's tools by exact name.**")
+    line_starting(raw, "15. **Select your callee's tools by exact name.**")
 }
 
 fn guide_limits_bullet(raw: &str) -> &str {
@@ -274,6 +274,7 @@ fn the_per_task_policy_section_carries_the_paragraph_and_the_recipe() {
         &[
             "Three variables control it",
             "The allow-list is checked before the ensure, on every build",
+            "also when a warm pod is started; a warm pod that a later call reuses never re-runs the check, and the sweep stops its row when the list no longer covers the scope",
             "or no longer inside the allow-list, after stopping",
             "During a rolling restart with a changed deny list or allow-list",
             "a replica with a narrower allow-list deletes a policy another replica ensured",
@@ -295,6 +296,7 @@ fn the_scopes_section_and_the_subagents_section_state_the_exact_name_rule() {
             "- **Capability tools in a scoped run.**",
             EXACT_NAME,
             "Registry tools selected by `*` stay",
+            "A failed scope lookup counts as scoped.",
             "| unscoped | `echo__echo`, `echo__fetch` |",
             "| scoped, `tools: [\"*\"]` or `[\"echo__*\"]` | none |",
             "| scoped, `tools: [\"echo__echo\"]` | `echo__echo` |",
@@ -307,6 +309,30 @@ fn the_scopes_section_and_the_subagents_section_state_the_exact_name_rule() {
     assert!(
         subagents.contains(EXACT_NAME),
         "the subagents paragraph lacks the sentence"
+    );
+}
+
+#[test]
+fn the_porting_references_point_at_the_warm_sandbox_item() {
+    let guide = read_raw(GUIDE);
+    assert!(
+        line_starting(&guide, "14. **For an engine that runs shell commands")
+            .contains("task-scoped warm sandbox"),
+        "item 14 is the warm sandbox item"
+    );
+    let norm = normalise(&guide);
+    assert_mentions(
+        "guide references",
+        &norm,
+        &[
+            "([porting checklist, item 14](#checklist))",
+            "on a task volume; checklist item 14 above)",
+        ],
+    );
+    let install = normalise(install_paragraph(&read_raw(INSTALL)));
+    assert!(
+        install.contains("(at a call and when a warm pod is started), at the run start, and by the sweep; a warm pod that a later call reuses is not re-checked, and the sweep covers it"),
+        "the paragraph says started, not reused"
     );
 }
 
