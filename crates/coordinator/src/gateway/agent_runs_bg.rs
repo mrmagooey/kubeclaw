@@ -290,12 +290,13 @@ pub(crate) async fn start(
 // ---------------------------------------------------------------------------------------------------------------------------------
 // The read, list and cancel routes (spec 5.6)
 
-const BAD_QUERY_TEXT: &str = "invalid_request_error: the query string is not valid";
+pub(crate) const BAD_QUERY_TEXT: &str = "invalid_request_error: the query string is not valid";
 const BAD_ID_TEXT: &str = "invalid_request_error: the run id must be a UUID";
 const BAD_WAIT_TEXT: &str = "invalid_request_error: wait must be an integer from 0 to 25";
 const BAD_STATUS_TEXT: &str = "invalid_request_error: status must be a run status";
-const BAD_LIMIT_TEXT: &str = "invalid_request_error: limit must be an integer from 1 to 500";
-const BAD_CURSOR_TEXT: &str = "invalid_request_error: the cursor is not valid";
+pub(crate) const BAD_LIMIT_TEXT: &str =
+    "invalid_request_error: limit must be an integer from 1 to 500";
+pub(crate) const BAD_CURSOR_TEXT: &str = "invalid_request_error: the cursor is not valid";
 const NO_SUCH_RUN_TEXT: &str = "not_found: unknown agent run";
 /// The longest `?wait=`, in seconds.
 const MAX_WAIT_SECONDS: u64 = 25;
@@ -376,7 +377,7 @@ async fn bad_request(state: &GatewayState, c: &Caller, text: &'static str) -> Re
 }
 
 /// The query as `(key, value)` pairs, percent-decoded; a key that is not in `allowed` or that repeats is `None`.
-fn query_pairs(uri: &Uri, allowed: &[&str]) -> Option<Vec<(String, String)>> {
+pub(crate) fn query_pairs(uri: &Uri, allowed: &[&str]) -> Option<Vec<(String, String)>> {
     let mut pairs: Vec<(String, String)> = vec![];
     for (k, v) in form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()) {
         if !allowed.contains(&&*k) || pairs.iter().any(|(seen, _)| *seen == *k) {
@@ -387,7 +388,7 @@ fn query_pairs(uri: &Uri, allowed: &[&str]) -> Option<Vec<(String, String)>> {
     Some(pairs)
 }
 
-fn digits(text: &str) -> Option<u64> {
+pub(crate) fn digits(text: &str) -> Option<u64> {
     let all_digits =
         !text.is_empty() && text.len() <= 6 && text.bytes().all(|b| b.is_ascii_digit());
     all_digits.then(|| text.parse().ok()).flatten()

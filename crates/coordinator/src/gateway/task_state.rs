@@ -6,25 +6,33 @@
 //! deadline reads `timed_out` before the sweep writes it) and a closed end vocabulary; it never carries the cancel
 //! cause, the actor identity, the description, the result or the progress note.
 
+use super::agent_runs_bg::{digits, query_pairs, BAD_CURSOR_TEXT, BAD_LIMIT_TEXT, BAD_QUERY_TEXT};
 use super::error::Reason;
 use super::permits::Pool;
 use super::tasks::{admit_caller, check_id, check_kind_and_via, not_found, Refusal};
 use super::wire::{has_duplicate_top_level_key, read_capped_body_with};
 use super::{authenticate, internal, GatewayState};
+use crate::admin::pagination::{
+    decode_cursor, parse_ts_id, ts_id_key, Page, DEFAULT_LIMIT, MAX_LIMIT,
+};
 use crate::task::cap_notice;
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::{header::CACHE_CONTROL, HeaderMap};
+use axum::http::{header::CACHE_CONTROL, HeaderMap, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use kubeclaw_policy::{AuthzRequest, Decision, ResourceRef, Verb};
 use kubeclaw_store::task::{
-    self, ExtendOutcome, OwnTaskView, TaskRow, TaskStatus, MAX_DEADLINE_SECONDS,
+    self, ExtendOutcome, OwnListStatus, OwnTaskView, TaskRow, TaskStatus, MAX_DEADLINE_SECONDS,
 };
 use kubeclaw_store::ChannelInstanceId;
 use serde_json::{json, Value};
 use std::sync::Arc;
+use uuid::Uuid;
+
+/// The `400` text of a `status` that is not one of the five task statuses.
+pub(crate) const BAD_TASK_STATUS_TEXT: &str = "invalid_request_error: status must be a task status";
 
 /// Every `end_reason` the read can answer (the notice's seven reasons plus `completed` and `failed`).
 pub(crate) const READ_END_REASONS: &[&str] = &[
@@ -141,7 +149,14 @@ async fn get_run(
     let Some(s) = state_view(&view) else {
         return Err(not_found(state, &claims, &caller).await);
     };
-    // The vocabulary is closed in release builds too: a value outside it reads as `other` / `system`, never as stored.
+    let body = item_json(&view, &s);
+    Ok(([(CACHE_CONTROL, "no-store")], Json(body)).into_response())
+}
+
+/// The one function that builds the object of the read and of a list item: `external_id`, `status`, `deadline_at`,
+/// `ended_at`, `end_reason`, `actor`. The vocabulary is closed in release builds too: a value outside it reads as
+/// `other` / `system`, never as stored.
+pub(crate) fn item_json(view: &OwnTaskView, s: &TaskState) -> Value {
     let end_reason = s.end_reason.map(|r| {
         if READ_END_REASONS.contains(&r) {
             r
@@ -156,14 +171,107 @@ async fn get_run(
             "system"
         }
     });
-    let body = json!({
+    json!({
         "external_id": view.external_id,
         "status": s.status,
         "deadline_at": view.deadline_at.to_rfc3339(),
         "ended_at": rfc3339(s.ended_at),
         "end_reason": end_reason,
         "actor": actor,
-    });
+    })
+}
+
+/// The only query keys of the list.
+const LIST_KEYS: [&str; 3] = ["status", "limit", "cursor"];
+
+/// `status`, `limit` and `cursor` of a list request, validated.
+struct ListQuery {
+    status: Option<OwnListStatus>,
+    limit: i64,
+    after: Option<(DateTime<Utc>, Uuid)>,
+}
+
+/// First fault wins, in the order `status`, `limit`, `cursor` (the key set is judged earlier by `query_pairs`).
+fn parse_list_query(pairs: &[(String, String)]) -> Result<ListQuery, &'static str> {
+    let value = |name: &str| {
+        pairs
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    let status = match value("status") {
+        None => None,
+        Some(s) => Some(OwnListStatus::parse(s).ok_or(BAD_TASK_STATUS_TEXT)?),
+    };
+    let limit = match value("limit") {
+        None => i64::from(DEFAULT_LIMIT),
+        Some(l) => digits(l)
+            .filter(|n| (1..=u64::from(MAX_LIMIT)).contains(n))
+            .map(|n| n as i64)
+            .ok_or(BAD_LIMIT_TEXT)?,
+    };
+    let after = match value("cursor") {
+        None => None,
+        Some(c) => {
+            let position = decode_cursor(c).map(Some).map_err(|_| BAD_CURSOR_TEXT)?;
+            parse_ts_id(&position).map_err(|_| BAD_CURSOR_TEXT)?
+        }
+    };
+    Ok(ListQuery {
+        status,
+        limit,
+        after,
+    })
+}
+
+/// `GET /v1/tasks`: the calling capability's own tasks, newest first. Auth first, query second; no audit row, no probe
+/// limiter and no 404.
+pub(crate) async fn list_handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    match list_run(&state, &headers, &uri).await {
+        Ok(resp) => resp,
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+async fn list_run(
+    state: &Arc<GatewayState>,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Result<Response, Refusal> {
+    let pre_auth = state.take_pre_auth()?;
+    let claims = authenticate(state, headers).inspect_err(|r| {
+        tracing::warn!(
+            reason = r.code(),
+            "gateway task list refused before a verified principal"
+        );
+    })?;
+    let _permit = state.take_route(Pool::Other, &claims)?;
+    drop(pre_auth);
+    let identity = check_kind_and_via(state, &claims).await?;
+    let caller = admit_caller(state, &claims, identity).await?;
+    let pairs = query_pairs(uri, &LIST_KEYS).ok_or(Reason::InvalidRequest(BAD_QUERY_TEXT))?;
+    let q = parse_list_query(&pairs).map_err(Reason::InvalidRequest)?;
+    let rows = task::own_list(
+        &state.pool,
+        &caller.capability,
+        q.status,
+        q.after,
+        q.limit + 1,
+    )
+    .await
+    .map_err(internal("gateway task list failed"))?;
+    let page = Page::from_probe(rows, q.limit, |v| ts_id_key(v.created_at, v.id.0));
+    // A row the read would answer 404 for is never listed (defence in depth beside the query's own predicate).
+    let items: Vec<Value> = page
+        .items
+        .iter()
+        .filter_map(|v| state_view(v).map(|s| item_json(v, &s)))
+        .collect();
+    let body = json!({"items": items, "next_cursor": page.next_cursor});
     Ok(([(CACHE_CONTROL, "no-store")], Json(body)).into_response())
 }
 
@@ -632,5 +740,222 @@ mod tests {
             extend_response(ExtendOutcome::Earlier).unwrap_err(),
             Reason::InvalidRequest(DEADLINE_EARLIER)
         );
+    }
+
+    type Position = (DateTime<Utc>, Uuid);
+
+    fn parse_query(
+        q: &str,
+    ) -> Result<(Option<OwnListStatus>, i64, Option<Position>), &'static str> {
+        let uri: Uri = format!(
+            "/v1/tasks{}",
+            if q.is_empty() {
+                String::new()
+            } else {
+                format!("?{q}")
+            }
+        )
+        .parse()
+        .unwrap();
+        let pairs = query_pairs(&uri, &LIST_KEYS).ok_or(BAD_QUERY_TEXT)?;
+        parse_list_query(&pairs).map(|q| (q.status, q.limit, q.after))
+    }
+
+    #[test]
+    fn list_query_table() {
+        let when = Utc::now();
+        let id = Uuid::new_v4();
+        let cursor = crate::admin::pagination::encode_cursor(&ts_id_key(when, id));
+        // Defaults and bounds.
+        assert_eq!(parse_query("").unwrap(), (None, 100, None));
+        assert_eq!(parse_query("limit=1").unwrap().1, 1);
+        assert_eq!(parse_query("limit=500").unwrap().1, 500);
+        // The shared digit helper accepts leading zeros up to six characters; pinned as it is.
+        assert_eq!(parse_query("limit=0100").unwrap().1, 100);
+        for (name, want) in [
+            ("running", OwnListStatus::Running),
+            ("completed", OwnListStatus::Completed),
+            ("failed", OwnListStatus::Failed),
+            ("cancelled", OwnListStatus::Cancelled),
+            ("timed_out", OwnListStatus::TimedOut),
+        ] {
+            assert_eq!(
+                parse_query(&format!("status={name}")).unwrap().0,
+                Some(want)
+            );
+        }
+        // A cursor encodes and decodes to the same position (microsecond precision of the encoding).
+        let (_, _, after) = parse_query(&format!("cursor={cursor}")).unwrap();
+        let (t, i) = after.unwrap();
+        assert_eq!((t.timestamp_micros(), i), (when.timestamp_micros(), id));
+        // The key set.
+        for q in [
+            "status=running&status=failed",
+            "limit=1&limit=2",
+            "capability=x",
+            "user=x",
+            "since=x",
+            "id=x",
+            "bogus",
+            "status=running&capability=x",
+        ] {
+            assert_eq!(parse_query(q), Err(BAD_QUERY_TEXT), "{q}");
+        }
+        for q in [
+            "status=bogus",
+            "status=",
+            "status=Running",
+            "status=running%20",
+        ] {
+            assert_eq!(parse_query(q), Err(BAD_TASK_STATUS_TEXT), "{q}");
+        }
+        for q in [
+            "limit=0",
+            "limit=501",
+            "limit=-1",
+            "limit=1.5",
+            "limit=abc",
+            "limit=",
+            "limit=9999999",
+        ] {
+            assert_eq!(parse_query(q), Err(BAD_LIMIT_TEXT), "{q}");
+        }
+        let not_a_position = crate::admin::pagination::encode_cursor(&["x".to_string()]);
+        for q in [
+            "cursor=!!!",
+            "cursor=",
+            "cursor=AAAA".to_string().as_str(),
+            &format!("cursor={not_a_position}"),
+        ] {
+            assert_eq!(parse_query(q), Err(BAD_CURSOR_TEXT), "{q}");
+        }
+        // First fault wins, in the order key set, status, limit, cursor.
+        assert_eq!(
+            parse_query("status=x&limit=0&cursor=!"),
+            Err(BAD_TASK_STATUS_TEXT)
+        );
+        assert_eq!(parse_query("limit=0&cursor=!"), Err(BAD_LIMIT_TEXT));
+        assert_eq!(
+            parse_query("cursor=!&limit=0&status=x&since=1"),
+            Err(BAD_QUERY_TEXT)
+        );
+        // The texts.
+        assert_eq!(
+            BAD_TASK_STATUS_TEXT,
+            "invalid_request_error: status must be a task status"
+        );
+        assert_eq!(
+            BAD_LIMIT_TEXT,
+            "invalid_request_error: limit must be an integer from 1 to 500"
+        );
+        assert_eq!(
+            BAD_CURSOR_TEXT,
+            "invalid_request_error: the cursor is not valid"
+        );
+        assert_eq!(
+            BAD_QUERY_TEXT,
+            "invalid_request_error: the query string is not valid"
+        );
+    }
+
+    #[test]
+    fn item_is_the_read_object() {
+        for status in TaskStatus::ALL {
+            let v = view(*status, false, Some("cancelled"), Some("admin:u"), "c");
+            let s = state_view(&v).unwrap();
+            let item = item_json(&v, &s);
+            let mut keys: Vec<&str> = item
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort();
+            assert_eq!(
+                keys,
+                [
+                    "actor",
+                    "deadline_at",
+                    "end_reason",
+                    "ended_at",
+                    "external_id",
+                    "status"
+                ]
+            );
+            assert_eq!(item["external_id"], "t");
+            assert_eq!(item["status"], s.status);
+        }
+    }
+
+    #[test]
+    fn item_vocabulary_is_closed() {
+        let v = view(TaskStatus::Cancelled, false, None, None, "c");
+        let s = TaskState {
+            status: "cancelled",
+            ended_at: None,
+            end_reason: Some("zzz"),
+            actor: Some("capability"),
+        };
+        let item = item_json(&v, &s);
+        assert_eq!(item["end_reason"], "other");
+        assert_eq!(item["actor"], "system");
+        let s = TaskState {
+            end_reason: Some("deadline"),
+            actor: Some("operator"),
+            ..s
+        };
+        let item = item_json(&v, &s);
+        assert_eq!(
+            (item["end_reason"].as_str(), item["actor"].as_str()),
+            (Some("deadline"), Some("operator"))
+        );
+        let s = TaskState {
+            end_reason: None,
+            actor: None,
+            ..s
+        };
+        let item = item_json(&v, &s);
+        assert!(item["end_reason"].is_null() && item["actor"].is_null());
+    }
+
+    #[test]
+    fn status_clause_table_matches_effective_status() {
+        let all = [
+            OwnListStatus::Running,
+            OwnListStatus::Completed,
+            OwnListStatus::Failed,
+            OwnListStatus::Cancelled,
+            OwnListStatus::TimedOut,
+        ];
+        // The clause text of each filter, judged on a stored row; an unknown clause fails the test.
+        let admits = |f: OwnListStatus, v: &OwnTaskView| match f.clause() {
+            "status = 'running' AND deadline_at > now()" => {
+                v.status == TaskStatus::Running && !v.overdue
+            }
+            "status = 'completed'" => v.status == TaskStatus::Completed,
+            "status = 'failed'" => v.status == TaskStatus::Failed,
+            "status = 'cancelled'" => v.status == TaskStatus::Cancelled,
+            "(status = 'timed_out' OR (status = 'running' AND deadline_at <= now()))" => {
+                v.status == TaskStatus::TimedOut || (v.status == TaskStatus::Running && v.overdue)
+            }
+            other => panic!("unknown clause {other}"),
+        };
+        for (status, overdue) in [
+            (TaskStatus::Running, false),
+            (TaskStatus::Running, true),
+            (TaskStatus::TimedOut, false),
+            (TaskStatus::Completed, false),
+            (TaskStatus::Failed, false),
+            (TaskStatus::Cancelled, false),
+        ] {
+            let v = view(status, overdue, Some("cancelled"), Some("admin:u"), "c");
+            let effective = state_view(&v).unwrap().status;
+            let admitting: Vec<&str> = all
+                .iter()
+                .filter(|f| admits(**f, &v))
+                .map(|f| f.as_str())
+                .collect();
+            assert_eq!(admitting, [effective], "{status:?} overdue={overdue}");
+        }
     }
 }

@@ -384,6 +384,15 @@ async fn a_reporting_only_token_is_refused_by_every_other_route() {
         .await
         .unwrap();
     assert_eq!(r.status().as_u16(), 403, "the attachments route checks the live uses: {}", r.text().await.unwrap());
+    // the list of a capability's own tasks refuses it as well (GET, so it is outside the POST rows above)
+    let r = reqwest::Client::new()
+        .get(format!("http://{}/v1/tasks", gw.addr))
+        .header("x-kubeclaw-delegation", &tok)
+        .send()
+        .await
+        .unwrap();
+    let (status, body) = (r.status().as_u16(), r.text().await.unwrap());
+    assert_eq!((status, gateway_code(&body).as_str()), (403, "wrong_kind"), "{body}");
     // positive controls: the token itself is good (the self route admits it) and a GET on a self route is a 405 (the route exists)
     assert_eq!(progress(&gw, &tok, r#"{"note":"x"}"#).await.status, 200);
     let r = reqwest::Client::new().get(format!("http://{}/v1/tasks/self/progress", gw.addr)).send().await.unwrap();
