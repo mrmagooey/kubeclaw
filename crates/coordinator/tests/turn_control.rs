@@ -960,6 +960,11 @@ impl kubeclaw_coordinator::LlmProvider for CancelThenFinish {
                     .cancel_for_owner(key, &owner(*who), Canceller::Principal(*who))
                     .running
             );
+            // Hand control back before returning, so the turn's race sees the recorded cancel while the body is still awaiting the model.
+            // Without this the body goes on to its first database write within the same poll, and the cancel then drops that write in
+            // flight: the statement may still commit on the server (an assistant row appears), and a dropped `BEGIN` leaves the pooled
+            // connection inside an open transaction that swallows later writes, the cancel's audit row among them.
+            tokio::task::yield_now().await;
         }
         self.inner.complete(req).await
     }
