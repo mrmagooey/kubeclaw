@@ -228,16 +228,25 @@ async fn read_run_body(
     }
 }
 
-/// With the per-task network policy gate on, the text refusing a body scope that has a `cidr` target equal to or inside a deny range.
-/// `None` with the gate off, without a scope, or when no turn control is wired. The comparison is the runner's own
-/// (`scope_policy::check_targets`), so a start never accepts what the call would refuse. The text names the target, not a position: the
-/// check walks the canonical (sorted) order, which is not the order of the request.
-fn scope_in_deny_range(state: &GatewayState, body: &RunBody) -> Option<String> {
+/// The 400 text for a `cidr` target inside a deny range; `{}` is the target.
+const TARGET_DENIED_TEXT: &str = "cidr target {} lies inside a range the operator keeps out of task scopes";
+/// The 400 text for a `cidr` target outside the operator's allow-list; `{}` is the target.
+const TARGET_NOT_ALLOWED_TEXT: &str = "cidr target {} is not inside a range the operator allows for task scopes";
+
+/// With the per-task network policy gate on, the text refusing a body scope that has a `cidr` target equal to or inside a deny range, or
+/// outside the allow-list (the deny check comes first). `None` with the gate off, without a scope, or when no turn control is wired. The
+/// comparison is the runner's own (`scope_policy::check_ranges`), so a start never accepts what the call would refuse. The text names the
+/// target, not a position: the check walks the canonical (sorted) order, which is not the order of the request.
+fn scope_outside_ranges(state: &GatewayState, body: &RunBody) -> Option<String> {
+    use crate::jobs::k8s::scope_policy::{check_ranges, TargetRefused};
     let control = state.turn_control().filter(|c| c.task_network_policies())?;
     let scope = body.target_scope.as_ref()?;
-    crate::jobs::k8s::scope_policy::check_targets(scope, control.task_network_policy_deny())
+    check_ranges(scope, control.task_network_policy_deny(), control.task_network_policy_allow())
         .err()
-        .map(|inside| format!("cidr target {} lies inside a range the operator keeps out of task scopes", inside.target))
+        .map(|refused| match refused {
+            TargetRefused::Denied(d) => TARGET_DENIED_TEXT.replacen("{}", &d.target.to_string(), 1),
+            TargetRefused::NotAllowed(n) => TARGET_NOT_ALLOWED_TEXT.replacen("{}", &n.target.to_string(), 1),
+        })
 }
 
 /// A `target_scope` that does not validate: its deny row, then the 400 `target_scope_invalid: <why>` (the validator's text, used verbatim).
@@ -303,7 +312,7 @@ async fn run(state: &Arc<GatewayState>, headers: HeaderMap, body: Body) -> Resul
         Ok(b) => b,
         Err(resp) => return Ok(*resp),
     };
-    if let Some(why) = scope_in_deny_range(state, &body) {
+    if let Some(why) = scope_outside_ranges(state, &body) {
         return Ok(invalid_scope(state, principal, &via, agent_run, &why).await);
     }
     // 4. Mode, then nesting: a token minted inside a run carries `agent_run`.

@@ -360,12 +360,26 @@ mod tests {
         let scope =
             TargetScope::parse(&json!({"targets": [{"cidr": "10.20.30.0/24", "ports": [22]}]}))
                 .unwrap();
-        build(ROOT, &scope, &["169.254.0.0/16".parse().unwrap()], dns).unwrap()
+        build(
+            ROOT,
+            &scope,
+            &["169.254.0.0/16".parse().unwrap()],
+            &["0.0.0.0/0".parse().unwrap()],
+            dns,
+        )
+        .unwrap()
     }
 
     fn host_only(dns: bool) -> PolicySet {
         let scope = TargetScope::parse(&json!({"targets": [{"host": "example.com"}]})).unwrap();
-        build(ROOT, &scope, &["169.254.0.0/16".parse().unwrap()], dns).unwrap()
+        build(
+            ROOT,
+            &scope,
+            &["169.254.0.0/16".parse().unwrap()],
+            &["0.0.0.0/0".parse().unwrap()],
+            dns,
+        )
+        .unwrap()
     }
 
     fn np_json(name: &str, hash: &str, managed: bool, kind: &str) -> String {
@@ -695,7 +709,14 @@ mod tests {
         let t0 = Instant::now();
         let a = set(false);
         let other = TargetScope::parse(&json!({"targets": [{"cidr": "10.20.31.0/24"}]})).unwrap();
-        let b = build(ROOT, &other, &["169.254.0.0/16".parse().unwrap()], false).unwrap();
+        let b = build(
+            ROOT,
+            &other,
+            &["169.254.0.0/16".parse().unwrap()],
+            &["0.0.0.0/0".parse().unwrap()],
+            false,
+        )
+        .unwrap();
         assert_ne!(a.hash, b.hash);
         r.ensure_policies_at(ROOT, &a, t0).await.unwrap();
         r.ensure_policies_at(ROOT, &b, t0 + Duration::from_secs(1))

@@ -47,7 +47,7 @@ pub mod read_message;
 pub mod reply_rich;
 pub mod rich;
 pub mod sandbox;
-mod scope;
+pub(crate) mod scope;
 pub(crate) use scope::{
     is_mint_oversize as scope_mint_oversize, SCOPE_MINT_REFUSAL, SCOPE_POLICY_FAILED_REFUSAL, SCOPE_TARGET_DENIED_REFUSAL,
 };

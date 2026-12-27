@@ -4,6 +4,8 @@ Status: Part 1 built; Part 2 built behind `KUBECLAW_TASK_NETWORK_POLICIES` (off 
 
 Amended by `docs/specs/2026-12-25-v2-token-binding.md` (TS13: the token types now include `broker-job` and the shapes of `broker-scoped`; TS18: the peer address is an authentication input of the broker, still never a scope input).
 
+Amended by `docs/specs/2026-12-27-v2-scoped-egress-bound.md` (TS33, TS34: a `cidr` target must also lie inside `KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS`; the scope can narrow at layer 3 too).
+
 ## 1. Context and request
 
 Engines that run security-assessment style work (scans, crawls, probes) are ported into KubeClaw as capabilities. Their long jobs run as capability-started background agent runs, and those runs call tools and sandboxes that open network connections. An engagement names the targets such work may touch. Nothing today ties a task to its targets: the broker decides per catalog entry and per token, never per task, and a pod that carries an operator egress profile can reach whatever that profile's operator-written NetworkPolicy allows, for every task alike.
@@ -374,6 +376,7 @@ Engine- and admin-visible
 - `docs/specs/2026-12-19-v2-envoy-egress.md` (decision module, Reason set): the module gains the scope and path-rule steps (TS14); `Reason` has 15 values.
 - `docs/specs/2026-12-20-v2-egress-path-rules-draft.md`: sections 1 to 5 are built here as decided in TS21 to TS25 (no path in logs or events, dynamic-service rules and the manifest scopes of section 6a deferred); the draft stays as the record.
 - `docs/specs/2026-12-22-v2-capability-background-runs.md` (the start body and the run view): `target_scope` in the body and the view, three more refusals, `scoped` in `uses.agents`.
+- `docs/specs/2026-12-27-v2-scoped-egress-bound.md` (TS33, TS34): with the gate on a `cidr` target must also lie inside the operator's allow-list, and a scoped run is offered a capability tool only when its profile names it exactly.
 
 ## 10. Docs to change
 

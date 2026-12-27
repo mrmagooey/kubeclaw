@@ -230,6 +230,9 @@ pub struct EffectiveRules {
     /// dispatch refuses it too, as a backstop). Never set for a foreground run, a direct
     /// tool call or discovery.
     pub inline_background: bool,
+    /// The run's task has a target scope: a capability tool is kept only when a profile `tools` item equals its full name.
+    /// Derived from the task row at every admission and restart, never stored.
+    pub scoped: bool,
 }
 
 /// The run time a background run must have left to start an in-line background tool.
@@ -291,7 +294,7 @@ pub(crate) fn user_present(ctx: &TurnContext) -> bool {
 /// a restart with `true` and keeps only the names stored at admission, so a restart only narrows.
 pub fn effective_tools(parent_visible: &[VisibleTool], jobs: &dyn JobRunner, profile: &AgentProfile, rules: EffectiveRules) -> Vec<String> {
     use crate::egress::EgressGate;
-    let EffectiveRules { approval_reachable, nest, inline_background } = rules;
+    let EffectiveRules { approval_reachable, nest, inline_background, scoped } = rules;
     parent_visible
         .iter()
         .filter(|t| {
@@ -325,6 +328,10 @@ pub fn effective_tools(parent_visible: &[VisibleTool], jobs: &dyn JobRunner, pro
                 EgressGate::ImageMismatch { .. } => false,
             };
             if !egress_ok {
+                return false;
+            }
+            // A run under a target scope is offered a capability tool only by its exact name: `*` and `<cap>__*` select none.
+            if scoped && capability.is_some() && !profile.tools.iter().any(|item| item == &t.name) {
                 return false;
             }
             profile.tools.iter().any(|item| item_matches(item, &t.name, capability))
@@ -748,7 +755,7 @@ pub enum AdmitOrigin<'a> {
     /// slotless parts (no turn slot, no end signal, approvals only when the manifest opts in (`approvals`), headroom read-only before the quota) but without the API's per-user cap,
     /// authorizing `tool:kubeclaw/run_agent` first and with `via` on every authorization. `ctx` is the parent task's context.
     /// `scope_task`: the capability's task (the run's parent), the task the run's task-scoped resources belong to.
-    CapabilityTask { via: &'a str, run_id: Uuid, ceiling: Option<&'a [String]>, approvals: bool, scope_task: Uuid },
+    CapabilityTask { via: &'a str, run_id: Uuid, ceiling: Option<&'a [String]>, approvals: bool, scope_task: Uuid, scoped: bool },
 }
 
 impl<'a> AdmitOrigin<'a> {
@@ -757,6 +764,14 @@ impl<'a> AdmitOrigin<'a> {
         match *self {
             AdmitOrigin::CapabilityTask { scope_task, .. } => scope_task,
             _ => own,
+        }
+    }
+
+    /// Whether a capability's background start is under a target scope (the start decided it); `None` for every other origin.
+    fn capability_scoped(&self) -> Option<bool> {
+        match *self {
+            AdmitOrigin::CapabilityTask { scoped, .. } => Some(scoped),
+            _ => None,
         }
     }
 
@@ -929,6 +944,8 @@ pub(super) struct CapabilityTaskStart<'a> {
     pub ceiling: Option<&'a [String]>,
     pub approvals: bool,
     pub scope_task: Uuid,
+    /// The run is under a target scope: the start's body names one, or the parent's task row holds one.
+    pub scoped: bool,
 }
 
 /// The capability-task origin of the admission core (see `AdmitOrigin::CapabilityTask`). `ctx` is the parent task's context
@@ -939,12 +956,12 @@ pub(super) async fn admit_for_capability_task(
     start: CapabilityTaskStart<'_>,
     arguments: &Value,
 ) -> anyhow::Result<CapabilityTaskAdmit> {
-    let CapabilityTaskStart { via, run_id, ceiling, approvals, scope_task } = start;
+    let CapabilityTaskStart { via, run_id, ceiling, approvals, scope_task, scoped } = start;
     match via.strip_prefix("capability:") {
         Some(name) if valid_capability_name(name) => {}
         _ => anyhow::bail!("admit_for_capability_task was handed a malformed via {via:?}; expected capability:<name>"),
     }
-    Ok(match admit_core(deps, ctx, None, AdmitOrigin::CapabilityTask { via, run_id, ceiling, approvals, scope_task }, "", arguments).await? {
+    Ok(match admit_core(deps, ctx, None, AdmitOrigin::CapabilityTask { via, run_id, ceiling, approvals, scope_task, scoped }, "", arguments).await? {
         Ok((admission, _, _)) => CapabilityTaskAdmit::Admitted(Box::new(admission)),
         Err(CoreRefusal::Refused(r)) => CapabilityTaskAdmit::Refused(refusal_text(&r)),
         Err(CoreRefusal::Denied(r)) => CapabilityTaskAdmit::Denied(refusal_text(&r)),
@@ -975,7 +992,8 @@ async fn stored_profile(deps: &TurnDeps, ctx: &TurnContext, name: &str, audit_vi
 /// (`discovery::callable_tools`) both ask exactly this, so a tool is listed if and only if a start would not refuse it as unavailable.
 pub(crate) fn tool_callable(listed: &[VisibleTool], jobs: &dyn JobRunner, tool: &str, approvals: bool, profile: &AgentProfile) -> bool {
     let registry = listed.iter().any(|t| t.name == tool && matches!(t.source, ToolSource::Registry(_)));
-    registry && effective_tools(listed, jobs, profile, EffectiveRules { approval_reachable: approvals, ..EffectiveRules::default() }).iter().any(|t| t == tool)
+    // Registry tools only: no capability tool is asked about, so the scope flag is irrelevant.
+    registry && effective_tools(listed, jobs, profile, EffectiveRules { approval_reachable: approvals, scoped: false, ..EffectiveRules::default() }).iter().any(|t| t == tool)
 }
 
 /// The names of the registry tools of `listed` that [`tool_callable`] accepts, in ONE pass: `effective_tools` for a profile that selects
@@ -985,7 +1003,8 @@ pub(crate) fn tool_callable(listed: &[VisibleTool], jobs: &dyn JobRunner, tool: 
 pub(crate) fn callable_registry_names(listed: &[VisibleTool], jobs: &dyn JobRunner, approvals: bool) -> std::collections::HashSet<String> {
     let all = tool_call_profile("*");
     let registry: std::collections::HashSet<&str> = listed.iter().filter(|t| matches!(t.source, ToolSource::Registry(_))).map(|t| t.name.as_str()).collect();
-    effective_tools(listed, jobs, &all, EffectiveRules { approval_reachable: approvals, ..EffectiveRules::default() })
+    // Registry tools only (capability tools are never in this answer), so the scope flag is irrelevant.
+    effective_tools(listed, jobs, &all, EffectiveRules { approval_reachable: approvals, scoped: false, ..EffectiveRules::default() })
         .into_iter()
         .filter(|n| registry.contains(n.as_str()))
         .collect()
@@ -1006,15 +1025,31 @@ pub(crate) fn mode_allowed(profile: &AgentProfile, mode: AgentToolMode) -> bool 
     }
 }
 
+/// Whether a run admitted under `ctx` is under a target scope. A capability's background start (`capability_scoped`) decided it already;
+/// otherwise the task row behind the run's scope task is read (nothing is read for a context without one). A failed lookup is an error
+/// (the admission's store error), never a downgrade to unscoped.
+async fn run_is_scoped(deps: &TurnDeps, ctx: &TurnContext, capability_scoped: Option<bool>) -> anyhow::Result<bool> {
+    if let Some(scoped) = capability_scoped {
+        return Ok(scoped);
+    }
+    if ctx.scope_task().is_none() {
+        return Ok(false);
+    }
+    match crate::turn::scope::scope_claim_for(deps, ctx).await {
+        crate::turn::scope::ScopeLookup::Claim(claim) => Ok(crate::turn::scope::is_scoped(&claim)),
+        crate::turn::scope::ScopeLookup::Failed => anyhow::bail!("reading the run's target scope failed"),
+    }
+}
+
 /// A model-started background run lists under the parent's visible tools, which hide the task-scoped ones (the parent is no background
 /// run): adds to `effective` the tools the run's own scope task shows, when the install has any task-scoped sandbox or volume class.
-async fn add_task_scoped(deps: &TurnDeps, ctx: &TurnContext, profile: &AgentProfile, approval_reachable: bool, scope: Uuid, visible: &[VisibleTool], effective: &mut Vec<String>) -> anyhow::Result<()> {
+async fn add_task_scoped(deps: &TurnDeps, ctx: &TurnContext, profile: &AgentProfile, (approval_reachable, scoped): (bool, bool), scope: Uuid, visible: &[VisibleTool], effective: &mut Vec<String>) -> anyhow::Result<()> {
     if !crate::turn::sandbox::any_task_scoped(&deps.pool).await? {
         return Ok(());
     }
     // This repeats the authorization listing (its audit rows are written twice), and only when task-scoped resources exist.
     let fresh = list_for(deps, ctx, approval_reachable, Some(scope)).await?;
-    for name in effective_tools(&fresh, deps.jobs.as_ref(), profile, EffectiveRules { approval_reachable, ..EffectiveRules::default() }) {
+    for name in effective_tools(&fresh, deps.jobs.as_ref(), profile, EffectiveRules { approval_reachable, scoped, ..EffectiveRules::default() }) {
         if !visible.iter().any(|v| v.name == name) {
             effective.push(name);
         }
@@ -1201,12 +1236,13 @@ async fn admit_core(
     // Model-started: neither this run (`via`, the capability path) nor the turn it belongs to (`ctx.started_via`) was started by a capability.
     // The two differ (a capability's run has `via` under an ordinary turn context; a capability-started turn's own calls have `ctx.started_via`), so both stay.
     let nest = matches!(origin, AdmitOrigin::Model { .. }) && nests(&profile.tools, ctx.started_via.is_none(), run_depth, limits.max_run_depth);
-    let mut effective = effective_tools(visible, deps.jobs.as_ref(), &profile, EffectiveRules { approval_reachable, nest, inline_background: mode == AgentToolMode::Background });
+    let scoped = run_is_scoped(deps, ctx, origin.capability_scoped()).await?;
+    let mut effective = effective_tools(visible, deps.jobs.as_ref(), &profile, EffectiveRules { approval_reachable, nest, inline_background: mode == AgentToolMode::Background, scoped });
     if let Some(ceiling) = origin.ceiling() {
         effective = apply_ceiling(visible, effective, ceiling);
     }
     if let (AdmitOrigin::Model { .. }, Some(scope)) = (&origin, scope_task) {
-        add_task_scoped(deps, ctx, &profile, approval_reachable, scope, visible, &mut effective).await?;
+        add_task_scoped(deps, ctx, &profile, (approval_reachable, scoped), scope, visible, &mut effective).await?;
     }
     let deadline = (mode == AgentToolMode::Background).then(|| background_deadline(args.deadline_seconds, profile.default_deadline_seconds, limits.max_deadline_seconds));
     let mut guard = None;
@@ -2054,6 +2090,73 @@ mod tests {
             output_check: Default::default(),
             output_schema: None,
         }
+    }
+
+    fn scoped_listing() -> Vec<VisibleTool> {
+        let mut sandbox = registry_tool("box", None, false);
+        sandbox.source = ToolSource::Sandbox(crate::turn::sandbox::SandboxSnapshot { entries: Default::default() });
+        vec![
+            cap_tool("echo", "echo__echo"),
+            cap_tool("echo", "echo__other"),
+            cap_tool("misc", "misc__tool"),
+            registry_tool("plain", None, false),
+            sandbox,
+            agent_tool(RUN_AGENT_TOOL, String::new(), AgentToolMode::Foreground),
+        ]
+    }
+
+    fn scoped_names(items: &[&str], scoped: bool) -> Vec<String> {
+        let jobs = crate::jobs::FakeJobRunner::new(std::collections::HashMap::new());
+        let profile = tool_call_profile("*");
+        let profile = AgentProfile { tools: items.iter().map(|s| s.to_string()).collect(), ..profile };
+        let mut v = effective_tools(&scoped_listing(), &jobs, &profile, EffectiveRules { approval_reachable: true, nest: true, scoped, ..EffectiveRules::default() });
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn effective_tools_in_a_scoped_run_keeps_only_exact_capability_names() {
+        assert!(!EffectiveRules::default().scoped);
+        let wild: &[&str] = &["*"];
+        // (profile items, capability tools kept when scoped); the other kinds are the same in both modes.
+        let table: [(&[&str], &[&str]); 6] = [
+            (wild, &[]),
+            (&["echo__*"], &[]),
+            (&["echo__echo"], &["echo__echo"]),
+            (&["echo__other"], &["echo__other"]),
+            (&["echo__*", "echo__echo"], &["echo__echo"]),
+            (&["*", "echo__echo", "misc__tool"], &["echo__echo", "misc__tool"]),
+        ];
+        let others = |items: &[&str]| -> Vec<String> {
+            // registry, sandbox and agent rows: the unscoped answer without capability tools
+            scoped_names(items, false).into_iter().filter(|n| !n.contains("__")).collect()
+        };
+        for (items, caps) in table {
+            let scoped = scoped_names(items, true);
+            let mut expected: Vec<String> = others(items).into_iter().chain(caps.iter().map(|c| c.to_string())).collect();
+            expected.sort();
+            assert_eq!(scoped, expected, "scoped, items {items:?}");
+            let unscoped = scoped_names(items, false);
+            let mut keep: Vec<String> = unscoped.iter().filter(|n| n.contains("__")).cloned().collect();
+            keep.sort();
+            assert_eq!(unscoped.iter().filter(|n| !n.contains("__")).cloned().collect::<Vec<_>>(), others(items), "unscoped others, items {items:?}");
+            if items == wild {
+                assert_eq!(keep, ["echo__echo", "echo__other", "misc__tool"], "positive control: unscoped `*` selects every capability tool");
+            }
+        }
+        // Registry, sandbox and agent tools are selected exactly as before in a scoped run.
+        assert_eq!(scoped_names(&["*"], true), [RUN_AGENT_TOOL, "plain"]);
+        assert_eq!(scoped_names(&["*", "box"], true), ["box", RUN_AGENT_TOOL, "plain"]);
+        assert_eq!(scoped_names(&["*", "box"], false), ["box", "echo__echo", "echo__other", RUN_AGENT_TOOL, "misc__tool", "plain"]);
+    }
+
+    #[test]
+    fn a_ceiling_cannot_select_what_the_profile_does_not_name() {
+        let listing = scoped_listing();
+        let wildcard = scoped_names(&["*"], true);
+        assert!(apply_ceiling(&listing, wildcard, &["echo__*".to_string()]).is_empty(), "a scoped `*` profile leaves no capability tool for the ceiling to keep");
+        let named = scoped_names(&["echo__echo"], true);
+        assert_eq!(apply_ceiling(&listing, named, &["echo__*".to_string()]), ["echo__echo"]);
     }
 
     #[test]

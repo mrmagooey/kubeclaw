@@ -740,6 +740,7 @@ mod dispatch_tests {
                     TaskNetworkPolicies {
                         enabled: gate,
                         deny: vec![],
+                        allow: vec![],
                     },
                 ),
             );
