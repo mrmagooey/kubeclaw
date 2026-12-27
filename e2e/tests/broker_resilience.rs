@@ -308,7 +308,7 @@ fn a_slow_header_client_is_cut_at_ten_seconds() -> Result<()> {
     let t = token("res-slowhead", &[ENTRY])?;
     // A partial head (no blank line), then silence: the broker (or Envoy) must close the connection by itself.
     let script = format!(
-        "S=$(date +%s); ( printf '{}'; sleep 40 ) | {{ timeout 40 nc {} 8443 > /tmp/o 2>&1; echo ELAPSED=$(( $(date +%s) - S )); }}; head -c 200 /tmp/o | head -1; true",
+        "rm -f /tmp/o; : > /tmp/o; S=$(date +%s); ( ( printf '{}'; sleep 40 ) | timeout 40 nc {} 8443 > /tmp/o 2>&1 ) > /dev/null 2>&1 & i=0; while [ ! -s /tmp/o ] && [ $i -lt 45 ]; do sleep 1; i=$((i+1)); done; echo ELAPSED=$(( $(date +%s) - S )); head -c 200 /tmp/o | head -1; true",
         head("GET", "/get", ""),
         broker_host()
     );
@@ -393,7 +393,7 @@ fn a_streamed_response_is_not_cut() -> Result<()> {
     );
     let urls = vec![one; 7].join(" ");
     let script = format!(
-        "curl -s -o /dev/null --max-time 120 -w 'R %{{http_code}} %{{size_download}}\\n' -H \"x-kubeclaw-token: $T\" {urls}"
+        "curl -s -o /dev/null --max-time 120 -w '\\nR %{{http_code}} %{{size_download}}\\n' -H \"x-kubeclaw-token: $T\" {urls}"
     );
     let start = Instant::now();
     let out = run(&attacker(), &script, &t, 140)?;
@@ -513,7 +513,7 @@ fn a_stalled_upload_returns_its_budget() -> Result<()> {
     let t = token("res-stall", &[ENTRY])?;
     // A body one byte short of its declared length, then silence: the broker answers 408 at its 60 s body deadline.
     let script = format!(
-        "S=$(date +%s); ( printf '{}'; head -c 999 /dev/zero; sleep 85 ) | {{ {}; echo ELAPSED=$(( $(date +%s) - S )); }}; head -1 /tmp/o; true",
+        "rm -f /tmp/o; : > /tmp/o; S=$(date +%s); ( ( printf '{}'; head -c 999 /dev/zero; sleep 85 ) | {} ) > /dev/null 2>&1 & i=0; while [ ! -s /tmp/o ] && [ $i -lt 100 ]; do sleep 1; i=$((i+1)); done; echo ELAPSED=$(( $(date +%s) - S )); head -1 /tmp/o; true",
         head("POST", "/post", "Content-Length: 1000\\r\\nContent-Type: application/octet-stream\\r\\n\\r\\n"),
         nc("/tmp/o")
     );
