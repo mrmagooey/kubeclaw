@@ -276,14 +276,9 @@ fn project_state_has_risks_593_to_596_and_the_corrections() {
             );
         }
     }
-    assert_eq!(
-        highest_risk(&raw),
-        598,
-        "the highest accepted risk is 598 (guard rewrites, docs_guard_rewrite_rejudge.rs)"
-    );
     assert!(
-        !raw.lines().any(|l| l.starts_with("599. **")),
-        "599 is the next free number"
+        highest_risk(&raw) >= 597,
+        "the highest accepted risk is at least 597 (docs_governance.rs pins the exact number)"
     );
     // Risk 126 no longer says only nested calls are affected; risk 496 names the two routes' own pools.
     let r126 = risk_text(&raw, 126);

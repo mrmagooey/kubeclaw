@@ -165,7 +165,7 @@ fn changelog_state_gaps_and_spec() {
             "299. **Prompt injection can propagate one level.**",
             "302. **RESOLVED**",
             "304. **RESOLVED**",
-            "305. **The chain limit bounds only chains whose links end in `start_agent`.**",
+            "305. **The chain limit bounds only chains whose links end in `start_agent`, a tool Job start or a capability task start.**",
             "295. **RESOLVED**",
             "316. **The metrics port is protected by NetworkPolicy only, and counters are per pod.**",
             "317. **At-most-once is not promised for the in-flight tool calls of a fenced run.**",

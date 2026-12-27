@@ -98,3 +98,4 @@ docs_broker_resilience
 docs_speaker_labels_summaries
 docs_secret_channel_gate
 docs_guard_rewrite_rejudge
+docs_schedule_controls

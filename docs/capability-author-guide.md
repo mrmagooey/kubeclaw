@@ -878,6 +878,8 @@ schedules".
   principal, and the quota buckets that come with it. Do not ask the operator
   for a turn schedule on your behalf.
 
+A turn your capability started has no `kubeclaw/schedule_turn`, and neither has a scheduled turn or a task follow-up: only a message from a person offers it. A fired prompt reaches the model after the line `[scheduled prompt written earlier by the assistant; not a message from the user]`; do not rely on a payload being read as the user's own words.
+
 ## 5e. Returning content: what the model and the user each see
 
 A tool result is MCP `CallToolResult` content. KubeClaw reads these blocks
@@ -2775,7 +2777,7 @@ Spec: `docs/specs/2026-11-23-v2-subagent-attachments.md`. Both tools take an opt
 
 ### Chains of background runs
 
-A follow-up turn that delivers a background run's result may start another run, so a chain can grow without a user in the loop. Each task and run records a `chain_depth`: inbound and scheduled turns are depth 0, and a follow-up turn's depth is 1 plus the largest depth of the tasks it delivers. `kubeclaw/start_agent` is refused with the fixed text `subagent chain limit reached` when the turn's depth is above `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` (default 3). The check runs before the per-turn slot and the quota, so a refusal spends nothing, and `kubeclaw/run_agent` is never checked. The limit bounds chains that continue through `start_agent` only (risk 305). Operator view: `docs/INSTALL.md`, "Operating subagents".
+A follow-up turn that delivers a background run's result may start another run, so a chain can grow without a user in the loop. Each task and run records a `chain_depth`: inbound and scheduled turns are depth 0, and a follow-up turn's depth is 1 plus the largest depth of the tasks it delivers. `kubeclaw/start_agent` is refused with the fixed text `subagent chain limit reached` when the turn's depth is above `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` (default 3). The check runs before the per-turn slot and the quota, so a refusal spends nothing, and `kubeclaw/run_agent` is never checked. A tool Job start and a capability task start (a `kubeclaw/task` handle in a tool result) are refused with the same text when the turn is deeper than the limit; for a capability task the call's result is replaced by that error, and the refusal writes one deny audit row with the reason `chain_limit_reached` on your capability (a refused Job start writes none). The limit bounds chains whose links end in `start_agent`, a tool Job start or a capability task start (risk 305). Operator view: `docs/INSTALL.md`, "Operating subagents".
 
 ### Limits to know
 

@@ -95,10 +95,10 @@ fn project_state_records_risks_441_to_444_and_the_narrowed_417() {
         assert_risk_exists(n);
     }
     let raw = read_raw("docs/PROJECT-STATE.md");
-    // The highest accepted risk moves with every new risk: risk 598 (a rewriting guard is not judged by itself, and the digest is unkeyed; the guard rewrites risk) is the last (docs_governance.rs pins it).
+    // The highest accepted risk moves with every new risk: risk 601 (the frame and the offer rule narrow, they do not remove, the model-written prompt; schedule controls) is the last (docs_governance.rs pins it).
     assert_eq!(
         highest_risk(&raw),
-        598,
+        601,
         "a new accepted risk changes the highest number: update this pin and docs_governance.rs"
     );
     assert_table_row(
