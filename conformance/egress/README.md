@@ -125,7 +125,7 @@ needs review. The list for `envoy` as it stands:
 | Case | Why Envoy differs |
 |---|---|
 | `path_body_form_stamped`, `path_basic_stamped`, `path_json_body_stamped`, `dynamic_body_positions_stamped` | body credential positions: ext_authz never sees the body, so the request is refused 403 `unsupported_position` (spec 6.3, D4; pre-approved); the refusal itself (control, 403 body, audit line, event, untouched upstream) is pinned on the real Envoy by the Envoy-only `envoy_unsupported_positions_are_refused_untouched`. The dynamic header, basic and query positions run on both planes in `dynamic_positions_stamped` |
-| `error_request_header_limit_recorded` | `max_request_headers_kb: 496` measures 507 828 bytes on Envoy against hyper's 507 904 (pre-approved ruling: fail closed) |
+| `error_request_header_limit_recorded` | `max_request_headers_kb: 496` measures 507 828 bytes on Envoy against hyper's 507 904 (pre-approved ruling: fail closed; the harness serves with hyper's default head limit, while the shipped Rust plane refuses a head over 64 KiB with `431`) |
 | `path_upstream_101_with_bare_websocket_upgrade_becomes_502` | a non-handshake `Upgrade: websocket` cannot be refused before ext_authz; its upstream 101 is answered 502 only when the upstream stream ends (NEW-DIVERGENCE) |
 | `errors_codec_laxity_differences` | Envoy's codec reads missing/odd `Host`, `content-length` with `chunked`, `HTTP/2.0` (served as 1.0), double spaces, broken chunks and asterisk-form differently from hyper; pinned by `envoy_codec_answers_are_pinned` (NEW-DIVERGENCE) |
 | `websocket_handshake_chunked_body_is_refused` | the codec hides `transfer-encoding: chunked` from ext_authz and ext_authz does not buffer an upgrade's body (NEW-DIVERGENCE) |

@@ -150,8 +150,13 @@ fn install_states_broker_memory_sizing_and_the_residual_limits() {
             "runs two decision passes (risk 596)",
             "Tokenless requests share one budget per (entry, peer address)",
             "Four or more colluding tokens can still use all of the global budget",
-            "An unauthenticated pod can still hold proxy-port connection slots",
-            "The `/verify` control route buffers up to 2 MiB before authenticating",
+            "An unauthenticated pod can hold at most 512 proxy-port connection slots",
+            "The `/verify` control route authenticates on its headers and only then reads its body",
+            "A request head larger than 64 KiB is refused `431`",
+            "At most 512 of those connections may come from one peer IP address",
+            "node-level SNAT",
+            "A static route's request body reservation is held until the upstream has answered its headers",
+            "relies on the NetworkPolicy",
             "does not drop a connection that sends no first byte",
         ],
     );
@@ -177,6 +182,7 @@ fn install_pool_text_variables_and_health_row() {
             "A broker that cannot bind it does not start",
             "the manifests probe 9008",
             "`request_headers_timeout: 10s`",
+            "`common_http_protocol_options.idle_timeout: 60s`",
             "no per-source connection limit",
             "no request-body budget",
             "no `request_timeout`",
@@ -239,7 +245,8 @@ fn project_state_has_risks_593_to_596_and_the_corrections() {
                 "bounds memory, not fairness across colluding holders",
                 "one identity holds at most 32 MiB",
                 "per (entry, peer address)",
-                "4096 connections renewed every 10 s",
+                "one peer address may hold at most 512 of the slots",
+                "node-level SNAT",
             ],
         ),
         (
@@ -254,7 +261,7 @@ fn project_state_has_risks_593_to_596_and_the_corrections() {
             596,
             &[
                 "verify an ed25519 token before any permit",
-                "`/verify/:entry_id` buffers up to 2 MiB before authenticating",
+                "`/verify/:entry_id` authenticates on its headers and reads its body (at most 2 MiB) only afterwards",
                 "for at most 60 s",
                 "a second DNS resolve and secret read",
             ],
@@ -383,6 +390,10 @@ fn the_manifests_and_the_chart_carry_the_figures() {
             read_raw(path).contains("request_headers_timeout: 10s"),
             "{path} carries request_headers_timeout: 10s"
         );
+        assert!(
+            read_raw(path).contains("idle_timeout: 60s"),
+            "{path} carries the 60 s connection idle timeout"
+        );
     }
     let values = read_raw("charts/kubeclaw/values.yaml");
     let at = values
@@ -412,6 +423,7 @@ fn the_documented_figures_match_the_source_defaults() {
     assert_eq!(secs(&src, "header_timeout"), 10);
     assert_eq!(secs(&src, "idle_timeout"), 60);
     assert_eq!(num(&src, "conn_cap"), 4096);
+    assert_eq!(num(&src, "peer_cap"), 512);
     assert_eq!(num(&src, "h2_max_streams"), 64);
     for needle in [
         "At most 192 MiB of request bodies",
@@ -422,6 +434,8 @@ fn the_documented_figures_match_the_source_defaults() {
         "A request body has 60 s in all",
         "64 KiB/s, checked after the first 5 s",
         "At most 4096 connections",
+        "At most 512 of those connections may come from one peer IP address",
+        "A request head larger than 64 KiB is refused `431`",
         "64 streams per connection",
     ] {
         assert!(install.contains(needle), "INSTALL lacks {needle:?}");
