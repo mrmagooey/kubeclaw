@@ -23,7 +23,7 @@ const BUCKETS: &[f64] = &[
 ];
 
 /// The `route` label values.
-pub const ROUTES: [&str; 11] = [
+pub const ROUTES: [&str; 12] = [
     "egress_events",
     "broker_jobs",
     "mcp",
@@ -35,6 +35,7 @@ pub const ROUTES: [&str; 11] = [
     "tasks",
     "task_self",
     "agent_runs",
+    "notices",
 ];
 
 /// Response extension a handler (or `Reason::render`) sets: the request's outcome for the metrics middleware.
@@ -43,7 +44,7 @@ pub struct GatewayOutcome(pub &'static str);
 
 static REQUESTS: CounterVec = CounterVec::new(
     "kubeclaw_gateway_requests_total",
-    "Workload gateway requests by route (mcp, messages, chat, embeddings, attachments, exchange, tasks, task_self, agent_runs) and outcome (ok, the refusal's wire code, method_not_found or invalid_request for a JSON-RPC error answer on mcp, already_finished for a second finish on a task's self route, egress_busy when the egress event write lock stayed busy (503), or client_closed when the request was dropped before a response head); the outcome reflects the response head only, so a stream that fails later still counts by its head status.",
+    "Workload gateway requests by route (mcp, messages, chat, embeddings, attachments, exchange, tasks, task_self, agent_runs, notices) and outcome (ok, the refusal's wire code, method_not_found or invalid_request for a JSON-RPC error answer on mcp, already_finished for a second finish on a task's self route, egress_busy when the egress event write lock stayed busy (503), or client_closed when the request was dropped before a response head); the outcome reflects the response head only, so a stream that fails later still counts by its head status.",
     &["route", "outcome"],
 );
 static REQUEST_SECONDS: HistogramVec = HistogramVec::new(
@@ -252,6 +253,7 @@ pub fn route_label(path: &str) -> Option<&'static str> {
         "/v1/service-token" => "exchange",
         "/v1/agent-runs" => "agent_runs",
         "/v1/egress-events" => "egress_events",
+        "/v1/notices" => "notices",
         "/v1/tasks" => "tasks",
         p if p.starts_with("/v1/broker/jobs/") => "broker_jobs",
         p if p.starts_with("/v1/agent-runs/") => "agent_runs",
@@ -590,6 +592,7 @@ mod tests {
             ("/v1/attachments/abc", "attachments"),
             ("/v1/service-token", "exchange"),
             ("/v1/tasks/x/complete", "tasks"),
+            ("/v1/notices", "notices"),
             ("/v1/tasks", "tasks"),
             ("/v1/tasks/x", "tasks"),
             ("/v1/tasks/x/extend", "tasks"),

@@ -30,6 +30,7 @@ pub mod permits;
 pub mod scope;
 pub(crate) mod service_window;
 pub mod task_self;
+pub(crate) mod notices;
 mod task_state;
 pub mod tasks;
 pub mod token_review;
@@ -1604,7 +1605,7 @@ async fn peer_method_fallback(axum::extract::State(state): axum::extract::State<
 
 /// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `POST /v1/chat/completions`,
 /// `GET /healthz`, `POST /mcp`, `POST /v1/agent-runs` (a background start), `GET /v1/agent-runs`, `GET /v1/agent-runs/:id`,
-/// `POST /v1/agent-runs/:id/cancel` (the read, list and cancel routes of capability-started runs), `POST /v1/tasks/:external_id/complete` and
+/// `POST /v1/agent-runs/:id/cancel` (the read, list and cancel routes of capability-started runs), `POST /v1/notices` (a capability's notice for a user who switched it on), `POST /v1/tasks/:external_id/complete` and
 /// `POST /v1/tasks/:external_id/delegation`, `POST /v1/tasks/:external_id/progress`, `GET /v1/tasks` (a capability's list of its own tasks), `GET /v1/tasks/:external_id` (a capability's read of its own task), `POST /v1/tasks/:external_id/extend` (it moves the deadline of its own running task later), `POST /v1/egress-events` (the broker's egress reports), the Job-side routes
 /// `POST /v1/tasks/self/progress`, `POST /v1/tasks/self/output` and `POST /v1/tasks/self/output/finish`
 /// (keyed by the delegation's own task id; the static `self` segment wins for these three paths only: matchit
@@ -1643,6 +1644,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route(
             "/v1/agent-runs/:id/cancel",
             post(agent_runs_bg::cancel_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/notices",
+            post(notices::notices_handler).fallback(method_not_allowed),
         )
         .route(
             "/v1/tasks",
@@ -1815,6 +1820,7 @@ mod tests {
             ("embeddings", "POST", "/v1/embeddings"),
             ("attachments", "GET", "/v1/attachments/h"),
             ("tasks", "POST", "/v1/tasks/t1/complete"),
+            ("notices", "POST", "/v1/notices"),
             ("tasks", "GET", "/v1/tasks"),
             ("tasks", "GET", "/v1/tasks/t1"),
             ("tasks", "POST", "/v1/tasks/t1/extend"),
@@ -1852,6 +1858,11 @@ mod tests {
         let req = axum::http::Request::builder().method("GET").uri("/mcp").body(axum::body::Body::empty()).unwrap();
         assert_eq!(app.clone().oneshot(req).await.unwrap().status(), 405);
         assert!(series("mcp", "method_not_allowed") >= before + 1.0);
+        // The notice route is POST only.
+        let before = series("notices", "method_not_allowed");
+        let req = axum::http::Request::builder().method("GET").uri("/v1/notices").body(axum::body::Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), 405);
+        assert!(series("notices", "method_not_allowed") >= before + 1.0);
         // The list route is GET only.
         let before = series("tasks", "method_not_allowed");
         let req = axum::http::Request::builder().method("POST").uri("/v1/tasks").body(axum::body::Body::empty()).unwrap();

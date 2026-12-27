@@ -85,6 +85,12 @@ pub enum Reason {
     TaskProgressRateLimited {
         retry_after_secs: u64,
     },
+    /// Notices: the text is empty after cleaning (`400`).
+    InvalidText,
+    /// Notices: the 21st notice of the hour for one user and capability; `Retry-After` is rendered (whole seconds, 1 to 3600).
+    NoticeRateLimited {
+        retry_after_secs: u64,
+    },
     /// Attachment handles: the delegation is not bound to a conversation (a service token).
     NoConversation,
     /// Attachment handles: unknown, malformed or foreign handle (one indistinguishable outcome).
@@ -215,10 +221,20 @@ impl Reason {
         }
     }
 
-    /// The `/mcp` tool-gate refusals (all 403 `permission_error`), split out of `parts`.
+    /// The `/mcp` tool-gate refusals (403 `permission_error`) and the two `POST /v1/notices` refusals no other route shares, split out of `parts`.
     fn tool_gate_parts(self) -> (StatusCode, &'static str, &'static str) {
         use StatusCode as S;
         match self {
+            Reason::InvalidText => (
+                S::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_text: text is empty after cleaning",
+            ),
+            Reason::NoticeRateLimited { .. } => (
+                S::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "rate_limited: at most 20 notices per user per capability per hour; see retry-after",
+            ),
             Reason::ToolNotAllowed => (
                 S::FORBIDDEN,
                 "permission_error",
@@ -315,7 +331,7 @@ impl Reason {
             | Reason::OutsideRunScope
             | Reason::OutsideKeyScope
             | Reason::ApprovalRequired | Reason::GuardHopsRequired | Reason::TaskDeadlineTooClose | Reason::IdempotencyKeyUsed | Reason::RequestInProgress | Reason::TooManyRuns | Reason::CapacityReached | Reason::StartBusy | Reason::DatabaseBusy | Reason::TargetScopeInvalid | Reason::TargetScopeRequired | Reason::TargetScopeConflict | Reason::TargetScopeTooLate
-            | Reason::TaskSpendExceeded(_) | Reason::TaskSpendUnavailable => self.tool_gate_parts(),
+            | Reason::TaskSpendExceeded(_) | Reason::TaskSpendUnavailable | Reason::InvalidText | Reason::NoticeRateLimited { .. } => self.tool_gate_parts(),
             Reason::WrongKind => (
                 S::FORBIDDEN,
                 "permission_error",
@@ -504,6 +520,7 @@ impl Reason {
             }
             ConflictingCredentials
             | InvalidRequest(_)
+            | InvalidText
             | ModelNotAllowed
             | MethodNotAllowed
             | BodyReadTimeout
@@ -532,6 +549,7 @@ impl Reason {
             | UsageBudgetExceeded { .. }
             | ExchangeRateLimited { .. }
             | TaskProgressRateLimited { .. }
+            | NoticeRateLimited { .. }
             | TooManyRuns
             | CapacityReached
             | ConcurrencyCap => "rate_limit_error",
@@ -585,6 +603,7 @@ impl Reason {
         | Reason::ServiceBudgetExceeded { retry_after_secs }
         | Reason::UsageBudgetExceeded { retry_after_secs }
         | Reason::ExchangeRateLimited { retry_after_secs }
+        | Reason::NoticeRateLimited { retry_after_secs }
         | Reason::TaskProgressRateLimited { retry_after_secs } = self
         {
             resp.headers_mut()
@@ -751,6 +770,8 @@ mod tests {
             (Reason::CapacityReached, S::TOO_MANY_REQUESTS, "rate_limit_error"),
             (Reason::TaskSpendExceeded(crate::task_budget::Metric::Tokens), S::TOO_MANY_REQUESTS, "rate_limit_error"),
             (Reason::TaskSpendUnavailable, S::SERVICE_UNAVAILABLE, "api_error"),
+            (Reason::InvalidText, S::BAD_REQUEST, "invalid_request_error"),
+            (Reason::NoticeRateLimited { retry_after_secs: 5 }, S::TOO_MANY_REQUESTS, "rate_limit_error"),
             (
                 Reason::UsageBudgetExceeded { retry_after_secs: 1 },
                 S::TOO_MANY_REQUESTS,
@@ -1186,6 +1207,8 @@ mod tests {
             (Reason::CallEnded, S::UNAUTHORIZED, "authentication_error", "call_ended"),
             (Reason::TaskSpendExceeded(crate::task_budget::Metric::Cost), S::TOO_MANY_REQUESTS, "rate_limit_error", "task_spend_exceeded"),
             (Reason::TaskSpendUnavailable, S::SERVICE_UNAVAILABLE, "server_error", "task_spend_unavailable"),
+            (Reason::InvalidText, S::BAD_REQUEST, "invalid_request_error", "invalid_text"),
+            (Reason::NoticeRateLimited { retry_after_secs: 5 }, S::TOO_MANY_REQUESTS, "rate_limit_error", "rate_limited"),
             (Reason::UsageBudgetExceeded { retry_after_secs: 60 }, S::TOO_MANY_REQUESTS, "rate_limit_error", "usage_budget_exceeded"),
             (Reason::ServiceBudgetExceeded { retry_after_secs: 9 }, S::TOO_MANY_REQUESTS, "rate_limit_error", "service_budget_exceeded"),
         ];
@@ -1255,12 +1278,14 @@ mod tests {
             Reason::CallEnded => 60,
             Reason::TaskSpendExceeded(_) => 61,
             Reason::TaskSpendUnavailable => 62,
+            Reason::InvalidText => 63,
+            Reason::NoticeRateLimited { .. } => 64,
         };
         let mut covered: Vec<usize> = rows.iter().map(|r| index(&r.0)).collect();
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..63).collect::<Vec<_>>(),
+            (0..65).collect::<Vec<_>>(),
             "every Reason has exactly one row"
         );
         for (reason, status, ty, code) in rows {
@@ -1276,6 +1301,7 @@ mod tests {
                         | Reason::UsageBudgetExceeded { .. }
                         | Reason::ExchangeRateLimited { .. }
                         | Reason::TaskProgressRateLimited { .. }
+                        | Reason::NoticeRateLimited { .. }
                         | Reason::OutputBusy
                         | Reason::CapacityReached
                         | Reason::TooManyRuns

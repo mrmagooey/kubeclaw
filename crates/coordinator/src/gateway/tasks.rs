@@ -178,9 +178,10 @@ pub(super) struct Identity {
 pub(super) async fn check_kind_and_via(
     state: &GatewayState,
     claims: &DelegationClaims,
+    bucket: &str,
 ) -> Result<Identity, Reason> {
     let resource = format!(
-        "task-probe:{}",
+        "{bucket}:{}",
         claims
             .via
             .strip_prefix("capability:")
@@ -223,6 +224,7 @@ pub(super) async fn admit_caller(
     state: &GatewayState,
     claims: &DelegationClaims,
     id: Identity,
+    declared: fn(&registry::Uses) -> bool,
 ) -> Result<Caller, Reason> {
     let Identity {
         principal,
@@ -236,7 +238,7 @@ pub(super) async fn admit_caller(
     let Some(manifest) = manifest else {
         return Err(refuse(state, principal, &claims.via, &resource, Reason::ViaUnknown, None).await);
     };
-    if !manifest.uses.tasks {
+    if !declared(&manifest.uses) {
         return Err(refuse(
             state,
             principal,
@@ -324,9 +326,9 @@ async fn complete_run(
     drop(pre_auth);
     check_id(external_id)?;
     // Kind and `via` (cheap, audited): still before the scarce completion permit and the body read.
-    let identity = check_kind_and_via(state, &claims).await?;
+    let identity = check_kind_and_via(state, &claims, "task-probe").await?;
     // 3. Authority and the task row BEFORE any permit: a capability with no such task holds nothing (C9-1).
-    let caller = admit_caller(state, &claims, identity).await?;
+    let caller = admit_caller(state, &claims, identity, |u| u.tasks).await?;
     // An erased row answers like an unknown id on every task route (the read, the extension and these three).
     let found = task::find_by_external_id(&state.pool, "capability", &caller.capability, external_id)
         .await
@@ -443,10 +445,10 @@ async fn progress_run(
     let _permit = state.take_route(Pool::Other, &claims)?;
     drop(pre_auth);
     check_id(external_id)?;
-    let identity = check_kind_and_via(state, &claims).await?;
+    let identity = check_kind_and_via(state, &claims, "task-probe").await?;
     let bytes = read_capped_body_with(state, &headers, body, PROGRESS_BODY_CAP_BYTES).await?;
     let note = parse_progress(&bytes)?;
-    let caller = admit_caller(state, &claims, identity).await?;
+    let caller = admit_caller(state, &claims, identity, |u| u.tasks).await?;
     // An erased row answers like an unknown id (one extra read; the write below still decides everything else).
     let found = task::find_by_external_id(&state.pool, "capability", &caller.capability, external_id)
         .await
@@ -505,10 +507,10 @@ async fn delegation_run(
     let _permit = state.take_route(Pool::Other, &claims)?;
     drop(pre_auth);
     check_id(external_id)?;
-    let identity = check_kind_and_via(state, &claims).await?;
+    let identity = check_kind_and_via(state, &claims, "task-probe").await?;
     // The body is read (slowloris deadline, normal cap) and ignored, only for an authenticated caller.
     let _ = read_capped_body_with(state, &headers, body, BODY_CAP_BYTES).await?;
-    let caller = admit_caller(state, &claims, identity).await?;
+    let caller = admit_caller(state, &claims, identity, |u| u.tasks).await?;
     let Some(row) =
         task::find_by_external_id(&state.pool, "capability", &caller.capability, external_id)
             .await

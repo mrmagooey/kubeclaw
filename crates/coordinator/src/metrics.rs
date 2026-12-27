@@ -42,6 +42,7 @@ pub fn render_all() -> String {
     crate::task::cap_notice::render(&mut out);
     crate::turn::metrics::render(&mut out);
     crate::gateway::metrics::render(&mut out);
+    crate::gateway::notices::render(&mut out);
     out
 }
 
