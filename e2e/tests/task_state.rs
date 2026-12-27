@@ -347,8 +347,9 @@ fn a_capability_reads_and_extends_its_own_task() -> Result<()> {
         "the read shows the extended deadline: {after}"
     );
     let admin = w.admin.json(&["task", "get", &p.id])?;
+    // The admin API writes instants at millisecond precision; the gateway keeps the stored precision.
     ensure!(
-        instant(&admin, "deadline_at")? == extended,
+        instant(&admin, "deadline_at")?.timestamp_millis() == extended.timestamp_millis(),
         "the admin view shows the extended deadline: {admin}"
     );
 
