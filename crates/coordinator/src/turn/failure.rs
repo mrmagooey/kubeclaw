@@ -369,7 +369,7 @@ mod tests {
     fn from_background_start_types_the_chain_text_as_quota_exceeded() {
         let e = |t: &str| json!({"content": [{"type": "text", "text": t}], "isError": true});
         assert_eq!(from_background_start(&e(crate::turn::agent::CHAIN_LIMIT_REACHED)), Some(FailureCode::QuotaExceeded));
-        assert_eq!(from_background_start(&e("subagent chain limit reached, really")), Some(FailureCode::ToolUnavailable), "a different text stays unavailable");
+        assert_eq!(from_background_start(&e("follow-up chain limit reached, really")), Some(FailureCode::ToolUnavailable), "a different text stays unavailable");
     }
 
     #[test]

@@ -4248,7 +4248,7 @@ async fn a_parent_past_the_chain_limit_starts_nothing_and_spends_nothing() {
     let BackgroundRunOutcome::NotAvailable { text, .. } = outcome else {
         panic!("{outcome:?}")
     };
-    assert_eq!(text, "subagent chain limit reached");
+    assert_eq!(text, "follow-up chain limit reached");
     assert_eq!(spend_snapshot(&w).await, before);
     assert_eq!(
         (agent_tasks(&w.pool).await, parent_nested_calls(&w).await),

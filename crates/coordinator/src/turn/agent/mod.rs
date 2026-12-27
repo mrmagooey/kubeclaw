@@ -41,7 +41,7 @@ pub const API_VIA: &str = "api";
 /// profile whose model is no longer allowed: the model cannot tell them apart.
 pub const PROFILE_NOT_AVAILABLE: &str = "agent profile not available";
 /// The refusal of a `start_agent` from a follow-up turn deeper than `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` (D1).
-pub const CHAIN_LIMIT_REACHED: &str = "subagent chain limit reached";
+pub const CHAIN_LIMIT_REACHED: &str = "follow-up chain limit reached";
 /// N2: the fixed refusal of a nested run above `KUBECLAW_AGENT_MAX_RUN_DEPTH`.
 pub const NESTING_TOO_DEEP: &str = "subagent runs cannot be nested this deep";
 /// The per-turn cap (`KUBECLAW_AGENT_MAX_PER_TURN`).
