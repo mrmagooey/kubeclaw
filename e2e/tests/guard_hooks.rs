@@ -660,7 +660,7 @@ fn a_rewrite_is_judged_by_the_other_guard_and_keeps_its_note() -> Result<()> {
 
     // 4. note survival: echo also guards results; the redacted result of a rewritten call still leads with the note
     let both = json!({"name": "echo", "image": format!("ghcr.io/kubeclaw/echo@sha256:{DIGEST}"), "endpoint": ECHO_ENDPOINT,
-                      "credentials": [], "hooks": [CALL, RES], "hook_config": {CALL: {"budget_secs": 10}, RES: {"budget_secs": 10}}});
+                      "credentials": [], "hooks": [CALL, RES], "hook_config": {CALL: {"budget_secs": 10}, RES: {"include_content": true, "budget_secs": 10}}});
     admin_put(&admin, &["registry", "put", "capability"], &both)?;
     let conv = unique("gh-pn");
     let out = adapter.say(USER, &conv, &call("x guard-call-rewrite guard-redact y"), &unique("k"))?;
