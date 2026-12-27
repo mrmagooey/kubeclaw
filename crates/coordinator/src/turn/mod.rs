@@ -2793,6 +2793,33 @@ async fn dispatch_tool_call(
     }
 }
 
+/// The `kubeclaw/tasks_allowed` hint from what the call already knows: `None` when the manifest declares no `uses.tasks`, else `Some(false)`
+/// inside an agent run, past the follow-up chain limit, or with no active service principal, and `Some(true)` otherwise. Quota and the
+/// running-task cap stay out: they change during the call. `principal_active` is read only when the earlier conditions leave it open.
+fn tasks_allowed_decision(declares_tasks: bool, in_run: bool, past_chain_limit: bool, principal_active: Option<bool>) -> Option<bool> {
+    declares_tasks.then(|| !in_run && !past_chain_limit && principal_active.unwrap_or(true))
+}
+
+/// The hint for one call. The service-principal read (one indexed lookup, the test of a task start's step 1) happens only for a capability
+/// that declares tasks, outside a run and within the chain limit; a failed read leaves the hint `true`, as before.
+async fn tasks_allowed_hint(deps: &TurnDeps, ctx: &TurnContext, capability: &kubeclaw_store::capability::CapabilityRow, upstream: bool) -> Option<bool> {
+    let declares = capability.uses.tasks;
+    let in_run = ctx.agent_run().is_some();
+    let past = declares && !in_run && crate::task::turn_past_chain_limit(deps, &ctx.turn_id.0);
+    let active = if declares && !upstream && !in_run && !past {
+        match crate::task::capability_service_principal_active(&deps.pool, &capability.name).await {
+            Ok(a) => Some(a),
+            Err(e) => {
+                tracing::warn!(error = ?e, capability = ?capability.name, "reading the service principal for the tasks hint failed");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    tasks_allowed_decision(declares, in_run, past, active)
+}
+
 /// The request `_meta` of a model-visible capability call: empty for an upstream capability, which receives nothing KubeClaw-minted.
 fn capability_call_context(
     upstream: bool,
@@ -2801,7 +2828,7 @@ fn capability_call_context(
     window: u32,
     group_size: usize,
     user_creds: Option<&CapabilityUserCredentials>,
-    declares_tasks: bool,
+    tasks_allowed: Option<bool>,
 ) -> CallContext {
     if upstream {
         return CallContext::default();
@@ -2811,7 +2838,7 @@ fn capability_call_context(
         tool_use_id: Some(tool_use_id.to_string()),
         max_response_bytes: Some(context::response_budget_bytes(window, group_size)),
         agent_run_id: ctx.agent_run().map(|r| r.to_string()),
-        tasks_allowed: declares_tasks.then(|| ctx.agent_run().is_none()),
+        tasks_allowed,
         user_services: user_creds.map(|u| u.services.clone()).unwrap_or_default(),
         ..CallContext::default()
     }
@@ -3232,7 +3259,7 @@ async fn dispatch_external_tool_call(
 
             // A transport error becomes an `isError` result to the model, not a turn error. Fail open per architecture §7.2.
             let epoch = deps.health.epoch(&capability.name);
-            let mut call_ctx = capability_call_context(upstream, ctx, tool_use_id, window, meta.group_size, user_creds.as_ref(), capability.uses.tasks);
+            let mut call_ctx = capability_call_context(upstream, ctx, tool_use_id, window, meta.group_size, user_creds.as_ref(), tasks_allowed_hint(deps, ctx, capability, upstream).await);
             call_ctx.call_timeout = Some(effective);
             call_ctx.progress_task = bounds.background_task;
             // Direct keeps today's `call_tool_with_meta` call EXACTLY; only a broker target uses the new surface (no delegation, no
@@ -8128,13 +8155,30 @@ mod tests {
         };
         let model = turn(TurnKind::Inbound);
         let run = turn(TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: false, depth: 0, nest: false, scope_task: None, budget_root: None });
-        let call = |upstream, ctx: &TurnContext, declares| capability_call_context(upstream, ctx, "u1", 200_000, 1, None, declares);
+        let call = |upstream, ctx: &TurnContext, declares: bool| {
+            let hint = super::tasks_allowed_decision(declares, ctx.agent_run().is_some(), false, Some(true));
+            capability_call_context(upstream, ctx, "u1", 200_000, 1, None, hint)
+        };
         assert_eq!(call(false, &model, false).tasks_allowed, None, "not declared");
         assert_eq!(call(false, &run, false).tasks_allowed, None, "not declared, inside a run");
         assert_eq!(call(false, &model, true).tasks_allowed, Some(true));
         assert_eq!(call(false, &turn(TurnKind::Scheduled), true).tasks_allowed, Some(true), "a scheduled turn is not a run");
         assert_eq!(call(false, &run, true).tasks_allowed, Some(false));
         assert_eq!(call(true, &model, true), crate::capability::CallContext::default(), "upstream gets the default context");
+    }
+
+    #[test]
+    fn tasks_allowed_is_false_past_the_chain_limit_and_without_a_service_principal() {
+        use super::tasks_allowed_decision as d;
+        use crate::task::chain_limit_refused as past;
+        // Depth at the limit still allows; one past it does not (the comparison a task start uses).
+        assert_eq!(d(true, false, past(3, 3), Some(true)), Some(true), "at the limit");
+        assert_eq!(d(true, false, past(4, 3), Some(true)), Some(false), "one past the limit");
+        assert_eq!(d(true, false, past(1, 0), Some(true)), Some(false), "limit 0 refuses every follow-up");
+        assert_eq!(d(true, false, false, Some(false)), Some(false), "no active service principal");
+        assert_eq!(d(true, false, false, Some(true)), Some(true));
+        assert_eq!(d(true, true, false, Some(true)), Some(false), "inside a run");
+        assert_eq!(d(false, false, true, Some(false)), None, "undeclared stays absent");
     }
 
     #[test]

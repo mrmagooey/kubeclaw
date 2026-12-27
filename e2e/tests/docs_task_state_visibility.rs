@@ -276,6 +276,9 @@ fn the_meta_row_and_the_hint_wording_are_present() {
             "`true` means a returned task handle may start a task, not that it will",
             "It is `true` in a model's turn and in a scheduled turn, and `false` in a foreground run, a background run and an agent-run API run",
             "It is absent on hooks and lifecycle calls, on a nested `/mcp` call and on an upstream (broker) target",
+            "It is also `false` when the turn is a follow-up deeper than the follow-up chain limit (`KUBECLAW_AGENT_MAX_CHAIN_DEPTH`",
+            "and when the capability has no active service principal",
+            "the flag does not reflect the quota or the running-task limit",
             "Treat the key as a hint",
         ],
     );
