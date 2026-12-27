@@ -157,28 +157,96 @@ grep -q '^::error::thread .a::b. panicked at x.rs:3:5:%0Aboom' "$T/ann"; check "
 PATH="$T/bin:$PATH" "$CI" test-coordinator-lib > "$T/noann" 2>&1
 ! grep -q '^::error::' "$T/noann"; check "no annotations without GITHUB_ACTIONS" $?
 
-# A hung test binary: each coordinator integration test binary runs under a time limit. A stub cargo builds instantly, then hangs
-# in a child process for the first binary of shard 1/16 (the others pass); the limit is cut to 2 s. The step must fail, name the
-# binary, annotate it under GITHUB_ACTIONS=true only, and leave no child behind.
-first_it="$("$CI" test-coordinator-it --plan 16 | awk -F'\t' '$1 == 1 { print $2; exit }')"
-cat > "$T/bin/cargo" <<STUB
+# A hung test binary: each coordinator integration test binary runs under a time limit. A stub cargo builds instantly; the binaries
+# named in STUB_HANG hang in a child process (STUB_IGNORE_TERM: also ignoring TERM, so only the KILL after -k ends them), those
+# named in STUB_FAIL exit 101, the rest pass. The limit is cut to 2 s and the kill grace to 1 s. Shard 1/8 supplies the stems.
+mapfile -t its < <("$CI" test-coordinator-it --plan 8 | awk -F'\t' '$1 == 1 { print $2 }')
+[ "${#its[@]}" -ge 5 ]; check "shard 1/8 has at least 5 binaries for the hang checks (${#its[@]})" $?
+cat > "$T/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
-case "\$*" in
-  *--no-run*) exit 0 ;;
-  *"--test $first_it"*) sleep 300 & echo \$! > "$T/child.pid"; wait ;;
-  *) echo "test result: ok. 1 passed" ;;
+case "$*" in *--no-run*) exit 0 ;; esac
+stem=""
+while [ $# -gt 0 ]; do [ "$1" = --test ] && stem="$2"; shift; done
+echo "$stem" >> "$STUB_DIR/ran"
+case ",${STUB_HANG:-}," in
+  *",$stem,"*)
+    [ -z "${STUB_IGNORE_TERM:-}" ] || trap '' TERM
+    sleep 300 &
+    echo $! >> "$STUB_DIR/pids"
+    wait ;;
 esac
+case ",${STUB_FAIL:-}," in *",$stem,"*) echo "test result: FAILED. 0 passed; 1 failed"; exit 101 ;; esac
+echo "test result: ok. 1 passed"
 STUB
 chmod +x "$T/bin/cargo"
-CI_IT_BINARY_TIMEOUT=2 GITHUB_ACTIONS=true PATH="$T/bin:$PATH" "$CI" test-coordinator-it 1/16 > "$T/hang" 2>&1; rc=$?
+# dead PID: gone, or a zombie nobody reaped (state Z, e.g. when PID 1 does not reap), polled for up to 5 s
+is_dead() {
+  local i st
+  for i in $(seq 1 50); do
+    st="$(ps -o stat= -p "$1" 2> /dev/null | tr -d ' ')"
+    case "$st" in ""|Z*) return 0 ;; esac
+    sleep 0.1
+  done
+  return 1
+}
+hang_run() { # hang_run <out> [env assignments...]: shard 1/8 with a fresh stub state dir
+  local out="$1"; shift
+  rm -rf "$T/stub"; mkdir -p "$T/stub"; : > "$T/stub/ran"; : > "$T/stub/pids"
+  env STUB_DIR="$T/stub" CI_IT_BINARY_TIMEOUT=2 CI_IT_KILL_GRACE=1 PATH="$T/bin:$PATH" "$@" "$CI" test-coordinator-it 1/8 > "$out" 2>&1
+}
+
+hang_run "$T/hang" GITHUB_ACTIONS=true STUB_HANG="${its[0]}"; rc=$?
 [ "$rc" != 0 ]; check "a hung test binary fails the step (exit $rc)" $?
-grep -q "^::error::test binary $first_it timed out after 2s" "$T/hang"; check "a hung test binary is named in an annotation" $?
-grep -q "test binary $first_it finished in" "$T/hang"; check "each test binary's elapsed time is printed" $?
-sleep 0.5
-! kill -0 "$(cat "$T/child.pid")" 2> /dev/null; check "the time limit kills the child process of the hung binary" $?
-CI_IT_BINARY_TIMEOUT=2 PATH="$T/bin:$PATH" "$CI" test-coordinator-it 1/16 > "$T/hang2" 2>&1; rc=$?
+grep -q "^::error::test binary ${its[0]} timed out after 2s" "$T/hang"; check "a hung test binary is named in an annotation" $?
+grep -q "test binary ${its[0]} finished in" "$T/hang"; check "each test binary's elapsed time is printed" $?
+is_dead "$(head -n 1 "$T/stub/pids")"; check "the time limit kills the child process of the hung binary" $?
+[ "$(wc -l < "$T/stub/ran")" = "${#its[@]}" ]; check "one timeout does not stop the remaining binaries" $?
+grep -q "^::error::failed test binaries: ${its[0]}" "$T/hang"; check "the failed binaries are annotated" $?
+
+hang_run "$T/hang2" STUB_HANG="${its[0]}"; rc=$?
 [ "$rc" != 0 ] && grep -q "TIMED OUT" "$T/hang2" && ! grep -q '^::error::' "$T/hang2"
 check "without GITHUB_ACTIONS a hung binary still fails and is named, without annotations" $?
+
+# A binary that ignores TERM is ended by the KILL (exit 137) and still counted as a timeout.
+hang_run "$T/hang3" GITHUB_ACTIONS=true STUB_HANG="${its[0]}" STUB_IGNORE_TERM=1; rc=$?
+[ "$rc" != 0 ] && grep -q "^::error::test binary ${its[0]} timed out" "$T/hang3" && grep -q "(exit 137)" "$T/hang3"
+check "a binary that ignores TERM is killed after the grace and reported as timed out" $?
+is_dead "$(head -n 1 "$T/stub/pids")"; check "the TERM-ignoring child is dead afterwards" $?
+
+# A failing binary (101) next to a hang: both are reported, and the later binaries still ran.
+hang_run "$T/mix" GITHUB_ACTIONS=true STUB_HANG="${its[1]}" STUB_FAIL="${its[0]}"; rc=$?
+[ "$rc" != 0 ]; check "a failure next to a hang fails the step" $?
+[ "$(wc -l < "$T/stub/ran")" = "${#its[@]}" ]; check "the binaries after a failure and a hang still ran" $?
+grep -q "failed test binaries: ${its[0]} ${its[1]}" "$T/mix" && ! grep -q "TIMED OUT.*${its[0]}" "$T/mix"
+check "the failure is listed without being called a timeout" $?
+! grep -q "cut short" "$T/mix"; check "one timeout does not cut the shard short" $?
+
+# Two timeouts stop the shard: the rest is not run, and says so.
+hang_run "$T/cut" GITHUB_ACTIONS=true STUB_HANG="${its[0]},${its[1]}"; rc=$?
+[ "$rc" != 0 ]; check "two timeouts fail the step" $?
+[ "$(wc -l < "$T/stub/ran")" = 2 ]; check "after two timeouts no further binary runs" $?
+grep -q "^::error::shard 1/8 cut short after 2 timed-out test binaries" "$T/cut" && grep -q "${its[2]}" "$T/cut"
+check "the cut-short shard is annotated and names what did not run" $?
+hang_run "$T/cut2" CI_IT_MAX_TIMEOUTS=1 STUB_HANG="${its[0]}"; rc=$?
+[ "$rc" != 0 ] && [ "$(wc -l < "$T/stub/ran")" = 1 ]; check "CI_IT_MAX_TIMEOUTS=1 stops after the first timeout" $?
+
+# CI_IT_BINARY_TIMEOUT is validated; 0 disables the limit.
+for bad in abc -1 1.5 1000; do
+  hang_run "$T/bad" CI_IT_BINARY_TIMEOUT="$bad"; rc=$?
+  [ "$rc" = 2 ] && grep -q "CI_IT_BINARY_TIMEOUT" "$T/bad"; check "CI_IT_BINARY_TIMEOUT='$bad' is refused with exit 2 (exit $rc)" $?
+done
+hang_run "$T/zero" CI_IT_BINARY_TIMEOUT=0; rc=$?
+[ "$rc" = 0 ]; check "CI_IT_BINARY_TIMEOUT=0 runs without a limit (exit $rc)" $?
+
+# TERM sent to ci.sh reaches the tests, although timeout runs them in its own process group.
+rm -rf "$T/stub"; mkdir -p "$T/stub"; : > "$T/stub/ran"; : > "$T/stub/pids"
+STUB_DIR="$T/stub" STUB_HANG="${its[0]}" PATH="$T/bin:$PATH" "$CI" test-coordinator-it 1/8 > "$T/sig" 2>&1 &
+cpid=$!
+for i in $(seq 1 100); do [ -s "$T/stub/pids" ] && break; sleep 0.1; done
+kill -TERM "$cpid"; wait "$cpid"; rc=$?
+[ "$rc" = 143 ]; check "TERM to ci.sh ends it with 143 (exit $rc)" $?
+is_dead "$(head -n 1 "$T/stub/pids")"; check "TERM to ci.sh also ends the running test binary" $?
+[ "$(wc -l < "$T/stub/ran")" = 1 ]; check "TERM to ci.sh does not start the next binary" $?
 
 # LC_ALL=C is scoped to sort/comm, not exported to every cargo child
 ! grep -qE '^[[:space:]]*export LC_ALL' "$CI"; check "ci.sh does not export LC_ALL globally" $?
