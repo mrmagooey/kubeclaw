@@ -108,7 +108,7 @@ fn install_has_the_rust_plane_subsection_with_the_numbers_and_the_scope() {
             "`503` with the body `body budget exhausted` and `Retry-After: 1`",
             "`408` when a body misses its deadline or its rate floor",
             "a client retries with backoff",
-            "A tool that opens very many connections at once is refused sooner than before",
+            "At the cap new connections wait in the listen backlog for longer instead of being refused",
             "`kubeclaw_broker_body_budget_refused_total{reason}`",
             "probes keep working at the cap",
         ],
@@ -123,11 +123,13 @@ fn install_states_broker_memory_sizing_and_the_residual_limits() {
         "INSTALL broker memory",
         &section,
         &[
-            "must cover the 192 MiB body budget times the number of copies held while a body is read and sent",
+            "The budget counts declared bytes",
             "plus the catalog, the keyring and per-connection state",
             "raise `broker.resources` (chart) or patch the Deployment",
             "do not try to lower the budget, which is not configurable",
             "watch the broker's working-set memory",
+            "roughly 2 x 192 MiB at a full budget",
+            "a keep-alive connection that idles past 10 s and then sends a request is not reset",
             "`OOMKilled`",
             "The broker Deployment changes (probe port 9008",
             "rolls once",
@@ -289,7 +291,7 @@ fn project_state_has_risks_592_to_595_and_the_corrections() {
         &r496,
         &[
             "the broker's own reports have their own pools (`egress` 8 and `broker_jobs` 32, for the Job registry)",
-            "Pre-auth is still shared by every other route",
+            "Pre-auth is still shared by every route except those two",
         ],
     );
 }

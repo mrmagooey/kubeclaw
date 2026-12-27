@@ -101,7 +101,12 @@ async fn read_frames(
     let start = Instant::now();
     let mut checks = interval_at(start + limits.rate_floor_after, Duration::from_secs(1));
     checks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut buf: Vec<u8> = Vec::new();
+    // A declared length was reserved against the budget before this read, so the buffer is sized once to it (never above the
+    // cap); a chunked body grows as it arrives.
+    let mut buf: Vec<u8> = match declared {
+        Some(n) => Vec::with_capacity(n.min(limits.body_max_bytes as u64) as usize),
+        None => Vec::new(),
+    };
     loop {
         tokio::select! {
             frame = body.frame() => match frame {
