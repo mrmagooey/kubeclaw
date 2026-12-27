@@ -158,6 +158,23 @@ fn uses_tasks_round_trips_is_omitted_when_false_and_does_not_make_uses_non_empty
 }
 
 #[test]
+fn uses_notices_round_trips_is_omitted_when_false_and_is_ignored_by_is_empty() {
+    let declared = Uses { notices: true, ..Default::default() };
+    let json = serde_json::to_value(&declared).unwrap();
+    assert_eq!(json, serde_json::json!({"llm": false, "capabilities": [], "notices": true}));
+    assert_eq!(serde_json::from_value::<Uses>(json).unwrap(), declared);
+    assert_eq!(
+        serde_json::to_value(Uses { notices: false, ..Default::default() }).unwrap(),
+        serde_json::json!({"llm": false, "capabilities": []}),
+        "an undeclared notices is omitted: existing manifests serialise unchanged"
+    );
+    assert!(declared.is_empty(), "notices is not a gateway target, so it mints no delegation");
+    let (decoded, log) = decode(serde_json::json!({"notices": true}));
+    assert!(!log.contains("malformed uses JSONB"), "{log}");
+    assert!(decoded.notices);
+}
+
+#[test]
 fn uses_attachments_round_trips_is_omitted_when_false_and_makes_uses_non_empty() {
     let declared = Uses { attachments: true, ..Default::default() };
     let json = serde_json::to_value(&declared).unwrap();

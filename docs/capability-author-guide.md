@@ -25,7 +25,7 @@ Add the optional `uses` property to your tool or capability manifest (absent
 means nothing is declared):
 
 ```json
-"uses": { "llm": true, "embeddings": true, "chat": true, "attachments": true, "tasks": true, "agents": ["profile"], "capabilities": ["other_capability"] }
+"uses": { "llm": true, "embeddings": true, "chat": true, "attachments": true, "tasks": true, "notices": true, "agents": ["profile"], "capabilities": ["other_capability"] }
 ```
 
 - `llm`: boolean, allows `POST /v1/messages`.
@@ -38,6 +38,7 @@ means nothing is declared):
   from 1 to 1000000000000, at least one member, no other member: `tokens` caps the tokens counted and `cost_microusd` the priced cost in millionths of a US dollar. The operator's ceiling on the model spend of each task you
   start and everything started inside it (section 5q, "Task budgets"). You cannot raise it; you may narrow it per task with `budget`
   in the task metadata (section 5g). A manifest edit changes no task that is already running.
+- `notices`: boolean, capabilities only (a tool manifest cannot): lets you send a short plain-text notice to a user who has switched notices on for your capability themselves. Declaring it alone grants nothing and mints no delegation.
 - `nested_calls_per_task`: capabilities only (a tool manifest cannot): an integer from 1 to 100000 that narrows how many nested gateway calls each background task of yours may make (the deployment value, 256 by default, is `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK`). It can only lower the limit: the effective value is the smaller of this and the deployment value, and at least 1. A manifest without it, and a task of a tool Job or of an agent run, use the deployment value. The manifest is read at each call, so a change counts at once, also for tasks that are already running. Set it only after every coordinator replica is upgraded: an older replica refuses a manifest with a member it does not know.
 - `agents`: capabilities only: up to 20 agent profile names (validated like profile names, no duplicates). Each entry is a profile name or an object `{"profile": "<name>", "tools": [..], "approvals": true, "scoped": true}` where `tools` (1 to 64 patterns, optional) narrow what runs of that profile may call and `approvals: true` (optional, background runs only; the operator sets it) lets those runs park on an approval the user decides (section 5q, "Approvals inside background runs"). Lets you start subagent runs through `POST /v1/agent-runs` for exactly those profiles: foreground runs from a live turn, and background runs under a task of yours with a Task-mode delegation (section 5q). `scoped: true` (optional; the operator sets it) makes a target scope mandatory: a background run of that profile is refused with `400 target_scope_required` while the task has none. An object entry must set `tools`, `approvals: true`, `scoped: true` or a combination. `uses.agents.profile`, `uses.agents.tools`, `uses.agents.approvals` and `uses.agents.scoped` are the members of the object form. Listing a profile hands this capability that profile's whole tool set (section 5q, "Reach"). An older coordinator replica refuses a manifest that carries it (INSTALL "Operating subagents", rollout).
 - `capabilities`: at most 32 unique names matching `^[a-z0-9_]+$`; each must be registered

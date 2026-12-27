@@ -127,6 +127,7 @@
         "chat": { "type": "boolean" },
         "attachments": { "type": "boolean" },
         "tasks": { "type": "boolean" },
+        "notices": { "type": "boolean" },
         "nested_calls_per_task": { "type": "integer", "minimum": 1, "maximum": 100000 },
         "task_budget": { "type": "object", "additionalProperties": false, "minProperties": 1,
                          "properties": {
