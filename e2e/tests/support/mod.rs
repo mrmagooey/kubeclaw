@@ -3472,6 +3472,27 @@ pub fn gateway_post_via_broker(
     ))
 }
 
+/// `GET http://127.0.0.1:<broker_local_port>/kubeclaw-gateway<path>` with `x-kubeclaw-delegation: <token>`: (status, body text verbatim).
+pub fn gateway_get_via_broker(
+    broker_local_port: u16,
+    path: &str,
+    token: &str,
+) -> Result<(u16, String)> {
+    let resp = reqwest::blocking::Client::new()
+        .get(format!(
+            "http://127.0.0.1:{broker_local_port}/kubeclaw-gateway{path}"
+        ))
+        .header("x-kubeclaw-delegation", token)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .with_context(|| format!("GET {path} through the broker's kubeclaw-gateway route"))?;
+    let status = resp.status().as_u16();
+    Ok((
+        status,
+        resp.text().context("reading the gateway response body")?,
+    ))
+}
+
 /// Every upstream call fake-llm has recorded (`GET /debug/calls`, through a port-forward to it), in arrival order.
 pub fn fake_llm_call_list(fake_llm_local_port: u16) -> Result<Vec<serde_json::Value>> {
     let v: serde_json::Value = reqwest::blocking::get(format!(

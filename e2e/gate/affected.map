@@ -471,6 +471,12 @@ crates/coordinator/src/turn/agent/* task_budgets
 crates/coordinator/src/turn/delegation.rs task_budgets
 crates/store/src/task_budget.rs task_budgets
 reference/capability-echo/* task_budgets
+crates/coordinator/src/gateway/task_state.rs task_state
+crates/coordinator/src/gateway/tasks.rs task_state
+crates/store/src/task.rs task_state
+crates/coordinator/src/admin/task_routes.rs task_state
+crates/coordinator/src/capability/mod.rs task_state
+reference/capability-echo/* task_state
 crates/coordinator/src/capability/* long_running_tools
 crates/coordinator/src/turn/mod.rs long_running_tools
 crates/coordinator/src/turn/agent/* long_running_tools
