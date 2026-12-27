@@ -130,6 +130,8 @@ regex = "1"
 aho-corasick = "1"
 
 [dev-dependencies]
+# tests/task_list_sdk.rs drives the SDK's `Tasks` client against the real gateway router (a path dependency; no new package).
+kubeclaw-capability-sdk = { path = "../capability-sdk", features = ["gateway"] }
 # Enables `test-fakes` for tests/*.rs (they link the library without cfg(test)).
 kubeclaw-coordinator = { path = ".", features = ["test-fakes", "test-hooks"] }
 # tests/capability_health.rs drives the prober loop on a paused clock (tokio::time::pause).

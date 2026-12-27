@@ -252,6 +252,7 @@ pub fn route_label(path: &str) -> Option<&'static str> {
         "/v1/service-token" => "exchange",
         "/v1/agent-runs" => "agent_runs",
         "/v1/egress-events" => "egress_events",
+        "/v1/tasks" => "tasks",
         p if p.starts_with("/v1/broker/jobs/") => "broker_jobs",
         p if p.starts_with("/v1/agent-runs/") => "agent_runs",
         p if p.starts_with("/v1/attachments/") => "attachments",
@@ -589,6 +590,7 @@ mod tests {
             ("/v1/attachments/abc", "attachments"),
             ("/v1/service-token", "exchange"),
             ("/v1/tasks/x/complete", "tasks"),
+            ("/v1/tasks", "tasks"),
             ("/v1/tasks/x", "tasks"),
             ("/v1/tasks/x/extend", "tasks"),
             ("/v1/tasks/self/output", "task_self"),
@@ -600,6 +602,7 @@ mod tests {
         }
         assert_eq!(route_label("/healthz"), None);
         assert_eq!(route_label("/nope"), None);
+        assert_eq!(route_label("/v1/taskz"), None);
         assert_eq!(outcome_for_status(204), "ok");
         assert_eq!(outcome_for_status(500), "internal_error");
     }

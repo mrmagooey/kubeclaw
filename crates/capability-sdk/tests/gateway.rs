@@ -11,7 +11,8 @@ use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use kubeclaw_capability_sdk::{
-    AgentRuns, GatewayError, ListRuns, StartRun, TaskDelegation, MAX_GATEWAY_BODY_BYTES,
+    AgentRuns, GatewayError, ListRuns, ListTasks, StartRun, TaskDelegation, Tasks,
+    MAX_GATEWAY_BODY_BYTES,
 };
 use serde_json::{json, Value};
 
@@ -648,4 +649,215 @@ async fn a_401_on_a_run_route_drops_the_cached_delegation() {
         recs.last().unwrap().header("x-kubeclaw-delegation"),
         Some("d-2")
     );
+}
+
+fn task_json(id: &str, status: &str) -> Value {
+    json!({"external_id": id, "status": status, "deadline_at": "2026-12-27T10:00:00+00:00",
+        "ended_at": null, "end_reason": null, "actor": null, "future_member": 1})
+}
+
+fn empty(status: u16) -> Reply {
+    Reply {
+        status,
+        body: String::new(),
+        headers: vec![],
+        delay: Duration::ZERO,
+    }
+}
+
+#[tokio::test]
+async fn delegation_and_agent_runs_error_mapping_is_unchanged() {
+    let (fake, url) = serve().await;
+    let d = delegation(&fake, &url).await;
+    let runs = AgentRuns::new(http(), &url);
+    fake.push(minted("d-1", 900));
+    // The empty 404 stays Refused for a run route and for the delegation route.
+    fake.push(empty(404));
+    match runs.get(&d, "r-1", None).await {
+        Err(GatewayError::Refused {
+            status: 404,
+            code,
+            message,
+        }) => assert!(code.is_empty() && message.is_empty()),
+        other => panic!("{other:?}"),
+    }
+    fake.push(err(409, "task_not_running: over"));
+    assert!(matches!(
+        runs.get(&d, "r-1", None).await,
+        Err(GatewayError::TaskEnded)
+    ));
+    fake.push(err(401, "task_ended: over"));
+    assert!(matches!(
+        runs.get(&d, "r-1", None).await,
+        Err(GatewayError::TaskEnded)
+    ));
+    fake.push(err(429, "concurrency_cap: busy"));
+    assert!(matches!(
+        runs.get(&d, "r-1", None).await,
+        Err(GatewayError::RateLimited { .. })
+    ));
+    fake.push(err(
+        400,
+        "invalid_deadline: deadline_seconds must be an integer from 1 to 604800",
+    ));
+    assert!(matches!(
+        runs.get(&d, "r-1", None).await,
+        Err(GatewayError::Refused { status: 400, .. })
+    ));
+    // The delegation route: the same mapping, on a fresh source with nothing cached.
+    let fresh = TaskDelegation::new(http(), &url, "svc-1", "job-1");
+    fake.push(empty(404));
+    assert!(matches!(
+        fresh.token().await,
+        Err(GatewayError::Refused { status: 404, .. })
+    ));
+    fake.push(err(409, "task_not_running: over"));
+    assert!(matches!(fresh.token().await, Err(GatewayError::TaskEnded)));
+    fake.push(err(
+        400,
+        "invalid_deadline: the new deadline cannot be earlier than the current one",
+    ));
+    assert!(matches!(
+        fresh.token().await,
+        Err(GatewayError::Refused { status: 400, .. })
+    ));
+}
+
+#[tokio::test]
+async fn tasks_get_extend_list_against_the_fake() {
+    let (fake, url) = serve().await;
+    let tasks = Tasks::new(http(), format!("{url}/"), "svc-TOKEN");
+    // get: unknown members are ignored; the id is one encoded path segment.
+    fake.push(reply(200, task_json("a/b c", "running")));
+    let t = tasks.get("a/b c").await.unwrap();
+    assert_eq!((t.external_id.as_str(), t.is_running()), ("a/b c", true));
+    let r = &fake.recs()[0];
+    assert_eq!(
+        (r.method.as_str(), r.path.as_str()),
+        ("GET", "/v1/tasks/a%2Fb%20c")
+    );
+    assert_eq!(r.header("x-kubeclaw-delegation"), Some("svc-TOKEN"));
+    // an empty id is refused client-side, with no request.
+    let sent = fake.recs().len();
+    for e in [
+        tasks.get("").await.map(|_| ()),
+        tasks.extend("", 60).await.map(|_| ()),
+    ] {
+        match e {
+            Err(GatewayError::Transport(m)) => assert!(m.contains("task id is empty"), "{m}"),
+            other => panic!("expected a client-side refusal, got {other:?}"),
+        }
+    }
+    assert_eq!(fake.recs().len(), sent, "an empty id sent a request");
+    // an empty 404 is NotFound; a 404 with a body stays Refused.
+    fake.push(empty(404));
+    assert!(matches!(tasks.get("x").await, Err(GatewayError::NotFound)));
+    fake.push(err(404, "not_found: nope"));
+    assert!(matches!(
+        tasks.get("x").await,
+        Err(GatewayError::Refused { status: 404, .. })
+    ));
+    // extend
+    fake.push(reply(
+        200,
+        json!({"deadline_at": "2026-12-27T12:00:00+00:00"}),
+    ));
+    assert_eq!(
+        tasks.extend("t1", 7200).await.unwrap(),
+        "2026-12-27T12:00:00+00:00"
+    );
+    let r = fake.recs().pop().unwrap();
+    assert_eq!(
+        (r.method.as_str(), r.path.as_str()),
+        ("POST", "/v1/tasks/t1/extend")
+    );
+    assert_eq!(r.json(), json!({"deadline_seconds": 7200}));
+    for m in [
+        "invalid_deadline: deadline_seconds must be an integer from 1 to 604800",
+        "invalid_deadline: the new deadline cannot be earlier than the current one",
+    ] {
+        fake.push(err(400, m));
+        match tasks.extend("t1", 1).await {
+            Err(GatewayError::InvalidDeadline(got)) => assert_eq!(got, m),
+            other => panic!("{other:?}"),
+        }
+    }
+    fake.push(err(409, "task_not_running: over"));
+    assert!(matches!(
+        tasks.extend("t1", 1).await,
+        Err(GatewayError::TaskEnded)
+    ));
+    fake.push(err(401, "task_ended: over"));
+    assert!(matches!(
+        tasks.extend("t1", 1).await,
+        Err(GatewayError::TaskEnded)
+    ));
+    fake.push(err(429, "concurrency_cap: busy"));
+    assert!(matches!(
+        tasks.extend("t1", 1).await,
+        Err(GatewayError::RateLimited { .. })
+    ));
+    fake.push(reply(200, json!({"other": 1})));
+    assert!(matches!(
+        tasks.extend("t1", 1).await,
+        Err(GatewayError::Transport(_))
+    ));
+    // list: only Some fields; a hostile cursor round-trips through the encoder.
+    fake.push(reply(
+        200,
+        json!({"items": [task_json("a", "completed")], "next_cursor": null}),
+    ));
+    let page = tasks.list(&ListTasks::default()).await.unwrap();
+    assert_eq!((page.items.len(), page.next_cursor), (1, None));
+    assert_eq!(fake.recs().pop().unwrap().query, "");
+    let mut q = ListTasks::default();
+    q.status = Some("running".into());
+    q.limit = Some(2);
+    q.cursor = Some("a+b/c=d&e".into());
+    fake.push(reply(200, json!({"items": [], "next_cursor": "n+/=&"})));
+    let page = tasks.list(&q).await.unwrap();
+    assert_eq!(page.next_cursor.as_deref(), Some("n+/=&"));
+    let query = fake.recs().pop().unwrap().query;
+    let pairs: Vec<(String, String)> = reqwest::Url::parse(&format!("http://x/?{query}"))
+        .unwrap()
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("status".into(), "running".into()),
+            ("limit".into(), "2".into()),
+            ("cursor".into(), "a+b/c=d&e".into())
+        ]
+    );
+    // The token is in the header only: no request carried it in a path or query, and no error shows it.
+    for r in fake.recs() {
+        assert!(!r.path.contains("TOKEN") && !r.query.contains("TOKEN"));
+        assert_eq!(r.header("x-kubeclaw-delegation"), Some("svc-TOKEN"));
+    }
+    fake.push(err(
+        403,
+        "not_declared: the capability does not declare tasks",
+    ));
+    let e = tasks.get("x").await.unwrap_err();
+    for e in [
+        e,
+        GatewayError::NotFound,
+        GatewayError::InvalidDeadline("invalid_deadline: x".into()),
+    ] {
+        assert!(!format!("{e:?}").contains("TOKEN") && !e.to_string().contains("TOKEN"));
+    }
+    assert!(!format!("{tasks:?}").contains("TOKEN"));
+    // a malformed body is a transport error
+    fake.push(Reply {
+        status: 200,
+        body: "not json".into(),
+        headers: vec![],
+        delay: Duration::ZERO,
+    });
+    assert!(matches!(
+        tasks.get("x").await,
+        Err(GatewayError::Transport(_))
+    ));
 }

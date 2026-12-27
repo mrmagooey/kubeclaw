@@ -1118,22 +1118,98 @@ pub async fn own_view(
     .bind(external_key(external_id))
     .fetch_optional(pool)
     .await?;
-    raw.map(|r| {
-        Ok(OwnTaskView {
-            id: TaskId(r.id),
-            external_id: r.external_id,
-            status: TaskStatus::parse(&r.status)
-                .ok_or_else(|| anyhow::anyhow!("unknown task.status {:?}", r.status))?,
-            overdue: r.overdue,
-            created_at: r.created_at,
-            deadline_at: r.deadline_at,
-            ended_at: r.ended_at,
-            cancel_reason: r.cancel_reason,
-            cancelled_by: r.cancelled_by,
-            conversation_ref: r.conversation_ref,
-        })
+    raw.map(own_view_from_raw).transpose()
+}
+
+fn own_view_from_raw(r: OwnTaskViewRaw) -> anyhow::Result<OwnTaskView> {
+    Ok(OwnTaskView {
+        id: TaskId(r.id),
+        external_id: r.external_id,
+        status: TaskStatus::parse(&r.status)
+            .ok_or_else(|| anyhow::anyhow!("unknown task.status {:?}", r.status))?,
+        overdue: r.overdue,
+        created_at: r.created_at,
+        deadline_at: r.deadline_at,
+        ended_at: r.ended_at,
+        cancel_reason: r.cancel_reason,
+        cancelled_by: r.cancelled_by,
+        conversation_ref: r.conversation_ref,
     })
-    .transpose()
+}
+
+/// The rows a capability's own list never shows: the rows `cap_notice::erased_markers` calls erased. Used by `own_list` only.
+pub const NOT_ERASED_SQL: &str = "NOT (coalesce(cancelled_by = 'system:principal_erased' OR left(cancelled_by, 5) = 'self:', false) OR conversation_ref = 'erased:principal')";
+
+/// The EFFECTIVE status filter of the capability list (the rule of the read; `now()` is the database clock).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnListStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    TimedOut,
+}
+
+impl OwnListStatus {
+    /// Exactly the five wire names, case-sensitive.
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "running" => Self::Running,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            "timed_out" => Self::TimedOut,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+        }
+    }
+
+    /// The fixed SQL of the filter.
+    pub fn clause(self) -> &'static str {
+        match self {
+            Self::Running => "status = 'running' AND deadline_at > now()",
+            Self::Completed => "status = 'completed'",
+            Self::Failed => "status = 'failed'",
+            Self::Cancelled => "status = 'cancelled'",
+            Self::TimedOut => "(status = 'timed_out' OR (status = 'running' AND deadline_at <= now()))",
+        }
+    }
+}
+
+/// One capability's own tasks, newest first. `limit` is the SQL limit (the caller passes page size + 1). One statement, no lock.
+/// The text is built from fixed pieces only: the capability is bound as `$1`. The caller clamps `limit` (a negative value is a
+/// database error).
+pub async fn own_list(
+    pool: &PgPool,
+    capability: &str,
+    status: Option<OwnListStatus>,
+    after: Option<(DateTime<Utc>, Uuid)>,
+    limit: i64,
+) -> anyhow::Result<Vec<OwnTaskView>> {
+    let raw: Vec<OwnTaskViewRaw> = sqlx::query_as(&format!(
+        "SELECT id, external_id, status, (status = 'running' AND deadline_at <= now()) AS overdue, \
+         created_at, deadline_at, ended_at, cancel_reason, cancelled_by, conversation_ref \
+         FROM task WHERE source = 'capability' AND capability = $1 AND {NOT_ERASED_SQL} \
+         AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3::uuid)) AND {} \
+         ORDER BY created_at DESC, id DESC LIMIT $4",
+        status.map_or("TRUE", OwnListStatus::clause),
+    ))
+    .bind(capability)
+    .bind(after.map(|a| a.0))
+    .bind(after.map(|a| a.1))
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    raw.into_iter().map(own_view_from_raw).collect()
 }
 
 /// What [`extend_deadline`] did.
@@ -1211,6 +1287,7 @@ pub async fn list_conversation_tasks(
 
 /// Operator list, newest first, optionally filtered; `username` is joined in. Keyset-paginated: `after` is the
 /// `(created_at, id)` of the last row of the previous page.
+#[allow(clippy::too_many_arguments)]
 pub async fn list_tasks_admin(
     pool: &PgPool,
     principal: Option<PrincipalId>,
@@ -1218,12 +1295,15 @@ pub async fn list_tasks_admin(
     limit: i64,
     after: Option<(chrono::DateTime<chrono::Utc>, uuid::Uuid)>,
     parent: Option<uuid::Uuid>,
+    source: Option<&str>,
+    capability: Option<&str>,
 ) -> anyhow::Result<Vec<TaskRow>> {
     let raw: Vec<TaskRowRaw> = sqlx::query_as(
         r#"SELECT t.*, u.username FROM task t LEFT JOIN "user" u ON u.id = t.principal
            WHERE ($1::uuid IS NULL OR t.principal = $1) AND ($2::text IS NULL OR t.status = $2)
              AND ($3::timestamptz IS NULL OR (t.created_at, t.id) < ($3, $4::uuid))
              AND ($6::uuid IS NULL OR t.parent_task_id = $6)
+             AND ($7::text IS NULL OR t.source = $7) AND ($8::text IS NULL OR t.capability = $8)
            ORDER BY t.created_at DESC, t.id DESC LIMIT $5"#,
     )
     .bind(principal.map(|p| p.0))
@@ -1232,6 +1312,8 @@ pub async fn list_tasks_admin(
     .bind(after.map(|a| a.1))
     .bind(limit)
     .bind(parent)
+    .bind(source)
+    .bind(capability)
     .fetch_all(pool)
     .await?;
     rows(raw)
@@ -2693,5 +2775,79 @@ mod cap_notify_delay_tests {
             assert!(d >= last, "non-decreasing at {n}");
             last = d;
         }
+    }
+}
+
+#[cfg(test)]
+mod own_list_tests {
+    use super::*;
+
+    const SRC: &str = include_str!("task.rs");
+
+    /// The body of `fn <name>` up to the next top-level closing brace.
+    fn body_of<'a>(src: &'a str, name: &str) -> &'a str {
+        let start = src.find(&format!("fn {name}(")).expect("function present");
+        let rest = &src[start..];
+        let end = rest[1..].find("\n}\n").map_or(rest.len(), |e| e + 1);
+        &rest[..end]
+    }
+
+    fn mentions_predicate(body: &str) -> bool {
+        body.contains("NOT_ERASED_SQL")
+    }
+
+    fn non_test_source() -> &'static str {
+        &SRC[..SRC.find("#[cfg(test)]\nmod own_list_tests").unwrap()]
+    }
+
+    #[test]
+    fn not_erased_predicate_is_one_constant() {
+        let text = "NOT (coalesce(cancelled_by = 'system:principal_erased' OR left(cancelled_by, 5) = 'self:', false) OR conversation_ref = 'erased:principal')";
+        assert_eq!(NOT_ERASED_SQL, text);
+        let src = non_test_source();
+        assert_eq!(src.matches(text).count(), 1);
+        for f in ["list_tasks_admin", "own_view"] {
+            assert!(!body_of(src, f).contains("principal_erased"), "{f}");
+        }
+    }
+
+    #[test]
+    fn own_list_uses_the_predicate_and_the_admin_list_does_not() {
+        let src = non_test_source();
+        assert!(mentions_predicate(body_of(src, "own_list")));
+        assert!(!mentions_predicate(body_of(src, "list_tasks_admin")));
+        // positive control: a body without the predicate is flagged by the same helper
+        assert!(!mentions_predicate("SELECT 1 FROM task WHERE capability = $1"));
+    }
+
+    #[test]
+    fn own_list_status_clause_table() {
+        let table = [
+            ("running", OwnListStatus::Running, "status = 'running' AND deadline_at > now()"),
+            ("completed", OwnListStatus::Completed, "status = 'completed'"),
+            ("failed", OwnListStatus::Failed, "status = 'failed'"),
+            ("cancelled", OwnListStatus::Cancelled, "status = 'cancelled'"),
+            ("timed_out", OwnListStatus::TimedOut, "(status = 'timed_out' OR (status = 'running' AND deadline_at <= now()))"),
+        ];
+        for (name, v, clause) in table {
+            assert_eq!(OwnListStatus::parse(name), Some(v));
+            assert_eq!(v.as_str(), name);
+            assert_eq!(v.clause(), clause);
+        }
+        for bad in ["", "Running", "TIMED_OUT", "timed-out", "pending", " running", "running "] {
+            assert_eq!(OwnListStatus::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn own_list_binds_the_capability() {
+        let body = body_of(non_test_source(), "own_list");
+        assert!(body.contains("capability = $1"));
+        assert!(body.contains("source = 'capability'"));
+        assert!(body.contains(".bind(capability)"));
+        assert!(body.contains("{NOT_ERASED_SQL}"));
+        assert!(body.contains("status.map_or(\"TRUE\", OwnListStatus::clause)"));
+        assert_eq!(body.matches("{}").count(), 1);
+        assert_eq!(body.matches("format!").count(), 1);
     }
 }

@@ -391,3 +391,33 @@ async fn a_root_task_object_equals_the_task_detail_object_without_result_content
         .is_some());
     assert_eq!(tree["task"], detail);
 }
+
+#[tokio::test]
+async fn the_tree_of_a_filtered_listed_task_is_the_same_object() {
+    let w = world().await;
+    let root = w.root_task("t-1").await;
+    w.child(root.id.0, "general", "running", true, 5).await;
+    let (st, list) = w
+        .get("root", "pw-root-admin-1", "/admin/tasks?capability=echo")
+        .await;
+    assert_eq!(st, 200, "{list}");
+    let item = list["items"][0].clone();
+    assert_eq!(item["id"], root.id.0.to_string());
+    let (st, tree) = w
+        .get(
+            "root",
+            "pw-root-admin-1",
+            &format!("/admin/tasks/{}/tree", root.id.0),
+        )
+        .await;
+    assert_eq!(st, 200, "{tree}");
+    let task = &tree["task"];
+    let (a, b) = (item.as_object().unwrap(), task.as_object().unwrap());
+    for k in a.keys() {
+        assert!(b.contains_key(k), "the tree's task lacks {k}");
+        assert_eq!(a[k], b[k], "{k}");
+    }
+    for k in b.keys().filter(|k| !a.contains_key(*k)) {
+        assert_eq!(k, "result_content", "the detail adds only result_content");
+    }
+}

@@ -1239,6 +1239,22 @@ There is no body. The answer is `200` with `Cache-Control: no-store`:
 
 The read has its own, closed vocabulary, shown beside the cancellation notice's in [Cancellation and timeouts](#cancellation-and-timeouts). A task that you completed and one that failed are both readable here, and a cancelled one says by whom (`actor`) and why (`end_reason`) in the same closed words as the notice.
 
+### List your tasks
+
+After a restart you can ask which of your tasks are still running without having stored their ids. Authenticate as for the read (your own service token, depth 1, `uses.tasks` declared):
+
+```
+GET <gateway route>/v1/tasks?status=running&limit=100
+```
+
+The answer is `200` with `Cache-Control: no-store`: `{"items": [<task>, ...], "next_cursor": "<opaque>" | null}`, newest first, where each task is the object of the read. Follow `next_cursor` (pass it back as `cursor`) until it is `null`. Filters: `status` (`running`, `completed`, `failed`, `cancelled`, `timed_out`: the effective status of the read, so a running task past its deadline is `timed_out`, not `running`) and `limit` (1 to 500, default 100). You see only your own tasks; a task of an erased user is never listed (the read answers the empty `404` for it); the id of a tool Job or of an agent run is never listed. A list is not a snapshot: a task can change status between two pages. Errors are those of the read, except there is no `404`; a bad filter is `400 invalid_request_error`.
+
+The `400` texts, in the order the first fault is reported: `invalid_request_error: the query string is not valid` (a key other than `status`, `limit` and `cursor`, a repeated key, or a malformed query string), `invalid_request_error: status must be a task status`, `invalid_request_error: limit must be an integer from 1 to 500` and `invalid_request_error: the cursor is not valid`. A malformed query is a `400` only after the caller is admitted, so a token of the wrong kind or a capability without `uses.tasks` gets the `401` or `403` first. A refusal before admission, such as a token of the wrong kind, is audited as on the single-task read; only a successful list writes no audit row.
+
+To reconcile after a restart: list `status=running`, compare the answer with your own state, then read or extend each task you still want. A task you hold that is not in the list has ended; read it for how.
+
+In the Rust SDK, `kubeclaw_capability_sdk::gateway::Tasks` has `get`, `extend` and `list`. A task that is not yours, unknown or erased is `GatewayError::NotFound`; an older core that has no list route also answers the empty `404`, so a caller sees `NotFound` there too. A deadline the gateway refuses is `GatewayError::InvalidDeadline`, which carries the gateway's message, one of `invalid_deadline: deadline_seconds must be an integer from 1 to 604800` and `invalid_deadline: the new deadline cannot be earlier than the current one`. `TaskState::is_over` is false for a status the SDK does not know (a future one), so a caller that polls on it must also bound its wait.
+
 ### Extend the deadline
 
 A task's deadline is fixed when it starts, but a long task can move it later while it runs, so you need not ask for seven days at the start. Authenticate as for completion:
@@ -1269,7 +1285,7 @@ The refusal order is: a malformed body (`400`, before any row is read), empty `4
 
 There is no limit on how often you extend, only the seven-day ceiling and the running slot the task keeps for its whole life; extending also keeps its target scope and volumes. The extension itself always applies, but at most one audit row per task per minute is written for it.
 
-Extending is refused with `409 task_not_running` when the task's user has been disabled or no longer holds `invoke` on your capability (the deadline does not move); a disabled user's task is otherwise left to end at its deadline. The empty `404` is the same on every task route (read, extend, `complete`, `progress` and `delegation`): an id whose user was erased answers it everywhere, so a `complete` on an erased task that had finished is now a `404`, not a `200 already_completed`.
+Extending is refused with `409 task_not_running` when the task's user has been disabled or no longer holds `invoke` on your capability (the deadline does not move); a disabled user's task is otherwise left to end at its deadline. The empty `404` is the same on every task route (read, extend, `complete`, `progress` and `delegation`): an id whose user was erased answers it everywhere, so a `complete` on an erased task that had finished is now a `404`, not a `200 already_completed`. `GET /v1/tasks` has no 404; it never lists an erased task.
 
 ### What the model sees
 

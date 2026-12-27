@@ -4,6 +4,7 @@
 //! A capability that holds a running task asks `POST {gateway}/v1/tasks/{external_id}/delegation` (authenticated with its own
 //! service token) for a task delegation, then presents that delegation in the `x-kubeclaw-delegation` header of every
 //! `/v1/agent-runs` call. [`TaskDelegation`] does the first part (cached, refreshed single-flight); [`AgentRuns`] does the second.
+//! [`Tasks`] reads, extends and lists a capability's own tasks.
 //! When the parent task is over, every call answers [`GatewayError::TaskEnded`]: stop, do not retry.
 
 use std::fmt;
@@ -57,6 +58,11 @@ pub enum GatewayError {
         /// How long the gateway asks the caller to wait.
         retry_after: Duration,
     },
+    /// An empty-bodied 404 from a [`Tasks`] call: the task is not this capability's, does not exist, or was erased. The gateway
+    /// does not say which. Only [`Tasks`] produces it.
+    NotFound,
+    /// A 400 `invalid_deadline` from [`Tasks::extend`], with the gateway's message. Only [`Tasks`] produces it.
+    InvalidDeadline(String),
     /// Network, TLS, timeout or a malformed or oversized body.
     Transport(String),
 }
@@ -73,6 +79,10 @@ impl fmt::Display for GatewayError {
                 "the gateway is rate limiting ({code}): retry after {} s",
                 retry_after.as_secs()
             ),
+            GatewayError::NotFound => f.write_str(
+                "the task is not yours, does not exist, or was erased: indistinguishable on purpose",
+            ),
+            GatewayError::InvalidDeadline(m) => write!(f, "invalid deadline: {m}"),
             GatewayError::Transport(m) => write!(f, "gateway transport error: {m}"),
         }
     }
@@ -87,6 +97,16 @@ fn transport(e: reqwest::Error) -> GatewayError {
 
 fn malformed() -> GatewayError {
     GatewayError::Transport("malformed response body".to_string())
+}
+
+/// Refuses an empty task id before any request: it would address `/v1/tasks/` (the list) or `/v1/tasks//extend`.
+fn non_empty_task_id(external_id: &str) -> Result<(), GatewayError> {
+    if external_id.is_empty() {
+        return Err(GatewayError::Transport(
+            "the task id is empty (no request was sent)".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Percent-encodes one path segment.
@@ -333,6 +353,174 @@ impl TaskDelegation {
             minted_at: Instant::now(),
             ttl: Duration::from_secs(ttl),
         })
+    }
+}
+
+/// One task as the gateway reports it (`GET /v1/tasks/{id}` and each item of `GET /v1/tasks`). Members this version does not
+/// know are ignored.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[non_exhaustive]
+pub struct TaskState {
+    /// The capability's own id for the task.
+    pub external_id: String,
+    /// `running`, `completed`, `failed`, `cancelled` or `timed_out` (a running task past its deadline reads `timed_out`).
+    pub status: String,
+    /// The deadline (RFC 3339).
+    pub deadline_at: String,
+    /// When the task ended (RFC 3339), if it has.
+    pub ended_at: Option<String>,
+    /// Why the task ended, if it has.
+    pub end_reason: Option<String>,
+    /// Who ended the task, if the gateway says.
+    pub actor: Option<String>,
+}
+
+impl TaskState {
+    /// True when the status string is `running`.
+    pub fn is_running(&self) -> bool {
+        self.status == "running"
+    }
+
+    /// True when the status string is `completed`, `failed`, `cancelled` or `timed_out`.
+    pub fn is_over(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "completed" | "failed" | "cancelled" | "timed_out"
+        )
+    }
+}
+
+/// The query of [`Tasks::list`]; only the `Some` fields are sent.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct ListTasks {
+    /// Only tasks with this effective status.
+    pub status: Option<String>,
+    /// Page size (1 to 500; the gateway defaults to 100).
+    pub limit: Option<u32>,
+    /// The `next_cursor` of the previous page.
+    pub cursor: Option<String>,
+}
+
+/// One page of [`Tasks::list`], newest first.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[non_exhaustive]
+pub struct TaskPage {
+    /// The tasks of this page.
+    pub items: Vec<TaskState>,
+    /// Pass back as [`ListTasks::cursor`] for the next page; `None` on the last page.
+    pub next_cursor: Option<String>,
+}
+
+/// Reads, extends and lists the tasks of one capability (the capability that owns the service token). Cheap to share (`&self`).
+/// Every call is one request: nothing is cached or retried.
+pub struct Tasks {
+    http: reqwest::Client,
+    gateway_url: String,
+    service_token: StdMutex<String>,
+}
+
+impl fmt::Debug for Tasks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tasks")
+            .field("gateway_url", &self.gateway_url)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Maps the shared refusal of a [`Tasks`] call: the empty 404 and the `invalid_deadline` 400 get their own variants.
+fn tasks_error(e: GatewayError) -> GatewayError {
+    match e {
+        GatewayError::Refused {
+            status: 404,
+            code,
+            message,
+        } if code.is_empty() && message.is_empty() => GatewayError::NotFound,
+        GatewayError::Refused {
+            status: 400,
+            code,
+            message,
+        } if code == "invalid_deadline" => GatewayError::InvalidDeadline(message),
+        other => other,
+    }
+}
+
+impl Tasks {
+    /// A client of the capability that owns `service_token`. Set connect and request timeouts on `http`.
+    pub fn new(
+        http: reqwest::Client,
+        gateway_url: impl Into<String>,
+        service_token: impl Into<String>,
+    ) -> Self {
+        Tasks {
+            http,
+            gateway_url: gateway_url.into().trim_end_matches('/').to_string(),
+            service_token: StdMutex::new(service_token.into()),
+        }
+    }
+
+    /// Replaces the service token used for the next call (the capability rotates its own service token).
+    pub fn set_service_token(&self, service_token: impl Into<String>) {
+        *lock(&self.service_token) = service_token.into();
+    }
+
+    fn request(
+        &self,
+        method: reqwest::Method,
+        rest: &str,
+    ) -> Result<reqwest::RequestBuilder, GatewayError> {
+        let token = lock(&self.service_token).clone();
+        let url = format!("{}/v1/tasks{rest}", self.gateway_url);
+        Ok(self
+            .http
+            .request(method, url)
+            .header(DELEGATION_HEADER, secret_header(&token)?))
+    }
+
+    /// Reads one task (`GET /v1/tasks/{external_id}`). A task that is not this capability's, does not exist or was erased is
+    /// [`GatewayError::NotFound`].
+    pub async fn get(&self, external_id: &str) -> Result<TaskState, GatewayError> {
+        non_empty_task_id(external_id)?;
+        let req = self.request(reqwest::Method::GET, &format!("/{}", segment(external_id)))?;
+        send_json(req).await.map(|(_, v)| v).map_err(tasks_error)
+    }
+
+    /// Moves the deadline of a running task to `deadline_seconds` after its creation (`POST /v1/tasks/{external_id}/extend`)
+    /// and returns the new `deadline_at`. A deadline the gateway refuses is [`GatewayError::InvalidDeadline`]; a task that is
+    /// over is [`GatewayError::TaskEnded`].
+    pub async fn extend(
+        &self,
+        external_id: &str,
+        deadline_seconds: u64,
+    ) -> Result<String, GatewayError> {
+        non_empty_task_id(external_id)?;
+        let req = self
+            .request(
+                reqwest::Method::POST,
+                &format!("/{}/extend", segment(external_id)),
+            )?
+            .json(&json!({"deadline_seconds": deadline_seconds}));
+        let (_, view): (u16, Value) = send_json(req).await.map_err(tasks_error)?;
+        view.get("deadline_at")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(malformed)
+    }
+
+    /// Lists this capability's tasks, newest first, one page at a time (`GET /v1/tasks`).
+    pub async fn list(&self, query: &ListTasks) -> Result<TaskPage, GatewayError> {
+        let mut pairs: Vec<(&str, String)> = Vec::new();
+        if let Some(s) = &query.status {
+            pairs.push(("status", s.clone()));
+        }
+        if let Some(l) = query.limit {
+            pairs.push(("limit", l.to_string()));
+        }
+        if let Some(c) = &query.cursor {
+            pairs.push(("cursor", c.clone()));
+        }
+        let req = self.request(reqwest::Method::GET, "")?.query(&pairs);
+        send_json(req).await.map(|(_, v)| v).map_err(tasks_error)
     }
 }
 
@@ -606,5 +794,90 @@ mod tests {
         );
         d.invalidate("new");
         assert!(d.fresh_token().is_none(), "the refused token is dropped");
+    }
+
+    fn state(status: &str) -> TaskState {
+        TaskState {
+            external_id: "a".into(),
+            status: status.into(),
+            deadline_at: "2026-12-27T10:00:00+00:00".into(),
+            ended_at: None,
+            end_reason: None,
+            actor: None,
+        }
+    }
+
+    #[test]
+    fn task_state_helpers_use_the_status_string_only() {
+        for (status, running, over) in [
+            ("running", true, false),
+            ("completed", false, true),
+            ("failed", false, true),
+            ("cancelled", false, true),
+            ("timed_out", false, true),
+            ("paused", false, false),
+            ("", false, false),
+        ] {
+            let t = state(status);
+            assert_eq!((t.is_running(), t.is_over()), (running, over), "{status}");
+        }
+    }
+
+    #[test]
+    fn tasks_error_maps_only_the_empty_404_and_invalid_deadline() {
+        let refused = |status: u16, code: &str, message: &str| GatewayError::Refused {
+            status,
+            code: code.into(),
+            message: message.into(),
+        };
+        assert!(matches!(
+            tasks_error(refused(404, "", "")),
+            GatewayError::NotFound
+        ));
+        assert!(matches!(
+            tasks_error(refused(404, "not_found", "not_found: x")),
+            GatewayError::Refused { status: 404, .. }
+        ));
+        match tasks_error(refused(400, "invalid_deadline", "invalid_deadline: bad")) {
+            GatewayError::InvalidDeadline(m) => assert_eq!(m, "invalid_deadline: bad"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            tasks_error(refused(
+                400,
+                "invalid_request_error",
+                "invalid_request_error: x"
+            )),
+            GatewayError::Refused { status: 400, .. }
+        ));
+        assert!(matches!(
+            tasks_error(GatewayError::TaskEnded),
+            GatewayError::TaskEnded
+        ));
+    }
+
+    #[test]
+    fn the_service_token_header_is_sensitive_and_absent_from_debug() {
+        let t = Tasks::new(reqwest::Client::new(), "http://x/", "tok-SECRET-1");
+        let req = t
+            .request(reqwest::Method::GET, "/a")
+            .unwrap()
+            .build()
+            .unwrap();
+        let v = req.headers().get("x-kubeclaw-delegation").unwrap();
+        assert!(v.is_sensitive());
+        assert_eq!(req.url().as_str(), "http://x/v1/tasks/a");
+        assert!(req.url().query().is_none());
+        assert!(!format!("{t:?}").contains("SECRET"));
+        t.set_service_token("tok-SECRET-2");
+        let req = t
+            .request(reqwest::Method::GET, "")
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(
+            req.headers().get("x-kubeclaw-delegation").unwrap(),
+            "tok-SECRET-2"
+        );
     }
 }

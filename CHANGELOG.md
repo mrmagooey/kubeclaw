@@ -74,6 +74,10 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 - The capability author guide gains `## Guarding an agent engine` (a coverage matrix of every call path against `on_tool_call` and `on_tool_result` guards, output rules, approvals and the target scope, nine known gaps with the lever for each, recipes, and what progress and activity show today), and its "Cancellation and timeouts" and "Scope today" texts are corrected.
 - Tests: the source scan `dispatch_source_scan` pins every tool dispatch site of the turn loop and the gateway dial, so a second caller or a call outside the admission path fails a test.
 - Operator change (metrics): the new counter `kubeclaw_speaker_history_reads_total{result}` (`skipped`, `hit`, `miss`, `truncated`). No migration and no environment variable.
+- `kubeclaw-admin task list` takes `--capability`, and `kubeclaw-admin task tree <id>` prints a task with its children as JSON.
+- Capability gateway: `GET /v1/tasks` lists the calling capability's own tasks (filter `status`; keyset paging).
+- Admin: `GET /admin/tasks` takes `capability` and `source`.
+- SDK: `kubeclaw_capability_sdk::gateway::Tasks` (`get`, `extend`, `list`) with `GatewayError::NotFound` and `GatewayError::InvalidDeadline`.
 
 ### Changed
 
