@@ -1626,6 +1626,17 @@ async fn chat(state: &AppState, delegation: Option<String>, arguments: &Value) -
     })
 }
 
+/// The audience this request's identity token must carry. The coordinator mints a guard's token with the capability's
+/// registered name as `aud`; a peer guard (endpoint `?peer=1`) is registered as `<name>_peer`, so in peer mode only that
+/// audience is accepted, and in default mode only the plain name.
+fn expected_audience(capability_name: &str, query: &HashMap<String, String>) -> String {
+    if query.get("peer").is_some_and(|v| v == "1") {
+        format!("{capability_name}_peer")
+    } else {
+        capability_name.to_string()
+    }
+}
+
 async fn mcp_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1644,10 +1655,11 @@ async fn mcp_handler(
     };
     // The order everywhere: bearer, parse the body (the `Json` extractor), choose, verify, dispatch.
     let (choice, canonical) = verifier_for(&req);
+    let aud = expected_audience(&state.capability_name, &query);
     let verified = match choice {
-        Choice::AnyPurpose => state.keys.verify_any_purpose_with_refresh(&token, &state.capability_name).await,
-        Choice::Strict => state.keys.verify_with_refresh(&token, &state.capability_name).await,
-        Choice::Purpose(p) => state.keys.verify_purpose_with_refresh(&token, &state.capability_name, p).await,
+        Choice::AnyPurpose => state.keys.verify_any_purpose_with_refresh(&token, &aud).await,
+        Choice::Strict => state.keys.verify_with_refresh(&token, &aud).await,
+        Choice::Purpose(p) => state.keys.verify_purpose_with_refresh(&token, &aud, p).await,
     };
     let claims = match verified {
         Ok(c) => c,
@@ -1835,12 +1847,16 @@ fn session_initialized(state: &AppState, headers: &HeaderMap) -> bool {
 }
 
 /// MCP session termination: the coordinator DELETEs the session it opened once the call is done.
-async fn mcp_delete(State(state): State<Arc<AppState>>, headers: HeaderMap) -> StatusCode {
+async fn mcp_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> StatusCode {
     let Some(token) = bearer(&headers) else {
         return StatusCode::UNAUTHORIZED;
     };
     // DELETE runs no tool: any purpose may close its own session (the same reasoning as `initialize`).
-    if state.keys.verify_any_purpose_with_refresh(&token, &state.capability_name).await.is_err() {
+    if state.keys.verify_any_purpose_with_refresh(&token, &expected_audience(&state.capability_name, &query)).await.is_err() {
         return StatusCode::UNAUTHORIZED;
     }
     match session_id(&headers) {
@@ -3397,7 +3413,7 @@ mod tests {
         );
 
         let del =
-            |sid: &str, token: &str| mcp_delete(State(state.clone()), headers(token, Some(sid)));
+            |sid: &str, token: &str| mcp_delete(State(state.clone()), headers(token, Some(sid)), Query(HashMap::new()));
         assert_eq!(del(&sid, "garbage").await, StatusCode::UNAUTHORIZED);
         assert_eq!(
             rpc(&state, &token, Some(&sid), list()).await.0,
@@ -3607,7 +3623,7 @@ mod tests {
         let m = matrix().await;
         for (kind, token) in &m.tokens {
             let sid = open_session(&m.state, &m.tokens[0].1).await;
-            let resp = mcp_delete(State(m.state.clone()), headers(token, Some(&sid))).await;
+            let resp = mcp_delete(State(m.state.clone()), headers(token, Some(&sid)), Query(HashMap::new())).await;
             assert_eq!(resp, StatusCode::NO_CONTENT, "{kind}");
         }
     }
@@ -3980,6 +3996,67 @@ mod tests {
         assert_eq!(r["_meta"]["kubeclaw/verdict"], "rewrite");
         assert_eq!(r["_meta"]["kubeclaw/arguments"], json!({"text": "x guard-call-evaded y"}));
         assert_eq!(handle_on_tool_call(&call_args_for("x guard-call-evaded y")), json!({"content": [], "isError": false}));
+    }
+
+    // ---- peer mode: the audience is `<capability_name>_peer`, strictly ----
+
+    fn peer_query() -> Query<HashMap<String, String>> {
+        Query(HashMap::from([("peer".to_string(), "1".to_string())]))
+    }
+
+    fn token_for(ring: &KeyRing, aud: &str) -> String {
+        ring.mint_identity("user-1", "chan-1", "conv-1", aud, Duration::from_secs(60)).unwrap()
+    }
+
+    async fn rpc_q(state: &Arc<AppState>, token: &str, query: Query<HashMap<String, String>>) -> Value {
+        let resp = mcp_handler(State(state.clone()), headers(token, None), query, Json(json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    }
+
+    fn rejected(resp: &Value) -> bool {
+        resp["error"]["message"].as_str().is_some_and(|m| m.starts_with("identity token rejected"))
+    }
+
+    fn peer_state() -> (Arc<AppState>, String, String) {
+        let ring = KeyRing::generate("k1");
+        let (plain, peer) = (token_for(&ring, "echo"), token_for(&ring, "echo_peer"));
+        let state = AppState { keys: KeyClient::from_ring(ring.verifying_only(), String::new()), ..embed_state("") };
+        (Arc::new(state), plain, peer)
+    }
+
+    #[tokio::test]
+    async fn peer_mode_accepts_the_peer_audience_and_rejects_the_plain_one() {
+        let (state, plain, peer) = peer_state();
+        assert!(!rejected(&rpc_q(&state, &peer, peer_query()).await));
+        assert!(rejected(&rpc_q(&state, &plain, peer_query()).await));
+    }
+
+    #[tokio::test]
+    async fn default_mode_accepts_the_plain_audience_and_rejects_the_peer_one() {
+        let (state, plain, peer) = peer_state();
+        assert!(!rejected(&rpc_q(&state, &plain, Query(HashMap::new())).await));
+        assert!(rejected(&rpc_q(&state, &peer, Query(HashMap::new())).await));
+        // `?peer=0` is not peer mode.
+        let zero = || Query(HashMap::from([("peer".to_string(), "0".to_string())]));
+        assert!(rejected(&rpc_q(&state, &peer, zero()).await));
+        assert!(!rejected(&rpc_q(&state, &plain, zero()).await));
+    }
+
+    #[tokio::test]
+    async fn delete_follows_the_same_audience_rule_in_both_modes() {
+        let (state, plain, peer) = peer_state();
+        // No session is open, so an accepted token reaches the session lookup and gets 404.
+        for (token, query_peer, want) in [
+            (&peer, true, StatusCode::NOT_FOUND),
+            (&plain, true, StatusCode::UNAUTHORIZED),
+            (&plain, false, StatusCode::NOT_FOUND),
+            (&peer, false, StatusCode::UNAUTHORIZED),
+        ] {
+            let q = if query_peer { peer_query() } else { Query(HashMap::new()) };
+            let got = mcp_delete(State(state.clone()), headers(token, Some("no-such-session")), q).await;
+            assert_eq!(got, want, "peer query: {query_peer}");
+        }
     }
 
     #[test]

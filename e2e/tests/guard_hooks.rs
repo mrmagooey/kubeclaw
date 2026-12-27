@@ -574,7 +574,8 @@ fn ensure_ok(ok: bool, what: &str, stderr: &str) -> Result<()> {
 }
 
 /// The peer guard: the SAME image and digest as `echo`, its endpoint carrying `?peer=1` so the echo router serves the peer
-/// behaviour (never rewrites, denies `guard-call-evaded`), declaring only the tool-call guard with `scope: "all"`.
+/// behaviour (never rewrites, denies `guard-call-evaded`) and verifies tokens against the audience
+/// `<capability_name>_peer`, so the registration name must be `echo_peer`; declaring only the tool-call guard with `scope: "all"`.
 fn echo_peer_manifest() -> Value {
     json!({"name": "echo_peer", "image": format!("ghcr.io/kubeclaw/echo@sha256:{DIGEST}"), "endpoint": format!("{ECHO_ENDPOINT}?peer=1"),
            "credentials": [], "hooks": [CALL], "hook_config": {CALL: {"scope": "all", "budget_secs": 10}}})
