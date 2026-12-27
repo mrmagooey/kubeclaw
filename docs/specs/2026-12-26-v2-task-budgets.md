@@ -1,6 +1,6 @@
 # v2 task budgets: a model-spend ceiling per task tree and a configurable running-task cap
 
-Status: design, coherence-reviewed, not built. Paths are relative to the repository root. It adds one migration (`0128`, the `task` table only), one coordinator environment variable (`KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL`), one optional delegation claim (`tree`), one manifest member (`uses.task_budget`), one member of the `kubeclaw/task` result metadata (`budget`), two refusal codes on the gateway and one new section of the capability author guide ("Orchestration recipes"). It adds no RBAC rule, no network rule and no chart value. Without a ceiling and without the variable nothing changes.
+Status: built; the cluster e2e (`e2e/tests/task_budgets.rs`) passed 5/5 on the e2e cluster. Paths are relative to the repository root. It adds one migration (`0128`, the `task` table only), one coordinator environment variable (`KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL`), one optional delegation claim (`tree`), one manifest member (`uses.task_budget`), one member of the `kubeclaw/task` result metadata (`budget`), two refusal codes on the gateway and one new section of the capability author guide ("Orchestration recipes"). It adds no RBAC rule, no network rule and no chart value. Without a ceiling and without the variable nothing changes.
 
 ## 1. Context and request
 
