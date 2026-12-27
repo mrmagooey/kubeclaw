@@ -788,7 +788,17 @@ fn operator_tool_call_keys(
 ) -> std::collections::BTreeSet<String> {
     let mut k: std::collections::BTreeSet<String> = keys
         .iter()
-        .filter(|k| !["task", "result_preview", "result", "attachments"].contains(&k.as_str()))
+        .filter(|k| {
+            ![
+                "task",
+                "result_preview",
+                "result",
+                "attachments",
+                "progress",
+                "progress_at",
+            ]
+            .contains(&k.as_str())
+        })
         .cloned()
         .collect();
     k.insert("tool".to_string());
@@ -2676,6 +2686,8 @@ const OPERATOR_EXTRA: &[&str] = &[
     "started_by",
     "started_via",
     "parent_task",
+    "progress",
+    "progress_at",
 ];
 const OPERATOR_FULL_EXTRA: &[&str] = &[
     "profile_snapshot",

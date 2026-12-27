@@ -45,7 +45,7 @@ fn task_json(row: &TaskRow, users: &UserRefs, parents: &Parents) -> serde_json::
     if is_tool_call_task(row) {
         // A direct tool call's task describes its arguments and holds the tool's output: the owner's alone (a restricted view omits keys).
         if let Some(m) = v.as_object_mut() {
-            for k in ["description", "result_preview"] {
+            for k in ["description", "result_preview", "progress", "progress_at"] {
                 m.remove(k);
             }
         }
@@ -94,6 +94,9 @@ fn task_object(row: &TaskRow, users: &UserRefs, parents: &Parents) -> serde_json
         "delivered_at": timefmt::value(row.delivered_at),
         "group": row.group_id.map(|g| g.to_string()),
         "cancelled_by": users.actor(row.cancelled_by.as_deref()),
+        "cancel_reason": row.cancel_reason,
+        "progress": row.progress_note,
+        "progress_at": timefmt::value(row.progress_at),
         "result_is_error": row.result_is_error,
         "result_preview": row.result_preview,
         "result_filtered": row.result_filtered.as_str(),

@@ -3261,6 +3261,9 @@
               "llm": {
                 "type": "boolean"
               },
+              "nested_calls_per_task": {
+                "type": "integer"
+              },
               "task_budget": {
                 "additionalProperties": false,
                 "properties": {
@@ -3722,6 +3725,11 @@
               "llm": {
                 "type": "boolean"
               },
+              "nested_calls_per_task": {
+                "maximum": 100000,
+                "minimum": 1,
+                "type": "integer"
+              },
               "task_budget": {
                 "additionalProperties": false,
                 "minProperties": 1,
@@ -4078,6 +4086,9 @@
               },
               "llm": {
                 "type": "boolean"
+              },
+              "nested_calls_per_task": {
+                "type": "integer"
               },
               "task_budget": {
                 "additionalProperties": false,
@@ -7025,6 +7036,26 @@
             "type": "string"
           },
           "profile_snapshot": {},
+          "progress": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "progress_at": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "result_preview": {
             "type": "string"
           },
@@ -7120,6 +7151,8 @@
           "started_by",
           "started_via",
           "parent_task",
+          "progress",
+          "progress_at",
           "result_preview",
           "task",
           "attachments",
@@ -7252,6 +7285,26 @@
           "profile": {
             "type": "string"
           },
+          "progress": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "progress_at": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "result_preview": {
             "type": "string"
           },
@@ -7338,6 +7391,8 @@
           "started_by",
           "started_via",
           "parent_task",
+          "progress",
+          "progress_at",
           "result_preview"
         ],
         "type": "object"
@@ -9255,6 +9310,16 @@
               }
             ]
           },
+          "cancel_reason": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "cancelled_by": {
             "oneOf": [
               {
@@ -9353,6 +9418,26 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ParentTask"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "progress": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "progress_at": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
               },
               {
                 "type": "null"
@@ -9444,6 +9529,9 @@
           "delivered_at",
           "group",
           "cancelled_by",
+          "cancel_reason",
+          "progress",
+          "progress_at",
           "result_is_error",
           "result_preview",
           "result_filtered",
@@ -9492,6 +9580,16 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/TaskBudget"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cancel_reason": {
+            "oneOf": [
+              {
+                "type": "string"
               },
               {
                 "type": "null"
@@ -9596,6 +9694,26 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ParentTask"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "progress": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "progress_at": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
               },
               {
                 "type": "null"
@@ -9688,6 +9806,9 @@
           "delivered_at",
           "group",
           "cancelled_by",
+          "cancel_reason",
+          "progress",
+          "progress_at",
           "result_is_error",
           "result_preview",
           "result_filtered",
@@ -9723,6 +9844,16 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/TaskBudget"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cancel_reason": {
+            "oneOf": [
+              {
+                "type": "string"
               },
               {
                 "type": "null"
@@ -9904,6 +10035,7 @@
           "delivered_at",
           "group",
           "cancelled_by",
+          "cancel_reason",
           "result_is_error",
           "result_filtered",
           "result_pruned_at",

@@ -50,7 +50,7 @@ fn profile_view(p: &AgentProfile, ceiling: u32) -> Value {
 
 /// A run in a list: [`super::run_view::base`] and the agent counters, plus what only an operator sees (the conversation, the parent,
 /// the model, the stored result preview). No `profile_snapshot`, `effective_tools` or `task` (up to 48 000 characters each row).
-fn run_summary(r: &RunRow, link: Option<&RunLink>, user: &Value) -> Value {
+fn run_summary(r: &RunRow, link: Option<&RunLink>, user: &Value, progress: Option<&RunProgress>) -> Value {
     let run = ApiRun { row: r.clone(), deadline_at: link.map(|l| l.deadline_at) };
     let mut m = super::run_view::base(&run, user);
     super::run_view::agent_counters(&mut m, r);
@@ -67,6 +67,8 @@ fn run_summary(r: &RunRow, link: Option<&RunLink>, user: &Value) -> Value {
         ("started_by", json!(r.started_by)),
         ("started_via", json!(r.started_via)),
         ("parent_task", json!(parent_task_of(link))),
+        ("progress", json!(progress.and_then(|p| p.0.clone()))),
+        ("progress_at", timefmt::value(progress.and_then(|p| p.1))),
     ] {
         m.insert(k.to_string(), v);
     }
@@ -79,7 +81,7 @@ fn run_summary(r: &RunRow, link: Option<&RunLink>, user: &Value) -> Value {
 /// The operator's view of a direct tool call (programme spec, review fix D3-1): the tool's NAME only. The arguments (inside the task
 /// text) and the tool's output (the result preview, the result, attachments) are the owner's alone, as on the owner's and the delegate's
 /// views; a restricted view omits the keys it withholds. The same rule is applied to the task of such a run in `task_routes`.
-const TOOL_CALL_WITHHELD: &[&str] = &["task", "result_preview", "result", "attachments"];
+const TOOL_CALL_WITHHELD: &[&str] = &["task", "result_preview", "result", "attachments", "progress", "progress_at"];
 
 fn restrict_tool_call(m: &mut serde_json::Map<String, Value>, r: &RunRow) {
     for k in TOOL_CALL_WITHHELD {
@@ -89,8 +91,8 @@ fn restrict_tool_call(m: &mut serde_json::Map<String, Value>, r: &RunRow) {
     m.insert("tool".to_string(), json!(tool));
 }
 
-fn run_full(r: &RunRow, link: Option<&RunLink>, user: &Value, pending_approval_id: Option<Uuid>) -> Value {
-    let mut v = run_summary(r, link, user);
+fn run_full(r: &RunRow, link: Option<&RunLink>, user: &Value, pending_approval_id: Option<Uuid>, progress: Option<&RunProgress>) -> Value {
+    let mut v = run_summary(r, link, user, progress);
     v["profile_snapshot"] = r.profile_snapshot.clone();
     v["effective_tools"] = r.effective_tools.clone();
     if super::run_view::kind(r) != "tool_call" {
@@ -113,6 +115,20 @@ fn run_full(r: &RunRow, link: Option<&RunLink>, user: &Value, pending_approval_i
 
 /// The task link of a run: its task's deadline and, for a capability-started run, its parent task.
 type RunLink = agent_run::RunTaskLink;
+
+/// The progress note and its time of a run's task.
+type RunProgress = (Option<String>, Option<chrono::DateTime<chrono::Utc>>);
+
+/// The progress of the runs among `rows` (one query); a run without a task has none.
+async fn progress_of(state: &AdminState, rows: &[RunRow]) -> Result<std::collections::HashMap<Uuid, RunProgress>, AdminError> {
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    Ok(agent_run::progress_of_runs(&state.pool, &ids)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .into_iter()
+        .map(|(id, note, at)| (id, (note, at)))
+        .collect())
+}
 
 /// `{id, external_id}` of the parent task, as the gateway's run view shows it; `null` for a run that is not a child.
 fn parent_task_of(link: Option<&RunLink>) -> Option<Value> {
@@ -317,7 +333,8 @@ pub async fn list_agent_runs_route(
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id));
     let users = UserRefs::load(&state.pool, page.items.iter().map(|r| r.principal).collect()).await?;
     let links = links_of(&state, &page.items).await?;
-    Ok(Json(page.map(|r| run_summary(&r, links.get(&r.id), &users.get(r.principal)))))
+    let progress = progress_of(&state, &page.items).await?;
+    Ok(Json(page.map(|r| run_summary(&r, links.get(&r.id), &users.get(r.principal), progress.get(&r.id)))))
 }
 
 /// `GET /admin/agent-runs/:id`: the run with its profile snapshot, effective tools and task text.
@@ -341,7 +358,8 @@ async fn full_view(state: &AdminState, run: &RunRow) -> Result<Value, AdminError
     let pending = agent_run::pending_approval_id(&state.pool, run.id).await.map_err(|_| AdminError::internal())?;
     let users = UserRefs::load(&state.pool, vec![run.principal]).await?;
     let links = links_of(state, std::slice::from_ref(run)).await?;
-    Ok(run_full(run, links.get(&run.id), &users.get(run.principal), pending))
+    let progress = progress_of(state, std::slice::from_ref(run)).await?;
+    Ok(run_full(run, links.get(&run.id), &users.get(run.principal), pending, progress.get(&run.id)))
 }
 
 /// [`full_view`] after a state change took effect: every lookup that fails falls back (unresolved user, no pending approval, no
@@ -350,7 +368,8 @@ async fn full_view_after_effect(state: &AdminState, run: &RunRow) -> Value {
     let pending = agent_run::pending_approval_id(&state.pool, run.id).await.ok().flatten();
     let users = UserRefs::load_after_effect(&state.pool, vec![run.principal]).await;
     let links = links_of(state, std::slice::from_ref(run)).await.unwrap_or_default();
-    run_full(run, links.get(&run.id), &users.get(run.principal), pending)
+    let progress = progress_of(state, std::slice::from_ref(run)).await.unwrap_or_default();
+    run_full(run, links.get(&run.id), &users.get(run.principal), pending, progress.get(&run.id))
 }
 
 /// `POST /admin/agent-runs/:id/cancel`: the operator's cancel, with the semantics of the owner's `POST /v1/agent-runs/:id/cancel`: the

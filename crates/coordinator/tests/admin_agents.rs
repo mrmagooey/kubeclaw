@@ -770,3 +770,74 @@ async fn admin_deadline_shown_for_a_non_api_run() {
     let (_, list) = get_json(&w.a, "/admin/agent-runs").await;
     assert!(list["items"].as_array().unwrap().iter().all(|i| i["deadline_at"].is_string()), "{list}");
 }
+
+async fn run_post(a: &Admin, path: &str) -> (u16, Value) {
+    let r = a.client.post(format!("http://{}{path}", a.addr)).bearer_auth(&a.token).send().await.unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+}
+
+async fn set_note(a: &Admin, run: Uuid, note: &str) {
+    sqlx::query("UPDATE task SET progress_note = $2, progress_at = '2026-12-01T10:00:00Z' WHERE id = $1")
+        .bind(run)
+        .bind(note)
+        .execute(&a.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_admin_run_view_shows_progress() {
+    let w = bg_world().await;
+    set_note(&w.a, w.echo_run, "step 2 of 5").await;
+    let (_, list) = get_json(&w.a, "/admin/agent-runs").await;
+    let item = |id: Uuid| list["items"].as_array().unwrap().iter().find(|i| i["id"] == id.to_string()).unwrap().clone();
+    assert_eq!(item(w.echo_run)["progress"], "step 2 of 5");
+    assert_eq!(item(w.echo_run)["progress_at"], "2026-12-01T10:00:00.000Z");
+    let quiet = item(w.model_run);
+    assert!(quiet["progress"].is_null() && quiet["progress_at"].is_null(), "{quiet}");
+    assert!(quiet.as_object().unwrap().contains_key("progress"), "present as null");
+    let (_, full) = get_json(&w.a, &format!("/admin/agent-runs/{}", w.echo_run)).await;
+    assert_eq!(full["progress"], "step 2 of 5");
+    assert_eq!(full["progress_at"], "2026-12-01T10:00:00.000Z");
+    let (_, full) = get_json(&w.a, &format!("/admin/agent-runs/{}", w.model_run)).await;
+    assert!(full["progress"].is_null() && full["progress_at"].is_null(), "{full}");
+    let (st, v) = run_post(&w.a, &format!("/admin/agent-runs/{}/cancel", w.echo_run)).await;
+    assert_eq!(st, 202, "{v}");
+    assert_eq!(v["progress"], "step 2 of 5", "the cancel answer carries the progress: {v}");
+}
+
+#[tokio::test]
+async fn a_tool_call_run_omits_progress() {
+    let w = bg_world().await;
+    set_note(&w.a, w.api_run, "secret-ish").await;
+    sqlx::query("UPDATE agent_run SET profile = $2 WHERE id = $1")
+        .bind(w.api_run)
+        .bind(kubeclaw_store::agent_run::TOOL_CALL_PROFILE)
+        .execute(&w.a.pool)
+        .await
+        .unwrap();
+    let (_, list) = get_json(&w.a, "/admin/agent-runs").await;
+    let listed = list["items"].as_array().unwrap().iter().find(|i| i["id"] == w.api_run.to_string()).unwrap().clone();
+    let (_, full) = get_json(&w.a, &format!("/admin/agent-runs/{}", w.api_run)).await;
+    let (_, cancelled) = run_post(&w.a, &format!("/admin/agent-runs/{}/cancel", w.api_run)).await;
+    for v in [&listed, &full, &cancelled] {
+        assert_eq!(v["kind"], "tool_call", "{v}");
+        for k in ["progress", "progress_at", "task", "result_preview"] {
+            assert!(!v.as_object().unwrap().contains_key(k), "a tool call run omits {k}: {v}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_run_list_reads_progress_in_one_query() {
+    // The list handler reads the progress of its whole page with one `progress_of_runs` call; the store function takes every id.
+    let w = bg_world().await;
+    set_note(&w.a, w.echo_run, "a").await;
+    set_note(&w.a, w.other_run, "b").await;
+    let rows = kubeclaw_store::agent_run::progress_of_runs(&w.a.pool, &[w.echo_run, w.other_run, w.model_run, Uuid::new_v4()]).await.unwrap();
+    let by: std::collections::HashMap<_, _> = rows.into_iter().map(|(id, n, _)| (id, n)).collect();
+    assert_eq!(by.len(), 3, "one row per run that has a task");
+    assert_eq!(by[&w.echo_run].as_deref(), Some("a"));
+    assert_eq!(by[&w.other_run].as_deref(), Some("b"));
+    assert_eq!(by[&w.model_run], None);
+}
