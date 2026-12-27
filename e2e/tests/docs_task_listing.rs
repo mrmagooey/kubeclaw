@@ -280,11 +280,7 @@ fn the_changelog_doc_tests_and_gate_list_the_work() {
             "- SDK: `kubeclaw_capability_sdk::gateway::Tasks` (`get`, `extend`, `list`) with `GatewayError::NotFound` and `GatewayError::InvalidDeadline`.",
         ],
     );
-    assert_absent(
-        "[Unreleased]",
-        unreleased,
-        &["\n### API\n", "\n### SDK\n"],
-    );
+    assert_absent("[Unreleased]", unreleased, &["\n### API\n", "\n### SDK\n"]);
     assert_mentions(
         "docs/DOC-TESTS.md",
         &read_norm("docs/DOC-TESTS.md"),
