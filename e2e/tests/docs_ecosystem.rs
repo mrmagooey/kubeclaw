@@ -352,8 +352,8 @@ fn the_changelog_leads_with_consumers_and_keeps_an_operator_section() {
     let stub = &log[unreleased..release];
     assert!(
         // Short: a handful of entries may sit here until the next release. N4 task 7 widened the bound from 14 to 30 (the stub was at 13
-        // lines; the Envoy component, chart option, e2e profile and env-variable lines add about a dozen). The capability run approvals work widened it from 30 to 40 (five entries); the background-run fixes widened it from 40 to 50 (five entries); the long-running tools work widened it from 50 to 60 (seven entries); the per-task network policies work widened it from 60 to 70 (three entries); the security fixes widened it from 70 to 100 (about a dozen entries and a Security section); the guard coverage work widened it from 100 to 110 (six entries); the broker resilience work widened it from 110 to 120 (its changelog entries).
-        stub.lines().count() < 120,
+        // lines; the Envoy component, chart option, e2e profile and env-variable lines add about a dozen). The capability run approvals work widened it from 30 to 40 (five entries); the background-run fixes widened it from 40 to 50 (five entries); the long-running tools work widened it from 50 to 60 (seven entries); the per-task network policies work widened it from 60 to 70 (three entries); the security fixes widened it from 70 to 100 (about a dozen entries and a Security section); the guard coverage work widened it from 100 to 110 (six entries). The secret channel gate and the speaker labels work together widened it from 110 to 120 (the two merged); the broker resilience work then widened it from 120 to 130 (its changelog entries).
+        stub.lines().count() < 130,
         "[Unreleased] must stay a short stub until the next change"
     );
     assert_mentions(

@@ -33,11 +33,12 @@ pub const TOO_MANY_TOOL_CALLS_TO_PAGE: &str =
     "too many tool calls in this batch to page a message; call kubeclaw/read_message on its own";
 
 /// F8: bounds the header line's own length regardless of how large `id`,
-/// `offset`, `end`, `total` and the `next_offset` echo get -- worst case is
-/// `[message <19-digit i64::MAX> (assistant) chars <20-digit usize::MAX>..<20> \
-/// of <20>; next_offset=<20>]` (148 chars), rounded up with margin. Checked
-/// by this module's own `the_header_never_exceeds_header_max_chars` test.
-const HEADER_MAX_CHARS: usize = 160;
+/// `offset`, `end`, `total` and the `next_offset` echo get, and how long the
+/// sender label is -- worst case is `[message <19-digit i64::MAX> (user, from
+/// "<64-char name>~<8 hex>") chars <20-digit usize::MAX>..<20> of <20>;
+/// next_offset=<20>]` (225 chars), rounded up with margin. Checked by this
+/// module's own `the_header_never_exceeds_header_max_chars` tests.
+const HEADER_MAX_CHARS: usize = 256;
 
 const READ_MESSAGE_DESCRIPTION: &str = "Reads back the full content of a message this \
      conversation already received, when a tool result or a user message was too large to \
@@ -97,13 +98,24 @@ fn page_of(text: &str, offset: usize, length: usize) -> (String, usize) {
 /// could silently drift out of sync with it. `end >= total` is the
 /// "nothing more to page" signal, formatted as `end` rather than
 /// `next_offset=<end>` -- see `page_of`.
-fn format_header(message_id: i64, role: &str, offset: usize, end: usize, total: usize) -> String {
+fn format_header(
+    message_id: i64,
+    role: &str,
+    from: Option<&str>,
+    offset: usize,
+    end: usize,
+    total: usize,
+) -> String {
     let next_or_end = if end >= total {
         "end".to_string()
     } else {
         format!("next_offset={end}")
     };
-    format!("[message {message_id} ({role}) chars {offset}..{end} of {total}; {next_or_end}]")
+    let who = match from {
+        Some(label) => format!("{role}, from {label}"),
+        None => role.to_string(),
+    };
+    format!("[message {message_id} ({who}) chars {offset}..{end} of {total}; {next_or_end}]")
 }
 
 /// A registry or built-in tool's model-visible name is never qualified
@@ -289,7 +301,15 @@ impl BuiltinTool for ReadMessageBuiltin {
         };
         let total = text.chars().count();
         let (page, end) = page_of(&text, offset, length);
-        let header = format_header(row.id, row.role.as_db_str(), offset, end, total);
+        let from = super::speaker::header_label(&row, ctx.conversation.0);
+        let header = format_header(
+            row.id,
+            row.role.as_db_str(),
+            from.as_deref(),
+            offset,
+            end,
+            total,
+        );
         tracing::debug!(
             message_id,
             conversation = %ctx.conversation.0,
@@ -354,13 +374,23 @@ mod tests {
     }
 
     #[test]
-    fn max_page_chars_is_zero_at_the_minimum_window_with_a_large_group_size() {
-        // render_budget_chars(64_000) == 32_000; at group_size 200 the
-        // per-result share (160) exactly equals HEADER_MAX_CHARS, leaving
-        // no room for any page text at all -- this is the batch shape
-        // call() must reject before touching the database.
+    fn max_page_chars_follows_the_constant() {
         let window = context::MIN_CONTEXT_WINDOW_TOKENS;
-        assert_eq!(max_page_chars(window, 200), 0);
+        let budget = context::render_budget_chars(window);
+        assert_eq!(max_page_chars(window, 1), budget - HEADER_MAX_CHARS);
+        assert_eq!(max_page_chars(window, 4), budget / 4 - HEADER_MAX_CHARS);
+        assert_eq!(max_page_chars(window, budget / HEADER_MAX_CHARS), 0);
+    }
+
+    #[test]
+    fn max_page_chars_is_zero_at_the_minimum_window_with_a_large_group_size() {
+        // At the minimum window, a group size whose per-result share is
+        // at most HEADER_MAX_CHARS leaves no room for any page text at all --
+        // this is the batch shape call() must reject before touching the
+        // database.
+        let window = context::MIN_CONTEXT_WINDOW_TOKENS;
+        let group = context::render_budget_chars(window) / HEADER_MAX_CHARS;
+        assert_eq!(max_page_chars(window, group), 0);
     }
 
     #[test]
@@ -372,6 +402,7 @@ mod tests {
         let header = format_header(
             i64::MAX,
             "assistant",
+            None,
             usize::MAX,
             usize::MAX - 1,
             usize::MAX,
@@ -384,14 +415,50 @@ mod tests {
     }
 
     #[test]
+    fn the_labelled_header_never_exceeds_header_max_chars() {
+        let label = super::super::speaker::sender_label(
+            Some(&format!("{}\u{200B}", "n".repeat(64))),
+            None,
+            Some(uuid::Uuid::from_u128(1)),
+            uuid::Uuid::nil(),
+        );
+        let header = format_header(
+            i64::MAX,
+            "user",
+            Some(&label),
+            usize::MAX,
+            usize::MAX - 1,
+            usize::MAX,
+        );
+        assert!(header.chars().count() <= 225, "{header}");
+        assert!(header.chars().count() <= HEADER_MAX_CHARS, "{header}");
+    }
+
+    #[test]
+    fn format_header_with_a_label_and_without() {
+        assert_eq!(
+            format_header(7, "user", Some("\"alice\""), 0, 5, 20),
+            "[message 7 (user, from \"alice\") chars 0..5 of 20; next_offset=5]"
+        );
+        assert_eq!(
+            format_header(7, "user", Some("unverified unknown"), 5, 20, 20),
+            "[message 7 (user, from unverified unknown) chars 5..20 of 20; end]"
+        );
+        assert_eq!(
+            format_header(7, "user", None, 0, 5, 20),
+            "[message 7 (user) chars 0..5 of 20; next_offset=5]"
+        );
+    }
+
+    #[test]
     fn format_header_uses_end_when_there_is_nothing_more_to_page() {
-        let header = format_header(1, "user", 0, 5, 5);
+        let header = format_header(1, "user", None, 0, 5, 5);
         assert_eq!(header, "[message 1 (user) chars 0..5 of 5; end]");
     }
 
     #[test]
     fn format_header_uses_next_offset_when_more_remains() {
-        let header = format_header(1, "tool", 0, 5, 20);
+        let header = format_header(1, "tool", None, 0, 5, 20);
         assert_eq!(header, "[message 1 (tool) chars 0..5 of 20; next_offset=5]");
     }
 

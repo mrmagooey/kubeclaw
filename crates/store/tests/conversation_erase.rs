@@ -1061,3 +1061,44 @@ async fn conversation_erase_scrubs_a_run_approval_with_another_ref_and_counts_a_
         3
     );
 }
+
+#[tokio::test]
+async fn a_conversation_with_a_marker_row_is_not_erasable_by_the_principal() {
+    use kubeclaw_store::conversation::{append_user_row, erasable_conversation_ids, still_erasable, NewUserRow};
+    let (pool, _g) = db().await;
+    insert_channel(&pool, "c1").await;
+    let alice = user_with_identity(&pool, "alice", "c1", "alice-n").await;
+    let content = serde_json::json!("hi");
+    let marker_row = |conv, flag| NewUserRow {
+        conversation: conv,
+        instance: "c1",
+        conversation_ref: "",
+        content: &content,
+        attachment_shas: &[],
+        native_identity: None,
+        anonymous_inbound: flag,
+        sender_principal: Some(ANONYMOUS_PRINCIPAL),
+        native_message_id: None,
+        retained: &[],
+    };
+    let control = conv_with_senders(&pool, "c1", "d-control", Some(1), &[Some("alice-n")]).await;
+    let marked = conv_with_senders(&pool, "c1", "d-marked", Some(1), &[Some("alice-n")]).await;
+    append_user_row(&pool, marker_row(kubeclaw_store::conversation::ConversationId(marked), true)).await.unwrap();
+    let owned = conv_with_senders(&pool, "c1", "d-owned", None, &[Some("alice-n")]).await;
+    append_user_row(&pool, marker_row(kubeclaw_store::conversation::ConversationId(owned), true)).await.unwrap();
+    sqlx::query("UPDATE conversation SET owner_principal = $1 WHERE id = $2")
+        .bind(alice)
+        .bind(owned)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let marker_count = count(&pool, "SELECT count(*) FROM message WHERE native_identity = E'\\x01anonymous'").await;
+    assert_eq!(marker_count, 2);
+
+    let ids = erasable_conversation_ids(&pool, alice, None).await.unwrap();
+    assert!(ids.contains(&control), "control without a marker row is listed");
+    assert!(!ids.contains(&marked), "a marker row is another sender");
+    assert!(ids.contains(&owned), "an owned conversation is listed with a marker row");
+    assert!(still_erasable(&pool, alice, control, None).await.unwrap());
+    assert!(!still_erasable(&pool, alice, marked, None).await.unwrap());
+}

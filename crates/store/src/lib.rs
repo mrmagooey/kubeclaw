@@ -99,6 +99,12 @@ pub const ANONYMOUS_PRINCIPAL: uuid::Uuid = uuid::uuid!("00000000-0000-0000-0000
 /// value (`conversation::storable_adapter_identity`), so no real adapter identity can equal it.
 pub const ERASED_NATIVE_IDENTITY: &str = "\u{1}erased";
 
+/// What an inbound user row from the anonymous principal stores in `message.native_identity` when it carries no adapter identity and
+/// no verified sender, so identity-less anonymous senders can be counted as one sender of the history (speaker labels) without any
+/// personal identity. Same shape and guarantees as [`ERASED_NATIVE_IDENTITY`]: it begins with a control character, the store never
+/// writes it from an adapter value (`conversation::storable_adapter_identity`), and `History` never returns it.
+pub const ANONYMOUS_NATIVE_IDENTITY: &str = "\u{1}anonymous";
+
 /// Applies every pending migration under `crates/store/migrations/`, in
 /// filename order. Safe to call on every startup: sqlx tracks applied
 /// migrations in its own `_sqlx_migrations` table, so this is a no-op once

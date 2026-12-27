@@ -538,3 +538,9 @@ deploy/components/envoy-egress/* broker_resilience
 crates/coordinator/src/gateway/* broker_resilience
 scripts/chart/* broker_resilience
 charts/* broker_resilience
+# docs/specs/2026-12-27-v2-speaker-labels-and-summaries.md: the sender marker, the label count, the read_message header and the summariser's input.
+crates/coordinator/src/turn/speaker.rs speaker_labels_anonymous
+crates/coordinator/src/turn/context.rs speaker_labels_anonymous
+crates/coordinator/src/turn/read_message.rs speaker_labels_anonymous
+crates/coordinator/src/turn/agent/run.rs speaker_labels_anonymous
+crates/store/src/conversation.rs speaker_labels_anonymous

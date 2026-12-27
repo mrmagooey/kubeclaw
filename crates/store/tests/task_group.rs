@@ -992,6 +992,7 @@ async fn persist_matching_pending_vs_inject_group_results_on_a_shared_blob_does_
                 content: &content,
                 attachment_shas: &shas,
                 native_identity: None,
+                anonymous_inbound: false,
                 sender_principal: None,
                 native_message_id: Some("n1"),
                 retained: &[],

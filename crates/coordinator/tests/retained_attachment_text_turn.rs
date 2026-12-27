@@ -387,6 +387,7 @@ async fn seed(w: &W, conv_ref: &str, mime: &str, bytes: &[u8], name: &str, retai
             content: &content,
             attachment_shas: &[a.sha256.clone()],
             native_identity: None,
+            anonymous_inbound: false,
             sender_principal: None,
             native_message_id: None,
             retained: &rt,
