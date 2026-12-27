@@ -1334,21 +1334,18 @@ async fn a_granted_guard_is_authorized_once_per_call() {
     let w = peek_world(cap, json!({})).await;
     run(&w).await;
     assert_eq!(guard_calls(&w, "dlp"), 2, "positive control: the peer judged both passes");
+    // the control world: one pass, built once
+    let w1 = world(peek_script(orig()), &[guard("dlp", json!({})), guard("zz", json!({}))], answer(answer(mail_cap(), "dlp", None), "zz", None)).await;
+    run(&w1).await;
     for g in ["dlp", "zz"] {
-        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1 AND verb = 'invoke'")
-            .bind(format!("capability:{g}"))
-            .fetch_one(&w.pool)
-            .await
-            .unwrap();
-        let one_pass: i64 = {
-            let w1 = world(peek_script(orig()), &[guard("dlp", json!({})), guard("zz", json!({}))], answer(answer(mail_cap(), "dlp", None), "zz", None)).await;
-            run(&w1).await;
-            sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1 AND verb = 'invoke'")
+        let invokes = |pool: sqlx::PgPool| async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM authz_audit WHERE resource = $1 AND verb = 'invoke'")
                 .bind(format!("capability:{g}"))
-                .fetch_one(&w1.pool)
+                .fetch_one(&pool)
                 .await
                 .unwrap()
         };
+        let (n, one_pass) = (invokes(w.pool.clone()).await, invokes(w1.pool.clone()).await);
         assert_eq!(n, one_pass, "{g}: the second pass reuses the first pass's authorization");
     }
 }

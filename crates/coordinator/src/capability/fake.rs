@@ -539,20 +539,20 @@ impl CapabilityClient for FakeCapability {
                 meta
             } else {
                 match self.notice_prefixes.get(&(endpoint.to_string(), tool.to_string())) {
-                Some(prefix) => {
-                    let id = call.tool_use_id.clone().unwrap_or_default();
-                    match &self.notice_only_for {
-                        Some(only) if !only.contains(&id) => None,
-                        _ => Some(serde_json::json!({"kubeclaw/notice": format!("{prefix}{id}")})),
+                    Some(prefix) => {
+                        let id = call.tool_use_id.clone().unwrap_or_default();
+                        match &self.notice_only_for {
+                            Some(only) if !only.contains(&id) => None,
+                            _ => Some(serde_json::json!({"kubeclaw/notice": format!("{prefix}{id}")})),
+                        }
                     }
-                }
-                None => match self.endpoint_answers.get(&(endpoint.to_string(), tool.to_string())) {
-                    Some((_, m)) => match &self.verdict_only_for {
-                        Some(only) if !only.contains(call.tool_use_id.as_deref().unwrap_or_default()) => None,
-                        _ => m.clone(),
+                    None => match self.endpoint_answers.get(&(endpoint.to_string(), tool.to_string())) {
+                        Some((_, m)) => match &self.verdict_only_for {
+                            Some(only) if !only.contains(call.tool_use_id.as_deref().unwrap_or_default()) => None,
+                            _ => m.clone(),
+                        },
+                        None => self.metas.get(tool).cloned(),
                     },
-                    None => self.metas.get(tool).cloned(),
-                },
                 }
             },
         })

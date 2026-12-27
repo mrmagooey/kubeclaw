@@ -1593,6 +1593,21 @@ async fn the_calling_capability_and_the_rewriter_are_both_skipped() {
     assert_eq!(callee_args(&w), vec![rewritten()]);
 }
 
+/// A granted guard that judges both passes is authorized once for the call, not once per pass: one `capability:<guard>` invoke row.
+#[tokio::test]
+async fn a_granted_guard_gets_one_invoke_audit_row_per_call() {
+    let fake = judges_rewrite(zz_rewrites(base()), "gb", Responded::meta(None));
+    let w = world(&[gd("gb", json!({}), true), all("zz")], fake, true).await;
+    let (_, v) = call(&w, &w.turn_token, "echo__echo", orig()).await;
+    assert!(!is_error(&v), "{v}");
+    assert_eq!(guard_dials(&w, "gb"), 2, "positive control: the granted guard judged both passes");
+    let invokes: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = 'capability:gb' AND verb = 'invoke'")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(invokes, 1, "the second pass reuses the first pass's authorization");
+}
+
 /// A peer's ask on the rewritten arguments is a workload ask: refused, never dialled.
 #[tokio::test]
 async fn an_ask_on_the_rewritten_arguments_is_refused_for_a_workload() {

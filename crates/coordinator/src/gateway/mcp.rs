@@ -665,6 +665,8 @@ async fn run_mcp_guards(
     };
     // The guards run inside the request deadline (C10 D5): hold it open by the longest guard budget while they run. The stretch refunds
     // what they did not use, also when this future is dropped (a D7 cancel, a turn end).
+    // The budget is computed on the first-pass subject by design: its guards are a superset of the second pass's (the rewriter is left
+    // out there), so the bound is conservative.
     let longest = hooks::max_gateway_guard_budget(&env, &subject).await?;
     // A rewritten call runs the guards twice, so the stretch covers two passes; it refunds what the guards did not use.
     let _stretch = (!longest.is_zero()).then(|| stretch_deadline(longest * 2));
