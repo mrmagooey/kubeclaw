@@ -243,7 +243,7 @@ mod tests {
             workload: "w".into(),
             ..Default::default()
         });
-        assert_eq!(TokenKey::of(&allow, ip("10.0.0.9")), ident_pw("w", "p"));
+        assert_eq!(TokenKey::of(&allow, ip("10.0.0.9")), ident("w"));
         allow.actor = None;
         assert_eq!(
             TokenKey::of(&allow, ip("10.0.0.9")),
@@ -252,13 +252,6 @@ mod tests {
                 peer: ip("10.0.0.9")
             }
         );
-    }
-
-    fn ident_pw(w: &str, p: &str) -> TokenKey {
-        TokenKey::Identity {
-            workload: w.into(),
-            principal: p.into(),
-        }
     }
 
     #[tokio::test]
@@ -299,6 +292,59 @@ mod tests {
         assert_eq!(reserve_kib(Some(1024), &l), 1);
         assert_eq!(reserve_kib(Some(1025), &l), 2);
         assert_eq!(reserve_kib(None, &l), 8192);
+        // A length that does not fit saturates and is then refused by the share, never overflowing the counters.
+        let huge = reserve_kib(Some(u64::MAX), &l);
+        assert_eq!(huge, u32::MAX);
+        let b = BodyBudget::new(&l);
+        assert_eq!(b.reserve(ident("a"), huge).err(), Some(Refusal::Token));
+        assert_eq!(b.keys_in_flight(), 0);
+    }
+
+    #[test]
+    fn concurrent_reserve_and_drop_lose_no_units() {
+        const BUDGET: u32 = 64;
+        const SHARE: u32 = 24;
+        let b = BodyBudget::new(&limits(BUDGET, SHARE));
+        let keys: Vec<TokenKey> = (0..3).map(|i| ident(&format!("k{i}"))).collect();
+        let handles: Vec<_> = (0..8u64)
+            .map(|t| {
+                let (b, keys) = (b.clone(), keys.clone());
+                std::thread::spawn(move || {
+                    let mut x =
+                        0x9E37_79B9_7F4A_7C15u64 ^ (t + 1).wrapping_mul(0xD1B5_4A32_D192_ED03);
+                    let mut next = move || {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        x
+                    };
+                    let mut held = Vec::new();
+                    for _ in 0..4000 {
+                        let key = keys[(next() % 3) as usize].clone();
+                        let kib = (next() % 30 + 1) as u32;
+                        if let Ok(r) = b.reserve(key.clone(), kib) {
+                            held.push(r);
+                        }
+                        assert!(b.available_kib() <= BUDGET as usize);
+                        for k in &keys {
+                            let h = b.inner.lock().get(k).copied().unwrap_or(0);
+                            assert!(h <= SHARE, "{k:?} holds {h}");
+                        }
+                        if held.len() > 3 || next() % 2 == 0 {
+                            let i = (next() as usize) % held.len().max(1);
+                            if i < held.len() {
+                                held.swap_remove(i);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(b.available_kib(), BUDGET as usize);
+        assert_eq!(b.keys_in_flight(), 0);
     }
 
     #[test]
