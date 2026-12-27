@@ -612,6 +612,7 @@ mod tests {
                 ("permissions_routes.rs", "holds_read"),
                 ("permissions_routes.rs", "require_reads"),
                 ("registry_routes.rs", "require_roles_for_mandatory_scope"),
+                ("task_routes.rs", "task_tree_route"),
                 ("volume_routes.rs", "may_add_classes"),
             ]),
             "update this list AND SECOND_CHECK_ROUTES / HANDLER_ENFORCED in tests/admin_access_table.rs"

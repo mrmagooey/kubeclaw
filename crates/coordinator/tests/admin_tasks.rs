@@ -441,3 +441,135 @@ async fn the_admin_task_view_shows_budget_and_spent() {
     assert_eq!(item["budget"], json!({"tokens": 1000, "cost_microusd": 2000}));
     assert_eq!(item["spent"], json!({"tokens": 7, "cost_microusd": 9}));
 }
+
+/// A running `kubeclaw-tool-call` task: a direct tool call's task.
+async fn tool_call_task(pool: &PgPool, who: uuid::Uuid, ext: &str) -> task::TaskRow {
+    let t = task_for(pool, who, "c1", ext).await;
+    sqlx::query("UPDATE task SET source = 'agent', capability = $2, external_id = 'agent:' || id::text, external_key = 'agent:' || id::text, progress_note = 'half way', progress_at = now() WHERE id = $1")
+        .bind(t.id.0)
+        .bind(kubeclaw_store::agent_run::TOOL_CALL_PROFILE)
+        .execute(pool)
+        .await
+        .unwrap();
+    t
+}
+
+struct Tasks {
+    addr: std::net::SocketAddr,
+    tok: String,
+    c: reqwest::Client,
+}
+
+impl Tasks {
+    async fn get(&self, path: &str) -> Value {
+        self.c.get(format!("http://{}{path}", self.addr)).bearer_auth(&self.tok).send().await.unwrap().json().await.unwrap()
+    }
+    async fn cancel(&self, id: uuid::Uuid) -> Value {
+        self.c.post(format!("http://{}/admin/tasks/{id}/cancel", self.addr)).bearer_auth(&self.tok).send().await.unwrap().json().await.unwrap()
+    }
+}
+
+async fn tasks_world(pool: &PgPool) -> Tasks {
+    seed_admin(pool, "root", "pw-root-admin-1").await.unwrap();
+    let addr = spawn_admin_server(pool.clone()).await;
+    let tok = http_login(addr, "root", "pw-root-admin-1").await;
+    Tasks { addr, tok, c: reqwest::Client::new() }
+}
+
+#[tokio::test]
+async fn the_admin_task_view_shows_progress_and_cancel_reason() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice", None, "active").await;
+    insert_channel(&pool, "chan-a", "none").await;
+    let noted = task_for(&pool, alice, "c1", "p-noted").await;
+    let quiet = task_for(&pool, alice, "c1", "p-quiet").await;
+    let timed = task_for(&pool, alice, "c1", "p-timed").await;
+    sqlx::query("UPDATE task SET progress_note = 'indexing 40%', progress_at = '2026-12-01T10:00:00Z' WHERE id = $1")
+        .bind(noted.id.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE task SET status = 'timed_out', delivery_status = 'pending', ended_at = now() WHERE id = $1").bind(timed.id.0).execute(&pool).await.unwrap();
+    let w = tasks_world(&pool).await;
+
+    let v = w.get(&format!("/admin/tasks/{}", noted.id.0)).await;
+    assert_eq!(v["progress"], "indexing 40%", "{v}");
+    assert_eq!(v["progress_at"], "2026-12-01T10:00:00.000Z", "{v}");
+    let list = w.get("/admin/tasks?limit=50").await;
+    let item = |id: uuid::Uuid| list["items"].as_array().unwrap().iter().find(|i| i["id"] == id.to_string()).expect("listed").clone();
+    assert_eq!(item(noted.id.0)["progress"], "indexing 40%");
+    assert_eq!(item(noted.id.0)["progress_at"], "2026-12-01T10:00:00.000Z");
+    let v = w.get(&format!("/admin/tasks/{}", quiet.id.0)).await;
+    assert!(v["progress"].is_null() && v["progress_at"].is_null(), "{v}");
+    assert!(v.as_object().unwrap().contains_key("progress") && v.as_object().unwrap().contains_key("progress_at"), "present as null");
+    assert!(v["cancel_reason"].is_null(), "{v}");
+
+    // The cancel answer carries the progress, the stored reason and the cancelling user as a reference object.
+    let v = w.cancel(noted.id.0).await;
+    assert_eq!(v["status"], "cancelled", "{v}");
+    assert_eq!(v["progress"], "indexing 40%", "{v}");
+    assert_eq!(v["cancel_reason"], "cancelled", "{v}");
+    assert!(v["cancelled_by"].is_object(), "cancelled_by stays a user reference object: {v}");
+    let v = w.get(&format!("/admin/tasks/{}", noted.id.0)).await;
+    assert_eq!(v["cancel_reason"], "cancelled");
+    assert!(v["cancelled_by"].is_object(), "{v}");
+
+    // A timed-out task carries no cancel reason.
+    let v = w.get(&format!("/admin/tasks/{}", timed.id.0)).await;
+    assert_eq!(v["status"], "timed_out");
+    assert!(v["cancel_reason"].is_null(), "{v}");
+}
+
+#[tokio::test]
+async fn a_tool_call_task_omits_progress_keys() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice", None, "active").await;
+    insert_channel(&pool, "chan-a", "none").await;
+    let t = tool_call_task(&pool, alice, "tc-1").await;
+    let w = tasks_world(&pool).await;
+    let list = w.get("/admin/tasks?limit=50").await;
+    let listed = list["items"].as_array().unwrap().iter().find(|i| i["id"] == t.id.0.to_string()).expect("listed").clone();
+    let detail = w.get(&format!("/admin/tasks/{}", t.id.0)).await;
+    let cancelled = w.cancel(t.id.0).await;
+    for v in [&listed, &detail, &cancelled] {
+        let m = v.as_object().unwrap();
+        for k in ["progress", "progress_at", "description", "result_preview", "result_content"] {
+            assert!(!m.contains_key(k), "a tool call's task omits {k}: {v}");
+        }
+        assert!(m.contains_key("cancel_reason"), "{v}");
+    }
+    assert_eq!(cancelled["cancel_reason"], "cancelled", "{cancelled}");
+}
+
+#[tokio::test]
+async fn the_task_list_and_detail_have_the_same_keys() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice", None, "active").await;
+    insert_channel(&pool, "chan-a", "none").await;
+    let t = task_for(&pool, alice, "c1", "k-1").await;
+    let w = tasks_world(&pool).await;
+    let list = w.get("/admin/tasks?limit=50").await;
+    let item = list["items"].as_array().unwrap().iter().find(|i| i["id"] == t.id.0.to_string()).unwrap().clone();
+    let detail = w.get(&format!("/admin/tasks/{}", t.id.0)).await;
+    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<std::collections::BTreeSet<_>>();
+    let mut want = keys(&item);
+    want.insert("result_content".to_string());
+    assert_eq!(keys(&detail), want, "the detail is the list item plus result_content");
+    for k in ["progress", "progress_at", "cancel_reason"] {
+        assert!(keys(&item).contains(k), "{k}");
+    }
+}
+
+#[tokio::test]
+async fn task_object_has_progress_and_cancel_reason_keys() {
+    // The object is built by one function for every admin task view; the cancelled and the plain row both carry the three keys.
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice", None, "active").await;
+    insert_channel(&pool, "chan-a", "none").await;
+    let t = task_for(&pool, alice, "c1", "o-1").await;
+    let w = tasks_world(&pool).await;
+    let v = w.get(&format!("/admin/tasks/{}", t.id.0)).await;
+    for k in ["progress", "progress_at", "cancel_reason"] {
+        assert!(v.as_object().unwrap().contains_key(k), "{k}: {v}");
+    }
+}

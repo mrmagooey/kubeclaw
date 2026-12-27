@@ -30,6 +30,7 @@ pub mod permits;
 pub mod scope;
 pub(crate) mod service_window;
 pub mod task_self;
+mod task_state;
 pub mod tasks;
 pub mod token_review;
 pub(crate) mod wire;
@@ -505,6 +506,8 @@ pub struct GatewayState {
     /// The operator cap on one task's staged output (`KUBECLAW_TASK_OUTPUT_MAX_BYTES`).
     pub(crate) task_output_max_bytes: u64,
     pub(crate) probe_limiter: tasks::ProbeLimiter,
+    /// One extension audit row per task per minute (keyed by task id).
+    pub(crate) extend_audit_limiter: tasks::ProbeLimiter,
     /// C11 D9: one refusal audit row per (code, via, principal, resource) per window. Gateway-owned, not shared with registration's.
     pub(crate) audit_limiter: crate::registration::Limiter,
     pub(crate) body_read_timeout: std::time::Duration,
@@ -694,6 +697,7 @@ impl GatewayState {
             output_permits: Arc::new(Semaphore::new(task_self::OUTPUT_PERMITS)),
             task_output_max_bytes: crate::config::DEFAULT_TASK_OUTPUT_MAX_BYTES,
             probe_limiter: tasks::ProbeLimiter::default(),
+            extend_audit_limiter: tasks::ProbeLimiter::default(),
             audit_limiter: crate::registration::Limiter::new(crate::registration::AUDIT_WINDOW, crate::registration::LIMITER_CAP),
             body_read_timeout: BODY_READ_TIMEOUT,
             mcp_deadline: MCP_REQUEST_DEADLINE,
@@ -1425,6 +1429,20 @@ pub(crate) async fn admit_target_check(
     Ok(())
 }
 
+/// The nested-call limit that applies to a task: the capability's `uses.nested_calls_per_task` narrowing the deployment value.
+pub(crate) fn effective_nested_cap(member: Option<u32>, deployment: u32) -> u32 {
+    member.map_or(deployment, |m| m.max(1).min(deployment))
+}
+
+/// The effective nested-call limit of a task, read once per call from its capability's manifest. A store error is an error, never
+/// the deployment value.
+pub(crate) async fn task_nested_cap(state: &GatewayState, task_id: kubeclaw_store::task::TaskId) -> Result<u32, Reason> {
+    let member = kubeclaw_store::task::nested_cap_member(&state.pool, task_id)
+        .await
+        .map_err(internal("gateway nested cap read failed"))?;
+    Ok(effective_nested_cap(member, state.config.max_nested_calls_per_task))
+}
+
 /// The charge phase, N1 step 8: the per-turn or per-task nested budget, then the quota for `charge`. A `None` charge spends nothing.
 /// The 8-then-9 order is deliberate (spec §4.7): a quota-refused call has already consumed nested budget, and its `allow` audit row
 /// from step 7 means "authorized", not "served".
@@ -1450,11 +1468,8 @@ pub(crate) async fn admit_target_charge(
     // Step 8 for a task: the per-task counter is a database statement that is also the liveness check (R16).
     if claims.mode == DelegationMode::Task && charge.is_some() {
         let task_id = task_id_of(claims).ok_or(Reason::BadToken)?;
-        match kubeclaw_store::task::consume_task_budget(
-            &state.pool,
-            task_id,
-            state.config.max_nested_calls_per_task,
-        )
+        let cap = task_nested_cap(state, task_id).await?;
+        match kubeclaw_store::task::consume_task_budget(&state.pool, task_id, cap)
         .await
         .map_err(internal("gateway task budget failed"))?
         {
@@ -1516,7 +1531,8 @@ pub(crate) async fn precheck_target_charge(
     }
     if claims.mode == DelegationMode::Task {
         let task_id = task_id_of(claims).ok_or(Reason::BadToken)?;
-        match kubeclaw_store::task::task_budget_remaining(&state.pool, task_id, state.config.max_nested_calls_per_task)
+        let cap = task_nested_cap(state, task_id).await?;
+        match kubeclaw_store::task::task_budget_remaining(&state.pool, task_id, cap)
             .await
             .map_err(internal("gateway task budget read failed"))?
         {
@@ -1576,7 +1592,7 @@ async fn peer_method_fallback(axum::extract::State(state): axum::extract::State<
 /// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `POST /v1/chat/completions`,
 /// `GET /healthz`, `POST /mcp`, `POST /v1/agent-runs` (a background start), `GET /v1/agent-runs`, `GET /v1/agent-runs/:id`,
 /// `POST /v1/agent-runs/:id/cancel` (the read, list and cancel routes of capability-started runs), `POST /v1/tasks/:external_id/complete` and
-/// `POST /v1/tasks/:external_id/delegation`, `POST /v1/tasks/:external_id/progress`, `POST /v1/egress-events` (the broker's egress reports), the Job-side routes
+/// `POST /v1/tasks/:external_id/delegation`, `POST /v1/tasks/:external_id/progress`, `GET /v1/tasks/:external_id` (a capability's read of its own task), `POST /v1/tasks/:external_id/extend` (it moves the deadline of its own running task later), `POST /v1/egress-events` (the broker's egress reports), the Job-side routes
 /// `POST /v1/tasks/self/progress`, `POST /v1/tasks/self/output` and `POST /v1/tasks/self/output/finish`
 /// (keyed by the delegation's own task id; the static `self` segment wins for these three paths only: matchit
 /// backtracks to `:external_id` for `/v1/tasks/self/complete` and `/self/delegation`. `self` is still a reserved
@@ -1615,6 +1631,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             post(agent_runs_bg::cancel_handler).fallback(method_not_allowed),
         )
         .route(
+            "/v1/tasks/:external_id",
+            get(task_state::get_handler).fallback(method_not_allowed),
+        )
+        .route(
             "/v1/tasks/:external_id/complete",
             post(tasks::complete_handler).fallback(method_not_allowed),
         )
@@ -1625,6 +1645,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route(
             "/v1/tasks/:external_id/progress",
             post(tasks::progress_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/tasks/:external_id/extend",
+            post(task_state::extend_handler).fallback(method_not_allowed),
         )
         .route(
             "/v1/tasks/self/progress",
@@ -1668,6 +1692,15 @@ pub fn router(state: Arc<GatewayState>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effective_nested_cap_is_the_minimum() {
+        assert_eq!(effective_nested_cap(None, 256), 256);
+        assert_eq!(effective_nested_cap(Some(2), 256), 2);
+        assert_eq!(effective_nested_cap(Some(256), 256), 256);
+        assert_eq!(effective_nested_cap(Some(1000), 3), 3);
+        assert_eq!(effective_nested_cap(Some(0), 3), 1, "a stored zero never refuses every call");
+    }
 
     #[test]
     fn the_service_guard_switch_defaults_on_and_rejects_noise() {
@@ -1731,6 +1764,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_store_error_reading_the_cap_is_internal_not_a_larger_cap() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+        pool.close().await;
+        let state = GatewayState::try_new(
+            pool.clone(),
+            Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool)),
+            Some(KeyRing::generate("k1")),
+            Arc::new(crate::turn::live::LiveTurns::default()),
+            GatewayConfig::from_lookup(|_| None).unwrap().with_default_model("m"),
+            "http://127.0.0.1:1",
+        )
+        .unwrap();
+        let got = task_nested_cap(&state, kubeclaw_store::task::TaskId(uuid::Uuid::new_v4())).await;
+        assert!(matches!(got, Err(Reason::Internal)), "{got:?}");
+    }
+
+    #[tokio::test]
     async fn every_route_records_one_request_outcome() {
         use tower::ServiceExt;
         let series = |route: &str, outcome: &str| {
@@ -1747,6 +1797,8 @@ mod tests {
             ("embeddings", "POST", "/v1/embeddings"),
             ("attachments", "GET", "/v1/attachments/h"),
             ("tasks", "POST", "/v1/tasks/t1/complete"),
+            ("tasks", "GET", "/v1/tasks/t1"),
+            ("tasks", "POST", "/v1/tasks/t1/extend"),
             ("task_self", "POST", "/v1/tasks/self/progress"),
             ("agent_runs", "POST", "/v1/agent-runs"),
             ("agent_runs", "GET", "/v1/agent-runs"),

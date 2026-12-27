@@ -717,6 +717,21 @@ async fn attachment_code(addr: std::net::SocketAddr, token: &str) -> String {
 }
 
 #[tokio::test]
+async fn a_background_run_call_carries_tasks_allowed_false() {
+    let router = Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started")]).run("go", vec![calls(&[("r1", "echo__ping", json!({}))]), text_turn("REPORT")]);
+    let w = world_full(router, FakeJobRunner::new(HashMap::new()), echo_cap(), &[], None).await;
+    seed_capability_with_uses(&w.pool, "echo", "http://echo.test/mcp", json!({"tasks": true})).await;
+    grant_both(&w.pool, &w.principal, CHAN, "capability:echo").await;
+    turn(&w).await;
+    start_runs(&w).await;
+    idle(&w).await;
+    let seen: Vec<_> = w.cap.contexts().into_iter().filter(|(t, _)| t == "ping").collect();
+    assert_eq!(seen.len(), 1, "the run's own capability call");
+    assert!(seen[0].1.agent_run_id.is_some());
+    assert_eq!(seen[0].1.tasks_allowed, Some(false));
+}
+
+#[tokio::test]
 async fn background_delegations_die_with_the_run() {
     // The run calls a capability tool (which receives a TURN-mode delegation for the run's own fresh turn id) and the call stays open
     // until the test lets it return; the run then blocks in its second model call. While the call runs the token passes the gateway's

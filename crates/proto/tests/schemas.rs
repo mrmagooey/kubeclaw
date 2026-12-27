@@ -1061,6 +1061,25 @@ fn a_tool_manifest_with_task_budget_is_refused() {
 }
 
 #[test]
+fn a_tool_manifest_with_nested_calls_per_task_is_refused() {
+    let with = |m: serde_json::Value, uses: serde_json::Value| {
+        let mut m = m;
+        m["uses"] = uses;
+        m
+    };
+    for ok in [json!(1), json!(100000)] {
+        let u = json!({"nested_calls_per_task": ok});
+        assert!(validate(SchemaKind::ManifestCapability, &with(capability_with(json!({})), u.clone())).is_ok(), "{u}");
+    }
+    let n = json!({"nested_calls_per_task": 5});
+    assert!(validate(SchemaKind::ManifestTool, &with(tool_with(json!({})), n)).is_err());
+    for bad in [json!(0), json!(100001), json!(1.5), json!("5"), json!(null), json!(-1)] {
+        let u = json!({"nested_calls_per_task": bad.clone()});
+        assert!(validate(SchemaKind::ManifestCapability, &with(capability_with(json!({})), u)).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn uses_tasks_is_a_boolean_on_capabilities_only() {
     let with = |m: serde_json::Value, uses: serde_json::Value| {
         let mut m = m;

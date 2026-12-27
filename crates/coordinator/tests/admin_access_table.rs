@@ -261,6 +261,8 @@ const SECOND_CHECK_ROUTES: &[Route] = &[
     // Same reads as the effective-permissions report (the answer shows which user holds which role); the delegates part adds an optional
     // `read admin:access_grants` whose denial is not a refusal.
     ("GET", "/admin/users/:username/watchers"),
+    // `read admin:tasks` in the table; the handler also needs `read admin:agent_runs`, checked before any row is read.
+    ("GET", "/admin/tasks/:id/tree"),
 ];
 
 /// Authenticated routes whose handler enforces a rule of its own.

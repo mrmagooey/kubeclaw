@@ -257,9 +257,18 @@ fn op_run_base(kind: &str) -> Vec<(&'static str, Value)> {
     ]
 }
 
+/// The progress keys of an operator run view; a direct tool call omits them.
+fn op_run_progress() -> Vec<(&'static str, Value)> {
+    vec![
+        ("progress", nullable(string())),
+        ("progress_at", ts_or_null()),
+    ]
+}
+
 /// The operator's view of an agent run (list item).
 fn op_agent_run_item() -> Value {
     let mut p = op_run_base("agent_run");
+    p.extend(op_run_progress());
     p.push(("result_preview", string()));
     obj(p)
 }
@@ -301,6 +310,7 @@ fn run_attachment() -> Value {
 
 fn op_agent_run() -> Value {
     let mut p = op_run_base("agent_run");
+    p.extend(op_run_progress());
     p.extend([
         ("result_preview", string()),
         ("task", string()),
@@ -336,6 +346,9 @@ fn task_props() -> Vec<(&'static str, Value)> {
         ("delivered_at", ts_or_null()),
         ("group", nullable(string())),
         ("cancelled_by", nullable(r("UserRef"))),
+        ("cancel_reason", nullable(string())),
+        ("progress", nullable(string())),
+        ("progress_at", ts_or_null()),
         ("result_is_error", nullable(boolean())),
         ("result_preview", nullable(string())),
         ("result_filtered", enum_of(&super::enums::filtered())),
@@ -345,6 +358,22 @@ fn task_props() -> Vec<(&'static str, Value)> {
         ("budget", nullable(r("TaskBudget"))),
         ("spent", nullable(r("TaskSpent"))),
     ]
+}
+
+fn tree_child_schema() -> Value {
+    obj(vec![
+        ("task_id", uuid()),
+        ("run_id", nullable(uuid())),
+        ("kind", enum_of(&["agent_run", "tool_call"])),
+        ("profile", string()),
+        ("status", enum_of(&super::enums::task_statuses())),
+        ("run_status", nullable(string())),
+        ("cancel_reason", nullable(string())),
+        ("created_at", ts()),
+        ("ended_at", ts_or_null()),
+        ("progress", nullable(string())),
+        ("progress_at", ts_or_null()),
+    ])
 }
 
 fn schedule() -> Value {
@@ -682,7 +711,7 @@ fn task_budget_schema() -> Value {
 
 /// The operator components, by name.
 pub fn schemas() -> Vec<(&'static str, Value)> {
-    vec![
+    let mut all = vec![
         ("User", user()),
         ("UserEraseReport", erase_report()),
         ("Registration", registration()),
@@ -726,7 +755,10 @@ pub fn schemas() -> Vec<(&'static str, Value)> {
         ("Task", obj(task_props())),
         (
             "TaskToolCall",
-            without(&obj(task_props()), &["description", "result_preview"]),
+            without(
+                &obj(task_props()),
+                &["description", "result_preview", "progress", "progress_at"],
+            ),
         ),
         (
             "TaskDetail",
@@ -873,6 +905,30 @@ pub fn schemas() -> Vec<(&'static str, Value)> {
         (
             "GroupMember",
             obj(vec![("user", r("UserRef")), ("source", string())]),
+        ),
+    ];
+    all.extend(task_tree_schemas());
+    all
+}
+
+/// The task tree view: the task, and each child with its run (a direct tool call's child has no progress keys).
+fn task_tree_schemas() -> Vec<(&'static str, Value)> {
+    vec![
+        ("TaskTreeChild", tree_child_schema()),
+        (
+            "TaskTreeChildToolCall",
+            without(&tree_child_schema(), &["progress", "progress_at"]),
+        ),
+        (
+            "TaskTree",
+            obj(vec![
+                ("task", one_of(vec![r("Task"), r("TaskToolCall")])),
+                (
+                    "children",
+                    array(one_of(vec![r("TaskTreeChild"), r("TaskTreeChildToolCall")])),
+                ),
+                ("truncated", boolean()),
+            ]),
         ),
     ]
 }

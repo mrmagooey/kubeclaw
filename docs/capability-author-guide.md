@@ -38,6 +38,7 @@ means nothing is declared):
   from 1 to 1000000000000, at least one member, no other member: `tokens` caps the tokens counted and `cost_microusd` the priced cost in millionths of a US dollar. The operator's ceiling on the model spend of each task you
   start and everything started inside it (section 5q, "Task budgets"). You cannot raise it; you may narrow it per task with `budget`
   in the task metadata (section 5g). A manifest edit changes no task that is already running.
+- `nested_calls_per_task`: capabilities only (a tool manifest cannot): an integer from 1 to 100000 that narrows how many nested gateway calls each background task of yours may make (the deployment value, 256 by default, is `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK`). It can only lower the limit: the effective value is the smaller of this and the deployment value, and at least 1. A manifest without it, and a task of a tool Job or of an agent run, use the deployment value. The manifest is read at each call, so a change counts at once, also for tasks that are already running. Set it only after every coordinator replica is upgraded: an older replica refuses a manifest with a member it does not know.
 - `agents`: capabilities only: up to 20 agent profile names (validated like profile names, no duplicates). Each entry is a profile name or an object `{"profile": "<name>", "tools": [..], "approvals": true, "scoped": true}` where `tools` (1 to 64 patterns, optional) narrow what runs of that profile may call and `approvals: true` (optional, background runs only; the operator sets it) lets those runs park on an approval the user decides (section 5q, "Approvals inside background runs"). Lets you start subagent runs through `POST /v1/agent-runs` for exactly those profiles: foreground runs from a live turn, and background runs under a task of yours with a Task-mode delegation (section 5q). `scoped: true` (optional; the operator sets it) makes a target scope mandatory: a background run of that profile is refused with `400 target_scope_required` while the task has none. An object entry must set `tools`, `approvals: true`, `scoped: true` or a combination. `uses.agents.profile`, `uses.agents.tools`, `uses.agents.approvals` and `uses.agents.scoped` are the members of the object form. Listing a profile hands this capability that profile's whole tool set (section 5q, "Reach"). An older coordinator replica refuses a manifest that carries it (INSTALL "Operating subagents", rollout).
 - `capabilities`: at most 32 unique names matching `^[a-z0-9_]+$`; each must be registered
   at `put` time, must not be your own name and must not be a reserved name
@@ -77,6 +78,7 @@ another's values, and a `_meta` a caller supplies on a nested `/mcp` call is nev
 | `kubeclaw/tool_use_id` | the model's id for this one tool call | the turn loop |
 | `kubeclaw/agent_run_id` | the subagent run (`kubeclaw/run_agent`) making this call; absent on every call of an ordinary turn | the turn loop |
 | `kubeclaw/max_response_bytes` | advisory size budget for your reply | the turn loop |
+| `kubeclaw/tasks_allowed` | a JSON boolean: whether a task handle you return from this call may start a task | the turn loop, only on a call to a capability that declares `uses.tasks` |
 
 A key whose value is unknown or empty is omitted. Every `tools/call` also carries `_meta.progressToken` (a JSON number equal to the request id), so a hook or lifecycle call carries only that token. The identity token
 (`x-kubeclaw-delegation`) is unchanged. Example request body (for a 200k-token window and a single call the budget is 100000):
@@ -87,6 +89,8 @@ A key whose value is unknown or empty is omitted. Every `tools/call` also carrie
             "_meta": {"kubeclaw/turn_id": "t-123", "kubeclaw/tool_use_id": "toolu_01",
                       "kubeclaw/max_response_bytes": 100000}}}
 ```
+
+`kubeclaw/tasks_allowed` is present only on a call of the turn loop to a capability whose manifest declares `uses.tasks`. It is `true` in a model's turn and in a scheduled turn, and `false` in a foreground run, a background run and an agent-run API run (a task handle returned there is dropped, see [section 5g](#report-a-task-from-toolscall)). It is absent on hooks and lifecycle calls, on a nested `/mcp` call and on an upstream (broker) target, where the question is not decided. `true` means a returned task handle may start a task, not that it will: starting still needs `uses.tasks`, an active service principal and the user's quota, and a refusal shows only in the tool result text and in the empty `404` of a later completion. Treat the key as a hint, and treat a missing key as "unknown", not as "no".
 
 `kubeclaw/max_response_bytes` is the smaller of the 1 MiB hard limit and the model's per-result render budget, which is
 shared across a parallel batch of calls. It is advisory: content above it will not reach the model in full. Section 5i says
@@ -1207,6 +1211,64 @@ The note is free text of 1 to 200 characters after trimming, with no control cha
 | 429 `concurrency_cap`, 5xx, a network error | the coordinator is busy or restarting | retry later |
 | 400 / 413 / 401 / 403 | malformed id or body (`note must be a string`, `note must be 1 to 200 characters with no control characters`); body over 4 KiB; no or bad token; `wrong_kind` (use YOUR OWN SERVICE token, depth 1), `not_declared` (set `uses.tasks`), `principal_disabled`, `token_revoked` | fix the request |
 
+### Read your task
+
+After a restart you can ask whether a task you started is still running, and if it ended, how. Authenticate exactly as for completion (your own service token, depth 1, and `uses.tasks` declared):
+
+```
+GET <gateway route>/v1/tasks/<external_id>
+```
+
+There is no body. The answer is `200` with `Cache-Control: no-store`:
+
+```
+{"external_id": "<your id>", "status": "timed_out", "deadline_at": "2026-12-27T10:00:00+00:00",
+ "ended_at": null, "end_reason": "deadline", "actor": "system"}
+```
+
+`status` is the EFFECTIVE status: a running task whose deadline has passed reads `timed_out` before the coordinator's sweep writes the row, and then `ended_at` is `null` (it becomes a time once the sweep has written it). `deadline_at` is always a time; `ended_at`, `end_reason` and `actor` are `null` while the task is `running`, and `actor` is also `null` for a task that `completed` or `failed`. The read never shows `cancelled_by` or `cancel_reason`, the description, the result or the progress note.
+
+| Answer | Meaning | What to do |
+|---|---|---|
+| 200 | the task state above | use it |
+| 404, empty body | unknown id, an id of another capability, a tool Job's id, or a task of an erased user (indistinguishable on purpose) | right after your `tools/call` retry for up to 30 s ([Complete it](#complete-it)), then give up |
+| 429 `concurrency_cap`, 5xx, a network error | the coordinator is busy or restarting | retry later |
+| 400 / 401 / 403 | malformed id; no or bad token; `wrong_kind` (use YOUR OWN SERVICE token, depth 1), `not_declared` (set `uses.tasks`), `principal_disabled`, `token_revoked` | fix the request |
+
+The read has its own, closed vocabulary, shown beside the cancellation notice's in [Cancellation and timeouts](#cancellation-and-timeouts). A task that you completed and one that failed are both readable here, and a cancelled one says by whom (`actor`) and why (`end_reason`) in the same closed words as the notice.
+
+### Extend the deadline
+
+A task's deadline is fixed when it starts, but a long task can move it later while it runs, so you need not ask for seven days at the start. Authenticate as for completion:
+
+```
+POST <gateway route>/v1/tasks/<external_id>/extend
+{"deadline_seconds": 7200}
+```
+
+`deadline_seconds` is an integer from 1 to 604800, counted from the task's CREATION, as at the start (the new deadline is the creation time plus this number, not the current deadline plus it). The body is one small member (at most 1 KiB); unknown keys are ignored and a duplicate key is a 400. The deadline can only move later: a value equal to the current deadline is a `200` no-op (nothing changes and no audit row is written), and an earlier one is a `400`. Seven days from creation is the ceiling, as at the start. Only a running task whose deadline has not passed can be extended, and only a task that you started from a `kubeclaw/task` handle (the id of a tool Job or of an agent run is a `404`). A real extension writes one audit row under the task (`task deadline extended by capability <name>`). The answer is `200` with `Cache-Control: no-store`:
+
+```
+{"deadline_at": "2026-12-27T12:00:00+00:00"}
+```
+
+The refusal order is: a malformed body (`400`, before any row is read), empty `404`, then `409 task_not_running`, then `400 invalid_deadline`.
+
+| Answer | Meaning | What to do |
+|---|---|---|
+| 200 `{"deadline_at": "<time>"}` | the deadline is now this (also when it was already this) | done |
+| 404, empty body | unknown id, an id of another capability, or a task that is not yours to extend (indistinguishable on purpose) | as for the read |
+| 409 `task_not_running` | finished, cancelled, timed out or past its deadline; the task's user is disabled or no longer holds `invoke` on your capability; a race with the end answers this too | **final: stop** |
+| 400 `invalid_deadline` | `deadline_seconds` is not an integer from 1 to 604800, or the new deadline would be earlier than the current one (another extension may have moved it meanwhile) | read the task, then send a later value |
+| 400 `invalid_request_error` | the body is not a JSON object, repeats a key, or has no `deadline_seconds` | fix the request |
+| 413 | the body is over 1 KiB | fix the request |
+| 429 `concurrency_cap`, 5xx, a network error | the coordinator is busy or restarting | retry with the same body (a repeat is a `200`) |
+| 401 / 403 | no or bad token; `wrong_kind`, `not_declared`, `principal_disabled`, `token_revoked` as above | fix the request |
+
+There is no limit on how often you extend, only the seven-day ceiling and the running slot the task keeps for its whole life; extending also keeps its target scope and volumes. The extension itself always applies, but at most one audit row per task per minute is written for it.
+
+Extending is refused with `409 task_not_running` when the task's user has been disabled or no longer holds `invoke` on your capability (the deadline does not move); a disabled user's task is otherwise left to end at its deadline. The empty `404` is the same on every task route (read, extend, `complete`, `progress` and `delegation`): an id whose user was erased answers it everywhere, so a `complete` on an erased task that had finished is now a `404`, not a `200 already_completed`.
+
 ### What the model sees
 
 A synthetic tool exchange, never a user message. The text starts with this exact line and the model is told it
@@ -1333,7 +1395,21 @@ started a task does NOT cancel the task. You are told with one JSON-RPC notifica
 | `refused` | it was refused when it was created (the user's `task_create` quota, the running-task limit or an anonymous user) and recorded already cancelled | `system` |
 | `other` | any other cause, and any value a later release adds | `system` |
 
-`actor` `user` is the person whose task it is (or their API client), `operator` an administrator or an administrative change, `system` KubeClaw itself, and `capability`: reserved for a capability that cancels its own task; nothing sends it today. Treat both members as optional and any value you do not know as `other` and `system`: a coordinator that predates them sends neither. They are not the `cancelled_by` and `cancel_reason` of the task rows, which stay hidden from admin views.
+`actor` `user` is the person whose task it is (or their API client), `operator` an administrator or an administrative change, `system` KubeClaw itself, and `capability`: reserved for a capability that cancels its own task; nothing sends it today. Treat both members as optional and any value you do not know as `other` and `system`: a coordinator that predates them sends neither. They are not the `cancelled_by` and `cancel_reason` of the task rows: no capability ever sees those two, and an operator reads the stored `cancel_reason` (and the user it names) on the admin task views.
+
+**The read has its own vocabulary.** `GET /v1/tasks/<external_id>` ([Read your task](#read-your-task)) answers `end_reason` and `actor` for every end, not only for the two the notice reports, and a client treats any value it does not know as `other`. The notice's table above is unchanged: it never carries `completed` or `failed`. The read's `end_reason` is one of the values below, and its `actor` is `user`, `operator` or `system`, or `null` for a task that completed or failed (a task that is still running has both `null`). The read never answers `capability` as an actor.
+
+| Read `end_reason` | The task ended because | Read `status` | Usual `actor` |
+|---|---|---|---|
+| `completed` | you completed it | `completed` | `null` |
+| `failed` | you completed it with `isError: true`, or it failed | `failed` | `null` |
+| `deadline` | it passed its deadline (also read before the sweep has written it, with `ended_at` `null`) | `timed_out` | `system` |
+| `cancelled` | the user or an operator cancelled it | `cancelled` | `user` or `operator` |
+| `capability_removed` | an operator removed your capability | `cancelled` | `operator` |
+| `tasks_undeclared` | your manifest no longer declares `uses.tasks` | `cancelled` | `operator` |
+| `conversation_deleted` | the conversation it belonged to was deleted | `cancelled` | `user` |
+| `refused` | it was refused when it was created and recorded already cancelled | `cancelled` | `system` |
+| `other` | any other cause, and any value a later release adds | `cancelled` | `system` |
 
 A notice about a user whose data was erased is not sent (no identity token is minted for an erased user), while a user who is only disabled is still told, because the notice concerns your own task. It is not sent at all when the coordinator has no keyring. A notice that was not delivered within 24 hours is dropped and you learn of the end from the late completion's `409`. Stop the
 work if you can. Removing `uses.tasks` from your manifest cancels your running tasks too (you are told the same way). You are not guaranteed the notice; a late completion is the reliable signal (409). Side effects
@@ -1347,7 +1423,7 @@ already in flight may complete, so make them idempotent or compensating.
 | `deadline_seconds` | 1 to 604800 |
 | result size | 16 MiB decoded; model text 16 000 characters |
 | progress note | 200 characters, 4 KiB body, one update per task per 10 s |
-| nested gateway calls per task | 256 (operator-tunable) |
+| nested gateway calls per task | 256 (operator-tunable; the manifest member `uses.nested_calls_per_task` may narrow it per capability, section 1) |
 | task delegation lifetime | 15 minutes, never past the deadline |
 | one follow-up per task | exactly one; a result still undelivered after 24 hours (or 50 attempts, for example because the conversation was busy the whole time) is dropped (the channel is told generically) |
 
@@ -3126,9 +3202,9 @@ Only a call made for a model's turn starts a task ([5g, "Report a task from `too
 
 ### Progress and activity today
 
-The progress note is not in any admin view: a capability reads it on its own run (`GET /v1/agent-runs`, the `progress` member), and neither `GET /admin/tasks` nor `GET /admin/agent-runs` shows it. Activity is kept in memory per coordinator process (INSTALL "Operating activity"), so it is lost on a restart and a replica shows only its own turns. The task tree is two filtered list calls: `GET /admin/tasks?parent_task=<uuid>` for the child tasks and `GET /admin/agent-runs?parent_task=<uuid>` for the runs. Admin views of progress and of the task tree, and activity that survives a restart, are separate work and are not built.
+The progress note is shown to operators: `progress` and `progress_at` on `GET /admin/tasks[/:id]` and on `GET /admin/agent-runs[/:id]`, and `GET /admin/tasks/<id>/tree` lists a task with its child tasks and their runs, each with its note, status and stored cancel reason (the task tree route needs `admin:tasks` and `admin:agent_runs`). A capability reads its own note on its own run (`GET /v1/agent-runs`, the `progress` member). The note is text you wrote, at most 200 characters; an operator's client shows it as text. A direct tool call's task and run carry no progress keys. Activity is kept in memory per coordinator process (INSTALL "Operating activity"), so it is lost on a restart and a replica shows only its own turns; activity that survives a restart is separate work and is not built.
 
-`end_reason` and `actor` are a different surface from `cancelled_by` and `cancel_reason`, which stay hidden from admin views: the two members are sent to the capability that owns the task and show an operator nothing.
+`end_reason` and `actor` are a different surface from `cancelled_by` and `cancel_reason`: the two members are sent to the capability that owns the task, while `cancelled_by` and `cancel_reason` are the stored cause an operator reads on the admin task view. No capability sees `cancelled_by` or `cancel_reason`; [Read your task](#read-your-task) answers `end_reason` and `actor` instead.
 
 ## Porting an agent framework
 
@@ -3373,7 +3449,7 @@ the checks on `PUT /admin/registry/capabilities/<name>` (`kubeclaw-admin registr
 | `hook_config` | object keyed by a declared hook name | no | `{}` | Per-hook settings (below). A key must name a hook that `hooks` declares, once. |
 | `approval_tools` | array of at most 64 unique tool names or `"*"` | no | `[]` | Tools whose calls wait for the user's approval (section 5f-1). |
 | `parallel_tools` | array of at most 64 unique tool names or `"*"` | no | `[]` | Tools whose calls may overlap within a turn (section 5f-2); an item also in `approval_tools` is gated and runs alone (warning). |
-| `uses` | object | no | `{}` | Spend and reach declared for the delegation token: `llm`, `embeddings`, `chat`, `attachments`, `tasks` (booleans), `task_budget` (capabilities only: `{tokens, cost_microusd}`, each an integer from 1 to 1000000000000, at least one member; the operator's model-spend ceiling of each task, section 5q "Task budgets"), `agents` (at most 20 entries, each a profile name or `{profile, tools}`, section 5q), `capabilities` (names of other capabilities). Section 1. |
+| `uses` | object | no | `{}` | Spend and reach declared for the delegation token: `llm`, `embeddings`, `chat`, `attachments`, `tasks` (booleans), `task_budget` (capabilities only: `{tokens, cost_microusd}`, each an integer from 1 to 1000000000000, at least one member; the operator's model-spend ceiling of each task, section 5q "Task budgets"), `nested_calls_per_task` (capabilities only: an integer from 1 to 100000 that narrows the deployment's nested-call limit of each task, never raises it; section 1), `agents` (at most 20 entries, each a profile name or `{profile, tools}`, section 5q), `capabilities` (names of other capabilities). Section 1. |
 | `identity_claims` | object | no | none (no claim is disclosed) | What the identity token discloses about the user: `username`, `email`, `conversation_kind` (booleans) and `groups` (`true`, or an object `{prefixes, sources}`, at least one of the two, `prefixes` 1 or more strings of at most 128 characters, `sources` `local`, `oidc:*` or `oidc:<issuer>`). Section 5c. |
 | `workload` | object `{namespace, service_account}` | no | none | The Kubernetes ServiceAccount the capability runs as, so it can exchange its pod token for a delegation (section 5h "The exchange"). `namespace` must not be the KubeClaw namespace; the pair may be declared by one capability only. Setting or changing it needs the actor to dominate the capability's service principal's grants. |
 | `upstream` | object `{credential}` | no | none | Registers a third-party MCP server the coordinator reaches through the broker (section 5k-1). |
@@ -3461,9 +3537,10 @@ Common causes:
 | 504 on `/mcp` | the callee was too slow; the whole-request deadline is 133 s, or the callee tool's `tool_timeouts` value plus 13 s when that is longer |
 | 403 `wrong_kind` on `/v1/tasks/...` | you presented a turn token or a task delegation: the task routes need your SERVICE token (audit `--resource task-probe:<your capability>`) |
 | 403 `not_declared` on `/v1/tasks/...` | set `uses.tasks: true` in the manifest and re-`put` it |
+| 400 `invalid_deadline` on `POST /v1/tasks/<id>/extend` | `deadline_seconds` is outside 1 to 604800, or would move the deadline earlier ([Extend the deadline](#extend-the-deadline)) |
 | 404 with an empty body on `/v1/tasks/...` | unknown id or another capability's id; right after `tools/call` retry for 30 s ([section 5g](#5g-background-tasks)). The probe is audited under `task-probe:<your capability>` (at most one row per minute) |
 | 401 `task_ended` | the task ended: stop using its task delegation; ask the operator (`kubeclaw-admin task get <id>`) why |
-| 429 `task_budget_exceeded` | the task made `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK` nested calls |
+| 429 `task_budget_exceeded` | the task made `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK` nested calls (or your manifest's `uses.nested_calls_per_task`, when that is smaller) |
 | 429 `task_spend_exceeded` / 503 `task_spend_unavailable` | the task's model-spend ceiling is reached (final, no `Retry-After`) / could not be checked (retry after 1 s); not the nested-call code above (section 5q, "Task budgets") |
 | 429 `service_budget_exceeded` | a service-mode caller made `KUBECLAW_GATEWAY_MAX_SERVICE_CALLS_PER_MINUTE` charged calls in the current 60 s window (all call kinds share it); wait `Retry-After` seconds. No audit row of its own is written by the charge |
 | 401 `invalid_workload_token` on the token exchange | the exchange refused the token; every cause renders this one body. The operator finds the cause with `kubeclaw-admin audit authz --resource service-token:<cap>` (or `service-token:unknown`); the reasons are `precheck_*`, `review_*` and `mapping_missing`. Causes: wrong audience (must be `kubeclaw`); expired or under 5 s left; not pod-bound (use a projected volume, not a Secret token or a bare `kubectl create token`); a ServiceAccount no manifest declares; a manifest whose `workload` was removed |

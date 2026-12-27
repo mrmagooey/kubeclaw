@@ -1427,6 +1427,31 @@ async fn refused_start_with_key_then_retry_succeeds() {
 }
 
 #[tokio::test]
+async fn a_background_start_spends_against_the_member_cap() {
+    let (w, h) = http_world().await;
+    sqlx::query(r#"UPDATE capability_manifest SET uses = uses || '{"nested_calls_per_task": 2}'::jsonb WHERE name = 'echo'"#)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(h.start(&w, Some("one")).await.0, 202);
+    assert_eq!(h.start(&w, Some("two")).await.0, 202);
+    assert_eq!(parent_nested_calls(&w).await, 2);
+    let runs = agent_tasks(&w.pool).await;
+    let (status, v) = h.start(&w, Some("three")).await;
+    assert_eq!(
+        (status, code(&v).as_str()),
+        (429, "task_budget_exceeded"),
+        "{v}"
+    );
+    assert_eq!(
+        parent_nested_calls(&w).await,
+        2,
+        "a refused start spends nothing"
+    );
+    assert_eq!(agent_tasks(&w.pool).await, runs, "and creates no run");
+}
+
+#[tokio::test]
 async fn too_many_runs_429_budget_429_nothing_spent() {
     let limits = AgentRunLimits {
         max_per_task: 1,

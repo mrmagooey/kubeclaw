@@ -692,3 +692,28 @@ async fn a_depth_two_child_on_a_job_row_follows_the_callees_uses_and_stays_bound
     let (s, b) = messages(&gw, &child(2)).await;
     assert_eq!((s, gateway_code(&b).as_str()), (401, "task_ended"), "{b}");
 }
+
+#[tokio::test]
+async fn a_job_task_uses_the_deployment_value() {
+    // A capability manifest of the same name as the tool, with a member of 1, must not narrow a job task.
+    let up = mock_upstream_ok().await;
+    let gw = world(Some("2"), &up.uri()).await;
+    sqlx::query("INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses) VALUES ('slow', $1, 'http://slow:8080/mcp', '{}', '{}', '{\"nested_calls_per_task\": 1}'::jsonb)")
+        .bind(format!("registry.example/slow@sha256:{}", "0".repeat(64)))
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let id = new_job(&gw, "slow").await;
+    let tok = job_token(&gw, "slow", id, None);
+    assert_eq!(messages(&gw, &tok).await.0, 200);
+    assert_eq!(
+        messages(&gw, &tok).await.0,
+        200,
+        "the second call passes: the member does not apply to a job"
+    );
+    assert_eq!(
+        messages(&gw, &tok).await.0,
+        429,
+        "the deployment value of 2 applies"
+    );
+}

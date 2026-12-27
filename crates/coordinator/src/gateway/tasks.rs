@@ -96,7 +96,7 @@ impl ProbeLimiter {
 }
 
 /// What a handler answers besides a rendered `Reason`: the EMPTY 404.
-enum Refusal {
+pub(super) enum Refusal {
     Reason(Reason),
     NotFound,
 }
@@ -159,13 +159,13 @@ fn parse_completion(body: &[u8]) -> Result<Completion, Reason> {
     Ok(Completion { content, is_error })
 }
 
-struct Caller {
-    principal: PrincipalId,
-    capability: String,
+pub(super) struct Caller {
+    pub(super) principal: PrincipalId,
+    pub(super) capability: String,
 }
 
 /// What the cheap, in-memory checks of §7.1 step 6 establish about the caller.
-struct Identity {
+pub(super) struct Identity {
     principal: PrincipalId,
     capability: String,
     /// The audit bucket of every refusal before the task row is found.
@@ -175,7 +175,7 @@ struct Identity {
 /// Spec §7.1 step 6 (one indexed service-principal read, then the audited refusal): the token must be `mode: service`, its
 /// `via` a `capability:<name>`, `depth == 1` and its `sub` that capability's own service principal (C9-3). Runs BEFORE the completion permit and the 24 MiB body read, so a token every
 /// capability already holds (a turn token) can never occupy a completion slot (final fix G, Task 4).
-async fn check_kind_and_via(
+pub(super) async fn check_kind_and_via(
     state: &GatewayState,
     claims: &DelegationClaims,
 ) -> Result<Identity, Reason> {
@@ -219,7 +219,7 @@ async fn check_kind_and_via(
 /// Every refusal after a verified `sub` writes the deny row (`refuse`) under the CALLER's own bucket
 /// `task-probe:<capability>`: the task row is not found yet and `external_id` is attacker-chosen (it may be
 /// another task's UUID), so nothing here may be written into a `task:<id>` trail.
-async fn admit_caller(
+pub(super) async fn admit_caller(
     state: &GatewayState,
     claims: &DelegationClaims,
     id: Identity,
@@ -258,7 +258,7 @@ async fn admit_caller(
 /// task's trail by choosing its id), and at most one row per capability per minute (spec R9), decided by an
 /// in-memory limiter (no audit-table read per probe). If the write cannot be made the request fails closed as
 /// `Internal` (like every other refusal) and the slot is released.
-async fn not_found(state: &GatewayState, claims: &DelegationClaims, caller: &Caller) -> Refusal {
+pub(super) async fn not_found(state: &GatewayState, claims: &DelegationClaims, caller: &Caller) -> Refusal {
     if !state
         .probe_limiter
         .try_take(&caller.capability, std::time::Instant::now())
@@ -282,7 +282,7 @@ async fn not_found(state: &GatewayState, claims: &DelegationClaims, caller: &Cal
     }
 }
 
-fn check_id(external_id: &str) -> Result<(), Reason> {
+pub(super) fn check_id(external_id: &str) -> Result<(), Reason> {
     if task::valid_external_id(external_id) {
         Ok(())
     } else {
@@ -327,11 +327,11 @@ async fn complete_run(
     let identity = check_kind_and_via(state, &claims).await?;
     // 3. Authority and the task row BEFORE any permit: a capability with no such task holds nothing (C9-1).
     let caller = admit_caller(state, &claims, identity).await?;
-    if task::find_by_external_id(&state.pool, "capability", &caller.capability, external_id)
+    // An erased row answers like an unknown id on every task route (the read, the extension and these three).
+    let found = task::find_by_external_id(&state.pool, "capability", &caller.capability, external_id)
         .await
-        .map_err(internal("gateway task lookup failed"))?
-        .is_none()
-    {
+        .map_err(internal("gateway task lookup failed"))?;
+    if found.is_none_or(|row| crate::task::cap_notice::is_erased(&row)) {
         return Err(not_found(state, &claims, &caller).await);
     }
     // 4. The per-caller count, then the completion semaphore (R17), then the body under the slowloris deadline.
@@ -447,6 +447,13 @@ async fn progress_run(
     let bytes = read_capped_body_with(state, &headers, body, PROGRESS_BODY_CAP_BYTES).await?;
     let note = parse_progress(&bytes)?;
     let caller = admit_caller(state, &claims, identity).await?;
+    // An erased row answers like an unknown id (one extra read; the write below still decides everything else).
+    let found = task::find_by_external_id(&state.pool, "capability", &caller.capability, external_id)
+        .await
+        .map_err(internal("gateway task lookup failed"))?;
+    if found.is_none_or(|row| crate::task::cap_notice::is_erased(&row)) {
+        return Err(not_found(state, &claims, &caller).await);
+    }
     // The durable write, then the answer. A database failure is a 500: never a 404 or a 409. No audit row per update (G7).
     let outcome = task::record_progress(
         &state.pool,
@@ -509,6 +516,9 @@ async fn delegation_run(
     else {
         return Err(not_found(state, &claims, &caller).await);
     };
+    if crate::task::cap_notice::is_erased(&row) {
+        return Err(not_found(state, &claims, &caller).await);
+    }
     // Refused unless the task is LIVE (running, before its deadline): the same statement admission uses.
     let live = task::running_task(&state.pool, row.id)
         .await

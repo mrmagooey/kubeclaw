@@ -1558,3 +1558,22 @@ async fn a_guard_hook_delegation_in_a_budgeted_run_carries_tree() {
     }
     assert_eq!(trees, vec![Some(root.to_string()), None]);
 }
+
+#[tokio::test]
+async fn a_hook_call_carries_no_tasks_key() {
+    // The hook call of a capability that declares `uses.tasks` carries no `kubeclaw/tasks_allowed`: only a model-visible call does.
+    let script = vec![tool_call("c1", "mail__peek", json!({})), done()];
+    let cap = peek_cap(text("body"), false).with_endpoint_answer(&ep("ga"), RES, ok(json!([])), None);
+    let w = world(script, &[guard("ga", json!({}))], cap).await;
+    sqlx::query("UPDATE capability_manifest SET uses = '{\"tasks\": true}'::jsonb WHERE name = 'ga'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    let hooks: Vec<_> = w.cap.contexts().into_iter().filter(|(t, _)| t == RES).collect();
+    assert!(!hooks.is_empty(), "the hook was called");
+    for (_, c) in hooks {
+        assert_eq!(c.tasks_allowed, None);
+        assert!(c.meta().is_none_or(|m| m.get("kubeclaw/tasks_allowed").is_none()));
+    }
+}

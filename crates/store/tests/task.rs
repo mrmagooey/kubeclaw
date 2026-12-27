@@ -3166,3 +3166,249 @@ async fn agent_headroom_uses_the_principal_cap_parameter() {
     assert_eq!(task::agent_headroom(&w.pool, w.principal.0, 100, 3).await.unwrap(), task::Headroom::PrincipalCap);
     assert_eq!(task::agent_headroom(&w.pool, w.principal.0, 100, 4).await.unwrap(), task::Headroom::Ok);
 }
+
+#[tokio::test]
+async fn own_view_reads_status_and_overdue_on_the_database_clock() {
+    let w = world().await;
+    let a = nt(&w, "echo", "t-a");
+    assert!(matches!(
+        task::create_task(&w.pool, &a).await.unwrap(),
+        CreateOutcome::Created(_)
+    ));
+    let v = task::own_view(&w.pool, "echo", "T-A").await.unwrap().unwrap();
+    assert_eq!(v.external_id, "t-a");
+    assert_eq!(v.status, TaskStatus::Running);
+    assert!(!v.overdue, "a future deadline is not overdue");
+    assert!(v.ended_at.is_none() && v.cancel_reason.is_none() && v.cancelled_by.is_none());
+    sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE external_key = 't-a'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let v = task::own_view(&w.pool, "echo", "t-a").await.unwrap().unwrap();
+    assert!(v.overdue && v.status == TaskStatus::Running);
+    sqlx::query("UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'admin:u', cancel_reason = 'cancelled' WHERE external_key = 't-a'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let v = task::own_view(&w.pool, "echo", "t-a").await.unwrap().unwrap();
+    assert!(!v.overdue, "a non-running row is never overdue");
+    assert_eq!(v.status, TaskStatus::Cancelled);
+    // Another capability's id, an unknown id, and a job row are all None.
+    assert!(task::own_view(&w.pool, "other", "t-a").await.unwrap().is_none());
+    assert!(task::own_view(&w.pool, "echo", "nope").await.unwrap().is_none());
+    sqlx::query("UPDATE task SET source = 'job', external_id = 'job:' || id::text, external_key = 'job:' || id::text WHERE external_key = 't-a'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert!(task::own_view(&w.pool, "echo", "t-a").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn extend_deadline_outcomes() {
+    use kubeclaw_store::task::ExtendOutcome;
+    let w = world().await;
+    let row = created(&w, "echo", "x-1").await;
+    // Extended: the row comes back with created_at + n.
+    match task::extend_deadline(&w.pool, row.id, 7200).await.unwrap() {
+        ExtendOutcome::Extended(r) => {
+            assert_eq!(r.deadline_at, row.created_at + chrono::Duration::seconds(7200));
+            assert_eq!(r.status, TaskStatus::Running);
+        }
+        other => panic!("{other:?}"),
+    }
+    // Equal is a no-op that still answers Extended; smaller is Earlier (the task is live).
+    assert!(matches!(
+        task::extend_deadline(&w.pool, row.id, 7200).await.unwrap(),
+        ExtendOutcome::Extended(_)
+    ));
+    assert!(matches!(
+        task::extend_deadline(&w.pool, row.id, 7199).await.unwrap(),
+        ExtendOutcome::Earlier
+    ));
+    // Not live: completed, cancelled, timed out, overdue.
+    for state in ["completed", "cancelled", "timed_out", "overdue"] {
+        let r = created(&w, "echo", &format!("nl-{state}")).await;
+        match state {
+            "completed" => {
+                task::complete_task(
+                    &w.pool,
+                    "capability",
+                    "echo",
+                    &r.external_id,
+                    &json!([{"type": "text", "text": "x"}]),
+                    false,
+                    ResultFiltered::None,
+                )
+                .await
+                .unwrap();
+            }
+            "cancelled" => {
+                task::admin_cancel_task(&w.pool, r.id, w.principal).await.unwrap();
+            }
+            _ => {
+                sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = $1")
+                    .bind(r.id.0)
+                    .execute(&w.pool)
+                    .await
+                    .unwrap();
+                if state == "timed_out" {
+                    assert!(task::timeout_overdue(&w.pool, 100).await.unwrap().contains(&r.id));
+                }
+            }
+        }
+        let before = task::get_task(&w.pool, r.id).await.unwrap().unwrap().deadline_at;
+        assert!(
+            matches!(task::extend_deadline(&w.pool, r.id, 7200).await.unwrap(), ExtendOutcome::NotLive),
+            "{state}"
+        );
+        assert_eq!(task::get_task(&w.pool, r.id).await.unwrap().unwrap().deadline_at, before);
+    }
+    // Only capability rows are touched: an agent row and a job row of the same shape are NotLive.
+    for (i, source) in ["agent", "job"].iter().enumerate() {
+        let r = created(&w, "echo", &format!("src-{i}")).await;
+        sqlx::query("UPDATE task SET source = $2, external_id = $2 || ':' || id::text, external_key = $2 || ':' || id::text WHERE id = $1")
+            .bind(r.id.0)
+            .bind(*source)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        let before = task::get_task(&w.pool, r.id).await.unwrap().unwrap().deadline_at;
+        assert!(
+            matches!(task::extend_deadline(&w.pool, r.id, 7200).await.unwrap(), ExtendOutcome::NotLive),
+            "{source}"
+        );
+        assert_eq!(task::get_task(&w.pool, r.id).await.unwrap().unwrap().deadline_at, before);
+    }
+    // An unknown id is NotLive.
+    assert!(matches!(
+        task::extend_deadline(&w.pool, TaskId(uuid::Uuid::new_v4()), 7200).await.unwrap(),
+        ExtendOutcome::NotLive
+    ));
+}
+
+#[tokio::test]
+async fn an_extension_after_the_task_ended_is_not_live_never_extended() {
+    use kubeclaw_store::task::ExtendOutcome;
+    let w = world().await;
+    let row = created(&w, "echo", "race-1").await;
+    task::complete_task(
+        &w.pool,
+        "capability",
+        "echo",
+        "race-1",
+        &json!([{"type": "text", "text": "x"}]),
+        false,
+        ResultFiltered::None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        task::extend_deadline(&w.pool, row.id, 7200).await.unwrap(),
+        ExtendOutcome::NotLive
+    ));
+    let after = task::get_task(&w.pool, row.id).await.unwrap().unwrap();
+    assert_eq!((after.status, after.deadline_at), (TaskStatus::Completed, row.deadline_at));
+}
+
+#[tokio::test]
+async fn nested_cap_member_reads_only_capability_rows() {
+    let w = world().await;
+    for (name, uses) in [("rag", json!({"llm": true, "nested_calls_per_task": 7})), ("plain", json!({}))] {
+        sqlx::query("INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses) VALUES ($1, $2, $3, '{}', '{}', $4)")
+            .bind(name)
+            .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+            .bind(format!("http://{name}:8080/mcp"))
+            .bind(uses)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    let cap_task = created(&w, "rag", "ext-1").await.id;
+    let plain_task = created(&w, "plain", "ext-2").await.id;
+    let job_id = uuid::Uuid::new_v4();
+    let job_ext = task::job_external_id(job_id);
+    let mut job = nt(&w, "rag", &job_ext);
+    job.source = "job";
+    job.id = Some(job_id);
+    job.global_cap = Some(1000);
+    let job_task = match task::create_task(&w.pool, &job).await.unwrap() {
+        CreateOutcome::Created(row) => row.id,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    assert_eq!(task::nested_cap_member(&w.pool, cap_task).await.unwrap(), Some(7));
+    assert_eq!(task::nested_cap_member(&w.pool, job_task).await.unwrap(), None, "a job row is never read");
+    assert_eq!(task::nested_cap_member(&w.pool, plain_task).await.unwrap(), None, "no member");
+    assert_eq!(task::nested_cap_member(&w.pool, TaskId(uuid::Uuid::new_v4())).await.unwrap(), None, "no row");
+}
+
+#[tokio::test]
+async fn tree_children_are_the_direct_children_oldest_first_and_limited() {
+    let w = world().await;
+    let root = created(&w, "echo", "root").await;
+    let mut ids = Vec::new();
+    for age in [30, 20, 10] {
+        let id = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
+             conversation_ref, conversation_id, origin_turn_id, description, deadline_at, parent_task_id, created_at) \
+             VALUES ($1, 'agent', 'general', $2, $2, $3, 'chan-1', 'c1', $4, 't0', 'child', now() + interval '1 hour', $5, \
+             now() - make_interval(secs => $6))",
+        )
+        .bind(id)
+        .bind(format!("agent:{id}"))
+        .bind(w.principal.0)
+        .bind(w.conv.0)
+        .bind(root.id.0)
+        .bind(f64::from(age))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    let all = task::tree_children(&w.pool, root.id, 10).await.unwrap();
+    assert_eq!(all.iter().map(|c| c.task_id).collect::<Vec<_>>(), ids);
+    assert!(all.iter().all(|c| c.run_id.is_none() && c.profile == "general" && c.status == TaskStatus::Running));
+    let two = task::tree_children(&w.pool, root.id, 2).await.unwrap();
+    assert_eq!(two.len(), 2, "the limit applies");
+    assert!(task::tree_children(&w.pool, TaskId(ids[0]), 10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn tree_children_list_a_child_task_once_when_it_has_two_runs() {
+    let w = world().await;
+    let root = created(&w, "echo", "root").await;
+    let id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
+         conversation_ref, conversation_id, origin_turn_id, description, deadline_at, parent_task_id) \
+         VALUES ($1, 'agent', 'general', $2, $2, $3, 'chan-1', 'c1', $4, 't0', 'child', now() + interval '1 hour', $5)",
+    )
+    .bind(id)
+    .bind(format!("agent:{id}"))
+    .bind(w.principal.0)
+    .bind(w.conv.0)
+    .bind(root.id.0)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let mut run_ids = Vec::new();
+    for age in [60, 5] {
+        let run: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
+             parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, task_text, created_at) \
+             VALUES (gen_random_uuid(), 'general', 'background', $1, $2, 'chan-1', 'c1', 't0', 'tu', $3, 'pending', '{}', '[]', 'x', \
+             now() - make_interval(secs => $4)) RETURNING id",
+        )
+        .bind(w.principal.0)
+        .bind(w.conv.0)
+        .bind(id)
+        .bind(f64::from(age))
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        run_ids.push(run);
+    }
+    let kids = task::tree_children(&w.pool, root.id, 10).await.unwrap();
+    assert_eq!(kids.len(), 1);
+    assert_eq!(kids[0].run_id, Some(run_ids[1]), "the newest run is the one shown");
+}

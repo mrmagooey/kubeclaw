@@ -136,7 +136,7 @@ pub fn is_erased(row: &TaskRow) -> bool {
     erased_markers(row.cancelled_by.as_deref(), &row.conversation_ref)
 }
 
-fn erased_markers(cancelled_by: Option<&str>, conversation_ref: &str) -> bool {
+pub(crate) fn erased_markers(cancelled_by: Option<&str>, conversation_ref: &str) -> bool {
     cancelled_by.is_some_and(|c| c == "system:principal_erased" || c.starts_with("self:"))
         || conversation_ref == "erased:principal"
 }

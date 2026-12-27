@@ -355,6 +355,7 @@ fn instances_runtime_views() -> Vec<R> {
         r("POST", "/admin/schedules/:id/cancel", Root, Item),
         r("GET", "/admin/tasks", Root, LIST).collection(),
         r("GET", "/admin/tasks/:id", Root, Item),
+        r("GET", "/admin/tasks/:id/tree", Root, Item),
         r("POST", "/admin/tasks/:id/cancel", Root, Item),
         r("GET", "/admin/turns", Root, LIST).collection(),
         r("GET", "/admin/turns/:turn_id", Root, Item),
@@ -788,7 +789,17 @@ fn operator_tool_call_keys(
 ) -> std::collections::BTreeSet<String> {
     let mut k: std::collections::BTreeSet<String> = keys
         .iter()
-        .filter(|k| !["task", "result_preview", "result", "attachments"].contains(&k.as_str()))
+        .filter(|k| {
+            ![
+                "task",
+                "result_preview",
+                "result",
+                "attachments",
+                "progress",
+                "progress_at",
+            ]
+            .contains(&k.as_str())
+        })
         .cloned()
         .collect();
     k.insert("tool".to_string());
@@ -2676,6 +2687,8 @@ const OPERATOR_EXTRA: &[&str] = &[
     "started_by",
     "started_via",
     "parent_task",
+    "progress",
+    "progress_at",
 ];
 const OPERATOR_FULL_EXTRA: &[&str] = &[
     "profile_snapshot",

@@ -2790,6 +2790,7 @@ fn capability_call_context(
     window: u32,
     group_size: usize,
     user_creds: Option<&CapabilityUserCredentials>,
+    declares_tasks: bool,
 ) -> CallContext {
     if upstream {
         return CallContext::default();
@@ -2799,6 +2800,7 @@ fn capability_call_context(
         tool_use_id: Some(tool_use_id.to_string()),
         max_response_bytes: Some(context::response_budget_bytes(window, group_size)),
         agent_run_id: ctx.agent_run().map(|r| r.to_string()),
+        tasks_allowed: declares_tasks.then(|| ctx.agent_run().is_none()),
         user_services: user_creds.map(|u| u.services.clone()).unwrap_or_default(),
         ..CallContext::default()
     }
@@ -3219,7 +3221,7 @@ async fn dispatch_external_tool_call(
 
             // A transport error becomes an `isError` result to the model, not a turn error. Fail open per architecture §7.2.
             let epoch = deps.health.epoch(&capability.name);
-            let mut call_ctx = capability_call_context(upstream, ctx, tool_use_id, window, meta.group_size, user_creds.as_ref());
+            let mut call_ctx = capability_call_context(upstream, ctx, tool_use_id, window, meta.group_size, user_creds.as_ref(), capability.uses.tasks);
             call_ctx.call_timeout = Some(effective);
             call_ctx.progress_task = bounds.background_task;
             // Direct keeps today's `call_tool_with_meta` call EXACTLY; only a broker target uses the new surface (no delegation, no
@@ -8063,6 +8065,32 @@ mod tests {
         assert_eq!((r.failure, text(&r)), (Some(super::failure::FailureCode::ToolUnavailable), "the tool could not be run".to_string()));
         let Err(r) = inline_registry_row(&config, &bg_row(false, false), bounds(true, Some(9))) else { panic!("refused") };
         assert_eq!((r.failure, text(&r)), (Some(super::failure::FailureCode::ToolUnavailable), super::agent::INLINE_REFUSAL.to_string()));
+    }
+
+    #[test]
+    fn tasks_allowed_follows_the_run_and_the_manifest() {
+        use super::{capability_call_context, TurnContext, TurnKind};
+        let turn = |kind: TurnKind| TurnContext {
+            started_via: None,
+            kind,
+            native_identity: None,
+            native_message_id: None,
+            origin: Default::default(),
+            conversation: crate::ids::ConversationId(uuid::Uuid::new_v4()),
+            principal: kubeclaw_store::PrincipalId(uuid::Uuid::new_v4()),
+            channel_instance: "chan-1".into(),
+            conversation_ref: "conv-1".into(),
+            turn_id: crate::ids::TurnId("turn-1".into()),
+        };
+        let model = turn(TurnKind::Inbound);
+        let run = turn(TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present: false, depth: 0, nest: false, scope_task: None, budget_root: None });
+        let call = |upstream, ctx: &TurnContext, declares| capability_call_context(upstream, ctx, "u1", 200_000, 1, None, declares);
+        assert_eq!(call(false, &model, false).tasks_allowed, None, "not declared");
+        assert_eq!(call(false, &run, false).tasks_allowed, None, "not declared, inside a run");
+        assert_eq!(call(false, &model, true).tasks_allowed, Some(true));
+        assert_eq!(call(false, &turn(TurnKind::Scheduled), true).tasks_allowed, Some(true), "a scheduled turn is not a run");
+        assert_eq!(call(false, &run, true).tasks_allowed, Some(false));
+        assert_eq!(call(true, &model, true), crate::capability::CallContext::default(), "upstream gets the default context");
     }
 
     #[test]

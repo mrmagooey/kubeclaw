@@ -1336,6 +1336,20 @@ pub async fn task_links_of(pool: &PgPool, ids: &[Uuid]) -> anyhow::Result<Vec<Ru
         .collect())
 }
 
+/// `(run id, progress note, progress time)` of runs `ids`, from each run's task (a run without a task has no row).
+pub async fn progress_of_runs(
+    pool: &PgPool,
+    ids: &[Uuid],
+) -> anyhow::Result<Vec<(Uuid, Option<String>, Option<DateTime<Utc>>)>> {
+    let rows = sqlx::query_as(
+        "SELECT r.id, t.progress_note, t.progress_at FROM agent_run r JOIN task t ON t.id = r.task_id WHERE r.id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
 /// The principal's API runs that are not finished (`pending`, `running`, `waiting`).
 pub async fn count_active_api_runs(pool: &PgPool, principal: Uuid) -> anyhow::Result<i64> {
     Ok(sqlx::query_scalar(

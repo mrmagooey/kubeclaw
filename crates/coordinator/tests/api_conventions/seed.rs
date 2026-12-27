@@ -304,6 +304,12 @@ async fn runtime_rows(w: &World, alice: PrincipalId) {
     .execute(pool)
     .await
     .unwrap();
+    sqlx::query(
+        "UPDATE task SET progress_note = 'half way', progress_at = now() WHERE external_id = 'e1'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
     for i in 0..3 {
         let (p, _, id) = common::due_schedule_fixture_with(
             pool,
@@ -317,6 +323,11 @@ async fn runtime_rows(w: &World, alice: PrincipalId) {
         }
     }
     dh::park_run_rows(pool, "alice", "run3").await;
+    // A progress note on the task of every agent run that has one (an operator run view shows it).
+    sqlx::query("UPDATE task SET progress_note = 'working', progress_at = now() WHERE id IN (SELECT task_id FROM agent_run WHERE task_id IS NOT NULL)")
+        .execute(pool)
+        .await
+        .unwrap();
     // Two tool calls of alice: API runs under the reserved profile, with a direct task.
     for n in ["tc1", "tc2"] {
         let (run, _) = dh::park_run_rows(pool, "alice", n).await;

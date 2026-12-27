@@ -98,7 +98,8 @@ fn meta() -> Value {
     json!({
         "kubeclaw/turn_id": "conformance-turn",
         "kubeclaw/tool_use_id": "conformance-tool-use",
-        "kubeclaw/max_response_bytes": 1048576
+        "kubeclaw/max_response_bytes": 1048576,
+        "kubeclaw/tasks_allowed": true
     })
 }
 
@@ -1178,6 +1179,7 @@ mod tests {
             "kubeclaw/turn_id",
             "kubeclaw/tool_use_id",
             "kubeclaw/max_response_bytes",
+            "kubeclaw/tasks_allowed",
         ] {
             assert!(!call["params"]["_meta"][k].is_null(), "missing {k}");
         }

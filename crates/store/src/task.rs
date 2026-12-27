@@ -1007,6 +1007,52 @@ pub async fn get_task(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<TaskRo
     raw.map(TaskRow::try_from).transpose()
 }
 
+/// One child task of a task with its run, for the admin task tree.
+#[derive(Debug, Clone)]
+pub struct TreeChild {
+    pub task_id: uuid::Uuid,
+    pub run_id: Option<uuid::Uuid>,
+    pub profile: String,
+    pub status: TaskStatus,
+    pub run_status: Option<String>,
+    pub progress_note: Option<String>,
+    pub progress_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub cancel_reason: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+type TreeChildRaw = (
+    uuid::Uuid,
+    Option<uuid::Uuid>,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<chrono::DateTime<chrono::Utc>>,
+    Option<String>,
+    chrono::DateTime<chrono::Utc>,
+    Option<chrono::DateTime<chrono::Utc>>,
+);
+
+/// The child tasks of `root` with their runs, oldest first (`limit` rows at most).
+pub async fn tree_children(pool: &PgPool, root: TaskId, limit: i64) -> anyhow::Result<Vec<TreeChild>> {
+    let rows: Vec<TreeChildRaw> = sqlx::query_as(
+        "SELECT t.id, r.id, t.capability, t.status, r.status, t.progress_note, t.progress_at, t.cancel_reason, t.created_at, t.ended_at \
+         FROM task t LEFT JOIN LATERAL (SELECT id, status FROM agent_run WHERE task_id = t.id ORDER BY created_at DESC, id LIMIT 1) r ON true WHERE t.parent_task_id = $1 ORDER BY t.created_at, t.id LIMIT $2",
+    )
+    .bind(root.0)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter()
+        .map(|(task_id, run_id, profile, status, run_status, progress_note, progress_at, cancel_reason, created_at, ended_at)| {
+            let status = TaskStatus::parse(&status).ok_or_else(|| anyhow::anyhow!("unknown task status `{status}`"))?;
+            Ok(TreeChild { task_id, run_id, profile, status, run_status, progress_note, progress_at, cancel_reason, created_at, ended_at })
+        })
+        .collect()
+}
+
 /// Lookup by the capability's own id: case-insensitive, scoped to the CALLER's capability. This lookup
 /// key is what makes another capability's id indistinguishable from an unknown one.
 pub async fn find_by_external_id(
@@ -1024,6 +1070,119 @@ pub async fn find_by_external_id(
     .fetch_optional(pool)
     .await?;
     raw.map(TaskRow::try_from).transpose()
+}
+
+/// What a capability may read of its own task: the stored state, with `overdue` decided in the same statement on
+/// the database clock (a running row whose deadline has passed but which the sweep has not yet moved).
+#[derive(Debug, Clone)]
+pub struct OwnTaskView {
+    pub id: TaskId,
+    pub external_id: String,
+    pub status: TaskStatus,
+    pub overdue: bool,
+    pub created_at: DateTime<Utc>,
+    pub deadline_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub cancel_reason: Option<String>,
+    pub cancelled_by: Option<String>,
+    pub conversation_ref: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct OwnTaskViewRaw {
+    id: uuid::Uuid,
+    external_id: String,
+    status: String,
+    overdue: bool,
+    created_at: DateTime<Utc>,
+    deadline_at: DateTime<Utc>,
+    ended_at: Option<DateTime<Utc>>,
+    cancel_reason: Option<String>,
+    cancelled_by: Option<String>,
+    conversation_ref: String,
+}
+
+/// One capability's own task by its external id: capability-source rows only, scoped to the caller's capability (another
+/// capability's id and an unknown id are both `None`). One statement, no lock.
+pub async fn own_view(
+    pool: &PgPool,
+    capability: &str,
+    external_id: &str,
+) -> anyhow::Result<Option<OwnTaskView>> {
+    let raw: Option<OwnTaskViewRaw> = sqlx::query_as(
+        "SELECT id, external_id, status, (status = 'running' AND deadline_at <= now()) AS overdue, \
+         created_at, deadline_at, ended_at, cancel_reason, cancelled_by, conversation_ref \
+         FROM task WHERE source = 'capability' AND capability = $1 AND external_key = $2",
+    )
+    .bind(capability)
+    .bind(external_key(external_id))
+    .fetch_optional(pool)
+    .await?;
+    raw.map(|r| {
+        Ok(OwnTaskView {
+            id: TaskId(r.id),
+            external_id: r.external_id,
+            status: TaskStatus::parse(&r.status)
+                .ok_or_else(|| anyhow::anyhow!("unknown task.status {:?}", r.status))?,
+            overdue: r.overdue,
+            created_at: r.created_at,
+            deadline_at: r.deadline_at,
+            ended_at: r.ended_at,
+            cancel_reason: r.cancel_reason,
+            cancelled_by: r.cancelled_by,
+            conversation_ref: r.conversation_ref,
+        })
+    })
+    .transpose()
+}
+
+/// What [`extend_deadline`] did.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // a short-lived value, like the other task outcomes
+pub enum ExtendOutcome {
+    /// The deadline is now `created_at + seconds` (the row is returned; an equal value is a no-op that still answers this).
+    Extended(TaskRow),
+    /// The task is not running, or its deadline has passed (or it is not a capability task): nothing was written.
+    NotLive,
+    /// A concurrent extension already moved the deadline past the requested value: nothing was written.
+    Earlier,
+}
+
+/// Moves the deadline of a live capability task to `created_at + seconds`, never earlier. One guarded `UPDATE` on the
+/// database clock: the row must still be a running capability task with a future deadline, and the new value must not be
+/// before the stored one. Zero rows: one read tells a task that is no longer live from one that a concurrent extension
+/// moved past the requested value.
+pub async fn extend_deadline(
+    pool: &PgPool,
+    id: TaskId,
+    seconds: u64,
+) -> anyhow::Result<ExtendOutcome> {
+    let seconds = i64::try_from(seconds)?;
+    let updated: Option<TaskRowRaw> = sqlx::query_as(&format!(
+        "UPDATE task SET deadline_at = created_at + $2::bigint * interval '1 second' \
+         WHERE id = $1 AND source = 'capability' AND status = 'running' AND deadline_at > now() \
+           AND deadline_at <= created_at + $2::bigint * interval '1 second' \
+         RETURNING {COLS}"
+    ))
+    .bind(id.0)
+    .bind(seconds)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(raw) = updated {
+        return Ok(ExtendOutcome::Extended(TaskRow::try_from(raw)?));
+    }
+    let live: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM task WHERE id = $1 AND source = 'capability' \
+         AND status = 'running' AND deadline_at > now())",
+    )
+    .bind(id.0)
+    .fetch_one(pool)
+    .await?;
+    Ok(if live {
+        ExtendOutcome::Earlier
+    } else {
+        ExtendOutcome::NotLive
+    })
 }
 
 /// The tasks of ONE conversation (model view): running first, then ended, newest first within each.
@@ -1461,6 +1620,20 @@ pub enum TaskBudget {
     Allowed { used: i32 },
     Exceeded,
     NotRunning,
+}
+
+/// The operator-set `uses.nested_calls_per_task` of the capability a task belongs to: one statement joining the task and its
+/// capability manifest. No row, a task that is not a capability task, or a manifest without the member is `None`; a database
+/// error is an `Err` (the caller must not fall back to a larger limit).
+pub async fn nested_cap_member(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<u32>> {
+    let row: Option<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT m.name, m.uses FROM task t JOIN capability_manifest m ON m.name = t.capability \
+         WHERE t.id = $1 AND t.source = 'capability'",
+    )
+    .bind(id.0)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|(name, uses)| crate::registry::uses_from_db("capability", &name, uses).nested_calls_per_task))
 }
 
 /// One atomic statement (R16): the liveness check and the budget increment are the same `UPDATE`.

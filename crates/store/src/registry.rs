@@ -57,6 +57,11 @@ pub struct Uses {
     /// serialised JSONB when absent. Not a gateway target, so `is_empty` ignores it like `tasks`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_budget: Option<TaskBudgetDecl>,
+    /// The operator's per-task nested-call limit for this capability (capability manifests only; the tool schema
+    /// refuses it). It can only narrow the deployment limit, never raise it. An integer from 1 to 100000. Omitted from
+    /// the serialised JSONB when absent. Not a gateway target, so `is_empty` ignores it like `tasks`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_calls_per_task: Option<u32>,
     /// Subagent profiles this capability may start through `POST /v1/agent-runs` (gateway-started runs, G3). Capability
     /// manifests only (the tool schema refuses it). Omitted from the serialised JSONB when empty. A gateway target, so
     /// `is_empty` counts it: the capability needs a turn delegation to reach the endpoint. Names are validated on PUT
@@ -2551,6 +2556,16 @@ mod task_budget_tests {
         assert_eq!(TaskBudgetDecl::effective(Some(&d(None, Some(8))), Some(&d(Some(7), None))), v(Some(7), Some(8)));
         // Empty declarations on both sides come out absent.
         assert_eq!(TaskBudgetDecl::effective(Some(&d(None, None)), Some(&d(None, None))), None);
+    }
+
+    #[test]
+    fn uses_nested_calls_round_trips_and_omits_when_absent() {
+        let u = Uses { nested_calls_per_task: Some(7), ..Default::default() };
+        let j = serde_json::to_value(&u).unwrap();
+        assert_eq!(j, json!({"llm": false, "capabilities": [], "nested_calls_per_task": 7}));
+        assert_eq!(serde_json::from_value::<Uses>(j).unwrap(), u);
+        assert!(serde_json::to_value(Uses::default()).unwrap().get("nested_calls_per_task").is_none());
+        assert!(u.is_empty(), "the member is not a gateway target");
     }
 
     #[test]
