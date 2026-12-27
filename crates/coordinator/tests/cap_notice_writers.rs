@@ -250,6 +250,7 @@ async fn the_list_predicate_agrees_with_is_erased() {
     // Rows written by the real erase writers: a self-erase cancel, and the principal erase's direct update and scrub.
     let t = mark_ended(&pool, p, "self-erased").await;
     task::cancel_task_as(&pool, t.id, p, "self").await.unwrap();
+    assert!(is_erased(&stored(&pool, t.id).await));
     ids.push(t.id);
     let victim = insert_user(&pool, "victim").await;
     let t = running_task(&pool, victim, "c9", "victim-task").await;
@@ -480,16 +481,29 @@ fn read_sources() -> Vec<(String, String)> {
         .collect()
 }
 
+/// The list's not-erased predicate reads the prefix in SQL: exactly its text is removed from the task store's source before the scan,
+/// so any other `self:` literal in that file (where the task writers live) is still a finding.
+fn without_the_list_predicate(files: Vec<(String, String)>) -> Vec<(String, String)> {
+    files
+        .into_iter()
+        .map(|(p, c)| {
+            let c = if p == "store/src/task.rs" {
+                c.replace(task::NOT_ERASED_SQL, "")
+            } else {
+                c
+            };
+            (p, c)
+        })
+        .collect()
+}
+
 #[test]
 fn self_is_written_only_by_self_erase() {
-    let files = read_sources();
+    let files = without_the_list_predicate(read_sources());
     assert!(files.len() > 100, "the scan must see the sources");
     let mut findings = self_findings(&files);
-    // The allowed sites are the two readers of the prefix: `is_erased` and the list's not-erased predicate.
-    findings.retain(|f| {
-        !f.starts_with("src/task/cap_notice.rs: a self: literal")
-            && !f.starts_with("store/src/task.rs: a self: literal")
-    });
+    // The one allowed literal site left is the reader of the prefix (`is_erased`).
+    findings.retain(|f| !f.starts_with("src/task/cap_notice.rs: a self: literal"));
     assert!(findings.is_empty(), "{findings:#?}");
     // The erase path is the one producer: it passes the actor's `via()` to `cancel_task_as`.
     let erase = files
@@ -498,6 +512,27 @@ fn self_is_written_only_by_self_erase() {
         .unwrap();
     assert!(erase.1.contains("EraseActor::SelfErase(_) => \"self\""));
     assert_eq!(cancel_task_as_last_args(&erase.1), ["actor.via()"]);
+}
+
+#[test]
+fn the_list_predicate_is_the_only_exempt_self_literal_in_the_task_store() {
+    let src = |extra: &str| {
+        vec![(
+            "store/src/task.rs".to_string(),
+            code_with_strings(&format!(
+                "const P: &str = \"{}\"; fn f() {{ {extra} }}",
+                task::NOT_ERASED_SQL
+            )),
+        )]
+    };
+    assert!(self_findings(&without_the_list_predicate(src(""))).is_empty());
+    let findings = self_findings(&without_the_list_predicate(src("let s = \"self:abc\";")));
+    assert!(
+        findings.iter().any(|f| f.contains("a self: literal")),
+        "{findings:?}"
+    );
+    // control: without the removal the constant alone is a finding
+    assert!(!self_findings(&src("")).is_empty());
 }
 
 #[test]
