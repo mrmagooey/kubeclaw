@@ -213,25 +213,22 @@ async fn serve_data_plane(
     let bind = std::env::var("KUBECLAW_BROKER_BIND").unwrap_or_else(|_| "0.0.0.0:8443".to_string());
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     println!("kubeclaw-broker listening on {bind}");
-    // T1/T15: `BrokerService` (not `build_router` directly) is what's
-    // actually served -- it branches CONNECT off to the tunnel handler
-    // before axum's `Router` ever sees the request; every other request
-    // still goes through the exact same, unmodified `Router` this binary
-    // has always built. `broker_make_service` is the `MakeService`
-    // `axum::serve` needs: one service per accepted connection, carrying
-    // that connection's remote address.
+    // `BrokerService` (not `build_router` directly) is what is served: it branches CONNECT and WebSocket upgrades
+    // off before axum's `Router` sees the request. `serve::run` is the accept loop: header and idle deadlines and the
+    // connection cap (`Limits`), the socket's own peer address on every request, h1 and h2c.
     //
-    // Graceful shutdown (handler installed at the top of `main`): stop
-    // accepting and let in-flight HTTP request/response exchanges finish,
-    // bounded by `DRAIN_DEADLINE`. Upgraded CONNECT tunnels / WebSocket
-    // sessions (detached copy tasks) and streams still open at the deadline
-    // are severed at process exit, by design -- and that is exit 0.
-    let serve = axum::serve(
+    // Graceful shutdown (handler installed at the top of `main`): stop accepting and let in-flight HTTP
+    // request/response exchanges finish, bounded by `DRAIN_DEADLINE`. Upgraded CONNECT tunnels / WebSocket
+    // sessions (detached copy tasks) and streams still open at the deadline are severed at process exit, by
+    // design -- and that is exit 0.
+    let serve = kubeclaw_broker::serve::run(
         listener,
-        kubeclaw_broker::broker_make_service(state, router),
-    )
-    .with_graceful_shutdown(shutdown.wait());
-    Ok(Box::pin(std::future::IntoFuture::into_future(serve)))
+        state,
+        router,
+        std::sync::Arc::new(kubeclaw_broker::Limits::default()),
+        shutdown,
+    );
+    Ok(Box::pin(serve))
 }
 
 

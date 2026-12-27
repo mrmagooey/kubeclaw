@@ -1,0 +1,821 @@
+//! The accept loop of the Rust data plane (the proxy port): connection deadlines, idle keep-alive and the
+//! connection cap, in front of `BrokerService`.
+//!
+//! * A connection that sends no first byte within `Limits::header_timeout` of being accepted is closed silently.
+//! * A request whose head is not complete `Limits::header_timeout` after its first byte is answered `408`.
+//! * A connection with no request in flight is closed after `Limits::idle_timeout` (a pooled client that idles past
+//!   the head deadline and then reuses its connection is not reset).
+//! * At most `Limits::conn_cap` connections are served: the loop takes a permit BEFORE it calls `accept`, so a full
+//!   cap leaves new connections in the kernel backlog and never closes an established one. The permit lives in the
+//!   socket wrapper, so a CONNECT tunnel or a WebSocket (which owns the socket after the upgrade) keeps its slot for
+//!   its whole life.
+//!
+//! hyper's own header timer starts when the connection begins waiting for a request head, not at the first byte, and
+//! it starts again after every response. Used alone with the head value it would reset an idle pooled connection at
+//! the head deadline, so it is set past every deadline of ours and [`HeadGuard`] owns the rules. Both HTTP/1 and
+//! HTTP/2 over cleartext are served, as the previous listener did.
+
+use std::convert::Infallible;
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Method, StatusCode};
+use axum::response::Response;
+use axum::Router;
+use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto;
+use hyper_util::service::TowerToHyperService;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, Sleep};
+use tower::Service;
+
+use crate::proxy::{opaque_error, AppState};
+use crate::shutdown::Shutdown;
+use crate::{BrokerService, Limits};
+
+/// What the accept loop takes connections from: a `TcpListener`, or a scripted source in tests.
+#[async_trait::async_trait]
+pub(crate) trait AcceptSource: Send + Sync {
+    async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)>;
+}
+
+#[async_trait::async_trait]
+impl AcceptSource for tokio::net::TcpListener {
+    async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
+        tokio::net::TcpListener::accept(self).await
+    }
+}
+
+/// Connection-level `accept` errors (the peer came and went) are retried at once; anything else (descriptor
+/// exhaustion) is logged and waited out for a second so the loop does not spin.
+async fn tcp_accept<A: AcceptSource>(source: &A) -> Option<(TcpStream, SocketAddr)> {
+    match source.accept().await {
+        Ok(conn) => Some(conn),
+        Err(e) => {
+            let routine = matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::ConnectionReset
+            );
+            if !routine {
+                eprintln!("kubeclaw-broker: accept error on the proxy listener: {e}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            None
+        }
+    }
+}
+
+/// Serves the proxy port on `listener` until `shutdown` fires, then stops accepting, lets every open connection finish
+/// its in-flight request and returns `Ok(())` after the last connection task has ended. Upgraded connections (tunnels,
+/// WebSockets) are not waited for.
+pub async fn run(
+    listener: tokio::net::TcpListener,
+    state: Arc<AppState>,
+    router: Router,
+    limits: Arc<Limits>,
+    shutdown: Shutdown,
+) -> io::Result<()> {
+    accept_loop(listener, state, router, limits, shutdown).await
+}
+
+pub(crate) async fn accept_loop<A: AcceptSource>(
+    source: A,
+    state: Arc<AppState>,
+    router: Router,
+    limits: Arc<Limits>,
+    shutdown: Shutdown,
+) -> io::Result<()> {
+    let cap = Arc::new(Semaphore::new(limits.conn_cap));
+    // Every connection task holds a clone of `drained_tx`; `recv` returns once the last is gone.
+    let (drained_tx, mut drained_rx) = tokio::sync::mpsc::channel::<()>(1);
+    loop {
+        // The slot is taken before `accept`: with the cap full nothing is accepted and nothing is closed.
+        let permit = tokio::select! {
+            biased;
+            _ = shutdown.clone().wait() => break,
+            p = cap.clone().acquire_owned() => p.expect("the cap semaphore is never closed"),
+        };
+        let accepted = tokio::select! {
+            biased;
+            _ = shutdown.clone().wait() => break,
+            c = tcp_accept(&source) => c,
+        };
+        let Some((stream, peer)) = accepted else {
+            continue;
+        };
+        let service = BrokerService {
+            state: state.clone(),
+            router: router.clone(),
+            peer: Some(peer),
+        };
+        let conn_shutdown = shutdown.clone();
+        let drain_guard = drained_tx.clone();
+        let limits = limits.clone();
+        tokio::spawn(async move {
+            let _drain_guard = drain_guard;
+            serve_connection(stream, permit, service, &limits, conn_shutdown).await;
+        });
+    }
+    // Close the listening socket now: new connections are refused while the open ones drain.
+    drop(source);
+    drop(drained_tx);
+    let _ = drained_rx.recv().await;
+    Ok(())
+}
+
+async fn serve_connection(
+    stream: TcpStream,
+    permit: OwnedSemaphorePermit,
+    service: BrokerService,
+    limits: &Limits,
+    shutdown: Shutdown,
+) {
+    let shared = Arc::new(Shared::new());
+    let guard = HeadGuard::new(stream, shared.clone(), permit, limits);
+    let service = TowerToHyperService::new(ConnService {
+        inner: service,
+        shared,
+    });
+    let mut builder = auto::Builder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .keep_alive(true)
+        // Past every deadline of `HeadGuard`, which owns them (see the module comment).
+        .header_read_timeout(limits.idle_timeout + limits.header_timeout);
+    builder.http2().timer(TokioTimer::new());
+    // A connection-level error (reset, a deadline of ours) is routine and not worth a line per connection.
+    let conn = builder.serve_connection_with_upgrades(TokioIo::new(guard), service);
+    tokio::pin!(conn);
+    tokio::select! {
+        _ = conn.as_mut() => {}
+        _ = shutdown.wait() => {
+            conn.as_mut().graceful_shutdown();
+            let _ = conn.await;
+        }
+    }
+}
+
+// ---- the per-connection deadline state ----
+
+#[derive(Clone, Copy)]
+enum Phase {
+    /// No bytes of a request yet; since when.
+    Waiting(Instant),
+    /// Bytes of a request head arrived at this instant and the head is not complete.
+    Head(Instant),
+    /// The connection was handed to a tunnel or WebSocket: no deadline of ours applies.
+    Upgraded,
+}
+
+struct Inner {
+    phase: Phase,
+    in_flight: usize,
+    /// A request has been seen on this connection (so a wait is an idle wait, not a first-byte wait).
+    started: bool,
+    h2: bool,
+    waker: Option<Waker>,
+}
+
+struct Shared(Mutex<Inner>);
+
+impl Shared {
+    fn new() -> Self {
+        Shared(Mutex::new(Inner {
+            phase: Phase::Waiting(Instant::now()),
+            in_flight: 0,
+            started: false,
+            h2: false,
+            waker: None,
+        }))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn upgraded(&self) {
+        self.lock().phase = Phase::Upgraded;
+    }
+}
+
+/// One request (or HTTP/2 stream) in flight: held from the call of the service until its response body is dropped.
+struct Flight(Arc<Shared>);
+
+impl Flight {
+    fn start(shared: &Arc<Shared>) -> Flight {
+        let mut g = shared.lock();
+        g.in_flight += 1;
+        g.started = true;
+        Flight(shared.clone())
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        let waker = {
+            let mut g = self.0.lock();
+            g.in_flight = g.in_flight.saturating_sub(1);
+            if g.in_flight == 0 && !matches!(g.phase, Phase::Upgraded) {
+                g.phase = Phase::Waiting(Instant::now());
+            }
+            g.waker.take()
+        };
+        // The reader may be parked with no timer armed (it was in flight); let it arm one now.
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+}
+
+const HEAD_TIMEOUT_RESPONSE_BODY: &str = "request timeout";
+
+/// The socket of one connection. It arms the deadlines of the module comment on every read, answers `408` when a head
+/// is late, and owns the connection's cap permit for as long as the socket lives (an upgrade moves the socket, and
+/// with it the permit, into the tunnel).
+struct HeadGuard {
+    inner: TcpStream,
+    shared: Arc<Shared>,
+    header_timeout: Duration,
+    idle_timeout: Duration,
+    sleep: Option<(Instant, Pin<Box<Sleep>>)>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl HeadGuard {
+    fn new(
+        inner: TcpStream,
+        shared: Arc<Shared>,
+        permit: OwnedSemaphorePermit,
+        limits: &Limits,
+    ) -> Self {
+        HeadGuard {
+            inner,
+            shared,
+            header_timeout: limits.header_timeout,
+            idle_timeout: limits.idle_timeout,
+            sleep: None,
+            _permit: permit,
+        }
+    }
+
+    /// Bytes arrived: the start of a request head when none is in flight.
+    fn note_bytes(&self, bytes: &[u8]) {
+        let mut g = self.shared.lock();
+        if g.in_flight > 0 || g.h2 || !matches!(g.phase, Phase::Waiting(_)) {
+            return;
+        }
+        if !g.started && bytes.starts_with(b"PRI") {
+            // The HTTP/2 prior-knowledge preface: there is no request head to wait for; only idleness applies.
+            g.h2 = true;
+            g.started = true;
+            g.phase = Phase::Waiting(Instant::now());
+        } else {
+            g.phase = Phase::Head(Instant::now());
+        }
+    }
+
+    /// The instant the connection must be closed at, and whether a `408` is owed, or `None` while a request is in flight.
+    fn deadline(&self, cx: &Context<'_>) -> Option<(Instant, bool)> {
+        let mut g = self.shared.lock();
+        g.waker = Some(cx.waker().clone());
+        if g.in_flight > 0 {
+            return None;
+        }
+        match g.phase {
+            Phase::Upgraded => None,
+            Phase::Head(at) => Some((at + self.header_timeout, true)),
+            Phase::Waiting(at) => {
+                let wait = if g.started {
+                    self.idle_timeout
+                } else {
+                    self.header_timeout
+                };
+                Some((at + wait, false))
+            }
+        }
+    }
+
+    fn late(&mut self, answer_408: bool) -> io::Error {
+        if answer_408 {
+            let _ = opaque_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "request head not complete before the header deadline",
+                HEAD_TIMEOUT_RESPONSE_BODY,
+            );
+            let resp = format!(
+                "HTTP/1.1 408 Request Timeout\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                HEAD_TIMEOUT_RESPONSE_BODY.len(),
+                HEAD_TIMEOUT_RESPONSE_BODY
+            );
+            // Best effort: the socket's send buffer is empty at this point of a request that has not been answered.
+            let _ = self.inner.try_write(resp.as_bytes());
+        }
+        io::Error::new(io::ErrorKind::TimedOut, "connection deadline")
+    }
+}
+
+impl AsyncRead for HeadGuard {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        if let Poll::Ready(r) = Pin::new(&mut this.inner).poll_read(cx, buf) {
+            if r.is_ok() && buf.filled().len() > before {
+                this.note_bytes(&buf.filled()[before..]);
+            }
+            return Poll::Ready(r);
+        }
+        let Some((at, answer_408)) = this.deadline(cx) else {
+            this.sleep = None;
+            return Poll::Pending;
+        };
+        match &mut this.sleep {
+            Some((armed, _)) if *armed == at => {}
+            Some((armed, sleep)) => {
+                sleep.as_mut().reset(at);
+                *armed = at;
+            }
+            None => this.sleep = Some((at, Box::pin(tokio::time::sleep_until(at)))),
+        }
+        let (_, sleep) = this.sleep.as_mut().expect("armed above");
+        if sleep.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(this.late(answer_408)));
+        }
+        Poll::Pending
+    }
+}
+
+impl AsyncWrite for HeadGuard {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+// ---- the service hyper drives ----
+
+/// `BrokerService` seen from hyper: maps the body type, counts the request as in flight until its response body is
+/// dropped, and marks the connection upgraded when the response hands it to a tunnel or a WebSocket.
+#[derive(Clone)]
+struct ConnService {
+    inner: BrokerService,
+    shared: Arc<Shared>,
+}
+
+impl Service<hyper::Request<Incoming>> for ConnService {
+    type Response = Response;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Response, Infallible>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: hyper::Request<Incoming>) -> Self::Future {
+        let flight = Flight::start(&self.shared);
+        let shared = self.shared.clone();
+        let was_connect = req.method() == Method::CONNECT;
+        let fut = self.inner.call(req.map(Body::new));
+        Box::pin(async move {
+            let resp = fut.await?;
+            let status = resp.status();
+            if status == StatusCode::SWITCHING_PROTOCOLS || (was_connect && status.is_success()) {
+                shared.upgraded();
+            }
+            let (parts, body) = resp.into_parts();
+            Ok(Response::from_parts(
+                parts,
+                Body::new(Tracked {
+                    body,
+                    _flight: flight,
+                }),
+            ))
+        })
+    }
+}
+
+/// A response body that keeps its request in flight until it is dropped.
+struct Tracked {
+    body: Body,
+    _flight: Flight,
+}
+
+impl HttpBody for Tracked {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant as StdInstant;
+
+    use axum::extract::Extension;
+    use axum::routing::{get, post};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::connect::{test_app_state, TokioResolver};
+    use crate::shutdown::Trigger;
+
+    /// Wraps a listener: counts the connections accepted and replays scripted `accept` errors first.
+    struct TestSource {
+        listener: tokio::net::TcpListener,
+        errors: Mutex<VecDeque<io::ErrorKind>>,
+        accepted: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl AcceptSource for TestSource {
+        async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
+            if let Some(kind) = self.errors.lock().unwrap().pop_front() {
+                return Err(io::Error::from(kind));
+            }
+            let r = self.listener.accept().await;
+            if r.is_ok() {
+                self.accepted.fetch_add(1, Ordering::SeqCst);
+            }
+            r
+        }
+    }
+
+    struct Rig {
+        addr: SocketAddr,
+        trigger: Trigger,
+        done: tokio::task::JoinHandle<io::Result<()>>,
+        accepted: Arc<AtomicUsize>,
+    }
+
+    fn limits(head_ms: u64, idle_ms: u64, cap: usize) -> Limits {
+        Limits {
+            header_timeout: Duration::from_millis(head_ms),
+            idle_timeout: Duration::from_millis(idle_ms),
+            conn_cap: cap,
+            ..Limits::default()
+        }
+    }
+
+    fn test_router() -> Router {
+        Router::new()
+            .route("/get", get(|| async { "ok" }))
+            .route(
+                "/slow",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    "slow-done"
+                }),
+            )
+            .route(
+                "/post",
+                post(|body: axum::body::Bytes| async move { body.len().to_string() }),
+            )
+            .route(
+                "/peer",
+                get(|Extension(p): Extension<crate::PeerAddr>| async move { p.0.to_string() }),
+            )
+    }
+
+    async fn rig_with(limits: Limits, errors: Vec<io::ErrorKind>) -> Rig {
+        let catalog = crate::Catalog { entries: vec![] }
+            .into_servable(&[], None)
+            .unwrap();
+        let state = test_app_state(
+            catalog,
+            crate::KeyRing::generate("k1"),
+            Arc::new(TokioResolver),
+            Duration::from_secs(30),
+            crate::decision::JobGate::test_bypass(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let source = TestSource {
+            listener,
+            errors: Mutex::new(errors.into()),
+            accepted: accepted.clone(),
+        };
+        let (trigger, shutdown) = Shutdown::channel();
+        let done = tokio::spawn(accept_loop(
+            source,
+            state,
+            test_router(),
+            Arc::new(limits),
+            shutdown,
+        ));
+        Rig {
+            addr,
+            trigger,
+            done,
+            accepted,
+        }
+    }
+
+    async fn rig(limits: Limits) -> Rig {
+        rig_with(limits, vec![]).await
+    }
+
+    /// Reads one response (status, body) by its content-length; `None` when the connection ended first.
+    async fn read_response(sock: &mut TcpStream) -> Option<(u16, String)> {
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if sock.read(&mut b).await.ok()? == 0 {
+                return None;
+            }
+            head.push(b[0]);
+        }
+        let text = String::from_utf8_lossy(&head).to_string();
+        let status = text.split_whitespace().nth(1)?.parse().ok()?;
+        let len = text
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|v| v.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        let mut body = vec![0u8; len];
+        sock.read_exact(&mut body).await.ok()?;
+        Some((status, String::from_utf8_lossy(&body).to_string()))
+    }
+
+    async fn fetch(sock: &mut TcpStream, path: &str) -> Option<(u16, String)> {
+        let req = format!("GET {path} HTTP/1.1\r\nHost: t\r\n\r\n");
+        sock.write_all(req.as_bytes()).await.ok()?;
+        read_response(sock).await
+    }
+
+    /// Seconds until the peer closes the socket (reading to EOF), or `None` after `limit`.
+    async fn closed_after(sock: &mut TcpStream, limit: Duration) -> Option<(Duration, Vec<u8>)> {
+        let start = StdInstant::now();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            match tokio::time::timeout(limit.saturating_sub(start.elapsed()), sock.read(&mut buf))
+                .await
+            {
+                Err(_) => return None,
+                Ok(Ok(0)) | Ok(Err(_)) => return Some((start.elapsed(), got)),
+                Ok(Ok(n)) => got.extend_from_slice(&buf[..n]),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_with_no_first_byte_is_dropped_at_the_header_deadline_not_the_idle_value()
+    {
+        let r = rig(limits(1000, 3000, 100)).await;
+        let mut s = TcpStream::connect(r.addr).await.unwrap();
+        let (after, got) = closed_after(&mut s, Duration::from_secs(5))
+            .await
+            .expect("closed");
+        assert!(got.is_empty(), "closed silently: {got:?}");
+        assert!(
+            after >= Duration::from_millis(950) && after < Duration::from_millis(1900),
+            "{after:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_header_is_408_at_the_header_deadline() {
+        let r = rig(limits(1000, 3000, 100)).await;
+        let mut s = TcpStream::connect(r.addr).await.unwrap();
+        s.write_all(b"GET /get HT").await.unwrap();
+        let (after, got) = closed_after(&mut s, Duration::from_secs(5))
+            .await
+            .expect("closed");
+        let text = String::from_utf8_lossy(&got).to_string();
+        assert!(text.starts_with("HTTP/1.1 408"), "{text}");
+        assert!(text.ends_with("request timeout"), "{text}");
+        assert!(
+            after >= Duration::from_millis(950) && after < Duration::from_millis(1900),
+            "{after:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pooled_client_idle_past_the_header_deadline_can_post_without_a_reset() {
+        let r = rig(limits(1000, 4000, 100)).await;
+        let mut s = TcpStream::connect(r.addr).await.unwrap();
+        assert_eq!(fetch(&mut s, "/get").await, Some((200, "ok".into())));
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        s.write_all(b"POST /post HTTP/1.1\r\nHost: t\r\ncontent-length: 5\r\n\r\nhello")
+            .await
+            .unwrap();
+        assert_eq!(read_response(&mut s).await, Some((200, "5".into())));
+        assert_eq!(
+            r.accepted.load(Ordering::SeqCst),
+            1,
+            "one connection served both"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_connection_is_closed_at_the_idle_deadline() {
+        let r = rig(limits(500, 2000, 100)).await;
+        let mut s = TcpStream::connect(r.addr).await.unwrap();
+        assert_eq!(fetch(&mut s, "/get").await, Some((200, "ok".into())));
+        let (after, got) = closed_after(&mut s, Duration::from_secs(6))
+            .await
+            .expect("closed");
+        assert!(got.is_empty(), "silent: {got:?}");
+        assert!(
+            after >= Duration::from_millis(1900) && after < Duration::from_millis(2300),
+            "{after:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_in_progress_is_not_idle() {
+        let r = rig(limits(500, 1500, 100)).await;
+        let mut s = TcpStream::connect(r.addr).await.unwrap();
+        s.write_all(b"POST /post HTTP/1.1\r\nHost: t\r\ncontent-length: 4\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2500)).await; // longer than the idle value
+        s.write_all(b"body").await.unwrap();
+        assert_eq!(read_response(&mut s).await, Some((200, "4".into())));
+    }
+
+    #[tokio::test]
+    async fn the_cap_stops_accepting_without_closing_established_connections() {
+        let r = rig(limits(5000, 20_000, 3)).await;
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            let mut s = TcpStream::connect(r.addr).await.unwrap();
+            assert_eq!(fetch(&mut s, "/get").await, Some((200, "ok".into())));
+            held.push(s);
+        }
+        // The fourth completes the TCP handshake (kernel backlog) and then gets nothing.
+        let mut fourth = TcpStream::connect(r.addr).await.unwrap();
+        fourth
+            .write_all(b"GET /get HTTP/1.1\r\nHost: t\r\n\r\n")
+            .await
+            .unwrap();
+        let waited =
+            tokio::time::timeout(Duration::from_millis(700), read_response(&mut fourth)).await;
+        assert!(
+            waited.is_err(),
+            "no response while the cap is full: {waited:?}"
+        );
+        assert_eq!(
+            r.accepted.load(Ordering::SeqCst),
+            3,
+            "the fourth was left in the backlog, not accepted"
+        );
+        for s in held.iter_mut() {
+            assert_eq!(
+                fetch(s, "/get").await,
+                Some((200, "ok".into())),
+                "established connections still answer"
+            );
+        }
+        drop(held.pop());
+        let late = tokio::time::timeout(Duration::from_secs(3), read_response(&mut fourth)).await;
+        assert_eq!(
+            late.expect("served once a slot freed"),
+            Some((200, "ok".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_freed_slot_is_accepted_again() {
+        let r = rig(limits(5000, 20_000, 1)).await;
+        for _ in 0..3 {
+            let mut s = TcpStream::connect(r.addr).await.unwrap();
+            assert_eq!(fetch(&mut s, "/get").await, Some((200, "ok".into())));
+            drop(s);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_accept_error_does_not_end_the_loop() {
+        let r = rig_with(
+            limits(5000, 20_000, 10),
+            vec![
+                io::ErrorKind::ConnectionAborted,
+                io::ErrorKind::ConnectionReset,
+                io::ErrorKind::Other,
+            ],
+        )
+        .await;
+        let mut s = TcpStream::connect(r.addr).await.unwrap();
+        let served = tokio::time::timeout(Duration::from_secs(5), fetch(&mut s, "/get")).await;
+        assert_eq!(
+            served.expect("served after the errors"),
+            Some((200, "ok".into()))
+        );
+        assert!(!r.done.is_finished(), "the loop is still running");
+    }
+
+    #[tokio::test]
+    async fn the_peer_address_is_the_sockets_not_a_header() {
+        let r = rig(limits(5000, 20_000, 10)).await;
+        let mut s = TcpStream::connect(r.addr).await.unwrap();
+        let own = s.local_addr().unwrap();
+        s.write_all(b"GET /peer HTTP/1.1\r\nHost: t\r\nX-Forwarded-For: 203.0.113.9\r\nForwarded: for=203.0.113.9\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(read_response(&mut s).await, Some((200, own.to_string())));
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_in_flight_requests_and_returns_ok() {
+        let r = rig(limits(5000, 20_000, 10)).await;
+        let mut s = TcpStream::connect(r.addr).await.unwrap();
+        s.write_all(b"GET /slow HTTP/1.1\r\nHost: t\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        r.trigger.fire();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !r.done.is_finished(),
+            "the loop waits for the request in flight"
+        );
+        assert_eq!(
+            read_response(&mut s).await,
+            Some((200, "slow-done".into())),
+            "the in-flight request completed"
+        );
+        let ended = tokio::time::timeout(Duration::from_secs(5), r.done)
+            .await
+            .expect("the loop ended");
+        assert!(ended.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_h2c_request_is_served_and_not_idled_out_while_streams_run() {
+        let r = rig(limits(500, 20_000, 10)).await;
+        let stream = TcpStream::connect(r.addr).await.unwrap();
+        let (mut send, conn) = hyper::client::conn::http2::handshake::<
+            _,
+            _,
+            http_body_util::Empty<axum::body::Bytes>,
+        >(TokioExecutor::new(), TokioIo::new(stream))
+        .await
+        .unwrap();
+        tokio::spawn(conn);
+        // Past the head deadline: an h2 connection has no head to wait for.
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let req = hyper::Request::get("http://t/get")
+            .body(http_body_util::Empty::new())
+            .unwrap();
+        let resp = send.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+}

@@ -150,6 +150,15 @@ async fn spawn_broker_with_budget(
     entries: Vec<CatalogEntry>,
     resolver: Arc<dyn Resolver>,
 ) -> (SocketAddr, KeyRing, kubeclaw_broker::body_budget::BodyBudget) {
+    spawn_broker_with_limits(entries, resolver, kubeclaw_broker::Limits::default()).await
+}
+
+/// As `spawn_broker_with_budget`, serving through the accept loop under the given limits.
+async fn spawn_broker_with_limits(
+    entries: Vec<CatalogEntry>,
+    resolver: Arc<dyn Resolver>,
+    limits: kubeclaw_broker::Limits,
+) -> (SocketAddr, KeyRing, kubeclaw_broker::body_budget::BodyBudget) {
     ensure_crypto_provider();
     init_log_sink();
     let internal: Vec<ipnet::Ipv4Net> = vec!["203.0.113.0/24".parse().unwrap(), "10.96.0.0/12".parse().unwrap()];
@@ -175,18 +184,15 @@ async fn spawn_broker_with_budget(
         public: None,
         job_gate: Arc::new(kubeclaw_broker::decision::JobGate::test_bypass()),
     });
-    let limits = kubeclaw_broker::Limits::default();
     let budget = kubeclaw_broker::body_budget::BodyBudget::new(&limits);
     let router = kubeclaw_broker::proxy::build_router_with_budget(state.clone(), &limits, budget.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(
-            listener,
-            tower::make::Shared::new(kubeclaw_broker::broker_service(state, router)),
-        )
-        .await
-        .unwrap();
+        let (_trigger, shutdown) = kubeclaw_broker::shutdown::Shutdown::channel();
+        kubeclaw_broker::serve::run(listener, state, router, Arc::new(limits), shutdown)
+            .await
+            .unwrap();
     });
     (addr, keyring, budget)
 }
@@ -712,4 +718,44 @@ async fn connect_is_not_counted_against_the_body_budget() {
     assert_eq!(read_banner(&mut sock).await, BANNER);
     assert_eq!(budget.available_kib(), full, "an open tunnel holds no body budget");
     assert_eq!(budget.keys_in_flight(), 0);
+}
+
+/// A tunnel owns its connection slot for its whole life: with a cap of one, a second connection is not served while
+/// the tunnel is open, and is served the moment the tunnel closes. Also proves a CONNECT tunnel works through the
+/// accept loop.
+#[tokio::test]
+async fn a_tunnel_keeps_its_slot_for_its_whole_life() {
+    let port = spawn_banner_upstream().await;
+    let limits = kubeclaw_broker::Limits {
+        conn_cap: 1,
+        ..kubeclaw_broker::Limits::default()
+    };
+    let (broker, keyring, _budget) = spawn_broker_with_limits(
+        vec![tcp_entry("tc-slot", &["db.tcp.test"], local_cidrs(), &[port])],
+        dns(&[("db.tcp.test", vec![local()])]),
+        limits,
+    )
+    .await;
+    let tok = token(&keyring, "tc-slot-p", &["tc-slot"]);
+    let authority = format!("{}:{port}", local());
+    let (head, mut tunnel) = connect_raw(broker, &authority, &[("Proxy-Authorization", basic(&tok))]).await;
+    assert_eq!(status(&head), 200, "{head}");
+    assert_eq!(read_banner(&mut tunnel).await, BANNER);
+
+    // A second connection completes the TCP handshake (backlog) and is not served while the tunnel lives.
+    let mut second = TcpStream::connect(broker).await.unwrap();
+    second
+        .write_all(b"GET /nothing HTTP/1.1\r\nHost: t\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = [0u8; 64];
+    let waited = tokio::time::timeout(Duration::from_millis(800), second.read(&mut buf)).await;
+    assert!(waited.is_err(), "no response while the tunnel holds the only slot");
+
+    drop(tunnel);
+    let n = tokio::time::timeout(Duration::from_secs(5), second.read(&mut buf))
+        .await
+        .expect("served once the tunnel closed")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 "), "got a response");
 }

@@ -32,6 +32,7 @@ pub mod proxy;
 pub mod public;
 pub mod scope;
 pub mod secrets;
+pub mod serve;
 pub mod service_policy;
 pub mod shutdown;
 pub mod token;

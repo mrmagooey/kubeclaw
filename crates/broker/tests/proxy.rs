@@ -228,7 +228,7 @@ async fn spawn_broker(
     spawn_broker_core(upstream, secret_dir, keyring, with_range_entries, |state| {
         let router = build_router(state.clone());
         (router, state)
-    })
+    }, Limits::default())
     .await
 }
 
@@ -242,10 +242,11 @@ async fn spawn_limited(
 ) -> (SocketAddr, BodyBudget) {
     let budget = BodyBudget::new(&limits);
     let handed = budget.clone();
+    let served_limits = limits.clone();
     let addr = spawn_broker_core(upstream, secret_dir, keyring, false, move |state| {
         let router = build_router_with_budget(state.clone(), &limits, budget);
         (router, state)
-    })
+    }, served_limits)
     .await;
     (addr, handed)
 }
@@ -256,6 +257,7 @@ async fn spawn_broker_core(
     keyring: KeyRing,
     with_range_entries: bool,
     make_router: impl FnOnce(Arc<AppState>) -> (axum::Router, Arc<AppState>),
+    limits: Limits,
 ) -> SocketAddr {
     let mut entries = vec![
         // Used by one test only, so the audit lines it counts are its own.
@@ -640,7 +642,8 @@ async fn spawn_broker_core(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let broker_addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, kubeclaw_broker::broker_make_service(state, router))
+        let (_trigger, shutdown) = kubeclaw_broker::shutdown::Shutdown::channel();
+        kubeclaw_broker::serve::run(listener, state, router, Arc::new(limits), shutdown)
             .await
             .unwrap();
     });

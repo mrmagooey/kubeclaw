@@ -980,17 +980,18 @@ pub async fn spawn_test_broker_limited(
     .await
 }
 
+/// The state the test brokers share: the real hardened client, loopback-free defaults and the given catalog.
+#[doc(hidden)]
 #[cfg(any(test, feature = "test-support"))]
-async fn spawn_test_broker_with_limits(
+pub fn test_app_state(
     catalog: ServableCatalog,
     keyring: crate::token::KeyRing,
     resolver: Arc<dyn Resolver>,
     idle_timeout: Duration,
     job_gate: crate::decision::JobGate,
-    limits: &crate::Limits,
-) -> SocketAddr {
+) -> Arc<AppState> {
     let (http_builder, static_pins) = crate::proxy::hardened_client_builder_pinned(&[], None);
-    let state = Arc::new(AppState {
+    Arc::new(AppState {
         catalog,
         keyring,
         secrets: Arc::new(crate::proxy::FileSecretStore {
@@ -1009,16 +1010,26 @@ async fn spawn_test_broker_with_limits(
         dynamic: None,
         public: None,
         job_gate: Arc::new(job_gate),
-    });
+    })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+async fn spawn_test_broker_with_limits(
+    catalog: ServableCatalog,
+    keyring: crate::token::KeyRing,
+    resolver: Arc<dyn Resolver>,
+    idle_timeout: Duration,
+    job_gate: crate::decision::JobGate,
+    limits: &crate::Limits,
+) -> SocketAddr {
+    let state = test_app_state(catalog, keyring, resolver, idle_timeout, job_gate);
     let router = crate::proxy::build_router_with(state.clone(), limits);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let limits = Arc::new(limits.clone());
     tokio::spawn(async move {
-        let _ = axum::serve(
-            listener,
-            crate::broker_make_service(state, router),
-        )
-        .await;
+        let (_trigger, shutdown) = crate::shutdown::Shutdown::channel();
+        let _ = crate::serve::run(listener, state, router, limits, shutdown).await;
     });
     addr
 }

@@ -46,11 +46,11 @@ tower = { version = "0.4", default-features = false, features = ["util", "make"]
 # from under a CONNECT request once the 200 response has been sent --
 # axum has no equivalent, since its own body/extractor stack is built to
 # consume a request, not to hand its underlying connection back out.
-hyper = { version = "1", features = ["http1"] }
+hyper = { version = "1", features = ["http1", "http2", "server"] }
 # Adapts `hyper::upgrade::Upgraded` (hyper's own `rt::Read`/`Write` traits)
 # to `tokio::io::AsyncRead`/`AsyncWrite`, which the idle-aware byte-opaque
 # copy loop (T9) needs.
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "service"] }
 # T4 fix round 1, item 3: the object-safe `connect::Resolver` seam (a
 # production impl over `tokio::net::lookup_host`, a test double returning a
 # canned answer) needs `#[async_trait::async_trait]` to be object-safe at
