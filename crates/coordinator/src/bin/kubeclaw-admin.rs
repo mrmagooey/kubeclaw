@@ -868,7 +868,7 @@ struct ServiceTokenArgs {
 
 #[derive(Subcommand)]
 enum ServiceTokenAction {
-    /// Creates `svc:<cap>` (and default 60/h llm_call + tool_invocation + embedding_call buckets) if absent.
+    /// Creates `svc:<cap>` (and default llm_call + tool_invocation + embedding_call buckets, each of capacity 60 refilling 60 per hour) if absent.
     Mint {
         capability: String,
         /// Default 2592000 (30 d), max 7776000 (90 d).

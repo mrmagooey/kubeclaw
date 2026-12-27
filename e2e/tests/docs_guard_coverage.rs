@@ -363,7 +363,11 @@ fn the_known_gaps_each_name_their_lever() {
         ),
         (
             "The capability pod's own traffic is not scoped or guarded",
-            &["egress catalog", "NetworkPolicy", "has not been run"],
+            &[
+                "egress catalog",
+                "NetworkPolicy",
+                "cluster test has run and passed on Cilium",
+            ],
         ),
         (
             "A guard cannot tell whether its `ask` is answerable",
@@ -391,6 +395,18 @@ fn the_known_gaps_each_name_their_lever() {
                 row[1]
             );
         }
+    }
+    // The per-task NetworkPolicy cluster test has run: the lever text no longer says it has not.
+    let pod_row = rows
+        .iter()
+        .find(|r| r[0] == "The capability pod's own traffic is not scoped or guarded")
+        .expect("the pod traffic gap row");
+    for stale in ["has not been run", "never run", "not yet been run"] {
+        assert!(
+            !pod_row[1].contains(stale),
+            "the pod traffic lever still says {stale:?}: {}",
+            pod_row[1]
+        );
     }
 }
 
@@ -667,7 +683,7 @@ fn project_state_has_the_row_numbers_and_risks_582_to_586() {
         (
             586,
             &[
-                "Nested `/mcp` results reach no `on_tool_result` guard in user and task mode",
+                "Nested `/mcp` results reach no `on_tool_result` guard in user, task and service mode",
                 "`apply_to_nested: true`",
                 "default false",
                 "risk 499",

@@ -340,8 +340,8 @@ token (`x-api-key` or `x-kubeclaw-delegation`).
 
 - The principal is `svc:<capability>` and it starts with **no grants**. The
   operator must bind `invoke llm:messages` and/or `invoke llm:embeddings` and/or `invoke llm:chat` and any `capability:<Y>` you call
-  (otherwise every call is 403 `not_permitted`). It has default 60/h
-  `llm_call`, `tool_invocation` and `embedding_call` buckets (`llm_call` is also what
+  (otherwise every call is 403 `not_permitted`). It has default
+  `llm_call`, `tool_invocation` and `embedding_call` buckets, each of capacity 60 and refilling 60 per hour (so a burst of 60 calls is allowed, then about one a minute; `llm_call` is also what
   `/v1/chat/completions` spends).
 - Your manifest's `uses` still applies: anything not declared is refused even
   if the principal is granted it.
@@ -2678,7 +2678,7 @@ users the capability the usual way.
 6. Return a result without `isError`.
 
 The reference capability `reference/capability-echo` records the events it receives (and fences tokens as above) so you can see a real call. Not built: routing to the
-user's other chat channels, a notification on cancel, and any relaxation of the unverified-channel rule (the follow-ups are listed in `docs/PROJECT-STATE.md`).
+user's other chat channels and any relaxation of the unverified-channel rule (the follow-ups are listed in `docs/PROJECT-STATE.md`). The hook fires only when a task completed, failed or timed out: a cancelled task sends the hook subscriber nothing, by design, so a notifier never learns of a cancel. The capability that owns the task does learn of it, through the retried `notifications/cancelled` notice ([5g, "Cancellation and timeouts"](#cancellation-and-timeouts)) and through `GET /v1/tasks` and the task read ([List your tasks](#list-your-tasks), [Read your task](#read-your-task)), which give `end_reason` and `actor`; a late completion from it gets the final `409 task_not_running`.
 
 The hook's result can also tell the user something, in the conversation the task was started in: see section 5o-1.
 
@@ -3183,7 +3183,7 @@ What the cells that are not obvious mean:
 | `KUBECLAW_GATEWAY_SERVICE_GUARDS=off` reopens service-mode calls | Leave it unset; risk 499 |
 | `on_error: open` on an asking guard drops its `ask` when it crashes | Use `on_error: closed` for guards that ask |
 | A background task's output file preview reaches the model without an `on_tool_result` guard | Output rules filter the preview; do not rely on a guard for large output (5n-4, "What mandatory does not cover", item 11) |
-| The capability pod's own traffic is not scoped or guarded | The egress catalog and profile; the optional per-task NetworkPolicy (its cluster test has not been run) |
+| The capability pod's own traffic is not scoped or guarded | The egress catalog and profile; the optional per-task NetworkPolicy (its cluster test has run and passed on Cilium with the Envoy data plane; other CNIs are untested) |
 | A guard's own rewrite is not shown to that guard | The other guards judge a rewrite once; the rewriting guard is not asked about its own output, so a guard that rewrites must validate its own output; risk 598 |
 | The rewritten arguments are judged once, by the peers that ran on the first pass | A guard that was not called on the first pass (not authorized, out of scope) is not called on the second; bind guards to every principal or use `scope: "all"` |
 | A guard cannot tell whether its `ask` is answerable | An `ask` where nobody can be asked is refused and the call does not run; ask only for runs the operator opted in with `approvals: true`, and deny instead of asking elsewhere |

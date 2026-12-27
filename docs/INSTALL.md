@@ -1441,13 +1441,13 @@ The broker no longer binds 8443. Envoy's stats listener on 9006 always exists, b
 
 ### Readiness
 
-The pod is Ready only when both containers are. Envoy's `/ready` on 9007 answers 200 only while its active gRPC health check of the broker's decision service (every 1 s) is healthy; the broker's `/healthz` on 9008 answers 503 `not ready` until its gRPC listener is bound. `/live` on 9007 does not depend on the broker, but the kubelet's liveness probe is a TCP connect to 9007, not an HTTP request: while Envoy sheds load (see "Memory and shedding") its HTTP listeners answer 503 `envoy overloaded`, `/live` and `/ready` on 9007 and the stats on 9006 included (measured on the pinned image), and an HTTP liveness probe would restart Envoy and drop every connection at the moment it is shedding to survive. Readiness stays HTTP: an overloaded Envoy is unready (the Service stops sending it new traffic) and is not restarted. Envoy's own listeners on 9006 and 9007 ignore the 1024-connection limit, so a flood of idle workload connections cannot make the kubelet restart Envoy; a TCP connect to 9007 is accepted while it sheds. The TCP probe detects a dead or hung listener, not a wedged request path.
+The pod is Ready only when both containers are. Envoy's `/ready` on 9007 answers 200 only while its active gRPC health check of the broker's decision service (every 1 s) is healthy; the broker's `/healthz` on 9008 answers 503 `not ready` until its gRPC listener is bound. `/live` on 9007 does not depend on the broker, but the kubelet's liveness probe is a TCP connect to 9007, not an HTTP request: while Envoy sheds load (see "Memory and shedding") its HTTP listeners answer 503 `envoy overloaded`, `/live` and `/ready` on 9007 and the stats on 9006 included (measured on the pinned image), and an HTTP liveness probe would restart Envoy and drop every connection at the moment it is shedding to survive. Readiness stays HTTP: an overloaded Envoy is unready (the Service stops sending it new traffic) and is not restarted. Envoy's own listeners on 9006 and 9007 ignore the 1024-connection limit at accept, so a flood of idle workload connections cannot make the kubelet restart Envoy; a TCP connect to 9007 is accepted while it sheds. They do not ignore the overload manager's action that rejects new connections once that limit is reached (see "Memory and shedding"): while it is active, new HTTP connections to 9007 are reset and `/ready` fails, but the TCP liveness probe still connects, so the pod goes unready and is not restarted. The TCP probe detects a dead or hung listener, not a wedged request path.
 
 A broker outage shows in Envoy's `/ready` only when it lasts longer than the 1 s health-check interval; requests fail closed with 503 at once either way, whatever `/ready` says. If the broker container is killed while Envoy is healthy, the pod goes unready, workloads get Envoy's 503, and the pod recovers when the broker is back without a pod replacement.
 
 ### Memory and shedding
 
-The Envoy container requests and is limited to `1536Mi`. Its overload manager has a fixed heap of 1 342 177 280 bytes: at 0.90 of it Envoy stops accepting new requests and answers them `503` with the body `overloaded` instead of being killed for memory, and the downstream connection count is capped at 1024 (further connections are refused at accept). While the shedding is active the stats on 9006 answer 503 too, so a scraper sees a gap, not a restart. Envoy local overflow answers (`UO`, `UH`, `NC`) are also answered `503 overloaded`. The Rust plane has no such threshold; it bounds memory with its request-body budget and connection cap instead ("Rust data plane limits"). If your tools legitimately hold more than a thousand open connections to the broker, stay on the Rust plane.
+The Envoy container requests and is limited to `1536Mi`. Its overload manager has a fixed heap of 1 342 177 280 bytes: at 0.90 of it Envoy stops accepting new requests and answers them `503` with the body `overloaded` instead of being killed for memory, and the downstream connection count is capped at 1024 (further connections are refused at accept). While the heap shedding is active the stats on 9006 answer 503 too, so a scraper sees a gap, not a restart. The 9006 and 9007 listeners skip the 1024-connection limit at accept, but not the action that rejects new connections once 1024 are active (sampled every 0.25 s): while it is active, new HTTP connections to the health (9007) and stats (9006) listeners are reset instead of answered, so `/ready` fails, the pod goes unready and the Service stops routing to it, and a stats scrape has a gap. The TCP liveness probe on 9007 still succeeds, so the pod is not restarted. Envoy local overflow answers (`UO`, `UH`, `NC`) are also answered `503 overloaded`. The Rust plane has no such threshold; it bounds memory with its request-body budget and connection cap instead ("Rust data plane limits"). If your tools legitimately hold more than a thousand open connections to the broker, stay on the Rust plane.
 
 ### Rust data plane limits
 
@@ -3383,8 +3383,8 @@ none` channels is denied by default.
    what it needs as for a human, bound directly: `kubeclaw-admin role put
    <role> --file ...` then `kubeclaw-admin binding create --role <role>
    --subject-kind user --subject svc:<cap>`. It needs `invoke llm:messages`
-   and any `capability:<Y>` it calls. It ships with default 60/h `llm_call`,
-   `tool_invocation` and `embedding_call` buckets (ensured on every mint/rotate, never
+   and any `capability:<Y>` it calls. It ships with default `llm_call`,
+   `tool_invocation` and `embedding_call` buckets, each of capacity 60 refilling 60 per hour (ensured on every mint/rotate, never
    overwriting values you tuned).
 3. **Gateway settings** (coordinator environment):
 
@@ -4968,7 +4968,7 @@ capability can make LLM calls as the original user. Migration `0029_background_t
    ```
 
 2. **Mint its service token.** This also creates `svc:echo` and its default `llm_call`, `tool_invocation` and
-   `embedding_call` buckets (60 per hour, never overwriting tuned values):
+   `embedding_call` buckets (capacity 60, refilling 60 per hour, never overwriting tuned values):
 
    ```bash
    kubeclaw-admin capability service-token mint echo --credential-out /tmp/echo.token

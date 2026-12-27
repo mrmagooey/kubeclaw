@@ -40,7 +40,7 @@
 //
 // The gate cases (Part 2) take the deny list from the broker Deployment's `KUBECLAW_INTERNAL_RANGES` (the cluster's pod and service ranges),
 // so the fixture target stays outside it. They need the host fixture `range-target-ext` and skip, saying so, on a fixture-less profile or a CNI
-// other than Cilium. Compiled only here; never run against a cluster from the host that wrote them.
+// other than Cilium. They have run and passed on a Cilium cluster with the Envoy egress data plane; other CNIs are untested.
 //
 // Requires a cluster from `cd e2e && ./cluster-up.sh` (or cluster-refresh.sh) with the images rebuilt from this branch (migration 0125, the
 // coordinator, the broker, capability-echo's `start_scoped_run`) and the catalog patch applied (entries `echo-rules` and `scope-other`; the

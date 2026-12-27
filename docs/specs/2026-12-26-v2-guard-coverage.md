@@ -204,7 +204,7 @@ Columns: `on_tool_call` guard, `on_tool_result` guard, operator output rules, ap
 | `KUBECLAW_GATEWAY_SERVICE_GUARDS=off` reopens service-mode calls | leave it unset; risk 499 |
 | `on_error: open` on an asking guard drops its `ask` when it crashes | use `on_error: closed` for guards that ask |
 | A spilled output file is not shown to `on_tool_result` beyond the 16000-character preview | output rules on the preview; do not rely on a guard for large output |
-| The capability pod's own traffic is not scoped or guarded | the egress catalog and profile; the optional per-task NetworkPolicy (its cluster test has not been run) |
+| The capability pod's own traffic is not scoped or guarded | the egress catalog and profile; the optional per-task NetworkPolicy (its cluster test has run and passed on Cilium with the Envoy data plane; other CNIs are untested) |
 | A guard cannot tell whether its `ask` is answerable | read `agent_started_via` and the run's `approvals` setting; ask only where `approvals: true` |
 
 ### 8.4 Recipes
