@@ -73,8 +73,8 @@ const RULES_TOOL: &str = "rules_get";
 const PROFILE_TOOL: &str = "scoped_get";
 const PROFILE: &str = "general";
 /// The two profiles of the exact-name case: one selects with `*`, one names the capability tool; both sit under the echo ceiling.
-const STAR_PROFILE: &str = "tts-star";
-const EXACT_PROFILE: &str = "tts-exact";
+const STAR_PROFILE: &str = "tts_star";
+const EXACT_PROFILE: &str = "tts_exact";
 /// The echo capability's ordinary tool, as the model sees it.
 const ECHO_TOOL: &str = "echo__echo";
 /// The host of the echo upstream: the one target of the scope.
@@ -412,6 +412,20 @@ impl World {
         })
     }
 
+    /// Opens the admin session, the port-forward and the adapter again. A coordinator roll (the allow-list changing under a running world)
+    /// replaces the pod behind all three, and an adapter never re-attaches by itself.
+    fn reconnect(&mut self) -> Result<()> {
+        self.admin = admin_session(ADMIN, ADMIN_PW)?;
+        self._coord_pf = PortForward::start("coordinator", 9000)?;
+        self.adapter = ChannelHttpProcess::start(
+            &channel_http_binary()?,
+            &format!("http://127.0.0.1:{}", self._coord_pf.local_port),
+            CHANNEL,
+            &self._credential.0,
+        )?;
+        Ok(())
+    }
+
     /// One model turn calling `echo__slow_task`: the capability task `ext` exists afterwards, running, in a conversation of the user.
     fn start_parent(&self, ext: &str) -> Result<String> {
         let reply = self.adapter.say(
@@ -572,11 +586,14 @@ fn one_call_script(tool: &str, path: &str) -> String {
     )
 }
 
-/// The run's result text once it is stored. `agent_run.result_preview` is the guarded final answer; it is written after the run ends and
-/// survives `finish` (the transcript, `agent_run_message`, does not: `finish` deletes it). fake-llm answers `tool result received: <first tool
-/// result>`, so a one-call script puts that call's stored result, refusal note included, in the preview.
+/// The run's result text once it is stored. fake-llm answers `tool result received: <first tool result>`, so a one-call script puts that
+/// call's stored result, refusal note included, in the preview. The transcript (`agent_run_message`) is deleted when the run ends.
 fn run_result(run_id: &str) -> Result<String> {
-    let query = format!("SELECT result_preview FROM agent_run WHERE id = '{run_id}'");
+    // A capability-started run is a child task: its result is never delivered to a parent turn, so the run row keeps an empty preview and
+    // the report lives in the task row of the same id.
+    let query = format!(
+        "SELECT COALESCE(NULLIF(r.result_preview, ''), t.result_preview, '') FROM agent_run r LEFT JOIN task t ON t.id = r.id WHERE r.id = '{run_id}'"
+    );
     wait_until(
         &format!("the result text of run {run_id}"),
         BUDGET,
@@ -834,7 +851,14 @@ fn catalog_path_rules_refuse_with_path_not_allowed() -> Result<()> {
 
     // A path the allow list has no GET rule for (a denied method), and an encoded slash.
     for (path, rule_prefix) in [("/post", "allow-miss"), ("/get%2Fx", "hygiene:")] {
-        let before = path_audit_lines()?.len();
+        // The count and the wait use one predicate: the lines of THIS rule (an earlier path left a line of the other rule behind).
+        let this_rule = |l: &str| {
+            l.contains("kubeclaw-broker: audit")
+                && l.contains("reason=path_not_allowed")
+                && l.contains("layer=catalog")
+                && l.contains(&format!("rule={rule_prefix}"))
+        };
+        let before = count_matching_log_lines("broker", &this_rule)?;
         let (turn, reply, conv) = call(path)?;
         ensure!(
             !reply.contains("\"headers\""),
@@ -874,17 +898,7 @@ fn catalog_path_rules_refuse_with_path_not_allowed() -> Result<()> {
         ensure!(rows[0]["entry"] == "echo-rules", "entry: {}", rows[0]);
         ensure!(rows[0]["tool"] == RULES_TOOL, "tool: {}", rows[0]);
         // The audit line names the layer and the rule, never the path.
-        wait_for_a_new_matching_log_line(
-            "broker",
-            before,
-            |l| {
-                l.contains("kubeclaw-broker: audit")
-                    && l.contains("reason=path_not_allowed")
-                    && l.contains("layer=catalog")
-                    && l.contains(&format!("rule={rule_prefix}"))
-            },
-            Duration::from_secs(20),
-        )?;
+        wait_for_a_new_matching_log_line("broker", before, this_rule, Duration::from_secs(20))?;
         let lines = path_audit_lines()?;
         ensure!(
             lines
@@ -1164,7 +1178,7 @@ fn narrowing_the_allow_list_removes_the_policy_of_a_running_engagement() -> Resu
         );
         return Ok(());
     }
-    let w = World::new_gated()?;
+    let mut w = World::new_gated()?;
     let ext = unique(&format!("{EXT_PREFIX}narrow"));
     let parent = w.start_parent(&ext)?;
     run_to_result(
@@ -1195,6 +1209,9 @@ fn narrowing_the_allow_list_removes_the_policy_of_a_running_engagement() -> Resu
         psql_scalar(&format!("SELECT status FROM task WHERE id = '{parent}'"))? == "running",
         "the task must still be running: the sweep removes the policy, not the task"
     );
+
+    // The roll replaced the coordinator pod: the port-forwards and the adapter of this world point at the old one.
+    w.reconnect()?;
 
     // A further call of the same task is refused with the fixed text and never connects.
     let (_, refused) = run_to_result(
