@@ -25,6 +25,11 @@ fn role_name() -> String {
 fn clear_secret_grants(env: &DeviceEnv) -> Result<()> {
     set_ceiling_role(env, "attested-ceiling", &[], &["secret:user", "secret:*"])?;
     psql_scalar(&format!("DELETE FROM role WHERE name = '{}'", role_name()))?;
+    // Roles other files (or a killed run) left bound to the device instance must not already hold the instance half.
+    psql_scalar(&format!(
+        "DELETE FROM role_permission WHERE resource IN ('secret:user', 'secret:*') AND role_id IN \
+         (SELECT role_id FROM role_binding WHERE subject_kind = 'channel_instance' AND subject_id = '{DEVICE_INSTANCE}')"
+    ))?;
     Ok(())
 }
 
