@@ -219,6 +219,8 @@ fn hcm_rules_of_spec_5_5() {
     assert_eq!(496 * 1024, 507_904);
     assert_eq!(dur(at(h, "stream_idle_timeout")), 300);
     assert_eq!(dur(at(h, "request_headers_timeout")), 10);
+    // A connection with no active stream is closed at 60 s; tunnels and streamed responses are active streams.
+    assert_eq!(dur(path(h, "common_http_protocol_options.idle_timeout")), 60);
     walk(&d, &mut |k, _| {
         assert_ne!(
             k, "request_timeout",
@@ -407,6 +409,12 @@ fn the_three_envoy_copies_are_byte_equal_and_carry_the_header_timeout() {
             .lines()
             .any(|l| l.trim_start().starts_with("request_headers_timeout: 10s")),
         "the data listener sets request_headers_timeout: 10s"
+    );
+    assert!(
+        crate_copy
+            .lines()
+            .any(|l| l.trim_start().starts_with("idle_timeout: 60s")),
+        "the data listener sets common_http_protocol_options.idle_timeout: 60s"
     );
 }
 
