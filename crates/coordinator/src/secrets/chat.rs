@@ -22,8 +22,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::service_spec::valid_service_name;
-use crate::turn::TurnDeps;
 use super::writer::{SecretWriteError, SecretWriter};
+use crate::turn::TurnDeps;
 
 const COMMAND: &str = "/secret";
 /// The resource a `/secret` attempt is audited against and the weak-channel gate asks for.
@@ -473,7 +473,8 @@ async fn channel_may_set_keys(
         .policy
         .channel_ceiling(&kubeclaw_store::ChannelInstanceId(instance_id.to_string()))
         .await?;
-    Ok(secret_allowed(weak, &report.capped))
+    // Only a weak attempt reaches here (the early return above), so the predicate is asked as weak.
+    Ok(secret_allowed(true, &report.capped))
 }
 
 async fn audit(c: &Ctx<'_>, verdict: &str, reason: &str) {
