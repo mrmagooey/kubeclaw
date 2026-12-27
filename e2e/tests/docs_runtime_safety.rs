@@ -95,10 +95,10 @@ fn project_state_records_risks_441_to_444_and_the_narrowed_417() {
         assert_risk_exists(n);
     }
     let raw = read_raw("docs/PROJECT-STATE.md");
-    // The highest accepted risk moves with every new risk: risk 596 (cheap unauthenticated work remains on the edges, the last of the broker resilience risks 593 to 596) is the last (docs_governance.rs pins it).
+    // The highest accepted risk moves with every new risk: risk 597 (cheap unauthenticated work remains on the edges, the last of the broker resilience risks 594 to 597) is the last (docs_governance.rs pins it).
     assert_eq!(
         highest_risk(&raw),
-        596,
+        597,
         "a new accepted risk changes the highest number: update this pin and docs_governance.rs"
     );
     assert_table_row(
