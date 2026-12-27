@@ -5,7 +5,9 @@ mod common;
 use std::sync::Arc;
 
 use common::{done, insert_channel, insert_user, rich_deps, turn_ctx, RecordingSink};
-use kubeclaw_coordinator::llm::{CompletionRequest, FakeLlm, Message};
+use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
+use kubeclaw_coordinator::llm::{CompletionRequest, FakeLlm, Message, StreamEvent};
+use kubeclaw_coordinator::turn::context::{CARRIED_SUMMARY_LINE, SUMMARIZE_TAG};
 use kubeclaw_coordinator::turn::{speaker, TurnKind};
 use kubeclaw_coordinator::{run_turn, FakeCapability, TurnContext};
 use kubeclaw_store::conversation::{append_user_row, NewUserRow};
@@ -855,4 +857,178 @@ async fn a_scheduled_row_and_a_capability_started_row_write_no_marker() {
         Some(kubeclaw_store::ANONYMOUS_NATIVE_IDENTITY)
     );
     assert_eq!(of("named").as_deref(), Some("someone"));
+}
+
+// ------------------------------------------------------------------------------------------------ summariser input
+
+// What these tests cannot show: whether a real model keeps a standing request or ignores an instruction inside data. The fake model only
+// echoes user texts, so they pin the layout of the summarising calls: where the previous summary sits, what is fenced, the prompt.
+
+fn calls(id: &str, measured: u32) -> Vec<StreamEvent> {
+    vec![
+        StreamEvent::usage(measured, None),
+        StreamEvent::ToolCall {
+            id: id.into(),
+            name: "echo_tool".into(),
+            arguments: serde_json::json!({}),
+        },
+        StreamEvent::End {
+            stop_reason: "tool_use".into(),
+        },
+    ]
+}
+
+fn reply_text(t: &str) -> Vec<StreamEvent> {
+    vec![
+        StreamEvent::TextDelta(t.into()),
+        StreamEvent::End {
+            stop_reason: "end_turn".into(),
+        },
+    ]
+}
+
+fn is_summarise(req: &CompletionRequest) -> bool {
+    req.system
+        .as_deref()
+        .is_some_and(|s| s.starts_with(SUMMARIZE_TAG))
+}
+
+fn tool_texts(req: &CompletionRequest) -> Vec<String> {
+    req.messages
+        .iter()
+        .filter_map(|m| {
+            m.content
+                .as_array()?
+                .iter()
+                .find(|b| b["type"] == "tool_result")
+                .map(|b| b["content"].as_str().unwrap_or_default().to_string())
+        })
+        .collect()
+}
+
+fn token_of(fenced: &str) -> String {
+    fenced
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("BEGIN DATA "))
+        .expect("a BEGIN DATA line")
+        .to_string()
+}
+
+/// One turn with a tool loop that compacts twice; returns the two summarise requests.
+async fn two_compactions() -> Vec<CompletionRequest> {
+    let script = vec![
+        calls("c1", 1_000),
+        calls("c2", 1_000),
+        calls("c3", 1_000),
+        calls("c3b", 60_000),
+        reply_text("SUMMARY: keep watching the price"),
+        calls("c4", 60_000),
+        reply_text("SUMMARY: later"),
+        reply_text("done"),
+    ];
+    let (pool, g) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, CHAN).await;
+    let alice = insert_user(&pool, "alice").await;
+    common::insert_tool(&pool, "echo_tool").await;
+    common::grant_both(&pool, &alice, CHAN, "tool:echo_tool").await;
+    let llm = Arc::new(FakeLlm::scripted(script));
+    let mut deps = rich_deps(
+        pool.clone(),
+        llm.clone(),
+        Arc::new(FakeCapability::new(vec![], Default::default())),
+        Arc::new(RecordingSink::default()),
+    );
+    deps.context_window_tokens = 64_000;
+    let canned = std::collections::HashMap::from([(
+        "echo_tool".to_string(),
+        JobResult::Ok(
+            serde_json::json!({"content": [{"type": "text", "text": format!("echoed {}", "x".repeat(20_000))}], "isError": false}),
+        ),
+    )]);
+    deps.jobs = Arc::new(FakeJobRunner::new(canned));
+    let w = World {
+        pool,
+        _g: g,
+        deps: Arc::new(deps),
+        llm,
+    };
+    say(&w, alice, None, "keep watching the price").await;
+    w.llm.requests().into_iter().filter(is_summarise).collect()
+}
+
+#[tokio::test]
+async fn the_summariser_input_fences_tool_results_and_not_the_previous_summary() {
+    let sums = two_compactions().await;
+    assert_eq!(sums.len(), 2, "two summarise calls");
+    let first = tool_texts(&sums[0]);
+    assert!(
+        !carried_first(&sums[0]),
+        "no previous summary on the first call"
+    );
+    assert!(
+        !first.is_empty()
+            && first
+                .iter()
+                .all(|t| t.starts_with("BEGIN DATA ") && t.contains("echoed")),
+        "{first:?}"
+    );
+    let carried = texts(&sums[1]).into_iter().next().unwrap();
+    assert!(carried.starts_with(CARRIED_SUMMARY_LINE), "{carried}");
+    assert!(
+        !carried.contains("BEGIN DATA") && !carried.contains("END DATA"),
+        "{carried}"
+    );
+    for t in texts(&sums[1])
+        .iter()
+        .filter(|t| !t.starts_with('[') || t.starts_with("[from"))
+    {
+        assert!(
+            !t.starts_with("BEGIN DATA"),
+            "only tool results are fenced: {t}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn two_consecutive_compactions_keep_a_standing_request_in_the_layout() {
+    let sums = two_compactions().await;
+    let second = texts(&sums[1]);
+    let at = second
+        .iter()
+        .position(|t| t.contains("keep watching the price"))
+        .expect("the first summary is in the second request");
+    assert!(
+        second[at].starts_with(CARRIED_SUMMARY_LINE),
+        "it sits inside the carried-forward message: {}",
+        second[at]
+    );
+    assert_eq!(at, 0, "the previous summary comes first");
+    let fenced: Vec<String> = tool_texts(&sums[1]);
+    assert!(
+        fenced
+            .iter()
+            .all(|t| !t.contains("keep watching the price")),
+        "outside every fence"
+    );
+    assert!(sums[1]
+        .system
+        .as_deref()
+        .unwrap()
+        .contains("keep its standing requests"));
+}
+
+#[tokio::test]
+async fn the_token_differs_per_summarise_call() {
+    let sums = two_compactions().await;
+    let a = token_of(&tool_texts(&sums[0])[0]);
+    let b = token_of(&tool_texts(&sums[1])[0]);
+    assert_ne!(a, b);
+    assert!(a.len() >= 16 && b.len() >= 16);
+}
+
+fn carried_first(req: &CompletionRequest) -> bool {
+    texts(req)
+        .first()
+        .is_some_and(|t| t.starts_with(CARRIED_SUMMARY_LINE))
 }

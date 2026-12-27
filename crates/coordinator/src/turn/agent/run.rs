@@ -995,14 +995,15 @@ async fn compact_run(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunState
     let placeholders = context::resolve_attachment_blocks(sub, 0, &HashMap::new(), &HashSet::new());
     // `live` is the render the next prompt carries (sizes the kept tail); the summariser is fed `rendered`, always without thinking.
     let (live, _) = context::render(&placeholders, window, keep_thinking);
-    let (rendered, _elided) = context::render(&placeholders, window, false);
+    let token = crate::turn::channel_output::fence();
+    let (rendered, _elided) = context::render_full(&placeholders, window, false, None, Some(&token));
     let prev_tokens = if state.has_summary { context::tokens_of(&state.ctxw.messages[1].content) } else { 0 };
     let Some(cut) = context::compaction_cut(sub, &live, &rendered, window, prev_tokens) else {
         return Compaction::Unavailable;
     };
     let mut messages: Vec<Message> = Vec::new();
     if state.has_summary {
-        messages.push(Message { role: Role::User, content: state.ctxw.messages[1].content.clone() });
+        messages.push(context::carried_summary(&Message { role: Role::User, content: state.ctxw.messages[1].content.clone() }));
     }
     messages.extend(rendered[..cut].iter().cloned());
     messages.push(Message { role: Role::User, content: json!(context::SUMMARIZE_INSTRUCTION) });

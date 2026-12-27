@@ -13,7 +13,7 @@ use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
 use kubeclaw_coordinator::llm::{
     CompletionRequest, CompletionStream, FakeLlm, LlmProvider, Message, Role, StreamEvent,
 };
-use kubeclaw_coordinator::turn::context::{SUMMARIZE_SYSTEM_PROMPT, SUMMARIZE_TAG, SUMMARY_FRAME};
+use kubeclaw_coordinator::turn::context::{CARRIED_SUMMARY_LINE, SUMMARIZE_SYSTEM_PROMPT, SUMMARIZE_TAG, SUMMARY_FRAME};
 use kubeclaw_coordinator::turn::{
     run_turn, OutboundSink, TurnContext, TurnDeps, TOOL_CALL_FAILED_MESSAGE, TURN_ERROR_MESSAGE,
 };
@@ -2092,7 +2092,7 @@ async fn after_summary_deletion_a_long_conversation_converges_over_multiple_pass
     assert_eq!(c.len(), 3);
     assert!(c.windows(2).all(|w| w[0] < w[1]), "covers_through strictly increases: {c:?}");
     assert!(
-        reqs[1].messages[0].content.as_str().unwrap().starts_with(SUMMARY_FRAME) && first_text(&reqs[1]).contains("S1"),
+        reqs[1].messages[0].content.as_str().unwrap().strip_prefix(CARRIED_SUMMARY_LINE).is_some_and(|t| t.starts_with(SUMMARY_FRAME)) && first_text(&reqs[1]).contains("S1"),
         "each pass starts from the previous pass's summary"
     );
     assert!(

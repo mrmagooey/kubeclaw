@@ -14,7 +14,7 @@ use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
 use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, LlmProvider, StreamEvent};
 use kubeclaw_coordinator::task::agent_pass;
 use kubeclaw_coordinator::turn::agent::{run_metrics, set_summary_timeout_for_test, FINAL_REPORT_LINE, SYSTEM_PREFIX};
-use kubeclaw_coordinator::turn::context::{frame_summary, SUMMARIZE_INSTRUCTION, SUMMARIZE_TAG, SUMMARY_MAX_TOKENS};
+use kubeclaw_coordinator::turn::context::{frame_summary, CARRIED_SUMMARY_LINE, SUMMARIZE_INSTRUCTION, SUMMARIZE_SYSTEM_PROMPT, SUMMARIZE_TAG, SUMMARY_MAX_TOKENS};
 use kubeclaw_coordinator::turn::{run_turn, TurnDeps};
 use kubeclaw_coordinator::FakeCapability;
 use kubeclaw_store::agent_run::{self, Compacted, RunCounts};
@@ -282,6 +282,11 @@ fn framed(summary: &str) -> Value {
     frame_summary(summary, &[]).content
 }
 
+/// The previous summary as the summariser receives it: the carried-forward line in front of the framed text.
+fn carried(summary: &str) -> Value {
+    json!(format!("{CARRIED_SUMMARY_LINE}{}", framed(summary).as_str().unwrap()))
+}
+
 const COMPACTED_SHAPE: [&str; 4] = ["User:text", "User:text", "Assistant:tool_use:r2", "Tool:tool_result:r2"];
 
 // ------------------------------------------------------------------------------------------------ tests
@@ -479,6 +484,45 @@ async fn resume_after_a_compaction_that_folded_every_stored_row() {
 
 // ------------------------------------------------------------------------------------------------ review fixes
 
+fn tool_result_text(m: &kubeclaw_coordinator::llm::Message) -> String {
+    m.content[0]["content"].as_str().unwrap_or_default().to_string()
+}
+
+fn fence_token(text: &str) -> String {
+    text.lines().next().and_then(|l| l.strip_prefix("BEGIN DATA ")).expect("a BEGIN DATA line").to_string()
+}
+
+#[tokio::test]
+async fn a_run_compaction_fences_tool_results_and_carries_the_previous_summary() {
+    let _s = SERIAL.lock().await;
+    let w = world_unclaimed(false, vec![call("r1", None), call("r2", OVER), call("r3", OVER), text("DONE")], vec![text("SUMMARY-ONE"), text("SUMMARY-TWO")]).await;
+    go(&w).await;
+    let sums = w.router.sums();
+    assert_eq!(sums.len(), 2, "two summariser calls");
+    let first = tool_result_text(&sums[0].messages[1]);
+    let token = fence_token(&first);
+    assert_eq!(first, format!("BEGIN DATA {token}\nA-RESULT\nEND DATA {token}"));
+    assert_eq!(sums[0].messages[0].content[0]["type"], "tool_use", "no previous summary on the first call: the fold starts with the rows");
+    // the second call: the previous summary first, carried forward and never fenced
+    let first_input = sums[1].messages[0].content.as_str().expect("a text message").to_string();
+    assert_eq!(sums[1].messages[0].content, carried("SUMMARY-ONE"));
+    assert!(!first_input.contains("BEGIN DATA") && !first_input.contains("END DATA"));
+    let second = sums[1].messages.iter().map(tool_result_text).find(|t| t.starts_with("BEGIN DATA")).expect("a fenced tool result");
+    assert_ne!(fence_token(&second), token, "a token per summariser call");
+    for m in sums[1].messages.iter().filter(|m| m.content.is_string()) {
+        let t = m.content.as_str().unwrap();
+        assert!(!t.contains("BEGIN DATA"), "only tool results are fenced: {t}");
+    }
+}
+
+#[tokio::test]
+async fn a_run_compaction_uses_the_same_prompt_constant() {
+    let _s = SERIAL.lock().await;
+    let w = world_unclaimed(false, vec![call("r1", None), call("r2", OVER), text("DONE")], vec![text("SUMMARY-ONE")]).await;
+    go(&w).await;
+    assert_eq!(w.router.sums()[0].system.as_deref(), Some(SUMMARIZE_SYSTEM_PROMPT));
+}
+
 fn truncated(t: &str) -> Turn {
     Turn::Events(vec![StreamEvent::TextDelta(t.to_string()), StreamEvent::End { stop_reason: "max_tokens".into() }])
 }
@@ -573,7 +617,7 @@ async fn two_compactions_in_one_run_fold_the_first_summary() {
     w.router.wait_runs(4).await;
     let sums = w.router.sums();
     assert_eq!(sums.len(), 2);
-    assert_eq!(sums[1].messages[0].content, framed("SUMMARY-ONE"), "the second fold takes the first summary as its first input");
+    assert_eq!(sums[1].messages[0].content, carried("SUMMARY-ONE"), "the second fold takes the first summary, carried forward, as its first input");
     assert_eq!(shape(&sums[1]), ["User:text", "Assistant:tool_use:r2", "Tool:tool_result:r2", "User:text"]);
     let runs = w.router.runs();
     assert_eq!(shape(&runs[3]), ["User:text", "User:text", "Assistant:tool_use:r3", "Tool:tool_result:r3"]);
@@ -751,7 +795,7 @@ async fn a_second_compaction_of_a_thinking_run_keeps_the_last_pairs_signed_block
     let sums = w.router.sums();
     assert_eq!(sums.len(), 2);
     assert!(sums.iter().all(|s| s.thinking_budget.is_none() && thinking_blocks_in(s) == 0), "no summariser call sees or asks for thinking");
-    assert_eq!(sums[1].messages[0].content, framed("SUMMARY-ONE"));
+    assert_eq!(sums[1].messages[0].content, carried("SUMMARY-ONE"));
     assert_eq!(shape(&runs[3]), ["User:text", "User:text", "Assistant:thinking:", "Tool:tool_result:r3"]);
     assert_eq!(runs[3].messages[1].content, framed("SUMMARY-TWO"));
     assert_eq!(runs[3].messages[2].content[0], b3, "the kept pair replays its signed block unchanged");

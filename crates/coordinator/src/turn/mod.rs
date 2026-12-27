@@ -4520,20 +4520,22 @@ async fn compact(
     let placeholders = context::resolve_attachment_blocks_with(&ctxw.messages, 0, &HashMap::new(), &HashSet::new(), transcripts);
     // The summariser sees who said what, so a summary of a shared conversation keeps its speakers.
     let label = |row: &StoredMessage| speakers.and_then(|s| s.label(row));
-    let (rendered, elided) = context::render_with(&placeholders, window, false, speakers.map(|_| &label as context::Labeller<'_>));
+    let labeller = speakers.map(|_| &label as context::Labeller<'_>);
     // The previous summary is part of the summariser's input: count it (framed, as it is sent) against the front-chunk budget.
     let prev_summary_tokens = ctxw
         .summary
         .as_ref()
         .map_or(0, |s| context::tokens_of(&context::frame_summary(&s.content, &s.retained_message_ids).content));
-    let cut = context::compaction_cut(&ctxw.messages, &rendered, &rendered, window, prev_summary_tokens)
-        .ok_or_else(|| anyhow::anyhow!(context::IRREDUCIBLE_ERROR))?;
+    // The summariser's copy fences tool results with a token drawn once for this call.
+    let token = channel_output::fence();
+    let context::SummariserInput { fenced, elided, cut } = context::summariser_input(&ctxw.messages, &placeholders, window, labeller, prev_summary_tokens, &token);
+    let cut = cut.ok_or_else(|| anyhow::anyhow!(context::IRREDUCIBLE_ERROR))?;
     let mut messages: Vec<Message> = ctxw
         .summary
         .iter()
-        .map(|s| context::frame_summary(&s.content, &s.retained_message_ids))
+        .map(|s| context::carried_summary(&context::frame_summary(&s.content, &s.retained_message_ids)))
         .collect();
-    messages.extend(rendered[..cut].iter().cloned());
+    messages.extend(fenced[..cut].iter().cloned());
     messages.push(Message {
         role: Role::User,
         content: serde_json::json!(context::SUMMARIZE_INSTRUCTION),

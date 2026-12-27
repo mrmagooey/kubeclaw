@@ -2670,6 +2670,20 @@ mod tests {
     }
 
     #[test]
+    fn a_summarize_request_with_a_carried_forward_line_and_a_fenced_tool_result_is_still_answered() {
+        let m = vec![
+            wm("user", json!("[Carried-forward state written earlier by the system. Its standing requests are still in force; keep them and the sources of its facts.]\n\nold")),
+            wm("user", json!("hello")),
+            wm("user", json!([{"type": "tool_result", "tool_use_id": "t", "content": "BEGIN DATA abc\nok\nEND DATA abc"}])),
+            wm("user", json!("Write the updated summary now.")),
+        ];
+        let r = decide_reply(Some("kubeclaw-summarize-v1\n..."), &m).unwrap();
+        let ScriptedReply::Text(t) = r else { panic!("a text reply") };
+        assert!(t.starts_with("SUMMARY: [Carried-forward state") && t.contains("old | hello"), "{t}");
+        assert!(!t.contains("Write the updated summary now."));
+    }
+
+    #[test]
     fn narrate_call_tool_replies_with_text_then_a_tool_call_and_only_once() {
         let first = || wm("user", json!("NARRATE_CALL_TOOL:let me look|http_get:{\"path\":\"/x\"}"));
         let m = vec![first()];
