@@ -530,7 +530,7 @@ async fn grant_invoke(pool: &PgPool, kind: &str, id: &str) {
     grant_role(pool, kind, id, "invoke", "capability:rag").await;
 }
 
-/// `summarise` (declares `rag`) and `rag` (endpoint: the holding stub), a service principal for `summarise`, a human on channel
+/// `summarise` (declares `rag` and tasks) and `rag` (endpoint: the holding stub), a service principal for `summarise`, a human on channel
 /// `chan`, both replicas on one shared keyring.
 async fn mcp_rig() -> McpRig {
     let (url, g) = kubeclaw_test_support::fresh_db_url().await;
@@ -547,7 +547,9 @@ async fn mcp_rig() -> McpRig {
     for (name, uses, ep) in [
         (
             "summarise",
-            json!({"capabilities": ["rag"]}),
+            // `tasks: true`: the task sweep cancels a running task of a capability that does not declare tasks, which would end
+            // the task row of the task-scope test (and refuse its call) at the first sweep tick after the row is created.
+            json!({"capabilities": ["rag"], "tasks": true}),
             "http://summarise:8080/mcp",
         ),
         ("rag", json!({}), endpoint.as_str()),

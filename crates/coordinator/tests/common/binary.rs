@@ -32,8 +32,14 @@ pub struct Coordinator {
     pub stderr_path: std::path::PathBuf,
     /// The keyring file's content: pass it to [`Coordinator::launch_sharing`] to start a replica that verifies this one's tokens.
     pub keyring_json: String,
+    /// What the process was launched with, to start it again on other addresses when a bind loses a race (see `wait_ready`).
+    db_url: String,
+    extra_env: Vec<(String, String)>,
     _dir: tempfile::TempDir,
 }
+
+/// How many times `wait_ready` starts a process again after it lost the race for one of its ports.
+const BIND_RETRIES: usize = 4;
 
 impl Drop for Coordinator {
     fn drop(&mut self) {
@@ -99,8 +105,24 @@ impl Coordinator {
             metrics,
             stderr_path,
             keyring_json: keyring_json.to_string(),
+            db_url: db_url.to_string(),
+            extra_env: extra_env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
             _dir: dir,
         }
+    }
+
+    /// Replaces the exited process with a new one on freshly chosen addresses, same environment and keyring.
+    fn relaunch(&mut self) {
+        let env: Vec<(&str, &str)> = self
+            .extra_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let fresh = Self::launch_sharing(&self.db_url, &env, &self.keyring_json);
+        *self = fresh;
     }
 
     /// Starts an active-mode replica (the mode variable and the pod IP).
@@ -201,11 +223,33 @@ impl Coordinator {
     }
 
     /// Polls `/readyz` on the blob address until 200; panics if the process exits first or on `timeout`.
+    ///
+    /// The addresses come from [`free_addrs`], which can only release them before the process binds them, so another process of the
+    /// run (a peer replica's outbound connection takes ephemeral ports of the same range) can take one in between. A process that
+    /// exits because a bind found its address in use is started again on new addresses (the addresses of `self` change, so a caller
+    /// reads them after this returns); any other early exit is a failure.
     pub fn wait_ready(&mut self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
+        let mut retries = 0;
         loop {
             if let Some(st) = self.exited() {
-                panic!("coordinator exited before ready: {st}\n{}", self.log());
+                if !st.success()
+                    && retries < BIND_RETRIES
+                    && self.log().contains("Address already in use")
+                {
+                    retries += 1;
+                    eprintln!("coordinator lost a port race ({st}); starting it again (attempt {retries})\n{}", self.log());
+                    self.relaunch();
+                    continue;
+                }
+                // The last line first: a CI annotation keeps only the start of a message, and the cause is at the end of the log.
+                let log = self.log();
+                let last = log
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("(empty log)");
+                panic!("coordinator exited before ready: {st}; last log line: {last}\n{log}");
             }
             if matches!(http_get(&self.blob, "/readyz"), Some((200, _))) {
                 return;
