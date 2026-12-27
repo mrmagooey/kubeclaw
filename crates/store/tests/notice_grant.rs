@@ -6,8 +6,10 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 async fn world() -> (PgPool, kubeclaw_test_support::Guard, Uuid, Uuid) {
-    let (pool, g) =
-        kubeclaw_test_support::fresh_db_with(sqlx::postgres::PgPoolOptions::new().max_connections(8)).await;
+    let (pool, g) = kubeclaw_test_support::fresh_db_with(
+        sqlx::postgres::PgPoolOptions::new().max_connections(8),
+    )
+    .await;
     let alice = insert_user(&pool, "alice", None, "active").await;
     let bob = insert_user(&pool, "bob", None, "active").await;
     (pool, g, alice, bob)
@@ -52,11 +54,22 @@ async fn one_row_per_pair_and_a_regrant_replaces_it() {
     let (pool, _g, alice, bob) = world().await;
     ng::grant(&pool, alice, "echo", "c1", "r1").await.unwrap();
     ng::grant(&pool, alice, "echo", "c2", "r2").await.unwrap();
-    assert_eq!(rows(&pool, alice).await, [("echo".into(), "c2".into(), "r2".into())]);
+    assert_eq!(
+        rows(&pool, alice).await,
+        [("echo".into(), "c2".into(), "r2".into())]
+    );
     ng::grant(&pool, alice, "other", "c1", "r1").await.unwrap();
     ng::grant(&pool, bob, "echo", "c9", "r9").await.unwrap();
-    assert_eq!(rows(&pool, alice).await.len(), 2, "another capability is a separate row");
-    assert_eq!(rows(&pool, bob).await, [("echo".into(), "c9".into(), "r9".into())], "another user is untouched");
+    assert_eq!(
+        rows(&pool, alice).await.len(),
+        2,
+        "another capability is a separate row"
+    );
+    assert_eq!(
+        rows(&pool, bob).await,
+        [("echo".into(), "c9".into(), "r9".into())],
+        "another user is untouched"
+    );
 }
 
 #[tokio::test]
@@ -64,21 +77,38 @@ async fn classification_is_new_renewed_or_moved() {
     let (pool, _g, alice, _) = world().await;
     let (k, exp) = ng::grant(&pool, alice, "echo", "c1", "r1").await.unwrap();
     assert_eq!(k, GrantKind::New);
-    let secs: f64 = sqlx::query_scalar("SELECT extract(epoch FROM ($1::timestamptz - now()))::float8")
-        .bind(exp)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let secs: f64 =
+        sqlx::query_scalar("SELECT extract(epoch FROM ($1::timestamptz - now()))::float8")
+            .bind(exp)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     let ninety = 90.0 * 86400.0;
-    assert!((ninety - 60.0..=ninety).contains(&secs), "90 days from the database clock: {secs}");
-    assert_eq!(ng::grant(&pool, alice, "echo", "c1", "r1").await.unwrap().0, GrantKind::Renewed);
-    assert_eq!(ng::grant(&pool, alice, "echo", "c1", "r2").await.unwrap().0, GrantKind::Moved);
-    assert_eq!(ng::grant(&pool, alice, "echo", "c2", "r2").await.unwrap().0, GrantKind::Moved);
+    assert!(
+        (ninety - 60.0..=ninety).contains(&secs),
+        "90 days from the database clock: {secs}"
+    );
+    assert_eq!(
+        ng::grant(&pool, alice, "echo", "c1", "r1").await.unwrap().0,
+        GrantKind::Renewed
+    );
+    assert_eq!(
+        ng::grant(&pool, alice, "echo", "c1", "r2").await.unwrap().0,
+        GrantKind::Moved
+    );
+    assert_eq!(
+        ng::grant(&pool, alice, "echo", "c2", "r2").await.unwrap().0,
+        GrantKind::Moved
+    );
     sqlx::query("UPDATE notice_grant SET expires_at = now() - interval '1 second', created_at = now() - interval '1 day'")
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(ng::grant(&pool, alice, "echo", "c2", "r2").await.unwrap().0, GrantKind::New, "an expired row is as absent");
+    assert_eq!(
+        ng::grant(&pool, alice, "echo", "c2", "r2").await.unwrap().0,
+        GrantKind::New,
+        "an expired row is as absent"
+    );
 }
 
 #[tokio::test]
@@ -87,15 +117,19 @@ async fn renewal_restarts_created_at_and_expiry() {
     raw(&pool, alice, "echo", "c1", "r1", 3600).await;
     let (k, _) = ng::grant(&pool, alice, "echo", "c1", "r1").await.unwrap();
     assert_eq!(k, GrantKind::Renewed);
-    let age: f64 = sqlx::query_scalar("SELECT extract(epoch FROM now() - created_at)::float8 FROM notice_grant")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let age: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM now() - created_at)::float8 FROM notice_grant",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert!(age < 60.0, "created_at restarts on renewal: {age}");
-    let left: f64 = sqlx::query_scalar("SELECT extract(epoch FROM expires_at - now())::float8 FROM notice_grant")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let left: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM expires_at - now())::float8 FROM notice_grant",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert!(left > 89.0 * 86400.0, "{left}");
 }
 
@@ -103,7 +137,10 @@ async fn renewal_restarts_created_at_and_expiry() {
 async fn concurrent_grants_for_one_pair_leave_one_row() {
     let (pool, _g, alice, _) = world().await;
     for i in 0..40 {
-        sqlx::query("DELETE FROM notice_grant").execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM notice_grant")
+            .execute(&pool)
+            .await
+            .unwrap();
         let (a, b) = (pool.clone(), pool.clone());
         let t1 = tokio::spawn(async move { ng::grant(&a, alice, "echo", "c1", "room-a").await });
         let t2 = tokio::spawn(async move { ng::grant(&b, alice, "echo", "c1", "room-b").await });
@@ -115,12 +152,18 @@ async fn concurrent_grants_for_one_pair_leave_one_row() {
         // Serialised: one saw no row, the other saw the first one's row and moved it.
         let mut ks = [k1, k2].map(|k| k == GrantKind::New);
         ks.sort();
-        assert_eq!(ks, [false, true], "iteration {i}: exactly one grant saw an empty pair ({k1:?}, {k2:?})");
-        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND reason = 'notice_granted'")
-            .bind(alice)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        assert_eq!(
+            ks,
+            [false, true],
+            "iteration {i}: exactly one grant saw an empty pair ({k1:?}, {k2:?})"
+        );
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM authz_audit WHERE principal = $1 AND reason = 'notice_granted'",
+        )
+        .bind(alice)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(n, 2 * (i + 1), "one audit row per successful grant");
     }
 }
@@ -134,18 +177,53 @@ async fn expiry_makes_a_row_absent_everywhere_and_the_prune_deletes_it() {
     raw(&pool, bob, "gone", "c1", "r1", -5).await;
     let mut conn = pool.acquire().await.unwrap();
     let list = ng::list_active(&pool, alice).await.unwrap();
-    assert_eq!(list.iter().map(|g| g.capability.as_str()).collect::<Vec<_>>(), ["live"]);
+    assert_eq!(
+        list.iter()
+            .map(|g| g.capability.as_str())
+            .collect::<Vec<_>>(),
+        ["live"]
+    );
     for cap in ["gone", "now"] {
-        assert_eq!(ng::active_destination(&mut conn, alice, cap).await.unwrap(), None, "{cap}");
-        assert!(!ng::matches(&mut conn, alice, cap, "c1", "r1").await.unwrap(), "{cap}");
+        assert_eq!(
+            ng::active_destination(&mut conn, alice, cap).await.unwrap(),
+            None,
+            "{cap}"
+        );
+        assert!(
+            !ng::matches(&mut conn, alice, cap, "c1", "r1")
+                .await
+                .unwrap(),
+            "{cap}"
+        );
     }
-    assert_eq!(ng::active_destination(&mut conn, alice, "live").await.unwrap(), Some(("c1".into(), "r1".into())));
-    assert!(ng::matches(&mut conn, alice, "live", "c1", "r1").await.unwrap());
-    assert!(!ng::matches(&mut conn, alice, "live", "c1", "other").await.unwrap(), "another conversation does not match");
-    assert!(!ng::matches(&mut conn, alice, "live", "c2", "r1").await.unwrap(), "another instance does not match");
+    assert_eq!(
+        ng::active_destination(&mut conn, alice, "live")
+            .await
+            .unwrap(),
+        Some(("c1".into(), "r1".into()))
+    );
+    assert!(ng::matches(&mut conn, alice, "live", "c1", "r1")
+        .await
+        .unwrap());
+    assert!(
+        !ng::matches(&mut conn, alice, "live", "c1", "other")
+            .await
+            .unwrap(),
+        "another conversation does not match"
+    );
+    assert!(
+        !ng::matches(&mut conn, alice, "live", "c2", "r1")
+            .await
+            .unwrap(),
+        "another instance does not match"
+    );
     drop(conn);
     assert_eq!(ng::prune_expired(&pool).await.unwrap(), 3);
-    assert_eq!(rows(&pool, alice).await.len(), 1, "only the active row is left");
+    assert_eq!(
+        rows(&pool, alice).await.len(),
+        1,
+        "only the active row is left"
+    );
     assert_eq!(ng::prune_expired(&pool).await.unwrap(), 0);
 }
 
@@ -157,19 +235,47 @@ async fn revoke_deletes_and_returns_only_active_names() {
     raw(&pool, alice, "c_live", "c2", "r2", 3600).await;
     raw(&pool, bob, "a_live", "c1", "r1", 3600).await;
     // One: only that capability, and an absent or expired pair says nothing.
-    assert!(ng::revoke(&pool, alice, Some("zzz")).await.unwrap().is_empty());
-    assert_eq!(ng::revoke(&pool, alice, Some("a_live")).await.unwrap(), ["a_live"]);
+    assert!(ng::revoke(&pool, alice, Some("zzz"))
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        ng::revoke(&pool, alice, Some("a_live")).await.unwrap(),
+        ["a_live"]
+    );
     assert_eq!(rows(&pool, alice).await.len(), 2);
-    assert!(ng::revoke(&pool, alice, Some("b_dead")).await.unwrap().is_empty(), "an expired row is deleted silently");
+    assert!(
+        ng::revoke(&pool, alice, Some("b_dead"))
+            .await
+            .unwrap()
+            .is_empty(),
+        "an expired row is deleted silently"
+    );
     assert_eq!(rows(&pool, alice).await.len(), 1);
     // All.
     raw(&pool, alice, "d_dead", "c1", "r1", -10).await;
     assert_eq!(ng::revoke(&pool, alice, None).await.unwrap(), ["c_live"]);
     assert!(rows(&pool, alice).await.is_empty());
-    assert_eq!(rows(&pool, bob).await.len(), 1, "another user's row is untouched");
+    assert_eq!(
+        rows(&pool, bob).await.len(),
+        1,
+        "another user's row is untouched"
+    );
     let a = audit(&pool, alice).await;
-    let want = |c: &str| ("invoke".to_string(), format!("notice-grant:{c}"), "allow".to_string(), "notice_revoked".to_string(), Some("self".to_string()));
-    assert_eq!(a, [want("a_live"), want("c_live")], "one audit row per ACTIVE row, none for expired ones");
+    let want = |c: &str| {
+        (
+            "invoke".to_string(),
+            format!("notice-grant:{c}"),
+            "allow".to_string(),
+            "notice_revoked".to_string(),
+            Some("self".to_string()),
+        )
+    };
+    assert_eq!(
+        a,
+        [want("a_live"), want("c_live")],
+        "one audit row per ACTIVE row, none for expired ones"
+    );
     assert!(audit(&pool, bob).await.is_empty());
 }
 
@@ -180,24 +286,46 @@ async fn list_is_active_rows_in_name_order() {
         raw(&pool, alice, c, "c1", "r1", secs).await;
     }
     let l = ng::list_active(&pool, alice).await.unwrap();
-    assert_eq!(l.iter().map(|g| g.capability.as_str()).collect::<Vec<_>>(), ["alpha", "beta", "zeta"]);
-    assert_eq!((l[0].channel_instance.as_str(), l[0].conversation_ref.as_str()), ("c1", "r1"));
+    assert_eq!(
+        l.iter().map(|g| g.capability.as_str()).collect::<Vec<_>>(),
+        ["alpha", "beta", "zeta"]
+    );
+    assert_eq!(
+        (
+            l[0].channel_instance.as_str(),
+            l[0].conversation_ref.as_str()
+        ),
+        ("c1", "r1")
+    );
 }
 
 #[tokio::test]
 async fn grant_writes_an_audit_row_with_invoke_verb_and_via_self_and_no_text() {
     let (pool, _g, alice, _) = world().await;
-    ng::grant(&pool, alice, "echo", "c1", "secret-room-ref").await.unwrap();
+    ng::grant(&pool, alice, "echo", "c1", "secret-room-ref")
+        .await
+        .unwrap();
     let a = audit(&pool, alice).await;
     assert_eq!(
         a,
-        [("invoke".to_string(), "notice-grant:echo".to_string(), "allow".to_string(), "notice_granted".to_string(), Some("self".to_string()))]
+        [(
+            "invoke".to_string(),
+            "notice-grant:echo".to_string(),
+            "allow".to_string(),
+            "notice_granted".to_string(),
+            Some("self".to_string())
+        )]
     );
-    let blob: String = sqlx::query_scalar("SELECT coalesce(string_agg(authz_audit::text, ' '), '') FROM authz_audit")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert!(!blob.contains("secret-room-ref"), "no audit row carries the destination: {blob}");
+    let blob: String = sqlx::query_scalar(
+        "SELECT coalesce(string_agg(authz_audit::text, ' '), '') FROM authz_audit",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !blob.contains("secret-room-ref"),
+        "no audit row carries the destination: {blob}"
+    );
 }
 
 #[tokio::test]
@@ -208,10 +336,21 @@ async fn delete_for_conversation_leaves_other_destinations() {
     raw(&pool, bob, "echo", "c1", "r1", 3600).await;
     raw(&pool, bob, "other", "c2", "r1", 3600).await;
     let mut conn = pool.acquire().await.unwrap();
-    assert_eq!(ng::delete_for_conversation(&mut conn, "c1", "r1").await.unwrap(), 2);
+    assert_eq!(
+        ng::delete_for_conversation(&mut conn, "c1", "r1")
+            .await
+            .unwrap(),
+        2
+    );
     drop(conn);
-    assert_eq!(rows(&pool, alice).await, [("other".into(), "c1".into(), "r2".into())]);
-    assert_eq!(rows(&pool, bob).await, [("other".into(), "c2".into(), "r1".into())]);
+    assert_eq!(
+        rows(&pool, alice).await,
+        [("other".into(), "c1".into(), "r2".into())]
+    );
+    assert_eq!(
+        rows(&pool, bob).await,
+        [("other".into(), "c2".into(), "r1".into())]
+    );
 }
 
 #[tokio::test]
@@ -221,14 +360,24 @@ async fn delete_for_principal_and_for_capability() {
     raw(&pool, alice, "other", "c1", "r1", 3600).await;
     raw(&pool, bob, "echo", "c1", "r1", 3600).await;
     let mut conn = pool.acquire().await.unwrap();
-    assert_eq!(ng::delete_for_capability(&mut conn, "echo").await.unwrap(), 2);
-    assert_eq!(rows(&pool, alice).await, [("other".into(), "c1".into(), "r1".into())]);
+    assert_eq!(
+        ng::delete_for_capability(&mut conn, "echo").await.unwrap(),
+        2
+    );
+    assert_eq!(
+        rows(&pool, alice).await,
+        [("other".into(), "c1".into(), "r1".into())]
+    );
     assert!(rows(&pool, bob).await.is_empty());
     raw(&pool, bob, "other", "c1", "r1", 3600).await;
     assert_eq!(ng::delete_for_principal(&mut conn, alice).await.unwrap(), 1);
     drop(conn);
     assert!(rows(&pool, alice).await.is_empty());
-    assert_eq!(rows(&pool, bob).await.len(), 1, "another user's row is untouched");
+    assert_eq!(
+        rows(&pool, bob).await.len(),
+        1,
+        "another user's row is untouched"
+    );
 }
 
 #[tokio::test]
@@ -244,8 +393,15 @@ async fn a_row_expiring_at_exactly_now_is_not_active() {
     .execute(&mut *tx)
     .await
     .unwrap();
-    assert_eq!(ng::active_destination(&mut tx, alice, "echo").await.unwrap(), None);
-    assert!(!ng::matches(&mut tx, alice, "echo", "c1", "r1").await.unwrap());
+    assert_eq!(
+        ng::active_destination(&mut tx, alice, "echo")
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(!ng::matches(&mut tx, alice, "echo", "c1", "r1")
+        .await
+        .unwrap());
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM notice_grant WHERE expires_at > now()")
         .fetch_one(&mut *tx)
         .await

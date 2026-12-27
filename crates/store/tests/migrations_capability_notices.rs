@@ -3,16 +3,18 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 async fn pool() -> (PgPool, kubeclaw_test_support::Guard) {
-    kubeclaw_test_support::fresh_db_with(sqlx::postgres::PgPoolOptions::new().max_connections(4)).await
+    kubeclaw_test_support::fresh_db_with(sqlx::postgres::PgPoolOptions::new().max_connections(4))
+        .await
 }
 
 #[tokio::test]
 async fn the_migration_file_is_0130_and_applied() {
     let (pool, _g) = pool().await;
-    let desc: Option<String> = sqlx::query_scalar("SELECT description FROM _sqlx_migrations WHERE version = 130")
-        .fetch_optional(&pool)
-        .await
-        .unwrap();
+    let desc: Option<String> =
+        sqlx::query_scalar("SELECT description FROM _sqlx_migrations WHERE version = 130")
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
     assert_eq!(desc.as_deref(), Some("notice grant"));
     assert!(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("migrations/0130_notice_grant.sql")
@@ -55,14 +57,19 @@ async fn primary_key_check_indexes_and_no_foreign_key() {
     .unwrap();
     assert_eq!(pk, ["principal", "capability"]);
     for (idx, def) in [
-        ("notice_grant_conv_idx", "(channel_instance, conversation_ref)"),
+        (
+            "notice_grant_conv_idx",
+            "(channel_instance, conversation_ref)",
+        ),
         ("notice_grant_expiry_idx", "(expires_at)"),
     ] {
-        let d: String = sqlx::query_scalar("SELECT indexdef FROM pg_indexes WHERE tablename = 'notice_grant' AND indexname = $1")
-            .bind(idx)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let d: String = sqlx::query_scalar(
+            "SELECT indexdef FROM pg_indexes WHERE tablename = 'notice_grant' AND indexname = $1",
+        )
+        .bind(idx)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert!(d.ends_with(def), "{d}");
     }
     let fks: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_constraint WHERE conrelid = 'notice_grant'::regclass AND contype = 'f'")
@@ -72,10 +79,22 @@ async fn primary_key_check_indexes_and_no_foreign_key() {
     assert_eq!(fks, 0, "no foreign key");
     let ins = "INSERT INTO notice_grant (principal, capability, channel_instance, conversation_ref, created_at, expires_at) \
                VALUES ($1, 'echo', 'c1', 'r', now(), now() + $2::interval)";
-    sqlx::query(ins).bind(Uuid::new_v4()).bind("1 day").execute(&pool).await.unwrap();
+    sqlx::query(ins)
+        .bind(Uuid::new_v4())
+        .bind("1 day")
+        .execute(&pool)
+        .await
+        .unwrap();
     for bad in ["0 seconds", "-1 day"] {
-        match sqlx::query(ins).bind(Uuid::new_v4()).bind(bad).execute(&pool).await {
-            Err(sqlx::Error::Database(e)) => assert_eq!(e.constraint(), Some("notice_grant_expiry"), "{bad}"),
+        match sqlx::query(ins)
+            .bind(Uuid::new_v4())
+            .bind(bad)
+            .execute(&pool)
+            .await
+        {
+            Err(sqlx::Error::Database(e)) => {
+                assert_eq!(e.constraint(), Some("notice_grant_expiry"), "{bad}")
+            }
             other => panic!("{bad}: expected the check to fail, got {other:?}"),
         }
     }
