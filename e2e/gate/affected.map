@@ -475,6 +475,8 @@ crates/coordinator/src/gateway/task_state.rs task_state
 crates/coordinator/src/gateway/tasks.rs task_state
 crates/store/src/task.rs task_state
 crates/coordinator/src/admin/task_routes.rs task_state
+crates/capability-sdk/src/gateway.rs task_state
+crates/coordinator/src/bin/kubeclaw-admin.rs task_state
 crates/coordinator/src/capability/mod.rs task_state
 reference/capability-echo/* task_state
 crates/coordinator/src/capability/* long_running_tools
