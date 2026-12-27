@@ -506,6 +506,8 @@ pub struct GatewayState {
     /// The operator cap on one task's staged output (`KUBECLAW_TASK_OUTPUT_MAX_BYTES`).
     pub(crate) task_output_max_bytes: u64,
     pub(crate) probe_limiter: tasks::ProbeLimiter,
+    /// One extension audit row per task per minute (keyed by task id).
+    pub(crate) extend_audit_limiter: tasks::ProbeLimiter,
     /// C11 D9: one refusal audit row per (code, via, principal, resource) per window. Gateway-owned, not shared with registration's.
     pub(crate) audit_limiter: crate::registration::Limiter,
     pub(crate) body_read_timeout: std::time::Duration,
@@ -695,6 +697,7 @@ impl GatewayState {
             output_permits: Arc::new(Semaphore::new(task_self::OUTPUT_PERMITS)),
             task_output_max_bytes: crate::config::DEFAULT_TASK_OUTPUT_MAX_BYTES,
             probe_limiter: tasks::ProbeLimiter::default(),
+            extend_audit_limiter: tasks::ProbeLimiter::default(),
             audit_limiter: crate::registration::Limiter::new(crate::registration::AUDIT_WINDOW, crate::registration::LIMITER_CAP),
             body_read_timeout: BODY_READ_TIMEOUT,
             mcp_deadline: MCP_REQUEST_DEADLINE,

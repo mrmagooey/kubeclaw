@@ -18,9 +18,11 @@ use axum::http::{header::CACHE_CONTROL, HeaderMap};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
+use kubeclaw_policy::{AuthzRequest, Decision, ResourceRef, Verb};
 use kubeclaw_store::task::{
     self, ExtendOutcome, OwnTaskView, TaskRow, TaskStatus, MAX_DEADLINE_SECONDS,
 };
+use kubeclaw_store::ChannelInstanceId;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -139,15 +141,28 @@ async fn get_run(
     let Some(s) = state_view(&view) else {
         return Err(not_found(state, &claims, &caller).await);
     };
-    debug_assert!(s.end_reason.is_none_or(|r| READ_END_REASONS.contains(&r)));
-    debug_assert!(s.actor.is_none_or(|a| READ_ACTORS.contains(&a)));
+    // The vocabulary is closed in release builds too: a value outside it reads as `other` / `system`, never as stored.
+    let end_reason = s.end_reason.map(|r| {
+        if READ_END_REASONS.contains(&r) {
+            r
+        } else {
+            "other"
+        }
+    });
+    let actor = s.actor.map(|a| {
+        if READ_ACTORS.contains(&a) {
+            a
+        } else {
+            "system"
+        }
+    });
     let body = json!({
         "external_id": view.external_id,
         "status": s.status,
         "deadline_at": view.deadline_at.to_rfc3339(),
         "ended_at": rfc3339(s.ended_at),
-        "end_reason": s.end_reason,
-        "actor": s.actor,
+        "end_reason": end_reason,
+        "actor": actor,
     });
     Ok(([(CACHE_CONTROL, "no-store")], Json(body)).into_response())
 }
@@ -209,6 +224,33 @@ pub(crate) fn extend_response(outcome: ExtendOutcome) -> Result<TaskRow, Reason>
     }
 }
 
+/// The task's user must still be active and still hold `invoke capability:<task capability>` (the grant a task-mode call
+/// needs), judged by the policy engine's dry run (no audit row per call). Otherwise `409 task_not_running`.
+async fn ensure_user_may_still_run(state: &GatewayState, view: &OwnTaskView) -> Result<(), Reason> {
+    let live = task::running_task(&state.pool, view.id)
+        .await
+        .map_err(internal("gateway task extend failed"))?
+        .ok_or(Reason::TaskNotRunning)?;
+    let eval = state
+        .policy
+        .evaluate(&AuthzRequest {
+            principal: live.principal,
+            verb: Verb::Invoke,
+            resource: ResourceRef(format!("capability:{}", live.capability)),
+            channel: Some(ChannelInstanceId(live.channel_instance.clone())),
+            via: None,
+            rationale: None,
+            agent_run: None,
+        })
+        .await
+        .map_err(internal("gateway task extend failed"))?;
+    if eval.principal_active && matches!(eval.decision, Decision::Allow) {
+        Ok(())
+    } else {
+        Err(Reason::TaskNotRunning)
+    }
+}
+
 pub(crate) async fn extend_handler(
     State(state): State<Arc<GatewayState>>,
     Path(external_id): Path<String>,
@@ -251,12 +293,18 @@ async fn extend_run(
     if view.status != TaskStatus::Running || view.overdue {
         return Err(Reason::TaskNotRunning.into());
     }
+    ensure_user_may_still_run(state, &view).await?;
     let seconds = check_deadline(view.created_at, view.deadline_at, &member)?;
     let outcome = task::extend_deadline(&state.pool, view.id, seconds)
         .await
         .map_err(internal("gateway task extend failed"))?;
     let row = extend_response(outcome)?;
-    if row.deadline_at != view.deadline_at {
+    // One extension audit row per task per minute: the extension itself always applies.
+    if row.deadline_at != view.deadline_at
+        && state
+            .extend_audit_limiter
+            .try_take(&view.id.0.to_string(), std::time::Instant::now())
+    {
         crate::task::audit_task(
             &state.pool,
             &row,
@@ -521,6 +569,57 @@ mod tests {
             Reason::InvalidRequest(DEADLINE_EARLIER).code(),
             "invalid_deadline"
         );
+    }
+
+    #[test]
+    fn extend_response_returns_the_extended_row() {
+        let now = Utc::now();
+        let row = TaskRow {
+            id: TaskId(uuid::Uuid::nil()),
+            source: "capability".into(),
+            capability: "echo".into(),
+            external_id: "x".into(),
+            principal: kubeclaw_store::PrincipalId(uuid::Uuid::nil()),
+            channel_instance: "c".into(),
+            conversation_ref: "r".into(),
+            conversation_id: None,
+            origin_turn_id: "t".into(),
+            description: "d".into(),
+            status: TaskStatus::Running,
+            delivery: kubeclaw_store::task::DeliveryStatus::None,
+            delivery_attempts: 0,
+            delivery_reason: None,
+            next_attempt_at: None,
+            created_at: now,
+            deadline_at: now,
+            ended_at: None,
+            delivered_at: None,
+            cancelled_by: None,
+            cancel_reason: None,
+            result_is_error: None,
+            result_preview: None,
+            result_content: None,
+            result_filtered: kubeclaw_store::task::ResultFiltered::None,
+            nested_calls: 0,
+            cap_notified_at: None,
+            cap_notify_attempts: 0,
+            cap_notify_next_at: None,
+            notice_sent_at: None,
+            progress_note: None,
+            progress_at: None,
+            origin_tool: None,
+            group_id: None,
+            result_pruned_at: None,
+            parent_task_id: None,
+            budget_tokens: None,
+            budget_cost_microusd: None,
+            spent_tokens: 0,
+            spent_cost_microusd: 0,
+            username: None,
+        };
+        let got = extend_response(ExtendOutcome::Extended(row.clone())).unwrap();
+        assert_eq!(got.id, row.id);
+        assert_eq!(got.deadline_at, row.deadline_at);
     }
 
     #[test]

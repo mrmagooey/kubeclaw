@@ -97,6 +97,7 @@ async fn world() -> Gw {
     load_or_create_conversation(&pool, "chan", "conv")
         .await
         .unwrap();
+    common::grant_both(&pool, &PrincipalId(user), "chan", "capability:echo").await;
     let svc_token = ring
         .mint_delegation(&svc_claims(svc, "echo", 0), Duration::from_secs(3600))
         .unwrap();
@@ -944,4 +945,141 @@ async fn two_replicas_extend_the_same_task_at_once() {
         400 => assert_eq!(gateway_code(&hb), "invalid_deadline"),
         other => panic!("{other}: {hb}"),
     }
+}
+
+#[tokio::test]
+async fn extend_audits_at_most_one_row_per_task_per_minute_and_still_applies_each() {
+    let gw = world().await;
+    let id = new_task(&gw, "echo", "t-1").await;
+    let created = row_of(&gw, id).await.created_at;
+    assert_eq!(extend(&gw, "t-1", 7200).await.0, 200);
+    assert_eq!(extend(&gw, "t-1", 7300).await.0, 200);
+    assert_eq!(
+        extension_audits(&gw).await,
+        1,
+        "the second extension writes no row"
+    );
+    assert_eq!(
+        row_of(&gw, id).await.deadline_at,
+        created + chrono::Duration::seconds(7300),
+        "but it applied"
+    );
+    // Another task has its own slot.
+    new_task(&gw, "echo", "t-2").await;
+    assert_eq!(extend(&gw, "t-2", 7200).await.0, 200);
+    assert_eq!(extension_audits(&gw).await, 2);
+}
+
+#[tokio::test]
+async fn extend_is_409_when_the_user_is_disabled_or_lost_the_capability_grant() {
+    let gw = world().await;
+    let id = new_task(&gw, "echo", "t-1").await;
+    let before = row_of(&gw, id).await.deadline_at;
+    // Control: the user is active and holds the grant, so the call would succeed.
+    // A disabled user.
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(gw.user)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let (s, b) = extend(&gw, "t-1", 7200).await;
+    assert_eq!(
+        (s, gateway_code(&b).as_str()),
+        (409, "task_not_running"),
+        "{b}"
+    );
+    assert_eq!(
+        row_of(&gw, id).await.deadline_at,
+        before,
+        "disabled: unchanged"
+    );
+    sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE id = $1"#)
+        .bind(gw.user)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    // The grant removed.
+    sqlx::query("DELETE FROM role_binding WHERE subject_kind = 'user' AND subject_id = $1")
+        .bind(gw.user.to_string())
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let (s, b) = extend(&gw, "t-1", 7200).await;
+    assert_eq!(
+        (s, gateway_code(&b).as_str()),
+        (409, "task_not_running"),
+        "{b}"
+    );
+    assert_eq!(
+        row_of(&gw, id).await.deadline_at,
+        before,
+        "no grant: unchanged"
+    );
+    assert_eq!(extension_audits(&gw).await, 0);
+}
+
+#[tokio::test]
+async fn an_erased_task_id_answers_the_one_empty_404_on_all_five_routes() {
+    let gw = world().await;
+    let erased = new_task(&gw, "echo", "erased-one").await;
+    task::admin_cancel_task(&gw.pool, erased, PrincipalId(gw.user))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE task SET cancelled_by = 'system:principal_erased' WHERE id = $1")
+        .bind(erased.0)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    // A completed erased row too: `complete` used to answer 200 already_completed for it.
+    let done = new_task(&gw, "echo", "erased-done").await;
+    task::complete_task(
+        &gw.pool,
+        "capability",
+        "echo",
+        "erased-done",
+        &json!([{"type": "text", "text": "x"}]),
+        false,
+        ResultFiltered::None,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE task SET conversation_ref = 'erased:principal' WHERE id = $1")
+        .bind(done.0)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let pairs = |h: &reqwest::header::HeaderMap| {
+        let mut n: Vec<(String, Vec<u8>)> = h
+            .iter()
+            .map(|(k, v)| (k.as_str().to_string(), v.as_bytes().to_vec()))
+            .filter(|(k, _)| k != "date")
+            .collect();
+        n.sort();
+        n
+    };
+    let mut seen = Vec::new();
+    for ext in ["erased-one", "erased-done", "never-existed"] {
+        let t = Some(gw.svc_token.as_str());
+        let mut outs = vec![send(&gw, "GET", &format!("/v1/tasks/{ext}"), t).await];
+        for (route, body) in [
+            ("extend", r#"{"deadline_seconds": 7200}"#),
+            ("complete", r#"{"content": [], "isError": false}"#),
+            ("progress", r#"{"note": "halfway"}"#),
+            ("delegation", "{}"),
+        ] {
+            outs.push(post_body(&gw, &format!("/v1/tasks/{ext}/{route}"), t, body).await);
+        }
+        for (i, (s, b, h)) in outs.into_iter().enumerate() {
+            assert_eq!((s, b.as_str()), (404, ""), "{ext} route {i}");
+            seen.push(pairs(&h));
+        }
+        let probes: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM authz_audit WHERE resource = 'task-probe:echo' AND verdict = 'deny'",
+        )
+        .fetch_one(&gw.pool)
+        .await
+        .unwrap();
+        assert_eq!(probes, 1, "one shared probe row after {ext}");
+    }
+    assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:?}");
 }
