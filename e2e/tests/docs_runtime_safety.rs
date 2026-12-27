@@ -95,10 +95,10 @@ fn project_state_records_risks_441_to_444_and_the_narrowed_417() {
         assert_risk_exists(n);
     }
     let raw = read_raw("docs/PROJECT-STATE.md");
-    // The highest accepted risk moves with every new risk: risk 591 (the read of a task reports an overdue running task as `timed_out` before the sweep, the last of the task state and visibility risks 587 to 591) is the last (docs_governance.rs pins it).
+    // The highest accepted risk moves with every new risk: risk 595 (cheap unauthenticated work remains on the edges, the last of the broker resilience risks 592 to 595) is the last (docs_governance.rs pins it).
     assert_eq!(
         highest_risk(&raw),
-        591,
+        595,
         "a new accepted risk changes the highest number: update this pin and docs_governance.rs"
     );
     assert_table_row(
