@@ -4509,7 +4509,7 @@ async fn nested_run_offering(scoped: bool) -> Vec<String> {
     let w = scoped_world_with(Opts {
         events: vec![
             common::tool_call(
-                "n1",
+                "call-nested",
                 "kubeclaw/run_agent",
                 json!({"profile": "general", "task": "inner"}),
             ),
