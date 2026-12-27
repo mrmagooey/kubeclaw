@@ -803,6 +803,9 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
     // pipe once the Job has ended. Tunnel tokens and tokens with no Job have none.
     tokio::spawn(async move {
         let _open = open;
+        let mut req = req;
+        // Over HTTP/2 the accept loop's per-connection deadlines are lifted for as long as this task lives.
+        let _hold = req.extensions_mut().remove::<crate::serve::TunnelHold>();
         let started = Instant::now();
         let upgraded = match hyper::upgrade::on(req).await {
             Ok(u) => u,
@@ -872,6 +875,9 @@ async fn public_connect(state: Arc<AppState>, req: Request, mut allow: Box<Allow
     let open = crate::metrics::TunnelGauge::open();
     tokio::spawn(async move {
         let _open = open;
+        let mut req = req;
+        // Over HTTP/2 the accept loop's per-connection deadlines are lifted for as long as this task lives.
+        let _hold = req.extensions_mut().remove::<crate::serve::TunnelHold>();
         let started = Instant::now();
         let upgraded = match hyper::upgrade::on(req).await {
             Ok(u) => u,

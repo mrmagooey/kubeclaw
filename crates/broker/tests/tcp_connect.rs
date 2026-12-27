@@ -807,3 +807,49 @@ async fn a_tunnel_whose_client_stops_reading_is_not_closed_by_the_write_stall_ru
         }
     }
 }
+
+/// A CONNECT over cleartext HTTP/2 (hyper accepts it without the extended-CONNECT setting): the tunnel opens and
+/// carries the banner, and it is not cut by the connection's idle rule while it lives.
+#[tokio::test]
+async fn an_h2_connect_tunnel_is_carried_and_survives_the_idle_window() {
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    let port = spawn_banner_upstream().await;
+    let limits = kubeclaw_broker::Limits {
+        idle_timeout: Duration::from_millis(1000),
+        header_timeout: Duration::from_millis(500),
+        ..kubeclaw_broker::Limits::default()
+    };
+    let (broker, keyring, _budget) = spawn_broker_with_limits(
+        vec![tcp_entry("tc-h2", &["db.tcp.test"], local_cidrs(), &[port])],
+        dns(&[("db.tcp.test", vec![local()])]),
+        limits,
+    )
+    .await;
+    let tok = token(&keyring, "tc-h2-p", &["tc-h2"]);
+    let authority = format!("{}:{port}", local());
+    let stream = TcpStream::connect(broker).await.unwrap();
+    let (mut send, conn) = hyper::client::conn::http2::handshake::<_, _, http_body_util::Empty<axum::body::Bytes>>(
+        TokioExecutor::new(),
+        TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(conn);
+    let req = hyper::Request::builder()
+        .method(hyper::Method::CONNECT)
+        .uri(authority.as_str())
+        .header("proxy-authorization", basic(&tok))
+        .body(http_body_util::Empty::new())
+        .unwrap();
+    let resp = send.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let upgraded = hyper::upgrade::on(resp).await.unwrap();
+    let mut io = TokioIo::new(upgraded);
+    let mut got = vec![0u8; BANNER.len()];
+    tokio::time::timeout(Duration::from_secs(5), io.read_exact(&mut got)).await.unwrap().unwrap();
+    assert_eq!(got, BANNER);
+    // Past the idle window with no stream "in flight": the tunnel stays up.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    io.write_all(b"HELO\r\n").await.unwrap();
+    io.flush().await.unwrap();
+}

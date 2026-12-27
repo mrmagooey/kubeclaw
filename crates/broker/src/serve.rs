@@ -192,6 +192,11 @@ struct Inner {
     h2: bool,
     /// The first bytes of the connection, until three are known (the HTTP/2 preface check).
     sniff: Vec<u8>,
+    /// Live tunnels over HTTP/2 (each a stream of this connection): while any lives, the connection-level
+    /// deadlines are lifted.
+    tunnels: usize,
+    /// Response frames handed to the transport and not yet followed by another poll of their body, by body id.
+    unconsumed: std::collections::HashMap<u64, Instant>,
     waker: Option<Waker>,
 }
 
@@ -205,6 +210,8 @@ impl Shared {
             started: false,
             h2: false,
             sniff: Vec::new(),
+            tunnels: 0,
+            unconsumed: std::collections::HashMap::new(),
             waker: None,
         }))
     }
@@ -223,22 +230,43 @@ impl Shared {
 }
 
 /// One request (or HTTP/2 stream) in flight: held from the call of the service until its response body is dropped.
-struct Flight(Arc<Shared>);
+struct Flight {
+    shared: Arc<Shared>,
+    tunnel: bool,
+}
 
 impl Flight {
     fn start(shared: &Arc<Shared>) -> Flight {
         let mut g = shared.lock();
         g.in_flight += 1;
         g.started = true;
-        Flight(shared.clone())
+        Flight {
+            shared: shared.clone(),
+            tunnel: false,
+        }
+    }
+
+    /// A flight that stands for a tunnel stream of an HTTP/2 connection, for the tunnel's whole life.
+    fn tunnel(shared: &Arc<Shared>) -> Flight {
+        let mut g = shared.lock();
+        g.in_flight += 1;
+        g.started = true;
+        g.tunnels += 1;
+        Flight {
+            shared: shared.clone(),
+            tunnel: true,
+        }
     }
 }
 
 impl Drop for Flight {
     fn drop(&mut self) {
         let waker = {
-            let mut g = self.0.lock();
+            let mut g = self.shared.lock();
             g.in_flight = g.in_flight.saturating_sub(1);
+            if self.tunnel {
+                g.tunnels = g.tunnels.saturating_sub(1);
+            }
             if g.in_flight == 0 && !matches!(g.phase, Phase::Upgraded) {
                 g.phase = Phase::Waiting(Instant::now());
             }
@@ -250,6 +278,11 @@ impl Drop for Flight {
         }
     }
 }
+
+/// Attached to an HTTP/2 CONNECT request so the tunnel task can keep the connection's deadlines lifted while it
+/// runs (the tunnel's stream is not the connection's to cut). Taken out of the request by the tunnel task.
+#[derive(Clone)]
+pub(crate) struct TunnelHold(#[allow(dead_code)] Arc<Flight>);
 
 const HEAD_TIMEOUT_RESPONSE_BODY: &str = "request timeout";
 
@@ -314,7 +347,16 @@ impl HeadGuard {
         let mut g = self.shared.lock();
         g.waker = Some(cx.waker().clone());
         if g.in_flight > 0 {
-            return None;
+            if g.tunnels > 0 {
+                return None;
+            }
+            // A response frame that nothing has asked a successor of for the idle timeout: the peer is not taking
+            // the stream (a flow-control window it never opens). Cut the connection.
+            return g
+                .unconsumed
+                .values()
+                .min()
+                .map(|at| (*at + self.idle_timeout, false));
         }
         match g.phase {
             Phase::Upgraded => None,
@@ -338,7 +380,7 @@ impl HeadGuard {
         cx: &mut Context<'_>,
         r: Poll<io::Result<T>>,
     ) -> Poll<io::Result<T>> {
-        if r.is_ready() || self.shared.is_upgraded() {
+        if r.is_ready() || self.shared.is_upgraded() || self.shared.lock().tunnels > 0 {
             self.stall = None;
             return r;
         }
@@ -468,11 +510,22 @@ impl Service<hyper::Request<Incoming>> for ConnService {
         let flight = Flight::start(&self.shared);
         let shared = self.shared.clone();
         let was_connect = req.method() == Method::CONNECT;
-        let fut = self.inner.call(req.map(Body::new));
+        let h2 = req.version() == hyper::Version::HTTP_2;
+        let mut req = req.map(Body::new);
+        if was_connect && h2 {
+            req.extensions_mut()
+                .insert(TunnelHold(Arc::new(Flight::tunnel(&self.shared))));
+        }
+        let fut = self.inner.call(req);
         Box::pin(async move {
             let resp = fut.await?;
             let status = resp.status();
-            if status == StatusCode::SWITCHING_PROTOCOLS || (was_connect && status.is_success()) {
+            // HTTP/1: the whole connection becomes the tunnel's byte stream. HTTP/2 tunnels are streams, held by
+            // `TunnelHold` instead.
+            if !h2
+                && (status == StatusCode::SWITCHING_PROTOCOLS
+                    || (was_connect && status.is_success()))
+            {
                 shared.upgraded();
             }
             let (parts, body) = resp.into_parts();
@@ -480,6 +533,8 @@ impl Service<hyper::Request<Incoming>> for ConnService {
                 parts,
                 Body::new(Tracked {
                     body,
+                    id: NEXT_BODY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    shared: shared.clone(),
                     _flight: flight,
                 }),
             ))
@@ -487,10 +542,21 @@ impl Service<hyper::Request<Incoming>> for ConnService {
     }
 }
 
-/// A response body that keeps its request in flight until it is dropped.
+static NEXT_BODY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A response body that keeps its request in flight until it is dropped, and records each data frame it hands out
+/// until its body is polled again (see `Inner::unconsumed`).
 struct Tracked {
     body: Body,
+    id: u64,
+    shared: Arc<Shared>,
     _flight: Flight,
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        self.shared.lock().unconsumed.remove(&self.id);
+    }
 }
 
 impl HttpBody for Tracked {
@@ -501,7 +567,22 @@ impl HttpBody for Tracked {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.body).poll_frame(cx)
+        // Being polled again means the previous frame was taken.
+        self.shared.lock().unconsumed.remove(&self.id);
+        let polled = Pin::new(&mut self.body).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(frame))) = &polled {
+            if frame.is_data() {
+                let waker = {
+                    let mut g = self.shared.lock();
+                    g.unconsumed.insert(self.id, Instant::now());
+                    g.waker.take()
+                };
+                if let Some(w) = waker {
+                    w.wake();
+                }
+            }
+        }
+        polled
     }
 
     fn is_end_stream(&self) -> bool {
@@ -946,6 +1027,104 @@ mod tests {
             total < BIG,
             "the stalled connection was cut before the body finished ({total})"
         );
+    }
+
+    /// The bytes of an h2 client: preface, SETTINGS (default windows), and one GET of `path`.
+    fn h2_get(path: &str) -> Vec<u8> {
+        let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        out.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        let mut block = vec![0x82, 0x86, 0x44, path.len() as u8];
+        block.extend_from_slice(path.as_bytes());
+        block.extend_from_slice(&[0x41, 1, b't']);
+        out.extend_from_slice(&[0, 0, block.len() as u8, 1, 0x5, 0, 0, 0, 1]);
+        out.extend_from_slice(&block);
+        out
+    }
+
+    /// Drives a raw h2 client for `total`: acknowledges SETTINGS and PING, counts DATA bytes, and (when asked) grants
+    /// 16 KiB of window on the connection and stream 1 every `grant_every`. Returns the data bytes and whether the
+    /// server closed the connection, with the time that took.
+    async fn h2_drive(
+        s: &mut TcpStream,
+        total: Duration,
+        grant_every: Option<Duration>,
+    ) -> (usize, bool, Duration) {
+        let start = StdInstant::now();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut data = 0usize;
+        let mut chunk = vec![0u8; 1 << 16];
+        let mut tick = tokio::time::interval(grant_every.unwrap_or(Duration::from_secs(3600)));
+        tick.tick().await;
+        let end = tokio::time::sleep(total);
+        tokio::pin!(end);
+        loop {
+            tokio::select! {
+                _ = &mut end => return (data, false, start.elapsed()),
+                _ = tick.tick(), if grant_every.is_some() => {
+                    let upd = [0u8, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0x40, 0];
+                    if s.write_all(&upd).await.is_err() { return (data, true, start.elapsed()); }
+                }
+                n = s.read(&mut chunk) => {
+                    let n = match n { Ok(n) if n > 0 => n, _ => return (data, true, start.elapsed()) };
+                    buf.extend_from_slice(&chunk[..n]);
+                    while buf.len() >= 9 {
+                        let len = ((buf[0] as usize) << 16) | ((buf[1] as usize) << 8) | buf[2] as usize;
+                        if buf.len() < 9 + len { break; }
+                        let (ty, flags) = (buf[3], buf[4]);
+                        let payload = buf[9..9 + len].to_vec();
+                        buf.drain(..9 + len);
+                        match ty {
+                            0 => data += len,
+                            4 if flags & 1 == 0 => { let _ = s.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await; }
+                            6 if flags & 1 == 0 => {
+                                let mut ack = vec![0, 0, 8, 6, 1, 0, 0, 0, 0];
+                                ack.extend_from_slice(&payload);
+                                let _ = s.write_all(&ack).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn h2_limits() -> Limits {
+        Limits {
+            h2_keepalive_interval: Duration::from_millis(300),
+            h2_keepalive_timeout: Duration::from_secs(20),
+            ..limits(500, 1500, 1)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_h2_stream_stalled_by_flow_control_is_cut_while_pings_are_answered() {
+        let r = rig(h2_limits()).await;
+        let mut s = TcpStream::connect(r.addr).await.unwrap();
+        s.write_all(&h2_get("/big")).await.unwrap();
+        let (data, closed, after) = h2_drive(&mut s, Duration::from_secs(6), None).await;
+        assert!(closed, "the connection was cut ({data} data bytes)");
+        assert!(data <= 70_000, "only the default window went out ({data})");
+        assert!(after < Duration::from_millis(4500), "{after:?}");
+        // The connection's slot is free again (the cap is one).
+        let mut again = TcpStream::connect(r.addr).await.unwrap();
+        let served = tokio::time::timeout(Duration::from_secs(3), fetch(&mut again, "/get")).await;
+        assert_eq!(served.expect("slot freed"), Some((200, "ok".into())));
+    }
+
+    #[tokio::test]
+    async fn an_h2_stream_whose_client_grants_window_slowly_but_steadily_is_not_cut() {
+        let r = rig(h2_limits()).await;
+        let mut s = TcpStream::connect(r.addr).await.unwrap();
+        s.write_all(&h2_get("/big")).await.unwrap();
+        let (data, closed, _) = h2_drive(
+            &mut s,
+            Duration::from_secs(4),
+            Some(Duration::from_millis(250)),
+        )
+        .await;
+        assert!(!closed, "a progressing reader is kept");
+        assert!(data > 200_000, "data kept flowing ({data})");
     }
 
     #[tokio::test]
