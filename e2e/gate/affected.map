@@ -524,3 +524,9 @@ crates/coordinator/src/task/* token_binding
 crates/coordinator/src/gateway/* token_binding
 crates/coordinator/src/turn/* token_binding
 crates/store/src/* token_binding
+# docs/specs/2026-12-27-v2-speaker-labels-and-summaries.md: the sender marker, the label count, the read_message header and the summariser's input.
+crates/coordinator/src/turn/speaker.rs speaker_labels_anonymous
+crates/coordinator/src/turn/context.rs speaker_labels_anonymous
+crates/coordinator/src/turn/read_message.rs speaker_labels_anonymous
+crates/coordinator/src/turn/agent/run.rs speaker_labels_anonymous
+crates/store/src/conversation.rs speaker_labels_anonymous
