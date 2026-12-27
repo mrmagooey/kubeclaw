@@ -75,6 +75,7 @@ cat >"$T/rows.want" <<'ROWS'
 24 envoy-broker-containers
 25 envoy-broker-volumes
 26 broker-binding-env
+27 broker-resources
 ROWS
 find scripts/chart -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
 diff -u "$T/rows.want" "$T/rows" >/dev/null; check "the substitution table is in the pinned execution order" $?
@@ -102,7 +103,7 @@ allowed = re.compile(
     r"|with \.Values\.coordinator\.extraEnv|range \.|\.(?:name|value) \| quote"
     r"|if has \.name \(list (?:\"[A-Z0-9_]+\" ?)+\)|fail \(printf \"coordinator\.extraEnv: %s is already set by the chart(?:: use coordinator\.ha)?\" \.name\)"
     r"|\. \| quote"
-    r"|if eq \.Values\.broker\.dataPlane \"envoy\"|toYaml \.Values\.broker\.envoy\.resources \| nindent 10"
+    r"|if eq \.Values\.broker\.dataPlane \"envoy\"|toYaml \.Values\.broker\.(?:envoy\.)?resources \| nindent 10"
     r"|\.Values\.broker\.envoy\.image\.(?:repository|tag)"
     r"|if \.Values\.coordinator\.ha\.enabled|include \"kubeclaw\.coordinator\.(?:drain|replicas)\" \.(?: \| quote)?"
     r"|add \(include \"kubeclaw\.coordinator\.drain\" \. \| int\) 45"
@@ -198,6 +199,8 @@ else
   render envoystats --set broker.dataPlane=envoy --set broker.envoy.statsIngress=true; check "helm template (envoy, statsIngress)" $?
   render envoyimg --set broker.dataPlane=envoy --set broker.envoy.image.tag=x --set broker.envoy.image.repository=r.example/envoy; check "helm template (envoy image overrides)" $?
   render envoyres --set broker.dataPlane=envoy --set broker.envoy.resources.limits.memory=2Gi --set broker.envoy.resources.requests.memory=2Gi; check "helm template (envoy resources)" $?
+  render brokerres --set broker.resources.limits.memory=2Gi; check "helm template (broker resources)" $?
+  render envoybrokerres --set broker.dataPlane=envoy --set broker.resources.limits.memory=2Gi; check "helm template (envoy, broker resources)" $?
   render envoyoff --set broker.dataPlane=rust --set broker.envoy.statsIngress=true --set broker.envoy.image.tag=x; check "helm template (rust, envoy values ignored)" $?
   fails dataplane-bogus 'broker.dataPlane must be rust or envoy' --set broker.dataPlane=bogus
   fails dataplane-empty 'broker.dataPlane must be rust or envoy' --set broker.dataPlane=
@@ -339,6 +342,15 @@ eo = [c for c in load("envoyimg")["Deployment/kubeclaw/broker"]["spec"]["templat
 check("broker.envoy.image overrides land on the envoy container", eo["image"] == "r.example/envoy:x", eo["image"])
 er = [c for c in load("envoyres")["Deployment/kubeclaw/broker"]["spec"]["template"]["spec"]["containers"] if c["name"] == "envoy"][0]
 check("broker.envoy.resources overrides land on the envoy container", er["resources"]["limits"] == {"memory": "2Gi"} and er["resources"]["requests"] == {"memory": "2Gi"}, str(er["resources"]))
+def broker_c(name, rname="broker"):
+    return [c for c in load(name)["Deployment/kubeclaw/broker"]["spec"]["template"]["spec"]["containers"] if c["name"] == rname][0]
+want_res = {"requests": {"memory": "256Mi", "cpu": "100m"}, "limits": {"memory": "1Gi"}}
+check("rust render: the broker container carries the default resources (no cpu limit)", broker_c("default")["resources"] == want_res, str(broker_c("default")["resources"]))
+check("envoy render: the broker container carries the same default resources", broker_c("envoy")["resources"] == want_res, str(broker_c("envoy")["resources"]))
+check("broker.resources overrides land on the broker container (rust)", broker_c("brokerres")["resources"]["limits"] == {"memory": "2Gi"})
+check("broker.resources overrides land on the broker container (envoy)", broker_c("envoybrokerres")["resources"]["limits"] == {"memory": "2Gi"})
+check("broker.resources leaves the envoy container's resources unchanged",
+      broker_c("envoybrokerres", "envoy")["resources"] == ep["resources"] == {"requests": {"memory": "1536Mi"}, "limits": {"memory": "1536Mi"}})
 check("the chart's envoy-config data equals crates/broker/envoy/envoy.yaml byte for byte",
       ev["ConfigMap/kubeclaw/envoy-config"]["data"] == {"envoy.yaml": open("crates/broker/envoy/envoy.yaml").read()})
 

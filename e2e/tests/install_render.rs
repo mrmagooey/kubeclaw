@@ -4973,6 +4973,41 @@ fn envoy_stats_ingress_policy_uses_the_metrics_peer_selector() {
     assert_eq!(ports[0]["port"].as_u64(), Some(9006));
 }
 
+/// The broker container's resources, as rendered: requests 256Mi memory and 100m cpu, a 1Gi memory limit and no cpu limit.
+/// That is the Burstable QoS class (requests are set and the limits differ from them), and the Envoy-mode broker container
+/// inherits the same figures while the Envoy container keeps its own.
+#[test]
+fn the_broker_container_carries_memory_requests_and_a_memory_limit_in_both_modes() {
+    fn check(spec: &serde_yaml::Value, what: &str) {
+        let r = &named(&spec["containers"], "broker")["resources"];
+        let want: serde_yaml::Value =
+            serde_yaml::from_str("requests: {memory: 256Mi, cpu: 100m}\nlimits: {memory: 1Gi}\n")
+                .unwrap();
+        assert_eq!(r, &want, "{what}: broker resources");
+        assert!(r["limits"].get("cpu").is_none(), "{what}: no cpu limit");
+        assert_ne!(
+            r["requests"]["memory"], r["limits"]["memory"],
+            "{what}: Burstable"
+        );
+    }
+    for path in ["deploy/overlays/production", "e2e/manifests"] {
+        let docs = yaml_docs(&kustomize(path));
+        check(&pod_spec(&find_obj(&docs, "Deployment", "broker")), path);
+    }
+    let docs = yaml_docs(&envoy_overlay_render("production"));
+    let spec = pod_spec(&find_obj(&docs, "Deployment", "broker"));
+    check(&spec, "production + envoy-egress");
+    let envoy = named(&spec["containers"], "envoy");
+    assert_eq!(
+        envoy["resources"]["requests"]["memory"].as_str(),
+        Some("1536Mi")
+    );
+    assert_eq!(
+        envoy["resources"]["limits"]["memory"].as_str(),
+        Some("1536Mi")
+    );
+}
+
 #[test]
 fn envoy_component_config_copy_equals_the_production_file() {
     let root = repo_root();

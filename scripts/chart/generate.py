@@ -350,6 +350,14 @@ TABLE = [
         1,
         kind="Deployment",
     ),
+    # The broker container's resources (broker.resources). In envoy mode the same container carries them; the Envoy container has its own.
+    _row(
+        "27 broker-resources",
+        r"        resources:\n          limits:\n            memory: 1Gi\n          requests:\n            cpu: 100m\n            memory: 256Mi\n",
+        "        resources:\n{{- toYaml .Values.broker.resources | nindent 10 }}\n",
+        1,
+        kind="Deployment",
+    ),
 ]
 
 

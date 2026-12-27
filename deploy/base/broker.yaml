@@ -93,6 +93,15 @@ spec:
             # connection cap on 8443 can never fail a probe. Not a Service port.
             - name: broker-health
               containerPort: 9008
+          # The Rust data plane holds at most 192 MiB of request bodies in memory (its body budget), plus the catalog, the
+          # keyring and per-connection state. The 1Gi memory limit is the backstop behind that budget, not the plan. No cpu
+          # limit: a throttled proxy adds latency to every request. In Envoy mode this container inherits these figures.
+          resources:
+            requests:
+              memory: 256Mi
+              cpu: 100m
+            limits:
+              memory: 1Gi
           env:
             - name: KUBECLAW_CATALOG_PATH
               value: /etc/kubeclaw/catalog.json

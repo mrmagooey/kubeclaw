@@ -86,6 +86,8 @@ spec:
           initialDelaySeconds: 2
           periodSeconds: 3
 {{- end }}
+        resources:
+{{- toYaml .Values.broker.resources | nindent 10 }}
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
