@@ -659,6 +659,7 @@ async fn run_mcp_guards(
         call_turn_id: claims.turn_id.as_deref(),
         agent_run: run_of(claims),
         skip_capability: skip_capability.as_deref(),
+        rejudge_skip: None,
         granted_delegation: &granted,
         turn: None,
     };

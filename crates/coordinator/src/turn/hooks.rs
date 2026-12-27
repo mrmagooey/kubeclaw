@@ -1049,6 +1049,67 @@ pub fn combine_tool_call(
     (ToolCallOutcome { verdict, asked_by }, c.audits)
 }
 
+/// What the second `on_tool_call` pass (over a rewritten call) amounts to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RejudgeVerdict {
+    /// The rewritten arguments stand.
+    Stands,
+    /// The fixed model-visible refusal text.
+    Refused(String),
+}
+
+/// The second pass's outcome: the verdict plus the guards that asked for approval (empty when refused).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RejudgeOutcome {
+    pub verdict: RejudgeVerdict,
+    pub asked_by: Vec<AskedGuard>,
+}
+
+/// Combines the records of the second `on_tool_call` pass (capability-name order), run over the rewritten arguments. Precedence deny >
+/// closed Failure (the first pass's texts) > any rewrite, valid or not (no schema check: a second rewrite is never applied), which
+/// refuses the call as ambiguous with one `call_ambiguous` row per rewriter > asks. An open Failure contributes nothing.
+pub fn combine_rejudge(records: &[HookRecord]) -> (RejudgeOutcome, Vec<GuardAudit>) {
+    let mut c = classify(
+        HookKind::OnToolCall,
+        records,
+        usize::MAX,
+        GuardReason::CallDenied,
+        GuardReason::CallGuardFailed,
+        &accept_any_rewrite,
+    );
+    let refused = |text: String| RejudgeOutcome { verdict: RejudgeVerdict::Refused(text), asked_by: vec![] };
+    if let Some((r, user_message)) = c.denier {
+        return (refused(tool_call_refused_by(&r.capability, user_message.as_deref())), c.audits);
+    }
+    if let Some((r, _)) = c.closed_failure {
+        return (refused(tool_call_refused_unavailable(&r.capability)), c.audits);
+    }
+    if !c.rewrites.is_empty() {
+        c.audits.extend(c.rewrites.iter().map(|(r, _)| GuardAudit { capability: r.capability.clone(), reason: GuardReason::CallAmbiguous }));
+        return (refused(TOOL_CALL_GUARDS_DISAGREE.to_string()), c.audits);
+    }
+    let asked_by: Vec<AskedGuard> =
+        c.asks.into_iter().map(|(r, reason)| AskedGuard { capability: r.capability.clone(), reason }).collect();
+    c.audits.extend(asked_by.iter().map(|a| GuardAudit { capability: a.capability.clone(), reason: GuardReason::CallAsked }));
+    (RejudgeOutcome { verdict: RejudgeVerdict::Stands, asked_by }, c.audits)
+}
+
+/// The asks of both passes, one entry per capability in name order; a capability asking in both keeps the second pass's reason.
+pub fn merge_asks(first: Vec<AskedGuard>, second: Vec<AskedGuard>) -> Vec<AskedGuard> {
+    let mut by_name: std::collections::BTreeMap<String, AskedGuard> = std::collections::BTreeMap::new();
+    for a in first.into_iter().chain(second) {
+        by_name.insert(a.capability.clone(), a);
+    }
+    by_name.into_values().collect()
+}
+
+/// The first 16 lowercase hex characters of the SHA-256 of the canonical (key-sorted, compact) rewritten arguments: what the digest
+/// audit row carries.
+pub fn rewrite_digest(arguments: &serde_json::Value) -> String {
+    let full = super::approval::arguments_sha256(&super::approval::canonical_args(arguments));
+    full[..16].to_string()
+}
+
 /// What a reply phase amounts to (spec 3.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplyVerdict {
@@ -1240,6 +1301,8 @@ pub(crate) struct GuardSubject<'a> {
     pub agent_run: Option<uuid::Uuid>,
     /// A capability whose hook rows are skipped (the caller's own guard on `/mcp`); `None` on the turn path.
     pub skip_capability: Option<&'a str>,
+    /// The guard that rewrote the call, skipped on the second pass only (it is never asked about its own rewrite); `None` otherwise.
+    pub rejudge_skip: Option<&'a str>,
     /// The delegation of a `granted` row (turn path: `turn_delegation`; `/mcp`: the child user-mode delegation).
     /// The `u8` is the `guard_hops` the delegation must carry (judged hops + 1).
     pub granted_delegation:
@@ -1249,6 +1312,11 @@ pub(crate) struct GuardSubject<'a> {
 }
 
 impl GuardSubject<'_> {
+    /// Whether `name`'s hook rows are skipped: the caller's own guard on `/mcp`, and the rewriter on the second pass.
+    pub(crate) fn skips(&self, name: &str) -> bool {
+        self.skip_capability == Some(name) || self.rejudge_skip == Some(name)
+    }
+
     /// The `guard_hops` every hook delegation of this phase carries: the judged call's hops + 1.
     fn hook_hops(&self) -> u8 {
         self.judged_hops.saturating_add(1)
@@ -1582,7 +1650,7 @@ pub(crate) async fn max_gateway_guard_budget(env: &GuardEnv<'_>, subject: &Guard
     let rows = load_all_capability_manifests(env.pool).await?;
     Ok(rows
         .iter()
-        .filter(|r| subject.skip_capability != Some(r.name.as_str()))
+        .filter(|r| !subject.skips(&r.name))
         .filter(|r| kubeclaw_store::hook_names::declared_spelling(&r.hooks, kind.hook()).is_some())
         .map(|r| r.hook_budget(kind.hook()))
         .max()
@@ -1590,11 +1658,13 @@ pub(crate) async fn max_gateway_guard_budget(env: &GuardEnv<'_>, subject: &Guard
 }
 
 /// Prepends the `arguments were modified by guard <cap>` text block to a dispatched result's `content` (spec 4.6). A result that
-/// is not an object is left alone.
+/// is not an object is left alone. Applying it again is a no-op, so it can follow a result verdict that kept the first note.
 pub fn prepend_modified_note(result: &mut serde_json::Value, capability: &str) {
     let note = serde_json::json!({"type": "text", "text": arguments_modified_note(capability)});
     if let Some(content) = result.get_mut("content").and_then(|c| c.as_array_mut()) {
-        content.insert(0, note);
+        if content.first() != Some(&note) {
+            content.insert(0, note);
+        }
     } else if let Some(o) = result.as_object_mut() {
         o.insert("content".to_string(), serde_json::json!([note]));
     }
@@ -2089,6 +2159,7 @@ async fn run_phase(
         call_turn_id: Some(&ctx.turn_id.0),
         agent_run: ctx.agent_run(),
         skip_capability: None,
+        rejudge_skip: None,
         granted_delegation: &granted,
         turn: Some((deps, ctx, scope)),
     };
@@ -2125,8 +2196,8 @@ async fn run_phase_in(
         else {
             continue;
         };
-        // The caller's own guard never guards its own calls (`/mcp`); `None` on the turn path.
-        if subject.skip_capability == Some(row.name.as_str()) {
+        // The caller's own guard never guards its own calls (`/mcp`), nor does the rewriter judge its own rewrite.
+        if subject.skips(&row.name) {
             continue;
         }
         // This capability's own payload: for `on_attachment` only the attachments its filter accepts.
@@ -5346,6 +5417,176 @@ mod tests {
         prepend_modified_note(&mut not_an_object, "ga");
         assert_eq!(not_an_object, serde_json::json!("weird"), "never panics on a non-object result");
     }
+
+    #[test]
+    fn combine_rejudge_table() {
+        let closed = |c: &str, m| cr(c, HookOutcome::Ok, m, OnError::Closed);
+        let open = |c: &str, m| cr(c, HookOutcome::Ok, m, OnError::Open);
+        let flat = |a: &[GuardAudit]| a.iter().map(|x| (x.capability.clone(), x.reason)).collect::<Vec<_>>();
+        let row = |c: &str, r| (c.to_string(), r);
+        let a1 = serde_json::json!({"to": "one"});
+        let ag = |c: &str, r: Option<&str>| AskedGuard { capability: c.into(), reason: r.map(Into::into) };
+        let stands = |asked_by| RejudgeOutcome { verdict: RejudgeVerdict::Stands, asked_by };
+        let refused = |t: &str| RejudgeOutcome { verdict: RejudgeVerdict::Refused(t.into()), asked_by: vec![] };
+        let judge_twice = |records: Vec<HookRecord>| {
+            let (o, a) = combine_rejudge(&records);
+            // The caller sorts by capability name; the outcome is the same for the records as sorted from reverse arrival.
+            let mut reversed: Vec<HookRecord> = records.into_iter().rev().collect();
+            reversed.sort_by(|x, y| x.capability.cmp(&y.capability));
+            let (o2, a2) = combine_rejudge(&reversed);
+            assert_eq!(o, o2);
+            assert_eq!(flat(&a), flat(&a2));
+            (o, flat(&a))
+        };
+        // (a) all pass
+        assert_eq!(judge_twice(vec![closed("a", None), closed("b", None)]), (stands(vec![]), vec![]));
+        // (b) a deny with a message
+        assert_eq!(
+            judge_twice(vec![closed("a", None), closed("b", deny_call(Some("no")))]),
+            (refused("tool call refused by b: no"), vec![row("b", GuardReason::CallDenied)])
+        );
+        // (c) a closed failure
+        assert_eq!(
+            judge_twice(vec![closed("a", None), cr("b", HookOutcome::Timeout, None, OnError::Closed)]),
+            (refused("tool call refused: guard b unavailable"), vec![row("b", GuardReason::CallGuardFailed)])
+        );
+        // (d) a deny and a closed failure: the deny wins
+        let (o, a) = judge_twice(vec![cr("a", HookOutcome::Timeout, None, OnError::Closed), closed("b", deny_call(None))]);
+        assert_eq!(o, refused("tool call refused by b"));
+        assert_eq!(a, vec![row("a", GuardReason::CallGuardFailed), row("b", GuardReason::CallDenied)]);
+        // (e) one valid rewrite: ambiguous
+        assert_eq!(
+            judge_twice(vec![closed("a", rw(a1.clone()))]),
+            (refused(TOOL_CALL_GUARDS_DISAGREE), vec![row("a", GuardReason::CallAmbiguous)])
+        );
+        // (f) a rewrite the first pass's schema check would have refused: the same, no schema check applies
+        assert_eq!(
+            judge_twice(vec![closed("a", rw(serde_json::json!({"to": 7, "extra": true})))]),
+            (refused(TOOL_CALL_GUARDS_DISAGREE), vec![row("a", GuardReason::CallAmbiguous)])
+        );
+        // (g) two rewrites: refused once, one row each
+        assert_eq!(
+            judge_twice(vec![closed("a", rw(a1.clone())), closed("b", rw(a1.clone()))]),
+            (
+                refused(TOOL_CALL_GUARDS_DISAGREE),
+                vec![row("a", GuardReason::CallAmbiguous), row("b", GuardReason::CallAmbiguous)]
+            )
+        );
+        // (h) an open failure with a pass
+        assert_eq!(
+            judge_twice(vec![cr("a", HookOutcome::Timeout, None, OnError::Open), open("b", None)]),
+            (stands(vec![]), vec![])
+        );
+        // (i) an ask
+        assert_eq!(
+            judge_twice(vec![closed("a", ask_call(Some("why"), None)), closed("b", None)]),
+            (stands(vec![ag("a", Some("why"))]), vec![row("a", GuardReason::CallAsked)])
+        );
+        // (j) an ask plus a deny: refused, no ask, no `call_asked` row
+        assert_eq!(
+            judge_twice(vec![closed("a", ask_call(None, None)), closed("b", deny_call(None))]),
+            (refused("tool call refused by b"), vec![row("b", GuardReason::CallDenied)])
+        );
+    }
+
+    #[test]
+    fn merge_asks_keeps_one_entry_per_capability() {
+        let ag = |c: &str, r: Option<&str>| AskedGuard { capability: c.into(), reason: r.map(Into::into) };
+        assert_eq!(merge_asks(vec![ag("a", Some("x"))], vec![]), vec![ag("a", Some("x"))]);
+        assert_eq!(merge_asks(vec![ag("a", Some("x"))], vec![ag("a", Some("y"))]), vec![ag("a", Some("y"))]);
+        assert_eq!(merge_asks(vec![], vec![ag("b", None)]), vec![ag("b", None)]);
+        assert_eq!(
+            merge_asks(vec![ag("a", None), ag("c", None)], vec![ag("b", None), ag("a", Some("z"))]),
+            vec![ag("a", Some("z")), ag("b", None), ag("c", None)]
+        );
+    }
+
+    #[test]
+    fn rewrite_digest_is_canonical() {
+        let d = rewrite_digest(&serde_json::json!({"a": 1}));
+        assert_eq!(d.len(), 16);
+        assert!(d.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{d}");
+        assert_eq!(d, super::super::approval::arguments_sha256("{\"a\":1}")[..16]);
+        assert_eq!(
+            rewrite_digest(&serde_json::json!({"b": 1, "a": {"d": 2, "c": 3}})),
+            rewrite_digest(&serde_json::json!({"a": {"c": 3, "d": 2}, "b": 1}))
+        );
+        assert_ne!(d, rewrite_digest(&serde_json::json!({"a": 2})));
+        assert_ne!(d, rewrite_digest(&serde_json::json!({"b": 1})));
+        assert_ne!(rewrite_digest(&serde_json::json!({"a": [1, 2]})), rewrite_digest(&serde_json::json!({"a": [2, 1]})));
+    }
+
+    #[test]
+    fn prepend_modified_note_is_idempotent() {
+        let note = "arguments were modified by guard ga";
+        let mut r = serde_json::json!({"content": [{"type": "text", "text": "body"}], "isError": false});
+        prepend_modified_note(&mut r, "ga");
+        prepend_modified_note(&mut r, "ga");
+        assert_eq!(r["content"].as_array().unwrap().len(), 2);
+        assert_eq!(r["content"][0]["text"], note);
+        assert_eq!(r["content"][1]["text"], "body");
+        // A different first block still gets the note first.
+        let mut other = serde_json::json!({"content": [{"type": "text", "text": "other"}]});
+        prepend_modified_note(&mut other, "ga");
+        assert_eq!(other["content"][0]["text"], note);
+        assert_eq!(other["content"][1]["text"], "other");
+        let mut empty = serde_json::json!({"content": [], "isError": true});
+        prepend_modified_note(&mut empty, "ga");
+        prepend_modified_note(&mut empty, "ga");
+        assert_eq!(empty["content"].as_array().unwrap().len(), 1);
+        let mut none = serde_json::json!({"isError": false});
+        prepend_modified_note(&mut none, "ga");
+        assert_eq!(none["content"][0]["text"], note);
+        let mut weird = serde_json::json!("weird");
+        prepend_modified_note(&mut weird, "ga");
+        assert_eq!(weird, serde_json::json!("weird"));
+    }
+
+    #[test]
+    fn the_note_is_applied_after_replace_and_withhold() {
+        let note = "arguments were modified by guard ga";
+        let original = serde_json::json!({"content": [{"type": "text", "text": "orig"}], "isError": false});
+        let finish = |v: ToolResultVerdict, start: &serde_json::Value| {
+            let mut r = apply_verdict(start.clone(), v);
+            prepend_modified_note(&mut r, "ga");
+            r
+        };
+        let r = finish(ToolResultVerdict::Replaced("x".into()), &original);
+        assert_eq!((r["content"][0]["text"].clone(), r["content"][1]["text"].clone(), r["isError"].clone()), (note.into(), "x".into(), false.into()));
+        let errored = serde_json::json!({"content": [{"type": "text", "text": "orig"}], "isError": true});
+        assert_eq!(finish(ToolResultVerdict::Replaced("x".into()), &errored)["isError"], true);
+        let r = finish(ToolResultVerdict::Withheld("y".into()), &original);
+        assert_eq!((r["content"][0]["text"].clone(), r["content"][1]["text"].clone(), r["isError"].clone()), (note.into(), "y".into(), true.into()));
+        let mut noted = original.clone();
+        prepend_modified_note(&mut noted, "ga");
+        let r = finish(ToolResultVerdict::Pass, &noted);
+        assert_eq!(r["content"].as_array().unwrap().len(), 2, "exactly one note");
+        assert_eq!(r["content"][0]["text"], note);
+    }
+
+    #[test]
+    fn the_rejudge_skip_removes_the_rewriter_and_the_caller() {
+        let no_delegation = |_: &kubeclaw_store::capability::CapabilityRow, _: u8| Ok(None);
+        let subject = |skip: Option<&'static str>, rejudge: Option<&'static str>| GuardSubject {
+            principal: kubeclaw_store::PrincipalId(uuid::Uuid::nil()),
+            channel_instance: None,
+            judged_hops: 0,
+            conversation_ref: "",
+            audit_id: String::new(),
+            audit_via: String::new(),
+            call_turn_id: None,
+            agent_run: None,
+            skip_capability: skip,
+            rejudge_skip: rejudge,
+            granted_delegation: &no_delegation,
+            turn: None,
+        };
+        let kept = |s: &GuardSubject<'_>| ["caller", "rewriter", "peer"].into_iter().filter(|n| !s.skips(n)).collect::<Vec<_>>();
+        assert_eq!(kept(&subject(Some("caller"), Some("rewriter"))), vec!["peer"]);
+        assert_eq!(kept(&subject(None, None)), vec!["caller", "rewriter", "peer"]);
+        assert_eq!(kept(&subject(Some("caller"), None)), vec!["rewriter", "peer"]);
+        assert_eq!(kept(&subject(None, Some("rewriter"))), vec!["caller", "peer"]);
+    }
 }
 
 #[cfg(test)]
@@ -5429,6 +5670,7 @@ mod all_lists_hookkind {
             call_turn_id: None,
             agent_run: None,
             skip_capability: None,
+            rejudge_skip: None,
             granted_delegation: &no_delegation,
             turn: None,
         };
