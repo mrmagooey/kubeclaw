@@ -1602,7 +1602,70 @@ pub async fn run_tool_call_hooks(
     .await?;
     let (outcome, audits) = combine_tool_call(&records, rewrite_ok);
     write_guard_audits(deps, ctx, &audits).await;
-    Ok(outcome)
+    let ToolCallVerdict::Rewritten { arguments, by } = &outcome.verdict else { return Ok(outcome) };
+    write_digest_audit(deps, ctx, by, arguments).await;
+    let second = ToolCallRequest { arguments, ..*call };
+    let records = run_phase_skipping(
+        deps,
+        ctx,
+        HookKind::OnToolCall,
+        Payload::ToolCall { args: tool_call_args(&second, ctx.kind, ctx.started_via.as_deref()), tool_use_id: Some(call.tool_use_id), authz },
+        Some(scope),
+        Some(by),
+    )
+    .await?;
+    let (second_outcome, second_audits) = combine_rejudge(&records);
+    write_guard_audits(deps, ctx, &without_repeated_asks(&audits, second_audits)).await;
+    Ok(settle_rejudge(outcome, second_outcome))
+}
+
+/// The call's outcome once the second pass is in: a refusal replaces it (and drops every ask), otherwise the rewrite stands with
+/// the asks of both passes.
+fn settle_rejudge(first: ToolCallOutcome, second: RejudgeOutcome) -> ToolCallOutcome {
+    match second.verdict {
+        RejudgeVerdict::Refused(text) => ToolCallOutcome { verdict: ToolCallVerdict::Refused(text), asked_by: vec![] },
+        RejudgeVerdict::Stands => ToolCallOutcome { verdict: first.verdict, asked_by: merge_asks(first.asked_by, second.asked_by) },
+    }
+}
+
+/// `second` without a `call_asked` row for a capability that already has one in `first`: a guard asking in both passes is audited once.
+fn without_repeated_asks(first: &[GuardAudit], second: Vec<GuardAudit>) -> Vec<GuardAudit> {
+    second
+        .into_iter()
+        .filter(|a| {
+            a.reason != GuardReason::CallAsked
+                || !first.iter().any(|f| f.reason == GuardReason::CallAsked && f.capability == a.capability)
+        })
+        .collect()
+}
+
+/// The digest row of a rewritten call (turn path): written only under owner admission, after the `call_rewritten` row and before the
+/// second pass. A failed insert is logged (ids and reason prefix only) and never alters the verdict.
+async fn write_digest_audit(deps: &TurnDeps, ctx: &TurnContext, by: &str, arguments: &serde_json::Value) {
+    if super::durable::admit(deps, ctx).is_err() {
+        tracing::info!(turn_id = %ctx.turn_id.0, "guard digest row not written: the turn is fenced");
+        return;
+    }
+    let (audit_id, audit_via) = turn_audit_keys(ctx);
+    write_digest_audit_in(&deps.pool, ctx.principal, by, arguments, &audit_id, &audit_via, ctx.agent_run()).await;
+}
+
+/// The digest row insert shared by both paths, through its own store function; best effort.
+async fn write_digest_audit_in(
+    pool: &sqlx::PgPool,
+    principal: kubeclaw_store::PrincipalId,
+    by: &str,
+    arguments: &serde_json::Value,
+    audit_id: &str,
+    via: &str,
+    agent_run: Option<uuid::Uuid>,
+) {
+    if let Err(e) = kubeclaw_store::audit::insert_guard_digest_audit(pool, principal.0, by, &rewrite_digest(arguments), audit_id, via, agent_run).await {
+        tracing::error!(
+            error = ?e, turn_id = %audit_id, capability = %by, reason = kubeclaw_store::audit::GUARD_DIGEST_REASON_PREFIX,
+            "guard digest audit insert failed; the guard action stands"
+        );
+    }
 }
 
 /// `on_tool_call` for a `/mcp` capability tool call (user-mode, or service-mode since C8) (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md
@@ -1639,7 +1702,35 @@ pub(crate) async fn run_gateway_tool_call_hooks(
     .await?;
     let (outcome, audits) = combine_tool_call(&records, &|_| Ok(()));
     write_guard_audits_in_run(env.pool, subject.principal, &subject.audit_id, &subject.audit_via, subject.agent_run, &audits).await;
-    Ok(outcome)
+    let ToolCallVerdict::Rewritten { arguments: rewritten, by } = &outcome.verdict else { return Ok(outcome) };
+    write_digest_audit_in(env.pool, subject.principal, by, rewritten, &subject.audit_id, &subject.audit_via, subject.agent_run).await;
+    let second = ToolCallRequest { arguments: rewritten, ..request };
+    // The rewriter and the calling capability are both left out; the memo is the first pass's, so a granted guard is authorized once.
+    let again = GuardSubject {
+        principal: subject.principal,
+        channel_instance: subject.channel_instance,
+        judged_hops: subject.judged_hops,
+        conversation_ref: subject.conversation_ref,
+        audit_id: subject.audit_id.clone(),
+        audit_via: subject.audit_via.clone(),
+        call_turn_id: subject.call_turn_id,
+        agent_run: subject.agent_run,
+        skip_capability: subject.skip_capability,
+        rejudge_skip: Some(by),
+        granted_delegation: subject.granted_delegation,
+        turn: subject.turn,
+    };
+    let records = run_phase_in(
+        env,
+        &again,
+        HookKind::OnToolCall,
+        Payload::ToolCall { args: tool_call_args_for(&second, "gateway"), tool_use_id: None, authz: &authz },
+    )
+    .await?;
+    let (second_outcome, second_audits) = combine_rejudge(&records);
+    let second_audits = without_repeated_asks(&audits, second_audits);
+    write_guard_audits_in_run(env.pool, subject.principal, &subject.audit_id, &subject.audit_via, subject.agent_run, &second_audits).await;
+    Ok(settle_rejudge(outcome, second_outcome))
 }
 
 /// The longest time budget among the `on_tool_call` guards a `/mcp` call may run (0 when none): the rows `run_phase_in` starts from (every
@@ -2112,6 +2203,18 @@ async fn run_phase(
     source: Payload<'_>,
     scope: Option<&kubeclaw_broker::ScopeClaim>,
 ) -> anyhow::Result<Vec<HookRecord>> {
+    run_phase_skipping(deps, ctx, kind, source, scope, None).await
+}
+
+/// [`run_phase`] with the guard that rewrote the call left out (the second `on_tool_call` pass); every other phase passes `None`.
+async fn run_phase_skipping(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    kind: HookKind,
+    source: Payload<'_>,
+    scope: Option<&kubeclaw_broker::ScopeClaim>,
+    rejudge_skip: Option<&str>,
+) -> anyhow::Result<Vec<HookRecord>> {
     // Same binding constraint as `tools::visible_tool_list`: no keyring
     // means this coordinator cannot mint an identity token, so no
     // capability -- and thus no hook -- is ever called anonymously.
@@ -2159,7 +2262,7 @@ async fn run_phase(
         call_turn_id: Some(&ctx.turn_id.0),
         agent_run: ctx.agent_run(),
         skip_capability: None,
-        rejudge_skip: None,
+        rejudge_skip,
         granted_delegation: &granted,
         turn: Some((deps, ctx, scope)),
     };
@@ -5516,6 +5619,18 @@ mod tests {
         assert_ne!(rewrite_digest(&serde_json::json!({"a": [1, 2]})), rewrite_digest(&serde_json::json!({"a": [2, 1]})));
     }
 
+    /// A bidi control is escaped by `canonical_args`, so hashing `Value::to_string()` (which keeps the raw character) gives another digest.
+    #[test]
+    fn rewrite_digest_hashes_the_canonical_text_of_a_bidi_value() {
+        let value = serde_json::json!({"k": "a\u{202e}b"});
+        let canonical = super::super::approval::canonical_args(&value);
+        assert!(canonical.contains("\\u202e") && !canonical.contains('\u{202e}'), "{canonical}");
+        assert_eq!(rewrite_digest(&value), super::super::approval::arguments_sha256(&canonical)[..16]);
+        assert_ne!(rewrite_digest(&value), super::super::approval::arguments_sha256(&value.to_string())[..16], "the raw text is not what is hashed");
+        let bare = serde_json::json!("a\u{202e}b");
+        assert_eq!(rewrite_digest(&bare), super::super::approval::arguments_sha256(&super::super::approval::canonical_args(&bare))[..16]);
+    }
+
     #[test]
     fn prepend_modified_note_is_idempotent() {
         let note = "arguments were modified by guard ga";
@@ -5694,6 +5809,59 @@ mod all_lists_hookkind {
         let channel = claims_of(&run_chanless(&pool, &ring, ids[0], Some("chan")).await);
         assert_eq!(channel.channel_instance, "chan");
         assert!(channel.channel_verified.is_some());
+    }
+
+    /// `max_gateway_guard_budget` leaves out the caller's own guard and the rewriter alike (a rewritten call's second pass never asks it).
+    #[tokio::test]
+    async fn the_gateway_guard_budget_honours_both_skips() {
+        let (pool, _g, ids) = chanless_world(&[]).await;
+        for (name, secs) in [("long", 90), ("short", 5), ("mid", 20)] {
+            let m: kubeclaw_store::registry::CapabilityManifest = serde_json::from_value(serde_json::json!({
+                "name": name,
+                "image": format!("registry.example/{name}@sha256:{}", "0".repeat(64)),
+                "endpoint": format!("http://{name}:8080/mcp"),
+                "hooks": ["kubeclaw.on_tool_call"],
+                "hook_config": { "kubeclaw.on_tool_call": {"budget_secs": secs} },
+            }))
+            .unwrap();
+            kubeclaw_store::registry::put_capability(&pool, &m).await.unwrap();
+        }
+        let ring = kubeclaw_broker::KeyRing::generate("k1");
+        let fake = crate::capability::FakeCapability::new(Vec::new(), Default::default());
+        let policy = kubeclaw_policy::SqlPolicyEngine::new(pool.clone());
+        let health = crate::capability::health::CapabilityHealth::new(pool.clone());
+        let env = GuardEnv {
+            pool: &pool,
+            policy: &policy,
+            keyring: &ring,
+            capabilities: &fake,
+            health: &health,
+            token_ttl: std::time::Duration::from_secs(30),
+            identity_token_max_bytes: 4096,
+        };
+        let no_delegation = |_: &kubeclaw_store::capability::CapabilityRow, _: u8| Ok(None);
+        let budget = |skip: Option<&'static str>, rejudge: Option<&'static str>| {
+            let subject = GuardSubject {
+                principal: ids[0],
+                channel_instance: None,
+                judged_hops: 0,
+                conversation_ref: "",
+                audit_id: String::new(),
+                audit_via: String::new(),
+                call_turn_id: None,
+                agent_run: None,
+                skip_capability: skip,
+                rejudge_skip: rejudge,
+                granted_delegation: &no_delegation,
+                turn: None,
+            };
+            let env = &env;
+            async move { max_gateway_guard_budget(env, &subject).await.unwrap().as_secs() }
+        };
+        assert_eq!(budget(None, None).await, 90);
+        assert_eq!(budget(Some("long"), None).await, 20, "the caller's own guard is left out");
+        assert_eq!(budget(None, Some("long")).await, 20, "the rewriter is left out");
+        assert_eq!(budget(Some("long"), Some("mid")).await, 5, "both are left out");
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@ use kubeclaw_coordinator::activity::{ActivityConfig, ActivityHub, ActivityTurn, 
 use kubeclaw_coordinator::output_rules::OutputRules;
 use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
 use kubeclaw_coordinator::turn::live::LiveTurns;
+use kubeclaw_coordinator::capability::fake::Responded;
 use kubeclaw_coordinator::{CallResult, FakeCapability, McpTool};
 use kubeclaw_policy::SqlPolicyEngine;
 use kubeclaw_proto::SchemaKind;
@@ -273,6 +274,10 @@ async fn guard_rows(w: &W) -> Vec<(String, String, String, Option<String>, Optio
 fn row(res: &str, verdict: &str, reason: &str, turn: &str, via: &str) -> (String, String, String, Option<String>, Option<String>) {
     (res.into(), verdict.into(), reason.into(), Some(turn.into()), Some(via.into()))
 }
+/// The reason of the digest row of a call whose rewritten arguments are `args`.
+fn digest_reason(args: &Value) -> String {
+    format!("call_rewritten_digest;args_sha256={}", kubeclaw_coordinator::turn::hooks::rewrite_digest(args))
+}
 fn is_error(v: &Value) -> bool {
     v["result"]["isError"] == json!(true)
 }
@@ -367,7 +372,13 @@ async fn an_mcp_rewrite_is_dialled_with_the_new_arguments_and_the_result_leads_w
     assert_eq!(callee_args(&w), vec![json!({"text": "y"})], "the callee received the rewritten arguments");
     assert_eq!(v["result"]["content"][0]["text"], "arguments were modified by guard ga");
     assert_eq!(v["result"]["content"][1]["text"], "echoed");
-    assert_eq!(guard_rows(&w).await, vec![row("guard:ga", "allow", "call_rewritten", "t1", "gateway:capability:summarise")]);
+    assert_eq!(
+        guard_rows(&w).await,
+        vec![
+            row("guard:ga", "allow", "call_rewritten", "t1", "gateway:capability:summarise"),
+            row("guard:ga", "allow", &digest_reason(&json!({"text": "y"})), "t1", "gateway:capability:summarise"),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -469,7 +480,13 @@ async fn a_service_mode_rewrite_is_schema_checked_and_dialled() {
     assert!(!is_error(&v), "{v}");
     assert_eq!(callee_args(&w), vec![json!({"text": "y"})], "the callee received the rewritten arguments");
     assert_eq!(v["result"]["content"][0]["text"], "arguments were modified by guard ga");
-    assert_eq!(guard_rows(&w).await, vec![row("guard:ga", "allow", "call_rewritten", "service:summarise", "gateway:capability:summarise")]);
+    assert_eq!(
+        guard_rows(&w).await,
+        vec![
+            row("guard:ga", "allow", "call_rewritten", "service:summarise", "gateway:capability:summarise"),
+            row("guard:ga", "allow", &digest_reason(&json!({"text": "y"})), "service:summarise", "gateway:capability:summarise"),
+        ]
+    );
     // an invalid rewrite is refused by the schema re-check and never dialled
     let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(strict_callee(), "ga", rewrite(json!({"text": 5}))), true).await;
     let (_, v) = call(&w, &w.service_token, "echo__echo", json!({"text": "x"})).await;
@@ -1497,4 +1514,148 @@ async fn a_dial_that_outlasts_the_remaining_time_is_call_timed_out_after_the_cha
     assert!(echo_outcome("timed_out") >= series0 + 1.0, "the `timed_out` series incremented");
     assert_eq!(tool_invocation_tokens(&w).await, before - 1.0, "the quota unit stays spent");
     assert_eq!(audit_reason_rows(&w, "timed_out").await, 1);
+}
+
+// ---- a guard's rewrite is judged by the other guards (nested calls) ----
+
+fn orig() -> Value {
+    json!({"text": "x"})
+}
+fn rewritten() -> Value {
+    json!({"text": "y"})
+}
+/// `zz` rewrites every call it sees to `rewritten()`.
+fn zz_rewrites(cap: FakeCapability) -> FakeCapability {
+    answer(cap, "zz", rewrite(rewritten()))
+}
+/// `guard` gives `on_rewritten` for a call whose arguments are `rewritten()` and passes any other.
+fn judges_rewrite(cap: FakeCapability, guard: &str, on_rewritten: Responded) -> FakeCapability {
+    cap.with_responder(
+        &ep(guard),
+        CALL,
+        Arc::new(move |payload, _| if payload["arguments"] == rewritten() { on_rewritten.clone() } else { Responded::meta(None) }),
+    )
+}
+fn all(name: &'static str) -> GuardDef {
+    gd(name, json!({"scope": "all"}), false)
+}
+const NOTE: &str = "arguments were modified by guard zz";
+
+/// A peer denies a rewrite it would have denied, for a user-mode and a service-mode delegation alike: the refusal is the guard's, the
+/// callee is never dialled and the rows run rewritten, digest, denied.
+#[tokio::test]
+async fn a_peer_denies_a_rewrite_on_mcp() {
+    for (service, audit_id) in [(false, "t1"), (true, "service:summarise")] {
+        let fake = judges_rewrite(zz_rewrites(base()), "dlp", Responded::meta(deny()));
+        let w = world(&[all("dlp"), all("zz")], fake, true).await;
+        let token = if service { &w.service_token } else { &w.turn_token };
+        let (status, v) = call(&w, token, "echo__echo", orig()).await;
+        assert_eq!(status, 200, "{v}");
+        assert!(is_error(&v), "{service}: {v}");
+        assert_eq!(v["result"]["content"][0]["text"], "tool call refused by dlp", "{service}");
+        assert_eq!(callee_dials(&w), 0, "{service}: the callee was never dialled");
+        let via = "gateway:capability:summarise";
+        assert_eq!(
+            guard_rows(&w).await,
+            vec![
+                row("guard:zz", "allow", "call_rewritten", audit_id, via),
+                row("guard:zz", "allow", &digest_reason(&rewritten()), audit_id, via),
+                row("guard:dlp", "deny", "call_denied", audit_id, via),
+            ],
+            "{service}"
+        );
+        // control: the peer passing the rewrite lets the call through with the rewritten arguments
+        let fake = judges_rewrite(zz_rewrites(base()), "dlp", Responded::meta(None));
+        let w = world(&[all("dlp"), all("zz")], fake, true).await;
+        let token = if service { &w.service_token } else { &w.turn_token };
+        let (_, v) = call(&w, token, "echo__echo", orig()).await;
+        assert!(!is_error(&v), "{service}: {v}");
+        assert_eq!(callee_args(&w), vec![rewritten()], "{service}");
+        assert_eq!(v["result"]["content"][0]["text"], NOTE, "{service}");
+    }
+}
+
+/// The second pass leaves out the rewriter and the calling capability's own guard.
+#[tokio::test]
+async fn the_calling_capability_and_the_rewriter_are_both_skipped() {
+    // `summarise` is the calling capability and declares the hook as well
+    let fake = judges_rewrite(zz_rewrites(answer(base(), "summarise", None)), "dlp", Responded::meta(None));
+    let w = world(&[all("dlp"), all("summarise"), all("zz")], fake, true).await;
+    let (_, v) = call(&w, &w.turn_token, "echo__echo", orig()).await;
+    assert!(!is_error(&v), "{v}");
+    assert_eq!(
+        (guard_dials(&w, "summarise"), guard_dials(&w, "zz"), guard_dials(&w, "dlp")),
+        (0, 1, 2),
+        "the caller's own guard never, the rewriter once, the peer once per pass"
+    );
+    let seen_by_dlp = hook_args(&w, "dlp");
+    assert_eq!(seen_by_dlp.iter().filter(|a| a["arguments"] == rewritten()).count(), 1, "the second pass carries the rewritten arguments");
+    assert_eq!(callee_args(&w), vec![rewritten()]);
+}
+
+/// A peer's ask on the rewritten arguments is a workload ask: refused, never dialled.
+#[tokio::test]
+async fn an_ask_on_the_rewritten_arguments_is_refused_for_a_workload() {
+    let fake = judges_rewrite(zz_rewrites(base()), "dlp", Responded::meta(ask()));
+    let w = world(&[all("dlp"), all("zz")], fake, true).await;
+    let (_, v) = call(&w, &w.turn_token, "echo__echo", orig()).await;
+    assert!(is_error(&v), "{v}");
+    assert_eq!(v["result"]["content"][0]["text"], "tool call refused: guard dlp requires user approval, which a workload cannot give");
+    assert_eq!(callee_dials(&w), 0);
+    let approvals: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT resource, verdict, reason FROM authz_audit WHERE resource LIKE 'approval:%' ORDER BY id")
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(approvals, vec![("approval:echo__echo".to_string(), "deny".to_string(), "workload_call".to_string())]);
+    let via = "gateway:capability:summarise";
+    assert_eq!(
+        guard_rows(&w).await,
+        vec![
+            row("guard:zz", "allow", "call_rewritten", "t1", via),
+            row("guard:zz", "allow", &digest_reason(&rewritten()), "t1", via),
+            row("guard:dlp", "allow", "call_asked", "t1", via),
+        ]
+    );
+}
+
+/// A nested output rule that withholds the result of a rewritten call still leaves the note first.
+#[tokio::test]
+async fn a_withheld_nested_result_keeps_the_note() {
+    use chrono::Utc;
+    use kubeclaw_store::tool_output_rule::{Matcher, ToolOutputRule};
+    let w = world(&[all("zz")], zz_rewrites(base()), true).await;
+    w.rules.install_rows(vec![ToolOutputRule {
+        name: "r".into(),
+        matcher: Matcher { kind: "literal".into(), value: "echoed".into() },
+        action: "withhold".into(),
+        tools: vec!["echo__echo".into()],
+        label: None,
+        rich: "keep".into(),
+        enabled: true,
+        apply_to_nested: true,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    }]);
+    let (_, v) = call(&w, &w.turn_token, "echo__echo", orig()).await;
+    assert_eq!(v["result"]["content"][0]["text"], NOTE, "{v}");
+    assert_eq!(v["result"]["content"][1]["text"], kubeclaw_coordinator::output_rules::WITHHELD, "{v}");
+    assert_eq!(v["result"]["content"].as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(callee_dials(&w), 1, "positive control: the call was dialled and its result withheld");
+}
+
+/// The stretch of the request deadline covers both passes: each pass takes 3 s of a 4 s budget (the longest of any guard), the request's
+/// own deadline is 1 s, and a stretch of one budget (5 s in all) would end the request during the second pass.
+#[tokio::test]
+async fn the_deadline_stretch_covers_two_passes() {
+    let fake = judges_rewrite(zz_rewrites(base()), "dlp", Responded::meta(deny())).with_delay(&ep("dlp"), Duration::from_secs(3));
+    let w = world_with_deadline(Some(Duration::from_secs(1)), &[gd("dlp", json!({"scope": "all", "budget_secs": 4}), false), gd("zz", json!({"scope": "all", "budget_secs": 1}), false)], fake, true).await;
+    give_quota(&w).await;
+    let started = std::time::Instant::now();
+    let (status, v) = call(&w, &w.turn_token, "echo__echo", orig()).await;
+    assert!(started.elapsed() > Duration::from_millis(5500), "positive control: both passes ran, past one stretch: {:?}", started.elapsed());
+    assert_eq!(status, 200, "the peer's refusal is delivered, not a timeout: {v}");
+    assert_eq!(v["result"]["content"][0]["text"], "tool call refused by dlp", "{v}");
+    assert_eq!(guard_dials(&w, "dlp"), 2, "both passes ran");
+    assert_eq!(callee_dials(&w), 0);
 }

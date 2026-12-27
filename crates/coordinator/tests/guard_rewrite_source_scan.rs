@@ -1,6 +1,8 @@
 //! Source scans for the guard-rewrite pass. In `finish_call` the note naming the rewriting guard is applied twice: before the result
-//! guards run, and again after the result verdict and the withheld override, so a replaced or withheld result still leads with it.
-//! Comments and string literals are blanked and test modules are cut first.
+//! guards run, and again after the result verdict and the withheld override, so a replaced or withheld result still leads with it. In
+//! the two `on_tool_call` runners the second pass (`combine_rejudge` and its guard phase) comes only after the `Rewritten` let-else, and
+//! the digest row is written after the first pass's rows and before the second pass. Comments and string literals are blanked and test
+//! modules are cut first.
 use std::path::{Path, PathBuf};
 
 fn src_root() -> PathBuf {
@@ -246,4 +248,178 @@ fn the_finish_call_scan_has_positive_controls() {
     let moved = "fn finish_call() { prepend_modified_note(&mut r, by); run_tool_result_hooks(); \
                  prepend_modified_note(&mut r, by); let r = apply_verdict(r, v); if w { r = withheld_value(); } }";
     assert!(!finish_call_violations(&strip(moved)).is_empty());
+}
+
+fn hooks_rs() -> String {
+    let p = src_root().join("turn/hooks.rs");
+    production(strip(&std::fs::read_to_string(p).unwrap()))
+}
+
+/// Why the body of `fn name` (blanked) does not run its second pass in order; empty when it does. `phase` is the guard phase function
+/// of the second pass (the last of `phase_calls` calls of it), `audit` the first pass's row writer and `digest` the digest writer.
+fn second_pass_violations(
+    code: &str,
+    name: &str,
+    phase: &str,
+    phase_calls: usize,
+    audit: &str,
+    digest: &str,
+) -> Vec<String> {
+    let Some((a, b)) = fn_body(code, name) else {
+        return vec![format!("fn {name} not found")];
+    };
+    let body = &code[a..=b];
+    let mut out = Vec::new();
+    let Some(rewritten) = body.find("ToolCallVerdict::Rewritten") else {
+        return vec![format!("{name} has no ToolCallVerdict::Rewritten let-else")];
+    };
+    let phases = occurrences(body, phase).1;
+    if phases.len() != phase_calls {
+        return vec![format!(
+            "{name} has {} {phase}( calls, expected {phase_calls}",
+            phases.len()
+        )];
+    }
+    let second = *phases.last().unwrap();
+    if second < rewritten {
+        out.push(format!(
+            "the second {phase}( call is before the Rewritten let-else"
+        ));
+    }
+    if phase_calls == 2 && phases[0] > rewritten {
+        out.push(format!(
+            "the first {phase}( call is after the Rewritten let-else"
+        ));
+    }
+    let judged = occurrences(body, "combine_rejudge").1;
+    if judged.is_empty() || judged.iter().any(|at| *at < rewritten) {
+        out.push("combine_rejudge( is missing or comes before the Rewritten let-else".to_string());
+    }
+    if judged.iter().any(|at| *at < second) {
+        out.push("combine_rejudge( comes before the second guard phase".to_string());
+    }
+    let first_audit = occurrences(body, audit).1.first().copied();
+    let digest_at = occurrences(body, digest).1.first().copied();
+    match (first_audit, digest_at) {
+        (Some(f), Some(d)) if f < d && d < second => {}
+        (Some(_), Some(d)) if d >= second => {
+            out.push(format!("{digest}( is not before the second guard phase"))
+        }
+        (Some(_), Some(_)) => out.push(format!("{audit}( does not come before {digest}(")),
+        _ => out.push(format!("{audit}( or {digest}( not found")),
+    }
+    out
+}
+
+fn turn_violations(code: &str) -> Vec<String> {
+    second_pass_violations(
+        code,
+        "run_tool_call_hooks",
+        "run_phase_skipping",
+        1,
+        "write_guard_audits",
+        "write_digest_audit",
+    )
+}
+
+fn gateway_violations(code: &str) -> Vec<String> {
+    second_pass_violations(
+        code,
+        "run_gateway_tool_call_hooks",
+        "run_phase_in",
+        2,
+        "write_guard_audits_in_run",
+        "write_digest_audit_in",
+    )
+}
+
+#[test]
+fn the_turn_path_runs_the_second_pass_after_the_digest_and_only_for_a_rewrite() {
+    let v = turn_violations(&hooks_rs());
+    assert!(v.is_empty(), "{v:?}");
+}
+
+#[test]
+fn the_gateway_path_runs_the_second_pass_after_the_digest_and_only_for_a_rewrite() {
+    let v = gateway_violations(&hooks_rs());
+    assert!(v.is_empty(), "{v:?}");
+}
+
+#[test]
+fn the_second_pass_scans_have_positive_controls() {
+    let turn = "fn run_tool_call_hooks() { run_phase(); write_guard_audits(); let ToolCallVerdict::Rewritten { a, by } = &o.verdict else { return o }; \
+                write_digest_audit(); run_phase_skipping(); combine_rejudge(); }";
+    assert!(turn_violations(&strip(turn)).is_empty());
+    let digest_late = "fn run_tool_call_hooks() { run_phase(); write_guard_audits(); let ToolCallVerdict::Rewritten { a, by } = &o.verdict else { return o }; \
+                       run_phase_skipping(); write_digest_audit(); combine_rejudge(); }";
+    assert!(!turn_violations(&strip(digest_late)).is_empty());
+    let digest_early = "fn run_tool_call_hooks() { run_phase(); write_digest_audit(); write_guard_audits(); let ToolCallVerdict::Rewritten { a, by } = &o.verdict else { return o }; \
+                        run_phase_skipping(); combine_rejudge(); }";
+    assert!(!turn_violations(&strip(digest_early)).is_empty());
+    let for_every_verdict = "fn run_tool_call_hooks() { run_phase(); write_guard_audits(); write_digest_audit(); run_phase_skipping(); combine_rejudge(); \
+                             let ToolCallVerdict::Rewritten { a, by } = &o.verdict else { return o }; }";
+    assert!(!turn_violations(&strip(for_every_verdict)).is_empty());
+    let judged_first = "fn run_tool_call_hooks() { run_phase(); write_guard_audits(); let ToolCallVerdict::Rewritten { a, by } = &o.verdict else { return o }; \
+                        write_digest_audit(); combine_rejudge(); run_phase_skipping(); }";
+    assert!(!turn_violations(&strip(judged_first)).is_empty());
+
+    let gateway = "fn run_gateway_tool_call_hooks() { run_phase_in(); write_guard_audits_in_run(); \
+                   let ToolCallVerdict::Rewritten { a, by } = &o.verdict else { return o }; write_digest_audit_in(); run_phase_in(); combine_rejudge(); }";
+    assert!(gateway_violations(&strip(gateway)).is_empty());
+    let both_before = "fn run_gateway_tool_call_hooks() { run_phase_in(); run_phase_in(); write_guard_audits_in_run(); \
+                       let ToolCallVerdict::Rewritten { a, by } = &o.verdict else { return o }; write_digest_audit_in(); combine_rejudge(); }";
+    assert!(!gateway_violations(&strip(both_before)).is_empty());
+    let digest_late = "fn run_gateway_tool_call_hooks() { run_phase_in(); write_guard_audits_in_run(); \
+                       let ToolCallVerdict::Rewritten { a, by } = &o.verdict else { return o }; run_phase_in(); write_digest_audit_in(); combine_rejudge(); }";
+    assert!(!gateway_violations(&strip(digest_late)).is_empty());
+}
+
+/// Every `.rs` file under `dir`, recursively.
+fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            rs_files(&p, out);
+        } else if p.extension().is_some_and(|x| x == "rs") {
+            out.push(p);
+        }
+    }
+}
+
+/// The files (relative to `src`) whose production code calls `name(`.
+fn callers_of(name: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    rs_files(&src_root(), &mut files);
+    let mut out: Vec<String> = files
+        .iter()
+        .filter(|p| {
+            !occurrences(
+                &production(strip(&std::fs::read_to_string(p).unwrap())),
+                name,
+            )
+            .1
+            .is_empty()
+        })
+        .map(|p| {
+            p.strip_prefix(src_root())
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn only_hooks_rs_writes_the_digest_row() {
+    assert_eq!(
+        callers_of("insert_guard_digest_audit"),
+        vec!["turn/hooks.rs".to_string()]
+    );
+    // positive control: the scan does see a caller of a function that has one
+    assert_eq!(
+        callers_of("insert_guard_audit_in_run"),
+        vec!["turn/hooks.rs".to_string()]
+    );
 }

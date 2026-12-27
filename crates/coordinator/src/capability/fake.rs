@@ -20,6 +20,10 @@ pub struct FakeCapability {
     /// Per-(endpoint, tool) canned answers; they win over `results`/`metas` keyed by tool alone.
     endpoint_answers: HashMap<(String, String), (CallResult, Option<serde_json::Value>)>,
     delays: HashMap<String, std::time::Duration>,
+    /// Per (endpoint, tool): an answer computed from the call's arguments and its position (0-based) among the calls of that pair;
+    /// it wins over `endpoint_answers`.
+    responders: HashMap<(String, String), Responder>,
+    responder_calls: Mutex<HashMap<(String, String), usize>>,
     /// Per tool: every `tools/call` enters each rendezvous in registration order (a `target` of 1 is a pure in-flight tracker) and the
     /// last one waits until its target number are in flight at once.
     rendezvous: HashMap<String, Vec<Arc<Rendezvous>>>,
@@ -57,6 +61,41 @@ pub struct FakeCapability {
 /// A future run inside `notify_task_ended` (see `FakeCapability::set_notice_hook`).
 pub type NoticeHook = Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 
+/// What a [`Responder`] answers one call with: a result and `_meta`, optionally after a delay or as a classified failure.
+#[derive(Clone)]
+pub struct Responded {
+    pub result: CallResult,
+    pub meta: Option<serde_json::Value>,
+    pub delay: std::time::Duration,
+    pub fail: Option<(ErrorClass, Option<u16>)>,
+}
+
+impl Responded {
+    /// An answer with `meta` and an empty successful result (a guard verdict).
+    pub fn meta(meta: Option<serde_json::Value>) -> Self {
+        Responded {
+            result: CallResult { content: serde_json::json!([]), is_error: false, structured_content: None },
+            meta,
+            delay: std::time::Duration::ZERO,
+            fail: None,
+        }
+    }
+
+    /// The call fails with a classified error.
+    pub fn failing(class: ErrorClass) -> Self {
+        Responded { fail: Some((class, None)), ..Self::meta(None) }
+    }
+
+    /// Answers only after `delay`.
+    pub fn after(mut self, delay: std::time::Duration) -> Self {
+        self.delay = delay;
+        self
+    }
+}
+
+/// Computes the answer to one call from its arguments and its 0-based position among the calls of its (endpoint, tool).
+pub type Responder = Arc<dyn Fn(&serde_json::Value, usize) -> Responded + Send + Sync>;
+
 /// (endpoint, token, tool) of one recorded call.
 pub type CallRecord = (String, String, String);
 
@@ -69,6 +108,8 @@ impl FakeCapability {
             metas: HashMap::new(),
             endpoint_answers: HashMap::new(),
             delays: HashMap::new(),
+            responders: HashMap::new(),
+            responder_calls: Mutex::new(HashMap::new()),
             rendezvous: HashMap::new(),
             waits: HashMap::new(),
             opens: HashMap::new(),
@@ -100,6 +141,8 @@ impl FakeCapability {
             metas: HashMap::new(),
             endpoint_answers: HashMap::new(),
             delays: HashMap::new(),
+            responders: HashMap::new(),
+            responder_calls: Mutex::new(HashMap::new()),
             rendezvous: HashMap::new(),
             waits: HashMap::new(),
             opens: HashMap::new(),
@@ -195,6 +238,13 @@ impl FakeCapability {
     ) -> Self {
         self.endpoint_answers
             .insert((endpoint.to_string(), tool.to_string()), (result, meta));
+        self
+    }
+
+    /// `tool` called at `endpoint` is answered by `responder` (see [`Responder`]): the answer may depend on the arguments the call
+    /// carries and on how many calls came before it. Wins over `with_endpoint_answer`.
+    pub fn with_responder(mut self, endpoint: &str, tool: &str, responder: Responder) -> Self {
+        self.responders.insert((endpoint.to_string(), tool.to_string()), responder);
         self
     }
 
@@ -353,6 +403,87 @@ impl FakeCapability {
             .expect("FakeCapability records mutex poisoned")
             .clone()
     }
+
+    /// The shared body of `call_tool` and `call_tool_with_meta`: the result, and the `_meta` a responder gave it (`None` when no
+    /// responder answered).
+    async fn call_inner(
+        &self,
+        endpoint: &str,
+        token: &str,
+        tool: &str,
+        arguments: serde_json::Value,
+        delegation: Option<&str>,
+        call: &CallContext,
+    ) -> anyhow::Result<(CallResult, Option<Option<serde_json::Value>>)> {
+        self.record(endpoint, token, tool, delegation);
+        self.args
+            .lock()
+            .expect("FakeCapability args mutex poisoned")
+            .push((endpoint.to_string(), arguments.clone()));
+        // The calls are "in flight" from here, so an endpoint delay below is spent INSIDE the window the rendezvous observes. Dropped
+        // unfinished (the call's future was cancelled) each entry counts as `cancelled`.
+        let mut in_flight = Vec::new();
+        for rv in self.rendezvous.get(tool).into_iter().flatten() {
+            in_flight.push(rv.enter().await);
+        }
+        if let Some(gate) = self.waits.get(tool) {
+            gate.wait().await;
+        }
+        let responded = self.responders.get(&(endpoint.to_string(), tool.to_string())).map(|f| {
+            let mut seen = self.responder_calls.lock().expect("FakeCapability responder_calls mutex poisoned");
+            let n = seen.entry((endpoint.to_string(), tool.to_string())).or_default();
+            let at = *n;
+            *n += 1;
+            f(&arguments, at)
+        });
+        if let Some(d) = self.delays.get(endpoint) {
+            tokio::time::sleep(*d).await;
+        }
+        if let Some(r) = responded.as_ref().filter(|r| !r.delay.is_zero()) {
+            tokio::time::sleep(r.delay).await;
+        }
+        self.ctxs
+            .lock()
+            .expect("FakeCapability ctxs mutex poisoned")
+            .push((tool.to_string(), call.clone()));
+        // the canned answer, as a closure so the gate and the rendezvous below see every early return
+        let answer = (|| -> anyhow::Result<(CallResult, Option<Option<serde_json::Value>>)> {
+            if self.unreachable {
+                anyhow::bail!("FakeCapability: endpoint {endpoint} is unreachable");
+            }
+            let injected = *self
+                .call_error
+                .lock()
+                .expect("FakeCapability call_error mutex poisoned");
+            if let Some(e) = Self::typed_with(injected, endpoint, self.call_rpc()) {
+                return Err(e);
+            }
+            if let Some(r) = &responded {
+                if let Some((class, status)) = r.fail {
+                    return Err(Self::typed_with(Some((class, status)), endpoint, None).expect("a failure was asked for"));
+                }
+                return Ok((r.result.clone(), Some(r.meta.clone())));
+            }
+            if let Some((r, _)) = self
+                .endpoint_answers
+                .get(&(endpoint.to_string(), tool.to_string()))
+            {
+                return Ok((r.clone(), None));
+            }
+            self.results
+                .get(tool)
+                .cloned()
+                .map(|r| (r, None))
+                .ok_or_else(|| anyhow::anyhow!("FakeCapability: no canned result for tool '{tool}'"))
+        })();
+        if let Some(gate) = self.opens.get(tool) {
+            gate.open();
+        }
+        for entry in in_flight {
+            entry.finish();
+        }
+        answer
+    }
 }
 
 #[async_trait]
@@ -381,59 +512,8 @@ impl CapabilityClient for FakeCapability {
         delegation: Option<&str>,
         call: &CallContext,
     ) -> anyhow::Result<CallResult> {
-        self.record(endpoint, token, tool, delegation);
-        self.args
-            .lock()
-            .expect("FakeCapability args mutex poisoned")
-            .push((endpoint.to_string(), arguments));
-        // The calls are "in flight" from here, so an endpoint delay below is spent INSIDE the window the rendezvous observes. Dropped
-        // unfinished (the call's future was cancelled) each entry counts as `cancelled`.
-        let mut in_flight = Vec::new();
-        for rv in self.rendezvous.get(tool).into_iter().flatten() {
-            in_flight.push(rv.enter().await);
-        }
-        if let Some(gate) = self.waits.get(tool) {
-            gate.wait().await;
-        }
-        if let Some(d) = self.delays.get(endpoint) {
-            tokio::time::sleep(*d).await;
-        }
-        self.ctxs
-            .lock()
-            .expect("FakeCapability ctxs mutex poisoned")
-            .push((tool.to_string(), call.clone()));
-        // the canned answer, as a closure so the gate and the rendezvous below see every early return
-        let answer = (|| -> anyhow::Result<CallResult> {
-            if self.unreachable {
-                anyhow::bail!("FakeCapability: endpoint {endpoint} is unreachable");
-            }
-            let injected = *self
-                .call_error
-                .lock()
-                .expect("FakeCapability call_error mutex poisoned");
-            if let Some(e) = Self::typed_with(injected, endpoint, self.call_rpc()) {
-                return Err(e);
-            }
-            if let Some((r, _)) = self
-                .endpoint_answers
-                .get(&(endpoint.to_string(), tool.to_string()))
-            {
-                return Ok(r.clone());
-            }
-            self.results
-                .get(tool)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("FakeCapability: no canned result for tool '{tool}'"))
-        })();
-        if let Some(gate) = self.opens.get(tool) {
-            gate.open();
-        }
-        for entry in in_flight {
-            entry.finish();
-        }
-        answer
+        self.call_inner(endpoint, token, tool, arguments, delegation, call).await.map(|(r, _)| r)
     }
-
     #[allow(clippy::too_many_arguments)]
     async fn call_tool_with_meta(
         &self,
@@ -452,12 +532,13 @@ impl CapabilityClient for FakeCapability {
                 tool.to_string(),
                 user_credentials.map(|t| t.expose().to_string()),
             ));
-        let result = self
-            .call_tool(endpoint, token, tool, arguments, delegation, call)
-            .await?;
+        let (result, responded) = self.call_inner(endpoint, token, tool, arguments, delegation, call).await?;
         Ok(crate::capability::CallOutcome {
             result,
-            meta: match self.notice_prefixes.get(&(endpoint.to_string(), tool.to_string())) {
+            meta: if let Some(meta) = responded {
+                meta
+            } else {
+                match self.notice_prefixes.get(&(endpoint.to_string(), tool.to_string())) {
                 Some(prefix) => {
                     let id = call.tool_use_id.clone().unwrap_or_default();
                     match &self.notice_only_for {
@@ -472,6 +553,7 @@ impl CapabilityClient for FakeCapability {
                     },
                     None => self.metas.get(tool).cloned(),
                 },
+                }
             },
         })
     }
