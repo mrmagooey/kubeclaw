@@ -1984,7 +1984,7 @@ async fn handle_inbound_body(
             }
             let reply = crate::secrets::chat::handle_attempt(
                 secret_chat.as_deref(),
-                &deps.pool,
+                &deps,
                 &instance_id,
                 declared,
                 attempt,
@@ -3594,6 +3594,7 @@ mod control_tests {
             crate::secrets::chat::parse_secret_command("/secret acme sk-live-1").unwrap(),
             kubeclaw_store::PrincipalId(uuid::Uuid::from_u128(1)),
             true,
+            false,
             &inbound(),
             None,
         );

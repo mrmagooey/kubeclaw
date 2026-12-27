@@ -550,7 +550,7 @@ text), so surface broker refusals in that shape. A `destination_denied` means th
 deny-list, or a name that resolves only to one).
 
 The user, not the model, enters the key: the tool never asks for it and must never ask the model for it. A `/secret` message does
-not reach the model at all.
+not reach the model at all. On a Signal-like attested channel (a `none` or `adapter_attested` instance) `/secret` needs the operator's grant of `invoke secret:user` first (INSTALL, section 11a).
 
 ## 10. Fetching a public https URL (`public` entries)
 
