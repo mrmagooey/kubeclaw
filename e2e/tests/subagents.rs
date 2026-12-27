@@ -379,9 +379,9 @@ fn background_subagent_chain_stops_at_the_limit() -> Result<()> {
     let started = env.say(&conv, &format!("CALL_TOOL:kubeclaw/start_agent:{}", json!({"profile": "general", "task": "CHAIN_START_AGENT:general"})))?;
     assert!(started.contains("started: subagent general:"), "{started}");
     let refusal = wait_for("the chain refusal", || format!("{:?}", env.tool_rows(&conv)), || {
-        Ok(env.tool_rows(&conv)?.into_iter().find(|r| r == "subagent chain limit reached"))
+        Ok(env.tool_rows(&conv)?.into_iter().find(|r| r == "follow-up chain limit reached"))
     })?;
-    assert_eq!(refusal, "subagent chain limit reached");
+    assert_eq!(refusal, "follow-up chain limit reached");
     let depths = psql_scalar(&format!(
         "SELECT COALESCE(string_agg(t.chain_depth::text, ',' ORDER BY t.created_at, t.id), '') FROM task t JOIN conversation c ON c.id = t.conversation_id \
          WHERE t.source = 'agent' AND c.channel_instance_id = '{CHANNEL}' AND c.conversation_ref = '{conv}'"

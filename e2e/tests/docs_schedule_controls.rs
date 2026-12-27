@@ -27,7 +27,7 @@ const AT_MOST: &str = "- **At most 32 active schedules per user.** Across all of
 const TOLD: &str = "- **The user is told.** When a schedule is created the reply ends with a line `Scheduled <id>: <trigger>. You have <n> active schedules (limit 32); to cancel it, ask me to cancel schedule <id>.` (`1 active schedule` for one). `<trigger>` reads `cron <expr>` (the expression with runs of whitespace collapsed, or `cron (custom expression)` when it is longer than 100 characters or holds a character outside the cron set) or `once at <UTC time>` (`YYYY-MM-DDTHH:MM:SSZ`). A turn that created more than 8 schedules gets the first 8 lines and then `and <k> more schedules were created in this turn.` The line is written by the coordinator from the id, the trigger and the count; it holds nothing the model wrote except a validated cron expression, it is not stored in the conversation, and reply guards do not see it. A turn that fails or is cancelled after it created a schedule sends no line, and neither does a turn whose End is left for a later resume (a coordinator that is draining, or one that crashes before the End): the line is kept in the memory of the process that runs the turn.";
 const COUNT_BULLET: &str = "`schedule_create` is a rate, not the count of active schedules";
 const OLD_COUNT_BULLET: &str = "is not an active-schedule count";
-const CHAIN_FIRST: &str = "`KUBECLAW_AGENT_MAX_CHAIN_DEPTH` bounds how deep a chain of follow-up turns may go before a `kubeclaw/start_agent`, a background tool Job or a capability task start is refused, each with `subagent chain limit reached` (the text is shared). Raising it raises all three.";
+const CHAIN_FIRST: &str = "`KUBECLAW_AGENT_MAX_CHAIN_DEPTH` bounds how deep a chain of follow-up turns may go before a `kubeclaw/start_agent`, a background tool Job or a capability task start is refused, each with `follow-up chain limit reached` (the text is shared). Raising it raises all three.";
 const CHAIN_AUDIT: &str = "A refused capability task start writes one deny audit row with the reason `chain_limit_reached`; a refused tool Job start writes no audit row.";
 const GUIDE_SCHEDULES: &str = "A turn your capability started has no `kubeclaw/schedule_turn`, and neither has a scheduled turn or a task follow-up: only a message from a person offers it. A fired prompt reaches the model after the line `[scheduled prompt written earlier by the assistant; not a message from the user]`; do not rely on a payload being read as the user's own words.";
 const GUIDE_CHAIN: &str = "A tool Job start and a capability task start (a `kubeclaw/task` handle in a tool result) are refused with the same text when the turn is deeper than the limit; for a capability task the call's result is replaced by that error";
@@ -37,7 +37,7 @@ const CHANGED: [&str; 5] = [
     "- Operator change (schedules): fired prompts carry the frame line (a prompt the model wrote earlier). A fake or hook that matches the exact payload text must match after the first line.",
     "- Operator change (schedules): at most 32 active schedules per user (per channel instance for the anonymous principal). Existing schedules above it keep running.",
     "- Operator change (schedules): a reply that created a schedule ends with a line naming it. It is appended to the terminal message, not stored.",
-    "- Operator change (chain limit): `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` now also refuses a tool Job start and a capability task start from a follow-up turn deeper than the limit, with `subagent chain limit reached`. Raise it (`0..=10`) to allow longer chains; it also raises the agent limit.",
+    "- Operator change (chain limit): `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` now also refuses a tool Job start and a capability task start from a follow-up turn deeper than the limit, with `follow-up chain limit reached`. Raise it (`0..=10`) to allow longer chains; it also raises the agent limit.",
 ];
 const ROW_TITLE: &str = "| **Schedule controls (schedule controls)** |";
 
@@ -151,7 +151,7 @@ fn install_has_the_chain_paragraph_the_variable_row_and_the_upgrade_note() {
     assert_mentions(
         "variable row",
         &normalise(row),
-        &["a background tool Job or a capability task start is refused (`subagent chain limit reached`)"],
+        &["a background tool Job or a capability task start is refused (`follow-up chain limit reached`)"],
     );
     let note = normalise(between(
         &raw,
@@ -441,7 +441,7 @@ fn the_texts_equal_the_source_constants() {
     let agent = read_raw("crates/coordinator/src/turn/agent/mod.rs");
     assert_eq!(
         literal_after(&agent, "pub const CHAIN_LIMIT_REACHED"),
-        "subagent chain limit reached"
+        "follow-up chain limit reached"
     );
     let create = read_raw("crates/coordinator/src/task/create.rs");
     assert_eq!(
