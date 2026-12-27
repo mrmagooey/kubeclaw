@@ -151,6 +151,9 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS` (comma-separated CIDRs, at most 64 entries) plus the built-in always-denied ranges, sorted and
     /// deduplicated: the ranges a per-task policy never allows. Parsed with the gate off too.
     pub task_network_policy_deny_cidrs: Vec<ipnet::IpNet>,
+    /// `KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS` (comma-separated CIDRs, at most 64 entries, default empty; sorted and deduplicated, no built-in ranges):
+    /// with the gate on, a task scope's `cidr` target must equal or lie inside one of these. Parsed with the gate off too.
+    pub task_network_policy_allow_cidrs: Vec<ipnet::IpNet>,
     /// `KUBECLAW_VOLUME_MAX_MIB` (default 10240, `64..=1048576`, V3): the ceiling of a volume class's `size_mib`.
     pub volume_max_mib: u64,
     /// `KUBECLAW_VOLUME_PER_PRINCIPAL` (default 10, `1..=100`, V8): volume rows per principal, erasing ones included.
@@ -423,6 +426,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("volumes", &self.volumes)
             .field("task_network_policies", &self.task_network_policies)
             .field("task_network_policy_deny_cidrs", &self.task_network_policy_deny_cidrs)
+            .field("task_network_policy_allow_cidrs", &self.task_network_policy_allow_cidrs)
             .field("volume_max_mib", &self.volume_max_mib)
             .field("volume_per_principal", &self.volume_per_principal)
             .field("volume_principal_max_mib", &self.volume_principal_max_mib)
@@ -763,12 +767,11 @@ impl CoordinatorConfig {
             parse_warm_pod_caps(lookup)?;
         let volumes = parse_true_false("KUBECLAW_VOLUMES", lookup("KUBECLAW_VOLUMES").as_deref(), false)?;
         let (volume_max_mib, volume_per_principal, volume_principal_max_mib, volume_total) = parse_volume_limits(lookup)?;
-        let (task_network_policies, task_network_policy_deny_cidrs) = parse_task_network_policy(lookup)?;
+        let (task_network_policies, task_network_policy_deny_cidrs, task_network_policy_allow_cidrs) = parse_task_network_policy(lookup)?;
         let approval_ui_url = parse_approval_ui_url(lookup("KUBECLAW_APPROVAL_UI_URL").as_deref())?;
         let db_max_connections = parse_db_max_connections(lookup("KUBECLAW_DB_MAX_CONNECTIONS").as_deref())?;
         let agent_max_per_turn = parse_agent_max_per_turn(lookup("KUBECLAW_AGENT_MAX_PER_TURN").as_deref())?;
-        let agent_max_deadline_seconds =
-            parse_agent_max_deadline_seconds(lookup("KUBECLAW_AGENT_MAX_DEADLINE_SECONDS").as_deref())?;
+        let agent_max_deadline_seconds = parse_agent_max_deadline_seconds(lookup("KUBECLAW_AGENT_MAX_DEADLINE_SECONDS").as_deref())?;
         let (agent_max_background, agent_max_per_task, capability_tool_timeout_max_seconds, agent_max_iterations) = parse_agent_run_caps(lookup)?;
         let (capability_parked_per_task, capability_parked_per_user, capability_parks_per_hour) = parse_capability_park_caps(lookup)?;
         let (agent_max_chain_depth, agent_max_run_depth) = parse_agent_depths(lookup)?;
@@ -822,6 +825,7 @@ impl CoordinatorConfig {
             volumes,
             task_network_policies,
             task_network_policy_deny_cidrs,
+            task_network_policy_allow_cidrs,
             volume_max_mib,
             volume_per_principal,
             volume_principal_max_mib,
@@ -1814,16 +1818,45 @@ fn parse_retention_windows(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) 
     Ok([r_audit_days, r_outbox_days, r_task_result_days, r_agent_run_days, r_turn_days, r_usage_days])
 }
 
-/// `KUBECLAW_TASK_NETWORK_POLICIES` and `KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS`: the gate and the deny list with the built-in ranges
-/// merged in. The list is parsed with the gate off too (a malformed value is always an error); the gate on with no listed range is a startup error.
-fn parse_task_network_policy(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<(bool, Vec<ipnet::IpNet>)> {
+/// `KUBECLAW_TASK_NETWORK_POLICIES`, `KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS` and `KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS`: the gate, the deny
+/// list with the built-in ranges merged in, and the allow list (sorted, deduplicated, no built-in ranges). The lists are parsed with the gate off
+/// too (a malformed value is always an error); the gate on with no listed deny range is a startup error, while an empty allow list is not
+/// (see `allow_list_warning`).
+fn parse_task_network_policy(
+    lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> anyhow::Result<(bool, Vec<ipnet::IpNet>, Vec<ipnet::IpNet>)> {
     const DENY: &str = "KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS";
+    const ALLOW: &str = "KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS";
     let gate = parse_true_false("KUBECLAW_TASK_NETWORK_POLICIES", lookup("KUBECLAW_TASK_NETWORK_POLICIES").as_deref(), false)?;
     let listed = parse_cidr_list(DENY, lookup(DENY).as_deref())?;
     if gate && listed.is_empty() {
         anyhow::bail!("KUBECLAW_TASK_NETWORK_POLICIES=true needs {DENY}");
     }
-    Ok((gate, merge_deny_cidrs(listed)))
+    let mut allow = parse_cidr_list(ALLOW, lookup(ALLOW).as_deref())?;
+    allow.sort();
+    allow.dedup();
+    Ok((gate, merge_deny_cidrs(listed), allow))
+}
+
+/// The startup warning of the gate on with an empty allow list (every `cidr` target is then refused), `None` otherwise. Not an error.
+pub const ALLOW_LIST_EMPTY_WARNING: &str =
+    "KUBECLAW_TASK_NETWORK_POLICIES is on and KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS is empty: every cidr target of a task scope is refused until you list the ranges a scope may name";
+
+pub fn allow_list_warning(gate: bool, allow: &[ipnet::IpNet]) -> Option<&'static str> {
+    (gate && allow.is_empty()).then_some(ALLOW_LIST_EMPTY_WARNING)
+}
+
+/// One startup warning per allow-list entry that equals or lies inside a deny range (the entry can never be used: deny wins). Not an error.
+pub fn allow_inside_deny_warnings(allow: &[ipnet::IpNet], deny: &[ipnet::IpNet]) -> Vec<String> {
+    allow
+        .iter()
+        .filter_map(|a| {
+            let d = deny.iter().find(|d| d.contains(a))?;
+            Some(format!(
+                "KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS entry {a} lies inside the denied range {d}: a scope can never name it"
+            ))
+        })
+        .collect()
 }
 
 /// Parses `KUBECLAW_APPROVAL_UI_URL` (docs/specs/2026-11-25-v2-parked-approval-notices.md A6): unset = no link; otherwise an `https` URL with a
@@ -1922,6 +1955,7 @@ mod tests {
         "KUBECLAW_VOLUMES",
         "KUBECLAW_TASK_NETWORK_POLICIES",
         "KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS",
+        "KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS",
         "KUBECLAW_VOLUME_MAX_MIB",
         "KUBECLAW_VOLUME_PER_PRINCIPAL",
         "KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB",
@@ -2443,6 +2477,96 @@ mod tests {
         clear_all();
     }
 
+    fn parse_policy(vars: &[(&str, &str)]) -> anyhow::Result<(bool, Vec<ipnet::IpNet>, Vec<ipnet::IpNet>)> {
+        let owned: Vec<(String, std::ffi::OsString)> = vars.iter().map(|(k, v)| (k.to_string(), std::ffi::OsString::from(v))).collect();
+        parse_task_network_policy(&|k| owned.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()))
+    }
+
+    #[test]
+    fn allow_list_parses_like_the_deny_list() {
+        const ALLOW: &str = "KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS";
+        let deny = ("KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS", "10.0.0.0/8");
+        for gate in ["true", "false"] {
+            let g = ("KUBECLAW_TASK_NETWORK_POLICIES", gate);
+            assert!(parse_policy(&[g, deny]).unwrap().2.is_empty(), "unset");
+            assert!(parse_policy(&[g, deny, (ALLOW, "")]).unwrap().2.is_empty(), "empty");
+            assert_eq!(parse_policy(&[g, deny, (ALLOW, "192.0.2.0/24")]).unwrap().2, vec![net("192.0.2.0/24")]);
+            assert_eq!(parse_policy(&[g, deny, (ALLOW, "2001:db8::/32")]).unwrap().2, vec![net("2001:db8::/32")]);
+        }
+        let many = |n: usize| (0..n).map(|i| format!("198.51.{i}.0/24")).collect::<Vec<_>>().join(",");
+        assert_eq!(parse_policy(&[deny, (ALLOW, &many(64))]).unwrap().2.len(), 64);
+        assert!(parse_policy(&[deny, (ALLOW, &many(65))]).unwrap_err().to_string().contains(ALLOW));
+        for bad in ["192.0.2.1/24", "nonsense", "192.0.2.0/24,", ",192.0.2.0/24"] {
+            for gate in ["true", "false"] {
+                let err = parse_policy(&[("KUBECLAW_TASK_NETWORK_POLICIES", gate), deny, (ALLOW, bad)]).unwrap_err().to_string();
+                assert!(err.contains(ALLOW), "{bad}: {err}");
+            }
+        }
+        use std::os::unix::ffi::OsStringExt;
+        let bytes = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+        let err = parse_task_network_policy(&|k| match k {
+            ALLOW => Some(bytes.clone()),
+            "KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS" => Some("10.0.0.0/8".into()),
+            _ => None,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(ALLOW), "{err}");
+        let got = parse_policy(&[deny, (ALLOW, "198.51.100.0/24, 192.0.2.0/24,198.51.100.0/24")]).unwrap().2;
+        assert_eq!(got, vec![net("192.0.2.0/24"), net("198.51.100.0/24")], "sorted and deduplicated");
+        let (_, deny_list, allow) = parse_policy(&[deny, (ALLOW, "192.0.2.0/24")]).unwrap();
+        assert!(deny_list.contains(&net("169.254.0.0/16")) && allow.iter().all(|a| !deny_list.contains(a)), "built-ins stay out of the allow list");
+    }
+
+    #[test]
+    fn gate_on_with_an_empty_allow_list_is_not_a_startup_error() {
+        let gate = ("KUBECLAW_TASK_NETWORK_POLICIES", "true");
+        let (on, _, allow) = parse_policy(&[gate, ("KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS", "10.0.0.0/8")]).unwrap();
+        assert!(on && allow.is_empty());
+        let err = parse_policy(&[gate]).unwrap_err().to_string();
+        assert!(err.contains("needs KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS"), "{err}");
+    }
+
+    #[test]
+    fn allow_list_warning_table() {
+        let some = [net("192.0.2.0/24")];
+        assert_eq!(allow_list_warning(false, &[]), None);
+        assert_eq!(allow_list_warning(false, &some), None);
+        assert_eq!(allow_list_warning(true, &[]), Some(ALLOW_LIST_EMPTY_WARNING));
+        assert_eq!(allow_list_warning(true, &some), None);
+    }
+
+    #[test]
+    fn an_allow_entry_inside_a_deny_range_warns_and_is_not_an_error() {
+        let deny = merge_deny_cidrs(vec![net("10.0.0.0/8")]);
+        assert!(allow_inside_deny_warnings(&[net("192.0.2.0/24")], &deny).is_empty());
+        let w = allow_inside_deny_warnings(&[net("10.1.0.0/16"), net("192.0.2.0/24"), net("10.0.0.0/8"), net("169.254.1.0/24")], &deny);
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert!(w[0].contains("10.1.0.0/16") && w[0].contains("10.0.0.0/8") && w[0].contains("KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS"));
+        assert!(w[2].contains("169.254.1.0/24"));
+        // Startup proceeds: the parser accepts such a list.
+        let (_, _, allow) = parse_policy(&[
+            ("KUBECLAW_TASK_NETWORK_POLICIES", "true"),
+            ("KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS", "10.0.0.0/8"),
+            ("KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS", "10.1.0.0/16"),
+        ])
+        .unwrap();
+        assert_eq!(allow, vec![net("10.1.0.0/16")]);
+    }
+
+    #[test]
+    fn debug_output_lists_the_allow_list() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_required_env();
+        std::env::set_var("KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS", "192.0.2.0/24");
+        let c = CoordinatorConfig::from_env().unwrap();
+        assert_eq!(c.task_network_policy_allow_cidrs, vec![net("192.0.2.0/24")]);
+        let dbg = format!("{c:?}");
+        assert!(dbg.contains("task_network_policy_allow_cidrs") && dbg.contains("192.0.2.0/24"), "{dbg}");
+        clear_all();
+    }
+
     #[test]
     fn deny_cidrs_reject_host_bits_empty_entries_and_more_than_64() {
         const VAR: &str = "KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS";
@@ -2544,6 +2668,7 @@ mod tests {
             volumes: false,
             task_network_policies: false,
             task_network_policy_deny_cidrs: builtin_deny_cidrs(),
+            task_network_policy_allow_cidrs: Vec::new(),
             volume_max_mib: DEFAULT_VOLUME_MAX_MIB,
             volume_per_principal: 10,
             volume_principal_max_mib: 20_480,

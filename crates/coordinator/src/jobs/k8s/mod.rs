@@ -52,6 +52,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub struct TaskPolicyConfig {
     pub enabled: bool,
     pub deny: Vec<ipnet::IpNet>,
+    /// The ranges a scope's `cidr` target must equal or lie inside.
+    pub allow: Vec<ipnet::IpNet>,
 }
 
 pub struct K8sJobRunner {

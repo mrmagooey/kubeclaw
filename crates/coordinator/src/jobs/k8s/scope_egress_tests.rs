@@ -29,6 +29,7 @@ fn gated(r: K8sJobRunner) -> K8sJobRunner {
     r.with_task_network_policies(TaskPolicyConfig {
         enabled: true,
         deny: crate::config::builtin_deny_cidrs(),
+        allow: Vec::new(),
     })
 }
 

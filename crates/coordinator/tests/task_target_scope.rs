@@ -356,6 +356,7 @@ async fn deny_http(enabled: bool, deny: &str) -> (W, Http) {
         task_network_policies: Some(kubeclaw_coordinator::turn::control::TaskNetworkPolicies {
             enabled,
             deny: vec![deny.parse().unwrap()],
+            allow: Vec::new(),
         }),
         ..Opts::default()
     })
@@ -648,6 +649,7 @@ mod calls {
         kubeclaw_coordinator::turn::control::TaskNetworkPolicies {
             enabled,
             deny: vec!["169.254.0.0/16".parse().unwrap()],
+            allow: Vec::new(),
         }
     }
 

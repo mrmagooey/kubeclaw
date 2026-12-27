@@ -52,8 +52,11 @@ fn deps_with(
     let mut d = test_deps(pool.clone());
     d.jobs = fake.clone();
     d.turn_control = Arc::new(
-        TurnControl::new(Duration::from_secs(60))
-            .with_task_network_policies(TaskNetworkPolicies { enabled: on, deny }),
+        TurnControl::new(Duration::from_secs(60)).with_task_network_policies(TaskNetworkPolicies {
+            enabled: on,
+            deny,
+            allow: Vec::new(),
+        }),
     );
     d.background = Arc::new(
         BackgroundJobs::new(BackgroundConfig::default())
