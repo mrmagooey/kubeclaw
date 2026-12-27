@@ -3047,7 +3047,7 @@ async fn children_hidden_from_model_tools_visible_to_admin() {
     );
 
     // The operator's store-level view shows it with its parent.
-    let all = task::list_tasks_admin(&w.pool, None, None, 50, None, None)
+    let all = task::list_tasks_admin(&w.pool, None, None, 50, None, None, None, None)
         .await
         .unwrap();
     let row = all
@@ -3058,9 +3058,18 @@ async fn children_hidden_from_model_tools_visible_to_admin() {
         (row.source.as_str(), row.parent_task_id),
         ("agent", Some(w.parent.id.0))
     );
-    let of_parent = task::list_tasks_admin(&w.pool, None, None, 50, None, Some(w.parent.id.0))
-        .await
-        .unwrap();
+    let of_parent = task::list_tasks_admin(
+        &w.pool,
+        None,
+        None,
+        50,
+        None,
+        Some(w.parent.id.0),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         of_parent.iter().map(|t| t.id.0).collect::<Vec<_>>(),
         vec![id]

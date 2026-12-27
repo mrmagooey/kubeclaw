@@ -1287,6 +1287,7 @@ pub async fn list_conversation_tasks(
 
 /// Operator list, newest first, optionally filtered; `username` is joined in. Keyset-paginated: `after` is the
 /// `(created_at, id)` of the last row of the previous page.
+#[allow(clippy::too_many_arguments)]
 pub async fn list_tasks_admin(
     pool: &PgPool,
     principal: Option<PrincipalId>,
@@ -1294,12 +1295,15 @@ pub async fn list_tasks_admin(
     limit: i64,
     after: Option<(chrono::DateTime<chrono::Utc>, uuid::Uuid)>,
     parent: Option<uuid::Uuid>,
+    source: Option<&str>,
+    capability: Option<&str>,
 ) -> anyhow::Result<Vec<TaskRow>> {
     let raw: Vec<TaskRowRaw> = sqlx::query_as(
         r#"SELECT t.*, u.username FROM task t LEFT JOIN "user" u ON u.id = t.principal
            WHERE ($1::uuid IS NULL OR t.principal = $1) AND ($2::text IS NULL OR t.status = $2)
              AND ($3::timestamptz IS NULL OR (t.created_at, t.id) < ($3, $4::uuid))
              AND ($6::uuid IS NULL OR t.parent_task_id = $6)
+             AND ($7::text IS NULL OR t.source = $7) AND ($8::text IS NULL OR t.capability = $8)
            ORDER BY t.created_at DESC, t.id DESC LIMIT $5"#,
     )
     .bind(principal.map(|p| p.0))
@@ -1308,6 +1312,8 @@ pub async fn list_tasks_admin(
     .bind(after.map(|a| a.1))
     .bind(limit)
     .bind(parent)
+    .bind(source)
+    .bind(capability)
     .fetch_all(pool)
     .await?;
     rows(raw)

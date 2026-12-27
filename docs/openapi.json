@@ -28709,6 +28709,29 @@
               "format": "uuid",
               "type": "string"
             }
+          },
+          {
+            "description": "Only tasks started from this source; implied by `capability`.",
+            "in": "query",
+            "name": "source",
+            "required": false,
+            "schema": {
+              "enum": [
+                "capability",
+                "job",
+                "agent"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only tasks of this capability; implies `source=capability`.",
+            "in": "query",
+            "name": "capability",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -28760,7 +28783,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `invalid_status`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `conflicting_parameters`, `duplicate_parameter`, `invalid_capability`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `invalid_source`, `invalid_status`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {

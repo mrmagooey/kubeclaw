@@ -573,3 +573,201 @@ async fn task_object_has_progress_and_cancel_reason_keys() {
         assert!(v.as_object().unwrap().contains_key(k), "{k}: {v}");
     }
 }
+
+/// A task row of any source on `chan-a` / `c1`; `capability` is the capability name, the tool or the profile.
+async fn sourced_task(pool: &PgPool, who: uuid::Uuid, conv: uuid::Uuid, source: &str, capability: &str) -> uuid::Uuid {
+    let id = uuid::Uuid::new_v4();
+    let key = if source == "capability" { format!("ext-{id}") } else { format!("{source}:{id}") };
+    sqlx::query(
+        "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
+         conversation_ref, conversation_id, origin_turn_id, description, deadline_at) \
+         VALUES ($1, $2, $3, $4, $4, $5, 'chan-a', 'c1', $6, 't0', 'd', now() + interval '1 hour')",
+    )
+    .bind(id)
+    .bind(source)
+    .bind(capability)
+    .bind(key)
+    .bind(who)
+    .bind(conv)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+impl Tasks {
+    async fn status_get(&self, path: &str) -> (u16, Value) {
+        let r = self.c.get(format!("http://{}{path}", self.addr)).bearer_auth(&self.tok).send().await.unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+    async fn ids(&self, path: &str) -> Vec<String> {
+        let (s, v) = self.status_get(path).await;
+        assert_eq!(s, 200, "{path}: {v}");
+        v["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap().to_string()).collect()
+    }
+}
+
+struct Mixed {
+    t: Tasks,
+    cap_echo: uuid::Uuid,
+    cap_other: uuid::Uuid,
+    job: uuid::Uuid,
+    agent_echo: uuid::Uuid,
+    alice: uuid::Uuid,
+    pool: PgPool,
+    _g: kubeclaw_test_support::Guard,
+}
+
+async fn mixed() -> Mixed {
+    let (pool, g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice", None, "active").await;
+    let bob = insert_user(&pool, "bob", None, "active").await;
+    insert_channel(&pool, "chan-a", "none").await;
+    let conv = load_or_create_conversation(&pool, "chan-a", "c1").await.unwrap().0;
+    let cap_echo = sourced_task(&pool, alice, conv, "capability", "echo").await;
+    let cap_other = sourced_task(&pool, bob, conv, "capability", "other").await;
+    let job = sourced_task(&pool, alice, conv, "job", "some-tool").await;
+    // A profile named like the capability: it must not be listed under `capability=echo`.
+    let agent_echo = sourced_task(&pool, alice, conv, "agent", "echo").await;
+    let t = tasks_world(&pool).await;
+    Mixed { t, cap_echo, cap_other, job, agent_echo, alice, pool, _g: g }
+}
+
+fn s(id: uuid::Uuid) -> String {
+    id.to_string()
+}
+
+#[tokio::test]
+async fn capability_filter_lists_only_capability_started_tasks_of_that_name() {
+    let m = mixed().await;
+    assert_eq!(m.t.ids("/admin/tasks?capability=echo").await, vec![s(m.cap_echo)]);
+    assert_eq!(m.t.ids("/admin/tasks?capability=other").await, vec![s(m.cap_other)]);
+    assert_eq!(m.t.ids("/admin/tasks?capability=echo&source=capability").await, vec![s(m.cap_echo)]);
+}
+
+#[tokio::test]
+async fn source_filter() {
+    let m = mixed().await;
+    assert_eq!(m.t.ids("/admin/tasks?source=capability").await, vec![s(m.cap_other), s(m.cap_echo)]);
+    assert_eq!(m.t.ids("/admin/tasks?source=job").await, vec![s(m.job)]);
+    assert_eq!(m.t.ids("/admin/tasks?source=agent").await, vec![s(m.agent_echo)]);
+    let all = m.t.ids("/admin/tasks").await;
+    assert_eq!(all, vec![s(m.agent_echo), s(m.job), s(m.cap_other), s(m.cap_echo)]);
+}
+
+#[tokio::test]
+async fn status_filter_is_still_the_stored_status() {
+    let m = mixed().await;
+    sqlx::query("UPDATE task SET deadline_at = now() - interval '1 hour' WHERE id = $1")
+        .bind(m.cap_echo)
+        .execute(&m.pool)
+        .await
+        .unwrap();
+    let (_, v) = m.t.status_get(&format!("/admin/tasks/{}", m.cap_echo)).await;
+    assert_eq!(v["status"], "running");
+    assert!(m.t.ids("/admin/tasks?capability=echo&status=running").await.contains(&s(m.cap_echo)));
+    assert!(m.t.ids("/admin/tasks?capability=echo&status=timed_out").await.is_empty());
+}
+
+#[tokio::test]
+async fn conflicting_parameters_and_invalid_codes() {
+    let m = mixed().await;
+    let code = |path: &'static str| {
+        let t = &m.t;
+        async move {
+            let (st, v) = t.status_get(path).await;
+            (st, v["code"].as_str().map(str::to_string), v["field"].as_str().map(str::to_string))
+        }
+    };
+    let want = |c: &str, f: Option<&str>| (400, Some(c.to_string()), f.map(str::to_string));
+    assert_eq!(code("/admin/tasks?source=usage").await, want("invalid_source", Some("source")));
+    assert_eq!(code("/admin/tasks?source=").await, want("invalid_source", Some("source")));
+    assert_eq!(code("/admin/tasks?capability=Bad%20Name").await, want("invalid_capability", Some("capability")));
+    assert_eq!(code("/admin/tasks?capability=").await, want("invalid_capability", Some("capability")));
+    assert_eq!(code("/admin/tasks?capability=echo&source=job").await.1.as_deref(), Some("conflicting_parameters"));
+    assert_eq!(code("/admin/tasks?capability=echo&source=agent").await.1.as_deref(), Some("conflicting_parameters"));
+    assert_eq!(code("/admin/tasks?source=usage&capability=Bad%20Name").await, want("invalid_source", Some("source")));
+    assert_eq!(code("/admin/tasks?status=nope&source=usage").await.1.as_deref(), Some("invalid_status"));
+    // Validation precedes the user lookup: an unknown user with a bad source is a 400, not a 404.
+    assert_eq!(code("/admin/tasks?user=nobody&source=usage").await, want("invalid_source", Some("source")));
+    assert_eq!(code("/admin/tasks?user=nobody&capability=echo").await.0, 404);
+}
+
+#[tokio::test]
+async fn the_filters_need_the_tasks_grant() {
+    let m = mixed().await;
+    let other = insert_local_user(&m.pool, "quota-admin", "pw-quota-admin").await;
+    grant_role_verb(&m.pool, "user", &other.to_string(), "admin", "admin:quota").await;
+    let tok = http_login(m.t.addr, "quota-admin", "pw-quota-admin").await;
+    for q in ["capability=echo", "source=usage", "capability=Bad%20Name"] {
+        let r = m.t.c.get(format!("http://{}/admin/tasks?{q}", m.t.addr)).bearer_auth(&tok).send().await.unwrap();
+        assert_eq!(r.status(), 403, "{q}");
+    }
+}
+
+#[tokio::test]
+async fn erased_tasks_are_still_listed_by_the_admin_list() {
+    let m = mixed().await;
+    sqlx::query(
+        "UPDATE task SET conversation_ref = 'erased:principal', cancelled_by = 'system:principal_erased', \
+         status = 'cancelled', ended_at = now() WHERE id = $1",
+    )
+    .bind(m.cap_echo)
+    .execute(&m.pool)
+    .await
+    .unwrap();
+    for q in ["", "?capability=echo", "?source=capability"] {
+        let (st, v) = m.t.status_get(&format!("/admin/tasks{q}")).await;
+        assert_eq!(st, 200);
+        let item = v["items"].as_array().unwrap().iter().find(|i| i["id"] == s(m.cap_echo)).unwrap_or_else(|| panic!("{q}: {v}"));
+        assert_eq!(item["conversation_ref"], "erased:principal");
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_well_formed_capability_is_an_empty_page() {
+    let m = mixed().await;
+    let (st, v) = m.t.status_get("/admin/tasks?capability=nobody_has_it").await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["items"], json!([]));
+    assert!(v["next_cursor"].is_null());
+}
+
+#[tokio::test]
+async fn capability_and_user_and_status_compose() {
+    let m = mixed().await;
+    assert_eq!(m.t.ids("/admin/tasks?capability=echo&user=alice&status=running").await, vec![s(m.cap_echo)]);
+    assert!(m.t.ids("/admin/tasks?capability=echo&user=bob&status=running").await.is_empty());
+    assert!(m.t.ids("/admin/tasks?capability=echo&user=alice&status=cancelled").await.is_empty());
+    let _ = m.alice;
+}
+
+#[tokio::test]
+async fn paging_with_a_filter_follows_next_cursor() {
+    let m = mixed().await;
+    let conv: uuid::Uuid = sqlx::query_scalar("SELECT conversation_id FROM task WHERE id = $1")
+        .bind(m.cap_echo)
+        .fetch_one(&m.pool)
+        .await
+        .unwrap();
+    let mut want = vec![m.cap_echo];
+    for _ in 0..4 {
+        want.insert(0, sourced_task(&m.pool, m.alice, conv, "capability", "echo").await);
+    }
+    let mut got = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let q = match &cursor {
+            Some(c) => format!("/admin/tasks?capability=echo&limit=2&cursor={c}"),
+            None => "/admin/tasks?capability=echo&limit=2".to_string(),
+        };
+        let (st, v) = m.t.status_get(&q).await;
+        assert_eq!(st, 200, "{v}");
+        got.extend(v["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap().to_string()));
+        match v["next_cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_string()),
+            None => break,
+        }
+    }
+    assert_eq!(got, want.into_iter().map(s).collect::<Vec<_>>());
+}

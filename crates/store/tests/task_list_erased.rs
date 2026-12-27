@@ -82,7 +82,7 @@ fn erased_markers(cancelled_by: Option<&str>, conversation_ref: &str) -> bool {
 }
 
 async fn all_admin(w: &World) -> Vec<task::TaskRow> {
-    task::list_tasks_admin(&w.pool, None, None, 500, None, None)
+    task::list_tasks_admin(&w.pool, None, None, 500, None, None, None, None)
         .await
         .unwrap()
 }
@@ -274,4 +274,48 @@ async fn own_list_status_filters_use_the_effective_status() {
     assert_eq!(filtered["overdue"], ["timed_out"]);
     assert_eq!(filtered["live"], ["running"]);
     assert_eq!(filtered["timed"], ["timed_out"]);
+}
+
+#[tokio::test]
+async fn admin_list_filters_by_source_and_capability() {
+    let w = world().await;
+    let a = created(&w, "capability", "echo", "e1").await;
+    let b = created(&w, "capability", "other", "o1").await;
+    let j = created(&w, "job", "some-tool", "j1").await;
+    let g = created(&w, "agent", "echo", "g1").await;
+    let ids = |rows: Vec<task::TaskRow>| {
+        let mut v: Vec<_> = rows.into_iter().map(|r| r.id).collect();
+        v.sort_by_key(|i| i.0);
+        v
+    };
+    let sorted = |mut v: Vec<task::TaskId>| {
+        v.sort_by_key(|i| i.0);
+        v
+    };
+    let list = |source: Option<&'static str>, capability: Option<&'static str>| {
+        let pool = w.pool.clone();
+        async move {
+            task::list_tasks_admin(&pool, None, None, 100, None, None, source, capability)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        ids(list(None, None).await),
+        sorted(vec![a.id, b.id, j.id, g.id])
+    );
+    assert_eq!(
+        ids(list(Some("capability"), None).await),
+        sorted(vec![a.id, b.id])
+    );
+    assert_eq!(ids(list(Some("job"), None).await), vec![j.id]);
+    assert_eq!(
+        ids(list(None, Some("echo")).await),
+        sorted(vec![a.id, g.id])
+    );
+    assert_eq!(
+        ids(list(Some("capability"), Some("echo")).await),
+        vec![a.id]
+    );
+    assert!(list(Some("job"), Some("echo")).await.is_empty());
 }

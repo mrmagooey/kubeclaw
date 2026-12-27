@@ -1631,15 +1631,24 @@ async fn list_tasks_admin_parent_filter_and_external_ids() {
     let w = world().await;
     let (parent, kids) = parent_with_children(&w, 2).await;
     let other = capability_task(&w, "parent-2").await;
-    let of_parent = task::list_tasks_admin(&w.pool, None, None, 100, None, Some(parent.id.0))
-        .await
-        .unwrap();
+    let of_parent = task::list_tasks_admin(
+        &w.pool,
+        None,
+        None,
+        100,
+        None,
+        Some(parent.id.0),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut got: Vec<_> = of_parent.iter().map(|t| t.id.0).collect();
     got.sort();
     let mut want: Vec<_> = kids.iter().map(|t| t.id.0).collect();
     want.sort();
     assert_eq!(got, want);
-    let all = task::list_tasks_admin(&w.pool, None, None, 100, None, None)
+    let all = task::list_tasks_admin(&w.pool, None, None, 100, None, None, None, None)
         .await
         .unwrap();
     assert_eq!(all.len(), 4);

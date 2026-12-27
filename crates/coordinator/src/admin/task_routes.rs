@@ -34,10 +34,49 @@ pub(crate) struct ListTasksQuery {
     user: Option<String>,
     status: Option<String>,
     parent_task: Option<String>,
+    source: Option<String>,
+    capability: Option<String>,
     limit: Option<u32>,
     cursor: Option<String>,
 }
 strict_page!(ListTasksQuery);
+
+/// The `source` and `capability` filters of the list, as the `source` column value to match and the capability name. A
+/// capability implies `source = 'capability'` and conflicts with `job` and `agent`.
+fn parse_source_filters(
+    source: Option<&str>,
+    capability: Option<&str>,
+) -> Result<(Option<&'static str>, Option<String>), AdminError> {
+    let source = match source {
+        None => None,
+        Some("capability") => Some("capability"),
+        Some("job") => Some("job"),
+        Some("agent") => Some("agent"),
+        Some(_) => {
+            return Err(AdminError::bad_request("invalid_source", "`source` is not a task source").with_field("source"))
+        }
+    };
+    let capability = match capability {
+        None => None,
+        Some(c) if crate::agent_names::valid_capability_name(c) => Some(c.to_string()),
+        Some(_) => {
+            return Err(
+                AdminError::bad_request("invalid_capability", "`capability` is not a capability name").with_field("capability")
+            )
+        }
+    };
+    if capability.is_some() {
+        if matches!(source, Some("job") | Some("agent")) {
+            return Err(AdminError::bad_request(
+                "conflicting_parameters",
+                "capability implies source=capability and conflicts with source=job and source=agent",
+            )
+            .with_field("capability"));
+        }
+        return Ok((Some("capability"), capability));
+    }
+    Ok((source, None))
+}
 
 /// One entry of the admin views. The list never carries `result_content`; `GET :id` adds it while retained. `users` holds the owner
 /// and the cancelling user of every row of the page (one lookup).
@@ -125,6 +164,7 @@ pub async fn list_tasks_route(
                 .ok_or_else(|| AdminError::bad_request("invalid_status", "unknown status").with_field("status"))?,
         ),
     };
+    let (source, capability) = parse_source_filters(q.source.as_deref(), q.capability.as_deref())?;
     let filter = match &q.user {
         Some(username) => {
             let id: Option<uuid::Uuid> =
@@ -143,7 +183,7 @@ pub async fn list_tasks_route(
             AdminError::bad_request("invalid_id", "parent_task must be a UUID").with_field("parent_task")
         })?),
     };
-    let rows = task::list_tasks_admin(&state.pool, filter, status, page.limit + 1, after, parent)
+    let rows = task::list_tasks_admin(&state.pool, filter, status, page.limit + 1, after, parent, source, capability.as_deref())
         .await
         .map_err(internal)?;
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id.0));
@@ -323,7 +363,9 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
             .query("user", string(), "Only tasks of this user (username).")
             .query("status", enum_of(&super::openapi::enums::task_statuses()), "Only tasks in this status.")
             .query("parent_task", uuid(), "Only tasks that are children of this task.")
-            .errors(&["invalid_id"])
+            .query("source", enum_of(&["capability", "job", "agent"]), "Only tasks started from this source; implied by `capability`.")
+            .query("capability", string(), "Only tasks of this capability; implies `source=capability`.")
+            .errors(&["invalid_id", "invalid_source", "invalid_capability", "conflicting_parameters"])
             .ok(200, page(item())),
         doc("GET", "/admin/tasks/:id", "One task.", "tasks").ok(200, full()),
         doc("GET", "/admin/tasks/:id/tree", "A task with its child tasks and their runs (also needs read on agent runs; at most 256 children).", "tasks")
@@ -336,6 +378,33 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fault(source: Option<&str>, capability: Option<&str>) -> Option<(String, Option<String>)> {
+        parse_source_filters(source, capability).err().map(|e| (e.code, e.field))
+    }
+
+    #[test]
+    fn list_filter_validation_table() {
+        for s in ["capability", "job", "agent"] {
+            assert_eq!(parse_source_filters(Some(s), None).unwrap(), (Some(s), None));
+        }
+        for s in ["Capability", "", "usage"] {
+            assert_eq!(fault(Some(s), None), Some(("invalid_source".into(), Some("source".into()))), "{s:?}");
+        }
+        assert_eq!(parse_source_filters(None, Some("echo")).unwrap(), (Some("capability"), Some("echo".into())));
+        let long = "a".repeat(300);
+        for c in ["Bad Name", "", long.as_str()] {
+            assert_eq!(fault(None, Some(c)), Some(("invalid_capability".into(), Some("capability".into()))), "{c:?}");
+        }
+        for s in ["job", "agent"] {
+            assert_eq!(fault(Some(s), Some("echo")).unwrap().0, "conflicting_parameters");
+        }
+        assert_eq!(
+            parse_source_filters(Some("capability"), Some("echo")).unwrap(),
+            (Some("capability"), Some("echo".into()))
+        );
+        assert_eq!(fault(Some("usage"), Some("Bad Name")).unwrap().0, "invalid_source");
+    }
 
     fn child(profile: &str) -> TreeChild {
         let now = chrono::Utc::now();
