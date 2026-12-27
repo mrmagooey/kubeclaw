@@ -348,6 +348,39 @@ fn inbound_native_of(ctx: &TurnContext) -> Option<&str> {
     }
 }
 
+/// A summarised sender as the cache keeps it: the principal id and a keyed hash of the adapter identity (never the identity), so an
+/// erased identity is not held in memory in the clear.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HashedGroup {
+    principal: Option<uuid::Uuid>,
+    identity: Option<String>,
+    first_id: i64,
+    last_id: i64,
+}
+
+static IDENTITY_KEY: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(rand::random);
+
+/// The first 16 bytes (hex) of SHA-256 over this process's random key (fixed length) and the identity: equal identities hash equal, and
+/// the value reveals nothing outside this process.
+fn hash_identity(identity: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(*IDENTITY_KEY);
+    h.update(identity.as_bytes());
+    hex::encode(&h.finalize()[..16])
+}
+
+fn hashed(rows: Vec<SenderGroupRow>) -> Vec<HashedGroup> {
+    rows.into_iter()
+        .map(|g| HashedGroup {
+            principal: g.principal,
+            identity: g.identity.as_deref().map(hash_identity),
+            first_id: g.first_id,
+            last_id: g.last_id,
+        })
+        .collect()
+}
+
 /// Most conversations the sender cache remembers.
 const CACHE_ENTRIES: usize = 512;
 
@@ -356,12 +389,12 @@ const CACHE_ENTRIES: usize = 512;
 /// inserted dropped first; a coordinator that restarts or never saw the summary reads the rows again.
 #[derive(Default)]
 struct SenderCache {
-    map: std::collections::HashMap<(uuid::Uuid, i64), std::sync::Arc<Vec<SenderGroupRow>>>,
+    map: std::collections::HashMap<(uuid::Uuid, i64), std::sync::Arc<Vec<HashedGroup>>>,
     order: std::collections::VecDeque<(uuid::Uuid, i64)>,
 }
 
 impl SenderCache {
-    fn get(&self, key: (uuid::Uuid, i64)) -> Option<std::sync::Arc<Vec<SenderGroupRow>>> {
+    fn get(&self, key: (uuid::Uuid, i64)) -> Option<std::sync::Arc<Vec<HashedGroup>>> {
         self.map.get(&key).cloned()
     }
 
@@ -370,8 +403,8 @@ impl SenderCache {
     fn remember(
         &mut self,
         key: (uuid::Uuid, i64),
-        rows: Vec<SenderGroupRow>,
-    ) -> std::sync::Arc<Vec<SenderGroupRow>> {
+        rows: Vec<HashedGroup>,
+    ) -> std::sync::Arc<Vec<HashedGroup>> {
         let rows = std::sync::Arc::new(rows);
         if rows.len() > SUMMARISED_SENDERS_MAX || self.map.contains_key(&key) {
             return rows;
@@ -403,7 +436,7 @@ async fn summarised_senders(
     pool: &sqlx::PgPool,
     conv: kubeclaw_store::conversation::ConversationId,
     covers: i64,
-) -> anyhow::Result<std::sync::Arc<Vec<SenderGroupRow>>> {
+) -> anyhow::Result<std::sync::Arc<Vec<HashedGroup>>> {
     let key = (conv.0, covers);
     let cached = cache().get(key);
     if let Some(hit) = cached {
@@ -413,21 +446,34 @@ async fn summarised_senders(
     let rows = summarised_sender_groups(pool, conv, covers).await?;
     let truncated = rows.len() > SUMMARISED_SENDERS_MAX;
     HISTORY_READS.inc(&[if truncated { "truncated" } else { "miss" }]);
-    Ok(cache().remember(key, rows))
+    Ok(cache().remember(key, hashed(rows)))
 }
 
 /// Whether the rows of a summary add senders so that labels apply: `groups` (what the turn loaded) merged with the summarised senders
 /// decide as one pass would over all the rows. More than [`SUMMARISED_SENDERS_MAX`] summarised senders is many senders: labels on.
-fn merged_labels_apply<'a>(
+fn merged_labels_apply(
     owner: Option<uuid::Uuid>,
-    actor: Sender<'a>,
-    loaded: &[SenderGroup<'a>],
-    summarised: &'a [SenderGroupRow],
+    actor: Sender<'_>,
+    loaded: &[SenderGroup<'_>],
+    summarised: &[HashedGroup],
 ) -> bool {
     if summarised.len() > SUMMARISED_SENDERS_MAX {
         return true;
     }
-    let mut all: Vec<SenderGroup<'a>> = summarised
+    // Every identity is compared as its keyed hash: the cached groups hold nothing else.
+    let loaded_hashes: Vec<Option<String>> = loaded
+        .iter()
+        .map(|g| g.identity.map(hash_identity))
+        .collect();
+    let actor_hash = match actor {
+        Sender::Identity(n) => hash_identity(n),
+        Sender::Principal(_) => String::new(),
+    };
+    let actor = match actor {
+        Sender::Identity(_) => Sender::Identity(&actor_hash),
+        Sender::Principal(p) => Sender::Principal(p),
+    };
+    let mut all: Vec<SenderGroup<'_>> = summarised
         .iter()
         .filter(|g| g.principal.is_some() || g.identity.is_some())
         .map(|g| SenderGroup {
@@ -437,7 +483,10 @@ fn merged_labels_apply<'a>(
             last_id: g.last_id,
         })
         .collect();
-    all.extend_from_slice(loaded);
+    all.extend(loaded.iter().zip(&loaded_hashes).map(|(g, h)| SenderGroup {
+        identity: h.as_deref(),
+        ..*g
+    }));
     labels_apply(owner, actor, &all)
 }
 
@@ -455,6 +504,7 @@ async fn labels_with_history(
     let Some(covers) = covers else {
         return Ok(loaded_apply);
     };
+    // `owner_is_other` already implies `loaded_apply`; it stays as defence should the label rule change.
     if loaded_apply || owner_is_other(owner, actor) {
         HISTORY_READS.inc(&["skipped"]);
         return Ok(loaded_apply);
@@ -1332,11 +1382,15 @@ mod tests {
         assert_eq!(actor(&linked), Sender::Principal(linked.principal.0));
     }
 
-    fn grow(n: i64) -> Vec<SenderGroupRow> {
+    fn grow(n: i64) -> Vec<HashedGroup> {
+        grow_for(n, None)
+    }
+
+    fn grow_for(n: i64, principal: Option<Uuid>) -> Vec<HashedGroup> {
         (0..n)
-            .map(|i| SenderGroupRow {
-                principal: None,
-                identity: Some(format!("id{i}")),
+            .map(|i| HashedGroup {
+                principal,
+                identity: Some(hash_identity(&format!("id{i}"))),
                 first_id: i + 1,
                 last_id: i + 1,
             })
@@ -1372,17 +1426,17 @@ mod tests {
     }
 
     /// One group per (principal, identity) pair of `rows`, as the grouped statement returns them.
-    fn grouped(rows: &[StoredMessage]) -> Vec<SenderGroupRow> {
-        let mut out: Vec<SenderGroupRow> = Vec::new();
+    fn grouped(rows: &[StoredMessage]) -> Vec<HashedGroup> {
+        let mut out: Vec<HashedGroup> = Vec::new();
         for g in groups_of(rows) {
             match out
                 .iter_mut()
-                .find(|o| o.principal == g.principal && o.identity.as_deref() == g.identity)
+                .find(|o| o.principal == g.principal && o.identity == g.identity.map(hash_identity))
             {
                 Some(o) => o.last_id = g.last_id,
-                None => out.push(SenderGroupRow {
+                None => out.push(HashedGroup {
                     principal: g.principal,
-                    identity: g.identity.map(str::to_string),
+                    identity: g.identity.map(hash_identity),
                     first_id: g.first_id,
                     last_id: g.last_id,
                 }),
@@ -1442,5 +1496,32 @@ mod tests {
         // more senders than the cap is many senders, whoever acts
         let many = grow(SUMMARISED_SENDERS_MAX as i64 + 1);
         assert!(merged_labels_apply(None, Sender::Principal(a), &[], &many));
+        // 1001 groups that are all the actor's own would read as one sender: the cap alone turns labels on
+        let own = grow_for(SUMMARISED_SENDERS_MAX as i64 + 1, Some(a));
+        assert!(merged_labels_apply(None, Sender::Principal(a), &[], &own));
+        assert!(!merged_labels_apply(
+            None,
+            Sender::Principal(a),
+            &[],
+            &own[..SUMMARISED_SENDERS_MAX]
+        ));
+    }
+
+    #[test]
+    fn the_cache_holds_no_plaintext_identity() {
+        let rows = vec![SenderGroupRow {
+            principal: None,
+            identity: Some("+15551234567".into()),
+            first_id: 1,
+            last_id: 2,
+        }];
+        let kept = hashed(rows);
+        let shown = format!("{kept:?}");
+        assert!(!shown.contains("5551234567"), "{shown}");
+        assert_eq!(
+            kept[0].identity.as_deref(),
+            Some(hash_identity("+15551234567").as_str())
+        );
+        assert_ne!(hash_identity("+15551234567"), hash_identity("+15551234568"));
     }
 }

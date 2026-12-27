@@ -1139,12 +1139,11 @@ async fn a_new_summary_reads_again() {
 
 #[tokio::test]
 async fn labels_already_on_run_no_query() {
-    let (w, alice) = mallory_folded(vec![reply_text("c")]).await;
+    let (w, _alice) = mallory_folded(vec![reply_text("c")]).await;
     let mallory = insert_user(&w.pool, "mallory2").await;
     let before = reads();
     say(&w, mallory, Some("m2"), "three").await;
     assert_eq!(since(before), [1, 0, 0, 0]);
-    let _ = alice;
 }
 
 #[tokio::test]

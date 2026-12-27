@@ -1163,7 +1163,8 @@ pub struct SenderGroupRow {
     pub last_id: i64,
 }
 
-/// The most distinct senders [`summarised_sender_groups`] reports; one more row than this means "too many to list".
+/// The most groups [`summarised_sender_groups`] reports; one more row than this means "too many to list". A system row group (no
+/// principal, no identity) counts as a row, so 1000 real senders plus it also read as too many: harmless, labels apply.
 pub const SUMMARISED_SENDERS_MAX: usize = 1000;
 
 /// The distinct senders of the user rows up to and including `through_id` (the rows a summary folded away), one group per distinct
