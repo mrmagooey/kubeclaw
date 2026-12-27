@@ -872,7 +872,10 @@ async fn a_non_owner_cancel_on_an_owned_ref_with_a_running_turn_is_nothing_to_ca
     })
     .await
     .unwrap();
-    assert_eq!(started.recv().await, Some(1), "alice's turn is running");
+    let first = tokio::time::timeout(Duration::from_secs(60), started.recv())
+        .await
+        .expect("alice's turn never started");
+    assert_eq!(first, Some(1), "alice's turn is running");
 
     let cancel = |native: &str, conv: &str, key: &str| {
         let mut c = test_inbound(native, Vec::new());
