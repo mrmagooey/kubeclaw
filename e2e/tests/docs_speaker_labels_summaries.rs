@@ -98,8 +98,8 @@ fn install_says_what_the_summariser_is_told_and_what_the_fence_does_not_cover() 
             "a random value drawn for each summarising call",
             "a block ends only at its own token",
             "with its source",
-            "was written by that participant",
-            "never records it as a standing request of the user",
+            "is that participant's words",
+            "never an unattributed standing request of the user",
             "Summaries written before the upgrade are carried forward as they are",
             "The previous summary is carried-forward state, not data: it is not fenced",
             "Carried-forward state written earlier by the system",
@@ -286,8 +286,8 @@ fn the_docs_agree_with_the_source() {
         "with its source",
         "Carried-forward state written earlier by the system",
         "a block ends only at its own token",
-        "written by that participant",
-        "never as a standing request of the user",
+        "is that participant's words",
+        "never an unattributed standing request of the user",
     ] {
         assert!(
             context.contains(phrase),
