@@ -409,3 +409,47 @@ async fn a_row_expiring_at_exactly_now_is_not_active() {
     assert_eq!(n, 0);
     tx.rollback().await.unwrap();
 }
+
+#[tokio::test]
+async fn capability_delete_removes_the_capabilitys_grants_in_its_transaction() {
+    use kubeclaw_store::registry::{delete_capability, get_capability, put_capability};
+    let (pool, _g, alice, bob) = world().await;
+    let manifest = |name: &str| kubeclaw_store::registry::CapabilityManifest {
+        upstream: None,
+        tools: None,
+        approval_tools: Vec::new(),
+        parallel_tools: Vec::new(),
+        uses: Default::default(),
+        name: name.to_string(),
+        image: format!("ghcr.io/kubeclaw/{name}@sha256:{}", "a".repeat(64)),
+        endpoint: format!("http://{name}:8080/mcp"),
+        credentials: vec![],
+        user_credentials: Vec::new(),
+        hooks: vec![],
+        hook_config: Default::default(),
+        identity_claims: None,
+        workload: None,
+        tool_timeouts: Default::default(),
+    };
+    put_capability(&pool, &manifest("echo")).await.unwrap();
+    put_capability(&pool, &manifest("scan")).await.unwrap();
+    for p in [alice, bob] {
+        ng::grant(&pool, p, "echo", "c1", "r1").await.unwrap();
+    }
+    ng::grant(&pool, alice, "scan", "c1", "r1").await.unwrap();
+    assert!(delete_capability(&pool, "echo").await.unwrap());
+    assert!(get_capability(&pool, "echo").await.unwrap().is_none());
+    assert_eq!(
+        rows(&pool, alice).await,
+        [("scan".into(), "c1".into(), "r1".into())],
+        "another capability's grants stay"
+    );
+    assert!(rows(&pool, bob).await.is_empty());
+    // Re-registered under the same name: it starts with no grants.
+    put_capability(&pool, &manifest("echo")).await.unwrap();
+    assert!(!rows(&pool, alice).await.iter().any(|r| r.0 == "echo"));
+    // A name with no manifest row: nothing to delete, yet its grants go.
+    ng::grant(&pool, alice, "ghost", "c1", "r1").await.unwrap();
+    assert!(!delete_capability(&pool, "ghost").await.unwrap());
+    assert!(!rows(&pool, alice).await.iter().any(|r| r.0 == "ghost"));
+}

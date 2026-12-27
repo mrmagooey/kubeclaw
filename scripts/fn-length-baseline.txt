@@ -34,6 +34,6 @@ crates/coordinator/src/turn/mod.rs::admit_tool_call_steps 277
 # reason: egress visibility E1 (V6) registers the tool Job's id before dispatch
 crates/coordinator/src/turn/mod.rs::dispatch_external_tool_call 387
 crates/coordinator/src/turn/tools.rs::visible_capability_tools 213
-crates/store/src/conversation.rs::erase_attempt 390
+crates/store/src/conversation.rs::erase_attempt 389
 crates/store/src/fixture.rs::seed_e2e_fixture 210
-crates/store/src/principal_erase.rs::erase_principal_rows_once 211
+crates/store/src/principal_erase.rs::erase_principal_rows_once 208

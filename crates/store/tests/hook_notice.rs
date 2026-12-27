@@ -298,3 +298,20 @@ async fn backlog_counts_unsent_rows_and_has_no_give_up_state() {
     hn::mark_sent(&mut conn, id).await.unwrap();
     assert_eq!(hn::backlog(&pool).await.unwrap().pending, 1);
 }
+
+#[tokio::test]
+async fn a_direct_row_is_erased_with_the_principal_and_with_its_conversation() {
+    let (pool, _g, alice) = world().await;
+    let bob = insert_user(&pool, "bob", None, "disabled").await;
+    load_or_create_conversation(&pool, "c1", "room").await.unwrap();
+    let ins = "INSERT INTO hook_notice (principal, capability, hook, channel_instance, conversation_ref, text, dedupe_key) \
+               VALUES ($1, 'echo', 'direct', 'c1', $2, 't', $3)";
+    for (p, r, k) in [(alice, "room", "direct:echo:a"), (bob, "other", "direct:echo:b")] {
+        sqlx::query(ins).bind(p).bind(r).bind(k).execute(&pool).await.unwrap();
+    }
+    let counts = erase(&pool, "c1", "room").await.unwrap().unwrap();
+    assert_eq!(counts.hook_notices, 1, "the direct row of the conversation");
+    let c = erase_principal_rows(&pool, bob, PrincipalId(alice), "admin").await.unwrap();
+    assert_eq!(c.hook_notices_removed, 1, "the direct row of the principal");
+    assert_eq!(count(&pool, "SELECT count(*) FROM hook_notice").await, 0);
+}

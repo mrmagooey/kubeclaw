@@ -1387,6 +1387,8 @@ pub async fn delete_capability(pool: &PgPool, name: &str) -> anyhow::Result<bool
     if res.rows_affected() == 1 {
         crate::registry_generation::bump(&mut tx).await?;
     }
+    // Grants are keyed by name with no foreign key: they go whether or not a manifest row existed, so a re-registered name starts with none.
+    crate::notice_grant::delete_for_capability(&mut tx, name).await?;
     tx.commit().await?;
     Ok(res.rows_affected() == 1)
 }

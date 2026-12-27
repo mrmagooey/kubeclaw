@@ -1102,3 +1102,32 @@ async fn a_conversation_with_a_marker_row_is_not_erasable_by_the_principal() {
     assert!(still_erasable(&pool, alice, control, None).await.unwrap());
     assert!(!still_erasable(&pool, alice, marked, None).await.unwrap());
 }
+
+#[tokio::test]
+async fn conversation_erase_removes_only_grants_to_that_conversation() {
+    let (pool, _c) = db().await;
+    insert_channel(&pool, "chan-a").await;
+    conv_with_attachment(&pool, "chan-a", REF, b"x").await;
+    let user = kubeclaw_test_support::fixtures::insert_user(&pool, "alice", None, "active").await;
+    let bob = kubeclaw_test_support::fixtures::insert_user(&pool, "bob", None, "active").await;
+    let g = kubeclaw_store::notice_grant::grant;
+    g(&pool, user, "echo", "chan-a", REF).await.unwrap();
+    g(&pool, bob, "echo", "chan-a", REF).await.unwrap();
+    g(&pool, user, "scan", "chan-a", "elsewhere").await.unwrap();
+    g(&pool, user, "other", "chan-b", REF).await.unwrap();
+    let counts = erase(&pool, "chan-a", REF).await.unwrap().unwrap();
+    assert_eq!(counts.notice_grants, 2);
+    let mut left: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT principal, capability FROM notice_grant")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    left.sort_by(|a, b| a.1.cmp(&b.1));
+    assert_eq!(
+        left,
+        [(user, "other".to_string()), (user, "scan".to_string())],
+        "the same user's grants to other conversations stay"
+    );
+    let again = erase(&pool, "chan-a", REF).await.unwrap();
+    assert!(again.is_none_or(|c| c.notice_grants == 0), "idempotent");
+}

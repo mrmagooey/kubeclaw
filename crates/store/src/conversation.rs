@@ -1682,6 +1682,8 @@ pub struct EraseCounts {
     pub schedules_cancelled: u64,
     /// Queued `hook_notice` rows deleted for the conversation.
     pub hook_notices: u64,
+    /// `notice_grant` rows deleted for grants pointing at the conversation.
+    pub notice_grants: u64,
     /// Parked approval notices deleted (A11); never replaced by `resolved` rows.
     pub approval_notices: u64,
     /// `task_group` rows deleted for the conversation (docs/specs/2026-10-30-v2-task-join.md 4.10).
@@ -1919,6 +1921,22 @@ async fn erase_core(
     crate::db::retry_tx(crate::db::is_retryable_anyhow, || erase_attempt(pool, instance, target, by)).await
 }
 
+/// Queued hook notices (docs/specs/2026-10-30-v2-hook-notices.md 4.8) and notice grants (docs/specs/2026-12-27-v2-capability-notices.md) that
+/// point at the conversation, as `(hook_notices, notice_grants)`. The same user's grants to other conversations stay.
+async fn erase_conversation_notices(
+    tx: &mut sqlx::PgConnection,
+    instance: &str,
+    conversation_ref: &str,
+) -> anyhow::Result<(u64, u64)> {
+    let hook_notices = crate::hook_notice::delete_for_conversation(&mut *tx, instance, conversation_ref)
+        .await
+        .context("erase: delete queued hook notices")?;
+    let notice_grants = crate::notice_grant::delete_for_conversation(&mut *tx, instance, conversation_ref)
+        .await
+        .context("erase: delete notice grants")?;
+    Ok((hook_notices, notice_grants))
+}
+
 async fn erase_attempt(
     pool: &PgPool,
     instance: &str,
@@ -2148,9 +2166,7 @@ async fn erase_attempt(
 
     // Hook notices queued for this conversation hold capability text for it (docs/specs/2026-10-30-v2-hook-notices.md 4.8): drop them
     // before the ref is gone, so a conversation re-created under the same ref never receives them.
-    let hook_notices = crate::hook_notice::delete_for_conversation(&mut *tx, instance, conversation_ref)
-        .await
-        .context("erase: delete queued hook notices")?;
+    let (hook_notices, notice_grants) = erase_conversation_notices(&mut tx, instance, conversation_ref).await?;
 
     // Retractions waiting for a message of this ref must not outlive it: a conversation re-created under the same ref would
     // otherwise tombstone its first message that reuses the id. Not order-sensitive. (Both targets: the ref is known either way.)
@@ -2266,6 +2282,7 @@ async fn erase_attempt(
         tasks_scrubbed,
         schedules_cancelled: schedules_cancelled as u64,
         hook_notices,
+        notice_grants,
         approval_notices,
         task_groups_removed,
         pending_retractions,
