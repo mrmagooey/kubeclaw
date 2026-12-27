@@ -10,24 +10,27 @@
 //   * `a_long_connect_tunnel_is_not_cut`: a CONNECT tunnel to the acme fixture is held over 60 s and still carries requests.
 //   * `a_slow_upstream_response_is_not_cut`: an upstream answering after 20 s completes.
 //   * `a_streamed_response_is_not_cut`: seven streamed responses over one keep-alive connection (over 60 s in all) complete.
-//   * `a_second_pods_call_still_succeeds_during_slow_connections`: many slow connections from one pod; a second pod's calls succeed and
-//     the coordinator logs no `registry_unavailable`.
+//   * `a_single_response_over_sixty_seconds_is_not_cut`: one upstream response that takes 65 s completes (go-httpbin runs with
+//     `-max-duration 90s`).
+//   * `a_second_pods_call_still_succeeds_during_slow_connections`: one pod holds many partial heads and four stalled 8 MiB uploads (its whole
+//     body share); a second pod's GET and POST calls (each of which the broker reports to the coordinator) succeed and the coordinator logs
+//     no `registry_unavailable`.
 // Rust plane only (each prints `SKIPPED:` and passes on the Envoy profile):
 //   * `a_stalled_upload_returns_its_budget`, `one_token_cannot_exhaust_the_budget_for_another`, `a_trickled_body_is_cut_at_the_floor`,
-//     `the_probes_answer_while_many_connections_are_held`, `the_pooled_client_idle_then_post_is_not_reset`,
+//     `the_probes_answer_while_many_connections_are_held` (also the per-peer cap of 512), `the_pooled_client_idle_then_post_is_not_reset`,
 //     `the_broker_pod_has_requests_and_limits`, `healthz_answers_on_the_health_port`.
 // Envoy plane only (prints `SKIPPED:` on the Rust profile):
 //   * `the_broker_container_keeps_its_figures_in_envoy_mode`.
 //
-// Known limits of this file. The 4096 connection cap cannot be lowered (it is a constant), so `the_probes_answer_while_many_connections_are_held`
-// holds a few hundred connections and proves the health listener, the restart count and an established tunnel, not the cap itself (the
-// unit tests drive the cap). The acme fixture's httpbin caps one delay or one drip at 10 s, so the slow and streamed upstream cases are
-// 20 s responses and a 63 s keep-alive connection, not one 60 s response. The health listener is reached through the API server's pod
+// Known limits of this file. The 4096 connection cap cannot be lowered (it is a constant) and one pod cannot hold more than 512
+// connections, so `the_probes_answer_while_many_connections_are_held` holds over the per-peer cap from one pod and proves the health
+// listener, the restart count, a second pod's call and an established tunnel, not the global cap itself (the unit tests drive it). The
+// health listener is reached through the API server's pod
 // proxy because the broker's ingress policy admits only the proxy port from pods.
 //
 // Running on both planes: once on the default (Rust) profile and once on the Envoy profile (`KUBECLAW_E2E_DATA_PLANE=envoy`, overlay
 // `e2e/manifests-envoy`), each time with `--test-threads=1`. `KUBECLAW_E2E_REQUIRE_PLANE=rust` or `envoy` makes a run whose profile is
-// another plane fail (the tests of the other plane still skip), and so does a skipped host-fixture test (`KUBECLAW_E2E_HOST_FIXTURES=0`).
+// another plane fail (every test errors on a mismatched profile), and so does a skipped host-fixture test (`KUBECLAW_E2E_HOST_FIXTURES=0`).
 // The tunnel cases reach the acme fixture (`api.acme.test:8443` through the `public-probe` entry), so this file runs on the fixture
 // shard (e2e/gate/shard1-only.txt).
 //
@@ -242,6 +245,35 @@ fn num(out: &str, key: &str) -> Result<u64> {
         .with_context(|| format!("no numeric {key}= in: {out}"))
 }
 
+/// A background script run that is joined on every exit path: a test that returns early (an `ensure!`, a `?`) waits for the script to end
+/// (each is bounded in the pod) before the next test starts, so a flood never leaks into it.
+struct Background(Option<std::thread::JoinHandle<Result<String>>>);
+
+impl Background {
+    fn spawn(spec: ProbeSpec, script: String, t: String, bound: u32) -> Background {
+        Background(Some(std::thread::spawn(move || run(&spec, &script, &t, bound))))
+    }
+
+    /// The script's output once it has ended.
+    fn finish(mut self) -> Result<String> {
+        self.0
+            .take()
+            .map(|h| {
+                h.join()
+                    .map_err(|_| anyhow::anyhow!("the background script panicked"))?
+            })
+            .unwrap_or_else(|| Ok(String::new()))
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// A raw request head to the broker's reverse route of the credentialed entry, `\r\n` ended, with the token from `$T`.
 fn head(method: &str, path: &str, extra: &str) -> String {
     format!(
@@ -274,7 +306,7 @@ fn a_slow_header_client_is_cut_at_ten_seconds() -> Result<()> {
     let t = token("res-slowhead", &[ENTRY])?;
     // A partial head (no blank line), then silence: the broker (or Envoy) must close the connection by itself.
     let script = format!(
-        "S=$(date +%s); ( printf '{}'; sleep 40 ) | timeout 40 nc {} 8443 > /tmp/o 2>&1; E=$(date +%s); echo ELAPSED=$((E-S)); head -c 200 /tmp/o | head -1; true",
+        "S=$(date +%s); ( printf '{}'; sleep 40 ) | {{ timeout 40 nc {} 8443 > /tmp/o 2>&1; echo ELAPSED=$(( $(date +%s) - S )); }}; head -c 200 /tmp/o | head -1; true",
         head("GET", "/get", ""),
         broker_host()
     );
@@ -373,6 +405,34 @@ fn a_streamed_response_is_not_cut() -> Result<()> {
 }
 
 #[test]
+fn a_single_response_over_sixty_seconds_is_not_cut() -> Result<()> {
+    let _g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    if !on_plane(None)? {
+        return Ok(());
+    }
+    let w = Watch::start()?;
+    let t = token("res-long", &[ENTRY])?;
+    // One response that takes 65 s to complete (go-httpbin runs with `-max-duration 90s`): a 30 s or 45 s per-response timeout would cut it.
+    let script = format!(
+        "curl -s -o /dev/null --max-time 100 -w 'STATUS=%{{http_code}}\\nTIME=%{{time_total}}\\nBYTES=%{{size_download}}\\n' -H \"x-kubeclaw-token: $T\" '{}/{ENTRY}/drip?delay=0&duration=65&numbytes=65'",
+        broker_url()
+    );
+    let out = run(&attacker(), &script, &t, 120)?;
+    ensure!(
+        field(&out, "STATUS") == Some("200") && num(&out, "BYTES")? == 65,
+        "the 65 s response was cut or refused: {out}"
+    );
+    let secs: f64 = field(&out, "TIME")
+        .and_then(|v| v.parse().ok())
+        .context("no TIME")?;
+    ensure!(
+        secs >= 64.0,
+        "the upstream answered in {secs} s, the test did not exercise a response over 60 s: {out}"
+    );
+    w.finish()
+}
+
+#[test]
 fn a_second_pods_call_still_succeeds_during_slow_connections() -> Result<()> {
     let _g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     if !on_plane(None)? {
@@ -384,29 +444,45 @@ fn a_second_pods_call_still_succeeds_during_slow_connections() -> Result<()> {
         .count();
     let attacker_token = token("res-attacker", &[ENTRY])?;
     let control_token = token("res-control", &[ENTRY])?;
-    // 150 connections that send a partial head and hold it, in three batches.
+    // One pod holds 150 partial heads for 8 s (three batches) and, in the background, four 8 MiB uploads stalled after a byte (its whole body share on
+    // the Rust plane; a held request on the Envoy plane) for 25 s.
+    let upload = |n: u32| {
+        format!(
+            "( ( printf '{}'; printf x; sleep 25 ) | timeout 40 nc {} 8443 >/tmp/up{n} 2>&1 & );",
+            head(
+                "POST",
+                "/post",
+                "Content-Length: 8388608\\r\\nContent-Type: application/octet-stream\\r\\n\\r\\n"
+            ),
+            broker_host()
+        )
+    };
+    let uploads: String = (1..=4).map(upload).collect();
     let batch = format!(
         "i=0; while [ $i -lt 150 ]; do ( ( printf '{}'; sleep 8 ) | timeout 12 nc {} 8443 >/dev/null 2>&1 & ); i=$((i+1)); done; sleep 9;",
         head("GET", "/get", ""),
         broker_host()
     );
-    let script = format!("{batch} {batch} {batch} echo DONE=1");
-    let spec = attacker();
-    let flood = std::thread::spawn(move || run(&spec, &script, &attacker_token, 90));
+    let script = format!("{uploads} {batch} {batch} {batch} echo DONE=1");
+    let flood = Background::spawn(attacker(), script, attacker_token, 90);
     std::thread::sleep(Duration::from_secs(3));
+    // The second pod's calls: a GET and a POST in turn, each a request the broker decides, relays and reports to the coordinator.
     let mut served = 0;
-    for _ in 0..10 {
-        let out = run(&control(), &curl_status("/get", ""), &control_token, 40)?;
+    for i in 0..10 {
+        let (path, extra) = if i % 2 == 0 {
+            ("/get", "")
+        } else {
+            ("/post", "--data 'hello'")
+        };
+        let out = run(&control(), &curl_status(path, extra), &control_token, 40)?;
         ensure!(
             field(&out, "STATUS") == Some("200"),
-            "the second pod's call was refused during the flood: {out}"
+            "the second pod's call to {path} was refused during the flood: {out}"
         );
         served += 1;
         std::thread::sleep(Duration::from_secs(1));
     }
-    let out = flood
-        .join()
-        .map_err(|_| anyhow::anyhow!("the flood thread panicked"))??;
+    let out = flood.finish()?;
     ensure!(
         field(&out, "DONE") == Some("1"),
         "the flood script did not finish: {out}"
@@ -435,7 +511,7 @@ fn a_stalled_upload_returns_its_budget() -> Result<()> {
     let t = token("res-stall", &[ENTRY])?;
     // A body one byte short of its declared length, then silence: the broker answers 408 at its 60 s body deadline.
     let script = format!(
-        "S=$(date +%s); ( printf '{}'; head -c 999 /dev/zero; sleep 85 ) | {}; E=$(date +%s); echo ELAPSED=$((E-S)); head -1 /tmp/o; true",
+        "S=$(date +%s); ( printf '{}'; head -c 999 /dev/zero; sleep 85 ) | {{ {}; echo ELAPSED=$(( $(date +%s) - S )); }}; head -1 /tmp/o; true",
         head("POST", "/post", "Content-Length: 1000\\r\\nContent-Type: application/octet-stream\\r\\n\\r\\n"),
         nc("/tmp/o")
     );
@@ -524,7 +600,7 @@ fn a_trickled_body_is_cut_at_the_floor() -> Result<()> {
     let t = token("res-trickle", &[ENTRY])?;
     // One byte a second against a declared megabyte: far under 64 KiB/s and unable to finish, so the broker cuts it after the grace period.
     let script = format!(
-        "S=$(date +%s); ( printf '{}'; i=0; while [ $i -lt 45 ]; do printf x; sleep 1; i=$((i+1)); done ) | {}; E=$(date +%s); echo ELAPSED=$((E-S)); head -1 /tmp/o; true",
+        "S=$(date +%s); ( printf '{}'; i=0; while [ $i -lt 45 ]; do printf x; sleep 1; i=$((i+1)); done ) | {{ {}; echo ELAPSED=$(( $(date +%s) - S )); }}; head -1 /tmp/o; true",
         head("POST", "/post", "Content-Length: 1000000\\r\\nContent-Type: application/octet-stream\\r\\n\\r\\n"),
         nc("/tmp/o")
     );
@@ -533,6 +609,10 @@ fn a_trickled_body_is_cut_at_the_floor() -> Result<()> {
     ensure!(
         elapsed < 30,
         "a trickled body was held for {elapsed} s: {out}"
+    );
+    ensure!(
+        !out.contains("HTTP/1.1 2"),
+        "a trickled body was answered with a success status: {out}"
     );
     w.finish()
 }
@@ -546,11 +626,14 @@ fn the_probes_answer_while_many_connections_are_held() -> Result<()> {
     let with_tunnel = fixtures()?;
     let w = Watch::start()?;
     let t = token("res-cap", &[ENTRY, PUBLIC_ENTRY])?;
+    let control_token = token("res-cap-control", &[ENTRY])?;
     ensure!(
         healthz()? == "ok",
         "the health listener did not answer before the test"
     );
-    // A tunnel opened before the connections (about 25 s of requests), then 400 held partial-head connections, twice.
+    // A tunnel opened first (about 25 s of requests), then a batch of 600 partial-head connections from this one pod every 4 s, five times. The
+    // broker closes each connection at 10 s, so connections are held from the first batch to the last, and 600 is over the 512 a peer address may
+    // hold: the surplus is closed at once and the pod holds at most 512 at a time.
     let tunnel = if with_tunnel {
         format!(
             "( curl -s -o /dev/null --max-time 60 --cacert /ca/ca.pem -x \"http://k:$T@{}:8443\" -w 'R %{{http_code}}\\n' $(for i in $(seq 1 25); do echo https://{TUNNEL_HOST}/delay/1; done) > /tmp/tunnel 2>&1 & ); sleep 3;",
@@ -560,15 +643,16 @@ fn the_probes_answer_while_many_connections_are_held() -> Result<()> {
         String::new()
     };
     let batch = format!(
-        "i=0; while [ $i -lt 400 ]; do ( ( printf '{}'; sleep 8 ) | timeout 12 nc {} 8443 >/dev/null 2>&1 & ); i=$((i+1)); done; sleep 9;",
+        "i=0; while [ $i -lt 600 ]; do ( ( printf '{}'; sleep 12 ) | timeout 14 nc {} 8443 >/dev/null 2>&1 & ); i=$((i+1)); done; sleep 4;",
         head("GET", "/get", ""),
         broker_host()
     );
-    let script = format!("{tunnel} {batch} {batch} sleep 5; echo TUNNEL_OK=$(grep -c '^R 200' /tmp/tunnel 2>/dev/null); echo DONE=1");
-    let spec = attacker();
-    let held = t.clone();
-    let hold = std::thread::spawn(move || run(&spec, &script, &held, 100));
-    std::thread::sleep(Duration::from_secs(8));
+    let script = format!(
+        "{tunnel} {batch} {batch} {batch} {batch} {batch} sleep 12; echo TUNNEL_OK=$(grep -c '^R 200' /tmp/tunnel 2>/dev/null); echo DONE=1"
+    );
+    let hold = Background::spawn(attacker(), script, t, 120);
+    // Sampled inside the first batches (the script starts holding at once; the tunnel setup adds 3 s).
+    std::thread::sleep(Duration::from_secs(5));
     for _ in 0..5 {
         ensure!(
             healthz()? == "ok",
@@ -578,11 +662,14 @@ fn the_probes_answer_while_many_connections_are_held() -> Result<()> {
             broker_ready()?,
             "the broker pod went NotReady while connections were held"
         );
-        std::thread::sleep(Duration::from_secs(3));
+        let out = run(&control(), &curl_status("/get", ""), &control_token, 40)?;
+        ensure!(
+            field(&out, "STATUS") == Some("200"),
+            "a second pod's call was refused while one pod held its connections: {out}"
+        );
+        std::thread::sleep(Duration::from_secs(2));
     }
-    let out = hold
-        .join()
-        .map_err(|_| anyhow::anyhow!("the hold thread panicked"))??;
+    let out = hold.finish()?;
     ensure!(
         field(&out, "DONE") == Some("1"),
         "the hold script did not finish: {out}"

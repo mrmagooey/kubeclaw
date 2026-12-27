@@ -22,7 +22,9 @@ spec:
           # turn.rs's OOM test needs a ~19 MiB `/drip` response to push
           # tool-http-get past an 8Mi memory limit. `/bytes/{n}` and
           # `/stream-bytes/{n}` stay hard-capped at 100 KiB regardless.
-          command: ["/bin/go-httpbin", "-max-body-size", "33554432"]
+          # -max-duration lets one `/drip` or `/delay` response take over 60 s (broker_resilience.rs proves a response of that
+          # length is not cut); the default is 10 s.
+          command: ["/bin/go-httpbin", "-max-body-size", "33554432", "-max-duration", "90s"]
           ports:
             - containerPort: 8080
           readinessProbe:
