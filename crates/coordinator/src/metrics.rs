@@ -123,6 +123,7 @@ mod tests {
             ("kubeclaw_oidc_override_groups_dropped_total", "counter"),
             ("kubeclaw_hook_context_framed_total", "counter"),
             ("kubeclaw_speaker_labelled_turns_total", "counter"),
+            ("kubeclaw_speaker_history_reads_total", "counter"),
             ("kubeclaw_link_device_refused_total", "counter"),
             ("kubeclaw_approval_decisions_refused_total", "counter"),
             ("kubeclaw_turns_total", "counter"),

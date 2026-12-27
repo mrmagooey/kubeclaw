@@ -1153,6 +1153,49 @@ pub async fn load_context(pool: &PgPool, conv: ConversationId) -> anyhow::Result
     })
 }
 
+/// One sender of a conversation's user rows: the stored principal (never the anonymous principal) and adapter identity, and the
+/// lowest and highest row id they appear on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SenderGroupRow {
+    pub principal: Option<uuid::Uuid>,
+    pub identity: Option<String>,
+    pub first_id: i64,
+    pub last_id: i64,
+}
+
+/// The most distinct senders [`summarised_sender_groups`] reports; one more row than this means "too many to list".
+pub const SUMMARISED_SENDERS_MAX: usize = 1000;
+
+/// The distinct senders of the user rows up to and including `through_id` (the rows a summary folded away), one group per distinct
+/// (principal, identity) pair with its lowest and highest row id. One statement over `message_conversation_id_idx`, no lock. The
+/// anonymous principal is read as no principal, as [`stored_message`] does. At most `SUMMARISED_SENDERS_MAX + 1` rows come back: one
+/// more than the maximum means the conversation has more senders than that.
+pub async fn summarised_sender_groups(
+    pool: &PgPool,
+    conv: ConversationId,
+    through_id: i64,
+) -> anyhow::Result<Vec<SenderGroupRow>> {
+    let rows: Vec<(Option<uuid::Uuid>, Option<String>, i64, i64)> = sqlx::query_as(
+        "SELECT NULLIF(sender_principal_id, $3), native_identity, MIN(id), MAX(id) FROM message \
+         WHERE conversation_id = $1 AND role = 'user' AND id <= $2 \
+         GROUP BY 1, 2 LIMIT 1001",
+    )
+    .bind(conv.0)
+    .bind(through_id)
+    .bind(crate::ANONYMOUS_PRINCIPAL)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(principal, identity, first_id, last_id)| SenderGroupRow {
+            principal,
+            identity,
+            first_id,
+            last_id,
+        })
+        .collect())
+}
+
 /// A single row, scoped to its own conversation (F4: a missing id and a
 /// row belonging to a DIFFERENT conversation both come back `None` --
 /// `read_message` turns either into the same generic error, never

@@ -17,7 +17,11 @@ use uuid::Uuid;
 const CHAN: &str = "chan-1";
 const LINE_START: &str = "This conversation has several participants.";
 
+/// The history-read counter is process-wide: a test that compacts, or reads it, holds this so another test's turn cannot move it.
+static COUNTERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct World {
+    _lock: Option<tokio::sync::MutexGuard<'static, ()>>,
     pool: sqlx::PgPool,
     _g: kubeclaw_test_support::Guard,
     deps: Arc<kubeclaw_coordinator::TurnDeps>,
@@ -32,6 +36,11 @@ async fn world_scripted(
     script: Vec<Vec<kubeclaw_coordinator::llm::StreamEvent>>,
     window: u32,
 ) -> World {
+    let lock = if window < 200_000 {
+        Some(COUNTERS.lock().await)
+    } else {
+        None
+    };
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     insert_channel(&pool, CHAN).await;
     let llm = Arc::new(FakeLlm::scripted(script));
@@ -45,6 +54,7 @@ async fn world_scripted(
     deps.context_window_tokens = window;
     let deps = Arc::new(deps);
     World {
+        _lock: lock,
         pool,
         _g: g,
         deps,
@@ -948,6 +958,7 @@ async fn two_compactions() -> Vec<CompletionRequest> {
     )]);
     deps.jobs = Arc::new(FakeJobRunner::new(canned));
     let w = World {
+        _lock: Some(COUNTERS.lock().await),
         pool,
         _g: g,
         deps: Arc::new(deps),
@@ -1031,4 +1042,236 @@ fn carried_first(req: &CompletionRequest) -> bool {
     texts(req)
         .first()
         .is_some_and(|t| t.starts_with(CARRIED_SUMMARY_LINE))
+}
+
+// ------------------------------------------------------------------------------------------------ labels after a summary
+
+/// A reply that reports a prompt size over the compaction threshold of a 64 000 token window.
+fn big(t: &str) -> Vec<StreamEvent> {
+    let mut v = vec![StreamEvent::usage(60_000, None)];
+    v.extend(reply_text(t));
+    v
+}
+
+fn reads() -> [u64; 4] {
+    ["skipped", "hit", "miss", "truncated"].map(speaker::history_reads)
+}
+
+fn since(before: [u64; 4]) -> [u64; 4] {
+    let now = reads();
+    [0, 1, 2, 3].map(|i| now[i] - before[i])
+}
+
+fn labelled(w: &World, who: &str) {
+    let req = last(w);
+    let t = texts(&req);
+    assert!(
+        t.iter()
+            .any(|s| s.starts_with(&format!("[from \"{who}\"]:"))),
+        "{t:?}"
+    );
+    assert!(req.system.unwrap_or_default().contains(LINE_START));
+}
+
+fn unlabelled(w: &World) {
+    let req = last(w);
+    assert!(
+        !texts(&req).iter().any(|s| s.starts_with("[from")),
+        "{:?}",
+        texts(&req)
+    );
+    assert!(!req.system.unwrap_or_default().contains(LINE_START));
+}
+
+/// Mallory speaks, then alice speaks and the turn compacts mallory's row away; returns the world and alice.
+async fn mallory_folded(rest: Vec<Vec<StreamEvent>>) -> (World, PrincipalId) {
+    let mut script = vec![big("a"), reply_text("SUMMARY: earlier"), reply_text("b")];
+    script.extend(rest);
+    let w = world_scripted(script, 64_000).await;
+    let alice = insert_user(&w.pool, "alice").await;
+    let mallory = insert_user(&w.pool, "mallory").await;
+    say(&w, mallory, Some("m"), "one").await;
+    say(&w, alice, Some("a"), "two").await;
+    assert!(
+        w.llm.requests().iter().any(is_summarise),
+        "the second turn compacts"
+    );
+    (w, alice)
+}
+
+#[tokio::test]
+async fn another_members_rows_compacted_away_keep_the_labels_on() {
+    let (w, alice) = mallory_folded(vec![reply_text("c"), reply_text("d")]).await;
+    let before = reads();
+    say(&w, alice, Some("a"), "three").await;
+    labelled(&w, "alice");
+    assert_eq!(since(before), [0, 0, 1, 0], "the first read is a miss");
+    say(&w, alice, Some("a"), "four").await;
+    labelled(&w, "alice");
+    assert_eq!(
+        since(before),
+        [0, 1, 1, 0],
+        "the second turn hits the cache"
+    );
+}
+
+#[tokio::test]
+async fn a_new_summary_reads_again() {
+    let (w, alice) = mallory_folded(vec![
+        big("c"),
+        reply_text("SUMMARY: later"),
+        reply_text("d"),
+        reply_text("e"),
+    ])
+    .await;
+    let before = reads();
+    say(&w, alice, Some("a"), "three").await;
+    say(&w, alice, Some("a"), "four").await;
+    assert_eq!(
+        since(before),
+        [0, 1, 1, 0],
+        "turn four plans before it compacts, on the first summary"
+    );
+    say(&w, alice, Some("a"), "five").await;
+    assert_eq!(since(before), [0, 1, 2, 0], "the new summary is read again");
+    labelled(&w, "alice");
+}
+
+#[tokio::test]
+async fn labels_already_on_run_no_query() {
+    let (w, alice) = mallory_folded(vec![reply_text("c")]).await;
+    let mallory = insert_user(&w.pool, "mallory2").await;
+    let before = reads();
+    say(&w, mallory, Some("m2"), "three").await;
+    assert_eq!(since(before), [1, 0, 0, 0]);
+    let _ = alice;
+}
+
+#[tokio::test]
+async fn another_owner_runs_no_query() {
+    let w = world_scripted(
+        vec![
+            big("a"),
+            reply_text("SUMMARY: earlier"),
+            reply_text("b"),
+            reply_text("c"),
+        ],
+        64_000,
+    )
+    .await;
+    let owner = insert_user(&w.pool, "owner").await;
+    let member = insert_user(&w.pool, "member").await;
+    say(&w, owner, Some("o"), "one").await;
+    own(&w, owner).await;
+    say(&w, member, Some("m"), "two").await;
+    let before = reads();
+    say(&w, member, Some("m"), "three").await;
+    assert_eq!(since(before), [1, 0, 0, 0]);
+    labelled(&w, "member");
+}
+
+#[tokio::test]
+async fn a_conversation_without_a_summary_runs_no_query() {
+    let _l = COUNTERS.lock().await;
+    let w = world(3).await;
+    let alice = insert_user(&w.pool, "alice").await;
+    let before = reads();
+    say(&w, alice, Some("a"), "one").await;
+    say(&w, alice, Some("a"), "two").await;
+    say(&w, alice, Some("a"), "three").await;
+    assert_eq!(since(before), [0, 0, 0, 0]);
+    unlabelled(&w);
+}
+
+#[tokio::test]
+async fn a_single_sender_conversation_stays_unlabelled_after_a_summary() {
+    let w = world_scripted(
+        vec![
+            big("a"),
+            reply_text("SUMMARY: earlier"),
+            reply_text("b"),
+            reply_text("c"),
+            reply_text("d"),
+        ],
+        64_000,
+    )
+    .await;
+    let alice = insert_user(&w.pool, "alice").await;
+    say(&w, alice, Some("a"), "one").await;
+    say(&w, alice, Some("a"), "two").await;
+    let before = reads();
+    say(&w, alice, Some("a"), "three").await;
+    unlabelled(&w);
+    say(&w, alice, Some("a"), "four").await;
+    unlabelled(&w);
+    assert_eq!(since(before), [0, 1, 1, 0]);
+}
+
+#[tokio::test]
+async fn the_anonymous_marker_in_the_summarised_rows_counts() {
+    let w = world_scripted(
+        vec![
+            big("a"),
+            reply_text("SUMMARY: earlier"),
+            reply_text("b"),
+            reply_text("c"),
+        ],
+        64_000,
+    )
+    .await;
+    let alice = insert_user(&w.pool, "alice").await;
+    anonymous_bucket(&w.pool).await;
+    say(
+        &w,
+        PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL),
+        None,
+        "one",
+    )
+    .await;
+    say(&w, alice, Some("a"), "two").await;
+    let before = reads();
+    say(&w, alice, Some("a"), "three").await;
+    assert_eq!(since(before), [0, 0, 1, 0]);
+    labelled(&w, "alice");
+    no_marker(&w);
+}
+
+#[tokio::test]
+async fn more_than_a_thousand_senders_in_the_summarised_rows_turn_labels_on() {
+    let w = world_scripted(
+        vec![
+            big("a"),
+            reply_text("SUMMARY: earlier"),
+            reply_text("b"),
+            reply_text("c"),
+            reply_text("d"),
+        ],
+        64_000,
+    )
+    .await;
+    let alice = insert_user(&w.pool, "alice").await;
+    say(&w, alice, Some("a"), "one").await;
+    sqlx::query(
+        "INSERT INTO message (conversation_id, role, content, native_identity) \
+         SELECT id, 'user', '\"x\"'::jsonb, 'id' || g FROM conversation, generate_series(1, 1100) g WHERE conversation_ref = 'room'",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    say(&w, alice, Some("a"), "two").await;
+    // Rows the summary folded away sit at or below its bound; move these there rather than tune what the cut retains.
+    sqlx::query("UPDATE message SET id = -id WHERE native_identity LIKE 'id%'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let before = reads();
+    say(&w, alice, Some("a"), "three").await;
+    labelled(&w, "alice");
+    assert_eq!(since(before), [0, 0, 0, 1]);
+    say(&w, alice, Some("a"), "four").await;
+    assert_eq!(
+        since(before),
+        [0, 0, 0, 2],
+        "a truncated result is read each time"
+    );
 }
