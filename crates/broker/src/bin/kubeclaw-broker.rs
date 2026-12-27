@@ -221,8 +221,8 @@ async fn serve_data_plane(
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     println!("kubeclaw-broker listening on {bind}");
     println!("kubeclaw-broker health listener on {}", health.local_addr()?);
-    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    ready.store(true, std::sync::atomic::Ordering::Release);
+    // 8443 is bound above, so the health listener is ready from its first request.
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let health_serve = kubeclaw_broker::envoy::serve::serve_http(
         health,
         kubeclaw_broker::envoy::serve::health_router(ready),
