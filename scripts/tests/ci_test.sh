@@ -138,6 +138,21 @@ check "a refused lint --update leaves both baselines unchanged" $?
 PATH="$T/bin:$PATH" "$CI" lint > "$T/chk" 2>&1; rc=$?
 [ "$rc" != 0 ] && grep -q 'unclosed delimiter' "$T/chk"; check "lint fails and shows the error when cargo fmt errors" $?
 
+# Failure annotations: only with GITHUB_ACTIONS=true, a stub cargo that fails like a test run (nothing is built).
+cat > "$T/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+printf 'test a::b ... FAILED\nthread '"'"'a::b'"'"' panicked at x.rs:3:5:\nboom\ntest result: FAILED. 0 passed; 1 failed\n'
+exit 101
+STUB
+GITHUB_ACTIONS=true PATH="$T/bin:$PATH" "$CI" test-coordinator-lib > "$T/ann" 2>&1; rc=$?
+[ "$rc" = 101 ]; check "a failing job keeps its exit status under GITHUB_ACTIONS (exit $rc)" $?
+grep -q '^::error::test result: FAILED' "$T/ann"; check "annotation: test result: FAILED line" $?
+grep -q '^::error::failed tests: a::b' "$T/ann"; check "annotation: failed test name" $?
+grep -q '^::error::thread .a::b. panicked at x.rs:3:5:%0Aboom' "$T/ann"; check "annotation: panic and its message" $?
+[ "$(grep -c '^::error::' "$T/ann")" -le 10 ]; check "at most 10 annotations" $?
+PATH="$T/bin:$PATH" "$CI" test-coordinator-lib > "$T/noann" 2>&1
+! grep -q '^::error::' "$T/noann"; check "no annotations without GITHUB_ACTIONS" $?
+
 # LC_ALL=C is scoped to sort/comm, not exported to every cargo child
 ! grep -qE '^[[:space:]]*export LC_ALL' "$CI"; check "ci.sh does not export LC_ALL globally" $?
 

@@ -19,6 +19,7 @@
 #                                             Envoy (docker, image envoyproxy/envoy:distroless-v1.40.2, pre-pulled here); a
 #                                             missing docker or daemon is a failure, never a skip
 #
+# With GITHUB_ACTIONS=true a failing job also prints a few `::error::` annotations (cause, failed tests, panics, memory, disk).
 # The build-trimming environment below is exported HERE ONLY, so it reaches the children of this script and nothing else:
 # scripts/test.sh and the e2e image builds never source this file. The profile variables drop debug info (the dominant part
 # of target/ size); incremental compilation is pointless on a cold CI checkout and costs disk.
@@ -407,10 +408,45 @@ job_conformance_envoy() {
   run scripts/test.sh -p kubeclaw-conformance-egress --test envoy_plane --test envoy_carries -- --ignored --test-threads=1
 }
 
+# ---------------------------------------------------------------- failure annotations
+# GitHub shows `::error::` lines as annotations on the run page, readable without signing in (the logs are not). On a failing job
+# (GITHUB_ACTIONS=true only) the script runs itself once more with its output teed to a file, then prints a handful of annotations
+# carrying the cause: the exit status, `test result: FAILED` lines, the failed test names, the first panics, compile errors, an
+# out-of-memory kill, and the memory and disk state. At most 8 annotations, each cut to 400 characters.
+ci_esc() { # ci_esc: stdin to one workflow-command line (ANSI colour codes dropped, %, CR and LF escaped), cut to 400 characters
+  awk '{ gsub(/\r/, ""); gsub(/\033\[[0-9;]*m/, ""); gsub(/%/, "%25"); printf "%s%s", (NR > 1 ? "%0A" : ""), $0 }' | cut -c1-400
+}
+ci_annotate() { # ci_annotate <message-on-stdin>: prints one ::error:: line unless stdin is empty
+  local m; m="$(ci_esc)"
+  [ -z "$m" ] || printf '::error::%s\n' "$m"
+}
+ci_annotate_failure() { # ci_annotate_failure <log file> <exit status> <what was run>
+  local log="$1" rc="$2" what="$3" names
+  set +e +o pipefail # a grep without a match must not end the summary
+  printf 'ci.sh %s failed with exit status %s\n' "$what" "$rc" | ci_annotate
+  grep -a 'test result: FAILED' "$log" | head -n 2 | ci_annotate
+  names="$(grep -a '^test .* \.\.\. FAILED$' "$log" | sed -e 's/^test //' -e 's/ \.\.\. FAILED$//' | head -n 10 | paste -sd ' ' -)"
+  [ -z "$names" ] || printf 'failed tests: %s\n' "$names" | ci_annotate
+  grep -a -A1 'panicked at' "$log" | grep -av '^--$' | head -n 4 | ci_annotate
+  grep -aE '^error(\[E[0-9]+\])?:|signal: 9|SIGKILL|No space left' "$log" | head -n 3 | ci_annotate
+  { free -m 2>/dev/null | head -n 2; } | ci_annotate
+  df -h . 2>/dev/null | ci_annotate
+  return 0
+}
+
 # ---------------------------------------------------------------- dispatch
 # Sourced (scripts/tests/ci_test.sh does, in a subshell, to test the helper functions without cargo): define, do not run.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 [ $# -ge 1 ] || { usage >&2; exit 2; }
+if [ "${GITHUB_ACTIONS:-}" = true ] && [ -z "${CI_SH_TEEING:-}" ]; then
+  case "$1" in --help|-h|--list) ;; *)
+    ci_mktemp; log="$REPLY"
+    rc=0
+    CI_SH_TEEING=1 "$0" "$@" 2>&1 | tee "$log" || rc="${PIPESTATUS[0]}"
+    [ "$rc" = 0 ] || ci_annotate_failure "$log" "$rc" "$*"
+    exit "$rc" ;;
+  esac
+fi
 job="$1"; shift
 case "$job" in
   --help|-h) usage ;;
