@@ -49,7 +49,7 @@ fn every_charge_site_takes_its_cap_from_task_nested_cap() {
             for w in call_windows(&src, needle) {
                 seen += 1;
                 assert!(
-                    w.contains("cap"),
+                    w.contains(", cap)") && src.contains("let cap = task_nested_cap("),
                     "{name}: {needle} must take the effective cap:\n{w}"
                 );
                 assert!(

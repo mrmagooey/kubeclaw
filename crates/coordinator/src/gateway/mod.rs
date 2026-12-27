@@ -1428,7 +1428,7 @@ pub(crate) async fn admit_target_check(
 
 /// The nested-call limit that applies to a task: the capability's `uses.nested_calls_per_task` narrowing the deployment value.
 pub(crate) fn effective_nested_cap(member: Option<u32>, deployment: u32) -> u32 {
-    member.map_or(deployment, |m| m.min(deployment))
+    member.map_or(deployment, |m| m.max(1).min(deployment))
 }
 
 /// The effective nested-call limit of a task, read once per call from its capability's manifest. A store error is an error, never
@@ -1696,6 +1696,7 @@ mod tests {
         assert_eq!(effective_nested_cap(Some(2), 256), 2);
         assert_eq!(effective_nested_cap(Some(256), 256), 256);
         assert_eq!(effective_nested_cap(Some(1000), 3), 3);
+        assert_eq!(effective_nested_cap(Some(0), 3), 1, "a stored zero never refuses every call");
     }
 
     #[test]
@@ -1761,7 +1762,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_store_error_reading_the_cap_is_internal_not_a_larger_cap() {
-        let state = bare_state().await;
+        let pool = sqlx::PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+        pool.close().await;
+        let state = GatewayState::try_new(
+            pool.clone(),
+            Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool)),
+            Some(KeyRing::generate("k1")),
+            Arc::new(crate::turn::live::LiveTurns::default()),
+            GatewayConfig::from_lookup(|_| None).unwrap().with_default_model("m"),
+            "http://127.0.0.1:1",
+        )
+        .unwrap();
         let got = task_nested_cap(&state, kubeclaw_store::task::TaskId(uuid::Uuid::new_v4())).await;
         assert!(matches!(got, Err(Reason::Internal)), "{got:?}");
     }

@@ -7153,6 +7153,9 @@ async fn a_missing_manifest_falls_back_to_the_deployment_value() {
     assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED);
     assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED);
     assert_eq!(post_tok(&gw, &tok, &body()).await.0, 429, "the deployment value of 2 applies");
+    // A live task whose capability manifest row is gone reads as no member.
+    sqlx::query("DELETE FROM capability_manifest WHERE name = 'rag'").execute(&gw.pool).await.unwrap();
+    assert_eq!(kubeclaw_store::task::nested_cap_member(&gw.pool, id).await.unwrap(), None, "manifest gone");
     assert_eq!(
         kubeclaw_store::task::nested_cap_member(&gw.pool, kubeclaw_store::task::TaskId(Uuid::new_v4())).await.unwrap(),
         None,
