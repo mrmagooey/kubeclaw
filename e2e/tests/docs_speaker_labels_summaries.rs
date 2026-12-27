@@ -1,7 +1,7 @@
 //! Docs gate for speaker labels for anonymous senders and summaries that keep tool output as data
 //! (docs/specs/2026-12-27-v2-speaker-labels-and-summaries.md SL1 to SL24): the INSTALL labels section, `### What the summariser is
 //! told`, "Per-coordinator limits" and the metrics row, the channel guide row, the author guide sentence, PROJECT-STATE (status row,
-//! "Current numbers", risks 20, 237, 565 and 592), the changelog, the doc test list, the prompt phrases and the cache sizes compared
+//! "Current numbers", risks 20, 237, 565 and 593), the changelog, the doc test list, the prompt phrases and the cache sizes compared
 //! with the source, and the words the public docs avoid. No cluster: string presence in the shipped docs, whitespace-normalised.
 mod support_docs;
 use support_docs::{
@@ -163,15 +163,15 @@ fn the_channel_guide_and_the_author_guide_carry_their_sentences() {
 }
 
 #[test]
-fn project_state_amends_risks_20_237_565_and_adds_592() {
+fn project_state_amends_risks_20_237_565_and_adds_593() {
     let raw = read_raw(STATE);
-    assert_risk_exists(592);
+    assert_risk_exists(593);
     let r20 = normalise(&risk_text(&raw, 20));
     for needle in [
         "prompt now says tool output is data",
         "fenced with a per-call random token",
         "not fenced",
-        "risk 592",
+        "risk 593",
     ] {
         assert!(r20.contains(needle), "risk 20 lacks {needle:?}: {r20}");
     }
@@ -195,10 +195,10 @@ fn project_state_amends_risks_20_237_565_and_adds_592() {
     ] {
         assert!(r565.contains(needle), "risk 565 lacks {needle:?}: {r565}");
     }
-    let r592 = normalise(&risk_text(&raw, 592));
+    let r593 = normalise(&risk_text(&raw, 593));
     assert!(
-        r592.contains("(speaker labels and summaries)"),
-        "risk 592 names the feature: {r592}"
+        r593.contains("(speaker labels and summaries)"),
+        "risk 593 names the feature: {r593}"
     );
     for needle in [
         "Labels count conservatively, and the count is cached per coordinator",
@@ -210,11 +210,11 @@ fn project_state_amends_risks_20_237_565_and_adds_592() {
         "the fences cover tool results only",
         "not a real one",
     ] {
-        assert!(r592.contains(needle), "risk 592 lacks {needle:?}: {r592}");
+        assert!(r593.contains(needle), "risk 593 lacks {needle:?}: {r593}");
     }
     assert!(
-        highest_risk(&raw) >= 592,
-        "the highest accepted risk is at least 592"
+        highest_risk(&raw) >= 593,
+        "the highest accepted risk is at least 593"
     );
     assert_table_row(
         STATE,
@@ -227,7 +227,7 @@ fn project_state_amends_risks_20_237_565_and_adds_592() {
         &state,
         &[
             "docs/specs/2026-12-27-v2-speaker-labels-and-summaries.md",
-            "highest accepted risk 592 (next is 593",
+            "highest accepted risk 593 (next is 594",
             "no migration",
             "no new environment variable",
             "`kubeclaw_speaker_history_reads_total{result}`",
@@ -249,7 +249,7 @@ fn the_changelog_doc_tests_and_gate_list_the_work() {
         &doc_tests,
         &[
             "`docs_speaker_labels_summaries.rs`",
-            "risks 20, 237, 565 and 592",
+            "risks 20, 237, 565 and 593",
         ],
     );
     let gate = read_raw("e2e/gate/no-cluster.txt");
@@ -380,12 +380,12 @@ fn new_text() -> Vec<(&'static str, String)> {
         out.push((name, line.to_string()));
     }
     let mut risks = String::new();
-    // The clauses this change added to risks 20, 237 and 565 (the rest of those entries is older text), and risk 592 whole.
+    // The clauses this change added to risks 20, 237 and 565 (the rest of those entries is older text), and risk 593 whole.
     for (n, from) in [
         (20, "The summariser's prompt now says"),
         (237, "After a key change or an unlink"),
         (565, "Identity-less anonymous senders are one sender"),
-        (592, "**Labels count"),
+        (593, "**Labels count"),
     ] {
         let text = risk_text(&state, n);
         let at = text

@@ -153,14 +153,14 @@ The cost is a read of every heap page of the conversation's rows, because the se
 
 ### 9.2 Accepted risks
 
-The next free number is 592 (the highest is 591). Another change may also take 592; the second to merge renumbers (the pins named in section 10.5 move with it).
+The next free number is 593 (the highest is 592). Another change may also take 593; the second to merge renumbers (the pins named in section 10.5 move with it).
 
 | # | Change |
 |---|---|
 | 20 | Add that the summariser's prompt now says tool output is data and its tool results are fenced; the summary still may carry injected text in the model's own words. |
 | 237 | Add that after a key change or an unlink the new holder's rows are labelled as a different sender; the text about output still flowing to the device stays. |
 | 565 | Add that identity-less anonymous senders are one sender, `unverified unknown`; that the combined effect of compaction switching labels off no longer occurs; that summaries may still drop attribution. |
-| 592 (new) | **Labels count conservatively, and the count is cached per coordinator (speaker labels and summaries).** Identity-less anonymous senders collapse into one `unverified unknown`; a person who unlinks or rotates a device key keeps a second label and the "several participants" line in a direct conversation; the cache of summarised senders can hold a stale set until the next summary after an erase or unlink; the fences cover tool results only. |
+| 593 (new) | **Labels count conservatively, and the count is cached per coordinator (speaker labels and summaries).** Identity-less anonymous senders collapse into one `unverified unknown`; a person who unlinks or rotates a device key keeps a second label and the "several participants" line in a direct conversation; the cache of summarised senders can hold a stale set until the next summary after an erase or unlink; the fences cover tool results only. |
 
 ## 10. Tests
 
@@ -192,7 +192,7 @@ It is compile-checked on the host that writes it (`cd e2e && cargo test --test s
 
 ### 10.5 Docs tests (no cluster)
 
-New `e2e/tests/docs_speaker_labels_summaries.rs` (listed in `e2e/gate/no-cluster.txt`): the INSTALL bullets and the new paragraph, the guide rows, risks 20, 237, 565 and 592, the CHANGELOG entry, DOC-TESTS, the words and identifiers public docs avoid over the new text, no requirement id in a shipped doc, and the prompt phrases compared with `context.rs`. Pins that move: `docs_security_fixes.rs` where it pins the INSTALL labels text and risk 565, `docs_governance.rs` (range and highest 592), `docs_runtime_safety.rs` (highest 592), `install_render.rs` (the first unused risk becomes 593 and `592 in docs_speaker_labels_summaries.rs` joins the list); check with `grep -n 'highest_risk\|592' e2e/tests/*.rs` first.
+New `e2e/tests/docs_speaker_labels_summaries.rs` (listed in `e2e/gate/no-cluster.txt`): the INSTALL bullets and the new paragraph, the guide rows, risks 20, 237, 565 and 593, the CHANGELOG entry, DOC-TESTS, the words and identifiers public docs avoid over the new text, no requirement id in a shipped doc, and the prompt phrases compared with `context.rs`. Pins that move: `docs_security_fixes.rs` where it pins the INSTALL labels text and risk 565, `docs_governance.rs` (range and highest 593), `docs_runtime_safety.rs` (highest 593), `install_render.rs` (the first unused risk becomes 594 and `593 in docs_speaker_labels_summaries.rs` joins the list); check with `grep -n 'highest_risk\|592' e2e/tests/*.rs` first.
 
 ## 11. Out of scope and residuals
 
