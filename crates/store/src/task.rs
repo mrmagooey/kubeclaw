@@ -1186,7 +1186,8 @@ impl OwnListStatus {
 }
 
 /// One capability's own tasks, newest first. `limit` is the SQL limit (the caller passes page size + 1). One statement, no lock.
-/// The text is built from fixed pieces only: the capability is bound as `$1`.
+/// The text is built from fixed pieces only: the capability is bound as `$1`. The caller clamps `limit` (a negative value is a
+/// database error).
 pub async fn own_list(
     pool: &PgPool,
     capability: &str,

@@ -213,6 +213,98 @@ async fn the_erase_writers_are_recognised_as_erased() {
     assert!(is_erased(&row));
 }
 
+/// The store's not-erased predicate is the same rule as `is_erased`: every combination of the markers, and rows produced by the
+/// real erase writers, are listed by `own_list` if and only if `is_erased` says they are not erased.
+#[tokio::test]
+async fn the_list_predicate_agrees_with_is_erased() {
+    let (pool, _g, p) = world().await;
+    let actor = insert_user(&pool, "operator").await;
+    let by = [
+        None,
+        Some("user:x"),
+        Some("system:principal_erased"),
+        Some("self:abc"),
+        Some("self:"),
+        Some("selfish"),
+        Some("system:other"),
+    ];
+    let refs = ["c1", "erased:principal", "erased:principalx"];
+    let mut ids = Vec::new();
+    for (i, b) in by.iter().enumerate() {
+        for (j, r) in refs.iter().enumerate() {
+            let t = mark_ended(&pool, p, &format!("m{i}-{j}")).await;
+            sqlx::query(
+                "UPDATE task SET cancelled_by = $2, conversation_ref = $3, \
+                 status = CASE WHEN $2::text IS NULL THEN status ELSE 'cancelled' END, \
+                 ended_at = CASE WHEN $2::text IS NULL THEN NULL ELSE now() END WHERE id = $1",
+            )
+            .bind(t.id.0)
+            .bind(b)
+            .bind(r)
+            .execute(&pool)
+            .await
+            .unwrap();
+            ids.push(t.id);
+        }
+    }
+    // Rows written by the real erase writers: a self-erase cancel, and the principal erase's direct update and scrub.
+    let t = mark_ended(&pool, p, "self-erased").await;
+    task::cancel_task_as(&pool, t.id, p, "self").await.unwrap();
+    ids.push(t.id);
+    let victim = insert_user(&pool, "victim").await;
+    let t = running_task(&pool, victim, "c9", "victim-task").await;
+    ids.push(t.id);
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(victim.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    kubeclaw_store::principal_erase::erase_principal_rows(&pool, victim.0, actor, "admin")
+        .await
+        .unwrap();
+    assert!(is_erased(&stored(&pool, t.id).await));
+
+    let listed: std::collections::HashSet<_> = task::own_list(&pool, "echo", None, None, 500)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|v| v.id)
+        .collect();
+    let (mut kept, mut dropped) = (0, 0);
+    for id in ids {
+        let row = stored(&pool, id).await;
+        let in_sql: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(*) FROM task WHERE id = $1 AND {}",
+            task::NOT_ERASED_SQL
+        ))
+        .bind(id.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let want = !is_erased(&row);
+        assert_eq!(
+            in_sql == 1,
+            want,
+            "{:?} {:?}",
+            row.cancelled_by,
+            row.conversation_ref
+        );
+        assert_eq!(
+            listed.contains(&id),
+            want,
+            "{:?} {:?}",
+            row.cancelled_by,
+            row.conversation_ref
+        );
+        if want {
+            kept += 1;
+        } else {
+            dropped += 1;
+        }
+    }
+    assert!(kept > 0 && dropped > 0);
+}
+
 #[tokio::test]
 async fn a_users_own_cancel_is_tool() {
     let (pool, _g, p) = world().await;
@@ -393,8 +485,11 @@ fn self_is_written_only_by_self_erase() {
     let files = read_sources();
     assert!(files.len() > 100, "the scan must see the sources");
     let mut findings = self_findings(&files);
-    // The one allowed site is the reader of the prefix (`is_erased`).
-    findings.retain(|f| !f.starts_with("src/task/cap_notice.rs: a self: literal"));
+    // The allowed sites are the two readers of the prefix: `is_erased` and the list's not-erased predicate.
+    findings.retain(|f| {
+        !f.starts_with("src/task/cap_notice.rs: a self: literal")
+            && !f.starts_with("store/src/task.rs: a self: literal")
+    });
     assert!(findings.is_empty(), "{findings:#?}");
     // The erase path is the one producer: it passes the actor's `via()` to `cancel_task_as`.
     let erase = files

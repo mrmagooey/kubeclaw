@@ -74,7 +74,8 @@ async fn created(w: &World, source: &str, capability: &str, external_id: &str) -
     }
 }
 
-/// The Rust rule the predicate is pinned to (the coordinator's `erased_markers`).
+/// A local copy of the coordinator's erased rule, a fast guard only: the coordinator test `the_list_predicate_agrees_with_is_erased`
+/// is what binds the predicate to the real rule.
 fn erased_markers(cancelled_by: Option<&str>, conversation_ref: &str) -> bool {
     cancelled_by.is_some_and(|c| c == "system:principal_erased" || c.starts_with("self:"))
         || conversation_ref == "erased:principal"
