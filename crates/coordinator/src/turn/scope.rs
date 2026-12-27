@@ -18,7 +18,7 @@ pub(crate) const SCOPE_MINT_REFUSAL: &str =
 /// The model-visible text of a call refused because its task's network policies could not be ensured.
 pub(crate) const SCOPE_POLICY_FAILED_REFUSAL: &str =
     "The task's network rules could not be applied, so the tool was not started.";
-/// The model-visible text of a call refused because a target of its scope is inside the operator's deny ranges.
+/// The model-visible text of a call refused because a target of its scope is inside the operator's deny ranges or outside its allow-list.
 pub(crate) const SCOPE_TARGET_DENIED_REFUSAL: &str =
     "The task's target scope no longer fits the operator's network rules; the tool was not started.";
 

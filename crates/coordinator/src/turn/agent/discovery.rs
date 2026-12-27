@@ -178,7 +178,16 @@ pub async fn startable_profiles(
     Ok(startable
         .into_iter()
         .map(|p| {
-            let tools = effective_tools(&listed, deps.jobs.as_ref(), &p, EffectiveRules::default());
+            // An unscoped description of the profile: discovery is not a run, so no scope applies.
+            let tools = effective_tools(
+                &listed,
+                deps.jobs.as_ref(),
+                &p,
+                EffectiveRules {
+                    scoped: false,
+                    ..EffectiveRules::default()
+                },
+            );
             ProfileOffer {
                 name: p.name,
                 description: p.description,

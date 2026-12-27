@@ -549,6 +549,11 @@ async fn admit(
     if !req.attachments.is_empty() {
         arguments["attachments"] = json!(req.attachments);
     }
+    // Under the start lock, as the `sets_scope` read is: the body's scope, or the parent's stored one.
+    let scoped = req.target_scope.is_some()
+        || task::target_scope_of(&deps.pool, parent.id)
+            .await?
+            .is_some();
     let admitted = admit_for_capability_task(
         deps,
         ctx,
@@ -558,6 +563,7 @@ async fn admit(
             ceiling: req.ceiling.as_deref(),
             approvals: req.approvals,
             scope_task: parent.parent_task_id.unwrap_or(parent.id.0),
+            scoped,
         },
         &arguments,
     )

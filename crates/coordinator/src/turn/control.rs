@@ -541,6 +541,8 @@ impl Default for ManagedVolumes {
 pub struct TaskNetworkPolicies {
     pub enabled: bool,
     pub deny: Vec<ipnet::IpNet>,
+    /// The ranges a scope's `cidr` target must equal or lie inside (`KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS`).
+    pub allow: Vec<ipnet::IpNet>,
 }
 
 /// Defaults of the `KUBECLAW_AGENT_*` knobs.
@@ -736,6 +738,7 @@ impl TurnControl {
             .with_task_network_policies(TaskNetworkPolicies {
                 enabled: config.task_network_policies,
                 deny: config.task_network_policy_deny_cidrs.clone(),
+                allow: config.task_network_policy_allow_cidrs.clone(),
             })
             .with_max_running_tasks_per_principal(config.task_max_running_per_principal)
             .with_agent_run_limits(AgentRunLimits {
@@ -904,6 +907,11 @@ impl TurnControl {
     /// The ranges a per-task policy never allows: the operator's list and the built-in ones, sorted.
     pub fn task_network_policy_deny(&self) -> &[ipnet::IpNet] {
         &self.task_network_policies.deny
+    }
+
+    /// The ranges a scope's `cidr` target must equal or lie inside, sorted; empty refuses every `cidr` target.
+    pub fn task_network_policy_allow(&self) -> &[ipnet::IpNet] {
+        &self.task_network_policies.allow
     }
 
     /// `KUBECLAW_VOLUMES`: whether tools and sandboxes declaring volumes may be offered and run (the runner's probe is checked too).
@@ -1618,11 +1626,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn task_network_policy_allow_returns_what_was_set() {
+        let control = TurnControl::new(Duration::from_secs(60));
+        assert!(control.task_network_policy_allow().is_empty());
+        let allow: Vec<ipnet::IpNet> = vec!["192.0.2.0/24".parse().unwrap()];
+        let control = control.with_task_network_policies(TaskNetworkPolicies { enabled: true, deny: Vec::new(), allow: allow.clone() });
+        assert_eq!(control.task_network_policy_allow(), allow.as_slice());
+        let config = crate::config::CoordinatorConfig::from_lookup(&|k| {
+            let v = match k {
+                "KUBECLAW_DATABASE_URL" => "postgres://u:p@postgres:5432/k",
+                "KUBECLAW_NAMESPACE" => "ns",
+                "KUBECLAW_CATALOG_PATH" => "/c.json",
+                "KUBECLAW_KEYRING_PATH" => "/k.json",
+                "KUBECLAW_BROKER_ANTHROPIC_BASE_URL" => "http://b/anthropic",
+                "KUBECLAW_RESTRICTED_DNS_IP" => "10.0.0.1",
+                "KUBECLAW_WORKSPACE_INIT_IMAGE" => "img",
+                "KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS" => "198.51.100.0/24,192.0.2.0/24",
+                _ => return None,
+            };
+            Some(v.into())
+        })
+        .unwrap();
+        let want: Vec<ipnet::IpNet> = vec!["192.0.2.0/24".parse().unwrap(), "198.51.100.0/24".parse().unwrap()];
+        assert_eq!(TurnControl::from_config(&config).task_network_policy_allow(), want.as_slice());
+    }
+
+    #[test]
     fn task_network_policies_are_off_with_no_deny_ranges_until_set() {
         let control = TurnControl::new(Duration::from_secs(60));
         assert!(!control.task_network_policies() && control.task_network_policy_deny().is_empty());
         let deny: Vec<ipnet::IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
-        let control = control.with_task_network_policies(TaskNetworkPolicies { enabled: true, deny: deny.clone() });
+        let control = control.with_task_network_policies(TaskNetworkPolicies { enabled: true, deny: deny.clone(), allow: Vec::new() });
         assert!(control.task_network_policies());
         assert_eq!(control.task_network_policy_deny(), deny.as_slice());
     }

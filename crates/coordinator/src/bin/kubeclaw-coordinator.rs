@@ -471,12 +471,22 @@ async fn build_externals(
             .with_task_network_policies(kubeclaw_coordinator::jobs::k8s::TaskPolicyConfig {
                 enabled: config.task_network_policies,
                 deny: config.task_network_policy_deny_cidrs.clone(),
+                allow: config.task_network_policy_allow_cidrs.clone(),
             });
             // Logs once whether the coordinator may exec into pods (the optional warm-sandboxes RBAC component).
             k8s_runner.probe_warm_exec().await;
             // With per-task network policies on, whether it may create NetworkPolicies (the optional task-network-policies RBAC component).
             // A denial is a warning only: scoped starts that need a policy are refused at call time.
             if config.task_network_policies {
+                if let Some(warning) = kubeclaw_coordinator::config::allow_list_warning(true, &config.task_network_policy_allow_cidrs) {
+                    tracing::warn!("{warning}");
+                }
+                for warning in kubeclaw_coordinator::config::allow_inside_deny_warnings(
+                    &config.task_network_policy_allow_cidrs,
+                    &config.task_network_policy_deny_cidrs,
+                ) {
+                    tracing::warn!("{warning}");
+                }
                 k8s_runner.probe_task_policies().await;
             } else {
                 tracing::info!("KUBECLAW_TASK_NETWORK_POLICIES is off: the NetworkPolicy RBAC probe is skipped at startup");

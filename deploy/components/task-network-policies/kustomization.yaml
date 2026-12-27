@@ -6,8 +6,9 @@
 #   components:
 #     - ../../components/task-network-policies
 #
-# Also set KUBECLAW_TASK_NETWORK_POLICIES=true and KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS on the coordinator (docs/INSTALL.md).
-# The coordinator refuses to start with the gate on and no deny list.
+# Also set KUBECLAW_TASK_NETWORK_POLICIES=true, KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS and KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS on the
+# coordinator (docs/INSTALL.md). The coordinator refuses to start with the gate on and no deny list. An empty allow list refuses every
+# `cidr` target of a task scope (the coordinator logs a warning at startup): list the ranges a scope may name.
 #
 # The Role grants `get`, `list`, `create` and `delete` on `networkpolicies` in the install namespace: exactly the verbs the coordinator
 # calls. A changed policy is replaced by delete then create, so there is no `update` or `patch`.
