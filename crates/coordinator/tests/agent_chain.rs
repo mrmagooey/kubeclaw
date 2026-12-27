@@ -81,6 +81,7 @@ struct W {
     model: Arc<Model>,
     principal: PrincipalId,
     sink: Arc<RecordingSink>,
+    cap: Arc<FakeCapability>,
 }
 
 fn limits(max_chain_depth: u32) -> AgentRunLimits {
@@ -103,11 +104,12 @@ async fn world(script: Vec<Vec<StreamEvent>>, limits: AgentRunLimits) -> W {
     )
     .with_meta("slow_task", slow_task_meta("Inner-1", 3600, "inner scan"));
     let sink = Arc::new(RecordingSink::default());
-    let mut deps = rich_deps(pool.clone(), model.clone(), Arc::new(cap), sink.clone());
+    let cap = Arc::new(cap);
+    let mut deps = rich_deps(pool.clone(), model.clone(), cap.clone(), sink.clone());
     deps.jobs = Arc::new(FakeJobRunner::new(HashMap::new()));
     deps.background = Arc::new(BackgroundJobs::new(Default::default()));
     deps.turn_control = Arc::new(TurnControl::new(Duration::from_secs(60)).with_agent_run_limits(limits));
-    W { pool, _g: g, deps: Arc::new(deps), model, principal: t.principal, sink }
+    W { pool, _g: g, deps: Arc::new(deps), model, principal: t.principal, sink, cap }
 }
 
 async fn inbound(w: &W) {
@@ -327,6 +329,47 @@ async fn a_capability_task_started_in_a_follow_up_records_the_depth() {
         .await
         .unwrap();
     assert_eq!(started, [2]);
+}
+
+/// The `kubeclaw/tasks_allowed` the capability received on its `slow_task` calls, in order.
+fn tasks_allowed_seen(w: &W) -> Vec<Option<bool>> {
+    w.cap.contexts().into_iter().filter(|(t, _)| t == "slow_task").map(|(_, c)| c.tasks_allowed).collect()
+}
+
+#[tokio::test]
+async fn tasks_allowed_is_false_on_a_follow_up_past_the_chain_limit() {
+    let script = || vec![calls(&[("c1", "echo__slow_task", json!({}))]), text_turn("ok")];
+    // Past the limit (the follow-up of a depth-3 task is depth 4 under a limit of 3): the capability is told, and the start is refused.
+    let w = world(script(), limits(3)).await;
+    seeded(&w, "t1", 3).await;
+    tick(&w).await;
+    assert_eq!(tasks_allowed_seen(&w), [Some(false)]);
+    assert_eq!(parent_saw(&w, "c1"), CHAIN_LIMIT_REACHED, "the start is refused, as the flag said");
+    // Twin: at the limit the flag is true and the task starts.
+    let twin = world(script(), limits(3)).await;
+    seeded(&twin, "t1", 2).await;
+    tick(&twin).await;
+    assert_eq!(tasks_allowed_seen(&twin), [Some(true)]);
+    assert!(parent_saw(&twin, "c1").contains("started"));
+    // Twin: an inbound turn (depth 0) under limit 0.
+    let inbound_w = world(script(), limits(0)).await;
+    inbound(&inbound_w).await;
+    assert_eq!(tasks_allowed_seen(&inbound_w), [Some(true)]);
+}
+
+#[tokio::test]
+async fn tasks_allowed_is_false_when_the_service_principal_is_not_active() {
+    let script = || vec![calls(&[("c1", "echo__slow_task", json!({}))]), text_turn("ok")];
+    let w = world(script(), limits(3)).await;
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE username = 'svc:echo'"#).execute(&w.pool).await.unwrap();
+    inbound(&w).await;
+    assert_eq!(tasks_allowed_seen(&w), [Some(false)]);
+    assert_eq!(capability_tasks(&w.pool).await, 0, "no task was started");
+    // Twin: the same world with the principal active.
+    let twin = world(script(), limits(3)).await;
+    inbound(&twin).await;
+    assert_eq!(tasks_allowed_seen(&twin), [Some(true)]);
+    assert_eq!(capability_tasks(&twin.pool).await, 1);
 }
 
 /// `(tool, code)` failures on the End of the last turn.

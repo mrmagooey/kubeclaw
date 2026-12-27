@@ -121,15 +121,12 @@ async fn run(
     origin_tool: &str,
 ) -> anyhow::Result<Attach> {
     // (1) The capability must be able to complete the task: an ACTIVE service principal.
-    match kubeclaw_store::identity::service_principal_status(&deps.pool, &capability.name).await? {
-        Some(status) if status == "active" => {}
-        _ => {
-            tracing::warn!(
-                capability = ?capability.name,
-                "ignoring kubeclaw/task _meta: the capability has no active service principal"
-            );
-            return Ok(Attach::Ignore);
-        }
+    if !super::capability_service_principal_active(&deps.pool, &capability.name).await? {
+        tracing::warn!(
+            capability = ?capability.name,
+            "ignoring kubeclaw/task _meta: the capability has no active service principal"
+        );
+        return Ok(Attach::Ignore);
     }
     // (2) A duplicate (a retried tools/call): the same conversation gets the CURRENT state, anyone else an error.
     if let Some(existing) =
@@ -143,10 +140,8 @@ async fn run(
         });
     }
     // (2b) A turn deeper than the chain limit starts no task: before the quota, so nothing is spent.
-    if super::chain_limit_refused(
-        deps.live_turns.chain_depth(&ctx.turn_id.0),
-        deps.turn_control.agent_run_limits().max_chain_depth,
-    ) {
+    let (depth, limit) = super::turn_chain_depth_and_limit(deps, &ctx.turn_id.0);
+    if super::chain_limit_refused(depth, limit) {
         // No task row exists, so the deny is audited directly (best effort, like `audit_task`).
         if let Err(e) = kubeclaw_store::audit::insert_audit(
             &deps.pool,
