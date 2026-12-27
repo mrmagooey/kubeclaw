@@ -52,7 +52,8 @@ users tool access.
   "Where it works", for how to know your scheme and what to tell the user.
 - **Credentials pasted in chat (`/secret`): read section 14.** Send `conversation_kind` DIRECT only for a genuine 1:1
   conversation (a key is refused anywhere else), carry the platform message id in `native_message_id`, strip reply fallbacks and
-  quotes before sending text, and, if your platform can delete a message, declare `redaction` and implement `Redact`.
+  quotes before sending text, and, if your platform can delete a message, declare `redaction` and implement `Redact`. A `none` or
+  `adapter_attested` channel also needs the operator's grant for the command to work at all.
 - **Self-erasure (`/forget-me`, `ERASE ME`): read section 14.** When the operator enables it, the coordinator consumes both whole messages in a DIRECT conversation before the model; keep them unmodified (no quote or reply fallback in front) and show its replies.
 - **Retractions: read section 3.** Send `MessageRetracted` with the same `native_message_id` you sent on the Inbound, never reuse ids, and tell users that a retraction is
   best effort.
@@ -1364,7 +1365,14 @@ characters, matched case-insensitively, `/secret@<botname>` accepted) BEFORE the
 channels the text it looks at is the verified body text. **A consumed message never reaches the model, the history, the audit
 body or the logs.** The coordinator answers it itself: a success or preview is an ordinary reply (`OutboundEnd`), a refusal is an
 `Error` with code `secret_refused` whose message text is coordinator-authored and never contains the key. Show that text to the
-user. You do not implement the command; you only have to make these things true:
+user. You do not implement the command; you only have to make these things true.
+
+**A weak scheme needs the operator's grant.** On a channel whose manifest declares `verification` `none` or `adapter_attested` the
+coordinator still consumes `/secret`, but it refuses it with `Keys cannot be set from this channel. Use a verified channel or ask your operator.`
+(`Error` code `secret_refused`) unless the operator granted `invoke secret:user` in the instance's ceiling (`docs/INSTALL.md`, section 11a,
+"Keeping `/secret` on this channel"). This holds for every form, a bare `/secret` and a preview included, and nothing is stored or previewed.
+Show the text to the user as with any `secret_refused`; the DIRECT rule below applies on top when the grant is present. Verified schemes
+(`oidc_jwt`, `matrix_event`, `signed_webhook`) are unaffected.
 
 1. **`conversation_kind`.** The key is accepted only when you set `Inbound.conversation_kind` to DIRECT. Unspecified and GROUP are
    refused ("Not stored. You posted in a group conversation - revoke this key at the provider."). Set DIRECT only for a real 1:1
