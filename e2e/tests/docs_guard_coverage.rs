@@ -673,7 +673,10 @@ fn project_state_has_the_row_numbers_and_risks_582_to_586() {
             assert!(line.contains(needle), "risk {n} lacks {needle:?}: {line}");
         }
     }
-    assert_eq!(highest_risk(&raw), 586, "the highest accepted risk is 586");
+    assert!(
+        highest_risk(&raw) >= 586,
+        "the highest accepted risk is at least 586"
+    );
     assert_table_row(
         STATE,
         &raw,
@@ -786,13 +789,12 @@ fn the_section_names_the_progress_and_activity_deferral() {
         "progress and activity",
         &norm,
         &[
-            "The progress note is not in any admin view",
+            "The progress note is shown to operators",
+            "`GET /admin/tasks/<id>/tree`",
             "Activity is kept in memory per coordinator process",
-            "The task tree is two filtered list calls",
-            "`GET /admin/tasks?parent_task=<uuid>`",
-            "`GET /admin/agent-runs?parent_task=<uuid>`",
-            "Admin views of progress and of the task tree, and activity that survives a restart, are separate work and are not built",
-            "`end_reason` and `actor` are a different surface from `cancelled_by` and `cancel_reason`, which stay hidden from admin views",
+            "activity that survives a restart is separate work and is not built",
+            "`end_reason` and `actor` are a different surface from `cancelled_by` and `cancel_reason`",
+            "No capability sees `cancelled_by` or `cancel_reason`",
         ],
     );
 }

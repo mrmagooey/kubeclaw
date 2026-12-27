@@ -9,7 +9,9 @@ use kubeclaw_store::conversation::load_or_create_conversation;
 use kubeclaw_store::seed_admin;
 use kubeclaw_store::task;
 use kubeclaw_store::PrincipalId;
-use kubeclaw_test_support::fixtures::{grant_role_verb, insert_channel, insert_local_user, insert_user};
+use kubeclaw_test_support::fixtures::{
+    grant_role_verb, insert_channel, insert_local_user, insert_user,
+};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -26,19 +28,44 @@ async fn world() -> World {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let alice = insert_user(&pool, "alice", None, "active").await;
     insert_channel(&pool, "chan-a", "none").await;
-    let conv = load_or_create_conversation(&pool, "chan-a", "c1").await.unwrap().0;
+    let conv = load_or_create_conversation(&pool, "chan-a", "c1")
+        .await
+        .unwrap()
+        .0;
     seed_admin(&pool, "root", "pw-root-admin-1").await.unwrap();
     let addr = spawn_admin_server(pool.clone()).await;
-    World { pool, _g: g, alice, conv, addr }
+    World {
+        pool,
+        _g: g,
+        alice,
+        conv,
+        addr,
+    }
 }
 
 impl World {
     async fn root_task(&self, ext: &str) -> task::TaskRow {
-        create_task_row(&self.pool, PrincipalId(self.alice), "chan-a", "c1", "echo", ext, None).await
+        create_task_row(
+            &self.pool,
+            PrincipalId(self.alice),
+            "chan-a",
+            "c1",
+            "echo",
+            ext,
+            None,
+        )
+        .await
     }
 
     /// A child task of `parent` (profile `profile`) with a run of the same id; the run is omitted when `with_run` is false.
-    async fn child(&self, parent: Uuid, profile: &str, status: &str, with_run: bool, age_secs: i64) -> Uuid {
+    async fn child(
+        &self,
+        parent: Uuid,
+        profile: &str,
+        status: &str,
+        with_run: bool,
+        age_secs: i64,
+    ) -> Uuid {
         let id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
@@ -63,11 +90,13 @@ impl World {
             other => panic!("status {other}"),
         };
         if let Some(set) = end {
-            sqlx::query(&format!("UPDATE task SET {set}, ended_at = now() WHERE id = $1"))
-                .bind(id)
-                .execute(&self.pool)
-                .await
-                .unwrap();
+            sqlx::query(&format!(
+                "UPDATE task SET {set}, ended_at = now() WHERE id = $1"
+            ))
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
         }
         if with_run {
             let new = NewRun {
@@ -95,15 +124,31 @@ impl World {
                 parent_run_id: None,
                 api_key: None,
             };
-            agent_run::insert(&self.pool, &new, Uuid::new_v4(), Duration::from_secs(60), None).await.unwrap();
+            agent_run::insert(
+                &self.pool,
+                &new,
+                Uuid::new_v4(),
+                Duration::from_secs(60),
+                None,
+            )
+            .await
+            .unwrap();
         }
         id
     }
 
     async fn get(&self, user: &str, pw: &str, path: &str) -> (u16, Value) {
         let tok = http_login(self.addr, user, pw).await;
-        let r = reqwest::Client::new().get(format!("http://{}{path}", self.addr)).bearer_auth(tok).send().await.unwrap();
-        (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
+        let r = reqwest::Client::new()
+            .get(format!("http://{}{path}", self.addr))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap();
+        (
+            r.status().as_u16(),
+            r.json::<Value>().await.unwrap_or(Value::Null),
+        )
     }
 
     async fn root_get(&self, path: &str) -> (u16, Value) {
@@ -122,7 +167,9 @@ async fn the_tree_lists_the_task_its_children_and_their_runs() {
         .execute(&w.pool)
         .await
         .unwrap();
-    let (st, v) = w.root_get(&format!("/admin/tasks/{}/tree", root.id.0)).await;
+    let (st, v) = w
+        .root_get(&format!("/admin/tasks/{}/tree", root.id.0))
+        .await;
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["task"]["id"], root.id.0.to_string());
     assert_eq!(v["truncated"], false);
@@ -152,30 +199,46 @@ async fn a_child_shows_cancel_reason_and_progress() {
         .await
         .unwrap();
     let r = w.child(root.id.0, "general", "running", false, 10).await;
-    sqlx::query("UPDATE task SET progress_note = 'working', progress_at = now() WHERE id = $1").bind(r).execute(&w.pool).await.unwrap();
-    let (_, v) = w.root_get(&format!("/admin/tasks/{}/tree", root.id.0)).await;
+    sqlx::query("UPDATE task SET progress_note = 'working', progress_at = now() WHERE id = $1")
+        .bind(r)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (_, v) = w
+        .root_get(&format!("/admin/tasks/{}/tree", root.id.0))
+        .await;
     let kids = v["children"].as_array().unwrap();
     assert_eq!(kids[0]["cancel_reason"], "cancelled", "{v}");
     assert!(kids[0]["ended_at"].is_string());
     assert!(kids[1]["cancel_reason"].is_null());
     assert_eq!(kids[1]["progress"], "working");
-    assert!(kids[1]["run_id"].is_null() && kids[1]["run_status"].is_null(), "a child without a run: {v}");
+    assert!(
+        kids[1]["run_id"].is_null() && kids[1]["run_status"].is_null(),
+        "a child without a run: {v}"
+    );
 }
 
 #[tokio::test]
 async fn a_tool_call_child_omits_progress() {
     let w = world().await;
     let root = w.root_task("t-1").await;
-    let t = w.child(root.id.0, TOOL_CALL_PROFILE, "running", true, 20).await;
+    let t = w
+        .child(root.id.0, TOOL_CALL_PROFILE, "running", true, 20)
+        .await;
     sqlx::query("UPDATE task SET progress_note = 'secret args', progress_at = now() WHERE id = $1")
         .bind(t)
         .execute(&w.pool)
         .await
         .unwrap();
-    let (_, v) = w.root_get(&format!("/admin/tasks/{}/tree", root.id.0)).await;
+    let (_, v) = w
+        .root_get(&format!("/admin/tasks/{}/tree", root.id.0))
+        .await;
     let kid = &v["children"][0];
     assert_eq!(kid["kind"], "tool_call", "{v}");
-    assert!(kid.get("progress").is_none() && kid.get("progress_at").is_none(), "{kid}");
+    assert!(
+        kid.get("progress").is_none() && kid.get("progress_at").is_none(),
+        "{kid}"
+    );
     assert!(!v.to_string().contains("secret args"));
 }
 
@@ -200,14 +263,27 @@ async fn children_are_capped_at_256_and_truncated_is_true() {
         .await
         .unwrap();
     }
-    let (st, v) = w.root_get(&format!("/admin/tasks/{}/tree", over.id.0)).await;
+    let (st, v) = w
+        .root_get(&format!("/admin/tasks/{}/tree", over.id.0))
+        .await;
     assert_eq!(st, 200);
     let kids = v["children"].as_array().unwrap();
     assert_eq!((kids.len(), v["truncated"].as_bool()), (256, Some(true)));
-    let times: Vec<&str> = kids.iter().map(|k| k["created_at"].as_str().unwrap()).collect();
+    let times: Vec<&str> = kids
+        .iter()
+        .map(|k| k["created_at"].as_str().unwrap())
+        .collect();
     assert!(times.windows(2).all(|p| p[0] <= p[1]), "oldest first");
-    let (_, v) = w.root_get(&format!("/admin/tasks/{}/tree", exact.id.0)).await;
-    assert_eq!((v["children"].as_array().unwrap().len(), v["truncated"].as_bool()), (256, Some(false)));
+    let (_, v) = w
+        .root_get(&format!("/admin/tasks/{}/tree", exact.id.0))
+        .await;
+    assert_eq!(
+        (
+            v["children"].as_array().unwrap().len(),
+            v["truncated"].as_bool()
+        ),
+        (256, Some(false))
+    );
 }
 
 #[tokio::test]
@@ -225,18 +301,32 @@ async fn a_tree_needs_both_grants() {
         }
     }
     let path = format!("/admin/tasks/{}/tree", root.id.0);
-    assert_eq!(w.get("only-tasks", "pw-only-tasks-123456", &path).await.0, 403);
-    assert_eq!(w.get("only-runs", "pw-only-runs-123456", &path).await.0, 403);
+    assert_eq!(
+        w.get("only-tasks", "pw-only-tasks-123456", &path).await.0,
+        403
+    );
+    assert_eq!(
+        w.get("only-runs", "pw-only-runs-123456", &path).await.0,
+        403
+    );
     assert_eq!(w.get("both", "pw-both-123456", &path).await.0, 200);
     let unknown = format!("/admin/tasks/{}/tree", Uuid::new_v4());
-    assert_eq!(w.get("only-tasks", "pw-only-tasks-123456", &unknown).await.0, 403, "the second grant is checked before any row is read");
+    assert_eq!(
+        w.get("only-tasks", "pw-only-tasks-123456", &unknown)
+            .await
+            .0,
+        403,
+        "the second grant is checked before any row is read"
+    );
     assert_eq!(w.get("both", "pw-both-123456", &unknown).await.0, 404);
 }
 
 #[tokio::test]
 async fn an_unknown_id_is_404_and_a_malformed_one_400() {
     let w = world().await;
-    let (st, _) = w.root_get(&format!("/admin/tasks/{}/tree", Uuid::new_v4())).await;
+    let (st, _) = w
+        .root_get(&format!("/admin/tasks/{}/tree", Uuid::new_v4()))
+        .await;
     assert_eq!(st, 404);
     let (st, v) = w.root_get("/admin/tasks/nope/tree").await;
     assert_eq!((st, v["code"].as_str()), (400, Some("invalid_id")), "{v}");
@@ -247,7 +337,9 @@ async fn a_job_task_a_child_run_task_and_a_tool_call_task_as_root_have_no_childr
     let w = world().await;
     let root = w.root_task("t-1").await;
     let run_child = w.child(root.id.0, "general", "running", true, 5).await;
-    let tool = w.child(root.id.0, TOOL_CALL_PROFILE, "running", true, 4).await;
+    let tool = w
+        .child(root.id.0, TOOL_CALL_PROFILE, "running", true, 4)
+        .await;
     let job = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
@@ -269,7 +361,14 @@ async fn a_job_task_a_child_run_task_and_a_tool_call_task_as_root_have_no_childr
     for id in [job, run_child, tool] {
         let (st, v) = w.root_get(&format!("/admin/tasks/{id}/tree")).await;
         assert_eq!(st, 200, "{v}");
-        assert_eq!((v["children"].as_array().map(Vec::len), v["truncated"].as_bool()), (Some(0), Some(false)), "{v}");
+        assert_eq!(
+            (
+                v["children"].as_array().map(Vec::len),
+                v["truncated"].as_bool()
+            ),
+            (Some(0), Some(false)),
+            "{v}"
+        );
     }
     let (_, v) = w.root_get(&format!("/admin/tasks/{tool}/tree")).await;
     for k in ["description", "result_preview", "progress", "progress_at"] {
@@ -281,8 +380,14 @@ async fn a_job_task_a_child_run_task_and_a_tool_call_task_as_root_have_no_childr
 async fn a_root_task_object_equals_the_task_detail_object_without_result_content() {
     let w = world().await;
     let root = w.root_task("t-1").await;
-    let (_, tree) = w.root_get(&format!("/admin/tasks/{}/tree", root.id.0)).await;
+    let (_, tree) = w
+        .root_get(&format!("/admin/tasks/{}/tree", root.id.0))
+        .await;
     let (_, mut detail) = w.root_get(&format!("/admin/tasks/{}", root.id.0)).await;
-    assert!(detail.as_object_mut().unwrap().remove("result_content").is_some());
+    assert!(detail
+        .as_object_mut()
+        .unwrap()
+        .remove("result_content")
+        .is_some());
     assert_eq!(tree["task"], detail);
 }

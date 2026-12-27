@@ -915,12 +915,18 @@ pub fn schemas() -> Vec<(&'static str, Value)> {
 fn task_tree_schemas() -> Vec<(&'static str, Value)> {
     vec![
         ("TaskTreeChild", tree_child_schema()),
-        ("TaskTreeChildToolCall", without(&tree_child_schema(), &["progress", "progress_at"])),
+        (
+            "TaskTreeChildToolCall",
+            without(&tree_child_schema(), &["progress", "progress_at"]),
+        ),
         (
             "TaskTree",
             obj(vec![
                 ("task", one_of(vec![r("Task"), r("TaskToolCall")])),
-                ("children", array(one_of(vec![r("TaskTreeChild"), r("TaskTreeChildToolCall")]))),
+                (
+                    "children",
+                    array(one_of(vec![r("TaskTreeChild"), r("TaskTreeChildToolCall")])),
+                ),
                 ("truncated", boolean()),
             ]),
         ),

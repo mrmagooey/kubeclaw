@@ -500,7 +500,7 @@ fn the_run_schedule_and_audit_objects_document_every_field() {
     summary.extend(fn_body(&agent, "run_summary").lines().filter_map(|l| {
         let l = l.trim_start().strip_prefix("(\"")?;
         let (key, rest) = l.split_once('"')?;
-        rest.starts_with(", json!(").then(|| key.to_string())
+        (rest.starts_with(", json!(") || rest.starts_with(", timefmt::value(")).then(|| key.to_string())
     }));
     let detail = index_assigned_keys(fn_body(&agent, "run_full"));
     assert!(summary.len() >= 20 && detail.len() >= 11, "{summary:?} {detail:?}");

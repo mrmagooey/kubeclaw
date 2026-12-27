@@ -23,6 +23,7 @@ fn the_guide_names_every_meta_key_as_the_coordinator_spells_it() {
         ("META_TOOL_USE_ID", "kubeclaw/tool_use_id"),
         ("META_MAX_RESPONSE_BYTES", "kubeclaw/max_response_bytes"),
         ("META_TRUNCATED", "kubeclaw/truncated"),
+        ("META_TASKS_ALLOWED", "kubeclaw/tasks_allowed"),
     ] {
         let actual = const_str(CAP_MOD, name);
         assert_eq!(actual, expected, "{name} was renamed in the coordinator: update the guide and this gate");
