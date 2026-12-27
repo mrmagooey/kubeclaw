@@ -67,10 +67,12 @@ fn source_texts() -> (String, String) {
     let open = rest.find('"').expect("refusal text start") + 1;
     let close = rest[open..].find('"').expect("refusal text end");
     let refusal = rest[open..open + close].to_string();
-    let marker = "\"deny\", \"";
-    let r = src.find(marker).expect("the deny audit call");
-    let reason_rest = &src[r + marker.len()..];
-    let reason = reason_rest[..reason_rest.find('"').expect("reason end")].to_string();
+    let at = src
+        .find("reason=channel_not_verified")
+        .expect("the channel_not_verified audit reason");
+    let start = src[..at].rfind('"').expect("reason start") + 1;
+    let end = at + src[at..].find('"').expect("reason end");
+    let reason = src[start..end].to_string();
     (refusal, reason)
 }
 
@@ -189,7 +191,7 @@ fn the_upgrade_note_is_in_the_upgrading_list() {
         &note,
         &[
             "`none` and `adapter_attested` channels",
-            "stops working on Signal and IRC",
+            "stops working on Signal-like attested channels",
             "`invoke secret:user` to both the instance's role and the cap role",
             "Keys already stored keep working",
         ],

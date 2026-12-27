@@ -39,6 +39,7 @@ const CEILING: &[&str] = &[
     "capability:external",
     "credential:ucr-tmpl",
     "tool:kubeclaw/schedule_turn",
+    "secret:user",
 ];
 
 fn acme_url() -> String {
@@ -302,6 +303,7 @@ fn env() -> Result<Env> {
         format!("credential:{TMPL}"),
         format!("capability:{CAP}"),
         "tool:kubeclaw/schedule_turn".to_string(),
+        "secret:user".to_string(),
     ] {
         psql_scalar(&format!(
             "INSERT INTO role_permission (role_id, verb, resource) SELECT id, 'invoke', '{r}' FROM role WHERE name = '{ROLE}'"

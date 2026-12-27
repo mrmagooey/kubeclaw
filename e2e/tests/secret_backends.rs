@@ -58,6 +58,7 @@ const CEILING: &[&str] = &[
     "tool:kubeclaw/schedule_turn",
     "services:propose",
     "services:create_own",
+    "secret:user",
 ];
 
 fn acme_url() -> String {
@@ -284,6 +285,7 @@ fn set_mode(user_id: &str, who: &str, mode: Mode) -> Result<()> {
         "tool:kubeclaw/service_add",
         "tool:kubeclaw/service_remove",
         "tool:kubeclaw/schedule_turn",
+        "secret:user",
     ];
     match mode {
         Mode::A => {}
@@ -944,6 +946,40 @@ fn k8s_06_template_needs_your_key_then_works_and_cascades() -> Result<()> {
     ensure!(s.meta_version(s.a(), &id)?.is_some(), "the user's key row exists before the template is deleted");
     admin_ok(&["service", "rm", &id])?;
     ensure!(s.meta_version(s.a(), &id)?.is_none(), "deleting the template deletes every user's key");
+    Ok(())
+}
+
+/// Puts `secret:user` back on the attested ceiling when dropped, so the file's other tests still key services.
+struct GrantRestore(&'static DeviceEnv);
+impl Drop for GrantRestore {
+    fn drop(&mut self) {
+        let _ = set_ceiling_role(self.0, "attested-ceiling", &["secret:user"], &[]);
+    }
+}
+
+/// A key stored while the channel was granted keeps working after the grant is removed: the gate governs setting keys, not using them.
+#[test]
+fn a_key_stored_while_granted_keeps_working_when_the_grant_is_removed() -> Result<()> {
+    let (s, _g) = prep("kubernetes")?;
+    let _restore = GrantRestore(s.dev);
+    set_mode(&s.uid_a, "a", Mode::A)?;
+    admin_ok(&["service", "add", "ssb-gate-tmpl", "--url", &acme_url(), "--auth", "bearer", "--per-user"])?;
+    let conv = unique("conv-gate");
+    let key = unique("sk-gate");
+    let stored = s.say(WHO_A, &conv, &format!("/secret ssb-gate-tmpl {key}"))?;
+    ensure!(stored.text.contains("Stored your key"), "store while granted: {}", scrub(&stored.text));
+    let text = s.call(WHO_A, &conv, "ssb-gate-tmpl", json!({"path": "/headers"}))?;
+    ensure!(echoed_header(&echoed(&text)?, "Authorization") == bearer(&key), "keyed call before the removal: {}", scrub(&text));
+
+    set_ceiling_role(s.dev, "attested-ceiling", &[], &["secret:user"])?;
+    let refused = s.say(WHO_A, &conv, &format!("/secret ssb-gate-tmpl {}", unique("sk-gate-new")))?;
+    ensure!(
+        refused.text == "Keys cannot be set from this channel. Use a verified channel or ask your operator.",
+        "a further /secret is refused once the grant is gone: {}",
+        scrub(&refused.text)
+    );
+    let again = s.call(WHO_A, &conv, "ssb-gate-tmpl", json!({"path": "/headers"}))?;
+    ensure!(echoed_header(&echoed(&again)?, "Authorization") == bearer(&key), "the stored key still works: {}", scrub(&again));
     Ok(())
 }
 
