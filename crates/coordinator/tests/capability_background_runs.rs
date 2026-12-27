@@ -4299,3 +4299,267 @@ async fn a_capability_started_run_under_a_budgeted_parent_has_the_root_and_one_w
         assert_eq!(spent_tokens(&w).await, if budgeted { 15 } else { 0 });
     }
 }
+
+// ------------------------------------------------------------------------------------------------ scoped runs: exact capability names
+
+fn scope_body() -> kubeclaw_broker::TargetScope {
+    kubeclaw_broker::TargetScope::parse(&json!({"targets": [{"host": "api.example.test"}]}))
+        .unwrap()
+}
+
+/// A world whose `general` profile selects with `*` and whose `rag` capability offers one tool, `rag__search`.
+async fn scoped_world() -> W {
+    scoped_world_with(Opts::default()).await
+}
+
+async fn scoped_world_with(opts: Opts) -> W {
+    let w = world_opts(Opts {
+        cap: Some(FakeCapability::new(
+            vec![common::tool("search")],
+            HashMap::new(),
+        )),
+        ..opts
+    })
+    .await;
+    common::seed_capability(&w.pool, "rag", "http://rag.test/mcp", &[]).await;
+    grant_both(&w.pool, &w.alice, "chan-1", "capability:rag").await;
+    w
+}
+
+#[tokio::test]
+async fn a_start_that_sets_the_scope_is_scoped_at_admission() {
+    let w = scoped_world().await;
+    let open = started(start(&w, request(&w, "unscoped")).await);
+    let stored = open.run.row.effective_tools.to_string();
+    assert!(
+        stored.contains("rag__search") && stored.contains("plain"),
+        "positive control, the unscoped start keeps the capability tool: {stored}"
+    );
+    let w = scoped_world().await;
+    let mut req = request(&w, "scoped");
+    req.target_scope = Some(scope_body());
+    let run = started(start(&w, req).await);
+    let stored = run.run.row.effective_tools.to_string();
+    assert!(
+        !stored.contains("rag__search"),
+        "`*` selects no capability tool under a scope: {stored}"
+    );
+    assert!(
+        stored.contains("plain"),
+        "registry tools are untouched: {stored}"
+    );
+}
+
+#[tokio::test]
+async fn a_start_under_a_scoped_parent_is_scoped_at_admission() {
+    let w = scoped_world().await;
+    let mut first = request(&w, "sets the scope");
+    first.target_scope = Some(scope_body());
+    started(start(&w, first).await);
+    // The second start sends no scope: the parent's stored one applies.
+    let second = started(start(&w, request(&w, "inherits")).await);
+    let stored = second.run.row.effective_tools.to_string();
+    assert!(
+        !stored.contains("rag__search"),
+        "the parent's scope scopes the run: {stored}"
+    );
+    assert!(stored.contains("plain"), "{stored}");
+}
+
+#[tokio::test]
+async fn a_scoped_run_that_names_the_tool_keeps_it() {
+    for scoped in [true, false] {
+        let w = scoped_world().await;
+        let mut p = general();
+        p.name = "named".into();
+        p.tools = vec!["rag__search".into()];
+        agent_profile::put(&w.pool, &p).await.unwrap();
+        grant_both(&w.pool, &w.alice, "chan-1", "agent:named").await;
+        let mut req = request(&w, "t");
+        req.profile = "named".into();
+        req.target_scope = scoped.then(scope_body);
+        let stored = started(start(&w, req).await).run.row.effective_tools;
+        assert_eq!(stored, json!(["rag__search"]), "scoped {scoped}");
+    }
+}
+
+/// The tool names of the model request number `n`.
+fn offered(w: &W, n: usize) -> Vec<String> {
+    w.llm.requests()[n]
+        .tools
+        .iter()
+        .map(|t| t.name.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_scoped_run_is_offered_only_exact_capability_names() {
+    // The same answer with the per-task gate on and off: the rule follows the task row, never the gate.
+    for gate in [true, false] {
+        let w = scoped_world_with(Opts {
+            events: vec![reply("REPORT")],
+            task_network_policies: Some(kubeclaw_coordinator::turn::control::TaskNetworkPolicies {
+                enabled: gate,
+                deny: vec![],
+                allow: vec![],
+            }),
+            ..Opts::default()
+        })
+        .await;
+        let mut req = request(&w, "scan");
+        req.target_scope = Some(scope_body());
+        let run = started(start(&w, req).await);
+        assert!(
+            !run.run
+                .row
+                .effective_tools
+                .to_string()
+                .contains("rag__search"),
+            "gate {gate}"
+        );
+        run_pending(&w).await;
+        let seen = offered(&w, 0);
+        assert!(
+            seen.contains(&"plain".to_string()),
+            "gate {gate}: positive control {seen:?}"
+        );
+        assert!(
+            !seen.contains(&"rag__search".to_string()),
+            "gate {gate}: {seen:?}"
+        );
+    }
+    // The unscoped twin is offered the capability tool.
+    let w = scoped_world_with(Opts {
+        events: vec![reply("REPORT")],
+        ..Opts::default()
+    })
+    .await;
+    started(start(&w, request(&w, "scan")).await);
+    run_pending(&w).await;
+    assert!(offered(&w, 0).contains(&"rag__search".to_string()));
+}
+
+/// Plants `rag__search` in the stored list of the only run (as a list stored before the rule would hold it) and runs it.
+async fn restart_with_planted_tool(w: &W, id: Uuid) -> Vec<String> {
+    sqlx::query("UPDATE agent_run SET effective_tools = '[\"plain\", \"rag__search\"]'::jsonb WHERE id = $1")
+        .bind(id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    run_pending(w).await;
+    offered(w, 0)
+}
+
+#[tokio::test]
+async fn a_restart_narrows_a_scoped_run() {
+    let w = scoped_world_with(Opts {
+        events: vec![reply("REPORT")],
+        ..Opts::default()
+    })
+    .await;
+    let mut req = request(&w, "scan");
+    req.target_scope = Some(scope_body());
+    let id = started(start(&w, req).await).run.row.id;
+    let seen = restart_with_planted_tool(&w, id).await;
+    assert!(
+        seen.contains(&"plain".to_string()) && !seen.contains(&"rag__search".to_string()),
+        "{seen:?}"
+    );
+    // The unscoped row with the same stored list keeps the tool.
+    let w = scoped_world_with(Opts {
+        events: vec![reply("REPORT")],
+        ..Opts::default()
+    })
+    .await;
+    let id = started(start(&w, request(&w, "scan")).await).run.row.id;
+    let seen = restart_with_planted_tool(&w, id).await;
+    assert!(seen.contains(&"rag__search".to_string()), "{seen:?}");
+}
+
+#[tokio::test]
+async fn a_failed_scope_lookup_at_restart_counts_as_scoped() {
+    let w = scoped_world_with(Opts {
+        events: vec![reply("REPORT")],
+        ..Opts::default()
+    })
+    .await;
+    let mut req = request(&w, "scan");
+    req.target_scope = Some(scope_body());
+    let id = started(start(&w, req).await).run.row.id;
+    // The stored scope stops parsing (the trigger is off only to plant it).
+    sqlx::query("ALTER TABLE task DISABLE TRIGGER task_target_scope_immutable")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE task SET target_scope = '{\"targets\": [{\"host\": \"not a host\"}]}'::jsonb WHERE target_scope IS NOT NULL")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let seen = restart_with_planted_tool(&w, id).await;
+    assert!(
+        seen.contains(&"plain".to_string()),
+        "the run still ran: {seen:?}"
+    );
+    assert!(!seen.contains(&"rag__search".to_string()), "{seen:?}");
+}
+
+/// A model-started background run (the only kind that nests) that names `rag__search` exactly, and whose first model answer starts a nested foreground run; returns
+/// the tools the nested `*` run's first model request was offered.
+async fn nested_run_offering(scoped: bool) -> Vec<String> {
+    let w = scoped_world_with(Opts {
+        events: vec![
+            common::tool_call(
+                "n1",
+                "kubeclaw/run_agent",
+                json!({"profile": "general", "task": "inner"}),
+            ),
+            reply("inner done"),
+            reply("REPORT"),
+        ],
+        limits: Some(kubeclaw_coordinator::turn::control::AgentRunLimits {
+            max_run_depth: 2,
+            ..Default::default()
+        }),
+        ..Opts::default()
+    })
+    .await;
+    bucket(&w, "agent_run", 5).await;
+    let mut outer = general();
+    outer.name = "outer".into();
+    outer.tools = vec![
+        "*".into(),
+        "kubeclaw/run_agent".into(),
+        "rag__search".into(),
+    ];
+    agent_profile::put(&w.pool, &outer).await.unwrap();
+    grant_both(&w.pool, &w.alice, "chan-1", "agent:outer").await;
+    let mut req = request(&w, "outer");
+    req.profile = "outer".into();
+    req.target_scope = scoped.then(scope_body);
+    let id = started(start(&w, req).await).run.row.id;
+    // The outer run is relabelled as model-started with `run_agent` in its stored list, as a run the model started would hold.
+    sqlx::query("UPDATE agent_run SET started_by = 'model', started_via = NULL, effective_tools = '[\"plain\", \"rag__search\", \"kubeclaw/run_agent\"]'::jsonb WHERE id = $1")
+        .bind(id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    run_pending(&w).await;
+    assert_eq!(run_status(&w.pool, id).await, "completed");
+    assert_eq!(w.llm.requests().len(), 3, "outer, nested, outer again");
+    offered(&w, 1)
+}
+
+#[tokio::test]
+async fn a_nested_run_in_a_scoped_run_inherits_the_rule() {
+    let seen = nested_run_offering(false).await;
+    assert!(
+        seen.contains(&"plain".to_string()) && seen.contains(&"rag__search".to_string()),
+        "positive control, unscoped: {seen:?}"
+    );
+    let seen = nested_run_offering(true).await;
+    assert!(seen.contains(&"plain".to_string()), "{seen:?}");
+    assert!(
+        !seen.contains(&"rag__search".to_string()),
+        "a `*` profile in a nested run under a scope offers no capability tool: {seen:?}"
+    );
+}

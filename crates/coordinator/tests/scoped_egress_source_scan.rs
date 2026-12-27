@@ -239,3 +239,71 @@ fn target_refused_is_matched_without_a_wildcard() {
     assert_eq!(wildcard_near_refused(wild).len(), 1);
     assert!(!handles_both_variants(wild));
 }
+
+/// The text of every `EffectiveRules { ... }` construction (not the definition, not a destructuring `let`).
+fn effective_rules_constructions(src: &str) -> Vec<&str> {
+    let needle = "EffectiveRules {";
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = src[from..].find(needle) {
+        let at = from + i;
+        from = at + needle.len();
+        let line_start = src[..at].rfind('\n').map_or(0, |n| n + 1);
+        let prefix = src[line_start..at].trim_start();
+        if prefix.starts_with("pub struct")
+            || prefix.ends_with("let ")
+            || prefix.starts_with("///")
+            || prefix.starts_with("//")
+        {
+            continue;
+        }
+        let end = src[from..].find('}').map_or(src.len(), |e| from + e);
+        out.push(&src[at..end]);
+    }
+    out
+}
+
+#[test]
+fn every_effective_rules_construction_states_the_scope_flag() {
+    let sources = production_sources();
+    let mut seen = 0;
+    for (name, src) in &sources {
+        for construction in effective_rules_constructions(src) {
+            seen += 1;
+            assert!(construction.contains("scoped"), "{name}: {construction}");
+        }
+    }
+    assert!(seen >= 6, "the six call sites were found: {seen}");
+    // Positive controls.
+    assert_eq!(
+        effective_rules_constructions("x(EffectiveRules { nest, ..EffectiveRules::default() })")
+            .len(),
+        1
+    );
+    assert!(!effective_rules_constructions(
+        "x(EffectiveRules { nest, ..EffectiveRules::default() })"
+    )[0]
+    .contains("scoped"));
+    assert!(
+        effective_rules_constructions("let EffectiveRules { nest, scoped } = rules;").is_empty()
+    );
+}
+
+#[test]
+fn the_capability_rule_of_effective_tools_reads_the_flag() {
+    let sources = production_sources();
+    let (_, src) = sources
+        .iter()
+        .find(|(n, _)| n == "turn/agent/mod.rs")
+        .unwrap();
+    let start = src.find("pub fn effective_tools(").unwrap();
+    let body = &src[start..src[start..].find("\n}\n").map_or(src.len(), |e| start + e)];
+    assert!(body.contains("if scoped && capability.is_some() && !profile.tools.iter().any(|item| item == &t.name)"), "{body}");
+    // The flag is never stored or taken from the gate.
+    assert!(!src.contains("scoped: deps.turn_control.task_network_policies"));
+    // Positive control: a body without the flag fails the same test.
+    assert!(
+        !"fn f() { profile.tools.iter().any(|item| item_matches(item, name, cap)) }"
+            .contains("scoped &&")
+    );
+}

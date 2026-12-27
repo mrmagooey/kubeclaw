@@ -121,6 +121,14 @@ async fn run_context_or_end(deps: &TurnDeps, row: &RunRow, nest: bool, (owner, t
     }
 }
 
+/// Whether a restarted run counts as scoped: its task row carries a target scope, or the lookup failed (a restart only narrows).
+async fn restart_scoped(deps: &TurnDeps, ctx: &TurnContext) -> bool {
+    match crate::turn::scope::scope_claim_for(deps, ctx).await {
+        crate::turn::scope::ScopeLookup::Claim(claim) => crate::turn::scope::is_scoped(&claim),
+        crate::turn::scope::ScopeLookup::Failed => true,
+    }
+}
+
 /// The `started_by` metric label of a stored `agent_run.started_by` (the column's CHECK keeps it to a known value).
 fn started_by_label(started_by: &str) -> &'static str {
     StartedBy::ALL.iter().map(|s| s.as_str()).find(|s| *s == started_by).unwrap_or(StartedBy::Model.as_str())
@@ -491,7 +499,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
     let stored: Vec<&str> = row.effective_tools.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     // Re-evaluated with the stored `approval_reachable` (decided ONCE at admission, never recomputed) and narrowed to the stored names,
     // so a restart can only drop tools, never add a gated one a user-less start did not store.
-    let effective: Vec<String> = effective_tools(&visible, deps.jobs.as_ref(), &profile, EffectiveRules { approval_reachable: row.approval_reachable, nest, inline_background: true }).into_iter().filter(|n| stored.contains(&n.as_str())).collect();
+    let effective: Vec<String> = effective_tools(&visible, deps.jobs.as_ref(), &profile, EffectiveRules { approval_reachable: row.approval_reachable, nest, inline_background: true, scoped: restart_scoped(deps, &ctx).await }).into_iter().filter(|n| stored.contains(&n.as_str())).collect();
     let remaining = (live.deadline_at - chrono::Utc::now()).to_std().unwrap_or(Duration::ZERO);
     let deadline = tokio::time::Instant::now() + remaining;
     // A stored value that does not parse is never run without its attachments: fail the run with the fixed internal text.
