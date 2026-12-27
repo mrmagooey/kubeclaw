@@ -3279,15 +3279,7 @@ async fn dispatch_external_tool_call(
                             );
                         }
                     } else {
-                        crate::task::attach_task(
-                            deps,
-                            ctx,
-                            capability,
-                            &mut value,
-                            result_meta,
-                            raw_tool_name,
-                        )
-                        .await;
+                        failure = crate::task::attach_task(deps, ctx, capability, &mut value, result_meta, raw_tool_name).await.or(failure);
                     }
                     apply_truncation_marker(&mut value, result_meta);
                     // A broker refusal the capability relayed (`secret_missing`, `binding_mismatch`) gains the same

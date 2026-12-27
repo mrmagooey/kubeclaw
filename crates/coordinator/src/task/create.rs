@@ -45,14 +45,14 @@ pub async fn attach_task(
     result: &mut Value,
     meta: Option<&Value>,
     origin_tool: &str,
-) {
-    let Some(meta) = meta else { return };
+) -> Option<crate::turn::failure::FailureCode> {
+    let meta = meta?;
     // Only a SUCCESSFUL result may start a task. `isError` is a bool the caller built itself.
     if result.get("isError") != Some(&Value::Bool(false)) {
-        return;
+        return None;
     }
     let parsed = match parse_task_meta(meta) {
-        Ok(None) => return,
+        Ok(None) => return None,
         Ok(Some(m)) => m,
         Err(e) => {
             // The id is untrusted wire text: Debug-escaped and truncated; the description is never logged.
@@ -68,7 +68,7 @@ pub async fn attach_task(
                 capability = ?capability.name, rule = e.rule(), external_id = ?external_id,
                 "ignoring a malformed kubeclaw/task _meta (no task created)"
             );
-            return;
+            return None;
         }
     };
     // Opt-in (D2): the manifest must declare uses.tasks.
@@ -77,8 +77,9 @@ pub async fn attach_task(
             capability = ?capability.name,
             "ignoring kubeclaw/task _meta: the manifest does not declare uses.tasks"
         );
-        return;
+        return None;
     }
+    let mut failure = None;
     match run(deps, ctx, capability, parsed, origin_tool).await {
         Ok(Attach::Started(row)) => append_text(
             result,
@@ -93,13 +94,19 @@ pub async fn attach_task(
                 row.description
             ),
         ),
-        Ok(Attach::Replace(text)) => *result = error_result(&text),
+        Ok(Attach::Replace(text)) => {
+            if text == crate::turn::agent::CHAIN_LIMIT_REACHED {
+                failure = Some(crate::turn::failure::FailureCode::QuotaExceeded);
+            }
+            *result = error_result(&text);
+        }
         Ok(Attach::Ignore) => {}
         Err(e) => {
             tracing::error!(error = ?e, capability = ?capability.name, "registering a background task failed");
             *result = error_result(TASK_REGISTRATION_FAILED_TEXT);
         }
     }
+    failure
 }
 
 async fn run(
@@ -130,6 +137,13 @@ async fn run(
         } else {
             Attach::Replace(TASK_ID_IN_USE_TEXT.to_string())
         });
+    }
+    // (2b) A turn deeper than the chain limit starts no task: before the quota, so nothing is spent.
+    if super::chain_limit_refused(
+        deps.live_turns.chain_depth(&ctx.turn_id.0),
+        deps.turn_control.agent_run_limits().max_chain_depth,
+    ) {
+        return Ok(Attach::Replace(crate::turn::agent::CHAIN_LIMIT_REACHED.to_string()));
     }
     // (3) Quota is charged to the ORIGINAL principal, never to the service principal. The decision selects
     // `refuse` for the insert, so it must precede `create_task`: a token is therefore spent even when a

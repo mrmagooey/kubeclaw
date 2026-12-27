@@ -234,3 +234,87 @@ fn the_result_split_has_one_production_caller() {
         .collect();
     assert_eq!(callers, ["coordinator/turn/mod.rs"]);
 }
+
+/// Byte offset of `needle` in `hay` at or after `from`.
+fn find_from(hay: &str, needle: &str, from: usize) -> Option<usize> {
+    hay[from..].find(needle).map(|i| i + from)
+}
+
+/// The body of `fn name` (from its signature to the next top-level `fn` or the end), whitespace removed.
+fn fn_body(code: &str, name: &str) -> String {
+    let squeezed: String = code.split_whitespace().collect();
+    let start = squeezed
+        .find(&format!("fn{name}("))
+        .unwrap_or_else(|| panic!("fn {name}"));
+    let end = [
+        find_from(&squeezed, "\nfn", start + 1),
+        find_from(&squeezed, "asyncfn", start + 8),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .unwrap_or(squeezed.len());
+    squeezed[start..end].to_string()
+}
+
+/// True when `chain_limit_refused` is called before the first `check_and_consume` (and after `after`, when given).
+fn chain_check_precedes_quota(body: &str, after: Option<&str>) -> bool {
+    let (Some(chain), Some(quota)) = (
+        body.find("chain_limit_refused("),
+        body.find("check_and_consume("),
+    ) else {
+        return false;
+    };
+    chain < quota && after.is_none_or(|a| body.find(a).is_some_and(|i| i < chain))
+}
+
+#[test]
+fn both_start_paths_check_the_chain_limit_before_the_quota() {
+    let files = production_code();
+    let code_of = |p: &str| {
+        files
+            .iter()
+            .find(|(f, _)| f == p)
+            .map(|(_, c)| c.clone())
+            .expect(p)
+    };
+    // Job start: the helper is called first in `start_inner`; the helper holds the check and no quota.
+    let bg = code_of("coordinator/task/background.rs");
+    let inner = fn_body(&bg, "start_inner");
+    let call = inner
+        .find("chain_refusal(")
+        .expect("start_inner calls the helper");
+    assert!(
+        call < inner.find("check_and_consume(").expect("quota"),
+        "the helper runs before the quota"
+    );
+    assert!(
+        call < inner.find("job_task_delegation(").expect("mint"),
+        "and before the delegation mint"
+    );
+    assert!(
+        call < inner.find("register(").expect("registration"),
+        "and before the registration"
+    );
+    assert!(fn_body(&bg, "chain_refusal").contains("chain_limit_refused("));
+    // Capability start: after the duplicate lookup, before the quota.
+    let run = fn_body(&code_of("coordinator/task/create.rs"), "run");
+    assert!(
+        chain_check_precedes_quota(&run, Some("find_by_external_id(")),
+        "{run}"
+    );
+    // Positive controls: the scan flags a check after the quota, before the lookup, or missing.
+    assert!(!chain_check_precedes_quota(
+        "check_and_consume(x);chain_limit_refused(d,l);",
+        None
+    ));
+    assert!(!chain_check_precedes_quota(
+        "chain_limit_refused(d,l);find_by_external_id(x);check_and_consume(x);",
+        Some("find_by_external_id(")
+    ));
+    assert!(!chain_check_precedes_quota("check_and_consume(x);", None));
+    assert!(chain_check_precedes_quota(
+        "find_by_external_id(x);chain_limit_refused(d,l);check_and_consume(x);",
+        Some("find_by_external_id(")
+    ));
+}

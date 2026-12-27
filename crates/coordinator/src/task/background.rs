@@ -1181,6 +1181,14 @@ pub async fn start(
     (result, failure)
 }
 
+/// The chain check of a Job start: a turn deeper than `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` starts nothing. It runs first, before the
+/// delegation mint, the supervisor registration, the quota and the row.
+fn chain_refusal(deps: &TurnDeps, ctx: &TurnContext) -> Option<Value> {
+    let depth = deps.live_turns.chain_depth(&ctx.turn_id.0);
+    let limit = deps.turn_control.agent_run_limits().max_chain_depth;
+    super::chain_limit_refused(depth, limit).then(|| tool_error(crate::turn::agent::CHAIN_LIMIT_REACHED))
+}
+
 async fn start_inner(
     deps: &TurnDeps,
     ctx: &TurnContext,
@@ -1191,6 +1199,9 @@ async fn start_inner(
     internal: &mut bool,
 ) -> Value {
     use super::background_text::*;
+    if let Some(refused) = chain_refusal(deps, ctx) {
+        return refused;
+    }
     let name = manifest.name.as_str();
     let Some(declared) = manifest
         .background_deadline_seconds
