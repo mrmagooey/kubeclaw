@@ -50,6 +50,7 @@ fn start_broker_with(extra_env: &[(&str, &str)]) -> Broker {
         .env("KUBECLAW_KEYRING_PATH", &keyring)
         .env("KUBECLAW_SECRETS_DIR", dir.path())
         .env("KUBECLAW_BROKER_BIND", &addr)
+        .env("KUBECLAW_BROKER_HEALTH_BIND", "127.0.0.1:0")
         .env(
             "KUBECLAW_INTERNAL_LISTEN",
             format!("127.0.0.1:{}", free_port()),

@@ -41,6 +41,7 @@ fn base_command(e: &Env, bind: &str) -> Command {
         .env("KUBECLAW_KEYRING_PATH", &e.keyring)
         .env("KUBECLAW_SECRETS_DIR", e.dir.path())
         .env("KUBECLAW_BROKER_BIND", bind)
+        .env("KUBECLAW_BROKER_HEALTH_BIND", "127.0.0.1:0")
         .env("KUBECLAW_INTERNAL_LISTEN", "127.0.0.1:0")
         .env_remove("KUBECLAW_INTERNAL_RANGES")
         .env_remove("KUBECLAW_SECRET_BACKEND")

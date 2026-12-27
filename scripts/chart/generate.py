@@ -212,11 +212,12 @@ BINDING_ENV = (
     '          value: {{ include "kubeclaw.broker.jobRegistryGrace" . | quote }}\n'
 )
 BROKER_PROBES = (
-    "        livenessProbe:\n          httpGet:\n            path: /healthz\n            port: 8443\n"
+    "        livenessProbe:\n          httpGet:\n            path: /healthz\n            port: 9008\n"
     "          initialDelaySeconds: 5\n          periodSeconds: 10\n"
     "        name: broker\n        ports:\n        - containerPort: 8443\n          name: http\n"
     "        - containerPort: 8444\n          name: internal\n"
-    "        readinessProbe:\n          httpGet:\n            path: /healthz\n            port: 8443\n"
+    "        - containerPort: 9008\n          name: broker-health\n"
+    "        readinessProbe:\n          httpGet:\n            path: /healthz\n            port: 9008\n"
     "          initialDelaySeconds: 2\n          periodSeconds: 3\n"
 )
 

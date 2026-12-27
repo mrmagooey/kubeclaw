@@ -134,7 +134,7 @@ async fn serve_grpc(
     res
 }
 
-async fn serve_http(
+pub async fn serve_http(
     listener: tokio::net::TcpListener,
     router: Router,
     shutdown: Shutdown,

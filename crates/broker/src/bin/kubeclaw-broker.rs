@@ -210,9 +210,24 @@ async fn serve_data_plane(
     }
     // Same test-only override rationale as KUBECLAW_KEYRING_PATH above; also
     // test-only: KUBECLAW_DRAIN_DEADLINE_SECS (see `shutdown::drain_deadline`).
+    //
+    // The health listener is bound first, on its own port, so a full connection cap on 8443 can never fail a
+    // kubelet probe; it answers 200 only once 8443 is bound.
+    let health_addr = kubeclaw_broker::envoy::config::health_bind_from_env()?;
+    let health = tokio::net::TcpListener::bind(health_addr).await.map_err(|e| {
+        anyhow::anyhow!("binding the health listener on {health_addr} (KUBECLAW_BROKER_HEALTH_BIND): {e}")
+    })?;
     let bind = std::env::var("KUBECLAW_BROKER_BIND").unwrap_or_else(|_| "0.0.0.0:8443".to_string());
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     println!("kubeclaw-broker listening on {bind}");
+    println!("kubeclaw-broker health listener on {}", health.local_addr()?);
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    ready.store(true, std::sync::atomic::Ordering::Release);
+    let health_serve = kubeclaw_broker::envoy::serve::serve_http(
+        health,
+        kubeclaw_broker::envoy::serve::health_router(ready),
+        shutdown.clone(),
+    );
     // `BrokerService` (not `build_router` directly) is what is served: it branches CONNECT and WebSocket upgrades
     // off before axum's `Router` sees the request. `serve::run` is the accept loop: header and idle deadlines and the
     // connection cap (`Limits`), the socket's own peer address on every request, h1 and h2c.
@@ -228,7 +243,11 @@ async fn serve_data_plane(
         std::sync::Arc::new(kubeclaw_broker::Limits::default()),
         shutdown,
     );
-    Ok(Box::pin(serve))
+    Ok(Box::pin(async move {
+        // Either listener ending with an error ends the other, as everywhere else in the process.
+        tokio::try_join!(serve, async { health_serve.await.map_err(|e| std::io::Error::other(format!("{e:#}"))) })
+            .map(|_| ())
+    }))
 }
 
 

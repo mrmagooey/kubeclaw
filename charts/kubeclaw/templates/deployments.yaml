@@ -68,7 +68,7 @@ spec:
         livenessProbe:
           httpGet:
             path: /healthz
-            port: 8443
+            port: 9008
           initialDelaySeconds: 5
           periodSeconds: 10
         name: broker
@@ -77,10 +77,12 @@ spec:
           name: http
         - containerPort: 8444
           name: internal
+        - containerPort: 9008
+          name: broker-health
         readinessProbe:
           httpGet:
             path: /healthz
-            port: 8443
+            port: 9008
           initialDelaySeconds: 2
           periodSeconds: 3
 {{- end }}

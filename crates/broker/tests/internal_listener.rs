@@ -65,6 +65,7 @@ fn start_broker() -> Broker {
         .env("KUBECLAW_KEYRING_PATH", &keyring)
         .env("KUBECLAW_SECRETS_DIR", dir.path())
         .env("KUBECLAW_BROKER_BIND", &main_addr)
+        .env("KUBECLAW_BROKER_HEALTH_BIND", "127.0.0.1:0")
         .env("KUBECLAW_INTERNAL_LISTEN", &internal_addr)
         .env_remove("KUBECLAW_SECRET_BACKEND")
         .stdout(Stdio::null())
@@ -189,6 +190,7 @@ fn a_taken_internal_port_fails_startup_with_exit_one() {
         .env("KUBECLAW_SECRETS_DIR", dir.path())
         // Same address for both: whichever binds second fails.
         .env("KUBECLAW_BROKER_BIND", &clash)
+        .env("KUBECLAW_BROKER_HEALTH_BIND", "127.0.0.1:0")
         .env("KUBECLAW_INTERNAL_LISTEN", &clash)
         .output()
         .expect("run kubeclaw-broker");

@@ -52,6 +52,7 @@ fn command(dir: &Path, addr: &str) -> Command {
         .env("KUBECLAW_KEYRING_PATH", &keyring)
         .env("KUBECLAW_SECRETS_DIR", dir)
         .env("KUBECLAW_BROKER_BIND", addr)
+        .env("KUBECLAW_BROKER_HEALTH_BIND", "127.0.0.1:0")
         // Required at startup once the backend is not `file` (spec §4.4); any valid CIDR list.
         .env("KUBECLAW_INTERNAL_RANGES", "10.244.0.0/16,10.96.0.0/12")
         // Task 4 adds a second listener; keep parallel test binaries off the fixed 8444.

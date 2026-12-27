@@ -298,6 +298,11 @@ check("the default render has no KUBECLAW_MODEL", "KUBECLAW_MODEL" not in json.d
 # broker.dataPlane
 check("default render with broker.dataPlane=rust set explicitly equals the default render", load("rustexplicit") == d)
 check("rust render ignores the broker.envoy values", load("envoyoff") == d)
+_rb = [c for c in d["Deployment/kubeclaw/broker"]["spec"]["template"]["spec"]["containers"] if c["name"] == "broker"][0]
+check("rust render: the broker probes use the health port 9008, not the proxy port",
+      _rb["readinessProbe"]["httpGet"]["port"] == 9008 and _rb["livenessProbe"]["httpGet"]["port"] == 9008, str(_rb.get("readinessProbe")))
+check("rust render: the broker container has the broker-health port 9008 beside http 8443 and internal 8444",
+      {(p["name"], p["containerPort"]) for p in _rb["ports"]} == {("http", 8443), ("internal", 8444), ("broker-health", 9008)}, str(_rb["ports"]))
 ke = json.loads(json.dumps(load("kustomize-envoy")).replace("REGISTRY/", "ghcr.io/mrmagooey/").replace(":CHANGEME", ":0.1.0"))
 ke_nostats = {k: v for k, v in ke.items() if not k.endswith("/envoy-stats-ingress")}
 ev, evs = load("envoy"), load("envoystats")

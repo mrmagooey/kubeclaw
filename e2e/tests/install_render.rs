@@ -891,11 +891,15 @@ fn coordinator_and_broker_probes_use_the_health_endpoints_not_a_tcp_connect() {
         for kind in ["readinessProbe", "livenessProbe"] {
             assert!(
                 broker.contains(&format!(
-                    "{kind}:\n          httpGet:\n            path: /healthz\n            port: 8443\n"
+                    "{kind}:\n          httpGet:\n            path: /healthz\n            port: 9008\n"
                 )),
-                "{path}: broker {kind} is GET /healthz on 8443"
+                "{path}: broker {kind} is GET /healthz on the health port 9008"
             );
         }
+        assert!(
+            broker.contains("- containerPort: 9008\n          name: broker-health\n"),
+            "{path}: the broker container has the broker-health port"
+        );
     }
 }
 
