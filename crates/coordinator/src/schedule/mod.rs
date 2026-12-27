@@ -421,7 +421,14 @@ async fn run_scheduled(deps: &TurnDeps, run: ScheduledRun) -> anyhow::Result<Fir
         schedule,
         _slot,
     } = run;
-    let route_outcome = match crate::turn::run_turn(deps, ctx, Some(framed_payload(&payload)), Vec::new()).await {
+    let route_outcome = match crate::turn::run_turn(
+        deps,
+        ctx,
+        Some(framed_payload(&payload)),
+        Vec::new(),
+    )
+    .await
+    {
         Ok(outcome) => outcome,
         // HA-D2: another process holds the turn's row and settles it; nothing here is a failure, and `pending_delivery` stays as it is.
         Err(e) if kubeclaw_store::fence::is_fenced(&e) => {

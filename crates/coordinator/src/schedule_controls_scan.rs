@@ -1,0 +1,168 @@
+//! Source scans for the schedule controls: production code creates schedules only through the capped function, and a
+//! schedule's payload reaches a turn only through `framed_payload`. Test modules are cut with the shared lexer rule in
+//! `crate::source_scan`, so a brace or a keyword inside a string or comment never changes what is scanned.
+
+use crate::source_scan::{non_test_code, production_sources};
+use std::path::Path;
+
+/// True when the source calls the uncapped creation function (the capped one is a different identifier).
+fn calls_uncapped_create(code: &str) -> bool {
+    code.lines().any(|l| {
+        let l = l.trim_start();
+        !l.starts_with("//") && l.contains("create_schedule(")
+    })
+}
+
+/// Production sources of the coordinator and the store, as (path, code without test modules).
+fn production_code() -> Vec<(String, String)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut out = Vec::new();
+    for (krate, dir) in [("coordinator", "src"), ("store", "../store/src")] {
+        for (rel, src) in production_sources(&root.join(dir)) {
+            out.push((format!("{krate}/{rel}"), non_test_code(&src)));
+        }
+    }
+    out
+}
+
+#[test]
+fn production_code_creates_schedules_only_through_the_capped_function() {
+    let files = production_code();
+    assert!(files.len() > 50, "the scan sees the sources");
+    let offenders: Vec<&str> = files
+        .iter()
+        .filter(|(p, _)| p != "store/schedule.rs")
+        .filter(|(_, code)| calls_uncapped_create(code))
+        .map(|(p, _)| p.as_str())
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "uncapped schedule creation in production code: {offenders:?}"
+    );
+}
+
+#[test]
+fn the_scan_flags_a_synthetic_uncapped_call_and_passes_the_capped_one() {
+    assert!(calls_uncapped_create(
+        "let id = kubeclaw_store::schedule::create_schedule(pool, p).await?;"
+    ));
+    assert!(!calls_uncapped_create(
+        "let id = kubeclaw_store::schedule::create_schedule_capped(pool, p).await?;"
+    ));
+    assert!(!calls_uncapped_create(
+        "// create_schedule( is fixture-only"
+    ));
+    assert!(!calls_uncapped_create("fn x() {}\n"));
+}
+
+#[test]
+fn test_modules_are_cut_in_every_form_and_code_after_them_stays() {
+    let call = "fn t() { create_schedule(p); }";
+    // A string with a brace, a one-line module, and an attribute between `#[cfg(test)]` and `mod`.
+    let forms = [
+        format!("#[cfg(test)]\nmod tests {{\n    const S: &str = \"}}\";\n    {call}\n}}\nfn after() {{}}\n"),
+        format!("#[cfg(test)] mod tests {{ {call} }}\nfn after() {{}}\n"),
+        format!("#[cfg(test)]\n#[allow(dead_code)]\nmod tests {{\n    {call}\n}}\nfn after() {{}}\n"),
+    ];
+    for src in forms {
+        let code = non_test_code(&src);
+        assert!(!calls_uncapped_create(&code), "the module is cut: {code}");
+        assert!(code.contains("fn after()"), "code after it stays: {code}");
+    }
+    // An item-level test attribute hides nothing.
+    let kept = non_test_code(
+        "struct S {\n    #[cfg(test)]\n    f: u8,\n}\nfn a() { create_schedule(p); }\n",
+    );
+    assert!(calls_uncapped_create(&kept));
+}
+
+/// Lines of `code` (comments left out) that hand a schedule's raw payload to a turn: a `run_turn`/`run_turn_inner` line naming a payload
+/// without `framed_payload`, or a `view.payload` read outside a `framed_payload(..)` call.
+fn passes_a_raw_payload(code: &str) -> Vec<String> {
+    code.lines()
+        .map(str::trim_start)
+        .filter(|l| !l.starts_with("//"))
+        .filter(|l| !l.contains("framed_payload"))
+        .filter(|l| {
+            ((l.contains("run_turn(") || l.contains("run_turn_inner(")) && l.contains("payload"))
+                || l.contains("view.payload")
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// `code` with all whitespace removed, so an exact-text match survives line wrapping.
+fn squeezed(code: &str) -> String {
+    code.split_whitespace().collect()
+}
+
+#[test]
+fn a_schedules_payload_reaches_a_turn_only_through_framed_payload() {
+    let files = production_code();
+    let code_of = |p: &str| {
+        let (_, code) = files.iter().find(|(f, _)| f == p).expect(p);
+        squeezed(code)
+    };
+    // The two fire sites call it.
+    assert!(code_of("coordinator/schedule/mod.rs")
+        .contains("run_turn(deps,ctx,Some(framed_payload(&payload))"));
+    assert!(code_of("coordinator/turn/resume.rs").contains("framed_payload(&view.payload)"));
+    // No production file passes a raw payload to a turn, and the function is called nowhere else.
+    let mut raw = Vec::new();
+    let mut callers = Vec::new();
+    for (path, code) in files.iter().filter(|(p, _)| p.starts_with("coordinator/")) {
+        raw.extend(
+            passes_a_raw_payload(code)
+                .into_iter()
+                .map(|l| format!("{path}: {l}")),
+        );
+        if code.contains("framed_payload(")
+            && path != "coordinator/schedule/mod.rs"
+            && path != "coordinator/turn/resume.rs"
+        {
+            callers.push(path.as_str());
+        }
+    }
+    assert!(
+        raw.is_empty(),
+        "a raw schedule payload reaches a turn: {raw:?}"
+    );
+    assert!(
+        callers.is_empty(),
+        "framed_payload is called outside the two fire sites: {callers:?}"
+    );
+    // Positive control: the scan flags a raw call.
+    assert!(
+        !passes_a_raw_payload("crate::turn::run_turn(deps, ctx, Some(payload), Vec::new())")
+            .is_empty()
+    );
+    assert!(
+        !passes_a_raw_payload("(ResumeMode::Scratch, Some(view.payload), Vec::new())").is_empty()
+    );
+    assert!(passes_a_raw_payload("run_turn(d, c, Some(framed_payload(&payload)), v)").is_empty());
+}
+
+/// True when a built-in's source (an `impl BuiltinTool for ScheduleTurnBuiltin` block) overrides `offered_in`.
+fn overrides_offered_in(code: &str) -> bool {
+    let Some(start) = code.find("BuiltinTool for ScheduleTurnBuiltin") else {
+        return false;
+    };
+    code[start..]
+        .lines()
+        .take_while(|l| !l.starts_with('}'))
+        .any(|l| l.trim_start().starts_with("fn offered_in("))
+}
+
+#[test]
+fn the_schedule_builtin_overrides_offered_in() {
+    let files = production_code();
+    let (_, code) = files
+        .iter()
+        .find(|(p, _)| p == "coordinator/schedule/mod.rs")
+        .unwrap();
+    assert!(overrides_offered_in(code));
+    // Positive control: a built-in without the override is flagged.
+    assert!(!overrides_offered_in(
+        "impl crate::turn::tools::BuiltinTool for ScheduleTurnBuiltin {\n    fn name(&self) {}\n}\n"
+    ));
+}

@@ -164,4 +164,7 @@ pub(crate) mod source_scan;
 mod fn_length_ratchet;
 
 #[cfg(test)]
+mod schedule_controls_scan;
+
+#[cfg(test)]
 mod sql_boundary_tests;
