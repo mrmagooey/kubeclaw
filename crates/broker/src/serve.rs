@@ -340,7 +340,9 @@ impl Drop for Flight {
 /// Attached to an HTTP/2 CONNECT request so the tunnel task can keep the connection's deadlines lifted while it
 /// runs (the tunnel's stream is not the connection's to cut). Taken out of the request by the tunnel task.
 #[derive(Clone)]
-pub(crate) struct TunnelHold(#[allow(dead_code)] Arc<Flight>);
+pub(crate) struct TunnelHold {
+    _flight: Arc<Flight>,
+}
 
 /// Put on an HTTP/2 CONNECT request in place of a hold: it holds nothing. The handler turns it into a
 /// [`TunnelHold`] with [`take_tunnel_hold`] only once it has decided the CONNECT is answered 200, so a refused
@@ -352,7 +354,9 @@ pub(crate) struct TunnelHoldSource(Arc<Shared>);
 /// CONNECT of an accept-loop connection.
 pub(crate) fn take_tunnel_hold(req: &mut axum::extract::Request) -> Option<TunnelHold> {
     let source = req.extensions_mut().remove::<TunnelHoldSource>()?;
-    Some(TunnelHold(Arc::new(Flight::tunnel(&source.0))))
+    Some(TunnelHold {
+        _flight: Arc::new(Flight::tunnel(&source.0)),
+    })
 }
 
 const HEAD_TIMEOUT_RESPONSE_BODY: &str = "request timeout";

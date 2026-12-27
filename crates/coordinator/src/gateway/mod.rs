@@ -483,6 +483,9 @@ pub struct GatewayState {
     pub pool: PgPool,
     pub policy: Arc<dyn PolicyEngine + Send + Sync>,
     pub keyring: KeyRing,
+    /// The verify-only view of `keyring`, built once: the unauthenticated registry and report routes verify a bearer
+    /// on every request and must not rebuild the key map each time. `keyring` is fixed for the life of the state.
+    pub(crate) verifying: kubeclaw_broker::VerifyingKeyRing,
     pub live_turns: Arc<LiveTurns>,
     pub config: GatewayConfig,
     pub upstream: Arc<UpstreamClient>,
@@ -681,6 +684,7 @@ impl GatewayState {
         Ok(GatewayState {
             pool,
             policy,
+            verifying: keyring.verifying_only(),
             keyring,
             live_turns,
             config,

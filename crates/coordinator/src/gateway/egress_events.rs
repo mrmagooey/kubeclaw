@@ -369,7 +369,7 @@ pub(crate) async fn handler(
 /// `KUBECLAW_FLOW_READER_SERVICE_ACCOUNT`). Without that variable CNI posting is off: a ServiceAccount-shaped token is `403`, anything
 /// else `401`. With it, any other identity is `403` (no review is spent on it) and a token the apiserver refuses is `401`.
 async fn authenticate(state: &Arc<GatewayState>, token: &str) -> Result<Source, Reason> {
-    let broker = state.keyring.verifying_only().verify_egress_report(token);
+    let broker = state.verifying.verify_egress_report(token);
     let Err(e) = broker else {
         return Ok(Source::Broker);
     };
@@ -416,8 +416,7 @@ async fn admit(state: &Arc<GatewayState>, headers: &HeaderMap) -> Result<Admitte
     }
     let token = bearer(headers)?;
     if state
-        .keyring
-        .verifying_only()
+        .verifying
         .verify_egress_report(token)
         .is_ok()
     {

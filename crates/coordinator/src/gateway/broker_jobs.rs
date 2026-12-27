@@ -79,8 +79,7 @@ async fn run(
         "invalid_request_error: the job id must be a lower-case hyphenated uuid",
     ))?;
     let claims = state
-        .keyring
-        .verifying_only()
+        .verifying
         .verify_broker_job_query(bearer(headers)?)
         .map_err(|e| {
             tracing::debug!(error = ?e, "broker job query refused a bearer");
