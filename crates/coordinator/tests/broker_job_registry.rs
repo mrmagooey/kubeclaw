@@ -454,10 +454,19 @@ async fn a_request_through_the_broker_passthrough_shape_is_refused_403() {
 }
 
 #[tokio::test]
-async fn the_pre_auth_pool_full_answers_429() {
+async fn the_broker_jobs_pool_full_answers_429() {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let ring = KeyRing::generate("k1");
-    let addr = serve(&pool, &ring, |s| s.with_max_pre_auth(0));
+    let none = kubeclaw_coordinator::gateway::permits::PoolLimits {
+        total: 0,
+        per_caller: 0,
+    };
+    let addr = serve(&pool, &ring, |s| {
+        s.with_pools(kubeclaw_coordinator::gateway::permits::PoolConfig {
+            broker_jobs: none,
+            ..Default::default()
+        })
+    });
     let gw = Gw {
         addr,
         pool,

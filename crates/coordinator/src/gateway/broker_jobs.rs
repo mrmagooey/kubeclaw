@@ -6,15 +6,20 @@
 //! refuses (403) any request carrying a workload credential header, because a request that has one came from a workload through the
 //! broker's passthrough route, which strips the bearer but forwards everything else.
 //!
+//! **Pool.** The route takes no pre-auth permit. The token is verified (it needs no lookup) and bound to the Job in the path first;
+//! only then the request takes one permit of the `broker_jobs` pool (32 in flight by default), held for the registry read. A request
+//! without a valid token therefore holds no slot, and a flood of other routes cannot starve the broker's own liveness reads.
+//!
 //! Answers (every one carries `Cache-Control: no-store`; the body never has more than `live` and `pod_ip`):
 //! - 200 `{"live":true,"pod_ip":"<ip>"}`: the Job is live and its pod address is recorded.
 //! - 200 `{"live":true}`: the Job is live and its pod address is not recorded yet.
 //! - 200 `{"live":false}`: the Job has ended.
 //! - 404: the Job id is not in the registry. 400: the path is not a canonical lower-case hyphenated uuid. 401: no or a bad token.
-//!   403: a workload header, or a token for another Job. 429 with `Retry-After: 1` (one second): the pre-auth pool is full.
+//!   403: a workload header, or a token for another Job. 429 with `Retry-After: 1` (one second): the `broker_jobs` pool is full.
 //! - 500: the database failed. Never `live:false`: the broker treats a 5xx as unavailable and fails closed.
 
 use super::error::Reason;
+use super::permits::Pool;
 use super::GatewayState;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderValue};
@@ -70,8 +75,6 @@ async fn run(
         tracing::debug!("broker job query refused: the request carries a workload credential header (it came through the broker passthrough)");
         return Err(Reason::NotPermitted);
     }
-    // Held for the whole request: this route has no pool of its own and no per-caller cap.
-    let _pre_auth = state.take_pre_auth()?;
     let jid = canonical_jid(raw_jid).ok_or(Reason::InvalidRequest(
         "invalid_request_error: the job id must be a lower-case hyphenated uuid",
     ))?;
@@ -87,6 +90,9 @@ async fn run(
         tracing::warn!("broker job query refused: the token is bound to another job");
         return Err(Reason::NotPermitted);
     }
+    // The token and its binding to this Job passed without a lookup, so only now is a slot spent: a flood without a valid token holds
+    // none. The permit lives to the end of the registry read.
+    let _permit = state.take_route_via(Pool::BrokerJobs, 1, "broker")?;
     let liveness = job_liveness(&state.pool, jid).await.map_err(|e| {
         tracing::error!(error = ?e, "broker job query: reading the job registry failed");
         Reason::Internal

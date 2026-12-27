@@ -492,7 +492,8 @@ pub struct GatewayState {
     pub health: crate::capability::health::CapabilityHealth,
     /// Capability listings `/mcp tools/call` resolves its tool against (N1 step 7); 10 s, single-flight, bounded.
     pub listing_cache: Arc<listing::ListingCache>,
-    /// The pre-auth pool (C4): taken first on every route but agent runs, dropped once the route permit is taken.
+    /// The pre-auth pool: taken first on every route but agent runs, dropped once the route permit is taken. The broker's Job registry
+    /// route and its own egress reports take their route pool directly after a local token check instead.
     pub(crate) pre_auth: Arc<Semaphore>,
     /// The route pools (C4), each with a per-`via` cap.
     pub(crate) pools: permits::PoolSet,
@@ -857,6 +858,12 @@ impl GatewayState {
     #[doc(hidden)]
     pub fn hold_route_permit(&self, pool: permits::Pool, via: &str) -> Option<Box<dyn std::any::Any + Send>> {
         self.take_route_via(pool, 1, via).ok().map(|p| Box::new(p) as Box<dyn std::any::Any + Send>)
+    }
+
+    /// Test hook: holds one pre-auth permit until the returned value is dropped; `None` when the pool is full.
+    #[doc(hidden)]
+    pub fn hold_pre_auth_permit(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        self.take_pre_auth().ok().map(|p| Box::new(p) as Box<dyn std::any::Any + Send>)
     }
 
     /// Test hook: free permits of a route pool right now.
@@ -1600,7 +1607,8 @@ async fn peer_method_fallback(axum::extract::State(state): axum::extract::State<
 /// `/v1/tasks/self/progress`), and
 /// `GET /v1/attachments/:handle`, and `POST /v1/service-token` (the workload-identity exchange of a
 /// ServiceAccount token for a service delegation; it is NOT behind `authenticate`);
-/// anything else is a 404/405 in the Anthropic error shape.
+/// anything else is a 404/405 in the Anthropic error shape. `GET /v1/broker/jobs/:jid` and `POST /v1/egress-events` check the broker's
+/// own token before taking any permit and then take the `broker_jobs` and `egress` pools directly.
 pub fn router(state: Arc<GatewayState>) -> Router {
     Router::new()
         .route(
@@ -2033,7 +2041,7 @@ mod tests {
         let d = with_env(&[]).unwrap();
         assert_eq!(d.max_pre_auth, 64);
         let got = |c: &GatewayConfig| Pool::ALL.map(|p| (c.pools.limits(p).total, c.pools.limits(p).per_caller));
-        assert_eq!(got(&d), [(48, 16), (32, 8), (16, 8), (16, 8), (8, 8)]);
+        assert_eq!(got(&d), [(48, 16), (32, 8), (16, 8), (16, 8), (8, 8), (32, 32)]);
         let o = with_env(&[
             ("KUBECLAW_GATEWAY_MAX_PRE_AUTH", "1024"),
             ("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_LLM", "5"),
@@ -2045,7 +2053,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(o.max_pre_auth, 1024);
-        assert_eq!(got(&o), [(5, 5), (1, 1), (1024, 8), (16, 2), (8, 8)]);
+        assert_eq!(got(&o), [(5, 5), (1, 1), (1024, 8), (16, 2), (8, 8), (32, 32)]);
     }
 
     #[test]
