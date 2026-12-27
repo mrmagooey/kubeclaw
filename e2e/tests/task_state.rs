@@ -11,6 +11,8 @@
 //      `cancelled_by` nor `cancel_reason`.
 //   3. A model turn calling `echo__echo_meta` sees `"kubeclaw/tasks_allowed": true` in the request `_meta`.
 //   4. A progress note shows in `GET /admin/tasks/:id`, and `GET /admin/tasks/:id/tree` lists the task with its child run.
+//   5. `GET /v1/tasks` lists the capability's own tasks, newest first, by effective status and in pages; another capability's task is
+//      never listed; a listed id can be read and extended; `kubeclaw-admin task list --capability` and `task tree` show them.
 //
 // A test needs a reachable e2e cluster: `World::new` fails (naming the missing cluster) before it changes anything when kubectl, the
 // deployments or the signing key cannot be reached, and the cleanup refuses to run unless the context is a dedicated e2e cluster.
@@ -23,7 +25,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
-use kubeclaw_capability_sdk::{AgentRuns, GatewayError, RunView, StartRun, TaskDelegation};
+use kubeclaw_capability_sdk::{
+    AgentRuns, GatewayError, ListTasks, RunView, StartRun, TaskDelegation, Tasks,
+};
 use serde_json::{json, Value};
 use support::*;
 
@@ -35,6 +39,12 @@ const CHANNEL: &str = "tsv-alice-http";
 const NATIVE_USER: &str = "e2e-user";
 const ADMIN: &str = "tsv-admin";
 const ADMIN_PW: &str = "tsv-admin-password-1";
+/// The operator of the tree control case: a role with `read admin:tasks` only, bound to a local user.
+const READER: &str = "tsv-task-reader";
+const READER_PW: &str = "tsv-task-reader-password-1";
+const READER_ROLE: &str = "tsv-task-reader-role";
+/// The capability name of the second capability's task row.
+const OTHER_CAPABILITY: &str = "tsv-other";
 const ECHO_ENDPOINT: &str = "http://capability-echo.kubeclaw-e2e.svc.cluster.local:8080/mcp";
 const PROFILE: &str = "general";
 /// Every parent external id of this suite starts with this (the cleanup keys on it).
@@ -57,6 +67,9 @@ impl Cleanup {
             ),
             format!("DELETE FROM task WHERE external_id LIKE '{EXT_PREFIX}%'"),
             format!("DELETE FROM conversation WHERE channel_instance_id = '{CHANNEL}'"),
+            format!("DELETE FROM role_binding WHERE role_id IN (SELECT id FROM role WHERE name = '{READER_ROLE}')"),
+            format!("DELETE FROM role WHERE name = '{READER_ROLE}'"),
+            format!("DELETE FROM \"user\" WHERE username = '{READER}'"),
             format!("DELETE FROM quota_bucket WHERE principal IN (SELECT id FROM \"user\" WHERE username = '{USER}')"),
         ] {
             if let Err(e) = psql_scalar(&sql) {
@@ -220,6 +233,50 @@ impl World {
         .trim()
         .parse()
         .context("the stored deadline length was not a number")
+    }
+
+    /// `GET /v1/tasks?<query>` with the worker's token: the answer as JSON; the status must be 200.
+    fn list_json(&self, query: &str) -> Result<Value> {
+        let path = if query.is_empty() {
+            "/v1/tasks".to_string()
+        } else {
+            format!("/v1/tasks?{query}")
+        };
+        let (status, body) =
+            gateway_get_via_broker(self.broker_pf.local_port, &path, &self.svc_echo)?;
+        ensure!(status == 200, "GET {path}: {status} {body}");
+        serde_json::from_str(&body).with_context(|| format!("the list was not JSON: {body}"))
+    }
+
+    /// The external ids of a list answer, in order.
+    fn list_ids(page: &Value) -> Vec<String> {
+        page["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|i| i["external_id"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Cancels a task as its user, in the conversation that started it.
+    fn cancel(&self, p: &Parent) -> Result<()> {
+        let reply = self.adapter.say(
+            NATIVE_USER,
+            &p.conv,
+            &format!(
+                "CALL_TOOL:kubeclaw/cancel_task:{{\"task_id\":\"{}\"}}",
+                p.id
+            ),
+            &unique("tsv-key"),
+        )?;
+        ensure!(
+            reply.contains("cancelled"),
+            "the cancel_task reply: {reply}"
+        );
+        Ok(())
     }
 
     /// Completes the task through the gateway (202).
@@ -519,4 +576,322 @@ fn tree_of(w: &World, p: &Parent) -> Result<Value> {
     let body = resp.text().context("reading the tree body")?;
     ensure!(status == 200, "the tree: {status} {body}");
     serde_json::from_str(&body).with_context(|| format!("the tree was not JSON: {body}"))
+}
+
+/// Two tasks started through chat turns are listed as running, newest first; the user cancels one and it lists as cancelled; a page of
+/// one carries a cursor that yields the other.
+#[test]
+fn a_capability_lists_its_running_tasks_after_a_restart() -> Result<()> {
+    let w = World::new()?;
+    let first = w.start_task("list-a")?;
+    let second = w.start_task("list-b")?;
+
+    // The worker holds no state: the list is one read of the database through the data plane.
+    let running = World::list_ids(&w.list_json("status=running")?);
+    let pos = |ext: &str| running.iter().position(|e| e == ext);
+    ensure!(
+        pos(&first.ext).is_some() && pos(&second.ext).is_some(),
+        "both running tasks are listed: {running:?}"
+    );
+    ensure!(
+        pos(&second.ext) < pos(&first.ext),
+        "the newer task lists first: {running:?}"
+    );
+
+    // Page walk: one item per page, following the cursor, until both are seen (newer first).
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..60 {
+        let query = match &cursor {
+            Some(c) => format!("status=running&limit=1&cursor={c}"),
+            None => "status=running&limit=1".to_string(),
+        };
+        let page = w.list_json(&query)?;
+        let ids = World::list_ids(&page);
+        ensure!(ids.len() == 1, "a page of limit=1 holds one item: {page}");
+        seen.push(ids[0].clone());
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        if (seen.contains(&first.ext) && seen.contains(&second.ext)) || cursor.is_none() {
+            break;
+        }
+    }
+    ensure!(
+        seen.contains(&first.ext) && seen.contains(&second.ext),
+        "the page walk yields both tasks: {seen:?}"
+    );
+    ensure!(
+        seen.iter().position(|e| *e == second.ext) < seen.iter().position(|e| *e == first.ext),
+        "the walk is newest first: {seen:?}"
+    );
+
+    // The user cancels the first: it leaves the running list and appears under cancelled.
+    w.cancel(&first)?;
+    let running = World::list_ids(&w.list_json("status=running")?);
+    ensure!(
+        !running.contains(&first.ext) && running.contains(&second.ext),
+        "after the cancel only the second is running: {running:?}"
+    );
+    let cancelled = w.list_json("status=cancelled")?;
+    ensure!(
+        World::list_ids(&cancelled).contains(&first.ext),
+        "the cancelled task lists under cancelled: {cancelled}"
+    );
+    let item = cancelled["items"]
+        .as_array()
+        .and_then(|a| a.iter().find(|i| i["external_id"] == first.ext))
+        .context("the cancelled item")?;
+    ensure!(
+        item["status"] == "cancelled"
+            && item["end_reason"] == "cancelled"
+            && item["actor"] == "user",
+        "the listed item is the read's object: {item}"
+    );
+    w.complete(&second)?;
+    Ok(())
+}
+
+/// A task row of a second capability in the same conversation is absent from the first capability's list.
+#[test]
+fn the_list_never_shows_another_capabilitys_task() -> Result<()> {
+    let w = World::new()?;
+    let mine = w.start_task("own")?;
+    let other_ext = unique(&format!("{EXT_PREFIX}other"));
+    psql_scalar(&format!(
+        "INSERT INTO task (source, capability, external_id, external_key, principal, channel_instance_id, conversation_ref, \
+         conversation_id, origin_turn_id, description, deadline_at) \
+         SELECT source, '{OTHER_CAPABILITY}', '{other_ext}', lower('{other_ext}'), principal, channel_instance_id, conversation_ref, \
+         conversation_id, origin_turn_id, description, now() + interval '1 hour' FROM task WHERE id = '{}'",
+        mine.id
+    ))?;
+    let other_status = psql_scalar(&format!(
+        "SELECT status FROM task WHERE capability = '{OTHER_CAPABILITY}' AND external_id = '{other_ext}'"
+    ))?;
+    ensure!(
+        other_status == "running",
+        "the second capability's task row exists: {other_status:?}"
+    );
+
+    let ids = World::list_ids(&w.list_json("limit=500")?);
+    ensure!(
+        ids.contains(&mine.ext),
+        "the capability's own task is listed: {ids:?}"
+    );
+    ensure!(
+        !ids.contains(&other_ext),
+        "another capability's task is never listed: {ids:?}"
+    );
+    let (status, body) = w.read(&other_ext)?;
+    ensure!(
+        status == 404 && body.is_empty(),
+        "nor can it be read: {status} {body}"
+    );
+    w.complete(&mine)?;
+    Ok(())
+}
+
+/// An id from the list is read and extended through the SDK client, and the list shows the new deadline.
+#[test]
+fn a_listed_task_can_be_read_and_extended() -> Result<()> {
+    let w = World::new()?;
+    let p = w.start_task("sdk")?;
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("an async reqwest client")?;
+    let tasks = Tasks::new(http, w.gateway_url(), w.svc_echo.clone());
+    let rt = runtime()?;
+
+    let mut query = ListTasks::default();
+    query.status = Some("running".to_string());
+    query.limit = Some(500);
+    let page = rt
+        .block_on(tasks.list(&query))
+        .map_err(|e| anyhow::anyhow!("listing: {e}"))?;
+    let listed = page
+        .items
+        .iter()
+        .find(|t| t.external_id == p.ext)
+        .context("the started task is in the running list")?;
+    ensure!(
+        listed.is_running() && !listed.is_over(),
+        "the listed state: {listed:?}"
+    );
+
+    let read = rt
+        .block_on(tasks.get(&listed.external_id))
+        .map_err(|e| anyhow::anyhow!("reading: {e}"))?;
+    ensure!(
+        read.external_id == listed.external_id && read.deadline_at == listed.deadline_at,
+        "the read equals the listed item: {read:?} vs {listed:?}"
+    );
+
+    let extended = rt
+        .block_on(tasks.extend(&p.ext, (START_DEADLINE * 2) as u64))
+        .map_err(|e| anyhow::anyhow!("extending: {e}"))?;
+    let after = rt
+        .block_on(tasks.list(&query))
+        .map_err(|e| anyhow::anyhow!("listing again: {e}"))?;
+    let now_listed = after
+        .items
+        .iter()
+        .find(|t| t.external_id == p.ext)
+        .context("the task is still listed")?;
+    ensure!(
+        now_listed.deadline_at == extended && extended != listed.deadline_at,
+        "the list shows the new deadline: {} then {}",
+        listed.deadline_at,
+        now_listed.deadline_at
+    );
+
+    match rt.block_on(tasks.get(&unique(&format!("{EXT_PREFIX}nobody")))) {
+        Err(GatewayError::NotFound) => {}
+        other => bail!("an unknown id is NotFound: {other:?}"),
+    }
+    w.complete(&p)?;
+    Ok(())
+}
+
+/// `kubeclaw-admin task list --capability echo --status running` lists the task; `task tree <id>` shows the child run and its progress
+/// note; an operator with `read admin:tasks` but not `read admin:agent_runs` gets core's 403 from `task tree`.
+#[test]
+fn the_cli_prints_the_tree_and_the_capability_filtered_list() -> Result<()> {
+    let w = World::new()?;
+    let p = w.start_task("cli")?;
+    let note = "tsv cli note";
+    let (status, body) = gateway_post_via_broker(
+        w.broker_pf.local_port,
+        &format!("/v1/tasks/{}/progress", p.ext),
+        &w.svc_echo,
+        &json!({"note": note}),
+    )?;
+    ensure!(
+        (200..300).contains(&status),
+        "posting the progress note: {status} {body}"
+    );
+    let engine = Engine::new(&w.gateway_url(), &w.svc_echo, &p.ext);
+    let rt = runtime()?;
+    let run = rt
+        .block_on(engine.start("tsv cli child run", &format!("{}:child", p.ext)))
+        .map_err(|e| anyhow::anyhow!("starting the child run: {e}"))?;
+
+    let listed = w.admin.json(&[
+        "task",
+        "list",
+        "--capability",
+        "echo",
+        "--status",
+        "running",
+    ])?;
+    ensure!(
+        listed
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["id"] == p.id)),
+        "the capability-filtered list shows the task: {listed}"
+    );
+    let none = w
+        .admin
+        .json(&["task", "list", "--capability", "tsv-nobody"])?;
+    ensure!(
+        none.as_array().is_some_and(Vec::is_empty),
+        "an unknown capability lists nothing: {none}"
+    );
+
+    let tree = wait_for(
+        "task tree to list the child run",
+        || "no child yet".to_string(),
+        || {
+            let t = w.admin.json(&["task", "tree", &p.id])?;
+            Ok((t["children"].as_array().map(Vec::len) == Some(1)).then_some(t))
+        },
+    )?;
+    ensure!(
+        tree["task"]["id"] == p.id
+            && tree["task"]["progress"] == note
+            && tree["children"][0]["run_id"] == run.id,
+        "task tree shows the task, its note and the child run: {tree}"
+    );
+
+    // Control: read on admin:tasks without read on admin:agent_runs.
+    let role_file =
+        std::env::temp_dir().join(format!("kubeclaw-e2e-tsv-role-{}.json", std::process::id()));
+    std::fs::write(
+        &role_file,
+        serde_json::to_vec(&json!({"permissions": [{"verb": "read", "resource": "admin:tasks"}]}))?,
+    )?;
+    let setup = (|| -> Result<String> {
+        let t = w.admin.token.as_str();
+        let cli = |args: &[&str], stdin: Option<&str>| {
+            run_admin_cli(&w.admin.binary, &w.admin.addr, args, stdin)
+        };
+        let (ok, _, err) = cli(
+            &[
+                "role",
+                "put",
+                READER_ROLE,
+                "--file",
+                role_file.to_str().unwrap(),
+                "--token",
+                t,
+            ],
+            None,
+        )?;
+        ensure!(ok, "role put failed: {err}");
+        let (ok, _, err) = cli(
+            &[
+                "user",
+                "create",
+                "--username",
+                READER,
+                "--password-stdin",
+                "--token",
+                t,
+            ],
+            Some(&format!("{READER_PW}\n")),
+        )?;
+        ensure!(ok, "user create failed: {err}");
+        let (ok, _, err) = cli(
+            &[
+                "binding",
+                "create",
+                "--role",
+                READER_ROLE,
+                "--subject-kind",
+                "user",
+                "--subject",
+                READER,
+                "--token",
+                t,
+            ],
+            None,
+        )?;
+        ensure!(ok, "binding create failed: {err}");
+        admin_login_waiting_out_throttle(&w.admin.binary, &w.admin.addr, READER, READER_PW)
+    })();
+    let _ = std::fs::remove_file(&role_file);
+    let reader_token = setup?;
+    let (ok, _, err) = run_admin_cli(
+        &w.admin.binary,
+        &w.admin.addr,
+        &["task", "tree", &p.id, "--token", &reader_token],
+        None,
+    )?;
+    ensure!(!ok, "task tree without read on admin:agent_runs must fail");
+    ensure!(
+        err.contains("admin:agent_runs"),
+        "the refusal is core's 403 message: {err}"
+    );
+    let (ok, _, err) = run_admin_cli(
+        &w.admin.binary,
+        &w.admin.addr,
+        &["task", "get", &p.id, "--token", &reader_token],
+        None,
+    )?;
+    ensure!(
+        ok,
+        "the same operator can still read the task itself: {err}"
+    );
+    w.complete(&p)?;
+    Ok(())
 }
