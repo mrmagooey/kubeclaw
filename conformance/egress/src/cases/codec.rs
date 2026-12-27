@@ -153,10 +153,10 @@ pub const DIFFERENCES: &[Probe] = &[
         body: "",
     },
     Probe {
-        what: "a broken chunk header is refused with a body",
+        what: "a broken chunk header is never read: the decision is made on the headers",
         bytes: b"POST /x HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n",
-        status: 400,
-        body: "bad request body",
+        status: 404,
+        body: NOT_FOUND,
     },
     Probe {
         what: "asterisk-form OPTIONS is answered by the catalog",

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use kubeclaw_broker::connect::{Resolver, TunnelConcurrency};
 use kubeclaw_broker::dynamic::{private_shared_space, HostMapResolver};
-use kubeclaw_broker::proxy::{build_router, AppState, LOG_LINES};
+use kubeclaw_broker::proxy::{AppState, LOG_LINES};
 use kubeclaw_broker::{
     Catalog, CatalogEntry, CredentialId, CredentialPosition, Destination, FileSecretStore, KeyRing, PublicPolicy,
     TcpPolicy,
@@ -70,6 +70,31 @@ async fn spawn_banner_upstream() -> u16 {
                 let _ = sock.write_all(BANNER).await;
                 let mut sink = [0u8; 1024];
                 while matches!(sock.read(&mut sink).await, Ok(n) if n > 0) {}
+            });
+        }
+    });
+    port
+}
+
+/// As `spawn_banner_upstream`, but it echoes every byte it receives, so a test can tell the server saw its data.
+async fn spawn_echo_banner_upstream() -> u16 {
+    let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let _ = sock.write_all(BANNER).await;
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
             });
         }
     });
@@ -141,6 +166,24 @@ fn dns(pairs: &[(&str, Vec<IpAddr>)]) -> Arc<dyn Resolver> {
 }
 
 async fn spawn_broker(entries: Vec<CatalogEntry>, resolver: Arc<dyn Resolver>) -> (SocketAddr, KeyRing) {
+    let (addr, keyring, _budget) = spawn_broker_with_budget(entries, resolver).await;
+    (addr, keyring)
+}
+
+/// As `spawn_broker`, also returning the body budget the router reserves from.
+async fn spawn_broker_with_budget(
+    entries: Vec<CatalogEntry>,
+    resolver: Arc<dyn Resolver>,
+) -> (SocketAddr, KeyRing, kubeclaw_broker::body_budget::BodyBudget) {
+    spawn_broker_with_limits(entries, resolver, kubeclaw_broker::Limits::default()).await
+}
+
+/// As `spawn_broker_with_budget`, serving through the accept loop under the given limits.
+async fn spawn_broker_with_limits(
+    entries: Vec<CatalogEntry>,
+    resolver: Arc<dyn Resolver>,
+    limits: kubeclaw_broker::Limits,
+) -> (SocketAddr, KeyRing, kubeclaw_broker::body_budget::BodyBudget) {
     ensure_crypto_provider();
     init_log_sink();
     let internal: Vec<ipnet::Ipv4Net> = vec!["203.0.113.0/24".parse().unwrap(), "10.96.0.0/12".parse().unwrap()];
@@ -166,18 +209,17 @@ async fn spawn_broker(entries: Vec<CatalogEntry>, resolver: Arc<dyn Resolver>) -
         public: None,
         job_gate: Arc::new(kubeclaw_broker::decision::JobGate::test_bypass()),
     });
-    let router = build_router(state.clone());
+    let budget = kubeclaw_broker::body_budget::BodyBudget::new(&limits);
+    let router = kubeclaw_broker::proxy::build_router_with_budget(state.clone(), &limits, budget.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(
-            listener,
-            tower::make::Shared::new(kubeclaw_broker::broker_service(state, router)),
-        )
-        .await
-        .unwrap();
+        let (_trigger, shutdown) = kubeclaw_broker::shutdown::Shutdown::channel();
+        kubeclaw_broker::serve::run(listener, state, router, Arc::new(limits), shutdown)
+            .await
+            .unwrap();
     });
-    (addr, keyring)
+    (addr, keyring, budget)
 }
 
 fn token(keyring: &KeyRing, who: &str, creds: &[&str]) -> String {
@@ -683,4 +725,246 @@ async fn the_cap_is_shared_by_literal_and_name_connections_of_one_entry() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(freed, "closing a pipe must free its slot");
+}
+
+#[tokio::test]
+async fn connect_is_not_counted_against_the_body_budget() {
+    let port = spawn_banner_upstream().await;
+    let (broker, keyring, budget) = spawn_broker_with_budget(
+        vec![tcp_entry("tc-budget", &["db.tcp.test"], local_cidrs(), &[port])],
+        dns(&[("db.tcp.test", vec![local()])]),
+    )
+    .await;
+    let full = budget.available_kib();
+    let tok = token(&keyring, "tc-budget-p", &["tc-budget"]);
+    let authority = format!("{}:{port}", local());
+    let (head, mut sock) = connect_raw(broker, &authority, &[("Proxy-Authorization", basic(&tok))]).await;
+    assert_eq!(status(&head), 200, "{head}");
+    assert_eq!(read_banner(&mut sock).await, BANNER);
+    assert_eq!(budget.available_kib(), full, "an open tunnel holds no body budget");
+    assert_eq!(budget.keys_in_flight(), 0);
+}
+
+/// A tunnel owns its connection slot for its whole life: with a cap of one, a second connection is not served while
+/// the tunnel is open, and is served the moment the tunnel closes. Also proves a CONNECT tunnel works through the
+/// accept loop.
+#[tokio::test]
+async fn a_tunnel_keeps_its_slot_for_its_whole_life() {
+    let port = spawn_banner_upstream().await;
+    let limits = kubeclaw_broker::Limits {
+        conn_cap: 1,
+        ..kubeclaw_broker::Limits::default()
+    };
+    let (broker, keyring, _budget) = spawn_broker_with_limits(
+        vec![tcp_entry("tc-slot", &["db.tcp.test"], local_cidrs(), &[port])],
+        dns(&[("db.tcp.test", vec![local()])]),
+        limits,
+    )
+    .await;
+    let tok = token(&keyring, "tc-slot-p", &["tc-slot"]);
+    let authority = format!("{}:{port}", local());
+    let (head, mut tunnel) = connect_raw(broker, &authority, &[("Proxy-Authorization", basic(&tok))]).await;
+    assert_eq!(status(&head), 200, "{head}");
+    assert_eq!(read_banner(&mut tunnel).await, BANNER);
+
+    // A second connection completes the TCP handshake (backlog) and is not served while the tunnel lives.
+    let mut second = TcpStream::connect(broker).await.unwrap();
+    second
+        .write_all(b"GET /nothing HTTP/1.1\r\nHost: t\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = [0u8; 64];
+    let waited = tokio::time::timeout(Duration::from_millis(800), second.read(&mut buf)).await;
+    assert!(waited.is_err(), "no response while the tunnel holds the only slot");
+
+    drop(tunnel);
+    let n = tokio::time::timeout(Duration::from_secs(5), second.read(&mut buf))
+        .await
+        .expect("served once the tunnel closed")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 "), "got a response");
+}
+
+/// A tunnel counts against its peer address for its whole life: with a per-peer cap of one, a second connection from the
+/// same address is closed at once while the tunnel is open, and a new one is served once the tunnel has closed.
+#[tokio::test]
+async fn a_tunnel_counts_against_its_peers_cap_for_its_whole_life() {
+    let port = spawn_banner_upstream().await;
+    let limits = kubeclaw_broker::Limits {
+        peer_cap: 1,
+        ..kubeclaw_broker::Limits::default()
+    };
+    let (broker, keyring, _budget) = spawn_broker_with_limits(
+        vec![tcp_entry("tc-peer", &["db.tcp.test"], local_cidrs(), &[port])],
+        dns(&[("db.tcp.test", vec![local()])]),
+        limits,
+    )
+    .await;
+    let tok = token(&keyring, "tc-peer-p", &["tc-peer"]);
+    let authority = format!("{}:{port}", local());
+    let (head, mut tunnel) = connect_raw(broker, &authority, &[("Proxy-Authorization", basic(&tok))]).await;
+    assert_eq!(status(&head), 200, "{head}");
+    assert_eq!(read_banner(&mut tunnel).await, BANNER);
+
+    let mut second = TcpStream::connect(broker).await.unwrap();
+    let _ = second.write_all(b"GET /nothing HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(2), second.read(&mut buf))
+        .await
+        .expect("closed at once, not left waiting");
+    assert!(matches!(n, Ok(0) | Err(_)), "nothing is served to it: {n:?}");
+
+    drop(tunnel);
+    let mut served = false;
+    for _ in 0..50 {
+        let mut third = TcpStream::connect(broker).await.unwrap();
+        let _ = third.write_all(b"GET /nothing HTTP/1.1\r\nHost: t\r\n\r\n").await;
+        if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(1), third.read(&mut buf)).await {
+            if n > 0 && String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 ") {
+                served = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(served, "a connection is served once the tunnel is gone");
+}
+
+/// The write-stall rule is for plain requests only: a tunnel whose client stops reading for longer than the idle value
+/// is not closed, and the data it was holding arrives when the client reads again.
+#[tokio::test]
+async fn a_tunnel_whose_client_stops_reading_is_not_closed_by_the_write_stall_rule() {
+    const TOTAL: usize = 64 * 1024 * 1024;
+    let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            tokio::spawn(async move {
+                let chunk = vec![9u8; 1 << 20];
+                for _ in 0..TOTAL / chunk.len() {
+                    if sock.write_all(&chunk).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let limits = kubeclaw_broker::Limits {
+        idle_timeout: Duration::from_millis(1000),
+        header_timeout: Duration::from_millis(500),
+        ..kubeclaw_broker::Limits::default()
+    };
+    let (broker, keyring, _budget) = spawn_broker_with_limits(
+        vec![tcp_entry("tc-stall", &["db.tcp.test"], local_cidrs(), &[port])],
+        dns(&[("db.tcp.test", vec![local()])]),
+        limits,
+    )
+    .await;
+    let tok = token(&keyring, "tc-stall-p", &["tc-stall"]);
+    let authority = format!("{}:{port}", local());
+    let (head, mut tunnel) = connect_raw(broker, &authority, &[("Proxy-Authorization", basic(&tok))]).await;
+    assert_eq!(status(&head), 200, "{head}");
+    tokio::time::sleep(Duration::from_millis(3000)).await; // well past the idle value, not reading
+    let mut total = 0usize;
+    let mut buf = vec![0u8; 1 << 20];
+    while total < TOTAL {
+        match tokio::time::timeout(Duration::from_secs(10), tunnel.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => total += n,
+            other => panic!("the tunnel ended after {total} bytes: {other:?}"),
+        }
+    }
+}
+
+/// A CONNECT over cleartext HTTP/2 (hyper accepts it without the extended-CONNECT setting): the tunnel opens and
+/// carries the banner, and it is not cut by the connection's idle rule while it lives.
+#[tokio::test]
+async fn an_h2_connect_tunnel_is_carried_and_survives_the_idle_window() {
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    let port = spawn_echo_banner_upstream().await;
+    let limits = kubeclaw_broker::Limits {
+        idle_timeout: Duration::from_millis(1000),
+        header_timeout: Duration::from_millis(500),
+        ..kubeclaw_broker::Limits::default()
+    };
+    let (broker, keyring, _budget) = spawn_broker_with_limits(
+        vec![tcp_entry("tc-h2", &["db.tcp.test"], local_cidrs(), &[port])],
+        dns(&[("db.tcp.test", vec![local()])]),
+        limits,
+    )
+    .await;
+    let tok = token(&keyring, "tc-h2-p", &["tc-h2"]);
+    let authority = format!("{}:{port}", local());
+    let stream = TcpStream::connect(broker).await.unwrap();
+    let (mut send, conn) = hyper::client::conn::http2::handshake::<_, _, http_body_util::Empty<axum::body::Bytes>>(
+        TokioExecutor::new(),
+        TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(conn);
+    let req = hyper::Request::builder()
+        .method(hyper::Method::CONNECT)
+        .uri(authority.as_str())
+        .header("proxy-authorization", basic(&tok))
+        .body(http_body_util::Empty::new())
+        .unwrap();
+    let resp = send.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let upgraded = hyper::upgrade::on(resp).await.unwrap();
+    let mut io = TokioIo::new(upgraded);
+    let mut got = vec![0u8; BANNER.len()];
+    tokio::time::timeout(Duration::from_secs(5), io.read_exact(&mut got)).await.unwrap().unwrap();
+    assert_eq!(got, BANNER);
+    // Past the idle window with no stream "in flight": the tunnel stays up.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    io.write_all(b"HELO\r\n").await.unwrap();
+    io.flush().await.unwrap();
+    // The upstream saw the data: it comes back.
+    let mut echoed = vec![0u8; 6];
+    tokio::time::timeout(Duration::from_secs(5), io.read_exact(&mut echoed)).await.unwrap().unwrap();
+    assert_eq!(echoed, b"HELO\r\n");
+}
+
+/// A CONNECT over HTTP/2 that is refused holds nothing: the connection is an ordinary idle one and is closed at the
+/// idle deadline, not kept for ever as if a tunnel lived on it.
+#[tokio::test]
+async fn a_refused_h2_connect_holds_nothing() {
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    let port = spawn_banner_upstream().await;
+    let limits = kubeclaw_broker::Limits {
+        idle_timeout: Duration::from_millis(1000),
+        header_timeout: Duration::from_millis(500),
+        ..kubeclaw_broker::Limits::default()
+    };
+    let (broker, _keyring, _budget) = spawn_broker_with_limits(
+        vec![tcp_entry("tc-h2-no", &["db.tcp.test"], local_cidrs(), &[port])],
+        dns(&[("db.tcp.test", vec![local()])]),
+        limits,
+    )
+    .await;
+    let authority = format!("{}:{port}", local());
+    let stream = TcpStream::connect(broker).await.unwrap();
+    let (mut send, conn) = hyper::client::conn::http2::handshake::<_, _, http_body_util::Empty<axum::body::Bytes>>(
+        TokioExecutor::new(),
+        TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    let conn = tokio::spawn(conn);
+    let req = hyper::Request::builder()
+        .method(hyper::Method::CONNECT)
+        .uri(authority.as_str())
+        .body(http_body_util::Empty::new())
+        .unwrap();
+    let resp = send.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), 407);
+    drop(resp);
+    let start = Instant::now();
+    let _ = tokio::time::timeout(Duration::from_secs(8), conn)
+        .await
+        .expect("the idle connection is closed after a refused CONNECT");
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
 }

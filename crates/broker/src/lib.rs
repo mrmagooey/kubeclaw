@@ -7,12 +7,15 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::extract::Request;
 use axum::response::Response;
 use axum::Router;
 use tower::{Service, ServiceExt};
 
+pub mod body_budget;
+pub mod body_read;
 pub mod catalog;
 pub mod connect;
 pub mod decision;
@@ -29,6 +32,7 @@ pub mod proxy;
 pub mod public;
 pub mod scope;
 pub mod secrets;
+pub mod serve;
 pub mod service_policy;
 pub mod shutdown;
 pub mod token;
@@ -66,11 +70,65 @@ pub use token::{
 };
 pub use websocket::production_client_config;
 
+/// Every limit the Rust data plane applies to a request, per process. `Default` is the shipped value of each.
+#[derive(Clone, Debug)]
+pub struct Limits {
+    /// The global body budget, in KiB.
+    pub budget_kib: u32,
+    /// The most of the budget one identity may hold, in KiB.
+    pub share_kib: u32,
+    /// What a body of unknown length reserves, in KiB.
+    pub chunked_reserve_kib: u32,
+    /// The largest request body read, in bytes.
+    pub body_max_bytes: usize,
+    /// The total time allowed to read one body.
+    pub body_deadline: Duration,
+    /// The slowest accepted body transfer rate.
+    pub rate_floor_bytes_per_s: u64,
+    /// How long a body transfer runs before the rate floor applies.
+    pub rate_floor_after: Duration,
+    /// The time a connection has to send its request headers.
+    pub header_timeout: Duration,
+    /// How long an idle connection is kept.
+    pub idle_timeout: Duration,
+    /// The most connections served at once.
+    pub conn_cap: usize,
+    /// The most connections served at once for one peer IP address.
+    pub peer_cap: usize,
+    /// How often an HTTP/2 connection is pinged to find a vanished peer.
+    pub h2_keepalive_interval: Duration,
+    /// How long an HTTP/2 ping may go unanswered before the connection is closed.
+    pub h2_keepalive_timeout: Duration,
+    /// The most concurrent streams one HTTP/2 connection may open.
+    pub h2_max_streams: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            budget_kib: 196_608,
+            share_kib: 32_768,
+            chunked_reserve_kib: 8_192,
+            body_max_bytes: proxy::PROXY_MAX_BODY_BYTES,
+            body_deadline: Duration::from_secs(60),
+            rate_floor_bytes_per_s: 65_536,
+            rate_floor_after: Duration::from_secs(5),
+            header_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(60),
+            conn_cap: 4096,
+            peer_cap: 512,
+            h2_keepalive_interval: Duration::from_secs(20),
+            h2_keepalive_timeout: Duration::from_secs(10),
+            h2_max_streams: 64,
+        }
+    }
+}
+
 /// T1/T15: the broker's real, top-level request dispatch on the 8443
 /// listener -- a hand-rolled `tower::Service`, not an axum route, so that a
 /// CONNECT request is branched off *before* axum's `Router` (and therefore
-/// its extractor stack) ever sees it. `proxy_handler` consumes the request
-/// body as `Bytes`; once that has happened `hyper::upgrade::on` can never
+/// its extractor stack) ever sees it. `proxy_handler` reads the request
+/// body to the end (after its header-only decision); once that has happened `hyper::upgrade::on` can never
 /// fire, because the upgrade must be taken from the request the
 /// connection driver hands out, before any extractor has consumed it. The
 /// same reasoning applies to a WebSocket upgrade handshake, D3,

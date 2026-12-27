@@ -5,6 +5,7 @@
 # the catalog entries pointing at them (range-probe, tunnel-echo, irc-ergo, external-echo, rebind-probe, public-probe,
 # public-open, tcp-literal, tcp-name) or the TLS material in the ergo-tls / acme-tls dirs (HARNESS_ERGO_TLS_DIR / HARNESS_ACME_TLS_DIR).
 # harness_safety.rs re-derives this list from the sources with the same markers and fails on any difference.
+broker_resilience
 capability_user_credentials
 egress_profiles
 https_proxy

@@ -125,6 +125,7 @@ pub(crate) async fn handle(
     method: Method,
     headers: HeaderMap,
     body: Bytes,
+    reservation: Option<crate::body_budget::BodyReservation>,
     allow: Allow,
 ) -> Response {
     let who = Actor::who(&allow.actor);
@@ -159,7 +160,10 @@ pub(crate) async fn handle(
     };
     // The client resolves nothing itself: it dials exactly the list the decision checked, for the whole request.
     let _pin = pins.pin(host, &allow.dial);
-    match client.request(method, url).headers(out_headers).body(body).send().await {
+    let sent = client.request(method, url).headers(out_headers).body(body).send().await;
+    // The upload has gone out: its budget returns before the response is relayed, however long that takes.
+    drop(reservation);
+    match sent {
         Ok(resp) => {
             let status = resp.status();
             if status == StatusCode::SWITCHING_PROTOCOLS {

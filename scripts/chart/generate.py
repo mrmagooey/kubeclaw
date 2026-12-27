@@ -212,11 +212,12 @@ BINDING_ENV = (
     '          value: {{ include "kubeclaw.broker.jobRegistryGrace" . | quote }}\n'
 )
 BROKER_PROBES = (
-    "        livenessProbe:\n          httpGet:\n            path: /healthz\n            port: 8443\n"
+    "        livenessProbe:\n          httpGet:\n            path: /healthz\n            port: 9008\n"
     "          initialDelaySeconds: 5\n          periodSeconds: 10\n"
     "        name: broker\n        ports:\n        - containerPort: 8443\n          name: http\n"
     "        - containerPort: 8444\n          name: internal\n"
-    "        readinessProbe:\n          httpGet:\n            path: /healthz\n            port: 8443\n"
+    "        - containerPort: 9008\n          name: broker-health\n"
+    "        readinessProbe:\n          httpGet:\n            path: /healthz\n            port: 9008\n"
     "          initialDelaySeconds: 2\n          periodSeconds: 3\n"
 )
 
@@ -346,6 +347,14 @@ TABLE = [
         "26 broker-binding-env",
         r"(        - name: KUBECLAW_INTERNAL_RANGES\n          value: [^\n]*\n)",
         lambda m: m.group(1) + BINDING_ENV,
+        1,
+        kind="Deployment",
+    ),
+    # The broker container's resources (broker.resources). In envoy mode the same container carries them; the Envoy container has its own.
+    _row(
+        "27 broker-resources",
+        r"        resources:\n          limits:\n            memory: 1Gi\n          requests:\n            cpu: 100m\n            memory: 256Mi\n",
+        "        resources:\n{{- toYaml .Values.broker.resources | nindent 10 }}\n",
         1,
         kind="Deployment",
     ),

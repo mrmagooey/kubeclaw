@@ -12,9 +12,10 @@ use std::time::Duration;
 
 use axum::{body::Bytes, http::HeaderMap, http::Uri, response::IntoResponse, response::Json};
 use base64::Engine;
-use kubeclaw_broker::proxy::{build_router, AppState, FileSecretStore};
+use kubeclaw_broker::body_budget::BodyBudget;
+use kubeclaw_broker::proxy::{build_router, build_router_with_budget, AppState, FileSecretStore};
 use kubeclaw_broker::{
-    Catalog, CatalogEntry, CredentialId, CredentialPosition, Destination, KeyRing, SecretRef,
+    Limits, Catalog, CatalogEntry, CredentialId, CredentialPosition, Destination, KeyRing, SecretRef,
     UpstreamScheme, VerifyingKeyRing,
 };
 use rcgen::CertifiedKey;
@@ -126,6 +127,20 @@ async fn echo_or_101_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> axum::response::Response {
+    if uri.path() == "/stream-3s" {
+        // Response headers at once, then a body that takes three seconds to finish.
+        let stream = futures_util::stream::unfold(0u8, |i| async move {
+            if i == 6 {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Some((Ok::<_, std::io::Error>(Bytes::from_static(b"chunk;")), i + 1))
+        });
+        return axum::response::Response::builder()
+            .status(200)
+            .body(axum::body::Body::from_stream(stream))
+            .unwrap();
+    }
     if uri.path() == "/trigger-101" {
         return axum::response::Response::builder()
             .status(101)
@@ -210,7 +225,49 @@ async fn spawn_broker(
     keyring: KeyRing,
     with_range_entries: bool,
 ) -> SocketAddr {
+    spawn_broker_core(upstream, secret_dir, keyring, with_range_entries, |state| {
+        let router = build_router(state.clone());
+        (router, state)
+    }, Limits::default())
+    .await
+}
+
+/// The broker with the request limits shrunk to `limits`, its body budget handed back so a test can watch it, and
+/// the socket's own peer address attached to every request (as the shipped listener does).
+async fn spawn_limited(
+    upstream: SocketAddr,
+    secret_dir: &std::path::Path,
+    keyring: KeyRing,
+    limits: Limits,
+) -> (SocketAddr, BodyBudget) {
+    let budget = BodyBudget::new(&limits);
+    let handed = budget.clone();
+    let served_limits = limits.clone();
+    let addr = spawn_broker_core(upstream, secret_dir, keyring, false, move |state| {
+        let router = build_router_with_budget(state.clone(), &limits, budget);
+        (router, state)
+    }, served_limits)
+    .await;
+    (addr, handed)
+}
+
+async fn spawn_broker_core(
+    upstream: SocketAddr,
+    secret_dir: &std::path::Path,
+    keyring: KeyRing,
+    with_range_entries: bool,
+    make_router: impl FnOnce(Arc<AppState>) -> (axum::Router, Arc<AppState>),
+    limits: Limits,
+) -> SocketAddr {
     let mut entries = vec![
+        // Used by one test only, so the audit lines it counts are its own.
+        pos_host_entry(
+            "pos-json-once",
+            upstream.port(),
+            CredentialPosition::JsonBody {
+                field: "api_key".into(),
+            },
+        ),
         CatalogEntry {
             requests: None,
             websocket: false,
@@ -227,6 +284,19 @@ async fn spawn_broker(
                 name: "upstream-key".to_string(),
                 key: "token".to_string(),
             }),
+        },
+        CatalogEntry {
+            requests: None,
+            websocket: false,
+            id: "open2".to_string(),
+            destination: Destination::Host {
+                host: local_non_loopback_ipv4().to_string(),
+                port: upstream.port(),
+            },
+            scheme: UpstreamScheme::Https,
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: None,
         },
         CatalogEntry {
             requests: None,
@@ -568,10 +638,14 @@ async fn spawn_broker(
         public: None,
         job_gate: Arc::new(kubeclaw_broker::decision::JobGate::test_bypass()),
     });
+    let (router, state) = make_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let broker_addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, build_router(state)).await.unwrap();
+        let (_trigger, shutdown) = kubeclaw_broker::shutdown::Shutdown::channel();
+        kubeclaw_broker::serve::run(listener, state, router, Arc::new(limits), shutdown)
+            .await
+            .unwrap();
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     broker_addr
@@ -3986,4 +4060,560 @@ async fn keys_jwks_matches_keys_for_the_same_ring() {
         assert_eq!(jwk["alg"], "EdDSA");
     }
     assert!(!jwks.to_string().contains("signing"));
+}
+
+// ---- header-first decision and the body budget ------------------------------------------------------
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpSocket, TcpStream};
+
+/// Serialises the tests that read the process-wide refusal counter, so each sees only its own refusals.
+static REFUSAL_COUNTER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn lim(f: impl FnOnce(&mut Limits)) -> Limits {
+    let mut l = Limits::default();
+    f(&mut l);
+    l
+}
+
+fn refused(reason: &str) -> u64 {
+    let text = kubeclaw_broker::metrics::render_all();
+    let prefix = format!("kubeclaw_broker_body_budget_refused_total{{reason=\"{reason}\"}} ");
+    text.lines()
+        .find_map(|l| l.strip_prefix(&prefix))
+        .map_or(0, |n| n.trim().parse().unwrap())
+}
+
+async fn mint_for(keyring: &KeyRing, principal: &str, entry: &str) -> String {
+    keyring
+        .mint(
+            "test-workload",
+            principal,
+            &[CredentialId(entry.to_string())],
+            Duration::from_secs(60),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
+        )
+        .unwrap()
+}
+
+/// Opens a connection (from `src` when given), sends a POST head declaring `declared` body bytes and the first
+/// `sent` of them, and returns it with the rest of the body unsent.
+async fn raw_post(
+    broker: SocketAddr,
+    src: Option<&str>,
+    path: &str,
+    token: Option<&str>,
+    declared: usize,
+    sent: usize,
+) -> TcpStream {
+    let mut sock = match src {
+        None => TcpStream::connect(broker).await.unwrap(),
+        Some(ip) => {
+            let s = TcpSocket::new_v4().unwrap();
+            s.bind(format!("{ip}:0").parse().unwrap()).unwrap();
+            s.connect(broker).await.unwrap()
+        }
+    };
+    let mut head = format!("POST {path} HTTP/1.1\r\nHost: broker\r\nContent-Length: {declared}\r\n");
+    if let Some(t) = token {
+        head.push_str(&format!("x-kubeclaw-token: {t}\r\n"));
+    }
+    head.push_str("\r\n");
+    sock.write_all(head.as_bytes()).await.unwrap();
+    sock.write_all(&vec![b'a'; sent]).await.unwrap();
+    sock
+}
+
+/// Reads one response: its status, its lowercased head and its body.
+async fn raw_response(sock: &mut TcpStream, within: Duration) -> (u16, String, String) {
+    tokio::time::timeout(within, async {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let end = loop {
+            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            let n = sock.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "closed before a response head: {:?}", String::from_utf8_lossy(&buf));
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+        let want: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length: "))
+            .map_or(0, |v| v.trim().parse().unwrap());
+        while buf.len() < end + want {
+            let n = sock.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "closed inside a body");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, head, String::from_utf8_lossy(&buf[end..]).to_string())
+    })
+    .await
+    .expect("a response in time")
+}
+
+async fn available_becomes(budget: &BodyBudget, kib: usize) {
+    for _ in 0..100 {
+        if budget.available_kib() == kib {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("budget stayed at {} KiB, wanted {kib}", budget.available_kib());
+}
+
+/// A complete POST of `n` bytes (declared and sent in full), answered.
+async fn post_of(broker: SocketAddr, src: Option<&str>, path: &str, token: Option<&str>, n: usize) -> (u16, String) {
+    let mut sock = raw_post(broker, src, path, token, n, n).await;
+    let (status, _, body) = raw_response(&mut sock, Duration::from_secs(5)).await;
+    (status, body)
+}
+
+async fn small_post(broker: SocketAddr, src: Option<&str>, path: &str, token: Option<&str>) -> (u16, String) {
+    post_of(broker, src, path, token, 5).await
+}
+
+#[tokio::test]
+async fn a_bad_token_is_refused_without_reading_a_body_that_never_arrives() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (broker, budget) = spawn_limited(upstream, dir.path(), KeyRing::generate("k1"), Limits::default()).await;
+    let full = budget.available_kib();
+    let mut sock = raw_post(broker, None, "/up/x", Some("not-a-token"), 8_000_000, 0).await;
+    let (status, _, _) = raw_response(&mut sock, Duration::from_secs(2)).await;
+    assert!(status == 401 || status == 403, "{status}");
+    assert_eq!(budget.available_kib(), full);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn an_8_mib_body_with_a_bad_token_reserves_nothing() {
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let (broker, budget) = spawn_limited(
+        upstream,
+        dir.path(),
+        keyring.clone(),
+        lim(|l| {
+            l.budget_kib = 2;
+            l.share_kib = 2;
+        }),
+    )
+    .await;
+    let mut sock = raw_post(broker, None, "/up/x", Some("not-a-token"), 8 * 1024 * 1024, 256 * 1024).await;
+    let (status, _, _) = raw_response(&mut sock, Duration::from_secs(5)).await;
+    assert!(status == 401 || status == 403, "refused on the headers, not 503: {status}");
+    assert_eq!(budget.available_kib(), 2);
+    // The whole pool is still there: a normal request is served.
+    let token = mint_for(&keyring, "user:alice", "up").await;
+    let (status, _) = small_post(broker, None, "/up/x", Some(&token)).await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn a_declared_body_over_the_cap_is_413_before_any_reservation() {
+    let _guard = REFUSAL_COUNTER.lock().await;
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (broker, budget) = spawn_limited(
+        upstream,
+        dir.path(),
+        KeyRing::generate("k1"),
+        lim(|l| {
+            l.budget_kib = 2;
+            l.share_kib = 2;
+        }),
+    )
+    .await;
+    let before = (refused("global"), refused("token"));
+    let mut sock = raw_post(broker, None, "/open/x", None, 8 * 1024 * 1024 + 1, 0).await;
+    let (status, _, body) = raw_response(&mut sock, Duration::from_secs(2)).await;
+    assert_eq!((status, body.as_str()), (413, "request too large"));
+    assert_eq!((refused("global"), refused("token")), before, "no reservation was attempted");
+    assert_eq!(budget.available_kib(), 2);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_stalled_body_is_408_and_the_budget_returns() {
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (broker, budget) = spawn_limited(
+        upstream,
+        dir.path(),
+        KeyRing::generate("k1"),
+        lim(|l| {
+            l.body_deadline = Duration::from_secs(2);
+            l.rate_floor_after = Duration::from_secs(60);
+        }),
+    )
+    .await;
+    let full = budget.available_kib();
+    let mut sock = raw_post(broker, None, "/open/x", None, 10_000, 100).await;
+    available_becomes(&budget, full - 10).await;
+    let (status, _, body) = raw_response(&mut sock, Duration::from_secs(6)).await;
+    assert_eq!((status, body.as_str()), (408, "request timeout"));
+    available_becomes(&budget, full).await;
+    let mut again = raw_post(broker, None, "/open/x", None, 10_000, 10_000).await;
+    let (status, _, _) = raw_response(&mut again, Duration::from_secs(5)).await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn a_trickled_body_is_408_at_the_floor() {
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (broker, budget) = spawn_limited(
+        upstream,
+        dir.path(),
+        KeyRing::generate("k1"),
+        lim(|l| {
+            l.body_deadline = Duration::from_secs(60);
+            l.rate_floor_after = Duration::from_secs(1);
+        }),
+    )
+    .await;
+    let full = budget.available_kib();
+    let sock = raw_post(broker, None, "/open/x", None, 1024 * 1024, 1).await;
+    let (mut rd, mut wr) = sock.into_split();
+    let trickle = tokio::spawn(async move {
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if wr.write_all(b"a").await.is_err() {
+                return;
+            }
+        }
+    });
+    let started = std::time::Instant::now();
+    let mut buf = vec![0u8; 512];
+    let n = tokio::time::timeout(Duration::from_secs(8), rd.read(&mut buf))
+        .await
+        .expect("the floor aborted the body well before the 60 s deadline")
+        .unwrap();
+    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+    assert!(head.starts_with("HTTP/1.1 408"), "{head}");
+    assert!(started.elapsed() < Duration::from_secs(8));
+    trickle.abort();
+    available_becomes(&budget, full).await;
+}
+
+#[tokio::test]
+async fn the_budget_refusal_is_503_with_retry_after_and_counts_the_reason() {
+    let _guard = REFUSAL_COUNTER.lock().await;
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    // Global: a pool of 10 KiB, a share of 10 KiB.
+    let (broker, budget) = spawn_limited(
+        upstream,
+        dir.path(),
+        KeyRing::generate("k1"),
+        lim(|l| {
+            l.budget_kib = 10;
+            l.share_kib = 10;
+        }),
+    )
+    .await;
+    let _first = raw_post(broker, None, "/open/x", None, 8192, 10).await;
+    available_becomes(&budget, 2).await;
+    let before = (refused("global"), refused("token"));
+    let mut second = raw_post(broker, Some("127.0.0.2"), "/open/x", None, 8192, 10).await;
+    let (status, head, body) = raw_response(&mut second, Duration::from_secs(2)).await;
+    assert_eq!(status, 503);
+    assert!(head.contains("retry-after: 1"), "{head}");
+    assert_eq!(body, "body budget exhausted");
+    assert_eq!((refused("global"), refused("token")), (before.0 + 1, before.1));
+
+    // Token: a pool of 100 KiB, a share of 10 KiB, one source.
+    let (broker, budget) = spawn_limited(
+        upstream,
+        dir.path(),
+        KeyRing::generate("k1"),
+        lim(|l| {
+            l.budget_kib = 100;
+            l.share_kib = 10;
+        }),
+    )
+    .await;
+    let _first = raw_post(broker, None, "/open/x", None, 8192, 10).await;
+    available_becomes(&budget, 92).await;
+    let before = (refused("global"), refused("token"));
+    let mut second = raw_post(broker, None, "/open/x", None, 8192, 10).await;
+    let (status, head, body) = raw_response(&mut second, Duration::from_secs(2)).await;
+    assert_eq!(status, 503);
+    assert!(head.contains("retry-after: 1"), "{head}");
+    assert_eq!(body, "body budget exhausted");
+    assert_eq!((refused("global"), refused("token")), (before.0, before.1 + 1));
+}
+
+#[tokio::test]
+async fn one_token_cannot_starve_another() {
+    let _guard = REFUSAL_COUNTER.lock().await;
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let (broker, budget) = spawn_limited(
+        upstream,
+        dir.path(),
+        keyring.clone(),
+        lim(|l| {
+            l.budget_kib = 100;
+            l.share_kib = 8;
+        }),
+    )
+    .await;
+    let a = mint_for(&keyring, "user:a", "up").await;
+    let b = mint_for(&keyring, "user:b", "up").await;
+    let _held = raw_post(broker, None, "/up/x", Some(&a), 8192, 10).await;
+    available_becomes(&budget, 92).await;
+    let mut second = raw_post(broker, None, "/up/x", Some(&a), 8192, 10).await;
+    let (status, _, _) = raw_response(&mut second, Duration::from_secs(2)).await;
+    assert_eq!(status, 503, "A's share is held");
+    let (status, body) = small_post(broker, None, "/up/x", Some(&b)).await;
+    assert_eq!(status, 200, "B is served: {body}");
+}
+
+#[tokio::test]
+async fn a_tokenless_entry_shares_one_budget_per_entry_and_peer() {
+    let _guard = REFUSAL_COUNTER.lock().await;
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (broker, budget) = spawn_limited(
+        upstream,
+        dir.path(),
+        KeyRing::generate("k1"),
+        lim(|l| {
+            l.budget_kib = 100;
+            l.share_kib = 10;
+        }),
+    )
+    .await;
+    let _held = raw_post(broker, None, "/open/x", None, 8192, 10).await;
+    available_becomes(&budget, 92).await;
+    let mut second = raw_post(broker, None, "/open/x", None, 8192, 10).await;
+    let (status, _, _) = raw_response(&mut second, Duration::from_secs(2)).await;
+    assert_eq!(status, 503, "one source exceeds its share of the entry");
+    // 4 KiB more would break the 10 KiB share if the key left out the peer or the entry.
+    let (status, _) = post_of(broker, Some("127.0.0.2"), "/open/x", None, 4096).await;
+    assert_eq!(status, 200, "a second source address has its own share");
+    let (status, _) = post_of(broker, None, "/open2/x", None, 4096).await;
+    assert_eq!(status, 200, "another tokenless entry has its own share");
+}
+
+/// Lines of the audit sink that name `entry`.
+fn lines_for_entry(entry: &str) -> Vec<String> {
+    kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.contains(&format!("'{entry}'")) || l.contains(&format!("entry={entry} ")))
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn a_denial_on_the_second_pass_of_a_body_position_entry_writes_exactly_one_audit_line() {
+    kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring.clone(), false).await;
+    let token = mint_for(&keyring, "user:second-pass-audit", "pos-json-once").await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{broker}/pos-json-once/anything"))
+        .header("x-kubeclaw-token", token)
+        .header("content-type", "application/json")
+        .body("not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let lines = lines_for_entry("pos-json-once");
+    assert_eq!(lines.len(), 1, "one line for the one denial, none from the first pass: {lines:#?}");
+    assert!(lines[0].contains("json_body position needs"), "{lines:#?}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn the_first_pass_of_a_body_position_entry_dials_nothing() {
+    // A plain TCP listener standing in for the upstream: it counts every connection the broker makes to it.
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let seen = accepts.clone();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            seen.fetch_add(1, Ordering::SeqCst);
+            drop(sock);
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring.clone(), false).await;
+    let post = |body: &'static str| {
+        let keyring = keyring.clone();
+        async move {
+            reqwest::Client::new()
+                .post(format!("http://{broker}/pos-json/anything"))
+                .header("x-kubeclaw-token", token_for(&keyring, "pos-json").await)
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    assert_eq!(post("not json").await, reqwest::StatusCode::BAD_REQUEST);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(accepts.load(Ordering::SeqCst), 0, "a request denied in the second pass never dialled");
+    // Positive control: a valid body does dial (the handshake then fails against the plain listener).
+    assert_eq!(post(r#"{"a":1}"#).await, reqwest::StatusCode::BAD_GATEWAY);
+    assert!(accepts.load(Ordering::SeqCst) >= 1);
+}
+
+#[tokio::test]
+async fn a_header_position_request_is_unchanged() {
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let (broker, budget) = spawn_limited(upstream, dir.path(), keyring.clone(), Limits::default()).await;
+    let full = budget.available_kib();
+    let resp = reqwest::Client::new()
+        .put(format!("http://{broker}/up/v1/things?q=1&r=a%20b"))
+        .header("x-kubeclaw-token", token_for(&keyring, "up").await)
+        .header("authorization", "Bearer client-supplied")
+        .header("x-custom", "kept")
+        .header("content-type", "text/plain")
+        .body("payload-bytes")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let echoed: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(echoed["body"], "payload-bytes");
+    assert_eq!(echoed["query"], "q=1&r=a%20b");
+    assert_eq!(echoed["authorization"], format!("Bearer {KEY}").as_str());
+    assert_eq!(echoed["headers"]["x-custom"], "kept");
+    assert_eq!(echoed["headers"]["content-type"], "text/plain");
+    assert!(echoed["headers"].get("x-kubeclaw-token").is_none());
+    available_becomes(&budget, full).await;
+}
+
+#[tokio::test]
+async fn a_long_streamed_response_holds_no_budget() {
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (broker, budget) = spawn_limited(upstream, dir.path(), KeyRing::generate("k1"), Limits::default()).await;
+    let full = budget.available_kib();
+    let mut resp = reqwest::Client::new()
+        .post(format!("http://{broker}/open/stream-3s"))
+        .body(vec![b'a'; 4096])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    // The response headers are here and the body is still arriving: the request body's budget is already back.
+    let first = resp.chunk().await.unwrap().expect("a first chunk");
+    assert!(!first.is_empty());
+    assert_eq!(budget.available_kib(), full, "streaming holds nothing");
+    let mut rest = first.len();
+    while let Some(c) = resp.chunk().await.unwrap() {
+        rest += c.len();
+    }
+    assert_eq!(rest, 6 * "chunk;".len());
+    assert_eq!(budget.available_kib(), full);
+}
+
+#[tokio::test]
+async fn a_dial_failure_releases_the_budget() {
+    let dead = {
+        let l = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (broker, budget) = spawn_limited(dead, dir.path(), KeyRing::generate("k1"), Limits::default()).await;
+    let full = budget.available_kib();
+    let resp = reqwest::Client::new()
+        .post(format!("http://{broker}/open/x"))
+        .body(vec![b'a'; 2048])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+    assert_eq!(budget.keys_in_flight(), 0);
+    assert_eq!(budget.available_kib(), full);
+}
+
+/// One HTTP/2 (prior knowledge) request to the broker; the request body is a stream of unknown length.
+async fn h2c_request(broker: SocketAddr, method: &str, path: &str, body: Option<&'static str>) -> (u16, String) {
+    use http_body_util::{BodyExt, StreamBody};
+    let tcp = TcpStream::connect(broker).await.unwrap();
+    let (mut send, conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(tcp),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(conn);
+    let frames = body
+        .into_iter()
+        .map(|b| Ok::<_, std::io::Error>(hyper::body::Frame::data(Bytes::from_static(b.as_bytes()))));
+    let req = hyper::Request::builder()
+        .method(method)
+        .uri(format!("http://broker{path}"))
+        .body(StreamBody::new(futures_util::stream::iter(frames)))
+        .unwrap();
+    let resp = send.send_request(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+#[tokio::test]
+async fn an_h2c_request_with_a_body_and_no_length_is_read_under_the_budget() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (broker, budget) = spawn_limited(upstream, dir.path(), KeyRing::generate("k1"), Limits::default()).await;
+    let full = budget.available_kib();
+    let (status, text) = h2c_request(broker, "POST", "/open/x", Some("h2-payload")).await;
+    assert_eq!(status, 200, "{text}");
+    let echoed: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(echoed["body"], "h2-payload", "the upstream received the body");
+    available_becomes(&budget, full).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    // A bodyless request over h2c still works and reads nothing.
+    let (status, _) = h2c_request(broker, "GET", "/open/x", None).await;
+    assert_eq!(status, 200);
+    available_becomes(&budget, full).await;
+}
+
+#[tokio::test]
+async fn an_h2c_body_without_a_length_reserves_the_chunked_amount() {
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    // A pool smaller than the chunked reserve: a body with no declared length cannot be admitted.
+    let (broker, budget) = spawn_limited(
+        upstream,
+        dir.path(),
+        KeyRing::generate("k1"),
+        lim(|l| {
+            l.budget_kib = 4;
+            l.share_kib = 4;
+            l.chunked_reserve_kib = 8;
+        }),
+    )
+    .await;
+    let (status, text) = h2c_request(broker, "POST", "/open/x", Some("x")).await;
+    assert_eq!((status, text.as_str()), (503, "body budget exhausted"));
+    assert_eq!(budget.available_kib(), 4);
 }

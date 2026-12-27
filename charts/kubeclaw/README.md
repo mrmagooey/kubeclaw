@@ -118,6 +118,7 @@ shred -u /tmp/kubeclaw-admin-password   # keep a copy somewhere safe first: it i
 | `broker.podBinding` | `audit` | `KUBECLAW_BROKER_POD_BINDING`: `off`, `audit` or `enforce`. Whether a Job's broker token must be presented from that Job's pod; `audit` counts a mismatch in `kubeclaw_broker_pod_binding_total` and accepts it, `enforce` refuses it. Scoped task tokens are always bound. Any other value fails the render. NOTES.txt warns when `KUBECLAW_TASK_NETWORK_POLICIES` is `true` in `coordinator.extraEnv` and this is not `enforce` |
 | `broker.jobRegistryGraceSeconds` | `60` | `KUBECLAW_BROKER_JOB_REGISTRY_GRACE_SECONDS`, 0 to 900: how long the broker keeps honouring a Job it has seen live while the coordinator's Job registry is unreachable. A Job it has not seen live is refused at once |
 | `broker.envoy.image.repository`, `broker.envoy.image.tag` | `envoyproxy/envoy`, `distroless-v1.40.2` | the Envoy image (only with `dataPlane: envoy`) |
+| `broker.resources` | requests `memory: 256Mi`, `cpu: 100m`; limit `memory: 1Gi` | the broker container's resources, in both data planes |
 | `broker.envoy.resources` | requests and limits `memory: 1536Mi` | the Envoy container's resources |
 | `broker.envoy.statsIngress` | `false` | renders the NetworkPolicy `envoy-stats-ingress` (TCP 9006 from the metrics scraper peer, namespace and pod labelled `kubeclaw.io/metrics-scraper=true`). Set it only when the install runs such a scraper; without it nothing but default deny reaches 9006 |
 | `oidc.enabled` | `true` | false drops the four OIDC variables |

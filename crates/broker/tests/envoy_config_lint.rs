@@ -218,6 +218,18 @@ fn hcm_rules_of_spec_5_5() {
     assert_eq!(at(h, "max_request_headers_kb").as_u64(), Some(496));
     assert_eq!(496 * 1024, 507_904);
     assert_eq!(dur(at(h, "stream_idle_timeout")), 300);
+    assert_eq!(dur(at(h, "request_headers_timeout")), 10);
+    // A connection with no active stream is closed at 60 s; tunnels and streamed responses are active streams.
+    assert_eq!(
+        dur(path(h, "common_http_protocol_options.idle_timeout")),
+        60
+    );
+    walk(&d, &mut |k, _| {
+        assert_ne!(
+            k, "request_timeout",
+            "no HCM request_timeout: it would cut a long body or response"
+        )
+    });
     assert_eq!(s(at(h, "codec_type")), "HTTP1");
     let router = http_filter(&d, "envoy.filters.http.router");
     assert_eq!(
@@ -385,6 +397,28 @@ fn route_timeouts_follow_decision_5() {
     let last = rs.last().unwrap();
     assert_eq!(dur(path(last, "route.idle_timeout")), 0);
     assert_eq!(dur(path(last, "route.timeout")), 0);
+}
+
+/// The shipped Envoy file exists in three places that must not drift, and each carries the header timeout.
+#[test]
+fn the_three_envoy_copies_are_byte_equal_and_carry_the_header_timeout() {
+    let crate_copy = include_str!("../envoy/envoy.yaml");
+    let kustomize_copy = include_str!("../../../deploy/components/envoy-egress/envoy.yaml");
+    let chart_copy = include_str!("../../../charts/kubeclaw/files/envoy.yaml");
+    assert_eq!(crate_copy, kustomize_copy, "kustomize copy drifted");
+    assert_eq!(crate_copy, chart_copy, "chart copy drifted");
+    assert!(
+        crate_copy
+            .lines()
+            .any(|l| l.trim_start().starts_with("request_headers_timeout: 10s")),
+        "the data listener sets request_headers_timeout: 10s"
+    );
+    assert!(
+        crate_copy
+            .lines()
+            .any(|l| l.trim_start().starts_with("idle_timeout: 60s")),
+        "the data listener sets common_http_protocol_options.idle_timeout: 60s"
+    );
 }
 
 /// Task 10 fix 1 and 2: only a handshake-shaped request (route 3b, before ext_authz) may upgrade; the last route refuses

@@ -210,28 +210,44 @@ async fn serve_data_plane(
     }
     // Same test-only override rationale as KUBECLAW_KEYRING_PATH above; also
     // test-only: KUBECLAW_DRAIN_DEADLINE_SECS (see `shutdown::drain_deadline`).
+    //
+    // The health listener is bound first, on its own port, so a full connection cap on 8443 can never fail a
+    // kubelet probe; it answers 200 only once 8443 is bound.
+    let health_addr = kubeclaw_broker::envoy::config::health_bind_from_env()?;
+    let health = tokio::net::TcpListener::bind(health_addr).await.map_err(|e| {
+        anyhow::anyhow!("binding the health listener on {health_addr} (KUBECLAW_BROKER_HEALTH_BIND): {e}")
+    })?;
     let bind = std::env::var("KUBECLAW_BROKER_BIND").unwrap_or_else(|_| "0.0.0.0:8443".to_string());
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     println!("kubeclaw-broker listening on {bind}");
-    // T1/T15: `BrokerService` (not `build_router` directly) is what's
-    // actually served -- it branches CONNECT off to the tunnel handler
-    // before axum's `Router` ever sees the request; every other request
-    // still goes through the exact same, unmodified `Router` this binary
-    // has always built. `broker_make_service` is the `MakeService`
-    // `axum::serve` needs: one service per accepted connection, carrying
-    // that connection's remote address.
+    println!("kubeclaw-broker health listener on {}", health.local_addr()?);
+    // 8443 is bound above, so the health listener is ready from its first request.
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let health_serve = kubeclaw_broker::envoy::serve::serve_http(
+        health,
+        kubeclaw_broker::envoy::serve::health_router(ready),
+        shutdown.clone(),
+    );
+    // `BrokerService` (not `build_router` directly) is what is served: it branches CONNECT and WebSocket upgrades
+    // off before axum's `Router` sees the request. `serve::run` is the accept loop: header and idle deadlines and the
+    // connection cap (`Limits`), the socket's own peer address on every request, h1 and h2c.
     //
-    // Graceful shutdown (handler installed at the top of `main`): stop
-    // accepting and let in-flight HTTP request/response exchanges finish,
-    // bounded by `DRAIN_DEADLINE`. Upgraded CONNECT tunnels / WebSocket
-    // sessions (detached copy tasks) and streams still open at the deadline
-    // are severed at process exit, by design -- and that is exit 0.
-    let serve = axum::serve(
+    // Graceful shutdown (handler installed at the top of `main`): stop accepting and let in-flight HTTP
+    // request/response exchanges finish, bounded by `DRAIN_DEADLINE`. Upgraded CONNECT tunnels / WebSocket
+    // sessions (detached copy tasks) and streams still open at the deadline are severed at process exit, by
+    // design -- and that is exit 0.
+    let serve = kubeclaw_broker::serve::run(
         listener,
-        kubeclaw_broker::broker_make_service(state, router),
-    )
-    .with_graceful_shutdown(shutdown.wait());
-    Ok(Box::pin(std::future::IntoFuture::into_future(serve)))
+        state,
+        router,
+        std::sync::Arc::new(kubeclaw_broker::Limits::default()),
+        shutdown,
+    );
+    Ok(Box::pin(async move {
+        // Either listener ending with an error ends the other, as everywhere else in the process.
+        tokio::try_join!(serve, async { health_serve.await.map_err(|e| std::io::Error::other(format!("{e:#}"))) })
+            .map(|_| ())
+    }))
 }
 
 

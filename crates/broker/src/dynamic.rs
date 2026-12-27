@@ -714,6 +714,7 @@ pub(crate) async fn handle(
     method: Method,
     headers: HeaderMap,
     body: Bytes,
+    reservation: Option<crate::body_budget::BodyReservation>,
     allow: Allow,
 ) -> Response {
     let Some(dynamic) = state.dynamic.as_ref() else {
@@ -757,7 +758,10 @@ pub(crate) async fn handle(
         None => (dynamic.client(), dynamic.pins()),
     };
     let _pin = pins.pin(allow.dial_host(), &allow.dial);
-    match client.request(method, url).headers(out_headers).body(body).send().await {
+    let sent = client.request(method, url).headers(out_headers).body(body).send().await;
+    // The upload has gone out: its budget returns before the response is relayed, however long that takes.
+    drop(reservation);
+    match sent {
         Ok(resp) => {
             if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
                 line("denied", Some(Reason::UpstreamError));

@@ -891,11 +891,15 @@ fn coordinator_and_broker_probes_use_the_health_endpoints_not_a_tcp_connect() {
         for kind in ["readinessProbe", "livenessProbe"] {
             assert!(
                 broker.contains(&format!(
-                    "{kind}:\n          httpGet:\n            path: /healthz\n            port: 8443\n"
+                    "{kind}:\n          httpGet:\n            path: /healthz\n            port: 9008\n"
                 )),
-                "{path}: broker {kind} is GET /healthz on 8443"
+                "{path}: broker {kind} is GET /healthz on the health port 9008"
             );
         }
+        assert!(
+            broker.contains("- containerPort: 9008\n          name: broker-health\n"),
+            "{path}: the broker container has the broker-health port"
+        );
     }
 }
 
@@ -1510,8 +1514,8 @@ fn docs_project_state_records_conversation_deletion_and_accepted_risks_264_to_27
         );
     }
     assert!(
-        !doc.lines().any(|l| l.starts_with("594. **")),
-        "unexpected risk 594: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs, 362-368 in docs_warm_sandboxes.rs, 369-374 in docs_managed_volumes.rs, 375-380 in docs_channel_output.rs, 381-385 in docs_thinking.rs, 386-389 in docs_subagent_thinking.rs, 390-394 in docs_activity.rs, 395-397 in docs_activity_roster.rs, 398-404 in docs_tool_output_rules.rs, 405-410 in docs_usage_budgets.rs, 411-420 in docs_turn_resume.rs, 421-428 in docs_data_governance.rs, 429-433 in docs_ecosystem.rs, 434-440 in docs_agent_run_api.rs, 441-444 in docs_runtime_safety.rs, 445-448 in docs_governance.rs, 449 in docs_governance.rs, 450, 451-452 in docs_ecosystem.rs, 453-461 in docs_multi_llm.rs, 462-468 in docs_multi_install.rs, 469-475 in docs_voice.rs, 476-480 in docs_scenario_review.rs, 481-549 in docs_governance.rs, 550-562 in docs_task_target_scope.rs, 563-569 in docs_security_fixes.rs, 570-575 in docs_token_binding.rs, 576-581 in docs_task_budgets.rs, 582-586 in docs_guard_coverage.rs, 587-591 in docs_task_state_visibility.rs, 592 in docs_secret_channel_gate.rs, 593 in docs_speaker_labels_summaries.rs)"
+        !doc.lines().any(|l| l.starts_with("598. **")),
+        "unexpected risk 598: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs, 362-368 in docs_warm_sandboxes.rs, 369-374 in docs_managed_volumes.rs, 375-380 in docs_channel_output.rs, 381-385 in docs_thinking.rs, 386-389 in docs_subagent_thinking.rs, 390-394 in docs_activity.rs, 395-397 in docs_activity_roster.rs, 398-404 in docs_tool_output_rules.rs, 405-410 in docs_usage_budgets.rs, 411-420 in docs_turn_resume.rs, 421-428 in docs_data_governance.rs, 429-433 in docs_ecosystem.rs, 434-440 in docs_agent_run_api.rs, 441-444 in docs_runtime_safety.rs, 445-448 in docs_governance.rs, 449 in docs_governance.rs, 450, 451-452 in docs_ecosystem.rs, 453-461 in docs_multi_llm.rs, 462-468 in docs_multi_install.rs, 469-475 in docs_voice.rs, 476-480 in docs_scenario_review.rs, 481-549 in docs_governance.rs, 550-562 in docs_task_target_scope.rs, 563-569 in docs_security_fixes.rs, 570-575 in docs_token_binding.rs, 576-581 in docs_task_budgets.rs, 582-586 in docs_guard_coverage.rs, 587-591 in docs_task_state_visibility.rs, 592 in docs_secret_channel_gate.rs, 593 in docs_speaker_labels_summaries.rs, 594-597 in docs_broker_resilience.rs)"
     );
 }
 
@@ -4967,6 +4971,41 @@ fn envoy_stats_ingress_policy_uses_the_metrics_peer_selector() {
     assert_eq!(ports.len(), 1);
     assert_eq!(ports[0]["protocol"].as_str(), Some("TCP"));
     assert_eq!(ports[0]["port"].as_u64(), Some(9006));
+}
+
+/// The broker container's resources, as rendered: requests 256Mi memory and 100m cpu, a 1Gi memory limit and no cpu limit.
+/// That is the Burstable QoS class (requests are set and the limits differ from them), and the Envoy-mode broker container
+/// inherits the same figures while the Envoy container keeps its own.
+#[test]
+fn the_broker_container_carries_memory_requests_and_a_memory_limit_in_both_modes() {
+    fn check(spec: &serde_yaml::Value, what: &str) {
+        let r = &named(&spec["containers"], "broker")["resources"];
+        let want: serde_yaml::Value =
+            serde_yaml::from_str("requests: {memory: 256Mi, cpu: 100m}\nlimits: {memory: 1Gi}\n")
+                .unwrap();
+        assert_eq!(r, &want, "{what}: broker resources");
+        assert!(r["limits"].get("cpu").is_none(), "{what}: no cpu limit");
+        assert_ne!(
+            r["requests"]["memory"], r["limits"]["memory"],
+            "{what}: Burstable"
+        );
+    }
+    for path in ["deploy/overlays/production", "e2e/manifests"] {
+        let docs = yaml_docs(&kustomize(path));
+        check(&pod_spec(&find_obj(&docs, "Deployment", "broker")), path);
+    }
+    let docs = yaml_docs(&envoy_overlay_render("production"));
+    let spec = pod_spec(&find_obj(&docs, "Deployment", "broker"));
+    check(&spec, "production + envoy-egress");
+    let envoy = named(&spec["containers"], "envoy");
+    assert_eq!(
+        envoy["resources"]["requests"]["memory"].as_str(),
+        Some("1536Mi")
+    );
+    assert_eq!(
+        envoy["resources"]["limits"]["memory"].as_str(),
+        Some("1536Mi")
+    );
 }
 
 #[test]

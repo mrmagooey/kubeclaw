@@ -1441,20 +1441,23 @@ async fn a_gate_refusal_is_reported_where_no_destination_is_known_yet() {
         );
     }
     // A token that does not verify stays unreported on these routes: nothing is known about its caller.
-    let before = reporter.snapshot().len();
+    let host = "unreported-invalid-token.pub.test";
     let d = denied(
         decide(
             &r,
             path_meta(
                 "not-a-token",
-                "/pub-1/https/api.pub.test/x",
+                &format!("/pub-1/https/{host}/x"),
                 peer("10.1.2.3"),
             ),
         )
         .await,
     );
     assert_eq!(d.reason, Reason::InvalidToken);
-    assert_eq!(reporter.snapshot().len(), before);
+    assert!(
+        !reporter.snapshot().iter().any(|e| e.dest.starts_with(host)),
+        "an unverifiable token is not reported"
+    );
 }
 
 /// A scoped CONNECT whose authority has no port is refused by the gate first, and that refusal is reported too.

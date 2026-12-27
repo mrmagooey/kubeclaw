@@ -26,6 +26,7 @@ fn run_for(extra_env: &[(&str, &str)], catalog: &str, window: Duration) -> Outco
         .env("KUBECLAW_KEYRING_PATH", &keyring)
         .env("KUBECLAW_SECRETS_DIR", dir.path())
         .env("KUBECLAW_BROKER_BIND", "127.0.0.1:0")
+        .env("KUBECLAW_BROKER_HEALTH_BIND", "127.0.0.1:0")
         .envs(extra_env.iter().copied())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

@@ -75,7 +75,7 @@ fn env_table_rows_for_the_four_broker_variables_and_empty_means_rust() {
             "| `KUBECLAW_BROKER_DATA_PLANE` | `rust` | `rust` or `envoy`. An empty value is `rust`; anything else is a startup error.",
             "| `KUBECLAW_BROKER_AUTHZ_BIND` | `127.0.0.1:18081` |",
             "| `KUBECLAW_BROKER_ROUTER_BIND` | `127.0.0.1:18443` |",
-            "| `KUBECLAW_BROKER_HEALTH_BIND` | `0.0.0.0:9008` |",
+            "| `KUBECLAW_BROKER_HEALTH_BIND` | `0.0.0.0:9008` | Both data planes: the health-only listener",
             "Loopback only; a non-loopback address is a startup error.",
         ],
     );
@@ -184,6 +184,8 @@ fn what_differs_section_pins_the_security_text_and_the_spec_cross_reference() {
             "the stamped `:path` crosses 127.0.0.1 inside the pod",
             "It appears in no log line, metric, event or audit line.",
             "spec section 3.3, items 2 and 3",
+            "`request_headers_timeout: 10s`",
+            "no per-source connection limit",
         ],
     );
 }

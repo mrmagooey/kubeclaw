@@ -16,19 +16,24 @@
 //! (403) any request that carries a workload credential header (`x-api-key`, `x-kubeclaw-delegation` or `x-kubeclaw-token`): the
 //! broker's own reporter never sends one, and a request that has one came from a workload through the passthrough.
 //!
+//! **Pools.** A valid `egress-report` token verifies locally, so a broker report takes one `egress` permit straight after that check
+//! and never a pre-auth permit (a full pre-auth pool does not refuse it, and a request without a valid token holds nothing). The flow
+//! reader's ServiceAccount token needs a TokenReview, so it spends a pre-auth permit until its `egress` permit is held.
+//!
 //! Status codes (the broker drops a batch on a 4xx other than 408 and 429, and retries on 5xx, 408 and 429):
 //! - 200: the batch was accepted (`accepted` counts the events stored; `dropped` those of an erased user). Events that failed validation were skipped and counted, events over a rate limit were dropped and
 //!   counted, so one bad event never loses the batch.
 //! - 400: the request is malformed (not JSON, an unknown `source`, a repeated top-level key, no `events` array, more than 100 events, or a non-empty batch
 //!   in which no event is valid).
 //! - 401: no token, or a token that is neither a valid `egress-report` token nor the flow reader's. 403: workload credential headers (see above), a `source` that is not the caller's, another ServiceAccount.
-//! - 413 / 408: body over 64 KiB / a stalled body. 429 with `Retry-After: 1`: the `egress` pool or its per-caller cap is full.
+//! - 413 / 408: body over 64 KiB / a stalled body. 429 with `Retry-After: 1`: the `egress` pool or its per-caller cap is full (or, for the
+//!   flow reader, the pre-auth pool).
 //! - 500: the database failed (the broker retries).
 
 use super::error::Reason;
 use super::metrics::EgressCounts;
 use super::wire::{has_duplicate_top_level_key, read_capped_body_with};
-use super::{permits::Pool, GatewayState};
+use super::{permits, permits::Pool, GatewayState};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
@@ -364,7 +369,7 @@ pub(crate) async fn handler(
 /// `KUBECLAW_FLOW_READER_SERVICE_ACCOUNT`). Without that variable CNI posting is off: a ServiceAccount-shaped token is `403`, anything
 /// else `401`. With it, any other identity is `403` (no review is spent on it) and a token the apiserver refuses is `401`.
 async fn authenticate(state: &Arc<GatewayState>, token: &str) -> Result<Source, Reason> {
-    let broker = state.keyring.verifying_only().verify_egress_report(token);
+    let broker = state.verifying.verify_egress_report(token);
     let Err(e) = broker else {
         return Ok(Source::Broker);
     };
@@ -391,13 +396,17 @@ async fn authenticate(state: &Arc<GatewayState>, token: &str) -> Result<Source, 
     }
 }
 
-/// Everything after the credentials: the pool permit is held for the rest of the request.
-async fn run(
-    state: &Arc<GatewayState>,
-    headers: HeaderMap,
-    body: Body,
-) -> Result<Response, Reason> {
-    let pre_auth = state.take_pre_auth()?;
+/// What the bearer proved and the pool permit it bought: the permit is held for the rest of the request.
+struct Admitted {
+    caller: Source,
+    _route: permits::RoutePermit,
+}
+
+/// The credential checks, then the `egress` pool permit. The broker's own `egress-report` token verifies locally (no lookup), so a
+/// broker report takes the `egress` pool directly and never the shared pre-auth pool: a flood of other routes cannot refuse it, and a
+/// flood without a valid token holds nothing. Any other bearer (the flow reader's ServiceAccount token, which costs a TokenReview)
+/// spends a pre-auth permit until the route permit is held.
+async fn admit(state: &Arc<GatewayState>, headers: &HeaderMap) -> Result<Admitted, Reason> {
     if WORKLOAD_CREDENTIAL_HEADERS
         .iter()
         .any(|h| headers.contains_key(*h))
@@ -405,7 +414,15 @@ async fn run(
         tracing::debug!("egress events refused: the request carries a workload credential header (it came through the broker passthrough)");
         return Err(Reason::NotPermitted);
     }
-    let token = bearer(&headers)?;
+    let token = bearer(headers)?;
+    if state.verifying.verify_egress_report(token).is_ok() {
+        let _route = state.take_route_via(Pool::Egress, 1, VIA)?;
+        return Ok(Admitted {
+            caller: Source::Broker,
+            _route,
+        });
+    }
+    let pre_auth = state.take_pre_auth()?;
     let caller = authenticate(state, token).await?;
     let _route = state.promote(
         pre_auth,
@@ -415,6 +432,16 @@ async fn run(
             Source::Cni => VIA_CNI,
         },
     )?;
+    Ok(Admitted { caller, _route })
+}
+
+/// Everything after the credentials: the pool permit is held for the rest of the request.
+async fn run(
+    state: &Arc<GatewayState>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, Reason> {
+    let Admitted { caller, _route } = admit(state, &headers).await?;
     let bytes = read_capped_body_with(state, &headers, body, BODY_CAP_BYTES).await?;
     const MALFORMED: Reason = Reason::InvalidRequest(
         "invalid_request_error: the body must be {\"events\": [...]} with at most 100 events",

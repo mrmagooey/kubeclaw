@@ -524,6 +524,20 @@ crates/coordinator/src/task/* token_binding
 crates/coordinator/src/gateway/* token_binding
 crates/coordinator/src/turn/* token_binding
 crates/store/src/* token_binding
+# docs/specs/2026-12-27-v2-broker-resilience.md: the cluster file of the broker's request limits, probe port and gateway pool. The fallback
+# lines add to, and never replace, the broker-wide set; the others name files that already have rules of their own.
+~crates/broker/src/* broker_resilience
+~crates/broker/envoy/* broker_resilience
+crates/broker/src/proxy* broker_resilience
+crates/broker/src/metrics.rs broker_resilience
+crates/broker/src/public* broker_resilience
+crates/broker/src/tcp* broker_resilience
+crates/broker/src/egress* broker_resilience
+deploy/base/broker.yaml broker_resilience
+deploy/components/envoy-egress/* broker_resilience
+crates/coordinator/src/gateway/* broker_resilience
+scripts/chart/* broker_resilience
+charts/* broker_resilience
 # docs/specs/2026-12-27-v2-speaker-labels-and-summaries.md: the sender marker, the label count, the read_message header and the summariser's input.
 crates/coordinator/src/turn/speaker.rs speaker_labels_anonymous
 crates/coordinator/src/turn/context.rs speaker_labels_anonymous

@@ -318,7 +318,7 @@ Every one must fall inside your cluster's real Service CIDR, or be the right add
 | the broker pod's DNS server (must equal `broker-dns`'s) | `10.96.0.54` | `deploy/base/broker.yaml` (`dnsConfig.nameservers`, line 54) |
 | the coordinator pod's DNS server (must equal `restricted-dns`'s) | `10.96.0.53` | `deploy/base/coordinator.yaml` (`dnsConfig.nameservers`, line 71) |
 | `KUBECLAW_RESTRICTED_DNS_IP`, which the coordinator passes to every tool Job (must equal `restricted-dns`'s) | `10.96.0.53` | `deploy/base/coordinator.yaml` (env, line 133) |
-| `KUBECLAW_INTERNAL_RANGES`, the broker's refusal list: your pod CIDR and Service CIDR | `10.244.0.0/16,10.96.0.0/12` | `deploy/base/broker.yaml` (env, line 105) |
+| `KUBECLAW_INTERNAL_RANGES`, the broker's refusal list: your pod CIDR and Service CIDR | `10.244.0.0/16,10.96.0.0/12` | `deploy/base/broker.yaml` (env, line 118) |
 | the API server egress rule of `coordinator-egress` (the `kubernetes.default` ClusterIP, the first address of the Service CIDR) | `10.96.0.1/32` | `deploy/base/coordinator.yaml` (line 325) |
 | the same rule in `broker-dns-egress` | `10.96.0.1/32` | `deploy/base/broker-dns.yaml` (line 194) |
 | the same rule in `restricted-dns-egress` | `10.96.0.1/32` | `deploy/base/restricted-dns.yaml` (line 135) |
@@ -1447,7 +1447,39 @@ A broker outage shows in Envoy's `/ready` only when it lasts longer than the 1 s
 
 ### Memory and shedding
 
-The Envoy container requests and is limited to `1536Mi`. Its overload manager has a fixed heap of 1 342 177 280 bytes: at 0.90 of it Envoy stops accepting new requests and answers them `503` with the body `overloaded` instead of being killed for memory, and the downstream connection count is capped at 1024 (further connections are refused at accept). While the shedding is active the stats on 9006 answer 503 too, so a scraper sees a gap, not a restart. Envoy local overflow answers (`UO`, `UH`, `NC`) are also answered `503 overloaded`. The Rust plane has no such threshold. If your tools legitimately hold more than a thousand open connections to the broker, stay on the Rust plane.
+The Envoy container requests and is limited to `1536Mi`. Its overload manager has a fixed heap of 1 342 177 280 bytes: at 0.90 of it Envoy stops accepting new requests and answers them `503` with the body `overloaded` instead of being killed for memory, and the downstream connection count is capped at 1024 (further connections are refused at accept). While the shedding is active the stats on 9006 answer 503 too, so a scraper sees a gap, not a restart. Envoy local overflow answers (`UO`, `UH`, `NC`) are also answered `503 overloaded`. The Rust plane has no such threshold; it bounds memory with its request-body budget and connection cap instead ("Rust data plane limits"). If your tools legitimately hold more than a thousand open connections to the broker, stay on the Rust plane.
+
+### Rust data plane limits
+
+These limits apply to the Rust plane (the default, `broker.dataPlane=rust`) only; the Envoy plane has one of them (the header timeout, below) and none of the others. Every figure is a fixed constant, not a setting, and is per broker process (the broker is one replica).
+
+- **Decide before reading.** The broker decides on a request's headers before it reads any body. A refused request (bad token, unknown entry, denied destination) never has its body read. An entry that stamps a credential into the body, and a dynamic `/s/<uuid>` request, are decided again once the body has arrived.
+- **Deadlines.** A client has 10 s to send its request head and a connection that sits idle with nothing in flight is closed after 60 s (a connection that sends no first byte is dropped at 10 s; a keep-alive connection that idles past 10 s and then sends a request is not reset, and is closed only after 60 s idle). A request head larger than 64 KiB is refused `431` and its connection closed. A request body has 60 s in all and must keep up a rate of 64 KiB/s, checked after the first 5 s; a chunked body is held to the rate floor only after 256 KiB. A peer that stops reading a response for longer than the idle period is cut.
+- **Body budget.** At most 192 MiB of request bodies are held in memory at once, and one identity (a token's subject, or a tokenless catalog entry per peer address) holds at most 32 MiB of it. A body with no declared length reserves 8 MiB until its size is known. A body over the 8 MiB request limit is refused `413` as before.
+- **Connection cap.** At most 4096 connections are open on the proxy port. At the cap the broker stops accepting new connections (they wait in the listen queue) and never closes an existing one; a CONNECT tunnel keeps its slot for its whole life. The health listener on 9008 is separate, so probes keep working at the cap.
+- **Per-address cap.** At most 512 of those connections may come from one peer IP address; a connection over it is closed at once after it is accepted (the accept loop does not wait, so other pods are served), and a tunnel counts against its address while it lives. One pod therefore cannot take all 4096 slots. Pods whose traffic leaves a node through a node-level SNAT share one address and so share its 512; where that applies, several such nodes' worth of pods are needed to fill the cap.
+- **What a client sees.** `503` with the body `body budget exhausted` and `Retry-After: 1` when the budget or the identity's share cannot be reserved, and `408` when a body misses its deadline or its rate floor. Both are retryable: a client retries with backoff, and a request that carried a non-idempotent POST should be retried only by a client that knows the first attempt reached no upstream (the broker has not sent anything upstream when it answers these). At the cap new connections wait in the listen backlog for longer instead of being refused; a tool that opens very many connections at once should reuse them. `kubeclaw_broker_body_budget_refused_total{reason}` counts the `503`s (`token` or `global`).
+- **Not changed.** A normal request, a small body, a young idle connection and a tunnel behave as before.
+
+**Broker memory.** The broker's limit must cover the body budget plus the catalog, the keyring and per-connection state (about 300 MB at the 4096 cap: each connection may buffer a request head of up to 64 KiB, plus state; an estimate, not a measurement). The budget counts declared bytes. The broker holds one copy of a declared-length body while it reads and sends it; a chunked body may hold up to about twice its size while it grows; and an entry that writes its credential into the body briefly holds a second copy. Size the limit for roughly 2 x 192 MiB at a full budget plus the connection state. The shipped limit is `1Gi` with a `256Mi` request (risk 596). If the broker is killed for memory, raise `broker.resources` (chart) or patch the Deployment; do not try to lower the budget, which is not configurable. After an upgrade watch the broker's working-set memory (`kubectl top pod`) and its restart count and `OOMKilled` last state for a few days under real load.
+
+**Residual limits.** Worth knowing; each is accepted (risks 594 to 597):
+
+- A partial next request head that stalls on a pipelined connection gets the 60 s idle rule (a silent close), not the 10 s head rule. On HTTP/2, partial HEADERS are cut at 60 s.
+- A flow-control-stalled HTTP/2 stream closes the whole connection after the idle timeout, because the server cannot reset one stream; through Envoy no client shares a connection with another tenant.
+- While an HTTP/2 CONNECT tunnel is live on a connection, that connection's idle, write-stall and stalled-frame rules are lifted. This is bounded by 64 streams per connection, the connection cap and the tunnel idle timeout, and needs a valid token and an allowed target.
+- A reader that takes more than 60 s to read a frame (slower than frame size per 60 s) is cut, so a very slow in-cluster reader of one large chunk loses its connection.
+- A static route's token is not checked again after the body window (up to 60 s). A dynamic `/s/<uuid>` request runs two decision passes (risk 597).
+- Tokenless requests share one budget per (entry, peer address); chunked bodies get the rate floor only after 256 KiB.
+- Four or more colluding tokens can still use all of the global budget and make body-bearing calls answer `503` (risk 595). An unauthenticated pod can hold at most 512 proxy-port connection slots (risk 595); several pods, or pods sharing one source address behind a node-level SNAT, can still hold more.
+- The `/verify` control route authenticates on its headers and only then reads its body, under the same body budget, deadline and rate floor as a proxied body (at most 2 MiB); a caller with no token never has a body read.
+- A static route's request body reservation is held until the upstream has answered its headers, not until the upload ends, so a stalled static upstream holds it for as long as it takes to answer (the upstreams are operator-chosen).
+- The health listener on 9008 has no deadlines or cap of its own; it relies on the NetworkPolicy that admits only the kubelet and the node. A cluster whose CNI does not enforce policy, or a pod on the host network, can reach it. The probes no longer exercise the proxy port, and the broker has no open-connection gauge.
+- A `408` for a late head on a pipelined connection is written straight onto the socket and could interleave with an unflushed earlier response on that connection.
+- Only the registry and egress-report routes of the gateway are insulated from the shared pre-auth pool (risk 496); a pod with no token can still use the pre-auth pool through the broker passthrough and starve the gateway's other routes.
+- Envoy's `request_headers_timeout` does not drop a connection that sends no first byte (risk 594).
+
+**Upgrading.** The broker Deployment changes (probe port 9008 and a new `broker-health` container port, resources) and rolls once; in-flight requests, tunnels and WebSockets drop as in any broker restart. Apply a coordinator that has the `broker_jobs` pool in any order; the pool needs no setting.
 
 ### Rollout, rollback and config changes
 
@@ -1461,13 +1493,14 @@ The Envoy plane is held to the same conformance suite as the Rust plane (`confor
 
 - **Body credential positions are refused.** Envoy's ext_authz sees headers, not the body, so a catalog entry whose credential position reads or rewrites the request body (`body`, `basic` with the username read from the form body, `json_body`, and the dynamic-service `body` and `json_body` positions) cannot be stamped. Every request to such an entry is answered `403` with the body `credential position not supported by this data plane` and the egress-event reason `unsupported_position`, and the broker logs one warning per such catalog entry at start; it does not refuse to start. Header and query positions work. In particular, OIDC sign-in configured through a body-position catalog entry (for example a `client_secret` sent in the body) does not work on the Envoy plane. Check the catalog for these positions before switching.
 - **Envoy dials one address; there is no multi-address fallback.** The Rust plane tries the next checked address when the first fails to connect; Envoy dials the first checked address only.
-- **Request head limit.** Envoy counts header names and values, not wire bytes, and the limit is 496 KiB: a request head of about 507 828 bytes (for a three-header request) is accepted against 507 904 on the Rust plane, a difference of about 76 to 96 bytes that depends on the number of header lines. It is stricter, never looser.
+- **Request head limit.** Envoy counts header names and values, not wire bytes, and the limit is 496 KiB: a request head of about 507 828 bytes (for a three-header request) is accepted. The Rust plane refuses a head over 64 KiB with `431`, so Envoy accepts larger heads than the Rust plane; no legitimate broker request has a head near either limit. The conformance suite's own Rust listener serves with hyper's default head limit, which is why its recorded figure (507 904) still reads as above.
 - **ND1, codec laxity.** Envoy refuses a missing or malformed `Host`, and `content-length` together with `chunked`, with 400 (stricter). It serves a request line `HTTP/2.0` (read as HTTP/1.0) and one with two spaces, which the Rust plane refuses with 400. Neither has a routing or credential effect.
 - **ND2, WebSocket handshake with a chunked body.** Envoy hides `transfer-encoding: chunked` from ext_authz, so such a handshake is upgraded and its body bytes are tunnel data; when the upstream answers anything but 101 Envoy closes the upstream connection. A content-length handshake is still refused.
 - **ND3, query-stamped path on loopback.** For a query-position credential the stamped `:path` crosses 127.0.0.1 inside the pod, in Envoy's access-log entry to the broker, which already holds the secret. It appears in no log line, metric, event or audit line.
 - **ND4, bare `Upgrade: websocket`.** A path request that carries `Upgrade: websocket` without being a handshake and whose upstream answers 101 is answered `502` only when the upstream stream ends (up to the 300 s idle timeout), not at once. The same holds for an upstream 101 on any non-upgrade request.
 - **Shutdown.** The decision service's gRPC server is capped at 2 s on shutdown, so access-log entries (audit lines and events) for requests that finish more than 2 s after SIGTERM can be lost. No slot leaks.
 - **Cap fail-open window and overload shedding.** Per-principal tunnel and WebSocket caps under-count for about 3 s after a broker-only restart, and under memory pressure Envoy sheds new requests with `503` `overloaded` (spec section 3.3, items 2 and 3; both are described under "Operating the Envoy data plane" above: rollout and restart, and memory).
+- **Fewer request limits.** Envoy has `request_headers_timeout: 10s` (a client has 10 s to finish its request headers) and nothing else of the Rust plane's request limits: no per-source connection limit (one pod can hold the shared 1024 downstream connections), no request-body budget (bodies stream through Envoy's 8 MiB buffer filter), no `request_timeout`, and a slow upload is bounded only by the 300 s `stream_idle_timeout` (risk 594). `request_headers_timeout` does not drop a connection that sends no first byte; a connection with no active stream is closed after 60 s (`common_http_protocol_options.idle_timeout: 60s` on the data listener), which does not affect a CONNECT tunnel, a WebSocket or a streamed response, because each is an active stream. A pod that renews its connections can still hold the shared 1024 for as long as it keeps at it.
 - **Public-class cluster after authz.** A bare-websocket request to a public-class destination gets an idle timeout of 0 instead of 60 s.
 
 The approval UI renders the reason verbatim and needs no change. `unsupported_position` is an additive egress-event reason: no migration is needed (the `reason` column of the egress-event table is `TEXT` with no CHECK constraint; the set is closed in code only).
@@ -3385,7 +3418,7 @@ none` channels is denied by default.
    Fixed (not configurable): 4 MiB request body cap (`BODY_CAP_BYTES`).
 
    **Concurrency pools (try-acquire, never queued).** Every gateway route except `POST /v1/agent-runs` (which keeps its own pool of
-   8, at most 4 per capability) and `/healthz` takes a **pre-auth** permit first, holds it while the body is read and the token is
+   8, at most 4 per capability), `GET /v1/broker/jobs/:jid`, the broker's own reports on `POST /v1/egress-events` and `/healthz` takes a **pre-auth** permit first, holds it while the body is read and the token is
    verified, and gives it back when it takes a **route** permit, which it holds for the rest of the request (a streamed response
    holds it for the stream's lifetime). The route pool is chosen after authentication:
 
@@ -3396,13 +3429,18 @@ none` channels is denied by default.
    | `mcp_nested` | `/mcp` with delegation depth 2 or more | 16 | 8 |
    | `other` | attachments, `/v1/service-token`, `/v1/tasks/:id/*`, `/v1/tasks/self/*` | 16 | 8 |
    | `egress` | `/v1/egress-events` (the broker's reports; see "Egress events") | 8 | 8 |
+   | `broker_jobs` | `GET /v1/broker/jobs/:jid` (the broker's Job registry lookup; see "Job tokens: revocation and pod binding") | 32 | 32 |
 
    The pre-auth pool is 64 (`KUBECLAW_GATEWAY_MAX_PRE_AUTH`). The per-caller cap counts the requests of one `via` (`capability:<name>`;
    `tool:<name>` on the task self routes, `service-token:<capability>` on the token exchange) in one pool, so one capability cannot fill a
    pool. A nested hop is never starved by a full entry pool: it draws on `mcp_nested`. A full pool, a full cap or a full pre-auth pool is
-   `429 concurrency_cap` with `Retry-After: 1`, not audited, and it is answered before any scope refusal. Settings (all `1..=1024`, digits only; anything else, or a per-caller cap above
-   its pool, aborts startup; the defaults are checked too, so lowering a pool below its default per-caller cap (for example `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_LLM=8` with the default cap 16) is a startup error until the cap is lowered with it): `KUBECLAW_GATEWAY_MAX_PRE_AUTH`, `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_{LLM,MCP,MCP_NESTED,OTHER,EGRESS}` and
-   `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_{LLM,MCP,MCP_NESTED,OTHER,EGRESS}`. Watch `kubeclaw_gateway_in_flight{pool}`.
+   `429 concurrency_cap` with `Retry-After: 1`, not audited, and it is answered before any scope refusal. **Which routes still use pre-auth.**
+   The Job registry route and the broker's own egress reports verify the broker's token (a local check, no lookup) and bind it to the Job in
+   the path before they take any permit, then take their own pool (`broker_jobs`, `egress`) directly: a request without a valid token
+   holds no slot, and a full pre-auth pool refuses neither route. Every other route, and the egress route when the caller presents the flow
+   reader's ServiceAccount token (it costs a TokenReview), still takes a pre-auth permit first. Settings (all `1..=1024`, digits only; anything else, or a per-caller cap above
+   its pool, aborts startup; the defaults are checked too, so lowering a pool below its default per-caller cap (for example `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_LLM=8` with the default cap 16) is a startup error until the cap is lowered with it): `KUBECLAW_GATEWAY_MAX_PRE_AUTH`, `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_{LLM,MCP,MCP_NESTED,OTHER,EGRESS,BROKER_JOBS}` and
+   `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_{LLM,MCP,MCP_NESTED,OTHER,EGRESS,BROKER_JOBS}`. Watch `kubeclaw_gateway_in_flight{pool}`.
 
    **Memory.** The LLM routes buffer at most `max_response_bytes` (the per-operation ceiling is 16 MiB) of an upstream reply each, so the
    worst case is 48 x 16 MiB = 768 MiB at the default pool. A `/mcp` result is capped at 1 MiB and a request body at 4 MiB. Raise a pool
@@ -3411,6 +3449,7 @@ none` channels is denied by default.
 
    **Limits to know.**
 
+   - A dynamic `/s/<uuid>` request on the broker's Rust plane makes two decision passes (headers, then the body), so it costs a second DNS resolve and secret read (risk 597).
    - Pools and caps are per coordinator process: with N replicas (active mode) the effective limits are N x the settings ("What differs between coordinators" under "High availability and restarts").
    - A chain can be cut at a nested hop. `mcp` (32) admits more entry hops than `mcp_nested` (16, 8 per `via`) can serve, so work done at
      depth 1 can end in a `429` at depth 2.
@@ -3521,10 +3560,11 @@ Third-party authors: see `docs/capability-author-guide.md` and `docs/capability-
 
 What the repository fixes, and what it leaves to you.
 
-**The manifests declare no CPU or memory requests or limits.** Not on `broker`, `coordinator`, `postgres`, `restricted-dns` or `broker-dns` in
+**The manifests declare no CPU or memory requests or limits, except on the broker.** The `broker` container declares requests of `256Mi` memory and `100m` cpu and a `1Gi` memory limit (no cpu limit, which would only add latency to a proxy; see "Broker memory" under "Rust data plane limits"; the chart value is `broker.resources`, and in Envoy mode the Envoy container has its own, `broker.envoy.resources`). Not on `coordinator`, `postgres`, `restricted-dns` or `broker-dns` in
 `deploy/base`, and not on the backup pods (`deploy/components/postgres-backup/kustomization.yaml` says so). With no requests the pods are
 `BestEffort` and are the first evicted under node pressure, so set them in your overlay (a strategic-merge patch naming the container,
-as in "Choose the model"). This repository has not measured a production load, so it gives no CPU or memory figures: start from what you
+as in "Choose the model"); to change the broker's own figures patch the same way:
+`containers: [{name: broker, resources: {requests: {memory: 512Mi}, limits: {memory: 2Gi}}}]` on `deployment/broker`. This repository has not measured a production load, so it gives no CPU or memory figures: start from what you
 observe (`kubectl top pod`, the Prometheus metrics in "Metrics") and raise from there.
 
 What ships, and what moves with load:
@@ -3532,7 +3572,7 @@ What ships, and what moves with load:
 | Component | Shipped | What drives its size |
 |---|---|---|
 | `coordinator` | 1 replica, `Recreate` (`deploy/base/coordinator.yaml`); 3 replicas with the opt-in `coordinator-ha` component ("Running several coordinators (active mode)") | concurrent turns and tool calls (`KUBECLAW_TURN_TOOL_CONCURRENCY` default 4 per turn), background work (`KUBECLAW_BACKGROUND_JOBS_MAX` default 32 Jobs, `KUBECLAW_AGENT_MAX_BACKGROUND` default 50 runs), in-memory activity buffers (`KUBECLAW_ACTIVITY_RETENTION_SECS`), the tool log cap (`KUBECLAW_TOOL_OUTPUT_MAX_BYTES`, 8 MiB per foreground Job) |
-| `broker` | 1 replica | concurrent upstream calls and tunnels |
+| `broker` | 1 replica; requests 256Mi and 100m, limit 1Gi memory | concurrent upstream calls and tunnels, the request-body budget (Rust plane) |
 | `postgres` | 1 replica, `Recreate`, `postgres-data` 10Gi (`deploy/overlays/production/postgres-pvc.yaml`) | the database (below) |
 | `restricted-dns`, `broker-dns` | 1 replica each | name lookups |
 | backup component (opt-in) | `postgres-backup` claim 20Gi | at least the largest dump times (`BACKUP_KEEP` + 1) ("Backup and restore", "Sizing") |
@@ -3901,11 +3941,13 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_MCP_NESTED` | `16` | Route pool of `/mcp` at delegation depth 2 or more, `1..=1024`. | all |
 | `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_OTHER` | `16` | Route pool of attachments, the token exchange and the task routes, `1..=1024`. | all |
 | `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_EGRESS` | `8` | Route pool of `POST /v1/egress-events`, `1..=1024`. | all |
+| `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_BROKER_JOBS` | `32` | Route pool of `GET /v1/broker/jobs/:jid` (the broker's Job registry lookup), `1..=1024`; entered only after the broker's token verified and matched the Job. | all |
 | `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_LLM` | `16` | Requests of one `via` in the `llm` pool; at most the pool size (a larger value aborts startup). | all |
 | `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_MCP` | `8` | Requests of one `via` in the `mcp` pool; at most the pool size. | all |
 | `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_MCP_NESTED` | `8` | Requests of one `via` in the `mcp_nested` pool; at most the pool size. | all |
 | `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_OTHER` | `8` | Requests of one `via` in the `other` pool; at most the pool size. | all |
 | `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_EGRESS` | `8` | Requests of one `via` in the `egress` pool; at most the pool size. | all |
+| `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_BROKER_JOBS` | `32` | Requests of one `via` in the `broker_jobs` pool; at most the pool size (a larger value aborts startup). | all |
 | `KUBECLAW_GATEWAY_SERVICE_GUARDS` | `on` | `on` or `off` (anything else is a startup error), read once at startup. `on` shows a service-mode `/mcp` tool call to the `on_tool_call` guards (principal `svc:<capability>`, no channel); `off` restores the pre-0.1.0 skip (the coordinator logs a WARN at startup; no guard is dialled for a service call and no `guard_hops_required`, while the `guard_chain_too_deep` limit still applies) and is a temporary escape hatch. See "What mandatory does not cover". | coordinator |
 | `KUBECLAW_GATEWAY_RUN_SCOPE` | `enforce` | `enforce` or `audit` (anything else is a startup error). Whether a nested `/mcp` call made inside an agent run is held to the run's `effective_tools` and its API key's `tool_scope` (see "Run scope on nested calls"). | all |
 | `KUBECLAW_GATEWAY_CHAT_UPSTREAM` | unset | Catalog id of the chat upstream; unset leaves `/v1/chat/completions` answering `404 operation_not_configured`. Setting any `CHAT_*` variable without it is a startup error. | all |
@@ -3987,7 +4029,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_BROKER_DATA_PLANE` | `rust` | `rust` or `envoy`. An empty value is `rust`; anything else is a startup error. `envoy` makes the broker the decision service of an Envoy in its pod and stops it binding 8443 ("Operating the Envoy data plane"). Set by `deploy/components/envoy-egress` and the chart option `broker.dataPlane`. | all |
 | `KUBECLAW_BROKER_AUTHZ_BIND` | `127.0.0.1:18081` | Envoy plane only: the ext_authz, access-log and `grpc.health.v1` listener. Loopback only; a non-loopback address is a startup error. | all |
 | `KUBECLAW_BROKER_ROUTER_BIND` | `127.0.0.1:18443` | Envoy plane only: the control router (`/keys`, `/keys.jwks`, `/healthz`, `/verify`) Envoy forwards those paths to. Loopback only; a non-loopback address is a startup error. | all |
-| `KUBECLAW_BROKER_HEALTH_BIND` | `0.0.0.0:9008` | Envoy plane only: the health-only listener (`GET /healthz`) the kubelet probes; 503 `not ready` until the decision service is listening. | all |
+| `KUBECLAW_BROKER_HEALTH_BIND` | `0.0.0.0:9008` | Both data planes: the health-only listener (`GET /healthz`) the kubelet probes. It is separate from the proxy port 8443 so a full connection cap there cannot fail a probe. On the Envoy plane it answers 503 `not ready` until the decision service is listening; on the Rust plane it answers once 8443 is bound. A broker that cannot bind it does not start. Move it only for tests that run several brokers on one host (use a loopback address); the manifests probe 9008. | all |
 | `KUBECLAW_INTERNAL_LISTEN` | `0.0.0.0:8444` | Coordinator-only write listener for managed secrets. | all |
 | `KUBECLAW_EGRESS_REPORT_URL` | derived from the `kubeclaw-gateway` catalog entry | Where denied and failed attempts are posted as `POST /v1/egress-events`; empty turns reporting off (section 8, "Egress events"). | all |
 | `KUBECLAW_BROKER_POD_BINDING` | `audit` | `off`, `audit` or `enforce` (exact lower case; unset or empty is `audit`; anything else is a startup error). Whether a Job token must be presented from the pod its Job runs in: `audit` counts mismatches, `enforce` refuses them as `peer_mismatch`, `off` does not compare. A task-scoped token is always bound, whatever the mode. An ended Job is refused in every mode. Helm: `broker.podBinding`. See "Job tokens: revocation and pod binding" for what to read before `enforce`. | all |
@@ -5433,7 +5475,7 @@ The coordinator can serve Prometheus text metrics on a separate, opt-in listener
 | `kubeclaw_audio_request_seconds{op}` | histogram | duration of a speech request, per `op` `stt` or `tts`; a retried request's final observation includes earlier attempts and backoff |
 | `kubeclaw_gateway_requests_total{route,outcome}` | counter | workload gateway requests; `route` `mcp`, `messages`, `chat`, `embeddings`, `attachments`, `exchange`, `tasks`, `task_self`, `agent_runs` or `egress_events` (`/healthz` and unknown paths are not counted); `outcome` `ok`, the refusal's wire code (`invalid_token`, `concurrency_cap`, ...), `already_finished` (a second finish on a task's self route), `egress_busy` (the egress event write lock was not free in 2 seconds: `503`, retried by the broker), `client_closed` (the request was dropped before a response head) or `forwarded` (the call was answered by the coordinator process that holds the turn, which counts it under its own outcome); for a streamed response the outcome reflects the response head only, so a stream that fails later still counts by its head status; a handler that knows better labels its own outcome (`callee_error`, `cancelled`, `capability_unavailable`, `tool_unknown`, `tool_unverified`, `invalid_arguments`); a JSON-RPC error answer on `/mcp` is `method_not_found` (-32601) or `invalid_request`, never `ok` |
 | `kubeclaw_gateway_request_seconds{route}` | histogram | duration of a gateway request from the router to its response head; a streamed body's duration is not included (the head only) |
-| `kubeclaw_gateway_in_flight{pool}` | gauge | gateway requests holding a permit, by `pool`: `pre_auth` (between the start of the request and the end of authentication; on `/v1/service-token` until the TokenReview verifies the caller), then one route pool, `llm`, `mcp`, `mcp_nested`, `other` or `egress`; a streamed response holds its route permit for the stream's lifetime (agent runs hold their own permits and are not counted; the C2 pool `all` is gone) |
+| `kubeclaw_gateway_in_flight{pool}` | gauge | gateway requests holding a permit, by `pool`: `pre_auth` (between the start of the request and the end of authentication; on `/v1/service-token` until the TokenReview verifies the caller), then one route pool, `llm`, `mcp`, `mcp_nested`, `other`, `egress` or `broker_jobs` (the Job registry route and the broker's own reports take their pool directly, without a pre-auth permit); a streamed response holds its route permit for the stream's lifetime (agent runs hold their own permits and are not counted; the C2 pool `all` is gone) |
 | `kubeclaw_gateway_tool_calls_total{capability,outcome}` | counter | tool calls through the gateway `/mcp` endpoint, by callee capability (a registry name) and outcome (`ok`, `callee_error`, `cancelled`, `client_cancelled`, `capability_unavailable`, `tool_unknown`, `tool_unverified`, `invalid_arguments`, `deadline` (no time left after the guards), `timed_out` (the dial did not answer in time), or the refusal's wire code such as `quota_exceeded`, `guard_refused`, `outside_run_scope` or `outside_key_scope`; every exit from the check phase on is counted once); never a user, rule or argument label |
 | `kubeclaw_gateway_listing_total{result}` | counter | callee tool listings resolved through the gateway listing cache (`tools/list` and the `tools/call` validation listing; a pinned tool's fresh listing is not counted), by result: `hit` (no dial), `miss` (dialled) or `failed` (failed, timed out or a remembered failure) |
 | `kubeclaw_gateway_delegation_refused_total{reason}` | counter | turn delegation tokens the gateway refused because of the call they were issued for; `reason` is `call_ended` (the call the token was minted for is no longer in flight); the label set exists from the start |
@@ -5546,6 +5588,7 @@ The broker serves its own families on a separate opt-in listener, with no databa
 | `kubeclaw_broker_scope_refusals_total{reason,layer}` | counter | requests refused by a task's target scope or by an entry's request rules: `reason` is `out_of_scope` or `path_not_allowed`, `layer` is `scope` or `catalog`; every label set exists from the start |
 | `kubeclaw_broker_job_token_refused_total{reason}` | counter | Job tokens refused by the job gate: `reason` is `job_ended`, `job_unknown`, `registry_unavailable`, `peer_mismatch` or `peer_unregistered`; every label set exists from the start |
 | `kubeclaw_broker_pod_binding_total{mode,outcome}` | counter | pod binding checks of Job tokens: `mode` is `audit` or `enforce` (a task-scoped token counts under `enforce`), `outcome` is `match`, `mismatch`, `peer_missing` or `unregistered`; every label set exists from the start |
+| `kubeclaw_broker_body_budget_refused_total{reason}` | counter | Rust plane: requests refused `503` because the request-body budget could not be reserved: `reason` is `token` (the identity's 32 MiB share is held) or `global` (the 192 MiB pool is exhausted) |
 | `kubeclaw_broker_legacy_job_token_total` | counter | accepted Job tokens of the older form that carry no Job id |
 | `kubeclaw_broker_egress_events_dropped_total{kind}` | counter | egress events the reporter dropped: `attributed` or `anonymous` (its queue was full, oldest first) or `rejected` (a batch the coordinator refused for good, a 4xx other than 408 and 429) |
 

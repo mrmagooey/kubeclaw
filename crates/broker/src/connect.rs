@@ -790,6 +790,10 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
     let actor = allow.actor.take().unwrap_or_default();
     let idle_timeout = state.tunnel_idle_timeout;
     let open = crate::metrics::TunnelGauge::open();
+    // The CONNECT is decided 200: over HTTP/2 the accept loop's per-connection deadlines are lifted from here for as
+    // long as the tunnel task lives.
+    let mut req = req;
+    let hold = crate::serve::take_tunnel_hold(&mut req);
 
     // T9: the 200 response IS the upgrade signal -- everything after this
     // point is a pure byte copy, never inspected; the broker never touches
@@ -803,6 +807,7 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
     // pipe once the Job has ended. Tunnel tokens and tokens with no Job have none.
     tokio::spawn(async move {
         let _open = open;
+        let _hold = hold;
         let started = Instant::now();
         let upgraded = match hyper::upgrade::on(req).await {
             Ok(u) => u,
@@ -870,8 +875,13 @@ async fn public_connect(state: Arc<AppState>, req: Request, mut allow: Box<Allow
     let actor = allow.actor.take().unwrap_or_default();
     let idle_timeout = state.tunnel_idle_timeout;
     let open = crate::metrics::TunnelGauge::open();
+    // The CONNECT is decided 200: over HTTP/2 the accept loop's per-connection deadlines are lifted from here for as
+    // long as the tunnel task lives.
+    let mut req = req;
+    let hold = crate::serve::take_tunnel_hold(&mut req);
     tokio::spawn(async move {
         let _open = open;
+        let _hold = hold;
         let started = Instant::now();
         let upgraded = match hyper::upgrade::on(req).await {
             Ok(u) => u,
@@ -949,8 +959,49 @@ pub async fn spawn_test_broker_gated(
     idle_timeout: Duration,
     job_gate: crate::decision::JobGate,
 ) -> SocketAddr {
+    spawn_test_broker_with_limits(
+        catalog,
+        keyring,
+        resolver,
+        idle_timeout,
+        job_gate,
+        &crate::Limits::default(),
+    )
+    .await
+}
+
+/// As [`spawn_test_broker`], with the request limits (body budget, share, deadlines, cap) set by the caller so a test
+/// can shrink them.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
+pub async fn spawn_test_broker_limited(
+    catalog: ServableCatalog,
+    keyring: crate::token::KeyRing,
+    limits: &crate::Limits,
+) -> SocketAddr {
+    spawn_test_broker_with_limits(
+        catalog,
+        keyring,
+        Arc::new(TokioResolver),
+        DEFAULT_IDLE_TIMEOUT,
+        crate::decision::JobGate::test_bypass(),
+        limits,
+    )
+    .await
+}
+
+/// The state the test brokers share: the real hardened client, loopback-free defaults and the given catalog.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_app_state(
+    catalog: ServableCatalog,
+    keyring: crate::token::KeyRing,
+    resolver: Arc<dyn Resolver>,
+    idle_timeout: Duration,
+    job_gate: crate::decision::JobGate,
+) -> Arc<AppState> {
     let (http_builder, static_pins) = crate::proxy::hardened_client_builder_pinned(&[], None);
-    let state = Arc::new(AppState {
+    Arc::new(AppState {
         catalog,
         keyring,
         secrets: Arc::new(crate::proxy::FileSecretStore {
@@ -969,16 +1020,26 @@ pub async fn spawn_test_broker_gated(
         dynamic: None,
         public: None,
         job_gate: Arc::new(job_gate),
-    });
-    let router = crate::proxy::build_router(state.clone());
+    })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+async fn spawn_test_broker_with_limits(
+    catalog: ServableCatalog,
+    keyring: crate::token::KeyRing,
+    resolver: Arc<dyn Resolver>,
+    idle_timeout: Duration,
+    job_gate: crate::decision::JobGate,
+    limits: &crate::Limits,
+) -> SocketAddr {
+    let state = test_app_state(catalog, keyring, resolver, idle_timeout, job_gate);
+    let router = crate::proxy::build_router_with(state.clone(), limits);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let limits = Arc::new(limits.clone());
     tokio::spawn(async move {
-        let _ = axum::serve(
-            listener,
-            crate::broker_make_service(state, router),
-        )
-        .await;
+        let (_trigger, shutdown) = crate::shutdown::Shutdown::channel();
+        let _ = crate::serve::run(listener, state, router, limits, shutdown).await;
     });
     addr
 }

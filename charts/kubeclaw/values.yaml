@@ -75,6 +75,14 @@ broker:
   # fails the render. Switching replaces the broker pod (one rollout); switching back is the same. A change to the ConfigMap alone does not
   # restart the pod: `kubectl rollout restart deployment/broker`. The same objects as kustomize production + deploy/components/envoy-egress.
   dataPlane: rust
+  # The broker container's resources, in both data planes (in envoy mode the Envoy container has `broker.envoy.resources`). The Rust data
+  # plane holds at most 192 MiB of request bodies in memory; the 1Gi memory limit is the backstop behind that budget. No cpu limit.
+  resources:
+    requests:
+      memory: 256Mi
+      cpu: 100m
+    limits:
+      memory: 1Gi
   # KUBECLAW_BROKER_POD_BINDING: whether a Job's broker token is also tied to the pod that runs the Job. `audit` (default) accepts a
   # token presented from another pod and counts it in kubeclaw_broker_pod_binding_total; `enforce` refuses it; `off` does not compare.
   # Scoped task tokens are always bound. Read the counter over a representative period (only outcome="match" should rise) before

@@ -3,7 +3,7 @@
 //!
 //! - `kubeclaw_gateway_requests_total{route,outcome}` and `kubeclaw_gateway_request_seconds{route}`:
 //!   one observation per routed request, made by the `router()` middleware (`record_request`).
-//! - `kubeclaw_gateway_in_flight{pool}`: requests holding a gateway permit, by pool (`pre_auth`, `llm`, `mcp`, `mcp_nested`, `other`, `egress`).
+//! - `kubeclaw_gateway_in_flight{pool}`: requests holding a gateway permit, by pool (`pre_auth`, `llm`, `mcp`, `mcp_nested`, `other`, `egress`, `broker_jobs`).
 //! - `kubeclaw_gateway_tool_calls_total{capability,outcome}` and `kubeclaw_gateway_tool_call_seconds{capability}`:
 //!   one observation per `/mcp tools/call` exit from the check phase on (`record_tool_call`, called once per call from `gateway::mcp`).
 //!
@@ -54,7 +54,7 @@ static REQUEST_SECONDS: HistogramVec = HistogramVec::new(
 );
 static IN_FLIGHT: GaugeVec = GaugeVec::new(
     "kubeclaw_gateway_in_flight",
-    "Workload gateway requests currently holding a permit, by pool (pre_auth, llm, mcp, mcp_nested, other, egress); a request holds pre_auth until it is authenticated and then its route pool, and a streamed response holds the route pool for the stream's lifetime.",
+    "Workload gateway requests currently holding a permit, by pool (pre_auth, llm, mcp, mcp_nested, other, egress, broker_jobs); a request holds pre_auth until it is authenticated and then its route pool, and a streamed response holds the route pool for the stream's lifetime.",
     &["pool"],
 );
 static TOOL_CALLS: CounterVec = CounterVec::new(
@@ -304,7 +304,15 @@ pub async fn middleware(
 /// Appends the five families.
 pub fn render(out: &mut String) {
     // Every pool exists from the start so the gauge is scrapeable at 0.
-    for pool in ["pre_auth", "llm", "mcp", "mcp_nested", "other", "egress"] {
+    for pool in [
+        "pre_auth",
+        "llm",
+        "mcp",
+        "mcp_nested",
+        "other",
+        "egress",
+        "broker_jobs",
+    ] {
         IN_FLIGHT.with(&[pool]);
     }
     for result in ["hit", "miss", "failed"] {
@@ -385,7 +393,15 @@ mod tests {
                 "{name}: {text}"
             );
         }
-        for pool in ["pre_auth", "llm", "mcp", "mcp_nested", "other", "egress"] {
+        for pool in [
+            "pre_auth",
+            "llm",
+            "mcp",
+            "mcp_nested",
+            "other",
+            "egress",
+            "broker_jobs",
+        ] {
             assert!(
                 text.contains(&format!("kubeclaw_gateway_in_flight{{pool=\"{pool}\"}} ")),
                 "{pool}: {text}"

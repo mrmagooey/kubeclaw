@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 struct Broker {
     child: Child,
     addr: String,
+    /// A coordinator token for the `v` verify entry: a `/verify/v` request that carries it is read, not refused on its
+    /// headers, so it is in flight while its body is incomplete.
+    token: String,
     _dir: tempfile::TempDir,
 }
 
@@ -36,7 +39,11 @@ fn start_broker() -> Broker {
 fn start_broker_with(extra_env: &[(&str, &str)]) -> Broker {
     let dir = tempfile::tempdir().unwrap();
     let catalog = dir.path().join("catalog.json");
-    std::fs::write(&catalog, r#"{"entries":[]}"#).unwrap();
+    std::fs::write(
+        &catalog,
+        r#"{"entries":[{"id":"v","algorithm":"hmac_sha256","credential_ref":{"kind":"Secret","name":"s","key":"k"}}]}"#,
+    )
+    .unwrap();
     let keyring = dir.path().join("keyring.json");
     let init = Command::new(env!("CARGO_BIN_EXE_kubeclaw-broker"))
         .arg("init-keyring")
@@ -44,12 +51,23 @@ fn start_broker_with(extra_env: &[(&str, &str)]) -> Broker {
         .output()
         .unwrap();
     assert!(init.status.success(), "init-keyring failed");
+    let token = kubeclaw_broker::KeyRing::load(&keyring)
+        .unwrap()
+        .mint(
+            "coordinator",
+            "coordinator",
+            &[kubeclaw_broker::CredentialId("v".into())],
+            Duration::from_secs(600),
+            &kubeclaw_broker::ScopeClaim::Unscoped,
+        )
+        .unwrap();
     let addr = format!("127.0.0.1:{}", free_port());
     let child = Command::new(env!("CARGO_BIN_EXE_kubeclaw-broker"))
         .env("KUBECLAW_CATALOG_PATH", &catalog)
         .env("KUBECLAW_KEYRING_PATH", &keyring)
         .env("KUBECLAW_SECRETS_DIR", dir.path())
         .env("KUBECLAW_BROKER_BIND", &addr)
+        .env("KUBECLAW_BROKER_HEALTH_BIND", "127.0.0.1:0")
         .env(
             "KUBECLAW_INTERNAL_LISTEN",
             format!("127.0.0.1:{}", free_port()),
@@ -62,6 +80,7 @@ fn start_broker_with(extra_env: &[(&str, &str)]) -> Broker {
     let mut b = Broker {
         child,
         addr,
+        token,
         _dir: dir,
     };
     // Serving once /keys answers.
@@ -116,13 +135,9 @@ fn sigterm_makes_an_idle_broker_exit_zero_promptly() {
 fn sigterm_lets_an_in_flight_request_finish_before_exit() {
     let mut b = start_broker();
     let mut s = TcpStream::connect(&b.addr).unwrap();
-    // `/verify/..` extracts its JSON body before doing anything, so this
+    // `/verify/v` with a coordinator token reads its JSON body before doing anything else, so this
     // request is genuinely in flight until the body is complete.
-    s.write_all(
-        b"POST /verify/x HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
-          Content-Length: 2\r\nConnection: close\r\n\r\n{",
-    )
-    .unwrap();
+    send_partial_verify(&mut s, &b.token);
     // No production hook shows the server has begun the request, so give it a
     // generous margin (>= 1 s) to accept and parse the headers. If it had not
     // yet, the connection would be closed on shutdown and the response
@@ -146,13 +161,20 @@ fn sigterm_lets_an_in_flight_request_finish_before_exit() {
     assert!(st.success(), "expected exit 0, got {st}");
 }
 
-fn open_in_flight(addr: &str) -> TcpStream {
-    let mut s = TcpStream::connect(addr).unwrap();
+fn send_partial_verify(s: &mut TcpStream, token: &str) {
     s.write_all(
-        b"POST /verify/x HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
-          Content-Length: 2\r\nConnection: close\r\n\r\n{",
+        format!(
+            "POST /verify/v HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
+             x-kubeclaw-token: {token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{"
+        )
+        .as_bytes(),
     )
     .unwrap();
+}
+
+fn open_in_flight(b: &Broker) -> TcpStream {
+    let mut s = TcpStream::connect(&b.addr).unwrap();
+    send_partial_verify(&mut s, &b.token);
     // See the margin comment in the in-flight test above.
     std::thread::sleep(Duration::from_millis(1000));
     s
@@ -163,7 +185,7 @@ fn open_in_flight(addr: &str) -> TcpStream {
 #[test]
 fn a_second_sigterm_during_the_drain_force_exits_130() {
     let mut b = start_broker();
-    let _held = open_in_flight(&b.addr);
+    let _held = open_in_flight(&b);
     sigterm(&b.child);
     std::thread::sleep(Duration::from_millis(500));
     assert!(
@@ -181,7 +203,7 @@ fn a_second_sigterm_during_the_drain_force_exits_130() {
 #[test]
 fn the_drain_deadline_expiring_exits_zero() {
     let mut b = start_broker_with(&[("KUBECLAW_DRAIN_DEADLINE_SECS", "2")]);
-    let _held = open_in_flight(&b.addr);
+    let _held = open_in_flight(&b);
     let t0 = Instant::now();
     sigterm(&b.child);
     let st = wait_exit(&mut b.child, Duration::from_secs(8));

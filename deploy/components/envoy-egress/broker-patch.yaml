@@ -26,6 +26,9 @@ spec:
             - name: envoy-roots
               mountPath: /roots
       containers:
+        # No `resources` here: this container inherits the base figures (requests 256Mi memory and 100m cpu, limit 1Gi
+        # memory). In this mode it serves only the authorization and routing decisions and holds no request bodies, so the
+        # base figures are ample; confirm the actual use on the Envoy e2e cluster before lowering them.
         - name: broker
           ports:
             - name: http

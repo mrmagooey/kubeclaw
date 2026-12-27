@@ -5,7 +5,9 @@
 //! - the **pre-auth pool** (`PreAuthPermit`) is taken first on every gateway route except `/v1/agent-runs`, held while the body is read and
 //!   the token verified, and dropped when the route permit is taken;
 //! - the **route pools** (`Pool`), chosen after authentication, each with a per-`via` sub-cap (`RoutePermit`). A route permit is held for
-//!   the rest of the request (for an SSE response inside the stream guard).
+//!   the rest of the request (for an SSE response inside the stream guard). The broker's own two routes (the Job registry read and the
+//!   egress report) verify a token that needs no lookup first and take their pool directly (`BrokerJobs`, `Egress`), never the pre-auth
+//!   pool, so a flood without a valid token holds no slot.
 //!
 //! The per-`via` counter (`ViaCounter`) is the one `POST /v1/agent-runs` also uses for its per-capability cap.
 use super::error::Reason;
@@ -22,15 +24,19 @@ pub enum Pool {
     McpNested,
     Other,
     Egress,
+    /// `GET /v1/broker/jobs/:jid`, the tool broker's own Job registry reads: kept apart so a flood on any workload route cannot
+    /// starve the broker's liveness checks.
+    BrokerJobs,
 }
 
 impl Pool {
-    pub const ALL: [Pool; 5] = [
+    pub const ALL: [Pool; 6] = [
         Pool::Llm,
         Pool::Mcp,
         Pool::McpNested,
         Pool::Other,
         Pool::Egress,
+        Pool::BrokerJobs,
     ];
 
     /// The `pool` label of `kubeclaw_gateway_in_flight` and the env suffix (upper-cased).
@@ -41,6 +47,7 @@ impl Pool {
             Pool::McpNested => "mcp_nested",
             Pool::Other => "other",
             Pool::Egress => "egress",
+            Pool::BrokerJobs => "broker_jobs",
         }
     }
 
@@ -61,6 +68,7 @@ impl Pool {
             Pool::McpNested => 2,
             Pool::Other => 3,
             Pool::Egress => 4,
+            Pool::BrokerJobs => 5,
         }
     }
 
@@ -71,6 +79,7 @@ impl Pool {
             Pool::McpNested => "MCP_NESTED",
             Pool::Other => "OTHER",
             Pool::Egress => "EGRESS",
+            Pool::BrokerJobs => "BROKER_JOBS",
         }
     }
 }
@@ -96,6 +105,8 @@ pub struct PoolConfig {
     pub mcp_nested: PoolLimits,
     pub other: PoolLimits,
     pub egress: PoolLimits,
+    /// The broker's Job registry reads (`GET /v1/broker/jobs/:jid`).
+    pub broker_jobs: PoolLimits,
     /// Open long-polls of `GET /v1/agent-runs/:id?wait=`: `total` in the gateway, `per_caller` for one capability.
     pub run_waiters: PoolLimits,
 }
@@ -109,6 +120,7 @@ impl Default for PoolConfig {
             mcp_nested: l(16, 8),
             other: l(16, 8),
             egress: l(8, 8),
+            broker_jobs: l(32, 32),
             run_waiters: l(MAX_RUN_WAITERS, MAX_RUN_WAITERS_PER_CAPABILITY),
         }
     }
@@ -128,6 +140,7 @@ impl PoolConfig {
             mcp_nested: l,
             other: l,
             egress: l,
+            broker_jobs: l,
             run_waiters: l,
         }
     }
@@ -139,6 +152,7 @@ impl PoolConfig {
             Pool::McpNested => self.mcp_nested,
             Pool::Other => self.other,
             Pool::Egress => self.egress,
+            Pool::BrokerJobs => self.broker_jobs,
         }
     }
 
@@ -149,6 +163,7 @@ impl PoolConfig {
             Pool::McpNested => &mut self.mcp_nested,
             Pool::Other => &mut self.other,
             Pool::Egress => &mut self.egress,
+            Pool::BrokerJobs => &mut self.broker_jobs,
         }
     }
 
@@ -313,9 +328,9 @@ struct PoolState {
     per_via: ViaCounter,
 }
 
-/// The five route pools.
+/// The six route pools.
 pub(crate) struct PoolSet {
-    pools: [PoolState; 5],
+    pools: [PoolState; 6],
 }
 
 /// A route pool permit, its per-`via` count and the in-flight gauge of its pool; all release on drop.
@@ -397,6 +412,49 @@ impl PoolSet {
 mod tests {
     use super::*;
 
+    #[test]
+    fn broker_jobs_defaults_env_label_and_all() {
+        let d = PoolConfig::default();
+        assert_eq!(
+            d.limits(Pool::BrokerJobs),
+            PoolLimits {
+                total: 32,
+                per_caller: 32
+            }
+        );
+        assert_eq!(Pool::BrokerJobs.label(), "broker_jobs");
+        assert_eq!(Pool::ALL.len(), 6);
+        assert!(Pool::ALL.contains(&Pool::BrokerJobs));
+        let mut idx: Vec<usize> = Pool::ALL.iter().map(|p| p.index()).collect();
+        idx.sort_unstable();
+        idx.dedup();
+        assert_eq!(idx, vec![0, 1, 2, 3, 4, 5]);
+        let total = "KUBECLAW_GATEWAY_MAX_IN_FLIGHT_BROKER_JOBS";
+        let cap = "KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_BROKER_JOBS";
+        let with = |pairs: &[(&str, &str)]| {
+            PoolConfig::from_lookup(&|n: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == n)
+                    .map(|(_, v)| v.to_string())
+            })
+        };
+        let ok = with(&[(total, "10"), (cap, "4")]).unwrap();
+        assert_eq!(
+            ok.limits(Pool::BrokerJobs),
+            PoolLimits {
+                total: 10,
+                per_caller: 4
+            }
+        );
+        let e = with(&[(total, "4"), (cap, "5")]).unwrap_err().to_string();
+        assert!(e.contains(cap), "{e}");
+        assert!(with(&[(total, "0")]).is_err());
+        assert!(with(&[(total, "1025")]).is_err());
+        assert!(with(&[(cap, "0")]).is_err());
+        assert!(with(&[(cap, "1025")]).is_err());
+    }
+
     fn set(total: usize, per_caller: usize) -> PoolSet {
         let l = PoolLimits { total, per_caller };
         PoolSet::new(&PoolConfig {
@@ -405,6 +463,7 @@ mod tests {
             mcp_nested: l,
             other: l,
             egress: l,
+            broker_jobs: l,
             run_waiters: l,
         })
     }

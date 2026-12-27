@@ -89,6 +89,19 @@ spec:
             # coordinator (broker-ingress in networkpolicy.yaml); no probe targets it.
             - name: internal
               containerPort: 8444
+            # The health listener (KUBECLAW_BROKER_HEALTH_BIND, default 0.0.0.0:9008): both probes use it, so a full
+            # connection cap on 8443 can never fail a probe. Not a Service port.
+            - name: broker-health
+              containerPort: 9008
+          # The Rust data plane holds at most 192 MiB of request bodies in memory (its body budget), plus the catalog, the
+          # keyring and per-connection state. The 1Gi memory limit is the backstop behind that budget, not the plan. No cpu
+          # limit: a throttled proxy adds latency to every request. In Envoy mode this container inherits these figures.
+          resources:
+            requests:
+              memory: 256Mi
+              cpu: 100m
+            limits:
+              memory: 1Gi
           env:
             - name: KUBECLAW_CATALOG_PATH
               value: /etc/kubeclaw/catalog.json
@@ -134,17 +147,17 @@ spec:
               mountPath: /etc/kubeclaw/keyring.json
               subPath: keyring.json
               readOnly: true
-          # #11: the broker's unauthenticated GET /healthz (served ahead of the proxy fallback).
+          # The broker's unauthenticated GET /healthz on its own health listener (9008), not on the proxy port.
           readinessProbe:
             httpGet:
               path: /healthz
-              port: 8443
+              port: 9008
             initialDelaySeconds: 2
             periodSeconds: 3
           livenessProbe:
             httpGet:
               path: /healthz
-              port: 8443
+              port: 9008
             initialDelaySeconds: 5
             periodSeconds: 10
       volumes:

@@ -71,6 +71,34 @@ impl EnvoyBinds {
     }
 }
 
+/// The health listener's bind from `KUBECLAW_BROKER_HEALTH_BIND` (unset or empty selects `0.0.0.0:9008`), for both data
+/// planes. An unparsable value is an error naming the variable.
+pub fn health_bind_from(
+    get: &dyn Fn(&str) -> anyhow::Result<Option<String>>,
+) -> anyhow::Result<SocketAddr> {
+    let raw = get("KUBECLAW_BROKER_HEALTH_BIND")?.filter(|v| !v.is_empty());
+    parse_bind(
+        "KUBECLAW_BROKER_HEALTH_BIND",
+        raw.as_deref().unwrap_or(DEFAULT_HEALTH_BIND),
+        false,
+    )
+}
+
+/// [`health_bind_from`] over the process environment.
+pub fn health_bind_from_env() -> anyhow::Result<SocketAddr> {
+    health_bind_from(&env_lookup)
+}
+
+fn env_lookup(name: &str) -> anyhow::Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(v) => Ok(Some(v)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("{name} is set but is not valid UTF-8")
+        }
+    }
+}
+
 /// Resolves the data plane from `get`: `None` for the Rust plane, the binds for the Envoy plane.
 pub fn resolve(
     get: &dyn Fn(&str) -> anyhow::Result<Option<String>>,
@@ -83,13 +111,7 @@ pub fn resolve(
 
 /// [`resolve`] over the process environment. A value that is not valid UTF-8 is an error, never "unset".
 pub fn from_env() -> anyhow::Result<Option<EnvoyBinds>> {
-    resolve(&|name| match std::env::var(name) {
-        Ok(v) => Ok(Some(v)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            anyhow::bail!("{name} is set but is not valid UTF-8")
-        }
-    })
+    resolve(&env_lookup)
 }
 
 #[cfg(test)]
@@ -163,6 +185,18 @@ mod tests {
             ]));
             assert!(ok.is_ok());
         }
+    }
+
+    #[test]
+    fn the_rust_plane_health_bind_defaults_and_names_the_variable_on_error() {
+        let none = lookup(&[]);
+        assert_eq!(
+            health_bind_from(&none).unwrap(),
+            "0.0.0.0:9008".parse().unwrap()
+        );
+        let bad = lookup(&[("KUBECLAW_BROKER_HEALTH_BIND", "nonsense")]);
+        let e = health_bind_from(&bad).unwrap_err().to_string();
+        assert!(e.contains("KUBECLAW_BROKER_HEALTH_BIND"), "{e}");
     }
 
     #[test]

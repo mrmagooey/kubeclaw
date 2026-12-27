@@ -24,6 +24,8 @@ pub mod testkit;
 pub mod timeouts;
 pub(crate) mod token;
 mod verdict;
+#[cfg(test)]
+pub(crate) use verdict::sample_allow;
 mod websocket;
 
 pub use cluster::Cluster;
