@@ -950,10 +950,20 @@ fn k8s_06_template_needs_your_key_then_works_and_cascades() -> Result<()> {
 }
 
 /// Puts `secret:user` back on the attested ceiling when dropped, so the file's other tests still key services.
-struct GrantRestore(&'static DeviceEnv);
+/// Done in SQL: the admin port-forward of the device fixture is dead after this file's coordinator restarts.
+fn set_secret_user_cap(granted: bool) -> Result<()> {
+    let role = "SELECT id FROM role WHERE name = 'attested-ceiling'";
+    psql_scalar(&format!("DELETE FROM role_permission WHERE verb = 'invoke' AND resource = 'secret:user' AND role_id IN ({role})"))?;
+    if granted {
+        psql_scalar("INSERT INTO role_permission (role_id, verb, resource) SELECT id, 'invoke', 'secret:user' FROM role WHERE name = 'attested-ceiling'")?;
+    }
+    Ok(())
+}
+
+struct GrantRestore;
 impl Drop for GrantRestore {
     fn drop(&mut self) {
-        let _ = set_ceiling_role(self.0, "attested-ceiling", &["secret:user"], &[]);
+        let _ = set_secret_user_cap(true);
     }
 }
 
@@ -961,7 +971,7 @@ impl Drop for GrantRestore {
 #[test]
 fn a_key_stored_while_granted_keeps_working_when_the_grant_is_removed() -> Result<()> {
     let (s, _g) = prep("kubernetes")?;
-    let _restore = GrantRestore(s.dev);
+    let _restore = GrantRestore;
     set_mode(&s.uid_a, "a", Mode::A)?;
     admin_ok(&["service", "add", "ssb-gate-tmpl", "--url", &acme_url(), "--auth", "bearer", "--per-user"])?;
     let conv = unique("conv-gate");
@@ -971,7 +981,7 @@ fn a_key_stored_while_granted_keeps_working_when_the_grant_is_removed() -> Resul
     let text = s.call(WHO_A, &conv, "ssb-gate-tmpl", json!({"path": "/headers"}))?;
     ensure!(echoed_header(&echoed(&text)?, "Authorization") == bearer(&key), "keyed call before the removal: {}", scrub(&text));
 
-    set_ceiling_role(s.dev, "attested-ceiling", &[], &["secret:user"])?;
+    set_secret_user_cap(false)?;
     let refused = s.say(WHO_A, &conv, &format!("/secret ssb-gate-tmpl {}", unique("sk-gate-new")))?;
     ensure!(
         refused.text == "Keys cannot be set from this channel. Use a verified channel or ask your operator.",

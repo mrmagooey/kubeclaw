@@ -11,6 +11,8 @@ use anyhow::{ensure, Result};
 use support::device::*;
 use support::*;
 
+/// The device fixture's seeded native identity: linked to an enabled user, so the gate (not the not-linked refusal) answers.
+const SENDER: &str = "e2e-user";
 const REFUSAL: &str =
     "Keys cannot be set from this channel. Use a verified channel or ask your operator.";
 const REVOKE_NOTE: &str =
@@ -66,7 +68,7 @@ impl Drop for GrantGuard {
 /// A message as the seeded user; a consumed `/secret` refusal carries its words in `error_message`, so they are moved into `text`.
 fn say_kind(env: &DeviceEnv, kind: &str, text: &str) -> Result<Reply> {
     let conv = unique("conv-secret-ceiling");
-    let mut reply = env.say_full(DEVICE_USER, &conv, kind, text, "", &unique("m"))?;
+    let mut reply = env.say_full(SENDER, &conv, kind, text, "", &unique("m"))?;
     if reply.text.is_empty() {
         if let Some(m) = &reply.error_message {
             reply.text = m.clone();
