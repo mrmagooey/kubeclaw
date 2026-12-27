@@ -157,6 +157,29 @@ grep -q '^::error::thread .a::b. panicked at x.rs:3:5:%0Aboom' "$T/ann"; check "
 PATH="$T/bin:$PATH" "$CI" test-coordinator-lib > "$T/noann" 2>&1
 ! grep -q '^::error::' "$T/noann"; check "no annotations without GITHUB_ACTIONS" $?
 
+# A hung test binary: each coordinator integration test binary runs under a time limit. A stub cargo builds instantly, then hangs
+# in a child process for the first binary of shard 1/16 (the others pass); the limit is cut to 2 s. The step must fail, name the
+# binary, annotate it under GITHUB_ACTIONS=true only, and leave no child behind.
+first_it="$("$CI" test-coordinator-it --plan 16 | awk -F'\t' '$1 == 1 { print $2; exit }')"
+cat > "$T/bin/cargo" <<STUB
+#!/usr/bin/env bash
+case "\$*" in
+  *--no-run*) exit 0 ;;
+  *"--test $first_it"*) sleep 300 & echo \$! > "$T/child.pid"; wait ;;
+  *) echo "test result: ok. 1 passed" ;;
+esac
+STUB
+chmod +x "$T/bin/cargo"
+CI_IT_BINARY_TIMEOUT=2 GITHUB_ACTIONS=true PATH="$T/bin:$PATH" "$CI" test-coordinator-it 1/16 > "$T/hang" 2>&1; rc=$?
+[ "$rc" != 0 ]; check "a hung test binary fails the step (exit $rc)" $?
+grep -q "^::error::test binary $first_it timed out after 2s" "$T/hang"; check "a hung test binary is named in an annotation" $?
+grep -q "test binary $first_it finished in" "$T/hang"; check "each test binary's elapsed time is printed" $?
+sleep 0.5
+! kill -0 "$(cat "$T/child.pid")" 2> /dev/null; check "the time limit kills the child process of the hung binary" $?
+CI_IT_BINARY_TIMEOUT=2 PATH="$T/bin:$PATH" "$CI" test-coordinator-it 1/16 > "$T/hang2" 2>&1; rc=$?
+[ "$rc" != 0 ] && grep -q "TIMED OUT" "$T/hang2" && ! grep -q '^::error::' "$T/hang2"
+check "without GITHUB_ACTIONS a hung binary still fails and is named, without annotations" $?
+
 # LC_ALL=C is scoped to sort/comm, not exported to every cargo child
 ! grep -qE '^[[:space:]]*export LC_ALL' "$CI"; check "ci.sh does not export LC_ALL globally" $?
 

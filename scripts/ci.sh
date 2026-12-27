@@ -10,6 +10,10 @@
 #   scripts/ci.sh test-coordinator-it <k>/<n> shard k of n of crates/coordinator/tests/*.rs except docs_*.rs, which the docs
 #                                             job runs (one cargo invocation);
 #                                             `test-coordinator-it --plan <n>` prints "<shard><TAB><stem>" for every shard
+#                                             (the shard builds once, then runs each test binary under a 900 s limit, set by
+#                                             CI_IT_BINARY_TIMEOUT, 0 = none; a binary over it is killed with its process group, named
+#                                             in an `::error::` annotation under GITHUB_ACTIONS=true, and fails the step; each binary's
+#                                             elapsed time is printed)
 #   scripts/ci.sh docs                        the doc tests: coordinator docs_*, the e2e cluster-free set (needs kubectl on
 #                                             PATH for `kubectl kustomize`; no cluster, no Docker), release_test.sh, ci_test.sh,
 #                                             quickstart_test.sh and chart_test.sh (needs helm and PyYAML: scripts/install-helm.sh)
@@ -118,7 +122,35 @@ job_test_coordinator_it() {
   while IFS= read -r s; do flags+=(--test "$s"); done < <(shard_stems "$k" "$n")
   [ "${#flags[@]}" -gt 0 ] || { echo "ci.sh: shard $spec is empty" >&2; exit 1; }
   echo "ci.sh: shard $k/$n runs $((${#flags[@]} / 2)) integration test targets" >&2
-  run cargo test --no-fail-fast -p kubeclaw-coordinator "${flags[@]}"
+  run cargo test --no-run -p kubeclaw-coordinator "${flags[@]}"
+  local limit="${CI_IT_BINARY_TIMEOUT:-900}" failed=() t0 elapsed rc
+  for s in $(shard_stems "$k" "$n"); do
+    t0=$SECONDS
+    rc=0
+    run_limited "$limit" cargo test -p kubeclaw-coordinator --test "$s" || rc=$?
+    elapsed=$((SECONDS - t0))
+    echo "ci.sh: test binary $s finished in ${elapsed}s (exit $rc)" >&2
+    # 124: timeout's own status; 137: the KILL that follows an ignored TERM. Only count 137 as a timeout when the limit was reached.
+    if [ "$rc" = 124 ] || { [ "$rc" = 137 ] && [ "$limit" != 0 ] && [ "$elapsed" -ge "$limit" ]; }; then
+      echo "ci.sh: test binary $s TIMED OUT after ${limit}s and was killed" >&2
+      printf 'test binary %s timed out after %ss and was killed (hang)\n' "$s" "$limit" | ci_annotate_if_actions
+      failed+=("$s")
+    elif [ "$rc" != 0 ]; then
+      failed+=("$s")
+    fi
+  done
+  if [ "${#failed[@]}" -gt 0 ]; then
+    echo "ci.sh: failed test binaries: ${failed[*]}" >&2
+    return 1
+  fi
+}
+
+# run_limited <seconds> <command...>: run under coreutils timeout, in its own process group; on expiry TERM goes to the whole
+# group, then KILL 20 s later to whatever is left. Exit 124 (or 137) means the limit was hit. A limit of 0 disables it.
+run_limited() {
+  local secs="$1"; shift
+  echo "+ timeout $secs $*" >&2
+  if [ "$secs" = 0 ]; then "$@"; else timeout -k 20 "$secs" "$@"; fi
 }
 
 # ---------------------------------------------------------------- lint
@@ -419,6 +451,9 @@ ci_esc() { # ci_esc: stdin to one workflow-command line (ANSI colour codes dropp
 ci_annotate() { # ci_annotate <message-on-stdin>: prints one ::error:: line unless stdin is empty
   local m; m="$(ci_esc)"
   [ -z "$m" ] || printf '::error::%s\n' "$m"
+}
+ci_annotate_if_actions() { # like ci_annotate, but only with GITHUB_ACTIONS=true (a timed-out binary is named at once)
+  if [ "${GITHUB_ACTIONS:-}" = true ]; then ci_annotate; else cat >/dev/null; fi
 }
 ci_annotate_failure() { # ci_annotate_failure <log file> <exit status> <what was run>
   local log="$1" rc="$2" what="$3" names
