@@ -4652,3 +4652,114 @@ async fn a_nested_run_in_a_scoped_run_inherits_the_rule() {
         "a `*` profile in a nested run under a scope offers no capability tool: {seen:?}"
     );
 }
+
+/// A world with a `rag` capability offering `rag__search` (named exactly by the profile) and `rag__lookup` (only a `*` selects it), the
+/// `echo` capability allowed to call `rag`, and the gateway served over the same state.
+async fn bound_world() -> (W, Http) {
+    let w = world_opts(Opts {
+        cap: Some(FakeCapability::new(
+            vec![common::tool("search"), common::tool("lookup")],
+            HashMap::new(),
+        )),
+        events: vec![reply("REPORT")],
+        ..Opts::default()
+    })
+    .await;
+    common::seed_capability(&w.pool, "rag", "http://rag.test/mcp", &[]).await;
+    grant_both(&w.pool, &w.alice, "chan-1", "capability:rag").await;
+    set_uses(&w, json!({"tasks": true, "agents": ["mixed"], "capabilities": ["rag"]})).await;
+    bucket(&w, "tool_invocation", 10).await;
+    let mut p = general();
+    p.name = "mixed".into();
+    p.tools = vec!["*".into(), "rag__search".into()];
+    agent_profile::put(&w.pool, &p).await.unwrap();
+    grant_both(&w.pool, &w.alice, "chan-1", "agent:mixed").await;
+    let cap = w.cap.clone();
+    let h = serve(&w, move |s| s.with_capabilities(cap), true).await;
+    (w, h)
+}
+
+/// A nested `tools/call` of `tool` from run `run`: the status and the body.
+async fn nested_call(w: &W, h: &Http, run: Uuid, tool: &str) -> (u16, serde_json::Value) {
+    let token = turn_token(w, h, "capability:echo", Some(run)).await;
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {}}});
+    let (s, _, v) = call(h, "POST", "/mcp", &token, Some(&body.to_string())).await;
+    (s, v)
+}
+
+fn rag_calls(w: &W) -> Vec<String> {
+    w.cap
+        .calls()
+        .into_iter()
+        .filter(|c| !c.2.is_empty())
+        .map(|c| c.2)
+        .collect()
+}
+
+/// Starts a run of `mixed` (scoped or not), runs it, and returns its stored list and the list its model was offered, both sorted.
+async fn bound_run(w: &W, scoped: bool) -> (Uuid, Vec<String>, Vec<String>) {
+    let mut req = request(w, "scan");
+    req.profile = "mixed".into();
+    req.target_scope = scoped.then(scope_body);
+    let run = started(start(w, req).await).run.row;
+    run_pending(w).await;
+    let mut stored: Vec<String> = serde_json::from_value(
+        sqlx::query_scalar("SELECT effective_tools FROM agent_run WHERE id = $1")
+            .bind(run.id)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let mut seen = offered(w, 0);
+    stored.sort();
+    seen.sort();
+    (run.id, stored, seen)
+}
+
+#[tokio::test]
+async fn the_stored_list_bounds_nested_calls() {
+    // The control: the same profile in an unscoped run is offered `rag__lookup` and may call it.
+    let (w, h) = bound_world().await;
+    let (run, stored, seen) = bound_run(&w, false).await;
+    assert!(
+        stored.contains(&"rag__lookup".to_string()) && stored.contains(&"rag__search".to_string()),
+        "control, stored: {stored:?}"
+    );
+    assert_eq!(seen, stored, "control: the offered list is the stored list");
+    let (s, v) = nested_call(&w, &h, run, "rag__lookup").await;
+    assert_eq!(s, 200, "control: {v}");
+    assert_eq!(rag_calls(&w), ["lookup"], "control: the call was dialled");
+
+    // The scoped run: `*` selects no capability tool, the exact name keeps its one.
+    let (w, h) = bound_world().await;
+    let (run, stored, seen) = bound_run(&w, true).await;
+    assert!(
+        stored.contains(&"rag__search".to_string()) && !stored.contains(&"rag__lookup".to_string()),
+        "stored: {stored:?}"
+    );
+    assert_eq!(seen, stored, "the offered list is the stored list");
+    let denies = |w: &W| {
+        let pool = w.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM authz_audit WHERE agent_run_id = $1 AND verb = 'invoke' AND verdict = 'deny' AND reason = 'outside_run_scope' AND resource = 'capability:rag'")
+                .bind(run)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let (s, v) = nested_call(&w, &h, run, "rag__lookup").await;
+    assert_eq!(s, 403, "{v}");
+    assert_eq!(
+        v["error"]["message"],
+        "outside_run_scope: the tool is outside this run's tools",
+        "{v}"
+    );
+    assert!(rag_calls(&w).is_empty(), "nothing was dialled");
+    assert_eq!(denies(&w).await, 1, "one audit row");
+    let (s, v) = nested_call(&w, &h, run, "rag__search").await;
+    assert_eq!(s, 200, "the exact-named tool proceeds: {v}");
+    assert_eq!(rag_calls(&w), ["search"]);
+    assert_eq!(denies(&w).await, 1, "no further refusal");
+}
