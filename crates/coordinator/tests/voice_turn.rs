@@ -565,6 +565,7 @@ mod resume {
                 content: &content,
                 attachment_shas: std::slice::from_ref(&sha.to_string()),
                 native_identity: Some("alice-native"),
+                anonymous_inbound: false,
                 sender_principal: None,
                 native_message_id: Some("native-1"),
                 retained: &[stored],

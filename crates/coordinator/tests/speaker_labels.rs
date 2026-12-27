@@ -152,6 +152,7 @@ async fn unlinked_anonymous_null_and_dangling_senders_render_as_unverified() {
                     content: &serde_json::json!(text),
                     attachment_shas: &[],
                     native_identity: native,
+                    anonymous_inbound: false,
                     sender_principal: sender,
                     native_message_id: None,
                     retained: &[],
@@ -239,6 +240,7 @@ async fn a_block_array_row_gets_a_leading_text_block() {
             content: &serde_json::json!([{"type": "text", "text": "see the caption"}]),
             attachment_shas: &[],
             native_identity: Some("m"),
+            anonymous_inbound: false,
             sender_principal: Some(mallory.0),
             native_message_id: None,
             retained: &[],
@@ -383,6 +385,7 @@ async fn an_unverified_second_sender_in_an_owned_conversation_turns_labels_on() 
             content: &serde_json::json!("who is there"),
             attachment_shas: &[],
             native_identity: Some("guest-1"),
+            anonymous_inbound: false,
             sender_principal: None,
             native_message_id: None,
             retained: &[],
@@ -609,6 +612,7 @@ async fn the_same_identity_gets_a_different_tag_in_another_conversation() {
                 content: &serde_json::json!("same nick"),
                 attachment_shas: &[],
                 native_identity: Some("+15551234"),
+                anonymous_inbound: false,
                 sender_principal: None,
                 native_message_id: None,
                 retained: &[],
@@ -662,4 +666,46 @@ async fn an_erased_principals_linked_identity_rows_render_unknown_with_no_digest
         t.contains(&"[from unverified unknown]: my secret plan".to_string()),
         "{t:?}"
     );
+}
+
+async fn stored_identities(w: &World) -> Vec<(String, Option<String>)> {
+    sqlx::query_as(
+        "SELECT content #>> '{}', native_identity FROM message WHERE role = 'user' ORDER BY id",
+    )
+    .fetch_all(&w.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_scheduled_row_and_a_capability_started_row_write_no_marker() {
+    let w = world(4).await;
+    anonymous_bucket(&w.pool).await;
+    let anon = PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL);
+    // a scheduled turn of the anonymous principal
+    turn(&w, anon, TurnKind::Scheduled, None, false, "scheduled").await;
+    // an inbound turn started by a capability
+    let mut ctx: TurnContext = turn_ctx(&w.pool, anon, CHAN, "room").await;
+    ctx.started_via = Some("capability:echo".into());
+    run_turn(&w.deps, ctx, Some("started".into()), vec![])
+        .await
+        .unwrap();
+    // controls: a plain anonymous inbound turn with no identity, and one with an identity
+    say(&w, anon, None, "plain").await;
+    say(&w, anon, Some("someone"), "named").await;
+    let rows = stored_identities(&w).await;
+    let of = |text: &str| {
+        rows.iter()
+            .find(|(c, _)| c == text)
+            .unwrap_or_else(|| panic!("{text} in {rows:?}"))
+            .1
+            .clone()
+    };
+    assert_eq!(of("scheduled"), None);
+    assert_eq!(of("started"), None);
+    assert_eq!(
+        of("plain").as_deref(),
+        Some(kubeclaw_store::ANONYMOUS_NATIVE_IDENTITY)
+    );
+    assert_eq!(of("named").as_deref(), Some("someone"));
 }

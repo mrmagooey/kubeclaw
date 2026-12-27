@@ -4622,6 +4622,12 @@ fn sender_principal_for_row(ctx: &TurnContext) -> Option<uuid::Uuid> {
     (ctx.kind == TurnKind::Inbound).then_some(ctx.principal.0)
 }
 
+/// Whether the turn's user row is an inbound row of the anonymous principal that no capability started: the store then marks it
+/// when the row has neither an adapter identity nor a verified sender (see `kubeclaw_store::ANONYMOUS_NATIVE_IDENTITY`).
+fn anonymous_inbound_row(ctx: &TurnContext) -> bool {
+    ctx.kind == TurnKind::Inbound && ctx.principal.0 == kubeclaw_store::ANONYMOUS_PRINCIPAL && ctx.started_via.is_none()
+}
+
 /// Persists the turn's user row (bare string, or reference blocks bound to the attachments) and returns its id. Called only
 /// after `on_attachment` and `on_turn_pre` pass, so a refused message never reaches the history (guard-hooks spec 7.2).
 async fn persist_user_row(
@@ -4649,6 +4655,7 @@ async fn persist_user_row(
             content: &content,
             attachment_shas: &shas,
             native_identity: ctx.native_identity.as_deref(),
+            anonymous_inbound: anonymous_inbound_row(ctx),
             sender_principal: sender_principal_for_row(ctx),
             native_message_id: ctx.native_message_id.as_deref(),
             retained,
@@ -6796,6 +6803,19 @@ pub(crate) mod claims_site_tests {
             c.kind = kind;
             assert_eq!(sender_principal_for_row(&c), None, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn anonymous_inbound_row_table() {
+        let anon = kubeclaw_store::ANONYMOUS_PRINCIPAL;
+        let mut c = ctx_for(anon);
+        assert!(anonymous_inbound_row(&c), "inbound, anonymous, not capability-started");
+        assert!(!anonymous_inbound_row(&ctx_for(uuid::Uuid::new_v4())), "a linked principal");
+        c.kind = TurnKind::Scheduled;
+        assert!(!anonymous_inbound_row(&c), "a scheduled turn");
+        let mut started = ctx_for(anon);
+        started.started_via = Some("capability:echo".into());
+        assert!(!anonymous_inbound_row(&started), "a capability-started inbound turn");
     }
 
     pub(crate) fn ctx_for(principal: uuid::Uuid) -> TurnContext {

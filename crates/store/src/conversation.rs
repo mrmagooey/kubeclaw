@@ -721,10 +721,10 @@ pub async fn append_message_from(
     append_message_fenced(pool, conv, role, content, prompt_tokens, native_identity, None).await
 }
 
-/// An adapter-supplied native identity as it may be stored: the erased-sender sentinel is never written from an adapter value (it
-/// would make a live sender read as an erased one), so it is stored as absent.
+/// An adapter-supplied native identity as it may be stored: neither marker (erased sender, identity-less anonymous sender) is ever
+/// written from an adapter value (it would make a live sender read as an erased or anonymous one), so it is stored as absent.
 fn storable_adapter_identity(native: Option<&str>) -> Option<&str> {
-    native.filter(|n| *n != crate::ERASED_NATIVE_IDENTITY)
+    native.filter(|n| *n != crate::ERASED_NATIVE_IDENTITY && *n != crate::ANONYMOUS_NATIVE_IDENTITY)
 }
 
 /// [`append_message_from`] for a write attributed to a turn: with `Some(fence)` the insert runs in a transaction that starts with
@@ -869,6 +869,7 @@ pub async fn append_user_message_with_attachments(
             content,
             attachment_shas,
             native_identity,
+            anonymous_inbound: false,
             sender_principal: None,
             native_message_id: None,
             retained: &[],
@@ -888,6 +889,9 @@ pub struct NewUserRow<'a> {
     /// The sha256 of each `kubeclaw_attachment` block, in block order (`ord`); empty for a plain-text row.
     pub attachment_shas: &'a [String],
     pub native_identity: Option<&'a str>,
+    /// Set for an inbound row of the anonymous principal that is not capability-started: when the row also carries no verified sender
+    /// and no adapter identity, [`crate::ANONYMOUS_NATIVE_IDENTITY`] is stored in place of the missing identity.
+    pub anonymous_inbound: bool,
     /// The principal the channel layer resolved for the sender. Stored as NULL when absent or [`crate::ANONYMOUS_PRINCIPAL`]: the column
     /// holds verified senders only, and the shared anonymous id must never read back as a verified identity.
     pub sender_principal: Option<uuid::Uuid>,
@@ -959,15 +963,21 @@ pub async fn append_user_row_for_turn(pool: &PgPool, row: NewUserRow<'_>, turn: 
                 .context("append_user_row: lock the conversation")?;
         }
     }
+    let stored_identity = storable_adapter_identity(row.native_identity);
+    let stored_principal = row.sender_principal.filter(|p| *p != crate::ANONYMOUS_PRINCIPAL);
+    let identity = match (row.anonymous_inbound, stored_principal, stored_identity) {
+        (true, None, None) => Some(crate::ANONYMOUS_NATIVE_IDENTITY),
+        (_, _, i) => i,
+    };
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO message (conversation_id, role, content, prompt_tokens, native_identity, native_message_id, sender_principal_id) \
          VALUES ($1, 'user', $2, NULL, $3, $4, $5) RETURNING id",
     )
     .bind(conv)
     .bind(content)
-    .bind(storable_adapter_identity(row.native_identity))
+    .bind(identity)
     .bind(native_id)
-    .bind(row.sender_principal.filter(|p| *p != crate::ANONYMOUS_PRINCIPAL))
+    .bind(stored_principal)
     .fetch_one(&mut *tx)
     .await?;
     if !row.attachment_shas.is_empty() {
@@ -1610,7 +1620,8 @@ pub async fn history_page(
             role,
             content,
             ts_ms,
-            native_identity: native_identity.filter(|n| n != crate::ERASED_NATIVE_IDENTITY),
+            native_identity: native_identity
+                .filter(|n| n != crate::ERASED_NATIVE_IDENTITY && n != crate::ANONYMOUS_NATIVE_IDENTITY),
         })
         .collect();
     Ok(Some((out, more)))
