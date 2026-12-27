@@ -173,7 +173,7 @@ fn broker_restart_count() -> Result<u64> {
 
 fn broker_ready() -> Result<bool> {
     let pod = broker_pod_json()?;
-    Ok(pod["status"]["conditions"].as_array().map_or(false, |cs| {
+    Ok(pod["status"]["conditions"].as_array().is_some_and(|cs| {
         cs.iter()
             .any(|c| c["type"] == "Ready" && c["status"] == "True")
     }))
@@ -486,11 +486,11 @@ fn one_token_cannot_exhaust_the_budget_for_another() -> Result<()> {
     }
     // The second token is served while the first holds its whole share.
     script.push_str(&format!(
-        "OTHER=$(curl -s -o /dev/null --max-time 20 -w '%{{http_code}}' -H \"x-kubeclaw-token: $T2\" --data 'hi' '{}/{ENTRY}/post'); echo OTHER=$OTHER; sleep 2; ",
+        "OTHER=$(curl -s -o /dev/null --max-time 20 -w '%{{http_code}}' -H \"x-kubeclaw-token: $TOTHER\" --data 'hi' '{}/{ENTRY}/post'); echo OTHER=$OTHER; sleep 2; ",
         broker_url()
     ));
     script.push_str("for n in 1 2 3 4 5; do echo \"FIRST$n=$(head -1 /tmp/o$n)\"; done; echo \"RETRY=$(grep -il '^retry-after' /tmp/o5 | head -1)\"; wait; true");
-    let out = probe_exec_bounded(&attacker(), &script, &[("T", &t), ("T2", &other)], 80)?;
+    let out = probe_exec_bounded(&attacker(), &script, &[("T", &t), ("TOTHER", &other)], 80)?;
     ensure!(
         field(&out, "OTHER") == Some("200"),
         "the second token was not served while the first held its share: {out}"
@@ -508,7 +508,7 @@ fn one_token_cannot_exhaust_the_budget_for_another() -> Result<()> {
         "the fifth 8 MiB body on one token was not refused 503: {out}"
     );
     ensure!(
-        field(&out, "RETRY").map_or(false, |v| !v.is_empty()),
+        field(&out, "RETRY").is_some_and(|v| !v.is_empty()),
         "the 503 carried no Retry-After: {out}"
     );
     w.finish()
@@ -566,8 +566,8 @@ fn the_probes_answer_while_many_connections_are_held() -> Result<()> {
     );
     let script = format!("{tunnel} {batch} {batch} sleep 5; echo TUNNEL_OK=$(grep -c '^R 200' /tmp/tunnel 2>/dev/null); echo DONE=1");
     let spec = attacker();
-    let t2 = t.clone();
-    let hold = std::thread::spawn(move || run(&spec, &script, &t2, 100));
+    let held = t.clone();
+    let hold = std::thread::spawn(move || run(&spec, &script, &held, 100));
     std::thread::sleep(Duration::from_secs(8));
     for _ in 0..5 {
         ensure!(
