@@ -1451,13 +1451,14 @@ fn k8s_13_file_backend_answers_backend_read_only() -> Result<()> {
 fn zz_restore_default_cluster() -> Result<()> {
     let s = ssb();
     sweep(s);
-    // The per-user roles bound to the device instance and the cap grants this file added are removed (SQL: the admin port-forward may
-    // be dead after the restarts above), so a later file starts from the ceiling it found.
+    // The per-user roles bound to the device instance and the cap's secret grant are removed (SQL: the admin port-forward may
+    // be dead after the restarts above), so a later file does not inherit the secret grant.
     psql_scalar("DELETE FROM role WHERE name IN ('ssb-role-a', 'ssb-role-b')")?;
-    let granted = CEILING.iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(", ");
-    psql_scalar(&format!(
-        "DELETE FROM role_permission WHERE verb = 'invoke' AND resource IN ({granted}) AND role_id IN (SELECT id FROM role WHERE name = 'attested-ceiling')"
-    ))?;
+    // Only the grant the secret gate needs is taken back; the rest of CEILING stays as earlier runs of this file left it, which
+    // files that run later may rely on.
+    psql_scalar(
+        "DELETE FROM role_permission WHERE verb = 'invoke' AND resource = 'secret:user' AND role_id IN (SELECT id FROM role WHERE name = 'attested-ceiling')",
+    )?;
     ensure_backend("file")?;
     ensure_policy(true)?;
     ensure!(
