@@ -16,7 +16,9 @@ const SOURCE: &str = "crates/store/src/audit.rs";
 
 const SEVERAL: &str = "When exactly one guard rewrites, the other guards that ran are called once more with the rewritten arguments (the rewriting guard is not asked again). A deny or a closed failure on that pass refuses the call, a second rewrite refuses it as `tool call refused: guards disagree`, and an `ask` holds it for approval together with any first-pass ask. There is no third pass.";
 const OPEN: &str = "A peer guard with `on_error: \"open\"` that fails or times out on that pass contributes nothing and writes no row, as on the first pass.";
-const AUDIT: &str = "A rewritten call also writes `call_rewritten_digest;args_sha256=<first 16 hex of the SHA-256 of the rewritten arguments in compact JSON with sorted keys>` (verdict `allow`) right after its `call_rewritten` row, so an audit reader can tie the call to the arguments it ran with. The arguments themselves are never written. An audit query that matches `call_rewritten%` now sees two rows per rewritten call; match the exact string `call_rewritten` for one.";
+const AUDIT: &str = "A rewritten call also writes `call_rewritten_digest;args_sha256=<first 16 hex of the SHA-256 of the rewritten arguments in compact JSON with sorted keys, the canonical form the approval prompt hashes, with bidi and invisible characters escaped as lowercase `\\uXXXX`>` (verdict `allow`) right after its `call_rewritten` row, so an audit reader can tie the call to the arguments it ran with. The arguments themselves are never written. An audit query that matches `call_rewritten%` now sees two rows per rewritten call; match the exact string `call_rewritten` for one.";
+const ECHO: &str = "`guard-call-evade` (rewrite once, replacing each occurrence with `guard-call-evaded`), `guard-call-tag` (append ` [tagged]` to each string containing it; the trigger survives, so a second guard that also rewrites the call makes the second pass refuse it as ambiguous),";
+const ECHO_PEER: &str = "An echo endpoint registered with `?peer=1` is a peer guard: it never rewrites or asks, denies `guard-call-evaded` and passes everything else.";
 const NOTE: &str = "The `arguments were modified by guard <cap>` note is also applied after the result guards, so a `replace` or a withhold from any guard, the rewriter included, does not remove it.";
 const ASK: &str = "When another guard asks on the rewritten arguments, the prompt shows the final (rewritten) arguments and the approval is bound to them; a guard that asks on both passes is one entry with one `call_asked` row, carrying its second-pass reason.";
 const LIMIT: &str = "A rewriting guard is not asked about its own output, so a guard that rewrites must validate what it produces.";
@@ -103,6 +105,8 @@ fn the_author_guide_documents_the_second_pass() {
             MCP,
             ONE_FIRST,
             DIGEST_FIRST,
+            ECHO,
+            ECHO_PEER,
         ],
     );
     // the 5n-3 sentences sit in 5n-3 and the 5n-4 one in 5n-4
@@ -252,6 +256,7 @@ fn new_text() -> Vec<(&'static str, String)> {
         ("several", SEVERAL.to_string()),
         ("open", OPEN.to_string()),
         ("audit", AUDIT.to_string()),
+        ("echo", format!("{ECHO} {ECHO_PEER}")),
         ("note", NOTE.to_string()),
         ("ask", ASK.to_string()),
         ("limit", LIMIT.to_string()),
