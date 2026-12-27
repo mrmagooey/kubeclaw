@@ -133,6 +133,8 @@ pub fn validate_trigger(trigger: &Trigger) -> anyhow::Result<()> {
 /// refuses, or the delete commits first and this insert simply targets an
 /// id that's already gone (existing behavior for scheduling against an
 /// unknown/deleted channel -- unrelated to this fix).
+///
+/// Uncapped: fixtures and tests only. Production code calls `create_schedule_capped`.
 pub async fn create_schedule(
     pool: &PgPool,
     principal: PrincipalId,
@@ -141,17 +143,79 @@ pub async fn create_schedule(
     payload: &str,
     trigger: Trigger,
 ) -> anyhow::Result<ScheduleId> {
+    match insert_schedule(
+        pool,
+        principal,
+        channel_instance,
+        conversation_ref,
+        payload,
+        trigger,
+        false,
+    )
+    .await?
+    {
+        CreateOutcome::Created { id, .. } => Ok(id),
+        CreateOutcome::CapReached => unreachable!("an uncapped insert never reports the cap"),
+    }
+}
+
+/// The most active schedules one principal may hold (the anonymous principal: per channel instance).
+pub const MAX_ACTIVE_SCHEDULES: i64 = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateOutcome {
+    Created { id: ScheduleId, active: i64 },
+    CapReached,
+}
+
+/// What a cap count is scoped to and whether the per-principal lock is taken: a named principal is counted across all
+/// its channel instances under `schedule_principal:<id>`; the anonymous principal is shared by every sender of an
+/// instance, so it is counted per instance and takes the instance lock alone.
+fn cap_scope(principal: PrincipalId) -> (bool, bool) {
+    let anonymous = principal.0 == crate::ANONYMOUS_PRINCIPAL;
+    (anonymous, !anonymous)
+}
+
+/// Creates a schedule row like `create_schedule`, refusing the 33rd active one. Lock order inside the transaction:
+/// `channel_instance:<id>`, then (named principal only) `schedule_principal:<id>`; then the count, then the insert.
+/// A cancelled, failed or retired one-shot schedule is not active. `CapReached` writes nothing.
+pub async fn create_schedule_capped(
+    pool: &PgPool,
+    principal: PrincipalId,
+    channel_instance: &str,
+    conversation_ref: &str,
+    payload: &str,
+    trigger: Trigger,
+) -> anyhow::Result<CreateOutcome> {
+    insert_schedule(
+        pool,
+        principal,
+        channel_instance,
+        conversation_ref,
+        payload,
+        trigger,
+        true,
+    )
+    .await
+}
+
+async fn insert_schedule(
+    pool: &PgPool,
+    principal: PrincipalId,
+    channel_instance: &str,
+    conversation_ref: &str,
+    payload: &str,
+    trigger: Trigger,
+    capped: bool,
+) -> anyhow::Result<CreateOutcome> {
     let next_fire_at = initial_next_fire_at(&trigger)?;
     let (trigger_kind, cron_expr, run_at): (&str, Option<String>, Option<DateTime<Utc>>) =
         match trigger {
             Trigger::Cron(expr) => ("cron", Some(expr), None),
             Trigger::OneShot(at) => ("one_shot", None, Some(at)),
         };
-    // `payload` is model-supplied (see this function's own doc comment
-    // above) and binds to a TEXT column -- PostgreSQL rejects a raw NUL
-    // byte outright at INSERT time (`crate::text`'s module doc), which
-    // would otherwise mean this scheduled turn silently fails to be
-    // created at all.
+    // `payload` is model-supplied (see `create_schedule`'s doc comment) and binds to a TEXT column -- PostgreSQL
+    // rejects a raw NUL byte outright at INSERT time (`crate::text`'s module doc).
     let payload = scrub_nul_str(payload);
 
     let mut tx = pool.begin().await?;
@@ -159,6 +223,29 @@ pub async fn create_schedule(
         .bind(format!("channel_instance:{channel_instance}"))
         .execute(&mut *tx)
         .await?;
+
+    let mut before = 0;
+    if capped {
+        let (per_instance, principal_lock) = cap_scope(principal);
+        if principal_lock {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(format!("schedule_principal:{}", principal.0))
+                .execute(&mut *tx)
+                .await?;
+        }
+        before = sqlx::query_scalar(
+            "SELECT count(*) FROM schedule WHERE principal = $1 \
+             AND ($2::text IS NULL OR channel_instance_id = $2) \
+             AND cancelled_at IS NULL AND failed_reason IS NULL AND next_fire_at < 'infinity'::timestamptz",
+        )
+        .bind(principal.0)
+        .bind(per_instance.then_some(channel_instance))
+        .fetch_one(&mut *tx)
+        .await?;
+        if before >= MAX_ACTIVE_SCHEDULES {
+            return Ok(CreateOutcome::CapReached);
+        }
+    }
 
     let id: uuid::Uuid = sqlx::query_scalar(
         r#"
@@ -180,7 +267,10 @@ pub async fn create_schedule(
     .await?;
 
     tx.commit().await?;
-    Ok(ScheduleId(id))
+    Ok(CreateOutcome::Created {
+        id: ScheduleId(id),
+        active: before + 1,
+    })
 }
 
 /// Grants the creating principal, and its channel's ceiling, `invoke` on
@@ -866,5 +956,20 @@ mod tests {
         assert_eq!(ScheduleStatus::Active.as_str(), "active");
         assert_eq!(ScheduleStatus::Failed.as_str(), "failed");
         assert_eq!(ScheduleStatus::Cancelled.as_str(), "cancelled");
+    }
+
+    #[test]
+    fn the_cap_is_32() {
+        assert_eq!(MAX_ACTIVE_SCHEDULES, 32);
+    }
+
+    #[test]
+    fn cap_scope_is_the_principal_for_a_named_user_and_the_instance_for_the_anonymous_principal() {
+        // (counted per instance, takes the principal lock)
+        assert_eq!(
+            cap_scope(PrincipalId(crate::ANONYMOUS_PRINCIPAL)),
+            (true, false)
+        );
+        assert_eq!(cap_scope(PrincipalId(uuid::Uuid::new_v4())), (false, true));
     }
 }

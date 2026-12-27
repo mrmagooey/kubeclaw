@@ -25,7 +25,7 @@ use crate::turn::control::{Admission, Owner, SlotGuard, SlotKey};
 use crate::turn::{TurnContext, TurnDeps};
 use crate::RouteOutcome;
 use futures::FutureExt;
-use kubeclaw_store::schedule::{ScheduleId, ScheduleRow, Trigger};
+use kubeclaw_store::schedule::{CreateOutcome, ScheduleId, ScheduleRow, Trigger};
 use serde::Deserialize;
 use crate::turn::tools::{user_bail, user_err};
 
@@ -38,6 +38,9 @@ pub use lifecycle::{
 };
 
 pub const SCHEDULE_TURN_TOOL: &str = "kubeclaw/schedule_turn";
+
+/// The refusal for the 33rd active schedule of one principal (the anonymous principal: of one instance).
+pub const SCHEDULE_CAP_REACHED: &str = "kubeclaw/schedule_turn: you have reached the limit of 32 active schedules, counted across all your conversations; cancel one with kubeclaw/cancel_schedule in the conversation it belongs to before creating another";
 
 const SCHEDULE_TURN_DESCRIPTION: &str =
     "Schedule a future turn in THIS conversation, running as yourself, \
@@ -152,7 +155,7 @@ pub async fn handle_schedule_turn(
     // `ctx`, never from `args`. `args` contributed nothing but `payload` and
     // the trigger above -- there was never an opportunity for the model's
     // JSON to reach this call.
-    let id = kubeclaw_store::schedule::create_schedule(
+    let (id, active) = match kubeclaw_store::schedule::create_schedule_capped(
         pool,
         ctx.principal,
         &ctx.channel_instance,
@@ -160,7 +163,12 @@ pub async fn handle_schedule_turn(
         &args.payload,
         trigger,
     )
-    .await?;
+    .await?
+    {
+        CreateOutcome::Created { id, active } => (id, active),
+        CreateOutcome::CapReached => user_bail!("{SCHEDULE_CAP_REACHED}"),
+    };
+    tracing::debug!(active, "schedule created");
 
     // Without this, `fire_one`'s fire-time `authorize()` call (below) would
     // deny every schedule the instant it fires: `schedule:<id>` is a brand
@@ -544,5 +552,23 @@ impl crate::turn::tools::BuiltinTool for ScheduleTurnBuiltin {
         _meta: crate::turn::tools::CallMeta,
     ) -> anyhow::Result<serde_json::Value> {
         handle_schedule_turn(&self.pool, ctx, arguments).await
+    }
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+
+    #[test]
+    fn the_cap_refusal_names_the_store_limit_and_the_cancel_tool() {
+        let limit = kubeclaw_store::schedule::MAX_ACTIVE_SCHEDULES;
+        assert_eq!(limit, 32);
+        assert_eq!(
+            SCHEDULE_CAP_REACHED,
+            format!(
+                "kubeclaw/schedule_turn: you have reached the limit of {limit} active schedules, counted across all your conversations; cancel one with kubeclaw/cancel_schedule in the conversation it belongs to before creating another"
+            )
+        );
+        assert!(SCHEDULE_CAP_REACHED.contains(lifecycle::CANCEL_SCHEDULE_TOOL));
     }
 }

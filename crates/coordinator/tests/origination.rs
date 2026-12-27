@@ -1338,3 +1338,78 @@ async fn the_owner_cancelling_a_scheduled_turn_ends_it_and_the_schedule_fires_ag
 async fn an_admin_cancelling_a_scheduled_turn_ends_it_and_the_schedule_fires_again() {
     cancel_a_scheduled_turn(true).await;
 }
+
+/// The 33rd active schedule of one principal is refused with the fixed model-facing text, spends the creation token, and
+/// writes nothing.
+#[tokio::test]
+async fn the_cap_error_is_model_facing_and_spends_the_token() {
+    let (pool, _db) = test_pool().await;
+    let principal = insert_user(&pool, "cap-user").await;
+    insert_channel(&pool, "cap-channel").await;
+    let conversation = load_or_create_conversation(&pool, "cap-channel", "cap-conv")
+        .await
+        .expect("load_or_create_conversation");
+    insert_principal_bucket(&pool, principal.0, "schedule_create", 5.0).await;
+    for _ in 0..31 {
+        kubeclaw_store::schedule::create_schedule(
+            &pool,
+            principal,
+            "cap-channel",
+            "cap-conv",
+            "filler",
+            kubeclaw_store::schedule::Trigger::Cron("0 0 * * * *".to_string()),
+        )
+        .await
+        .expect("uncapped filler");
+    }
+    let ctx = TurnContext {
+        started_via: None,
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
+        native_identity: None,
+        native_message_id: None,
+        origin: Default::default(),
+        conversation,
+        principal,
+        channel_instance: "cap-channel".to_string(),
+        conversation_ref: "cap-conv".to_string(),
+        turn_id: TurnId("turn-cap".to_string()),
+    };
+    let args = serde_json::json!({ "payload": "p", "cron": "0 0 * * * *" });
+    // Control: the 32nd is created.
+    handle_schedule_turn(&pool, &ctx, args.clone())
+        .await
+        .expect("the 32nd schedule is created");
+    let tokens = |pool: &PgPool| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, f64>("SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'schedule_create'")
+                .bind(principal.0)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let before = tokens(&pool).await;
+    let err = handle_schedule_turn(&pool, &ctx, args)
+        .await
+        .expect_err("the 33rd is refused");
+    assert_eq!(
+        err.to_string(),
+        kubeclaw_coordinator::schedule::SCHEDULE_CAP_REACHED
+    );
+    assert!(err.to_string().contains("32"));
+    assert!(
+        err.downcast_ref::<kubeclaw_coordinator::turn::tools::ToolError>()
+            .is_some(),
+        "the refusal is a user-facing tool error"
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM schedule")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 32);
+    assert!(
+        tokens(&pool).await < before,
+        "the refused call spent its creation token"
+    );
+}
