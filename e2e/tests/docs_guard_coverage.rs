@@ -683,7 +683,7 @@ fn project_state_has_the_row_numbers_and_risks_582_to_586() {
         (
             586,
             &[
-                "Nested `/mcp` results reach no `on_tool_result` guard in user and task mode",
+                "Nested `/mcp` results reach no `on_tool_result` guard in user, task and service mode",
                 "`apply_to_nested: true`",
                 "default false",
                 "risk 499",
