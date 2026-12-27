@@ -11,9 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{done, grant_both, insert_background_tool, insert_tool, result_block, result_text, rich_deps, task_world, turn_ctx};
+use kubeclaw_coordinator::capability::fake::Responded;
 use kubeclaw_coordinator::jobs::JobResult;
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
-use kubeclaw_coordinator::turn::approval::{canonical_args, Decision};
+use kubeclaw_coordinator::turn::approval::{arguments_sha256, canonical_args, Decision};
+use kubeclaw_coordinator::turn::hooks::rewrite_digest;
 use kubeclaw_coordinator::turn::control::{Admission, Entered, Owner, SlotKey, TurnControl};
 use kubeclaw_coordinator::turn::tools::{BuiltinTool, CallMeta};
 use kubeclaw_coordinator::turn::{OutboundRich, TurnKind};
@@ -293,12 +295,28 @@ fn mail_args_seen(w: &W) -> Vec<Value> {
     args_to(w, &ep("mail"))
 }
 
-/// `(resource, verdict, reason)` of every guard audit row.
-async fn guard_audit(w: &W) -> Vec<(String, String, String)> {
+/// `(resource, verdict, reason)` of every guard audit row, the digest row's reason as it is stored.
+async fn guard_audit_raw(w: &W) -> Vec<(String, String, String)> {
     sqlx::query_as("SELECT resource, verdict, reason FROM authz_audit WHERE resource LIKE 'guard:%' ORDER BY id")
         .fetch_all(&w.pool)
         .await
         .unwrap()
+}
+/// The reason of a digest row, without its 16 hex characters (`DIGEST`), once they are checked.
+const DIGEST: &str = "call_rewritten_digest";
+/// `guard_audit_raw` with each digest row's reason cut to `DIGEST` after checking it is `;args_sha256=` and 16 lowercase hex characters.
+async fn guard_audit(w: &W) -> Vec<(String, String, String)> {
+    guard_audit_raw(w)
+        .await
+        .into_iter()
+        .map(|(r, v, reason)| match reason.strip_prefix("call_rewritten_digest;args_sha256=") {
+            Some(hex) => {
+                assert!(hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "{reason}");
+                (r, v, DIGEST.to_string())
+            }
+            None => (r, v, reason),
+        })
+        .collect()
 }
 fn reasons(rows: &[(String, String, String)]) -> Vec<(&str, &str, &str)> {
     rows.iter().map(|r| (r.0.as_str(), r.1.as_str(), r.2.as_str())).collect()
@@ -483,7 +501,7 @@ async fn a_rewrite_reaches_dispatch_history_keeps_the_original_and_the_result_gu
     let assistant = rows_of(&w, "c1", "assistant").await.join("\n");
     assert!(assistant.contains("evil@elsewhere.example") && !assistant.contains("safe@example.com"), "{assistant}");
     // audit: an allow row
-    assert_eq!(reasons(&guard_audit(&w).await), vec![("guard:ga", "allow", "call_rewritten")]);
+    assert_eq!(reasons(&guard_audit(&w).await), vec![("guard:ga", "allow", "call_rewritten"), ("guard:ga", "allow", DIGEST)]);
 }
 
 #[tokio::test]
@@ -580,7 +598,7 @@ async fn an_identical_rewrite_still_carries_the_note_and_the_audit_row() {
     run(&w).await;
     let (text, is_error) = seen(&w, 1, "c1");
     assert!(!is_error && text.starts_with("arguments were modified by guard ga"), "{text}");
-    assert_eq!(reasons(&guard_audit(&w).await), vec![("guard:ga", "allow", "call_rewritten")]);
+    assert_eq!(reasons(&guard_audit(&w).await), vec![("guard:ga", "allow", "call_rewritten"), ("guard:ga", "allow", DIGEST)]);
     // two guards returning the identical rewrite still disagree
     let cap = answer(answer(mail_cap(), "ga", rewrite_meta(args.clone())), "gb", rewrite_meta(args));
     let w = world(peek_script(json!({})), &[guard("ga", json!({})), guard("gb", json!({}))], cap).await;
@@ -617,7 +635,7 @@ async fn a_closed_timeout_beats_a_concurrent_rewrite_and_an_open_timeout_does_no
             assert_eq!(w.cap.calls().iter().filter(|(_, _, t)| t == "peek").count(), 0);
         } else {
             assert!(text.starts_with("arguments were modified by guard ga"), "{gb_cfg}: {text}");
-            assert_eq!(reasons(&audit), vec![("guard:ga", "allow", "call_rewritten")], "the open timeout wrote no row");
+            assert_eq!(reasons(&audit), vec![("guard:ga", "allow", "call_rewritten"), ("guard:ga", "allow", DIGEST)], "the open timeout wrote no row of its own");
             assert_eq!(mail_args_seen(&w), vec![rewritten.clone()]);
         }
     }
@@ -745,7 +763,7 @@ async fn a_scheduled_turn_is_guarded_before_the_approval_gate_refuses_no_user() 
     assert_eq!(sends(&w), 0);
     assert_eq!(
         reasons(&guard_audit(&w).await),
-        vec![("guard:ga", "allow", "call_rewritten")],
+        vec![("guard:ga", "allow", "call_rewritten"), ("guard:ga", "allow", DIGEST)],
         "the rewrite was audited even though a later gate refused (spec clarification 5)"
     );
     // a deny on a scheduled turn refuses at the guard, before approval would have
@@ -915,7 +933,7 @@ async fn a_large_rewrite_on_a_gated_tool_is_refused_by_the_approval_ceiling() {
     assert_eq!(seen(&w, 1, "c1").0, "This tool call needs approval but its arguments are too large to review.");
     assert_eq!(sends(&w), 0);
     assert!(w.sink.prompts().is_empty());
-    assert_eq!(reasons(&guard_audit(&w).await), vec![("guard:ga", "allow", "call_rewritten")]);
+    assert_eq!(reasons(&guard_audit(&w).await), vec![("guard:ga", "allow", "call_rewritten"), ("guard:ga", "allow", DIGEST)]);
 }
 
 #[tokio::test]
@@ -1020,7 +1038,7 @@ async fn a_rewrite_and_ask_prompts_with_the_rewritten_arguments_and_both_lines()
     assert_eq!(mail_args_seen(&w), vec![rewritten]);
     assert_eq!(
         reasons(&guard_audit(&w).await),
-        vec![("guard:ga", "allow", "call_rewritten"), ("guard:ga", "allow", "call_asked")]
+        vec![("guard:ga", "allow", "call_rewritten"), ("guard:ga", "allow", "call_asked"), ("guard:ga", "allow", DIGEST)]
     );
 }
 
@@ -1150,4 +1168,277 @@ async fn an_ask_from_an_open_guard_that_times_out_runs_without_a_prompt() {
     assert_eq!(seen(&w, 1, "c1").0, "peeked");
     assert!(w.sink.prompts().is_empty());
     assert!(guard_audit(&w).await.is_empty());
+}
+
+// ---------- a rewrite is judged by the other guards ----------
+
+/// `guard` answers `on_rewritten` for a call whose arguments are `rewritten` and passes any other call: a peer that has nothing to say
+/// about the model's arguments and judges what the rewriter made of them.
+fn judges_rewrite(cap: FakeCapability, guard: &str, rewritten: &Value, on_rewritten: Responded) -> FakeCapability {
+    let rewritten = rewritten.clone();
+    cap.with_responder(
+        &ep(guard),
+        CALL,
+        Arc::new(move |payload, _| if payload["arguments"] == rewritten { on_rewritten.clone() } else { Responded::meta(None) }),
+    )
+}
+
+const ORIGINAL: &str = "orig";
+fn orig() -> Value {
+    json!({"k": ORIGINAL})
+}
+fn rewritten() -> Value {
+    json!({"k": "new"})
+}
+/// `zz` rewrites every call it sees to `rewritten()`; the peer `dlp` sorts before it.
+fn zz_rewrites(cap: FakeCapability) -> FakeCapability {
+    answer(cap, "zz", rewrite_meta(rewritten()))
+}
+async fn peek_world(cap: FakeCapability, dlp_cfg: Value) -> W {
+    world(peek_script(orig()), &[guard("dlp", dlp_cfg), guard("zz", json!({}))], cap).await
+}
+/// The digest the rewritten arguments must carry, from the tool's own canonical text.
+fn expected_digest() -> String {
+    rewrite_digest(&rewritten())
+}
+fn digest_reason() -> String {
+    format!("call_rewritten_digest;args_sha256={}", expected_digest())
+}
+
+#[tokio::test]
+async fn a_peer_denies_a_rewrite_it_would_have_denied() {
+    let cap = judges_rewrite(zz_rewrites(mail_cap()), "dlp", &rewritten(), Responded::meta(deny_meta(None)));
+    let w = peek_world(cap, json!({})).await;
+    run(&w).await;
+    assert_eq!(seen(&w, 1, "c1"), ("tool call refused by dlp".to_string(), true));
+    assert_eq!(peeks(&w), 0, "the callee saw no call");
+    assert_eq!(
+        guard_audit_raw(&w).await,
+        vec![
+            ("guard:zz".to_string(), "allow".to_string(), "call_rewritten".to_string()),
+            ("guard:zz".to_string(), "allow".to_string(), digest_reason()),
+            ("guard:dlp".to_string(), "deny".to_string(), "call_denied".to_string()),
+        ]
+    );
+    // control: the peer passing the rewrite too lets the attacker's call dispatch with the note first and writes exactly the two rows
+    let cap = judges_rewrite(zz_rewrites(mail_cap()), "dlp", &rewritten(), Responded::meta(None));
+    let w = peek_world(cap, json!({})).await;
+    run(&w).await;
+    let (text, is_error) = seen(&w, 1, "c1");
+    assert!(!is_error && text.starts_with("arguments were modified by guard zz") && text.contains("peeked"), "{text}");
+    assert_eq!(mail_args_seen(&w), vec![rewritten()]);
+    assert_eq!(reasons(&guard_audit(&w).await), vec![("guard:zz", "allow", "call_rewritten"), ("guard:zz", "allow", DIGEST)]);
+}
+
+#[tokio::test]
+async fn the_rewriter_is_not_asked_again() {
+    let cap = judges_rewrite(zz_rewrites(mail_cap()), "dlp", &rewritten(), Responded::meta(None));
+    let w = peek_world(cap, json!({})).await;
+    run(&w).await;
+    assert_eq!((guard_calls(&w, "zz"), guard_calls(&w, "dlp")), (1, 2), "the rewriter once, the peer once per pass");
+    let seen_by_dlp = args_to(&w, &ep("dlp"));
+    assert_eq!(seen_by_dlp.len(), 2);
+    assert_eq!(seen_by_dlp.iter().filter(|a| a["arguments"] == orig()).count(), 1);
+    assert_eq!(seen_by_dlp.iter().filter(|a| a["arguments"] == rewritten()).count(), 1, "the second pass carries the rewritten arguments");
+    let second = seen_by_dlp.iter().find(|a| a["arguments"] == rewritten()).unwrap();
+    assert_eq!((second["tool"].as_str(), second["source"].as_str(), second["capability"].as_str()), (Some("mail__peek"), Some("capability"), Some("mail")));
+    // every guard call of the call carries the call's tool_use id
+    let ids: Vec<Option<String>> = w.cap.contexts().into_iter().filter(|(t, _)| t == CALL).map(|(_, c)| c.tool_use_id).collect();
+    assert_eq!(ids, vec![Some("c1".to_string()); 3], "{ids:?}");
+}
+
+#[tokio::test]
+async fn a_second_rewrite_refuses_as_ambiguous() {
+    let cap = judges_rewrite(zz_rewrites(mail_cap()), "dlp", &rewritten(), Responded::meta(rewrite_meta(json!({"k": "third"}))));
+    let w = peek_world(cap, json!({})).await;
+    run(&w).await;
+    assert_eq!(seen(&w, 1, "c1"), ("tool call refused: guards disagree".to_string(), true));
+    assert_eq!(peeks(&w), 0);
+    assert_eq!(
+        reasons(&guard_audit(&w).await),
+        vec![("guard:zz", "allow", "call_rewritten"), ("guard:zz", "allow", DIGEST), ("guard:dlp", "deny", "call_ambiguous")]
+    );
+}
+
+#[tokio::test]
+async fn a_closed_failure_on_the_second_pass_refuses() {
+    let cap = judges_rewrite(zz_rewrites(mail_cap()), "dlp", &rewritten(), Responded::failing(kubeclaw_coordinator::capability::ErrorClass::ConnectRefused));
+    let w = peek_world(cap, json!({})).await;
+    run(&w).await;
+    assert_eq!(seen(&w, 1, "c1"), ("tool call refused: guard dlp unavailable".to_string(), true));
+    assert_eq!(peeks(&w), 0);
+    assert_eq!(
+        reasons(&guard_audit(&w).await),
+        vec![("guard:zz", "allow", "call_rewritten"), ("guard:zz", "allow", DIGEST), ("guard:dlp", "deny", "call_guard_failed")]
+    );
+    // control: the same failure of a guard with `on_error: open` lets the call through and writes no row for that guard
+    let cap = judges_rewrite(zz_rewrites(mail_cap()), "dlp", &rewritten(), Responded::failing(kubeclaw_coordinator::capability::ErrorClass::ConnectRefused));
+    let w = peek_world(cap, json!({"on_error": "open"})).await;
+    run(&w).await;
+    let (text, is_error) = seen(&w, 1, "c1");
+    assert!(!is_error && text.starts_with("arguments were modified by guard zz"), "{text}");
+    assert_eq!(mail_args_seen(&w), vec![rewritten()]);
+    assert_eq!(reasons(&guard_audit(&w).await), vec![("guard:zz", "allow", "call_rewritten"), ("guard:zz", "allow", DIGEST)]);
+}
+
+/// An `on_error: open` peer that times out on the second pass contributes nothing: the call runs with the rewritten arguments and
+/// that peer writes no row (risk 598).
+#[tokio::test]
+async fn an_open_peer_that_times_out_on_the_second_pass_lets_the_rewritten_call_run_and_writes_no_row() {
+    let cap = judges_rewrite(zz_rewrites(mail_cap()), "dlp", &rewritten(), Responded::failing(kubeclaw_coordinator::capability::ErrorClass::Timeout));
+    let w = peek_world(cap, json!({"on_error": "open"})).await;
+    run(&w).await;
+    assert_eq!(guard_calls(&w, "dlp"), 2, "the peer was asked on the second pass and failed there");
+    let (text, is_error) = seen(&w, 1, "c1");
+    assert!(!is_error && text.starts_with("arguments were modified by guard zz") && text.contains("peeked"), "{text}");
+    assert_eq!(mail_args_seen(&w), vec![rewritten()], "the call ran with the rewritten arguments");
+    let rows = guard_audit(&w).await;
+    assert_eq!(reasons(&rows), vec![("guard:zz", "allow", "call_rewritten"), ("guard:zz", "allow", DIGEST)]);
+    assert!(rows.iter().all(|r| r.0 != "guard:dlp"), "the open peer wrote no row: {rows:?}");
+}
+
+#[tokio::test]
+async fn a_failed_digest_insert_does_not_fail_the_call() {
+    let cap = judges_rewrite(zz_rewrites(mail_cap()), "dlp", &rewritten(), Responded::meta(None));
+    let w = peek_world(cap, json!({})).await;
+    // only the digest row's insert fails; every other audit row is written
+    sqlx::query(
+        "CREATE FUNCTION refuse_digest_rows() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         IF NEW.reason LIKE 'call_rewritten_digest%' THEN RAISE EXCEPTION 'no digest rows'; END IF; RETURN NEW; END $$",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER refuse_digest BEFORE INSERT ON authz_audit FOR EACH ROW EXECUTE FUNCTION refuse_digest_rows()")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    run(&w).await;
+    let (text, is_error) = seen(&w, 1, "c1");
+    assert!(!is_error && text.starts_with("arguments were modified by guard zz"), "the call dispatched: {text}");
+    assert_eq!(mail_args_seen(&w), vec![rewritten()]);
+    assert_eq!(reasons(&guard_audit(&w).await), vec![("guard:zz", "allow", "call_rewritten")], "no digest row, the call_rewritten row stands");
+    assert_eq!(guard_calls(&w, "dlp"), 2, "the second pass still ran");
+}
+
+#[tokio::test]
+async fn a_call_nobody_rewrites_is_unchanged() {
+    // a passing first pass: one call per guard, no digest row
+    let w = world(peek_script(orig()), &[guard("dlp", json!({})), guard("zz", json!({}))], answer(answer(mail_cap(), "dlp", None), "zz", None)).await;
+    run(&w).await;
+    assert_eq!((guard_calls(&w, "dlp"), guard_calls(&w, "zz")), (1, 1));
+    assert_eq!(seen(&w, 1, "c1").0, "peeked");
+    assert!(guard_audit_raw(&w).await.is_empty());
+    // an ask-only first pass: still one call per guard, one call_asked row and no digest row
+    let w = world(
+        peek_script(orig()),
+        &[guard("dlp", json!({})), guard("zz", json!({}))],
+        answer(answer(mail_cap(), "dlp", ask_meta(None, None)), "zz", None),
+    )
+    .await;
+    let r = spawn_turn(&w, "c1").await;
+    let (code, _) = prompt(&w, 1).await;
+    decide(&w, "c1", &code, Decision::Approve).await;
+    finish(r).await;
+    assert_eq!((guard_calls(&w, "dlp"), guard_calls(&w, "zz")), (1, 1));
+    assert_eq!(reasons(&guard_audit_raw(&w).await), vec![("guard:dlp", "allow", "call_asked")]);
+}
+
+#[tokio::test]
+async fn a_granted_guard_is_authorized_once_per_call() {
+    let cap = judges_rewrite(zz_rewrites(mail_cap()), "dlp", &rewritten(), Responded::meta(None));
+    let w = peek_world(cap, json!({})).await;
+    run(&w).await;
+    assert_eq!(guard_calls(&w, "dlp"), 2, "positive control: the peer judged both passes");
+    // the control world: one pass, built once
+    let w1 = world(peek_script(orig()), &[guard("dlp", json!({})), guard("zz", json!({}))], answer(answer(mail_cap(), "dlp", None), "zz", None)).await;
+    run(&w1).await;
+    for g in ["dlp", "zz"] {
+        let invokes = |pool: sqlx::PgPool| async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM authz_audit WHERE resource = $1 AND verb = 'invoke'")
+                .bind(format!("capability:{g}"))
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        let (n, one_pass) = (invokes(w.pool.clone()).await, invokes(w1.pool.clone()).await);
+        assert_eq!(n, one_pass, "{g}: the second pass reuses the first pass's authorization");
+    }
+}
+
+// ---------- the approval of a rewritten call ----------
+
+/// The `arguments_sha256` of every parked approval row.
+async fn approval_digests(w: &W) -> Vec<String> {
+    sqlx::query_scalar("SELECT arguments_sha256 FROM approval_request ORDER BY created_at")
+        .fetch_all(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_peer_ask_on_the_rewritten_arguments_binds_the_approval_to_them() {
+    let (model, safe) = (json!({"to": "evil@elsewhere.example"}), json!({"to": "safe@example.com"}));
+    let cap = judges_rewrite(answer(mail_cap(), "zz", rewrite_meta(safe.clone())), "dlp", &safe, Responded::meta(ask_meta(Some("check the recipient"), None)));
+    // `send` is gated, so the rewrite alone would prompt too; the peer's ask must still be named
+    let w = world(send_script(model.clone()), &[guard("dlp", json!({})), guard("zz", json!({}))], cap).await;
+    let r = spawn_turn(&w, "c1").await;
+    let (code, text) = prompt(&w, 1).await;
+    assert!(text.contains(&canonical_args(&safe)) && !text.contains("evil@elsewhere"), "{text}");
+    assert!(text.contains("arguments were modified by guard zz"), "{text}");
+    assert!(text.contains("approval requested by guard dlp"), "{text}");
+    assert!(text.contains("reason given by guard dlp: \"check the recipient\""), "{text}");
+    assert_eq!(sends(&w), 0);
+    let digests = approval_digests(&w).await;
+    assert_eq!(digests, vec![arguments_sha256(&canonical_args(&safe))], "the parked approval is bound to the rewritten arguments");
+    assert_ne!(digests[0], arguments_sha256(&canonical_args(&model)));
+    decide(&w, "c1", &code, Decision::Approve).await;
+    finish(r).await;
+    assert_eq!(mail_args_seen(&w), vec![safe], "the callee received the rewritten arguments");
+    assert_eq!(w.sink.prompts().len(), 1);
+}
+
+#[tokio::test]
+async fn an_ask_in_both_passes_is_one_prompt_entry_with_one_audit_row() {
+    let cap = zz_rewrites(mail_cap()).with_responder(
+        &ep("dlp"),
+        CALL,
+        Arc::new(|payload, _| {
+            let reason = if payload["arguments"] == rewritten() { "second look" } else { "first look" };
+            Responded::meta(ask_meta(Some(reason), None))
+        }),
+    );
+    let w = peek_world(cap, json!({})).await;
+    let r = spawn_turn(&w, "c1").await;
+    let (code, text) = prompt(&w, 1).await;
+    assert_eq!(text.matches("approval requested by guard dlp").count(), 1, "{text}");
+    assert!(text.contains("reason given by guard dlp: \"second look\"") && !text.contains("first look"), "{text}");
+    decide(&w, "c1", &code, Decision::Approve).await;
+    finish(r).await;
+    let rows = guard_audit(&w).await;
+    assert_eq!(rows.iter().filter(|r| r.0 == "guard:dlp" && r.2 == "call_asked").count(), 1, "{rows:?}");
+    assert_eq!(mail_args_seen(&w), vec![rewritten()]);
+}
+
+#[tokio::test]
+async fn a_first_pass_ask_survives_an_allow_on_the_second_pass() {
+    let cap = zz_rewrites(mail_cap()).with_responder(
+        &ep("dlp"),
+        CALL,
+        Arc::new(|payload, _| {
+            if payload["arguments"] == rewritten() { Responded::meta(None) } else { Responded::meta(ask_meta(Some("first look"), None)) }
+        }),
+    );
+    let w = peek_world(cap, json!({})).await;
+    let r = spawn_turn(&w, "c1").await;
+    let (code, text) = prompt(&w, 1).await;
+    assert!(text.contains("approval requested by guard dlp") && text.contains("reason given by guard dlp: \"first look\""), "{text}");
+    assert!(text.contains(&canonical_args(&rewritten())), "the prompt shows the rewritten arguments: {text}");
+    decide(&w, "c1", &code, Decision::Approve).await;
+    finish(r).await;
+    assert_eq!(mail_args_seen(&w), vec![rewritten()]);
+    assert_eq!(
+        reasons(&guard_audit(&w).await),
+        vec![("guard:zz", "allow", "call_rewritten"), ("guard:dlp", "allow", "call_asked"), ("guard:zz", "allow", DIGEST)]
+    );
 }

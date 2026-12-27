@@ -21,6 +21,8 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
+
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use support::*;
@@ -66,6 +68,8 @@ struct RestoreEcho<'a> {
     /// `Some(None)` = confirmed absent (delete on drop); `Some(Some(m))` = put `m` back; `None` = the snapshot
     /// failed, so restore nothing rather than delete a registration that may exist.
     original: Option<Option<Value>>,
+    /// Also delete the `echo_peer` registration on drop (the peer pair test).
+    peer: bool,
 }
 
 impl<'a> RestoreEcho<'a> {
@@ -84,7 +88,13 @@ impl<'a> RestoreEcho<'a> {
                 None
             }
         };
-        RestoreEcho { admin, original }
+        RestoreEcho { admin, original, peer: false }
+    }
+
+    /// Marks that this test also registers `echo_peer`, which is deleted on drop.
+    fn with_peer(mut self) -> Self {
+        self.peer = true;
+        self
     }
 }
 
@@ -103,6 +113,17 @@ impl Drop for RestoreEcho<'_> {
         };
         if let Err(e) = result {
             eprintln!("RestoreEcho: restoring echo's registration failed: {e:#}");
+        }
+        if self.peer {
+            let gone = run_admin_cli(
+                &self.admin.binary,
+                &self.admin.addr,
+                &["registry", "delete", "capability", "--name", "echo_peer", "--token", &self.admin.token],
+                None,
+            );
+            if let Err(e) = gone {
+                eprintln!("RestoreEcho: deleting echo_peer failed: {e:#}");
+            }
         }
     }
 }
@@ -549,5 +570,103 @@ fn ensure_ok(ok: bool, what: &str, stderr: &str) -> Result<()> {
     if !ok {
         bail!("{what} failed: {stderr}");
     }
+    Ok(())
+}
+
+/// The peer guard: the SAME image and digest as `echo`, its endpoint carrying `?peer=1` so the echo router serves the peer
+/// behaviour (never rewrites, denies `guard-call-evaded`) and verifies tokens against the audience
+/// `<capability_name>_peer`, so the registration name must be `echo_peer`; declaring only the tool-call guard with `scope: "all"`.
+fn echo_peer_manifest() -> Value {
+    json!({"name": "echo_peer", "image": format!("ghcr.io/kubeclaw/echo@sha256:{DIGEST}"), "endpoint": format!("{ECHO_ENDPOINT}?peer=1"),
+           "credentials": [], "hooks": [CALL], "hook_config": {CALL: {"scope": "all", "budget_secs": 10}}})
+}
+
+/// Like `register_call`, and also registers `echo_peer` (the `all` scope needs the session to hold `admin:roles`).
+fn register_peer_pair(admin: &AdminSession, tag: &str, grants: &[&str], cfg: Value) -> Result<(ChannelHttpProcess, PortForward)> {
+    let started = register_call(admin, tag, grants, cfg)?;
+    admin_put(admin, &["registry", "put", "capability"], &echo_peer_manifest())?;
+    Ok(started)
+}
+
+/// Every guard audit row after `hw` whose resource matches `resource_like`, in id order, as (resource, verdict, reason).
+fn audit_rows_for(hw: i64, resource_like: &str) -> Result<Vec<(String, String, String)>> {
+    let joined = psql_scalar(&format!(
+        "SELECT coalesce(string_agg(resource || '~' || verdict || '~' || reason, '|' ORDER BY id), '') FROM authz_audit \
+         WHERE id > {hw} AND resource LIKE '{resource_like}'"
+    ))?;
+    Ok(joined
+        .split('|')
+        .filter(|r| !r.is_empty())
+        .map(|r| {
+            let mut p = r.splitn(3, '~');
+            let mut next = || p.next().unwrap_or_default().to_string();
+            (next(), next(), next())
+        })
+        .collect())
+}
+
+/// The first 16 hex characters of the SHA-256 of the compact, key-sorted JSON of `arguments` (serde_json's default map is sorted).
+fn digest16(arguments: &Value) -> String {
+    let full = hex::encode(Sha256::digest(arguments.to_string().as_bytes()));
+    full[..16].to_string()
+}
+
+/// Rows of `role` whose content has a string value that BEGINS with `starts` (a JSON string opens with a quote).
+fn rows_starting_with(conv: &str, role: &str, starts: &str) -> Result<i64> {
+    rows_containing(conv, role, &format!("\"{starts}"))
+}
+
+/// One guard's rewrite is judged once more by the other guard: a peer that would deny the rewritten arguments refuses the
+/// call, a peer that passes lets it through with the note, the rewriter is not asked again, and the note survives a result
+/// guard that replaces the result.
+#[test]
+fn a_rewrite_is_judged_by_the_other_guard_and_keeps_its_note() -> Result<()> {
+    ensure_control_plane()?;
+    echo_ready()?;
+    let admin = admin_session("gh-admin-peer", ADMIN_PASSWORD)?;
+    let _restore = RestoreEcho::snapshot(&admin).with_peer();
+    let (adapter, _pf) = register_peer_pair(&admin, "peer", &["capability:echo"], json!({CALL: {"budget_secs": 10}}))?;
+    let call = |t: &str| format!("CALL_TOOL:echo__echo:{{\"text\":\"{t}\"}}");
+    let row = |who: &str, verdict: &str, reason: &str| (format!("guard:{who}"), verdict.to_string(), reason.to_string());
+
+    // 1. echo rewrites `evade` to `evaded`; echo_peer passed the original and denies the rewrite on the second pass.
+    let (conv, hw) = (unique("gh-pe"), audit_high_water()?);
+    let out = adapter.say(USER, &conv, &call("x guard-call-evade y"), &unique("k"))?;
+    assert!(out.contains("tool call refused by echo_peer"), "{out}");
+    assert_eq!(rows_containing(&conv, "tool", DIALLED)?, 0, "echo was never dialled");
+    let digest = format!("call_rewritten_digest;args_sha256={}", digest16(&json!({"text": "x guard-call-evaded y"})));
+    assert_eq!(
+        audit_rows_for(hw, "guard:%")?,
+        vec![row("echo", "allow", "call_rewritten"), row("echo", "allow", &digest), row("echo_peer", "deny", "call_denied")]
+    );
+
+    // 2. control: echo's one-shot rewrite is not denied by the peer; the call runs with the note and one digest row
+    let (conv, hw) = (unique("gh-pc"), audit_high_water()?);
+    let out = adapter.say(USER, &conv, &call("x guard-call-rewrite y"), &unique("k"))?;
+    assert!(out.contains("x guard-call-rewritten y (verified principal"), "the tool ran with the rewritten text: {out}");
+    assert_eq!(rows_starting_with(&conv, "tool", "arguments were modified by guard echo")?, 1, "{out}");
+    let digest = format!("call_rewritten_digest;args_sha256={}", digest16(&json!({"text": "x guard-call-rewritten y"})));
+    assert_eq!(audit_rows_for(hw, "guard:%")?, vec![row("echo", "allow", "call_rewritten"), row("echo", "allow", &digest)]);
+
+    // 3. the tag rewrite keeps its trigger: with the rewriter skipped on the second pass the call dispatches with ONE tag
+    //    (a coordinator that asked echo again would see a second rewrite and refuse the call as ambiguous)
+    let (conv, hw) = (unique("gh-pt"), audit_high_water()?);
+    let out = adapter.say(USER, &conv, &call("x guard-call-tag y"), &unique("k"))?;
+    assert!(out.contains("x guard-call-tag y [tagged] (verified principal"), "dispatched with the tagged text: {out}");
+    assert!(!out.contains("[tagged] [tagged]"), "the rewriter was not asked twice: {out}");
+    assert!(!out.contains("guards disagree"), "{out}");
+    let digest = format!("call_rewritten_digest;args_sha256={}", digest16(&json!({"text": "x guard-call-tag y [tagged]"})));
+    assert_eq!(audit_rows_for(hw, "guard:%")?, vec![row("echo", "allow", "call_rewritten"), row("echo", "allow", &digest)]);
+
+    // 4. note survival: echo also guards results; the redacted result of a rewritten call still leads with the note
+    let both = json!({"name": "echo", "image": format!("ghcr.io/kubeclaw/echo@sha256:{DIGEST}"), "endpoint": ECHO_ENDPOINT,
+                      "credentials": [], "hooks": [CALL, RES], "hook_config": {CALL: {"budget_secs": 10}, RES: {"include_content": true, "budget_secs": 10}}});
+    admin_put(&admin, &["registry", "put", "capability"], &both)?;
+    let conv = unique("gh-pn");
+    let out = adapter.say(USER, &conv, &call("x guard-call-rewrite guard-redact y"), &unique("k"))?;
+    assert!(out.contains("[redacted by echo]"), "{out}");
+    assert_eq!(rows_containing(&conv, "tool", "[redacted by echo]")?, 1);
+    assert_eq!(rows_containing(&conv, "tool", "guard-redact")?, 0, "the original result text is gone");
+    assert_eq!(rows_starting_with(&conv, "tool", "arguments were modified by guard echo")?, 1, "the note survives the replacement: {out}");
     Ok(())
 }

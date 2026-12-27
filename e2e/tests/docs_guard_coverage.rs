@@ -327,8 +327,12 @@ fn the_known_gaps_each_name_their_lever() {
         .map(cells)
         .filter(|r| r[0] != "Gap")
         .collect();
-    assert_eq!(rows.len(), 9, "nine gaps: {rows:?}");
-    let want: [(&str, &[&str]); 9] = [
+    assert_eq!(
+        rows.len(),
+        11,
+        "eleven gaps (nine, and the two guard rewrite rows): {rows:?}"
+    );
+    let want: [(&str, &[&str]); 11] = [
         (
             "Nested `/mcp` results reach no `on_tool_result` guard",
             &["`apply_to_nested: true`", "risk 586"],
@@ -364,6 +368,14 @@ fn the_known_gaps_each_name_their_lever() {
         (
             "A guard cannot tell whether its `ask` is answerable",
             &["`approvals: true`"],
+        ),
+        (
+            "A guard's own rewrite is not shown to that guard",
+            &["must validate its own output", "risk 598"],
+        ),
+        (
+            "The rewritten arguments are judged once, by the peers that ran on the first pass",
+            &["not authorized, out of scope", "`scope: \"all\"`"],
         ),
     ];
     for (gap, levers) in want {

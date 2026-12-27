@@ -641,7 +641,8 @@ pub async fn insert_guard_audit(
 }
 
 /// `insert_guard_audit` with the subagent run the guarded call belongs to (docs/specs/2026-11-21-v2-subagents.md Q20): lineage only,
-/// `None` for every call outside a run.
+/// `None` for every call outside a run. The verdict is classified by an exact match on `reason`, so a suffixed reason would be
+/// stored as `deny`: the digest row of a rewritten call goes through `insert_guard_digest_audit`.
 pub async fn insert_guard_audit_in_run(
     pool: &PgPool,
     principal: Uuid,
@@ -664,6 +665,40 @@ pub async fn insert_guard_audit_in_run(
     .bind(format!("guard:{capability}"))
     .bind(verdict)
     .bind(reason)
+    .bind(turn_id)
+    .bind(via)
+    .bind(agent_run)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Prefix of the reason of the extra row a rewritten tool call writes; the 16 hex characters of the digest follow.
+pub const GUARD_DIGEST_REASON_PREFIX: &str = "call_rewritten_digest;args_sha256=";
+
+/// The digest row of a rewritten tool call: resource `guard:<capability>`, verb `invoke`, verdict `allow`, reason
+/// `call_rewritten_digest;args_sha256=<digest16>`. A separate function because `insert_guard_audit_in_run` classifies the verdict by an
+/// exact match on the reason, so a suffixed reason would be written as `deny`. `digest16` must be 16 lowercase hex characters
+/// (`Err` otherwise, nothing written). The arguments themselves are never written.
+pub async fn insert_guard_digest_audit(
+    pool: &PgPool,
+    principal: Uuid,
+    capability: &str,
+    digest16: &str,
+    turn_id: &str,
+    via: &str,
+    agent_run: Option<Uuid>,
+) -> anyhow::Result<()> {
+    if digest16.len() != 16 || !digest16.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        anyhow::bail!("guard digest must be 16 lowercase hex characters");
+    }
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id, via, agent_run_id, created_at) \
+         VALUES ($1, $2, 'invoke', 'allow', $3, $4, $5, $6, now())",
+    )
+    .bind(principal)
+    .bind(format!("guard:{capability}"))
+    .bind(format!("{GUARD_DIGEST_REASON_PREFIX}{digest16}"))
     .bind(turn_id)
     .bind(via)
     .bind(agent_run)

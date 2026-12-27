@@ -77,6 +77,7 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 
 ### Changed
 
+- Operator change (behaviour): when one `on_tool_call` guard rewrites a call, the other guards that judged it are called once more with the rewritten arguments (up to the largest guard budget more, on rewritten calls only), and a deny, a closed failure or a second rewrite on that pass refuses the call. A rewritten call also writes a second audit row on the rewriter's resource, reason `call_rewritten_digest;args_sha256=<16 hex>`, after its `call_rewritten` row. Audit consumers that match `LIKE 'call_rewritten%'` now see two rows per rewritten call; match the exact string `call_rewritten` to keep one. There is no switch to turn the second pass off.
 - Operator change (broker): `/verify` no longer answers `415` for a request whose content type is not JSON, and an empty request body is now answered `400`.
 - The "(limit N)" texts of the running-task limit follow `KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL` (the default text is unchanged), and the admin task object (`GET /admin/tasks`, `GET /admin/tasks/:id`) and the response of `POST /v1/tasks/<external_id>/delegation` gain `budget` and `spent` (`null` for a task without a budget).
 - Operator change (gateway): a replayed `POST /v1/agent-runs` start (200) answers the full run view, with `result` and `result_source` when the run has ended, as a `GET` does (before: always `null`). SDK (`kubeclaw-capability-sdk`, feature `gateway`): a 401 from a run route drops the `TaskDelegation`'s cached delegation, so the next call mints a new one; the example `background_runs` handles a waiter-cap 429, reads the result with a `GET` and percent-encodes the task id.
@@ -109,6 +110,7 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 
 ### Security
 
+- A tool call's rewritten arguments are now judged by the other argument guards, and the `arguments were modified by guard <cap>` note survives a result guard's `replace`: before, a guard that rewrote could neutralise a peer's argument check, and could erase the note (PROJECT-STATE risk 598).
 - A capability tool schema that refers to itself (or expands exponentially through definitions) could crash the coordinator or make it spend unbounded time; schemas are now checked against a bounded subset before any evaluator is built, so a schema outside it is not validated instead.
 - A channel instance's OIDC override could name the install's own issuer and confer group memberships (and so roles); overrides are now guarded by `admin:roles`, cannot name an install issuer, and confer groups only with `groups: true`.
 - A signed webhook delivery could be replayed by changing the letter case of its hexadecimal signature; the replay record now keys on the decoded signature.
