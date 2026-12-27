@@ -327,11 +327,11 @@ async fn complete_run(
     let identity = check_kind_and_via(state, &claims).await?;
     // 3. Authority and the task row BEFORE any permit: a capability with no such task holds nothing (C9-1).
     let caller = admit_caller(state, &claims, identity).await?;
-    if task::find_by_external_id(&state.pool, "capability", &caller.capability, external_id)
+    // An erased row answers like an unknown id on every task route (the read, the extension and these three).
+    let found = task::find_by_external_id(&state.pool, "capability", &caller.capability, external_id)
         .await
-        .map_err(internal("gateway task lookup failed"))?
-        .is_none()
-    {
+        .map_err(internal("gateway task lookup failed"))?;
+    if found.is_none_or(|row| crate::task::cap_notice::is_erased(&row)) {
         return Err(not_found(state, &claims, &caller).await);
     }
     // 4. The per-caller count, then the completion semaphore (R17), then the body under the slowloris deadline.
@@ -447,6 +447,13 @@ async fn progress_run(
     let bytes = read_capped_body_with(state, &headers, body, PROGRESS_BODY_CAP_BYTES).await?;
     let note = parse_progress(&bytes)?;
     let caller = admit_caller(state, &claims, identity).await?;
+    // An erased row answers like an unknown id (one extra read; the write below still decides everything else).
+    let found = task::find_by_external_id(&state.pool, "capability", &caller.capability, external_id)
+        .await
+        .map_err(internal("gateway task lookup failed"))?;
+    if found.is_none_or(|row| crate::task::cap_notice::is_erased(&row)) {
+        return Err(not_found(state, &claims, &caller).await);
+    }
     // The durable write, then the answer. A database failure is a 500: never a 404 or a 409. No audit row per update (G7).
     let outcome = task::record_progress(
         &state.pool,
@@ -509,6 +516,9 @@ async fn delegation_run(
     else {
         return Err(not_found(state, &claims, &caller).await);
     };
+    if crate::task::cap_notice::is_erased(&row) {
+        return Err(not_found(state, &claims, &caller).await);
+    }
     // Refused unless the task is LIVE (running, before its deadline): the same statement admission uses.
     let live = task::running_task(&state.pool, row.id)
         .await
