@@ -41,7 +41,7 @@ impl BackendKind {
     }
 }
 
-/// The Vault subtree the broker manages (`<mount>/<prefix>/...`). An external reference must not address it (P5): the
+/// The Vault subtree the broker manages (`<mount>/<prefix>/...`). An external reference must not address it: the
 /// coordinator refuses at register time, the broker again at read time. The decision itself is the broker's
 /// [`path_in_managed_area`] (one definition of "inside", fail closed on anything not a plain path).
 #[derive(Debug, Clone, PartialEq, Eq)]

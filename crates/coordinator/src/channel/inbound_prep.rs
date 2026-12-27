@@ -153,7 +153,7 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
             ));
         }
     }
-    // Spec 5.2 (P1): a message whose first word is `/secret` is consumed alongside the LINK path, BEFORE dm_only, the gates, the queue and
+    // Spec 5.2: a message whose first word is `/secret` is consumed alongside the LINK path, BEFORE dm_only, the gates, the queue and
     // the model. Decided on the EFFECTIVE text: for signed_webhook that is the verified body's text, never the adapter's `Inbound.text`.
     if control == Control::None {
         let effective: &str = verified

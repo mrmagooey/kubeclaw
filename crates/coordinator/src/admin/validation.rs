@@ -1,4 +1,4 @@
-//! Semantic checks a JSON Schema cannot express (spec R3), run by the
+//! Semantic checks a JSON Schema cannot express, run by the
 //! registry routes (`registry_routes.rs`) AFTER `kubeclaw_proto::validate`
 //! and BEFORE any database write. Pure functions with no I/O, so each is
 //! unit-tested directly here, independent of the HTTP layer and independent
@@ -23,7 +23,7 @@ pub fn is_reserved_name(name: &str) -> bool {
 }
 
 /// Every credential id a tool/capability manifest declares must exist in
-/// the broker catalog this coordinator loaded at startup (R3) -- fails
+/// the broker catalog this coordinator loaded at startup -- fails
 /// closed and catches a typo before it ever reaches a turn. Returns every
 /// id that does NOT resolve, in the order given; empty means valid.
 /// `channel_manifest` has no `credentials` column, so this is never called
@@ -502,7 +502,7 @@ pub fn mode_mismatched_allowed_entries(
         .collect()
 }
 
-/// R2: an update logs the old and new credential sets ONLY when they
+/// An update logs the old and new credential sets ONLY when they
 /// differ (order-sensitive -- a manifest's `credentials` is meaningful in
 /// the order an operator wrote it, and re-ordering-only is still a real
 /// change to what a diff would show). Returns `None` for a `put` that
@@ -764,7 +764,7 @@ pub fn tools_surface_warnings(
     out
 }
 
-/// `scratch_mib` above the operator ceiling is stored as submitted and clamped at dispatch (spec S6).
+/// `scratch_mib` above the operator ceiling is stored as submitted and clamped at dispatch.
 pub fn scratch_warnings(scratch_mib: Option<u32>, ceiling: u32) -> Vec<String> {
     match scratch_mib {
         Some(n) if n > ceiling => vec![format!(
@@ -844,7 +844,7 @@ pub fn endpoint_errors(endpoint: &str, workload: Option<&WorkloadDecl>) -> Vec<S
 
 /// #133: a capability name is joined to a tool name as `<name>__<tool>` (at most 64 characters), so a name may not contain
 /// `__`, start or end with `_`, or exceed 61 characters (leaving room for `__` and a one-character tool name). Checked on PUT
-/// only; stored manifests are never re-validated (R216). The charset itself is the schema's job.
+/// only; stored manifests are never re-validated. The charset itself is the schema's job.
 pub fn capability_name_errors(name: &str) -> Vec<String> {
     let mut errs = Vec::new();
     if name.contains("__") {

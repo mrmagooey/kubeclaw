@@ -1,7 +1,7 @@
 //! `task` table access (docs/specs/2026-10-06-v2-background-tasks.md §4-§5). Every transition of the
 //! two state machines is ONE conditional statement (or a `FOR UPDATE` read followed by one), so no
 //! interleaving can complete a cancelled task, deliver twice or revive a terminal row. Rows are never
-//! deleted here: a terminal `(capability, external_id)` pair must stay unique forever (R3).
+//! deleted here: a terminal `(capability, external_id)` pair must stay unique forever.
 
 use crate::conversation::ConversationId;
 use crate::text::{contains_nul, scrub_nul, scrub_nul_str};
@@ -148,7 +148,7 @@ pub fn valid_external_id(s: &str) -> bool {
 
 /// The case-folded key of an `external_id`: Rust ASCII lowercasing (the charset is ASCII, so this is exact and
 /// independent of any database locale: SQL `lower()` is `LC_CTYPE` dependent). The table stores it in
-/// `external_key`; every lookup and the unique index use it, never `lower()` (spec R3).
+/// `external_key`; every lookup and the unique index use it, never `lower()`.
 pub fn external_key(external_id: &str) -> String {
     external_id.to_ascii_lowercase()
 }
@@ -179,7 +179,7 @@ pub fn via_label(source: &str, name: &str) -> String {
     }
 }
 
-/// Seconds to wait after `attempts_before` failed delivery attempts: 5 s doubling, capped at 1800 s (R7).
+/// Seconds to wait after `attempts_before` failed delivery attempts: 5 s doubling, capped at 1800 s.
 pub fn delivery_backoff_secs(attempts_before: i32) -> i64 {
     let shift = attempts_before.clamp(0, 20) as u32;
     (DELIVERY_BACKOFF_BASE_SECS << shift).min(DELIVERY_BACKOFF_MAX_SECS)
@@ -422,7 +422,7 @@ pub struct NewTask<'a> {
     pub origin_turn_id: &'a str,
     pub description: &'a str,
     pub deadline_seconds: u64,
-    /// `Some(reason)`: the coordinator refuses the task (R5). The row is inserted BORN CANCELLED
+    /// `Some(reason)`: the coordinator refuses the task. The row is inserted BORN CANCELLED
     /// (`cancelled_by = system:<reason>`) so the capability's id is burned and its completion is a final 409.
     pub refuse: Option<&'static str>,
     /// `Some(raw tool name)` for a capability task started by a model-visible tool call; stored only when
@@ -433,7 +433,7 @@ pub struct NewTask<'a> {
     /// `Some` for a background agent run started by a capability under its own running task (spec 5.2): the start is then atomic with
     /// the parent's state, deadline, child count and nested-call budget. `None` for everything else.
     pub parent: Option<ParentLink<'a>>,
-    /// The task whose target scope and scope root this task copies (docs/specs/2026-12-24-v2-task-target-scope.md TS8): the INSERT
+    /// The task whose target scope and scope root this task copies (docs/specs/2026-12-24-v2-task-target-scope.md): the INSERT
     /// reads both columns of that row, so `None` or an unscoped or missing row leaves the task unscoped. Mandatory, no default: every
     /// constructor decides. `None` only for a start by an API key.
     pub scope_from: Option<uuid::Uuid>,
@@ -455,7 +455,7 @@ pub struct ParentLink<'a> {
     /// The parent must have at least this many seconds left (30).
     pub min_remaining_secs: i64,
     /// What the start does with the parent's target scope, decided under the parent row lock
-    /// (docs/specs/2026-12-24-v2-task-target-scope.md TS6).
+    /// (docs/specs/2026-12-24-v2-task-target-scope.md).
     pub scope: ScopeStart<'a>,
 }
 
@@ -871,7 +871,7 @@ async fn lock_parent(
     if !enough_time_left(state.left_secs, link.min_remaining_secs) {
         return refused(CreateOutcome::ParentDeadlineTooClose);
     }
-    // (c2) the target scope, decided under the same lock (docs/specs/2026-12-24-v2-task-target-scope.md TS6): a refusal here has written and spent nothing.
+    // (c2) the target scope, decided under the same lock (docs/specs/2026-12-24-v2-task-target-scope.md): a refusal here has written and spent nothing.
     if let Some(out) = apply_scope_start(tx, new, link, &state).await? {
         return refused(out);
     }
@@ -899,7 +899,7 @@ async fn lock_parent(
     Ok(Ok(state.deadline_at))
 }
 
-/// The start rule on the parent's row (docs/specs/2026-12-24-v2-task-target-scope.md TS6): `None` lets the start go on (scope absent, equal or settable). `has_agent_child` is
+/// The start rule on the parent's row (docs/specs/2026-12-24-v2-task-target-scope.md): `None` lets the start go on (scope absent, equal or settable). `has_agent_child` is
 /// only read for a `Set` on an unscoped parent.
 async fn scope_refusal(
     ex: impl sqlx::PgExecutor<'_>,
@@ -914,7 +914,7 @@ async fn scope_refusal(
     })
 }
 
-/// Any agent child row of the task, ended or not (docs/specs/2026-12-24-v2-task-target-scope.md TS6). Job and capability tasks are not child rows (no `parent_task_id`).
+/// Any agent child row of the task, ended or not (docs/specs/2026-12-24-v2-task-target-scope.md). Job and capability tasks are not child rows (no `parent_task_id`).
 async fn has_agent_child(ex: impl sqlx::PgExecutor<'_>, id: TaskId) -> anyhow::Result<bool> {
     Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM task WHERE parent_task_id = $1 AND source = 'agent')")
         .bind(id.0)
@@ -969,7 +969,7 @@ pub async fn target_scope_lookup(pool: &PgPool, id: TaskId) -> anyhow::Result<Op
 }
 
 /// Which of `roots` have a task row that is still running with that `target_scope_root` (the root's own row or any copy that inherited
-/// its scope). The policy sweep keeps the per-task policies of exactly these (docs/specs/2026-12-24-v2-task-target-scope.md TS38). Uses
+/// its scope). The policy sweep keeps the per-task policies of exactly these (docs/specs/2026-12-24-v2-task-target-scope.md). Uses
 /// `task_target_scope_root_idx`.
 pub async fn roots_with_running_tasks(pool: &PgPool, roots: &[uuid::Uuid]) -> anyhow::Result<std::collections::HashSet<uuid::Uuid>> {
     if roots.is_empty() {
@@ -1246,13 +1246,13 @@ pub async fn external_ids_of(pool: &PgPool, ids: &[uuid::Uuid]) -> anyhow::Resul
 pub enum CompleteOutcome {
     Completed(TaskRow),
     AlreadyCompleted(TaskRow),
-    /// Cancelled, timed out, or past its deadline (R12): FINAL for the capability.
+    /// Cancelled, timed out, or past its deadline: FINAL for the capability.
     NotRunning,
     NotFound,
 }
 
 /// `isError` ⇒ `failed`. One transaction: lock the row by `(capability, external_key)`; a first
-/// result wins; a running row past its deadline becomes `timed_out` and the result is discarded (R12).
+/// result wins; a running row past its deadline becomes `timed_out` and the result is discarded.
 /// Lock order: task -> agent_run (see [`complete_task_in_tx`]).
 pub async fn complete_task(
     pool: &PgPool,
@@ -1344,7 +1344,7 @@ pub async fn complete_task_in_tx(
         TaskStatus::Cancelled | TaskStatus::TimedOut => return Ok((CompleteOutcome::NotRunning, false)),
         TaskStatus::Running => {}
     }
-    // R12: the deadline is strict. The database clock decides, in the same transaction.
+    // The deadline is strict. The database clock decides, in the same transaction.
     let timed_out = sqlx::query(
         "UPDATE task SET status = 'timed_out', ended_at = now(), delivery_status = 'pending', \
                 next_attempt_at = now() \
@@ -1356,7 +1356,7 @@ pub async fn complete_task_in_tx(
     .rows_affected();
     if timed_out == 1 {
         end_job_row_in_tx(tx, source, row.id.0).await?;
-        // A system transition is audited too (spec R9): principal NULL = the coordinator itself.
+        // A system transition is audited too: principal NULL = the coordinator itself.
         sqlx::query(
             "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
              VALUES (NULL, 'invoke', $1, 'allow', 'task timed out: deadline passed', $2)",
@@ -1636,7 +1636,7 @@ pub async fn nested_cap_member(pool: &PgPool, id: TaskId) -> anyhow::Result<Opti
     Ok(row.and_then(|(name, uses)| crate::registry::uses_from_db("capability", &name, uses).nested_calls_per_task))
 }
 
-/// One atomic statement (R16): the liveness check and the budget increment are the same `UPDATE`.
+/// One atomic statement: the liveness check and the budget increment are the same `UPDATE`.
 pub async fn consume_task_budget(
     pool: &PgPool,
     id: TaskId,
@@ -1723,7 +1723,7 @@ pub async fn timeout_overdue(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<Ta
     Ok(ids.into_iter().map(TaskId).collect())
 }
 
-/// Sweeper step 2 (R18): up to `limit` running tasks whose capability manifest is gone, or no longer declares
+/// Sweeper step 2: up to `limit` running tasks whose capability manifest is gone, or no longer declares
 /// `uses.tasks` (final fix E), are cancelled (`system:capability_removed` / `system:tasks_undeclared`), audited
 /// with a NULL principal in the same statement. Batched and `SKIP LOCKED` like `timeout_overdue`: a row another
 /// transaction holds is left for the next tick, and a backlog is drained over several ticks.
@@ -2116,7 +2116,7 @@ pub async fn load_result_content(
     Ok(content.flatten())
 }
 
-/// One failed attempt: `attempts += 1` and `next_attempt_at` backs off (R7). `None` = the row is no
+/// One failed attempt: `attempts += 1` and `next_attempt_at` backs off. `None` = the row is no
 /// longer pending (someone else finished it).
 pub async fn defer_delivery(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<i32>> {
     defer_delivery_where(pool, id, false).await
@@ -2222,7 +2222,7 @@ pub struct OutputFlip<'a> {
     pub bind: bool,
 }
 
-/// Delivery (R8): in ONE transaction flip `pending → delivered` (and drop `result_content`) and insert the
+/// Delivery: in ONE transaction flip `pending → delivered` (and drop `result_content`) and insert the
 /// synthetic assistant `tool_use` row and its `tool` result row. The flip is conditional on
 /// `delivery_status = 'pending'` and on the row's own `conversation_id`, so a second worker, a replay or a
 /// wrong conversation inserts nothing. `output` is the sha the caller read; `None` means the caller saw no output, and a row that

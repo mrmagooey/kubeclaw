@@ -60,7 +60,7 @@ pub fn record_compaction(profile: &str, mode: &'static str) {
     *COMPACTIONS.lock().unwrap_or_else(|p| p.into_inner()).entry((profile.to_string(), mode)).or_insert(0) += 1;
 }
 
-/// One approval request raised inside a run, with how it ended (P13). `outcome` is one of `approved`, `denied`, `expired`, `cancelled`
+/// One approval request raised inside a run, with how it ended. `outcome` is one of `approved`, `denied`, `expired`, `cancelled`
 /// (the run or turn was cancelled or hit its deadline while waiting, or the decision could not be recorded) and `refused` (no request was
 /// made: no user, arguments too large, delivery failed, a repeated decline).
 pub fn record_approval(profile: &str, mode: &'static str, outcome: &'static str) {

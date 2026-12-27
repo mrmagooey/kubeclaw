@@ -1,8 +1,8 @@
 //! Operator egress profiles (docs/specs/2026-10-26-v2-egress-profiles.md): the operator binds tool images, by exact
 //! `{name, image}`, to a named profile in a ConfigMap-mounted JSON file. A bound Job gains a label the operator's own
 //! NetworkPolicy selects, and optionally cluster DNS, ICMP echo, `NET_RAW` and a forced approval. KubeClaw never writes
-//! a NetworkPolicy for a profile (P2); the per-task `kc-task-*` policies of a scoped task are separate and gated
-//! (docs/specs/2026-12-24-v2-task-target-scope.md section 6.9). The file is loaded once at startup (P3).
+//! a NetworkPolicy for a profile; the per-task `kc-task-*` policies of a scoped task are separate and gated
+//! (docs/specs/2026-12-24-v2-task-target-scope.md section 6.9). The file is loaded once at startup.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -11,7 +11,7 @@ use anyhow::Context;
 use kubeclaw_proto::{validate, SchemaKind};
 use serde::Deserialize;
 
-/// Which resolver a bound pod uses (P5/P6). `Restricted` is today's pinned `restricted-dns`; `Cluster` is
+/// Which resolver a bound pod uses. `Restricted` is today's pinned `restricted-dns`; `Cluster` is
 /// `ClusterFirst`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -30,7 +30,7 @@ impl DnsMode {
     }
 }
 
-/// The only capability a profile can add (P5).
+/// The only capability a profile can add.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum Capability {
     #[serde(rename = "NET_RAW")]
@@ -45,7 +45,7 @@ impl Capability {
     }
 }
 
-/// One `{name, image}` binding (P4): the registered manifest's `name` AND its exact `image` string.
+/// One `{name, image}` binding: the registered manifest's `name` AND its exact `image` string.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
@@ -53,7 +53,7 @@ pub struct Binding {
     pub image: String,
 }
 
-/// One named profile (P5). Defaults: `dns` restricted, no capabilities, no ping, no forced approval.
+/// One named profile. Defaults: `dns` restricted, no capabilities, no ping, no forced approval.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
@@ -70,7 +70,7 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// True when the profile lists `NET_RAW`: the only case that sets `allowPrivilegeEscalation: true` (P6).
+    /// True when the profile lists `NET_RAW`: the only case that sets `allowPrivilegeEscalation: true`.
     pub fn net_raw(&self) -> bool {
         self.capabilities.contains(&Capability::NetRaw)
     }
@@ -89,7 +89,7 @@ struct File {
     profiles: Vec<Profile>,
 }
 
-/// The outcome of binding a registered tool to the operator's file (P4).
+/// The outcome of binding a registered tool to the operator's file.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Resolution<'a> {
     /// Not bound: the Job spec is unchanged.
@@ -109,14 +109,14 @@ pub enum EgressGate {
     ImageMismatch { profile: String },
 }
 
-/// P9: the model-visible refusal for a bound name whose registered image differs from the operator's binding.
+/// The model-visible refusal for a bound name whose registered image differs from the operator's binding.
 pub fn mismatch_message(tool: &str, profile: &str) -> String {
     format!(
         "tool '{tool}' is bound to egress profile '{profile}' but its registered image differs from the operator's binding"
     )
 }
 
-/// P11: the INFO text logged for every Job spawned under a profile.
+/// The INFO text logged for every Job spawned under a profile.
 pub fn spawn_line(profile: &str, tool: &str, image: &str, job: &str) -> String {
     format!("egress_profile={profile} tool={tool} image={image} job={job}")
 }
@@ -128,7 +128,7 @@ pub struct EgressProfiles {
 }
 
 impl EgressProfiles {
-    /// Parses and validates the file text (P7): JSON, the schema, then the cross-profile rules. Every refusal names the
+    /// Parses and validates the file text: JSON, the schema, then the cross-profile rules. Every refusal names the
     /// problem; the caller aborts startup.
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
         let value: serde_json::Value =
@@ -192,7 +192,7 @@ impl EgressProfiles {
             .find_map(|p| p.tools.iter().find(|b| b.name == tool).map(|b| (p, b)))
     }
 
-    /// P4/P9: the profile a tool call runs under. Binding is by name first; the image string must then be equal.
+    /// The profile a tool call runs under. Binding is by name first; the image string must then be equal.
     pub fn resolve(&self, name: &str, image: &str) -> Resolution<'_> {
         match self.binding_for(name) {
             None => Resolution::None,
@@ -201,7 +201,7 @@ impl EgressProfiles {
         }
     }
 
-    /// P9: `resolve`, in the owned form the tool-call path carries.
+    /// `resolve`, in the owned form the tool-call path carries.
     pub fn gate(&self, name: &str, image: &str) -> EgressGate {
         match self.resolve(name, image) {
             Resolution::None => EgressGate::Unbound,
@@ -212,7 +212,7 @@ impl EgressProfiles {
         }
     }
 
-    /// P8: one WARN text per binding whose image has no `@sha256:` digest, in file order.
+    /// One WARN text per binding whose image has no `@sha256:` digest, in file order.
     pub fn digest_warnings(&self) -> Vec<String> {
         self.profiles
             .iter()
@@ -228,7 +228,7 @@ impl EgressProfiles {
             .collect()
     }
 
-    /// P11: one startup INFO line per profile, in file order.
+    /// One startup INFO line per profile, in file order.
     pub fn summary_lines(&self) -> Vec<String> {
         self.profiles
             .iter()

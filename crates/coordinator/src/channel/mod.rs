@@ -285,7 +285,7 @@ pub const GROUP_TOOLS_DISABLED_MESSAGE: &str =
 pub const IDENTITY_NEEDS_RELINK_CODE: &str = "identity_needs_relink";
 pub const IDENTITY_NEEDS_RELINK_MESSAGE: &str =
     "this account's device identity changed and must be re-linked";
-/// The success ack of a CANCEL (R4): a plain End, no error.
+/// The success ack of a CANCEL: a plain End, no error.
 pub const CANCEL_ACK_TEXT: &str = "cancelled";
 /// Every refused `/secret` command ends with this code (spec 5.2); the text is coordinator-authored and never contains the value.
 pub const SECRET_REFUSED_CODE: &str = "secret_refused";
@@ -303,7 +303,7 @@ pub struct ChannelServiceImpl {
     registry: Arc<ConnectionRegistry>,
     deps: Arc<TurnDeps>,
     sink: Arc<RegistryOutboundSink>,
-    /// `None` = `/secret` is still intercepted (P1) but answers "not configured".
+    /// `None` = `/secret` is still intercepted but answers "not configured".
     secret_chat: Option<Arc<crate::secrets::chat::SecretChat>>,
     /// `None` = `/forget-me` is still intercepted but refused as not enabled.
     self_erase: Option<Arc<crate::self_erase::SelfErase>>,
@@ -863,7 +863,7 @@ async fn handle_connection_body(
                             // Each Inbound still runs in its own task (verification runs in
                             // parallel, and this loop never blocks on a turn), but its ordering
                             // slot is reserved HERE, in arrival order, so everything with a wire
-                            // or registry effect happens in arrival order (spec R1).
+                            // or registry effect happens in arrival order.
                             let slot = gate.reserve();
                             tokio::spawn(handle_inbound(
                                 deps.clone(),
@@ -1454,7 +1454,7 @@ enum Reply<'a> {
     Ack(&'a str),
 }
 
-/// Binds `turn_id` to the instance and emits its `OutboundStart` (spec R2). Called inside
+/// Binds `turn_id` to the instance and emits its `OutboundStart`. Called inside
 /// the sequenced section, so the Start of every accepted/refused `Inbound` is emitted in
 /// arrival order. `bound` tells `handle_inbound`'s panic handler the turn is now the
 /// sink's concern.
@@ -1804,7 +1804,7 @@ async fn handle_inbound_body(
     };
     let conversation_ref = inbound.conversation_ref;
 
-    // SEQUENCED: every effect below happens in arrival order (spec R1).
+    // SEQUENCED: every effect below happens in arrival order.
     slot.wait_turn().await;
     let m = match admit {
         Admit::Refuse { code, message } => {
@@ -1839,7 +1839,7 @@ async fn handle_inbound_body(
                 code: NOTHING_TO_CANCEL_CODE,
                 message: NOTHING_TO_CANCEL_MESSAGE,
             };
-            // Exactly one reply to every CANCEL, on its own turn id (spec R4). Silence is never
+            // Exactly one reply to every CANCEL, on its own turn id. Silence is never
             // success; a stranger and "nothing running" get the identical error. The key (if
             // any) is recorded BEFORE the cancel is applied; a replay of an already-seen key is
             // answered `nothing_to_cancel` (this delivery cancelled nothing) and has no effect.
@@ -2173,7 +2173,7 @@ async fn run_dequeued(
         }
         Err(Denied::Cancelled(by)) => {
             // An explicitly cancelled message must not be resurrected by an adapter
-            // replay (spec R5): its key stays recorded (it was recorded at admission).
+            // replay: its key stays recorded (it was recorded at admission).
             crate::turn::durable::end_row(deps, turn_id, kubeclaw_store::turn::EndReason::Cancelled).await;
             audit_turn_cancel(&deps.pool, turn_id, &by).await;
             end_coded(sink, turn_id, TURN_CANCELLED_CODE, TURN_CANCELLED_MESSAGE).await;

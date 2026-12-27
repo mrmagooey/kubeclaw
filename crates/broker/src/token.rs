@@ -31,7 +31,7 @@ pub const TYP_BROKER: &str = "broker";
 pub const TYP_TUNNEL: &str = "tunnel";
 
 /// A broker token minted for a task with a target scope: the `typ` an old verifier does not know, so it
-/// refuses the token instead of ignoring the scope (docs/specs/2026-12-24-v2-task-target-scope.md TS13).
+/// refuses the token instead of ignoring the scope (docs/specs/2026-12-24-v2-task-target-scope.md).
 pub const TYP_BROKER_SCOPED: &str = "broker-scoped";
 /// A broker token minted for a Job (foreground, background or per-call sandbox) in a task without a target scope. It
 /// carries `jid`, the id of the Job it was minted for, which the broker checks against the coordinator's registry of
@@ -47,7 +47,7 @@ const BROKER_JOB_QUERY_MAX_JTI_LEN: usize = 64;
 /// The delegation twin of `TYP_BROKER_SCOPED`; valid only in Turn or Task mode.
 pub const TYP_DELEGATION_SCOPED: &str = "delegation-scoped";
 /// A scoped token or delegation longer than this (bytes of the signed compact token) is refused at mint, never
-/// shortened (docs/specs/2026-12-24-v2-task-target-scope.md TS12).
+/// shortened (docs/specs/2026-12-24-v2-task-target-scope.md).
 pub const SCOPED_TOKEN_MAX_BYTES: usize = 16 * 1024;
 
 /// The scope a token carries (claim `tsc`): `{"root": "<uuid>", "targets": [...]}`, the canonical scope with the
@@ -4154,7 +4154,7 @@ mod tests {
         }
     }
 
-    // ---- target scope claims (docs/specs/2026-12-24-v2-task-target-scope.md TS13) ----
+    // ---- target scope claims (docs/specs/2026-12-24-v2-task-target-scope.md) ----
 
     const SCOPE_ROOT: &str = "5d0c7a30-2b0a-4c8e-9a41-0d2f6a1b7c11";
 

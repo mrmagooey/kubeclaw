@@ -58,7 +58,7 @@ fn summary_timeout() -> std::time::Duration {
         ms => std::time::Duration::from_millis(ms),
     }
 }
-/// P11: the most approval requests one run parks on; beyond it the gate refuses with `Refusal::TooManyApprovals`.
+/// The most approval requests one run parks on; beyond it the gate refuses with `Refusal::TooManyApprovals`.
 pub const MAX_RUN_APPROVALS: i32 = 10;
 /// The first line of every run's system prompt (Q15). The fake-llm of the e2e suite keys on it.
 pub const SYSTEM_PREFIX: &str = "kubeclaw-subagent-v1";
@@ -99,12 +99,12 @@ pub struct RunOutcome {
     /// T5: a transcript write found the run fenced (another owner, execution or an ended row): the run stopped like a fencing cancel and
     /// the caller writes nothing more for it. Always false for a foreground run.
     pub fenced: bool,
-    /// P15: the batch parked on an approval. `status` is then `Waiting` and nothing was written for the batch: the caller runs the park
+    /// The batch parked on an approval. `status` is then `Waiting` and nothing was written for the batch: the caller runs the park
     /// transaction with these rows (`counts` are the run's counters). `None` for every other ending.
     pub parked: Option<ParkOutcome>,
 }
 
-/// P15: what the park transaction stores for a run whose batch parked.
+/// What the park transaction stores for a run whose batch parked.
 #[derive(Debug, Clone)]
 pub struct ParkOutcome {
     /// The seq of the first batch row (`Sink::next_seq` when the batch started).
@@ -304,14 +304,14 @@ pub(crate) struct Background {
     pub through: Option<i32>,
     /// The stored rows after the cut, in seq order.
     pub rows: Vec<StoredRow>,
-    /// P11: how many approval requests the run has parked on so far (`agent_run.approvals`), so the cap holds across resumes.
+    /// How many approval requests the run has parked on so far (`agent_run.approvals`), so the cap holds across resumes.
     pub approvals: i32,
-    /// P1, P2: the run's stored `approval_reachable` (decided at admission, taken from the row on a restart, never recomputed). Without it a
+    /// The run's stored `approval_reachable` (decided at admission, taken from the row on a restart, never recomputed). Without it a
     /// background run never parks: a call needing approval is refused for want of a user.
     pub approval_reachable: bool,
-    /// P16: the run's stored `parked_call` with its request's decision, when the run resumes a parked call.
+    /// The run's stored `parked_call` with its request's decision, when the run resumes a parked call.
     pub parked: Option<ResumeParked>,
-    /// P10: this run's decided `denied` / `expired` requests; the declined set is rebuilt from them at every start.
+    /// This run's decided `denied` / `expired` requests; the declined set is rebuilt from them at every start.
     pub declined: Vec<kubeclaw_store::approval_request::DeclinedRequest>,
     /// C7 (i): `denied` requests of OTHER capability-started runs under the same parent task; empty for every other run.
     pub siblings: Vec<kubeclaw_store::approval_request::DeclinedRequest>,
@@ -319,13 +319,13 @@ pub(crate) struct Background {
     pub started_by_capability: bool,
 }
 
-/// P16: a resumed run's parked call and what its owner (or the clock) decided. Built in `execute` from `agent_run.parked_call` and the
+/// A resumed run's parked call and what its owner (or the clock) decided. Built in `execute` from `agent_run.parked_call` and the
 /// request row.
 #[derive(Debug, Clone)]
 pub(crate) struct ResumeParked {
     pub approval_id: Uuid,
     pub tool_use_id: String,
-    /// What the approval was bound to (P10): the tool, the digest, the reasons and the rewriting guard of the stored call.
+    /// What the approval was bound to: the tool, the digest, the reasons and the rewriting guard of the stored call.
     pub pre_approval: crate::turn::PreApproval,
     pub decision: ParkedOutcome,
 }
@@ -391,7 +391,7 @@ struct RunState {
     compactions: i32,
     /// `messages[1]` is the framed summary row (T9).
     has_summary: bool,
-    /// P15: set by `drive` when the batch parked; `run_inner` hands it to the caller.
+    /// Set by `drive` when the batch parked; `run_inner` hands it to the caller.
     parked: Option<ParkOutcome>,
     /// Who the run's model calls are recorded and budget-checked for (docs/specs/2026-12-01-v2-usage-budgets.md 5.3); set once by `run_inner`.
     usage: Option<crate::usage::UsageContext>,
@@ -761,14 +761,14 @@ async fn drive(
     let limit = context::threshold(window).saturating_sub(u64::from(max_out));
     let inject_rationale = deps.turn_control.tool_rationale();
     let mode: &'static str = if bg.is_some() { "background" } else { "foreground" };
-    // P15: what an approval does in this run. The gate gets the disposition and the run's deadline (it waits no longer than the run).
+    // What an approval does in this run. The gate gets the disposition and the run's deadline (it waits no longer than the run).
     let user_present = matches!(inner.kind, TurnKind::AgentRun { user_present: true, .. });
-    // P6, P11: a background run parks only while it persists and is resumable, for a principal somebody can answer for, under the cap.
+    // A background run parks only while it persists and is resumable, for a principal somebody can answer for, under the cap.
     // The cap counts the requests the row already holds; the persistence state is read per batch (it can turn off between batches).
     let approvals_so_far = bg.as_deref().map_or(0, |b| b.approvals);
     let approval_reachable = bg.as_deref().is_some_and(|b| b.approval_reachable);
     let anonymous = inner.principal.0 == kubeclaw_store::ANONYMOUS_PRINCIPAL;
-    // P10, P16: the parked call to resume and the declined requests of earlier executions. The declined set is rebuilt BEFORE anything is
+    // The parked call to resume and the declined requests of earlier executions. The declined set is rebuilt BEFORE anything is
     // admitted, so an identical repeat of a call this run was already refused is refused again (`repeat_declined`) across a resume.
     let (resume_parked, mut bg) = match bg {
         Some(b) => (b.parked.take(), Some(b)),
@@ -812,7 +812,7 @@ async fn drive(
             Err(Fenced) => return fenced_end(state),
         }
     }
-    // P16: the parked call is answered before the first model call of the loop.
+    // The parked call is answered before the first model call of the loop.
     if let Some(p) = resume_parked {
         let step = ParkedStep { deps, inner, visible, adm, trail, approvals, guard_authz, shared, images_enabled, deadline, window, mode, transcript, approval_reachable, anonymous, approvals_so_far, user_present, capability, tap };
         match parked_step(&step, state, rich, p).await {
@@ -948,7 +948,7 @@ async fn drive(
                 return (RunStatus::Failed, failed_text(&state.last_text, TOOL_FAILED_TEXT));
             }
         }
-        // P15: the batch parked. Its rows (the parked call has none) are written by the park transaction, never here.
+        // The batch parked. Its rows (the parked call has none) are written by the park transaction, never here.
         let parked_call = park_cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         if let (Some(call), Some(sink)) = (parked_call, state.sink.as_ref()) {
             let rows = state.ctxw.messages[batch_at.min(state.ctxw.messages.len())..]
@@ -1205,7 +1205,7 @@ async fn load_resumed(
         .iter()
         .filter(|m| m.role == StoreRole::Assistant)
         .flat_map(|m| context::tool_use_ids(&m.content))
-        // P16: the parked call is not an orphan; the parked-call step answers it (a consumed one, `parked_call` NULL, is `None` here and
+        // The parked call is not an orphan; the parked-call step answers it (a consumed one, `parked_call` NULL, is `None` here and
         // is closed with the restart text like any call that may or may not have completed).
         .filter(|id| !answered.contains(id) && keep_open != Some(*id))
         .map(str::to_string)
@@ -1242,7 +1242,7 @@ fn failed_text(last: &str, generic: &str) -> String {
     }
 }
 
-/// P1, P2, P6, P11: what an approval does in this batch. A background run parks only while it persists and is resumable, for a principal
+/// What an approval does in this batch. A background run parks only while it persists and is resumable, for a principal
 /// somebody can answer for, under the cap; with no user to ask (a scheduled / task-result parent, a capability start) it never does.
 fn disposition_of(sink: Option<&Sink>, approval_reachable: bool, anonymous: bool, approvals_so_far: i32, user_present: bool) -> (Disposition, approval::Refusal) {
     match sink {
@@ -1303,7 +1303,7 @@ fn stored_call(messages: &[StoredMessage], tool_use_id: &str) -> Option<ModelCal
     })
 }
 
-/// P16, P10: the step a resumed run takes BEFORE its first model call when it holds a decided parked call.
+/// The step a resumed run takes BEFORE its first model call when it holds a decided parked call.
 ///   * The call already has a result row: nothing to do (the refusal append is atomic with the clear, so this is only a stale row).
 ///   * Denied, expired or cancelled: ONE `append_transcript` stores the `Refusal::text` result row AND clears `parked_call`.
 ///   * Approved: a one-call batch (its own batch number, group size 1) re-admits the call against CURRENT state with the pre-approval;

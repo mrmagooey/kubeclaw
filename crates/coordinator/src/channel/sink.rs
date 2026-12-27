@@ -69,7 +69,7 @@ pub struct RegistryOutboundSink {
     turn_sessions: Mutex<HashMap<String, SessionId>>,
     /// #155: where ends of `acks` instances are stored. Unset (tests, or before wiring) = every end takes the in-memory path.
     pool: std::sync::OnceLock<PgPool>,
-    /// HA-D11 rule 0b (W32): the live-turn set whose owner admission gates the stored End. Unset (tests, or before wiring) = no gate.
+    /// HA-D11 rule 0b: the live-turn set whose owner admission gates the stored End. Unset (tests, or before wiring) = no gate.
     live: std::sync::OnceLock<Arc<crate::turn::live::LiveTurns>>,
     /// Row ends staged by `stage_end` for `acks` instances: `finish` writes the fenced `end` and the stored End in ONE transaction.
     staged_ends: Mutex<HashMap<String, (kubeclaw_store::fence::Fence, kubeclaw_store::turn::EndReason)>>,
@@ -126,7 +126,7 @@ impl RegistryOutboundSink {
         let _ = self.active.set(active);
     }
 
-    /// Gives the sink the live-turn set whose owner admission gates a live turn's stored End (W32). The first call wins.
+    /// Gives the sink the live-turn set whose owner admission gates a live turn's stored End. The first call wins.
     pub fn set_live_turns(&self, live: Arc<crate::turn::live::LiveTurns>) {
         let _ = self.live.set(live);
     }
@@ -812,7 +812,7 @@ impl RegistryOutboundSink {
             return RouteOutcome::UnknownInstance;
         };
         let instance_id = parts.instance_id.as_str();
-        // W32: owner admission before the End leaves this process, a stored one (first-frame-wins `enqueue`: a fenced zombie's End must
+        // Owner admission before the End leaves this process, a stored one (first-frame-wins `enqueue`: a fenced zombie's End must
         // never land ahead of the new owner's) and a live one alike.
         if !self.admits_end(turn_id) {
             tracing::warn!(instance_id, turn_id, "a fenced turn's End was not sent: this process no longer owns the turn");

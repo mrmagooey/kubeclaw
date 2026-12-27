@@ -1,7 +1,7 @@
 //! Dispatch-time resolution of the services a tool call uses (spec 5.1). Nothing here reads or holds a secret VALUE: it decides which
 //! signed descriptors a tool Job's broker token will carry, and refuses (before any Job exists) when a service is not usable by this
 //! turn's principal. Per-user credentials (templates, own services) are minted only for a DIRECT turn, an enabled user who has keyed
-//! the service, and (user-owned services only) a boundary policy that is present and admits the host (P8, P4).
+//! the service, and (user-owned services only) a boundary policy that is present and admits the host.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -118,7 +118,7 @@ fn status_gate(row: &ServiceRow) -> Result<(), ResolveError> {
     }
 }
 
-/// P8: the one place a per-user credential is gated on the turn's origin.
+/// The one place a per-user credential is gated on the turn's origin.
 fn require_direct(origin: &TurnOrigin, name: &str) -> Result<(), ResolveError> {
     if !origin.direct {
         return Err(ResolveError::NeedsDirect {
@@ -183,7 +183,7 @@ fn user_descriptor(
 ) -> Result<SvcDescriptor, ResolveError> {
     let template = match row.owner_user_id {
         None => true,
-        // Only the turn principal's own service: owner == turn principal (P4).
+        // Only the turn principal's own service: owner == turn principal.
         Some(owner) if owner == principal => false,
         Some(_) => return Err(unavailable(&row.name)),
     };
@@ -308,7 +308,7 @@ pub async fn resolve_capability_user_credentials(
 
 /// Resolves one manifest `credentials` entry. `Ok(None)` = a static catalog id, or an id that names no service (the runner's own catalog
 /// check still decides a dangling one, exactly as before). An operator `shared` service becomes a descriptor in any turn; a `per_user`
-/// template only in a DIRECT turn for an enabled user who keyed it (P8).
+/// template only in a DIRECT turn for an enabled user who keyed it.
 pub async fn resolve_named(
     deps: &ResolveDeps<'_>,
     principal: Uuid,

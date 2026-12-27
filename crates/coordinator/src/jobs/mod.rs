@@ -96,7 +96,7 @@ pub struct ToolManifestRow {
     /// of falling back to the wrapper path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec: Option<serde_json::Value>,
-    /// docs/specs/2026-11-26-v2-sandbox-exec.md S11: `Some` = the in-memory synthetic row of a sandbox call (never stored). A
+    /// docs/specs/2026-11-26-v2-sandbox-exec.md: `Some` = the in-memory synthetic row of a sandbox call (never stored). A
     /// sandbox Job is an exec Job (`exec` is also set) plus the sandbox behaviour in `jobs/k8s/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxJob>,
@@ -106,7 +106,7 @@ pub struct ToolManifestRow {
     pub volumes: Vec<kubeclaw_store::volume::VolumeDecl>,
 }
 
-/// S6: the network mode of a sandbox Job.
+/// The network mode of a sandbox Job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SandboxNetwork {
@@ -126,7 +126,7 @@ impl SandboxNetwork {
     }
 }
 
-/// S11/S18: what the runner needs to know about a sandbox call beyond the exec row. The row's `name` is the label-safe
+/// What the runner needs to know about a sandbox call beyond the exec row. The row's `name` is the label-safe
 /// `sandbox-<name>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxJob {
@@ -144,7 +144,7 @@ pub struct SandboxJob {
     pub work_mib: u32,
 }
 
-/// W14: where a warm pod's `/work` volume comes from. A per-call sandbox's `/work` volume comes from `ToolInvocation::mounts` (a mount at
+/// Where a warm pod's `/work` volume comes from. A per-call sandbox's `/work` volume comes from `ToolInvocation::mounts` (a mount at
 /// `/work`); a warm pod's comes from `WarmPodSpec::mounts` the same way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkSource {
@@ -154,7 +154,7 @@ pub enum WorkSource {
     Pvc,
 }
 
-/// W3: what `JobRunner::warm_start` builds one warm sandbox pod from.
+/// What `JobRunner::warm_start` builds one warm sandbox pod from.
 #[derive(Debug, Clone)]
 pub struct WarmPodSpec {
     pub pod_name: String,
@@ -169,7 +169,7 @@ pub struct WarmPodSpec {
     /// (`kubeclaw.io/volumes`, `kubeclaw.io/volume-id-<n>`), deployment claims are read-only. A mount at `/work` replaces the emptyDir.
     pub mounts: Vec<VolumeMount>,
     /// Whose behalf the pod starts on: a task-scoped warm pod of a scoped run carries the root's task-scope label and runs under its
-    /// network policy (docs/specs/2026-12-24-v2-task-target-scope.md TS34); every other pod is `Unscoped`.
+    /// network policy (docs/specs/2026-12-24-v2-task-target-scope.md); every other pod is `Unscoped`.
     pub scope: kubeclaw_broker::ScopeClaim,
 }
 
@@ -195,7 +195,7 @@ pub struct WarmPod {
     pub deleting: bool,
 }
 
-/// W4/W11: why a `pods/exec` call failed. All of them are the same `the sandbox connection failed` to the model; the variants
+/// Why a `pods/exec` call failed. All of them are the same `the sandbox connection failed` to the model; the variants
 /// are for logs and tests.
 #[derive(Debug)]
 pub enum WarmExecError {
@@ -255,7 +255,7 @@ pub enum TaskPolicyKind {
     Unknown,
 }
 
-/// One per-task NetworkPolicy as the namespace holds it (TS37, TS38). `root` is `None` when the task-scope label is not a uuid.
+/// One per-task NetworkPolicy as the namespace holds it. `root` is `None` when the task-scope label is not a uuid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskPolicy {
     pub name: String,
@@ -263,7 +263,7 @@ pub struct TaskPolicy {
     pub kind: TaskPolicyKind,
     pub hash: Option<String>,
 }
-/// The pod label selector of warm sandbox pods (W6).
+/// The pod label selector of warm sandbox pods.
 pub const WARM_POD_SELECTOR: &str = "kubeclaw.io/source=sandbox,kubeclaw.io/warm=true";
 
 /// The JSON piped to the tool's stdin — same shape as
@@ -290,7 +290,7 @@ pub struct ToolInvocation {
     /// call lets the runner draw a random one. Never serialized.
     #[serde(skip)]
     pub job_id: Option<uuid::Uuid>,
-    /// docs/specs/2026-12-24-v2-task-target-scope.md TS10/6.3: the task's target scope for this call, read once per call by the turn
+    /// docs/specs/2026-12-24-v2-task-target-scope.md/6.3: the task's target scope for this call, read once per call by the turn
     /// layer. Selects the scoped token types at the mints of the Job. Never serialized, so the tool's stdin is unchanged; a decoded
     /// invocation is `Unscoped` (the one place a deserialiser names it, `unscoped_claim`).
     #[serde(skip, default = "unscoped_claim")]
@@ -497,7 +497,7 @@ pub struct ServiceGrant {
     pub per_user_names: Vec<String>,
 }
 
-/// S6/S11: the checks every runner makes on a sandbox row before spawning. A sandbox is an exec Job with no workspace; a
+/// The checks every runner makes on a sandbox row before spawning. A sandbox is an exec Job with no workspace; a
 /// `network: none` sandbox carries no credentials, delegation, identity, services or gateway access at all. The turn layer builds
 /// such rows empty, so this is the runner's own enforcement, not a convention.
 pub(crate) fn check_sandbox_row(tool: &ToolManifestRow, services: &ServiceGrant) -> anyhow::Result<()> {
@@ -588,7 +588,7 @@ pub enum NetworkState {
 
 #[async_trait]
 pub trait JobRunner: Send + Sync {
-    /// S18: whether the base `kubeclaw-sandbox-deny` NetworkPolicy exists, so a `network: none` sandbox may run. Defaulted to
+    /// Whether the base `kubeclaw-sandbox-deny` NetworkPolicy exists, so a `network: none` sandbox may run. Defaulted to
     /// `false` (fail closed) for any runner that does not implement it.
     async fn sandbox_network_ready(&self) -> bool {
         false
@@ -604,7 +604,7 @@ pub trait JobRunner: Send + Sync {
         }
     }
 
-    /// W3: create the warm pod (no wait; bounded by a 10 s timeout). A 403 from the API server (the `warm-sandboxes`
+    /// Create the warm pod (no wait; bounded by a 10 s timeout). A 403 from the API server (the `warm-sandboxes`
     /// component is not installed) is an `anyhow` chain for which `k8s::warm_forbidden` is true: the turn layer maps it
     /// to "warm sandboxes are not enabled on this install".
     async fn warm_start(&self, _spec: &WarmPodSpec) -> anyhow::Result<()> {
@@ -615,7 +615,7 @@ pub trait JobRunner: Send + Sync {
     async fn warm_wait_running(&self, _pod: &str, _timeout: std::time::Duration) -> anyhow::Result<()> {
         anyhow::bail!(WARM_NOT_AVAILABLE)
     }
-    /// W4: run `/.kubeclaw/exec` in the pod with `spec` on stdin and return its stdout (at most `cap` bytes).
+    /// Run `/.kubeclaw/exec` in the pod with `spec` on stdin and return its stdout (at most `cap` bytes).
     async fn warm_exec(
         &self,
         _pod: &str,
@@ -642,7 +642,7 @@ pub trait JobRunner: Send + Sync {
         false
     }
 
-    /// TS35: makes the namespace hold exactly `set`'s policies for `root` (create; on a 409 compare the hash annotation and
+    /// Makes the namespace hold exactly `set`'s policies for `root` (create; on a 409 compare the hash annotation and
     /// replace a different one). Returns `Ok` only when the policies exist with this hash; any failure, a 403 included
     /// (`k8s::policy_forbidden`), is an `Err` and the caller must not start the pod. A set with no policy makes no call.
     async fn task_policy_ensure(&self, _root: uuid::Uuid, _set: &k8s::scope_policy::PolicySet) -> anyhow::Result<()> {
@@ -733,7 +733,7 @@ pub trait JobRunner: Send + Sync {
         identity: Option<&str>,
     ) -> anyhow::Result<JobResult>;
 
-    /// P9: how the operator's egress profiles treat this registry tool, asked BEFORE the approval check and before a
+    /// How the operator's egress profiles treat this registry tool, asked BEFORE the approval check and before a
     /// background task is queued. It is a trait method, not a `TurnDeps` field, because the runner already owns the
     /// loaded profiles and re-resolves them at spawn: one source of truth. Defaulted to `Unbound` (no profiles), so a
     /// runner that holds profiles, as `K8sJobRunner` does, MUST override it or its profiles are silently ignored here.

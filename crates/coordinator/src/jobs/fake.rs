@@ -270,9 +270,9 @@ pub struct FakeJobRunner {
     run_errors: HashMap<String, Arc<dyn Fn() -> anyhow::Error + Send + Sync>>,
     /// Per tool name: `run` stays in flight this long (after its rendezvous and gate) before it answers.
     holds: HashMap<String, std::time::Duration>,
-    /// Warm sandbox pods (W3/W4).
+    /// Warm sandbox pods.
     warm: Mutex<Warm>,
-    /// Per-task NetworkPolicies (TS35 to TS38).
+    /// Per-task NetworkPolicies.
     policies: Mutex<Policies>,
     /// The namespace's tool Jobs as `tool_jobs` answers them: `None` = an error, else (complete, jobs).
     tool_jobs: Mutex<Option<crate::jobs::ToolJobList>>,

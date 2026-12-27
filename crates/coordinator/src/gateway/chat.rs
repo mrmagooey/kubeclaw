@@ -85,7 +85,7 @@ const CAP_MSG: &str =
     "invalid_request_error: max_tokens and max_completion_tokens must not exceed the gateway cap";
 
 /// The shape of `messages`: how many items, and whether every one is an object. Nothing about an
-/// item's content is recorded (R11).
+/// item's content is recorded.
 enum MessagesShape {
     Arr { len: usize, all_objects: bool },
     Other,
@@ -982,7 +982,7 @@ mod tests {
         assert_eq!(
             Chat::quota_kind(),
             QuotaKind::LlmCall,
-            "shared with /v1/messages (R6)"
+            "shared with /v1/messages"
         );
         assert_eq!(Chat::OVERSIZE, Reason::UpstreamResponseTooLarge);
         assert_eq!(Chat::ERROR_SHAPE, ErrorShape::OpenAi);

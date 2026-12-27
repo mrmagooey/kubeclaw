@@ -498,7 +498,7 @@ fn is_sha256_hex(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// `GET /v1/blobs/:sha256` (spec §6.4, R4): an adapter fetches a blob the
+/// `GET /v1/blobs/:sha256` (spec §6.4): an adapter fetches a blob the
 /// coordinator named in an `AttachmentRef`. Same credential check as upload,
 /// BEFORE any blob read; the lookup is scoped to the CREDENTIAL's instance --
 /// unknown and other-instance-owned are the identical empty 404. The response

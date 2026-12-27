@@ -472,9 +472,9 @@ async fn build_externals(
                 enabled: config.task_network_policies,
                 deny: config.task_network_policy_deny_cidrs.clone(),
             });
-            // W4: logs once whether the coordinator may exec into pods (the optional warm-sandboxes RBAC component).
+            // Logs once whether the coordinator may exec into pods (the optional warm-sandboxes RBAC component).
             k8s_runner.probe_warm_exec().await;
-            // TS39: with per-task network policies on, whether it may create NetworkPolicies (the optional task-network-policies RBAC component).
+            // With per-task network policies on, whether it may create NetworkPolicies (the optional task-network-policies RBAC component).
             // A denial is a warning only: scoped starts that need a policy are refused at call time.
             if config.task_network_policies {
                 k8s_runner.probe_task_policies().await;

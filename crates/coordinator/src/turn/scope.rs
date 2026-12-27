@@ -1,4 +1,4 @@
-//! The per-call target scope claim (docs/specs/2026-12-24-v2-task-target-scope.md TS11): read once when a call is admitted, carried to
+//! The per-call target scope claim (docs/specs/2026-12-24-v2-task-target-scope.md): read once when a call is admitted, carried to
 //! every mint of that call. A scope that cannot be read refuses the call; it is never downgraded to an unscoped one.
 
 use super::{TurnContext, TurnDeps};
@@ -15,10 +15,10 @@ pub(crate) const SCOPE_LOOKUP_REFUSAL: &str =
 pub(crate) const SCOPE_MINT_REFUSAL: &str =
     "The task's credentials are too large to issue, so the call was not started.";
 
-/// The model-visible text of a call refused because its task's network policies could not be ensured (TS36).
+/// The model-visible text of a call refused because its task's network policies could not be ensured.
 pub(crate) const SCOPE_POLICY_FAILED_REFUSAL: &str =
     "The task's network rules could not be applied, so the tool was not started.";
-/// The model-visible text of a call refused because a target of its scope is inside the operator's deny ranges (TS33).
+/// The model-visible text of a call refused because a target of its scope is inside the operator's deny ranges.
 pub(crate) const SCOPE_TARGET_DENIED_REFUSAL: &str =
     "The task's target scope no longer fits the operator's network rules; the tool was not started.";
 
@@ -29,7 +29,7 @@ pub(crate) const SCOPE_PROFILE_REFUSAL: &str =
 pub(crate) const SCOPE_SHARED_SANDBOX_REFUSAL: &str =
     "This sandbox is shared with other work and cannot be used in a task with a target scope; it was not started.";
 
-/// What refuses a scoped call to an operator-profile pod at admission (docs/specs/2026-12-24-v2-task-target-scope.md TS28, 6.9): a pod
+/// What refuses a scoped call to an operator-profile pod at admission (docs/specs/2026-12-24-v2-task-target-scope.md, 6.9): a pod
 /// shared with other work (a conversation warm sandbox) is refused in both gate states; any other profile pod is refused only while
 /// `KUBECLAW_TASK_NETWORK_POLICIES` is off (with it on, the runner confines the pod under the task's policy or refuses the call itself).
 pub(crate) fn profile_pod_refusal(

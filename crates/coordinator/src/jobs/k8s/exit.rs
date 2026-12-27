@@ -447,7 +447,7 @@ pub(crate) fn classify_background(job: Option<&K8sJob>, pods: &[Pod]) -> BgObser
         },
         MainState::Running => BgObservation::Running { fed },
         MainState::NotStarted if terminal || phase == "Failed" => BgObservation::PodLost,
-        // Row 15 (P4): an unreachable node is not a lost pod by itself; the deadline bounds it.
+        // Row 15: an unreachable node is not a lost pod by itself; the deadline bounds it.
         MainState::NotStarted if phase == "Unknown" => {
             if fed {
                 BgObservation::Running { fed: true }
@@ -479,7 +479,7 @@ pub(crate) fn log_read_to_result(
             exit_code: 1,
             stderr_tail: TOOL_COULD_NOT_BE_RUN.to_string(),
         }),
-        // `limit_bytes` can cut inside a multi-byte character: the read then fails with the RAW bytes (P3). If those
+        // `limit_bytes` can cut inside a multi-byte character: the read then fails with the RAW bytes. If those
         // exceed the limit the log was too large; otherwise it is genuinely not UTF-8 (definitive, not a retry loop).
         Err(kube::Error::FromUtf8(e)) if e.as_bytes().len() > limit => {
             Ok(too_large())

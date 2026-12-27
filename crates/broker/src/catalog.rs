@@ -466,20 +466,20 @@ pub struct CatalogEntry {
     /// written before this field existed keeps deserialising unchanged --
     /// a client-supplied `Upgrade` header can never silently change which
     /// limits apply to an entry the operator never opted in. Host-only
-    /// (W3): the JSON schema only permits this key on a Host entry -- a
+    /// the JSON schema only permits this key on a Host entry -- a
     /// Range/Tunnel entry naming it fails schema validation before this
     /// field is ever populated. `websocket::handle` additionally
     /// re-checks `entry.destination` at runtime (spec delta 1): a
     /// `Catalog` built directly in Rust, bypassing `from_json`'s schema
     /// gate, could otherwise carry `websocket: true` on a non-Host entry
-    /// in memory. Header-position-only (W5): `websocket: true` combined
+    /// in memory. Header-position-only: `websocket: true` combined
     /// with `position: body`/`basic` is rejected at catalog load
     /// (`validate_websocket_position` below) -- a WS handshake is a
     /// bodyless GET, so a position that stamps into a form body has
     /// nothing to stamp into. See the D3 spec for the full rationale.
     #[serde(default)]
     pub websocket: bool,
-    /// Method and path rules (docs/specs/2026-12-24-v2-task-target-scope.md TS21). Host and Public entries only: the
+    /// Method and path rules (docs/specs/2026-12-24-v2-task-target-scope.md). Host and Public entries only: the
     /// schema refuses the member on every other arm, because those carry opaque TLS or TCP and the broker never sees a
     /// path. `None` (the default, and never serialised) means every method and path, as before the member existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1623,7 +1623,7 @@ mod tests {
         let host_keys = branch_keys(host_branch);
         let range_keys = branch_keys(range_branch);
 
-        // D3 (W2/W3): `websocket` is Host-exclusive in the schema (added only
+        // D3: `websocket` is Host-exclusive in the schema (added only
         // to the Host oneOf branch), but it is not part of the Host-vs-Range
         // *shape* differentiation `HOST_ONLY_KEYS` encodes for
         // `legible_catalog_entry_error`'s mixed-shape detection (host+port vs
@@ -3004,7 +3004,7 @@ mod tests {
         );
     }
 
-    // ---- request rules (docs/specs/2026-12-24-v2-task-target-scope.md TS21) ----------------------------------
+    // ---- request rules (docs/specs/2026-12-24-v2-task-target-scope.md) ----------------------------------
 
     fn rules_json() -> serde_json::Value {
         json!({

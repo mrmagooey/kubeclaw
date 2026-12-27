@@ -1,4 +1,4 @@
-//! `PUT|GET|DELETE /admin/sandboxes/:name` and `GET /admin/sandboxes` (docs/specs/2026-11-26-v2-sandbox-exec.md S1). Permission
+//! `PUT|GET|DELETE /admin/sandboxes/:name` and `GET /admin/sandboxes` (docs/specs/2026-11-26-v2-sandbox-exec.md). Permission
 //! `admin:sandboxes` (read for GET, admin for PUT/DELETE). Registration applies the defaults, so GET always returns explicit limits,
 //! `network`, `approval` and `credentials`. A PUT answers with the stored sandbox plus `warnings` (always present, possibly empty).
 
@@ -20,7 +20,7 @@ use super::access::Authed;
 use super::{AdminState};
 
 
-/// Shells, interpreters and program runners: an allowlist holding one is effectively arbitrary code (S5). Matched on the entry's
+/// Shells, interpreters and program runners: an allowlist holding one is effectively arbitrary code. Matched on the entry's
 /// basename. Best-effort only: any program in the image can run others (find, sed, git and so on), so this list narrows the obvious
 /// cases and is not a boundary; the approval prompt and the runtime_class are the controls.
 pub const INTERPRETERS: &[&str] = &[
@@ -49,7 +49,7 @@ pub fn is_interpreter(path: &str) -> bool {
     INTERPRETERS.contains(&base) || INTERPRETERS.contains(&stem)
 }
 
-/// The model is offered at most this many sandboxes per turn (S2); a bigger registry is warned about.
+/// The model is offered at most this many sandboxes per turn; a bigger registry is warned about.
 pub const OFFERED_PER_TURN: usize = 16;
 
 pub const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
@@ -57,7 +57,7 @@ pub const DEFAULT_CPU: &str = "1";
 pub const DEFAULT_MEMORY: &str = "512Mi";
 pub const DEFAULT_OUTPUT_MAX_BYTES: u64 = 262_144;
 pub const DEFAULT_WORK_MIB: u64 = 256;
-/// Defaults of a `warm` block (docs/specs/2026-11-26-v2-warm-sandboxes.md W1) and its lower bounds.
+/// Defaults of a `warm` block (docs/specs/2026-11-26-v2-warm-sandboxes.md) and its lower bounds.
 pub use kubeclaw_store::warm_sandbox::DEFAULT_IDLE_SECONDS as DEFAULT_WARM_IDLE_SECONDS;
 pub const DEFAULT_WARM_MAX_SECONDS: u64 = 3600;
 /// The `max_seconds` of a task-scoped warm block that sets none and of a hand-edited task row: the task ceiling's default.
@@ -228,7 +228,7 @@ pub fn validate_sandbox(
         .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
 
-    // warm (W1): ranges against the operator ceiling of its scope, defaults when the block is partial.
+    // warm: ranges against the operator ceiling of its scope, defaults when the block is partial.
     let warm = match obj.get("warm") {
         None => None,
         Some(w) => Some(validate_warm(w, warm_ceiling, warm_task_ceiling)?),
@@ -258,7 +258,7 @@ pub fn validate_sandbox(
         }
     }
 
-    // commands (S4, S5). The schema only checks that it is an object; the diagnostics live here.
+    // commands. The schema only checks that it is an object; the diagnostics live here.
     let commands = obj.get("commands").cloned().ok_or_else(|| internal("commands"))?;
     let cobj = commands.as_object().ok_or_else(|| internal("commands"))?;
     if let Some(extra) = cobj.keys().find(|k| *k != "mode" && *k != "allow") {
@@ -321,7 +321,7 @@ pub fn validate_sandbox(
         _ => return Err(invalid("commands.mode", "commands.mode must be \"allowlist\" or \"any\"")),
     }
 
-    // network and credentials (S5, S6)
+    // network and credentials
     if !credentials.is_empty() {
         if network == "none" {
             return Err(invalid("credentials", "credentials need network \"broker\" or \"profile\"; a sandbox with network \"none\" holds none"));
@@ -351,7 +351,7 @@ pub fn validate_sandbox(
         }
     }
 
-    // limits (S9)
+    // limits
     let empty = serde_json::Map::new();
     let given = obj.get("limits").and_then(|l| l.as_object()).unwrap_or(&empty);
     let limits = serde_json::json!({
@@ -501,7 +501,7 @@ pub fn sandbox_warnings(
     if work > u64::from(scratch_ceiling) {
         out.push(format!("limits.work_mib {work} exceeds the operator ceiling {scratch_ceiling}; the sandbox will get {scratch_ceiling} MiB"));
     }
-    // S18: the egress-profile binding of a sandbox is named `sandbox:<name>`.
+    // The egress-profile binding of a sandbox is named `sandbox:<name>`.
     let binding = format!("sandbox:{}", m.name);
     if m.network == "profile" && profiles.binding_for(&binding).is_none() {
         out.push(format!("network is profile but no egress profile binds {binding}; calls will be refused until one does"));

@@ -1,4 +1,4 @@
-//! The task target scope matching core (docs/specs/2026-12-24-v2-task-target-scope.md TS14 to TS20, TS22): which
+//! The task target scope matching core (docs/specs/2026-12-24-v2-task-target-scope.md): which
 //! destinations, ports and requests a scoped token may reach, and which resolved addresses may be dialled. Pure: no
 //! state, no I/O, no logging. The wiring in the decision paths calls `admit` or `admit_ip` before any secret read or
 //! resolution and `filter_dial` on the pinned list, and dials only the `DialList` that comes back.
@@ -374,7 +374,7 @@ fn scope_has_rules(view: &ScopeView<'_>) -> bool {
     }
 }
 
-/// The name, port and path gate of an HTTP request, run before any secret read or resolution (TS14): hygiene when any
+/// The name, port and path gate of an HTTP request, run before any secret read or resolution: hygiene when any
 /// rule applies, then the entry's catalog rules (layer `catalog`), then the scope's name, port and path rules (layer
 /// `scope`). `raw_path` is the path as the client sent it after entry removal; `serialised_path` the path as it will go
 /// on the wire (dot segments removed, no query), which is what the rules match. Every refusal goes through `refuse`.
@@ -398,7 +398,7 @@ pub(crate) fn gate_http<'a>(
     };
     if rules_apply {
         if let Some(h) = requests::hygiene_refusal(raw_path) {
-            // The scope's rules are read first (TS14), so a request refused before either layer ran is the scope's when
+            // The scope's rules are read first, so a request refused before either layer ran is the scope's when
             // the scope has rules, else the catalog's.
             let layer = if scope_has_rules(view) {
                 Layer::Scope
@@ -412,7 +412,7 @@ pub(crate) fn gate_http<'a>(
             return Err(refuse_here(&ScopeRefusal::PathNotAllowed(rule), layer));
         }
     }
-    // The scope's name, port and path rules first (TS14), then the entry's own rules: a destination outside the scope is
+    // The scope's name, port and path rules first, then the entry's own rules: a destination outside the scope is
     // out of scope whatever the entry's rules say.
     let admit = admit(
         view,
@@ -445,7 +445,7 @@ pub(crate) fn gate_http<'a>(
     Ok(HttpGate { admit, rules_apply })
 }
 
-/// The gate of a dynamic `/s/` request (docs/specs/2026-12-24-v2-task-target-scope.md TS14, TS19): hygiene on the raw
+/// The gate of a dynamic `/s/` request (docs/specs/2026-12-24-v2-task-target-scope.md): hygiene on the raw
 /// forwarded path when the scope has rules, then the scope's name, port and path rules for the descriptor's host and
 /// port. The rules read the serialised path as forwarded upstream (`path_prefix` included). A dynamic service has no
 /// catalog rules. Refusals are audited and counted here, before any secret read or resolution.
@@ -487,7 +487,7 @@ pub(crate) fn gate_dynamic<'a>(
     Ok(HttpGate { admit, rules_apply })
 }
 
-/// The gate of a public or tcp CONNECT (TS14, TS16, TS19): the authority's host and port against the scope's name and
+/// The gate of a public or tcp CONNECT: the authority's host and port against the scope's name and
 /// CIDR targets; a target with `requests` and without `connect: true` is ineligible. The returned `Admit` carries the
 /// canonical host the caller must resolve and dial. A refusal is `Deny::empty` with the CONNECT audit line.
 pub(crate) fn gate_connect<'a>(

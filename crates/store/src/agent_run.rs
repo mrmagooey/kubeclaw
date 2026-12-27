@@ -21,7 +21,7 @@ pub const TERMINAL_STATUSES: [&str; 6] = ["completed", "max_iterations", "contex
 pub enum RunStatus {
     Pending,
     Running,
-    /// Parked on an approval (spec P6): non-terminal, no owner, no lease; never claimed, renewed or recovered.
+    /// Parked on an approval: non-terminal, no owner, no lease; never claimed, renewed or recovered.
     Waiting,
     Completed,
     MaxIterations,
@@ -139,7 +139,7 @@ pub struct NewRun {
     pub started_by: StartedBy,
     /// `capability:<name>` for a capability-started run, else `None`.
     pub started_via: Option<String>,
-    /// P1, P2: a user could answer an approval for this run (no capability started it and its parent turn has a user); stored once.
+    /// A user could answer an approval for this run (no capability started it and its parent turn has a user); stored once.
     pub approval_reachable: bool,
     /// N2: 0 for a top-level run, the calling run's depth + 1 for a child.
     pub run_depth: i32,
@@ -204,11 +204,11 @@ pub struct RunRow {
     /// False once a transcript write failed: recovery then fails the run instead of re-queueing it (T5).
     pub resumable: bool,
     /// The claim's number (`resume_count + approvals` at claim time); every background running-row write is conditional on it (T14).
-    /// Each requeue bumps `resume_count` and each park bumps `approvals`, so every claim of a run gets a distinct number (P17).
+    /// Each requeue bumps `resume_count` and each park bumps `approvals`, so every claim of a run gets a distinct number.
     pub execution: i32,
-    /// Parks of this run (P6, P11); written only by [`park_run`].
+    /// Parks of this run; written only by [`park_run`].
     pub approvals: i32,
-    /// Decided at admission (P1, P2); never recomputed.
+    /// Decided at admission; never recomputed.
     pub approval_reachable: bool,
     /// N2: 0 for a top-level run, the calling run's depth + 1 for a child.
     pub run_depth: i32,
@@ -530,7 +530,7 @@ pub async fn finish_pending_of_ended_tasks(pool: &PgPool) -> anyhow::Result<Vec<
     Ok(finish_pending_of_ended_tasks_detailed(pool).await?.0)
 }
 
-/// [`finish_pending_of_ended_tasks`], also returning the ids of the parked requests it cancelled (P9), so the caller can announce and
+/// [`finish_pending_of_ended_tasks`], also returning the ids of the parked requests it cancelled, so the caller can announce and
 /// count each one.
 pub async fn finish_pending_of_ended_tasks_detailed(pool: &PgPool) -> anyhow::Result<(Vec<RunRow>, Vec<Uuid>)> {
     crate::approval_request::retry_once(|| finish_pending_once(pool)).await
@@ -1546,7 +1546,7 @@ pub enum Park {
     Fenced,
     /// The run's task is not `running` or its deadline has passed; nothing was written and the caller ends the run.
     TaskEnded,
-    /// The run already holds `max_approvals` parks (P11), checked in the fence UPDATE itself; nothing was written.
+    /// The run already holds `max_approvals` parks, checked in the fence UPDATE itself; nothing was written.
     CapReached,
     /// Another pending parked request of the same (instance, conversation) has the notice's code hash (A12); nothing was written. The
     /// caller generates a new code and parks again.
@@ -1572,7 +1572,7 @@ impl ParkRefusal {
     }
 }
 
-/// P6, P15: parks a background run on an approval, ONE transaction. Lock order task -> agent_run (as `complete_run`):
+/// Parks a background run on an approval, ONE transaction. Lock order task -> agent_run (as `complete_run`):
 /// (1) the run's task row `FOR UPDATE`; not `running` or past `deadline_at` -> [`Park::TaskEnded`], nothing written. (2) The code
 /// collision check ([`Park::CodeCollision`]), when a notice is passed. (3) For a capability run, the per-principal advisory lock and the
 /// authoritative checks. (4) The owner-, execution- and status-conditional UPDATE is the fence: it writes the counters, sets `status`
@@ -1724,7 +1724,7 @@ async fn write_refused_park(tx: &mut sqlx::PgConnection, run: Uuid, req: &crate:
     .await
 }
 
-/// P10: the consume write before dispatching an approved parked call. Owner-, execution- and status-conditional, and only when
+/// The consume write before dispatching an approved parked call. Owner-, execution- and status-conditional, and only when
 /// `parked_call->>'approval_id'` is `approval_id`. Returns whether it cleared: `false` means the call was already consumed (or the
 /// run is fenced), and the caller must not dispatch it.
 pub async fn consume_parked_call(conn: &mut PgConnection, run: Uuid, owner: Uuid, execution: i32, approval_id: Uuid) -> anyhow::Result<bool> {
@@ -1753,7 +1753,7 @@ pub async fn pending_approval_id(pool: &PgPool, run: Uuid) -> anyhow::Result<Opt
     Ok(id.and_then(|s| Uuid::parse_str(&s).ok()))
 }
 
-/// The run's stored `parked_call` (P16), if any: what a resume of an approved or refused parked call acts on.
+/// The run's stored `parked_call`, if any: what a resume of an approved or refused parked call acts on.
 pub async fn parked_call_of(pool: &PgPool, run: Uuid) -> anyhow::Result<Option<Value>> {
     Ok(sqlx::query_scalar("SELECT parked_call FROM agent_run WHERE id = $1").bind(run).fetch_optional(pool).await?.flatten())
 }

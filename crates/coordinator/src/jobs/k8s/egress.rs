@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// P6: the pod- and container-level changes of a bound profile. The init container, the user, seccomp, the read-only
+/// The pod- and container-level changes of a bound profile. The init container, the user, seccomp, the read-only
 /// root, the volumes and the env are never touched; `allowPrivilegeEscalation` becomes true only with `NET_RAW`.
 pub(super) fn apply_egress_profile(pod_spec: &mut serde_json::Value, p: &crate::egress::Profile) {
     if p.dns == crate::egress::DnsMode::Cluster {
@@ -34,14 +34,14 @@ pub(super) fn proxy_for<'a>(
         .filter(|_| crate::jobs::has_connect_cred(creds, catalog))
 }
 
-/// S6: a sandbox row with `network: none` gets no broker token, no token Secret and no workload label.
+/// A sandbox row with `network: none` gets no broker token, no token Secret and no workload label.
 pub(super) fn sandbox_no_network(tool: &ToolManifestRow) -> bool {
     tool.sandbox
         .as_ref()
         .is_some_and(|s| s.network == crate::jobs::SandboxNetwork::None)
 }
 
-/// S6/S18: the name an egress profile binding is resolved under, or `None` when no profile may apply. A registry tool resolves
+/// The name an egress profile binding is resolved under, or `None` when no profile may apply. A registry tool resolves
 /// by its own name; a sandbox row only for `network: profile`, by `sandbox:<name>` (never by the row name `sandbox-<name>`).
 pub(super) fn egress_key(tool: &ToolManifestRow) -> Option<&str> {
     match &tool.sandbox {
@@ -51,7 +51,7 @@ pub(super) fn egress_key(tool: &ToolManifestRow) -> Option<&str> {
     }
 }
 
-/// P9 + S6: the egress gate of a row, shared by the real and the fake runner.
+/// The egress gate of a row, shared by the real and the fake runner.
 pub(crate) fn egress_gate_of(profiles: &crate::egress::EgressProfiles, tool: &ToolManifestRow) -> crate::egress::EgressGate {
     match egress_key(tool) {
         Some(k) => profiles.gate(k, &tool.image),
@@ -59,7 +59,7 @@ pub(crate) fn egress_gate_of(profiles: &crate::egress::EgressProfiles, tool: &To
     }
 }
 
-/// docs/specs/2026-12-24-v2-task-target-scope.md TS28: a call of a scoped task would run under an operator egress profile, whose pod
+/// docs/specs/2026-12-24-v2-task-target-scope.md: a call of a scoped task would run under an operator egress profile, whose pod
 /// the task's target scope cannot confine. The turn layer refuses first; this is the runner's own lock.
 #[derive(Debug)]
 pub(crate) struct ScopedProfilePod {
@@ -74,7 +74,7 @@ impl std::fmt::Display for ScopedProfilePod {
 
 impl std::error::Error for ScopedProfilePod {}
 
-/// What a call's pod runs under, as far as egress goes (docs/specs/2026-12-24-v2-task-target-scope.md TS34).
+/// What a call's pod runs under, as far as egress goes (docs/specs/2026-12-24-v2-task-target-scope.md).
 #[derive(Debug, Clone, Copy)]
 pub enum EgressChoice<'a> {
     /// No operator egress profile applies.
@@ -102,7 +102,7 @@ impl<'a> From<Option<&'a crate::egress::Profile>> for EgressChoice<'a> {
     }
 }
 
-/// The pod template labels an egress choice adds: the profile label, or the task-scope labels (TS34). `kubeclaw.io/workload` stays
+/// The pod template labels an egress choice adds: the profile label, or the task-scope labels. `kubeclaw.io/workload` stays
 /// for both: the base policy that selects it is what confines a scoped pod whose own policy is missing.
 pub(super) fn apply_egress_labels(job_json: &mut serde_json::Value, egress: &EgressChoice<'_>) {
     let labels = &mut job_json["spec"]["template"]["metadata"]["labels"];
@@ -193,7 +193,7 @@ impl EgressRefusal {
 }
 
 impl K8sJobRunner {
-    /// P4/P9 and TS32 to TS36: what `tool`'s per-call pod runs under. A bound name whose registered image differs is refused here too
+    /// What `tool`'s per-call pod runs under. A bound name whose registered image differs is refused here too
     /// (the tool-call gate refuses first; this is the second lock before anything is created). An unscoped call, and a scoped call with
     /// no profile, behave as before. A scoped call with a profile is refused when the gate is off; with it on, the targets are checked
     /// against the deny ranges, the task's policies are ensured, and only then is the pod labelled with the task scope. A failure never
@@ -227,7 +227,7 @@ impl K8sJobRunner {
     }
 
     fn egress_for_unscoped(&self, tool: &ToolManifestRow) -> anyhow::Result<Option<&crate::egress::Profile>> {
-        // S6/S18: a sandbox row never applies a profile unless `network: profile`, which then REQUIRES a binding under
+        // A sandbox row never applies a profile unless `network: profile`, which then REQUIRES a binding under
         // `sandbox:<name>`.
         let Some(key) = egress_key(tool) else { return Ok(None) };
         match self.egress.resolve(key, &tool.image) {

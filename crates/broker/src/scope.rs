@@ -152,7 +152,7 @@ impl RuleLimits {
         }
     }
 
-    /// A catalog entry's limits (TS21).
+    /// A catalog entry's limits.
     pub fn catalog() -> RuleLimits {
         RuleLimits {
             max_rules_per_list: 64,
@@ -164,7 +164,7 @@ impl RuleLimits {
 
 // ---------------------------------------------------------------- hosts
 
-/// A destination host in canonical form (TS18): one trailing dot stripped,
+/// A destination host in canonical form: one trailing dot stripped,
 /// IDNA to punycode, lower case, numeric IPv4 spellings to dotted form, an
 /// IPv4-mapped IPv6 address to the IPv4 address. IPv6 comes back without
 /// brackets. `None` for an empty or unparsable host. A host is only a host:
@@ -402,7 +402,7 @@ impl Target {
 
     /// `host` MUST already be canonical (`canonical_host`); it is compared as
     /// given. Whether this is a name target admitting `host` on `port`
-    /// (TS15): equal, or for `*.suffix` a deeper name (never the apex).
+    /// equal, or for `*.suffix` a deeper name (never the apex).
     pub fn admits_name(&self, host: &str, port: u16) -> bool {
         let name_ok = match &self.kind {
             TargetKind::Host(h) => h == host,

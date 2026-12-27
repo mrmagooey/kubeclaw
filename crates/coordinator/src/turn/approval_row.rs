@@ -18,7 +18,7 @@ use tokio::sync::oneshot;
 use super::approval::{ApprovalEvent, ApprovalState, ApprovalView, Resolution};
 use super::control::TurnControl;
 
-/// P8, P9, P13: announces a parked request that just left `pending` (decided through the API, expired, or cancelled with its task or as
+/// Announces a parked request that just left `pending` (decided through the API, expired, or cancelled with its task or as
 /// an orphan): reads the stored row (the source of truth, with the run's label from the join), emits SSE `Resolved`, and counts the
 /// run approval as `outcome` (`approved`, `denied`, `expired`, `cancelled`). Best effort: a failed read is logged and the stream recovers
 /// on the next snapshot. Returns the view for a caller that answers with it.
@@ -171,7 +171,7 @@ pub fn spawn_row_task(
     spawn_row_task_for_turn(pool, row, view, qualified_tool, turn_control, None)
 }
 
-/// Spawns the row task of one approval. `fence` is the requesting turn's (W21, W22): the insert and the owner's decision write run under
+/// Spawns the row task of one approval. `fence` is the requesting turn's: the insert and the owner's decision write run under
 /// it, so a turn another process took over writes neither (the cancel-on-drop CAS is exempt, W39).
 pub fn spawn_row_task_for_turn(
     pool: PgPool,

@@ -1,8 +1,8 @@
 //! `PUT|GET|DELETE /admin/registry/{tools,capabilities,channels}/:name` and
-//! `GET /admin/registry/{tools,capabilities,channels}` (spec R1/R9). Each
-//! handler: schema validation then semantic checks (R3), write via
-//! `kubeclaw_store::registry`, a structured log line (R8/R2). Authentication
-//! and the per-kind grant check (R5) are the route's `Access::Grant` entry in
+//! `GET /admin/registry/{tools,capabilities,channels}`. Each
+//! handler: schema validation then semantic checks, write via
+//! `kubeclaw_store::registry`, a structured log line. Authentication
+//! and the per-kind grant check are the route's `Access::Grant` entry in
 //! the admin access table (`admin::access`), enforced by the middleware before
 //! the handler runs; the handler only makes the second checks that depend on the
 //! manifest (the mandatory-scope `admin:roles` check, the volume-class check).
@@ -514,7 +514,7 @@ fn parse_capability_manifest(body: &serde_json::Value) -> Result<CapabilityManif
 /// (G6a), the host must be exactly `<svc>.<workload.namespace>.svc.cluster.local` and `workload.namespace` may not
 /// be the coordinator's own namespace. A LEGACY manifest's host is still not checked: its safety rests on the
 /// coordinator-egress `NetworkPolicy` (deploy/base/coordinator.yaml, selector `kubeclaw.io/role: capability`), which
-/// is what actually constrains where the coordinator can dial at runtime. Stored manifests are never re-validated (R216).
+/// is what actually constrains where the coordinator can dial at runtime. Stored manifests are never re-validated.
 /// A manifest with `upstream` has already passed `validation::upstream_errors` (host and port against the catalog entry).
 fn validate_parsed_capability(
     mut manifest: CapabilityManifest,

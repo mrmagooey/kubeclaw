@@ -269,7 +269,7 @@ pub fn item_matches(item: &str, name: &str, capability: Option<&str>) -> bool {
     item == name
 }
 
-/// P1, P3: whether the turn behind `ctx` has a user present to approve a call: an `Inbound` turn that no capability started. THE one
+/// Whether the turn behind `ctx` has a user present to approve a call: an `Inbound` turn that no capability started. THE one
 /// rule: admission (`approval_reachable`) and the run's inner context (`inner_context`, `TurnKind::AgentRun { user_present }`) both call it.
 /// N7: a run's context carries its own flag, so a child of a foreground run under a user keeps the user (the ROOT turn's), and a child of a
 /// background run (flag false) has none.
@@ -310,7 +310,7 @@ pub fn effective_tools(parent_visible: &[VisibleTool], jobs: &dyn JobRunner, pro
                     None
                 }
                 ToolSource::Capability { capability, .. } => Some(capability.name.as_str()),
-                // S2: the sandbox tool is selected by its EXACT name only (never `*`, never a capability prefix), and only where an approval
+                // The sandbox tool is selected by its EXACT name only (never `*`, never a capability prefix), and only where an approval
                 // is reachable (`gated` is true for it, so the check below would drop it too).
                 ToolSource::Sandbox(_) => {
                     return approval_reachable && profile.tools.iter().any(|item| item == &t.name);
@@ -562,7 +562,7 @@ pub struct RunBody {
     pub attachments: Vec<String>,
     pub background: bool,
     pub deadline_seconds: Option<u64>,
-    /// The engagement's targets, canonical (docs/specs/2026-12-24-v2-task-target-scope.md TS5); only a background start may carry it.
+    /// The engagement's targets, canonical (docs/specs/2026-12-24-v2-task-target-scope.md); only a background start may carry it.
     pub target_scope: Option<kubeclaw_broker::TargetScope>,
 }
 
@@ -1178,7 +1178,7 @@ async fn admit_core(
     if let Err(refusal) = consume_agent_run_quota(deps, ctx, api.is_some()).await? {
         return Ok(Err(refusal));
     }
-    // P2: an approval is reachable in a run (foreground, or background by parking) only under a turn that has a user, and only for a run no
+    // An approval is reachable in a run (foreground, or background by parking) only under a turn that has a user, and only for a run no
     // capability starts. The user rule is `user_present`, the same one the inner context uses (`inner_context`). The API origin decides it
     // itself (`approvals`: the owner decides on `/v1/approvals`, there is no turn).
     let approval_reachable = match api {
@@ -1298,7 +1298,7 @@ fn snapshot_thinking_budget(v: &Value) -> Option<i32> {
     }
 }
 
-/// Why a run's resolved thinking budget was dropped (S2): an inherited budget that does not fit is `info` (the operator was warned
+/// Why a run's resolved thinking budget was dropped: an inherited budget that does not fit is `info` (the operator was warned
 /// at put), an explicit one `warn`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThinkingDrop {

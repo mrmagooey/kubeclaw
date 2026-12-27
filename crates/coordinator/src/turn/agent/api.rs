@@ -201,7 +201,7 @@ pub fn api_run_id(principal: Uuid, key: &str, profile: &str) -> Uuid {
     )
 }
 
-/// The synthetic context admission and dispatch run under (R20): `TurnKind::Scheduled`, not direct, no native ids, and a NIL conversation
+/// The synthetic context admission and dispatch run under: `TurnKind::Scheduled`, not direct, no native ids, and a NIL conversation
 /// placeholder. Admission never reads `ctx.conversation` (the run's conversation is created later, and the run executes under
 /// `background_context`); `api_admission_never_reads_the_conversation` pins that.
 pub fn api_context(principal: PrincipalId, run_id: Uuid) -> TurnContext {
@@ -478,7 +478,7 @@ impl TurnAgentLauncher {
                 budget: None,
                 max_running_per_principal: limit,
             },
-            None, // class X (W47): started by an API key, no owning turn, so no fence
+            None, // class X: started by an API key, no owning turn, so no fence
         )
         .await;
         let row = match created {
@@ -549,7 +549,7 @@ impl TurnAgentLauncher {
             &new_run,
             deps.background.instance_id(),
             deps.background.agent_lease(),
-            None, // class X (W47): started by an API key, no owning turn
+            None, // class X: started by an API key, no owning turn
         )
         .await;
         if let Err(error) = inserted {

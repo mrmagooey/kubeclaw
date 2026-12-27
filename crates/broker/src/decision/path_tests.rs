@@ -1164,7 +1164,7 @@ async fn catalog_and_scope_rules_both_apply() {
     // The scope layer alone refuses a POST the catalog lets through.
     let d = deny(run(&r, meta_with(Method::POST, "/sc-both/v1/x", &t, &[])).await);
     assert_eq!(text_of(&d), "request not allowed by the task target scope");
-    // Both refuse a POST of /admin: the scope is read first (TS14).
+    // Both refuse a POST of /admin: the scope is read first.
     let d = deny(run(&r, meta_with(Method::POST, "/sc-both/admin/x", &t, &[])).await);
     assert_eq!(text_of(&d), "request not allowed by the task target scope");
     assert_eq!(refusals("path_not_allowed", "scope") - scope0, 2.0);

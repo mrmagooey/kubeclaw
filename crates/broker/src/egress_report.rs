@@ -58,7 +58,7 @@ pub enum Reason {
     /// (403 `credential position not supported by this data plane`); the Rust plane can stamp bodies and never constructs it.
     UnsupportedPosition,
     /// A scoped token's destination (name, address or port) lies outside its task target scope
-    /// (docs/specs/2026-12-24-v2-task-target-scope.md TS24). Written only by `decision::scope::refuse`.
+    /// (docs/specs/2026-12-24-v2-task-target-scope.md). Written only by `decision::scope::refuse`.
     OutOfScope,
     /// A request's method or path is refused by the request rules of the entry (layer `catalog`) or of the task target scope
     /// (layer `scope`). Written only by `decision::scope::refuse`.
@@ -132,7 +132,7 @@ pub(crate) fn reason_word(reason: Option<Reason>) -> &'static str {
 }
 
 /// Why a request was refused by request rules: the fields a `path_not_allowed` audit line adds after `scope_root`
-/// (docs/specs/2026-12-24-v2-task-target-scope.md TS25). There is deliberately no slot for a path or query.
+/// (docs/specs/2026-12-24-v2-task-target-scope.md). There is deliberately no slot for a path or query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefusalNote {
     /// `scope` or `catalog`: whose rules refused.

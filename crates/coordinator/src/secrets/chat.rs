@@ -1,7 +1,7 @@
 //! `/secret` chat interception (docs/specs/2026-10-10-v2-secret-backends.md 5.2, 5.3).
 //!
 //! A message whose first non-whitespace word is `/secret` (any case) is consumed in `channel::prepare`
-//! BEFORE the model, history, the turn queue, audit bodies or logs ever see it (P1). The value lives
+//! BEFORE the model, history, the turn queue, audit bodies or logs ever see it. The value lives
 //! only in a `Zeroizing<String>`; nothing here derives `Debug` over it and no log field carries it or
 //! the typed service name (a mistyped command can have a key where the name should be).
 
@@ -117,7 +117,7 @@ pub fn parse_secret_command(text: &str) -> Option<Result<SecretCommand, &'static
 const MAX_BOT_NAME: usize = 64;
 
 /// Whitespace, or an invisible format / default-ignorable character that renders as nothing in a chat client. A user (or a client
-/// that inserts one) must not be able to hide `/secret` from the interception by prefixing it with one (P1).
+/// that inserts one) must not be able to hide `/secret` from the interception by prefixing it with one.
 pub(crate) fn is_sep(c: char) -> bool {
     c.is_whitespace()
         || matches!(c,

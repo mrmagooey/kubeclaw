@@ -5,10 +5,10 @@
 //!   `<kv_mount>/data/<prefix>/users/<uuid>/<key>`, fields `value` and, for user secrets,
 //!   `host` and `port` (the host binding). The owner uuid is a path segment taken from the
 //!   `SecretOwner` the BROKER built, never from the key (keys cannot contain `/`), so one
-//!   user's key can never address another's path (P4). `put` writes a new KV version; `delete`
+//!   user's key can never address another's path. `put` writes a new KV version; `delete`
 //!   deletes the metadata, i.e. every version.
 //! * **External** secrets (`vault:<mount>/<path>#<field>`) are read-only and must NOT lie under
-//!   `<kv_mount>/<prefix>` (P5): [`path_in_managed_area`] decides, and anything that is not a plain
+//!   `<kv_mount>/<prefix>`: [`path_in_managed_area`] decides, and anything that is not a plain
 //!   `[A-Za-z0-9._-]` segment path counts as inside. The coordinator runs the same function when
 //!   an operator registers a ref (Task 6); the broker re-checks on every read.
 //! * Authentication: Kubernetes auth with the broker's service account (`auth/kubernetes/login`,

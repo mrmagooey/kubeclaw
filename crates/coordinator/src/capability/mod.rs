@@ -490,7 +490,7 @@ pub trait CapabilityClient: Send + Sync {
     }
 
     /// `call_tool` that also returns the result's `_meta`. Only the TURN LOOP's capability arm calls it
-    /// (spec R2): hooks and the gateway's nested `/mcp` calls keep `call_tool`, which drops `_meta`, so
+    /// hooks and the gateway's nested `/mcp` calls keep `call_tool`, which drops `_meta`, so
     /// neither can start a task. The default has no `_meta`.
     #[allow(clippy::too_many_arguments)]
     async fn call_tool_with_meta(
@@ -555,7 +555,7 @@ pub trait CapabilityClient: Send + Sync {
     }
 
     /// Tells a capability that a task it reported ended WITHOUT its completion (`cancelled` or `timed_out`),
-    /// best effort (spec R19). `end_reason` and `actor` are the closed vocabularies of `task::cap_notice` (no
+    /// best effort. `end_reason` and `actor` are the closed vocabularies of `task::cap_notice` (no
     /// identifier is added). The capability learns the rest from the 409 of a late completion. The default does nothing.
     async fn notify_task_ended(
         &self,

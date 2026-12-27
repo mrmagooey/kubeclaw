@@ -601,7 +601,7 @@ pub async fn insert_approval_audit_in(
     Ok(())
 }
 
-/// W9: a `first_use` sandbox call skipped the approval gate because its command was already approved in this warm sandbox. One `allow`
+/// A `first_use` sandbox call skipped the approval gate because its command was already approved in this warm sandbox. One `allow`
 /// row on the sandbox's own resource; the arguments are never written.
 pub async fn insert_sandbox_first_use_preapproved(
     pool: &PgPool,

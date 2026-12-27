@@ -19,7 +19,7 @@ use crate::catalog::ipv4_is_denied;
 /// `websocket::handle` caller, reuses this exact function rather than a
 /// second `.ends_with(".svc.cluster.local")` copy -- a WS upgrade on a
 /// `Host` entry must resolve under EXACTLY the same address policy as
-/// that entry's ordinary HTTP requests (spec W1), and having one single
+/// that entry's ordinary HTTP requests, and having one single
 /// definition of the exemption is what makes that guaranteed rather than
 /// merely intended. `connect::handle`'s own (Tunnel) call site never
 /// passes `true` here -- Tunnel's stricter, unexempted policy is

@@ -4,11 +4,11 @@ use super::*;
 #[cfg(test)]
 use super::background::background_tests;
 
-/// S8: the sandbox working directory volume and its mount path (also `HOME`).
+/// The sandbox working directory volume and its mount path (also `HOME`).
 const SANDBOX_WORK_VOLUME_NAME: &str = "work";
 const SANDBOX_WORK_PATH: &str = "/work";
 
-/// The size of a tool Job's `/tmp` when the manifest does not ask (docs/specs/2026-10-25-v2-tool-scratch.md S3).
+/// The size of a tool Job's `/tmp` when the manifest does not ask (docs/specs/2026-10-25-v2-tool-scratch.md).
 pub(crate) const DEFAULT_SCRATCH_MIB: u32 = 256;
 
 /// The ids a tool Job runs as when its manifest declares no `run_as` (docs/specs/2026-10-27-v2-tool-pod-small.md M5).
@@ -135,11 +135,11 @@ fn build_job_json(
     shm_max_mib: u32,
     // H12/T11: `Some("host:port")` when the caller decided to inject the proxy env (see `proxy_for`).
     broker_proxy: Option<&str>,
-    // P6: the operator's egress profile for this tool, already resolved (None = today's spec, byte for byte).
+    // The operator's egress profile for this tool, already resolved (None = today's spec, byte for byte).
     egress: EgressChoice<'_>,
-    // W14: where a sandbox's `/work` comes from.
+    // Where a sandbox's `/work` comes from.
     work: &crate::jobs::WorkSource,
-    // W3: a warm pod carries no token (no credentials with warm, no long-lived tokens), whatever the network mode.
+    // A warm pod carries no token (no credentials with warm, no long-lived tokens), whatever the network mode.
     omit_token: bool,
 ) -> anyhow::Result<serde_json::Value> {
     let name = match bg {
@@ -149,7 +149,7 @@ fn build_job_json(
     let active_deadline = bg.map_or(i64::from(tool.timeout_seconds), |b| {
         b.deadline_seconds as i64
     });
-    // S6: a `network: none` sandbox has no token at all (no volume, mounts or env), and only `network: profile` may run under a
+    // A `network: none` sandbox has no token at all (no volume, mounts or env), and only `network: profile` may run under a
     // profile. Decided here too, so a caller that passes more than a sandbox may have is ignored, never obeyed.
     let no_token = sandbox_no_network(tool) || omit_token;
     let (delegation_mounted, identity_mounted, broker_proxy) = if no_token {
@@ -311,7 +311,7 @@ fn build_job_json(
         env.push(serde_json::json!({ "name": PROXY_HOSTPORT_ENV, "value": authority }));
     }
 
-    // Spec 4.4 (S1, S2, S7, S8): a private disk-backed emptyDir at /tmp for EVERY tool Job. Appended last so volumes[0] is still
+    // Spec 4.4: a private disk-backed emptyDir at /tmp for EVERY tool Job. Appended last so volumes[0] is still
     // the token and the workspace volume keeps its place; HOME/TMPDIR are the LAST env entries so they win over a same-named
     // catalog env (Kubernetes uses the last duplicate). No `medium`: tmpfs would count against the memory limit.
     volumes.push(serde_json::json!({
@@ -346,7 +346,7 @@ fn build_job_json(
     }
     let work_mounted = inv.mounts.iter().any(|m| m.path == SANDBOX_WORK_PATH);
     anyhow::ensure!(tool.sandbox.is_some() || !work_mounted, "only a sandbox may mount a volume at {SANDBOX_WORK_PATH}");
-    // S8: a sandbox's `/work` (disk-backed emptyDir, read-write; clamped to the operator scratch ceiling like `/tmp`), after every existing volume so no index moves.
+    // A sandbox's `/work` (disk-backed emptyDir, read-write; clamped to the operator scratch ceiling like `/tmp`), after every existing volume so no index moves.
     // A mount at `/work` replaces the emptyDir (and its mount) with that volume, named `work` (below); `HOME=/work` stays.
     if let Some(sb) = &tool.sandbox {
         if !work_mounted {
@@ -370,7 +370,7 @@ fn build_job_json(
         env.push(serde_json::json!({ "name": n, "value": "/tmp" }));
     }
     if tool.sandbox.is_some() {
-        // S8: HOME is the LAST entry, so it wins over the scratch HOME above (Kubernetes uses the last duplicate).
+        // HOME is the LAST entry, so it wins over the scratch HOME above (Kubernetes uses the last duplicate).
         env.retain(|e| e["name"] != "HOME");
         env.push(serde_json::json!({ "name": "HOME", "value": SANDBOX_WORK_PATH }));
     }
@@ -471,7 +471,7 @@ fn build_job_json(
     }
     apply_egress_labels(&mut job_json, &egress);
     if let Some(sb) = &tool.sandbox {
-        // S6/S18: a registry tool could be named `sandbox-x`, so the source label is the discriminator. The base
+        // A registry tool could be named `sandbox-x`, so the source label is the discriminator. The base
         // `kubeclaw-sandbox-deny` policy selects `kubeclaw.io/sandbox: "none"`; such a pod must NOT carry the workload label.
         let labels = &mut job_json["spec"]["template"]["metadata"]["labels"];
         labels["kubeclaw.io/source"] = serde_json::json!("sandbox");
@@ -492,7 +492,7 @@ fn build_job_json(
     Ok(with_job_id_annotation(job_json, bg, inv))
 }
 
-/// E3 (R1): the id the egress registry knows this Job by, as a pod-template ANNOTATION (a label would give every Job its own Cilium
+/// E3: the id the egress registry knows this Job by, as a pod-template ANNOTATION (a label would give every Job its own Cilium
 /// security identity); the flow reader attributes a Hubble drop to a Job through it. A background Job's workload is its task id; with
 /// neither (a call that never registered) the annotation is omitted and the drop is unattributed.
 fn with_job_id_annotation(mut job_json: serde_json::Value, bg: Option<&BackgroundSpec>, inv: &ToolInvocation) -> serde_json::Value {
@@ -519,7 +519,7 @@ fn apply_foreground_lifecycle(job_json: &mut serde_json::Value) {
     job_json["spec"]["ttlSecondsAfterFinished"] = serde_json::json!(FOREGROUND_JOB_TTL_SECONDS);
 }
 
-/// S8/W14: the `work` volume of a sandbox pod.
+/// The `work` volume of a sandbox pod.
 fn work_volume_json(work: &crate::jobs::WorkSource, size_mib: u32) -> anyhow::Result<serde_json::Value> {
     match work {
         crate::jobs::WorkSource::EmptyDir => Ok(serde_json::json!({
@@ -574,7 +574,7 @@ pub fn build_job_spec_with(
     serde_json::from_value(json).context("building Job spec")
 }
 
-/// W3: the warm sandbox Pod for `spec`: the per-call sandbox Job's pod template (same builder, so the two cannot drift) as an
+/// The warm sandbox Pod for `spec`: the per-call sandbox Job's pod template (same builder, so the two cannot drift) as an
 /// ownerless Pod. Differences from the per-call template: the main container runs `/.kubeclaw/exec serve` with no stdin, the pod has
 /// `activeDeadlineSeconds = lifetime`, the labels `kubeclaw.io/warm` and `kubeclaw.io/warm-id`, and NO token volume, env or proxy
 /// in any network mode (a warm pod holds no credential; the per-call template mounts a token for `broker` and `profile`).
@@ -1981,7 +1981,7 @@ mod spec_tests {
             (Some(2048), 2048, 2048),
             (Some(4096), 2048, 2048),
             (Some(65536), 2048, 2048),
-            (None, 128, 128),     // a ceiling below 256 clamps the default too (S5)
+            (None, 128, 128),     // a ceiling below 256 clamps the default too
             (Some(64), 128, 64),
             (Some(1), 1, 1),
             (None, 1, 1),
@@ -3211,7 +3211,7 @@ mod spec_tests {
     }
 }
 
-/// S6-S8/S18: the Job JSON of a sandbox row, and the readiness cache. The runner-level behaviour (no Secret for `none`, profile
+/// The Job JSON of a sandbox row, and the readiness cache. The runner-level behaviour (no Secret for `none`, profile
 /// resolution by `egress_name`) is in `background_tests`, which owns the mock apiserver.
 /// `sandbox_row` and the sandbox spec helpers are borrowed by the sibling test modules in `volumes.rs` and `warm.rs`.
 #[cfg(test)]

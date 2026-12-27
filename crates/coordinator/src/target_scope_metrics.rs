@@ -1,4 +1,4 @@
-//! Metrics of the target scope start (docs/specs/2026-12-24-v2-task-target-scope.md TS30): one counter, one increment per start that
+//! Metrics of the target scope start (docs/specs/2026-12-24-v2-task-target-scope.md): one counter, one increment per start that
 //! was decided (an idempotent replay records nothing).
 
 use kubeclaw_metrics::CounterVec;

@@ -1,4 +1,4 @@
-//! Method and path rules (docs/specs/2026-12-24-v2-task-target-scope.md TS21 to TS23): the pure matcher, the request
+//! Method and path rules (docs/specs/2026-12-24-v2-task-target-scope.md): the pure matcher, the request
 //! hygiene refusals and the method-override header names. No state; the catalog layer and a scope target's rules both
 //! call `evaluate`.
 
@@ -6,7 +6,7 @@ use std::fmt;
 
 use crate::scope::{MethodSet, RequestRules, Rule};
 
-/// Most path segments a request may carry when any rule applies (TS22, TS23).
+/// Most path segments a request may carry when any rule applies.
 const MAX_REQUEST_SEGMENTS: usize = 64;
 
 /// Headers some APIs read as a method override. Removed from the forwarded request whenever a rule applies (both
@@ -99,7 +99,7 @@ fn segments_match_counting(rule: &[&str], req: &[&str]) -> (bool, usize) {
     (next[0], steps)
 }
 
-/// Why a request was refused before any rule ran (TS23).
+/// Why a request was refused before any rule ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Hygiene {
     EncodedSeparator,

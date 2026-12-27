@@ -231,7 +231,7 @@ struct Inner {
     slots: HashMap<SlotKey, Slot>,
     /// turn id -> its key, for running AND queued turns (admin cancel, `running_token`).
     by_turn: HashMap<String, SlotKey>,
-    /// Schedules currently in a deferral episode (spec R9), for the one-line log.
+    /// Schedules currently in a deferral episode, for the one-line log.
     deferred: HashSet<uuid::Uuid>,
 }
 
@@ -331,7 +331,7 @@ pub enum TurnCancel {
     NotFound,
 }
 
-/// What `run_turn` learns when its race resolves (spec R7).
+/// What `run_turn` learns when its race resolves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndDecision {
     Natural,
@@ -442,13 +442,13 @@ pub struct TurnControl {
     capability_tool_timeout_max: Duration,
     /// `KUBECLAW_TOOL_RATIONALE`: whether tool definitions sent to the model carry `kubeclaw_rationale`.
     tool_rationale: bool,
-    /// `KUBECLAW_SANDBOX_EXEC`: whether `kubeclaw/sandbox_exec` is offered (docs/specs/2026-11-26-v2-sandbox-exec.md S13).
+    /// `KUBECLAW_SANDBOX_EXEC`: whether `kubeclaw/sandbox_exec` is offered (docs/specs/2026-11-26-v2-sandbox-exec.md).
     sandbox_exec: bool,
-    /// `KUBECLAW_SANDBOX_WARM*` (docs/specs/2026-11-26-v2-warm-sandboxes.md W1).
+    /// `KUBECLAW_SANDBOX_WARM*` (docs/specs/2026-11-26-v2-warm-sandboxes.md).
     sandbox_warm: SandboxWarm,
     /// `KUBECLAW_VOLUMES` and the volume caps (docs/specs/2026-11-26-v2-managed-volumes.md V8, V13).
     volumes: ManagedVolumes,
-    /// `KUBECLAW_TASK_NETWORK_POLICIES` and the deny ranges (docs/specs/2026-12-24-v2-task-target-scope.md TS32, TS33).
+    /// `KUBECLAW_TASK_NETWORK_POLICIES` and the deny ranges (docs/specs/2026-12-24-v2-task-target-scope.md).
     task_network_policies: TaskNetworkPolicies,
     volume_barrier: Duration,
     /// How long a warm pod start waits for the pod to run (default 120 s).
@@ -467,7 +467,7 @@ pub struct TurnControl {
     /// built poll-only on first use (a control made without the wiring, as tests do).
     approval_waits: std::sync::OnceLock<Arc<super::approval_wait::ApprovalWaits>>,
     /// This replica's instance id, set together with the slot waiter by `with_db_slots` (active mode): the owner of the maintenance rows
-    /// it writes (R7).
+    /// it writes.
     instance_id: Option<uuid::Uuid>,
     /// Set by `begin_drain` (HA-D22): nothing new is admitted to this replica's own queue and no row is claimed. Never cleared.
     draining: std::sync::atomic::AtomicBool,
@@ -503,7 +503,7 @@ struct AdmissionPause {
     release: Arc<Notify>,
 }
 
-/// The `KUBECLAW_SANDBOX_WARM*` knobs (W1).
+/// The `KUBECLAW_SANDBOX_WARM*` knobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SandboxWarm {
     pub enabled: bool,
@@ -546,7 +546,7 @@ pub struct TaskNetworkPolicies {
 /// Defaults of the `KUBECLAW_AGENT_*` knobs.
 pub const DEFAULT_AGENT_MAX_PER_TURN: u32 = 8;
 pub const DEFAULT_AGENT_MAX_DEADLINE_SECONDS: u64 = 3600;
-/// Default of `KUBECLAW_AGENT_RUN_APPROVAL_SECONDS` (P9).
+/// Default of `KUBECLAW_AGENT_RUN_APPROVAL_SECONDS`.
 pub const DEFAULT_AGENT_RUN_APPROVAL_SECONDS: u64 = 3600;
 pub const DEFAULT_AGENT_MAX_BACKGROUND: u32 = 50;
 /// Default for `KUBECLAW_TASK_MAX_RUNNING_PER_PRINCIPAL`: the store's per-user running-task limit.
@@ -875,7 +875,7 @@ impl TurnControl {
         self
     }
 
-    /// Whether warm sandboxes may run: `KUBECLAW_SANDBOX_WARM` and `KUBECLAW_SANDBOX_EXEC` (W13).
+    /// Whether warm sandboxes may run: `KUBECLAW_SANDBOX_WARM` and `KUBECLAW_SANDBOX_EXEC`.
     pub fn sandbox_warm(&self) -> bool {
         self.sandbox_warm.enabled && self.sandbox_exec
     }
@@ -896,12 +896,12 @@ impl TurnControl {
         self
     }
 
-    /// `KUBECLAW_TASK_NETWORK_POLICIES`: whether a scoped task's profile pods run under a per-task NetworkPolicy instead of being refused (TS32).
+    /// `KUBECLAW_TASK_NETWORK_POLICIES`: whether a scoped task's profile pods run under a per-task NetworkPolicy instead of being refused.
     pub fn task_network_policies(&self) -> bool {
         self.task_network_policies.enabled
     }
 
-    /// The ranges a per-task policy never allows: the operator's list and the built-in ones, sorted (TS33).
+    /// The ranges a per-task policy never allows: the operator's list and the built-in ones, sorted.
     pub fn task_network_policy_deny(&self) -> &[ipnet::IpNet] {
         &self.task_network_policies.deny
     }
@@ -1408,7 +1408,7 @@ impl TurnControl {
         (r.turn_id == turn_id).then(|| r.cancel.clone())
     }
 
-    /// Called by `run_turn` the moment its race resolves (spec R7). Marks the turn
+    /// Called by `run_turn` the moment its race resolves. Marks the turn
     /// `ending` (a later cancel reports nothing) and says whether a cancel had already
     /// been RECORDED: a recorded cancel is always honoured. An unregistered turn is
     /// `Natural` (nothing could have cancelled it).

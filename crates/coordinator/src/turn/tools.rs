@@ -162,7 +162,7 @@ pub enum ToolSource {
     /// call is dispatched by the turn loop itself, not by a `call` method. Reported as a built-in everywhere a source is shown
     /// (metrics, hook sources, the approval source object).
     Agent { mode: AgentToolMode },
-    /// `kubeclaw/sandbox_exec` (docs/specs/2026-11-26-v2-sandbox-exec.md S2, S16): one model-facing tool over the sandboxes the turn's
+    /// `kubeclaw/sandbox_exec` (docs/specs/2026-11-26-v2-sandbox-exec.md): one model-facing tool over the sandboxes the turn's
     /// principal may use, as they were when the tool list was built. Dispatched by the turn loop like a registry tool (it becomes a
     /// synthetic exec Job), authorized per sandbox (`sandbox:<name>`), never per tool name.
     Sandbox(super::sandbox::SandboxSnapshot),
@@ -247,7 +247,7 @@ impl VisibleTool {
         match &self.source {
             ToolSource::Builtin(_) => false,
             ToolSource::Agent { mode } => *mode == AgentToolMode::Foreground,
-            // S14, S19: the sandbox calls of one model reply run one at a time.
+            // The sandbox calls of one model reply run one at a time.
             ToolSource::Sandbox(_) => false,
             ToolSource::Registry(manifest) => {
                 manifest.parallel_safe
@@ -447,7 +447,7 @@ pub async fn authorize_agent(policy: &dyn PolicyEngine, ctx: &TurnContext, profi
     authorize_agent_via(policy, ctx, profile, None).await
 }
 
-/// `sandbox:<name>` (verb `invoke`) under the channel ceiling, audited like every decision (docs/specs/2026-11-26-v2-sandbox-exec.md S3). The listing
+/// `sandbox:<name>` (verb `invoke`) under the channel ceiling, audited like every decision (docs/specs/2026-11-26-v2-sandbox-exec.md). The listing
 /// asks once per sandbox, a call asks again with the model's rationale; there is no `tool:` resource for `kubeclaw/sandbox_exec`.
 pub async fn authorize_sandbox(policy: &dyn PolicyEngine, ctx: &TurnContext, sandbox: &str, rationale: Option<&str>) -> anyhow::Result<bool> {
     authorize_resource_via(policy, ctx.principal, &ctx.channel_instance, sandbox_resource(sandbox), rationale, ctx.agent_run(), None).await
@@ -1572,7 +1572,7 @@ mod loader_tests {
 
     #[tokio::test]
     async fn load_all_tool_manifests_carries_the_folded_background_pair() {
-        // P16: the SQL fold itself (`CASE ... jsonb_build_object(...)::text`), end to end through put_tool and the coordinator reader.
+        // The SQL fold itself (`CASE ... jsonb_build_object(...)::text`), end to end through put_tool and the coordinator reader.
         let (pool, _db) = kubeclaw_test_support::fresh_db().await;
         let mut reporter = manifest("reporter", Uses::default());
         reporter.background = Some(kubeclaw_store::registry::BackgroundDecl { deadline_seconds: 90, reporting: true });

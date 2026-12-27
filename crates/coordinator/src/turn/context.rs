@@ -1336,7 +1336,7 @@ mod tests {
         assert_eq!(elided[2], None);
     }
 
-    /// P16: the result of a parked call lands AFTER the "Not run" rows of its own batch (and after a restart). The rows still pair by
+    /// The result of a parked call lands AFTER the "Not run" rows of its own batch (and after a restart). The rows still pair by
     /// `tool_use_id`, so the late result belongs to its assistant row's group (one shared budget), whatever the order of the rows.
     #[test]
     fn a_late_result_for_an_earlier_call_stays_in_its_batch_group() {

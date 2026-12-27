@@ -1,5 +1,5 @@
 //! #52: the non-conversation half of "erase everything held for one principal"
-//! (docs/specs/2026-10-15-v2-deferred-adapter-issues.md S1.4 procedure steps 4, 5, 7, 8, 9). The user row is KEPT as a
+//! (docs/specs/2026-10-15-v2-deferred-adapter-issues.md.4 procedure steps 4, 5, 7, 8, 9). The user row is KEPT as a
 //! disabled tombstone (D17) so a re-login resolves to it and is refused rather than re-provisioned.
 
 use crate::{PrincipalId, ANONYMOUS_PRINCIPAL};
@@ -178,7 +178,7 @@ async fn erase_principal_rows_once(
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    // docs/specs/2026-11-24-v2-agent-run-approvals.md P9: the FK is ON DELETE SET NULL. Lock order task -> agent_run -> approval_request:
+    // docs/specs/2026-11-24-v2-agent-run-approvals.md: the FK is ON DELETE SET NULL. Lock order task -> agent_run -> approval_request:
     // the tasks were updated above, so lock the runs (ORDER BY id), cancel their pending parked requests, then delete (see the
     // conversation erase for why a racing park cannot leave an orphan).
     let run_ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM agent_run WHERE principal = $1 ORDER BY id FOR UPDATE")

@@ -1,4 +1,4 @@
-//! `GET` / `PUT /admin/registration` (spec R18, R19).
+//! `GET` / `PUT /admin/registration`.
 use std::sync::Arc;
 
 use axum::extract::State;

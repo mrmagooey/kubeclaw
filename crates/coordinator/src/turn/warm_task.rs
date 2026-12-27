@@ -11,7 +11,7 @@ use super::sandbox::{self, SandboxEntry};
 use super::warm::{BUSY, CONVERSATION_GONE, TASK_ENDED, TOO_MANY};
 use super::{TurnContext, TurnDeps};
 
-/// How long a busy conversation pod is waited for, at most (W5).
+/// How long a busy conversation pod is waited for, at most.
 const CONVERSATION_WAIT_MAX: Duration = Duration::from_secs(30);
 /// How long a busy task pod is waited for, at most: sibling runs of one task queue behind each other's calls.
 const TASK_WAIT_MAX: Duration = Duration::from_secs(600);
@@ -143,7 +143,7 @@ pub(super) async fn wait_busy(
     }
 }
 
-/// W9: whether the row a `first_use` call runs in is the row admission looked at and still lists the command. When it does, the skipped
+/// Whether the row a `first_use` call runs in is the row admission looked at and still lists the command. When it does, the skipped
 /// gate is audited (once the pre-approval is verified against the row); when it does not, the row is released and the call is refused.
 pub(super) async fn preapproval_holds(
     deps: &TurnDeps,

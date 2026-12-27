@@ -3,9 +3,9 @@
 //! events (`source: cni`).
 //!
 //! * [`hubble`]: the generated Observer client, the Unix-socket dial and the reconnect loop (backoff, never a tight crash loop).
-//! * [`select`]: which flows count (R4) and the `ip:port` they name.
-//! * [`window`]: the 10 s per-(pod, destination) aggregation with the leading-edge flush and the per-node cap (R2).
-//! * [`attribution`]: pod -> workload from the pod's annotation or label, through a small TTL cache (R5).
+//! * [`select`]: which flows count and the `ip:port` they name.
+//! * [`window`]: the 10 s per-(pod, destination) aggregation with the leading-edge flush and the per-node cap.
+//! * [`attribution`]: pod -> workload from the pod's annotation or label, through a small TTL cache.
 //! * [`post`]: the wire body and the retrying POST to `POST /v1/egress-events`.
 //! * [`metrics`]: the Prometheus families.
 

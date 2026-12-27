@@ -1,4 +1,4 @@
-//! `kubeclaw/sandbox_exec` (docs/specs/2026-11-26-v2-sandbox-exec.md S2-S4, S10, S12, S14-S19): one model-facing tool that runs a
+//! `kubeclaw/sandbox_exec` (docs/specs/2026-11-26-v2-sandbox-exec.md): one model-facing tool that runs a
 //! model-written argv in an operator-registered sandbox.
 //!
 //! The listing (`offer`) takes ONE snapshot of every granted sandbox; the `ToolSource::Sandbox` it is carried by holds it for the whole
@@ -19,13 +19,13 @@ use super::TurnContext;
 use crate::jobs::exec_template as et;
 use crate::jobs::{JobRunner, SandboxJob, SandboxNetwork, ToolManifestRow};
 
-/// The model-facing name of the one tool (S2). Cycle 3 keeps it.
+/// The model-facing name of the one tool. Cycle 3 keeps it.
 pub const SANDBOX_EXEC_TOOL: &str = "kubeclaw/sandbox_exec";
-/// At most this many sandboxes are offered per turn (S2).
+/// At most this many sandboxes are offered per turn.
 pub const MAX_OFFERED: usize = 16;
 /// At most this many per-sandbox authorization checks run per listing (name order), whatever is granted.
 pub const MAX_AUTHORIZATION_CHECKS: usize = 64;
-/// At most this many allowed commands are listed per sandbox in the tool description (S2).
+/// At most this many allowed commands are listed per sandbox in the tool description.
 pub const MAX_LISTED_COMMANDS: usize = 20;
 /// Refusal texts (model-visible).
 pub const NO_SUCH_SANDBOX: &str = "no such sandbox";
@@ -37,17 +37,17 @@ pub const SANDBOX_CHANGED: &str = "the sandbox changed; ask again";
 pub const GUARD_CHANGED_SANDBOX: &str = "a guard may not change the sandbox";
 pub const CALL_TOO_LARGE: &str = "this call is too large to show for approval (raise KUBECLAW_APPROVAL_MAX_ARGS_BYTES or send less stdin)";
 pub const POLICY_MISSING: &str = crate::jobs::SANDBOX_POLICY_MISSING;
-/// The default working directory (S8).
+/// The default working directory.
 pub const DEFAULT_CWD: &str = "/work";
 
-/// Which commands a sandbox allows (S4).
+/// Which commands a sandbox allows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Commands {
     Allowlist(Vec<String>),
     Any,
 }
 
-/// The `limits` of a sandbox (S9), as registered (the admin route stores them with every default applied).
+/// The `limits` of a sandbox, as registered (the admin route stores them with every default applied).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
     pub timeout_seconds: u32,
@@ -57,7 +57,7 @@ pub struct Limits {
     pub work_mib: u32,
 }
 
-/// The registered approval mode (W9).
+/// The registered approval mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Approval {
     Never,
@@ -92,7 +92,7 @@ impl WarmScope {
     }
 }
 
-/// The `warm` block of a sandbox (W1), defaults applied.
+/// The `warm` block of a sandbox, defaults applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Warm {
     pub idle_seconds: u64,
@@ -100,7 +100,7 @@ pub struct Warm {
     pub scope: WarmScope,
 }
 
-/// One offered sandbox, as it was when the turn listed its tools (S16).
+/// One offered sandbox, as it was when the turn listed its tools.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxEntry {
     pub name: String,
@@ -108,7 +108,7 @@ pub struct SandboxEntry {
     pub approval: Approval,
     /// `Some` for a warm sandbox (only while warm sandboxes are switched on: see `with_warm_switch`).
     pub warm: Option<Warm>,
-    /// W9: set by admission on the narrowed per-call copy when the gate was skipped because the call's argv[0] was in the approved list
+    /// Set by admission on the narrowed per-call copy when the gate was skipped because the call's argv[0] was in the approved list
     /// of this warm row at gate time. Part of neither the fingerprint nor the canonical string.
     pub preapproved_row: Option<uuid::Uuid>,
     pub network: SandboxNetwork,
@@ -184,7 +184,7 @@ impl SandboxEntry {
             other => return Err(format!("unknown approval mode {other:?}")),
         };
         let warm = warm_from_manifest(m.warm.as_ref())?;
-        // Fail closed on a hand-edited row the admin route would have refused (W1, W9).
+        // Fail closed on a hand-edited row the admin route would have refused.
         if warm.is_some() && !m.credentials.is_empty() {
             return Err("a warm sandbox may not hold credentials".into());
         }
@@ -255,7 +255,7 @@ impl SandboxEntry {
         })
     }
 
-    /// Everything a stored sandbox contributes to what a call may do and run as (S15), except its description and the operator's egress
+    /// Everything a stored sandbox contributes to what a call may do and run as, except its description and the operator's egress
     /// binding. Equal fingerprints mean the sandbox the call was approved against is the sandbox that would run it.
     pub fn fingerprint(&self) -> String {
         let mut v = json!({
@@ -277,7 +277,7 @@ impl SandboxEntry {
         super::approval::canonical_args(&v)
     }
 
-    /// The entry as it behaves under the `KUBECLAW_SANDBOX_WARM` switch (W1, W9, W13): off, a warm sandbox is a per-call one and
+    /// The entry as it behaves under the `KUBECLAW_SANDBOX_WARM` switch: off, a warm sandbox is a per-call one and
     /// `first_use` is `always`. Applied wherever an entry is read from the store (listing and the dispatch re-check), so the fingerprint
     /// and the approved settings state what actually runs.
     pub fn with_warm_switch(mut self, on: bool) -> Self {
@@ -340,10 +340,10 @@ impl SandboxEntry {
         self.approval.as_str()
     }
 
-    /// The synthetic Job row of a call (S11, S18). Built from this entry alone, never persisted, never looked up by name.
+    /// The synthetic Job row of a call. Built from this entry alone, never persisted, never looked up by name.
     pub fn job_row(&self, argv0: &str, job_timeout_seconds: u32) -> ToolManifestRow {
         let row_name = format!("sandbox-{}", self.name);
-        // Credentials reach a Job only for broker and profile (S6); a `none` row carries none and the runner refuses one that does.
+        // Credentials reach a Job only for broker and profile; a `none` row carries none and the runner refuses one that does.
         let credentials = if self.network == SandboxNetwork::None { Vec::new() } else { self.credentials.clone() };
         ToolManifestRow {
             name: row_name,
@@ -411,7 +411,7 @@ fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// S4: the argv[0] rule. Allowlist: an exact entry, or a bare name equal to exactly one entry's basename (which is then REPLACED by that
+/// The argv[0] rule. Allowlist: an exact entry, or a bare name equal to exactly one entry's basename (which is then REPLACED by that
 /// absolute path). Any: an absolute path.
 fn resolve_argv0(entry: &SandboxEntry, argv0: &str) -> Result<String, String> {
     match &entry.commands {
@@ -445,7 +445,7 @@ fn resolve_argv0(entry: &SandboxEntry, argv0: &str) -> Result<String, String> {
     }
 }
 
-/// S8: a `cwd` is absolute, lexically under `/work` or `/tmp`, with no `..` segment.
+/// A `cwd` is absolute, lexically under `/work` or `/tmp`, with no `..` segment.
 fn check_cwd(cwd: &str) -> Result<(), String> {
     if cwd.contains('\0') {
         return Err("cwd may not contain a NUL byte".into());
@@ -546,7 +546,7 @@ pub fn executor_spec(entry: &SandboxEntry, p: &Prepared) -> Value {
     })
 }
 
-/// S15: the canonical string the approval gate digests and shows.
+/// The canonical string the approval gate digests and shows.
 pub fn canonical(entry: &SandboxEntry, p: &Prepared) -> String {
     let mut v = json!({
         "sandbox": entry.name,
@@ -584,9 +584,9 @@ pub fn named(arguments: &Value) -> Option<&str> {
 #[derive(Clone, Copy)]
 pub struct SandboxOffer<'a> {
     pub enabled: bool,
-    /// `KUBECLAW_SANDBOX_WARM` (W1): off, warm sandboxes are described and run per call and `first_use` is `always`.
+    /// `KUBECLAW_SANDBOX_WARM`: off, warm sandboxes are described and run per call and `first_use` is `always`.
     pub warm: bool,
-    /// An approval is reachable for the context being listed (S2): `user_present` for a turn; for a background run's restart the value
+    /// An approval is reachable for the context being listed: `user_present` for a turn; for a background run's restart the value
     /// decided once at admission (the run's own context has no user, but its parked approvals reach the one who started it).
     pub approval_reachable: bool,
     pub jobs: &'a dyn JobRunner,
@@ -630,7 +630,7 @@ fn human_seconds(s: u64) -> String {
     }
 }
 
-/// W10: what a sandbox says about its state, per sandbox.
+/// What a sandbox says about its state, per sandbox.
 fn state_sentence(e: &SandboxEntry, scopes: &BTreeMap<String, String>) -> String {
     let mut out = match e.warm {
         // A task volume at /work: the pod's own files are not the ones that persist (the volume's own sentence is folded in here). Any
@@ -852,7 +852,7 @@ static WARM_STOPS: Mutex<BTreeMap<(String, &'static str), u64>> = Mutex::new(BTr
 static WARM_WAITS: Mutex<BTreeMap<&'static str, (u64, f64)>> = Mutex::new(BTreeMap::new());
 static WARM_ACTIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The `reason` label values of `kubeclaw_sandbox_warm_stops_total` (W12); anything else counts as `other`.
+/// The `reason` label values of `kubeclaw_sandbox_warm_stops_total`; anything else counts as `other`.
 const STOP_REASONS: [&str; 12] = ["idle", "expired", "changed", "failed", "erased", "lease", "network", "principal", "orphan", "disabled", "task_ended", "volume_erased"];
 
 /// `kubeclaw_sandbox_warm_starts_total{sandbox}`: a warm pod was created for a sandbox.

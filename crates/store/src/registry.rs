@@ -1,6 +1,6 @@
 //! Registry writes for tool, capability and channel manifests (spec
 //! docs/specs/2026-09-24-v2-registry-manifests.md, R9). `put_*` upserts by
-//! name/type (R2); `get_*`/`list_*`/`delete_*` are plain reads/deletes.
+//! name/type; `get_*`/`list_*`/`delete_*` are plain reads/deletes.
 //! Sibling to `identity.rs`/`capability.rs`'s pattern: this module only
 //! queries and writes rows -- it does not authorize, validate against a
 //! JSON Schema, or log a change. Those are the admin routes' job
@@ -49,7 +49,7 @@ pub struct Uses {
     pub attachments: bool,
     /// May report background tasks through `_meta["kubeclaw/task"]` (G5b). Capability manifests only
     /// (the tool schema refuses it). Omitted from the serialised JSONB when false. NOT a gateway target,
-    /// so `is_empty` ignores it: declaring `tasks` alone mints no turn delegation (spec R4).
+    /// so `is_empty` ignores it: declaring `tasks` alone mints no turn delegation.
     #[serde(default, skip_serializing_if = "is_false")]
     pub tasks: bool,
     /// The operator's model-spend ceiling for every task this capability creates (capability manifests only; the
@@ -708,7 +708,7 @@ pub enum ChannelPutOutcome {
 }
 
 /// A `delete_channel` was refused because a `channel_instance` row still
-/// references this type via its FK (R7). The row was NOT deleted.
+/// references this type via its FK. The row was NOT deleted.
 #[derive(Debug)]
 pub struct InUse(pub String);
 
@@ -1007,7 +1007,7 @@ pub async fn list_tools(pool: &PgPool) -> anyhow::Result<Vec<ToolManifest>> {
 }
 
 /// Tools are referenced only by allow-only grant strings (`tool:<name>`),
-/// never by a foreign key (R7) -- a dangling grant grants nothing, so this
+/// never by a foreign key -- a dangling grant grants nothing, so this
 /// delete is always safe and never returns `InUse`.
 pub async fn delete_tool(pool: &PgPool, name: &str) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
@@ -2286,7 +2286,7 @@ pub async fn load_acks_flags(db: impl sqlx::PgExecutor<'_>) -> anyhow::Result<Ve
         .await?)
 }
 
-// Reads moved out of the coordinator (spec docs/specs/2026-11-30-v2-store-boundary.md S2/S6): SQL verbatim, the raw
+// Reads moved out of the coordinator (spec docs/specs/2026-11-30-v2-store-boundary.md): SQL verbatim, the raw
 // `sqlx::Error` returned so each call site keeps its own error mapping.
 
 /// `SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1)`.

@@ -881,7 +881,7 @@ async fn send_static(
     match upstream_req.send().await {
         Ok(resp) => {
             if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
-                // W15: this path has no upgrade machinery, so a 101 here is always a denial-shaped event, never a
+                // This path has no upgrade machinery, so a 101 here is always a denial-shaped event, never a
                 // response to relay. Exactly one decision line per request: this one, not "allowed".
                 audit_line(who, &allow.entry_id, &allow.audit.dest, "denied", Some(Reason::UpstreamError));
                 return opaque_error(

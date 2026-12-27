@@ -60,7 +60,7 @@ pub struct CoordinatorConfig {
     pub broker_anthropic_base_url: String,
     /// `KUBECLAW_BROKER_PROXY_URL` (docs/specs/2026-10-25-v2-https-proxy.md H12): the broker's proxy listener. `None` = tool Jobs get no `HTTPS_PROXY`.
     pub broker_proxy_url: Option<ProxyAuthority>,
-    /// `KUBECLAW_EGRESS_PROFILES_PATH` (docs/specs/2026-10-26-v2-egress-profiles.md P3): the ConfigMap-mounted profiles
+    /// `KUBECLAW_EGRESS_PROFILES_PATH` (docs/specs/2026-10-26-v2-egress-profiles.md): the ConfigMap-mounted profiles
     /// file. `None` = no profiles (the feature is off). `from_env` loads it; a bad file aborts startup.
     pub egress_profiles_path: Option<PathBuf>,
     /// The loaded `egress_profiles_path` file; empty when the variable is unset.
@@ -125,10 +125,10 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_APPROVAL_NOTICE_ARGUMENTS` (`true|false`, default `false`, A3): whether the notice shows the canonical arguments and
     /// accepts `/approve CODE`.
     pub approval_notice_arguments: bool,
-    /// `KUBECLAW_SANDBOX_EXEC` (`true|false`, default `false`, docs/specs/2026-11-26-v2-sandbox-exec.md S13): whether `kubeclaw/sandbox_exec`
+    /// `KUBECLAW_SANDBOX_EXEC` (`true|false`, default `false`, docs/specs/2026-11-26-v2-sandbox-exec.md): whether `kubeclaw/sandbox_exec`
     /// is offered at all. The sandbox admin routes work either way (operators can prepare).
     pub sandbox_exec: bool,
-    /// `KUBECLAW_SANDBOX_WARM` (`true|false`, default `false`, docs/specs/2026-11-26-v2-warm-sandboxes.md W1, W13): whether sandboxes with a
+    /// `KUBECLAW_SANDBOX_WARM` (`true|false`, default `false`, docs/specs/2026-11-26-v2-warm-sandboxes.md): whether sandboxes with a
     /// `warm` block get a long-lived pod per conversation (also needs `KUBECLAW_SANDBOX_EXEC`); off, they run per call.
     pub sandbox_warm: bool,
     /// `KUBECLAW_SANDBOX_WARM_MAX_SECONDS` (default 3600, `300..=14400`): the ceiling of a warm pod's lifetime and of `warm.max_seconds`.
@@ -145,11 +145,11 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_VOLUMES` (`true|false`, default `false`, docs/specs/2026-11-26-v2-managed-volumes.md V13): whether tools and sandboxes declaring `volumes`
     /// are offered and may mount managed volumes. The volume admin routes work either way (operators can prepare).
     pub volumes: bool,
-    /// `KUBECLAW_TASK_NETWORK_POLICIES` (`true|false`, default `false`, docs/specs/2026-12-24-v2-task-target-scope.md TS32): whether a scoped task's
+    /// `KUBECLAW_TASK_NETWORK_POLICIES` (`true|false`, default `false`, docs/specs/2026-12-24-v2-task-target-scope.md): whether a scoped task's
     /// `network: profile` pods run under a coordinator-written per-task NetworkPolicy instead of being refused. Needs the deny list.
     pub task_network_policies: bool,
     /// `KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS` (comma-separated CIDRs, at most 64 entries) plus the built-in always-denied ranges, sorted and
-    /// deduplicated: the ranges a per-task policy never allows (TS33). Parsed with the gate off too.
+    /// deduplicated: the ranges a per-task policy never allows. Parsed with the gate off too.
     pub task_network_policy_deny_cidrs: Vec<ipnet::IpNet>,
     /// `KUBECLAW_VOLUME_MAX_MIB` (default 10240, `64..=1048576`, V3): the ceiling of a volume class's `size_mib`.
     pub volume_max_mib: u64,
@@ -254,7 +254,7 @@ pub struct CoordinatorConfig {
     pub turn_recovery_max_age_secs: u64,
     /// `KUBECLAW_TURN_MAX_RESUMES` (default 3; `0..=10`; `0` = today's behaviour: every `running` row found at startup ends
     /// `interrupted`): how many times one turn is continued from its durable transcript after a coordinator restart
-    /// (docs/specs/2026-12-01-v2-turn-resume.md R16).
+    /// (docs/specs/2026-12-01-v2-turn-resume.md).
     pub turn_max_resumes: u32,
     /// `KUBECLAW_TURN_RESUME_MAX_AGE_SECS` (default 3600; `60..=86400`): a `running` row whose `lease_until` is older than this at
     /// startup is not resumed (`interrupted`).
@@ -1028,7 +1028,7 @@ pub struct BackgroundConfig {
     pub max_jobs: i64,
     pub start_seconds: u64,
     pub max_deadline_seconds: u64,
-    /// `KUBECLAW_TOOL_SCRATCH_MAX_MIB` (docs/specs/2026-10-25-v2-tool-scratch.md S4): operator ceiling on a tool Job's `/tmp`
+    /// `KUBECLAW_TOOL_SCRATCH_MAX_MIB` (docs/specs/2026-10-25-v2-tool-scratch.md): operator ceiling on a tool Job's `/tmp`
     /// scratch size, `1..=65536` MiB. Applies to every tool Job, not only background ones; it lives here because the
     /// background settings are the one strict-digits range table.
     pub scratch_max_mib: u32,
@@ -1758,7 +1758,7 @@ pub fn parse_true_false(var: &str, raw: Option<&std::ffi::OsStr>, default: bool)
 /// The most entries `KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS` may hold (before the built-in ranges are added).
 pub const MAX_TASK_NETWORK_POLICY_DENY_CIDRS: usize = 64;
 
-/// The ranges a per-task NetworkPolicy never allows whatever the operator lists (TS33): link-local (cloud metadata), loopback, "this network" (`0.0.0.0/8`) and the IPv6 equivalents
+/// The ranges a per-task NetworkPolicy never allows whatever the operator lists: link-local (cloud metadata), loopback, "this network" (`0.0.0.0/8`) and the IPv6 equivalents
 /// (including the IPv6 cloud metadata address).
 const BUILTIN_DENY_CIDRS: [&str; 6] = ["169.254.0.0/16", "127.0.0.0/8", "0.0.0.0/8", "::1/128", "fe80::/10", "fd00:ec2::254/128"];
 
@@ -1814,7 +1814,7 @@ fn parse_retention_windows(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) 
     Ok([r_audit_days, r_outbox_days, r_task_result_days, r_agent_run_days, r_turn_days, r_usage_days])
 }
 
-/// `KUBECLAW_TASK_NETWORK_POLICIES` and `KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS` (TS32, TS33): the gate and the deny list with the built-in ranges
+/// `KUBECLAW_TASK_NETWORK_POLICIES` and `KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS`: the gate and the deny list with the built-in ranges
 /// merged in. The list is parsed with the gate off too (a malformed value is always an error); the gate on with no listed range is a startup error.
 fn parse_task_network_policy(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<(bool, Vec<ipnet::IpNet>)> {
     const DENY: &str = "KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS";
