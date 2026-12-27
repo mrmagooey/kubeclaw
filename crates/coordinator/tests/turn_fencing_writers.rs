@@ -684,13 +684,13 @@ async fn a_turn_fenced_at_the_end_admission_sends_no_typing_false_frame_and_no_e
 async fn a_turn_stopped_only_by_a_stale_clock_at_the_end_with_its_row_still_ours_completes_normally_with_its_reply(
 ) {
     let _s = SERIAL.lock().await;
-    let clock = Arc::new(LeaseClock::new(Duration::from_millis(150)));
+    let clock = Arc::new(LeaseClock::new(Duration::from_millis(1500)));
     clock.disable_self_stop(true);
     let mut w = world_with(clock, None).await;
     insert_row(&w, 0).await;
     let turn = spawn_turn(&w, ctx_again(&w).await);
     reached_model(&mut w.started, &w.clock, &turn).await;
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(1800)).await; // the clock is stale now; the end-of-turn row check then renews it, and the admission after it needs a window wider than a loaded runner's scheduling delay
     w.release.add_permits(1);
     let out = tokio::time::timeout(Duration::from_secs(10), turn)
         .await
