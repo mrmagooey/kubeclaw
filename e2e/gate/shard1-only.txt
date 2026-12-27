@@ -15,5 +15,6 @@ range_egress
 secret_backends
 task_target_scope
 tcp_entries
+broker_resilience
 token_binding
 tunnel
