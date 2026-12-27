@@ -208,9 +208,9 @@ const RICH_DENY_MESSAGE: &str = "the echo guard declined this attachment";
 /// never read into the tool layer; the TOKEN is never exposed, only its presence).
 const CREDENTIALS_HEADER_KEY: &str = "_echo_user_credentials_header";
 
-/// `on_tool_call` triggers (docs/specs/2026-10-30-v2-tool-call-guard.md 5): matched against every string anywhere in `arguments.arguments`.
 /// The private params key under which the HTTP layer marks a peer guard: the endpoint was registered with `?peer=1`.
 const PEER_KEY: &str = "_echo_peer";
+/// `on_tool_call` triggers (docs/specs/2026-10-30-v2-tool-call-guard.md 5): matched against every string anywhere in `arguments.arguments`.
 const GUARD_CALL_DENY: &str = "guard-call-deny";
 const GUARD_CALL_EVADE: &str = "guard-call-evade";
 const GUARD_CALL_EVADED: &str = "guard-call-evaded";
