@@ -159,6 +159,25 @@ async fn a_model_turn_call_carries_tasks_allowed_true() {
 }
 
 #[tokio::test]
+async fn a_scheduled_turn_call_carries_true() {
+    let (pool, _g, w) = upstream_world().await;
+    set_upstream(&pool, None).await;
+    declare_uses(&pool, json!({"tasks": true, "llm": true})).await;
+    let fake = search_fake(None);
+    let llm = Arc::new(FakeLlm::scripted(vec![tool_call("tu-1", "echo__search", json!({"q": "x"})), done()]));
+    let deps = rich_deps(pool.clone(), llm, fake.clone(), Arc::new(RecordingSink::default()));
+    let mut ctx = turn_ctx(&pool, w.principal, "chan-1", "c1").await;
+    ctx.kind = kubeclaw_coordinator::turn::TurnKind::Scheduled;
+    tokio::time::timeout(Duration::from_secs(30), run_turn(&deps, ctx, Some("go".into()), Vec::new()))
+        .await
+        .expect("run_turn must not hang")
+        .expect("run_turn");
+    let ctxs = fake.contexts();
+    assert_eq!(ctxs.len(), 1);
+    assert_eq!(ctxs[0].1.tasks_allowed, Some(true));
+}
+
+#[tokio::test]
 async fn a_capability_without_uses_tasks_gets_no_key() {
     let (pool, _g, w) = upstream_world().await;
     set_upstream(&pool, None).await;

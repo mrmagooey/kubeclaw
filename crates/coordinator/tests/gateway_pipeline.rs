@@ -2935,6 +2935,27 @@ async fn a_nested_call_carries_the_delegations_turn_id_only() {
     }
 }
 
+#[tokio::test]
+async fn a_hook_call_and_a_nested_mcp_call_carry_no_key() {
+    // A nested call to a capability that declares `uses.tasks` carries no `kubeclaw/tasks_allowed`, whatever the caller's `_meta` says.
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "summarise", json!({"capabilities": ["rag"]})).await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true, "tasks": true})).await;
+    grant(&gw.pool, "user", &user.to_string(), "capability:rag").await;
+    grant(&gw.pool, "channel_instance", "chan", "capability:rag").await;
+    let _g = gw.live.register("turn-78", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let tok = mint(&gw, &turn_claims(user, "capability:summarise", "turn-78", "chan"));
+    let (st, _) = rpc(&gw, &tok, "tools/call", json!({"name": "rag__x", "arguments": {"q": 1}, "_meta": {"kubeclaw/tasks_allowed": true}})).await;
+    assert_eq!(st, 200);
+    let calls = rec.calls();
+    assert!(!calls.is_empty());
+    for c in calls {
+        assert_eq!(c.call_ctx.tasks_allowed, None);
+    }
+}
+
 /// A service-mode delegation has no turn id, so the call context is empty -- even with a spoofed `_meta`.
 #[tokio::test]
 async fn a_nested_call_without_a_turn_id_carries_the_default_context() {

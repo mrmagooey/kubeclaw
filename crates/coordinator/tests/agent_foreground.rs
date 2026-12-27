@@ -542,7 +542,8 @@ async fn inner_results_are_budgeted_with_the_runs_window() {
 
 #[tokio::test]
 async fn an_agent_run_call_carries_tasks_allowed_false() {
-    let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![calls(&[("r1", "echo__ping", json!({}))]), text_turn("REPORT")]);
+    let router = Router::new(vec![calls(&[("p1", "echo__ping", json!({}))]), calls(&[run_call("c1", "go")]), text_turn("end")])
+        .run("go", vec![calls(&[("r1", "echo__ping", json!({}))]), text_turn("REPORT")]);
     let cap = FakeCapability::new(
         vec![tool("ping")],
         HashMap::from([("ping".to_string(), CallResult { content: json!([{"type": "text", "text": "pong"}]), is_error: false, structured_content: None })]),
@@ -556,6 +557,9 @@ async fn an_agent_run_call_carries_tasks_allowed_false() {
     let seen: Vec<_> = w.cap.contexts().into_iter().filter(|(t, c)| t == "ping" && c.agent_run_id.as_deref() == Some(run.as_str())).collect();
     assert_eq!(seen.len(), 1, "the run's own capability call");
     assert_eq!(seen[0].1.tasks_allowed, Some(false));
+    let model: Vec<_> = w.cap.contexts().into_iter().filter(|(t, c)| t == "ping" && c.agent_run_id.is_none()).collect();
+    assert_eq!(model.len(), 1, "the model turn's own call");
+    assert_eq!(model[0].1.tasks_allowed, Some(true), "twin: outside a run");
 }
 
 #[tokio::test]
