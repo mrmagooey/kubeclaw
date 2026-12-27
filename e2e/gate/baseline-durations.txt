@@ -56,6 +56,7 @@
 16.00 registry_authz_dod 1
 15.00 oidc_cancel 2
 15.00 retained_attachment_text 5
+15.00 secret_ceiling 1
 15.00 tcp_entries 5
 15.00 unverified_ceiling 1
 14.00 capability_auth_proxy 4

@@ -85,8 +85,8 @@ crates/coordinator/src/principal* identity principal_lifecycle user_disable audi
 crates/coordinator/src/lifecycle.rs principal_lifecycle task_complete_hook
 crates/coordinator/src/hook_notice.rs hook_notices
 crates/coordinator/src/quota* quota_admin audit_admin attachment_handles
-crates/coordinator/src/secrets* secret_backends capability_user_credentials typed_tool_failures
-crates/coordinator/src/channel/* channel_delivery_ack channel_limits presence attachments attachment_names attachment_hook_contract irc matrix signed_webhook device_identity tunnel registration_policy small_interface_items typed_tool_failures conversation_context group_policy structured_approvals voice
+crates/coordinator/src/secrets* secret_backends capability_user_credentials typed_tool_failures secret_ceiling
+crates/coordinator/src/channel/* channel_delivery_ack channel_limits presence attachments attachment_names attachment_hook_contract irc matrix signed_webhook device_identity tunnel registration_policy small_interface_items typed_tool_failures conversation_context group_policy structured_approvals voice secret_ceiling
 crates/coordinator/src/audio_config.rs voice
 crates/coordinator/src/blob.rs attachments attachment_names attachment_hook_contract triage_batch_a small_interface_items
 crates/coordinator/src/schedule/* schedule_lifecycle turn_control typed_tool_failures replica_singletons

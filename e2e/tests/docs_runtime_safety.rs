@@ -95,7 +95,7 @@ fn project_state_records_risks_441_to_444_and_the_narrowed_417() {
         assert_risk_exists(n);
     }
     let raw = read_raw("docs/PROJECT-STATE.md");
-    // The highest accepted risk moves with every new risk: risk 592 (labels count conservatively and the count is cached per coordinator, speaker labels and summaries) is the last (docs_governance.rs pins it).
+    // The highest accepted risk moves with every new risk: risk 593 (labels count conservatively and the count is cached per coordinator, speaker labels and summaries) is the last (docs_governance.rs pins it).
     assert_eq!(
         highest_risk(&raw),
         592,

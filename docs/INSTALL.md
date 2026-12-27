@@ -1575,6 +1575,8 @@ everything else back out. `unverified-ceiling` cannot itself be deleted
 or bound to a user/group/channel instance — it only ever acts as this
 one structural cap.
 
+`/secret` is accepted from a `none` or `adapter_attested` channel only when both the instance's role and the cap role grant `invoke secret:user`. Without it the message is refused with a fixed text. The grant, both halves and the commands are under "Keeping `/secret` on this channel" in section 11a; the cap role for a `none` instance is `unverified-ceiling` (or the instance's `ceiling_role`).
+
 ### Per-tool grants for capability tools
 
 A user may hold `capability:<name>` (every tool of the capability) or `capability:<name>/<tool>` (exactly that tool, by the raw name the capability lists); the grant is `{"verb":"invoke","resource":"capability:echo/echo"}`, for example in a role:
@@ -1643,7 +1645,7 @@ independent: widening one never widens the other.
   400 `group_policy_not_applicable`; an explicit `dm_only` is accepted there (a no-op), so a GET body can be PUT back unchanged. Under `members`, only a message whose `conversation_kind` is explicitly GROUP is admitted;
   `UNSPECIFIED` and unknown values still end with `group_tools_disabled`, and DIRECT is unchanged. Each group turn runs as the sender of
   that message (resolved per message; a sender who is not linked is anonymous) with that sender's own grants, still capped by
-  `attested-ceiling`. Link-code redemption and `/secret` stay DM-only, and user-scoped credentials do not resolve in groups. A CANCEL
+  `attested-ceiling`. Link-code redemption and `/secret` stay DM-only and need the ceiling grant on this scheme (see "Keeping `/secret` on this channel" below), and user-scoped credentials do not resolve in groups. A CANCEL
   from a group is honoured. Queued group messages are re-checked when they are dequeued, so flipping back to `dm_only` stops them.
   Every change writes an `authz_audit` row (verb `admin`, resource `channel_instance:<id>:group_policy`, reason
   `group_policy=<old>-><new>`, for example `group_policy=dm_only->members`) and a log line. A PUT that results in `members` returns the
@@ -1662,6 +1664,20 @@ independent: widening one never widens the other.
   or unlinking the flagged identities (`identity list --needs-relink`).
 - **Widening the cap:** `kubeclaw-admin role put attested-ceiling --file /tmp/attested-ceiling.json`.
   Desired-state replace: `role get attested-ceiling` first and include every permission you want to keep.
+- **Keeping `/secret` on this channel.** `/secret` is accepted from a `none` or `adapter_attested` channel only when both the instance's role and the cap role grant `invoke secret:user`. Without it the message is refused with a fixed text. It is off by default: both ceilings ship empty, so on a stock install a user cannot store a key from a Signal-like attested channel (IRC was already refused as not direct, so only attested channels such as Signal change). The reason: an adapter on these schemes asserts who is writing, so a compromised adapter, or one that takes the identity from its caller, could replace a linked user's stored key for a service, and that user's calls on every channel would then send their traffic to an account of the attacker's. To keep the command, put `{"verb": "invoke", "resource": "secret:user"}` in BOTH roles, because the effective ceiling of an instance is the intersection of the role bound to the instance and the cap role: one grant is not enough in either place. The cap role is `attested-ceiling` here, or the instance's own `ceiling_role` when it has one (for a `none` instance it is `unverified-ceiling`, or the `ceiling_role`; widening one scheme's cap never opens the other). `secret:*` works the same as `secret:user`; a different verb or a different name (`secret:other`, `tool:*`) does not. A user needs no grant of their own: the operator decides per channel. Keys already stored keep working on every channel whatever you do here, and a grant is read on every message, so removing it takes effect on the next one. A stricter alternative is to leave `/secret` off and let users add keys on a verified channel (a web or Matrix session) or through `kubeclaw-admin secret`. The acting operator must be an admin superuser or hold `invoke secret:user` themselves (the guarded `role put` and `binding create` verbs refuse an escalation). The same grant gates the `kubeclaw/service_add` and `kubeclaw/service_remove` tools on that instance: even when you grant those tools to the channel, they are refused there (same fixed text, one deny row) until `invoke secret:user` is held in both roles, because removing a service deletes the user's stored key and re-adding the name could point it at another host; `kubeclaw/services_list` is not affected. Granting it accepts PROJECT-STATE risk 592.
+
+  ```bash
+  # the cap: add the grant to the cap role (re-GET it first: PUT replaces the whole set)
+  kubeclaw-admin role get attested-ceiling
+  kubeclaw-admin role put attested-ceiling --file /tmp/attested-ceiling.json   # keep every permission, add {"verb":"invoke","resource":"secret:user"}
+
+  # the channel side: a role holding it, bound to the instance
+  echo '{"permissions": [{"verb": "invoke", "resource": "secret:user"}]}' > /tmp/signal-secret.json
+  kubeclaw-admin role put signal-secret --file /tmp/signal-secret.json
+  kubeclaw-admin binding create --role signal-secret --subject-kind channel_instance --subject signal-main
+  ```
+
+  A refused message is consumed (never sent to the model or stored in the history), answered with `Keys cannot be set from this channel. Use a verified channel or ask your operator.` and audited as one `authz_audit` deny row, resource `secret:user`, reason `refused;reason=channel_not_verified`.
 - **Letting users link devices:** grant `identity:link` and `tool:kubeclaw/link_device` to the roles whose
   users may request link codes (nobody holds them by default, not even `admin` — an admin can grant them; the tool only works for a
   human user on a channel where they are verified). Every call also needs its owner's approval, see "Linking a device through the model" below. The flow is in the adapter guide, section 13.
@@ -3171,6 +3187,7 @@ The general order for every upgrade; features that have their own upgrade notes 
 5. **Apply through your overlay**, with the new image refs: `kubectl apply -k <your overlay>` (the production overlay or one built on it; never `deploy/base` on its own, which carries the e2e cluster's values).
 6. **The coordinator restarts and migrates.** Its Deployment uses `Recreate`: the old pod stops before the new one starts, so expect a gap. (With the opt-in `coordinator-ha` component it rolls instead, but a release that carries a migration is installed with a full stop: scale to 0, apply, scale up; `CHANGELOG.md` marks each release `stop` or `roll`; "Releases: stop or roll" in "Running several coordinators (active mode)".) The new pod applies the pending migrations at startup. The early health listener is already bound, so `/healthz` answers 200 and `/readyz` answers `starting: migrating` while they run: the `startupProbe` (5 minutes, 60 probes 5 s apart) does not time a migration out, and a long one (an index build on a large database) simply keeps the pod not Ready until it ends. The `startupProbe` does bound the wait for the singleton lock (no listener is bound while it waits). Watch `kubectl -n kubeclaw rollout status deployment/coordinator --timeout=10m` and `kubectl -n kubeclaw logs deploy/coordinator`. If the Postgres pod template changed in the same release, the database restarts too, and the coordinator is unready until it answers.
 7. **Verify:** `/readyz` is `200 ok`; an admin call works; then the feature-specific steps in the sections the release notes name (for example "Upgrading to capability composition (migration 0025)", "Upgrade notes: verifier ordering, admin OIDC and the startup probe", the "Existing-install checklist (secret backends)", the migration notes in "Retention" and in "Usage accounting and budgets").
+7a. **`/secret` on `none` and `adapter_attested` channels.** `/secret` stops working on Signal-like attested channels (any `none` or `adapter_attested` instance; IRC was already refused as not direct, so only the attested channels change) until the operator adds `invoke secret:user` to both the instance's role and the cap role (section 11a, "Keeping `/secret` on this channel"). Users get `Keys cannot be set from this channel. Use a verified channel or ask your operator.` Keys already stored keep working. The `kubeclaw/service_add` and `kubeclaw/service_remove` tools follow the same rule on those instances. Verified channels are unchanged.
 8. **Rollback.** A **binary** rollback alone does not work once new migrations have run: the store refuses migrations it does not know, so an older coordinator does not start (`VersionMissing`). To go back: scale the coordinator to 0, restore the pre-upgrade dump ("Restore": the restore is exact, so it also removes the objects of the newer migrations and needs no emptying first; the script tests restore a migration-90 database to a migration-85 dump and migrate forward again), set the recorded images in your overlay, apply, and start the coordinator. Managed volumes created since the dump are deleted by the sweep unless you act first (step 4 of "Restore"). A **configuration** rollback (for example the secret backend) that does not touch migrations needs no database change; the feature sections say which is which. Mind "After a restore: other state": a rollback is a restore.
 
 ## Upgrading to capability composition (migration 0025)
@@ -6436,7 +6453,7 @@ overlay patch or one `kubectl set env` per deployment as shown above. (3) Restar
 Until both have restarted the two processes disagree: admin and chat writes go to the broker's backend, while external-reference
 validation uses the coordinator's, so a `register` may be refused or accepted against the wrong backend. Do not create secrets in
 between. **Switching backends orphans managed values: nothing is migrated, so re-enter every managed secret (`secret set`) and
-ask users to re-send their keys with `/secret`.** External pointers are metadata only and must still be valid for the new backend.
+ask users to re-send their keys with `/secret`** (on a Signal-like attested channel that needs the operator's grant of `invoke secret:user` first, section 11a). External pointers are metadata only and must still be valid for the new backend.
 
 **Smoke test after switching.**
 
@@ -6673,7 +6690,7 @@ components:
 How a user adds a key: in a **direct** message to the bot, `/secret <name>` (a preview of exactly where the key will be sent), then
 `/secret <name> <key>` within ten minutes. The message is consumed before the model, redacted where the adapter supports it, and
 never logged. In a group the key is refused and not stored. See `docs/channel-adapter-guide.md` section 14. A user may key a
-`pending` service before it is approved; a key can be set again at any time to rotate it.
+`pending` service before it is approved; a key can be set again at any time to rotate it. `/secret` is accepted from a `none` or `adapter_attested` channel only when both the instance's role and the cap role grant `invoke secret:user`. Without it the message is refused with a fixed text. The command is consumed either way; see "Keeping `/secret` on this channel" in section 11a.
 
 ### Dynamic egress: what the broker may dial for a dynamic service
 
