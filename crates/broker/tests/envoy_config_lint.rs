@@ -220,7 +220,10 @@ fn hcm_rules_of_spec_5_5() {
     assert_eq!(dur(at(h, "stream_idle_timeout")), 300);
     assert_eq!(dur(at(h, "request_headers_timeout")), 10);
     // A connection with no active stream is closed at 60 s; tunnels and streamed responses are active streams.
-    assert_eq!(dur(path(h, "common_http_protocol_options.idle_timeout")), 60);
+    assert_eq!(
+        dur(path(h, "common_http_protocol_options.idle_timeout")),
+        60
+    );
     walk(&d, &mut |k, _| {
         assert_ne!(
             k, "request_timeout",

@@ -415,11 +415,7 @@ async fn admit(state: &Arc<GatewayState>, headers: &HeaderMap) -> Result<Admitte
         return Err(Reason::NotPermitted);
     }
     let token = bearer(headers)?;
-    if state
-        .verifying
-        .verify_egress_report(token)
-        .is_ok()
-    {
+    if state.verifying.verify_egress_report(token).is_ok() {
         let _route = state.take_route_via(Pool::Egress, 1, VIA)?;
         return Ok(Admitted {
             caller: Source::Broker,

@@ -18,10 +18,10 @@
 //! the head deadline, so it is set past every deadline of ours and [`HeadGuard`] owns the rules. Both HTTP/1 and
 //! HTTP/2 over cleartext are served, as the previous listener did.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;
-use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -156,7 +156,12 @@ struct Slot {
 
 impl Slot {
     /// `None` (the permit is released) when `ip` already has `peer_cap` connections.
-    fn take(permit: OwnedSemaphorePermit, peers: &PeerCounts, ip: IpAddr, peer_cap: usize) -> Option<Slot> {
+    fn take(
+        permit: OwnedSemaphorePermit,
+        peers: &PeerCounts,
+        ip: IpAddr,
+        peer_cap: usize,
+    ) -> Option<Slot> {
         let ip = ip.to_canonical();
         {
             let mut m = peers.lock().unwrap_or_else(|e| e.into_inner());
@@ -376,12 +381,7 @@ struct HeadGuard {
 }
 
 impl HeadGuard {
-    fn new(
-        inner: TcpStream,
-        shared: Arc<Shared>,
-        permit: Slot,
-        limits: &Limits,
-    ) -> Self {
+    fn new(inner: TcpStream, shared: Arc<Shared>, permit: Slot, limits: &Limits) -> Self {
         HeadGuard {
             inner,
             shared,
@@ -950,7 +950,7 @@ mod tests {
         let r = rig(limits(5000, 20_000, 1)).await;
         let mut s = TcpStream::connect(r.addr).await.unwrap();
         let mut head = b"GET /get HTTP/1.1\r\nHost: t\r\nX-Pad: ".to_vec();
-        head.extend(std::iter::repeat(b'a').take(100 * 1024));
+        head.extend(std::iter::repeat_n(b'a', 100 * 1024));
         head.extend_from_slice(b"\r\n\r\n");
         // The server may close before the whole head is written; that is fine.
         let _ = s.write_all(&head).await;
@@ -958,7 +958,10 @@ mod tests {
             .await
             .expect("the connection is closed");
         let text = String::from_utf8_lossy(&got).to_string();
-        assert!(text.starts_with("HTTP/1.1 431"), "431 expected, got {text:?}");
+        assert!(
+            text.starts_with("HTTP/1.1 431"),
+            "431 expected, got {text:?}"
+        );
         drop(s);
         // The only slot is free again.
         let mut again = TcpStream::connect(r.addr).await.unwrap();
@@ -985,7 +988,9 @@ mod tests {
         assert_eq!(fetch(&mut b, "/get").await, Some((200, "ok".into())));
         // The third from the same address is closed at once, not left waiting.
         let mut third = connect_from("127.0.0.1", r.addr).await;
-        let _ = third.write_all(b"GET /get HTTP/1.1\r\nHost: t\r\n\r\n").await;
+        let _ = third
+            .write_all(b"GET /get HTTP/1.1\r\nHost: t\r\n\r\n")
+            .await;
         let (after, got) = closed_after(&mut third, Duration::from_secs(2))
             .await
             .expect("closed");

@@ -251,7 +251,9 @@ struct Background(Option<std::thread::JoinHandle<Result<String>>>);
 
 impl Background {
     fn spawn(spec: ProbeSpec, script: String, t: String, bound: u32) -> Background {
-        Background(Some(std::thread::spawn(move || run(&spec, &script, &t, bound))))
+        Background(Some(std::thread::spawn(move || {
+            run(&spec, &script, &t, bound)
+        })))
     }
 
     /// The script's output once it has ended.
