@@ -352,7 +352,7 @@ fn admin_api_documents_the_new_keys_and_the_tree() {
             "`progress`",
             "`progress_at`",
             "`cancel_reason`",
-            "The three keys are omitted on the task of a direct tool call",
+            "On the task of a direct tool call only `progress` and `progress_at` are omitted",
         ],
     );
     let runs = normalise(between(
