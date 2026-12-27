@@ -329,6 +329,9 @@ pub const META_TOOL_USE_ID: &str = "kubeclaw/tool_use_id";
 pub const META_AGENT_RUN_ID: &str = "kubeclaw/agent_run_id";
 /// `params._meta` key: the response budget, in bytes, the capability should stay within.
 pub const META_MAX_RESPONSE_BYTES: &str = "kubeclaw/max_response_bytes";
+/// `params._meta` key: a JSON boolean, sent only to a capability that declares `uses.tasks`: `true` when a returned task handle
+/// may start a task (a model turn outside any subagent run), `false` inside a run.
+pub const META_TASKS_ALLOWED: &str = "kubeclaw/tasks_allowed";
 /// Result `_meta` key: set by a capability when it truncated its response.
 pub const META_TRUNCATED: &str = "kubeclaw/truncated";
 
@@ -364,6 +367,8 @@ pub struct CallContext {
     pub turn_id: Option<String>,
     pub tool_use_id: Option<String>,
     pub max_response_bytes: Option<usize>,
+    /// Whether a task handle in the result may start a task; `None` (key absent) for a capability that does not declare `uses.tasks`.
+    pub tasks_allowed: Option<bool>,
     /// The subagent run an inner call belongs to (`TurnContext::agent_run`), `None` outside a run.
     pub agent_run_id: Option<String>,
     /// Non-secret per-service broker URLs for the capability's `user_credentials` (never the token itself).
@@ -392,6 +397,9 @@ impl CallContext {
         }
         if let Some(v) = self.max_response_bytes {
             m.insert(META_MAX_RESPONSE_BYTES.into(), serde_json::Value::from(v));
+        }
+        if let Some(v) = self.tasks_allowed {
+            m.insert(META_TASKS_ALLOWED.into(), serde_json::Value::Bool(v));
         }
         if !self.user_services.is_empty() {
             m.insert(
@@ -690,6 +698,31 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(only_empty.meta(), None);
+    }
+
+    #[test]
+    fn meta_carries_tasks_allowed_only_when_set() {
+        assert_eq!(META_TASKS_ALLOWED, "kubeclaw/tasks_allowed");
+        assert_eq!(CallContext::default().meta(), None);
+        let t = CallContext { tasks_allowed: Some(true), ..Default::default() };
+        assert_eq!(t.meta(), Some(serde_json::json!({META_TASKS_ALLOWED: true})));
+        let f = CallContext { tasks_allowed: Some(false), ..Default::default() };
+        assert_eq!(f.meta(), Some(serde_json::json!({META_TASKS_ALLOWED: false})));
+        let all = CallContext {
+            turn_id: Some("t1".into()),
+            tool_use_id: Some("u1".into()),
+            max_response_bytes: Some(10),
+            agent_run_id: Some("r1".into()),
+            tasks_allowed: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            all.meta(),
+            Some(serde_json::json!({
+                META_TURN_ID: "t1", META_TOOL_USE_ID: "u1", META_AGENT_RUN_ID: "r1",
+                META_MAX_RESPONSE_BYTES: 10, META_TASKS_ALLOWED: false
+            }))
+        );
     }
 
     #[test]

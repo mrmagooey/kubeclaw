@@ -912,7 +912,7 @@ fn slash_tools_list() -> Value {
             },
             {
                 "name": "echo_meta",
-                "description": "Returns, as JSON, the request `_meta` this call carried (`{}` when absent). With `truncate` = N, the result also carries `_meta[\"kubeclaw/truncated\"] = {\"omitted_bytes\": N}` so the truncation marker can be tested end to end.",
+                "description": "Returns, as JSON, the request `_meta` this call carried (`{}` when absent), including `kubeclaw/tasks_allowed` when the request carries it. With `truncate` = N, the result also carries `_meta[\"kubeclaw/truncated\"] = {\"omitted_bytes\": N}` so the truncation marker can be tested end to end.",
                 "inputSchema": {"type": "object", "properties": {"truncate": {"type": "integer", "minimum": 0}}}
             },
             {
@@ -3117,6 +3117,15 @@ mod tests {
         let text = r["content"][0]["text"].as_str().unwrap();
         assert_eq!(serde_json::from_str::<Value>(text).unwrap(), meta);
         assert!(r.get("_meta").is_none());
+    }
+
+    #[test]
+    fn echo_meta_returns_tasks_allowed_and_its_description_names_it() {
+        let meta = json!({"kubeclaw/tasks_allowed": true});
+        let r = handle_tools_call(&json!({"name": "echo_meta", "arguments": {}, "_meta": meta}), "p", &json!({})).unwrap();
+        let text = r["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap()["kubeclaw/tasks_allowed"], true);
+        assert!(tools_list_result().to_string().contains("kubeclaw/tasks_allowed"));
     }
 
     #[test]

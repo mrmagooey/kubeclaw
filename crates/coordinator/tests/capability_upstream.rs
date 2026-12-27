@@ -137,6 +137,53 @@ async fn a_turn_lists_and_calls_an_upstream_capability_by_its_broker_target_with
     );
 }
 
+async fn declare_uses(pool: &PgPool, uses: Value) {
+    sqlx::query("UPDATE capability_manifest SET uses = $1 WHERE name = 'echo'")
+        .bind(uses)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_model_turn_call_carries_tasks_allowed_true() {
+    let (pool, _g, w) = upstream_world().await;
+    set_upstream(&pool, None).await;
+    declare_uses(&pool, json!({"tasks": true, "llm": true})).await;
+    let fake = search_fake(None);
+    run_search(&pool, &w, fake.clone(), "c1", "tu-1").await;
+    let ctxs = fake.contexts();
+    assert_eq!(ctxs.len(), 1);
+    assert_eq!(ctxs[0].1.tasks_allowed, Some(true));
+    assert_eq!(ctxs[0].1.meta().unwrap()["kubeclaw/tasks_allowed"], json!(true));
+}
+
+#[tokio::test]
+async fn a_capability_without_uses_tasks_gets_no_key() {
+    let (pool, _g, w) = upstream_world().await;
+    set_upstream(&pool, None).await;
+    declare_uses(&pool, json!({"llm": true})).await;
+    let fake = search_fake(None);
+    run_search(&pool, &w, fake.clone(), "c1", "tu-1").await;
+    let ctxs = fake.contexts();
+    assert_eq!(ctxs.len(), 1);
+    assert_eq!(ctxs[0].1.tasks_allowed, None);
+    assert!(ctxs[0].1.meta().unwrap().get("kubeclaw/tasks_allowed").is_none());
+}
+
+#[tokio::test]
+async fn an_upstream_target_gets_no_key_and_no_handle_is_read() {
+    let (pool, _g, w) = upstream_world().await;
+    declare_uses(&pool, json!({"tasks": true, "llm": true})).await;
+    let fake = search_fake(Some(slow_task_meta("Scan-1", 3600, "full scan")));
+    run_search(&pool, &w, fake.clone(), "c1", "tu-1").await;
+    let ctxs = fake.contexts();
+    assert_eq!(ctxs.len(), 1);
+    assert_eq!(ctxs[0].1.tasks_allowed, None);
+    assert_eq!(ctxs[0].1.meta(), None, "nothing is sent to an upstream target");
+    assert_eq!(tasks(&pool).await, 0, "the handle in the result is not read");
+}
+
 #[tokio::test]
 async fn control_the_same_result_meta_starts_a_task_for_a_direct_capability() {
     let (pool, _g, w) = upstream_world().await;

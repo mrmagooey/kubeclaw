@@ -541,6 +541,24 @@ async fn inner_results_are_budgeted_with_the_runs_window() {
 }
 
 #[tokio::test]
+async fn an_agent_run_call_carries_tasks_allowed_false() {
+    let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![calls(&[("r1", "echo__ping", json!({}))]), text_turn("REPORT")]);
+    let cap = FakeCapability::new(
+        vec![tool("ping")],
+        HashMap::from([("ping".to_string(), CallResult { content: json!([{"type": "text", "text": "pong"}]), is_error: false, structured_content: None })]),
+    );
+    let w = world_full(router, page_jobs(), cap, &[]).await;
+    common::seed_capability_with_uses(&w.pool, "echo", "http://echo.test/mcp", json!({"tasks": true})).await;
+    common::seed_service_principal(&w.pool, "echo").await;
+    grant_both(&w.pool, &w.principal, CHAN, "capability:echo").await;
+    turn(&w).await;
+    let run = the_run(&w.pool).await.id.to_string();
+    let seen: Vec<_> = w.cap.contexts().into_iter().filter(|(t, c)| t == "ping" && c.agent_run_id.as_deref() == Some(run.as_str())).collect();
+    assert_eq!(seen.len(), 1, "the run's own capability call");
+    assert_eq!(seen[0].1.tasks_allowed, Some(false));
+}
+
+#[tokio::test]
 async fn run_transcript_never_reaches_the_conversation() {
     let router = Router::new(vec![calls(&[run_call("c1", "INNER-TASK-TEXT")]), text_turn("parent final")])
         .run("INNER-TASK-TEXT", vec![tool_call("r1", "http_get", json!({})), text_turn("REPORT")]);
