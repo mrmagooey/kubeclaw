@@ -4667,7 +4667,11 @@ async fn bound_world() -> (W, Http) {
     .await;
     common::seed_capability(&w.pool, "rag", "http://rag.test/mcp", &[]).await;
     grant_both(&w.pool, &w.alice, "chan-1", "capability:rag").await;
-    set_uses(&w, json!({"tasks": true, "agents": ["mixed"], "capabilities": ["rag"]})).await;
+    set_uses(
+        &w,
+        json!({"tasks": true, "agents": ["mixed"], "capabilities": ["rag"]}),
+    )
+    .await;
     bucket(&w, "tool_invocation", 10).await;
     let mut p = general();
     p.name = "mixed".into();
@@ -4752,8 +4756,7 @@ async fn the_stored_list_bounds_nested_calls() {
     let (s, v) = nested_call(&w, &h, run, "rag__lookup").await;
     assert_eq!(s, 403, "{v}");
     assert_eq!(
-        v["error"]["message"],
-        "outside_run_scope: the tool is outside this run's tools",
+        v["error"]["message"], "outside_run_scope: the tool is outside this run's tools",
         "{v}"
     );
     assert!(rag_calls(&w).is_empty(), "nothing was dialled");

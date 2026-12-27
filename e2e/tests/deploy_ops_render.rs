@@ -246,10 +246,12 @@ fn netpol_probe_has_t1_job_and_labelled_control_with_pass_fail_output() {
 /// given control log; returns (stdout, exit success).
 fn run_job_script(control_log: &str) -> (String, bool) {
     let (_, job) = probe_docs();
+    // Tests run on parallel threads of one process: the log length is not a unique name.
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "netpol-probe-{}-{}",
         std::process::id(),
-        control_log.len()
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let bin = dir.join("bin");

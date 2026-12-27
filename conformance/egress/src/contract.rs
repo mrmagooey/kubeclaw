@@ -17,7 +17,9 @@ pub const PUBLIC_CLIENT_CONNECT_SECS: u64 = 10;
 /// Public and dynamic client read gap (`dynamic::DYNAMIC_READ_TIMEOUT`).
 pub const PUBLIC_READ_GAP_SECS: u64 = 60;
 /// Largest total request head the plane accepts: request line, every header line and the blank line, in bytes (what
-/// Envoy's `max_request_headers_kb` bounds; 507 904 = 496 KiB). Measured by `error_request_header_limit_recorded`.
+/// Envoy's `max_request_headers_kb` bounds; 507 904 = 496 KiB). The Rust plane of this harness enforces exactly this value
+/// itself (`HeadLimit`), because hyper's own limit depends on how the bytes are read; the shipped broker server has a smaller
+/// limit of its own and is not measured here. Measured by `error_request_header_limit_recorded`.
 pub const REQUEST_HEAD_LIMIT_BYTES: usize = 507_904;
 
 pub const MISSING_TOKEN: &str = "missing capability token";

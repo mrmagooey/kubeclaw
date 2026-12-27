@@ -234,6 +234,21 @@ async fn until_ended(pool: &PgPool, id: Uuid) -> TurnRow {
     panic!("turn row {id} never ended; last: {last:?}");
 }
 
+/// The row once the End path has recorded `end_routed_at`. The row ends before the End is enqueued, and the End path records the
+/// routing after that, so a row seen `ended` may not carry it yet: poll for it instead of assuming it.
+async fn until_end_routed(pool: &PgPool, id: Uuid) -> TurnRow {
+    let mut last = None;
+    for _ in 0..500 {
+        let r = row(pool, id).await;
+        if r.end_routed_at.is_some() {
+            return r;
+        }
+        last = Some(r);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("turn row {id} never recorded end_routed_at; last: {last:?}");
+}
+
 async fn abandon(pool: &PgPool, id: Uuid, owner: Uuid) {
     sqlx::query("UPDATE turn SET owner_instance = $2, lease_until = now() - interval '10 seconds' WHERE id = $1")
         .bind(id)
@@ -1561,10 +1576,9 @@ async fn a_stored_final_reply_whose_end_was_already_routed_is_not_sent_again_and
     w.startup(3).await;
     let first = until_ended(&w.pool, routed.id).await;
     assert_eq!(first.end_reason, Some(EndReason::Completed), "{first:?}");
-    assert!(
-        first.end_routed_at.is_some(),
-        "the live End records it: {first:?}"
-    );
+    // The row ends before the End is enqueued; the End path records `end_routed_at` a moment after it.
+    let first = until_end_routed(&w.pool, routed.id).await;
+    assert_eq!(first.end_reason, Some(EndReason::Completed), "{first:?}");
     assert_eq!(
         w.until_end().await.last(),
         Some(&Frame::End {
