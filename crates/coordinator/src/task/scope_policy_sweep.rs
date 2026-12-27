@@ -28,7 +28,7 @@ use kubeclaw_broker::TargetScope;
 use kubeclaw_store::{task as task_store, warm_sandbox};
 use uuid::Uuid;
 
-use crate::jobs::k8s::scope_policy::{build, parse_policy_name, PolicySet};
+use crate::jobs::k8s::scope_policy::{build, parse_policy_name, PolicySet, TargetRefused};
 use crate::jobs::{JobRunner, TaskPolicy, TaskPolicyKind, TASK_POLICIES_NOT_AVAILABLE};
 use crate::turn::TurnDeps;
 
@@ -313,7 +313,8 @@ async fn judge_running(
     let dns = p.kind == TaskPolicyKind::Dns;
     let set = match build(root, scope, deny, allow, dns) {
         Ok(set) => set,
-        Err(refused) => {
+        // Both variants are named, not a wildcard: a new refusal kind must be judged here, not swept up silently.
+        Err(refused @ (TargetRefused::Denied(_) | TargetRefused::NotAllowed(_))) => {
             tracing::info!(%root, policy = %p.name, %refused, "a target is no longer allowed or is now inside a deny range; the task network policy is deleted");
             // The warm rows stop BEFORE the delete: if that fails nothing is deleted and the next sweep retries both, so a row never
             // outlives the policy it was admitted under.
