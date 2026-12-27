@@ -35,8 +35,9 @@ async fn channel_exists(pool: &PgPool, id: &str) -> anyhow::Result<bool> {
 const DIRECT_HOOK: &str = "direct";
 
 /// Whether a `direct` row may still be sent: the user's grant names this very destination and has not expired, the user may still
-/// invoke the capability at that instance, the destination and the user exist, and the capability is registered and declares
-/// `uses.notices`. `Ok(false)` is a definite failure (the caller deletes the row). A database error is returned, not turned into
+/// invoke the capability at that instance, and the capability is registered and declares `uses.notices`. That the destination
+/// instance and conversation exist and that the user is active are enforced by the shared drop rule in `deliver_one`, which runs on
+/// every path right after this check. `Ok(false)` is a definite failure (the caller deletes the row). A database error is returned, not turned into
 /// `false`: the caller then rolls back and the row waits for a later pass.
 async fn direct_still_allowed(
     pool: &PgPool,
@@ -51,14 +52,6 @@ async fn direct_still_allowed(
     let ctx = policy.decision_context(PrincipalId(n.principal), Some(&ChannelInstanceId(n.channel_instance.clone()))).await?;
     let eval = ctx.evaluate(Verb::Invoke, &format!("capability:{}", n.capability));
     if !(eval.principal_active && matches!(eval.decision, Decision::Allow)) {
-        return Ok(false);
-    }
-    if !channel_exists(pool, &n.channel_instance).await?
-        || kubeclaw_store::conversation::load_conversation(pool, &n.channel_instance, &n.conversation_ref).await?.is_none()
-    {
-        return Ok(false);
-    }
-    if !kubeclaw_store::task::principal_is_active(pool, PrincipalId(n.principal)).await? {
         return Ok(false);
     }
     Ok(kubeclaw_store::registry::get_capability(pool, &n.capability).await?.is_some_and(|m| m.uses.notices))
