@@ -27,7 +27,7 @@ pub const LABEL_SCOPE_POLICY: &str = "kubeclaw.io/task-scope-policy";
 pub const LABEL_SCOPE_DNS: &str = "kubeclaw.io/task-scope-dns";
 pub const ANNOTATION_HASH: &str = "kubeclaw.io/scope-hash";
 
-/// A `cidr` target that is equal to, or inside, a deny range (TS33). `index` is the 1-based
+/// A `cidr` target that is equal to, or inside, a deny range. `index` is the 1-based
 /// position of the target in the scope's canonical (sorted) target order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetInsideDeny {
@@ -85,7 +85,7 @@ pub fn policy_names(root: Uuid) -> (String, String) {
     (main, dns)
 }
 
-/// The labels a scoped pod carries instead of the egress-profile label (TS34). The caller adds
+/// The labels a scoped pod carries instead of the egress-profile label. The caller adds
 /// `kubeclaw.io/workload: "true"` as for any pod.
 pub fn pod_labels(root: Uuid, dns_cluster: bool) -> Vec<(&'static str, String)> {
     let mut labels = vec![(LABEL_SCOPE, root.to_string())];
@@ -104,7 +104,7 @@ fn sorted_deny(deny: &[IpNet]) -> Vec<IpNet> {
 }
 
 /// SHA-256 hex of the canonical scope, the sorted and deduplicated deny ranges and the format
-/// version (TS35).
+/// version.
 pub fn scope_hash(scope: &TargetScope, deny: &[IpNet]) -> String {
     hash_sorted(scope, &sorted_deny(deny))
 }
@@ -119,7 +119,7 @@ fn hash_sorted(scope: &TargetScope, sorted: &[IpNet]) -> String {
     hex::encode(h.finalize())
 }
 
-/// Refuses a `cidr` target equal to or inside a deny range (TS33). A wider deny range is no
+/// Refuses a `cidr` target equal to or inside a deny range. A wider deny range is no
 /// refusal: it is not strictly inside the target, so the call would dial the part outside it.
 /// Whatever is not inside is handled by `build` as an `except`.
 pub fn check_targets(scope: &TargetScope, deny: &[IpNet]) -> Result<(), TargetInsideDeny> {
@@ -273,7 +273,7 @@ fn dns_policy(root: Uuid, hash: &str) -> NetworkPolicy {
 }
 
 /// Builds the policies of one root. Refuses a target inside a deny range (`check_targets`).
-/// A host-only scope has no main policy; `dns_cluster` still builds the DNS policy (TS36).
+/// A host-only scope has no main policy; `dns_cluster` still builds the DNS policy.
 pub fn build(
     root: Uuid,
     scope: &TargetScope,

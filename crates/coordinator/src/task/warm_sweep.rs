@@ -1,4 +1,4 @@
-//! The warm sandbox sweep (docs/specs/2026-11-26-v2-warm-sandboxes.md W6, W8, W13): every process runs it from the task tick, at most every
+//! The warm sandbox sweep (docs/specs/2026-11-26-v2-warm-sandboxes.md): every process runs it from the task tick, at most every
 //! 30 s. It only moves rows towards `stopping` and deletes the pods and rows of `stopping` ones, so several processes running it at once
 //! converge on the same state (every statement is conditional on the row's state).
 

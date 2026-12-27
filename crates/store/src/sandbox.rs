@@ -1,4 +1,4 @@
-//! `sandbox_manifest` (docs/specs/2026-11-26-v2-sandbox-exec.md S1): operator-registered sandboxes the model may run commands in.
+//! `sandbox_manifest` (docs/specs/2026-11-26-v2-sandbox-exec.md): operator-registered sandboxes the model may run commands in.
 //!
 //! The store keeps what it is given. The admin route (`crates/coordinator/src/admin/sandbox_routes.rs`) validates, applies the
 //! defaults and normalises `commands` and `limits` before calling `put`.
@@ -26,7 +26,7 @@ pub struct SandboxManifest {
     pub limits: serde_json::Value,
     /// `always`, `never` or `first_use` (`first_use` only with `warm`).
     pub approval: String,
-    /// `{idle_seconds, max_seconds}` (docs/specs/2026-11-26-v2-warm-sandboxes.md W1), validated and defaulted by the admin route; `None` = per-call.
+    /// `{idle_seconds, max_seconds}` (docs/specs/2026-11-26-v2-warm-sandboxes.md), validated and defaulted by the admin route; `None` = per-call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warm: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

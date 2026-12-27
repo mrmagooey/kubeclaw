@@ -228,8 +228,8 @@ async fn read_run_body(
     }
 }
 
-/// With the per-task network policy gate on, the text refusing a body scope that has a `cidr` target equal to or inside a deny range
-/// (TS33); `None` with the gate off, without a scope, or when no turn control is wired. The comparison is the runner's own
+/// With the per-task network policy gate on, the text refusing a body scope that has a `cidr` target equal to or inside a deny range.
+/// `None` with the gate off, without a scope, or when no turn control is wired. The comparison is the runner's own
 /// (`scope_policy::check_targets`), so a start never accepts what the call would refuse. The text names the target, not a position: the
 /// check walks the canonical (sorted) order, which is not the order of the request.
 fn scope_in_deny_range(state: &GatewayState, body: &RunBody) -> Option<String> {

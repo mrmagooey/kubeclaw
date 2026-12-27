@@ -98,7 +98,7 @@ pub enum TurnKind {
     TaskResult,
     /// The inner loop of a subagent run (docs/specs/2026-11-21-v2-subagents.md, P1). Never the kind of a turn: a run's calls pass
     /// through admission with a context of this kind, hooks report `agent_run`, and the run id rides along for audit lineage
-    /// (`TurnContext::agent_run`). `user_present` (docs/specs/2026-11-24-v2-agent-run-approvals.md P3, N7) is true only for a foreground
+    /// (`TurnContext::agent_run`). `user_present` (docs/specs/2026-11-24-v2-agent-run-approvals.md, N7) is true only for a foreground
     /// run under a root `Inbound` turn that no capability started, directly or through a chain of foreground parents (a child carries
     /// its parent's flag): only then may an approval wait for a user. Background runs (and their children), capability-started runs and
     /// runs under a scheduled or task-result root have none, and a context of this kind that reaches the
@@ -289,7 +289,7 @@ pub trait OutboundSink: Send + Sync {
     async fn send_thinking(&self, turn_id: &str, frame: kubeclaw_proto::channel::ThinkingDelta) {
         let _ = (turn_id, frame);
     }
-    /// HA R2 (W32): asks the sink to write the turn's fenced row `end` and the stored End in ONE transaction when it finishes the turn.
+    /// HA R2: asks the sink to write the turn's fenced row `end` and the stored End in ONE transaction when it finishes the turn.
     /// `true` only for an `acks` instance that stores its Ends (the sink then also ends the row); the default `false` leaves the row end to
     /// the caller.
     fn stage_end(&self, turn_id: &str, fence: kubeclaw_store::fence::Fence, reason: kubeclaw_store::turn::EndReason) -> bool {
@@ -347,7 +347,7 @@ pub trait OutboundSink: Send + Sync {
         error: Option<String>,
         rich: OutboundRich,
     ) -> anyhow::Result<RouteOutcome>;
-    /// The terminal message with an explicit error CODE (spec R12). `send_end`'s
+    /// The terminal message with an explicit error CODE. `send_end`'s
     /// `error: Option<String>` always renders the code `turn_error`; the turn-control
     /// refusals and cancellations need their own. The default keeps every other sink
     /// working (it drops the code); `RegistryOutboundSink` overrides it.
@@ -730,7 +730,7 @@ pub struct TurnDeps {
     pub max_output_tokens: u32,
     /// `KUBECLAW_THINKING_BUDGET_TOKENS` (`context::parse_thinking_budget`): `Some` asks the model to think on the main loop's calls
     /// (docs/specs/2026-11-27-v2-thinking.md T1). Compaction and the reply summary never think; subagent run loops inherit it unless their
-    /// profile sets `thinking_budget_tokens` (docs/specs/2026-11-27-v2-subagent-thinking.md S2).
+    /// profile sets `thinking_budget_tokens` (docs/specs/2026-11-27-v2-subagent-thinking.md).
     pub thinking_budget: Option<u32>,
     /// `KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES` (`blob::parse_large_attachment_max_bytes`): 5 MiB when the large tier is off. The channel
     /// service advertises it as `Registered.limits.max_attachment_bytes`; the blob server holds the same value.
@@ -981,7 +981,7 @@ fn error_result(text: &str) -> serde_json::Value {
     serde_json::json!({"content": [{"type": "text", "text": text}], "isError": true})
 }
 
-/// P13: counts one in-run approval in `kubeclaw_agent_run_approvals_total` when the gate returns or is dropped. `None` run: counts nothing
+/// Counts one in-run approval in `kubeclaw_agent_run_approvals_total` when the gate returns or is dropped. `None` run: counts nothing
 /// (a turn's own approvals are not run approvals).
 pub(crate) struct RunApprovalMetric {
     label: Option<(String, &'static str)>,
@@ -1040,7 +1040,7 @@ fn foreground_row(
 }
 
 /// Spec 4.1: holds a gated call until the turn's owner answers `/approve` or `/deny`. `Proceed`, `Refused` (the
-/// model-visible refusal) or, for a background run's call, `Parked` (P6). Fail closed throughout. Cancel and deadline drop this future, and with it the registry guard.
+/// model-visible refusal) or, for a background run's call, `Parked`. Fail closed throughout. Cancel and deadline drop this future, and with it the registry guard.
 /// The arguments and the code are never logged or audited.
 #[allow(clippy::too_many_arguments)]
 async fn approval_gate(
@@ -1064,13 +1064,13 @@ async fn approval_gate(
     agent_profile: Option<&str>,
     // The admission's attachments (already sanitised); listed in the approval source (spec A11).
     agent_attachments: Option<&[kubeclaw_store::agent_run::RunAttachment]>,
-    // `Some` for a subagent run's call (P3, P15): the disposition, the run's deadline and its label. `None`: a turn's own call.
+    // `Some` for a subagent run's call: the disposition, the run's deadline and its label. `None`: a turn's own call.
     run: Option<RunGate<'_>>,
-    // The batch's park cell (P15); `Some` only for a background run's calls.
+    // The batch's park cell; `Some` only for a background run's calls.
     parked: Option<&std::sync::Mutex<Option<ParkedCall>>>,
 ) -> GateOutcome {
     use approval::Refusal;
-    // P13: an in-run approval is counted once, by how it ended. The default is `cancelled`: dropping this future (the run's deadline, a
+    // An in-run approval is counted once, by how it ended. The default is `cancelled`: dropping this future (the run's deadline, a
     // parent cancel) at any await point below is that outcome; every return path that knows better sets it first.
     let mut metric = RunApprovalMetric::new(run);
     // A builtin's canonical string is its canonical arguments: a reason may carry a digest of part of them (`kubeclaw/link_device`).
@@ -1082,7 +1082,7 @@ async fn approval_gate(
         metric.disarm();
     }
     // Spec 4.2: a statically gated tool keeps one decision per tool; an ask-only call is decided per exact arguments.
-    // A sandbox call is keyed per call, whatever gates it (docs/specs/2026-11-26-v2-sandbox-exec.md S16): a denied command must not suppress the
+    // A sandbox call is keyed per call, whatever gates it (docs/specs/2026-11-26-v2-sandbox-exec.md): a denied command must not suppress the
     // prompt of the next one. `ApprovalKey::stored` reads the `sandbox_approval` reason the same way.
     let key = approval::ApprovalKey::of_call(source, statically_gated, name, &canon, arguments);
     // Refusals before a row exists carry a text-path audit row; their `via` is the channel's.
@@ -1145,9 +1145,9 @@ async fn approval_gate(
         note_refusal("repeat_declined").await;
         return GateOutcome::Refused(failure::FailureCode::ApprovalDeclined, error_result(approval_refusal_text(source, text)));
     }
-    // P3, P15: a run's call waits only with a user present (`Wait`) and parks only in a background run (`Park`). A turn's own call, and a
+    // A run's call waits only with a user present (`Wait`) and parks only in a background run (`Park`). A turn's own call, and a
     // context of kind `AgentRun` that no run drives, keep the `Inbound` check. A foreground `Refuse` is the `NoUser` refusal, decided
-    // before the size check as always; the background refusals (P6) are decided after it, like the gate decision they replace.
+    // before the size check as always; the background refusals are decided after it, like the gate decision they replace.
     let disposition = match &run {
         Some(g) => g.disposition,
         None if ctx.kind == TurnKind::Inbound => Disposition::Wait,
@@ -1169,7 +1169,7 @@ async fn approval_gate(
         return refuse(refusal).await;
     }
     if disposition == Disposition::Park {
-        // P6, P15: nothing registers, prompts or waits. The call is stored in the batch's cell (compare-and-set) for `drive` to park.
+        // Nothing registers, prompts or waits. The call is stored in the batch's cell (compare-and-set) for `drive` to park.
         let Some(cell) = parked else {
             return refuse(Refusal::CannotWait).await; // fail closed: a park without a cell
         };
@@ -1313,7 +1313,7 @@ pub(crate) struct PromptInput<'a> {
     pub run: Option<RunGate<'a>>,
     /// Where a decline is remembered for the rest of the turn. A caller that must not share the turn's memory passes a fresh one.
     pub approvals: &'a approval::TurnApprovals,
-    /// How the approval is counted (P13); `RunApprovalMetric::new(None)` counts nothing.
+    /// How the approval is counted; `RunApprovalMetric::new(None)` counts nothing.
     pub metric: &'a RunApprovalMetric,
     /// A nested gateway call's caller (`claims.via`), named in the text prompt; `None` for the turn's own gate (byte-identical prompts).
     pub origin: Option<&'a str>,
@@ -1368,7 +1368,7 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
     };
     let slot = control::SlotKey::new(subject.channel_instance, subject.conversation_ref);
     let owner = control::Owner::new(subject.principal, subject.native_identity.unwrap_or(""));
-    // P4: one approval at a time per turn. The wait for the mutex is bounded by whatever drops this future (the run's deadline, the turn's
+    // One approval at a time per turn. The wait for the mutex is bounded by whatever drops this future (the run's deadline, the turn's
     // cancel); a turn that is not live fails closed. Held until this function returns; the registry entry is gone by then.
     let Some(approval_lock) = deps.live_turns.approval_lock(subject.turn_id) else {
         return refuse(Refusal::PromptFailed).await;
@@ -1391,7 +1391,7 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
         }
         timeout = timeout.min(remaining);
     }
-    // P3: the wait ends no later than the run's own deadline.
+    // The wait ends no later than the run's own deadline.
     let run_bound = run.map(|g| g.deadline);
     if let Some(d) = run_bound {
         let remaining = d.saturating_duration_since(tokio::time::Instant::now());
@@ -1420,7 +1420,7 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
         expires_at: chrono::Utc::now(),
         decided_at: None,
         rationale: rationale.map(str::to_string),
-        // P12: the label of a request raised inside a run; a foreground one is never parked.
+        // The label of a request raised inside a run; a foreground one is never parked.
         agent_run: run.zip(subject.agent_run).map(|(g, id)| approval::AgentRunLabel { id, profile: g.profile.to_string(), mode: g.mode.to_string(), api_key: None }),
         parked: false,
         // An in-turn request is never a capability background run's.
@@ -1498,7 +1498,7 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
     let settled = match deps.turn_control.approval_waits(&deps.pool).wait_decision(id, deadline).await {
         approval_wait::Waited::Settled(s) => s,
         // The run's deadline is what ended the wait: the run's own timeout is dropping this future right now, and the dropped gate
-        // resolves the row `turn_cancelled` (P3), never `expired`. Never completes; the drop ends it.
+        // resolves the row `turn_cancelled`, never `expired`. Never completes; the drop ends it.
         approval_wait::Waited::Deadline if run_bound.is_some_and(|d| tokio::time::Instant::now() >= d) => std::future::pending().await,
         approval_wait::Waited::Deadline => match approval_wait::expire(&deps.pool, id, via.clone(), resolve).await {
             Some(s) => s,
@@ -1649,7 +1649,7 @@ struct CallEnv<'a> {
     model: &'a str,
     /// The approval gate's run input: `Some` for a subagent run's calls (`drive`), `None` for a turn's own.
     run_gate: Option<RunGate<'a>>,
-    /// P15: this batch's park cell, shared by every segment driver; `Some` only for a background run's batch. `admit_call` reads it first.
+    /// This batch's park cell, shared by every segment driver; `Some` only for a background run's batch. `admit_call` reads it first.
     parked: Option<&'a std::sync::Mutex<Option<ParkedCall>>>,
     /// N5: the deadline of the run these calls belong to (`drive`); `None` for a turn's own calls. A nested `run_agent` never outlives it.
     run_deadline: Option<tokio::time::Instant>,
@@ -1694,28 +1694,28 @@ pub(crate) fn timeout_failure_text(tool: &str, effective: std::time::Duration, e
     }
 }
 
-/// P15: what an approval inside a subagent run does when it is asked, computed per batch in `drive`.
+/// What an approval inside a subagent run does when it is asked, computed per batch in `drive`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Disposition {
-    /// A foreground run whose parent turn has a user present: the gate waits in place (P3).
+    /// A foreground run whose parent turn has a user present: the gate waits in place.
     Wait,
-    /// A background run that can wait: the gate stores the call in the batch's cell and `drive` parks the run durably (P6).
+    /// A background run that can wait: the gate stores the call in the batch's cell and `drive` parks the run durably.
     Park,
     /// The call is refused with `RunGate::refusal`: `NoUser` for a foreground run with no user (a capability-started run, or a scheduled
-    /// or task-result parent); `CannotWait` or `TooManyApprovals` for a background run that may not park (P6).
+    /// or task-result parent); `CannotWait` or `TooManyApprovals` for a background run that may not park.
     Refuse,
 }
 
-/// The fixed text of every admission after the batch parked (P6, P7); nothing is consumed or run for it.
+/// The fixed text of every admission after the batch parked; nothing is consumed or run for it.
 pub(crate) const NOT_RUN_WAITING_TEXT: &str = "Not run: an earlier call in this step is waiting for approval. Call it again later.";
 
-/// P15: the call a background run's batch parks on: everything the park transaction stores (`agent_run.parked_call` and the request row).
+/// The call a background run's batch parks on: everything the park transaction stores (`agent_run.parked_call` and the request row).
 /// The request's `expires_at` is a placeholder until `execute` sets it.
 #[derive(Clone)]
 pub(crate) struct ParkedCall {
     pub request: kubeclaw_store::approval_request::NewParkedApproval,
     pub tool_use_id: String,
-    /// Content at rest for the park's lifetime (P14).
+    /// Content at rest for the park's lifetime.
     pub canonical_args: String,
 }
 
@@ -1732,7 +1732,7 @@ impl std::fmt::Debug for ParkedCall {
 }
 
 impl ParkedCall {
-    /// The stored `parked_call` JSONB (P6).
+    /// The stored `parked_call` JSONB.
     pub(crate) fn stored(&self) -> serde_json::Value {
         serde_json::json!({
             "approval_id": self.request.id.to_string(),
@@ -1746,7 +1746,7 @@ impl ParkedCall {
     }
 }
 
-/// P15: the compare-and-set of a batch's park cell: stores `call` only if the cell is empty, under the mutex, and says whether it did.
+/// The compare-and-set of a batch's park cell: stores `call` only if the cell is empty, under the mutex, and says whether it did.
 /// Of any number of concurrent asked calls exactly one wins; every loser is told "Not run".
 fn claim_park(cell: &std::sync::Mutex<Option<ParkedCall>>, call: ParkedCall) -> bool {
     let mut slot = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1762,11 +1762,11 @@ pub(crate) enum GateOutcome {
     Proceed,
     /// The model-visible refusal and its code.
     Refused(failure::FailureCode, serde_json::Value),
-    /// Background only: the call is in the batch's cell (P15).
+    /// Background only: the call is in the batch's cell.
     Parked,
 }
 
-/// The pre-approval a resumed background run brings to the gate (P10, P16): the `(tool, arguments_sha256, reasons, rewritten_by)` of the
+/// The pre-approval a resumed background run brings to the gate: the `(tool, arguments_sha256, reasons, rewritten_by)` of the
 /// request its owner approved. The gate consumes it ONLY when the call, recomputed against current state, equals all four.
 #[derive(Debug, Clone)]
 pub(crate) struct PreApproval {
@@ -1793,7 +1793,7 @@ pub(crate) struct RunGate<'a> {
     mode: &'static str,
     /// What `Disposition::Refuse` says; `NoUser` unless a background run may not park.
     refusal: approval::Refusal,
-    /// P16: set only by the resume step of an approved parked call.
+    /// Set only by the resume step of an approved parked call.
     pre_approval: Option<&'a PreApproval>,
     /// Spec 5.3: set only for a run whose stored `started_by` is `capability` (never from the manifest); the park is pre-checked.
     capability: Option<capability_park::CapabilityGate>,
@@ -1827,7 +1827,7 @@ enum Prepared<'a> {
     Failed { call: CallRef<'a>, error: anyhow::Error, duration_ms: u64 },
     /// Never admitted: an earlier admission of the same segment failed (nothing was consumed, guarded or started for it).
     Skipped { call: CallRef<'a> },
-    /// The batch parks on this call (P15): no result row, nothing dispatched.
+    /// The batch parks on this call: no result row, nothing dispatched.
     Parked { call: CallRef<'a> },
 }
 
@@ -1937,7 +1937,7 @@ type PreDispatchRefusal = (
 enum AdmitStop {
     /// A pre-dispatch refusal: its model-visible result.
     Refused(PreDispatchRefusal),
-    /// P15: this call is the one the batch parks on (the gate stored it in the batch's cell); it has no result row.
+    /// This call is the one the batch parks on (the gate stored it in the batch's cell); it has no result row.
     Parked,
 }
 
@@ -1949,10 +1949,10 @@ struct Admitted<'a> {
     rewritten_by: Option<String>,
     /// Set for a `run_agent` / `start_agent` call: what the agent arm admitted (`agent::admit`).
     agent: Option<agent::AgentAdmission>,
-    /// W9: the warm row whose approved-command list let this `first_use` sandbox call skip the gate (also recorded on the narrowed entry
+    /// The warm row whose approved-command list let this `first_use` sandbox call skip the gate (also recorded on the narrowed entry
     /// the gate saw). Dispatch fails closed unless it claims exactly that row.
     sandbox_pre: Option<uuid::Uuid>,
-    /// The call's target scope, read once at admission (docs/specs/2026-12-24-v2-task-target-scope.md TS11); every mint of the call
+    /// The call's target scope, read once at admission (docs/specs/2026-12-24-v2-task-target-scope.md); every mint of the call
     /// carries it.
     scope: kubeclaw_broker::ScopeClaim,
 }
@@ -1979,7 +1979,7 @@ async fn admit_tool_call<'a>(
     // `RunRowGuard` (inside the admission) owns that row. A later refusal or failure closes it here, awaited, so the row is never left
     // `running`; a drop of this future (the parent was cancelled mid-admission) drops the admission, and the guard closes the row.
     let mut slot = None;
-    // S12: a sandbox call counts once, by how it ended. The label is read before the arguments move on (a guard may not change it).
+    // A sandbox call counts once, by how it ended. The label is read before the arguments move on (a guard may not change it).
     let sandbox_label = visible.iter().find(|t| t.name == name).and_then(|t| match &t.source {
         ToolSource::Sandbox(snapshot) => Some(sandbox::named(&arguments).filter(|n| snapshot.entries.contains_key(*n)).unwrap_or("unknown").to_string()),
         _ => None,
@@ -2152,7 +2152,7 @@ async fn admit_tool_call_steps<'a>(
         ToolSource::Registry(_) | ToolSource::Builtin(_) | ToolSource::Agent { .. } => {
             authorize_tool(audited(deps.policy.as_ref())?, ctx, name, rationale).await?
         }
-        // docs/specs/2026-11-26-v2-sandbox-exec.md S17: the sandbox tool has no `tool:` resource. The sandbox is read leniently from the
+        // docs/specs/2026-11-26-v2-sandbox-exec.md: the sandbox tool has no `tool:` resource. The sandbox is read leniently from the
         // arguments (they are not schema-checked yet) and must be one this turn's listing offered; then `sandbox:<name>` decides.
         ToolSource::Sandbox(snapshot) => {
             match sandbox::named(&arguments).filter(|n| snapshot.entries.contains_key(*n)) {
@@ -2286,7 +2286,7 @@ async fn admit_tool_call_steps<'a>(
             ))));
         }
         hooks::ToolCallVerdict::Rewritten { arguments: new, by } => {
-            // S17: the sandbox the call was authorized for is the sandbox it runs in.
+            // The sandbox the call was authorized for is the sandbox it runs in.
             if matches!(tool.source, ToolSource::Sandbox(_)) && sandbox::named(&new) != sandbox::named(&arguments) {
                 return Ok(Err(AdmitStop::Refused((
                     metrics::RefusalKind::Policy,
@@ -2300,8 +2300,8 @@ async fn admit_tool_call_steps<'a>(
         }
     }
 
-    // S17, S4, S18: a sandbox call is resolved on the FINAL arguments, against the entry of the listing that was authorized, before any
-    // egress decision, approval or Job. The gate sees the snapshot narrowed to this call's sandbox (S16).
+    // A sandbox call is resolved on the FINAL arguments, against the entry of the listing that was authorized, before any
+    // egress decision, approval or Job. The gate sees the snapshot narrowed to this call's sandbox.
     let mut sandbox_gate: Option<(ToolSource, bool)> = None;
     let mut sandbox_pre: Option<uuid::Uuid> = None;
     if let ToolSource::Sandbox(snapshot) = &tool.source {
@@ -2413,7 +2413,7 @@ async fn admit_sandbox(
         tracing::error!(turn_id = %ctx.turn_id.0, sandbox = %entry.name, "the sandbox network policy is missing or unreadable: the call is refused");
         return Err(refused(metrics::RefusalKind::Platform, sandbox::POLICY_MISSING, failure::FailureCode::ToolUnavailable));
     }
-    // docs/specs/2026-12-24-v2-task-target-scope.md TS28: a scoped run never reaches an operator-profile pod, per-call or warm, whatever
+    // docs/specs/2026-12-24-v2-task-target-scope.md: a scoped run never reaches an operator-profile pod, per-call or warm, whatever
     // the binding says: the pod's egress is the operator's, not the task's. Refused before the binding check, any approval or any Job.
     if scope::is_scoped(scope) && entry.network == crate::jobs::SandboxNetwork::Profile {
         // A pod shared with other work (a conversation warm sandbox) is refused in both gate states; with the gate on every other profile
@@ -2440,7 +2440,7 @@ async fn admit_sandbox(
             }
         }
     }
-    // W9: a `first_use` call whose command the warm row already has approved skips the gate; the row id is recorded on the narrowed
+    // A `first_use` call whose command the warm row already has approved skips the gate; the row id is recorded on the narrowed
     // per-call copy (and returned for dispatch, which fails closed unless it claims that very row).
     let mut narrowed = snapshot.only(&entry.name);
     let mut pre = None;
@@ -2596,7 +2596,7 @@ fn prepare_exec_spec_with(
     Ok(spec)
 }
 
-/// docs/specs/2026-11-26-v2-sandbox-exec.md S11, S15: the dispatch of an admitted `kubeclaw/sandbox_exec` call. The sandbox row is read
+/// docs/specs/2026-11-26-v2-sandbox-exec.md: the dispatch of an admitted `kubeclaw/sandbox_exec` call. The sandbox row is read
 /// again, only to check that it still exists and still has the settings the call was approved against; the Job row and the executor spec
 /// are then built from the SAME snapshot entry. Every refusal here is a model-visible tool error and NO Job is created.
 async fn dispatch_sandbox(
@@ -2634,7 +2634,7 @@ async fn dispatch_sandbox(
         Ok(p) => p,
         Err(text) => return refused(&entry.name, "refused", failure::FailureCode::InvalidCall, &text),
     };
-    // W5-W11: a warm sandbox (only while warm sandboxes are switched on: `with_warm_switch`) runs in its conversation's pod.
+    // A warm sandbox (only while warm sandboxes are switched on: `with_warm_switch`) runs in its conversation's pod.
     if entry.warm.is_some() {
         // Only a task-scoped warm sandbox mounts volumes (the admin route refuses a conversation-scoped pair; a hand-edited row fails closed).
         if !entry.volumes.is_empty() && !entry.task_scoped() {
@@ -2777,7 +2777,7 @@ async fn dispatch_tool_call(
         ToolSource::Registry(_) | ToolSource::Capability { .. } | ToolSource::Sandbox(_) => {
             dispatch_external_tool_call(deps, ctx, tool, name, arguments, meta, tool_use_id, owned_blobs, resolved, window, sandbox_pre, bounds, scope).await
         }
-        // The execute closures route an admitted agent call to `agent` before it gets here (P4).
+        // The execute closures route an admitted agent call to `agent` before it gets here.
         ToolSource::Agent { .. } => anyhow::bail!("dispatch_tool_call was handed the agent tool {name}"),
     }
 }
@@ -2959,7 +2959,7 @@ async fn dispatch_external_tool_call(
                 ));
             }
             // Spec 5.1: named operator services, per-user templates and `user_services`. Every refusal is a model-visible tool error and
-            // NO Job is created (the same shape as the D0 refusal above). Per-user credentials resolve only for a DIRECT turn (P8).
+            // NO Job is created (the same shape as the D0 refusal above). Per-user credentials resolve only for a DIRECT turn.
             let grant = {
                 let rdeps = crate::secrets::resolve::ResolveDeps::new(&deps.pool, &deps.services);
                 match crate::secrets::resolve::resolve_tool_grant(
@@ -3258,7 +3258,7 @@ async fn dispatch_external_tool_call(
                     failure = if mismatch { Some(failure::FailureCode::CapabilityError) } else { failure };
                     // G5b: a SUCCESSFUL result may carry a task handle in `_meta`. Hooks
                     // (`hooks.rs`) and the gateway's nested `/mcp` calls keep `call_tool`, which drops
-                    // it, so only this model-visible call can start a task (spec R2).
+                    // it, so only this model-visible call can start a task.
                     // A subagent run never starts a capability task (F8): the marker is ignored, once, with a WARN.
                     if ctx.agent_run().is_some() {
                         if result_meta.is_some_and(|m| m.get(crate::task::META_KEY).is_some()) {
@@ -3337,13 +3337,13 @@ async fn admit_call<'a>(env: CallEnv<'a>, failed: &std::sync::atomic::AtomicBool
     }
     let started = std::time::Instant::now();
     let (_, tool_source) = metrics::tool_identity(env.visible, call.name);
-    // HA-D2 owner admission (W25, W27): one check at the top covers the call's quota consume and every audit row of its admission; a
+    // HA-D2 owner admission: one check at the top covers the call's quota consume and every audit row of its admission; a
     // turn that was fenced or whose lease clock is stale consumes and records nothing.
     if let Err(fenced) = durable::admit(env.deps, env.ctx) {
         failed.store(true, Ordering::SeqCst);
         return Prepared::Failed { call, error: fenced.into(), duration_ms: elapsed_ms(started) };
     }
-    // P15: FIRST, before quota and guards: once the batch parked, nothing more is admitted, and nothing is consumed for it.
+    // FIRST, before quota and guards: once the batch parked, nothing more is admitted, and nothing is consumed for it.
     if env.parked.is_some_and(|cell| cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()) {
         return Prepared::Refused {
             call,
@@ -3427,7 +3427,7 @@ async fn execute_call<'a>(
     .await
 }
 
-/// P4: the agent arm of dispatch, chosen inside the `execute_call` / `execute_external` closures (where the parent's `env` is in scope).
+/// The agent arm of dispatch, chosen inside the `execute_call` / `execute_external` closures (where the parent's `env` is in scope).
 /// Foreground runs the loop; background only creates the task and a `pending` run (the agent pass of a task tick starts it). Boxed because the run's own calls come back
 /// through `execute_call` (type-level recursion), and `BoxFuture` at a concrete lifetime keeps it `Send` for the parallel segment.
 fn agent_arm<'a>(
@@ -3601,7 +3601,7 @@ async fn finish_call(
         agent_run: env.ctx.agent_run(),
     };
     let applied = rules.apply(result, crate::output_rules::Shape::McpResult, Some(call.name)).await;
-    // W29: the rule counters and audit rows are written only under owner admission (a fenced turn ends `Fenced` at the next check).
+    // The rule counters and audit rows are written only under owner admission (a fenced turn ends `Fenced` at the next check).
     if durable::admit(env.deps, env.ctx).is_ok() {
         crate::task::store_result::record_pass(&env.deps.pool, Some(call.name), &applied.hits, applied.overrun, &subject).await;
     }
@@ -3860,7 +3860,7 @@ async fn settle(
             Err((idx, error))
         }
         CallDone::Skipped { idx } => Err((idx, anyhow::anyhow!("tool call {idx} was skipped although no earlier call failed"))),
-        // P15: the parked call gets no result row; the park transaction stores the batch.
+        // The parked call gets no result row; the park transaction stores the batch.
         CallDone::Parked => Ok(()),
     }
 }
@@ -5276,7 +5276,7 @@ async fn conclude_turn(deps: &TurnDeps, ctx: &TurnContext, step: Step, post_text
         end_fenced(ctx, timer, activity, trail, row_guard, reason);
         return Err(anyhow::Error::new(kubeclaw_store::fence::Fenced));
     }
-    // One point decides cancel-vs-completion (spec R7): marks the turn ending and reports a
+    // One point decides cancel-vs-completion: marks the turn ending and reports a
     // cancel that was recorded before this call.
     let decision = deps.turn_control.begin_end(&ctx.turn_id.0);
     let ending = resolve_end(step, decision);
@@ -5288,7 +5288,7 @@ async fn conclude_turn(deps: &TurnDeps, ctx: &TurnContext, step: Step, post_text
         Ending::Interrupted(Interrupt::LeaseLost) => kubeclaw_store::turn::EndReason::Interrupted,
         Ending::Interrupted(_) => kubeclaw_store::turn::EndReason::Cancelled,
     };
-    // W32: the row ends before the End is enqueued; a fenced end write is the `Fenced` ending (nothing more is written or sent).
+    // The row ends before the End is enqueued; a fenced end write is the `Fenced` ending (nothing more is written or sent).
     if Box::pin(end_row_before_end(deps, ctx, &ending, trail, row_guard, row_reason)).await.is_err() {
         end_fenced(ctx, timer, activity, trail, row_guard, "fenced");
         return Err(anyhow::Error::new(kubeclaw_store::fence::Fenced));
@@ -5634,7 +5634,7 @@ async fn end_interrupted(
         .outbound
         .send_end_coded_with_failures(&ctx.turn_id.0, code, message, trail.failures())
         .await;
-    // Audit (spec R8): a cancel names its canceller; a deadline stop is a warn line.
+    // Audit: a cancel names its canceller; a deadline stop is a warn line.
     match &why {
         Interrupt::Cancelled(Some(by)) => audit_turn_cancel(&deps.pool, &ctx.turn_id.0, by).await,
         Interrupt::Cancelled(None) => tracing::warn!(
@@ -6272,7 +6272,7 @@ pub const LEASE_LOST_MESSAGE: &str =
 pub const TOOL_CALL_INTERRUPTED_MESSAGE: &str =
     "tool call interrupted before completing (the turn was cancelled or timed out)";
 
-/// One `authz_audit` row naming who cancelled a turn (spec R8). Best-effort: a failed
+/// One `authz_audit` row naming who cancelled a turn. Best-effort: a failed
 /// insert is logged and never blocks the turn's End.
 pub async fn audit_turn_cancel(pool: &sqlx::PgPool, turn_id: &str, by: &control::Canceller) {
     let verb = match by {
@@ -7081,7 +7081,7 @@ pub(crate) mod claims_site_tests {
         assert_eq!(rows, 0, "no warm row");
     }
 
-    /// P4: a turn that is not live fails closed, driven through the gate itself: no mutex to wait on, no prompt, no registry entry, no
+    /// A turn that is not live fails closed, driven through the gate itself: no mutex to wait on, no prompt, no registry entry, no
     /// row; the model sees the not-delivered text and the refusal is counted `refused`.
     #[tokio::test]
     async fn the_gate_fails_closed_for_a_turn_that_is_not_live() {

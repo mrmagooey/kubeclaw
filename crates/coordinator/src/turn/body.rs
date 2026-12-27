@@ -61,7 +61,7 @@ pub(super) async fn run_turn_body(
 
     // Before this turn's user message is appended (a synthetic result must directly follow its
     // assistant row): heal a history an earlier dead turn left wedged (spec §14 C4).
-    // S4: the typing indicator starts only now -- every refusal above (disabled principal, quota, anonymous denial,
+    // The typing indicator starts only now -- every refusal above (disabled principal, quota, anonymous denial,
     // attachment ownership) ends the turn without one. The guard lives in `trail` so the caller can `finish` it before the
     // terminal message, and a panic or abort drops it (-> one spawned false).
     let guard = presence::PresenceGuard::start_if_enabled(

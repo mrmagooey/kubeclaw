@@ -1,5 +1,5 @@
 //! WS upgrade stamping (spec §5.1; D3, docs/specs/2026-09-30-v2-broker-websocket.md).
-//! This file's TLS/dial half (W13/W16/W17) landed first; `is_websocket_upgrade`
+//! This file's TLS/dial half landed first; `is_websocket_upgrade`
 //! and `handle` below (the `BrokerService::call` branch body, D3 Task 4)
 //! are what actually wire this module into the broker's request dispatch.
 
@@ -255,7 +255,7 @@ pub mod test_support {
 /// `connect::is_connect`'s role exactly. Deliberately strict (GET +
 /// all four headers) rather than "any Upgrade-ish header": anything
 /// failing this gate falls through to the ordinary `proxy_handler` path,
-/// which Task 1 (W15) independently hardened against exactly this kind
+/// which Task 1 independently hardened against exactly this kind
 /// of request, so there is no unguarded middle ground between the two.
 pub(crate) fn is_websocket_upgrade(req: &Request) -> bool {
     crate::decision::is_websocket_handshake(req.method(), req.headers())
@@ -300,7 +300,7 @@ pub(crate) async fn handle(state: Arc<AppState>, req: Request) -> Response {
     resp
 }
 
-/// W6: relays a non-101 upstream reply to the workload as an ordinary response, filtered like `proxy_handler`'s
+/// Relays a non-101 upstream reply to the workload as an ordinary response, filtered like `proxy_handler`'s
 /// response leg. The body is re-collected into `Body::from(bytes)`, which gets its own framing, so the upstream's
 /// `Content-Length` is skipped (Transfer-Encoding is part of the hop-by-hop set).
 async fn relay_non_101(upstream_resp: hyper::Response<hyper::body::Incoming>) -> Response {
@@ -323,7 +323,7 @@ async fn relay_non_101(upstream_resp: hyper::Response<hyper::body::Incoming>) ->
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// W7: pass ONLY the upstream's handshake-confirmation headers
+/// Pass ONLY the upstream's handshake-confirmation headers
 /// through, by an explicit allow-list -- never the full header set.
 /// An upstream's `101` reply could carry anything alongside the WS
 /// handshake fields it's actually required to (a `Set-Cookie`, a
@@ -354,7 +354,7 @@ fn switching_protocols_response(
 }
 
 async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
-    // W14: reject a body before dialing anything -- this branch runs
+    // Reject a body before dialing anything -- this branch runs
     // ahead of axum's Router, so it never gets DefaultBodyLimit for free.
     let has_body = req
         .headers()
@@ -476,7 +476,7 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
     };
 
     if upstream_resp.status() != StatusCode::SWITCHING_PROTOCOLS {
-        // W6: not a denial -- the upstream answered normally (a
+        // Not a denial -- the upstream answered normally (a
         // different subprotocol requirement, or the route doesn't
         // support WS at all). Relay it as an ordinary response, with
         // "the same response header filtering as `proxy_handler`" (W6's
@@ -626,7 +626,7 @@ mod tests {
         )));
     }
 
-    /// W14: a POST (or any non-GET) carrying every WS header still falls
+    /// A POST (or any non-GET) carrying every WS header still falls
     /// through to `proxy_handler`, not this branch -- see this fn's own
     /// doc comment for why there's deliberately no unguarded middle
     /// ground.

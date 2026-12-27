@@ -166,7 +166,7 @@ async fn serve_inner(
             }
         });
     }
-    // Spec 5.2: users store keys by chatting. The command is consumed regardless (P1); this enables storing.
+    // Spec 5.2: users store keys by chatting. The command is consumed regardless; this enables storing.
     let service = ChannelServiceImpl::new(wiring.registry.clone(), deps.clone(), wiring.sink.clone()).with_secret_chat(Arc::new(
         crate::secrets::chat::SecretChat::new(secret_writer.clone()),
     ))
@@ -289,7 +289,7 @@ async fn start_recovery(wiring: &Wiring, shutdown: &Shutdown, phase1_gate: &crat
     // here, before the gRPC listener below serves, so a recovered queued turn precedes new inbounds of its key and the Ends of the
     // previous process's turns are buffered or stored before any adapter reconnects; then the `turn_recovery` loop repeats the claim (every 30 s in single mode, every 5 s in active mode).
     // (3) Phase 1 (claim the rows of dead owners, decide, take over, reserve the slots; in single mode the previous process is dead because
-    // this process holds the singleton lock, docs/specs/2026-12-02-v2-runtime-safety.md S1, in active mode the instance liveness and lock say so) runs as its own task holding a signal that fires the
+    // this process holds the singleton lock, docs/specs/2026-12-02-v2-runtime-safety.md, in active mode the instance liveness and lock say so) runs as its own task holding a signal that fires the
     // gate on EVERY exit (success, an error return, a panic); phase 2 (heal, End sends, the resumed runs) continues in that task.
     let recovery = build_recovery(wiring);
     {
@@ -477,7 +477,7 @@ async fn shutdown_sequence(
     if let Some(replica) = wiring.replica.take() {
         replica.stop(pool).await;
     }
-    // Last: a successor may claim this process's rows only once nothing here writes any more (docs/specs/2026-12-02-v2-runtime-safety.md S3).
+    // Last: a successor may claim this process's rows only once nothing here writes any more (docs/specs/2026-12-02-v2-runtime-safety.md).
     // The `singleton_lock` loop stopped on the shutdown signal above; an early return from `serve` drops the lock instead, which closes
     // its connection.
     if let Some(lock) = wiring.singleton.take() {

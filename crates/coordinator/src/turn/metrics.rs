@@ -22,7 +22,7 @@ pub enum ToolSourceLabel {
     Capability,
     Registry,
     Builtin,
-    /// `kubeclaw/sandbox_exec` (docs/specs/2026-11-26-v2-sandbox-exec.md S14).
+    /// `kubeclaw/sandbox_exec` (docs/specs/2026-11-26-v2-sandbox-exec.md).
     Sandbox,
     Unknown,
 }

@@ -2108,7 +2108,7 @@ async fn erase_attempt(
             .context("erase: delete pending retractions")?
             .rows_affected();
 
-    // docs/specs/2026-11-24-v2-agent-run-approvals.md P9: the conversation delete cascades the runs, and approval_request.agent_run_id is
+    // docs/specs/2026-11-24-v2-agent-run-approvals.md: the conversation delete cascades the runs, and approval_request.agent_run_id is
     // ON DELETE SET NULL. Lock order task -> agent_run -> approval_request: the tasks were scrubbed above, so lock the runs (ORDER BY id),
     // then cancel their pending parked requests, then delete. A park that committed before the lock is seen by the cancel; one that
     // comes after blocks on the run lock and is fenced once the run is gone.
@@ -2194,7 +2194,7 @@ async fn erase_attempt(
         .execute(&mut *tx)
         .await
         .context("erase: delete conversation")?;
-    // Warm sandboxes (W8): plain UPDATE to `stopping`, no waiting; a busy call's conditional release then affects no row.
+    // Warm sandboxes: plain UPDATE to `stopping`, no waiting; a busy call's conditional release then affects no row.
     let warm_pods = crate::warm_sandbox::erase_conversation(&mut tx, conv).await.context("erase: stop warm sandboxes")?;
 
     // Managed volumes (V10): the same plain UPDATE to `erasing`; the PVCs are deleted by the sweep (and after commit by the caller).
@@ -2255,7 +2255,7 @@ async fn erase_attempt(
     Ok(Some(counts))
 }
 
-// Reads and writes moved out of the coordinator (spec docs/specs/2026-11-30-v2-store-boundary.md S2/S6): SQL verbatim,
+// Reads and writes moved out of the coordinator (spec docs/specs/2026-11-30-v2-store-boundary.md): SQL verbatim,
 // the raw `sqlx::Error` returned so each call site keeps its own error mapping.
 
 /// The conversation's recorded kind (`SELECT kind FROM conversation WHERE id = $1`): outer `None` for no such

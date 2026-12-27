@@ -109,7 +109,7 @@ pub async fn load_catalog_and_keyring(
             tracing::warn!("{w}");
         }
     }
-    // docs/specs/2026-10-26-v2-egress-profiles.md P3/P8/P11: the file was loaded (and validated) by `from_env`.
+    // docs/specs/2026-10-26-v2-egress-profiles.md: the file was loaded (and validated) by `from_env`.
     let egress_profiles = config.egress_profiles.clone();
     for w in egress_profiles.digest_warnings() {
         tracing::warn!("{w}");

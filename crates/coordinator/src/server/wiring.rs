@@ -354,7 +354,7 @@ async fn build_control_parts(
     Ok(ControlParts { live_turns, pending_attachments, large_reads, output_rules, turn_control, health })
 }
 
-/// Active mode only: queued turns wait in their database rows, so the turn control gets the slot waiter (R7). Single mode keeps its
+/// Active mode only: queued turns wait in their database rows, so the turn control gets the slot waiter. Single mode keeps its
 /// in-memory queue and no waiter.
 fn with_db_slots(
     control: crate::turn::control::TurnControl,
@@ -435,7 +435,7 @@ fn build_secrets(
         broker_base_url: broker_bare_base_url.to_string(),
     });
     // Spec 5.4: the user service tools. Offered only in DIRECT turns; without the boundary policy (`service_policy` None) `service_add`
-    // refuses in every mode, grants or not (P10).
+    // refuses in every mode, grants or not.
     let user_services_ctx = Arc::new(
         crate::secrets::user_services::UserServicesCtx::new(
             pool.clone(),
@@ -788,7 +788,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
     let RegistryParts { registry, sink, policy } = build_registry_parts(pool.clone(), config.mode == crate::config::CoordinatorMode::Active).await?;
     install_active_outbound(&pool, &registry, &sink, &config, replica);
 
-    // Created before the turn control: the database slot waiter subscribes to it (R7).
+    // Created before the turn control: the database slot waiter subscribes to it.
     let signal_bus = crate::signal_bus::SignalBus::new();
     let (mut builtins, cancel_task_tool) = base_builtins(&pool, &policy, context_window_tokens);
 

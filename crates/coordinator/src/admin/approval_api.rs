@@ -128,7 +128,7 @@ pub(crate) async fn all_pending_views(state: &AdminState, owners: Option<&[Uuid]
 /// The page size of [`all_pending_views`].
 const SNAPSHOT_PAGE: i64 = 200;
 
-/// P8: decides a PARKED request after the registry did not know the id: ONE `decide_parked` transaction (request, audit and run), then SSE
+/// Decides a PARKED request after the registry did not know the id: ONE `decide_parked` transaction (request, audit and run), then SSE
 /// `Resolved` and the run-approvals metric, both from the stored row. `Ok(None)` when no such decidable request exists for this decider
 /// (the caller then answers as for any id the registry does not hold: the stored row's state for an owner, else 404); a wrong digest is
 /// `409 arguments_mismatch`. The anonymous principal never reaches here (`approver` refuses it).
@@ -358,7 +358,7 @@ pub(crate) async fn owner_object(state: &AdminState, principal: PrincipalId, id:
     match approval_request::get(&state.pool, id).await.map_err(internal)? {
         Some(row) if row.principal == principal.0 && row.state != "refused" => {
             let mut v = to_json(&row_view(&row, chrono::Utc::now()));
-            // P8: a pending, unexpired PARKED request shows its call's arguments to its owner, exactly as a registry entry does.
+            // A pending, unexpired PARKED request shows its call's arguments to its owner, exactly as a registry entry does.
             if row.parked && row.state == "pending" && row.expires_at > chrono::Utc::now() {
                 if let Some(args) = approval_request::parked_arguments(&state.pool, id, principal.0).await.map_err(internal)? {
                     v["arguments"] = arguments_value(args);
@@ -465,7 +465,7 @@ pub(crate) async fn decide_and_answer(
         )
         .with_field("arguments_sha256")),
         LiveOutcome::NotPending { state } => Err(not_pending_as_owner(&state)),
-        // P8: not a live row; a parked request is decided in the store instead (200, 404 or 409 from that transaction).
+        // Not a live row; a parked request is decided in the store instead (200, 404 or 409 from that transaction).
         LiveOutcome::NotFound => match decide_parked_route(state, id, decision, decider, digest, surface, credential).await? {
             Some(view) => Ok((StatusCode::OK, view)),
             None => Err(undecided(state, id, Some(owner.0)).await),

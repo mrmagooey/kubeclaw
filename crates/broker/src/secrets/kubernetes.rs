@@ -9,14 +9,14 @@
 //!   `kubeclaw.io/secret-version` annotations; data keys are `value` and, for user secrets,
 //!   `host` and `port` (the host binding). Every read and write re-checks those labels against
 //!   the owner and key the BROKER derived, so an object that was swapped or copied out of band
-//!   is `Denied`, not served (P4).
+//!   is `Denied`, not served.
 //! * **External** secrets (`k8s:<name>#<key>`) are read from the external namespace
 //!   ([`SecretNamespaces::external`], default [`EXTERNAL_NAMESPACE`]) only, read-only
 //!   (`put`/`delete` are `Denied` without any apiserver call).
 //! * The two namespaces are fixed for the life of the broker process and chosen by the operator's
 //!   deployment environment (`KUBECLAW_SECRETS_NAMESPACE`, `KUBECLAW_SECRETS_EXTERNAL_NAMESPACE`,
 //!   read once at startup, so each install in a cluster can have its own). No secret reference,
-//!   token or request value can name one (P5).
+//!   token or request value can name one.
 //! * `SecretLocator::File` and `ExternalRef::Vault` are `Denied`: Task 1's selector routes
 //!   legacy `file` locators to `FileSecretStore`, and a Vault ref is never meaningful here.
 //!

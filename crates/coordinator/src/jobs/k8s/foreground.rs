@@ -162,7 +162,7 @@ impl K8sJobRunner {
         if let Err(e) = crate::jobs::check_sandbox_row(tool, services) {
             return Ok(sandbox_refused(&job_name_for_log, tool, inv, e, crate::jobs::SANDBOX_REFUSED));
         }
-        // S18: the runner enforces readiness itself (the turn layer's check is the first lock, this is the second).
+        // The runner enforces readiness itself (the turn layer's check is the first lock, this is the second).
         if sandbox_no_network(tool) && !self.sandbox_network_ready().await {
             tracing::error!(tool = %tool.name, "sandbox network policy missing; refusing a network: none sandbox Job");
             return Ok(sandbox_refused(&job_name_for_log, tool, inv, anyhow::anyhow!("the sandbox network policy is not ready"), crate::jobs::SANDBOX_POLICY_MISSING));
@@ -185,7 +185,7 @@ impl K8sJobRunner {
         // Mint naming exactly the manifest's declared credentials (Step 2's
         // security property) and stage it as a Secret — the volume
         // `build_job_spec` mounts read-only at the fixed token path.
-        // S6: a `network: none` sandbox mints nothing and creates no Secret; whatever credentials, delegation or identity the
+        // A `network: none` sandbox mints nothing and creates no Secret; whatever credentials, delegation or identity the
         // caller passed are ignored.
         let (delegation, identity) = if no_token { (None, None) } else { (delegation, identity) };
         let creds: Vec<CredentialId> = if no_token {
@@ -230,7 +230,7 @@ impl K8sJobRunner {
             proxy_for(&self.broker_proxy, &creds, &self.catalog),
             egress,
         )?;
-        // P11: logged at spawn decision, before the Job is created.
+        // Logged at spawn decision, before the Job is created.
         if let Some(p) = egress.profile() {
             tracing::info!("{}", crate::egress::spawn_line(&p.name, &tool.name, &tool.image, &job_name_for_log));
         }

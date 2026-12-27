@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// W4/V13: the cached `create <resource>` access answer (pods/exec for warm sandboxes, persistentvolumeclaims for volumes). Only a definitive answer from the review's status is kept
+/// The cached `create <resource>` access answer (pods/exec for warm sandboxes, persistentvolumeclaims for volumes). Only a definitive answer from the review's status is kept
 /// (allowed or denied); a timeout or API error leaves it unknown, and `warm_available` then re-probes in the
 /// background at most every `WARM_REPROBE_EVERY`.
 #[derive(Default)]
@@ -104,7 +104,7 @@ fn access_name(resource: &str, subresource: Option<&str>) -> String {
     subresource.map_or_else(|| resource.to_string(), |s| format!("{resource}/{s}"))
 }
 
-/// S6/S18: the base NetworkPolicy that denies all traffic of `kubeclaw.io/sandbox: "none"` pods.
+/// The base NetworkPolicy that denies all traffic of `kubeclaw.io/sandbox: "none"` pods.
 pub(crate) const SANDBOX_DENY_POLICY: &str = "kubeclaw-sandbox-deny";
 /// How long a positive or negative readiness answer is reused.
 pub(crate) const SANDBOX_READY_TTL: Duration = Duration::from_secs(30);

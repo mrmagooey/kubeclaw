@@ -72,7 +72,7 @@ pub struct ApprovalRow {
     pub expires_at: DateTime<Utc>,
     pub decided_at: Option<DateTime<Utc>>,
     pub rationale: Option<String>,
-    /// P12: the subagent run the request was raised inside (`None` for a turn's own call, or once the run is erased).
+    /// The subagent run the request was raised inside (`None` for a turn's own call, or once the run is erased).
     pub agent_run_id: Option<Uuid>,
     /// The run's profile and mode, from the joined `agent_run` row (`None` with the run).
     pub agent_profile: Option<String>,
@@ -120,7 +120,7 @@ pub struct ApprovalAudit<'a> {
     pub agent_run: Option<Uuid>,
 }
 
-/// A request raised by a parked background run (P6): the same fields as the main gate's row; [`crate::agent_run::park_run`] sets
+/// A request raised by a parked background run: the same fields as the main gate's row; [`crate::agent_run::park_run`] sets
 /// `agent_run_id` and `parked`.
 pub type NewParkedApproval = NewApproval;
 
@@ -418,7 +418,7 @@ pub async fn cancel_pending_for_turn(exec: impl sqlx::PgExecutor<'_>, turn_id: &
     .rows_affected())
 }
 
-/// [`cancel_pending_for_turn`] for the resumed turn's own heal (W46): with `Some(fence)` the update runs in a transaction that starts with
+/// [`cancel_pending_for_turn`] for the resumed turn's own heal: with `Some(fence)` the update runs in a transaction that starts with
 /// [`fence`](crate::fence::fence), so a turn another process took over cancels nothing and fails `Fenced` (`is_fenced`).
 pub async fn cancel_pending_for_turn_fenced(
     pool: &PgPool,
@@ -456,7 +456,7 @@ pub async fn prune_resolved_older_than(pool: &PgPool, age: Duration) -> anyhow::
     Ok(total)
 }
 
-// ---- parked run approvals (docs/specs/2026-11-24-v2-agent-run-approvals.md P8, P9, P12) ----
+// ---- parked run approvals (docs/specs/2026-11-24-v2-agent-run-approvals.md) ----
 //
 // LOCK ORDER, one for every writer of parked state: task -> agent_run -> approval_request.
 //   * `park_run` locks the task, then the run (its fenced UPDATE), then INSERTS a new request row (nothing else can hold it).
@@ -504,7 +504,7 @@ pub enum ParkedDecision {
     Deny,
 }
 
-/// Who decides (P8): the request's own principal, an operator (who may only deny), or a delegate of the owner (approve or deny).
+/// Who decides: the request's own principal, an operator (who may only deny), or a delegate of the owner (approve or deny).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decider {
     Owner(Uuid),
@@ -525,7 +525,7 @@ pub enum DecideOutcome {
     Mismatch,
 }
 
-/// P8: ONE transaction, lock order run -> request (module comment). The request's head (and its `agent_run_id`) is read without a lock;
+/// ONE transaction, lock order run -> request (module comment). The request's head (and its `agent_run_id`) is read without a lock;
 /// the run row is locked `FOR UPDATE`; the audit row is written; then the request moves out of `pending` under the full predicate
 /// (parked, pending, unexpired, digest, and `principal = caller` or an operator deny, with RETURNING `agent_run_id`); then the run goes
 /// `waiting` -> `pending` only if it is waiting on this very approval. A statement that touches 0 rows rolls the transaction back (the
@@ -677,7 +677,7 @@ pub async fn expire_parked(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
 }
 
 /// [`expire_parked`], returning each resolved request's id and the state it moved to (`expired`, or `cancelled` for an orphan), so the
-/// caller can announce and count each one exactly once (P9), and how many rows were skipped on a NON-retryable error.
+/// caller can announce and count each one exactly once, and how many rows were skipped on a NON-retryable error.
 ///
 /// A per-row error never discards the rows already committed in this call: it is logged (the id and the error, no content), the row is
 /// skipped, and the walk goes on. The candidates are read in keyset pages ordered by `(expires_at, id)`, each page starting after the
@@ -848,7 +848,7 @@ const PARKED_SELECT: &str = "SELECT a.id, a.principal, u.username, a.turn_id, a.
      LEFT JOIN task ct ON ct.id = r.task_id LEFT JOIN task pt ON pt.id = ct.parent_task_id \
      WHERE a.parked AND a.state = 'pending' AND a.expires_at > now()";
 
-/// The principal's pending, unexpired parked requests, newest first (P8). `canonical_args` is NULL: the arguments are not read.
+/// The principal's pending, unexpired parked requests, newest first. `canonical_args` is NULL: the arguments are not read.
 pub async fn list_parked_pending(pool: &PgPool, principal: Uuid) -> anyhow::Result<Vec<ParkedApproval>> {
     Ok(sqlx::query_as(&format!("{PARKED_SELECT} AND a.principal = $1 ORDER BY a.created_at DESC, a.id DESC"))
         .bind(principal)
@@ -902,7 +902,7 @@ pub async fn parked_arguments(pool: &PgPool, approval_id: Uuid, principal: Uuid)
     .flatten())
 }
 
-/// Every principal's (or, with `owner`, that principal's) pending, unexpired parked requests, newest first, for the operator's list (P8).
+/// Every principal's (or, with `owner`, that principal's) pending, unexpired parked requests, newest first, for the operator's list.
 /// `canonical_args` is never filled: the operator never sees arguments.
 pub async fn list_parked_pending_any(pool: &PgPool, owner: Option<Uuid>) -> anyhow::Result<Vec<ParkedApproval>> {
     Ok(sqlx::query_as(&format!("{PARKED_SELECT} AND ($1::uuid IS NULL OR a.principal = $1) ORDER BY a.created_at DESC, a.id DESC"))
@@ -911,7 +911,7 @@ pub async fn list_parked_pending_any(pool: &PgPool, owner: Option<Uuid>) -> anyh
         .await?)
 }
 
-/// A decided request of a run that the model must not be offered again (P10): denied or expired.
+/// A decided request of a run that the model must not be offered again: denied or expired.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct DeclinedRequest {
     pub id: Uuid,
@@ -922,7 +922,7 @@ pub struct DeclinedRequest {
     pub resolution: Option<String>,
 }
 
-/// P10: this run's `denied` and `expired` requests, oldest first: the per-run declined set is rebuilt from them at every start.
+/// This run's `denied` and `expired` requests, oldest first: the per-run declined set is rebuilt from them at every start.
 pub async fn declined_of_run(pool: &PgPool, run: Uuid) -> anyhow::Result<Vec<DeclinedRequest>> {
     Ok(sqlx::query_as(
         "SELECT id, tool, arguments_sha256, reasons, state, resolution FROM approval_request \

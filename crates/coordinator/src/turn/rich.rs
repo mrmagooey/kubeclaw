@@ -192,7 +192,7 @@ impl TurnRichState {
     }
 
     /// `false` = refused by a cap (state unchanged). A repeat of bytes already
-    /// queued this turn is `true` and queues nothing (R13).
+    /// queued this turn is `true` and queues nothing.
     fn add_delivery(&mut self, mime: &str, bytes: &[u8]) -> bool {
         let name = self.name_hint.take();
         let sha256 = format!("{:x}", Sha256::digest(bytes));
@@ -421,7 +421,7 @@ pub fn audience_of(block: &Value) -> Audience {
     }
 }
 
-/// R2: a link is delivered unless a well-formed audience excludes `"user"`.
+/// A link is delivered unless a well-formed audience excludes `"user"`.
 fn link_audience(block: &Value) -> Audience {
     match parse_audience(block) {
         AudienceParse::Set(set) => from_set(&set),
@@ -724,7 +724,7 @@ fn resource_block_inner(block: &Value, cx: &Cx<'_>, state: &mut TurnRichState) -
     let Some(text) = res.get("text").and_then(Value::as_str) else {
         return UNSUPPORTED_BLOCK_TEXT.to_string();
     };
-    // R3: a text resource is model-visible text; the user gets it as
+    // A text resource is model-visible text; the user gets it as
     // text/plain only when the declared type is absent or text/plain.
     let user_ok = mime.is_none_or(|m| canonical_mime(m) == "text/plain");
     let delivery = if aud.user && user_ok {
@@ -1276,7 +1276,7 @@ mod tests {
         assert_eq!(with_png.model_images()["t1"].len(), 1);
     }
 
-    // ------------------------------------------------ text and resource (R1, R3)
+    // ------------------------------------------------ text and resource
 
     #[test]
     fn text_blocks_join_with_newlines_and_a_single_block_is_byte_identical() {

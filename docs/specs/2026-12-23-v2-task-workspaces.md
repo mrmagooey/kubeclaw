@@ -7,12 +7,12 @@ managed PVC volumes, V1-V16), `docs/specs/2026-12-22-v2-capability-background-ru
 
 ## 1. Context and request
 
-A third-party agent engine is ported as a kubeclaw capability. A user's request becomes a capability task (the parent task). The engine starts several
+An agent engine runs as a kubeclaw capability. A user's request becomes a capability task (the parent task). The engine starts several
 sibling background agent runs under it (`POST /v1/agent-runs` with `"background": true`; the run's `parent_task_id` is the engine task). Those runs execute
 commands through `kubeclaw/sandbox_exec` and need files to persist across calls and across the sibling runs of the same engine task, to be invisible to
 the user's other tasks, and to be cleaned up when the task ends.
 
-The porter's need, as triaged and agreed: "persistent per-task workspace or managed volume; ... per-run sandbox lifecycle". Defined as: "Workspace scoped to a
+The need, as triaged and agreed: "persistent per-task workspace or managed volume; ... per-run sandbox lifecycle". Defined as: "Workspace scoped to a
 task, and a sandbox tied to a run. Warm sandboxes and volumes are keyed by user and conversation, not by task. A warm sandbox's maximum life is 4 h, while a
 run can last 24 h. A warm sandbox can't mount a volume. Sibling runs and live turns share one pod, which serves one call at a time. Needed: a `task` scope for
 volumes and warm sandboxes that lives as long as the parent task, and volumes on warm pods."
@@ -382,7 +382,7 @@ Managed volumes (`docs/specs/2026-11-26-v2-managed-volumes.md`):
   ends after `retain_seconds`. The `tool` scope stays rejected.
 - V2 (who a volume belongs to): a task volume belongs to the run's scope task; a task class used by a call with no scope task or no conversation is refused
   (`available only in background runs`, `the volume '<class>' needs a conversation`).
-- V4 (declaring use): "`volumes` with `warm` is refused this cycle" becomes: allowed for a sandbox whose `warm.scope` is `task`, mounting only task and deployment
+- V4 (declaring use): "`volumes` with `warm` is refused so far" becomes: allowed for a sandbox whose `warm.scope` is `task`, mounting only task and deployment
   classes; a conversation-scoped warm sandbox still refuses `volumes`. The background-tool refusal and the `parallel_safe` refusal are unchanged.
 - V7 (lease): add that a warm task pod holds its volumes through `holder_warm_id` instead of a per-call lease, and that the per-call lease is converted into the
   hold in `start_row`; V10 (erasure) and V11 (sweep) gain the holder stop and the task-end step.

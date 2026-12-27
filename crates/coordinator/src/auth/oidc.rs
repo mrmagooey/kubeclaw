@@ -126,7 +126,7 @@ pub struct OidcClaims {
     pub subject: String,
     pub email: Option<String>,
     pub groups: Vec<String>,
-    /// `email_verified` as a JSON boolean `true`; absent, `"true"`, numbers and null are all `false` (R8).
+    /// `email_verified` as a JSON boolean `true`; absent, `"true"`, numbers and null are all `false`.
     pub email_verified: bool,
 }
 

@@ -5,19 +5,19 @@
 //! registry of services; it re-checks, on every request, everything that makes
 //! the descriptor safe to act on:
 //!
-//! * ownership: a user-owned descriptor must belong to the token's `pri`
-//!   (P4), its secret must be the Managed key equal to the service id, and an
+//! * ownership: a user-owned descriptor must belong to the token's `pri`,
+//!   its secret must be the Managed key equal to the service id, and an
 //!   External secret on a user-owned descriptor is refused;
 //! * boundary: user-owned descriptors require the boundary policy to be
-//!   present and to admit host and port (P10); no policy means no user
+//!   present and to admit host and port; no policy means no user
 //!   services;
 //! * binding: the stored user secret carries the host and port it was stored
-//!   for, and must equal the descriptor's (P3);
+//!   for, and must equal the descriptor's;
 //! * destination: the dynamic client resolves only through the `PinnedResolver`
 //!   the decision fills from [`filter_dynamic_addrs`], which discards every IPv6 / v4-mapped answer and every IPv4 in the
 //!   dynamic deny-list (E6 list, `KUBECLAW_INTERNAL_RANGES`, the API server
-//!   and ALL private/shared space except the operator's `allow_private_cidrs`)
-//!   (P6); redirects are never followed and no proxy environment is honoured
+//!   and ALL private/shared space except the operator's `allow_private_cidrs`);
+//!   redirects are never followed and no proxy environment is honoured
 //!   (E14, shared with the static path via `hardened_client_builder_pinned`).
 //!
 //! Nothing here logs, returns or audits a secret value. Refusals that carry a
@@ -64,7 +64,7 @@ pub use crate::secrets::{
 pub(crate) const MAX_SVC_ON_VERIFY: usize = 16;
 
 // ---------------------------------------------------------------------------
-// Deny-list (P6)
+// Deny-list
 // ---------------------------------------------------------------------------
 
 /// Maximum silence between reads from a dynamic upstream (M6).
@@ -174,7 +174,7 @@ pub fn validate_allow_private_cidrs(
 }
 
 // ---------------------------------------------------------------------------
-// Descriptor checks (P3, P4, P10)
+// Descriptor checks
 // ---------------------------------------------------------------------------
 
 /// Why a descriptor was refused. All variants answer 403 (the client never
@@ -296,7 +296,7 @@ pub(crate) fn validate_position(p: &ServicePosition) -> Result<(), DescriptorRef
     }
 }
 
-/// Boundary policy gate for a user-owned descriptor (P10). An absent policy
+/// Boundary policy gate for a user-owned descriptor. An absent policy
 /// refuses everything.
 fn boundary_admits(
     policy: Option<&ServicePolicy>,
@@ -317,7 +317,7 @@ fn boundary_admits(
 
 /// True when a stored secret's binding satisfies the descriptor. A user secret
 /// (`required` is `Some`) must carry exactly the descriptor's host and port; a
-/// secret stored without a binding never matches (P3).
+/// secret stored without a binding never matches.
 pub(crate) fn binding_ok(required: Option<&HostBinding>, stored: Option<&HostBinding>) -> bool {
     required.is_none() || stored == required
 }
@@ -529,7 +529,7 @@ pub fn describe_policy(policy: Option<&ServicePolicy>) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Dynamic egress client (P6)
+// Dynamic egress client
 // ---------------------------------------------------------------------------
 
 /// The hardened client both dynamic services and public entries dial with. `hardened_client_builder_pinned` (no redirect, no proxy

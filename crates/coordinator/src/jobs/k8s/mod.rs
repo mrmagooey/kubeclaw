@@ -47,7 +47,7 @@ use tokio::time::{sleep, timeout};
 pub(crate) const TIMEOUT_SLACK: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// The per-task NetworkPolicy settings of the runner (TS32, TS33): the gate and the ranges a policy never allows (built-ins included).
+/// The per-task NetworkPolicy settings of the runner: the gate and the ranges a policy never allows (built-ins included).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskPolicyConfig {
     pub enabled: bool,
@@ -75,17 +75,17 @@ pub struct K8sJobRunner {
     tool_output_max_bytes: usize,
     /// `KUBECLAW_BROKER_PROXY_URL`'s `host:port`; `None` = no proxy injection.
     broker_proxy: Option<String>,
-    /// P3: the operator's profiles; empty = no profile applies to any tool.
+    /// The operator's profiles; empty = no profile applies to any tool.
     egress: std::sync::Arc<crate::egress::EgressProfiles>,
-    /// S18: the cached existence check of the base `kubeclaw-sandbox-deny` NetworkPolicy.
+    /// The cached existence check of the base `kubeclaw-sandbox-deny` NetworkPolicy.
     sandbox_ready: ReadyCache,
-    /// W4: the `create pods/exec` probe's answer; see `AccessProbe`.
+    /// The `create pods/exec` probe's answer; see `AccessProbe`.
     warm_probe: std::sync::Arc<AccessProbe>,
     /// V13: the `create persistentvolumeclaims` probe's answer (same cache rules as `warm_probe`).
     volume_probe: std::sync::Arc<AccessProbe>,
-    /// `KUBECLAW_TASK_NETWORK_POLICIES` and the deny ranges (TS32, TS33); off by default.
+    /// `KUBECLAW_TASK_NETWORK_POLICIES` and the deny ranges; off by default.
     task_policies: TaskPolicyConfig,
-    /// TS35: which `(root, hash, dns)` this process ensured within the last 60 s.
+    /// Which `(root, hash, dns)` this process ensured within the last 60 s.
     policy_cache: scope_policy_ops::EnsureCache,
     /// Where a token-bearing Job's pod address and end are written; `None` refuses every such Job (fail closed).
     job_registry: Option<std::sync::Arc<dyn JobRegistry>>,
@@ -133,7 +133,7 @@ impl K8sJobRunner {
         self
     }
 
-    /// TS39: asks the API server (a `SelfSubjectAccessReview`) whether the coordinator may `create networkpolicies` in its namespace and logs the answer.
+    /// Asks the API server (a `SelfSubjectAccessReview`) whether the coordinator may `create networkpolicies` in its namespace and logs the answer.
     /// `main` calls this once at startup with the gate on. A denial is a warning, not a startup failure: scoped starts that need a policy are then refused
     /// ("the task's network rules could not be applied"). A timeout or API error is logged by `probe_access` and returns `None`.
     pub async fn probe_task_policies(&self) -> Option<bool> {
@@ -149,7 +149,7 @@ impl K8sJobRunner {
         answer
     }
 
-    /// W4: asks the API server (a `SelfSubjectAccessReview`, which needs no RBAC of its own) whether the coordinator may
+    /// Asks the API server (a `SelfSubjectAccessReview`, which needs no RBAC of its own) whether the coordinator may
     /// `create pods/exec` in its namespace, logs the answer and caches it for `warm_available`. `main` calls this once at
     /// startup. Ws exec is a GET upgrade, so the Role also needs `get` on `pods/exec` (the `warm-sandboxes` component grants both);
     /// only `create` is probed. A timeout or API error is NOT cached (the answer stays unknown and returns false here);
@@ -175,13 +175,13 @@ impl K8sJobRunner {
         self
     }
 
-    /// The loaded `KUBECLAW_EGRESS_PROFILES_PATH` file (P3); `main` passes the one `Arc` it logged.
+    /// The loaded `KUBECLAW_EGRESS_PROFILES_PATH` file; `main` passes the one `Arc` it logged.
     pub fn with_egress_profiles(mut self, profiles: std::sync::Arc<crate::egress::EgressProfiles>) -> Self {
         self.egress = profiles;
         self
     }
 
-    /// The operator ceiling `KUBECLAW_TOOL_SCRATCH_MAX_MIB` (spec S4); `main` passes `config.background.scratch_max_mib`.
+    /// The operator ceiling `KUBECLAW_TOOL_SCRATCH_MAX_MIB`; `main` passes `config.background.scratch_max_mib`.
     pub fn with_scratch_max_mib(mut self, mib: u32) -> Self {
         self.scratch_max_mib = mib;
         self

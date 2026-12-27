@@ -1,4 +1,4 @@
-//! `warm_sandbox` and `warm_sandbox_scope` (docs/specs/2026-11-26-v2-warm-sandboxes.md W5, W6, W8): one long-lived sandbox pod per
+//! `warm_sandbox` and `warm_sandbox_scope` (docs/specs/2026-11-26-v2-warm-sandboxes.md): one long-lived sandbox pod per
 //! `(sandbox, principal, conversation_id)`, tracked by a row with a lease like `agent_run`.
 //!
 //! Every transition is ONE conditional statement (or one short transaction): no database lock is held while a call runs in the pod.
@@ -204,7 +204,7 @@ pub async fn start_row_with_holds(
     holds: &Holds<'_>,
 ) -> Result<WarmRow, StartError> {
     let mut tx = pool.begin().await?;
-    // Serialise against erase (W8): principal erase locks the user row FOR UPDATE (then conversations), conversation erase locks the
+    // Serialise against erase: principal erase locks the user row FOR UPDATE (then conversations), conversation erase locks the
     // conversation FOR UPDATE. Same order as principal erase (user, then conversation); taken before the global cap lock so a start
     // waiting behind an erase does not stall other starts. After the erase commits the row is gone or disabled: no row, no pod.
     let status: Option<String> =
@@ -616,7 +616,7 @@ pub async fn delete_row(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
     Ok(deleted)
 }
 
-/// Erase of a conversation (W8), inside the erase transaction: a plain `UPDATE` of its rows to `stopping` (`erased`; an already
+/// Erase of a conversation, inside the erase transaction: a plain `UPDATE` of its rows to `stopping` (`erased`; an already
 /// stopping row keeps its reason), no waiting, and deletes its scope rows. Returns the pod names to delete after commit.
 pub async fn erase_conversation(
     tx: &mut PgConnection,
@@ -637,7 +637,7 @@ pub async fn erase_conversation(
     Ok(pods)
 }
 
-/// Erase of a principal (W8), as [`erase_conversation`] for every row and scope of the principal.
+/// Erase of a principal, as [`erase_conversation`] for every row and scope of the principal.
 pub async fn erase_principal(
     tx: &mut PgConnection,
     principal: Uuid,

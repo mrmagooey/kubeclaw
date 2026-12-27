@@ -1368,7 +1368,7 @@ async fn end_after_resume_panic(deps: &TurnDeps, sink: &RegistryOutboundSink, ro
 /// `acks` one (a non-acks instance buffers in memory only, so the End can never be redelivered). On an acks instance the `last_turn_id`
 /// redelivery hook clears it when the buffered End is delivered. Shared by [`send_end`] and the resumed scheduled runner.
 ///
-/// HA-D2 (W48): a turn whose row another process holds (`fence` is `Lost`) clears nothing: the flag belongs to the new owner's End.
+/// HA-D2: a turn whose row another process holds (`fence` is `Lost`) clears nothing: the flag belongs to the new owner's End.
 pub async fn settle_scheduled_pending(
     deps: &TurnDeps,
     sink: &RegistryOutboundSink,

@@ -834,7 +834,7 @@ mod tests {
         assert!(!body.to_string().contains("kubeclaw_image"));
     }
 
-    /// P16: a parked call's result is stored after the "Not run" results of its own batch. On the wire every `Role::Tool` row is a `user`
+    /// A parked call's result is stored after the "Not run" results of its own batch. On the wire every `Role::Tool` row is a `user`
     /// message holding its `tool_result` block, so a batch is a run of consecutive `user` messages, which the Messages API combines into the
     /// one user turn that answers the assistant's `tool_use` blocks; the order of the `tool_result` blocks inside that turn does not matter.
     /// This pins the shape: every `tool_use` of the assistant turn is answered, each by a bare `tool_result`, in a contiguous `user` run

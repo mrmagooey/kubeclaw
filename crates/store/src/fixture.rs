@@ -181,7 +181,7 @@ pub async fn seed_e2e_fixture(pool: &PgPool, f: &SeedFixture<'_>) -> anyhow::Res
         // GATE8 fix-round review: also refresh `credentials` on conflict (mirroring the `capability_manifest` upsert
         // below), so a row poisoned by a pre-fix seed run self-heals when the command re-seeds the same tool name.
         // the seed never declares reporting (a test sets it directly); resetting it on conflict keeps a re-seed valid after a
-        // killed run (P18)
+        // killed run
         sqlx::query(
             "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds) \
              VALUES ($1, $2, $3, '{}'::jsonb, $4, $5::jsonb, 30, $6, $7, $8, $9) \

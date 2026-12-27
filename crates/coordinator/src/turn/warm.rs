@@ -1,4 +1,4 @@
-//! The warm dispatch of `kubeclaw/sandbox_exec` (docs/specs/2026-11-26-v2-warm-sandboxes.md W5, W7-W11): claim the scope's row, start a
+//! The warm dispatch of `kubeclaw/sandbox_exec` (docs/specs/2026-11-26-v2-warm-sandboxes.md): claim the scope's row, start a
 //! pod when there is none, run the call through `pods/exec`, release the row.
 //!
 //! No database lock is held while a call runs: every step is one short statement or transaction (`kubeclaw_store::warm_sandbox`), and the
@@ -31,10 +31,10 @@ pub const REPLACED: &str = "the sandbox was replaced; try again";
 pub const CONVERSATION_GONE: &str = "the conversation no longer exists";
 /// A task-scoped call whose task is no longer running (the start refuses; no pod and no row are created).
 pub const TASK_ENDED: &str = "the task has ended";
-/// W10: prefixed to the result of a call that started a replacement pod.
+/// Prefixed to the result of a call that started a replacement pod.
 pub const RESET_NOTE: &str = "(a new sandbox was started; earlier files in /work are gone)";
 
-/// The exec deadline is the executor's own timeout plus this (W4).
+/// The exec deadline is the executor's own timeout plus this.
 const EXEC_GRACE: Duration = Duration::from_secs(10);
 /// Stdout beyond `output_max_bytes` the cap still lets through (the executor's own framing).
 const OUTPUT_SLACK: usize = 64 * 1024;
@@ -46,7 +46,7 @@ pub fn pod_name(id: Uuid) -> String {
     format!("kc-warm-{}", &id.simple().to_string()[..12])
 }
 
-/// Aborts the heartbeat task when the call ends or is dropped, so a killed call's lease lapses (W11).
+/// Aborts the heartbeat task when the call ends or is dropped, so a killed call's lease lapses.
 struct Heartbeat(tokio::task::JoinHandle<()>);
 
 impl Drop for Heartbeat {
@@ -83,7 +83,7 @@ enum Start {
 /// The refusals of a warm dispatch that need no claim, row or pod, in order: a conversation-shared profile pod is never used under a task
 /// scope, in either gate state (admission refuses it first, so this is unreachable today; it keeps a path that skips admission, such as a
 /// replayed call, from labelling a shared pod with one task's scope, and it counts the call because admission did not); warm sandboxes
-/// switched off; and the network readiness of cycle 2. Any other caller of `warm_start` must refuse the shared pod the same way.
+/// switched off; and the existing network readiness check. Any other caller of `warm_start` must refuse the shared pod the same way.
 async fn early_refusal(
     deps: &TurnDeps,
     ctx: &TurnContext,
@@ -122,7 +122,7 @@ async fn early_refusal(
 }
 
 /// The warm dispatch of an admitted call (the sandbox row was re-checked and the call prepared by `dispatch_sandbox`). `pre` is the row id
-/// admission recorded when the `first_use` gate was skipped (W9).
+/// admission recorded when the `first_use` gate was skipped.
 pub(super) async fn dispatch(
     deps: &TurnDeps,
     ctx: &TurnContext,
@@ -205,7 +205,7 @@ pub(super) async fn dispatch(
                     return refuse("busy", failure::FailureCode::ToolUnavailable, BUSY);
                 }
                 if let Claim::Mismatch(old) = &other {
-                    // A `false` is success too: another caller stopped it first (W8). The old row counts against the per-principal cap
+                    // A `false` is success too: another caller stopped it first. The old row counts against the per-principal cap
                     // until its pod is gone, and on a real API server a deleted pod lingers while it terminates: `reap_inline` waits
                     // (bounded) for it to vanish, so the replacement is not refused by the cap the old row still counts against.
                     match store::mark_stopping(&deps.pool, old.id, "changed").await {
@@ -213,7 +213,7 @@ pub(super) async fn dispatch(
                         Err(e) => return db_failure(e),
                     };
                 }
-                // W9: a call admitted against a row's approved list never starts a pod of its own.
+                // A call admitted against a row's approved list never starts a pod of its own.
                 if pre.is_some() {
                     return refuse("refused", failure::FailureCode::ToolUnavailable, REPLACED);
                 }
@@ -238,7 +238,7 @@ pub(super) async fn dispatch(
         }
     };
 
-    // W9: the row this call runs in is the row admission looked at, and it still lists the command.
+    // The row this call runs in is the row admission looked at, and it still lists the command.
     if let Some(pre_id) = pre {
         if !warm_task::preapproval_holds(deps, ctx, entry, &row, pre_id, argv0, me).await {
             drop(hb);
@@ -333,7 +333,7 @@ async fn finish(
     DispatchResult::of(content, failure)
 }
 
-/// W11: an exec failure of any kind stops the row and deletes the pod; the call is never retried.
+/// An exec failure of any kind stops the row and deletes the pod; the call is never retried.
 async fn fail_row(
     deps: &TurnDeps,
     entry: &SandboxEntry,
@@ -487,7 +487,7 @@ fn prefix_note(content: &mut Value, note: &str) {
     blocks.insert(0, serde_json::json!({"type": "text", "text": note}));
 }
 
-/// W7: readiness (done by the caller) -> cap transaction -> pod -> running -> `busy` for this call.
+/// Readiness (done by the caller) -> cap transaction -> pod -> running -> `busy` for this call.
 #[allow(clippy::too_many_arguments)]
 async fn start(
     deps: &TurnDeps,
@@ -660,7 +660,7 @@ async fn start_failed(
     ))
 }
 
-/// W8: after an erase transaction committed, deletes the pods of the rows it marked `stopping`. Best effort: a failure is logged and the
+/// After an erase transaction committed, deletes the pods of the rows it marked `stopping`. Best effort: a failure is logged and the
 /// sweep (which deletes the pod of every `stopping` row) retries.
 pub async fn delete_pods(jobs: &dyn crate::jobs::JobRunner, pods: &[String]) {
     for pod in pods {

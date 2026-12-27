@@ -55,7 +55,7 @@ pub(crate) fn to_permission_set(permissions: &[Permission]) -> PermissionSet {
 /// "the dominance guard refused this". `missing_grant` is the specific
 /// `"{verb} {resource}"` pair the actor does not hold (e.g. `"invoke
 /// tool:y"`) -- both `Display`'s 403-body sentence and `log_refusal`'s
-/// (W1) structured `missing_grant` field are built from this one value, so
+/// structured `missing_grant` field are built from this one value, so
 /// they can never drift apart.
 #[derive(Debug)]
 pub(crate) struct NotDominated {

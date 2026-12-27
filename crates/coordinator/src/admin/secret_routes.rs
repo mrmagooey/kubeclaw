@@ -1,5 +1,5 @@
 //! `GET|POST /admin/secrets`, `GET|PUT|DELETE /admin/secrets/:name` (spec 5.5). Operator-managed SHARED secrets only: a value is
-//! written through the broker (`SecretWriter`), its metadata through `secret_meta`; no route ever returns a value (P9). Like
+//! written through the broker (`SecretWriter`), its metadata through `secret_meta`; no route ever returns a value. Like
 //! `quota_routes.rs` there is no escalation guard: a secret grants no permission, `admin:secrets` is the whole story. Order on every
 //! route: auth, grant, request shape, then store/writer. Delete order is backend first, then Postgres (spec 5.6).
 

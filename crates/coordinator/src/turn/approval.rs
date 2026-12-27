@@ -318,7 +318,7 @@ pub fn gated(source: &ToolSource) -> bool {
         ToolSource::Builtin(b) => b.name() == crate::identity_link::LINK_DEVICE_TOOL,
         // The outer call is never gated (profile authorization is its gate); a run's inner calls exclude every gated tool (Q6/Q7).
         ToolSource::Agent { .. } => false,
-        // Tool level, no arguments: conservative (docs/specs/2026-11-26-v2-sandbox-exec.md S16). `effective_tools` drops the tool when no
+        // Tool level, no arguments: conservative (docs/specs/2026-11-26-v2-sandbox-exec.md). `effective_tools` drops the tool when no
         // approval is reachable; whether a CALL is gated is `gated_with` on the call's own entry.
         ToolSource::Sandbox(_) => true,
     }
@@ -330,9 +330,9 @@ pub fn decided_per_call(source: &ToolSource) -> bool {
     matches!(source, ToolSource::Sandbox(_)) || matches!(source, ToolSource::Builtin(b) if b.name() == crate::identity_link::LINK_DEVICE_TOOL)
 }
 
-/// `gated`, ORed with the operator egress profile's `requires_approval` (P9). The flag applies to registry tools only.
+/// `gated`, ORed with the operator egress profile's `requires_approval`. The flag applies to registry tools only.
 ///
-/// A sandbox call is decided per call (S16): `source` is then the snapshot NARROWED to the called sandbox (`SandboxSnapshot::only`), and the
+/// A sandbox call is decided per call: `source` is then the snapshot NARROWED to the called sandbox (`SandboxSnapshot::only`), and the
 /// call is gated when that entry says `approval: always` or its bound egress profile requires approval.
 pub fn gated_with(source: &ToolSource, profile_requires_approval: bool) -> bool {
     match source {
@@ -470,9 +470,9 @@ pub struct ApprovalView {
     pub decided_at: Option<DateTime<Utc>>,
     /// The model's sanitized stated reason for the call: UNTRUSTED text for display and audit only (string or null).
     pub rationale: Option<String>,
-    /// P12: the subagent run the request was raised inside (`null` for a turn's own call).
+    /// The subagent run the request was raised inside (`null` for a turn's own call).
     pub agent_run: Option<AgentRunLabel>,
-    /// P12: whether the request is a parked background run's (durable, not registry-backed). Always `false` for a foreground request.
+    /// Whether the request is a parked background run's (durable, not registry-backed). Always `false` for a foreground request.
     pub parked: bool,
     /// A7 (docs/specs/2026-11-25-v2-parked-approval-notices.md): whether the request's channel notice was delivered. Always `false` for a
     /// foreground request. The code is never part of a view.
@@ -514,7 +514,7 @@ impl Serialize for DeciderLabel {
     }
 }
 
-/// P12: where an in-run approval request comes from.
+/// Where an in-run approval request comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentRunLabel {
     pub id: Uuid,
@@ -552,7 +552,7 @@ impl From<&ApprovalRow> for ApprovalView {
             expires_at: r.expires_at,
             decided_at: r.decided_at,
             rationale: r.rationale.clone(),
-            // P12: the label comes from the row's LEFT JOIN of its run (`None` for a turn's own call or an erased run).
+            // The label comes from the row's LEFT JOIN of its run (`None` for a turn's own call or an erased run).
             agent_run: match (r.agent_run_id, &r.agent_profile, &r.agent_mode) {
                 (Some(id), Some(profile), Some(mode)) => Some(AgentRunLabel {
                     id,
@@ -612,7 +612,7 @@ pub fn approval_source(source: &ToolSource, agent_profile: Option<&str>, attachm
         // name (from the AgentAdmission, never the raw arguments); absent when the call reached the gate without one.
         // Spelled out per variant: a new source must choose here.
         ToolSource::Builtin(_) => serde_json::json!({"kind": "registry"}),
-        // `kubeclaw/sandbox_exec` (S16): the source kind is `sandbox`; the approval UI renders it as text.
+        // `kubeclaw/sandbox_exec`: the source kind is `sandbox`; the approval UI renders it as text.
         ToolSource::Sandbox(_) => serde_json::json!({"kind": "sandbox"}),
         ToolSource::Agent { .. } => {
             let mut v = serde_json::json!({"kind": "agent"});
@@ -1009,11 +1009,11 @@ pub enum Refusal {
     OperatorDenied,
     /// D10: the owner's designated approver (a delegate) declined. The model is not told who.
     DelegateDenied,
-    /// P6: a background run that cannot park (not persisting or not resumable, or the anonymous principal).
+    /// A background run that cannot park (not persisting or not resumable, or the anonymous principal).
     CannotWait,
-    /// P11: a run that already asked `MAX_RUN_APPROVALS` times.
+    /// A run that already asked `MAX_RUN_APPROVALS` times.
     TooManyApprovals,
-    /// P16: a resumed run's `parked_call` and its request row disagree (run, digest, principal or tool): fail closed.
+    /// A resumed run's `parked_call` and its request row disagree (run, digest, principal or tool): fail closed.
     Inconsistent,
     /// A capability run's call repeats one the user already declined for the same parent task: answered without a new prompt.
     RepeatDeclined,
@@ -1058,7 +1058,7 @@ impl Refusal {
 }
 
 impl Refusal {
-    /// The refusal a decided parked request stands for (P10, P16): `denied` by an operator, `denied` by the owner, `refused` (a limit or a repeat), or `expired`; any
+    /// The refusal a decided parked request stands for: `denied` by an operator, `denied` by the owner, `refused` (a limit or a repeat), or `expired`; any
     /// other state (a cancelled request) reads as expired, the one "it was never approved" text.
     pub fn of_decided(state: &str, resolution: Option<&str>) -> Refusal {
         match (state, resolution) {
@@ -1075,7 +1075,7 @@ impl Refusal {
 pub const RECORD_FAILED_TEXT: &str = "The approval could not be recorded, so the tool call was not run.";
 
 /// What a refusal is remembered under: a statically gated tool by qualified name (any arguments), a guard-asked call by tool and
-/// the digest of its canonical arguments (the same tool with other arguments is asked again). The digest form (P10) is what a stored
+/// the digest of its canonical arguments (the same tool with other arguments is asked again). The digest form is what a stored
 /// request carries (arguments are never stored on a request row), so a live entry and one rebuilt from the row are equal.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ApprovalKey {
@@ -1102,7 +1102,7 @@ impl ApprovalKey {
         ApprovalKey::live(statically_gated && !decided_per_call(source), tool, canonical_args)
     }
 
-    /// The key of a stored request (P10): by tool when its reasons name a static gate (any reason that is not a `guard_ask`), else by
+    /// The key of a stored request: by tool when its reasons name a static gate (any reason that is not a `guard_ask`), else by
     /// tool and the stored digest. Equal to [`ApprovalKey::live`] for the call that raised the request.
     pub fn stored(tool: &str, arguments_sha256: &str, reasons: &Value) -> Self {
         // A link_device request is keyed by the identity hash of its reason, as `of_call` does for the live call.
@@ -1111,7 +1111,7 @@ impl ApprovalKey {
             return ApprovalKey::Call { tool: tool.to_string(), arguments_sha256: identity.to_string() };
         }
         let kinds = || reasons.as_array().into_iter().flatten().filter_map(|r| r["kind"].as_str());
-        // A sandbox call is decided per call, however it is gated (S16): the live key of a `Sandbox` source is always the per-call one;
+        // A sandbox call is decided per call, however it is gated: the live key of a `Sandbox` source is always the per-call one;
         // so is a link_device call (the reason carries the identity hash).
         let static_gate = kinds().any(|k| k != "guard_ask") && !kinds().any(|k| matches!(k, "sandbox_approval" | "link_device"));
         if static_gate {
@@ -1133,7 +1133,7 @@ impl TurnApprovals {
         self.refused.lock().unwrap_or_else(|e| e.into_inner()).get(key).copied()
     }
 
-    /// P10: remembers a stored decided request (denied or expired) under the key its live call had.
+    /// Remembers a stored decided request (denied or expired) under the key its live call had.
     pub fn record_stored(&self, tool: &str, arguments_sha256: &str, reasons: &Value, r: Refusal) {
         self.record(&ApprovalKey::stored(tool, arguments_sha256, reasons), r);
     }

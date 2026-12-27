@@ -1,5 +1,5 @@
 //! The install-wide registration policy (one row, migration 0056) and the pure decision function over it.
-//! Docs: `docs/specs/2026-10-27-v2-registration-policy.md` (R3, R4, R8, R18, R20).
+//! Docs: `docs/specs/2026-10-27-v2-registration-policy.md`.
 
 use crate::audit::{insert_audit, scrub_audit_text};
 use crate::identity::VerifiedOidcIdentity;
@@ -67,7 +67,7 @@ pub enum RefusalReason {
 }
 
 impl RefusalReason {
-    /// The audit reason code (R15).
+    /// The audit reason code.
     pub fn code(self) -> &'static str {
         match self {
             Self::RegistrationClosed => "registration_closed",
@@ -96,8 +96,8 @@ fn email_domain(email: &str) -> Option<&str> {
     }
 }
 
-/// Pure. The gate (R4, R8) first, in every mode, then the mode (R3). Groups are checked before domains so a
-/// double mismatch reports `group_mismatch`. The pending CAP is not decided here: it needs the database (R10).
+/// Pure. The gate first, in every mode, then the mode. Groups are checked before domains so a
+/// double mismatch reports `group_mismatch`. The pending CAP is not decided here: it needs the database.
 pub fn evaluate_registration(
     policy: &RegistrationPolicy,
     id: &VerifiedOidcIdentity,
@@ -163,7 +163,7 @@ fn bad(field: &'static str, message: impl Into<String>) -> PolicyInvalid {
     PolicyInvalid { field, message: message.into() }
 }
 
-/// Validates and normalises a policy document (R19): exact lowercase `mode`; lists trimmed and de-duplicated (first
+/// Validates and normalises a policy document: exact lowercase `mode`; lists trimmed and de-duplicated (first
 /// occurrence wins) BEFORE the 64-entry bound; each entry 1..=253 bytes; domains lowercased with `to_ascii_lowercase`,
 /// ASCII only, only `[a-z0-9.-]`, no leading or trailing `.`; groups reject control characters; `pending_max` in
 /// `1..=100000`. A wildcard such as `*.corp.com` is therefore refused.

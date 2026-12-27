@@ -1131,7 +1131,7 @@ pub fn combine_reply_for(records: &[HookRecord], has_rich: bool) -> (ReplyVerdic
 /// Writes the guard audit rows, best effort: a failed insert is logged (ids and reason only, never text) and never alters the
 /// verdict (spec 8).
 ///
-/// HA-D2 (W27): written only under owner admission; a turn that was fenced or whose lease clock is stale writes no audit row.
+/// HA-D2: written only under owner admission; a turn that was fenced or whose lease clock is stale writes no audit row.
 #[doc(hidden)]
 pub async fn write_guard_audits(deps: &TurnDeps, ctx: &TurnContext, audits: &[GuardAudit]) {
     if super::durable::admit(deps, ctx).is_err() {
@@ -4823,7 +4823,7 @@ mod tests {
         }
     }
 
-    /// P8: the per-row call context built from a credential bundle carries only the non-secret broker URLs, never the token.
+    /// The per-row call context built from a credential bundle carries only the non-secret broker URLs, never the token.
     #[test]
     fn the_per_row_call_context_debug_never_shows_the_token() {
         let creds = super::super::CapabilityUserCredentials::for_tests(
@@ -5212,7 +5212,7 @@ mod tests {
         assert_eq!(v, ToolCallVerdict::Refused(TOOL_CALL_GUARDS_DISAGREE.into()));
     }
 
-    /// docs/specs/2026-12-24-v2-task-target-scope.md TS26: `task_id` and `target_scope` appear together, only for a scoped claim; an unscoped
+    /// docs/specs/2026-12-24-v2-task-target-scope.md: `task_id` and `target_scope` appear together, only for a scoped claim; an unscoped
     /// request's payload is exactly what it was before.
     #[test]
     fn tool_call_args_carry_scope_only_when_scoped() {

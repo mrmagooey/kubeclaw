@@ -2,8 +2,8 @@
 //!
 //! `kubeclaw/start_agent` only creates the task row and a `pending` `agent_run` row (see `turn::agent::dispatch_background`). The agent
 //! pass here, called FIRST by every task tick and by the scheduler's wake signal, claims the pending rows and `tokio::spawn`s each run.
-//! It never awaits a run (R1). A spawned run holds its `LiveTurnGuard` (so its delegations die with it), races the run loop against a
-//! watcher that re-reads the task row and the principal every `poll_interval` (P3), and completes the task through the ordinary
+//! It never awaits a run. A spawned run holds its `LiveTurnGuard` (so its delegations die with it), races the run loop against a
+//! watcher that re-reads the task row and the principal every `poll_interval`, and completes the task through the ordinary
 //! `complete_task` path, so delivery, `on_task_complete`, groups and `join_tasks` are the existing ones.
 
 use super::store_result;
@@ -93,7 +93,7 @@ pub(crate) fn background_context(row: &RunRow, nest: bool, scope_task: Option<Uu
 /// logged and gives `None`.
 ///
 /// A failure here ENDS the run (the caller fails it): the run's task may carry a target scope that its calls must then keep, and a
-/// context without a scope task reads as unscoped (docs/specs/2026-12-24-v2-task-target-scope.md TS11), so continuing would fail open.
+/// context without a scope task reads as unscoped (docs/specs/2026-12-24-v2-task-target-scope.md), so continuing would fail open.
 /// The same holds for the budget root: a context without it would escape the ceiling, so it is never built with `None` on an error.
 async fn resolve_scope_task(deps: &TurnDeps, run: Uuid, task_id: TaskId) -> Option<(Uuid, Option<Uuid>)> {
     match kubeclaw_store::task_budget::scope_and_budget_root_of(&deps.pool, task_id.0).await {
@@ -141,7 +141,7 @@ const RECOVERY_MAX_FAILURES: usize = 3;
 /// What the task of a run whose result was lost completes with (L6 sweep, a row that did not end by recovery).
 pub const RESULT_LOST_TEXT: &str = "the subagent's result was lost";
 
-/// The agent pass of a task tick (R1), run by EVERY process on every tick: recovers the runs whose owner stopped (lease lapsed), sweeps
+/// The agent pass of a task tick, run by EVERY process on every tick: recovers the runs whose owner stopped (lease lapsed), sweeps
 /// the tasks left running under an ended run, finishes pending rows whose task has ended, then claims pending rows in batches and spawns
 /// each. Returns how many runs it started. It only claims and spawns: a run never blocks it. There is no startup reconcile: a run is
 /// failed only when its lease lapsed, so a second process never fails another's live runs (spec L1, L6).
@@ -154,7 +154,7 @@ pub async fn start_pending(deps: &Arc<TurnDeps>) -> anyhow::Result<usize> {
     if let Err(error) = recover_dead_runs(deps).await {
         tracing::error!(?error, "recovering the subagent runs of a stopped process failed; the next pass tries again");
     }
-    // P9: a task that ended under a pending or WAITING run ends the run and, in the same transaction, cancels its parked request. This also
+    // A task that ended under a pending or WAITING run ends the run and, in the same transaction, cancels its parked request. This also
     // covers a park whose transaction committed but whose caller saw an error (the attempt timeout firing after the commit ended the TASK
     // failed): the row is left `waiting` with a pending request, and the task's end is what reaches them here.
     let (ended, cancelled_requests) = agent_run::finish_pending_of_ended_tasks_detailed(&deps.pool).await?;
@@ -165,7 +165,7 @@ pub async fn start_pending(deps: &Arc<TurnDeps>) -> anyhow::Result<usize> {
     for id in cancelled_requests {
         crate::turn::approval_row::announce_parked_resolution(&deps.pool, &deps.turn_control, id, "cancelled").await;
     }
-    // P9: parked requests past `expires_at` expire (their run goes back to `pending` and is claimed below, in this very pass); orphans are
+    // Parked requests past `expires_at` expire (their run goes back to `pending` and is claimed below, in this very pass); orphans are
     // cancelled. Each is announced and counted once, by the transaction that resolved it.
     match kubeclaw_store::approval_request::expire_parked_detailed(&deps.pool, RECOVERY_LIMIT).await {
         Ok((resolved, errors)) => {
@@ -318,7 +318,7 @@ fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow, claimed_at: tokio::time::Instant
 /// How a watched run ended.
 enum Ended {
     Done(Box<RunOutcome>),
-    /// P6, P15: the run's batch parked on an approval; `outcome.parked` holds what the park transaction writes. Nothing was written yet.
+    /// The run's batch parked on an approval; `outcome.parked` holds what the park transaction writes. Nothing was written yet.
     Parked(Box<RunOutcome>),
     /// The task row ended (cancel, deadline, conversation deleted) or the principal was disabled: the run future was dropped.
     Stopped,
@@ -326,7 +326,7 @@ enum Ended {
     Lease(RunStopped),
 }
 
-/// P3: returns once, at a poll (`poll_interval`), the task row is no longer running (or is past its deadline) or the principal is not
+/// Returns once, at a poll (`poll_interval`), the task row is no longer running (or is past its deadline) or the principal is not
 /// active: ONE query per poll. A database error decides nothing (the run goes on; it is retried next poll).
 async fn watch(deps: &TurnDeps, task_id: TaskId, principal: PrincipalId) {
     loop {
@@ -352,7 +352,7 @@ fn run_live_depth(row: &RunRow) -> u32 {
     u32::try_from(row.chain_depth).unwrap_or(0)
 }
 
-/// P10, P16: the run's `parked_call` with how its request was decided, and its declined (`denied` / `expired`) requests. A request that
+/// The run's `parked_call` with how its request was decided, and its declined (`denied` / `expired`) requests. A request that
 /// is gone, still pending (a claim never happens then) or `cancelled` reads as a refusal: the call is never run on anything but an
 /// `approved` request.
 async fn load_resume_approvals(deps: &TurnDeps, row: &RunRow) -> anyhow::Result<(Option<ResumeParked>, Vec<kubeclaw_store::approval_request::DeclinedRequest>)> {
@@ -366,7 +366,7 @@ async fn load_resume_approvals(deps: &TurnDeps, row: &RunRow) -> anyhow::Result<
         anyhow::bail!("the stored parked_call of run {} is malformed", row.id);
     };
     let request = approval_request::get(&deps.pool, id).await?;
-    // P16: the call is dispatched only on a request that is THIS run's, for THIS principal, tool and digest. Any disagreement between the
+    // The call is dispatched only on a request that is THIS run's, for THIS principal, tool and digest. Any disagreement between the
     // stored `parked_call` and the request row fails closed: a refusal result (which also clears `parked_call`), never the call. Logged
     // without content (ids and which field only).
     let consistent = request.as_ref().map(|r| {
@@ -436,7 +436,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
         tracing::error!(run = %row.id, "a background subagent run's profile snapshot is unreadable");
         return end_failed(deps, row.id, owner, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
     };
-    // R24: only a model-started run nests (a capability's has `started_via`, an API run has neither and must not satisfy the old test).
+    // Only a model-started run nests (a capability's has `started_via`, an API run has neither and must not satisfy the old test).
     let nest = nests(&profile.tools, row.started_by == "model", row.run_depth, deps.turn_control.agent_run_limits().max_run_depth);
     let Some(ctx) = run_context_or_end(deps, &row, nest, (owner, task_id), guard).await else { return };
     let _live = match deps.live_turns.register(&ctx.turn_id.0, ctx.principal, run_live_depth(&row), deps.turn_control.tool_concurrency()) {
@@ -464,7 +464,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
             return end_failed(deps, row.id, owner, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
         }
     };
-    // R2: the tool list is re-evaluated for THIS context now, then narrowed to the names stored at admission and to what the profile
+    // The tool list is re-evaluated for THIS context now, then narrowed to the names stored at admission and to what the profile
     // snapshot still selects: a tool removed or no longer authorized since admission is absent; nothing is ever added.
     let visible = match visible_tool_list_with_agent_models(
         &deps.pool,
@@ -476,7 +476,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
         deps.capability_token_ttl,
         &deps.health,
         None,
-        // The restart re-lists with the reachability decided at admission (P2), never a fresh one: it only narrows.
+        // The restart re-lists with the reachability decided at admission, never a fresh one: it only narrows.
         Some(crate::turn::sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable: row.approval_reachable, jobs: deps.jobs.as_ref(), volumes: crate::turn::volume::available(deps), scope_task: None }),
     )
     .await
@@ -489,7 +489,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
         }
     };
     let stored: Vec<&str> = row.effective_tools.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    // P2: re-evaluated with the stored `approval_reachable` (decided ONCE at admission, never recomputed) and narrowed to the stored names,
+    // Re-evaluated with the stored `approval_reachable` (decided ONCE at admission, never recomputed) and narrowed to the stored names,
     // so a restart can only drop tools, never add a gated one a user-less start did not store.
     let effective: Vec<String> = effective_tools(&visible, deps.jobs.as_ref(), &profile, EffectiveRules { approval_reachable: row.approval_reachable, nest, inline_background: true }).into_iter().filter(|n| stored.contains(&n.as_str())).collect();
     let remaining = (live.deadline_at - chrono::Utc::now()).to_std().unwrap_or(Duration::ZERO);
@@ -513,7 +513,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
             return end_failed(deps, row.id, owner, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
         }
     };
-    // P10, P16: the parked call this execution answers (if any) and the requests this run has had declined. Neither is ever guessed: a
+    // The parked call this execution answers (if any) and the requests this run has had declined. Neither is ever guessed: a
     // store error ends the run, as an unreadable transcript does.
     let (parked, declined, siblings) = match load_background_approvals(deps, &row).await {
         Ok(v) => v,
@@ -660,7 +660,7 @@ async fn flush_park_notices(deps: &Arc<TurnDeps>, ctx: &TurnContext, outcome: &m
 /// A12: how many times a colliding channel code is regenerated before the request parks without a notice.
 const PARK_CODE_RETRIES: u32 = 3;
 
-/// P6, P15: one parked batch. ONE `park_run` transaction (the rows of the batch, the pending request, `waiting`), bounded like any other
+/// One parked batch. ONE `park_run` transaction (the rows of the batch, the pending request, `waiting`), bounded like any other
 /// write. Parked: the guard is settled WITHOUT finishing the row or completing the task, no run end is recorded, and the request is
 /// announced on the approvals stream; the caller then returns, which releases the in-flight slot, the run's registration and its live turn
 /// (the run waits in the database, owned by nobody). Fenced: stop like a fencing cancel. The task ended meanwhile: end the run as
@@ -675,7 +675,7 @@ async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, 
     };
     let crate::turn::agent::ParkOutcome { rows_from_seq, rows, call } = parked;
     let mut request = call.request.clone();
-    // The store clamps it to the task's deadline (P9).
+    // The store clamps it to the task's deadline.
     let ttl = chrono::Duration::from_std(deps.turn_control.agent_run_approval()).unwrap_or_else(|_| chrono::Duration::hours(1));
     request.expires_at = (chrono::Utc::now() + ttl).min(task_deadline);
     let approval_id = request.id;
@@ -771,7 +771,7 @@ async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, 
         }
         // An `Err` that is the `AGENT_ATTEMPT_TIMEOUT` firing AFTER the park transaction committed leaves a `waiting` row (and its pending
         // request) while this ends the TASK failed. That is covered, not lost: the agent pass's `finish_pending_of_ended_tasks` ends a
-        // `waiting` run whose task is no longer `running` and cancels its request in the same transaction (P9), and an owner's decision
+        // `waiting` run whose task is no longer `running` and cancels its request in the same transaction, and an owner's decision
         // on that request in between finds the run waiting on it and resumes it into an ended task, which the same sweep ends.
         Err(error) => {
             tracing::error!(?error, run = %row.id, "parking a background subagent run failed; the run ends failed");
@@ -1180,7 +1180,7 @@ mod tests {
     }
 
     /// A store error while the run's scope task is resolved ENDS the run: no context is built, so nothing of the run can go on
-    /// with an unscoped claim (docs/specs/2026-12-24-v2-task-target-scope.md TS11). The pool points at nothing: every read fails.
+    /// with an unscoped claim (docs/specs/2026-12-24-v2-task-target-scope.md). The pool points at nothing: every read fails.
     #[tokio::test]
     async fn a_run_whose_scope_task_cannot_be_resolved_is_ended_not_continued() {
         let pool = sqlx::postgres::PgPoolOptions::new()

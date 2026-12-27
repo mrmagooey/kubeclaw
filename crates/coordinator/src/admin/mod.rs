@@ -247,13 +247,13 @@ pub struct AdminState {
     pub sandbox_warm_task_max_seconds: u64,
     /// The ceiling a volume class's `size_mib` is validated against (`KUBECLAW_VOLUME_MAX_MIB`).
     pub volume_max_mib: u64,
-    /// The job runner, for deleting the warm sandbox pods of an erased conversation or user after its transaction commits (W8). `None`
+    /// The job runner, for deleting the warm sandbox pods of an erased conversation or user after its transaction commits. `None`
     /// (tests): the sweep deletes them.
     pub jobs: Option<Arc<dyn crate::jobs::JobRunner>>,
     /// The operator ceiling `put_tool_route` warns `shm_mib` against (`KUBECLAW_TOOL_SHM_MAX_MIB`).
     pub tool_shm_max_mib: u32,
     /// The operator's egress profiles (`KUBECLAW_EGRESS_PROFILES_PATH`); `put_tool_route` warns a bound name
-    /// registered with another image (P10). Empty = no warnings.
+    /// registered with another image. Empty = no warnings.
     pub egress_profiles: Arc<crate::egress::EgressProfiles>,
     /// The coordinator's own model credentials: the `anthropic` catalog entry and the configured gateway upstream ids
     /// (`KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM`, `KUBECLAW_GATEWAY_CHAT_UPSTREAM`). A tool or capability naming one is warned at PUT
@@ -560,7 +560,7 @@ impl AdminState {
         self
     }
 
-    /// The job runner erase routes delete warm sandbox pods with (W8).
+    /// The job runner erase routes delete warm sandbox pods with.
     pub fn with_jobs(mut self, jobs: Arc<dyn crate::jobs::JobRunner>) -> Self {
         self.jobs = Some(jobs);
         self
@@ -602,7 +602,7 @@ impl AdminState {
         self
     }
 
-    /// The loaded profiles file `put_tool_route` warns against (P10).
+    /// The loaded profiles file `put_tool_route` warns against.
     pub fn with_egress_profiles(mut self, profiles: Arc<crate::egress::EgressProfiles>) -> Self {
         self.egress_profiles = profiles;
         self

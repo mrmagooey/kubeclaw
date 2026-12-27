@@ -350,7 +350,7 @@ impl TurnAgentLauncher {
                 budget: None,
                 max_running_per_principal: deps.turn_control.max_running_tasks_per_principal(),
             },
-            // class X (W47): started through the gateway, no owning turn, so no fence; the run row goes in the same transaction
+            // class X: started through the gateway, no owning turn, so no fence; the run row goes in the same transaction
             new_run,
             deps.background.instance_id(),
             deps.background.agent_lease(),

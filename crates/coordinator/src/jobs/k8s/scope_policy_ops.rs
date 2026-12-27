@@ -1,4 +1,4 @@
-//! The API calls behind per-task NetworkPolicies (docs/specs/2026-12-24-v2-task-target-scope.md TS35 to TS38): ensure (create, on a
+//! The API calls behind per-task NetworkPolicies (docs/specs/2026-12-24-v2-task-target-scope.md): ensure (create, on a
 //! 409 compare the hash annotation and replace a different one), list, delete with a name guard, the 60 s ensure cache and the metrics.
 //! `scope_policy` builds the objects; nothing here builds one.
 //!

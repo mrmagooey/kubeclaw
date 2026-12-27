@@ -108,7 +108,7 @@ impl AddMode {
     }
 }
 
-/// P10: the mode a caller gets from its grants. Without the boundary policy every mode is `None`, grants or not.
+/// The mode a caller gets from its grants. Without the boundary policy every mode is `None`, grants or not.
 pub fn mode_for(has_create_own: bool, has_propose: bool, policy_present: bool) -> Option<AddMode> {
     if !policy_present {
         return None;
@@ -177,7 +177,7 @@ impl ServiceDeleter for LifecycleDeleter {
 pub struct UserServicesCtx {
     pool: PgPool,
     policy: Arc<dyn PolicyEngine + Send + Sync>,
-    /// `None` = the boundary policy file is absent: nobody can add (P10).
+    /// `None` = the boundary policy file is absent: nobody can add.
     service_policy: Option<Arc<ServicePolicy>>,
     catalog: Arc<Catalog>,
     writer: Arc<dyn SecretWriter>,
@@ -411,7 +411,7 @@ this direct chat to see where the key would go, then send it; never ask them to 
         let args: AddArgs =
             serde_json::from_value(arguments).map_err(|_| user_err!(BAD_ARGS))?;
         let user = ctx.principal.0;
-        // P10: no boundary policy, no user-created services, whatever the grants say.
+        // No boundary policy, no user-created services, whatever the grants say.
         let Some(sp) = c.service_policy.as_deref() else {
             c.audit(ctx, "deny", "service:add", "refused;reason=policy_absent")
                 .await;
@@ -687,7 +687,7 @@ mod tests {
         assert_eq!(mode_for(true, false, true), Some(AddMode::Create));
         assert_eq!(mode_for(false, true, true), Some(AddMode::Propose));
         assert_eq!(mode_for(false, false, true), None, "mode A: no grant");
-        // P10: grants without a policy are worth nothing.
+        // Grants without a policy are worth nothing.
         assert_eq!(mode_for(true, true, false), None);
         assert_eq!(mode_for(true, false, false), None);
         assert_eq!(mode_for(false, true, false), None);

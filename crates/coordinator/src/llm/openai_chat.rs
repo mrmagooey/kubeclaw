@@ -360,7 +360,7 @@ fn map_tool_call(block: &Value, names: &NameMap) -> Value {
 }
 
 /// A run of user-side messages: every tool message first (block order), then ONE message holding the images of tool results
-/// (spec P2) followed by the first message's remaining parts, then each further message's remaining parts.
+/// followed by the first message's remaining parts, then each further message's remaining parts.
 fn map_user_run(run: &[Message], images: bool) -> Vec<Value> {
     let mut out = Vec::new();
     let mut result_images: Vec<Value> = Vec::new();

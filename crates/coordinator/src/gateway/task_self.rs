@@ -346,7 +346,7 @@ mod tests {
         }
     }
 
-    // P8: there is deliberately no test that asserts the limit constants equal themselves. The numbers are pinned where they act:
+    // There is deliberately no test that asserts the limit constants equal themselves. The numbers are pinned where they act:
     // 4 MiB accepted / 4 MiB + 1 and 4 MiB + 2048 refused (`the_chunk_bodies_at_the_limit...`), 1 KiB / 1 KiB + 1 on finish
     // (`finish_reads_and_ignores_a_body_up_to_1_kib...`), and two permits by `exhausted_output_permits...`; docs/INSTALL.md quotes them
     // and the Task 8 docs pin checks the quoted numbers.

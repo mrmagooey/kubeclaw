@@ -73,7 +73,7 @@ impl K8sJobRunner {
             Ok(c) => c,
             Err(r) => return Ok(StartOutcome::Failed(egress_refusal_result(&name, tool, inv, r))),
         };
-        // S6: never reached by a sandbox in practice (a sandbox call is never a background Job), but a `none` row mints nothing.
+        // Never reached by a sandbox in practice (a sandbox call is never a background Job), but a `none` row mints nothing.
         let no_token = sandbox_no_network(tool);
         if let Some(e) = self.token_job_refusal(no_token, Some(req.task.0)) {
             return fail(e);
@@ -139,7 +139,7 @@ impl K8sJobRunner {
             Ok(j) => j,
             Err(e) => return fail(e),
         };
-        // P11: logged at spawn decision, before the Job is created.
+        // Logged at spawn decision, before the Job is created.
         if let Some(p) = egress.profile() {
             tracing::info!("{}", crate::egress::spawn_line(&p.name, &tool.name, &tool.image, &name));
         }
@@ -545,7 +545,7 @@ pub(super) mod background_tests {
         .clone()
     }
 
-    /// P11: a profiled Job logs `egress_profile=<p> tool=<t> image=<i> job=<j>` on both runner paths; an unprofiled
+    /// A profiled Job logs `egress_profile=<p> tool=<t> image=<i> job=<j>` on both runner paths; an unprofiled
     /// Job logs no such line (the profiled runs are the control: the capture works, so absence is meaningful).
     #[tokio::test]
     async fn a_profiled_spawn_logs_the_profile_tool_image_and_job_and_an_unprofiled_one_does_not() {

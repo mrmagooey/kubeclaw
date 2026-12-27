@@ -1,4 +1,4 @@
-//! The per-task NetworkPolicy sweep (docs/specs/2026-12-24-v2-task-target-scope.md TS38, TS41): the leader runs it from the task tick, at
+//! The per-task NetworkPolicy sweep (docs/specs/2026-12-24-v2-task-target-scope.md): the leader runs it from the task tick, at
 //! most every 30 s, and once at the first leader tick after process start. It keeps the policies of a root while any task row with that
 //! `target_scope_root` runs, deletes the policies of every other root (an ended engagement, a deleted row, a crash), and replaces a
 //! policy whose hash no longer matches the scope and the current deny ranges.
@@ -326,7 +326,7 @@ async fn judge_running(
     if p.hash.as_deref() == Some(set.hash.as_str()) {
         return Change::Kept;
     }
-    // Only the policy that exists is replaced: the egress policy by its rebuild, the DNS policy by its own (TS36).
+    // Only the policy that exists is replaced: the egress policy by its rebuild, the DNS policy by its own.
     let only = only_kind(set, dns);
     if only.egress.is_none() && only.dns.is_none() {
         return Change::Kept;

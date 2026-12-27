@@ -173,7 +173,7 @@ pub fn delivery_resources(row: &kubeclaw_store::task::TaskRow) -> Vec<String> {
 pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) -> crate::supervise::PassResult {
     use crate::supervise::PassResult;
     use futures::FutureExt;
-    // R1: the agent pass runs FIRST and only claims and spawns; it never awaits a run.
+    // The agent pass runs FIRST and only claims and spawns; it never awaits a run.
     let mut result = agent_pass(deps).await;
     let swept = std::panic::AssertUnwindSafe(sweep::sweep(deps))
         .catch_unwind()
@@ -225,7 +225,7 @@ pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) -> crate::s
             result = result.worse(PassResult::Panicked);
         }
     }
-    // Kubernetes work LAST and bounded (spec P10): a degraded API can slow reconcile/reap but never delays a delivery
+    // Kubernetes work LAST and bounded: a degraded API can slow reconcile/reap but never delays a delivery
     // (capability tasks included) or the next schedule fire.
     let deadline = tokio::time::Instant::now() + deps.background.config.bounds.tick_budget;
     let reconciled = std::panic::AssertUnwindSafe(background::reconcile_until(deps, deadline))
@@ -264,11 +264,11 @@ pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) -> crate::s
             result = result.worse(PassResult::Panicked);
         }
     }
-    // Warm sandbox sweep (W6): Kubernetes work too, so after the deliveries; only the leader sweeps, at most every 30 s.
+    // Warm sandbox sweep: Kubernetes work too, so after the deliveries; only the leader sweeps, at most every 30 s.
     warm_sweep::tick(deps).await;
     // Managed volume sweep (V11): the same shape (leader only), at most every 60 s.
     volume_sweep::tick(deps).await;
-    // Per-task NetworkPolicy sweep (TS38): the same shape, only with the gate on.
+    // Per-task NetworkPolicy sweep: the same shape, only with the gate on.
     scope_policy_sweep::tick(deps).await;
     // Job registry sweep: ends the rows the end paths missed; the same shape (leader only, at most every 30 s).
     job_registry_sweep::tick(deps).await;

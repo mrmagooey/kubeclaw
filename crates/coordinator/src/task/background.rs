@@ -94,7 +94,7 @@ pub struct BackgroundJobs {
     /// Subagent runs in flight in THIS process (spec Q16, R2): the task ids the agent pass spawned and not yet finished.
     agent_inflight: Arc<Inflight>,
     /// Signalled by `kubeclaw/start_agent`; the scheduler loop waits on it too, so a start is immediate, not a tick later. One permit
-    /// coalesces many wakes, which is why the agent pass drains pending rows in batches (R1).
+    /// coalesces many wakes, which is why the agent pass drains pending rows in batches.
     agent_wake: Notify,
     /// L2: this process's identity, `Uuid::new_v4()` at construction (one per `BackgroundJobs`, never a global, so a test can run two
     /// instances against one database). It owns the `agent_run` rows this process acquires.
@@ -952,7 +952,7 @@ pub struct ReconcileReport {
 }
 
 /// Spec §9.1. For every running job row NOT in the in-flight set: observe, `decide`, apply. It never creates, feeds,
-/// mints for or deletes anything. Bounded (spec P10): every runner call has a timeout, the pass stops at the tick budget
+/// mints for or deletes anything. Bounded: every runner call has a timeout, the pass stops at the tick budget
 /// (the rest wait for the next tick), and a failing write is not retried inline (`finish_with` without backoffs: the Job
 /// and its log still exist, so the next tick re-collects).
 pub async fn reconcile(deps: &TurnDeps) -> anyhow::Result<ReconcileReport> {
@@ -1097,7 +1097,7 @@ async fn end_registry_row(deps: &TurnDeps, id: task::TaskId) {
     }
 }
 
-/// `reap` with an explicit tick deadline (spec P10): each delete is bounded, the pass stops at the deadline, and a
+/// `reap` with an explicit tick deadline: each delete is bounded, the pass stops at the deadline, and a
 /// timed-out delete is a failed delete (retried next tick). A database error marking one row reaped skips that row
 /// (the Job is already gone, the delete is idempotent next tick) instead of aborting the batch.
 pub async fn reap_until(
@@ -1238,7 +1238,7 @@ async fn start_inner(
     };
     // 3. task_create quota, charged to the ORIGINAL principal (as `task::create::run`). A token is spent even when the cap refuses below.
     if crate::turn::durable::admit(deps, ctx).is_err() {
-        // W26: owner admission before the consume; a fenced turn consumes and creates nothing.
+        // Owner admission before the consume; a fenced turn consumes and creates nothing.
         *internal = true;
         return tool_error(JOB_REGISTRATION_FAILED_TEXT);
     }

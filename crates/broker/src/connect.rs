@@ -117,7 +117,7 @@ impl TunnelConcurrency {
     ///
     /// `pub(crate)`: D3 Task 4's `websocket::handle` reuses this exact cap
     /// logic against its own, separate `AppState.ws_concurrency` instance
-    /// (W10) rather than duplicating the check-then-increment.
+    /// rather than duplicating the check-then-increment.
     pub(crate) fn try_acquire(
         arc: &Arc<TunnelConcurrency>,
         entry_id: &str,
@@ -287,7 +287,7 @@ pub(crate) fn emit(line: String) {
 /// way; only this internal audit line's detail changes.
 ///
 /// `pub(crate)`: D3 Task 4's `websocket::handle` reuses this exact shape
-/// for its own "ws" event audit lines (W9) rather than duplicating the
+/// for its own "ws" event audit lines rather than duplicating the
 /// escaping/formatting discipline.
 pub(crate) fn audit_tunnel(
     event: &str,
@@ -323,7 +323,7 @@ pub(crate) fn audit_tunnel(
 /// since a `u64`/`u128` can never contain a byte that needs escaping.
 ///
 /// `pub(crate)`: D3 Task 4's `websocket::handle` reuses this exact shape
-/// for its own pipe-close audit line (W9).
+/// for its own pipe-close audit line.
 pub(crate) fn audit_tunnel_close(
     who: Who<'_>,
     entry_id: &str,
@@ -565,7 +565,7 @@ pub(crate) async fn resolve_and_check(
 /// copy ends once both sides are closed or the idle deadline fires.
 ///
 /// `pub(crate)`: D3 Task 4's `websocket::handle` reuses this exact copy
-/// loop (W4/W9) for an upgraded WS pipe rather than duplicating it -- the
+/// loop for an upgraded WS pipe rather than duplicating it -- the
 /// generic `AsyncRead + AsyncWrite` bounds already cover a
 /// `hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>` on both sides, the
 /// same shape a CONNECT tunnel's two ends already use.
