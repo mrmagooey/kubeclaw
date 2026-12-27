@@ -737,6 +737,18 @@ async fn tasks_get_extend_list_against_the_fake() {
         ("GET", "/v1/tasks/a%2Fb%20c")
     );
     assert_eq!(r.header("x-kubeclaw-delegation"), Some("svc-TOKEN"));
+    // an empty id is refused client-side, with no request.
+    let sent = fake.recs().len();
+    for e in [
+        tasks.get("").await.map(|_| ()),
+        tasks.extend("", 60).await.map(|_| ()),
+    ] {
+        match e {
+            Err(GatewayError::Transport(m)) => assert!(m.contains("task id is empty"), "{m}"),
+            other => panic!("expected a client-side refusal, got {other:?}"),
+        }
+    }
+    assert_eq!(fake.recs().len(), sent, "an empty id sent a request");
     // an empty 404 is NotFound; a 404 with a body stays Refused.
     fake.push(empty(404));
     assert!(matches!(tasks.get("x").await, Err(GatewayError::NotFound)));

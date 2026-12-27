@@ -99,6 +99,16 @@ fn malformed() -> GatewayError {
     GatewayError::Transport("malformed response body".to_string())
 }
 
+/// Refuses an empty task id before any request: it would address `/v1/tasks/` (the list) or `/v1/tasks//extend`.
+fn non_empty_task_id(external_id: &str) -> Result<(), GatewayError> {
+    if external_id.is_empty() {
+        return Err(GatewayError::Transport(
+            "the task id is empty (no request was sent)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Percent-encodes one path segment.
 fn segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -470,6 +480,7 @@ impl Tasks {
     /// Reads one task (`GET /v1/tasks/{external_id}`). A task that is not this capability's, does not exist or was erased is
     /// [`GatewayError::NotFound`].
     pub async fn get(&self, external_id: &str) -> Result<TaskState, GatewayError> {
+        non_empty_task_id(external_id)?;
         let req = self.request(reqwest::Method::GET, &format!("/{}", segment(external_id)))?;
         send_json(req).await.map(|(_, v)| v).map_err(tasks_error)
     }
@@ -482,6 +493,7 @@ impl Tasks {
         external_id: &str,
         deadline_seconds: u64,
     ) -> Result<String, GatewayError> {
+        non_empty_task_id(external_id)?;
         let req = self
             .request(
                 reqwest::Method::POST,

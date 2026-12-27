@@ -684,8 +684,8 @@ async fn conflicting_parameters_and_invalid_codes() {
     assert_eq!(code("/admin/tasks?source=").await, want("invalid_source", Some("source")));
     assert_eq!(code("/admin/tasks?capability=Bad%20Name").await, want("invalid_capability", Some("capability")));
     assert_eq!(code("/admin/tasks?capability=").await, want("invalid_capability", Some("capability")));
-    assert_eq!(code("/admin/tasks?capability=echo&source=job").await.1.as_deref(), Some("conflicting_parameters"));
-    assert_eq!(code("/admin/tasks?capability=echo&source=agent").await.1.as_deref(), Some("conflicting_parameters"));
+    assert_eq!(code("/admin/tasks?capability=echo&source=job").await, want("conflicting_parameters", Some("capability")));
+    assert_eq!(code("/admin/tasks?capability=echo&source=agent").await, want("conflicting_parameters", Some("capability")));
     assert_eq!(code("/admin/tasks?source=usage&capability=Bad%20Name").await, want("invalid_source", Some("source")));
     assert_eq!(code("/admin/tasks?status=nope&source=usage").await.1.as_deref(), Some("invalid_status"));
     // Validation precedes the user lookup: an unknown user with a bad source is a 400, not a 404.
@@ -739,7 +739,6 @@ async fn capability_and_user_and_status_compose() {
     assert_eq!(m.t.ids("/admin/tasks?capability=echo&user=alice&status=running").await, vec![s(m.cap_echo)]);
     assert!(m.t.ids("/admin/tasks?capability=echo&user=bob&status=running").await.is_empty());
     assert!(m.t.ids("/admin/tasks?capability=echo&user=alice&status=cancelled").await.is_empty());
-    let _ = m.alice;
 }
 
 #[tokio::test]

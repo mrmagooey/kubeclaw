@@ -1285,7 +1285,7 @@ The refusal order is: a malformed body (`400`, before any row is read), empty `4
 
 There is no limit on how often you extend, only the seven-day ceiling and the running slot the task keeps for its whole life; extending also keeps its target scope and volumes. The extension itself always applies, but at most one audit row per task per minute is written for it.
 
-Extending is refused with `409 task_not_running` when the task's user has been disabled or no longer holds `invoke` on your capability (the deadline does not move); a disabled user's task is otherwise left to end at its deadline. The empty `404` is the same on every task route that names an id (read, extend, `complete`, `progress` and `delegation`); the list has none: an id whose user was erased answers it everywhere, so a `complete` on an erased task that had finished is now a `404`, not a `200 already_completed`.
+Extending is refused with `409 task_not_running` when the task's user has been disabled or no longer holds `invoke` on your capability (the deadline does not move); a disabled user's task is otherwise left to end at its deadline. The empty `404` is the same on every task route (read, extend, `complete`, `progress` and `delegation`): an id whose user was erased answers it everywhere, so a `complete` on an erased task that had finished is now a `404`, not a `200 already_completed`. `GET /v1/tasks` has no 404; it never lists an erased task.
 
 ### What the model sees
 

@@ -126,12 +126,15 @@ fn the_guide_documents_the_list() {
     assert_mentions(
         GUIDE,
         &normalise(&guide),
-        &["The empty `404` is the same on every task route that names an id (read, extend, `complete`, `progress` and `delegation`); the list has none:"],
+        &[
+            "The empty `404` is the same on every task route (read, extend, `complete`, `progress` and `delegation`): an id whose user was erased answers it everywhere",
+            "`GET /v1/tasks` has no 404; it never lists an erased task.",
+        ],
     );
     assert_absent(
         GUIDE,
         &normalise(&guide),
-        &["The empty `404` is the same on every task route (read, extend, `complete`, `progress` and `delegation`):"],
+        &["`delegation`); the list has none:"],
     );
 }
 
@@ -265,26 +268,22 @@ fn project_state_has_the_row_the_bullet_and_risks_603_and_604() {
 fn the_changelog_doc_tests_and_gate_list_the_work() {
     let log = read_raw("CHANGELOG.md");
     let unreleased = changelog_unreleased(&log);
-    let api = normalise(between(unreleased, "\n### API\n", "\n### "));
+    // The convention of `[Unreleased]`: new routes, SDK items and flags are bullets of `### Added`.
+    let added = normalise(between(unreleased, "\n### Added\n", "\n### "));
     assert_mentions(
-        "API",
-        &api,
+        "Added",
+        &added,
         &[
+            "- `kubeclaw-admin task list` takes `--capability`, and `kubeclaw-admin task tree <id>` prints a task with its children as JSON.",
             "- Capability gateway: `GET /v1/tasks` lists the calling capability's own tasks (filter `status`; keyset paging).",
             "- Admin: `GET /admin/tasks` takes `capability` and `source`.",
+            "- SDK: `kubeclaw_capability_sdk::gateway::Tasks` (`get`, `extend`, `list`) with `GatewayError::NotFound` and `GatewayError::InvalidDeadline`.",
         ],
     );
-    let sdk = normalise(between(unreleased, "\n### SDK\n", "\n### "));
-    assert_mentions(
-        "SDK",
-        &sdk,
-        &["- `kubeclaw_capability_sdk::gateway::Tasks` (`get`, `extend`, `list`) with `GatewayError::NotFound` and `GatewayError::InvalidDeadline`."],
-    );
-    let changed = normalise(between(unreleased, "\n### Changed\n", "\n### "));
-    assert_mentions(
-        "Changed",
-        &changed,
-        &["- `kubeclaw-admin task list` takes `--capability`, and `kubeclaw-admin task tree <id>` prints a task with its children as JSON."],
+    assert_absent(
+        "[Unreleased]",
+        unreleased,
+        &["\n### API\n", "\n### SDK\n"],
     );
     assert_mentions(
         "docs/DOC-TESTS.md",
@@ -408,15 +407,12 @@ fn the_new_text_avoids_the_words_identifiers_and_paths_public_docs_avoid() {
         ),
         (
             "changelog",
-            format!(
-                "{}\n{}",
-                between(changelog_unreleased(&log), "\n### API\n", "\n## "),
-                between(
-                    changelog_unreleased(&log),
-                    "\n### Changed\n",
-                    "\n- Operator"
-                )
-            ),
+            between(
+                changelog_unreleased(&log),
+                "\n- `kubeclaw-admin task list`",
+                "\n### Changed",
+            )
+            .to_string(),
         ),
     ];
     let banned_phrases = [joined(&["por", "ter"]), joined(&["third", " ", "party"])];

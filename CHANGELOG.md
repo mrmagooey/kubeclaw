@@ -74,10 +74,13 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 - The capability author guide gains `## Guarding an agent engine` (a coverage matrix of every call path against `on_tool_call` and `on_tool_result` guards, output rules, approvals and the target scope, nine known gaps with the lever for each, recipes, and what progress and activity show today), and its "Cancellation and timeouts" and "Scope today" texts are corrected.
 - Tests: the source scan `dispatch_source_scan` pins every tool dispatch site of the turn loop and the gateway dial, so a second caller or a call outside the admission path fails a test.
 - Operator change (metrics): the new counter `kubeclaw_speaker_history_reads_total{result}` (`skipped`, `hit`, `miss`, `truncated`). No migration and no environment variable.
+- `kubeclaw-admin task list` takes `--capability`, and `kubeclaw-admin task tree <id>` prints a task with its children as JSON.
+- Capability gateway: `GET /v1/tasks` lists the calling capability's own tasks (filter `status`; keyset paging).
+- Admin: `GET /admin/tasks` takes `capability` and `source`.
+- SDK: `kubeclaw_capability_sdk::gateway::Tasks` (`get`, `extend`, `list`) with `GatewayError::NotFound` and `GatewayError::InvalidDeadline`.
 
 ### Changed
 
-- `kubeclaw-admin task list` takes `--capability`, and `kubeclaw-admin task tree <id>` prints a task with its children as JSON.
 - Operator change (chain limit): the refusal text for a follow-up chain past `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` is now neutral, `follow-up chain limit reached` (it was `subagent chain limit reached`). It applies to `kubeclaw/start_agent`, a background tool Job start and a capability task start alike. The typed failure code `quota_exceeded` and the audit reason `chain_limit_reached` are unchanged.
 - Operator change (behaviour): when one `on_tool_call` guard rewrites a call, the other guards that judged it are called once more with the rewritten arguments (up to the largest guard budget more, on rewritten calls only), and a deny, a closed failure or a second rewrite on that pass refuses the call. A rewritten call also writes a second audit row on the rewriter's resource, reason `call_rewritten_digest;args_sha256=<16 hex>`, after its `call_rewritten` row. Audit consumers that match `LIKE 'call_rewritten%'` now see two rows per rewritten call; match the exact string `call_rewritten` to keep one. There is no switch to turn the second pass off.
 - Operator change (broker): `/verify` no longer answers `415` for a request whose content type is not JSON, and an empty request body is now answered `400`.
@@ -132,15 +135,6 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 - `/secret` is honoured from a `none` or `adapter_attested` channel only when the instance's capped ceiling holds `invoke secret:user`: before, an adapter on those schemes could replace a linked user's stored key for a service, which that user's calls on every channel then used (PROJECT-STATE risks 249 and 593).
 - Schedules: `kubeclaw/schedule_turn` is offered only in a turn a person started, a fired schedule's prompt starts with a line that says it was written earlier by the assistant, a principal may hold at most 32 active schedules (counted in the creating transaction), the user is told of each creation by a line the coordinator writes, and a tool Job or capability task start is refused past `KUBECLAW_AGENT_MAX_CHAIN_DEPTH`.
 - A task target scope's `cidr` targets are bounded by an operator allow-list when per-task network policies are on: before, a capability could name up to sixteen /8 ranges and its profile pod got direct TCP to them outside the broker (PROJECT-STATE risk 561 reworded, risk 599). A run under a target scope is offered only the capability tools its profile names exactly: before, `*` and `<capability>__*` handed the run's model every tool of the capability, and a capability's own network calls are not scoped (risk 550 reworded).
-
-### API
-
-- Capability gateway: `GET /v1/tasks` lists the calling capability's own tasks (filter `status`; keyset paging).
-- Admin: `GET /admin/tasks` takes `capability` and `source`.
-
-### SDK
-
-- `kubeclaw_capability_sdk::gateway::Tasks` (`get`, `extend`, `list`) with `GatewayError::NotFound` and `GatewayError::InvalidDeadline`.
 
 ## [0.1.0] - unreleased
 
