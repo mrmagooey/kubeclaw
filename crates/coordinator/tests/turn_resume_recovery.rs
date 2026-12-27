@@ -1764,7 +1764,7 @@ async fn failing_scheduled_turn(draining: bool) -> TurnRow {
     tokio::time::timeout(Duration::from_secs(60), started.recv())
         .await
         .expect("the turn never reached the provider")
-        .expect("the turn reached the provider");
+        .expect("the provider channel closed before the turn reached it");
     let id: Uuid = sqlx::query_scalar("SELECT id FROM turn WHERE kind = 'scheduled'")
         .fetch_one(&pool)
         .await
@@ -1831,7 +1831,7 @@ async fn a_failing_follow_up_stays_running_during_the_drain_and_a_normal_complet
     tokio::time::timeout(Duration::from_secs(60), started.recv())
         .await
         .expect("the follow-up never reached the provider")
-        .expect("the follow-up reached the provider");
+        .expect("the provider channel closed before the follow-up reached it");
     let id: Uuid = sqlx::query_scalar("SELECT id FROM turn WHERE kind = 'task_result'")
         .fetch_one(&pool)
         .await
@@ -1880,7 +1880,7 @@ async fn a_turn_that_fails_during_the_drain_keeps_its_row_running_and_one_that_c
         tokio::time::timeout(Duration::from_secs(60), started.recv())
             .await
             .expect("the turn never reached the provider")
-            .expect("the turn reached the provider");
+            .expect("the provider channel closed before the turn reached it");
         if draining {
             p.deps.turn_control.shutdown();
         }
