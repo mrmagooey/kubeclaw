@@ -1340,7 +1340,7 @@ async fn the_delegated_list_pages_over_hub_and_rows_with_one_keyset() {
     want.insert(0, local);
     let mut got = Vec::new();
     let mut cursor = String::new();
-    loop {
+    for _ in 0..50 {
         let path = delegated_path(&format!("turns?limit=2{cursor}"));
         let (status, v) = dh::get(w.b.addr, &w.bob_t, &path).await;
         assert_eq!(status, 200, "{v}");

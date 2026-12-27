@@ -65,7 +65,9 @@ async fn an_admission_straddling_begin_drain_never_leaves_admitted_by_me() {
     let (reached, release) = n.control.pause_admission_before_commit();
     n.send(Node::inbound(BOB_NATIVE, ROOM, "k2", "second"))
         .await;
-    reached.notified().await;
+    tokio::time::timeout(Duration::from_secs(60), reached.notified())
+        .await
+        .expect("the admission never reached its pause point");
     let readiness = Readiness::new(Duration::from_secs(3));
     let t = targets(&w, &n, &readiness);
     let draining = run_with(&t, Duration::from_secs(60));
@@ -252,7 +254,9 @@ async fn a_held_admission_does_not_hold_the_drain_past_its_cap() {
     let (reached, release) = n.control.pause_admission_before_commit();
     n.send(Node::inbound(BOB_NATIVE, ROOM, "k2", "second"))
         .await;
-    reached.notified().await;
+    tokio::time::timeout(Duration::from_secs(60), reached.notified())
+        .await
+        .expect("the admission never reached its pause point");
     let readiness = Readiness::new(Duration::from_secs(3));
     let t = targets(&w, &n, &readiness);
     let window = Duration::from_secs(1);
@@ -344,7 +348,9 @@ async fn a_failed_draining_row_write_is_tried_once_more_after_the_admissions_set
     let (reached, release) = n.control.pause_admission_before_commit();
     n.send(Node::inbound(BOB_NATIVE, ROOM, "k2", "second"))
         .await;
-    reached.notified().await;
+    tokio::time::timeout(Duration::from_secs(60), reached.notified())
+        .await
+        .expect("the admission never reached its pause point");
     let mut locker = w.pool.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM coordinator_instance WHERE id = $1 FOR UPDATE")
         .bind(replica.id())
