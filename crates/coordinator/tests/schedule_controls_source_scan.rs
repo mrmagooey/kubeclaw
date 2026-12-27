@@ -115,3 +115,86 @@ fn production_code_drops_test_modules_but_keeps_code_after_an_early_test_item() 
         "#[cfg(test)]\nmod tests;\nfn b() {}\n#[cfg(test)]\nmod t2 {\n fn x() { create_schedule(p); }\n}\n"
     )));
 }
+
+/// Lines of `code` (comments left out) that hand a schedule's raw payload to a turn: a `run_turn`/`run_turn_inner` line naming a payload
+/// without `framed_payload`, or a `view.payload` read outside a `framed_payload(..)` call.
+fn passes_a_raw_payload(code: &str) -> Vec<String> {
+    code.lines()
+        .map(str::trim_start)
+        .filter(|l| !l.starts_with("//"))
+        .filter(|l| !l.contains("framed_payload"))
+        .filter(|l| {
+            ((l.contains("run_turn(") || l.contains("run_turn_inner(")) && l.contains("payload"))
+                || l.contains("view.payload")
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn a_schedules_payload_reaches_a_turn_only_through_framed_payload() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let read = |p: &str| production_code(&std::fs::read_to_string(root.join(p)).unwrap());
+    // The two fire sites call it.
+    assert!(read("schedule/mod.rs").contains("run_turn(deps, ctx, Some(framed_payload(&payload))"));
+    assert!(read("turn/resume.rs").contains("framed_payload(&view.payload)"));
+    // No production file passes a raw payload to a turn, and the function is called nowhere else.
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    let mut raw = Vec::new();
+    let mut callers = Vec::new();
+    for f in &files {
+        let code = production_code(&std::fs::read_to_string(f).unwrap());
+        raw.extend(
+            passes_a_raw_payload(&code)
+                .into_iter()
+                .map(|l| format!("{}: {l}", f.display())),
+        );
+        if code.contains("framed_payload(")
+            && !f.ends_with("schedule/mod.rs")
+            && !f.ends_with("turn/resume.rs")
+        {
+            callers.push(f.display().to_string());
+        }
+    }
+    assert!(
+        raw.is_empty(),
+        "a raw schedule payload reaches a turn: {raw:?}"
+    );
+    assert!(
+        callers.is_empty(),
+        "framed_payload is called outside the two fire sites: {callers:?}"
+    );
+    // Positive control: the scan flags a raw call.
+    assert!(
+        !passes_a_raw_payload("crate::turn::run_turn(deps, ctx, Some(payload), Vec::new())")
+            .is_empty()
+    );
+    assert!(
+        !passes_a_raw_payload("(ResumeMode::Scratch, Some(view.payload), Vec::new())").is_empty()
+    );
+    assert!(passes_a_raw_payload("run_turn(d, c, Some(framed_payload(&payload)), v)").is_empty());
+}
+
+/// True when a built-in's source (an `impl BuiltinTool for ScheduleTurnBuiltin` block) overrides `offered_in`.
+fn overrides_offered_in(code: &str) -> bool {
+    let Some(start) = code.find("BuiltinTool for ScheduleTurnBuiltin") else {
+        return false;
+    };
+    code[start..]
+        .lines()
+        .take_while(|l| !l.starts_with('}'))
+        .any(|l| l.trim_start().starts_with("fn offered_in("))
+}
+
+#[test]
+fn the_schedule_builtin_overrides_offered_in() {
+    let src =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/schedule/mod.rs"))
+            .unwrap();
+    assert!(overrides_offered_in(&production_code(&src)));
+    // Positive control: a built-in without the override is flagged.
+    assert!(!overrides_offered_in(
+        "impl crate::turn::tools::BuiltinTool for ScheduleTurnBuiltin {\n    fn name(&self) {}\n}\n"
+    ));
+}

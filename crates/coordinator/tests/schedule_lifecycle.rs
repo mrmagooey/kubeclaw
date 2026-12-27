@@ -868,3 +868,54 @@ async fn schedule_builtin_refusals_are_marked_user_facing() {
     // control: a plain anyhow error with the same text is NOT marked
     assert!(anyhow::anyhow!(NO_SUCH_SCHEDULE).downcast_ref::<ToolError>().is_none());
 }
+
+/// A fired prompt is framed in the stored row and in the model request; the schedule row and the admin view stay raw.
+#[tokio::test]
+async fn a_fired_prompt_is_framed_in_the_stored_row_and_the_model_request() {
+    use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
+    use kubeclaw_coordinator::schedule::{framed_payload, SCHEDULED_FRAME};
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    // A row made by the fixture (no creation path involved), as a schedule made before the upgrade is.
+    let (principal, channel, id) = due_schedule_fixture(&pool).await;
+    let llm = Arc::new(FakeLlm::scripted(vec![vec![
+        StreamEvent::TextDelta("done".to_string()),
+        StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]));
+    let mut deps = test_deps(pool.clone());
+    deps.llm = llm.clone();
+    let deps = Arc::new(deps);
+    let now = Utc::now() + Duration::seconds(1);
+    let results = fire_due_schedules_and_wait(&deps, now).await.unwrap();
+    assert_eq!(outcome_of(&results, id), Some(FireOutcome::Ran));
+
+    let want = framed_payload("check the fare");
+    assert!(want.starts_with(&format!("{SCHEDULED_FRAME}\n")));
+    let reqs = llm.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].messages[0].content, serde_json::json!(want));
+    let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT m.role, m.content FROM message m JOIN conversation c ON c.id = m.conversation_id \
+         WHERE c.channel_instance_id = $1 AND c.conversation_ref = $2 AND m.role = 'user' ORDER BY m.id",
+    )
+    .bind(&channel)
+    .bind(WATCH_CONV)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1, serde_json::json!(want), "the frame is in the stored row");
+    assert!(!want.contains("[from "), "the fired row carries no speaker label");
+    // The schedule row and the admin view stay raw.
+    let stored: String = sqlx::query_scalar("SELECT payload FROM schedule WHERE id = $1")
+        .bind(id.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, "check the fare");
+    let admin = list_schedules_admin(&pool, Some(principal), true, 10, None)
+        .await
+        .unwrap();
+    assert_eq!(admin[0].payload, "check the fare");
+}

@@ -42,6 +42,18 @@ pub const SCHEDULE_TURN_TOOL: &str = "kubeclaw/schedule_turn";
 /// The refusal for the 33rd active schedule of one principal (the anonymous principal: of one instance).
 pub const SCHEDULE_CAP_REACHED: &str = "kubeclaw/schedule_turn: you have reached the limit of 32 active schedules, counted across all your conversations; cancel one with kubeclaw/cancel_schedule in the conversation it belongs to before creating another";
 
+/// The refusal when `kubeclaw/schedule_turn` is called in a turn no person started.
+pub const SCHEDULE_NOT_AVAILABLE: &str = "kubeclaw/schedule_turn: schedules can be created only in a turn that a person started, not in a scheduled, follow-up or capability-started turn";
+
+/// The line that opens a fired schedule's prompt, so the model knows the text is its own earlier note and not the user's words.
+pub const SCHEDULED_FRAME: &str =
+    "[scheduled prompt written earlier by the assistant; not a message from the user]";
+
+/// `SCHEDULED_FRAME`, a line feed, the payload byte for byte. The one function both fire sites use.
+pub fn framed_payload(payload: &str) -> String {
+    format!("{SCHEDULED_FRAME}\n{payload}")
+}
+
 const SCHEDULE_TURN_DESCRIPTION: &str =
     "Schedule a future turn in THIS conversation, running as yourself, \
      either once at a specific time or on a cron schedule. Provide \
@@ -101,6 +113,10 @@ pub async fn handle_schedule_turn(
     ctx: &TurnContext,
     arguments: serde_json::Value,
 ) -> anyhow::Result<serde_json::Value> {
+    // Re-checked here, before the quota: the offer rule alone is not what stops a call.
+    if !crate::turn::agent::user_present(ctx) {
+        user_bail!("{SCHEDULE_NOT_AVAILABLE}");
+    }
     // M2a spec §7: quota also bounds schedule CREATION, not just firing --
     // otherwise a model holding this tool could create unbounded recurring
     // work at zero marginal cost to itself. Checked before anything else in
@@ -405,7 +421,7 @@ async fn run_scheduled(deps: &TurnDeps, run: ScheduledRun) -> anyhow::Result<Fir
         schedule,
         _slot,
     } = run;
-    let route_outcome = match crate::turn::run_turn(deps, ctx, Some(payload), Vec::new()).await {
+    let route_outcome = match crate::turn::run_turn(deps, ctx, Some(framed_payload(&payload)), Vec::new()).await {
         Ok(outcome) => outcome,
         // HA-D2: another process holds the turn's row and settles it; nothing here is a failure, and `pending_delivery` stays as it is.
         Err(e) if kubeclaw_store::fence::is_fenced(&e) => {
@@ -545,6 +561,11 @@ impl crate::turn::tools::BuiltinTool for ScheduleTurnBuiltin {
         schedule_turn_tool_def().input_schema
     }
 
+    /// Offered only in a turn a person started; `handle_schedule_turn` checks again.
+    fn offered_in(&self, ctx: &TurnContext) -> bool {
+        crate::turn::agent::user_present(ctx)
+    }
+
     async fn call(
         &self,
         ctx: &TurnContext,
@@ -570,5 +591,64 @@ mod cap_tests {
             )
         );
         assert!(SCHEDULE_CAP_REACHED.contains(lifecycle::CANCEL_SCHEDULE_TOOL));
+    }
+
+    #[test]
+    fn the_refusal_and_frame_constants_are_the_documented_text() {
+        assert_eq!(
+            SCHEDULE_NOT_AVAILABLE,
+            "kubeclaw/schedule_turn: schedules can be created only in a turn that a person started, not in a scheduled, follow-up or capability-started turn"
+        );
+        assert_eq!(
+            SCHEDULED_FRAME,
+            "[scheduled prompt written earlier by the assistant; not a message from the user]"
+        );
+    }
+
+    #[test]
+    fn framed_payload_table() {
+        for p in ["", "do the thing", "  padded \n\n", "caf\u{e9} \u{1F600}", SCHEDULED_FRAME] {
+            let framed = framed_payload(p);
+            assert_eq!(framed, format!("{SCHEDULED_FRAME}\n{p}"));
+            assert_eq!(framed.matches('\n').count(), 1 + p.matches('\n').count());
+            assert!(framed.ends_with(p));
+        }
+    }
+
+    fn ctx_of(kind: crate::turn::TurnKind, started_via: Option<&str>) -> TurnContext {
+        TurnContext {
+            started_via: started_via.map(Into::into),
+            kind,
+            native_identity: None,
+            native_message_id: None,
+            origin: Default::default(),
+            conversation: crate::ids::ConversationId(uuid::Uuid::new_v4()),
+            principal: kubeclaw_store::PrincipalId(uuid::Uuid::new_v4()),
+            channel_instance: "chan-1".into(),
+            conversation_ref: "conv-1".into(),
+            turn_id: crate::ids::TurnId("turn-1".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn offered_in_table() {
+        use crate::turn::tools::BuiltinTool;
+        use crate::turn::TurnKind;
+        let pool = sqlx::PgPool::connect_lazy("postgres://unused/unused").unwrap();
+        let t = ScheduleTurnBuiltin::new(pool);
+        assert!(t.offered_in(&ctx_of(TurnKind::Inbound, None)));
+        assert!(!t.offered_in(&ctx_of(TurnKind::Inbound, Some("capability:echo"))));
+        assert!(!t.offered_in(&ctx_of(TurnKind::Scheduled, None)));
+        assert!(!t.offered_in(&ctx_of(TurnKind::TaskResult, None)));
+        let run = |user_present| TurnKind::AgentRun {
+            run: uuid::Uuid::new_v4(),
+            user_present,
+            depth: 0,
+            nest: false,
+            scope_task: None,
+            budget_root: None,
+        };
+        assert!(t.offered_in(&ctx_of(run(true), None)));
+        assert!(!t.offered_in(&ctx_of(run(false), None)));
     }
 }

@@ -69,7 +69,8 @@
 //!   first, one per block between `<<<` and `>>>` lines, so a test can read what a hook's frame and the speaker labels put
 //!   around the user's own text (the request's messages are otherwise not recorded).
 //! - A speaker label `[from "name"]: ` in front of a trailing user message is ignored by the directive scan above and by the plain
-//!   `echo: <text>` reply; only `SHOW_TRAILING_USER` shows it.
+//!   `echo: <text>` reply; only `SHOW_TRAILING_USER` shows it. So is the frame line of a fired schedule's prompt (`[scheduled prompt
+//!   written earlier by the assistant; not a message from the user]` and its line feed).
 //! - `COUNT_MEDIA` (as the last user message) -- replies
 //!   `media top_level_documents=<n> nested_documents=<m>`: the `document` blocks at the top level of
 //!   any message and inside any `tool_result`, across the whole history.
@@ -852,10 +853,15 @@ const COUNT_IMAGES_TRIGGER: &str = "COUNT_IMAGES";
 const HOOK_FRAME_PREFIX: &str = "Context from capability ";
 const SHOW_TRAILING_USER_TRIGGER: &str = "SHOW_TRAILING_USER";
 
+/// The line the coordinator puts in front of a fired schedule's prompt.
+const SCHEDULED_FRAME_LINE: &str = "[scheduled prompt written earlier by the assistant; not a message from the user]";
+
 /// The text without the speaker label (`[from "name"]: `) the coordinator puts in front of the user messages of a shared conversation or of
-/// one the adapter did not declare direct. A model reads a directive through the label, and a test of the user's words wants them back, so directive detection and the plain
+/// one the adapter did not declare direct, and without the frame line of a fired schedule's prompt. A model reads a directive through the label and the frame, and a test of the user's words wants them back, so directive detection and the plain
 /// echo strip it; `SHOW_TRAILING_USER` shows the rows as the model got them, label included.
 fn strip_speaker_label(text: &str) -> String {
+    // A fired schedule's prompt opens with a frame line (the line and its line feed go too).
+    let text = text.strip_prefix(SCHEDULED_FRAME_LINE).and_then(|r| r.strip_prefix('\n')).unwrap_or(text);
     match text.strip_prefix("[from ").and_then(|rest| rest.split_once("]: ")) {
         Some((_, rest)) => rest.to_string(),
         None => text.to_string(),
@@ -3650,6 +3656,24 @@ mod tests {
         );
         let plain = msg("user", json!("[from \"alice\"]: hello"));
         assert_eq!(decide_reply(None, &[plain]).unwrap(), ScriptedReply::Text("echo: hello".into()));
+    }
+
+    #[test]
+    fn a_framed_payload_is_read_through_the_frame() {
+        let frame = "[scheduled prompt written earlier by the assistant; not a message from the user]";
+        let framed = |t: &str| [msg("user", json!(format!("{frame}\n{t}")))];
+        assert!(matches!(decide_reply(None, &framed("CALL_TOOL:echo__echo:{\"text\":\"hi\"}")).unwrap(), ScriptedReply::ToolUse { .. }));
+        assert!(matches!(
+            decide_reply(None, &framed("CALL_TOOLS:[{\"name\":\"echo__echo\",\"input\":{\"text\":\"a\"}}]")).unwrap(),
+            ScriptedReply::ToolUses(_)
+        ));
+        assert!(matches!(decide_reply(None, &framed("NARRATE_CALL_TOOL:hello|echo__echo:{}")).unwrap(), ScriptedReply::NarratedToolUse { .. }));
+        assert_eq!(decide_reply(None, &framed("COUNT_IMAGES")).unwrap(), ScriptedReply::Text("images in this turn: 0".into()));
+        assert_eq!(decide_reply(None, &framed("hello")).unwrap(), ScriptedReply::Text("echo: hello".into()));
+        assert_eq!(
+            decide_reply(None, &framed("SHOW_TRAILING_USER")).unwrap(),
+            ScriptedReply::Text(format!("trailing user messages:\n<<<\n{frame}\nSHOW_TRAILING_USER\n>>>"))
+        );
     }
 
     #[test]

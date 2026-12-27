@@ -497,7 +497,11 @@ async fn resume_body(
         if view.cancelled_at.is_some() || view.failed_reason.is_some() {
             return Err(Stop::Refused(Outcome::Refused));
         }
-        (ResumeMode::Scratch, Some(view.payload), Vec::new())
+        (
+            ResumeMode::Scratch,
+            Some(crate::schedule::framed_payload(&view.payload)),
+            Vec::new(),
+        )
     } else {
         let (text, attachments) = load_input(deps, &ctx, &record)
             .await
