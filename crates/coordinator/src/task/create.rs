@@ -14,10 +14,15 @@ use kubeclaw_store::registry::TaskBudgetDecl;
 use kubeclaw_store::task::{self, CreateOutcome, NewTask, TaskRow};
 use serde_json::{json, Value};
 
+/// The reason of the deny audit row of a capability task start refused by the chain limit.
+const CHAIN_LIMIT_AUDIT_REASON: &str = "chain_limit_reached";
+
 enum Attach {
     Started(TaskRow),
     Existing(TaskRow),
     Replace(String),
+    /// The turn is deeper than the chain limit: the result is replaced and the call is `quota_exceeded`.
+    ChainRefused,
     Ignore,
 }
 
@@ -94,11 +99,10 @@ pub async fn attach_task(
                 row.description
             ),
         ),
-        Ok(Attach::Replace(text)) => {
-            if text == crate::turn::agent::CHAIN_LIMIT_REACHED {
-                failure = Some(crate::turn::failure::FailureCode::QuotaExceeded);
-            }
-            *result = error_result(&text);
+        Ok(Attach::Replace(text)) => *result = error_result(&text),
+        Ok(Attach::ChainRefused) => {
+            failure = Some(crate::turn::failure::FailureCode::QuotaExceeded);
+            *result = error_result(crate::turn::agent::CHAIN_LIMIT_REACHED);
         }
         Ok(Attach::Ignore) => {}
         Err(e) => {
@@ -143,7 +147,21 @@ async fn run(
         deps.live_turns.chain_depth(&ctx.turn_id.0),
         deps.turn_control.agent_run_limits().max_chain_depth,
     ) {
-        return Ok(Attach::Replace(crate::turn::agent::CHAIN_LIMIT_REACHED.to_string()));
+        // No task row exists, so the deny is audited directly (best effort, like `audit_task`).
+        if let Err(e) = kubeclaw_store::audit::insert_audit(
+            &deps.pool,
+            ctx.principal.0,
+            "invoke",
+            &format!("capability:{}", capability.name),
+            "deny",
+            CHAIN_LIMIT_AUDIT_REASON,
+            Some(&task::via_label("capability", &capability.name)),
+        )
+        .await
+        {
+            tracing::warn!(error = ?e, capability = ?capability.name, "writing the chain-limit audit row failed");
+        }
+        return Ok(Attach::ChainRefused);
     }
     // (3) Quota is charged to the ORIGINAL principal, never to the service principal. The decision selects
     // `refuse` for the insert, so it must precede `create_task`: a token is therefore spent even when a

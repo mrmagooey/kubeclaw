@@ -338,6 +338,13 @@ async fn jobs(pool: &PgPool) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM task WHERE source = 'job'").fetch_one(pool).await.unwrap()
 }
 
+async fn chain_audits(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE verdict = 'deny' AND reason = 'chain_limit_reached' AND resource = 'capability:echo' AND verb = 'invoke'")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 async fn capability_tasks(pool: &PgPool) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM task WHERE source = 'capability'").fetch_one(pool).await.unwrap()
 }
@@ -408,6 +415,7 @@ async fn a_capability_task_past_the_limit_is_refused_and_the_result_is_replaced(
     assert_eq!(capability_tasks(&w.pool).await, 1, "only the seeded task exists");
     assert_eq!(task_create_tokens(&w).await, 1.0, "no token spent");
     assert_eq!(failures(&w), [("echo__slow_task".to_string(), "quota_exceeded".to_string())]);
+    assert_eq!(chain_audits(&w.pool).await, 1, "exactly one deny row for the refused start");
 
     // Twin: at the limit the task starts and the call is not a failure.
     let twin = world(script(), limits(3)).await;
@@ -415,6 +423,7 @@ async fn a_capability_task_past_the_limit_is_refused_and_the_result_is_replaced(
     tick(&twin).await;
     assert!(parent_saw(&twin, "c1").contains("started"), "{}", parent_saw(&twin, "c1"));
     assert_eq!(capability_tasks(&twin.pool).await, 2);
+    assert_eq!(chain_audits(&twin.pool).await, 0, "no chain row at the limit");
     assert!(failures(&twin).is_empty());
 }
 
@@ -431,13 +440,14 @@ async fn a_duplicate_capability_retry_past_the_limit_answers_its_state() {
 }
 
 #[tokio::test]
-async fn the_refusal_holds_on_a_fresh_live_turns() {
+async fn one_follow_up_refuses_both_a_job_and_a_capability_start_past_the_limit() {
     // The depth comes from the stored rows: a world built after the rows were written (an empty `LiveTurns`) refuses.
     let w = world(vec![calls(&[("j1", "slow", json!({})), ("c1", "echo__slow_task", json!({}))]), text_turn("ok")], limits(1)).await;
     seeded(&w, "t1", 1).await;
     tick(&w).await;
     assert_eq!(parent_saw(&w, "j1"), CHAIN_LIMIT_REACHED);
     assert_eq!(parent_saw(&w, "c1"), CHAIN_LIMIT_REACHED);
+    assert_eq!(chain_audits(&w.pool).await, 1, "the Job refusal wrote none; the capability one wrote one");
 }
 
 #[test]
