@@ -28,7 +28,7 @@ static LABELLED_TURNS: Counter = Counter::new(
 
 static HISTORY_READS: CounterVec = CounterVec::new(
     "kubeclaw_speaker_history_reads_total",
-    "Turns with a conversation summary, by what the speaker-label rule did about the summarised rows: skipped (no read needed), hit (sender groups from this coordinator's cache), miss (read from the database and cached), truncated (more than 1000 senders: labels on, nothing cached).",
+    "Turns with a conversation summary, by what the speaker-label rule did about the summarised rows: skipped (no read needed), hit (sender groups from this coordinator's cache), miss (read from the database and cached), truncated (more than 1000 senders: labels on, the result cached as such).",
     &["result"],
 );
 
@@ -381,33 +381,41 @@ fn hashed(rows: Vec<SenderGroupRow>) -> Vec<HashedGroup> {
         .collect()
 }
 
-/// Most conversations the sender cache remembers.
+/// Most entries the sender cache remembers (one per conversation and summary point).
 const CACHE_ENTRIES: usize = 512;
+
+/// What the rows a summary folded away hold: their sender groups, or a note that there were more than [`SUMMARISED_SENDERS_MAX`]
+/// (many senders, so labels are on, and the groups are not kept).
+#[derive(Debug, Clone)]
+enum Summarised {
+    Groups(std::sync::Arc<Vec<HashedGroup>>),
+    Truncated,
+}
 
 /// The summarised senders of recent summaries on this coordinator, keyed by (conversation, `covers_through`): a summary's rows never
 /// change (a row is only retracted in place), so an entry is valid for as long as its summary is the latest. Bounded, oldest
 /// inserted dropped first; a coordinator that restarts or never saw the summary reads the rows again.
 #[derive(Default)]
 struct SenderCache {
-    map: std::collections::HashMap<(uuid::Uuid, i64), std::sync::Arc<Vec<HashedGroup>>>,
+    map: std::collections::HashMap<(uuid::Uuid, i64), Summarised>,
     order: std::collections::VecDeque<(uuid::Uuid, i64)>,
 }
 
 impl SenderCache {
-    fn get(&self, key: (uuid::Uuid, i64)) -> Option<std::sync::Arc<Vec<HashedGroup>>> {
+    fn get(&self, key: (uuid::Uuid, i64)) -> Option<Summarised> {
         self.map.get(&key).cloned()
     }
 
-    /// Keeps `rows` under `key` and returns them; a truncated result (more than [`SUMMARISED_SENDERS_MAX`] groups) is returned and
-    /// not kept.
-    fn remember(
-        &mut self,
-        key: (uuid::Uuid, i64),
-        rows: Vec<HashedGroup>,
-    ) -> std::sync::Arc<Vec<HashedGroup>> {
-        let rows = std::sync::Arc::new(rows);
-        if rows.len() > SUMMARISED_SENDERS_MAX || self.map.contains_key(&key) {
-            return rows;
+    /// Keeps `rows` under `key` and returns them. A result of more than [`SUMMARISED_SENDERS_MAX`] groups is kept as
+    /// [`Summarised::Truncated`] only, so such a conversation does not read its rows again on every turn.
+    fn remember(&mut self, key: (uuid::Uuid, i64), rows: Vec<HashedGroup>) -> Summarised {
+        let value = if rows.len() > SUMMARISED_SENDERS_MAX {
+            Summarised::Truncated
+        } else {
+            Summarised::Groups(std::sync::Arc::new(rows))
+        };
+        if self.map.contains_key(&key) {
+            return value;
         }
         while self.map.len() >= CACHE_ENTRIES {
             match self.order.pop_front() {
@@ -417,9 +425,9 @@ impl SenderCache {
                 None => break,
             }
         }
-        self.map.insert(key, rows.clone());
+        self.map.insert(key, value.clone());
         self.order.push_back(key);
-        rows
+        value
     }
 }
 
@@ -431,16 +439,21 @@ fn cache() -> std::sync::MutexGuard<'static, SenderCache> {
 }
 
 /// The distinct senders of the rows a summary folded away (`id <= covers`): from this coordinator's cache, else one grouped read. More
-/// than [`SUMMARISED_SENDERS_MAX`] groups come back as is, so the caller can label at once. The lock is never held across the read.
+/// than [`SUMMARISED_SENDERS_MAX`] groups come back as [`Summarised::Truncated`], so the caller can label at once. The lock is never
+/// held across the read.
 async fn summarised_senders(
     pool: &sqlx::PgPool,
     conv: kubeclaw_store::conversation::ConversationId,
     covers: i64,
-) -> anyhow::Result<std::sync::Arc<Vec<HashedGroup>>> {
+) -> anyhow::Result<Summarised> {
     let key = (conv.0, covers);
     let cached = cache().get(key);
     if let Some(hit) = cached {
-        HISTORY_READS.inc(&["hit"]);
+        HISTORY_READS.inc(&[if matches!(hit, Summarised::Truncated) {
+            "truncated"
+        } else {
+            "hit"
+        }]);
         return Ok(hit);
     }
     let rows = summarised_sender_groups(pool, conv, covers).await?;
@@ -510,7 +523,10 @@ async fn labels_with_history(
         return Ok(loaded_apply);
     }
     let summarised = summarised_senders(pool, conv, covers).await?;
-    Ok(merged_labels_apply(owner, actor, loaded, &summarised))
+    Ok(match summarised {
+        Summarised::Truncated => true,
+        Summarised::Groups(groups) => merged_labels_apply(owner, actor, loaded, &groups),
+    })
 }
 
 /// Decides, once per turn, whether labels apply and names the acting principal. A failure to read the owner or the username fails the
@@ -1397,12 +1413,22 @@ mod tests {
             .collect()
     }
 
+    fn groups(s: Summarised) -> std::sync::Arc<Vec<HashedGroup>> {
+        match s {
+            Summarised::Groups(g) => g,
+            Summarised::Truncated => panic!("truncated"),
+        }
+    }
+
     #[test]
     fn cache_returns_the_same_entry_and_evicts_the_oldest() {
         let mut c = SenderCache::default();
         let key = |i: u128| (Uuid::from_u128(i), 7);
-        let first = c.remember(key(0), grow(2));
-        assert!(std::sync::Arc::ptr_eq(&first, &c.get(key(0)).unwrap()));
+        let first = groups(c.remember(key(0), grow(2)));
+        assert!(std::sync::Arc::ptr_eq(
+            &first,
+            &groups(c.get(key(0)).unwrap())
+        ));
         for i in 1..=CACHE_ENTRIES as u128 {
             c.remember(key(i), grow(1));
         }
@@ -1415,14 +1441,15 @@ mod tests {
     }
 
     #[test]
-    fn a_truncated_result_is_not_cached() {
+    fn a_truncated_result_is_cached_as_a_sentinel_without_its_groups() {
         let mut c = SenderCache::default();
         let key = (Uuid::from_u128(1), 5);
-        let rows = c.remember(key, grow(SUMMARISED_SENDERS_MAX as i64 + 1));
-        assert_eq!(rows.len(), SUMMARISED_SENDERS_MAX + 1);
-        assert!(c.get(key).is_none());
-        c.remember(key, grow(SUMMARISED_SENDERS_MAX as i64));
-        assert!(c.get(key).is_some());
+        let got = c.remember(key, grow(SUMMARISED_SENDERS_MAX as i64 + 1));
+        assert!(matches!(got, Summarised::Truncated));
+        assert!(matches!(c.get(key), Some(Summarised::Truncated)));
+        let key2 = (Uuid::from_u128(1), 6);
+        c.remember(key2, grow(SUMMARISED_SENDERS_MAX as i64));
+        assert_eq!(groups(c.get(key2).unwrap()).len(), SUMMARISED_SENDERS_MAX);
     }
 
     /// One group per (principal, identity) pair of `rows`, as the grouped statement returns them.
