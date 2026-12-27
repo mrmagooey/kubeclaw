@@ -482,6 +482,8 @@ pub trait GatewayApprover: Send + Sync {
 pub struct GatewayState {
     pub pool: PgPool,
     pub policy: Arc<dyn PolicyEngine + Send + Sync>,
+    /// The signing keyring. The verifying snapshot below is built from it once at startup, so key rotation needs a
+    /// restart and this field must not be reassigned.
     pub keyring: KeyRing,
     /// The verify-only view of `keyring`, built once: the unauthenticated registry and report routes verify a bearer
     /// on every request and must not rebuild the key map each time. `keyring` is fixed for the life of the state.
