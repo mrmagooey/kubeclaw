@@ -969,6 +969,38 @@ mod tests {
         assert_eq!(ok.expect("slot freed"), Some((200, "ok".into())));
     }
 
+    /// A head far under `MAX_HEAD_BUFFER` is served and one far over it is refused with 431 (neither size is near the boundary, so
+    /// how the bytes are read cannot change the outcome).
+    #[tokio::test]
+    async fn a_16_kib_head_is_served_and_a_256_kib_head_is_refused() {
+        let r = rig(limits(5000, 20_000, 2)).await;
+        for (pad, expect_ok) in [(16 * 1024, true), (256 * 1024, false)] {
+            let mut s = TcpStream::connect(r.addr).await.unwrap();
+            let mut head = b"GET /get HTTP/1.1\r\nHost: t\r\nX-Pad: ".to_vec();
+            head.extend(std::iter::repeat_n(b'a', pad));
+            head.extend_from_slice(b"\r\n\r\n");
+            // The server may close before the whole head is written; that is fine.
+            let _ = s.write_all(&head).await;
+            if expect_ok {
+                let got = tokio::time::timeout(Duration::from_secs(3), read_response(&mut s)).await;
+                assert_eq!(
+                    got.expect("answered"),
+                    Some((200, "ok".into())),
+                    "{pad} bytes"
+                );
+            } else {
+                let (_, got) = closed_after(&mut s, Duration::from_secs(3))
+                    .await
+                    .expect("the connection is closed");
+                let text = String::from_utf8_lossy(&got).to_string();
+                assert!(
+                    text.starts_with("HTTP/1.1 431"),
+                    "431 expected for {pad} bytes, got {text:?}"
+                );
+            }
+        }
+    }
+
     async fn connect_from(local: &str, to: SocketAddr) -> TcpStream {
         let sock = tokio::net::TcpSocket::new_v4().unwrap();
         sock.bind(format!("{local}:0").parse().unwrap()).unwrap();

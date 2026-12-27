@@ -3181,9 +3181,7 @@ struct TenantDir {
 
 impl TenantDir {
     fn new(name: &str) -> TenantDir {
-        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let id = format!("render-{name}-{}-{seq}", std::process::id());
+        let id = unique_render_id(name);
         let root = repo_root().join("e2e/target").join(&id);
         let guard = RemoveDir(root.clone());
         std::fs::create_dir_all(root.join(name)).expect("fixture dir");

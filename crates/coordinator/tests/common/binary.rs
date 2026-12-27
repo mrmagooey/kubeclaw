@@ -233,22 +233,24 @@ impl Coordinator {
         let mut retries = 0;
         loop {
             if let Some(st) = self.exited() {
-                if !st.success()
-                    && retries < BIND_RETRIES
-                    && self.log().contains("Address already in use")
-                {
-                    retries += 1;
-                    eprintln!("coordinator lost a port race ({st}); starting it again (attempt {retries})\n{}", self.log());
-                    self.relaunch();
-                    continue;
-                }
-                // The last line first: a CI annotation keeps only the start of a message, and the cause is at the end of the log.
+                // The last non-empty line first: a CI annotation keeps only the start of a message, and the cause is at the end of
+                // the log. A bind failure is the process's last words, so only that line enables a retry.
                 let log = self.log();
                 let last = log
                     .lines()
                     .rev()
                     .find(|l| !l.trim().is_empty())
-                    .unwrap_or("(empty log)");
+                    .unwrap_or("(empty log)")
+                    .to_string();
+                if !st.success()
+                    && retries < BIND_RETRIES
+                    && last.contains("Address already in use")
+                {
+                    retries += 1;
+                    eprintln!("coordinator lost a port race ({st}); starting it again (attempt {retries})\n{log}");
+                    self.relaunch();
+                    continue;
+                }
                 panic!("coordinator exited before ready: {st}; last log line: {last}\n{log}");
             }
             if matches!(http_get(&self.blob, "/readyz"), Some((200, _))) {
