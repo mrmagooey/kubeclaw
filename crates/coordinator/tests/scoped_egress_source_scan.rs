@@ -307,3 +307,27 @@ fn the_capability_rule_of_effective_tools_reads_the_flag() {
             .contains("scoped &&")
     );
 }
+
+#[test]
+fn add_task_scoped_passes_the_computed_flag() {
+    let sources = production_sources();
+    let (_, src) = sources
+        .iter()
+        .find(|(n, _)| n == "turn/agent/mod.rs")
+        .unwrap();
+    let start = src.find("async fn add_task_scoped(").unwrap();
+    let body = &src[start..src[start..].find("\n}\n").map_or(src.len(), |e| start + e)];
+    assert!(
+        body.contains("EffectiveRules { approval_reachable, scoped,"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("scoped: false") && !body.contains("scoped: true"),
+        "{body}"
+    );
+    // The caller hands it the computed value.
+    assert!(src.contains("add_task_scoped(deps, ctx, &profile, (approval_reachable, scoped),"));
+    // Positive control.
+    assert!(!"EffectiveRules { approval_reachable, scoped: false, ..d }"
+        .contains("EffectiveRules { approval_reachable, scoped,"));
+}

@@ -4505,7 +4505,7 @@ async fn a_failed_scope_lookup_at_restart_counts_as_scoped() {
 
 /// A model-started background run (the only kind that nests) that names `rag__search` exactly, and whose first model answer starts a nested foreground run; returns
 /// the tools the nested `*` run's first model request was offered.
-async fn nested_run_offering(scoped: bool) -> Vec<String> {
+async fn nested_world(scoped: bool) -> (W, Uuid) {
     let w = scoped_world_with(Opts {
         events: vec![
             common::tool_call(
@@ -4543,10 +4543,99 @@ async fn nested_run_offering(scoped: bool) -> Vec<String> {
         .execute(&w.pool)
         .await
         .unwrap();
+    (w, id)
+}
+
+async fn nested_run_offering(scoped: bool) -> Vec<String> {
+    let (w, id) = nested_world(scoped).await;
     run_pending(&w).await;
     assert_eq!(run_status(&w.pool, id).await, "completed");
     assert_eq!(w.llm.requests().len(), 3, "outer, nested, outer again");
     offered(&w, 1)
+}
+
+/// The context of a run of `outer`'s task calling a tool in the turn of `root`.
+async fn in_run(
+    w: &W,
+    root: &kubeclaw_coordinator::turn::TurnContext,
+    outer: Uuid,
+) -> kubeclaw_coordinator::turn::TurnContext {
+    let mut c = common::turn_ctx(&w.pool, w.alice, "chan-1", "thread-1").await;
+    c.turn_id = root.turn_id.clone();
+    c.kind = kubeclaw_coordinator::turn::TurnKind::AgentRun {
+        run: outer,
+        user_present: false,
+        depth: 0,
+        nest: true,
+        scope_task: Some(outer),
+        budget_root: None,
+    };
+    c
+}
+
+#[tokio::test]
+async fn a_failed_scope_lookup_at_nested_admission_refuses_the_run() {
+    use kubeclaw_coordinator::turn::TurnContext;
+    let w = scoped_world().await;
+    let mut req = request(&w, "outer");
+    req.target_scope = Some(scope_body());
+    let outer = started(start(&w, req).await).run.row.id;
+    // A model-started call of `run_agent` made by a run of that scoped task.
+    let root = common::turn_ctx(&w.pool, w.alice, "chan-1", "thread-1").await;
+    let _live = w
+        .deps
+        .live_turns
+        .register(&root.turn_id.0, root.principal, 0, 4)
+        .unwrap();
+    let listed = kubeclaw_coordinator::turn::tools::visible_tool_list(
+        &w.pool,
+        w.deps.policy.as_ref(),
+        &root,
+        &w.deps.builtins,
+        w.deps.capabilities.as_ref(),
+        w.deps.keyring.as_ref(),
+        Duration::from_secs(60),
+        &kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
+    )
+    .await
+    .unwrap();
+    let tool = listed
+        .iter()
+        .find(|t| t.name == "kubeclaw/run_agent")
+        .expect("run_agent is offered");
+    let args = json!({"profile": "general", "task": "inner"});
+    let admit = |c: TurnContext| {
+        let (w, listed, args) = (&w, &listed, &args);
+        async move {
+            kubeclaw_coordinator::turn::agent::admit(&w.deps, &c, listed, tool, "toolu_x", args)
+                .await
+        }
+    };
+    let ok = admit(in_run(&w, &root, outer).await)
+        .await
+        .unwrap()
+        .expect("positive control: a readable scope admits");
+    assert!(
+        !ok.effective.iter().any(|t| t == "rag__search")
+            && ok.effective.iter().any(|t| t == "plain"),
+        "scoped: {:?}",
+        ok.effective
+    );
+    // The stored scope stops parsing (the trigger is off only to plant it).
+    sqlx::query("ALTER TABLE task DISABLE TRIGGER task_target_scope_immutable")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE task SET target_scope = '{\"targets\": [{\"host\": \"not a host\"}]}'::jsonb WHERE target_scope IS NOT NULL")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let before = run_snapshot(&w).await;
+    assert!(
+        admit(in_run(&w, &root, outer).await).await.is_err(),
+        "an unreadable scope refuses the admission instead of counting as unscoped"
+    );
+    assert_eq!(run_snapshot(&w).await, before, "no run row was written");
 }
 
 #[tokio::test]
