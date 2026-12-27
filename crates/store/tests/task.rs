@@ -3309,3 +3309,34 @@ async fn an_extension_after_the_task_ended_is_not_live_never_extended() {
     let after = task::get_task(&w.pool, row.id).await.unwrap().unwrap();
     assert_eq!((after.status, after.deadline_at), (TaskStatus::Completed, row.deadline_at));
 }
+
+#[tokio::test]
+async fn nested_cap_member_reads_only_capability_rows() {
+    let w = world().await;
+    for (name, uses) in [("rag", json!({"llm": true, "nested_calls_per_task": 7})), ("plain", json!({}))] {
+        sqlx::query("INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses) VALUES ($1, $2, $3, '{}', '{}', $4)")
+            .bind(name)
+            .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+            .bind(format!("http://{name}:8080/mcp"))
+            .bind(uses)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    let cap_task = created(&w, "rag", "ext-1").await.id;
+    let plain_task = created(&w, "plain", "ext-2").await.id;
+    let job_id = uuid::Uuid::new_v4();
+    let job_ext = task::job_external_id(job_id);
+    let mut job = nt(&w, "rag", &job_ext);
+    job.source = "job";
+    job.id = Some(job_id);
+    job.global_cap = Some(1000);
+    let job_task = match task::create_task(&w.pool, &job).await.unwrap() {
+        CreateOutcome::Created(row) => row.id,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    assert_eq!(task::nested_cap_member(&w.pool, cap_task).await.unwrap(), Some(7));
+    assert_eq!(task::nested_cap_member(&w.pool, job_task).await.unwrap(), None, "a job row is never read");
+    assert_eq!(task::nested_cap_member(&w.pool, plain_task).await.unwrap(), None, "no member");
+    assert_eq!(task::nested_cap_member(&w.pool, TaskId(uuid::Uuid::new_v4())).await.unwrap(), None, "no row");
+}

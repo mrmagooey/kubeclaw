@@ -1576,6 +1576,20 @@ pub enum TaskBudget {
     NotRunning,
 }
 
+/// The operator-set `uses.nested_calls_per_task` of the capability a task belongs to: one statement joining the task and its
+/// capability manifest. No row, a task that is not a capability task, or a manifest without the member is `None`; a database
+/// error is an `Err` (the caller must not fall back to a larger limit).
+pub async fn nested_cap_member(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<u32>> {
+    let row: Option<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT m.name, m.uses FROM task t JOIN capability_manifest m ON m.name = t.capability \
+         WHERE t.id = $1 AND t.source = 'capability'",
+    )
+    .bind(id.0)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|(name, uses)| crate::registry::uses_from_db("capability", &name, uses).nested_calls_per_task))
+}
+
 /// One atomic statement (R16): the liveness check and the budget increment are the same `UPDATE`.
 pub async fn consume_task_budget(
     pool: &PgPool,

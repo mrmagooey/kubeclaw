@@ -1426,6 +1426,20 @@ pub(crate) async fn admit_target_check(
     Ok(())
 }
 
+/// The nested-call limit that applies to a task: the capability's `uses.nested_calls_per_task` narrowing the deployment value.
+pub(crate) fn effective_nested_cap(member: Option<u32>, deployment: u32) -> u32 {
+    member.map_or(deployment, |m| m.min(deployment))
+}
+
+/// The effective nested-call limit of a task, read once per call from its capability's manifest. A store error is an error, never
+/// the deployment value.
+pub(crate) async fn task_nested_cap(state: &GatewayState, task_id: kubeclaw_store::task::TaskId) -> Result<u32, Reason> {
+    let member = kubeclaw_store::task::nested_cap_member(&state.pool, task_id)
+        .await
+        .map_err(internal("gateway nested cap read failed"))?;
+    Ok(effective_nested_cap(member, state.config.max_nested_calls_per_task))
+}
+
 /// The charge phase, N1 step 8: the per-turn or per-task nested budget, then the quota for `charge`. A `None` charge spends nothing.
 /// The 8-then-9 order is deliberate (spec §4.7): a quota-refused call has already consumed nested budget, and its `allow` audit row
 /// from step 7 means "authorized", not "served".
@@ -1451,11 +1465,8 @@ pub(crate) async fn admit_target_charge(
     // Step 8 for a task: the per-task counter is a database statement that is also the liveness check (R16).
     if claims.mode == DelegationMode::Task && charge.is_some() {
         let task_id = task_id_of(claims).ok_or(Reason::BadToken)?;
-        match kubeclaw_store::task::consume_task_budget(
-            &state.pool,
-            task_id,
-            state.config.max_nested_calls_per_task,
-        )
+        let cap = task_nested_cap(state, task_id).await?;
+        match kubeclaw_store::task::consume_task_budget(&state.pool, task_id, cap)
         .await
         .map_err(internal("gateway task budget failed"))?
         {
@@ -1517,7 +1528,8 @@ pub(crate) async fn precheck_target_charge(
     }
     if claims.mode == DelegationMode::Task {
         let task_id = task_id_of(claims).ok_or(Reason::BadToken)?;
-        match kubeclaw_store::task::task_budget_remaining(&state.pool, task_id, state.config.max_nested_calls_per_task)
+        let cap = task_nested_cap(state, task_id).await?;
+        match kubeclaw_store::task::task_budget_remaining(&state.pool, task_id, cap)
             .await
             .map_err(internal("gateway task budget read failed"))?
         {
@@ -1679,6 +1691,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn effective_nested_cap_is_the_minimum() {
+        assert_eq!(effective_nested_cap(None, 256), 256);
+        assert_eq!(effective_nested_cap(Some(2), 256), 2);
+        assert_eq!(effective_nested_cap(Some(256), 256), 256);
+        assert_eq!(effective_nested_cap(Some(1000), 3), 3);
+    }
+
+    #[test]
     fn the_service_guard_switch_defaults_on_and_rejects_noise() {
         assert!(parse_service_guards(None).unwrap());
         assert!(parse_service_guards(Some("on".into())).unwrap());
@@ -1737,6 +1757,13 @@ mod tests {
             "http://127.0.0.1:1",
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_store_error_reading_the_cap_is_internal_not_a_larger_cap() {
+        let state = bare_state().await;
+        let got = task_nested_cap(&state, kubeclaw_store::task::TaskId(uuid::Uuid::new_v4())).await;
+        assert!(matches!(got, Err(Reason::Internal)), "{got:?}");
     }
 
     #[tokio::test]

@@ -7099,6 +7099,111 @@ async fn a_spent_turn_budget_with_a_pinned_tool_is_budget_exceeded_with_no_listi
     assert_eq!(rec.calls().len(), dialled, "and not dialled");
 }
 
+async fn set_nested_member(gw: &Gw, member: Option<i64>) {
+    let q = match member {
+        Some(_) => "UPDATE capability_manifest SET uses = uses || jsonb_build_object('nested_calls_per_task', $1::int) WHERE name = 'rag'",
+        None => "UPDATE capability_manifest SET uses = uses - 'nested_calls_per_task' WHERE name = 'rag'",
+    };
+    let mut query = sqlx::query(q);
+    if let Some(m) = member {
+        query = query.bind(m as i32);
+    }
+    query.execute(&gw.pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_manifest_member_lowers_the_task_cap() {
+    let gw = start(cfg(), None).await;
+    let user = task_user(&gw, json!({"llm": true, "nested_calls_per_task": 2}), &["llm:messages"]).await;
+    let id = new_task(&gw, user, "m-1").await;
+    let tok = task_token(&gw, user, id);
+    for n in 1..=2 {
+        assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED, "call {n}");
+    }
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert_eq!(s, 429, "{v}");
+    assert!(msg(&v).starts_with("task_budget_exceeded"), "{v}");
+}
+
+#[tokio::test]
+async fn a_member_above_the_deployment_value_is_ignored() {
+    let mut c = cfg();
+    c.max_nested_calls_per_task = 3;
+    let gw = start(c, None).await;
+    let user = task_user(&gw, json!({"llm": true, "nested_calls_per_task": 1000}), &["llm:messages"]).await;
+    let id = new_task(&gw, user, "m-2").await;
+    let tok = task_token(&gw, user, id);
+    for n in 1..=3 {
+        assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED, "call {n}");
+    }
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert_eq!(s, 429, "{v}");
+    assert!(msg(&v).starts_with("task_budget_exceeded"), "{v}");
+}
+
+#[tokio::test]
+async fn a_missing_manifest_falls_back_to_the_deployment_value() {
+    // A manifest without the member (the default) keeps the deployment value; so does a task whose manifest row is gone.
+    let mut c = cfg();
+    c.max_nested_calls_per_task = 2;
+    let gw = start(c, None).await;
+    let user = task_user(&gw, json!({"llm": true}), &["llm:messages"]).await;
+    let id = new_task(&gw, user, "m-3").await;
+    let tok = task_token(&gw, user, id);
+    assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED);
+    assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED);
+    assert_eq!(post_tok(&gw, &tok, &body()).await.0, 429, "the deployment value of 2 applies");
+    assert_eq!(
+        kubeclaw_store::task::nested_cap_member(&gw.pool, kubeclaw_store::task::TaskId(Uuid::new_v4())).await.unwrap(),
+        None,
+        "no task row at all"
+    );
+}
+
+#[tokio::test]
+async fn lowering_the_member_refuses_a_running_task_at_once_and_raising_it_frees_it() {
+    let gw = start(cfg(), None).await;
+    let user = task_user(&gw, json!({"llm": true, "nested_calls_per_task": 5}), &["llm:messages"]).await;
+    let id = new_task(&gw, user, "m-4").await;
+    let tok = task_token(&gw, user, id);
+    for n in 1..=2 {
+        assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED, "call {n}");
+    }
+    set_nested_member(&gw, Some(2)).await;
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert_eq!(s, 429, "{v}");
+    assert!(msg(&v).starts_with("task_budget_exceeded"), "{v}");
+    set_nested_member(&gw, Some(4)).await;
+    assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED, "raising frees the task");
+    set_nested_member(&gw, None).await;
+    assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED, "removing the member restores the deployment value");
+}
+
+#[tokio::test]
+async fn the_precheck_uses_the_same_cap() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::default().with_tools(&ep("echo"), &["send"])).await;
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "rag", json!({"capabilities": ["echo"], "nested_calls_per_task": 1})).await;
+    insert_user(&gw.pool, "svc:rag", "service").await;
+    insert_capability(&gw.pool, "echo", json!({})).await;
+    grant(&gw.pool, "user", &user.to_string(), "capability:echo").await;
+    grant(&gw.pool, "channel_instance", "chan", "capability:echo").await;
+    sqlx::query("UPDATE capability_manifest SET tools = $1 WHERE name = 'echo'")
+        .bind(json!({"pins": {"send": pin_of("send")}}))
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    kubeclaw_store::conversation::load_or_create_conversation(&gw.pool, "chan", "conv").await.unwrap();
+    let spent = new_task(&gw, user, "m-5").await;
+    kubeclaw_store::task::consume_task_budget(&gw.pool, spent, 1).await.unwrap();
+    let (s, v) = call(&gw, &task_token(&gw, user, spent), "echo__send").await;
+    assert_eq!(s, 429, "{v}");
+    assert!(msg(&v).starts_with("task_budget_exceeded"), "{v}");
+    assert!(rec.list_identities.lock().unwrap().is_empty(), "no listing dial");
+    assert!(rec.calls().is_empty(), "no dial");
+}
+
 #[tokio::test]
 async fn a_spent_task_budget_with_a_pinned_tool_is_task_budget_exceeded_with_no_listing_dial() {
     let mut c = cfg();

@@ -105,7 +105,15 @@ pub fn uses_name_errors(own_name: &str, uses: &Uses) -> Vec<String> {
         }
     }
     task_budget_errors(uses, &mut errs);
+    if uses.nested_calls_per_task.is_some_and(|n| !nested_calls_in_range(n)) {
+        errs.push("uses.nested_calls_per_task must be an integer from 1 to 100000".to_string());
+    }
     errs
+}
+
+/// `uses.nested_calls_per_task` range: 1 to 100000.
+fn nested_calls_in_range(n: u32) -> bool {
+    (1..=100_000).contains(&n)
 }
 
 /// `uses.task_budget` (spec TQ3): at least one member, each from 1 to 1000000000000.
@@ -4551,6 +4559,23 @@ mod agent_profile_tests {
     #[test]
     fn capability_not_selected_by_the_profile_is_not_checked() {
         assert!(uw(&["other__*"], &[("y", &["z"])]).is_empty());
+    }
+
+    #[test]
+    fn nested_calls_range() {
+        for (n, ok) in [(0u32, false), (1, true), (100_000, true), (100_001, false)] {
+            assert_eq!(nested_calls_in_range(n), ok, "{n}");
+        }
+    }
+
+    #[test]
+    fn uses_nested_calls_validation_text() {
+        let with = |n: u32| Uses { nested_calls_per_task: Some(n), ..Default::default() };
+        assert!(uses_name_errors("c", &with(5)).is_empty());
+        let msg = "uses.nested_calls_per_task must be an integer from 1 to 100000".to_string();
+        assert_eq!(uses_name_errors("c", &with(0)), vec![msg.clone()]);
+        assert_eq!(uses_name_errors("c", &with(100_001)), vec![msg]);
+        assert!(uses_name_errors("c", &Uses::default()).is_empty());
     }
 
     #[test]

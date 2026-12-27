@@ -266,6 +266,7 @@ pub(crate) async fn start(
     let scope_required = uses
         .agent_entry(&body.profile)
         .is_some_and(kubeclaw_store::registry::AgentUse::scoped);
+    let max_nested_calls = super::task_nested_cap(state, parent_task).await?;
     let outcome = launcher
         .start_background(BackgroundRunRequest {
             principal,
@@ -278,7 +279,7 @@ pub(crate) async fn start(
             idempotency_key,
             ceiling,
             approvals,
-            max_nested_calls: state.config.max_nested_calls_per_task,
+            max_nested_calls,
             target_scope: body.target_scope,
             scope_required,
         })
