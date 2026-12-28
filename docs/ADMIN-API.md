@@ -133,7 +133,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `invalid_capacity` | 400 | - | the quota capacity is not valid |
 | `invalid_channel_instance` | 400 | - | the channel instance does not validate |
 | `invalid_content_type` | 400 | - | the body needs `Content-Type: application/json` |
-| `invalid_capability` | 400 | - | the capability filter is not a capability name |
+| `invalid_capability` | 400 | - | the capability filter or path segment is not a capability name |
 | `invalid_conversation` | 400 | - | the conversation filter is not valid |
 | `invalid_cursor` | 400 | - | the cursor is not one this server issued for this list |
 | `invalid_date` | 400 | - | a date is not `YYYY-MM-DD` |
