@@ -1184,7 +1184,7 @@ async fn a_deny_message_is_sanitised_in_the_end_and_history_and_absent_from_audi
     );
     assert!(
         !logs.contains("SECRET-NOTE"),
-        "the message is third-party text: debug only, never info"
+        "the message is capability-authored text: debug only, never info"
     );
 }
 

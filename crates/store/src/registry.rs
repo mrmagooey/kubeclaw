@@ -449,7 +449,7 @@ pub struct Upstream {
 
 /// Reads `capability_manifest.upstream`. SQL NULL and JSON null are "no upstream". Any other value that is not exactly
 /// `{"credential": "<non-empty string>"}` is returned as an `Upstream` with an EMPTY credential, never as `None`: a damaged column
-/// must not turn an upstream-routed capability into a direct one (that would send the KubeClaw identity token to a third party).
+/// must not turn an upstream-routed capability into a direct one (that would send the KubeClaw identity token to an external server).
 /// Consumers refuse an empty credential.
 pub fn upstream_from_db(capability: &str, value: Option<serde_json::Value>) -> Option<Upstream> {
     let v = value.filter(|v| !v.is_null())?;

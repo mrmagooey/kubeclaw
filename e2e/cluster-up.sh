@@ -34,11 +34,11 @@
 # Overlap (docs/specs/2026-10-27-v2-test-speed.md): steps that do not depend on each other run as background jobs
 # (harness-lib.sh harness_bg / harness_wait: each is waited on by PID, its log replayed, and a failure ends this script;
 # an EXIT trap kills any still running). Dependency order:
-#   image build + third-party prefetch (host)  ||  profile delete + minikube start
+#   image build + external prefetch (host)  ||  profile delete + minikube start
 #   image load into the node, conduit pull, host fixtures  ||  Cilium readiness + cilium-kernel-compat.sh
 #   registry push (needs the load and a ready CNI), secret backends `pre`, Secrets, overlay apply, rollouts
-# Third-party images (dex, vault, coredns, go-httpbin, busybox) come from the host daemon in the same docker save | docker
-# load stream as the e2e images (build-images.sh THIRD_PARTY_IMAGES), so a fresh node pulls none of them.
+# External images (dex, vault, coredns, go-httpbin, busybox) come from the host daemon in the same docker save | docker
+# load stream as the e2e images (build-images.sh EXTERNAL_IMAGES), so a fresh node pulls none of them.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -144,7 +144,7 @@ harness_wait prefetch
 # pull left (conduit is digest-pinned; see build-images.sh) and the host-side fixtures run while Cilium initialises.
 # They compete with Cilium's I/O-bound init for disk, so the Cilium wait below can be somewhat longer than when it ran
 # alone; the steps it overlaps used to run strictly after it.
-echo "== loading the e2e + third-party images (HOST docker daemon, cached) into minikube's docker daemon, in the background =="
+echo "== loading the e2e + external images (HOST docker daemon, cached) into minikube's docker daemon, in the background =="
 harness_bg load "${SCRIPT_DIR}/build-images.sh" --load-only "${PROFILE}"
 CONDUIT_IMAGE="matrixconduit/matrix-conduit:v0.10.13@sha256:b0d24248e94f944ca49f90f10c429e3d65f4472bdde25661ecea9840134fb133"
 echo "== pulling the real Conduit Matrix homeserver image into minikube's docker daemon (M2d Task 1), in the background =="
@@ -206,7 +206,7 @@ echo "== creating namespace =="
 kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kubectl apply -f -
 
 # dexidp/dex and busybox:1.36 are no longer pulled here: they are in the image stream above (build-images.sh
-# THIRD_PARTY_IMAGES). busybox matters even though nothing at bring-up runs it: install_e2e.rs's DNS-probe tests (Task 5)
+# EXTERNAL_IMAGES). busybox matters even though nothing at bring-up runs it: install_e2e.rs's DNS-probe tests (Task 5)
 # schedule a fresh `busybox:1.36` Pod per assertion, mid-run, and a cold registry pull could trip `kubectl run`'s own
 # default `--pod-running-timeout=1m0s` (quality-review round 2 finding #5); a probe Pod that never got scheduled at all
 # is a hard harness failure, not a silently-accepted "negative" (round 2 findings #1/#2).

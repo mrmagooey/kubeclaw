@@ -39,7 +39,7 @@ use tokio::sync::mpsc;
 use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
 use tonic::{transport::Server, Request, Response, Status, Streaming};
 
-/// A single named check that failed, with enough detail for a third-party
+/// A single named check that failed, with enough detail for an external
 /// adapter author to know what they got wrong. Never a bare assert — the
 /// harness's entire value is in this message.
 #[derive(Debug, Clone)]
@@ -1251,7 +1251,7 @@ async fn handle_inbound(
     // actually received, parsed, or correctly rendered any of
     // OutboundStart/OutboundChunk/OutboundEnd. This harness deliberately
     // does not speak the adapter's user-facing surface (HTTP here, but a
-    // third-party adapter may expose anything at all) to verify rendering
+    // independent adapter may expose anything at all) to verify rendering
     // from this side -- that would make the harness adapter-specific, which
     // defeats the point of a protocol conformance suite. The actual
     // rendering proof (deltas concatenate to the final text; a
@@ -1446,7 +1446,7 @@ async fn drive_steps(state: &Shared, mut trigger: Trigger, pacing: Pacing) {
 
 /// Binds an ephemeral port itself and delegates to `run_channel_suite_on`.
 ///
-/// Kept as the published entry point (third-party adapter authors call
+/// Kept as the published entry point (independent adapter authors call
 /// this) with its `SocketAddr` signature intact. Callers who need to learn
 /// the real port with no bind/close/rebind-by-number race -- e.g. a test
 /// that must pass the port to a child process -- should bind their own

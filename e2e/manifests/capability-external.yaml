@@ -1,4 +1,4 @@
-# G6a e2e vehicle (docs/specs/2026-10-07-v2-workload-identity.md §17.3): a capability installed the way a third-party chart
+# G6a e2e vehicle (docs/specs/2026-10-07-v2-workload-identity.md §17.3): a capability installed the way an independent chart
 # would -- in ITS OWN namespace, under a DEDICATED ServiceAccount, with a projected ServiceAccount token (audience
 # `kubeclaw`, 600 s) and NO automounted default token. NOT in e2e/manifests/kustomization.yaml: the test creates the
 # namespace, labels it, applies this file and the reference NetworkPolicy (deploy/reference/) rendered for this cluster.

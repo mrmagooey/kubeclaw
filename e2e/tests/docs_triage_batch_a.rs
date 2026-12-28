@@ -88,7 +88,7 @@ fn capability_author_guide() {
             "Without `fsGroup` the read fails with \"permission denied\" and the exchange never starts.",
             "Two capabilities that share a namespace share the policy, so they are not isolated from each other.",
             "The broker accepts a request body of up to 8 MiB on this path",
-            "is refused with `413 request too large` before it reaches the third party.",
+            "is refused with `413 request too large` before it reaches the external server.",
             "**An upstream inside the cluster.**",
             "ask the operator to check the egress clause and the entry's host name before you debug your own code",
             "The limit is on DISTINCT names (repeats are ignored)",

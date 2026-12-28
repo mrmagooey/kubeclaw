@@ -1,6 +1,6 @@
 // e2e/tests/task_join.rs
 //
-// Task join (docs/specs/2026-10-30-v2-task-join.md section 7): tool-slow (a stand-in for a third-party tool) registered as a
+// Task join (docs/specs/2026-10-30-v2-task-join.md section 7): tool-slow (a stand-in for an independent tool) registered as a
 // BACKGROUND tool, driven through real turns (fake-llm `CALL_TOOL`): two or three Jobs of different delays are started in separate
 // turns of one conversation and joined with `kubeclaw/join_tasks` in a third; the coordinator delivers ONE follow-up for the group.
 //

@@ -731,7 +731,7 @@ mod tests {
         assert!(text(&v).contains("not JSON"), "{v}");
     }
 
-    /// Third-party-exemplar carry: a wrong-audience identity token (valid signature, wrong
+    /// Independent-exemplar carry: a wrong-audience identity token (valid signature, wrong
     /// capability) with a delegation header is rejected and the gateway is never called.
     #[tokio::test]
     async fn a_wrong_audience_identity_with_a_delegation_makes_zero_gateway_calls() {

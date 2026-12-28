@@ -3,7 +3,7 @@
 //! It implements no cryptography, no transport and no Signal. It exists only to let the e2e harness make "an adapter" send an
 //! `Inbound` with a chosen un-namespaced `native_identity` (an ACI-shaped UUID), `attested_fingerprint`, `conversation_kind`
 //! and message id (the idempotency key), an `IdentityEvent`, and a `MessageRetracted`, and to read back what the coordinator replied. Production
-//! device adapters are third party.
+//! device adapters are independent.
 use axum::{
     extract::{Query, State},
     http::StatusCode,

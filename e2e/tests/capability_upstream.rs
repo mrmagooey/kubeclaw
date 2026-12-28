@@ -205,7 +205,7 @@ fn a_non_cluster_endpoint_put_returns_the_warning_and_a_mismatched_upstream_is_r
     let (s, body) = put(&env, WARN, &manifest(WARN, "https://mcp.example.test/mcp", None))?;
     ensure!(s == 200 || s == 201, "PUT {WARN}: {s} {body}");
     ensure!(
-        body["warnings"].to_string().contains("endpoint host mcp.example.test is not a cluster service name: the KubeClaw identity token for this capability is sent to it; register a third-party server with upstream"),
+        body["warnings"].to_string().contains("endpoint host mcp.example.test is not a cluster service name: the KubeClaw identity token for this capability is sent to it; register an external server with upstream"),
         "expected the warning: {body}"
     );
     let (s, body) = put(&env, WARN, &manifest(WARN, "https://mcp.example.test/mcp", Some(json!({"credential": "mcp-static"}))))?;

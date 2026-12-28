@@ -1,4 +1,4 @@
-# G7 reference DEVICE vehicle (reference/channel-device): stands in for a third-party device-bound adapter (Signal and the like).
+# G7 reference DEVICE vehicle (reference/channel-device): stands in for an independent device-bound adapter (Signal and the like).
 # T1 per the architecture spec's trust-tier table; egress to coordinator:9000 only (kubeclaw-workload-t1-egress), no broker use.
 #   - `kubeclaw.io/workload: "true"` is what `kubeclaw-workload-egress` selects (without it the pod is matched by NO
 #     NetworkPolicy, i.e. unrestricted egress: this bug has shipped in this repo twice).

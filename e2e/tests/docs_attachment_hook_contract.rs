@@ -51,7 +51,7 @@ fn the_author_guide_section_documents_the_attachment_hook() {
         "truncates to 300 characters",
         "The user sees `<your capability name>: <message>` as the turn error",
         "the error code on the wire stays `turn_error`",
-        "third-party text shown to the user as plain text",
+        "capability-authored text shown to the user as plain text",
         "The raw message is never logged above DEBUG",
         "The hook results are not persisted with the conversation, except text you retain (see \"Retaining text for later turns\")",
     ]);
@@ -89,7 +89,7 @@ fn the_channel_guide_says_the_hook_message_is_plain_text() {
         &guide,
         &[
             "the `turn_error` `message` is `<capability name>: <text>`",
-            "That text is third-party plain text",
+            "That text is capability-authored plain text",
             "Render it as plain text, never as markup",
             "do not turn a URL in it into a trusted link",
         ],

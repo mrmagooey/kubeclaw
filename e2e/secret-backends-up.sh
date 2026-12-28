@@ -130,7 +130,7 @@ pre_common() {
   kubectl create secret generic dynamic-ca -n "${NAMESPACE}" \
     --from-file=ca.pem="${TLS_DIR}/ca.pem" --dry-run=client -o yaml | kubectl apply -f -
 
-  # cluster-up.sh streams it in from the host daemon (build-images.sh THIRD_PARTY_IMAGES); pulled here only when this
+  # cluster-up.sh streams it in from the host daemon (build-images.sh EXTERNAL_IMAGES); pulled here only when this
   # script runs against a node that lacks it.
   if node_docker image inspect "${VAULT_IMAGE}" >/dev/null 2>&1; then
     echo "== ${VAULT_IMAGE} is already in minikube's docker daemon =="

@@ -429,7 +429,7 @@ impl std::fmt::Display for HookFailed {
     }
 }
 
-// Manual Debug: third-party text must not appear in a `{:?}` of the error either.
+// Manual Debug: capability-authored text must not appear in a `{:?}` of the error either.
 impl std::fmt::Debug for HookFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HookFailed")
@@ -483,7 +483,7 @@ pub const NOTICE_META_KEY: &str = "kubeclaw/notice";
 pub fn read_notice(meta: Option<&serde_json::Value>) -> Option<String> {
     match meta?.get(NOTICE_META_KEY)? {
         serde_json::Value::String(raw) => {
-            // Third-party text: DEBUG only, never above.
+            // Capability-authored text: DEBUG only, never above.
             tracing::debug!(raw_notice = %raw, "hook notice");
             sanitize_user_message(raw, NOTICE_MAX_CHARS)
         }
@@ -549,7 +549,7 @@ pub const REPLY_REPLACE_MAX_BYTES: usize = 65536;
 /// What the user is told when a reply guard denied without a usable `kubeclaw/user_message`.
 pub const REPLY_DECLINED: &str = "reply declined";
 
-/// The delivered text of a reply a guard denied: `<capability>: <message>` (third-party, sanitised text) or the fixed fallback.
+/// The delivered text of a reply a guard denied: `<capability>: <message>` (capability-authored, sanitised text) or the fixed fallback.
 pub fn reply_denied_text(capability: &str, user_message: Option<&str>) -> String {
     format!("{capability}: {}", user_message.unwrap_or(REPLY_DECLINED))
 }
@@ -575,7 +575,7 @@ pub fn reply_rich_dropped_text(capability: &str) -> String {
     format!("{capability}: {REPLY_RICH_WITHHELD}")
 }
 
-/// Fixed model-visible text for a tool result a guard denied (names the guard, never third-party text).
+/// Fixed model-visible text for a tool result a guard denied (names the guard, never capability-authored text).
 pub fn withheld_by(capability: &str) -> String {
     format!("tool result withheld by {capability}")
 }
@@ -670,7 +670,7 @@ pub enum Judgement {
 /// The sanitised `kubeclaw/user_message` of a deny, if usable.
 fn deny_user_message(r: &HookRecord) -> Option<String> {
     let raw = r.meta.as_ref()?.get(USER_MESSAGE_META_KEY)?.as_str()?;
-    // Third-party text: DEBUG only, never above.
+    // Capability-authored text: DEBUG only, never above.
     tracing::debug!(capability = %r.capability, raw_user_message = %raw, "hook user_message");
     sanitize_user_message(raw, USER_MESSAGE_MAX_CHARS)
 }
@@ -1323,7 +1323,7 @@ impl GuardSubject<'_> {
     }
 }
 
-/// A guard denied the turn's input (`on_turn_pre`). `message` is the sanitised third-party text (or [`MESSAGE_DECLINED`]); it is
+/// A guard denied the turn's input (`on_turn_pre`). `message` is the sanitised capability-authored text (or [`MESSAGE_DECLINED`]); it is
 /// the only part that may reach the wire, as `<capability>: <message>`. Neither `Display` nor `Debug` carries it.
 pub struct GuardDenied {
     pub capability: String,
@@ -1350,7 +1350,7 @@ impl std::fmt::Display for GuardDenied {
     }
 }
 
-// Manual Debug: the (third-party) message must not appear in a `{:?}` of the error either.
+// Manual Debug: the (capability-authored) message must not appear in a `{:?}` of the error either.
 impl std::fmt::Debug for GuardDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GuardDenied")
@@ -2644,7 +2644,7 @@ async fn run_phase_in(
                                 .and_then(|m| m.get(USER_MESSAGE_META_KEY))
                                 .and_then(|v| v.as_str())
                                 .and_then(|raw| {
-                                    // Third-party text: DEBUG only, never above.
+                                    // Capability-authored text: DEBUG only, never above.
                                     tracing::debug!(capability = %name, raw_user_message = %raw, "hook user_message");
                                     sanitize_user_message(raw, USER_MESSAGE_MAX_CHARS)
                                 })
@@ -4316,7 +4316,7 @@ mod tests {
     }
 
     #[test]
-    fn guard_denied_wire_text_and_no_third_party_text_in_display_or_debug() {
+    fn guard_denied_wire_text_and_no_external_text_in_display_or_debug() {
         assert_eq!(
             GuardDenied::new("echo".into(), Some("no thanks".into())).wire_text(),
             "echo: no thanks"

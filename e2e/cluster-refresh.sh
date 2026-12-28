@@ -22,7 +22,7 @@
 #             problem.
 #
 #   --restart-all  roll every Deployment in the namespace that runs an :e2e image, changed or not.
-#   Third-party Deployments roll on a config change too (dex's subPath config.yaml, the CoreDNS Corefiles, conduit.toml).
+#   External Deployments roll on a config change too (dex's subPath config.yaml, the CoreDNS Corefiles, conduit.toml).
 #   conduit rolls with a warning (its homeserver state is an emptyDir and starts empty); postgres never rolls (its data is
 #   an emptyDir): a postgres config change is reported and needs --reset-db or a recreate.
 #   --reset-db     also wipe Postgres (its data is an emptyDir: the pod is deleted) and delete the broker-signing-key Secret,

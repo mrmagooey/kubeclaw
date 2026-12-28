@@ -4922,7 +4922,7 @@ fn wire_error_text(err: &anyhow::Error) -> String {
         b.to_string()
     } else if let Some(h) = err.downcast_ref::<hooks::HookFailed>() {
         // #146: a fail-closed hook opted in to a user-visible message. Already sanitised and capped; the wire code
-        // stays `turn_error`. Third-party text: adapters must render it as plain text.
+        // stays `turn_error`. Capability-authored text: adapters must render it as plain text.
         h.wire_text()
     } else if let Some(d) = err.downcast_ref::<hooks::GuardDenied>() {
         // A guard's deny: `<capability>: <sanitised message | "message declined">`, same plain-text rule as above.

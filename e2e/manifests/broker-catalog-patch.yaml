@@ -105,7 +105,7 @@
 # any broker-egress NetworkPolicy clause the way tunnel-echo's does.
 # D3 (docs/specs/2026-09-30-v2-broker-websocket.md §Tests E2E): `ws-echo`
 # is the WS-opted-in Host entry the D3 e2e suite (e2e/tests/websocket.rs)
-# upgrades through. Points at `fake-llm` rather than a third-party WS image
+# upgrades through. Points at `fake-llm` rather than an external WS image
 # for the same reason `anthropic` above already does -- it is first-party,
 # already deployed in this namespace for the LLM-call e2e paths, and the
 # design-input research behind this spec compared it against pulling in a
