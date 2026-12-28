@@ -169,19 +169,25 @@ enum Decided {
     RateLimited { retry_after_secs: u64 },
 }
 
-/// Steps 1 to 3 of spec 4.5 on the transaction's connection and the pool: the grant, its destination and the user's scope there.
-/// `Ok(None)` is the empty 404.
+/// Steps 1 to 3 of spec 4.5, all on the pool and before the transaction begins (a plain read takes no lock): the grant, its
+/// destination and the user's scope there. `Ok(None)` is the empty 404.
 async fn granted_destination(
     state: &GatewayState,
-    tx: &mut sqlx::PgConnection,
     principal: Uuid,
     capability: &str,
 ) -> Result<Option<(String, String)>, Reason> {
-    let Some((instance, conversation)) =
-        notice_grant::active_destination(tx, principal, capability)
+    let granted = {
+        // The connection goes back to the pool before the next read.
+        let mut conn = state
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| internal("gateway notice grant read failed")(e.into()))?;
+        notice_grant::active_destination(&mut conn, principal, capability)
             .await
             .map_err(internal("gateway notice grant read failed"))?
-    else {
+    };
+    let Some((instance, conversation)) = granted else {
         return Ok(None);
     };
     let exists = registry::channel_instance_exists(&state.pool, &instance)
@@ -222,16 +228,16 @@ async fn decide(
     capability: &str,
     p: ParsedNotice,
 ) -> Result<Decided, Reason> {
+    let Some((channel_instance, conversation_ref)) =
+        granted_destination(state, p.principal, capability).await?
+    else {
+        return Ok(Decided::NotGranted);
+    };
     let mut tx = state
         .pool
         .begin()
         .await
         .map_err(|e| internal("gateway notice transaction failed")(e.into()))?;
-    let Some((channel_instance, conversation_ref)) =
-        granted_destination(state, &mut tx, p.principal, capability).await?
-    else {
-        return Ok(Decided::NotGranted);
-    };
     let notice = NewNotice {
         principal: p.principal,
         capability: capability.to_string(),
