@@ -167,4 +167,7 @@ mod fn_length_ratchet;
 mod schedule_controls_scan;
 
 #[cfg(test)]
+mod pool_scan_tests;
+
+#[cfg(test)]
 mod sql_boundary_tests;

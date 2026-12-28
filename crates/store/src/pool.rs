@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// `now()` is the transaction start time and `statement_timestamp()` the start of the current statement; they are equal for a statement
 /// run on its own (autocommit) and differ for any statement that follows a `BEGIN`. Run as a simple query: with the extended protocol
 /// the implicit transaction starts at `Parse` and the statement time moves on at `Bind`, so the two differ even outside a transaction.
+/// The release ping always separates a dropped `BEGIN` from this check by at least one network exchange, so the two timestamps differ.
 const IN_TRANSACTION: &str = "SELECT now() <> statement_timestamp()";
 
 /// Connections [`guard`]'s hook has found inside a transaction and rolled back since the process started.
@@ -33,6 +34,10 @@ pub fn rolled_back_total() -> u64 {
 }
 
 /// [`PgPoolOptions::new`] with [`guard`] applied. Use this instead of `PgPoolOptions::new()` for every pool the product runs.
+///
+/// Two rules keep the check from being bypassed, and a source scan in the coordinator's tests enforces both: production code builds
+/// no pool except through this constructor, and never checks a connection out with `try_acquire`, `try_begin` or `try_begin_with`
+/// (sqlx runs no `before_acquire` hook for those).
 pub fn options() -> PgPoolOptions {
     guard(PgPoolOptions::new())
 }
@@ -60,11 +65,9 @@ fn check_idle(
             Err(e) => return Err(e),
         };
         if open {
-            ROLLED_BACK.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(
-                "a pooled connection was found inside a transaction (a cancelled begin); rolling it back before reuse"
-            );
+            tracing::warn!("a pooled connection was found inside a transaction; rolling it back");
             Executor::execute(&mut *conn, "ROLLBACK").await?;
+            ROLLED_BACK.fetch_add(1, Ordering::Relaxed);
         }
         Ok(true)
     })
