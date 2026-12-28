@@ -154,9 +154,10 @@ These are user-visible and are the exact strings of the constants (`{cap}` is th
 
 A new handler `gateway/notices.rs` follows `progress_run`. `check_kind_and_via` and `admit_caller` gain two parameters so the task routes keep their behaviour (they pass `task-probe` and the `uses.tasks` test) and this route passes the bucket `notice-probe` and the `uses.notices` test (spec decision: refusals before the store are audited under `notice-probe:<capability>`, not under the task bucket). Answers, in order:
 
-- `401` or `403` for a missing, bad, revoked or wrong-kind token, a disabled service principal or an unregistered capability: the existing reasons of the shared checks (`wrong_kind`, `via_unknown`, `principal_disabled`, `token_revoked`).
+- `401` for a missing, bad or revoked token.
+- `429 concurrency_cap` when the `Pool::Other` permits are taken (the permit is taken as soon as the token verifies, before the checks below, as for the task routes).
+- `403` for a wrong-kind token, a disabled service principal or an unregistered capability: the existing reasons of the shared checks (`wrong_kind`, `via_unknown`, `principal_disabled`).
 - `403 not_declared` when the live manifest does not declare `uses.notices`. It is the first answer that depends on the manifest and says nothing about any user.
-- `429 concurrency_cap` when the `Pool::Other` permits are taken (the permit is taken before the checks, as for the task routes).
 
 A turn token, a task delegation or a child token is `403 wrong_kind`: only the capability's own service token reaches this route, because a schedule, a webhook or a watch has no turn or task and the service token is what a capability holds then. The route name for the metrics is `notices` (`ROUTES` becomes 12 names, `route_label` maps `/v1/notices`), and `/v1/notices` is added to the paths `forward_step` leaves alone: a service-mode call is served by any replica.
 

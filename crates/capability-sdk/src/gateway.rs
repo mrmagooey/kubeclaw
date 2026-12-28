@@ -645,8 +645,8 @@ impl Notices {
 
     /// Sends one notice (`POST /v1/notices`). An empty-bodied 404 is [`GatewayError::NotGranted`]; a 429 is
     /// [`GatewayError::RateLimited`] (the budget is per user and capability, so its `retry_after` is the gateway's, up to an
-    /// hour); an empty 404 from a gateway that does not have the route also maps to `NotGranted`; a 403 `not_declared` and a 400 `invalid_text` or
-    /// `invalid_request_error` are [`GatewayError::Refused`].
+    /// hour); a 403 `not_declared`, a 400 `invalid_text` or `invalid_request_error`, and the `404 not_found` of a gateway that does not
+    /// have the route (its body is not empty) are [`GatewayError::Refused`].
     pub async fn send(&self, notice: &Notice) -> Result<NoticeStatus, GatewayError> {
         let req = self.request(notice)?;
         let (_, view): (u16, Value) = send_json_capped(req, MAX_NOTICE_RETRY_AFTER_SECS)
