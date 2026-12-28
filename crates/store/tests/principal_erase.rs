@@ -689,7 +689,8 @@ async fn principal_erase_removes_notice_grants_and_reports_the_count() {
         sqlx::postgres::PgPoolOptions::new().max_connections(5),
     )
     .await;
-    let victim = insert_user(&pool, "victim", None, "disabled").await;
+    // Grants are written while the user is active; the erase runs once the user is disabled.
+    let victim = insert_user(&pool, "victim", None, "active").await;
     let other = insert_user(&pool, "other", None, "active").await;
     let admin = insert_user(&pool, "admin", None, "active").await;
     for cap in ["echo", "scan"] {
@@ -697,6 +698,11 @@ async fn principal_erase_removes_notice_grants_and_reports_the_count() {
             .await
             .unwrap();
     }
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(victim)
+        .execute(&pool)
+        .await
+        .unwrap();
     kubeclaw_store::notice_grant::grant(&pool, other, "echo", "c1", "room")
         .await
         .unwrap();
