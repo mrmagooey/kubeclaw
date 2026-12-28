@@ -9,7 +9,7 @@
 #   shard i   profile <shard-1 profile>-i (or the i-th word of GATE_SHARD_PROFILES, the same names gate-shards.sh uses),
 #             subnet 192.168.(58+i).0/24 (2 -> .60, 3 -> .61; .59 is left alone), KUBECLAW_E2E_HOST_FIXTURES=0.
 #
-#   (default)  build the images ONCE on the host and prefetch the third-party ones, then run cluster-up.sh for every shard
+#   (default)  build the images ONCE on the host and prefetch the external ones, then run cluster-up.sh for every shard
 #              with KUBECLAW_E2E_SKIP_BUILD=1 (each loads the same host images into its own node), in parallel unless --serial.
 #   --refresh  cluster-refresh.sh for every shard instead (it rebuilds, which is a cached no-op after the first).
 #   --down     cluster-down.sh for every shard (removes only what is attached to that shard's own network).
@@ -67,7 +67,7 @@ esac
 if [ "${MODE}" = up ] && ! dry_run; then
   # the shards' cluster-up.sh would each refuse without it; say so once, before building anything
   HARNESS_HOST_FIXTURES=0 harness_check_fixture_ca || exit 1
-  echo "== building the e2e images once on the host daemon, and prefetching the third-party images =="
+  echo "== building the e2e images once on the host daemon, and prefetching the external images =="
   "${SCRIPT_DIR}/build-images.sh"
   "${SCRIPT_DIR}/build-images.sh" --prefetch
 fi

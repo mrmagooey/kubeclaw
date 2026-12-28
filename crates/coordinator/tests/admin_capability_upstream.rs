@@ -165,7 +165,7 @@ async fn each_invalid_upstream_is_a_400_invalid_manifest_with_the_exact_message(
 #[tokio::test]
 async fn a_non_cluster_endpoint_without_upstream_warns_and_the_cluster_shapes_do_not() {
     let a = admin().await;
-    let w = "endpoint host mcp.example.net is not a cluster service name: the KubeClaw identity token for this capability is sent to it; register a third-party server with upstream";
+    let w = "endpoint host mcp.example.net is not a cluster service name: the KubeClaw identity token for this capability is sent to it; register an external server with upstream";
     let (s, v) = put(&a, "ext", &manifest("ext", "https://mcp.example.net/mcp", None)).await;
     assert_eq!(s, 201, "{v}");
     assert_eq!(v["warnings"], json!([w]), "{v}");

@@ -184,7 +184,7 @@ fn limits_of_the_contract_are_documented() {
 #[test]
 fn health_probe_and_credential_notes_are_documented() {
     let guide = read_norm(GUIDE);
-    assert_mentions("docs/capability-author-guide.md (health probes, third-party credentials)", &guide, &[
+    assert_mentions("docs/capability-author-guide.md (health probes, external credentials)", &guide, &[
         "off your backend", "static or cached copy", "flaps",
         "Wire-protocol backends are outside this path", "own Secret", "neither stamps nor audits",
         "provenance field only", "risk 211",

@@ -536,7 +536,7 @@ For each real upstream:
    risk R2 — kept in sync by hand, no generator exists yet.
    For an in-cluster upstream that lives in another namespace (a capability, say), `deploy/reference/broker-egress-to-capability-namespace.yaml` is a
    template for the extra clause, and the entry's host must be its `<service>.<namespace>.svc.cluster.local` name. A missing clause shows up as an opaque
-   `502 upstream request failed` (capability author guide, "Third-party credentials").
+   `502 upstream request failed` (capability author guide, "External credentials").
 3. For a `Range` or `public` entry, `KUBECLAW_INTERNAL_RANGES` (step 3)
    must already be correct (and, for a `Range`, the new range must be disjoint from it), or
    the broker refuses to start (`Catalog::validate_ranges`).
@@ -544,7 +544,7 @@ For each real upstream:
    ConfigMap change (there is no hot reload; kubelet's own periodic
    ConfigMap refresh is not fast enough to rely on).
 
-**Remote MCP hosts (capability `upstream`).** A third-party MCP server outside the cluster is reached through the broker: add a `Host` entry for it to the catalog (with a `credential_ref` for its API key), and a `broker-egress` clause for the remote MCP host's addresses (the catalog and the NetworkPolicy compose by intersection, as for any other entry). The coordinator then needs no egress to the remote MCP host at all. Register the capability with `upstream: {"credential": "<entry id>"}` ([capability author guide](capability-author-guide.md#5k-1-registering-a-third-party-mcp-server-upstream)). The broker is the only component that holds the key.
+**Remote MCP hosts (capability `upstream`).** An external MCP server outside the cluster is reached through the broker: add a `Host` entry for it to the catalog (with a `credential_ref` for its API key), and a `broker-egress` clause for the remote MCP host's addresses (the catalog and the NetworkPolicy compose by intersection, as for any other entry). The coordinator then needs no egress to the remote MCP host at all. Register the capability with `upstream: {"credential": "<entry id>"}` ([capability author guide](capability-author-guide.md#5k-1-registering-an-external-mcp-server-upstream)). The broker is the only component that holds the key.
 
 ### The `anthropic` catalog entry
 
@@ -2117,9 +2117,9 @@ manifest expects.
 
 > **`mint-workload-token` is for legacy capabilities only.** A capability registered with `workload` (G6a) gets its broker
 > token from the exchange: grant `credential:<id>` to `svc:<capability>` instead (see "Operating externally-deployed
-> capabilities", "Third-party credentials for a workload capability (G6b)").
+> capabilities", "External credentials for a workload capability (G6b)").
 
-Per channel instance that reaches a third-party system through the broker, mint its **tunnel/broker token** through the
+Per channel instance that reaches an external system through the broker, mint its **tunnel/broker token** through the
 coordinator (this path enforces the channel type's `allowed_entries`, unlike `mint-workload-token`). This is **not** the
 channel session credential the adapter uses to authenticate to the coordinator; that one is minted when you create the
 instance (see "Create a channel instance and its session credential" above):
@@ -2434,7 +2434,7 @@ tokens. The channel session credential on 9000 and 9001 never expires, so on a s
    subject to NetworkPolicy, and keeps working for operators. Anyone who can create a pod in the namespace can label it,
    so keep pod-create permission in this namespace narrow.
 
-   **Third-party adapters (9000/9001).** An adapter that does not carry `kubeclaw.io/workload: "true"` (see "Deploying an
+   **Independent adapters (9000/9001).** An adapter that does not carry `kubeclaw.io/workload: "true"` (see "Deploying an
    out-of-tree adapter") must carry `kubeclaw.io/coordinator-client: "true"` on its pod template, or the coordinator refuses its
    connections; this is a change from earlier builds, which admitted any pod. An adapter running in **another namespace** is not
    matched by either peer (a bare `podSelector` never crosses namespaces): add a peer to the 9000/9001 rule of
@@ -3555,7 +3555,7 @@ none` channels is denied by default.
 6. **Diagnosing denials**: see "Diagnosing a refusal" in
    `docs/capability-author-guide.md`.
 
-Third-party authors: see `docs/capability-author-guide.md` and `docs/capability-server-guide.md`.
+Independent authors: see `docs/capability-author-guide.md` and `docs/capability-server-guide.md`.
 
 ## Sizing
 
@@ -5054,7 +5054,7 @@ kubeclaw-admin task cancel <task-id>   # idempotent: POST /admin/tasks/:id/cance
 
 A capability that declares `kubeclaw.on_task_complete` (or `kubeclaw/on_task_complete`) is told, from a durable outbox, when a task became
 `completed`, `failed` or `timed_out` (never on a cancelled task), even if the user is offline. KubeClaw sends nothing to the user: the notifier is
-a third-party capability (author guide section 5o). Design: `docs/specs/2026-10-28-v2-task-complete-hook.md`.
+an independent capability (author guide section 5o). Design: `docs/specs/2026-10-28-v2-task-complete-hook.md`.
 
 - **Migration.** migration `0058_task_event_outbox.sql` creates `task_event_outbox`; no backfill (events before a capability registered are not replayed).
   The coordinator's worker ticks every 5 seconds, takes up to 8 due rows per pass and leases each for 150 seconds.
@@ -6012,7 +6012,7 @@ A tool is offered only when the user holds at least one `agent:<name>` whose pro
 
 - **Who is asked.** The run's user, never the capability. A park writes a notice in the parent task's conversation (it names the capability and the tool, never the parent's `external_id`; a parent on the system API channel gets no notice, risk 528), appears on `/v1/approvals`, in kc-approval-ui (with `started_via` and `parent_task` so the user sees which capability job is waiting) and to a delegate with `approvals_decide`. The operator can list and deny it under `/admin/approvals`. The engine sees only `status: "waiting"` and `pending_approval_id`, never the arguments, and has no route to decide.
 - **Limits.** `KUBECLAW_CAPABILITY_PARKED_PER_TASK` (default 1, `1..=4`): pending requests per parent task. `KUBECLAW_CAPABILITY_PARKED_PER_USER` (default 3, `1..=20`): pending requests per user across all capability runs. `KUBECLAW_CAPABILITY_PARKS_PER_HOUR` (default 10, `1..=100`): requests raised for a user in the last hour; a `refused` row never counts, a decided or expired one does. Digits only; anything else aborts startup. A request past its `expires_at` that the sweep has not yet processed still counts (risk 524). A park over a limit is refused: the run's model reads "Approval requests are limited right now. Try again later or finish without this call." as the tool result, and the same call in the same execution gets the same answer even if a slot frees (risk 521). The user is not prompted.
-- **Arguments in notices.** With `KUBECLAW_APPROVAL_NOTICE_ARGUMENTS=true` the parked notice shows the call's arguments, which a third-party engine can steer, inside a message kubeclaw wrote (risk 522). Leave it off (the default) for any deployment that opts a capability in.
+- **Arguments in notices.** With `KUBECLAW_APPROVAL_NOTICE_ARGUMENTS=true` the parked notice shows the call's arguments, which an independent engine can steer, inside a message kubeclaw wrote (risk 522). Leave it off (the default) for any deployment that opts a capability in.
 - **Denial memory.** A denial is remembered for the parent task: siblings under the same parent are refused without a prompt, keyed by tool for a statically gated tool and by tool and exact arguments for a call-keyed ask (risk 521). An approved resumed call is not re-checked against sibling denials, but a changed argument digest parks again. Retention that prunes resolved requests or ended child tasks, or an erasure that clears a request's run link while the parent lives, shortens the memory (it fails open: the user is asked again).
 - **The `refused` state.** A refusal by the gate's pre-check (the common case: a backlog over the limits, or a repeat of a call a sibling's denial settled) writes an `authz_audit` row (reason `approval_backlog` or `repeat_declined`) and counts in the metric, but stores no approval request. Only a park that loses the authoritative re-check inside the park itself (a race) stores a request, born terminal, `status: "refused"`, `resolution` `repeat_declined` or `approval_backlog`. Only operators see such a row (`GET /admin/approvals`, `status=refused`; an owner and a delegate never see it, risk 526); an operator `deny` on one is `409 not_pending` with `status: "refused"`. The `refused` outcome of `kubeclaw_agent_run_approvals_total` counts it.
 - **ROLLOUT.** The new manifest key fails closed on an older coordinator replica: roll every replica before setting `approvals: true`. The release carries migration `0121`, so it is a full stop in active mode.
@@ -6321,14 +6321,14 @@ to 60 s for the timestamps, and a few races self-correct on the next probe (risk
 (risk 230); "reachable" is not "usable" (risk 231); health is the coordinator's own view, with no metrics export (risk 232).
 The cadence constants are not configurable; an environment variable can be added later compatibly.
 
-### Third-party credentials for a workload capability (G6b)
+### External credentials for a workload capability (G6b)
 
-A workload capability that calls a third-party API through the broker needs no copied secret: its exchange returns a
+A workload capability that calls an external API through the broker needs no copied secret: its exchange returns a
 short-lived broker token naming exactly the catalog entries that (a) its manifest declares (`credentials`, at most 16),
 (b) you granted to `svc:<capability>` as `credential:<id>`, and (c) are still `Host`, `Range` or `public` entries of the coordinator's
 catalog. Declaring a credential in a manifest confers nothing; your grant is the decision. Author view:
 [capability-author-guide.md section 5h](capability-author-guide.md#5h-deploying-your-capability-with-its-own-chart),
-"Third-party credentials". Spec: [2026-10-08-v2-capability-credentials.md](specs/2026-10-08-v2-capability-credentials.md).
+"External credentials". Spec: [2026-10-08-v2-capability-credentials.md](specs/2026-10-08-v2-capability-credentials.md).
 
 ```bash
 # 1. the catalog entry exists (section 8; its credential_ref names a Secret the BROKER mounts) and the coordinator was

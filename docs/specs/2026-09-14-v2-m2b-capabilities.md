@@ -43,7 +43,7 @@ traits, with a minimal implementation of `initialize`, `tools/list` and
 client (§6.3) and dials it directly — T0 egress already permits this.
 
 The trait exists so the implementation is swappable. **Bail-out trigger,
-recorded because a hand-rolled client against a spec built for third-party
+recorded because a hand-rolled client against a spec built for external
 interop is the riskiest choice in this milestone:** the reference capability
 *and one named real off-the-shelf MCP server* must both pass the conformance
 suite. If either does not, switch the implementation to the `rmcp` SDK. The
@@ -110,7 +110,7 @@ Three properties make this safe, and all three are required:
 
 1. **Capabilities hold verify-only key material.** `KeyRing` as it exists today
    always carries `active_signing_key`; handing it to a capability would give
-   T2 — semi-trusted, possibly third-party code — the coordinator's private key,
+   T2 — semi-trusted, possibly independently written code — the coordinator's private key,
    with which it could mint *broker credential tokens* for anything the
    catalog allows. M2b adds a verify-only form and distributes only that.
 2. **A `typ` claim** (`"broker"` | `"identity"`) that verification **requires**
@@ -253,7 +253,7 @@ test**.
 3. **Key revocation cannot propagate** via refresh-on-unknown-kid. Inherited
    from `KeyRing`, which has no revoke operation.
 4. **The hand-rolled MCP client may prove non-conformant** against real
-   third-party servers. Bounded by the §2 bail-out gate, which must name its
+   external servers. Bounded by the §2 bail-out gate, which must name its
    off-the-shelf server up front.
 5. **M2b ships no RAG or transcription capability image** — only the client and
    hooks that make them possible.

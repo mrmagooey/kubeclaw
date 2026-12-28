@@ -10,8 +10,8 @@
 #   e2e/build-images.sh --load PROFILE   build, then load all images into PROFILE
 #   e2e/build-images.sh --load-only PROFILE   load already-built images (no build)
 #   e2e/build-images.sh --load-changed PROFILE   load only the tags whose content differs in PROFILE's node (refresh); never builds, so build first
-#   e2e/build-images.sh --prefetch       pull the third-party images into the HOST daemon if missing
-#   e2e/build-images.sh --list-images    print every tag a load sends (e2e images, then third-party)
+#   e2e/build-images.sh --prefetch       pull the external images into the HOST daemon if missing
+#   e2e/build-images.sh --list-images    print every tag a load sends (e2e images, then external)
 #   e2e/build-images.sh -h | --help
 #
 # Daemon: builds always target the DEFAULT LOCAL Docker socket. DOCKER_HOST,
@@ -30,7 +30,7 @@
 # subshell so this script never leaves DOCKER_HOST pointing at it. After the
 # load every tag is verified to exist in the profile's daemon.
 #
-# Third-party images (THIRD_PARTY_IMAGES) ride in the same stream: pulled ONCE into the host daemon (--prefetch, or on
+# External images (EXTERNAL_IMAGES) ride in the same stream: pulled ONCE into the host daemon (--prefetch, or on
 # demand by a load) and then always loaded from there, so a fresh node never pulls them from the internet and a
 # Docker Hub rate limit or outage cannot fail a bring-up that has run once on this host. Only TAG references can go
 # this way: a `docker save` of a digest reference carries no name, and a node-side pull by digest re-downloads the
@@ -65,7 +65,7 @@ IMAGES=(
   "kubeclaw-tcp-echo:e2e=tcp-echo"
 )
 
-# Tag-referenced third-party images the node runs. Each must match its manifest's `image:` exactly
+# Tag-referenced external images the node runs. Each must match its manifest's `image:` exactly
 # (harness_safety.rs pins this list against e2e/manifests and deploy/base).
 #   dexidp/dex            e2e/manifests/dex.yaml
 #   hashicorp/vault       e2e/manifests/vault.yaml
@@ -73,7 +73,7 @@ IMAGES=(
 #   mccutchen/go-httpbin  e2e/manifests/echo-upstream.yaml (the host fixtures run it on the host daemon too)
 #   envoyproxy/envoy      deploy/components/envoy-egress (the e2e envoy overlay e2e/manifests-envoy; the host daemon already has it)
 #   busybox               the DNS-probe Pods install_e2e.rs starts mid-run (kubectl run --image=busybox:1.36)
-THIRD_PARTY_IMAGES=(
+EXTERNAL_IMAGES=(
   "dexidp/dex:v2.41.1"
   "hashicorp/vault:1.17.6"
   "coredns/coredns:1.11.3"
@@ -116,11 +116,11 @@ build() {
   done
 }
 
-# Pulls each third-party image into the host daemon unless it is already there (a cache: no registry round trip when present).
+# Pulls each external image into the host daemon unless it is already there (a cache: no registry round trip when present).
 prefetch() {
   need docker
   local ref
-  for ref in "${THIRD_PARTY_IMAGES[@]}"; do
+  for ref in "${EXTERNAL_IMAGES[@]}"; do
     if docker image inspect "${ref}" >/dev/null 2>&1; then continue; fi
     echo "== pulling ${ref} into the host daemon (once; later loads reuse it) =="
     docker pull "${ref}" >/dev/null
@@ -130,7 +130,7 @@ prefetch() {
 all_tags() {
   local entry
   for entry in "${IMAGES[@]}"; do echo "${entry%%=*}"; done
-  printf '%s\n' "${THIRD_PARTY_IMAGES[@]}"
+  printf '%s\n' "${EXTERNAL_IMAGES[@]}"
 }
 
 # Content fingerprint of an image: its creation time and layer diff IDs. Unlike the image ID, it is the same in the host's

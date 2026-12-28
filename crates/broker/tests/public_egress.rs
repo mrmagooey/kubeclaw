@@ -383,7 +383,7 @@ async fn allowed_host_fetch_returns_the_upstream_body_over_validated_tls() {
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     let v: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
     assert_eq!((v["path"].as_str(), v["query"].as_str()), (Some("/hello"), Some("x=1")));
-    // The Host header the third party sees is the NAME (and port), never the pinned IP.
+    // The Host header the external server sees is the NAME (and port), never the pinned IP.
     assert_eq!(v["headers"]["host"], format!("api.pub.test:{}", r.port));
     assert_eq!(hits(&r.hits), 1);
     let second = get(
@@ -946,7 +946,7 @@ async fn proxy_authorization_is_not_forwarded_to_a_public_host() {
     for gone in ["proxy-authorization", "authorization", "x-kubeclaw-token"] {
         assert!(
             received.get(gone).is_none(),
-            "{gone} reached the third party: {received}"
+            "{gone} reached the external server: {received}"
         );
     }
 }

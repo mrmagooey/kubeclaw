@@ -529,7 +529,7 @@ impl HttpMcpClient {
         // how LONG a capability can hold us, but says nothing about how MUCH
         // it can send in that window -- a fast connection can buffer a great
         // deal into one String in a few seconds. A capability is T2:
-        // semi-trusted, and explicitly expected to sometimes be third-party
+        // semi-trusted, and explicitly expected to sometimes be external
         // code. `llm/anthropic.rs` bounds its own SSE buffer for exactly this
         // reason (MAX_SSE_BUFFER_BYTES, "against a truncated or adversarial
         // response"); this is the same guard for the same class of peer.

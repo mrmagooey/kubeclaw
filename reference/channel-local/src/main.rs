@@ -79,7 +79,7 @@ fn read_token(path: &str) -> anyhow::Result<String> {
 /// exactly). Deliberately a local literal, not an import of
 /// `kubeclaw_proto::TOKEN_HEADER`, for the same reason
 /// `reference/tool-http-get` keeps its own copy: this crate stands in for
-/// a third-party adapter author, who can only get this value from
+/// an independent adapter author, who can only get this value from
 /// published documentation, not our internal crates.
 const TOKEN_HEADER: &str = "x-kubeclaw-token";
 

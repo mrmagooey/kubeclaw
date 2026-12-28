@@ -77,7 +77,7 @@ users tool access.
 ### State of a `credential_mode: local` adapter
 
 An adapter whose channel type is `credential_mode: local` keeps the account's own secret on its side: a device secret, a session key
-store, a login token for the third-party account. That is account material, not a platform secret. The rule above names the platform's
+store, a login token for the external account. That is account material, not a platform secret. The rule above names the platform's
 secrets (the OIDC client secret, LLM or API keys, anything the broker injects); the device secret of a `local` type is the user's or
 operator's own account, and the adapter has to hold it to act as that account. It is still sensitive, so the operator owns its protection:
 
@@ -101,7 +101,7 @@ is: send `native_identity` un-namespaced (the coordinator applies
 **Two secrets, do not mix them up.** The *session credential* above is minted once, when the operator creates your channel
 instance (`kubeclaw-admin channel-instance put`; printed or written to a file once, replaced with `channel-instance
 rotate-credential`). It authenticates you to the coordinator (gRPC 9000, `History`, `DeleteConversation`, blob 9001), and it never expires. If your adapter also
-reaches a third-party system through the broker, the operator separately mints a *tunnel/broker token* (`kubeclaw-admin
+reaches an external system through the broker, the operator separately mints a *tunnel/broker token* (`kubeclaw-admin
 channel-token mint`), which does expire and which you renew yourself with the session credential (section 16). A token is never a
 substitute for the credential, or the other way round. Both are secrets: see the checklist. INSTALL step 12 has the operator commands.
 
@@ -1028,10 +1028,10 @@ delays later messages of the same session from being accepted, at most 30 s, aft
   failed calls in `tool_failures` (section 6a). Stable codes for quota and attachment failures remain future work.
 
 **A hook's message in `turn_error`.** When an attachment hook (or any fail-closed hook) refuses a turn and supplies its own explanation, the `turn_error` `message` is
-`<capability name>: <text>`. That text is third-party plain text: the coordinator strips control and format characters and caps it at 300 characters, but the
+`<capability name>: <text>`. That text is capability-authored plain text: the coordinator strips control and format characters and caps it at 300 characters, but the
 capability wrote it. Render it as plain text, never as markup (no HTML, Markdown or platform rich text), escape it for your platform, and do not turn a URL in it into a trusted link. The error code is still `turn_error`.
 
-**A hook's notice.** A capability hook can also tell the user something with `_meta["kubeclaw/notice"]` (author guide, section 5o-1). The coordinator delivers it as a plain unsolicited message: an `OutboundStart` with `origin = ORIGIN_UNSOLICITED` and a fresh `turn_id`, then an `OutboundEnd` whose `text` is `<capability name>: <text>`, with no error, no attachments, no links and no `tool_failures`. It can arrive while you have no waiting request, or between the messages of another turn: render it like any unsolicited End (section 11). The text is third-party plain text, stripped of control and format characters and capped at 500 characters before the prefix: render it as plain text, never markup, and do not turn a URL in it into a trusted link. Delivery is at least once (a crash can repeat a notice), and without `acks` it is subject to the same 256-frame in-memory buffer as every unsolicited End. No `Features` flag is needed.
+**A hook's notice.** A capability hook can also tell the user something with `_meta["kubeclaw/notice"]` (author guide, section 5o-1). The coordinator delivers it as a plain unsolicited message: an `OutboundStart` with `origin = ORIGIN_UNSOLICITED` and a fresh `turn_id`, then an `OutboundEnd` whose `text` is `<capability name>: <text>`, with no error, no attachments, no links and no `tool_failures`. It can arrive while you have no waiting request, or between the messages of another turn: render it like any unsolicited End (section 11). The text is capability-authored plain text, stripped of control and format characters and capped at 500 characters before the prefix: render it as plain text, never markup, and do not turn a URL in it into a trusted link. Delivery is at least once (a crash can repeat a notice), and without `acks` it is subject to the same 256-frame in-memory buffer as every unsolicited End. No `Features` flag is needed.
 
 **Cancel.** Set `Inbound.control = CONTROL_CANCEL` (1) to cancel the sender's running turn and
 all of the sender's queued messages in `conversation_ref`. Send `text` and attachments empty;
@@ -1254,9 +1254,9 @@ The undeliverable notice below has the same three-frame shape (Start, then one E
 - Your verification scheme does not matter here: a follow-up is coordinator-originated, like a schedule. A
   user's `CANCEL` (section 10) stops a running follow-up turn like any other turn of theirs.
 
-## 12. Reaching third-party systems
+## 12. Reaching external systems
 
-A channel uses a third-party system through a capability's tools, hooks or task follow-ups, under the turn's
+A channel uses an external system through a capability's tools, hooks or task follow-ups, under the turn's
 authorization. There is **no channel-to-capability path** by design: the model and the turn are the single policy point.
 A capability installed in its own namespace by its own chart (capability-author-guide section 5h) is reached exactly like
 any other.
@@ -1390,7 +1390,7 @@ Show the text to the user as with any `secret_refused`; the DIRECT rule below ap
    never receives `Redact`, and the success reply then tells the user to delete their message themselves.
 
 The reference implementation is `reference/channel-matrix` (an `m.room.redaction` through the `matrix-client` broker entry; the
-bot needs the room's redact power level, otherwise the redaction fails and is only logged). Platforms and third-party adapters may
+bot needs the room's redact power level, otherwise the redaction fails and is only logged). Platforms and independent adapters may
 keep the pasted message anyway (accepted risk 251), so tell users to treat any key pasted in a chat as exposed to that platform.
 
 **Delete your stored copy.** `inbound_consumed_secret` (field 7) on `OutboundStart` and `OutboundEnd` tells you to
@@ -1512,7 +1512,7 @@ not copy it.
 
 ## 16. Renewing the tunnel token
 
-An adapter that reaches a third-party system through the broker's CONNECT tunnel (`credential_mode: local`) or holds a
+An adapter that reaches an external system through the broker's CONNECT tunnel (`credential_mode: local`) or holds a
 broker token (`brokered`) is given a token that expires: at most `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` (default 24 h) after
 it was minted. Do not ask the operator to re-mint it; renew it yourself with the credential you already hold.
 
@@ -1544,7 +1544,7 @@ renewing at 80% of a short lifetime costs one call.
 
 ## 16a. Using the CONNECT tunnel
 
-An adapter of a `credential_mode: local` channel type reaches its third-party host through the broker's HTTP `CONNECT` tunnel. The
+An adapter of a `credential_mode: local` channel type reaches its external host through the broker's HTTP `CONNECT` tunnel. The
 broker checks the token and the destination, then relays raw bytes. TLS, if the protocol uses it, is yours end to end: the broker does not terminate it.
 
 Send the request to the broker's tunnel address (`KUBECLAW_BROKER_CONNECT_ADDR`, `host:port`, for example `broker.kubeclaw.svc.cluster.local:8443`):
@@ -1701,8 +1701,8 @@ work with your adapter unchanged.
 | `KUBECLAW_CHANNEL_TYPE` | the `channel_type` sent in `Register`; must equal the instance's registered type (`FAILED_PRECONDITION` otherwise) | no, default `http` / `webhook`; the other reference adapters hardcode theirs | channel-http, channel-webhook |
 | `KUBECLAW_HTTP_BIND` | `host:port` for the adapter's own HTTP surface; port `0` picks a free one | no, default `0.0.0.0:8080` | channel-http, channel-web, channel-webhook, channel-device |
 | `KUBECLAW_BLOB_BASE_URL` | base URL of the coordinator's blob listener (9001), for attachments | channel-http: yes | channel-http |
-| `KUBECLAW_BROKER_CONNECT_ADDR` | `host:port` of the broker's CONNECT tunnel listener, e.g. `broker.kubeclaw.svc.cluster.local:8443` (section 16a) | channels that tunnel to a third-party host | channel-irc, channel-local |
-| `KUBECLAW_BROKER_TOKEN_FILE` | file holding the tunnel/broker token (section 16), re-read on use | channels that reach a third-party system | channel-irc, channel-matrix, channel-web |
+| `KUBECLAW_BROKER_CONNECT_ADDR` | `host:port` of the broker's CONNECT tunnel listener, e.g. `broker.kubeclaw.svc.cluster.local:8443` (section 16a) | channels that tunnel to an external host | channel-irc, channel-local |
+| `KUBECLAW_BROKER_TOKEN_FILE` | file holding the tunnel/broker token (section 16), re-read on use | channels that reach an external system | channel-irc, channel-matrix, channel-web |
 | `KUBECLAW_CHANNEL_DECLARE_TOOL_EVENTS`, `KUBECLAW_CHANNEL_DECLARE_PRESENCE` | declare `tool_events` / `presence`; only the exact value `true` declares them (default off). channel-http renders the End's `tool_failures` in the SSE `done` event as `"tool_failures": [{"tool","code","message"}]` (absent when empty) | no | channel-http |
 | `KUBECLAW_CHANNEL_DECLARE_THINKING` | declare `thinking` (`stream`); unset or any other value declares nothing. channel-http renders each `ThinkingDelta` as an SSE `thinking` event `{turn_id, model_call, text, redacted}`; `text` is data (a JSON string), never interpreted | no | channel-http |
 | `KUBECLAW_CHANNEL_DECLARE_REPLY_MODE`, `KUBECLAW_CHANNEL_DECLARE_TOOL_ACTIVITY` | declare `reply_mode` (`narrated`, `final` or `summary`) / `tool_activity` (`status` or `detail`); unset or any other value declares nothing. channel-http renders each `ToolActivityEvent` as an SSE `tool_activity` event `{turn_id, conversation, call_index, tool, phase, ok?, code?, arguments_json?, result_text?, ...}` (the detail fields only when the frame carries them). `POST /message` also accepts an optional `"kind": "direct" | "group"` that is sent as `Inbound.conversation_kind` | no | channel-http |

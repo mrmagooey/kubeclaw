@@ -7,9 +7,9 @@ Date 2026-10-22. Base: v2 after the tool-approval merge.
 
 Hooks are advisory contributors today. `kubeclaw.on_turn_pre` can add context, but it is fail-open and cannot refuse a
 message; the only fail-closed hook is `kubeclaw.on_attachment`, fixed per kind. And nothing the platform's tools return is
-visible to any third party before the model reads it: a web fetch, a mail body, a stored message from another conversation
+visible to any outside party before the model reads it: a web fetch, a mail body, a stored message from another conversation
 or a background task's output reaches the model as it came. The project requires that scanning and classification stay out
-of core, so the only way an injection scanner, DLP filter or input policy can exist is as a third-party capability behind
+of core, so the only way an injection scanner, DLP filter or input policy can exist is as an independent capability behind
 a platform interface. That interface is missing (roadmap items G10a, the pre-model veto, and G11, the tool-result hook;
 both are one design here).
 
@@ -214,7 +214,7 @@ Operators are told to install at most one redacting guard per principal.
 
 The wire error code stays `turn_error`. A deny uses a new typed error (`GuardDenied`, carrying the capability and the
 sanitised message; `wire_text()` = `<cap>: <message>`) alongside `HookFailed`; `wire_error_text` downcasts both. Display/Debug
-never carry third-party text; the raw message is logged at `debug` only.
+never carry capability-authored text; the raw message is logged at `debug` only.
 
 ### 5.3 Replacement size ceiling
 
@@ -252,7 +252,7 @@ New step in the turn loop (`crates/coordinator/src/turn/mod.rs`): between the `O
 `rich::normalize_tool_content`, on the raw MCP result. It covers EVERYTHING that `run_one_tool_call` returns from dispatch:
 builtins (including `read_message`, which returns stored text from the user's other conversations), registry Job tools,
 capability tools, and dispatch-time error mappings (a job's exit status plus stderr, transport failures, background start
-acks), because those can carry third-party text.
+acks), because those can carry capability-authored text.
 
 NOT guarded: refusals produced before dispatch (unknown tool, quota, re-authorization, argument-schema violation, approval
 refusals, the `TASK_RESULT_TOOL` refusal) and the core timeout text of a timed-out task; they are fixed core strings with no

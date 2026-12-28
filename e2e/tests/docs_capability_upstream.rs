@@ -21,8 +21,8 @@ fn anchors_of(rel: &str) -> Vec<String> {
 
 const GUIDE: &str = "docs/capability-author-guide.md";
 const ADMIN: &str = "docs/ADMIN-API.md";
-const HEADING: &str = "## 5k-1. Registering a third-party MCP server (`upstream`)";
-const ANCHOR: &str = "5k-1-registering-a-third-party-mcp-server-upstream";
+const HEADING: &str = "## 5k-1. Registering an external MCP server (`upstream`)";
+const ANCHOR: &str = "5k-1-registering-an-external-mcp-server-upstream";
 
 fn section() -> String {
     let guide = read_norm(GUIDE);
@@ -42,7 +42,7 @@ const DOC_TEXTS: [&str; 9] = [
     "endpoint must not contain a fragment",
     "upstream cannot be combined with <field>",
     "invalid_manifest",
-    "endpoint host <host> is not a cluster service name: the KubeClaw identity token for this capability is sent to it; register a third-party server with upstream",
+    "endpoint host <host> is not a cluster service name: the KubeClaw identity token for this capability is sent to it; register an external server with upstream",
 ];
 const SOURCE_TEXTS: [&str; 8] = [
     "upstream credential {id} is not in the broker catalog",
@@ -52,7 +52,7 @@ const SOURCE_TEXTS: [&str; 8] = [
     "endpoint must not contain userinfo",
     "endpoint must not contain a fragment",
     "upstream cannot be combined with {field}",
-    "endpoint host {host} is not a cluster service name: the KubeClaw identity token for this capability is sent to it; register a third-party server with upstream",
+    "endpoint host {host} is not a cluster service name: the KubeClaw identity token for this capability is sent to it; register an external server with upstream",
 ];
 
 #[test]
@@ -82,7 +82,7 @@ fn the_guide_states_the_trust_model_the_task_consequences_and_the_mail_stance() 
             "starts no task", "no notice", "no truncation line", "background tasks and joins do not apply",
             "broker refusal", "names the entry", "last_error", "Do not put a secret in the endpoint's query string", "Register a capability with `upstream` only after every coordinator replica",
             "mail goes through an HTTP mail API", "SMTP AUTH", "is not provided",
-            "not a cluster service name", "register a third-party server with upstream", "two-label host",
+            "not a cluster service name", "register an external server with upstream", "two-label host",
         ],
     );
 }

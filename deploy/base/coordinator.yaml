@@ -390,7 +390,7 @@ spec:
 # policy default-denies everything not listed. Rule 1 (#100) admits 9000/9001 only from
 # pods IN THIS NAMESPACE labelled `kubeclaw.io/workload: "true"` (the label every channel
 # adapter, capability and tool Job already carries) or `kubeclaw.io/coordinator-client:
-# "true"` (the opt-in for a client that is neither, e.g. a third-party adapter). An adapter
+# "true"` (the opt-in for a client that is neither, e.g. an independent adapter). An adapter
 # in another namespace needs a `namespaceSelector` peer added here (docs/INSTALL.md,
 # "Network exposure and listener TLS"). The kubelet's /healthz and /readyz probes on 9001 are
 # host-originated and not subject to this policy. 9002 (the admin REST API,

@@ -1,7 +1,7 @@
 // e2e/tests/task_progress_output.rs
 //
 // Task progress notes and output spill (docs/specs/2026-10-30-v2-task-progress-and-output.md section 7): tool-slow (a stand-in for a
-// third-party tool) registered as a BACKGROUND tool with `background_reporting = true` and an EMPTY `uses`, driven through real turns
+// independent tool) registered as a BACKGROUND tool with `background_reporting = true` and an EMPTY `uses`, driven through real turns
 // (fake-llm `CALL_TOOL`). The Job posts a progress note, uploads 9+ MiB through the real broker passthrough in 4 MiB chunks and prints a JSON
 // value over the 8 MiB log cap; the coordinator delivers one follow-up whose End carries ONE `text/plain` attachment ref, read back from
 // channel-http's `/unsolicited` and fetched from `/v1/blobs/<sha>`.

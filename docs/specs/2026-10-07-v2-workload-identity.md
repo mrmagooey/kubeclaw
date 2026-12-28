@@ -24,14 +24,14 @@ coordinator through a documented network contract.
 The user: *"For G6, I imagine most capabilities will come with their own helm
 chart or manifest that defines the storage they need, I don't think it's
 kubeclaws job to manage that. Kubeclaw needs to have the interfaces designed
-so that these third party systems can safely be used by channels and other
+so that these external systems can safely be used by channels and other
 capabilities, and so that any llm usage required by the capability can run
 safely through kubeclaw."* The standing instruction is "keep developing until
 all gaps addressed"; the aim is *"ensure that the foundational capabilities
 and interfaces are designed so that kubeclaw can support a wide range of
 agentic usage, not necessarily that rag is built into the product"*.
 
-**Goal.** A third-party chart installs a capability (Deployment, Service,
+**Goal.** An independent chart installs a capability (Deployment, Service,
 ServiceAccount, its own storage, its own egress policy) into its own
 namespace. An operator registers one manifest naming that namespace and
 ServiceAccount (`workload`). The pod then (1) is dialled by the coordinator
@@ -48,7 +48,7 @@ trust. G6b (next, NOT here) = capability health/readiness plus registry
 status, declarative per-capability broker egress and credentials, mTLS, an
 admission-enforced "LLM only via the gateway" variant.
 
-**Channels** keep using third-party systems only through capabilities (tools,
+**Channels** keep using external systems only through capabilities (tools,
 hooks, task follow-ups). There is deliberately no channel-to-capability path:
 the model/turn is the single policy point. This is documented in the channel
 adapter guide, not built.
@@ -78,7 +78,7 @@ Row numbers are the decision log's.
 | 7 | **TLS.** Optional `KUBECLAW_CAPABILITY_CA_BUNDLE` (PEM path; unreadable or invalid => coordinator startup fails) added as extra roots to the capability HTTP client; hostname verification always on; http stays allowed for in-cluster FQDNs (accepted risk, PROJECT-STATE); mTLS deferred to G6b. | 11 |
 | 8 | **Network contract.** The operator labels a capability namespace `kubeclaw.io/capability-namespace: "true"`; `deploy/base` coordinator-egress gains ONE clause (pods `kubeclaw.io/role: capability` in labelled namespaces); no broker ingress change; the namespace is a trust boundary; KubeClaw ships a reference NetworkPolicy for the capability namespace; outside the kubeclaw namespace KubeClaw's workload egress policy does NOT apply (stated plainly). | 12 |
 | 9 | **What the capability may call** is unchanged: gateway routes via the broker under service-mode or in-turn/task delegations, the service principal's grants and the manifest's `uses`; quota buckets as today. | 8 |
-| 10 | **Channels and third-party systems:** no new channel-to-capability path; documented. | 19 |
+| 10 | **Channels and external systems:** no new channel-to-capability path; documented. | 19 |
 | 11 | **Tests** at three levels. | 17 |
 | 12 | **Docs.** | 19 |
 | 13 | **Not covered here:** broker workload tokens for catalog credentials stay hand-minted (G6b); `restricted-dns` already resolves `<svc>.<ns>.svc.cluster.local` for every namespace (verified: Corefile `kubernetes cluster.local` plugin + cluster-wide ClusterRole `kubeclaw-restricted-dns`), no forward needed. | 12, 20 |
@@ -799,7 +799,7 @@ namespace.
   `<svc>.<ns>.svc.cluster.local` resolves for any namespace; **no forward is
   added** (decision 13 verification satisfied). The plan keeps an e2e
   assertion for it.
-* Credentialed broker egress for the capability's own third-party calls
+* Credentialed broker egress for the capability's own external calls
   (catalog Host entries, workload tokens) is unchanged and hand-configured
   (G6b, R217).
 
@@ -1234,8 +1234,8 @@ verified by running the existing e2e smoke subset.
   checklist (migration 0031, new ClusterRoleBinding, no behaviour change for
   legacy capabilities). The existing service-token section notes `mint`'s
   refusal for workload capabilities.
-* `docs/channel-adapter-guide.md`: one paragraph: a channel uses a
-  third-party system through a capability's tools, hooks or task follow-ups,
+* `docs/channel-adapter-guide.md`: one paragraph: a channel uses an
+  external system through a capability's tools, hooks or task follow-ups,
   under the turn's authorization; there is deliberately no channel-to-capability
   path (decision 10).
 * `docs/PROJECT-STATE.md`: a G6a row, risks R211-R220 (section 20), and the

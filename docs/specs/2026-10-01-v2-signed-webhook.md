@@ -30,7 +30,7 @@ verification function per scheme" property risk 97 was written to protect,
 and keeping the broker (never the coordinator, never any workload) as the
 system's only plaintext-secret holder (architecture §5).
 
-A Slack Events API adapter becomes possible as a third-party
+A Slack Events API adapter becomes possible as an external
 `reference/channel-webhook`-shaped vehicle plus a manifest — no new
 coordinator code per vendor, ever.
 
@@ -69,7 +69,7 @@ log is superseded by what's stated here.
 | V9 | **D4:** `kubeclaw_policy::is_unverified`'s allow-list gains `"signed_webhook"` — purely additive, same shape as adding `matrix_event` was. |
 | V10 | **Socket Mode:** stays `verification: none`, fully D4-capped — no per-request proof exists to verify, so there is no "weaker verified" tier for it. Documented, not built. |
 | V11 | **Body format:** JSON only in this milestone. A non-JSON body is refused at verification (YAGNI — the Events API is JSON). |
-| V19 | **Bounds and adapter contract:** the adapter forwards *every* header it received (up to 64 entries, ≤16 KiB summed key+value bytes) plus the raw body (≤1 MiB) — the coordinator alone selects which headers it needs via `verification_config`, so a third-party adapter needs zero scheme knowledge. Over any bound ⇒ refused before any JSON parse or broker call. Rate limiting is the existing per-channel-instance quota, unchanged (accepted as a second-order gap by V22/risk 106 — it runs inside the turn loop, i.e. after verification). |
+| V19 | **Bounds and adapter contract:** the adapter forwards *every* header it received (up to 64 entries, ≤16 KiB summed key+value bytes) plus the raw body (≤1 MiB) — the coordinator alone selects which headers it needs via `verification_config`, so an independent adapter needs zero scheme knowledge. Over any bound ⇒ refused before any JSON parse or broker call. Rate limiting is the existing per-channel-instance quota, unchanged (accepted as a second-order gap by V22/risk 106 — it runs inside the turn loop, i.e. after verification). |
 | V20 | **One secret, one instance:** a new partial `UNIQUE` index, `channel_instance_verification_credential_idx`, on `channel_instance(verification_credential) WHERE verification_credential IS NOT NULL`. The admin API maps the resulting `23505` to `409 Conflict`. This closes the cross-instance replay hole *by construction*: a captured, genuinely-signed request can only ever verify against the one instance whose config names that credential — V16's credential-scoped dedupe key is then complete, not merely narrowed. Two real installs (staging/prod) need two Slack apps/secrets — documented (§10). |
 | V21 | **Conversation/thread attribution:** derived from the verified body, never the adapter's bare claim. `verification_config.conversation_pointer` is required; optional `thread_pointer`. Formula (§4): `derived = thread_pointer resolves ? "{channel}:{thread}" : "{channel}"`, where `channel` = `conversation_pointer`'s value. The adapter's own `Inbound.conversation_ref` must equal `derived` exactly, or the message is refused (`conversation_mismatch`) — mirrors `matrix_event`'s `WrongRoom` cross-check. The reply still routes through the existing, unchanged outbound path (`conversation_ref` round-trips as an opaque string either way). |
 | V22 | **Check ordering / flood cost:** cheap pre-checks (size bounds, config load, required headers present, JSON parse, timestamp skew, namespace pin, guards, attachments-absent, conversation cross-check) run *before* the broker round-trip. The HMAC check (one broker call) runs last, before identity/text extraction. Accepted as risk 106 (§8): an authenticated adapter session can still make the coordinator spend one broker round-trip per syntactically-plausible garbage POST — no new rate limiting added in this milestone. |
@@ -307,7 +307,7 @@ derived = verification_config.thread_pointer is absent, or its pointer
         = otherwise                      ⇒  "{channel}:{thread}"
 ```
 The adapter's `Inbound.conversation_ref` must equal `derived` byte-for-byte
-or the message is refused (`conversation_mismatch`). A third-party adapter
+or the message is refused (`conversation_mismatch`). An independent adapter
 author must reconstruct this exact string; getting it wrong always fails
 closed (refusal), never silently misattributes.
 

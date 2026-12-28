@@ -218,7 +218,7 @@ fn revoke(env: &Env) -> Result<()> {
 fn capability_credentials_configured(env: &Env) -> Result<()> {
     let names = tool_names(env)?;
     ensure!(
-        names.iter().any(|n| n == "third_party"),
+        names.iter().any(|n| n == "external_api"),
         "PRECONDITION: the capability-external:e2e image predates G6b (tools: {names:?}): `cd e2e && ./cluster-up.sh`"
     );
     // 17 credential ids are refused by the DEPLOYED coordinator's schema, naming the bound (a pre-G6b coordinator
@@ -301,17 +301,17 @@ fn env() -> Result<Env> {
     Ok(env)
 }
 
-// ---------- 1: granted reaches the third party with the broker-stamped secret; ungranted is refused ----------
+// ---------- 1: granted reaches the external server with the broker-stamped secret; ungranted is refused ----------
 
 #[test]
-fn a_granted_credential_reaches_the_third_party_with_the_broker_stamped_secret_and_an_ungranted_one_is_refused(
+fn a_granted_credential_reaches_the_external_service_with_the_broker_stamped_secret_and_an_ungranted_one_is_refused(
 ) -> Result<()> {
     let env = env()?;
     grant(&env)?;
     let high = audit_high_water()?;
-    let out = tool(&env, "third_party")?;
+    let out = tool(&env, "external_api")?;
     ensure!(
-        out.starts_with("third_party status=200"),
+        out.starts_with("external_api status=200"),
         "the broker token reached echo-credentialed: {out}"
     );
     ensure!(
@@ -339,7 +339,7 @@ fn a_granted_credential_reaches_the_third_party_with_the_broker_stamped_secret_a
         "the vehicle pod spec names the secret (or the listing is empty)"
     );
     // Declared in the manifest, never granted: absent from `creds`, so the broker refuses it before dialing.
-    let denied = tool(&env, "third_party_denied")?;
+    let denied = tool(&env, "external_api_denied")?;
     ensure!(
         denied.contains("status=403") && denied.contains("credential not authorized"),
         "the ungranted `chat` entry is refused by the broker: {denied}"
@@ -372,9 +372,9 @@ fn removing_the_grant_omits_the_credential_from_the_next_exchange_but_an_issued_
     revoke(&env)?;
     let high = audit_high_water()?;
     ensure!(tool(&env, "reset_cache")? == "reset_cache ok");
-    let out = tool(&env, "third_party")?;
+    let out = tool(&env, "external_api")?;
     ensure!(
-        out == "third_party no_broker_token",
+        out == "external_api no_broker_token",
         "the NEXT exchange omits the credential: {out}"
     );
     let reasons = exchange_reasons(high)?;
@@ -401,9 +401,9 @@ fn a_disabled_service_principal_cannot_exchange_and_gets_no_broker_token() -> Re
     cli(&env.admin, &["user", "disable", &format!("svc:{CAP}")])?;
     let measured = (|| -> Result<()> {
         ensure!(tool(&env, "reset_cache")? == "reset_cache ok");
-        let out = tool(&env, "third_party")?;
+        let out = tool(&env, "external_api")?;
         ensure!(
-            out.starts_with("third_party exchange=403 principal_disabled"),
+            out.starts_with("external_api exchange=403 principal_disabled"),
             "a disabled principal is refused before any credential is computed: {out}"
         );
         Ok(())
@@ -412,9 +412,9 @@ fn a_disabled_service_principal_cannot_exchange_and_gets_no_broker_token() -> Re
     measured?;
     restored.context("re-enabling svc:external")?;
     ensure!(tool(&env, "reset_cache")? == "reset_cache ok");
-    let out = tool(&env, "third_party")?;
+    let out = tool(&env, "external_api")?;
     ensure!(
-        out.starts_with("third_party status=200"),
+        out.starts_with("external_api status=200"),
         "positive control: enabled again: {out}"
     );
     Ok(())

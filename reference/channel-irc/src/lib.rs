@@ -2704,7 +2704,7 @@ mod reply_routing_tests {
 /// The broker's capability-token header
 /// (`crates/broker/src/connect.rs`'s `kubeclaw_proto::TOKEN_HEADER`,
 /// copied as a local literal rather than imported -- this crate is a
-/// reference vehicle standing in for a third-party adapter author, who
+/// reference vehicle standing in for an independent adapter author, who
 /// only has the published wire contract, not our internal crates; same
 /// reason `reference/channel-local` keeps its own copy).
 const TUNNEL_TOKEN_HEADER: &str = "x-kubeclaw-token";

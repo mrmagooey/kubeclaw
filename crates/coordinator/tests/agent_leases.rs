@@ -550,7 +550,7 @@ async fn a_failing_task_write_does_not_stall_the_pass() {
     tokio::time::timeout(WAIT, w.a.background.wait_agents_idle()).await.expect("the claimed run ends");
 }
 
-/// L5/L6: the run stays registered, so its row stays renewed, while its completion retries. The task row is locked by a third party from
+/// L5/L6: the run stays registered, so its row stays renewed, while its completion retries. The task row is locked by another connection from
 /// before the run finishes until after one whole lease; a peer recovers rows the moment their lease lapses. If the run deregistered
 /// before its final write, the row would lapse during the wait and the peer would fail it; instead the heartbeat renews it throughout
 /// and the run completes with its real result.

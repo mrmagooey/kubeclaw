@@ -23,7 +23,7 @@ mod tests;
 
 const TOKEN_PATH: &str = "/var/run/kubeclaw/token";
 const SERVICE_URL_ENV: &str = "KUBECLAW_SERVICE_URL";
-/// Must match `crates/broker/src/proxy.rs`'s `TOKEN_HEADER`. A local literal on purpose: this crate stands in for a third-party
+/// Must match `crates/broker/src/proxy.rs`'s `TOKEN_HEADER`. A local literal on purpose: this crate stands in for an external
 /// tool author, who only has the published documentation (see `reference/tool-http-get` for the long form of this argument).
 const TOKEN_HEADER: &str = "x-kubeclaw-token";
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;

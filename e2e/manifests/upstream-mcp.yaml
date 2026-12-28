@@ -1,4 +1,4 @@
-# Capability `upstream` e2e (docs/specs/2026-11-09-v2-capability-upstream.md section 7): an UNMODIFIED third-party-style MCP server
+# Capability `upstream` e2e (docs/specs/2026-11-09-v2-capability-upstream.md section 7): an UNMODIFIED external-style MCP server
 # (fake-upstream-mcp, which knows only a static bearer read from a file) as its own Deployment + Service in the e2e namespace,
 # bound on 0.0.0.0 so BOTH the broker (the `mcp-static` catalog entry) and, for the negative control, the coordinator can reach it.
 # NOT in kustomization.yaml: the test creates the `upstream-mcp-token` Secret (the same value it patches into

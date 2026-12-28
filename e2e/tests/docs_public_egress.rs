@@ -163,7 +163,7 @@ fn the_guides_document_the_addressing_the_facts_and_the_pass_through_headers() {
             "https only",
             "IPv4 addresses only",
             "never follows a redirect",
-            "a `Cookie`, `X-Forwarded-*` or `Referer` header you set reaches the third party unchanged",
+            "a `Cookie`, `X-Forwarded-*` or `Referer` header you set reaches the external server unchanged",
             "| 401 | `missing capability token` / `invalid token` |",
             "| 403 | `credential not authorized` |",
             "| 403 | `destination not allowed` |",

@@ -12,7 +12,7 @@ gateway" half of PROJECT-STATE risk 300 (the rest of risk 300 and risk 114 stand
 
 User, verbatim: "auto-develop it, include the tool ceiling and SDK helper".
 
-The agreed scope ("it"), set earlier in the conversation. A third party is porting an agent engine into a KubeClaw capability. It wants async runs the
+The agreed scope ("it"), set earlier in the conversation. An outside party is porting an agent engine into a KubeClaw capability. It wants async runs the
 capability starts: create a background run under a KubeClaw task or principal and get a run ID; link it to deadline, progress and completion; cancellation,
 resume after a restart and idempotency; the same admin visibility as subagent runs; `uses.agents` plus tool scopes on the capability manifest. It replaces
 the engine's internal lifecycle. Agreed shape:

@@ -935,7 +935,7 @@ async fn a_fail_closed_is_error_with_a_user_message_becomes_hook_failed() {
     assert_eq!(h.wire_text(), "capability-echo: File too big");
     assert!(
         !err.to_string().contains("File"),
-        "Display (the log text) carries no third-party text"
+        "Display (the log text) carries no capability-authored text"
     );
 }
 
@@ -1894,6 +1894,6 @@ async fn the_guard_audit_write_is_best_effort_and_never_alters_the_verdict() {
     );
     assert!(
         !logs.contains("TOP-SECRET-MSG") && !logs.contains("TOP-SECRET-TEXT"),
-        "no third-party or user text above debug"
+        "no capability-authored or user text above debug"
     );
 }

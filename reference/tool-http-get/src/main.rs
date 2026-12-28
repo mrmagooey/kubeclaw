@@ -54,7 +54,7 @@ fn read_token(path: &str) -> anyhow::Result<String> {
 ///
 /// Deliberately a local literal, not an import of `kubeclaw_proto::TOKEN_HEADER`,
 /// even though this workspace could reach across and import it: this crate
-/// stands in for a *third-party* tool author, who can never depend on our
+/// stands in for a *external* tool author, who can never depend on our
 /// internal crates and can only get this value from published documentation.
 /// If this were an import, this reference implementation would stop
 /// demonstrating what an outside author actually has to do. The guard

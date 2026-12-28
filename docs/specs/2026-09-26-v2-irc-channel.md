@@ -10,7 +10,7 @@
 
 Signal cannot be proven in-cluster (real phone number, live Signal traffic). IRC over TLS exercises the same local-credential path end to end against a real server the e2e can run: the adapter holds its own credential, reaches its provider through the broker's CONNECT tunnel with a TYP_TUNNEL token minted by `channel-token mint`, and the broker sees only opaque TLS. It also re-establishes v1's IRC channel on v2.
 
-**Scope — a reference vehicle, not a product (user, 2026-09-26):** this adapter exists only to design, implement and test the core KubeClaw interfaces and workflows. A production IRC (or Matrix) adapter would live in a third-party repository. Adapter-only polish is out of scope; anything kept is kept because a core interface or the e2e against a real Ergo needs it.
+**Scope — a reference vehicle, not a product (user, 2026-09-26):** this adapter exists only to design, implement and test the core KubeClaw interfaces and workflows. A production IRC (or Matrix) adapter would live in an external repository. Adapter-only polish is out of scope; anything kept is kept because a core interface or the e2e against a real Ergo needs it.
 
 **What this proves:** the tunnel plumbing, `credential_mode: local` and channel-token minting behind a complete, real adapter. **What it does not prove:** Signal's device registration and cryptographic sender identity. Those remain Signal-specific design work.
 

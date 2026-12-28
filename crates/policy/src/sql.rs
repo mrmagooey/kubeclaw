@@ -131,7 +131,7 @@ pub(crate) fn has_exact_grant(set: &PermissionSet, verb: Verb, resource: &str) -
 /// "not unverified", i.e. verified. Unknown strings classify `Unverified`, NEVER `Attested`: fail closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelTrust {
-    /// A third party the coordinator itself consults vouches for the sender (oidc_jwt, matrix_event, signed_webhook): no cap.
+    /// An external party the coordinator itself consults vouches for the sender (oidc_jwt, matrix_event, signed_webhook): no cap.
     Verified,
     /// `adapter_attested`: the adapter asserts the sender; capped by the protected `attested-ceiling` role.
     Attested,

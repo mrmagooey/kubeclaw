@@ -21,8 +21,7 @@ G6b spec (decision 0: "G6c = capability health/readiness").
 
 ## 1. Goal and non-goals
 
-The user: *"Kubeclaw needs to have the interfaces designed so that these third party
-systems can safely be used by channels and other capabilities, and so that any llm usage
+The user: *"Kubeclaw needs to have the interfaces designed so that these external systems can safely be used by channels and other capabilities, and so that any llm usage
 required by the capability can run safely through kubeclaw."* The standing instruction
 is "keep developing until all gaps addressed"; the aim is foundational interfaces for a
 wide range of agentic usage.

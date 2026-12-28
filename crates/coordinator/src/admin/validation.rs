@@ -980,7 +980,7 @@ pub fn external_endpoint_warnings(
         return Vec::new();
     }
     vec![format!(
-        "endpoint host {host} is not a cluster service name: the KubeClaw identity token for this capability is sent to it; register a third-party server with upstream"
+        "endpoint host {host} is not a cluster service name: the KubeClaw identity token for this capability is sent to it; register an external server with upstream"
     )]
 }
 
@@ -2373,7 +2373,7 @@ mod tests {
         ] {
             assert_eq!(
                 warn(bad),
-                vec![format!("endpoint host {host} is not a cluster service name: the KubeClaw identity token for this capability is sent to it; register a third-party server with upstream")],
+                vec![format!("endpoint host {host} is not a cluster service name: the KubeClaw identity token for this capability is sent to it; register an external server with upstream")],
                 "{bad}"
             );
         }

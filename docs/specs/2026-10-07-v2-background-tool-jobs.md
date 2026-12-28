@@ -27,7 +27,7 @@ kind.
 The user's aim: *"ensure that the foundational capabilities and interfaces
 are designed so that kubeclaw can support a wide range of agentic usage, not
 necessarily that rag is built into the product"*, and *"Kubeclaw needs to have
-the interfaces designed so that these third party systems can safely be used
+the interfaces designed so that these external systems can safely be used
 by channels and other capabilities, and so that any llm usage required by the
 capability can run safely through kubeclaw."* The standing instruction is
 "keep developing until all gaps addressed".
@@ -923,7 +923,7 @@ Gateway refusals for a job token are the existing `Reason`s (`task_ended`,
     channel ceiling; a revoked grant refuses the delivery (audited, silent as
     for capabilities, risk 192).
 11. **Single replica** is relied on (G5a); stated, not defended (risk 203).
-12. **No scanner or content filter** is added (foundations, not features); the
+12. **No scanner or content filter** is added 
     result is untrusted tool output framed by the fixed header (G5b risk 183).
 
 ## 19. Tests

@@ -20,16 +20,14 @@ const GUIDE: &str = "docs/capability-author-guide.md";
 const H: &str = "### Per-user credentials";
 
 #[test]
-fn the_subsection_sits_after_third_party_credentials_and_before_verify() {
+fn the_subsection_sits_after_external_credentials_and_before_verify() {
     let g = read_raw(GUIDE);
-    let a = g
-        .find("\n### Third-party credentials")
-        .expect("third-party");
+    let a = g.find("\n### External credentials").expect("external");
     let b = g.find(&format!("\n{H}")).expect("per-user credentials");
     let c = g
         .find("\n### Verify the coordinator's calls")
         .expect("verify");
-    assert!(a < b && b < c, "order: third-party < per-user < verify");
+    assert!(a < b && b < c, "order: external < per-user < verify");
 }
 
 #[test]

@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 # The capability SDK (`fetch` feature): the real VerifyingKeyRing/IdentityClaims types and KeyClient. An EdDSA/JWT
-# identity check is not something a reference example should reimplement to "look third-party"; the SDK is the same
+# identity check is not something a reference example should reimplement to "look external"; the SDK is the same
 # verification code the broker uses, published for capability authors.
 kubeclaw-capability-sdk = { path = "../../crates/capability-sdk", features = ["fetch"] }
 axum = "0.7"

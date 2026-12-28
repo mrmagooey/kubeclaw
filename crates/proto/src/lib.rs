@@ -34,7 +34,7 @@ pub use schema::{
 /// This is the source of truth for **first-party** components only —
 /// anything in this workspace that speaks this header should import it
 /// from here, full stop. `reference/tool-http-get` deliberately does not:
-/// it exists to model what a *third-party* tool author has to do, and a
+/// it exists to model what a *external* tool author has to do, and a
 /// tool author does not need to depend on `kubeclaw-proto` (channel-adapter
 /// authors do, see docs/channel-adapter-guide.md "Consuming the contract").
 /// Tool authors get this value from published documentation and hardcode it,

@@ -23,7 +23,7 @@ integrate with kubeclaw." Today neither is possible, by design:
   the only MCP client (§6.3), and a capability's identity token proves who a
   call is *for*, not that the capability may call onward.
 
-A third-party RAG capability needs an embedding/LLM call on ingest; a digest
+An independent RAG capability needs an embedding/LLM call on ingest; a digest
 capability needs an LLM and a mail capability on a nightly schedule; a
 research capability wants to call a search capability mid-turn. All of them
 must work with **stock SDKs** (U1) and in both in-turn and background modes
@@ -611,7 +611,7 @@ so task 1 is a failing test:
 Either way the nested-call design assumes this invariant: delegation lets a
 tool Job reach the gateway, never to spend a credential its user lacks.
 
-## 6. Author contract (documented for third parties, U1)
+## 6. Author contract (documented for outside authors, U1)
 
 New `docs/` section "Using the LLM and other capabilities from a
 capability or tool". Declare `uses` in the manifest (§4.2). Then:

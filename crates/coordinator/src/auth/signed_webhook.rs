@@ -399,7 +399,7 @@ pub struct VerifiedSignedWebhook {
 /// Case-insensitive header lookup. `Inbound.signed_request.headers`' own
 /// doc comment (crates/proto, Task 5's own field) is explicit that "names
 /// already lower-cased by the adapter" is the ADAPTER's claim, not a
-/// guarantee this verifier may rely on -- a third-party adapter is not
+/// guarantee this verifier may rely on -- an independent adapter is not
 /// this codebase's code (reference-adapters-are-vehicles), so a
 /// configured `signature_header`/`timestamp_header` (itself admin-
 /// authored, and HTTP header names are case-insensitive by spec) is

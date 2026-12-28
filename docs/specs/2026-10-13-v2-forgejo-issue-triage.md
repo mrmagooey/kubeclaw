@@ -294,7 +294,7 @@ Fix: Extract body as `Option<AdminJson>`/`Bytes` and default via `ServiceTokenRe
 
 ## #36 Conformance harness behaviour undocumented / undecided checks give no hint (+ comment: no driver callback, fixed 30s run)
 Verdict: CONFIRMED (all sub-claims)
-Severity: medium (third-party adapter onboarding; no security impact)
+Severity: medium (independent adapter onboarding; no security impact)
 Effort: M
 Evidence (conformance/channel/src/lib.rs):
 - Forced drop: `force_drop` set for the first Inbound ever (:~578-590), reply is only `OutboundStart{turn_id:"conformance-forced-drop"}` then stream ends (:~614). docs/channel-adapter-guide.md section 9 (lines ~216-239, "## 9. Conformance") says nothing of this; grep for "forced|two messages|idle" in the guide finds no hit. Guide section 10 says "Every Inbound you send gets a Start and exactly one End".
@@ -352,13 +352,13 @@ Fix: Add docs/ADMIN-API.md (or generated OpenAPI) listing routes/bodies/errors/g
 
 All nine are documentation/contract gaps; none is security-relevant in the code sense (see #43, #47 for adjacent notes).
 
-## #41 No way for a third party to obtain the proto or the conformance harness
+## #41 No way for an outside party to obtain the proto or the conformance harness
 Verdict: CONFIRMED (forge-401 and cargo-git-auth claims UNVERIFIABLE here; rest of comment confirmed/partial)
 Severity: medium (blocks every outside adapter author's first build)
 Effort: M (docs S; tags + release binary/image M; a split `kubeclaw-channel-proto` crate L)
 Evidence:
 - conformance/channel/Cargo.toml:20 `kubeclaw-proto = { path = "../../crates/proto" }`; no `publish`/tags anywhere (`git tag` empty); workspace version `0.1.0` (Cargo.toml:32).
-- conformance/channel/src/lib.rs:745-751 "Kept as the published entry point (third-party adapter authors call this)"; main.rs:16 is the only run instruction (`eprintln!("point the adapter under test's KUBECLAW_COORDINATOR_ADDR at ...")`).
+- conformance/channel/src/lib.rs:745-751 "Kept as the published entry point (independent adapter authors call this)"; main.rs:16 is the only run instruction (`eprintln!("point the adapter under test's KUBECLAW_COORDINATOR_ADDR at ...")`).
 - docs/channel-adapter-guide.md section 9 (l.216) names `kubeclaw-conformance-channel` but never says how to obtain or run it; no mention of `kubeclaw-proto` dependency/vendoring in guide or INSTALL (grep "git dependency|submodule|vendor" empty).
 - crates/proto/Cargo.toml: `prost = "0.13"`, `tonic = "0.12"`, plus unconditional `serde_json`, `jsonschema`, `once_cell` (no features) - comment's dependency-bloat and exact-pin claims hold. Re-exports: not checked in depth, no evidence of re-export.
 - crates/proto/src/lib.rs:26-28 "an outside author can never depend on `kubeclaw-proto`" - exact text present. It is about the tool-author/TOKEN_HEADER context (l.20-33) but does contradict the channel guide's implied dependency; confirmed as a wording contradiction.

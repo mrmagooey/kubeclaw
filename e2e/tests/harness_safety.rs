@@ -836,7 +836,7 @@ fn manifest_images() -> Vec<String> {
 }
 
 #[test]
-fn the_image_stream_carries_every_tag_referenced_third_party_image_the_overlay_runs() {
+fn the_image_stream_carries_every_tag_referenced_external_image_the_overlay_runs() {
     let streamed = image_list();
     let third: Vec<&String> = streamed.iter().filter(|t| !t.ends_with(":e2e")).collect();
     assert!(third.iter().all(|t| !t.contains('@')), "a digest reference cannot ride a docker save stream: {third:?}");
@@ -845,13 +845,13 @@ fn the_image_stream_carries_every_tag_referenced_third_party_image_the_overlay_r
         if img.contains('@') {
             continue; // digest-pinned: pulled node-side (build-images.sh header)
         }
-        assert!(third.contains(&img), "{img} is deployed by the overlay but not in build-images.sh THIRD_PARTY_IMAGES");
+        assert!(third.contains(&img), "{img} is deployed by the overlay but not in build-images.sh EXTERNAL_IMAGES");
     }
     for t in &third {
         let used = manifests.contains(t)
             || (t.as_str() == "busybox:1.36"
                 && std::fs::read_to_string(e2e_root().join("tests/install_e2e.rs")).unwrap().contains("--image=busybox:1.36"));
-        assert!(used, "THIRD_PARTY_IMAGES names {t}, which nothing deploys any more");
+        assert!(used, "EXTERNAL_IMAGES names {t}, which nothing deploys any more");
     }
     // cluster-up.sh no longer pulls these node-side.
     let up = std::fs::read_to_string(e2e_root().join("cluster-up.sh")).unwrap();

@@ -52,7 +52,7 @@ fn the_install_guide_documents_states_the_breaker_recovery_and_every_code() {
     let heading = "### Capability health and the circuit breaker (G6c)";
     let start = INSTALL.find(heading).expect("the subsection exists");
     let end = INSTALL
-        .find("### Third-party credentials for a workload capability (G6b)")
+        .find("### External credentials for a workload capability (G6b)")
         .expect("the G6b subsection exists");
     assert!(start < end, "G6c health sits under 'Operating externally-deployed capabilities', before G6b credentials");
     assert!(

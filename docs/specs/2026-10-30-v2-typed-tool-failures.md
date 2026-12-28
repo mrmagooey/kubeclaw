@@ -49,7 +49,7 @@ Non-goals:
 | D2 | Failures only; no `ok` events. | The scenario is failure notification; ok events add noise and a disclosure surface. |
 | D3 | Gate `Features.tool_events = 10`; entries are stripped for sessions that did not declare it, at send and at replay. | Additive; undeclared adapters see no change. |
 | D4 | Entry `ToolFailure{tool=1, code=2, message=3}`; `tool` is the model-visible tool name, `code` from the closed set, `message` the fixed text for the code. | `turn_id` is already on the End; `status` is subsumed by `code`. |
-| D5 | Closed vocabulary of 13 codes (section 4.2); adapters render an unknown code by its `message`. | Codes a UI can act on; fixed text keeps third-party prose out of the user surface; later codes are additive. |
+| D5 | Closed vocabulary of 13 codes (section 4.2); adapters render an unknown code by its `message`. | Codes a UI can act on; fixed text keeps capability-authored prose out of the user surface; later codes are additive. |
 | D6 | Model text: remove platform internals only. Capability `Err` becomes `capability tool {name} failed: {code}`; built-in internal errors become `built-in tool {name} failed: internal error`; tool stderr unchanged. | Stderr is the tool author's channel to the model (tool-author-guide) and helps recovery. |
 | D7 | `ToolError::user_facing(msg)` marker error for built-ins, detected by downcast at the built-in `Err` arm; everything else is opaque. Trait signature unchanged. | Minimal change to the 8 built-in impls (#142). |
 | D8 | A `JobRunner` `Err` becomes a per-call `isError` result `the tool could not be run`, code `tool_unavailable`; batch and turn continue. A DB failure persisting a real result stays turn-ending. | One broken pod must not lose the answer; matches identity/delegation/credential failures, which are already per-call. |
@@ -196,7 +196,7 @@ overrides the new method so tests can assert on the failures; the two forwarding
   most `MAX_TURN_ITERATIONS` rounds, so the log is bounded in memory.
 - `message` is always the fixed text of the code; no input reaches it. `code` is always from the set.
 - `tool` is the model-visible name, already restricted by manifest and capability tool-name validation; the coordinator
-  additionally truncates it to 128 characters (spec decision: why: a defensive bound on a third-party-supplied name on
+  additionally truncates it to 128 characters (spec decision: why: a defensive bound on an externally supplied name on
   a typed field; names never legitimately approach it).
 - Failures for a repeated tool are not deduplicated: one entry per failed call, in call order.
 
@@ -305,7 +305,7 @@ and the platform's classification of what failed.
 
 ## 5. Reference vehicle and conformance
 
-`reference/channel-http` (a vehicle; production adapters are third party):
+`reference/channel-http` (a vehicle; production adapters are independent):
 - `Config.declare_tool_events` from `KUBECLAW_CHANNEL_DECLARE_TOOL_EVENTS`; default off, only the exact value `true`
   declares it (spec decision: why: matches `declare_presence`, so existing e2e adapters are unchanged).
 - It sets `Features.tool_events` in `Register` and, when declared, carries the End's `tool_failures` through

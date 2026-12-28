@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 # First-party crate (unlike reference/tool-http-get's deliberately-duplicated
-# TOKEN_HEADER literal, which models what a *third-party* tool author has to
+# TOKEN_HEADER literal, which models what a *external* tool author has to
 # do): this adapter lives in-tree like reference/capability-echo, so it
 # imports the broker's capability-token header from the crate both sides
 # already depend on rather than re-typing a string that could drift.

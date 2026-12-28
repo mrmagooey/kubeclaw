@@ -18,7 +18,7 @@
 //! progress POST, deterministic UTF-8 output uploaded in 4 MiB chunks and finished; every request retries on `503` per the
 //! published rule; the output gains `report: {progress_status, chunks, finish_status, finish_ok, retries_503, resumed}`.
 //! SIGTERM ends the sleep at once (the Job is deleted on cancel / timeout). Like every reference tool this crate stands
-//! in for a THIRD-PARTY tool: it depends on nothing of kubeclaw's.
+//! in for a INDEPENDENT tool: it depends on nothing of kubeclaw's.
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -28,7 +28,7 @@ use std::time::Duration;
 const MAX_SECONDS: u64 = 600;
 /// Ticks per second in `llm` mode (one chat call per tick); one otherwise.
 const LLM_TICKS_PER_SECOND: u64 = 4;
-/// The delegation header the gateway reads (must match the gateway; a third party gets it from published docs).
+/// The delegation header the gateway reads (must match the gateway; an outside author gets it from published docs).
 const DELEGATION_HEADER: &str = "x-kubeclaw-delegation";
 
 #[derive(Deserialize)]
@@ -85,7 +85,7 @@ fn write_scratch(env: &Env, requested: u64) -> Value {
     }
 }
 
-/// The capability-token file and header (a third-party tool gets both from published docs; deliberately literals here).
+/// The capability-token file and header (an independent tool gets both from published docs; deliberately literals here).
 const TOKEN_PATH: &str = "/var/run/kubeclaw/token";
 const TOKEN_HEADER: &str = "x-kubeclaw-token";
 

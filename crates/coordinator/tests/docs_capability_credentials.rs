@@ -8,16 +8,16 @@ const INSTALL: &str = include_str!("../../../docs/INSTALL.md");
 const STATE: &str = include_str!("../../../docs/PROJECT-STATE.md");
 
 #[test]
-fn the_author_guide_documents_third_party_credentials_and_the_new_refusal() {
+fn the_author_guide_documents_external_credentials_and_the_new_refusal() {
     let start = AUTHOR
-        .find("### Third-party credentials")
+        .find("### External credentials")
         .expect("the subsection exists");
     let end = AUTHOR
         .find("### Verify the coordinator's calls")
         .expect("the next subsection exists");
     assert!(
         start < end,
-        "Third-party credentials sits inside section 5h, before the verify subsection"
+        "External credentials sits inside section 5h, before the verify subsection"
     );
     let section = &AUTHOR[start..end];
     for needle in [
@@ -46,7 +46,7 @@ fn the_author_guide_documents_third_party_credentials_and_the_new_refusal() {
     ] {
         assert!(
             section.contains(needle),
-            "the Third-party credentials subsection lacks {needle:?}"
+            "the External credentials subsection lacks {needle:?}"
         );
     }
     // The refusal code comes from the code itself, so a renamed code fails here; it is in the diagnosis table too.
@@ -65,7 +65,7 @@ fn the_author_guide_documents_third_party_credentials_and_the_new_refusal() {
 
 #[test]
 fn the_install_guide_documents_the_grant_the_audit_grammar_revocation_and_keyring_rotation() {
-    let heading = "### Third-party credentials for a workload capability (G6b)";
+    let heading = "### External credentials for a workload capability (G6b)";
     let start = INSTALL.find(heading).expect("the subsection exists");
     let end = INSTALL
         .find("## Open items carried from the design")

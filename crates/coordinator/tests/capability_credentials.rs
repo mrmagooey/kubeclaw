@@ -1,4 +1,4 @@
-//! G6b (docs/specs/2026-10-08-v2-capability-credentials.md §15.2): third-party credentials through the
+//! G6b (docs/specs/2026-10-08-v2-capability-credentials.md §15.2): external credentials through the
 //! workload-identity exchange. The real gateway router over a real Postgres, driven over HTTP, with a
 //! `FakeTokenReviewer` standing in for the apiserver (needs the coordinator `test-fakes` feature: the self
 //! dev-dependency enables it).

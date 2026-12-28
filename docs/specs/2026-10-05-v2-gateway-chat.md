@@ -20,7 +20,7 @@ third did not copy them.
 ## 1. Why
 
 The user's aim: *"Kubeclaw needs to have the interfaces designed so that these
-third party systems can safely be used by channels and other capabilities, and
+external systems can safely be used by channels and other capabilities, and
 so that any llm usage required by the capability can run safely through
 kubeclaw."*
 
@@ -31,7 +31,7 @@ vLLM, Ollama, Mistral or Azure-style endpoint, any server that speaks
 itself or reach the provider directly, and with it bypass the user's grant, the
 channel ceiling, the per-turn budget, the quota and the audit row. Chat is the
 operation every OpenAI SDK, LangChain-style framework and agent library opens
-with, so it is the one whose absence turns a third-party agent runtime into a
+with, so it is the one whose absence turns an independent agent runtime into a
 non-starter.
 
 All of it is *interface*: how a workload names the model call, how the operator
@@ -504,7 +504,7 @@ e2e/manifests` instruction). The implementer compiles the e2e crate but does not
      tools (search, code interpreter style features), ask the provider to store
      the exchange (`store: true`), or stamp an end-user id of its choosing into
      the provider's abuse monitoring (`user`). Completions come back
-     uninspected. Third-party data handling is the operator's choice of upstream.
+     uninspected. Data handling by an external party is the operator's choice of upstream.
 164. **Chat shares the `llm_call` budget and the per-turn nested budget.** The
      quota is count-based, not token-metered (restates 115/154): one call with a
      4 MiB prompt and the maximum `max_completion_tokens` costs one `llm_call`.

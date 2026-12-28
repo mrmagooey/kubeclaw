@@ -1,4 +1,4 @@
-//! G6a end to end (docs/specs/2026-10-07-v2-workload-identity.md §17.3): a capability installed the way a third-party chart
+//! G6a end to end (docs/specs/2026-10-07-v2-workload-identity.md §17.3): a capability installed the way an independent chart
 //! would be -- its OWN namespace (`kubeclaw-e2e-ext`), a dedicated ServiceAccount, a projected token -- is dialled by the
 //! real coordinator across namespaces, trades its token for a service delegation through the real broker, and uses it
 //! against the mock LLM. Needs the images/overlay from `cd e2e && ./cluster-up.sh` (checked by

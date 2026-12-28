@@ -1,4 +1,4 @@
-//! G6b: third-party credentials for externally-deployed capabilities
+//! G6b: external credentials for externally-deployed capabilities
 //! (docs/specs/2026-10-08-v2-capability-credentials.md). The exchange mints a broker token naming the manifest's
 //! declared credentials that the service principal is granted AND that are usable catalog entries. This module holds
 //! the pure planning, the authorizer loop and the audit grammar; `exchange.rs` calls them.

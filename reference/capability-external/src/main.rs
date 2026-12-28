@@ -10,8 +10,8 @@
 //!   llm_as_service  exchange, then /v1/messages -> `exchange=<status> llm=<status> [<code>]`
 //!   direct_llm      TCP-connect to the mock LLM directly -> `direct_llm connected | could not connect`
 //!   reset_cache     forget the cached service token (test control) -> `reset_cache ok`
-//!   third_party     exchange, then GET the `echo-credentialed` route with the broker token -> `third_party status=<n> body=...`
-//!   third_party_denied  the same broker token against the declared-but-ungranted `chat` route (never retried)
+//!   external_api     exchange, then GET the `echo-credentialed` route with the broker token -> `external_api status=<n> body=...`
+//!   external_api_denied  the same broker token against the declared-but-ungranted `chat` route (never retried)
 //!   hold_broker     exchange and remember the broker token -> `hold_broker exchange=200 broker=yes|no`
 //!   use_held_broker replay the held broker token against `echo-credentialed` -> `use_held_broker status=<n> body=...`
 //!   user_service    GET the per-user service URL from _meta["kubeclaw/user_services"] with the x-kubeclaw-user-credentials token -> `user_service status=<n> body=...` or `user_service no_user_credentials`
@@ -221,8 +221,8 @@ fn tools_list() -> Value {
         tool("llm_as_service", "Exchange, then call the gateway LLM"),
         tool("direct_llm", "Try to reach the mock LLM directly (must fail under the reference policy)"),
         tool("reset_cache", "TEST CONTROL, not part of the capability contract: forget the cached service token"),
-        tool("third_party", "Exchange, then GET the echo-credentialed route with the broker token"),
-        tool("third_party_denied", "Exchange, then GET the declared-but-ungranted chat route with the broker token (expect 403)"),
+        tool("external_api", "Exchange, then GET the echo-credentialed route with the broker token"),
+        tool("external_api_denied", "Exchange, then GET the declared-but-ungranted chat route with the broker token (expect 403)"),
         tool("hold_broker", "Exchange and remember the broker token"),
         tool("use_held_broker", "GET the echo-credentialed route with the held broker token"),
         json!({"name": "user_service", "description": "GET the caller's per-user upstream through the broker with the per-call user-credential token",
@@ -284,7 +284,7 @@ async fn service_exchange(app: &App, need_broker: bool) -> Result<(Exchanged, bo
     Ok((e, false))
 }
 
-const THIRD_PARTY_PATH: &str = "echo-credentialed/headers";
+const EXTERNAL_PATH: &str = "echo-credentialed/headers";
 const DENIED_PATH: &str = "chat/v1/messages";
 
 /// `GET <broker>/<path>` with the broker token in `x-kubeclaw-token`; the status and a one-line body snippet.
@@ -343,40 +343,40 @@ async fn run_tool(app: &App, tool: &str) -> Result<String, String> {
             *app.cache.lock().unwrap() = None;
             Ok("reset_cache ok".to_string())
         }
-        "third_party" => {
+        "external_api" => {
             let (e, cached) = match service_exchange(app, true).await {
                 Ok(x) => x,
-                Err(e) => return Ok(format!("third_party exchange={e}")),
+                Err(e) => return Ok(format!("external_api exchange={e}")),
             };
             let Some((token, _)) = e.broker else {
-                return Ok("third_party no_broker_token".to_string());
+                return Ok("external_api no_broker_token".to_string());
             };
-            let (mut status, mut body) = broker_get(app, THIRD_PARTY_PATH, &token).await?;
+            let (mut status, mut body) = broker_get(app, EXTERNAL_PATH, &token).await?;
             // A cached token the broker refuses (its exp, a removed grant, a rotated key): exchange once more.
             if cached && (status == 401 || status == 403) {
                 *app.cache.lock().unwrap() = None;
                 let fresh = match service_exchange(app, true).await {
                     Ok((e, _)) => e,
-                    Err(e) => return Ok(format!("third_party exchange={e}")),
+                    Err(e) => return Ok(format!("external_api exchange={e}")),
                 };
                 let Some((token, _)) = fresh.broker else {
-                    return Ok("third_party no_broker_token".to_string());
+                    return Ok("external_api no_broker_token".to_string());
                 };
-                (status, body) = broker_get(app, THIRD_PARTY_PATH, &token).await?;
+                (status, body) = broker_get(app, EXTERNAL_PATH, &token).await?;
             }
-            Ok(format!("third_party status={status} body={body}"))
+            Ok(format!("external_api status={status} body={body}"))
         }
         // The declared-but-never-granted route: the 403 IS the expected answer, so it is never retried.
-        "third_party_denied" => {
+        "external_api_denied" => {
             let (e, _) = match service_exchange(app, true).await {
                 Ok(x) => x,
-                Err(e) => return Ok(format!("third_party_denied exchange={e}")),
+                Err(e) => return Ok(format!("external_api_denied exchange={e}")),
             };
             let Some((token, _)) = e.broker else {
-                return Ok("third_party_denied no_broker_token".to_string());
+                return Ok("external_api_denied no_broker_token".to_string());
             };
             let (status, body) = broker_get(app, DENIED_PATH, &token).await?;
-            Ok(format!("third_party_denied status={status} body={body}"))
+            Ok(format!("external_api_denied status={status} body={body}"))
         }
         "hold_broker" => Ok(match exchange_and_cache(app).await {
             Ok(e) => {
@@ -394,7 +394,7 @@ async fn run_tool(app: &App, tool: &str) -> Result<String, String> {
             let Some(held) = held else {
                 return Ok("use_held_broker no held broker token".to_string());
             };
-            let (status, body) = broker_get(app, THIRD_PARTY_PATH, &held).await?;
+            let (status, body) = broker_get(app, EXTERNAL_PATH, &held).await?;
             Ok(format!("use_held_broker status={status} body={body}"))
         }
         "direct_llm" => {
@@ -1256,8 +1256,8 @@ mod tests {
                 "llm_as_service",
                 "direct_llm",
                 "reset_cache",
-                "third_party",
-                "third_party_denied",
+                "external_api",
+                "external_api_denied",
                 "hold_broker",
                 "use_held_broker",
                 "user_service"
@@ -1315,7 +1315,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn third_party_sends_the_broker_token_in_x_kubeclaw_token_and_never_the_delegation() {
+    async fn external_sends_the_broker_token_in_x_kubeclaw_token_and_never_the_delegation() {
         let server = wiremock::MockServer::start().await;
         exchange_mock(exchange_reply(Some("B")))
             .mount(&server)
@@ -1329,8 +1329,8 @@ mod tests {
         .mount(&server)
         .await;
         let app = app_for(&server);
-        let out = run_tool(&app, "third_party").await.unwrap();
-        assert!(out.starts_with("third_party status=200 body="), "{out}");
+        let out = run_tool(&app, "external_api").await.unwrap();
+        assert!(out.starts_with("external_api status=200 body="), "{out}");
         assert!(
             out.contains("Bearer stamped") && !out.contains('\n'),
             "whitespace collapsed: {out}"
@@ -1348,10 +1348,10 @@ mod tests {
         assert!(
             get.headers.get("x-kubeclaw-delegation").is_none()
                 && get.headers.get("authorization").is_none(),
-            "the delegation is never presented to a third party route"
+            "the delegation is never presented to an external route"
         );
         // A second call reuses the cached exchange: one exchange for two calls.
-        run_tool(&app, "third_party").await.unwrap();
+        run_tool(&app, "external_api").await.unwrap();
         assert_eq!(
             count(&server, "POST", "/kubeclaw-gateway/v1/service-token").await,
             1
@@ -1359,17 +1359,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn third_party_without_a_broker_token_says_so_and_never_calls_the_third_party() {
+    async fn external_without_a_broker_token_says_so_and_never_calls_the_external() {
         let server = wiremock::MockServer::start().await;
         exchange_mock(exchange_reply(None)).mount(&server).await;
         let app = app_for(&server);
         assert_eq!(
-            run_tool(&app, "third_party").await.unwrap(),
-            "third_party no_broker_token"
+            run_tool(&app, "external_api").await.unwrap(),
+            "external_api no_broker_token"
         );
         assert_eq!(
-            run_tool(&app, "third_party_denied").await.unwrap(),
-            "third_party_denied no_broker_token"
+            run_tool(&app, "external_api_denied").await.unwrap(),
+            "external_api_denied no_broker_token"
         );
         assert_eq!(count(&server, "GET", "/echo-credentialed/headers").await, 0);
         // An exchange with NO broker token is never served from the cache: a grant added later is picked up.
@@ -1380,8 +1380,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn third_party_re_exchanges_once_after_a_403_from_a_cached_token_but_denied_never_retries(
-    ) {
+    async fn external_re_exchanges_once_after_a_403_from_a_cached_token_but_denied_never_retries() {
         let server = wiremock::MockServer::start().await;
         exchange_mock(exchange_reply(Some("B1")))
             .up_to_n_times(1)
@@ -1407,22 +1406,22 @@ mod tests {
         let app = app_for(&server);
         // A FRESH token is not retried: the 403 is reported as is.
         assert_eq!(
-            run_tool(&app, "third_party").await.unwrap(),
-            "third_party status=403 body=credential not authorized"
+            run_tool(&app, "external_api").await.unwrap(),
+            "external_api status=403 body=credential not authorized"
         );
         // The CACHED B1 is refused: drop it, exchange once more (B2), retry once.
         assert_eq!(
-            run_tool(&app, "third_party").await.unwrap(),
-            "third_party status=200 body=ok"
+            run_tool(&app, "external_api").await.unwrap(),
+            "external_api status=200 body=ok"
         );
         assert_eq!(
             count(&server, "POST", "/kubeclaw-gateway/v1/service-token").await,
             2
         );
-        // third_party_denied expects its 403 and must never exchange again to "fix" it.
+        // external_api_denied expects its 403 and must never exchange again to "fix" it.
         assert_eq!(
-            run_tool(&app, "third_party_denied").await.unwrap(),
-            "third_party_denied status=403 body=credential not authorized"
+            run_tool(&app, "external_api_denied").await.unwrap(),
+            "external_api_denied status=403 body=credential not authorized"
         );
         assert_eq!(
             count(&server, "POST", "/kubeclaw-gateway/v1/service-token").await,
