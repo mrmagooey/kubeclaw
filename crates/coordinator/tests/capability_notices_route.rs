@@ -538,6 +538,28 @@ async fn a_duplicate_and_a_429_are_answered_only_with_a_grant() {
 }
 
 #[tokio::test]
+async fn lost_scope_beats_duplicate_and_429_for_a_user_with_a_grant() {
+    let gw = world().await;
+    let u = granted_user(&gw, "scope-lost").await;
+    // A queued key and a full hour of rows, then the role goes: the grant row stays.
+    for i in 0..20 {
+        sqlx::query("INSERT INTO hook_notice (principal, capability, hook, channel_instance, conversation_ref, text, dedupe_key) VALUES ($1, 'echo', 'direct', 'chan', 'conv', 't', $2)")
+            .bind(u).bind(format!("direct:echo:{u}:k{i}")).execute(&gw.pool).await.unwrap();
+    }
+    sqlx::query("DELETE FROM role_binding WHERE subject_kind = 'user' AND subject_id = $1")
+        .bind(u.to_string())
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let audit = audit_total(&gw).await;
+    for key in ["k0", "fresh"] {
+        let a = send(&gw, u, "x", Some(key)).await;
+        assert_eq!((a.status, a.body.as_str()), (404, ""), "{key}");
+    }
+    assert_eq!(audit_total(&gw).await, audit, "no audit row");
+}
+
+#[tokio::test]
 async fn duplicate_key_is_a_202_with_no_row_audit_or_count() {
     let gw = world().await;
     assert_eq!(send(&gw, gw.alice, "a", Some("same")).await.status, 202);
