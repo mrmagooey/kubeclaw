@@ -1149,7 +1149,10 @@ async fn a_flow_reader_token_posts_cni_events() {
         cni_ev("10.244.0.29:5432", Some("capability:echo")),
         cni_ev("[2001:db8::1]:443", None),
     ]);
-    let got = send(&gw, &[reader_bearer()], body.clone()).await;
+    // One token for both posts: the review cache is keyed by the token's bytes, and a freshly minted one differs from the
+    // last whenever the clock ticks over a second in between (its `exp` and `iat` are whole seconds).
+    let bearer = reader_bearer();
+    let got = send(&gw, std::slice::from_ref(&bearer), body.clone()).await;
     assert_eq!(got.status, 200, "{}", got.text);
     assert_eq!(got.json()["accepted"], 3);
     assert_eq!(got.json()["invalid"], 0);
@@ -1182,7 +1185,10 @@ async fn a_flow_reader_token_posts_cni_events() {
         1
     );
     // A second post of the same token is served from the review cache: one TokenReview in all.
-    assert_eq!(send(&gw, &[reader_bearer()], body).await.status, 200);
+    assert_eq!(
+        send(&gw, std::slice::from_ref(&bearer), body).await.status,
+        200
+    );
     assert_eq!(reviewer.calls(), 1, "the positive review is cached");
     assert_eq!(
         total_count(&gw.pool, "job:%").await,
