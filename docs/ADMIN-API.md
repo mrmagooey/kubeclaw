@@ -1694,6 +1694,20 @@ event: approval.resolved
 data: {"id":"6f1c1a52-3b0e-4a41-9d0a-0c5f4d2a9b11","status":"approved","resolution":"api", ...}
 ```
 
+## User notice grants
+
+### GET /v1/notice-grants
+
+Owner. The caller's active notice grants, in capability-name order.
+
+### DELETE /v1/notice-grants/:capability
+
+Owner. Turns off the caller's notices from one capability; `204`.
+
+### DELETE /v1/notice-grants
+
+Owner. Turns off all of the caller's notices; `204`.
+
 ## Activity
 
 Routes under `/v1/activity` let a signed-in user watch what an agent is doing: which turns are running or recently ended, their model calls, tool calls, approvals, subagent runs and background tasks

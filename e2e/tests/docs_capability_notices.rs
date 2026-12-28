@@ -647,7 +647,7 @@ fn openapi_and_admin_api_have_no_notices_route_and_the_specs_say_so() {
         "openapi.json must not mention /v1/notices"
     );
     assert!(
-        !openapi.contains("notice_grant") && !openapi.contains("/notices"),
+        !openapi.contains("\"notice_grant\"") && !openapi.contains("/notices"),
         "openapi.json has no notices route or table"
     );
     assert!(

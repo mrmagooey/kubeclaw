@@ -104,6 +104,7 @@ mod service_principal;
 mod service_routes;
 mod service_token_routes;
 pub(crate) mod session_routes;
+mod notice_grant_routes;
 mod task_routes;
 mod tool_surface_routes;
 mod turn_routes;
@@ -710,6 +711,7 @@ fn router_routes() -> AdminRoutes {
         .get("/admin/registration", registration_routes::get_registration_route, Access::read("admin:registration"))
         .put("/admin/registration", registration_routes::put_registration_route, Access::admin("admin:registration"))
         .merge(approval_api::routes())
+        .merge(notice_grant_routes::routes())
         .merge(agent_run_api::routes())
         .merge(tool_call_api::routes())
         .merge(discovery_routes::routes())

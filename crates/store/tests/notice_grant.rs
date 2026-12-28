@@ -572,6 +572,7 @@ async fn chat_via_is_still_self() {
 #[tokio::test]
 async fn a_concurrent_grant_and_api_revoke_leave_zero_or_one_row() {
     let (pool, _g, alice, _) = world().await;
+    let mut non_empty: i64 = 0;
     for _ in 0..25 {
         let (p1, p2) = (pool.clone(), pool.clone());
         let g = tokio::spawn(async move { ng::grant(&p1, alice, "echo", "c1", "r1").await });
@@ -579,6 +580,7 @@ async fn a_concurrent_grant_and_api_revoke_leave_zero_or_one_row() {
         g.await.unwrap().unwrap();
         let revoked = r.await.unwrap().unwrap();
         assert!(revoked.len() <= 1);
+        non_empty += revoked.len() as i64;
         assert!(rows(&pool, alice).await.len() <= 1);
         ng::revoke(&pool, alice, None, "self").await.unwrap();
     }
@@ -589,5 +591,8 @@ async fn a_concurrent_grant_and_api_revoke_leave_zero_or_one_row() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert!(api <= 25, "never more api audit rows than api revokes");
+    assert_eq!(
+        api, non_empty,
+        "one api audit row for each revoke that removed an active row, and none otherwise"
+    );
 }
