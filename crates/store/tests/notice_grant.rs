@@ -235,17 +235,19 @@ async fn revoke_deletes_and_returns_only_active_names() {
     raw(&pool, alice, "c_live", "c2", "r2", 3600).await;
     raw(&pool, bob, "a_live", "c1", "r1", 3600).await;
     // One: only that capability, and an absent or expired pair says nothing.
-    assert!(ng::revoke(&pool, alice, Some("zzz"))
+    assert!(ng::revoke(&pool, alice, Some("zzz"), "self")
         .await
         .unwrap()
         .is_empty());
     assert_eq!(
-        ng::revoke(&pool, alice, Some("a_live")).await.unwrap(),
+        ng::revoke(&pool, alice, Some("a_live"), "self")
+            .await
+            .unwrap(),
         ["a_live"]
     );
     assert_eq!(rows(&pool, alice).await.len(), 2);
     assert!(
-        ng::revoke(&pool, alice, Some("b_dead"))
+        ng::revoke(&pool, alice, Some("b_dead"), "self")
             .await
             .unwrap()
             .is_empty(),
@@ -254,7 +256,10 @@ async fn revoke_deletes_and_returns_only_active_names() {
     assert_eq!(rows(&pool, alice).await.len(), 1);
     // All.
     raw(&pool, alice, "d_dead", "c1", "r1", -10).await;
-    assert_eq!(ng::revoke(&pool, alice, None).await.unwrap(), ["c_live"]);
+    assert_eq!(
+        ng::revoke(&pool, alice, None, "self").await.unwrap(),
+        ["c_live"]
+    );
     assert!(rows(&pool, alice).await.is_empty());
     assert_eq!(
         rows(&pool, bob).await.len(),
@@ -471,4 +476,118 @@ async fn grant_writes_nothing_for_a_principal_that_is_not_active() {
         assert!(rows(&pool, who).await.is_empty());
         assert!(audit(&pool, who).await.is_empty());
     }
+}
+
+#[tokio::test]
+async fn list_active_returns_created_at_and_renewal_moves_it() {
+    let (pool, _g, alice, _) = world().await;
+    raw(&pool, alice, "old", "c1", "r1", 3600).await;
+    ng::grant(&pool, alice, "new", "c1", "r1").await.unwrap();
+    let known: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT created_at FROM notice_grant WHERE principal = $1 AND capability = 'old'",
+    )
+    .bind(alice)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let list = ng::list_active(&pool, alice).await.unwrap();
+    assert_eq!(list[1].capability, "old");
+    assert_eq!(
+        list[1].created_at, known,
+        "the stored value is returned verbatim"
+    );
+    let first = list[0].created_at;
+    assert_eq!(
+        list[0].expires_at - first,
+        chrono::Duration::days(ng::NOTICE_GRANT_DAYS)
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    ng::grant(&pool, alice, "new", "c1", "r1").await.unwrap();
+    let again = &ng::list_active(&pool, alice).await.unwrap()[0];
+    assert!(again.created_at > first, "a renewal moves created_at");
+    assert_eq!(
+        again.expires_at - again.created_at,
+        chrono::Duration::days(ng::NOTICE_GRANT_DAYS)
+    );
+}
+
+#[tokio::test]
+async fn revoke_writes_the_given_via_once_per_active_row() {
+    let (pool, _g, alice, bob) = world().await;
+    raw(&pool, alice, "a_live", "c1", "r1", 3600).await;
+    raw(&pool, alice, "b_dead", "c1", "r1", -1).await;
+    raw(&pool, alice, "c_live", "c2", "r2", 3600).await;
+    raw(&pool, bob, "a_live", "c1", "r1", 3600).await;
+    assert_eq!(
+        ng::revoke(&pool, alice, None, "api").await.unwrap(),
+        ["a_live", "c_live"]
+    );
+    let a = audit(&pool, alice).await;
+    assert_eq!(a.len(), 2);
+    for (row, cap) in a.iter().zip(["a_live", "c_live"]) {
+        assert_eq!(row.0, "invoke");
+        assert_eq!(row.1, format!("notice-grant:{cap}"));
+        assert_eq!(row.2, "allow");
+        assert_eq!(row.3, "notice_revoked");
+        assert_eq!(row.4.as_deref(), Some("api"));
+    }
+    assert!(audit(&pool, bob).await.is_empty());
+    assert_eq!(rows(&pool, bob).await.len(), 1, "another user is untouched");
+}
+
+#[tokio::test]
+async fn revoke_of_an_expired_or_missing_row_writes_no_audit_row() {
+    let (pool, _g, alice, bob) = world().await;
+    raw(&pool, alice, "dead", "c1", "r1", -1).await;
+    raw(&pool, alice, "other", "c1", "r1", 3600).await;
+    assert!(ng::revoke(&pool, alice, Some("dead"), "api")
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(ng::revoke(&pool, alice, Some("missing"), "api")
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(audit(&pool, alice).await.is_empty());
+    assert_eq!(
+        rows(&pool, alice).await.len(),
+        1,
+        "the expired row is gone, the other stays"
+    );
+    assert!(audit(&pool, bob).await.is_empty());
+}
+
+#[tokio::test]
+async fn chat_via_is_still_self() {
+    let (pool, _g, alice, _) = world().await;
+    raw(&pool, alice, "echo", "c1", "r1", 3600).await;
+    ng::revoke(&pool, alice, Some("echo"), "self")
+        .await
+        .unwrap();
+    let a = audit(&pool, alice).await;
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].4.as_deref(), Some("self"));
+}
+
+#[tokio::test]
+async fn a_concurrent_grant_and_api_revoke_leave_zero_or_one_row() {
+    let (pool, _g, alice, _) = world().await;
+    for _ in 0..25 {
+        let (p1, p2) = (pool.clone(), pool.clone());
+        let g = tokio::spawn(async move { ng::grant(&p1, alice, "echo", "c1", "r1").await });
+        let r = tokio::spawn(async move { ng::revoke(&p2, alice, Some("echo"), "api").await });
+        g.await.unwrap().unwrap();
+        let revoked = r.await.unwrap().unwrap();
+        assert!(revoked.len() <= 1);
+        assert!(rows(&pool, alice).await.len() <= 1);
+        ng::revoke(&pool, alice, None, "self").await.unwrap();
+    }
+    let api: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM authz_audit WHERE principal = $1 AND reason = 'notice_revoked' AND via = 'api'",
+    )
+    .bind(alice)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(api <= 25, "never more api audit rows than api revokes");
 }

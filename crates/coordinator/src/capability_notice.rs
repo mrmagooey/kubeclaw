@@ -331,13 +331,13 @@ async fn run(
         Command::Usage => Ok(NoticesReply::Ack(USAGE.to_string())),
         Command::Off(cap) => {
             if user != ANONYMOUS_PRINCIPAL {
-                notice_grant::revoke(&deps.pool, user, Some(cap)).await?;
+                notice_grant::revoke(&deps.pool, user, Some(cap), "self").await?;
             }
             Ok(NoticesReply::Ack(fill(OFF_ONE, cap, "")))
         }
         Command::OffAll => {
             if user != ANONYMOUS_PRINCIPAL {
-                notice_grant::revoke(&deps.pool, user, None).await?;
+                notice_grant::revoke(&deps.pool, user, None, "self").await?;
             }
             Ok(NoticesReply::Ack(OFF_ALL.to_string()))
         }

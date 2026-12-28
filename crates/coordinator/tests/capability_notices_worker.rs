@@ -213,7 +213,9 @@ async fn a_revoked_grant_drops_the_row() {
         CHAN,
         "room",
         async move {
-            notice_grant::revoke(&p, a, Some(CAP)).await.unwrap();
+            notice_grant::revoke(&p, a, Some(CAP), "self")
+                .await
+                .unwrap();
         },
         &w,
     )
@@ -399,7 +401,7 @@ async fn a_later_grant_does_not_revive_a_deleted_row() {
     let w = world().await;
     let mut rx = attach(&w, CHAN);
     queue_direct(&w, direct(w.alice, CHAN, "room", "k", "old")).await;
-    notice_grant::revoke(&w.pool, w.alice, Some(CAP))
+    notice_grant::revoke(&w.pool, w.alice, Some(CAP), "self")
         .await
         .unwrap();
     assert_eq!(pass(&w).await, 0);
@@ -480,7 +482,9 @@ async fn an_offline_instance_waits_and_expired_grants_are_pruned() {
 async fn hook_rows_are_unaffected_and_are_not_given_the_direct_checks() {
     let w = world().await;
     let mut rx = attach(&w, CHAN);
-    notice_grant::revoke(&w.pool, w.alice, None).await.unwrap();
+    notice_grant::revoke(&w.pool, w.alice, None, "self")
+        .await
+        .unwrap();
     sqlx::query("UPDATE capability_manifest SET uses = '{}'::jsonb")
         .execute(&w.pool)
         .await
