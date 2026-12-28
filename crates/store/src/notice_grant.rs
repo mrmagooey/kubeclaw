@@ -42,8 +42,22 @@ pub fn classify(
     }
 }
 
+/// The principal is not active (disabled, erased or absent), so no grant was written. Returned inside the `anyhow` error of
+/// [`grant`]; test for it with `downcast_ref`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrincipalInactive;
+
+impl std::fmt::Display for PrincipalInactive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("notice_grant: principal is not active")
+    }
+}
+
+impl std::error::Error for PrincipalInactive {}
+
 /// Make or renew the grant for `(principal, capability)` with this conversation as destination, 90 days from the database
-/// clock, and write one `notice_granted` audit row in the same transaction. A per-pair advisory lock serialises two
+/// clock, and write one `notice_granted` audit row in the same transaction. Nothing is written for a principal that is not
+/// active (the status is read `FOR SHARE` in the same transaction, so a concurrent erase waits): the error is [`PrincipalInactive`]. A per-pair advisory lock serialises two
 /// grants for one pair (an absent row cannot be locked `FOR UPDATE`): each sees the other's committed row, the later
 /// commit wins and neither fails.
 pub async fn grant(
@@ -59,6 +73,15 @@ pub async fn grant(
         .execute(&mut *tx)
         .await
         .context("notice_grant: advisory lock")?;
+    let status: Option<String> =
+        sqlx::query_scalar(r#"SELECT status FROM "user" WHERE id = $1 FOR SHARE"#)
+            .bind(principal)
+            .fetch_optional(&mut *tx)
+            .await
+            .context("notice_grant: principal status")?;
+    if status.as_deref() != Some("active") {
+        return Err(PrincipalInactive.into());
+    }
     let prev: Option<(String, String, bool)> = sqlx::query_as(
         "SELECT channel_instance, conversation_ref, expires_at > now() FROM notice_grant \
          WHERE principal = $1 AND capability = $2",

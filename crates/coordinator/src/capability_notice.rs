@@ -367,7 +367,18 @@ async fn run(
                 return Ok(NoticesReply::Unavailable);
             }
             let (kind, expires) =
-                notice_grant::grant(&deps.pool, user, cap, instance_id, conversation_ref).await?;
+                match notice_grant::grant(&deps.pool, user, cap, instance_id, conversation_ref)
+                    .await
+                {
+                    Ok(done) => done,
+                    Err(e)
+                        if e.downcast_ref::<notice_grant::PrincipalInactive>()
+                            .is_some() =>
+                    {
+                        return Ok(NoticesReply::Unavailable);
+                    }
+                    Err(e) => return Err(e),
+                };
             let template = match kind {
                 GrantKind::New => ON_NEW,
                 GrantKind::Renewed => ON_RENEWED,

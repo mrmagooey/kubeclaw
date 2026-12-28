@@ -453,3 +453,22 @@ async fn capability_delete_removes_the_capabilitys_grants_in_its_transaction() {
     assert!(!delete_capability(&pool, "ghost").await.unwrap());
     assert!(!rows(&pool, alice).await.iter().any(|r| r.0 == "ghost"));
 }
+
+#[tokio::test]
+async fn grant_writes_nothing_for_a_principal_that_is_not_active() {
+    let (pool, _g, alice, _) = world().await;
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(alice)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for who in [alice, Uuid::new_v4()] {
+        let err = ng::grant(&pool, who, "echo", "c1", "r1").await.unwrap_err();
+        assert!(
+            err.downcast_ref::<ng::PrincipalInactive>().is_some(),
+            "{err:#}"
+        );
+        assert!(rows(&pool, who).await.is_empty());
+        assert!(audit(&pool, who).await.is_empty());
+    }
+}
