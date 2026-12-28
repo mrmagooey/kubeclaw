@@ -172,9 +172,11 @@ pub(super) struct Identity {
     resource: String,
 }
 
-/// Spec §7.1 step 6 (one indexed service-principal read, then the audited refusal): the token must be `mode: service`, its
-/// `via` a `capability:<name>`, `depth == 1` and its `sub` that capability's own service principal (C9-3). Runs BEFORE the completion permit and the 24 MiB body read, so a token every
-/// capability already holds (a turn token) can never occupy a completion slot (final fix G, Task 4).
+/// First admission step of a capability's service token, shared by the routes that capabilities call: one indexed
+/// service-principal read, then the audited refusal. The token must be `mode: service`, its `via` a `capability:<name>`,
+/// `depth == 1` and its `sub` that capability's own service principal. Refusals are audited under `<bucket>:<capability>`.
+/// Runs BEFORE the completion permit and the 24 MiB body read, so a token every capability already holds (a turn token) can
+/// never occupy a completion slot.
 pub(super) async fn check_kind_and_via(
     state: &GatewayState,
     claims: &DelegationClaims,
@@ -216,10 +218,10 @@ pub(super) async fn check_kind_and_via(
     })
 }
 
-/// Spec §7.1 steps 7-8 (after `check_kind_and_via`): the service principal, the capability's LIVE manifest and `uses.tasks`.
-/// Every refusal after a verified `sub` writes the deny row (`refuse`) under the CALLER's own bucket
-/// `task-probe:<capability>`: the task row is not found yet and `external_id` is attacker-chosen (it may be
-/// another task's UUID), so nothing here may be written into a `task:<id>` trail.
+/// Second admission step (after `check_kind_and_via`): the service principal, the capability's LIVE manifest and the
+/// `uses` flag the route needs (picked by the caller's `declares` closure). Every refusal after a verified `sub` writes the
+/// deny row (`refuse`) under the CALLER's own bucket `<bucket>:<capability>`: the route's target is not found yet and may be
+/// attacker-chosen, so nothing here may be written into another resource's trail.
 pub(super) async fn admit_caller(
     state: &GatewayState,
     claims: &DelegationClaims,

@@ -37,8 +37,8 @@ const DIRECT_HOOK: &str = "direct";
 /// Whether a `direct` row may still be sent: the user's grant names this very destination and has not expired, the user may still
 /// invoke the capability at that instance, and the capability is registered and declares `uses.notices`. That the destination
 /// instance and conversation exist and that the user is active are enforced by the shared drop rule in `deliver_one`, which runs on
-/// every path right after this check. `Ok(false)` is a definite failure (the caller deletes the row). A database error is returned, not turned into
-/// `false`: the caller then rolls back and the row waits for a later pass.
+/// every path right after this check. `Ok(false)` is a definite failure (the caller deletes the row). A database error is returned,
+/// not turned into `false`: the caller then rolls back and the row waits for a later pass.
 async fn direct_still_allowed(
     pool: &PgPool,
     policy: &(dyn PolicyEngine + Send + Sync),
