@@ -2077,7 +2077,7 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix.
      tools (search, code interpreter style features), ask the provider to store
      the exchange (`store: true`), or stamp an end-user id of its choosing into
      the provider's abuse monitoring (`user`). Completions come back
-     uninspected. External data handling is the operator's choice of upstream.
+     uninspected. Data handling by an external party is the operator's choice of upstream.
 164. **Chat shares the `llm_call` budget and the per-turn nested budget.** The
      quota is count-based, not token-metered (restates 115/154): one call with a
      4 MiB prompt and the maximum `max_completion_tokens` costs one `llm_call`.

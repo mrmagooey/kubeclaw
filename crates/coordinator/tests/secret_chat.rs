@@ -67,7 +67,7 @@ fn log_buf() -> Arc<Mutex<Vec<u8>>> {
     })
     .clone()
 }
-/// Only KubeClaw's own events: external crates (h2, hyper) legitimately log at TRACE and are not what P1 is about.
+/// Only KubeClaw's own events: dependency crates (h2, hyper) legitimately log at TRACE and are not what P1 is about.
 fn kubeclaw_log_lines() -> Vec<String> {
     String::from_utf8_lossy(&log_buf().lock().unwrap())
         .lines()

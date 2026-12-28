@@ -82,6 +82,7 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 
 ### Changed
 
+- Admin API (capability registration): the warning for an endpoint host that is not a cluster service name now ends `register an external server with upstream`; the warning text changed, and clients matching on the previous wording must update.
 - Operator change (chain limit): the refusal text for a follow-up chain past `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` is now neutral, `follow-up chain limit reached` (it was `subagent chain limit reached`). It applies to `kubeclaw/start_agent`, a background tool Job start and a capability task start alike. The typed failure code `quota_exceeded` and the audit reason `chain_limit_reached` are unchanged.
 - Operator change (behaviour): when one `on_tool_call` guard rewrites a call, the other guards that judged it are called once more with the rewritten arguments (up to the largest guard budget more, on rewritten calls only), and a deny, a closed failure or a second rewrite on that pass refuses the call. A rewritten call also writes a second audit row on the rewriter's resource, reason `call_rewritten_digest;args_sha256=<16 hex>`, after its `call_rewritten` row. Audit consumers that match `LIKE 'call_rewritten%'` now see two rows per rewritten call; match the exact string `call_rewritten` to keep one. There is no switch to turn the second pass off.
 - Operator change (broker): `/verify` no longer answers `415` for a request whose content type is not JSON, and an empty request body is now answered `400`.
