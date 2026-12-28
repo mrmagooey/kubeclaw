@@ -13,7 +13,7 @@ Use `rev = "<sha>"` until the v0.1.0 tag exists.
 |---------|------|
 | (none)  | `VerifyingKeyRing` (verification, JWKS), `IdentityClaims`, `GroupClaim`, `PrincipalClaims`, `bearer_token`, the typed `hooks` |
 | `fetch` | `KeyClient`: fetches the broker's `/keys` (10 s timeout, 1 MiB cap) and refreshes on an unknown key id (single-flight, at most once per 5 s) |
-| `gateway` | `TaskDelegation` (mints and refreshes the task delegation of a task, single-flight) and `AgentRuns` (start, wait for, list and cancel background agent runs under that task) and `Tasks` (get, extend and list the capability's own tasks), with the typed `GatewayError`. Implies `fetch` |
+| `gateway` | `TaskDelegation` (mints and refreshes the task delegation of a task, single-flight) and `AgentRuns` (start, wait for, list and cancel background agent runs under that task) and `Tasks` (get, extend and list the capability's own tasks) and `Notices` (send a notice to a user who switched notices on for the capability), with the typed `GatewayError`. Implies `fetch` |
 | `mint`  | `KeyRing`, a signing key ring. Authors do not need this: only the broker signs tokens in production; the capability conformance harness and tests use it |
 
 ```rust
@@ -51,6 +51,8 @@ coordinator sends.
 One tag versions every published artifact; see the channel adapter guide, section 17, for the versioning policy.
 
 Tasks: `Tasks::new(http, gateway_url, service_token)` reads one task (`get`), moves its deadline (`extend`, answering the new `deadline_at`) and lists the capability's own tasks newest first (`list`, following `next_cursor`). An id that is not yours, unknown or erased is `GatewayError::NotFound`; a refused deadline is `GatewayError::InvalidDeadline` with the gateway's message.
+
+Notices: `Notices::new(http, gateway_url, service_token).send(&Notice::new(principal, text).with_dedupe_key(key))` posts a short plain-text notice to a user who typed `/notices on <capability>` and answers `NoticeStatus::Queued` or `Duplicate` (a retry with the same dedupe key). No grant for that user, an expired grant or a user who is gone are all `GatewayError::NotGranted` (indistinguishable on purpose: ask the user whether they still want notices); the hourly budget is `GatewayError::RateLimited`; the manifest must declare `uses.notices` (`403 not_declared` is `Refused`). Nothing is retried or queued by the client.
 
 Background runs: `cargo run -p kubeclaw-capability-sdk --example background_runs --features gateway` (`examples/background_runs.rs`) gets a delegation, starts a run, waits for it, reads the result and handles `TaskEnded`.
 

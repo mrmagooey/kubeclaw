@@ -30,7 +30,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use kubeclaw_capability_sdk::hooks::{Content, HookMeta, HookResult, LifecycleArgs, LifecycleEvent, OnToolCallArgs, Retain, ToolSource, TurnKind};
-use kubeclaw_capability_sdk::{bearer_token, IdentityClaims, KeyClient, Purpose};
+use kubeclaw_capability_sdk::{bearer_token, GatewayError, IdentityClaims, KeyClient, Notice, NoticeStatus, Notices, Purpose};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -801,7 +801,7 @@ fn tools_list_result() -> Value {
     tools_list_with(test_tools_enabled())
 }
 
-/// `KUBECLAW_ECHO_TEST_TOOLS=1` turns on the tools that exist only for the e2e suite (`start_scoped_run`). Off by default: a normal install of
+/// `KUBECLAW_ECHO_TEST_TOOLS=1` turns on the tools that exist only for the e2e suite (`start_scoped_run`, `send_notice`). Off by default: a normal install of
 /// this reference never lists them and refuses a call to them.
 fn test_tools_enabled() -> bool {
     std::env::var("KUBECLAW_ECHO_TEST_TOOLS").is_ok_and(|v| v == "1")
@@ -816,10 +816,20 @@ fn scoped_run_tool() -> Value {
     })
 }
 
+/// The e2e-only notice tool definition.
+fn send_notice_tool() -> Value {
+    json!({
+        "name": "send_notice",
+        "description": "Test-only (listed only with KUBECLAW_ECHO_TEST_TOOLS=1). Sends one notice to the user `principal` (a UUID string) through the workload gateway with the capability's own service token (`KUBECLAW_ECHO_SERVICE_TOKEN`, read from the pod environment, never from arguments), with an optional `dedupe_key`. Returns `queued` or `duplicate`, or an error result naming `not_granted`, `rate_limited <seconds>` or `<status> <code>`.",
+        "inputSchema": {"type":"object","properties":{"principal":{"type":"string"},"text":{"type":"string"},"dedupe_key":{"type":"string"}},"required":["principal","text"]}
+    })
+}
+
 fn tools_list_with(test_tools: bool) -> Value {
     let mut list = slash_tools_list();
     if test_tools {
         list["tools"].as_array_mut().unwrap().push(scoped_run_tool());
+        list["tools"].as_array_mut().unwrap().push(send_notice_tool());
     }
     let tools = list["tools"].as_array_mut().unwrap();
     let dotted: Vec<Value> = tools
@@ -1461,6 +1471,37 @@ async fn start_scoped_run(state: &AppState, service_token: Option<String>, argum
     }
 }
 
+/// `send_notice`: sends one notice with the capability's own `service_token` (from the pod environment) through the SDK's `Notices`
+/// client. Returns `queued` or `duplicate`; a refusal is an `isError` result naming `not_granted`, `rate_limited <seconds>` or `<status> <code>`.
+async fn send_notice(state: &AppState, service_token: Option<String>, arguments: &Value) -> Value {
+    let text = |k: &str| arguments.get(k).and_then(Value::as_str);
+    let (Some(principal), Some(body)) = (text("principal"), text("text")) else {
+        return error_result("send_notice needs string `principal` and `text`".into());
+    };
+    let dedupe_key = match arguments.get("dedupe_key") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(k)) => Some(k.clone()),
+        Some(_) => return error_result("send_notice needs a string `dedupe_key` when one is given".into()),
+    };
+    let Some(service_token) = service_token.filter(|t| !t.is_empty()) else {
+        return error_result("send_notice: this pod has no service token (KUBECLAW_ECHO_SERVICE_TOKEN)".into());
+    };
+    let mut notice = Notice::new(principal, body);
+    if let Some(key) = dedupe_key {
+        notice = notice.with_dedupe_key(key);
+    }
+    let notices = Notices::new(state.http.clone(), state.gateway_url.clone(), service_token);
+    match notices.send(&notice).await {
+        Ok(NoticeStatus::Queued) => json!({"content": [{"type": "text", "text": "queued"}], "isError": false}),
+        Ok(NoticeStatus::Duplicate) => json!({"content": [{"type": "text", "text": "duplicate"}], "isError": false}),
+        Ok(_) => error_result("send_notice: unknown notice status".into()),
+        Err(GatewayError::NotGranted) => error_result("not_granted".into()),
+        Err(GatewayError::RateLimited { retry_after, .. }) => error_result(format!("rate_limited {}", retry_after.as_secs())),
+        Err(GatewayError::Refused { status, code, .. }) => error_result(format!("{status} {code}")),
+        Err(e) => error_result(format!("send_notice failed: {e}")),
+    }
+}
+
 /// The largest `ms` a `sleep` call accepts.
 const MAX_SLEEP_MS: u64 = 10_000;
 
@@ -1745,7 +1786,7 @@ async fn mcp_handler(
         return reply(StatusCode::OK, None, jsonrpc_result(id, events_result(&CANCEL_LOG)));
     }
 
-    if method == "tools/call" && (tool == "embed" || tool == "chat" || tool == "fetch_attachment" || tool == "delegate_run" || tool == "start_scoped_run") {
+    if method == "tools/call" && (tool == "embed" || tool == "chat" || tool == "fetch_attachment" || tool == "delegate_run" || tool == "start_scoped_run" || tool == "send_notice") {
         let delegation = headers
             .get("x-kubeclaw-delegation")
             .and_then(|v| v.to_str().ok())
@@ -1762,6 +1803,12 @@ async fn mcp_handler(
                 start_scoped_run(&state, std::env::var("KUBECLAW_ECHO_SERVICE_TOKEN").ok(), &arguments).await
             } else {
                 error_result("start_scoped_run is a test tool and is not enabled on this install".into())
+            }
+        } else if tool == "send_notice" {
+            if test_tools_enabled() {
+                send_notice(&state, std::env::var("KUBECLAW_ECHO_SERVICE_TOKEN").ok(), &arguments).await
+            } else {
+                error_result("send_notice is a test tool and is not enabled on this install".into())
             }
         } else {
             chat(&state, delegation, &arguments).await
@@ -2806,6 +2853,87 @@ mod tests {
         let r = start_scoped_run(&chat_state("http://127.0.0.1:1"), None, &scoped_args(Some(json!({"targets": []})))).await;
         assert_eq!(r["isError"], true);
         assert!(r["content"][0]["text"].as_str().unwrap().contains("service token"), "{r}");
+    }
+
+    #[test]
+    fn send_notice_is_listed_only_with_test_tools() {
+        let names = |l: Value| l["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert!(!names(tools_list_with(false)).contains(&"send_notice".to_string()));
+        let on = tools_list_with(true);
+        let tool = on["tools"].as_array().unwrap().iter().find(|t| t["name"] == "send_notice").expect("listed");
+        assert_eq!(tool["inputSchema"]["required"], json!(["principal", "text"]));
+        assert!(tool["inputSchema"]["properties"].get("dedupe_key").is_some());
+        assert!(tool["inputSchema"]["properties"].get("service_token").is_none());
+    }
+
+    const NOTICE_UID: &str = "6f9a1c1e-0b7e-4c53-9d0c-2f1b8f3a7e10";
+
+    #[tokio::test]
+    async fn send_notice_needs_the_service_token_and_string_arguments() {
+        let unreachable = chat_state("http://127.0.0.1:1");
+        let args = json!({"principal": NOTICE_UID, "text": "hi"});
+        let r = send_notice(&unreachable, None, &args).await;
+        assert_eq!(r["isError"], true);
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("service token"), "{r}");
+        let r = send_notice(&unreachable, Some(String::new()), &args).await;
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("service token"), "{r}");
+        for bad in [json!({}), json!({"principal": NOTICE_UID}), json!({"principal": 1, "text": "x"}), json!({"principal": NOTICE_UID, "text": ["x"]}), json!({"principal": NOTICE_UID, "text": "x", "dedupe_key": 5})] {
+            let r = send_notice(&unreachable, Some("SVC".into()), &bad).await;
+            assert_eq!(r["isError"], true, "{bad}");
+            assert!(r["content"][0]["text"].as_str().unwrap().starts_with("send_notice needs"), "{r}");
+        }
+    }
+
+    #[tokio::test]
+    async fn send_notice_reports_queued_duplicate_and_each_error_kind() {
+        let server = wiremock::MockServer::start().await;
+        let post = || wiremock::Mock::given(wiremock::matchers::method("POST")).and(wiremock::matchers::path("/v1/notices")).and(wiremock::matchers::header("x-kubeclaw-delegation", "SVC"));
+        let state = chat_state(&server.uri());
+        let call = |args: Value| {
+            let state = &state;
+            async move { send_notice(state, Some("SVC".into()), &args).await }
+        };
+        post()
+            .and(wiremock::matchers::body_json(json!({"principal": NOTICE_UID, "text": "hi", "dedupe_key": "k1"})))
+            .respond_with(wiremock::ResponseTemplate::new(202).set_body_json(json!({"status": "queued"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        post()
+            .and(wiremock::matchers::body_json(json!({"principal": NOTICE_UID, "text": "dup"})))
+            .respond_with(wiremock::ResponseTemplate::new(202).set_body_json(json!({"status": "duplicate"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        post()
+            .and(wiremock::matchers::body_json(json!({"principal": NOTICE_UID, "text": "nogrant"})))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        post()
+            .and(wiremock::matchers::body_json(json!({"principal": NOTICE_UID, "text": "slow"})))
+            .respond_with(wiremock::ResponseTemplate::new(429).insert_header("retry-after", "17").set_body_json(json!({"error": {"type": "rate_limit_error", "message": "rate_limited: at most 20 notices per user per capability per hour; see retry-after"}})))
+            .mount(&server)
+            .await;
+        post()
+            .and(wiremock::matchers::body_json(json!({"principal": NOTICE_UID, "text": "undeclared"})))
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_json(json!({"error": {"type": "permission_error", "message": "not_declared: no uses.notices"}})))
+            .mount(&server)
+            .await;
+        post()
+            .and(wiremock::matchers::body_json(json!({"principal": NOTICE_UID, "text": "bad"})))
+            .respond_with(wiremock::ResponseTemplate::new(400).set_body_json(json!({"error": {"type": "invalid_request_error", "message": "invalid_text: text is empty after cleaning"}})))
+            .mount(&server)
+            .await;
+        let text = |r: &Value| r["content"][0]["text"].as_str().unwrap().to_string();
+        let r = call(json!({"principal": NOTICE_UID, "text": "hi", "dedupe_key": "k1"})).await;
+        assert_eq!((r["isError"].clone(), text(&r)), (json!(false), "queued".to_string()), "{r}");
+        let r = call(json!({"principal": NOTICE_UID, "text": "dup"})).await;
+        assert_eq!((r["isError"].clone(), text(&r)), (json!(false), "duplicate".to_string()), "{r}");
+        for (t, want) in [("nogrant", "not_granted"), ("slow", "rate_limited 17"), ("undeclared", "403 not_declared"), ("bad", "400 invalid_text")] {
+            let r = call(json!({"principal": NOTICE_UID, "text": t})).await;
+            assert_eq!((r["isError"].clone(), text(&r)), (json!(true), want.to_string()), "{t}: {r}");
+        }
     }
 
     #[test]

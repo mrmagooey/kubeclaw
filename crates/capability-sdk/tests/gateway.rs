@@ -11,8 +11,8 @@ use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use kubeclaw_capability_sdk::{
-    AgentRuns, GatewayError, ListRuns, ListTasks, StartRun, TaskDelegation, Tasks,
-    MAX_GATEWAY_BODY_BYTES,
+    AgentRuns, GatewayError, ListRuns, ListTasks, Notice, NoticeStatus, Notices, StartRun,
+    TaskDelegation, Tasks, MAX_GATEWAY_BODY_BYTES,
 };
 use serde_json::{json, Value};
 
@@ -860,4 +860,195 @@ async fn tasks_get_extend_list_against_the_fake() {
         tasks.get("x").await,
         Err(GatewayError::Transport(_))
     ));
+}
+
+const UID: &str = "6f9a1c1e-0b7e-4c53-9d0c-2f1b8f3a7e10";
+
+#[tokio::test]
+async fn send_maps_queued_and_duplicate() {
+    let (fake, url) = serve().await;
+    let n = Notices::new(http(), format!("{url}/"), "svc-TOKEN");
+    fake.push(reply(202, json!({"status": "queued"})));
+    fake.push(reply(202, json!({"status": "duplicate"})));
+    assert_eq!(
+        n.send(&Notice::new(UID, "hello")).await.unwrap(),
+        NoticeStatus::Queued
+    );
+    assert_eq!(
+        n.send(&Notice::new(UID, "hello")).await.unwrap(),
+        NoticeStatus::Duplicate
+    );
+    let r = &fake.recs()[0];
+    assert_eq!(
+        (r.method.as_str(), r.path.as_str()),
+        ("POST", "/v1/notices")
+    );
+    assert_eq!(r.header("x-kubeclaw-delegation"), Some("svc-TOKEN"));
+}
+
+#[tokio::test]
+async fn send_maps_the_empty_404_to_not_granted() {
+    let (fake, url) = serve().await;
+    let n = Notices::new(http(), &url, "svc-1");
+    fake.push(empty(404));
+    assert!(matches!(
+        n.send(&Notice::new(UID, "x")).await,
+        Err(GatewayError::NotGranted)
+    ));
+    fake.push(err(404, "not_found: nope"));
+    assert!(matches!(
+        n.send(&Notice::new(UID, "x")).await,
+        Err(GatewayError::Refused { status: 404, .. })
+    ));
+}
+
+#[tokio::test]
+async fn send_maps_429_to_rate_limited_with_retry_after() {
+    let (fake, url) = serve().await;
+    let n = Notices::new(http(), &url, "svc-1");
+    let mut limited = err(
+        429,
+        "rate_limited: at most 20 notices per user per capability per hour; see retry-after",
+    );
+    limited.headers.push(("retry-after", "42".into()));
+    fake.push(limited);
+    match n.send(&Notice::new(UID, "x")).await {
+        Err(GatewayError::RateLimited { code, retry_after }) => {
+            assert_eq!(code, "rate_limited");
+            assert_eq!(retry_after, Duration::from_secs(42));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn send_keeps_invalid_text_and_not_declared_as_refused() {
+    let (fake, url) = serve().await;
+    let n = Notices::new(http(), &url, "svc-1");
+    for (status, message, code) in [
+        (
+            400,
+            "invalid_text: text is empty after cleaning",
+            "invalid_text",
+        ),
+        (
+            400,
+            "invalid_request_error: principal must be a UUID string",
+            "invalid_request_error",
+        ),
+        (
+            403,
+            "not_declared: this capability does not declare uses.notices",
+            "not_declared",
+        ),
+        (
+            413,
+            "payload_too_large: body too large",
+            "payload_too_large",
+        ),
+    ] {
+        fake.push(err(status, message));
+        match n.send(&Notice::new(UID, "x")).await {
+            Err(GatewayError::Refused {
+                status: s,
+                code: c,
+                message: m,
+            }) => assert_eq!((s, c.as_str(), m.as_str()), (status, code, message)),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn send_sends_the_token_in_the_header_and_never_in_an_error() {
+    let (fake, url) = serve().await;
+    let token = "tok-SECRET-VALUE";
+    let n = Notices::new(http(), &url, token);
+    fake.push(reply(202, json!({"status": "queued"})));
+    n.send(&Notice::new(UID, "x")).await.unwrap();
+    let r = fake.recs().pop().unwrap();
+    assert_eq!(r.header("x-kubeclaw-delegation"), Some(token));
+    assert!(!r.path.contains("SECRET") && r.query.is_empty());
+    assert!(!String::from_utf8_lossy(&r.body).contains("SECRET"));
+    // Every error shape, and the client itself, stay free of the token.
+    fake.push(empty(404));
+    fake.push(err(403, "not_declared: no"));
+    fake.push(err(429, "rate_limited: slow"));
+    fake.push(reply(202, json!({"status": "other"})));
+    let mut errors = Vec::new();
+    for _ in 0..4 {
+        errors.push(n.send(&Notice::new(UID, "x")).await.unwrap_err());
+    }
+    let dead = Notices::new(http(), "http://127.0.0.1:1", token);
+    errors.push(dead.send(&Notice::new(UID, "x")).await.unwrap_err());
+    for e in errors {
+        assert!(!format!("{e:?}").contains("SECRET"), "{e:?}");
+        assert!(!e.to_string().contains("SECRET"), "{e}");
+    }
+    assert!(!format!("{n:?}").contains("SECRET"));
+}
+
+#[tokio::test]
+async fn send_omits_dedupe_key_when_none_and_sends_it_when_some() {
+    let (fake, url) = serve().await;
+    let n = Notices::new(http(), &url, "svc-1");
+    fake.set_default(reply(202, json!({"status": "queued"})));
+    n.send(&Notice::new(UID, "plain")).await.unwrap();
+    n.send(&Notice::new(UID, "keyed").with_dedupe_key("k-1"))
+        .await
+        .unwrap();
+    let recs = fake.recs();
+    assert_eq!(recs[0].json(), json!({"principal": UID, "text": "plain"}));
+    assert_eq!(
+        recs[1].json(),
+        json!({"principal": UID, "text": "keyed", "dedupe_key": "k-1"})
+    );
+}
+
+#[tokio::test]
+async fn a_malformed_202_is_a_malformed_response() {
+    let (fake, url) = serve().await;
+    let n = Notices::new(http(), &url, "svc-1");
+    for body in [
+        json!({"status": "sent"}),
+        json!({}),
+        json!({"status": 1}),
+        json!("queued"),
+    ] {
+        fake.push(reply(202, body));
+        match n.send(&Notice::new(UID, "x")).await {
+            Err(GatewayError::Transport(m)) => assert_eq!(m, "malformed response body"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn tasks_and_agent_runs_error_mapping_is_unchanged() {
+    let (fake, url) = serve().await;
+    let d = delegation(&fake, &url).await;
+    let runs = AgentRuns::new(http(), &url);
+    let tasks = Tasks::new(http(), &url, "svc-1");
+    let td = TaskDelegation::new(http(), &url, "svc-1", "job-1");
+    fake.push(minted("d-1", 900));
+    fake.push(empty(404));
+    assert!(matches!(
+        runs.get(&d, "r-1", None).await,
+        Err(GatewayError::Refused {
+            status: 404,
+            ref code,
+            ref message
+        }) if code.is_empty() && message.is_empty()
+    ));
+    fake.push(empty(404));
+    assert!(matches!(
+        td.token().await,
+        Err(GatewayError::Refused {
+            status: 404,
+            ref code,
+            ref message
+        }) if code.is_empty() && message.is_empty()
+    ));
+    fake.push(empty(404));
+    assert!(matches!(tasks.get("x").await, Err(GatewayError::NotFound)));
 }
