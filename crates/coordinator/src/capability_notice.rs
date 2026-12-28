@@ -110,6 +110,10 @@ pub struct NoticesAttempt {
     command: Command,
     /// The user's status read failed when the command was consumed: the handler answers `identity_unavailable` and does nothing.
     status_failed: bool,
+    /// Whether an admitted message of this conversation would claim ownership of a new row, and the adapter's conversation kind: the
+    /// same two values the ordinary admission path hands to `claim_or_load` and `record_kind`.
+    claim: bool,
+    kind: i32,
 }
 
 impl NoticesAttempt {
@@ -129,7 +133,16 @@ impl NoticesAttempt {
             idem,
             command,
             status_failed: false,
+            claim: false,
+            kind: 0,
         }
+    }
+
+    /// The conversation facts of the admitted message (see the field docs).
+    pub fn with_conversation(mut self, claim: bool, kind: i32) -> Self {
+        self.claim = claim;
+        self.kind = kind;
+        self
     }
 
     /// Marks the attempt as consumed after a failed status read.
@@ -162,6 +175,15 @@ fn fill(template: &str, cap: &str, date: &str) -> String {
     template.replace("{cap}", cap).replace("{date}", date)
 }
 
+/// What the admission path knows about the conversation of the message: whether it is direct, whether it would claim ownership of a
+/// new row, and the adapter's raw conversation kind.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ConversationFacts {
+    pub direct: bool,
+    pub claim: bool,
+    pub kind: i32,
+}
+
 /// Whether the interception applies: a command and a user that is not disabled. A failed status read still intercepts, and the
 /// handler answers `identity_unavailable`, so the command never falls through to the model on a database error.
 pub(crate) async fn intercept(
@@ -170,8 +192,8 @@ pub(crate) async fn intercept(
     principal: PrincipalId,
     weak_sender: Option<String>,
     weak: bool,
-    direct: bool,
     idem: Option<String>,
+    conversation: ConversationFacts,
 ) -> Option<NoticesAttempt> {
     let command = parse_command(effective)?;
     let active =
@@ -180,7 +202,15 @@ pub(crate) async fn intercept(
         Gate::Skip => return None,
         Gate::Intercept { status_failed } => status_failed,
     };
-    let attempt = NoticesAttempt::new(principal, weak_sender, weak, direct, idem, command);
+    let attempt = NoticesAttempt::new(
+        principal,
+        weak_sender,
+        weak,
+        conversation.direct,
+        idem,
+        command,
+    )
+    .with_conversation(conversation.claim, conversation.kind);
     Some(if failed {
         attempt.with_status_failed()
     } else {
@@ -242,6 +272,34 @@ async fn nameable(
     Ok(eval.principal_active && matches!(eval.decision, Decision::Allow))
 }
 
+/// The conversation row of the destination, created or loaded exactly as an admitted message does it (`claim_or_load`, then the
+/// kind). False when another principal owns it or this one is no longer active: nothing is granted then.
+async fn ensure_conversation(
+    deps: &TurnDeps,
+    instance_id: &str,
+    conversation_ref: &str,
+    a: &NoticesAttempt,
+) -> anyhow::Result<bool> {
+    use kubeclaw_store::conversation::{claim_or_load, record_kind, Claimed};
+    match claim_or_load(
+        &deps.pool,
+        instance_id,
+        conversation_ref,
+        a.principal.0,
+        a.claim,
+    )
+    .await?
+    {
+        Claimed::Owned(row) => {
+            if let Err(e) = record_kind(&deps.pool, row.id, a.kind).await {
+                tracing::warn!(error = %e, "recording the conversation kind failed; the claim stays conservative");
+            }
+            Ok(true)
+        }
+        Claimed::NotOwned | Claimed::PrincipalInactive => Ok(false),
+    }
+}
+
 /// Runs the command (spec 4.2, in order). Nothing is written by a refusal.
 pub async fn handle(
     deps: &TurnDeps,
@@ -301,6 +359,12 @@ async fn run(
             }
             if !nameable(deps, a, instance_id, cap).await? {
                 return Ok(NoticesReply::Refused(REFUSED_NAME));
+            }
+            // A command consumed before the model creates no conversation of its own, and a grant to a conversation that has no row
+            // is unusable (the route and the worker both need the row): make it exist, as the admitted-message path does, and only
+            // now that every refusal has passed.
+            if !ensure_conversation(deps, instance_id, conversation_ref, a).await? {
+                return Ok(NoticesReply::Unavailable);
             }
             let (kind, expires) =
                 notice_grant::grant(&deps.pool, user, cap, instance_id, conversation_ref).await?;

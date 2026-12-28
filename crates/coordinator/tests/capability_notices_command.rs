@@ -756,3 +756,68 @@ async fn queued_direct_rows_are_not_touched_by_the_command() {
         .unwrap();
     assert_eq!(n, 1, "the worker, not the command, deletes queued rows");
 }
+
+/// `/notices on` is consumed before the model, so nothing else creates the conversation: the command itself must leave the row the
+/// route and the worker need, with the kind the adapter claimed, and a refused `on` must leave none.
+#[tokio::test]
+async fn on_as_the_first_message_creates_the_conversation_and_a_refused_on_creates_none() {
+    let mut h = H::start().await;
+    let count = |h: &H, conv: &'static str| {
+        let pool = h.pool.clone();
+        let instance = h.instance.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2")
+                .bind(instance)
+                .bind(conv)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        count(&h, "fresh").await,
+        0,
+        "precondition: the harness created no conversation"
+    );
+    let e = h.dm("fresh", "k1", "/notices on echo").await;
+    assert_eq!(code(&e), None, "{}", reply(&e));
+    assert_eq!(
+        count(&h, "fresh").await,
+        1,
+        "the grant's conversation exists"
+    );
+    let kind: Option<i32> = sqlx::query_scalar("SELECT kind::int4 FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = 'fresh'")
+        .bind(&h.instance)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(kind, Some(1), "recorded as direct");
+    let mut conn = h.pool.acquire().await.unwrap();
+    let dest = notice_grant::active_destination(&mut conn, h.alice, "echo")
+        .await
+        .unwrap();
+    assert_eq!(
+        dest,
+        Some((h.instance.clone(), "fresh".to_string())),
+        "the grant is active"
+    );
+    assert!(
+        kubeclaw_store::conversation::load_conversation(&h.pool, &h.instance, "fresh")
+            .await
+            .unwrap()
+            .is_some(),
+        "the destination check of the route finds the conversation"
+    );
+
+    // refusals create nothing: an unknown name, and a group conversation
+    refused(
+        &h.dm("refused-name", "k2", "/notices on zzunknown").await,
+        cn::REFUSED_NAME,
+    );
+    refused(
+        &h.group("refused-group", "k3", "/notices on echo").await,
+        cn::REFUSED_ON_NOT_DIRECT,
+    );
+    assert_eq!(count(&h, "refused-name").await, 0);
+    assert_eq!(count(&h, "refused-group").await, 0);
+}
