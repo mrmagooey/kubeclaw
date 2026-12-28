@@ -187,6 +187,10 @@ async fn the_older_session_is_promoted_again_when_the_newer_replica_dies_and_the
         rb.presence.current_local(&rb.registry, "c1").await == Some(b.local)
     })
     .await;
+    // The watch announces a change of its view, and its background loop may not have run a pass since B attached (a loaded
+    // runner can coalesce the passes), in which case it would see no change when B dies and announce nothing. A pass of our own
+    // records the view with B's session newer than A's, so B's death is a change that must be announced.
+    ra.watch.pass().await;
     let mut changes = ra.watch.subscribe_current();
     make_dead(&w.pool, rb.id).await;
     // The table moves current back to A's older session, and A's watch announces it without any new attach.
