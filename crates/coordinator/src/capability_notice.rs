@@ -108,10 +108,12 @@ pub struct NoticesAttempt {
     direct: bool,
     idem: Option<String>,
     command: Command,
+    /// The user's status read failed when the command was consumed: the handler answers `identity_unavailable` and does nothing.
+    status_failed: bool,
 }
 
 impl NoticesAttempt {
-    pub(crate) fn new(
+    pub fn new(
         principal: PrincipalId,
         weak_sender: Option<String>,
         weak: bool,
@@ -126,7 +128,14 @@ impl NoticesAttempt {
             direct,
             idem,
             command,
+            status_failed: false,
         }
+    }
+
+    /// Marks the attempt as consumed after a failed status read.
+    pub fn with_status_failed(mut self) -> Self {
+        self.status_failed = true;
+        self
     }
 
     pub fn idem(&self) -> &Option<String> {
@@ -167,17 +176,38 @@ pub(crate) async fn intercept(
     let command = parse_command(effective)?;
     let active =
         kubeclaw_store::rbac::user_active_status(&deps.pool, &principal.0.to_string()).await;
-    if !matches!(active, Ok(Some(true)) | Err(_)) {
-        return None;
+    let failed = match gate(&active) {
+        Gate::Skip => return None,
+        Gate::Intercept { status_failed } => status_failed,
+    };
+    let attempt = NoticesAttempt::new(principal, weak_sender, weak, direct, idem, command);
+    Some(if failed {
+        attempt.with_status_failed()
+    } else {
+        attempt
+    })
+}
+
+/// What the user's status read decides for a recognised command.
+#[derive(Debug, PartialEq, Eq)]
+enum Gate {
+    /// Disabled, erased or unknown: the message takes the ordinary path.
+    Skip,
+    Intercept {
+        status_failed: bool,
+    },
+}
+
+fn gate(active: &anyhow::Result<Option<bool>>) -> Gate {
+    match active {
+        Ok(Some(true)) => Gate::Intercept {
+            status_failed: false,
+        },
+        Err(_) => Gate::Intercept {
+            status_failed: true,
+        },
+        Ok(_) => Gate::Skip,
     }
-    Some(NoticesAttempt::new(
-        principal,
-        weak_sender,
-        weak,
-        direct,
-        idem,
-        command,
-    ))
 }
 
 /// The identity rule of `on` and the list: a human, not anonymous, and on a weak channel a linked identity.
@@ -219,6 +249,10 @@ pub async fn handle(
     conversation_ref: &str,
     a: &NoticesAttempt,
 ) -> NoticesReply {
+    if a.status_failed {
+        tracing::warn!("a capability notice command was consumed after a failed user status read");
+        return NoticesReply::Unavailable;
+    }
     match run(deps, instance_id, conversation_ref, a).await {
         Ok(r) => r,
         Err(e) => {
@@ -430,6 +464,24 @@ mod tests {
             REFUSED_NAME,
             "Notices from that name cannot be turned on. Check the name, or ask an operator."
         );
+    }
+
+    #[test]
+    fn a_failed_status_read_intercepts_with_the_failure_and_a_disabled_user_is_skipped() {
+        assert_eq!(
+            gate(&Ok(Some(true))),
+            Gate::Intercept {
+                status_failed: false
+            }
+        );
+        assert_eq!(
+            gate(&Err(anyhow::anyhow!("down"))),
+            Gate::Intercept {
+                status_failed: true
+            }
+        );
+        assert_eq!(gate(&Ok(Some(false))), Gate::Skip);
+        assert_eq!(gate(&Ok(None)), Gate::Skip);
     }
 
     #[test]

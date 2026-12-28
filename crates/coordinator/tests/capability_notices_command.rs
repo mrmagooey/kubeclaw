@@ -204,6 +204,12 @@ impl H {
             .bind(self.alice).fetch_all(&self.pool).await.unwrap()
     }
 
+    /// Every `authz_audit` row of alice not written by the grant store: a scope check through `authorize` would leave one.
+    async fn other_audit_count(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND resource NOT LIKE 'notice-grant:%'")
+            .bind(self.alice).fetch_one(&self.pool).await.unwrap()
+    }
+
     async fn all_audit_count(&self) -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND resource LIKE 'notice-grant:%'")
             .bind(self.alice).fetch_one(&self.pool).await.unwrap()
@@ -345,6 +351,23 @@ async fn on_in_a_direct_conversation_grants_and_replies_with_the_fixed_text() {
     .await
     .unwrap();
     assert!((days - 90.0).abs() < 0.01, "{days}");
+}
+
+#[tokio::test]
+async fn the_scope_check_writes_no_audit_row_for_a_grant_or_a_refusal() {
+    let mut h = H::start().await;
+    let before = h.other_audit_count().await;
+    assert_eq!(code(&h.dm("c1", "k1", "/notices on echo").await), None);
+    refused(
+        &h.dm("c1", "k2", "/notices on other").await,
+        cn::REFUSED_NAME,
+    );
+    assert_eq!(
+        h.other_audit_count().await,
+        before,
+        "evaluate is non-auditing"
+    );
+    assert_eq!(h.audit().await.len(), 1, "only the grant row");
 }
 
 #[tokio::test]
@@ -508,7 +531,7 @@ async fn list_shows_expiry_and_here_or_elsewhere_and_hides_expired() {
 }
 
 #[tokio::test]
-async fn a_disabled_user_is_not_intercepted_and_a_failed_read_is_identity_unavailable() {
+async fn a_disabled_user_is_not_intercepted_and_a_failed_grant_read_is_identity_unavailable() {
     let mut h = H::start().await;
     // A failing grant table: the command is still consumed and answers identity_unavailable, never the model.
     sqlx::query("ALTER TABLE notice_grant RENAME TO notice_grant_gone")
@@ -546,6 +569,37 @@ async fn a_disabled_user_is_not_intercepted_and_a_failed_read_is_identity_unavai
     );
     assert!(!reply(&e).contains("Notices from echo"), "{}", reply(&e));
     assert!(h.rows().await.is_empty());
+}
+
+/// The status read cannot be made to fail alone (principal resolution reads the same table first), so the handler is driven with
+/// an attempt that carries the failure, as `intercept` builds it.
+#[tokio::test]
+async fn a_failed_status_read_answers_identity_unavailable_and_changes_nothing() {
+    let mut h = H::start().await;
+    h.dm("c1", "k1", "/notices on echo").await;
+    let deps = common::test_deps(h.pool.clone());
+    for command in [
+        cn::Command::Off("echo".into()),
+        cn::Command::OffAll,
+        cn::Command::List,
+        cn::Command::On("bulk00".into()),
+    ] {
+        let attempt = cn::NoticesAttempt::new(
+            PrincipalId(h.alice),
+            Some(NATIVE.into()),
+            true,
+            true,
+            None,
+            command.clone(),
+        )
+        .with_status_failed();
+        assert_eq!(
+            cn::handle(&deps, &h.instance, "c1", &attempt).await,
+            cn::NoticesReply::Unavailable,
+            "{command:?}"
+        );
+    }
+    assert_eq!(h.rows().await.len(), 1, "nothing was revoked or granted");
 }
 
 #[tokio::test]
