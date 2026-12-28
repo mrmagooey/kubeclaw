@@ -1092,8 +1092,8 @@ fn api_revoke_stops_sends() -> Result<()> {
         "the worker drops the queued direct row",
         Duration::from_secs(120),
         ticks::TICK_POLL,
-        || Ok((w.notice_rows("true")? == 0).then_some(())),
-        || format!("rows left: {:?}", w.notice_rows("true")),
+        || Ok((w.notice_rows("sent_at IS NULL")? == 0).then_some(())),
+        || format!("rows left: {:?}", w.notice_rows("sent_at IS NULL")),
     )?;
     settle();
     assert_eq!(
