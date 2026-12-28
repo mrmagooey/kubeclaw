@@ -5,6 +5,9 @@
 //!   constructor's own file and the test-support crate (test infrastructure); or
 //! - call `try_acquire`, `try_begin` or `try_begin_with` on a pool: sqlx's `try_*` checkouts skip the `before_acquire` hook.
 //!
+//! This is a heuristic, not a complete guard: it catches the common forms written on one line, and misses a receiver split across
+//! lines, an alias and some turbofish forms.
+//!
 //! `try_acquire` is also a semaphore method, so it is flagged only when a token containing `pool` sits before it in the same
 //! statement.
 

@@ -35,7 +35,7 @@ pub fn rolled_back_total() -> u64 {
 
 /// [`PgPoolOptions::new`] with [`guard`] applied. Use this instead of `PgPoolOptions::new()` for every pool the product runs.
 ///
-/// Two rules keep the check from being bypassed, and a source scan in the coordinator's tests enforces both: production code builds
+/// Two rules keep the check from being bypassed, and a source scan in the coordinator's tests checks for the forbidden forms: production code builds
 /// no pool except through this constructor, and never checks a connection out with `try_acquire`, `try_begin` or `try_begin_with`
 /// (sqlx runs no `before_acquire` hook for those).
 pub fn options() -> PgPoolOptions {
