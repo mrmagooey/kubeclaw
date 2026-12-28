@@ -46,6 +46,7 @@ pub mod inbound;
 pub mod lifecycle_outbox;
 pub mod link_code;
 pub mod login_attempt;
+pub mod notice_grant;
 pub mod outbox_backlog;
 pub mod output;
 pub mod principal_erase;

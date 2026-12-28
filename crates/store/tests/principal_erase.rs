@@ -682,3 +682,44 @@ async fn an_erased_users_parked_rows_are_not_backfilled_and_no_late_registration
     let rows: Vec<(String, String, Option<Uuid>)> = sqlx::query_as("SELECT scope, dest, principal FROM egress_event ORDER BY id").fetch_all(&pool).await.unwrap();
     assert_eq!(rows, vec![(format!("workload:{job}"), "parked.example:443".to_string(), None)], "the parked row was not moved under the erased user");
 }
+
+#[tokio::test]
+async fn principal_erase_removes_notice_grants_and_reports_the_count() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db_with(
+        sqlx::postgres::PgPoolOptions::new().max_connections(5),
+    )
+    .await;
+    let victim = insert_user(&pool, "victim", None, "disabled").await;
+    let other = insert_user(&pool, "other", None, "active").await;
+    let admin = insert_user(&pool, "admin", None, "active").await;
+    for cap in ["echo", "scan"] {
+        kubeclaw_store::notice_grant::grant(&pool, victim, cap, "c1", "room")
+            .await
+            .unwrap();
+    }
+    kubeclaw_store::notice_grant::grant(&pool, other, "echo", "c1", "room")
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO hook_notice (principal, capability, hook, channel_instance, conversation_ref, text, dedupe_key) \
+         VALUES ($1, 'echo', 'direct', 'c1', 'room', 't', 'direct:echo:k')",
+    )
+    .bind(victim)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let c = erase_principal_rows(&pool, victim, PrincipalId(admin), "admin")
+        .await
+        .unwrap();
+    assert_eq!(c.notice_grants_removed, 2);
+    assert_eq!(c.hook_notices_removed, 1, "the queued direct row goes too");
+    let left: Vec<Uuid> = sqlx::query_scalar("SELECT principal FROM notice_grant")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, [other], "another user's grant stays");
+    let again = erase_principal_rows(&pool, victim, PrincipalId(admin), "admin")
+        .await
+        .unwrap();
+    assert_eq!(again.notice_grants_removed, 0, "idempotent");
+}

@@ -473,7 +473,12 @@ fn build_secrets(
 }
 
 /// Spawns the service, hook and parked-approval notice workers, in that order.
-fn spawn_notice_workers(pool: &PgPool, sink: &Arc<RegistryOutboundSink>, config: &CoordinatorConfig) {
+fn spawn_notice_workers(
+    pool: &PgPool,
+    sink: &Arc<RegistryOutboundSink>,
+    policy: &Arc<dyn kubeclaw_policy::PolicyEngine + Send + Sync>,
+    config: &CoordinatorConfig,
+) {
     // Spec 5.6: approve / reject notices to the service's origin conversation (deferred while the adapter is offline, dropped after 24 h).
     let _service_notice_worker = crate::secrets::notice::spawn_service_notice_worker(
         pool.clone(),
@@ -484,6 +489,7 @@ fn spawn_notice_workers(pool: &PgPool, sink: &Arc<RegistryOutboundSink>, config:
     let _hook_notice_worker = crate::hook_notice::spawn_hook_notice_worker(
         pool.clone(),
         sink.clone(),
+        policy.clone(),
         std::time::Duration::from_secs(config.hook_notice_tick_secs),
     );
     // docs/specs/2026-11-25-v2-parked-approval-notices.md A1: the announcements of parked background approvals (and the one follow-up once
@@ -810,7 +816,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         build_control_parts(&pool, &config, &cancel_task_tool, audio.stt.clone(), replica, &signal_bus).await?;
     let SecretsParts { secrets_cfg, secret_writer, service_ctx } =
         build_secrets(&pool, &policy, &catalog, &keyring, &broker_bare_base_url, &mut builtins)?;
-    spawn_notice_workers(&pool, &sink, &config);
+    spawn_notice_workers(&pool, &sink, &policy, &config);
     let coordinator_model = std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
     let jobs_for_admin = jobs.clone();
     let usage = build_usage(&config, &coordinator_model, &pool).await;

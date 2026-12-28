@@ -19,6 +19,8 @@ pub struct PrincipalEraseCounts {
     pub task_events_removed: u64,
     /// Rows deleted from `hook_notice` for the principal (sent or not).
     pub hook_notices_removed: u64,
+    /// Rows deleted from `notice_grant` for the principal.
+    pub notice_grants_removed: u64,
     /// Parked approval notices deleted (A11); never replaced by `resolved` rows.
     pub approval_notices_removed: u64,
     pub role_bindings_removed: u64,
@@ -99,6 +101,18 @@ pub async fn erase_principal_rows(
         || erase_principal_rows_once(pool, user, actor, via),
     )
     .await
+}
+
+/// Queued notices (docs/specs/2026-10-30-v2-hook-notices.md 4.8) and notice grants (docs/specs/2026-12-27-v2-capability-notices.md) of the
+/// principal: the first hold capability text for them, the second name a conversation and a capability.
+async fn erase_notice_rows(
+    tx: &mut sqlx::PgConnection,
+    user: uuid::Uuid,
+    c: &mut PrincipalEraseCounts,
+) -> Result<(), PrincipalEraseError> {
+    c.hook_notices_removed = crate::hook_notice::delete_for_principal(tx, user).await.map_err(PrincipalEraseError::Db)?;
+    c.notice_grants_removed = crate::notice_grant::delete_for_principal(tx, user).await.map_err(PrincipalEraseError::Db)?;
+    Ok(())
 }
 
 /// SQLSTATE 55P03 (`lock_not_available`): the egress write lock was not free within the erase's `lock_timeout`; the whole transaction is
@@ -212,10 +226,7 @@ async fn erase_principal_rows_once(
         crate::task_event_outbox::delete_undelivered_for_principal(&mut tx, user)
             .await
             .map_err(PrincipalEraseError::Db)?;
-    // docs/specs/2026-10-30-v2-hook-notices.md 4.8: the principal's queued notices hold capability text for them.
-    c.hook_notices_removed = crate::hook_notice::delete_for_principal(&mut tx, user)
-        .await
-        .map_err(PrincipalEraseError::Db)?;
+    erase_notice_rows(&mut tx, user, &mut c).await?;
     c.warm_pods = crate::warm_sandbox::erase_principal(&mut tx, user).await.map_err(PrincipalEraseError::Db)?;
     c.volumes_pending = crate::volume::erase_principal(&mut tx, user).await.map_err(PrincipalEraseError::Db)?;
     c.schedules_removed = sqlx::query("DELETE FROM schedule WHERE principal = $1")

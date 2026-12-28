@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt;
+use kubeclaw_policy::{Decision, PolicyEngine, Verb};
 use kubeclaw_store::hook_notice::{self as store, DueNotice};
-use kubeclaw_store::PrincipalId;
+use kubeclaw_store::{ChannelInstanceId, PrincipalId};
 use sqlx::PgPool;
 
 use crate::channel::registry::RouteOutcome;
@@ -30,10 +31,41 @@ async fn channel_exists(pool: &PgPool, id: &str) -> anyhow::Result<bool> {
     Ok(kubeclaw_store::registry::channel_instance_exists(pool, id).await?)
 }
 
+/// The `hook` value of a row queued through the gateway by a capability the user switched notices on for.
+const DIRECT_HOOK: &str = "direct";
+
+/// Whether a `direct` row may still be sent: the user's grant names this very destination and has not expired, the user may still
+/// invoke the capability at that instance, and the capability is registered and declares `uses.notices`. That the destination
+/// instance and conversation exist and that the user is active are enforced by the shared drop rule in `deliver_one`, which runs on
+/// every path right after this check. `Ok(false)` is a definite failure (the caller deletes the row). A database error is returned,
+/// not turned into `false`: the caller then rolls back and the row waits for a later pass.
+async fn direct_still_allowed(
+    pool: &PgPool,
+    policy: &(dyn PolicyEngine + Send + Sync),
+    n: &DueNotice,
+) -> anyhow::Result<bool> {
+    let mut conn = pool.acquire().await?;
+    if !kubeclaw_store::notice_grant::matches(&mut conn, n.principal, &n.capability, &n.channel_instance, &n.conversation_ref).await? {
+        return Ok(false);
+    }
+    drop(conn);
+    let ctx = policy.decision_context(PrincipalId(n.principal), Some(&ChannelInstanceId(n.channel_instance.clone()))).await?;
+    let eval = ctx.evaluate(Verb::Invoke, &format!("capability:{}", n.capability));
+    if !(eval.principal_active && matches!(eval.decision, Decision::Allow)) {
+        return Ok(false);
+    }
+    Ok(kubeclaw_store::registry::get_capability(pool, &n.capability).await?.is_some_and(|m| m.uses.notices))
+}
+
 /// One sweep; returns how many notices were sent. Prunes first (by the database clock), then serves only instances with a live
 /// session so an offline adapter's backlog cannot crowd a healthy one out of the batch.
-pub async fn run_hook_notice_pass(pool: &PgPool, outbound: &dyn OutboundSink) -> anyhow::Result<usize> {
+pub async fn run_hook_notice_pass(
+    pool: &PgPool,
+    outbound: &dyn OutboundSink,
+    policy: &(dyn PolicyEngine + Send + Sync),
+) -> anyhow::Result<usize> {
     store::prune(pool).await?;
+    kubeclaw_store::notice_grant::prune_expired(pool).await?;
     let live = outbound.filter_session_here(store::pending_instances(pool).await?).await;
     if live.is_empty() {
         return Ok(0);
@@ -41,7 +73,7 @@ pub async fn run_hook_notice_pass(pool: &PgPool, outbound: &dyn OutboundSink) ->
     let mut sent = 0;
     for due in store::due_live(pool, &live, BATCH).await? {
         let id = due.id;
-        match deliver_one(pool, outbound, due).await {
+        match deliver_one(pool, outbound, policy, due).await {
             Ok(true) => sent += 1,
             Ok(false) => {}
             Err(e) => tracing::warn!(notice = %id, error = ?e, "processing a hook notice failed; it stays queued"),
@@ -51,12 +83,22 @@ pub async fn run_hook_notice_pass(pool: &PgPool, outbound: &dyn OutboundSink) ->
 }
 
 /// `Ok(true)` = sent and marked; `Ok(false)` = dropped, skipped or left for a later pass.
-async fn deliver_one(pool: &PgPool, outbound: &dyn OutboundSink, due: DueNotice) -> anyhow::Result<bool> {
+async fn deliver_one(
+    pool: &PgPool,
+    outbound: &dyn OutboundSink,
+    policy: &(dyn PolicyEngine + Send + Sync),
+    due: DueNotice,
+) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
     // the pool queries below run while `tx` holds a connection: this needs a second pool connection
     let Some(n) = store::claim(&mut *tx, due.id).await? else {
         return Ok(false); // another replica holds it, or it was sent meanwhile
     };
+    if n.hook == DIRECT_HOOK && !direct_still_allowed(pool, policy, &n).await? {
+        store::delete(&mut *tx, n.id).await?;
+        tx.commit().await?;
+        return Ok(false);
+    }
     // Access was lost or the conversation is gone: the channel learns nothing.
     let gone = !channel_exists(pool, &n.channel_instance).await?
         || kubeclaw_store::conversation::load_conversation(pool, &n.channel_instance, &n.conversation_ref).await?.is_none()
@@ -95,13 +137,18 @@ async fn deliver_one(pool: &PgPool, outbound: &dyn OutboundSink, due: DueNotice)
 
 /// The first pass runs at once, then one every `every` (`TICK` unless configured); a panic inside a pass is logged and the loop
 /// continues.
-pub fn spawn_hook_notice_worker(pool: PgPool, outbound: Arc<dyn OutboundSink>, every: Duration) -> tokio::task::JoinHandle<()> {
+pub fn spawn_hook_notice_worker(
+    pool: PgPool,
+    outbound: Arc<dyn OutboundSink>,
+    policy: Arc<dyn PolicyEngine + Send + Sync>,
+    every: Duration,
+) -> tokio::task::JoinHandle<()> {
     crate::supervise::spawn_loop("hook_notice", move |handle| async move {
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            match AssertUnwindSafe(run_hook_notice_pass(&pool, outbound.as_ref())).catch_unwind().await {
+            match AssertUnwindSafe(run_hook_notice_pass(&pool, outbound.as_ref(), policy.as_ref())).catch_unwind().await {
                 Ok(Ok(_)) => handle.pass(PassResult::Ok),
                 Ok(Err(e)) => {
                     handle.pass(PassResult::Failed);

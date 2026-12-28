@@ -3264,6 +3264,9 @@
               "nested_calls_per_task": {
                 "type": "integer"
               },
+              "notices": {
+                "type": "boolean"
+              },
               "task_budget": {
                 "additionalProperties": false,
                 "properties": {
@@ -3730,6 +3733,9 @@
                 "minimum": 1,
                 "type": "integer"
               },
+              "notices": {
+                "type": "boolean"
+              },
               "task_budget": {
                 "additionalProperties": false,
                 "minProperties": 1,
@@ -4089,6 +4095,9 @@
               },
               "nested_calls_per_task": {
                 "type": "integer"
+              },
+              "notices": {
+                "type": "boolean"
               },
               "task_budget": {
                 "additionalProperties": false,

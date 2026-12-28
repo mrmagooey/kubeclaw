@@ -138,8 +138,8 @@ async fn get_run(
     let _permit = state.take_route(Pool::Other, &claims)?;
     drop(pre_auth);
     check_id(external_id)?;
-    let identity = check_kind_and_via(state, &claims).await?;
-    let caller = admit_caller(state, &claims, identity).await?;
+    let identity = check_kind_and_via(state, &claims, "task-probe").await?;
+    let caller = admit_caller(state, &claims, identity, |u| u.tasks).await?;
     let view = task::own_view(&state.pool, &caller.capability, external_id)
         .await
         .map_err(internal("gateway task read failed"))?;
@@ -251,8 +251,8 @@ async fn list_run(
     })?;
     let _permit = state.take_route(Pool::Other, &claims)?;
     drop(pre_auth);
-    let identity = check_kind_and_via(state, &claims).await?;
-    let caller = admit_caller(state, &claims, identity).await?;
+    let identity = check_kind_and_via(state, &claims, "task-probe").await?;
+    let caller = admit_caller(state, &claims, identity, |u| u.tasks).await?;
     let pairs = query_pairs(uri, &LIST_KEYS).ok_or(Reason::InvalidRequest(BAD_QUERY_TEXT))?;
     let q = parse_list_query(&pairs).map_err(Reason::InvalidRequest)?;
     let rows = task::own_list(
@@ -388,10 +388,10 @@ async fn extend_run(
     let _permit = state.take_route(Pool::Other, &claims)?;
     drop(pre_auth);
     check_id(external_id)?;
-    let identity = check_kind_and_via(state, &claims).await?;
+    let identity = check_kind_and_via(state, &claims, "task-probe").await?;
     let bytes = read_capped_body_with(state, &headers, body, EXTEND_BODY_CAP_BYTES).await?;
     let member = parse_extend_body(&bytes)?;
-    let caller = admit_caller(state, &claims, identity).await?;
+    let caller = admit_caller(state, &claims, identity, |u| u.tasks).await?;
     let view = task::own_view(&state.pool, &caller.capability, external_id)
         .await
         .map_err(internal("gateway task extend failed"))?;

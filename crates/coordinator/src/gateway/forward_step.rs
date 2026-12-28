@@ -337,6 +337,7 @@ mod tests {
             Some(RouteKind::Attachments)
         );
         for other in [
+            "/v1/notices",
             "/v1/tasks",
             "/v1/tasks/x",
             "/v1/tasks/x/extend",

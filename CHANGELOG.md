@@ -79,6 +79,11 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 - Capability gateway: `GET /v1/tasks` lists the calling capability's own tasks (filter `status`; keyset paging).
 - Admin: `GET /admin/tasks` takes `capability` and `source`.
 - SDK: `kubeclaw_capability_sdk::gateway::Tasks` (`get`, `extend`, `list`) with `GatewayError::NotFound` and `GatewayError::InvalidDeadline`.
+- Manifest: `uses.notices` (capabilities only, a boolean) lets a capability send notices to users who switched them on. Set it only after every coordinator replica is upgraded: an older replica reads a `uses` object with an unknown member as empty.
+- Chat: the command `/notices` (the list), `/notices on <capability>`, `/notices off <capability>` and `/notices off all`, consumed before the model. A grant records the direct conversation it was sent in, lasts 90 days and is renewed by repeating the command. Channel adapters keep the command unmodified and show the reply (channel adapter guide, section 14).
+- Capability gateway: `POST /v1/notices` sends a short plain-text notice, as `<capability>: <text>`, to the conversation a user chose with `/notices on`, under the same 20 per user per capability per hour as hook notices. The answers are `202 queued`, `202 duplicate`, the empty `404` (no active grant, whatever the cause), `429` with `Retry-After` up to 3600 seconds, `403 not_declared` and the `400` texts of the author guide, section 5o-2. Metric `kubeclaw_capability_notices_total{outcome}`.
+- SDK: `kubeclaw_capability_sdk::gateway::Notices` (`new`, `set_service_token`, `send`) with `Notice`, `NoticeStatus` and `GatewayError::NotGranted`; a `429` from `Notices` reports `Retry-After` up to 3600 seconds (the other routes keep 60).
+- Operator change: the migration `0130_notice_grant.sql` (the table `notice_grant`). The release carries a migration, so it is a `stop` release in active mode: scale the coordinators to 0, apply, scale up (INSTALL "Upgrading to capability notices (migration 0130)"). Upgrade every replica before registering a manifest with `uses.notices`. No new environment variable, RBAC rule, network rule or chart value. Erasing a person or a conversation deletes the matching grants.
 
 ### Changed
 

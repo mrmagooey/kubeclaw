@@ -52,6 +52,11 @@ pub struct Uses {
     /// so `is_empty` ignores it: declaring `tasks` alone mints no turn delegation.
     #[serde(default, skip_serializing_if = "is_false")]
     pub tasks: bool,
+    /// May send a short plain-text notice to a user who switched it on for this capability, through `POST /v1/notices`
+    /// (capability manifests only; the tool schema refuses it). Omitted from the serialised JSONB when false. NOT a
+    /// gateway target, so `is_empty` ignores it like `tasks`: declaring `notices` alone mints no turn delegation.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub notices: bool,
     /// The operator's model-spend ceiling for every task this capability creates (capability manifests only; the
     /// tool schema refuses it). A capability may only narrow it with `budget` in its task metadata. Omitted from the
     /// serialised JSONB when absent. Not a gateway target, so `is_empty` ignores it like `tasks`.
@@ -199,7 +204,7 @@ impl Uses {
         self.agents.iter().find(|a| a.profile() == profile)
     }
 
-    /// `attachments` and `agents` count (each is a gateway target); `tasks` does not.
+    /// `attachments` and `agents` count (each is a gateway target); `tasks` and `notices` do not.
     pub fn is_empty(&self) -> bool {
         !self.llm && !self.embeddings && !self.chat && !self.attachments && self.agents.is_empty() && self.capabilities.is_empty()
     }
@@ -1382,6 +1387,8 @@ pub async fn delete_capability(pool: &PgPool, name: &str) -> anyhow::Result<bool
     if res.rows_affected() == 1 {
         crate::registry_generation::bump(&mut tx).await?;
     }
+    // Grants are keyed by name with no foreign key: they go whether or not a manifest row existed, so a re-registered name starts with none.
+    crate::notice_grant::delete_for_capability(&mut tx, name).await?;
     tx.commit().await?;
     Ok(res.rows_affected() == 1)
 }

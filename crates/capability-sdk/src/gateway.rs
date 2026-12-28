@@ -4,7 +4,8 @@
 //! A capability that holds a running task asks `POST {gateway}/v1/tasks/{external_id}/delegation` (authenticated with its own
 //! service token) for a task delegation, then presents that delegation in the `x-kubeclaw-delegation` header of every
 //! `/v1/agent-runs` call. [`TaskDelegation`] does the first part (cached, refreshed single-flight); [`AgentRuns`] does the second.
-//! [`Tasks`] reads, extends and lists a capability's own tasks.
+//! [`Tasks`] reads, extends and lists a capability's own tasks. [`Notices`] sends a short plain-text notice to a user who
+//! switched notices on for the capability.
 //! When the parent task is over, every call answers [`GatewayError::TaskEnded`]: stop, do not retry.
 
 use std::fmt;
@@ -63,6 +64,9 @@ pub enum GatewayError {
     NotFound,
     /// A 400 `invalid_deadline` from [`Tasks::extend`], with the gateway's message. Only [`Tasks`] produces it.
     InvalidDeadline(String),
+    /// An empty-bodied 404 from [`Notices::send`]: the user has no active grant for this capability, or is gone. The gateway
+    /// does not say which. Only [`Notices`] produces it.
+    NotGranted,
     /// Network, TLS, timeout or a malformed or oversized body.
     Transport(String),
 }
@@ -83,6 +87,9 @@ impl fmt::Display for GatewayError {
                 "the task is not yours, does not exist, or was erased: indistinguishable on purpose",
             ),
             GatewayError::InvalidDeadline(m) => write!(f, "invalid deadline: {m}"),
+            GatewayError::NotGranted => f.write_str(
+                "no active grant for this user, or the user is gone: indistinguishable on purpose; ask the user whether they still want notices",
+            ),
             GatewayError::Transport(m) => write!(f, "gateway transport error: {m}"),
         }
     }
@@ -162,21 +169,24 @@ fn error_message(body: &[u8]) -> String {
 /// The longest `Retry-After` the SDK reports, whatever the header says.
 const MAX_RETRY_AFTER_SECS: u64 = 60;
 
-fn retry_after(resp: &reqwest::Response) -> Duration {
+/// The longest `Retry-After` a [`Notices`] call reports: the notice budget is hourly.
+const MAX_NOTICE_RETRY_AFTER_SECS: u64 = 3600;
+
+fn retry_after(resp: &reqwest::Response, cap_secs: u64) -> Duration {
     let secs = resp
         .headers()
         .get(RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(1)
-        .min(MAX_RETRY_AFTER_SECS);
+        .min(cap_secs);
     Duration::from_secs(secs)
 }
 
-/// Turns a non-2xx response into its [`GatewayError`].
-async fn refusal(resp: reqwest::Response) -> GatewayError {
+/// Turns a non-2xx response into its [`GatewayError`]; `Retry-After` is reported up to `retry_cap_secs`.
+async fn refusal_capped(resp: reqwest::Response, retry_cap_secs: u64) -> GatewayError {
     let status = resp.status().as_u16();
-    let retry_after = retry_after(&resp);
+    let retry_after = retry_after(&resp, retry_cap_secs);
     let message = match read_capped(resp).await {
         Ok(body) => error_message(&body),
         Err(e) => return e,
@@ -199,9 +209,17 @@ async fn refusal(resp: reqwest::Response) -> GatewayError {
 async fn send_json<T: DeserializeOwned>(
     req: reqwest::RequestBuilder,
 ) -> Result<(u16, T), GatewayError> {
+    send_json_capped(req, MAX_RETRY_AFTER_SECS).await
+}
+
+/// [`send_json`] with its own cap (in seconds) on the `Retry-After` of a refusal.
+async fn send_json_capped<T: DeserializeOwned>(
+    req: reqwest::RequestBuilder,
+    retry_cap_secs: u64,
+) -> Result<(u16, T), GatewayError> {
     let resp = req.send().await.map_err(transport)?;
     if !resp.status().is_success() {
-        return Err(refusal(resp).await);
+        return Err(refusal_capped(resp, retry_cap_secs).await);
     }
     let status = resp.status().as_u16();
     let body = read_capped(resp).await?;
@@ -521,6 +539,124 @@ impl Tasks {
         }
         let req = self.request(reqwest::Method::GET, "")?.query(&pairs);
         send_json(req).await.map(|(_, v)| v).map_err(tasks_error)
+    }
+}
+
+/// One notice for [`Notices::send`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Notice {
+    /// The user's id: the canonical hyphenated UUID text.
+    pub principal: String,
+    /// The text to show the user (plain text; the gateway cleans and shortens it).
+    pub text: String,
+    /// Makes a retry of the same notice a no-op (1 to 128 printable ASCII characters). `None`: every call is a new notice.
+    pub dedupe_key: Option<String>,
+}
+
+impl Notice {
+    /// A notice for `principal` with `text` and no dedupe key.
+    pub fn new(principal: impl Into<String>, text: impl Into<String>) -> Self {
+        Notice {
+            principal: principal.into(),
+            text: text.into(),
+            dedupe_key: None,
+        }
+    }
+
+    /// Sets the dedupe key.
+    pub fn with_dedupe_key(mut self, key: impl Into<String>) -> Self {
+        self.dedupe_key = Some(key.into());
+        self
+    }
+}
+
+/// The gateway's answer to an accepted notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NoticeStatus {
+    /// The notice was queued for delivery.
+    Queued,
+    /// A notice with the same dedupe key was already queued; nothing new was queued.
+    Duplicate,
+}
+
+/// Sends notices to users who switched them on for one capability (the capability that owns the service token). Cheap to share
+/// (`&self`). Every call is one request: nothing is cached, queued or retried.
+pub struct Notices {
+    http: reqwest::Client,
+    gateway_url: String,
+    service_token: StdMutex<String>,
+}
+
+impl fmt::Debug for Notices {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Notices")
+            .field("gateway_url", &self.gateway_url)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Maps the shared refusal of a [`Notices`] call: only the empty 404 gets its own variant.
+fn notices_error(e: GatewayError) -> GatewayError {
+    match e {
+        GatewayError::Refused {
+            status: 404,
+            code,
+            message,
+        } if code.is_empty() && message.is_empty() => GatewayError::NotGranted,
+        other => other,
+    }
+}
+
+impl Notices {
+    /// A client of the capability that owns `service_token`. Set connect and request timeouts on `http`.
+    pub fn new(
+        http: reqwest::Client,
+        gateway_url: impl Into<String>,
+        service_token: impl Into<String>,
+    ) -> Self {
+        Notices {
+            http,
+            gateway_url: gateway_url.into().trim_end_matches('/').to_string(),
+            service_token: StdMutex::new(service_token.into()),
+        }
+    }
+
+    /// Replaces the service token used for the next call (the capability rotates its own service token).
+    pub fn set_service_token(&self, service_token: impl Into<String>) {
+        *lock(&self.service_token) = service_token.into();
+    }
+
+    fn request(&self, notice: &Notice) -> Result<reqwest::RequestBuilder, GatewayError> {
+        let token = lock(&self.service_token).clone();
+        let mut body = Map::new();
+        body.insert("principal".into(), json!(notice.principal));
+        body.insert("text".into(), json!(notice.text));
+        if let Some(key) = &notice.dedupe_key {
+            body.insert("dedupe_key".into(), json!(key));
+        }
+        Ok(self
+            .http
+            .post(format!("{}/v1/notices", self.gateway_url))
+            .header(DELEGATION_HEADER, secret_header(&token)?)
+            .json(&Value::Object(body)))
+    }
+
+    /// Sends one notice (`POST /v1/notices`). An empty-bodied 404 is [`GatewayError::NotGranted`]; a 429 is
+    /// [`GatewayError::RateLimited`] (the budget is per user and capability, so its `retry_after` is the gateway's, up to an
+    /// hour); a 403 `not_declared`, a 400 `invalid_text` or `invalid_request_error`, and the `404 not_found` of a gateway that does not
+    /// have the route (its body is not empty) are [`GatewayError::Refused`].
+    pub async fn send(&self, notice: &Notice) -> Result<NoticeStatus, GatewayError> {
+        let req = self.request(notice)?;
+        let (_, view): (u16, Value) = send_json_capped(req, MAX_NOTICE_RETRY_AFTER_SECS)
+            .await
+            .map_err(notices_error)?;
+        match view.get("status").and_then(Value::as_str) {
+            Some("queued") => Ok(NoticeStatus::Queued),
+            Some("duplicate") => Ok(NoticeStatus::Duplicate),
+            _ => Err(malformed()),
+        }
     }
 }
 
@@ -875,6 +1011,52 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
+        assert_eq!(
+            req.headers().get("x-kubeclaw-delegation").unwrap(),
+            "tok-SECRET-2"
+        );
+    }
+
+    #[test]
+    fn notices_error_maps_only_the_empty_404() {
+        let refused = |status, code: &str, message: &str| GatewayError::Refused {
+            status,
+            code: code.into(),
+            message: message.into(),
+        };
+        assert!(matches!(
+            notices_error(refused(404, "", "")),
+            GatewayError::NotGranted
+        ));
+        assert!(matches!(
+            notices_error(refused(404, "not_found", "not_found: x")),
+            GatewayError::Refused { status: 404, .. }
+        ));
+        assert!(matches!(
+            notices_error(refused(400, "invalid_text", "invalid_text: x")),
+            GatewayError::Refused { status: 400, .. }
+        ));
+        assert!(matches!(
+            notices_error(refused(403, "not_declared", "not_declared: x")),
+            GatewayError::Refused { status: 403, .. }
+        ));
+    }
+
+    #[test]
+    fn the_notices_token_header_is_sensitive_and_absent_from_debug_and_the_url() {
+        let n = Notices::new(reqwest::Client::new(), "http://x/", "tok-SECRET-1");
+        let req = n.request(&Notice::new("p", "t")).unwrap().build().unwrap();
+        assert!(req
+            .headers()
+            .get("x-kubeclaw-delegation")
+            .unwrap()
+            .is_sensitive());
+        assert_eq!(req.url().as_str(), "http://x/v1/notices");
+        assert!(req.url().query().is_none());
+        assert!(!format!("{n:?}").contains("SECRET"));
+        assert!(!GatewayError::NotGranted.to_string().contains("SECRET"));
+        n.set_service_token("tok-SECRET-2");
+        let req = n.request(&Notice::new("p", "t")).unwrap().build().unwrap();
         assert_eq!(
             req.headers().get("x-kubeclaw-delegation").unwrap(),
             "tok-SECRET-2"

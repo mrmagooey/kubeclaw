@@ -546,3 +546,19 @@ crates/coordinator/src/turn/context.rs speaker_labels_anonymous
 crates/coordinator/src/turn/read_message.rs speaker_labels_anonymous
 crates/coordinator/src/turn/agent/run.rs speaker_labels_anonymous
 crates/store/src/conversation.rs speaker_labels_anonymous
+# docs/specs/2026-12-27-v2-capability-notices.md: the grant table and its erase paths, the hook-notice worker's second source, the /notices command, the
+# POST /v1/notices route, the SDK client and the echo tool the cluster file drives. (The migration is covered by the `crates/store/migrations/*` rule.)
+crates/store/src/notice_grant.rs capability_notices
+crates/store/src/hook_notice.rs capability_notices
+crates/store/src/principal_erase.rs capability_notices
+crates/store/src/conversation.rs capability_notices
+crates/store/src/registry.rs capability_notices
+crates/coordinator/src/capability_notice.rs capability_notices
+crates/coordinator/src/hook_notice.rs capability_notices
+crates/coordinator/src/channel/mod.rs capability_notices
+crates/coordinator/src/channel/inbound_prep.rs capability_notices
+crates/coordinator/src/server/wiring.rs capability_notices
+crates/coordinator/src/metrics.rs capability_notices
+crates/coordinator/src/gateway/* capability_notices
+crates/capability-sdk/src/gateway.rs capability_notices
+reference/capability-echo/* capability_notices

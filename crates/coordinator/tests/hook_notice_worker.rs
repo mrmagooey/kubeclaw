@@ -22,6 +22,7 @@ struct W {
     owner: Uuid,
     registry: Arc<ConnectionRegistry>,
     sink: Arc<RegistryOutboundSink>,
+    policy: Arc<kubeclaw_policy::SqlPolicyEngine>,
 }
 
 async fn world() -> W {
@@ -31,7 +32,8 @@ async fn world() -> W {
     kubeclaw_store::conversation::load_or_create_conversation(&pool, CHAN, "room").await.unwrap();
     let registry = Arc::new(ConnectionRegistry::new());
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
-    W { pool, _g: g, owner, registry, sink }
+    let policy = Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone()));
+    W { pool, _g: g, owner, registry, sink, policy }
 }
 
 fn attach(w: &W, instance: &str) -> mpsc::Receiver<Result<CoordinatorMsg, tonic::Status>> {
@@ -105,7 +107,7 @@ async fn a_notice_is_sent_once_as_an_unsolicited_start_and_end_and_the_row_stays
     let w = world().await;
     let mut rx = attach(&w, CHAN);
     queue(&w, notice(&w, CHAN, "room", "echo", "k-1")).await;
-    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref()).await.unwrap(), 1);
+    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref(), w.policy.as_ref()).await.unwrap(), 1);
     let got = frames(&mut rx);
     assert_eq!(got.len(), 2, "{got:?}");
     let (Frame::Start { turn_id: s, conversation_ref, origin }, Frame::End { turn_id: e, text, error, failures, attachments }) =
@@ -119,7 +121,7 @@ async fn a_notice_is_sent_once_as_an_unsolicited_start_and_end_and_the_row_stays
     assert_eq!(text, "echo: scan found 3 issues");
     assert_eq!((*error, *failures, *attachments), (false, 0, 0), "no error code, no tool failures, no rich content");
     assert_eq!((rows(&w.pool).await, sent(&w.pool).await), (1, 1), "the row stays for the rate limit, marked sent");
-    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref()).await.unwrap(), 0, "never sent twice");
+    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref(), w.policy.as_ref()).await.unwrap(), 0, "never sent twice");
     assert!(frames(&mut rx).is_empty());
 }
 
@@ -127,13 +129,13 @@ async fn a_notice_is_sent_once_as_an_unsolicited_start_and_end_and_the_row_stays
 async fn an_offline_adapter_defers_the_notice_and_it_is_sent_exactly_once_on_reconnect() {
     let w = world().await;
     queue(&w, notice(&w, CHAN, "room", "echo", "k-1")).await;
-    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref()).await.unwrap(), 0, "no live session: nothing is sent");
+    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref(), w.policy.as_ref()).await.unwrap(), 0, "no live session: nothing is sent");
     assert_eq!((rows(&w.pool).await, sent(&w.pool).await), (1, 0), "still queued");
     let mut rx = attach(&w, CHAN);
-    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref()).await.unwrap(), 1);
+    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref(), w.policy.as_ref()).await.unwrap(), 1);
     let ends: Vec<_> = frames(&mut rx).into_iter().filter(|f| matches!(f, Frame::End { .. })).collect();
     assert_eq!(ends.len(), 1, "exactly one notice");
-    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref()).await.unwrap(), 0);
+    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref(), w.policy.as_ref()).await.unwrap(), 0);
 }
 
 #[tokio::test]
@@ -145,7 +147,7 @@ async fn a_restarted_worker_resends_an_unsent_row() {
     let sink = RegistryOutboundSink::new(registry.clone());
     let (tx, mut rx) = mpsc::channel(8);
     registry.attach(CHAN.to_string(), Features { tool_events: true, ..Default::default() }, tx, "h".to_string());
-    assert_eq!(run_hook_notice_pass(&w.pool, &sink).await.unwrap(), 1);
+    assert_eq!(run_hook_notice_pass(&w.pool, &sink, w.policy.as_ref()).await.unwrap(), 1);
     assert_eq!(frames(&mut rx).len(), 2);
 }
 
@@ -155,15 +157,15 @@ async fn stale_rows_are_pruned_unsent_and_sent_rows_are_pruned_at_24_hours() {
     let mut rx = attach(&w, CHAN);
     queue(&w, notice(&w, CHAN, "room", "echo", "stale")).await;
     sqlx::query("UPDATE hook_notice SET created_at = now() - interval '25 hours'").execute(&w.pool).await.unwrap();
-    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref()).await.unwrap(), 0);
+    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref(), w.policy.as_ref()).await.unwrap(), 0);
     assert!(frames(&mut rx).is_empty(), "a stale notice is never sent");
     assert_eq!(rows(&w.pool).await, 0, "pruned unsent");
     // a sent row survives the rate-limit window and goes at 24 h
     queue(&w, notice(&w, CHAN, "room", "echo", "fresh")).await;
-    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref()).await.unwrap(), 1);
+    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref(), w.policy.as_ref()).await.unwrap(), 1);
     assert_eq!((rows(&w.pool).await, sent(&w.pool).await), (1, 1));
     sqlx::query("UPDATE hook_notice SET created_at = now() - interval '25 hours'").execute(&w.pool).await.unwrap();
-    run_hook_notice_pass(&w.pool, w.sink.as_ref()).await.unwrap();
+    run_hook_notice_pass(&w.pool, w.sink.as_ref(), w.policy.as_ref()).await.unwrap();
     assert_eq!(rows(&w.pool).await, 0, "a sent row is pruned at 24 h");
 }
 
@@ -173,7 +175,7 @@ async fn a_notice_for_an_erased_conversation_is_dropped_and_the_channel_learns_n
     let mut rx = attach(&w, CHAN);
     queue(&w, notice(&w, CHAN, "never-created", "echo", "gone-conv")).await;
     queue(&w, notice(&w, CHAN, "room", "echo", "control")).await;
-    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref()).await.unwrap(), 1, "only the control is sent");
+    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref(), w.policy.as_ref()).await.unwrap(), 1, "only the control is sent");
     let ends: Vec<_> = frames(&mut rx).into_iter().filter(|f| matches!(f, Frame::End { .. })).collect();
     assert_eq!(ends.len(), 1);
     let left: Vec<String> = sqlx::query_scalar("SELECT dedupe_key FROM hook_notice").fetch_all(&w.pool).await.unwrap();
@@ -187,12 +189,12 @@ async fn a_missing_channel_instance_and_a_disabled_principal_drop_the_row_too() 
     let mut rx = attach(&w, CHAN);
     queue(&w, notice(&w, "ghost-chan", "room", "echo", "ghost")).await;
     queue(&w, notice(&w, CHAN, "room", "echo", "control")).await;
-    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref()).await.unwrap(), 1);
+    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref(), w.policy.as_ref()).await.unwrap(), 1);
     assert_eq!(rows(&w.pool).await, 1, "the ghost-channel row is gone");
     frames(&mut rx);
     sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(w.owner).execute(&w.pool).await.unwrap();
     queue(&w, notice(&w, CHAN, "room", "other", "disabled")).await;
-    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref()).await.unwrap(), 0);
+    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref(), w.policy.as_ref()).await.unwrap(), 0);
     assert!(frames(&mut rx).is_empty(), "a disabled principal is told nothing");
     let left: Vec<String> = sqlx::query_scalar("SELECT dedupe_key FROM hook_notice WHERE sent_at IS NULL").fetch_all(&w.pool).await.unwrap();
     assert!(left.is_empty(), "the disabled principal's pending row was dropped: {left:?}");
@@ -207,7 +209,7 @@ async fn an_offline_instances_backlog_cannot_starve_a_live_one() {
         queue(&w, notice(&w, "offline-chan", "room", &format!("cap-{i}"), &format!("off-{i}"))).await;
     }
     queue(&w, notice(&w, CHAN, "room", "echo", "live")).await;
-    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref()).await.unwrap(), 1, "the live instance is served in the first pass");
+    assert_eq!(run_hook_notice_pass(&w.pool, w.sink.as_ref(), w.policy.as_ref()).await.unwrap(), 1, "the live instance is served in the first pass");
     assert_eq!(frames(&mut rx).len(), 2);
     assert_eq!(sent(&w.pool).await, 1);
 }
@@ -246,11 +248,11 @@ async fn only_delivered_buffered_and_deduped_mark_the_row_sent_other_outcomes_re
         let w = world().await;
         queue(&w, notice(&w, CHAN, "room", "echo", "k-1")).await;
         let sink = Scripted { answers: Mutex::new(VecDeque::from([answer, Ok(RouteOutcome::Delivered)])), sent: Mutex::new(vec![]) };
-        run_hook_notice_pass(&w.pool, &sink).await.unwrap();
+        run_hook_notice_pass(&w.pool, &sink, w.policy.as_ref()).await.unwrap();
         assert_eq!(sent(&w.pool).await, i64::from(expect_sent), "{label}");
         if !expect_sent {
             // the next pass retries the same row and now succeeds
-            assert_eq!(run_hook_notice_pass(&w.pool, &sink).await.unwrap(), 1, "{label}: retried");
+            assert_eq!(run_hook_notice_pass(&w.pool, &sink, w.policy.as_ref()).await.unwrap(), 1, "{label}: retried");
             assert_eq!(sent(&w.pool).await, 1, "{label}");
             assert_eq!(sink.sent.lock().unwrap().len(), 2, "{label}: asked twice");
         }
@@ -263,8 +265,8 @@ async fn two_concurrent_passes_send_a_row_once() {
     let mut rx = attach(&w, CHAN);
     queue(&w, notice(&w, CHAN, "room", "echo", "k-1")).await;
     let (a, b) = tokio::join!(
-        run_hook_notice_pass(&w.pool, w.sink.as_ref()),
-        run_hook_notice_pass(&w.pool, w.sink.as_ref())
+        run_hook_notice_pass(&w.pool, w.sink.as_ref(), w.policy.as_ref()),
+        run_hook_notice_pass(&w.pool, w.sink.as_ref(), w.policy.as_ref())
     );
     assert_eq!(a.unwrap() + b.unwrap(), 1, "exactly one replica sends it");
     let ends: Vec<_> = frames(&mut rx).into_iter().filter(|f| matches!(f, Frame::End { .. })).collect();

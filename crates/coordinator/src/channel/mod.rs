@@ -1249,6 +1249,8 @@ enum Admit {
     SelfEraseRequest(crate::self_erase::SelfEraseAttempt),
     /// `ERASE ME` while an unexpired pending row exists for this conversation.
     SelfEraseConfirm(crate::self_erase::SelfEraseAttempt),
+    /// `/notices` (capability notices 4.2): consumed here like `/forget-me`, never a turn, never in history, never logged.
+    Notices(crate::capability_notice::NoticesAttempt),
     Message(Accepted),
 }
 
@@ -1452,6 +1454,54 @@ fn scrub_if_secret(admit: &Admit, inbound: &mut Inbound) {
 enum Reply<'a> {
     Error { code: &'a str, message: &'a str },
     Ack(&'a str),
+}
+
+/// `record_seen` on the message's own key, answered here when the message is not to proceed: a duplicate gets `duplicate_delivery`, a
+/// failed record `identity_unavailable`. True when the caller goes on to handle the command.
+async fn seen_or_reply(
+    deps: &TurnDeps,
+    sink: &RegistryOutboundSink,
+    instance_id: &str,
+    turn_id: &str,
+    conversation_ref: &str,
+    bound: &AtomicBool,
+    idem: &Option<String>,
+) -> bool {
+    match record_seen(deps, instance_id, idem).await {
+        Seen::Proceed => true,
+        Seen::Duplicate => {
+            respond_duplicate(sink, instance_id, turn_id, conversation_ref, bound).await;
+            false
+        }
+        Seen::Failed => {
+            let wire = Reply::Error { code: IDENTITY_UNAVAILABLE_CODE, message: IDENTITY_UNAVAILABLE_MESSAGE };
+            respond(sink, instance_id, turn_id, conversation_ref, bound, wire).await;
+            false
+        }
+    }
+}
+
+/// The `/notices` arm: `seen_or_reply` first, then one `Ack` or `Error` reply.
+async fn notices_reply(
+    deps: &TurnDeps,
+    sink: &RegistryOutboundSink,
+    instance_id: &str,
+    turn_id: &str,
+    conversation_ref: &str,
+    bound: &AtomicBool,
+    attempt: &crate::capability_notice::NoticesAttempt,
+) {
+    use crate::capability_notice::{NoticesReply, NOTICE_REFUSED_CODE};
+    if !seen_or_reply(deps, sink, instance_id, turn_id, conversation_ref, bound, attempt.idem()).await {
+        return;
+    }
+    let reply = crate::capability_notice::handle(deps, instance_id, conversation_ref, attempt).await;
+    let wire = match &reply {
+        NoticesReply::Ack(t) => Reply::Ack(t),
+        NoticesReply::Refused(t) => Reply::Error { code: NOTICE_REFUSED_CODE, message: t },
+        NoticesReply::Unavailable => Reply::Error { code: IDENTITY_UNAVAILABLE_CODE, message: IDENTITY_UNAVAILABLE_MESSAGE },
+    };
+    respond(sink, instance_id, turn_id, conversation_ref, bound, wire).await;
 }
 
 /// Binds `turn_id` to the instance and emits its `OutboundStart`. Called inside
@@ -2026,27 +2076,8 @@ async fn handle_inbound_body(
                 _ => unreachable!(),
             };
             // Sequenced, after record_seen on the message's own key (a duplicate delivery gets Start + End `duplicate_delivery`).
-            match record_seen(&deps, &instance_id, &attempt.idem).await {
-                Seen::Duplicate => {
-                    respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
-                    return;
-                }
-                Seen::Failed => {
-                    respond(
-                        &sink,
-                        &instance_id,
-                        &turn_id,
-                        &conversation_ref,
-                        &bound,
-                        Reply::Error {
-                            code: IDENTITY_UNAVAILABLE_CODE,
-                            message: IDENTITY_UNAVAILABLE_MESSAGE,
-                        },
-                    )
-                    .await;
-                    return;
-                }
-                Seen::Proceed => {}
+            if !seen_or_reply(&deps, &sink, &instance_id, &turn_id, &conversation_ref, &bound, &attempt.idem).await {
+                return;
             }
             use crate::self_erase::{Confirmation, SelfEraseReply};
             let (reply, job) = if confirm {
@@ -2075,6 +2106,7 @@ async fn handle_inbound_body(
             }
             return;
         }
+        Admit::Notices(attempt) => return notices_reply(&deps, &sink, &instance_id, &turn_id, &conversation_ref, &bound, &attempt).await,
         Admit::Message(m) => m,
     };
     admit::admit_and_run(admit::Entering {

@@ -9,7 +9,7 @@
 //! |---------|------|
 //! | (none)  | claims types, `VerifyingKeyRing` (verification, JWKS), `bearer_token`, the typed `hooks` |
 //! | `fetch` | `KeyClient`: fetches `/keys` over HTTP (10 s timeout, 1 MiB cap) and refreshes, single-flight and rate limited, on an unknown key id |
-//! | `gateway` | `TaskDelegation` (mints and refreshes a task delegation), `AgentRuns` (start, wait for, list and cancel background agent runs under that task) and `Tasks` (get, extend and list a capability's own tasks), with the typed `GatewayError`; implies `fetch` |
+//! | `gateway` | `TaskDelegation` (mints and refreshes a task delegation), `AgentRuns` (start, wait for, list and cancel background agent runs under that task) and `Tasks` (get, extend and list a capability's own tasks) and `Notices` (send a notice to a user who switched notices on), with the typed `GatewayError`; implies `fetch` |
 //! | `mint`  | `KeyRing`, a signing key ring: authors do not need this (only the broker signs tokens in production); the capability conformance harness and tests use it |
 //!
 //! # Verifying a call
@@ -74,9 +74,9 @@ pub use fetch::{
 };
 #[cfg(feature = "gateway")]
 pub use gateway::{
-    AgentRuns, Cancelled, GatewayError, ListRuns, ListTasks, ParentTaskRef, RunPage, RunView,
-    StartRun, Started, TaskDelegation, TaskPage, TaskState, Tasks, MAX_GATEWAY_BODY_BYTES,
-    MAX_RUN_WAIT,
+    AgentRuns, Cancelled, GatewayError, ListRuns, ListTasks, Notice, NoticeStatus, Notices,
+    ParentTaskRef, RunPage, RunView, StartRun, Started, TaskDelegation, TaskPage, TaskState, Tasks,
+    MAX_GATEWAY_BODY_BYTES, MAX_RUN_WAIT,
 };
 #[cfg(feature = "mint")]
 pub use keyring::KeyRing;
