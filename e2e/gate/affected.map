@@ -549,6 +549,7 @@ crates/store/src/conversation.rs speaker_labels_anonymous
 # docs/specs/2026-12-27-v2-capability-notices.md: the grant table and its erase paths, the hook-notice worker's second source, the /notices command, the
 # POST /v1/notices route, the SDK client and the echo tool the cluster file drives. (The migration is covered by the `crates/store/migrations/*` rule.)
 crates/store/src/notice_grant.rs capability_notices
+crates/coordinator/src/admin/notice_grant_routes.rs capability_notices
 crates/store/src/hook_notice.rs capability_notices
 crates/store/src/principal_erase.rs capability_notices
 crates/store/src/conversation.rs capability_notices

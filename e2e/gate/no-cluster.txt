@@ -102,3 +102,4 @@ docs_guard_rewrite_rejudge
 docs_schedule_controls
 docs_task_listing
 docs_capability_notices
+docs_notice_grants

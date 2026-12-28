@@ -84,6 +84,7 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 - Capability gateway: `POST /v1/notices` sends a short plain-text notice, as `<capability>: <text>`, to the conversation a user chose with `/notices on`, under the same 20 per user per capability per hour as hook notices. The answers are `202 queued`, `202 duplicate`, the empty `404` (no active grant, whatever the cause), `429` with `Retry-After` up to 3600 seconds, `403 not_declared` and the `400` texts of the author guide, section 5o-2. Metric `kubeclaw_capability_notices_total{outcome}`.
 - SDK: `kubeclaw_capability_sdk::gateway::Notices` (`new`, `set_service_token`, `send`) with `Notice`, `NoticeStatus` and `GatewayError::NotGranted`; a `429` from `Notices` reports `Retry-After` up to 3600 seconds (the other routes keep 60).
 - Operator change: the migration `0130_notice_grant.sql` (the table `notice_grant`). The release carries a migration, so it is a `stop` release in active mode: scale the coordinators to 0, apply, scale up (INSTALL "Upgrading to capability notices (migration 0130)"). Upgrade every replica before registering a manifest with `uses.notices`. No new environment variable, RBAC rule, network rule or chart value. Erasing a person or a conversation deletes the matching grants.
+- `GET /v1/notice-grants`, `DELETE /v1/notice-grants/:capability` and `DELETE /v1/notice-grants` let a user list and turn off their own capability notices (a session or an `approvals` key).
 
 ### Changed
 

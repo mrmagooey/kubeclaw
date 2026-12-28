@@ -657,7 +657,11 @@ fn openapi_and_admin_api_have_no_notices_route_and_the_specs_say_so() {
     let admin = read_raw("docs/ADMIN-API.md");
     assert!(
         !admin.contains("/v1/notices") && !admin.contains("notice_grant"),
-        "ADMIN-API.md must not mention the notices route or table"
+        "ADMIN-API.md must not mention the gateway notices route or the table name"
+    );
+    assert!(
+        admin.contains("### GET /v1/notice-grants"),
+        "ADMIN-API.md documents the user routes for notice grants, which are not the gateway route"
     );
     let spec = normalise(&read_raw(SPEC));
     assert_mentions(

@@ -54,7 +54,7 @@ route's access class is a grant on an `admin:*` resource, and no `/v1/*` route's
   `Authorization: Bearer kcak_...`. A key authenticates as its owning user with exactly that user's grants, and stops
   working when it is revoked, expires, or its owner is disabled (all answered with the same `401`). Keys are created
   and managed by their user with the `/v1/api-keys` routes, and by an operator for any user with the `/admin/users/:username/api-keys` routes (see [API keys](#api-keys)); the plaintext is shown
-  once, at creation. A key cannot create keys, and `DELETE /v1/session` does not apply to it. A key created with `"approvals": true` can also read and decide the owner's own tool-call approvals (see [User approvals](#user-approvals)). `kubeclaw-admin` takes a
+  once, at creation. A key cannot create keys, and `DELETE /v1/session` does not apply to it. A key created with `"approvals": true` can also read and decide the owner's own tool-call approvals (see [User approvals](#user-approvals)) and list and turn off the owner's own capability notices (see [User notice grants](#user-notice-grants)). `kubeclaw-admin` takes a
   key with `--api-key` or `KUBECLAW_ADMIN_API_KEY`.
 - A disabled user's sessions stop working at once, and re-enabling the user does not revive a session issued before.
 
@@ -63,7 +63,7 @@ route's access class is a grant on an `admin:*` resource, and no `/v1/*` route's
 Each admin route has one of three access kinds (Public, Authenticated, Grant), declared in the access table and enforced before the handler runs:
 
 - **Public**: `POST /v1/session` (login) only (and `GET /healthz`, which sits outside the admin checks). No credential.
-- **Authenticated**: any valid credential, no grant. `DELETE /v1/session`, `GET /v1/session` and `GET /v1/audit` need nothing more. The handler-enforced routes add a rule the handler applies itself, after the credential is checked. `/v1/api-keys*` is the caller's own keys (creating needs a session); `POST /v1/password` needs a login session; the `/v1/approvals*` routes (see [User approvals](#user-approvals)) show a user only their own approvals; the `/v1/activity*` routes (see [Activity](#activity)) show a user only their own activity; `GET /v1/access-grants` and `GET /v1/usage` (see [Delegated access](#delegated-access)) show a user only their own data, and the `/v1/delegated/*` routes need a login session and show only what the caller's active grants cover.
+- **Authenticated**: any valid credential, no grant. `DELETE /v1/session`, `GET /v1/session` and `GET /v1/audit` need nothing more. The handler-enforced routes add a rule the handler applies itself, after the credential is checked. `/v1/api-keys*` is the caller's own keys (creating needs a session); `POST /v1/password` needs a login session; the `/v1/approvals*` routes (see [User approvals](#user-approvals)) show a user only their own approvals; the `/v1/notice-grants*` routes (see [User notice grants](#user-notice-grants)) show a user only their own notice grants and need a session or an approvals key; the `/v1/activity*` routes (see [Activity](#activity)) show a user only their own activity; `GET /v1/access-grants` and `GET /v1/usage` (see [Delegated access](#delegated-access)) show a user only their own data, and the `/v1/delegated/*` routes need a login session and show only what the caller's active grants cover.
 - **Grant**: every other route needs one `admin:<resource>` grant, stated in its section or in the intro of its group. `GET` routes need
 the `read` verb on it; everything that changes state needs `admin`. A holder of `admin` on a resource also has `read`.
 `admin:*` covers every resource. The canonical resources are `admin:access_grants`, `admin:agent_profiles`, `admin:agent_runs`, `admin:approvals`, `admin:audit`, `admin:capabilities`,
@@ -219,7 +219,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `api_key_cannot_mint` | 403 | - | an API key cannot create API keys |
 | `api_not_permitted` | 403 | - | the caller lacks `invoke api:agent_runs` or `invoke api:tool_calls` |
 | `approval_owner_interactive_only` | 403 | - | the approval can only be decided by its owner in their own session (a channel session or the approval UI session), not by an API key, an operator or a delegate |
-| `approvals_key_required` | 403 | - | the route needs an API key with the approvals flag |
+| `approvals_key_required` | 403 | - | the route needs an API key with the approvals flag (`/v1/approvals*` and `/v1/notice-grants*`) |
 | `approvals_key_self_only` | 403 | - | an approvals key may only be created for its own user |
 | `escalation_refused` | 403 | - | the change would give or confer more than the caller holds |
 | `forbidden` | 403 | - | the caller lacks the grant (`required_permission`, `required_verb`) |
@@ -1696,17 +1696,33 @@ data: {"id":"6f1c1a52-3b0e-4a41-9d0a-0c5f4d2a9b11","status":"approved","resoluti
 
 ## User notice grants
 
+Spec: `docs/specs/2026-12-28-v2-notice-grants-page.md`. Routes under `/v1/notice-grants` let a user list and turn off their own capability notices (see INSTALL, "Capability notices"). They are served on the admin listener, need no `admin:*` grant, and are owner-only: a user sees and removes only their own grants, never another user's.
+
+- **Access.** `Authenticated`, handler-enforced ("session or approvals key; own notice grants only"). The credential is the user's own session token or a `kcak_` key created with `"approvals": true`, as for [User approvals](#user-approvals). Any other non-tool key is `403 approvals_key_required` (the message names this API); a tool-scoped key is `403 key_scope`; no credential, an expired session and the anonymous principal are `401`. The handler checks the key first, then the path, then reads or deletes, so a plain key gets `403` even for a malformed path.
+- **Granting is chat only.** There is no `POST`, `PUT` or `PATCH`: each is `405` with `Allow`. The API cannot create, renew or move a grant; only the user's own chat command does (INSTALL, "Capability notices").
+- **Errors.** `401`, `403 approvals_key_required`, `403 key_scope`, `400 invalid_capability`, `400 unknown_parameter`, `405` and `500 internal_error`. There is no `404` and no `409`; every answer carries the standard error body.
+- **Audit.** A delete writes one `authz_audit` row per ACTIVE grant it removed (resource `notice-grant:<capability>`, verb `invoke`, verdict `allow`, reason `notice_revoked`) with `via` `api`, in the transaction of the delete. An expired or missing row writes nothing. The same revoke from chat has `via` `self`.
+- **Queued notices.** A delete only removes the grant. It stops sends exactly as the chat `off` does: the capability's next send is the empty `404`, and the worker drops a queued direct notice for that user and capability without sending it. The routes never create a grant and never touch hook notices.
+
 ### GET /v1/notice-grants
 
-Owner. The caller's active notice grants, in capability-name order.
+Owner. The caller's ACTIVE grants (those that have not expired, by the database clock), in capability-name order, as the standard page `{"items": [...], "next_cursor": null}` (`limit` and `cursor` as on every list; any other parameter is `400 unknown_parameter`). A user with no grant gets an empty `items`. Each item always has all five keys:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `capability` | string | the capability's lower-case name |
+| `channel_instance` | string | the channel instance the user switched notices on in |
+| `conversation_ref` | string | the adapter's reference of that conversation, as stored (it can be a phone number, not a name) |
+| `created_at` | string | when the grant was made or last renewed, RFC 3339 UTC with milliseconds |
+| `expires_at` | string | 90 days after `created_at`, same format |
 
 ### DELETE /v1/notice-grants/:capability
 
-Owner. Turns off the caller's notices from one capability; `204`.
+Owner. Turns off the caller's notices from one capability. `204` with no body whether or not a grant existed; a row that had already expired is removed too. The name is lower-cased and must be a capability name, else `400 invalid_capability` (`field` `capability`, message "`capability` is not a capability name") and nothing is touched. The word `all` is refused the same way: use the route below. No query parameters and no body.
 
 ### DELETE /v1/notice-grants
 
-Owner. Turns off all of the caller's notices; `204`.
+Owner. Turns off every one of the caller's notices. `204` with no body whether or not any grant existed. No query parameters and no body.
 
 ## Activity
 
@@ -2044,7 +2060,7 @@ the lineage fields `turn_id`, `via` and `agent_run_id`; every key is always pres
 | `user` | user reference or `null` | the acting principal; `null` for a row with no principal (a failed `POST /v1/session`, a system event); `username` inside it is `null` once the user is gone |
 | `resource`, `verb`, `verdict`, `reason` | string | what was asked (`verb` is `invoke`, `read` or `admin`), `allow` or `deny`, and why |
 | `turn_id` | string or `null` | the turn the row belongs to; set only on the rows written inside a turn's own flow: approval decisions (`approval:<tool>`), sandbox first-use pre-approvals, guard outcomes (`guard:<capability>`), hook notices (`notice:<capability>`) and turn cancels (`turn:<id>`). `null` on every other row, the ordinary authorization rows included |
-| `via` | string or `null` | where the decision came from, never from request input; `null` for a plain turn, a scheduler refusal and a system event. Values: `admin` (an operator's mutation through this API), `admin_login` (a registration row written while an operator signs in with OIDC), `lifecycle` and `task_event` (coordinator workers), `tool_output_rules` (a tool-output rule applied to a result, verb `invoke`), `api` (a decision on `/v1/approvals`), `retention` (a conversation erased by the conversation retention policy), `self` (a user's own `/forget-me` flow: the request, the refusal, the confirmation and the erase it runs), `admin:<principal uuid>` (an operator's decision on an approval), `channel:<instance>` (anything done through that channel instance: an approval decision, an identity, key, link, `/secret` or service-grant event (on a `none` or `adapter_attested` instance a `/secret` message or a `service_add` or `service_remove` call without `invoke secret:user` in the instance's capped ceiling writes a `deny` row with reason `refused;reason=channel_not_verified`), a registration, a guard outcome of a turn, a hook notice (`notice:<capability>` rows), a channel-token renewal by the instance), `capability:<name>` (a call made under that capability's delegation, a gateway refusal, a capability-credential read, or a task call by a capability other than a tool or subagent), `tool:<name>` (a tool Job's task call), `agent:<profile>` (a subagent run's task call), `workload:<namespace>/<serviceaccount>` (a verified workload token exchange, allow or deny; a refusal before the ServiceAccount is verified has no `via`) and `gateway:<via>` (a guard outcome on the workload gateway's `/mcp`, where `<via>` is the delegation's own `via`, one of the `capability:`, `tool:` or `agent:` forms) |
+| `via` | string or `null` | where the decision came from, never from request input; `null` for a plain turn, a scheduler refusal and a system event. Values: `admin` (an operator's mutation through this API), `admin_login` (a registration row written while an operator signs in with OIDC), `lifecycle` and `task_event` (coordinator workers), `tool_output_rules` (a tool-output rule applied to a result, verb `invoke`), `api` (a decision on `/v1/approvals`, or a notice revoke on `/v1/notice-grants`), `retention` (a conversation erased by the conversation retention policy), `self` (a user's own `/forget-me` flow: the request, the refusal, the confirmation and the erase it runs), `admin:<principal uuid>` (an operator's decision on an approval), `channel:<instance>` (anything done through that channel instance: an approval decision, an identity, key, link, `/secret` or service-grant event (on a `none` or `adapter_attested` instance a `/secret` message or a `service_add` or `service_remove` call without `invoke secret:user` in the instance's capped ceiling writes a `deny` row with reason `refused;reason=channel_not_verified`), a registration, a guard outcome of a turn, a hook notice (`notice:<capability>` rows), a channel-token renewal by the instance), `capability:<name>` (a call made under that capability's delegation, a gateway refusal, a capability-credential read, or a task call by a capability other than a tool or subagent), `tool:<name>` (a tool Job's task call), `agent:<profile>` (a subagent run's task call), `workload:<namespace>/<serviceaccount>` (a verified workload token exchange, allow or deny; a refusal before the ServiceAccount is verified has no `via`) and `gateway:<via>` (a guard outcome on the workload gateway's `/mcp`, where `<via>` is the delegation's own `via`, one of the `capability:`, `tool:` or `agent:` forms) |
 | `rationale` | string or `null` | below |
 | `agent_run_id` | string or `null` | below |
 | `created_at` | RFC 3339 | when the row was written |

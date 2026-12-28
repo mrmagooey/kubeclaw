@@ -336,7 +336,7 @@ Each guard has a control. Requirement ids appear only in this spec and in the do
 
 ## 10. What is not built
 
-- A web page and an API for grants (a "Notices" tab in the approval UI, `GET /v1/notice-grants`, `DELETE /v1/notice-grants/:capability`). Chat covers list and revoke from any conversation, and erasure covers the rest; the admin routes, the OpenAPI document and the UI repository are untouched. A page can follow with a user-scoped route.
+- A web page and an API for grants (a "Notices" tab in the approval UI, `GET /v1/notice-grants`, `DELETE /v1/notice-grants/:capability`): now built, see `docs/specs/2026-12-28-v2-notice-grants-page.md`. Chat still covers list and revoke from any conversation, and erasure covers the rest. Granting stays chat only.
 - Hooks that tell a capability a grant was made or revoked. A capability learns from the answer to a send; a grant and revoke hook can be added later.
 - Group grants and notices to a group conversation. The grant is one user, one direct conversation.
 - A configurable expiry, a per-capability or per-user budget, and a separate budget for direct sends. The 90 days and the shared 20 per hour are fixed constants.
