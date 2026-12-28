@@ -2720,9 +2720,10 @@ POST <gateway route>/v1/notices
 
 **Answers**, in the order the first applies:
 
-- `401` or `403` for a missing, bad, revoked or wrong-kind token, a disabled service principal or an unregistered capability (the reasons of section 7).
+- `401` for a missing, bad or revoked token.
+- `429 concurrency_cap` when the gateway's permits for this route are taken (the permit is taken as soon as the token verifies, before the checks below).
+- `403` for a wrong-kind token, a disabled service principal or an unregistered capability (the reasons of section 7).
 - `403 not_declared` when your live manifest does not declare `uses.notices`.
-- `429 concurrency_cap` when the gateway's permits for this route are taken.
 - `413` for a body over 4 KiB, or the body-read timeout.
 - `400 invalid_request_error`, with these texts in this order: `invalid_request_error: body is not valid JSON`, `invalid_request_error: body must be a JSON object`, `invalid_request_error: duplicate keys in the request body` (a repeated top-level key, compared case-folded too), `invalid_request_error: principal must be a UUID string`, `invalid_request_error: text must be a string` and `invalid_request_error: dedupe_key must be 1 to 128 printable ASCII characters`. Then `400` with `invalid_text: text is empty after cleaning` (error type `invalid_request_error`).
 - The empty `404` (no body, no audit row) when there is no active grant for this user and your capability, when the grant's conversation or channel is gone, when the user is out of scope or disabled or erased, and for the nil UUID and any service principal id. It is the same answer for all of them, on purpose.

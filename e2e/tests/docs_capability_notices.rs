@@ -190,6 +190,8 @@ fn the_guide_documents_the_notice_route_and_the_uses_entry() {
             "The body is read up to 4 KiB.",
             "`403 not_declared`",
             "`403 wrong_kind`",
+            "and for the nil UUID and any service principal id.",
+            "- `401` for a missing, bad or revoked token. - `429 concurrency_cap` when the gateway's permits for this route are taken (the permit is taken as soon as the token verifies, before the checks below). - `403` for a wrong-kind token",
             "The empty `404` (no body, no audit row)",
             "It is the same answer for all of them, on purpose.",
             "`202 {\"status\":\"duplicate\"}`",
@@ -307,7 +309,7 @@ fn install_documents_the_notices_the_upgrade_and_the_metric() {
             "scale the coordinator to 0, apply, scale up",
             "(1) Upgrade EVERY coordinator replica first.",
             "(2) Only then register a capability manifest that declares `uses.notices`",
-            "an older replica answers `404` to `POST /v1/notices`",
+            "an older replica does not have the route and answers `404 not_found: unknown path`",
             "Rolling back is the pre-upgrade dump",
         ],
     );
@@ -738,6 +740,42 @@ fn the_new_text_avoids_the_words_identifiers_and_paths_public_docs_avoid() {
                 .find(|l| l.starts_with(BULLET))
                 .expect("bullet")
                 .to_string(),
+        ),
+        (
+            "guide limits sentences",
+            format!(
+                "{}\n{}\n{}",
+                between(
+                    &guide,
+                    "The one exception is a direct notice (section 5o-2)",
+                    "A crash between"
+                ),
+                between(
+                    &guide,
+                    "A capability that works on its own clock can send a direct notice",
+                    "\n- **"
+                ),
+                between(
+                    &guide,
+                    "**Accepted limits.** Same conversation only",
+                    "A crash between"
+                ),
+            ),
+        ),
+        (
+            "channel hook notice paragraph",
+            between(&channel, "**A hook's notice.**", "\n\n").to_string(),
+        ),
+        (
+            "state no-routing lines",
+            state
+                .lines()
+                .filter(|l| {
+                    l.starts_with("- No principal-to-channel routing:")
+                        || l.starts_with("- Same conversation only;")
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
         ),
         (
             "scenario gaps",
