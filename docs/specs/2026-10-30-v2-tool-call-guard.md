@@ -8,7 +8,7 @@ the second scenario-gap programme (`docs/scenario-gaps.md`, cross-cutting gap 1)
 Grants stop at `tool:<name>` and `capability:<c>/<tool>`, and guard hooks never receive tool arguments
 (`2026-10-22-v2-guard-hooks.md` §2 non-goal). The platform therefore cannot enforce "this user may scan only
 10.20.0.0/16" (scenario 8) or "mail only to @example.com" (scenario 6): the tool must police itself and a human approver
-is the only platform check. Policy content (scope records, CIDR lists, recipient lists) is third party; core must provide
+is the only platform check. Policy content (scope records, CIDR lists, recipient lists) is supplied from outside; core must provide
 the interface a policy capability plugs into.
 
 ## 2. Goals and non-goals

@@ -1,4 +1,4 @@
-# KubeClaw v2 — third-party credentials for externally-deployed capabilities (interface gap G6b)
+# KubeClaw v2 — external credentials for externally-deployed capabilities (interface gap G6b)
 
 STATUS: APPROVED — auto-develop round 2 (round 1 rejected, round 2 approved,
 2026-10-08). Base: `v2` (G6a merged). Branch
@@ -21,7 +21,7 @@ list, not a key"), the capability-composition spec (D0: a principal must hold
 The user: *"For G6, I imagine most capabilities will come with their own helm
 chart or manifest that defines the storage they need, I don't think it's
 kubeclaws job to manage that. Kubeclaw needs to have the interfaces designed
-so that these third party systems can safely be used by channels and other
+so that these external systems can safely be used by channels and other
 capabilities, and so that any llm usage required by the capability can run
 safely through kubeclaw."* The standing instruction is "keep developing until
 all gaps addressed"; the aim is *"ensure that the foundational capabilities
@@ -29,7 +29,7 @@ and interfaces are designed so that kubeclaw can support a wide range of
 agentic usage, not necessarily that rag is built into the product"*.
 
 **Problem.** After G6a a chart-installed capability needs no copied secret for
-its gateway (LLM) access. It still needs one to call a THIRD-PARTY API through
+its gateway (LLM) access. It still needs one to call a EXTERNAL API through
 the broker: today a capability's manifest `credentials[]` has no runtime effect
 (it is validated at put and reported by catalog drift, nothing more), and the
 broker credential token the capability presents is minted offline by
@@ -48,7 +48,7 @@ nothing; granting `credential:<id>` to `svc:<cap>` through the existing
 role/binding routes does.
 
 **G6 decomposition (row 0).** G6a = identity and reach (shipped). G6b (this
-spec) = third-party API credentials via the exchange. G6c (next, NOT here) =
+spec) = external API credentials via the exchange. G6c (next, NOT here) =
 capability health/readiness: registry status, a background prober, a circuit
 breaker on the per-turn tool listing, admin/CLI exposure.
 
@@ -69,7 +69,7 @@ Row numbers are the decision log's.
 
 | # | Decision | Section |
 |---|----------|---------|
-| 0 | **Scope.** G6b = third-party API credentials for workload-identity capabilities through the broker, minted by the exchange. G6c = health/readiness. Deferred to risks: mTLS (R212), broker ingress / per-source limiter (R214), reference VAP (R215). | 1, 20 |
+| 0 | **Scope.** G6b = external API credentials for workload-identity capabilities through the broker, minted by the exchange. G6c = health/readiness. Deferred to risks: mTLS (R212), broker ingress / per-source limiter (R214), reference VAP (R215). | 1, 20 |
 | 1 | **Who holds credential rights.** The capability's service principal; the manifest `credentials[]` is a CEILING. For each manifest id (sorted, deduped) the exchange calls the existing authorizer with exactly `{principal = svc principal id, verb Invoke, resource "credential:<id>", channel None, via "capability:<cap>"}`. Not `turn/tools.rs authorize_credential` (needs a `TurnContext`). One authz audit row per call, so the list is capped at 16 (schema + PUT + exchange). Rights come only from role/binding routes (dominance guard); PUT by an `admin:capabilities`-only actor confers nothing. | 4, 5, 6 |
 | 2 | **Delivery.** The same response gains `broker_token` + `broker_expires_at` when the effective set is non-empty, absent otherwise (never an empty-creds token). The exchange NEVER caches a response; the set is recomputed on EVERY exchange after the live mapping and immediately before minting (cache-hit path included). An authorizer ERROR fails the whole exchange closed: 503 `credential_check_unavailable`. | 4, 7, 8 |
 | 3 | **Broker token.** `Claims{sub = svc principal UUID string, workload = "capability:<cap>", creds = effective set, exp = the delegation's exp, typ broker}`; the coordinator's existing keyring; rotation must retain the old kid for 15 min. | 6, 11 |
@@ -108,7 +108,7 @@ appears:
 | SD9 | Order after the effective set is known: mint delegation, mint broker token, write the single success audit row, charge the success bucket, respond. An audit-write failure is `500` and returns NEITHER token. |
 | SD10 | An authorizer error is audited by one verified deny row (`reason = credential_check_unavailable`, resource `service-token:<cap>`, principal, `via` `workload:<ns>/<sa>`); a failure to write THAT row is logged and the refusal still stands. It charges neither the failure bucket nor the success allowance; a retry hits the review cache (no new global take). |
 | SD11 | The PUT warning for ungranted ids reads the principal's grants through `PolicyEngine::effective_grants` (no audit row) and `PermissionSet::allows(Verb::Invoke, "credential:<id>")`; it is informational only and never fails a put. |
-| SD12 | The e2e vehicle's third-party target is the existing `echo-credentialed` catalog entry (go-httpbin, `/headers` echoes the stamped `demo-secret-token`); the declared-but-never-granted id is the existing `chat` entry. No new catalog entry, secret or fake upstream is added. |
+| SD12 | The e2e vehicle's external target is the existing `echo-credentialed` catalog entry (go-httpbin, `/headers` echoes the stamped `demo-secret-token`); the declared-but-never-granted id is the existing `chat` entry. No new catalog entry, secret or fake upstream is added. |
 | SD13 | Only the `typ`-`broker` token exists; no second route. `POST /v1/service-token` remains the one credential path (consistent with G6a SD7). |
 
 ## 3. User-visible behaviour
@@ -142,7 +142,7 @@ KubeClaw and the capability never see the upstream secret).
 
    `broker_token` / `broker_expires_at` are present only when at least one
    credential survived; otherwise the body is byte-for-byte G6a's.
-3. The capability calls the third party through the broker:
+3. The capability calls the external service through the broker:
    `GET <broker>/github-api/repos/...` with the broker token in the broker
    token header (`x-kubeclaw-token`, `kubeclaw_proto::TOKEN_HEADER`). The
    broker verifies the signature, the expiry and that `creds` contains
@@ -672,14 +672,14 @@ entries (SD12), and the harness already in `e2e/tests/support`.
 * Register the vehicle's manifest with `credentials: ["echo-credentialed",
   "chat"]`; bind a role granting only `credential:echo-credentialed` to
   `svc:external`.
-* New vehicle tool `third_party`: exchange (real, fresh), then `GET
+* New vehicle tool `external_api`: exchange (real, fresh), then `GET
   <broker>/echo-credentialed/headers` with the broker token. Assert the
   upstream (go-httpbin `/headers`) echoes the stamped `demo-secret-token`
   value: the credential was injected by the broker, never held by the pod.
-* New vehicle tool `third_party_denied`: the same broker token against
+* New vehicle tool `external_api_denied`: the same broker token against
   `<broker>/chat/...` => `403 credential not authorized` (declared in the
   manifest, never granted, so absent from `creds`).
-* Remove the grant; `third_party` re-exchanges (`reset_cache` first) and
+* Remove the grant; `external_api` re-exchanges (`reset_cache` first) and
   gets no `broker_token`; the vehicle reports `no_broker_token`; and the
   audit shows `withheld=echo-credentialed:not_granted`.
 * The old token (held by the vehicle) still works until its `exp` (assert
@@ -720,7 +720,7 @@ Each must turn at least one named test red, then be restored:
 `reference/capability-external` (a throwaway vehicle per "reference adapters
 are vehicles") gains: parsing of `broker_token`/`broker_expires_at` in
 `exchange_outcome` (the cache holds the pair); the two tools of section 15.3
-(`third_party`, `third_party_denied`) and `no_broker_token` reporting; the tool
+(`external_api`, `external_api_denied`) and `no_broker_token` reporting; the tool
 list grows accordingly (its existing unit test `the_tool_list_names_the_tools_the_e2e_calls`
 is updated); an env `KUBECLAW_BROKER_URL` already exists and is reused for the
 broker proxy URL. It refreshes the broker token WITH the delegation (one
@@ -736,7 +736,7 @@ reasoning: no environment variable for a number nobody tunes).
 
 ## 18. Documentation
 
-* `docs/capability-author-guide.md` section 5h gains "Third-party
+* `docs/capability-author-guide.md` section 5h gains "External
   credentials": declaring `credentials` in the manifest; the operator grant;
   the `broker_token`/`broker_expires_at` fields; where to send them
   (`x-kubeclaw-token`, `<broker>/<entry-id>/...`, the entry's `base_url_envs`
@@ -754,7 +754,7 @@ reasoning: no environment variable for a number nobody tunes).
   (section 19); the G6a note on risk 217 updated ("resolved for workload
   capabilities by G6b").
 * `docs/plans/2026-10-04-v2-interface-gaps-roadmap.md`: the G6b row becomes
-  "third-party credentials via the exchange" (shipped/gate notes) and a new
+  "external credentials via the exchange" (shipped/gate notes) and a new
   G6c row carries health/readiness, mTLS, broker ingress/per-source limiter
   and the admission variant.
 

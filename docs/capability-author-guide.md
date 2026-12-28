@@ -1603,9 +1603,9 @@ at 16 KiB, far below the 4 MiB of the other routes, [section 6](#6-what-to-expec
 `503 token_review_unavailable` (the cluster could not verify the token; retry. It never succeeds when `KUBECLAW_JOB_RUNNER=none`, so retrying on such an install is futile) and
 `404 operation_not_configured` (a stripped coordinator build).
 
-### Third-party credentials
+### External credentials
 
-Your capability may call a third-party API (a code host, a ticket system, a vendor model) THROUGH the broker, which
+Your capability may call an external API (a code host, a ticket system, a vendor model) THROUGH the broker, which
 holds the upstream secret. You never see it, and neither does KubeClaw's database. Declaring what you need is asking;
 the operator decides.
 
@@ -1625,13 +1625,13 @@ the operator decides.
 
    `broker_expires_at` always equals `expires_at`. If nothing survives, the two fields are ABSENT (the body is exactly
    the one in "The exchange"). The reply never says which ids were withheld.
-4. **Call the third party through the broker**: `<broker>/<entry-id>/<path>` with the header `x-kubeclaw-token:
+4. **Call the external service through the broker**: `<broker>/<entry-id>/<path>` with the header `x-kubeclaw-token:
    <broker_token>` (never the delegation). The broker checks the signature, the expiry and that the token names the entry,
    then stamps the upstream secret. A token that does not name the entry is `403 credential not authorized`. The base URL
    is your own chart's configuration: set it from the entry's `base_url_envs` (for example
    `GITHUB_API_BASE_URL=http://broker.<kubeclaw-namespace>.svc.cluster.local:8443/github-api`); the exchange returns no URLs.
    The broker accepts a request body of up to 8 MiB on this path (the same limit applies to dynamic `/s/<uuid>` egress). A larger body
-   is refused with `413 request too large` before it reaches the third party.
+   is refused with `413 request too large` before it reaches the external server.
 5. **Refresh with the delegation.** One exchange yields both tokens with the same `expires_at`: cache them as a pair and
    exchange again a minute before it, and on a `401` or `403` from the broker. Refresh at most once per failed call and
    back off between attempts (seconds, growing): a revoked or never-granted credential keeps answering `403` however
@@ -1639,7 +1639,7 @@ the operator decides.
    which you get `429 exchange_rate_limited`. If a reply lacks a `broker_token` you
    expected (the operator may not have granted it yet), do not cache that reply; exchange again on your next need.
 
-**A `public` entry: an https host the model chooses.** Beside `Host` and `Range` entries the operator can author a `public` entry (INSTALL.md, section 8, "A `public` entry"). It holds no secret, so naming it in `credentials` is the whole ask; the grant `credential:<id>` still decides who may use it. Call it at `<broker>/<id>/<dns-name>[:port]/<rest>` with the broker token (the base URL comes from the entry's `base_url_envs`, if the operator set one). The broker always dials https, validating the certificate against `<dns-name>`; it never follows a redirect (you get the 3xx and its `Location`); it reaches IPv4 addresses only; and it answers `403 destination not allowed` for an IP literal, an upper-case name, a host outside the operator's host list, a port outside its port list, or a name that resolves only to cluster, loopback, link-local or private addresses. An unreachable host, a failed TLS handshake (including a certificate for another name) or a plaintext server is `502 upstream request failed`. The operator's host list is the bound: a capability that fetches whatever its model names can be steered by prompt injection to send what it holds to any allowed host, so ask for the narrowest list. Request headers other than `Host`, the broker token, `Authorization`, `Proxy-Authorization` and hop-by-hop headers (`Cookie` and `X-Forwarded-*` included) pass through to the third party unchanged. The broker stamps nothing.
+**A `public` entry: an https host the model chooses.** Beside `Host` and `Range` entries the operator can author a `public` entry (INSTALL.md, section 8, "A `public` entry"). It holds no secret, so naming it in `credentials` is the whole ask; the grant `credential:<id>` still decides who may use it. Call it at `<broker>/<id>/<dns-name>[:port]/<rest>` with the broker token (the base URL comes from the entry's `base_url_envs`, if the operator set one). The broker always dials https, validating the certificate against `<dns-name>`; it never follows a redirect (you get the 3xx and its `Location`); it reaches IPv4 addresses only; and it answers `403 destination not allowed` for an IP literal, an upper-case name, a host outside the operator's host list, a port outside its port list, or a name that resolves only to cluster, loopback, link-local or private addresses. An unreachable host, a failed TLS handshake (including a certificate for another name) or a plaintext server is `502 upstream request failed`. The operator's host list is the bound: a capability that fetches whatever its model names can be steered by prompt injection to send what it holds to any allowed host, so ask for the narrowest list. Request headers other than `Host`, the broker token, `Authorization`, `Proxy-Authorization` and hop-by-hop headers (`Cookie` and `X-Forwarded-*` included) pass through to the external server unchanged. The broker stamps nothing.
 
 **Wire-protocol backends are outside this path.** The broker injects credentials into HTTP requests only. A capability that
 talks Postgres, Redis, AMQP or any other wire protocol has no brokered credential: it keeps that password in its own Secret,
@@ -1673,7 +1673,7 @@ If a credential you expect is missing, the operator reads one audit row:
 `credential:<id>` grant), `not_in_catalog` (the coordinator's catalog has no such entry), `mode_not_usable` (a tunnel or
 verify-only entry) and `over_cap` (a stored manifest lists more than 16 DISTINCT ids; repeats do not count). A `503 credential_check_unavailable` means the
 operator's authorization check could not complete: you get NO tokens, retry with backoff. `reference/capability-external`
-implements all of this (its `third_party` tool).
+implements all of this (its `external_api` tool).
 
 ### CONNECT to a public host
 
@@ -1681,7 +1681,7 @@ A capability that holds a broker token whose `creds` name a `public` catalog ent
 
 ### Per-user credentials
 
-Third-party credentials above are SHARED: every user of your capability acts as the one upstream account behind `svc:<capability>`.
+External credentials above are SHARED: every user of your capability acts as the one upstream account behind `svc:<capability>`.
 For an upstream that has accounts per person (a code host, a ticket system, a dashboard), declare `user_credentials` instead and the
 platform hands each call a short-lived token for THAT user's key. You never see the key, and neither does KubeClaw's database.
 
@@ -1788,8 +1788,8 @@ Apply `deploy/reference/capability-namespace-networkpolicy.yaml` in your namespa
 cluster DNS out. KubeClaw's own workload egress policy does NOT apply outside its namespace, so "LLM only through the
 gateway" holds for you because you hold no provider keys AND that policy (or an equivalent) is applied.
 
-Your storage and egress are your chart's: KubeClaw manages no storage, and it does not open a path to third-party
-systems for you. A capability that needs catalog-credentialed egress for its own third-party calls declares those credentials and receives a broker token from the exchange (see "Third-party credentials" above).
+Your storage and egress are your chart's: KubeClaw manages no storage, and it does not open a path to external
+systems for you. A capability that needs catalog-credentialed egress for its own external calls declares those credentials and receives a broker token from the exchange (see "External credentials" above).
 
 ### TLS
 
@@ -1978,9 +1978,9 @@ is a test fixture that stands in for an upstream in tests; it is not a server to
 `e2e/tests/capability_auth_proxy.rs`. Its upstream is a stand-in on localhost with no backend, so it does not exercise the
 upstream egress rule above; check that rule in your own cluster.
 
-## 5k-1. Registering a third-party MCP server (`upstream`)
+## 5k-1. Registering an external MCP server (`upstream`)
 
-A third-party MCP server (a hosted service, anything outside the cluster) wants its own API key, not KubeClaw's identity token. Registering such an endpoint the plain way would send the server the KubeClaw identity token and identity claims. With `upstream`, the coordinator does not dial the server itself: it goes through the broker, which holds the key and stamps it on the request. The key never reaches the coordinator, and no pod or sidecar is needed.
+An external MCP server (a hosted service, anything outside the cluster) wants its own API key, not KubeClaw's identity token. Registering such an endpoint the plain way would send the server the KubeClaw identity token and identity claims. With `upstream`, the coordinator does not dial the server itself: it goes through the broker, which holds the key and stamps it on the request. The key never reaches the coordinator, and no pod or sidecar is needed.
 
 **1. The operator adds a catalog `Host` entry** for the server, with a `credential_ref` for its key and a `position` that says where the key goes (`header` for `Authorization: Bearer`, or `{"type": "header", "name": "X-Api-Key"}` for a named header):
 
@@ -2014,7 +2014,7 @@ The broker's egress `NetworkPolicy` must allow the host (INSTALL.md, "Remote MCP
 
 > **One shared upstream account.** The key is one credential, so every KubeClaw user of the capability acts as that one account (see section 5k). Per-user upstream keys are not built; the sidecar of section 5k remains the route where the server must tell users apart, and per-user credentials (section 5h) the route for a capability you write yourself.
 
-**The warning.** A manifest with neither `workload` nor `upstream` whose endpoint host is not a cluster service name (`<svc>.<ns>.svc.cluster.local`, `<svc>.<ns>.svc`, `<svc>.<ns>` or one DNS label), or is an IP literal, is accepted with a warning: `endpoint host <host> is not a cluster service name: the KubeClaw identity token for this capability is sent to it; register a third-party server with upstream`. A two-label host such as `example.com` is read as `<svc>.<ns>` and draws no warning (an accepted limit of the rule as specified); register every third-party server with `upstream` regardless.
+**The warning.** A manifest with neither `workload` nor `upstream` whose endpoint host is not a cluster service name (`<svc>.<ns>.svc.cluster.local`, `<svc>.<ns>.svc`, `<svc>.<ns>` or one DNS label), or is an IP literal, is accepted with a warning: `endpoint host <host> is not a cluster service name: the KubeClaw identity token for this capability is sent to it; register an external server with upstream`. A two-label host such as `example.com` is read as `<svc>.<ns>` and draws no warning (an accepted limit of the rule as specified); register every external server with `upstream` regardless.
 
 **Mail.** By the project's stance, mail goes through an HTTP mail API on a catalog `Host` entry (a transactional mail provider's REST API, credentialed like any other `Host` entry). SMTP AUTH injection is not provided; an `smtp` entry kind is a tracked follow-up.
 
@@ -2022,7 +2022,7 @@ The broker's egress `NetworkPolicy` must allow the host (INSTALL.md, "Remote MCP
 
 A capability's tools are listed live: by default every tool the server lists reaches the model with the description and input schema the
 server wrote. The optional manifest member `tools` lets the admin decide what the model may see and call, and notice when a tool
-changes. It applies to every capability, including those registered with `upstream` ([section 5k-1](#5k-1-registering-a-third-party-mcp-server-upstream)).
+changes. It applies to every capability, including those registered with `upstream` ([section 5k-1](#5k-1-registering-an-external-mcp-server-upstream)).
 
 ```json
 "tools": {
@@ -2317,7 +2317,7 @@ token the coordinator could not mint fails the turn. `on_turn_pre` and `on_turn_
 The coordinator strips control and format characters (bidi overrides, zero-width characters), normalises Unicode (NFC), collapses whitespace
 and truncates to 300 characters. The user sees `<your capability name>: <message>` as the turn error, and the error code on the wire stays
 `turn_error`. A non-string or empty (after cleaning) value falls back to the generic text. Transport errors, timeouts and oversize results are
-always generic. The message is third-party text shown to the user as plain text: do not put secrets in it, and assume a URL in it may be
+always generic. The message is capability-authored text shown to the user as plain text: do not put secrets in it, and assume a URL in it may be
 displayed. The raw message is never logged above DEBUG; the log record names the capability only; no audit row is written for it.
 
 **What the user sees, and what is kept.** On success nothing about the hook is shown as such: the model's reply reflects your injected text. The
@@ -2457,7 +2457,7 @@ and C17 checks it.
 | `drop_rich`, reply text non-empty | the reply text, unchanged, with no attachments and no links |
 | `drop_rich`, reply text empty (a rich-only reply) | `<cap>: attachments and links withheld` (`<cap>` is the first dropping guard in name order) |
 
-The `user_message` is third-party text shown to the user as plain text; the model never sees any of these (the turn is over). A deny outranks a closed failure, which outranks a replace. A replace outranks `drop_rich`, which is ignored on a response that denies, replaces or fails (a fail-open failure included) and when the turn has no attachment and no link. Every guard sees the original reply, and a replacement is trusted and not re-scanned by peers, so install at most one redacting guard per principal and bind a reply guard to every principal (a principal without `invoke capability:<name>` is not guarded).
+The `user_message` is capability-authored text shown to the user as plain text; the model never sees any of these (the turn is over). A deny outranks a closed failure, which outranks a replace. A replace outranks `drop_rich`, which is ignored on a response that denies, replaces or fails (a fail-open failure included) and when the turn has no attachment and no link. Every guard sees the original reply, and a replacement is trusted and not re-scanned by peers, so install at most one redacting guard per principal and bind a reply guard to every principal (a principal without `invoke capability:<name>` is not guarded).
 
 **Failure policy.** `on_error` is `"closed"` by default for this hook: a malfunction withholds the reply. A down closed reply guard withholds every covered reply, so use `"open"` (the original is delivered) for a best-effort filter.
 
@@ -2659,7 +2659,7 @@ users the capability the usual way.
   until the event is delivered or given up, then deleted (a conversation delete or a user erase also removes it). Turning it on is logged as a manifest change.
 - Every delivery and every give-up is an `authz_audit` row (resource `capability:<name>`, via `task_event`).
 
-**Worked outline: "email me when it is done"** (third-party content; KubeClaw does not send email and ships none of this):
+**Worked outline: "email me when it is done"** (external content; KubeClaw does not send email and ships none of this):
 
 1. Manifest: `hooks: ["kubeclaw.on_task_complete"]`, `identity_claims: {"email": true}`, and a normal tool `notify_when_done {task_id}` (the model gets
    `task_id` from `task <id> started`). The operator grants users `capability:<name>`.
@@ -2686,7 +2686,7 @@ The hook's result can also tell the user something, in the conversation the task
 
 Spec: `docs/specs/2026-10-30-v2-hook-notices.md`. A hook can tell the user something, in the conversation the hook ran for. Set `_meta["kubeclaw/notice"]` to a string in the result of `kubeclaw.on_tool_result`, `kubeclaw.on_turn_post` or `kubeclaw.on_task_complete` (either spelling). It is not a verdict: it is read independently of `_meta["kubeclaw/verdict"]` and composes with `pass`, `replace` and `deny`, with a guard failure and with an `isError` result. The notice itself needs no manifest declaration or `hook_config` key; declaring the hook is enough. A hook that decides to notify from content needs that hook's existing opt-in to be sent it: `include_content` for `on_tool_result` (otherwise no `content` arrives), `include_text` for `on_turn_post` (otherwise no `text` or `reply`) and `include_result` for `on_task_complete` (otherwise no `result`). The key is ignored on every other hook, `kubeclaw.on_tool_call` included (an argument guard refuses with `kubeclaw/user_message`; it cannot notify), and a value that is not a string is ignored with a warning.
 
-**What the user sees.** The coordinator sanitises the text (control and format characters such as bidi overrides and zero-width characters are dropped, whitespace is collapsed, the result is cut to 500 characters; nothing left means no notice), prefixes it with your capability name and sends `<capability>: <text>` as a plain unsolicited message to the conversation the hook ran for. It is third-party plain text: adapters render it as text, never markup.
+**What the user sees.** The coordinator sanitises the text (control and format characters such as bidi overrides and zero-width characters are dropped, whitespace is collapsed, the result is cut to 500 characters; nothing left means no notice), prefixes it with your capability name and sends `<capability>: <text>` as a plain unsolicited message to the conversation the hook ran for. It is capability-authored plain text: adapters render it as text, never markup.
 
 **Limits.** At most one notice per hook per turn, and one per task event, from your capability (the first wins). At most 20 notices per user per capability per rolling hour, across hooks and conversations; the rest are dropped and audited (`notice_rate_limited`). Both limits are fixed, not configurable. A redelivered event does not count twice.
 
@@ -3464,7 +3464,7 @@ the checks on `PUT /admin/registry/capabilities/<name>` (`kubeclaw-admin registr
 | `name` | string `^[a-z0-9]+(_[a-z0-9]+)*$`, at most 61 characters | yes | | The capability's name (section "Capability names"). Not in the reserved `kubeclaw` namespace. |
 | `image` | string, digest-pinned (`...@sha256:<64 hex>`) | yes | | The image the capability runs from. Recorded with the manifest and returned by GET; the coordinator dials `endpoint`, it does not start this image for a capability. |
 | `endpoint` | URI, scheme `http` or `https` | yes | | Where the coordinator dials `tools/call` and hook calls. With `workload`, the host must be exactly `<service>.<workload.namespace>.svc.cluster.local` (no userinfo, no IP literal); with `upstream`, it must match the catalog entry's scheme, host and port. Plain `http` and a host that is not a cluster service name are accepted with a warning. |
-| `credentials` | array of at most 16 catalog credential ids | yes (may be `[]`) | | Broker catalog entries this capability may be given a token for (section 5h "Third-party credentials"). Every id must exist in the catalog (or be a service name); a tunnel or verify-only entry is refused. Declaring one confers nothing: the service principal needs a grant. |
+| `credentials` | array of at most 16 catalog credential ids | yes (may be `[]`) | | Broker catalog entries this capability may be given a token for (section 5h "External credentials"). Every id must exist in the catalog (or be a service name); a tunnel or verify-only entry is refused. Declaring one confers nothing: the service principal needs a grant. |
 | `user_credentials` | array of at most 64 service names `^[a-z0-9][a-z0-9-]{0,62}$` | no | `[]` | Per-user service credentials the capability may receive (section 5h "Per-user credentials"); at most 16 DISTINCT names. Not looked up at PUT. |
 | `hooks` | array of hook names | yes (may be `[]`) | | The reserved hooks the capability serves. There are ten hook kinds, each with two spellings (`kubeclaw.on_x` preferred, `kubeclaw/on_x` accepted): `on_turn_pre`, `on_attachment`, `on_tool_result`, `on_tool_call`, `on_turn_reply`, `on_turn_post`, `on_principal_disabled`, `on_principal_enabled`, `on_principal_erased`, `on_task_complete` (`crates/store/src/hook_names.rs`, `HookKind::ALL`). An unknown name is a 400; declaring both spellings of one hook is a 400. |
 | `hook_config` | object keyed by a declared hook name | no | `{}` | Per-hook settings (below). A key must name a hook that `hooks` declares, once. |
@@ -3473,7 +3473,7 @@ the checks on `PUT /admin/registry/capabilities/<name>` (`kubeclaw-admin registr
 | `uses` | object | no | `{}` | Spend and reach declared for the delegation token: `llm`, `embeddings`, `chat`, `attachments`, `tasks` (booleans), `task_budget` (capabilities only: `{tokens, cost_microusd}`, each an integer from 1 to 1000000000000, at least one member; the operator's model-spend ceiling of each task, section 5q "Task budgets"), `nested_calls_per_task` (capabilities only: an integer from 1 to 100000 that narrows the deployment's nested-call limit of each task, never raises it; section 1), `agents` (at most 20 entries, each a profile name or `{profile, tools}`, section 5q), `capabilities` (names of other capabilities). Section 1. |
 | `identity_claims` | object | no | none (no claim is disclosed) | What the identity token discloses about the user: `username`, `email`, `conversation_kind` (booleans) and `groups` (`true`, or an object `{prefixes, sources}`, at least one of the two, `prefixes` 1 or more strings of at most 128 characters, `sources` `local`, `oidc:*` or `oidc:<issuer>`). Section 5c. |
 | `workload` | object `{namespace, service_account}` | no | none | The Kubernetes ServiceAccount the capability runs as, so it can exchange its pod token for a delegation (section 5h "The exchange"). `namespace` must not be the KubeClaw namespace; the pair may be declared by one capability only. Setting or changing it needs the actor to dominate the capability's service principal's grants. |
-| `upstream` | object `{credential}` | no | none | Registers a third-party MCP server the coordinator reaches through the broker (section 5k-1). |
+| `upstream` | object `{credential}` | no | none | Registers an external MCP server the coordinator reaches through the broker (section 5k-1). |
 | `upstream.credential` | string, 1 to 63 characters | yes, inside `upstream` | | The catalog `Host` entry that stamps the credential; its host, port and scheme must equal `endpoint`'s. `upstream` cannot be combined with `hooks`, `user_credentials`, `credentials`, `uses`, `identity_claims` or `workload`. |
 | `tools` | object | no | none (every tool the server lists) | The tool surface policy for a fronted server (section 5k-2): `allow` (up to 256 unique tool names), `pins` (tool name to the 64-hex SHA-256 of its definition, up to 256) and `descriptions` (tool name to replacement description, 1 to 2048 characters, up to 256). With `allow` present, `pins` and `descriptions` may name only listed tools. |
 | `tool_timeouts` | object, tool name to whole seconds `1..=3600`, up to 256 entries | no | `{}` (every call keeps the 120 s default) | Per-tool `tools/call` timeout. A key must be a name `tools.allow` lists when `allow` is present. A value above the operator ceiling (`KUBECLAW_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS`, default 120) is stored and clamped at call time, and a PUT warns (section 5i). |
@@ -3569,7 +3569,7 @@ Common causes:
 | 429 `exchange_rate_limited` | too many failed (or too many) exchanges for this ServiceAccount, or the cluster-wide review budget is used up: honour `Retry-After`, and exchange once per token lifetime rather than per request |
 | 503 `token_review_unavailable` | the coordinator could not reach the Kubernetes API, or its ServiceAccount lacks `system:auth-delegator`: the operator checks the binding (INSTALL, "Operating externally-deployed capabilities"), you retry with backoff |
 | 503 `credential_check_unavailable` on the token exchange | the coordinator could not read or record the authorization decisions for the credentials your manifest declares (a database problem); the exchange returns NO tokens. Retry with backoff; the operator checks the database. A manifest that declares no credentials is never affected |
-| 403 `credential not authorized` from the broker (third-party call) | the broker token does not name that entry: it was not granted, is not in the catalog, or your cached token predates the grant. Exchange again (once; then back off); the operator reads `withheld=` in the `service-token:<cap>` audit row |
+| 403 `credential not authorized` from the broker (external call) | the broker token does not name that entry: it was not granted, is not in the catalog, or your cached token predates the grant. Exchange again (once; then back off); the operator reads `withheld=` in the `service-token:<cap>` audit row |
 | 401 `invalid token` from the broker | the broker token expired (`broker_expires_at`) or was signed by a retired key: exchange again |
 | 404 `operation_not_configured` on `/v1/service-token` | the coordinator has no TokenReview client (a stripped build) |
 | 409 on `service-token mint` | the capability declares `workload`: obtain the token by exchange ([section 5h](#5h-deploying-your-capability-with-its-own-chart)) |

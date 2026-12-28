@@ -118,7 +118,7 @@ The delivered text is the reply text of a normal completed turn (`OutboundEnd.te
 | two or more replaces (`reply_withheld_by(cap)`, `cap` = the first replacing guard in capability-name order, e.g. `alpha` for replacers `alpha` and `beta`) | `reply withheld by alpha` |
 | one valid replace | the hook's text |
 
-The model never sees these (the turn is over). The `user_message` is third-party text shown to the user, with the same
+The model never sees these (the turn is over). The `user_message` is capability-authored text shown to the user, with the same
 plain-text rule as `GuardDenied`.
 
 ### 3.7 `on_turn_post` metadata

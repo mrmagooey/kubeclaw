@@ -1,4 +1,4 @@
-# Third-party MCP servers through the broker (`upstream`)
+# External MCP servers through the broker (`upstream`)
 
 **Date:** 2026-11-09. **Base:** `v2` after the approval-ceiling merge. **Scenarios:** `docs/scenarios.md` #10 (an admin
 registers a new MCP server) and #6 (sending an email). **Design log:** decisions D1-D14 and revisions R1-R8 below.
@@ -8,7 +8,7 @@ registers a new MCP server) and #6 (sending an email). **Design log:** decisions
 A capability is an MCP server the coordinator dials directly at `manifest.endpoint`
 (`crates/coordinator/src/capability/mcp.rs`), sending `Authorization: Bearer <KubeClaw identity token>` (audience = the
 capability name) on every request, plus `x-kubeclaw-delegation` / `x-kubeclaw-user-credentials` headers and `kubeclaw/*`
-`_meta` keys when they apply. A third-party MCP server that needs its own static API key therefore cannot be registered
+`_meta` keys when they apply. An external MCP server that needs its own static API key therefore cannot be registered
 without a sidecar pod that swaps the bearer (`reference/capability-auth-proxy`), and registering any non-cluster endpoint
 sends the KubeClaw identity token and identity claims to that host. Admin PUT checks only the endpoint scheme unless a
 `workload` is declared (`admin/validation.rs` `endpoint_errors`).
@@ -57,7 +57,7 @@ With `upstream` present, in this order, each a 400 with `error: "invalid_manifes
    user_credentials, credentials, uses, identity_claims, workload).
 Warnings: the existing plain-http warning applies when the entry's scheme is http. Without `upstream` and without
 `workload`, the D8 warning: `endpoint host <host> is not a cluster service name: the KubeClaw identity token for this
-capability is sent to it; register a third-party server with upstream`.
+capability is sent to it; register an external server with upstream`.
 
 ## 5. Coordinator transport
 
@@ -75,7 +75,7 @@ capability is sent to it; register a third-party server with upstream`.
 
 ## 6. Documentation
 
-- `docs/capability-author-guide.md`: a section "Registering a third-party MCP server (`upstream`)": the catalog Host entry
+- `docs/capability-author-guide.md`: a section "Registering an external MCP server (`upstream`)": the catalog Host entry
   (operator, with `credential_ref` and `position`), the manifest, what is sent and not sent, the refused companions, R2's
   trust statement, R4's consequences, the sidecar remaining the route for per-user keys, and the D8 warning.
 - `docs/ADMIN-API.md`: field row, the seven refusals, the warning.

@@ -154,8 +154,8 @@ Keep both methods static (off your backend). Details: [health probes](capability
    in your namespace.
 3. The operator registers the manifest and grants access: `kubeclaw-admin registry put capability --file <manifest>`, then roles
    and bindings. Operator steps: INSTALL.md, "Operating externally-deployed capabilities (G6a)".
-4. Third-party credentials, if you need any, go through the broker
-   ([third-party credentials](capability-author-guide.md#third-party-credentials)). A database or other wire-protocol backend keeps its
+4. External credentials, if you need any, go through the broker
+   ([external credentials](capability-author-guide.md#external-credentials)). A database or other wire-protocol backend keeps its
    password in your own Secret.
 5. Check that you appear: ask the operator for `kubeclaw-admin audit authz` rows for your capability, and watch the health state
    (INSTALL.md, "Capability health and the circuit breaker (G6c)").

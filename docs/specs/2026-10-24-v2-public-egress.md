@@ -14,7 +14,7 @@ A registry tool Job cannot fetch an https URL on a host the model chooses. Each 
 
 The platform has no interface for "this tool may reach any public https host the model names, under an operator-written bound".
 This spec adds that interface to the broker and nothing else. It is a foundation: core ships no fetch tool and no content
-handling. Any fetch tool (including a third-party one) is a vehicle that uses the interface.
+handling. Any fetch tool (including an external one) is a vehicle that uses the interface.
 
 ## 2. Goals and non-goals
 
@@ -219,7 +219,7 @@ The existing `proxy.rs` audit-dest match (~1005) and dial match (~1040) each get
 not forked. `websocket.rs:324` already refuses non-Host entries; `Public` falls out automatically. `/verify/<id>` already refuses
 non-Verify ids.
 
-Request headers: the existing inbound strip (Host, `x-kubeclaw-token`, Authorization, hop-by-hop, Sec-WebSocket-*) applies, and for `Public` the broker additionally strips `Proxy-Authorization` (it is meant for a proxy hop, never for the third party; test `proxy_authorization_is_not_forwarded_to_a_public_host`, plus a unit case on the header-strip helper). Every OTHER tool-supplied header passes to the third party unchanged: `Cookie`, `X-Forwarded-*`, `Forwarded`, `Referer`, custom headers, and the rest. The broker adds nothing and removes nothing further. A tool that holds a cookie or an internal header can therefore send it to the admitted host; this is part of the exfiltration warning (section 6) and is stated in the guides.
+Request headers: the existing inbound strip (Host, `x-kubeclaw-token`, Authorization, hop-by-hop, Sec-WebSocket-*) applies, and for `Public` the broker additionally strips `Proxy-Authorization` (it is meant for a proxy hop, never for the external server; test `proxy_authorization_is_not_forwarded_to_a_public_host`, plus a unit case on the header-strip helper). Every OTHER tool-supplied header passes to the external server unchanged: `Cookie`, `X-Forwarded-*`, `Forwarded`, `Referer`, custom headers, and the rest. The broker adds nothing and removes nothing further. A tool that holds a cookie or an internal header can therefore send it to the admitted host; this is part of the exfiltration warning (section 6) and is stated in the guides.
 Because Authorization is stripped, a tool cannot send its own bearer to a public host through this entry; that is by design
 (credentialed upstreams are `Host` entries or dynamic services).
 
@@ -319,14 +319,14 @@ Tunnel and Verify refusals are unchanged byte for byte.
 - **Exfiltration channel (accepted, documented).** Anything a tool holds (the model's arguments, files it reads, tool results) can be
   sent to any host the entry admits. Under prompt injection the model chooses the host. `hosts` bounds it to a set the operator
   trusts; `any_public: true` removes the bound, which is why it warns at startup and the docs recommend `hosts`. The broker does not
-  inspect content (foundations, not features). Compose with `kubeclaw.on_tool_result` / `on_turn_pre` guard hooks if content policy is
+  inspect content 
   wanted.
 - Non-tool callers with the grant (a capability, a brokered channel token) have the same reach; the grant is the unit.
 - Unauthenticated callers learn nothing about the host list: the token check precedes destination parsing.
 - Audit content discipline: principal, entry, host, port, decision, status. A host name can itself carry data a hostile model
   encodes (`secret.attacker.example`); logging it is the point (it is the forensic trail), and `hosts` is the mitigation.
 - **Trust roots (F11).** Public clients trust the webpki roots PLUS whatever is in `KUBECLAW_DYNAMIC_CA_BUNDLE`, the same extra roots dynamic services trust. An operator who puts a private CA there makes that CA valid for every admitted public host; the INSTALL docs say so and recommend leaving the bundle unset in production unless private-CA upstreams are needed.
-- **Headers pass through.** Tool-supplied headers other than the stripped set (Host, `x-kubeclaw-token`, Authorization, Proxy-Authorization, hop-by-hop, Sec-WebSocket-*) reach the third party unchanged, including Cookie and X-Forwarded-*. The broker adds none.
+- **Headers pass through.** Tool-supplied headers other than the stripped set (Host, `x-kubeclaw-token`, Authorization, Proxy-Authorization, hop-by-hop, Sec-WebSocket-*) reach the external server unchanged, including Cookie and X-Forwarded-*. The broker adds none.
 - No secret is ever stamped toward a public host; the broker holds no credential for this entry.
 - Response bodies are relayed as streamed with no size cap beyond the 60 s read gap (`DYNAMIC_READ_TIMEOUT`); callers must bound
   their own reads. Not new risk class: dynamic services behave identically.
@@ -414,7 +414,7 @@ New `e2e/tests/docs_public_egress.rs`, in the shape of `docs_hook_extensions.rs`
 
 ## 8. Docs
 
-- `docs/capability-author-guide.md` (~line 1119, "Third-party credentials"): replace "plain `Host` or `Range` entry" with "plain `Host`, `Range` or `public` entry"; add a short subsection: a public entry needs no secret, is named in `credentials` like any other, the tool/capability addresses `<BASE>/<host>[:port]/<path>` (the env var from `base_url_envs`), https-only/no-redirect/IPv4-only, the operator's host list is the bound, an exfiltration warning; headers other than the stripped set (Cookie, X-Forwarded-*) pass through unchanged.
+- `docs/capability-author-guide.md` (~line 1119, "External credentials"): replace "plain `Host` or `Range` entry" with "plain `Host`, `Range` or `public` entry"; add a short subsection: a public entry needs no secret, is named in `credentials` like any other, the tool/capability addresses `<BASE>/<host>[:port]/<path>` (the env var from `base_url_envs`), https-only/no-redirect/IPv4-only, the operator's host list is the bound, an exfiltration warning; headers other than the stripped set (Cookie, X-Forwarded-*) pass through unchanged.
 - `docs/tool-author-guide.md` (credentials and `base_url_envs` section): the same addressing form and error table (401/403/403/502).
 - `docs/INSTALL.md` section 8, new step "A `public` entry (open https egress)": entry JSON, `hosts` vs `any_public`, ports, `allow_private_cidrs` (what it can and cannot open), `KUBECLAW_INTERNAL_RANGES` required, the NetworkPolicy snippet (a second additive `broker-egress-public` policy, TCP 443 to `0.0.0.0/0` except the broker deny-list ranges and `KUBECLAW_INTERNAL_RANGES`), the startup `accepted public entry` / `WARN` lines to check, that public clients trust the `KUBECLAW_DYNAMIC_CA_BUNDLE` extra roots, that tool-supplied headers (Cookie, X-Forwarded-*) pass through unchanged, and the warning: a tool using a public entry can send any data it holds to any allowed host, an exfiltration channel under prompt injection; recommend `hosts` over `any_public`, and list the grant `credential:<id>` that gates who may use it. Section 9 gets a paragraph: a `public` entry applies the dynamic deny-list (including private space) rather than the `Host` entry's, and does not inherit the dynamic boundary policy's `allow_private_cidrs`. Section 13 "Verifying the network policy": one line to test the public clause.
 - `CHANGELOG.md`: under `## [0.1.0]` `### Added`, newest first: "Public egress: a catalog entry `{"id": "...", "public": {"hosts": [...] | "any_public": true, "ports": [443], "allow_private_cidrs": []}}` lets a tool Job fetch an https URL on an operator-bounded set of hosts through the broker at `/<id>/<dns-name>[:port]/<rest>` ... (schema `oneOf` gains a fifth arm; broker refuses to start with a public entry and no `KUBECLAW_INTERNAL_RANGES`; `auth_required` is true; new audit line `kind=public ... status=`; ship the broker and coordinator together)". Not under `[Unreleased]`.

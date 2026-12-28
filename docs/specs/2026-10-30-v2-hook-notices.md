@@ -14,7 +14,7 @@ scan findings or completion (scenario 8) cannot be shown in the chat where they 
 routing, and this spec does not build one: the notice goes to the conversation the hook ran for.
 
 Capability text that reaches a user must be sanitised and attributed (precedent: `sanitize_user_message`, wire form
-`<cap>: <message>`, the adapter rule "render third-party text as plain text").
+`<cap>: <message>`, the adapter rule "render capability-authored text as plain text").
 
 ## 2. Goals and non-goals
 
@@ -84,7 +84,7 @@ unchanged: drop control (Cc) and format (Cf: bidi, zero-width) characters, NFC, 
 trim, truncate to `max_chars` characters.
 
 The cap applies to the capability text before the prefix. The wire text is `<capability>: <sanitised text>`, at most
-500 + the capability name + 2 characters (capability names are bounded by the registry name rule). Raw third-party text
+500 + the capability name + 2 characters (capability names are bounded by the registry name rule). Raw capability-authored text
 is logged at DEBUG only, as for `user_message`.
 
 ### 4.3 Limits
@@ -246,8 +246,8 @@ a fixed `guard:` resource, so it is not reused): `authz_audit` row with `princip
   sent with `OutboundRich::default()`, so its `tool_failures` is empty and `tool_events` is irrelevant to it; no `Features`
   field is added (the next free number, 11, stays free). The follow-up End that reports a failed or timed-out background
   task is the platform's; an `on_task_complete` notice is the capability's, and they do not interact.
-- **Adapters.** The text is untrusted third-party text prefixed with its source; adapters render it as plain text, never
-  markup, and do not turn a URL in it into a trusted link (existing rule, `docs/channel-adapter-guide.md`, third-party
+- **Adapters.** The text is untrusted capability-authored text prefixed with its source; adapters render it as plain text, never
+  markup, and do not turn a URL in it into a trusted link (existing rule, `docs/channel-adapter-guide.md`, external
   text). No adapter change is required.
 
 ## 5. Reference vehicle and conformance

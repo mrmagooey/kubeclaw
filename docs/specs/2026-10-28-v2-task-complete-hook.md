@@ -12,7 +12,7 @@ rows and runs that turn, which needs a live adapter session (`crates/coordinator
 24 h or 50 attempts. If the user is offline (precisely when an email matters), nothing leaves the platform. No route lets a capability
 reach a user or a conversation, and nothing tells a capability that a task ended. The existing `on_turn_post` fires on the follow-up turn but carries no task id.
 
-**Product rule** (foundations, not features): KubeClaw provides interfaces; third parties build content. An email sender is a third-party capability.
+**Product rule** 
 The one platform interface it needs is: be told, durably and with the task's identity, that a task ended. This spec adds that interface.
 
 **What is built**
@@ -22,7 +22,7 @@ The one platform interface it needs is: be told, durably and with the task's ide
 - Manifest `hook_config` members `budget_secs` and `include_result`, names, schema, validation, conformance (`--hook`, new C18), reference capability, docs, tests.
 
 **What is NOT built**
-- No SMTP, no email, no notification content, no subscription store. The notifier is a third-party capability with its own subscribe tool.
+- No SMTP, no email, no notification content, no subscription store. The notifier is an independent capability with its own subscribe tool.
 - No principal-to-channel routing ("notify me on my other chat channels"): follow-up, section 7.
 - No notification on cancel, no relaxing of the unverified-channel email rule (D4 of the principal-claims spec), no ordering, no replay for events before a capability registered.
 - No change to follow-up delivery, `on_turn_post`, or task statuses. A failing notifier never affects either.
@@ -217,7 +217,7 @@ One `authz_audit` row per terminal mark, written in the same transaction as the 
 ## 5. Docs to change
 
 - **`docs/capability-author-guide.md`**: new section `## 5o. Task completion hook (out-of-band notification)` (after 5n-2) and cross-links from 5g (Background tasks), 5b's claim table (`purpose` row, line ~464: add `"task_event"`; `sub` row), 5l's C-table (C18; `--hook` list at ~1491/1494), 5m's fence paragraph (generalise to "any purposed token only on its hook"), 5j.
-  Content: the hook names and when it fires (three statuses, never cancel; "no event" means "not finished"); the payload table; the token (4.3) with the fence sketch updated; the delivery contract (at-least-once per capability, deduplicate on `event_id`, no ordering, 24 h give-up, `max_age` audit); `hook_config` `budget_secs`/`include_result`; RBAC (the user needs the `capability:<name>` grant, else `skipped:not_authorized`); not retroactive; **worked "email when done" notifier outline** (third-party content, not shipped):
+  Content: the hook names and when it fires (three statuses, never cancel; "no event" means "not finished"); the payload table; the token (4.3) with the fence sketch updated; the delivery contract (at-least-once per capability, deduplicate on `event_id`, no ordering, 24 h give-up, `max_age` audit); `hook_config` `budget_secs`/`include_result`; RBAC (the user needs the `capability:<name>` grant, else `skipped:not_authorized`); not retroactive; **worked "email when done" notifier outline** (external content, not shipped):
   1. Manifest: `hooks: ["kubeclaw.on_task_complete"]`, `identity_claims: {"email": true}`, a normal tool `notify_when_done {task_id}` (the model gets `task_id` from `task <id> started`), optional `hook_config: {"kubeclaw.on_task_complete": {"include_result": false}}`. The operator grants users `capability:<name>`.
   2. `notify_when_done` runs in-turn. From the VERIFIED in-turn identity it reads `principal`, `channel_verified`, `email`. **Subscribe-time refusal:** if `channel_verified` is not `true`, or `email` is absent, return an `isError` result ("I can't email you from this channel / I have no verified address for you") and store nothing. This is the required way to avoid a silent failure: the same D4 rule would later withhold the email from the hook token (T8).
   3. It stores `(task_id, principal)`. It does NOT store the address (it re-reads it from the hook token, which is current).

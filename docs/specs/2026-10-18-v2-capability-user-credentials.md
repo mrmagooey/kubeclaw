@@ -107,7 +107,7 @@ builds them. Scheduled turns and task follow-ups are not direct, so they always 
 
 ## 6. Capability side (guide + reference)
 
-- **Guide** (`docs/capability-author-guide.md`): a new subsection `### Per-user credentials` after "Third-party
+- **Guide** (`docs/capability-author-guide.md`): a new subsection `### Per-user credentials` after "External
   credentials": declare `user_credentials`, the operator creates the `per_user` template and grants
   `credential:<name>` to users, the user keys it with `/secret <name>` in a direct message; on each call read the URL from
   `_meta["kubeclaw/user_services"]["<name>"]` and send the `x-kubeclaw-user-credentials` header's token to the broker

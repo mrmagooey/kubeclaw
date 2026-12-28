@@ -21,7 +21,7 @@ next one be additive.
 The user's aim: *"ensure that the foundational capabilities and interfaces
 are designed so that kubeclaw can support a wide range of agentic usage, not
 necessarily that rag is built into the product"*, and *"Kubeclaw needs to
-have the interfaces designed so that these third party systems can safely be
+have the interfaces designed so that these external systems can safely be
 used by channels and other capabilities, and so that any llm usage required
 by the capability can run safely through kubeclaw."*
 
@@ -46,8 +46,8 @@ Today the workload gateway is one operation hard-wired end to end:
   embeddings client cannot talk to the gateway at all.
 
 All of it is *interface*: which operations a workload may call through
-KubeClaw, how they are declared, granted, charged and audited, and how a
-third party reaches them with an unmodified SDK. What a capability builds on
+KubeClaw, how they are declared, granted, charged and audited, and how an
+outside party reaches them with an unmodified SDK. What a capability builds on
 top (chunking, an index, retrieval) is out of scope; the turn loop does **not**
 use embeddings.
 
@@ -599,7 +599,7 @@ not run it; the controller runs e2e at the gate.
      validates shape and size only; whatever text a granted capability embeds
      goes to the operator-chosen upstream, and the vectors come back
      uninspected (no content filtering, no dimension or NaN validation of the
-     response). Third-party data-handling is the operator's choice of upstream.
+     response). External data-handling is the operator's choice of upstream.
 154. **Embedding quota is count-based, not token-metered.** One call with 256
      long inputs costs one `embedding_call`; bounded by the 4 MiB body cap and
      the 256-item cap, not by tokens (restates 115). Usage is logged only.

@@ -29,7 +29,7 @@ existing quota kind.
 The user's aim: *"ensure that the foundational capabilities and interfaces
 are designed so that kubeclaw can support a wide range of agentic usage, not
 necessarily that rag is built into the product"*, and *"Kubeclaw needs to have
-the interfaces designed so that these third party systems can safely be used
+the interfaces designed so that these external systems can safely be used
 by channels and other capabilities, and so that any llm usage required by the
 capability can run safely through kubeclaw."* The roadmap's G5b row: *"No
 async background work with a handle. Tool Jobs are await-and-reap within a

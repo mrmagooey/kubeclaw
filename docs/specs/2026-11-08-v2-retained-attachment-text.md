@@ -349,7 +349,7 @@ other reasons, including the transport ceiling below, fails the turn as `on_atta
 
 - **Opt-in widens a write.** A capability could otherwise start writing derived, possibly PII-bearing text to the database. The
   opt-in follows `by_handle` and `include_text`: the operator decides per capability, the PUT is logged.
-- **Retained text is third-party text read by the model later.** It is the same trust class as hook-injected text today, with
+- **Retained text is capability-authored text read by the model later.** It is the same trust class as hook-injected text today, with
   one improvement: it reaches the model through a tool result, so `on_tool_result` guards see it. A hook can embed a line that looks
   like a `[retained by …]` header; the model is told nothing stronger about such text than about any tool output. Core adds no
   sanitising (model-facing text is passed raw, only NUL is stripped).

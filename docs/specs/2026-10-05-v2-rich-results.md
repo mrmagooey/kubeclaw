@@ -19,7 +19,7 @@ carry back to the model and to the user.
 The user's aim: *"ensure that the foundational capabilities and interfaces
 are designed so that kubeclaw can support a wide range of agentic usage, not
 necessarily that rag is built into the product"*, and *"Kubeclaw needs to
-have the interfaces designed so that these third party systems can safely be
+have the interfaces designed so that these external systems can safely be
 used by channels and other capabilities, and so that any llm usage required
 by the capability can run safely through kubeclaw."*
 

@@ -519,7 +519,7 @@ after which its blob is reclaimed by the next orphan sweep after the grace.
 
 ## 5. Reference vehicle and conformance
 
-`reference/tool-slow` (a stand-in for a third-party tool; it depends on nothing of kubeclaw's) gains `arguments.report`:
+`reference/tool-slow` (a stand-in for an independent tool; it depends on nothing of kubeclaw's) gains `arguments.report`:
 
 ```json
 {"seconds": 1, "report": {"note": "scanned 3 of 12", "output_bytes": 9437184, "print_oversize": false}}
@@ -530,7 +530,7 @@ after which its blob is reclaimed by the next orphan sweep after the grace.
 - `output_bytes` (optional, capped at 64 MiB): generates deterministic UTF-8 text (numbered lines) and uploads it in chunks of
   4 MiB to `/v1/tasks/self/output?offset=<n>`, then `POST .../output/finish`.
 - **503 retry loop** (D13, a requirement, not an option): every chunk and the finish retry on `503`, sleeping `Retry-After`
-  (default 5 s if absent), at most 12 attempts per request, then the tool reports the failure (a third-party tool author copies
+  (default 5 s if absent), at most 12 attempts per request, then the tool reports the failure (an independent tool author copies
   this loop; the tool author guide quotes it); `409 offset_mismatch` makes it resume from the
   returned `size`; `409 already_finished` on finish counts as success.
 - `print_oversize: true` prints a JSON value over 8 MiB to the log (exercises precedence, 4.6); otherwise it prints the usual

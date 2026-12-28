@@ -19,7 +19,7 @@ governed by one RBAC system. No workload ever holds a plaintext secret.
 |---|---|
 | Coordinator in Rust, state in PostgreSQL | Security-critical mediator; multi-user concurrency rules out v1's SQLite |
 | Coordinator runs the agent loop | One policy chokepoint. Inverts v1, where the channel pod owned the loop |
-| Channels + capabilities out-of-process; tools are OCI images run as Jobs | Third-party code never shares the coordinator's memory or credentials |
+| Channels + capabilities out-of-process; tools are OCI images run as Jobs | External code never shares the coordinator's memory or credentials |
 | Capabilities speak MCP streamable-HTTP | Don't invent a protocol that already exists; every off-the-shelf MCP server is a capability |
 | Tools use a bespoke stdin/stdout contract | A process that runs once needs no handshake, session, or framing |
 | Channel adapters assert native identity; coordinator maps to a principal | Adapters stay thin; identity resolution stays in the trusted tier |
@@ -657,7 +657,7 @@ built until a real workload demands it.
 The coordinator ships a CLI and a REST API, authenticated by OIDC or local
 accounts. **No web UI, ever, in v2.**
 
-> Note (2026-10-15, #81): this applies to the coordinator's own administration surface. A third-party channel adapter may serve its
+> Note (2026-10-15, #81): this applies to the coordinator's own administration surface. An independent channel adapter may serve its
 > own user-facing UI; see the adapter guide, "What an adapter may hold, and may serve".
 
 The install refuses to start without an admin credential configured — v1's

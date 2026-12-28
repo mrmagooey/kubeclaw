@@ -379,7 +379,7 @@ P10 B/C refused when the policy is absent even with grants.
    any public host; can use stored user keys only against their bound host.
 3. `conversation_kind` is adapter-asserted (same trust as G7 dm_only).
 4. Service descriptors in a broker token stop being honoured ≤ 15 min after a disable/delete/reject (the token itself, and its catalog credentials, may live longer).
-5. Platforms and third-party adapters may retain the pasted message; redaction is
+5. Platforms and independent adapters may retain the pasted message; redaction is
    best-effort.
 6. A look-alike host the user approves in the preview (social engineering residual;
    mitigated by showing the registrable domain).

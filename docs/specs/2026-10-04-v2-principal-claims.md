@@ -20,7 +20,7 @@ necessarily that rag is built into the product."*
 Today a workload learns only an opaque principal UUID. Capability and hook
 identity tokens carry `sub`, `channel_instance`, `conversation_ref`
 (crates/broker/src/token.rs:64-79); tool Jobs receive no identity token at
-all. A third-party capability therefore cannot scope data to the user's
+all. An independent capability therefore cannot scope data to the user's
 groups, show or log who the user is, or judge how strongly the user was
 authenticated. Every capability that authorizes or filters data (RAG over
 org information being the motivating probe) is blocked, and the only

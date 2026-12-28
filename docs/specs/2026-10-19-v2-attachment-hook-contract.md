@@ -72,7 +72,7 @@ Design input (code map with file:line): scratchpad `triage/b-design-input.md`.
   coordinator dependency), remove control (Cc) and format (Cf) characters, which covers bidi
   overrides and zero-width characters, collapse whitespace, then truncate to 300 characters (not
   bytes). It is shown to the user as `<capability>: <message>`, as plain text: the adapter guide
-  says adapters must not render it as markup, and that it is third-party text (it may contain a
+  says adapters must not render it as markup, and that it is capability-authored text (it may contain a
   URL). A non-string value, or one empty after sanitising, falls back to the generic text. The
   raw message is never logged above DEBUG; the audit/log record names the capability only.
   Without it the user sees today's generic `turn_error` text. The wire code stays `turn_error`.

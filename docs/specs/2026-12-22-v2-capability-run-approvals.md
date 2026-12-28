@@ -12,7 +12,7 @@ may act). It amends CBR B6 (point 4 and its file table), B14 and B17 (section 9)
 
 ## 1. Request
 
-The third-party porter's need, verbatim:
+The requester's need, verbatim:
 
 > "Extend the approval system so background runs started by capabilities can be parked: owner/principal attribution for each run; create approval
 > records from a run/tool call with task and run IDs; surface them through /v1/approvals, channel prompts, and kc-approval-ui; support park/resume,

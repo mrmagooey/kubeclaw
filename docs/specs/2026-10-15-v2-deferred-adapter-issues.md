@@ -37,7 +37,7 @@ sequential merges.
 | D1 | One spec with six parts, one plan, sequential implementation in the user's order, each part merged to `v2` and pushed to forgejo after its own gate. |
 | D2 | All proto changes are additive (guide §17): `Presence.turn_id = 3`, `Features.presence = 8`, `AttachmentRef.name = 5`, `OutboundStart.inbound_consumed_secret = 7`, `OutboundEnd.inbound_consumed_secret = 7`. No renumbering, no removal. Behaviour changes are listed under CHANGELOG "Changed", not only "Added". |
 | D3 | Every new refusal is a coded `OutboundStart` + `OutboundEnd` through the existing sink; admin routes use `AdminError` with field names. |
-| D4 | The reference adapters are **test vehicles** (PROJECT-STATE risk 280, "foundations not features"): `channel-web` `POST /cancel`, the `channel-http` typing SSE event, and the `channel-http` stored-copy delete on a consumed secret. They are minimal, labelled in code and guide, and exist only so the e2e suite can observe coordinator behaviour. Production adapters are third-party. |
+| D4 | The reference adapters are **test vehicles** (PROJECT-STATE risk 280, "foundations not features"): `channel-web` `POST /cancel`, the `channel-http` typing SSE event, and the `channel-http` stored-copy delete on a consumed secret. They are minimal, labelled in code and guide, and exist only so the e2e suite can observe coordinator behaviour. Production adapters are independent. |
 | D5 | Tests at three levels per sub-project (unit, integration, e2e through the cluster with `support::ensure_control_plane()`); where a level does not apply the plan says so. |
 
 ## 2. Delivery order and dependencies
