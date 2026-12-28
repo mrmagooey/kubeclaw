@@ -1497,7 +1497,7 @@ async fn send_notice(state: &AppState, service_token: Option<String>, arguments:
         Ok(_) => error_result("send_notice: unknown notice status".into()),
         Err(GatewayError::NotGranted) => error_result("not_granted".into()),
         Err(GatewayError::RateLimited { retry_after, .. }) => error_result(format!("rate_limited {}", retry_after.as_secs())),
-        Err(GatewayError::Refused { status, code, .. }) => error_result(format!("{status} {code}")),
+        Err(GatewayError::Refused { status, code, .. }) => error_result(format!("{status} {code}").trim_end().to_string()),
         Err(e) => error_result(format!("send_notice failed: {e}")),
     }
 }
@@ -2934,6 +2934,17 @@ mod tests {
             let r = call(json!({"principal": NOTICE_UID, "text": t})).await;
             assert_eq!((r["isError"].clone(), text(&r)), (json!(true), want.to_string()), "{t}: {r}");
         }
+    }
+
+    #[tokio::test]
+    async fn send_notice_names_a_refusal_without_a_code_without_a_trailing_space() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(502))
+            .mount(&server)
+            .await;
+        let r = send_notice(&chat_state(&server.uri()), Some("SVC".into()), &json!({"principal": NOTICE_UID, "text": "x"})).await;
+        assert_eq!((r["isError"].clone(), r["content"][0]["text"].clone()), (json!(true), json!("502")), "{r}");
     }
 
     #[test]

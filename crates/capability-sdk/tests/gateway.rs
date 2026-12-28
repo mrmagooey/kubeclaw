@@ -1052,3 +1052,38 @@ async fn tasks_and_agent_runs_error_mapping_is_unchanged() {
     fake.push(empty(404));
     assert!(matches!(tasks.get("x").await, Err(GatewayError::NotFound)));
 }
+
+#[tokio::test]
+async fn notices_retry_after_passes_up_to_3600_and_other_routes_clamp_to_60() {
+    let (fake, url) = serve().await;
+    let n = Notices::new(http(), &url, "svc-1");
+    for (header, want) in [("3600", 3600), ("86400", 3600), ("1800", 1800)] {
+        let mut r = err(429, "rate_limited: slow");
+        r.headers.push(("retry-after", header.into()));
+        fake.push(r);
+        match n.send(&Notice::new(UID, "x")).await {
+            Err(GatewayError::RateLimited { retry_after, .. }) => {
+                assert_eq!(retry_after, Duration::from_secs(want), "{header}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let tasks = Tasks::new(http(), &url, "svc-1");
+    let mut r = err(429, "rate_limited: slow");
+    r.headers.push(("retry-after", "3600".into()));
+    fake.push(r);
+    assert!(matches!(
+        tasks.get("x").await,
+        Err(GatewayError::RateLimited { retry_after, .. }) if retry_after == Duration::from_secs(60)
+    ));
+    let d = delegation(&fake, &url).await;
+    let runs = AgentRuns::new(http(), &url);
+    fake.push(minted("d-1", 900));
+    let mut r = err(429, "too_many_runs: slow");
+    r.headers.push(("retry-after", "3600".into()));
+    fake.push(r);
+    assert!(matches!(
+        runs.get(&d, "r-1", None).await,
+        Err(GatewayError::RateLimited { retry_after, .. }) if retry_after == Duration::from_secs(60)
+    ));
+}

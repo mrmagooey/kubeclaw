@@ -169,21 +169,24 @@ fn error_message(body: &[u8]) -> String {
 /// The longest `Retry-After` the SDK reports, whatever the header says.
 const MAX_RETRY_AFTER_SECS: u64 = 60;
 
-fn retry_after(resp: &reqwest::Response) -> Duration {
+/// The longest `Retry-After` a [`Notices`] call reports: the notice budget is hourly.
+const MAX_NOTICE_RETRY_AFTER_SECS: u64 = 3600;
+
+fn retry_after(resp: &reqwest::Response, cap_secs: u64) -> Duration {
     let secs = resp
         .headers()
         .get(RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(1)
-        .min(MAX_RETRY_AFTER_SECS);
+        .min(cap_secs);
     Duration::from_secs(secs)
 }
 
-/// Turns a non-2xx response into its [`GatewayError`].
-async fn refusal(resp: reqwest::Response) -> GatewayError {
+/// Turns a non-2xx response into its [`GatewayError`]; `Retry-After` is reported up to `retry_cap_secs`.
+async fn refusal_capped(resp: reqwest::Response, retry_cap_secs: u64) -> GatewayError {
     let status = resp.status().as_u16();
-    let retry_after = retry_after(&resp);
+    let retry_after = retry_after(&resp, retry_cap_secs);
     let message = match read_capped(resp).await {
         Ok(body) => error_message(&body),
         Err(e) => return e,
@@ -206,9 +209,17 @@ async fn refusal(resp: reqwest::Response) -> GatewayError {
 async fn send_json<T: DeserializeOwned>(
     req: reqwest::RequestBuilder,
 ) -> Result<(u16, T), GatewayError> {
+    send_json_capped(req, MAX_RETRY_AFTER_SECS).await
+}
+
+/// [`send_json`] with its own cap (in seconds) on the `Retry-After` of a refusal.
+async fn send_json_capped<T: DeserializeOwned>(
+    req: reqwest::RequestBuilder,
+    retry_cap_secs: u64,
+) -> Result<(u16, T), GatewayError> {
     let resp = req.send().await.map_err(transport)?;
     if !resp.status().is_success() {
-        return Err(refusal(resp).await);
+        return Err(refusal_capped(resp, retry_cap_secs).await);
     }
     let status = resp.status().as_u16();
     let body = read_capped(resp).await?;
@@ -633,11 +644,14 @@ impl Notices {
     }
 
     /// Sends one notice (`POST /v1/notices`). An empty-bodied 404 is [`GatewayError::NotGranted`]; a 429 is
-    /// [`GatewayError::RateLimited`] (the budget is per user and capability); a 403 `not_declared` and a 400 `invalid_text` or
+    /// [`GatewayError::RateLimited`] (the budget is per user and capability, so its `retry_after` is the gateway's, up to an
+    /// hour); an empty 404 from a gateway that does not have the route also maps to `NotGranted`; a 403 `not_declared` and a 400 `invalid_text` or
     /// `invalid_request_error` are [`GatewayError::Refused`].
     pub async fn send(&self, notice: &Notice) -> Result<NoticeStatus, GatewayError> {
         let req = self.request(notice)?;
-        let (_, view): (u16, Value) = send_json(req).await.map_err(notices_error)?;
+        let (_, view): (u16, Value) = send_json_capped(req, MAX_NOTICE_RETRY_AFTER_SECS)
+            .await
+            .map_err(notices_error)?;
         match view.get("status").and_then(Value::as_str) {
             Some("queued") => Ok(NoticeStatus::Queued),
             Some("duplicate") => Ok(NoticeStatus::Duplicate),
