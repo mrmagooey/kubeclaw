@@ -4,7 +4,7 @@
 //! every statement it runs is here (the store boundary).
 
 use anyhow::Context;
-use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgListener};
 use sqlx::{ConnectOptions, PgConnection, PgPool};
 use std::str::FromStr;
 use std::time::Duration;
@@ -131,7 +131,7 @@ pub fn bus_pool(url: &str) -> anyhow::Result<PgPool> {
         .context("parsing the database url")?
         .application_name(APPLICATION_NAME)
         .log_statements(tracing::log::LevelFilter::Debug);
-    Ok(PgPoolOptions::new()
+    Ok(crate::pool::options()
         .min_connections(0)
         .max_connections(1)
         .acquire_timeout(BOUND)
