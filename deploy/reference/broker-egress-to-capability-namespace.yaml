@@ -1,6 +1,6 @@
 # Reference NetworkPolicy: let the BROKER reach a credentialed upstream that lives inside the cluster, for example a
 # capability or an API server in another namespace that a catalog `Host` entry points at (docs/capability-author-guide.md,
-# "Third-party credentials: an upstream inside the cluster").
+# "External credentials: an upstream inside the cluster").
 # A TEMPLATE, not part of any kustomization: apply it in the KUBECLAW namespace after replacing the three placeholders
 #   UPSTREAM_NS   = the namespace the upstream Service runs in
 #   UPSTREAM_APP  = the value of the upstream pods' `app` label

@@ -229,7 +229,7 @@ message SignedRequest {
   // join repeated HTTP header lines with a comma before populating this
   // map). Task 5 (the coordinator's verification pipeline, the only
   // consumer of this field): do not trust "already lower-cased" blindly --
-  // a third-party adapter is not this codebase's code (see
+  // an independent adapter is not this codebase's code (see
   // reference-adapters-are-vehicles), so look up
   // `signature_header`/`timestamp_header` here defensively
   // (`.to_ascii_lowercase()` on the configured header name before indexing,
