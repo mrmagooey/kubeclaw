@@ -193,4 +193,5 @@
 480.00 security_fixes 2 estimate
 480.00 token_binding 1 estimate
 240.00 task_budgets 5 estimate
+300.00 capability_notices 10 estimate
 0.00 docs_capability_notices 10
