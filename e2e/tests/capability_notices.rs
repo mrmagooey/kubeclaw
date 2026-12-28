@@ -624,13 +624,20 @@ fn off_stops_sends_and_deletes_queued_rows() -> Result<()> {
         "the same user turns notices off from another instance"
     );
     assert_eq!(w.grants("true")?, 0, "the grant is gone");
-    assert_eq!(w.notice_rows("true")?, 0, "the queued row is gone");
     assert_eq!(
         audit_count(hw, "notice-grant:echo", "notice_revoked", "allow")?,
         1
     );
 
+    // The command leaves queued rows alone; the worker deletes the row the next time it handles the instance, which needs a live session.
     w.restart_adapter()?;
+    wait_until(
+        "the worker drops the queued direct row",
+        Duration::from_secs(120),
+        ticks::TICK_POLL,
+        || Ok((w.notice_rows("true")? == 0).then_some(())),
+        || format!("rows left: {:?}", w.notice_rows("true")),
+    )?;
     settle();
     assert_eq!(
         count_of(w.adapter()?, &wire)?,
