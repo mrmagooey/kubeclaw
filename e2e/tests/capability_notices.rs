@@ -457,6 +457,65 @@ impl Drop for World {
     }
 }
 
+const A_USER_PASSWORD: &str = "cn-a-user-password-1";
+const B_USER_PASSWORD: &str = "cn-b-user-password-1";
+
+/// One call of the notice grants API on the admin listener with a user's session token: (status, body text).
+fn grants_api(
+    base: &str,
+    token: &str,
+    method: reqwest::Method,
+    path: &str,
+) -> Result<(u16, String)> {
+    let resp = reqwest::blocking::Client::new()
+        .request(method, format!("{base}{path}"))
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .with_context(|| format!("{path} on the admin listener"))?;
+    let status = resp.status().as_u16();
+    Ok((status, resp.text().context("reading the grants body")?))
+}
+
+/// `GET /v1/notice-grants`: the `items` array of a 200 page whose `next_cursor` is null.
+fn list_grants(base: &str, token: &str) -> Result<Vec<Value>> {
+    let (status, body) = grants_api(base, token, reqwest::Method::GET, "/v1/notice-grants")?;
+    ensure!(
+        status == 200,
+        "GET /v1/notice-grants answered {status}: {body}"
+    );
+    let page: Value = serde_json::from_str(&body).with_context(|| format!("page body: {body}"))?;
+    ensure!(page["next_cursor"].is_null(), "one page only: {page}");
+    Ok(page["items"]
+        .as_array()
+        .ok_or_else(|| anyhow!("no items array in {page}"))?
+        .clone())
+}
+
+/// `DELETE <path>` expecting the empty `204`.
+fn delete_grants(base: &str, token: &str, path: &str) -> Result<()> {
+    let (status, body) = grants_api(base, token, reqwest::Method::DELETE, path)?;
+    ensure!(
+        (status, body.as_str()) == (204, ""),
+        "DELETE {path} answered {status}: {body}"
+    );
+    Ok(())
+}
+
+impl World {
+    /// A login session of `user` on the admin listener (a local password is set first; the fixture user has none).
+    fn user_session(&self, user: &str, password: &str) -> Result<String> {
+        ha::set_local_password(&self.admin, user, password)?;
+        ha::login_local(&self.admin.addr, user, password)
+    }
+
+    /// A second user with no link to instance A and no grant of any kind: its own session on the admin listener.
+    fn second_user_session(&self) -> Result<String> {
+        seed_e2e_fixture_with_capability_and(B, B_USER, &[], &[], &[])?;
+        self.user_session(B_USER, B_USER_PASSWORD)
+    }
+}
+
 /// POST /message on `adapter` with an optional conversation kind; the final event's text. An error reply (a refusal) is shown as its text.
 fn say_on(
     adapter: &ChannelHttpProcess,
@@ -949,5 +1008,150 @@ fn capability_delete_removes_grants_and_a_new_registration_starts_empty() -> Res
     assert_eq!(count_of(w.adapter()?, "echo: never-after-delete")?, 0);
     assert_on_new(&w.direct(&unique("cn-conv-again"), "/notices on echo")?);
     assert_eq!(w.grants("capability = 'echo'")?, 1);
+    Ok(())
+}
+
+/// The user's session lists the grant with the adapter's instance and conversation and the five keys, and `DELETE
+/// /v1/notice-grants/echo` stops sends exactly like chat `off`: the next send is the empty 404, a notice queued while the adapter was
+/// stopped is not delivered on reconnect, the audit row says `api`, and a second delete is a 204 that audits nothing.
+#[test]
+fn api_revoke_stops_sends() -> Result<()> {
+    let mut w = World::new(false)?;
+    let hw = audit_high_water()?;
+    let conv = unique("cn-conv");
+    assert_on_new(&w.direct(&conv, "/notices on echo")?);
+    let token = w.user_session(A_USER, A_USER_PASSWORD)?;
+    let base = w.admin.addr.clone();
+
+    let items = list_grants(&base, &token)?;
+    assert_eq!(items.len(), 1, "one active grant: {items:?}");
+    let mut keys: Vec<&str> = items[0]
+        .as_object()
+        .ok_or_else(|| anyhow!("item is not an object: {}", items[0]))?
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "capability",
+            "channel_instance",
+            "conversation_ref",
+            "created_at",
+            "expires_at"
+        ]
+    );
+    assert_eq!(items[0]["capability"], "echo");
+    assert_eq!(items[0]["channel_instance"], A);
+    assert_eq!(items[0]["conversation_ref"], conv.as_str());
+
+    let first = unique("cn-first");
+    let (status, _retry, body) = w.send(&first)?;
+    assert_eq!(
+        (status, body.as_str()),
+        (202, r#"{"status":"queued"}"#),
+        "a granted send is queued"
+    );
+    wait_for_notice(w.adapter()?, &format!("echo: {first}"), 1)?;
+
+    w.stop_adapter();
+    let queued = unique("cn-queued");
+    let (status, _retry, _body) = w.send(&queued)?;
+    assert_eq!(status, 202, "queued while the adapter is down");
+    assert_eq!(w.notice_rows("sent_at IS NULL AND hook = 'direct'")?, 1);
+
+    delete_grants(&base, &token, "/v1/notice-grants/echo")?;
+    assert_eq!(w.grants("true")?, 0, "the grant is gone");
+    assert!(
+        list_grants(&base, &token)?.is_empty(),
+        "and no longer listed"
+    );
+    assert_eq!(
+        audit_count(hw, "notice-grant:echo", "notice_revoked", "allow")?,
+        1
+    );
+    assert_eq!(
+        psql_scalar(&format!(
+            "SELECT via FROM authz_audit WHERE id > {hw} AND resource = 'notice-grant:echo' AND reason = 'notice_revoked'"
+        ))?,
+        "api"
+    );
+
+    let (status, _retry, body) = w.send(&queued)?;
+    assert_eq!(
+        (status, body.as_str()),
+        (404, ""),
+        "the next send is not granted"
+    );
+
+    // The delete leaves the queued row to the worker, which drops it the next time it handles the instance (it needs a live session).
+    w.restart_adapter()?;
+    let wire = format!("echo: {queued}");
+    wait_until(
+        "the worker drops the queued direct row",
+        Duration::from_secs(120),
+        ticks::TICK_POLL,
+        || Ok((w.notice_rows("true")? == 0).then_some(())),
+        || format!("rows left: {:?}", w.notice_rows("true")),
+    )?;
+    settle();
+    assert_eq!(
+        count_of(w.adapter()?, &wire)?,
+        0,
+        "nothing arrives on reconnect"
+    );
+
+    let before = audit_count(hw, "notice-grant:echo", "notice_revoked", "allow")?;
+    delete_grants(&base, &token, "/v1/notice-grants/echo")?;
+    assert_eq!(
+        audit_count(hw, "notice-grant:echo", "notice_revoked", "allow")?,
+        before,
+        "a second delete writes no audit row"
+    );
+    Ok(())
+}
+
+/// Another user's session lists nothing, its delete is a 204 that touches nothing, and the first user's grant still lists and still
+/// sends.
+#[test]
+fn another_users_session_cannot_see_or_revoke_the_grant() -> Result<()> {
+    let w = World::new(false)?;
+    let hw = audit_high_water()?;
+    let conv = unique("cn-conv");
+    assert_on_new(&w.direct(&conv, "/notices on echo")?);
+    let token_a = w.user_session(A_USER, A_USER_PASSWORD)?;
+    let token_b = w.second_user_session()?;
+    let base = w.admin.addr.clone();
+
+    assert!(
+        list_grants(&base, &token_b)?.is_empty(),
+        "the second user sees no grant"
+    );
+    delete_grants(&base, &token_b, "/v1/notice-grants/echo")?;
+    delete_grants(&base, &token_b, "/v1/notice-grants")?;
+
+    assert_eq!(
+        w.grants("capability = 'echo'")?,
+        1,
+        "the grant is still stored"
+    );
+    let items = list_grants(&base, &token_a)?;
+    assert_eq!(items.len(), 1, "and still listed for its owner: {items:?}");
+    assert_eq!(items[0]["capability"], "echo");
+    assert_eq!(
+        audit_count(hw, "notice-grant:echo", "notice_revoked", "allow")?,
+        0,
+        "the other user's deletes audit nothing"
+    );
+
+    let text = unique("cn-still");
+    let (status, _retry, body) = w.send(&text)?;
+    assert_eq!(
+        (status, body.as_str()),
+        (202, r#"{"status":"queued"}"#),
+        "the owner's send is still queued"
+    );
+    wait_for_notice(w.adapter()?, &format!("echo: {text}"), 1)?;
     Ok(())
 }
