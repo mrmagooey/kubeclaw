@@ -335,8 +335,17 @@ async fn session(mode: Mode) -> (World, Tx, Rx) {
     set_credential(&w.pool, &hash_credential("cred")).await;
     link_identity(&w.pool, "alice").await;
     let addr = serve(&w, mode).await;
-    let (tx, rx) = connect(addr).await;
+    let (tx, mut rx) = connect(addr).await;
     w.replicas[0].watch.halt_for_test().await;
+    // `Registered` is sent before the server's own post-attach re-check of the stored hash, which a loaded runner may run late: after the
+    // test has already changed the table, so it would sever the session. The read loop starts only once that re-check has passed, so an
+    // inbound that is answered proves it has. An identity nobody linked is refused by the identity step without consuming a model reply.
+    let probe = run(&tx, &mut rx, inbound("unlinked-probe", "attached")).await;
+    assert_ne!(
+        probe.error.expect("the unlinked probe is refused").code,
+        SESSION_REVOKED_CODE,
+        "the session was severed while attaching"
+    );
     (w, tx, rx)
 }
 

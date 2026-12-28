@@ -1294,6 +1294,9 @@ async fn cancel_while_pending_marks_the_row_turn_cancelled() {
     let report = w.deps.turn_control.cancel_for_owner(&key("c1"), &owner(&w), Canceller::Principal(w.alice));
     assert!(report.running);
     finish(&w, r).await;
+    // The cancel drops the gate; the row task, a separate task, then closes the row. Until it has, the row is still `pending` and a
+    // decision made now would commit (the call would not run: `approved_not_run`), so wait (bounded) for the recorded state first.
+    assert_eq!(settled_rows(&w.pool).await, vec![("cancelled".to_string(), Some("turn_cancelled".to_string()))]);
     assert!(decide(&w, "c1", &code, Decision::Approve).await.is_err());
     assert_eq!(settled_rows(&w.pool).await, vec![("cancelled".to_string(), Some("turn_cancelled".to_string()))]);
     assert!(approval_audit(&w.pool).await.is_empty());

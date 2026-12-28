@@ -399,7 +399,20 @@ async fn cancelling_a_turn_held_open_by_fake_llm_delay_ms_ends_it() {
         let _slot = guard;
         run_turn(&d, ctx, Some("DELAY_MS:600000 hold".into()), vec![]).await
     });
-    // Let the request reach the fake and start its delay (the turn has no other signal to await).
+    // Let the request reach the fake and start its delay. The turn has no signal to await, but it stores the user message first: wait
+    // (bounded) for that row, so a slow runner cannot cancel the turn before it has written it, then give the request time to start.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while load_context(&pool, conversation)
+            .await
+            .unwrap()
+            .messages
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the turn never stored the user message");
     tokio::time::sleep(Duration::from_millis(500)).await;
     let key = SlotKey::new(CHAN, "conv-1");
     assert!(
@@ -960,6 +973,11 @@ impl kubeclaw_coordinator::LlmProvider for CancelThenFinish {
                     .cancel_for_owner(key, &owner(*who), Canceller::Principal(*who))
                     .running
             );
+            // Hand control back before returning, so the turn's race sees the recorded cancel while the body is still awaiting the model.
+            // Without this the body goes on to its first database write within the same poll, and the cancel then drops that write in
+            // flight: the statement may still commit on the server (an assistant row appears), and a dropped `BEGIN` leaves the pooled
+            // connection inside an open transaction that swallows later writes, the cancel's audit row among them.
+            tokio::task::yield_now().await;
         }
         self.inner.complete(req).await
     }
