@@ -103,6 +103,34 @@ fn audit_count(hw: i64, resource: &str, reason: &str, verdict: &str) -> Result<i
     .context("audit count")
 }
 
+/// Every audit row since `hw` whose resource starts with `notice`: `notice:<cap>`, `notice-grant:<cap>` and `notice-probe:<cap>`.
+fn notice_audit_rows(hw: i64) -> Result<i64> {
+    psql_scalar(&format!(
+        "SELECT count(*) FROM authz_audit WHERE id > {hw} AND resource LIKE 'notice%'"
+    ))?
+    .parse()
+    .context("notice audit rows")
+}
+
+/// The End texts stored for one conversation of the adapter (`GET /v1/conversations/{ref}/inbox`; reading clears it).
+fn inbox_texts(adapter: &ChannelHttpProcess, conv: &str) -> Result<Vec<String>> {
+    let resp = reqwest::blocking::Client::new()
+        .get(format!(
+            "http://{}/v1/conversations/{conv}/inbox",
+            adapter.http_addr
+        ))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .context("GET the inbox")?;
+    let v: Value = resp.json().context("the inbox body")?;
+    Ok(v["ends"]
+        .as_array()
+        .ok_or_else(|| anyhow!("no ends array in {v}"))?
+        .iter()
+        .filter_map(|e| e["text"].as_str().map(str::to_string))
+        .collect())
+}
+
 /// Message rows of any conversation holding `needle`.
 fn rows_anywhere(needle: &str) -> Result<i64> {
     psql_scalar(&format!(
@@ -361,7 +389,8 @@ impl World {
         self.post_notice(&json!({"principal": self.principal, "text": text}))
     }
 
-    /// One model turn in a fresh conversation calling echo's `send_notice`: the conversation and the whole final event as text.
+    /// One model turn in a fresh conversation calling echo's `send_notice`: the conversation and the final event's reply text
+    /// (`tool result received: <the tool's text>`).
     fn call_send_notice(&self, text: &str) -> Result<(String, String)> {
         let conv = unique("cn-call");
         let args = json!({"principal": self.principal, "text": text});
@@ -371,7 +400,11 @@ impl World {
             &format!("CALL_TOOL:echo__send_notice:{args}"),
             &unique("cn-key"),
         )?;
-        Ok((conv, event.to_string()))
+        let text = event["text"]
+            .as_str()
+            .ok_or_else(|| anyhow!("no reply text in {event}"))?
+            .to_string();
+        Ok((conv, text))
     }
 
     fn grants(&self, filter: &str) -> Result<i64> {
@@ -473,15 +506,33 @@ fn grant_then_send_delivers_to_the_granted_conversation() -> Result<()> {
             .count())
     };
     let (call_conv, answer) = w.call_send_notice(&text)?;
-    assert!(
-        answer.contains("queued"),
-        "echo's send_notice answers queued: {answer}"
+    assert_eq!(
+        answer, "tool result received: queued",
+        "echo's send_notice answers queued"
     );
     let calls_after_turn = chat_calls()?;
+
+    assert_eq!(
+        psql_scalar(&format!(
+            "SELECT conversation_ref FROM hook_notice WHERE principal = '{}' AND hook = 'direct'",
+            w.principal
+        ))?,
+        grant_conv,
+        "the queued row is addressed to the granted conversation, not the one that asked for the send"
+    );
 
     wait_for_notice(w.adapter()?, &wire, 1)?;
     settle();
     assert_eq!(count_of(w.adapter()?, &wire)?, 1, "delivered once");
+    assert_eq!(
+        inbox_texts(w.adapter()?, &grant_conv)?,
+        vec![wire.clone()],
+        "the End arrived in the granted conversation's inbox"
+    );
+    assert!(
+        inbox_texts(w.adapter()?, &call_conv)?.is_empty(),
+        "and not in the conversation that asked for the send"
+    );
     assert_eq!(
         chat_calls()?,
         calls_after_turn,
@@ -508,9 +559,9 @@ fn without_a_grant_the_send_is_not_granted() -> Result<()> {
     let w = World::new(true)?;
     let hw = audit_high_water()?;
     let (_conv, answer) = w.call_send_notice("never delivered")?;
-    assert!(
-        answer.contains("not_granted"),
-        "echo's send_notice reports not_granted: {answer}"
+    assert_eq!(
+        answer, "tool result received: not_granted",
+        "echo's send_notice reports not_granted"
     );
     let (status, _retry, body) = w.send("never delivered")?;
     assert_eq!(
@@ -520,9 +571,9 @@ fn without_a_grant_the_send_is_not_granted() -> Result<()> {
     );
     assert_eq!(w.notice_rows("true")?, 0, "nothing was queued");
     assert_eq!(
-        audit_count(hw, "notice:echo", "notice_queued", "allow")?,
+        notice_audit_rows(hw)?,
         0,
-        "a refusal writes no audit row"
+        "a refusal writes no audit row of any notice resource"
     );
     settle();
     assert_eq!(count_of(w.adapter()?, "echo: never delivered")?, 0);
@@ -617,11 +668,12 @@ fn a_group_conversation_refuses_on() -> Result<()> {
         "the list is for a direct conversation: {reply:?}"
     );
     assert_eq!(w.grants("true")?, 0, "no grant was written");
-    assert_eq!(
-        audit_count(hw, "notice-grant:echo", "notice_granted", "allow")?,
-        0
-    );
     assert_eq!(w.send("never")?.0, 404, "and a send is not granted");
+    assert_eq!(
+        notice_audit_rows(hw)?,
+        0,
+        "refusals and the empty 404 write no notice audit row"
+    );
 
     // positive control: the same text in a direct conversation works, and `off` is allowed from a group
     assert_on_new(&w.direct(&unique("cn-conv"), "/notices on echo")?);
@@ -644,17 +696,18 @@ fn a_user_without_the_capability_role_cannot_grant() -> Result<()> {
         reply.contains(REFUSED_NAME),
         "no role: the name refusal: {reply:?}"
     );
-    let other = w.direct(&conv, "/notices on no-such-capability")?;
+    let other = w.direct(&conv, "/notices on no_such_capability")?;
     assert!(
         other.contains(REFUSED_NAME),
         "an unknown capability reads the same: {other:?}"
     );
     assert_eq!(w.grants("true")?, 0);
-    assert_eq!(
-        audit_count(hw, "notice-grant:echo", "notice_granted", "allow")?,
-        0
-    );
     assert_eq!(w.send("never")?.0, 404);
+    assert_eq!(
+        notice_audit_rows(hw)?,
+        0,
+        "refusals and the empty 404 write no notice audit row"
+    );
     Ok(())
 }
 
@@ -881,7 +934,12 @@ fn capability_delete_removes_grants_and_a_new_registration_starts_empty() -> Res
         0,
         "the new registration starts with no grants"
     );
-    assert_eq!(w.send("never")?.0, 404, "so a send is not granted");
+    // The delete retired echo's service principal, so the old token is refused outright (403), and nothing is queued or delivered.
+    let (status, _retry, _body) = w.send("never-after-delete")?;
+    assert_eq!(status, 403, "the old service token is refused");
+    assert_eq!(w.notice_rows("true")?, 0, "nothing was queued");
+    settle();
+    assert_eq!(count_of(w.adapter()?, "echo: never-after-delete")?, 0);
     assert_on_new(&w.direct(&unique("cn-conv-again"), "/notices on echo")?);
     assert_eq!(w.grants("capability = 'echo'")?, 1);
     Ok(())
