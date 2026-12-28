@@ -439,8 +439,9 @@ fn project_state_has_the_row_the_bullet_the_statements_and_the_four_risks() {
         "`notice_granted` and `notice_revoked`",
         "`Notices` client with `GatewayError::NotGranted`",
         "`kubeclaw_capability_notices_total{outcome}`",
-        "No admin route and no `/v1/notices` in OpenAPI or ADMIN-API",
+        "`POST /v1/notices` is not in OpenAPI or ADMIN-API",
         "`docs/openapi.json` gains only the manifest property `notices`",
+        "the user routes to list and turn off grants came later",
         "Risks 605 to 608",
     ] {
         assert!(

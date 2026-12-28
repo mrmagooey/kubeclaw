@@ -128,6 +128,7 @@ fn admin_api_documents_the_three_routes() {
             "and list and turn off the owner's own capability notices (see [User notice grants](#user-notice-grants))",
             "| `approvals_key_required` | 403 | - | the route needs an API key with the approvals flag (`/v1/approvals*` and `/v1/notice-grants*`) |",
             "or a notice revoke on `/v1/notice-grants`",
+            "an approvals key, which the `/v1/approvals` routes and the `/v1/notice-grants` routes accept (see [User approvals](#user-approvals) and [User notice grants](#user-notice-grants))",
         ],
     );
     assert_absent(
