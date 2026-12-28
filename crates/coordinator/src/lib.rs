@@ -34,6 +34,7 @@ pub mod peer_check;
 pub mod principal_claims;
 pub mod principal_erase;
 pub mod self_erase;
+pub mod capability_notice;
 pub mod quota;
 pub mod replica;
 pub mod replica_prune;

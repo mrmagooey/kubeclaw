@@ -182,15 +182,7 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
             .as_ref()
             .map_or(inbound.text.as_str(), |c| c.text.as_str());
         let direct = device::conversation_is_direct(inbound.conversation_kind);
-        let attempt = || {
-            crate::self_erase::SelfEraseAttempt::new(
-                verified.principal,
-                verified.weak_sender.clone(),
-                verified.weak,
-                direct,
-                idem.clone(),
-            )
-        };
+        let attempt = || crate::self_erase::SelfEraseAttempt::new(verified.principal, verified.weak_sender.clone(), verified.weak, direct, idem.clone());
         // Direct conversations only (spec 8.1, errata E2): in a group neither text is a command, it is an ordinary message.
         let request_shape = direct && crate::self_erase::parse_request(effective);
         let confirm_shape = direct && crate::self_erase::is_confirmation(effective);
@@ -226,6 +218,10 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
                     tracing::error!(error = %e, "reading the user's status for a self-erase confirmation failed");
                 }
             }
+        }
+        // Capability notices 4.2: `/notices` is consumed on the same effective text, after `/forget-me` and before `/approve` and the model.
+        if let Some(a) = crate::capability_notice::intercept(deps, effective, verified.principal, verified.weak_sender.clone(), verified.weak, direct, idem.clone()).await {
+            return Admit::Notices(a);
         }
     }
     // Spec 3.5/4.5: `/approve` and `/deny` on the same effective text as `/secret`; not DM-only (the owner match binds it).
