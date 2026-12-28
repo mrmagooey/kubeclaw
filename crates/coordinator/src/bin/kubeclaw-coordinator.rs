@@ -12,7 +12,6 @@ use kubeclaw_coordinator::server::{
 use kubeclaw_coordinator::{
     CoordinatorConfig, JobRunner, K8sJobRunner, LlmProvider,
 };
-use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
 /// The explicit opt-in gate for `seed-e2e-fixture` (Task 10 fix). A plain
@@ -1020,7 +1019,7 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         "--capability-identity-claims",
     )?;
 
-    let pool = PgPoolOptions::new()
+    let pool = kubeclaw_store::pool::options()
         .max_connections(2)
         .connect(&args.database_url)
         .await

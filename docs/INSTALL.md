@@ -3585,6 +3585,8 @@ What ships, and what moves with load:
 - the audit log, finished agent runs and task results, which are kept forever by default (`KUBECLAW_RETENTION_AUDIT_DAYS`, `KUBECLAW_RETENTION_AGENT_RUN_DAYS` and `KUBECLAW_RETENTION_TASK_RESULT_DAYS` default to `0`, as does `KUBECLAW_RETENTION_CONVERSATION_DAYS`);
 - the outboxes and durable turn rows, which are pruned after 30 days by default.
 
+Every pooled connection is checked when it is taken from the pool (one statement, in place of the driver's own liveness ping) and rolled back if it is found inside a transaction, which a cancelled `begin` can leave behind. That is logged at `warn` as `a pooled connection was found inside a transaction; rolling it back`; it should be rare (a turn cancelled or timed out in the instant its transaction opens), and a steady stream of it is worth reporting. Idle connections are checked lazily, when they are acquired: after a Postgres restart or failover each idle connection fails its check the next time it is acquired and is replaced, with one warning each, "error from `before_acquire`".
+
 A restore needs headroom of roughly the size of the data on top of it ("Backup and restore", "Sizing"). Resize the claim before it fills; a
 volume that cannot grow means a dump and restore.
 

@@ -1,6 +1,5 @@
 // crates/store/src/bin/kubeclaw-store.rs
 use clap::{Args, Parser, Subcommand};
-use sqlx::postgres::PgPoolOptions;
 use std::io::Read;
 
 #[derive(Parser)]
@@ -86,7 +85,7 @@ const EXIT_ADMIN_EXISTS: i32 = 3;
 
 async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let pool = PgPoolOptions::new()
+    let pool = kubeclaw_store::pool::options()
         .max_connections(5)
         .connect(&cli.database_url)
         .await?;

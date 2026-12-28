@@ -133,7 +133,7 @@ pub fn spawn_checker(
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let options = sqlx::postgres::PgConnectOptions::from_str(database_url)?
         .application_name(APPLICATION_NAME);
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let pool = kubeclaw_store::pool::options()
         .max_connections(1)
         .acquire_timeout(CHECK_TIMEOUT)
         .connect_lazy_with(options);

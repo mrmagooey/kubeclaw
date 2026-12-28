@@ -7,7 +7,7 @@
 
 use anyhow::Context;
 use kubeclaw_broker::shutdown::Shutdown;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgConnectOptions;
 use sqlx::PgPool;
 use std::str::FromStr;
 use uuid::Uuid;
@@ -207,7 +207,7 @@ async fn database_stage(
     let options = PgConnectOptions::from_str(&config.database_url)
         .context("parsing the database url")?
         .application_name(POOL_APPLICATION_NAME);
-    let pool = PgPoolOptions::new()
+    let pool = kubeclaw_store::pool::options()
         .max_connections(config.db_max_connections)
         .connect_with(options)
         .await

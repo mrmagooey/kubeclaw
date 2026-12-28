@@ -308,9 +308,11 @@ impl Guard {
         &self.url
     }
 
-    /// Opens a pool on this database with the given options.
+    /// Opens a pool on this database with the given options, plus the production pool's connection check
+    /// (`kubeclaw_store::pool::guard`), so every test pool built here runs the way the coordinator's does.
     pub async fn connect(&self, opts: PgPoolOptions) -> PgPool {
-        opts.connect(&self.url)
+        kubeclaw_store::pool::guard(opts)
+            .connect(&self.url)
             .await
             .expect("connect to test database")
     }
