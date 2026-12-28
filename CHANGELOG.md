@@ -120,6 +120,7 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 ### Fixed
 
 - The detached tool listing of an API or capability start no longer writes spurious `start_agent` deny rows to `authz_audit`.
+- A database connection left inside a transaction by a cancelled `begin` (a turn cancelled, timed out or fenced in the instant its transaction opened) is no longer returned to the pool as it was: every pool the coordinator and the store tool open now checks a connection when it is taken and rolls back a transaction it finds open, so a later write on that connection can no longer be lost or committed by an unrelated `COMMIT`. A rolled-back connection is logged at `warn`.
 
 ### Security
 
