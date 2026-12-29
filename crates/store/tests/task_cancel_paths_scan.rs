@@ -495,3 +495,88 @@ fn the_coordinator_erase_path_does_not_call_cancel_task_as() {
         "cancel_task_as sends the event; an erase must not"
     );
 }
+
+/// The single-task cancels whose writes key on `finish_cancel` in the table, and how each reaches it with the event switch.
+/// `CancelEvents::Skip` belongs to the erase alone, and the erase function is called only by the coordinator's principal erase.
+const SEND_WRAPPERS: [&str; 3] = [
+    "cancel_owned_task",
+    "cancel_task_as",
+    "cancel_task_labelled",
+];
+
+/// The non-test Rust sources of the workspace under `workspace`: `crates/*/src`, `reference/*/src`, `conformance/*/src`.
+fn workspace_sources(workspace: &Path) -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    for group in ["crates", "reference", "conformance"] {
+        let Ok(dir) = std::fs::read_dir(workspace.join(group)) else {
+            continue;
+        };
+        let mut members: Vec<PathBuf> = dir.map(|e| e.unwrap().path()).collect();
+        members.sort();
+        for m in members {
+            if m.join("src").is_dir() {
+                rust_files(&m.join("src"), &mut files);
+            }
+        }
+    }
+    files
+        .into_iter()
+        .map(|p| {
+            let rel = p
+                .strip_prefix(workspace)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            (rel, std::fs::read_to_string(&p).unwrap())
+        })
+        .collect()
+}
+
+/// Everything wrong with how the single-task cancels choose to send: empty when only `cancel_task_for_erase` skips, every listed
+/// wrapper sends, and the erase function has one caller, the coordinator's principal erase.
+fn event_switch_problems(workspace: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let task = std::fs::read_to_string(workspace.join("crates/store/src/task.rs")).unwrap();
+    let items = rust_items(&task);
+    let body = |name: &str| {
+        items
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .map_or("", |(_, _, b)| b.as_str())
+    };
+    let skips: Vec<&str> = items
+        .iter()
+        .filter(|(_, _, b)| b.contains("CancelEvents::Skip"))
+        .map(|(n, _, _)| n.as_str())
+        .collect();
+    if skips != ["cancel_task_for_erase"] || task.matches("CancelEvents::Skip").count() != 1 {
+        out.push(format!(
+            "CancelEvents::Skip must appear once, in cancel_task_for_erase: found in {skips:?}"
+        ));
+    }
+    for name in SEND_WRAPPERS {
+        if !body(name).contains("CancelEvents::Send") {
+            out.push(format!("{name} must pass CancelEvents::Send"));
+        }
+    }
+    for (path, code) in workspace_sources(workspace) {
+        let calls = code.matches("cancel_task_for_erase(").count()
+            - code.matches("fn cancel_task_for_erase(").count();
+        let allowed = usize::from(path == "crates/coordinator/src/principal_erase.rs");
+        if calls != allowed {
+            out.push(format!(
+                "{path}: {calls} call(s) of cancel_task_for_erase, expected {allowed}"
+            ));
+        }
+    }
+    out
+}
+
+#[test]
+fn only_the_principal_erase_cancels_without_an_event() {
+    let workspace = crate_root().join("../..");
+    // positive control: the sources were found
+    assert!(workspace_sources(&workspace).len() > 100);
+    let found = event_switch_problems(&workspace);
+    assert!(found.is_empty(), "{found:#?}");
+}
