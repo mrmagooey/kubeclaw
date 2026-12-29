@@ -17,7 +17,7 @@
 60.00 admin_api_keys 1
 60.00 admin_port_policy 3
 58.00 capability_tools 2
-54.00 background_tasks 8
+119.00 background_tasks 10
 54.00 channel_delivery_ack 2
 54.00 turn_control 6
 53.00 gate_selection 62
@@ -196,3 +196,4 @@
 141.00 capability_notices 12
 0.00 docs_capability_notices 10
 0.00 docs_notice_grants 8
+0.00 docs_self_cancel 9

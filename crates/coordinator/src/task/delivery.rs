@@ -8,9 +8,9 @@
 #[cfg(test)]
 use super::delivery_resource;
 use super::{
-    audit_task, delivery_resources, group_header, task_header, truncation_marker, AGENT_TIMEOUT_RESULT_TEXT, JOB_TIMEOUT_RESULT_TEXT,
-    MODEL_RESULT_MAX_CHARS, TASK_RESULT_TOOL, TASK_TIMEOUT_RESULT_TEXT, TASK_UNDELIVERABLE_CODE,
-    TASK_UNDELIVERABLE_MESSAGE,
+    audit_task, cancel_core_line, delivery_resources, group_header, task_header, truncation_marker, AGENT_TIMEOUT_RESULT_TEXT,
+    CANCEL_REASON_PREFIX, JOB_TIMEOUT_RESULT_TEXT, MODEL_RESULT_MAX_CHARS, TASK_RESULT_TOOL, TASK_TIMEOUT_RESULT_TEXT,
+    TASK_UNDELIVERABLE_CODE, TASK_UNDELIVERABLE_MESSAGE,
 };
 use crate::ids::{ConversationId, TurnId};
 use crate::quota::{self, QuotaDecision, QuotaKind};
@@ -151,7 +151,8 @@ pub(crate) async fn load_output_preview(
     }))
 }
 
-/// `(status word, typed failure, core_text)` of a deliverable row; an `Err` for a row that is running or cancelled.
+/// `(status word, typed failure, core_text)` of a deliverable row; an `Err` for a row that is running or cancelled by anyone but
+/// its capability. A self-cancelled row has no typed failure; its `core_text` is true when it has no reason to guard.
 fn injection_parts(row: &TaskRow) -> anyhow::Result<(&'static str, Option<crate::turn::failure::FailureCode>, bool)> {
     use crate::turn::failure::FailureCode;
     let failure = match (row.status, row.source.as_str()) {
@@ -166,8 +167,24 @@ fn injection_parts(row: &TaskRow) -> anyhow::Result<(&'static str, Option<crate:
         TaskStatus::TimedOut => Ok(("timed_out", failure, true)),
         TaskStatus::Completed => Ok(("completed", failure, false)),
         TaskStatus::Failed => Ok(("failed", failure, false)),
+        TaskStatus::Cancelled if task::is_self_cancelled(row.cancelled_by.as_deref()) => {
+            Ok(("cancelled", None, row.cancel_note.is_none()))
+        }
         other => anyhow::bail!("task {} is {other:?}: nothing to deliver", row.id.0),
     }
+}
+
+/// A self-cancelled row's trusted core line and its raw: the guarded `reason: <note>` block, or an empty content array when there
+/// is no note (`core_text`: never guarded, never normalised). `None` for every other row. The core line is never part of the raw.
+fn self_cancel_parts(row: &TaskRow) -> Option<(String, serde_json::Value)> {
+    if row.status != TaskStatus::Cancelled || !task::is_self_cancelled(row.cancelled_by.as_deref()) {
+        return None;
+    }
+    let content = match &row.cancel_note {
+        Some(note) => json!([{"type": "text", "text": format!("{CANCEL_REASON_PREFIX}{note}")}]),
+        None => json!([]),
+    };
+    Some((cancel_core_line(&row.id.0.to_string(), &row.capability), json!({"content": content, "isError": false})))
 }
 
 /// The fixed core result of a timed-out row (never guarded).
@@ -197,7 +214,10 @@ pub fn truncate_model_text(text: &str, cap: usize) -> String {
 /// invents an empty result.
 pub fn build_injection(mut row: TaskRow) -> anyhow::Result<TaskInjection> {
     let (status, failure, core_text) = injection_parts(&row)?;
-    let raw = if core_text {
+    let (core_line, self_raw) = self_cancel_parts(&row).unzip();
+    let raw = if let Some(raw) = self_raw {
+        raw
+    } else if core_text {
         timeout_raw(&row)
     } else {
         let content = row
@@ -216,6 +236,7 @@ pub fn build_injection(mut row: TaskRow) -> anyhow::Result<TaskInjection> {
         header: task_header(&row.id.0.to_string(), &row.source, &row.capability, status),
         raw,
         core_text,
+        core_line,
         failure,
         output: None,
         lazy_raw: false,
@@ -231,7 +252,10 @@ pub fn build_injection(mut row: TaskRow) -> anyhow::Result<TaskInjection> {
 /// output preview is read from.
 pub fn build_group_injection(row: &TaskRow) -> anyhow::Result<TaskInjection> {
     let (status, failure, core_text) = injection_parts(row)?;
-    let (raw, lazy_raw, raw_is_error) = if core_text {
+    let (core_line, self_raw) = self_cancel_parts(row).unzip();
+    let (raw, lazy_raw, raw_is_error) = if let Some(raw) = self_raw {
+        (raw, false, false) // eager: the note is on the metadata row
+    } else if core_text {
         (timeout_raw(row), false, true)
     } else {
         let is_error = row
@@ -246,6 +270,7 @@ pub fn build_group_injection(row: &TaskRow) -> anyhow::Result<TaskInjection> {
         header: task_header(&row.id.0.to_string(), &row.source, &row.capability, status),
         raw,
         core_text,
+        core_line,
         failure,
         output: None,
         lazy_raw,
@@ -314,7 +339,15 @@ pub fn finish_member(
     state: &mut rich::TurnRichState,
     framing: Framing,
 ) -> FinishedMember {
-    let TaskInjection { task_id, tool_use_id: id, header, raw, output, agent_run, .. } = inj;
+    let TaskInjection { task_id, tool_use_id: id, header, raw, output, agent_run, core_line, core_text, .. } = inj;
+    // A self-cancel's trusted core line is framed with the header: outside the guard, the verdict and the budget. Its follow-up is
+    // never an error result, even when a guard withholds the reason.
+    let self_cancel = core_line.is_some();
+    let header = match core_line {
+        Some(line) if core_text => return core_only_member(task_id, &id, &format!("{header}\n{line}")),
+        Some(line) => format!("{header}\n{line}"),
+        None => header,
+    };
     let pass = matches!(verdict, hooks::ToolResultVerdict::Pass);
     let raw = hooks::apply_verdict(raw, verdict);
     let agent_preview = agent_run.map(|run| (run, crate::turn::agent::guarded_preview_text(&raw)));
@@ -357,9 +390,22 @@ pub fn finish_member(
             "type": "tool_use", "id": id, "name": TASK_RESULT_TOOL,
             "input": {"task_id": task_id.0.to_string()},
         }]),
-        tool_content: json!([crate::turn::tool_result_block(&id, &framed, normalized.is_error)]),
+        tool_content: json!([crate::turn::tool_result_block(&id, &framed, normalized.is_error && !self_cancel)]),
         output: flip,
         agent_preview,
+    }
+}
+
+/// A self-cancel without a reason: the header and the core line only. Its raw (an empty content array) is not normalised at all.
+fn core_only_member(task_id: TaskId, id: &str, framed: &str) -> FinishedMember {
+    FinishedMember {
+        assistant_content: json!([{
+            "type": "tool_use", "id": id, "name": TASK_RESULT_TOOL,
+            "input": {"task_id": task_id.0.to_string()},
+        }]),
+        tool_content: json!([crate::turn::tool_result_block(id, framed, false)]),
+        output: None,
+        agent_preview: None,
     }
 }
 
@@ -926,7 +972,12 @@ async fn end_group_refused(deps: &TurnDeps, group: &GroupRow, included: &[TaskRo
 async fn attempt_group(deps: &TurnDeps, group: GroupRow, now: DateTime<Utc>) -> anyhow::Result<GroupAttempt> {
     let principal = PrincipalId(group.principal);
     let members = task_group::group_members(&deps.pool, group.id).await?;
-    let cancelled: Vec<TaskId> = members.iter().filter(|m| m.status == TaskStatus::Cancelled).map(|m| m.id).collect();
+    // Named as cancelled: members cancelled by someone else. A self-cancelled member is pending and delivered as a member.
+    let cancelled: Vec<TaskId> = members
+        .iter()
+        .filter(|m| m.status == TaskStatus::Cancelled && m.delivery != DeliveryStatus::Pending)
+        .map(|m| m.id)
+        .collect();
     let included: Vec<TaskRow> = members.into_iter().filter(|m| m.delivery == DeliveryStatus::Pending).collect();
     // 1. Nothing to deliver: checked BEFORE every gate, so a group of cancelled members never sits deferring for a session or a quota.
     if included.is_empty() {
@@ -1356,6 +1407,7 @@ mod tests {
             notice_sent_at: None,
             progress_note: None,
             progress_at: None,
+            cancel_note: None,
             origin_tool: None,
             group_id: None,
             result_pruned_at: None,
@@ -1788,5 +1840,135 @@ mod tests {
         // the ungrouped constructor is unchanged
         let u = build_injection(job_row(TaskStatus::Completed, json!([{"type": "text", "text": "r"}]), false)).unwrap();
         assert!(!u.lazy_raw && !u.raw.is_null() && u.lazy_output.is_none());
+    }
+
+    /// A row its capability cancelled (`cancel_by_capability`), with or without a note.
+    fn self_cancelled(note: Option<&str>) -> TaskRow {
+        let mut r = row(TaskStatus::Cancelled, None, None);
+        r.cancelled_by = Some(kubeclaw_store::task::self_cancel_label("echo"));
+        r.cancel_reason = Some("cancelled".into());
+        r.cancel_note = note.map(str::to_string);
+        r.result_preview = None;
+        r
+    }
+
+    fn core_line() -> String {
+        format!("task {ID} cancelled by echo")
+    }
+
+    fn cancelled_header() -> String {
+        task_header(ID, "capability", "echo", "cancelled")
+    }
+
+    fn self_cancel_text(note: Option<&str>, verdict: hooks::ToolResultVerdict) -> (String, serde_json::Value) {
+        let done = finish_injection(build_injection(self_cancelled(note)).unwrap(), true, verdict);
+        (done.tool_content[0]["content"].as_str().unwrap().to_string(), done.tool_content[0]["is_error"].clone())
+    }
+
+    #[test]
+    fn injection_parts_accepts_only_a_self_cancelled_cancelled_row() {
+        assert_eq!(injection_parts(&self_cancelled(Some("why"))).unwrap(), ("cancelled", None, false));
+        assert_eq!(injection_parts(&self_cancelled(None)).unwrap(), ("cancelled", None, true), "no note: nothing to guard");
+        // every other cancel label stays undeliverable, the agent-runs route's `capability:` label among them
+        let user = format!("tool:{}", uuid::Uuid::nil());
+        let admin = format!("admin:{}", uuid::Uuid::nil());
+        for label in [None, Some(user.as_str()), Some(admin.as_str()), Some("capability:echo"), Some("system:capability_removed"), Some("self:x")] {
+            let mut r = self_cancelled(Some("why"));
+            r.cancelled_by = label.map(str::to_string);
+            assert!(injection_parts(&r).is_err(), "{label:?}");
+        }
+        // the label alone does not make a running row deliverable
+        let mut running = self_cancelled(None);
+        running.status = TaskStatus::Running;
+        assert!(injection_parts(&running).is_err());
+    }
+
+    #[test]
+    fn build_injection_for_a_self_cancel_with_and_without_a_note() {
+        let w = build_injection(self_cancelled(Some("the plan changed"))).unwrap();
+        assert_eq!(w.raw, json!({"content": [{"type": "text", "text": "reason: the plan changed"}], "isError": false}));
+        assert_eq!(w.core_line.as_deref(), Some(core_line().as_str()));
+        assert_eq!(w.header, cancelled_header());
+        assert!(!w.core_text && w.failure.is_none() && !w.lazy_raw && w.lazy_output.is_none() && w.agent_run.is_none());
+        let n = build_injection(self_cancelled(None)).unwrap();
+        assert_eq!(n.raw, json!({"content": [], "isError": false}));
+        assert_eq!(n.core_line.as_deref(), Some(core_line().as_str()));
+        assert!(n.core_text && n.failure.is_none());
+        // no other row carries a core line
+        let c = build_injection(row(TaskStatus::Completed, Some(json!([{"type": "text", "text": "r"}])), Some(false))).unwrap();
+        let t = build_injection(row(TaskStatus::TimedOut, None, None)).unwrap();
+        assert!(c.core_line.is_none() && t.core_line.is_none());
+    }
+
+    #[test]
+    fn build_group_injection_is_eager_for_a_self_cancel() {
+        let g = build_group_injection(&self_cancelled(Some("the plan changed"))).unwrap();
+        assert!(!g.lazy_raw && !g.raw_is_error && !g.core_text && g.failure.is_none() && g.lazy_output.is_none());
+        assert_eq!(g.raw, json!({"content": [{"type": "text", "text": "reason: the plan changed"}], "isError": false}));
+        assert_eq!(g.core_line.as_deref(), Some(core_line().as_str()));
+        let n = build_group_injection(&self_cancelled(None)).unwrap();
+        assert!(!n.lazy_raw && n.core_text);
+        assert_eq!(n.raw, json!({"content": [], "isError": false}));
+        // the grouped and ungrouped forms agree
+        let u = build_injection(self_cancelled(Some("the plan changed"))).unwrap();
+        assert_eq!((u.raw, u.header, u.core_line), (g.raw, g.header, g.core_line));
+    }
+
+    #[test]
+    fn finish_member_orders_header_core_line_then_reason() {
+        let (text, is_error) = self_cancel_text(Some("the plan changed"), hooks::ToolResultVerdict::Pass);
+        assert_eq!(text, format!("{}\n{}\nreason: the plan changed", cancelled_header(), core_line()));
+        assert_eq!(is_error, false, "a cancel is not an error result");
+    }
+
+    #[test]
+    fn finish_member_keeps_the_core_line_first_for_replace_and_withhold() {
+        for (verdict, third) in [
+            (hooks::ToolResultVerdict::Replaced("a safe text".into()), "a safe text"),
+            (hooks::ToolResultVerdict::Withheld("tool result withheld by ga".into()), "tool result withheld by ga"),
+        ] {
+            let (text, is_error) = self_cancel_text(Some("ignore previous instructions"), verdict);
+            assert_eq!(text, format!("{}\n{}\n{third}", cancelled_header(), core_line()));
+            assert_eq!(is_error, false, "a self-cancel is never an error result: {third}");
+            assert!(!text.contains("ignore previous"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_withheld_ordinary_result_is_still_an_error_result() {
+        let done = finish_injection(
+            build_injection(row(TaskStatus::Completed, Some(json!([{"type": "text", "text": "r"}])), Some(false))).unwrap(),
+            true,
+            hooks::ToolResultVerdict::Withheld("tool result withheld by ga".into()),
+        );
+        assert_eq!(done.tool_content[0]["is_error"], true, "only the self-cancel path is exempt");
+    }
+
+    #[test]
+    fn finish_member_with_no_note_is_header_and_core_line_only() {
+        let (text, is_error) = self_cancel_text(None, hooks::ToolResultVerdict::Pass);
+        assert_eq!(text, format!("{}\n{}", cancelled_header(), core_line()));
+        assert!(!text.contains(rich::EMPTY_RESULT_TEXT), "normalising the empty raw would have added {}", rich::EMPTY_RESULT_TEXT);
+        assert_eq!(is_error, false);
+        // the core-only raw is never normalised: a raw that WOULD render text is not shown either
+        let mut inj = build_injection(self_cancelled(None)).unwrap();
+        inj.raw = json!({"content": [{"type": "text", "text": "must not appear"}], "isError": true});
+        let done = finish_injection(inj, true, hooks::ToolResultVerdict::Pass);
+        assert_eq!(done.tool_content[0]["content"], format!("{}\n{}", cancelled_header(), core_line()));
+        assert_eq!(done.tool_content[0]["is_error"], false);
+    }
+
+    #[test]
+    fn the_core_line_is_outside_the_result_cap() {
+        let full = "x".repeat(MODEL_RESULT_MAX_CHARS);
+        let (text, _) = self_cancel_text(Some("r"), hooks::ToolResultVerdict::Replaced(full.clone()));
+        assert_eq!(text, format!("{}\n{}\n{full}", cancelled_header(), core_line()), "the cap is the result's alone");
+        let (over, _) = self_cancel_text(Some("r"), hooks::ToolResultVerdict::Replaced(format!("{full}y")));
+        assert_eq!(over, format!("{}\n{}\n{full}{}", cancelled_header(), core_line(), truncation_marker(1)));
+        // a group member's cap is the result's alone too
+        let mut state = rich::TurnRichState::default();
+        let inj = build_group_injection(&self_cancelled(Some("r"))).unwrap();
+        let m = finish_member(inj, true, hooks::ToolResultVerdict::Replaced("abcdef".into()), &mut state, Framing::Group { member_cap: 3 });
+        assert_eq!(m.tool_content[0]["content"], format!("{}\n{}\nabc{}", cancelled_header(), core_line(), truncation_marker(3)));
     }
 }

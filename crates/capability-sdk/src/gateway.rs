@@ -389,7 +389,7 @@ pub struct TaskState {
     pub ended_at: Option<String>,
     /// Why the task ended, if it has.
     pub end_reason: Option<String>,
-    /// Who ended the task, if the gateway says.
+    /// Who ended the task, if the gateway says: `user`, `operator`, `capability` (the capability cancelled its own task) or `system`.
     pub actor: Option<String>,
 }
 
@@ -523,6 +523,25 @@ impl Tasks {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .ok_or_else(malformed)
+    }
+
+    /// Cancels this capability's own running task (`POST /v1/tasks/{external_id}/cancel`) and returns the task as the read shows
+    /// it. With a `reason` (1 to 200 characters, sent as given) the user is told why; without one the request has no body. A task
+    /// that is over is [`GatewayError::TaskEnded`]; one that is not this capability's is [`GatewayError::NotFound`].
+    pub async fn cancel(
+        &self,
+        external_id: &str,
+        reason: Option<&str>,
+    ) -> Result<TaskState, GatewayError> {
+        non_empty_task_id(external_id)?;
+        let mut req = self.request(
+            reqwest::Method::POST,
+            &format!("/{}/cancel", segment(external_id)),
+        )?;
+        if let Some(reason) = reason {
+            req = req.json(&json!({"reason": reason}));
+        }
+        send_json(req).await.map(|(_, v)| v).map_err(tasks_error)
     }
 
     /// Lists this capability's tasks, newest first, one page at a time (`GET /v1/tasks`).

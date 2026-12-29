@@ -275,6 +275,30 @@ async fn completed_failed_cancelled_and_timed_out_rows_read_their_end_vocabulary
 }
 
 #[tokio::test]
+async fn a_self_cancelled_task_reads_actor_capability() {
+    let gw = world().await;
+    new_task(&gw, "echo", "sc-1").await;
+    assert!(matches!(
+        task::cancel_by_capability(&gw.pool, "echo", "sc-1", Some("secret reason text"))
+            .await
+            .unwrap(),
+        task::CapabilityCancelOutcome::Cancelled(_)
+    ));
+    let (s, b, _) = send(&gw, "GET", "/v1/tasks/sc-1", Some(&gw.svc_token)).await;
+    assert_eq!(s, 200);
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(keys(&v), READ_KEYS);
+    assert_eq!(v["status"], "cancelled");
+    assert_eq!(v["end_reason"], "cancelled");
+    assert_eq!(v["actor"], "capability");
+    assert!(v["ended_at"].is_string());
+    assert!(
+        !b.contains("secret reason"),
+        "the read never carries the reason: {b}"
+    );
+}
+
+#[tokio::test]
 async fn an_overdue_running_task_reads_timed_out_without_ended_at_and_the_sweep_writes_the_same_status(
 ) {
     let gw = world().await;
@@ -1019,7 +1043,7 @@ async fn extend_is_409_when_the_user_is_disabled_or_lost_the_capability_grant() 
 }
 
 #[tokio::test]
-async fn an_erased_task_id_answers_the_one_empty_404_on_all_five_routes() {
+async fn an_erased_task_id_answers_the_one_empty_404_on_every_task_route() {
     let gw = world().await;
     let erased = new_task(&gw, "echo", "erased-one").await;
     task::admin_cancel_task(&gw.pool, erased, PrincipalId(gw.user))
@@ -1066,6 +1090,7 @@ async fn an_erased_task_id_answers_the_one_empty_404_on_all_five_routes() {
             ("complete", r#"{"content": [], "isError": false}"#),
             ("progress", r#"{"note": "halfway"}"#),
             ("delegation", "{}"),
+            ("cancel", r#"{"reason": "x"}"#),
         ] {
             outs.push(post_body(&gw, &format!("/v1/tasks/{ext}/{route}"), t, body).await);
         }

@@ -1,5 +1,6 @@
-//! `GET /v1/tasks/:external_id` (a capability reads the state of its own task) and `POST /v1/tasks/:external_id/extend`
-//! (it moves the deadline of its own running task later).
+//! `GET /v1/tasks/:external_id` (a capability reads the state of its own task), `POST /v1/tasks/:external_id/extend`
+//! (it moves the deadline of its own running task later) and `POST /v1/tasks/:external_id/cancel` (it ends its own running
+//! task as `cancelled`, with an optional reason the tool output rules filter before it is stored).
 //!
 //! The handler reuses the pipeline pieces of [`super::tasks`], so an unknown id, another capability's id and an erased
 //! row all leave through the one shared empty 404. The answer carries the EFFECTIVE status (a running row past its
@@ -9,22 +10,26 @@
 use super::agent_runs_bg::{digits, query_pairs, BAD_CURSOR_TEXT, BAD_LIMIT_TEXT, BAD_QUERY_TEXT};
 use super::error::Reason;
 use super::permits::Pool;
-use super::tasks::{admit_caller, check_id, check_kind_and_via, not_found, Refusal};
+use super::tasks::{admit_caller, check_id, check_kind_and_via, not_found, Caller, Refusal};
 use super::wire::{has_duplicate_top_level_key, read_capped_body_with};
 use super::{authenticate, internal, GatewayState};
 use crate::admin::pagination::{
     decode_cursor, parse_ts_id, ts_id_key, Page, DEFAULT_LIMIT, MAX_LIMIT,
 };
+use crate::output_rules::{Hit, Shape, WITHHELD};
 use crate::task::cap_notice;
+use crate::task::store_result::{record_pass, AuditSubject, Writer};
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{header::CACHE_CONTROL, HeaderMap, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
+use kubeclaw_broker::DelegationClaims;
 use kubeclaw_policy::{AuthzRequest, Decision, ResourceRef, Verb};
 use kubeclaw_store::task::{
-    self, ExtendOutcome, OwnListStatus, OwnTaskView, TaskRow, TaskStatus, MAX_DEADLINE_SECONDS,
+    self, CapabilityCancelOutcome, ExtendOutcome, OwnListStatus, OwnTaskView, TaskRow, TaskStatus,
+    MAX_DEADLINE_SECONDS,
 };
 use kubeclaw_store::ChannelInstanceId;
 use serde_json::{json, Value};
@@ -48,7 +53,7 @@ pub(crate) const READ_END_REASONS: &[&str] = &[
 ];
 
 /// Every non-null `actor` the read can answer.
-pub(crate) const READ_ACTORS: &[&str] = &["user", "operator", "system"];
+pub(crate) const READ_ACTORS: &[&str] = &["user", "operator", "capability", "system"];
 
 /// The effective state of one task as the read presents it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -425,6 +430,208 @@ async fn extend_run(
     Ok(([(CACHE_CONTROL, "no-store")], Json(body)).into_response())
 }
 
+/// Body cap of `cancel`: the progress cap.
+pub(crate) const CANCEL_BODY_CAP_BYTES: usize = super::tasks::PROGRESS_BODY_CAP_BYTES;
+
+/// The `400` text of a reason outside the description rule.
+const CANCEL_REASON_TEXT: &str =
+    "invalid_request_error: reason must be 1 to 200 characters with no control characters";
+
+/// The cancel body, in memory, before any database access. Zero bytes is no reason; otherwise a JSON object whose only
+/// member is an optional `reason` string, trimmed, that satisfies the description rule. Order: not JSON, not an object,
+/// duplicate key, unknown member, not a string, the description rule.
+pub(crate) fn parse_cancel_body(body: &[u8]) -> Result<Option<String>, Reason> {
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let v: Value = serde_json::from_slice(body)
+        .map_err(|_| Reason::InvalidRequest("invalid_request_error: body is not valid JSON"))?;
+    let obj = v.as_object().ok_or(Reason::InvalidRequest(
+        "invalid_request_error: body must be a JSON object",
+    ))?;
+    if has_duplicate_top_level_key(body) {
+        return Err(Reason::InvalidRequest(
+            "invalid_request_error: duplicate keys in the request body",
+        ));
+    }
+    if obj.keys().any(|k| k != "reason") {
+        return Err(Reason::InvalidRequest(
+            "invalid_request_error: unknown field in the request body",
+        ));
+    }
+    let Some(member) = obj.get("reason") else {
+        return Ok(None);
+    };
+    let reason = member
+        .as_str()
+        .ok_or(Reason::InvalidRequest(
+            "invalid_request_error: reason must be a string",
+        ))?
+        .trim();
+    if !task::valid_description(reason) {
+        return Err(Reason::InvalidRequest(CANCEL_REASON_TEXT));
+    }
+    Ok(Some(reason.to_string()))
+}
+
+pub(crate) async fn cancel_handler(
+    State(state): State<Arc<GatewayState>>,
+    Path(external_id): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    match cancel_run(&state, &external_id, headers, body).await {
+        Ok(resp) => resp,
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// Refusal order: the body (400, no row read), unknown or foreign or erased (404), ended or overdue (409). The reason goes
+/// through the tool output rules before the write; the store writes the cancel and its audit row in one transaction.
+/// Unlike `extend`, the route does not re-check that the user may still run or that the grant holds: cancelling lends no
+/// time, so a disabled user's task is cancelled and its follow-up is refused at delivery.
+async fn cancel_run(
+    state: &Arc<GatewayState>,
+    external_id: &str,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, Refusal> {
+    let pre_auth = state.take_pre_auth()?;
+    let claims = authenticate(state, &headers).inspect_err(|r| {
+        tracing::warn!(
+            reason = r.code(),
+            "gateway task cancel refused before a verified principal"
+        );
+    })?;
+    let _permit = state.take_route(Pool::Other, &claims)?;
+    drop(pre_auth);
+    check_id(external_id)?;
+    let identity = check_kind_and_via(state, &claims, "task-probe").await?;
+    let bytes = read_capped_body_with(state, &headers, body, CANCEL_BODY_CAP_BYTES).await?;
+    let reason = parse_cancel_body(&bytes)?;
+    let caller = admit_caller(state, &claims, identity, |u| u.tasks).await?;
+    let found =
+        task::find_by_external_id(&state.pool, "capability", &caller.capability, external_id)
+            .await
+            .map_err(internal("gateway task cancel failed"))?;
+    let Some(row) = found.filter(|r| !cap_notice::is_erased(r)) else {
+        return Err(not_found(state, &claims, &caller).await);
+    };
+    // An ended row is refused before the scan; an overdue one (and a race) is refused by the store, on the database clock.
+    if row.status != TaskStatus::Running {
+        return Err(Reason::TaskNotRunning.into());
+    }
+    let note = filter_reason(state, &row, reason).await;
+    let outcome = task::cancel_by_capability(
+        &state.pool,
+        &caller.capability,
+        external_id,
+        note.text.as_deref(),
+    )
+    .await
+    .map_err(internal("gateway task cancel failed"))?;
+    let row = match outcome {
+        CapabilityCancelOutcome::Cancelled(row) => row,
+        CapabilityCancelOutcome::NotRunning => return Err(Reason::TaskNotRunning.into()),
+        CapabilityCancelOutcome::NotFound => return Err(not_found(state, &claims, &caller).await),
+    };
+    note.record(state, &row).await;
+    cancel_answer(state, &claims, &caller, &row).await
+}
+
+/// The reason as the tool output rules left it, with what the audit rows of the pass need.
+struct CancelNote {
+    text: Option<String>,
+    tool: Option<String>,
+    hits: Vec<Hit>,
+    overrun: bool,
+    /// The redaction left a string the description rule refuses, so the fixed withheld text was stored.
+    unfit: bool,
+}
+
+/// Scans the reason as plain text with the rules of the task's tool. A withhold, a non-text result and a redaction that
+/// leaves the description rule are all stored as the fixed withheld text: never the raw reason.
+async fn filter_reason(state: &GatewayState, row: &TaskRow, reason: Option<String>) -> CancelNote {
+    let tool = Writer::for_row(row).tool;
+    let Some(reason) = reason else {
+        return CancelNote {
+            text: None,
+            tool,
+            hits: Vec::new(),
+            overrun: false,
+            unfit: false,
+        };
+    };
+    let applied = state
+        .output_rules()
+        .apply(Value::String(reason), Shape::Plain, tool.as_deref())
+        .await;
+    let unfit = matches!(&applied.value, Value::String(s) if !task::valid_description(s));
+    let text = match applied.value {
+        Value::String(s) if task::valid_description(&s) => s,
+        _ => WITHHELD.to_string(),
+    };
+    CancelNote {
+        text: Some(text),
+        tool,
+        hits: applied.hits,
+        overrun: applied.overrun,
+        unfit,
+    }
+}
+
+impl CancelNote {
+    /// The audit rows of the pass, after the cancel committed (best effort, as for a completion).
+    async fn record(&self, state: &GatewayState, row: &TaskRow) {
+        let subject = AuditSubject {
+            principal: Some(row.principal.0),
+            subject: format!("task:{}", row.id.0),
+            tool: self.tool.clone(),
+            agent_run: None,
+        };
+        record_pass(
+            &state.pool,
+            self.tool.as_deref(),
+            &self.hits,
+            self.overrun,
+            &subject,
+        )
+        .await;
+        if self.unfit {
+            crate::task::store_result::record_cap_withhold(
+                &state.pool,
+                &subject,
+                self.tool.as_deref().unwrap_or("-"),
+                &format!(
+                    "task:{} reason over the stored length after redaction",
+                    row.id.0
+                ),
+            )
+            .await;
+        }
+    }
+}
+
+/// The `200`: the read's object of the cancelled task, read fresh; then the task's activity settles.
+async fn cancel_answer(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+    caller: &Caller,
+    row: &TaskRow,
+) -> Result<Response, Refusal> {
+    let view = task::own_view(&state.pool, &caller.capability, &row.external_id)
+        .await
+        .map_err(internal("gateway task cancel failed"))?;
+    let Some((view, s)) = view.and_then(|v| state_view(&v).map(|s| (v, s))) else {
+        return Err(not_found(state, claims, caller).await);
+    };
+    if let Some(hub) = state.activity() {
+        crate::task::report_task_settled(hub, row);
+    }
+    let body = item_json(&view, &s);
+    Ok(([(CACHE_CONTROL, "no-store")], Json(body)).into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,6 +719,8 @@ mod tests {
             (Some("anonymous"), Some("system:anonymous")),
             (Some("task_limit"), Some("system:task_limit")),
             (Some("parent_ended"), Some("system:parent_ended")),
+            (Some("cancelled"), Some("capability-self:echo")),
+            (Some("cancelled"), Some("capability:echo")),
             (None, None),
         ];
         for (reason, by) in causes {
@@ -603,7 +812,85 @@ mod tests {
         ] {
             assert!(READ_END_REASONS.contains(&r.as_str()), "{}", r.as_str());
         }
-        assert!(!READ_ACTORS.contains(&"capability"));
+        assert!(READ_ACTORS.contains(&"capability"));
+    }
+
+    #[test]
+    fn parse_cancel_body_table() {
+        let texts = [
+            "invalid_request_error: body is not valid JSON",
+            "invalid_request_error: body must be a JSON object",
+            "invalid_request_error: duplicate keys in the request body",
+            "invalid_request_error: unknown field in the request body",
+            "invalid_request_error: reason must be a string",
+            "invalid_request_error: reason must be 1 to 200 characters with no control characters",
+        ];
+        let refused = |b: &[u8]| match parse_cancel_body(b) {
+            Err(Reason::InvalidRequest(t)) => t,
+            other => panic!("{:?}: {other:?}", String::from_utf8_lossy(b)),
+        };
+        let reason = |b: &str| parse_cancel_body(b.as_bytes()).unwrap();
+        // No reason.
+        assert_eq!(reason(""), None);
+        assert_eq!(reason("{}"), None);
+        assert_eq!(reason(" { } "), None);
+        // A reason, trimmed.
+        assert_eq!(reason(r#"{"reason":"x"}"#), Some("x".to_string()));
+        assert_eq!(reason(r#"{"reason":" x "}"#), Some("x".to_string()));
+        assert_eq!(reason(r#"{"reason":"\tx\n"}"#), Some("x".to_string()));
+        // Each text, in order; a body with two faults answers the earlier one.
+        let table: [(&[u8], usize); 20] = [
+            (b"nope", 0),
+            (b" ", 0),
+            (b"{\"reason\": \"\xff\"}", 0),
+            (b"[{\"reason\": \"x\"}]", 1),
+            (b"\"x\"", 1),
+            (b"null", 1),
+            (b"{\"reason\": 1, \"reason\": 2}", 2),
+            (b"{\"reason\": \"x\", \"Reason\": \"y\"}", 2),
+            (b"{\"why\": 1, \"why\": 2}", 2),
+            (b"{\"reason\": \"x\", \"why\": 1}", 3),
+            (b"{\"reason\": 1, \"why\": 1}", 3),
+            (b"{\"reason\": null}", 4),
+            (b"{\"reason\": 7}", 4),
+            (b"{\"reason\": [\"x\"]}", 4),
+            (b"{\"reason\": \"   \"}", 5),
+            (b"{\"reason\": \"\"}", 5),
+            (b"{\"reason\": \"a\\u0007b\"}", 5),
+            (b"{\"reason\": \"a\\nb\"}", 5),
+            (b"{\"reason\": \"a\\u2028b\"}", 5),
+            (b"{\"reason\": \"a\\u0000b\"}", 5),
+        ];
+        for (body, i) in table {
+            assert_eq!(
+                refused(body),
+                texts[i],
+                "{:?}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        // 200 characters pass and 201 do not, counted in characters (multibyte: more than 200 bytes).
+        for c in ["x", "\u{e9}", "\u{1f600}"] {
+            let ok = c.repeat(200);
+            assert_eq!(
+                reason(&json!({ "reason": ok }).to_string()),
+                Some(ok.clone()),
+                "{c}"
+            );
+            let long = c.repeat(201);
+            assert_eq!(
+                refused(json!({ "reason": long }).to_string().as_bytes()),
+                texts[5],
+                "{c}"
+            );
+        }
+        // Padding does not count: the trimmed text is judged.
+        let padded = format!("  {}  ", "x".repeat(200));
+        assert_eq!(
+            reason(&json!({ "reason": padded }).to_string()),
+            Some("x".repeat(200))
+        );
+        assert_eq!(CANCEL_BODY_CAP_BYTES, 4 * 1024);
     }
 
     #[test]
@@ -715,6 +1002,7 @@ mod tests {
             notice_sent_at: None,
             progress_note: None,
             progress_at: None,
+            cancel_note: None,
             origin_tool: None,
             group_id: None,
             result_pruned_at: None,
@@ -888,6 +1176,21 @@ mod tests {
     }
 
     #[test]
+    fn read_actors_contains_capability_and_item_json_keeps_it() {
+        assert_eq!(READ_ACTORS, ["user", "operator", "capability", "system"]);
+        let v = view(
+            TaskStatus::Cancelled,
+            false,
+            Some("cancelled"),
+            Some("capability-self:echo"),
+            "c",
+        );
+        let s = state_view(&v).unwrap();
+        assert_eq!(s.actor, Some("capability"));
+        assert_eq!(item_json(&v, &s)["actor"], "capability");
+    }
+
+    #[test]
     fn item_vocabulary_is_closed() {
         let v = view(TaskStatus::Cancelled, false, None, None, "c");
         let s = TaskState {
@@ -898,7 +1201,12 @@ mod tests {
         };
         let item = item_json(&v, &s);
         assert_eq!(item["end_reason"], "other");
-        assert_eq!(item["actor"], "system");
+        assert_eq!(item["actor"], "capability");
+        let s = TaskState {
+            actor: Some("robot"),
+            ..s
+        };
+        assert_eq!(item_json(&v, &s)["actor"], "system");
         let s = TaskState {
             end_reason: Some("deadline"),
             actor: Some("operator"),

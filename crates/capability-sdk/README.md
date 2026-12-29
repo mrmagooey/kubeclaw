@@ -13,7 +13,7 @@ Use `rev = "<sha>"` until the v0.1.0 tag exists.
 |---------|------|
 | (none)  | `VerifyingKeyRing` (verification, JWKS), `IdentityClaims`, `GroupClaim`, `PrincipalClaims`, `bearer_token`, the typed `hooks` |
 | `fetch` | `KeyClient`: fetches the broker's `/keys` (10 s timeout, 1 MiB cap) and refreshes on an unknown key id (single-flight, at most once per 5 s) |
-| `gateway` | `TaskDelegation` (mints and refreshes the task delegation of a task, single-flight) and `AgentRuns` (start, wait for, list and cancel background agent runs under that task) and `Tasks` (get, extend and list the capability's own tasks) and `Notices` (send a notice to a user who switched notices on for the capability), with the typed `GatewayError`. Implies `fetch` |
+| `gateway` | `TaskDelegation` (mints and refreshes the task delegation of a task, single-flight) and `AgentRuns` (start, wait for, list and cancel background agent runs under that task) and `Tasks` (get, extend, list and cancel the capability's own tasks) and `Notices` (send a notice to a user who switched notices on for the capability), with the typed `GatewayError`. Implies `fetch` |
 | `mint`  | `KeyRing`, a signing key ring. Authors do not need this: only the broker signs tokens in production; the capability conformance harness and tests use it |
 
 ```rust

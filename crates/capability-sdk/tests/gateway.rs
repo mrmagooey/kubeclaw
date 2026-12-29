@@ -724,6 +724,77 @@ async fn delegation_and_agent_runs_error_mapping_is_unchanged() {
 }
 
 #[tokio::test]
+async fn tasks_cancel_sends_the_path_and_the_optional_body() {
+    let (fake, url) = serve().await;
+    let tasks = Tasks::new(http(), format!("{url}/"), "svc-TOKEN");
+    fake.push(reply(200, task_json("t1", "cancelled")));
+    let t = tasks.cancel("t1", None).await.unwrap();
+    assert_eq!(t.status, "cancelled");
+    let r = fake.recs().pop().unwrap();
+    assert_eq!(
+        (r.method.as_str(), r.path.as_str()),
+        ("POST", "/v1/tasks/t1/cancel")
+    );
+    assert_eq!(r.header("x-kubeclaw-delegation"), Some("svc-TOKEN"));
+    assert!(r.body.is_empty(), "a body was sent without a reason");
+    fake.push(reply(200, task_json("a b", "cancelled")));
+    tasks.cancel("a b", Some(" x ")).await.unwrap();
+    let r = fake.recs().pop().unwrap();
+    assert_eq!(r.path, "/v1/tasks/a%20b/cancel");
+    assert_eq!(r.json(), json!({"reason": " x "}));
+}
+
+#[tokio::test]
+async fn tasks_cancel_maps_the_refusals() {
+    let (fake, url) = serve().await;
+    let tasks = Tasks::new(http(), &url, "svc-1");
+    fake.push(err(409, "task_not_running: over"));
+    assert!(matches!(
+        tasks.cancel("t1", None).await,
+        Err(GatewayError::TaskEnded)
+    ));
+    fake.push(err(401, "task_ended: over"));
+    assert!(matches!(
+        tasks.cancel("t1", None).await,
+        Err(GatewayError::TaskEnded)
+    ));
+    fake.push(empty(404));
+    assert!(matches!(
+        tasks.cancel("t1", None).await,
+        Err(GatewayError::NotFound)
+    ));
+    fake.push(err(
+        400,
+        "invalid_request_error: reason must be 1 to 200 characters with no control characters",
+    ));
+    assert!(matches!(
+        tasks.cancel("t1", Some("")).await,
+        Err(GatewayError::Refused { status: 400, .. })
+    ));
+    fake.push(err(429, "concurrency_cap: busy"));
+    assert!(matches!(
+        tasks.cancel("t1", None).await,
+        Err(GatewayError::RateLimited { .. })
+    ));
+    fake.push(reply(200, json!({"other": 1})));
+    assert!(matches!(
+        tasks.cancel("t1", None).await,
+        Err(GatewayError::Transport(_))
+    ));
+}
+
+#[tokio::test]
+async fn an_empty_id_sends_no_request_for_cancel() {
+    let (fake, url) = serve().await;
+    let tasks = Tasks::new(http(), &url, "svc-1");
+    match tasks.cancel("", Some("x")).await {
+        Err(GatewayError::Transport(m)) => assert!(m.contains("task id is empty"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(fake.recs().is_empty());
+}
+
+#[tokio::test]
 async fn tasks_get_extend_list_against_the_fake() {
     let (fake, url) = serve().await;
     let tasks = Tasks::new(http(), format!("{url}/"), "svc-TOKEN");

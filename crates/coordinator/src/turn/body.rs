@@ -725,7 +725,7 @@ async fn inject_task_followups(
                 }
             }
             // Spec 6.3: the result guard runs on the RAW result, inside this turn, BEFORE anything is persisted. A core
-            // timeout text skips it. An Err here (infrastructure) fails the turn before anything is persisted: the rows stay
+            // text (a timeout, a self-cancel with no reason) skips it; a self-cancel's raw is its reason alone, never its core line. An Err here (infrastructure) fails the turn before anything is persisted: the rows stay
             // pending, the worker defers, and the redelivery is guarded again. The budget is split across the n members.
             let verdict = if inj.core_text {
                 hooks::ToolResultVerdict::Pass

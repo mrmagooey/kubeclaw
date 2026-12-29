@@ -59,14 +59,27 @@ async fn every_writer_maps_as_the_table_says() {
     assert!(row.cancelled_by.as_deref().unwrap().starts_with("api:"));
     assert_eq!(pair(&row), ("cancelled", "user"));
 
-    // A cancel labelled by a capability and a system cancel with a reason fall to the catch-all.
+    // A cancel labelled by a capability (the agent-runs route, or a capability ending its own task) reads as the capability;
+    // a system cancel with a reason falls to the catch-all.
     let t = mark_ended(&pool, p, "label").await;
     task::cancel_task_labelled(&pool, t.id, p, "capability:echo", "capability:echo")
         .await
         .unwrap();
     let row = stored(&pool, t.id).await;
     assert_eq!(row.cancelled_by.as_deref(), Some("capability:echo"));
-    assert_eq!(pair(&row), ("other", "system"));
+    assert_eq!(pair(&row), ("cancelled", "capability"));
+
+    // A capability ending its own task.
+    let t = mark_ended(&pool, p, "self-cancel").await;
+    assert!(matches!(
+        task::cancel_by_capability(&pool, "echo", "self-cancel", Some("done early"))
+            .await
+            .unwrap(),
+        task::CapabilityCancelOutcome::Cancelled(_)
+    ));
+    let row = stored(&pool, t.id).await;
+    assert_eq!(row.cancelled_by.as_deref(), Some("capability-self:echo"));
+    assert_eq!(pair(&row), ("cancelled", "capability"));
 
     let t = mark_ended(&pool, p, "sys").await;
     assert!(task::cancel_task_system(&pool, t.id, "agent_start_failed")

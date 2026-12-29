@@ -103,3 +103,4 @@ docs_schedule_controls
 docs_task_listing
 docs_capability_notices
 docs_notice_grants
+docs_self_cancel

@@ -379,10 +379,9 @@ fn project_state_has_the_row_the_bullet_the_statements_and_the_four_risks() {
         [numbers[0], numbers[0] + 1, numbers[0] + 2, numbers[0] + 3],
         "the four risks are consecutive, in the order of the spec"
     );
-    assert_eq!(
-        highest_risk(&raw),
-        numbers[3],
-        "the last of the four is the highest accepted risk"
+    assert!(
+        highest_risk(&raw) >= numbers[3],
+        "the last of the four is not above the highest accepted risk"
     );
     let needles: [&[&str]; 4] = [
         &[

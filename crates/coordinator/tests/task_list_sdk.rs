@@ -256,6 +256,27 @@ async fn a_cancelled_task_gives_task_ended_on_extend() {
 }
 
 #[tokio::test]
+async fn the_sdk_cancels_through_the_real_router() {
+    let gw = world().await;
+    new_task(&gw, "echo", "t").await;
+    let tasks = client(&gw, &gw.svc_token);
+    let t = tasks.cancel("t", Some("no longer needed")).await.unwrap();
+    assert_eq!(
+        (t.status.as_str(), t.actor.as_deref(), t.is_over()),
+        ("cancelled", Some("capability"), true)
+    );
+    assert_eq!(tasks.get("t").await.unwrap(), t);
+    assert!(matches!(
+        tasks.cancel("t", None).await,
+        Err(GatewayError::TaskEnded)
+    ));
+    assert!(matches!(
+        tasks.cancel("nope", None).await,
+        Err(GatewayError::NotFound)
+    ));
+}
+
+#[tokio::test]
 async fn list_filters_by_status() {
     let gw = world().await;
     new_task(&gw, "echo", "live").await;
