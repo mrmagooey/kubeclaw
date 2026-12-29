@@ -368,7 +368,7 @@ async fn cancel_with_and_without_a_reason_answers_the_read_object() {
 #[tokio::test]
 async fn cancel_refusals_match_extend() {
     let w = world().await;
-    running(&w, "t-1").await;
+    let t1 = running(&w, "t-1").await;
     let path = "/v1/tasks/t-1/cancel";
     let body = Some(&b"{}"[..]);
     assert_eq!(send(&w, "POST", path, None, body).await.0, 401, "no token");
@@ -432,10 +432,7 @@ async fn cancel_refusals_match_extend() {
         .execute(&w.pool)
         .await
         .unwrap();
-    assert_eq!(
-        row_of(&w, running(&w, "t-2").await.id).await.status,
-        TaskStatus::Running
-    );
+    assert_eq!(row_of(&w, t1.id).await.status, TaskStatus::Running);
     // Control: restored, the same call succeeds.
     assert_eq!(cancel(&w, "t-1", "{}").await.0, 200);
 }
@@ -903,6 +900,18 @@ async fn rules_redact_and_withhold_the_reason_before_it_is_stored() {
     assert_eq!(
         row_of(&w, grown.id).await.cancel_note.as_deref(),
         Some(WITHHELD)
+    );
+    // The withhold is audited as a deny row, beside the redaction's own row.
+    let withheld_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT resource, verdict FROM authz_audit WHERE resource = 'tool_output_rule:-' AND reason LIKE $1",
+    )
+    .bind(format!("scan overrun: echo__grow (task:{} %", grown.id.0))
+    .fetch_all(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        withheld_rows,
+        vec![("tool_output_rule:-".to_string(), "deny".to_string())]
     );
     // Control: a rule for another tool does not apply, and the note is stored as given.
     let other = running_from(&w, "o-1", "other").await;

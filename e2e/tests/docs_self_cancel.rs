@@ -200,7 +200,7 @@ fn admin_api_and_install_state_the_keys_and_the_route() {
         ADMIN,
         &admin,
         &[
-            "`cancelled_by_capability` (the name of the capability that cancelled its own task with `POST /v1/tasks/<external_id>/cancel`, or `null`; always present)",
+            "`cancelled_by_capability` (the name of the capability that cancelled its own task with `POST /v1/tasks/<external_id>/cancel`, or cancelled a child of its agent run through `POST /v1/agent-runs/<id>/cancel`, or `null`; always present)",
             "`cancel_note` (the reason it gave, as the tool output rules left it, or `null`; always present;",
             "`cancelled_by` stays a user reference and is `null` for such a cancel.",
             "A cancelled task whose capability cancelled it carries a `delivery`",

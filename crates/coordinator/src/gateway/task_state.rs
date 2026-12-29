@@ -545,6 +545,8 @@ struct CancelNote {
     tool: Option<String>,
     hits: Vec<Hit>,
     overrun: bool,
+    /// The redaction left a string the description rule refuses, so the fixed withheld text was stored.
+    unfit: bool,
 }
 
 /// Scans the reason as plain text with the rules of the task's tool. A withhold, a non-text result and a redaction that
@@ -557,12 +559,14 @@ async fn filter_reason(state: &GatewayState, row: &TaskRow, reason: Option<Strin
             tool,
             hits: Vec::new(),
             overrun: false,
+            unfit: false,
         };
     };
     let applied = state
         .output_rules()
         .apply(Value::String(reason), Shape::Plain, tool.as_deref())
         .await;
+    let unfit = matches!(&applied.value, Value::String(s) if !task::valid_description(s));
     let text = match applied.value {
         Value::String(s) if task::valid_description(&s) => s,
         _ => WITHHELD.to_string(),
@@ -572,6 +576,7 @@ async fn filter_reason(state: &GatewayState, row: &TaskRow, reason: Option<Strin
         tool,
         hits: applied.hits,
         overrun: applied.overrun,
+        unfit,
     }
 }
 
@@ -592,6 +597,18 @@ impl CancelNote {
             &subject,
         )
         .await;
+        if self.unfit {
+            crate::task::store_result::record_cap_withhold(
+                &state.pool,
+                &subject,
+                self.tool.as_deref().unwrap_or("-"),
+                &format!(
+                    "task:{} reason over the stored length after redaction",
+                    row.id.0
+                ),
+            )
+            .await;
+        }
     }
 }
 

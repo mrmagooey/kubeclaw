@@ -789,6 +789,9 @@ fn a_self_cancel_after_the_end_and_for_a_foreign_id_is_refused() -> Result<()> {
     let (cancelled, completed) = (unique("bg-cancelled"), unique("bg-completed"));
     env.start_task(&conv, &cancelled, 3600, "cancelled twice")?;
     env.start_task(&conv, &completed, 3600, "completed then cancelled")?;
+    // Every task is started before the first cancel, so no follow-up turn can contend with a `say`.
+    let running = unique("bg-running");
+    env.start_task(&conv, &running, 3600, "bad body")?;
     let (status, body) = env.cancel(&env.svc_echo, &cancelled, None)?;
     assert_eq!(status, 200, "{body}");
     let (status, body) = env.cancel(&env.svc_echo, &cancelled, Some("again"))?;
@@ -799,9 +802,12 @@ fn a_self_cancel_after_the_end_and_for_a_foreign_id_is_refused() -> Result<()> {
     assert_eq!((status, error_code(&body).as_str()), (409, "task_not_running"), "{body}");
     let (status, body) = env.cancel(&env.svc_echo, &unique("bg-unknown"), None)?;
     assert_eq!((status, body.as_str()), (404, ""), "an unknown id is the empty 404");
-    // An unknown member is a 400 and changes nothing: a fresh running task stays running.
-    let running = unique("bg-running");
-    env.start_task(&conv, &running, 3600, "bad body")?;
+    // Another capability's token on echo's running task is the same empty 404, and the task stays running.
+    let summarise = mint_service_token(&env.admin, "summarise")?;
+    let (status, body) = env.cancel(&summarise, &running, Some("not yours"))?;
+    assert_eq!((status, body.as_str()), (404, ""), "a foreign id is the empty 404");
+    assert_eq!(env.task_column(&running, "status")?, "running");
+    // An unknown member is a 400 and changes nothing: the running task stays running.
     let (status, body) = env.gateway(
         &format!("/v1/tasks/{running}/cancel"),
         &env.svc_echo,
@@ -809,5 +815,8 @@ fn a_self_cancel_after_the_end_and_for_a_foreign_id_is_refused() -> Result<()> {
     )?;
     assert_eq!(status, 400, "{body}");
     assert_eq!(env.task_column(&running, "status")?, "running");
+    // Do not end the test while the follow-ups are in flight.
+    env.wait_delivered(&cancelled)?;
+    env.wait_delivered(&completed)?;
     Ok(())
 }
