@@ -1,6 +1,7 @@
 //! A task that becomes `cancelled` writes its `on_task_complete` event rows in the cancelling transaction or statement, except when
-//! a principal erase cancels it (docs/specs/2026-12-29-v2-task-cancel-events.md 4.1 to 4.4). The batch sweeps are covered with the
-//! path scan; this file holds the paths that already hold a transaction, the refused insert and the conversation trigger.
+//! a principal erase cancels it (docs/specs/2026-12-29-v2-task-cancel-events.md 4.1 to 4.4): the paths that already hold a
+//! transaction, the refused insert, the conversation trigger and the batch sweeps. The list of paths is pinned by
+//! `task_cancel_paths_scan.rs`.
 use kubeclaw_store::conversation::{erase, load_or_create_conversation};
 use kubeclaw_store::principal_erase::erase_principal_rows;
 use kubeclaw_store::task::{
@@ -84,6 +85,8 @@ async fn notifiers(pool: &PgPool) {
 struct Start<'a> {
     principal: PrincipalId,
     source: &'a str,
+    /// The task's capability (or tool) name; `echo` (`slow` for a Job) when `None`.
+    capability: Option<&'a str>,
     ext: &'a str,
     channel: &'a str,
     conv_ref: &'a str,
@@ -96,6 +99,7 @@ impl<'a> Start<'a> {
         Start {
             principal,
             source,
+            capability: None,
             ext,
             channel: "chan-1",
             conv_ref,
@@ -114,7 +118,13 @@ async fn create(pool: &PgPool, s: Start<'_>) -> anyhow::Result<CreateOutcome> {
     let (capability, external_id, fixed, global_cap, origin_tool) = match s.source {
         "job" => {
             key = task::job_external_id(id);
-            ("slow", key.as_str(), Some(id), Some(1000), None)
+            (
+                s.capability.unwrap_or("slow"),
+                key.as_str(),
+                Some(id),
+                Some(1000),
+                None,
+            )
         }
         "agent" => {
             key = task::agent_external_id(id);
@@ -126,7 +136,13 @@ async fn create(pool: &PgPool, s: Start<'_>) -> anyhow::Result<CreateOutcome> {
                 Some(task::AGENT_ORIGIN_TOOL),
             )
         }
-        _ => ("echo", s.ext, None, None, Some("slow_task")),
+        _ => (
+            s.capability.unwrap_or("echo"),
+            s.ext,
+            None,
+            None,
+            Some("slow_task"),
+        ),
     };
     let child = s.parent.is_some();
     let nt = NewTask {
@@ -758,4 +774,226 @@ async fn a_second_conversation_delete_writes_nothing_more() {
         .unwrap();
     assert!(erase(p, "chan-1", "doomed").await.unwrap().is_some());
     assert_eq!(outbox_count(p).await, before + 2);
+}
+
+async fn cancel_reason_of(pool: &PgPool, id: TaskId) -> Option<String> {
+    task::get_task(pool, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .cancel_reason
+}
+
+/// A capability task of `capability`, for the removed-capability sweep.
+async fn cap_task(pool: &PgPool, principal: PrincipalId, capability: &str, ext: &str) -> TaskRow {
+    let mut s = Start::new(principal, "capability", ext, "sweeps");
+    s.capability = Some(capability);
+    running(pool, s).await
+}
+
+/// Each task is cancelled with `reason` and has its one event; the events of the batch are distinct.
+async fn assert_batch(pool: &PgPool, tasks: &[&TaskRow], reason: &str, what: &str) {
+    let mut ids = std::collections::BTreeSet::new();
+    for t in tasks {
+        assert_one_cancel_event(pool, t.id, t.principal, what).await;
+        assert_eq!(
+            cancel_reason_of(pool, t.id).await.as_deref(),
+            Some(reason),
+            "{what}"
+        );
+        ids.insert(events(pool, t.id).await[0].event_id);
+    }
+    assert_eq!(ids.len(), tasks.len(), "{what}: one event_id per task");
+}
+
+#[tokio::test]
+async fn the_sweeps_write_one_event_per_declaring_capability_per_task() {
+    let w = world().await;
+    let p = &w.pool;
+    // a manifest that no longer declares uses.tasks
+    sqlx::query(
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, uses) \
+         VALUES ('undeclared', $1, 'http://undeclared:8080/mcp', '{}'::text[], '{}'::jsonb)",
+    )
+    .bind(format!(
+        "registry.example/undeclared@sha256:{}",
+        "0".repeat(64)
+    ))
+    .execute(p)
+    .await
+    .unwrap();
+    // removed capabilities: two tasks of a capability that is gone and one whose manifest dropped uses.tasks, in one batch
+    let gone = [
+        cap_task(p, w.alice, "gone", "gone-1").await,
+        cap_task(p, w.alice, "gone", "gone-2").await,
+    ];
+    let undeclared = cap_task(p, w.alice, "undeclared", "undeclared-1").await;
+    let kept = cap_task(p, w.alice, "echo", "kept-1").await;
+    assert_eq!(task::cancel_removed_capabilities(p, 100).await.unwrap(), 3);
+    assert_batch(
+        p,
+        &[&gone[0], &gone[1]],
+        "capability_removed",
+        "capability removed",
+    )
+    .await;
+    assert_batch(p, &[&undeclared], "tasks_undeclared", "tasks undeclared").await;
+    let all: Vec<Uuid> = sqlx::query_scalar("SELECT DISTINCT event_id FROM task_event_outbox")
+        .fetch_all(p)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 3, "three tasks in one batch, three events");
+    assert!(events(p, kept.id).await.is_empty(), "positive control");
+    assert_eq!(status_of(p, kept.id).await, "running");
+    // removed tools: no tool_manifest row exists in this world, so every running Job is orphaned
+    let jobs = [
+        running(p, Start::new(w.alice, "job", "", "sweeps")).await,
+        running(p, Start::new(w.alice, "job", "", "sweeps")).await,
+    ];
+    assert_eq!(task::cancel_removed_tools(p, 100).await.unwrap(), 2);
+    assert_batch(p, &[&jobs[0], &jobs[1]], "tool_removed", "tool removed").await;
+    // a disabled principal: a Job, a top-level agent run and a parent-linked child; the capability parent is not touched
+    let bob = PrincipalId(insert_user(p, "bob", None, "active").await);
+    let job = running(p, Start::new(bob, "job", "", "bob")).await;
+    let run = running(p, Start::new(bob, "agent", "", "bob")).await;
+    let parent = running(p, Start::new(bob, "capability", "bob-parent", "bob")).await;
+    let kid = child(p, &parent).await;
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(bob.0)
+        .execute(p)
+        .await
+        .unwrap();
+    assert_eq!(
+        task::cancel_disabled_principal_jobs(p, 100).await.unwrap(),
+        3
+    );
+    assert_batch(p, &[&job, &run], "principal_disabled", "principal disabled").await;
+    assert_eq!(status_of(p, kid.id).await, "cancelled");
+    assert!(events(p, kid.id).await.is_empty(), "a child writes none");
+    assert_eq!(status_of(p, parent.id).await, "running");
+    assert!(events(p, parent.id).await.is_empty());
+    // an unstarted agent run undone, and a child undone the same way
+    let run = running(p, Start::new(w.alice, "agent", "", "sweeps")).await;
+    assert!(task::cancel_task_system(p, run.id, "agent_start_failed")
+        .await
+        .unwrap());
+    assert_batch(p, &[&run], "agent_start_failed", "cancel_task_system").await;
+    let parent = running(
+        p,
+        Start::new(w.alice, "capability", "alice-parent", "sweeps"),
+    )
+    .await;
+    let kid = child(p, &parent).await;
+    assert!(task::cancel_task_system(p, kid.id, "agent_start_failed")
+        .await
+        .unwrap());
+    assert_eq!(status_of(p, kid.id).await, "cancelled");
+    assert!(events(p, kid.id).await.is_empty(), "a child writes none");
+    // nothing for the capability without the hook or the upstream manifest
+    let others: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM task_event_outbox WHERE capability NOT IN ('notifier', 'second')",
+    )
+    .fetch_one(p)
+    .await
+    .unwrap();
+    assert_eq!(others, 0);
+}
+
+#[tokio::test]
+async fn the_sweeps_return_what_they_returned_before() {
+    let w = world().await;
+    let p = &w.pool;
+    for ext in ["rm-a", "rm-b", "rm-c"] {
+        cap_task(p, w.alice, "gone", ext).await;
+    }
+    // a limit bounds one pass; the backlog drains over several
+    assert_eq!(task::cancel_removed_capabilities(p, 2).await.unwrap(), 2);
+    assert_eq!(outbox_count(p).await, 4, "two tasks x two capabilities");
+    // another transaction holds the last row: the sweep skips it without waiting, and writes nothing for it
+    let mut tx = p.begin().await.unwrap();
+    let held: Uuid = sqlx::query_scalar(
+        "SELECT id FROM task WHERE status = 'running' AND external_id LIKE 'rm-%' FOR UPDATE",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let skipped = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        task::cancel_removed_capabilities(p, 10),
+    )
+    .await
+    .expect("SKIP LOCKED: the sweep does not wait for the held row")
+    .unwrap();
+    assert_eq!(skipped, 0);
+    assert!(events(p, TaskId(held)).await.is_empty());
+    tx.rollback().await.unwrap();
+    assert_eq!(task::cancel_removed_capabilities(p, 10).await.unwrap(), 1);
+    assert_eq!(task::cancel_removed_capabilities(p, 10).await.unwrap(), 0);
+    assert_eq!(outbox_count(p).await, 6);
+    // the tool sweep: limited, then drained, then nothing
+    for _ in 0..3 {
+        running(p, Start::new(w.alice, "job", "", "sweeps")).await;
+    }
+    assert_eq!(task::cancel_removed_tools(p, 2).await.unwrap(), 2);
+    assert_eq!(task::cancel_removed_tools(p, 2).await.unwrap(), 1);
+    assert_eq!(task::cancel_removed_tools(p, 2).await.unwrap(), 0);
+    // the disabled-principal sweep: limited, then drained, then nothing
+    let bob = PrincipalId(insert_user(p, "bob", None, "active").await);
+    for _ in 0..2 {
+        running(p, Start::new(bob, "agent", "", "bob")).await;
+    }
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(bob.0)
+        .execute(p)
+        .await
+        .unwrap();
+    assert_eq!(task::cancel_disabled_principal_jobs(p, 1).await.unwrap(), 1);
+    assert_eq!(
+        task::cancel_disabled_principal_jobs(p, 100).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        task::cancel_disabled_principal_jobs(p, 100).await.unwrap(),
+        0
+    );
+    // cancel_task_system: true once, then false, and the second call writes nothing
+    let run = running(p, Start::new(w.alice, "agent", "", "sweeps")).await;
+    assert!(task::cancel_task_system(p, run.id, "agent_start_failed")
+        .await
+        .unwrap());
+    let before = outbox_count(p).await;
+    assert!(!task::cancel_task_system(p, run.id, "agent_start_failed")
+        .await
+        .unwrap());
+    assert_eq!(outbox_count(p).await, before);
+    assert_eq!(
+        before,
+        6 + 3 * 2 + 2 * 2 + 2,
+        "one event per cancelled task"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_enqueue_rolls_a_sweep_back() {
+    let w = world().await;
+    let p = &w.pool;
+    let gone = cap_task(p, w.alice, "gone", "gone-1").await;
+    let job = running(p, Start::new(w.alice, "job", "", "sweeps")).await;
+    let run = running(p, Start::new(w.alice, "agent", "", "sweeps")).await;
+    sqlx::query("ALTER TABLE task_event_outbox ADD CONSTRAINT force_fail CHECK (false) NOT VALID")
+        .execute(p)
+        .await
+        .unwrap();
+    assert!(task::cancel_removed_capabilities(p, 10).await.is_err());
+    assert!(task::cancel_removed_tools(p, 10).await.is_err());
+    assert!(task::cancel_task_system(p, run.id, "agent_start_failed")
+        .await
+        .is_err());
+    for t in [&gone, &job, &run] {
+        assert_eq!(
+            status_of(p, t.id).await,
+            "running",
+            "one statement: rolled back"
+        );
+    }
 }

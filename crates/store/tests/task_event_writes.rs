@@ -219,7 +219,7 @@ async fn an_outbox_write_failure_rolls_the_whole_transition_back() {
 }
 
 #[tokio::test]
-async fn the_cancel_paths_write_their_events_and_a_completion_afterwards_still_does() {
+async fn every_cancel_path_that_is_not_an_erase_writes_an_event_and_a_completion_still_does() {
     let w = world().await;
     let bob = PrincipalId(insert_user(&w.pool, "bob", None, "active").await);
     let carol = PrincipalId(insert_user(&w.pool, "carol", None, "active").await);
@@ -234,18 +234,18 @@ async fn the_cancel_paths_write_their_events_and_a_completion_afterwards_still_d
     let t2 = mk(&w.pool, w.alice, "capability", "echo", "c-admin", "c1").await;
     assert_eq!(task::admin_cancel_task(&w.pool, t2, admin).await.unwrap(), CancelTaskOutcome::Cancelled);
     // 3 capability removed (no manifest row for "gone")
-    mk(&w.pool, w.alice, "capability", "gone", "c-gone", "c1").await;
+    let t3 = mk(&w.pool, w.alice, "capability", "gone", "c-gone", "c1").await;
     assert_eq!(task::cancel_removed_capabilities(&w.pool, 10).await.unwrap(), 1);
     // 4 tool removed (a job whose tool has no tool_manifest row)
-    mk(&w.pool, w.alice, "job", "ghost", "x", "c1").await;
+    let t4 = mk(&w.pool, w.alice, "job", "ghost", "x", "c1").await;
     assert_eq!(task::cancel_removed_tools(&w.pool, 10).await.unwrap(), 1);
     // 5 principal disabled (a job of a disabled user)
-    mk(&w.pool, bob, "job", "ghost2", "x", "c1").await;
+    let t5 = mk(&w.pool, bob, "job", "ghost2", "x", "c1").await;
     sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(bob.0).execute(&w.pool).await.unwrap();
     // (created AFTER the tool-removed sweep, which would otherwise have cancelled this job too)
     assert_eq!(task::cancel_disabled_principal_jobs(&w.pool, 10).await.unwrap(), 1);
     // 6 principal erase cancels running tasks
-    mk(&w.pool, carol, "capability", "echo", "c-erase", "c1").await;
+    let t6 = mk(&w.pool, carol, "capability", "echo", "c-erase", "c1").await;
     sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(carol.0).execute(&w.pool).await.unwrap();
     let c = erase_principal_rows(&w.pool, carol.0, admin, "admin").await.unwrap();
     assert_eq!(c.tasks_cancelled, 1);
@@ -254,13 +254,13 @@ async fn the_cancel_paths_write_their_events_and_a_completion_afterwards_still_d
     assert!(erase(&w.pool, "chan-1", "c2").await.unwrap().is_some());
     let cancelled: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE status = 'cancelled'").fetch_one(&w.pool).await.unwrap();
     assert_eq!(cancelled, 7, "every path really cancelled its task");
-    // the user, operator and conversation cancels write their event; the principal erase writes none (the batch sweeps are pinned
-    // with the cancel path table)
+    // one event (one capability declares the hook) for every path but the principal erase, which writes none
     let mut evented: Vec<Uuid> = outbox(&w.pool).await.into_iter().filter(|r| r.3 == "cancelled").map(|r| r.1).collect();
     evented.sort();
-    let mut want = vec![t1.0, t2.0, t7.0];
+    let mut want = vec![t1.0, t2.0, t3.0, t4.0, t5.0, t7.0];
     want.sort();
     assert_eq!(evented, want);
+    assert!(!evented.contains(&t6.0), "the principal erase writes none");
     // positive control: a completion in the same database writes
     mk(&w.pool, w.alice, "capability", "echo", "c-done", "c1").await;
     task::complete_task(&w.pool, "capability", "echo", "c-done", &text("ok"), false, task::ResultFiltered::None).await.unwrap();

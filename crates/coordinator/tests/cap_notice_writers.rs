@@ -199,15 +199,17 @@ async fn the_removed_capability_writers_map_to_the_operator() {
 async fn the_erase_writers_are_recognised_as_erased() {
     let (pool, _g, p) = world().await;
     let actor = insert_user(&pool, "operator").await;
-    // The self-erase cancel (`cancel_task_as` with the erase's `via`).
+    // The self-erase cancel (`cancel_task_for_erase` with the erase's `via`).
     let t = mark_ended(&pool, p, "self-erased").await;
-    task::cancel_task_as(&pool, t.id, p, "self").await.unwrap();
+    task::cancel_task_for_erase(&pool, t.id, p, "self")
+        .await
+        .unwrap();
     let row = stored(&pool, t.id).await;
     assert!(row.cancelled_by.as_deref().unwrap().starts_with("self:"));
     assert!(is_erased(&row));
     // The operator erase's cancel is `admin:` (a notified row), so only the scrubbed conversation marks it.
     let t = mark_ended(&pool, p, "admin-erased").await;
-    task::cancel_task_as(&pool, t.id, actor, "admin")
+    task::cancel_task_for_erase(&pool, t.id, actor, "admin")
         .await
         .unwrap();
     assert!(!is_erased(&stored(&pool, t.id).await));
@@ -262,7 +264,9 @@ async fn the_list_predicate_agrees_with_is_erased() {
     }
     // Rows written by the real erase writers: a self-erase cancel, and the principal erase's direct update and scrub.
     let t = mark_ended(&pool, p, "self-erased").await;
-    task::cancel_task_as(&pool, t.id, p, "self").await.unwrap();
+    task::cancel_task_for_erase(&pool, t.id, p, "self")
+        .await
+        .unwrap();
     assert!(is_erased(&stored(&pool, t.id).await));
     ids.push(t.id);
     let victim = insert_user(&pool, "victim").await;
@@ -413,13 +417,17 @@ fn code_with_strings(src: &str) -> String {
     }
 }
 
-/// The last argument of every `cancel_task_as(` call in `code` (the definition is not a call).
-fn cancel_task_as_last_args(code: &str) -> Vec<String> {
+/// The functions whose last argument (`via`) becomes the `<via>:<actor>` prefix of `cancelled_by`.
+const VIA_CANCELS: [&str; 2] = ["cancel_task_as", "cancel_task_for_erase"];
+
+/// The last argument of every `<name>(` call in `code` (the definition is not a call).
+fn cancel_call_last_args(code: &str, name: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut from = 0;
-    while let Some(at) = code[from..].find("cancel_task_as(") {
+    let open = format!("{name}(");
+    while let Some(at) = code[from..].find(&open) {
         let start = from + at;
-        from = start + "cancel_task_as(".len();
+        from = start + open.len();
         if code[..start].trim_end().ends_with("fn") {
             continue;
         }
@@ -460,13 +468,16 @@ fn cancel_task_as_last_args(code: &str) -> Vec<String> {
     found
 }
 
-/// Producers of the `self` prefix in `files` (path, code): a `cancel_task_as` call whose `via` is not a known one, and `"self:` literals.
+/// Producers of the `self` prefix in `files` (path, code): a `cancel_task_as` or `cancel_task_for_erase` call whose `via` is not a
+/// known one, and `"self:` literals.
 fn self_findings(files: &[(String, String)]) -> Vec<String> {
     let mut out = Vec::new();
     for (path, code) in files {
-        for last in cancel_task_as_last_args(code) {
-            if !matches!(last.as_str(), "actor.via()" | "\"api\"" | "\"admin\"") {
-                out.push(format!("{path}: cancel_task_as called with {last}"));
+        for name in VIA_CANCELS {
+            for last in cancel_call_last_args(code, name) {
+                if !matches!(last.as_str(), "actor.via()" | "\"api\"" | "\"admin\"") {
+                    out.push(format!("{path}: {name} called with {last}"));
+                }
             }
         }
         if code.contains("\"self:") || code.contains("'self:") {
@@ -518,13 +529,17 @@ fn self_is_written_only_by_self_erase() {
     // The one allowed literal site left is the reader of the prefix (`is_erased`).
     findings.retain(|f| !f.starts_with("src/task/cap_notice.rs: a self: literal"));
     assert!(findings.is_empty(), "{findings:#?}");
-    // The erase path is the one producer: it passes the actor's `via()` to `cancel_task_as`.
+    // The erase path is the one producer: it passes the actor's `via()` to `cancel_task_for_erase` (which writes no event).
     let erase = files
         .iter()
         .find(|(p, _)| p == "src/principal_erase.rs")
         .unwrap();
     assert!(erase.1.contains("EraseActor::SelfErase(_) => \"self\""));
-    assert_eq!(cancel_task_as_last_args(&erase.1), ["actor.via()"]);
+    assert_eq!(
+        cancel_call_last_args(&erase.1, "cancel_task_for_erase"),
+        ["actor.via()"]
+    );
+    assert!(cancel_call_last_args(&erase.1, "cancel_task_as").is_empty());
 }
 
 #[test]
@@ -560,6 +575,16 @@ fn the_self_scan_catches_another_producer() {
             .iter()
             .any(|f| f.contains("cancel_task_as called with \"self\"")),
         "{findings:?}"
+    );
+    let bad = vec![(
+        "z.rs".to_string(),
+        code_with_strings(
+            "fn h() { task::cancel_task_for_erase(&pool, id, who, \"self\").await; }",
+        ),
+    )];
+    assert_eq!(
+        self_findings(&bad),
+        ["z.rs: cancel_task_for_erase called with \"self\""]
     );
     assert!(
         findings.iter().any(|f| f.contains("a self: literal")),
