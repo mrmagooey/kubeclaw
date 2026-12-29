@@ -1,5 +1,5 @@
-//! Every terminal transition writes its `task_event_outbox` rows atomically; no cancel writes one
-//! (docs/specs/2026-10-28-v2-task-complete-hook.md section 3.2 and 6.2).
+//! Every terminal transition writes its `task_event_outbox` rows atomically
+//! (docs/specs/2026-10-28-v2-task-complete-hook.md section 3.2 and 6.2; cancels: docs/specs/2026-12-29-v2-task-cancel-events.md).
 use kubeclaw_store::conversation::{erase, load_or_create_conversation};
 use kubeclaw_store::principal_erase::erase_principal_rows;
 use kubeclaw_store::task::{self, CancelTaskOutcome, CompleteOutcome, CreateOutcome, NewTask, TaskId};
@@ -219,7 +219,7 @@ async fn an_outbox_write_failure_rolls_the_whole_transition_back() {
 }
 
 #[tokio::test]
-async fn no_cancel_path_writes_an_event_and_a_completion_afterwards_still_does() {
+async fn the_cancel_paths_write_their_events_and_a_completion_afterwards_still_does() {
     let w = world().await;
     let bob = PrincipalId(insert_user(&w.pool, "bob", None, "active").await);
     let carol = PrincipalId(insert_user(&w.pool, "carol", None, "active").await);
@@ -250,15 +250,21 @@ async fn no_cancel_path_writes_an_event_and_a_completion_afterwards_still_does()
     let c = erase_principal_rows(&w.pool, carol.0, admin, "admin").await.unwrap();
     assert_eq!(c.tasks_cancelled, 1);
     // 7 conversation delete trigger / erase
-    mk(&w.pool, dave, "capability", "echo", "c-conv", "c2").await;
+    let t7 = mk(&w.pool, dave, "capability", "echo", "c-conv", "c2").await;
     assert!(erase(&w.pool, "chan-1", "c2").await.unwrap().is_some());
     let cancelled: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE status = 'cancelled'").fetch_one(&w.pool).await.unwrap();
     assert_eq!(cancelled, 7, "every path really cancelled its task");
-    assert_eq!(outbox(&w.pool).await.len(), 0, "a cancel writes no event, on any of the seven paths");
+    // the user, operator and conversation cancels write their event; the principal erase writes none (the batch sweeps are pinned
+    // with the cancel path table)
+    let mut evented: Vec<Uuid> = outbox(&w.pool).await.into_iter().filter(|r| r.3 == "cancelled").map(|r| r.1).collect();
+    evented.sort();
+    let mut want = vec![t1.0, t2.0, t7.0];
+    want.sort();
+    assert_eq!(evented, want);
     // positive control: a completion in the same database writes
     mk(&w.pool, w.alice, "capability", "echo", "c-done", "c1").await;
     task::complete_task(&w.pool, "capability", "echo", "c-done", &text("ok"), false, task::ResultFiltered::None).await.unwrap();
-    assert_eq!(outbox(&w.pool).await.len(), 1);
+    assert_eq!(outbox(&w.pool).await.iter().filter(|r| r.3 == "completed").count(), 1);
 }
 
 #[tokio::test]

@@ -130,9 +130,9 @@ async fn migration_0058_creates_the_table_with_its_constraints_and_indexes() {
     let idx: Vec<String> = sqlx::query_scalar("SELECT indexname FROM pg_indexes WHERE tablename = 'task_event_outbox' ORDER BY indexname")
         .fetch_all(&w.pool).await.unwrap();
     assert!(idx.contains(&"task_event_outbox_pending".to_string()) && idx.contains(&"task_event_outbox_principal".to_string()), "{idx:?}");
-    // the status CHECK refuses 'cancelled' and 'running'
+    // the status CHECK refuses 'running' and an unknown value (migration 0132 added 'cancelled' to the accepted ones)
     let t = ended_task(&w, "e1", "completed").await;
-    for bad in ["cancelled", "running", "bogus"] {
+    for bad in ["running", "bogus"] {
         let r = sqlx::query("INSERT INTO task_event_outbox (event_id, task_id, principal, capability, status, occurred_at) VALUES (gen_random_uuid(), $1, $2, 'x', $3, now())")
             .bind(t).bind(w.principal.0).bind(bad).execute(&w.pool).await;
         assert!(r.is_err(), "{bad}");
@@ -199,19 +199,21 @@ async fn enqueue_fans_out_one_row_per_declaring_capability_sharing_one_event_id(
 }
 
 #[tokio::test]
-async fn enqueue_refuses_a_task_that_is_not_terminal_and_a_cancelled_one() {
+async fn enqueue_refuses_a_task_that_is_not_terminal() {
     let w = world().await;
     cap(&w.pool, "echo", &["kubeclaw.on_task_complete"], json!({})).await;
     let running = new_task(&w, w.principal, "e-running").await;
-    let cancelled = ended_task(&w, "e-cancelled", "cancelled").await;
-    for (what, t) in [("running", running), ("cancelled", cancelled)] {
-        let mut tx = w.pool.begin().await.unwrap();
-        assert!(enqueue_in_tx(&mut tx, t, None).await.is_err(), "{what}: the status CHECK is the net");
-    }
+    let mut tx = w.pool.begin().await.unwrap();
+    assert!(enqueue_in_tx(&mut tx, running, None).await.is_err(), "running: the status CHECK is the net");
+    drop(tx);
     assert_eq!(one::<i64>(&w.pool, "SELECT count(*) FROM task_event_outbox").await, 0);
-    // positive control: the same call on a completed task writes
+    // positive controls: the same call on a completed and on a cancelled task writes
     let done = ended_task(&w, "e-done", "completed").await;
     assert_eq!(enqueue(&w.pool, done, None).await, 1);
+    let cancelled = ended_task(&w, "e-cancelled", "cancelled").await;
+    assert_eq!(enqueue(&w.pool, cancelled, None).await, 1);
+    let status: String = one(&w.pool, "SELECT status FROM task_event_outbox WHERE task_id = (SELECT id FROM task WHERE external_id = 'e-cancelled')").await;
+    assert_eq!(status, "cancelled");
 }
 
 #[tokio::test]

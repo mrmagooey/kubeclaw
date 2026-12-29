@@ -1,4 +1,5 @@
-//! The durable outbox of `kubeclaw.on_task_complete` events (docs/specs/2026-10-28-v2-task-complete-hook.md section 3).
+//! The durable outbox of `kubeclaw.on_task_complete` events (docs/specs/2026-10-28-v2-task-complete-hook.md section 3; a cancelled
+//! task too, docs/specs/2026-12-29-v2-task-cancel-events.md).
 //! Writers call `enqueue_in_tx` inside THEIR transaction (never a pool), so an event exists iff the transition committed. The
 //! coordinator's worker (`task::events`) leases due rows with `lease_due` and records the outcome with the lease-conditional `mark_*`.
 //! Same shape as `lifecycle_outbox`, minus the per-(principal, capability) ordering guard (T12).
@@ -75,8 +76,9 @@ pub struct OutboxRow {
 /// Writes one row per `capability_manifest` row declaring either spelling of the hook, all sharing one fresh `event_id`, and returns
 /// the row count. `result` is `(text, truncated)` already computed by the caller (`result_text_of`); it is stored only for a row
 /// whose capability has `hook_config.<spelling>.include_result` exactly JSON `true` (compared as jsonb, never cast: a seeded
-/// `"yes"` must not read as true and a seeded `"soon"` must not abort the caller's transaction). The task must be terminal: the
-/// `status` CHECK rejects anything else and the error rolls the caller's transaction back.
+/// `"yes"` must not read as true and a seeded `"soon"` must not abort the caller's transaction). The task must be terminal
+/// (`completed`, `failed`, `timed_out` or, since migration 0132, `cancelled`): the `status` CHECK rejects anything else and the error
+/// rolls the caller's transaction back. A cancel passes `None`: a cancelled task has no result.
 ///
 /// `event_id` is fresh per call, so `UNIQUE (event_id, capability)` does NOT dedupe repeated calls: callers must call this only from
 /// inside the guarded terminal transition of the task (the one that moves the row from non-terminal to terminal exactly once).

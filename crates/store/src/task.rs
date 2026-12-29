@@ -721,6 +721,10 @@ async fn create_task_inner(
     if let (Some((run, owner, lease)), CreateOutcome::Created(_)) = (run, &outcome) {
         crate::agent_run::insert_in_tx(&mut tx, run, owner, lease).await?;
     }
+    // A start refused at creation is inserted already cancelled: its event is written with it.
+    if let CreateOutcome::Refused { row, .. } = &outcome {
+        crate::task_event_outbox::enqueue_in_tx(&mut tx, row.id.0, None).await?;
+    }
     tx.commit().await?;
     Ok(outcome)
 }
@@ -1513,11 +1517,22 @@ pub enum CancelTaskOutcome {
     NotFound,
 }
 
+/// Whether a cancel writes the task's `on_task_complete` event rows (docs/specs/2026-12-29-v2-task-cancel-events.md 4.1). Only a
+/// principal erase skips them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelEvents {
+    Send,
+    Skip,
+}
+
+/// The tail of every single-task cancel: the caller holds the row lock, so the guarded `UPDATE` moves a running row, and the
+/// event rows (unless `Skip`) are written before the commit, in the same transaction as the status change.
 async fn finish_cancel(
     mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
     id: TaskId,
     status: TaskStatus,
     cancelled_by: &str,
+    events: CancelEvents,
 ) -> anyhow::Result<CancelTaskOutcome> {
     if status != TaskStatus::Running {
         tx.commit().await?;
@@ -1535,6 +1550,9 @@ async fn finish_cancel(
     .bind(cancelled_by)
     .execute(&mut *tx)
     .await?;
+    if events == CancelEvents::Send {
+        crate::task_event_outbox::enqueue_in_tx(&mut tx, id.0, None).await?;
+    }
     tx.commit().await?;
     Ok(CancelTaskOutcome::Cancelled)
 }
@@ -1566,7 +1584,7 @@ pub async fn cancel_owned_task(
     };
     let status = TaskStatus::parse(&status)
         .ok_or_else(|| anyhow::anyhow!("unknown task.status {status:?}"))?;
-    finish_cancel(tx, id, status, &format!("tool:{}", principal.0)).await
+    finish_cancel(tx, id, status, &format!("tool:{}", principal.0), CancelEvents::Send).await
 }
 
 pub async fn admin_cancel_task(
@@ -1577,13 +1595,34 @@ pub async fn admin_cancel_task(
     cancel_task_as(pool, id, actor, "admin").await
 }
 
-/// Unscoped cancel by an actor (`via` `'admin'` or `'self'`): `task.cancelled_by` = `<via>:<actor uuid>`.
-/// `admin_cancel_task` is the `'admin'` wrapper.
+/// Unscoped cancel by an actor (`via` `'admin'`, `'api'` or `'self'`): `task.cancelled_by` = `<via>:<actor uuid>`, and the task's
+/// `on_task_complete` event is written. `admin_cancel_task` is the `'admin'` wrapper. A principal erase uses
+/// [`cancel_task_for_erase`] instead.
 pub async fn cancel_task_as(
     pool: &PgPool,
     id: TaskId,
     actor: PrincipalId,
     via: &str,
+) -> anyhow::Result<CancelTaskOutcome> {
+    cancel_unscoped(pool, id, &format!("{via}:{}", actor.0), CancelEvents::Send).await
+}
+
+/// [`cancel_task_as`] for a principal erase: the same row and outcome, but no `on_task_complete` event is written for a user being
+/// erased (docs/specs/2026-12-29-v2-task-cancel-events.md 4.3).
+pub async fn cancel_task_for_erase(
+    pool: &PgPool,
+    id: TaskId,
+    actor: PrincipalId,
+    via: &str,
+) -> anyhow::Result<CancelTaskOutcome> {
+    cancel_unscoped(pool, id, &format!("{via}:{}", actor.0), CancelEvents::Skip).await
+}
+
+async fn cancel_unscoped(
+    pool: &PgPool,
+    id: TaskId,
+    cancelled_by: &str,
+    events: CancelEvents,
 ) -> anyhow::Result<CancelTaskOutcome> {
     let mut tx = pool.begin().await?;
     let status: Option<String> =
@@ -1596,7 +1635,7 @@ pub async fn cancel_task_as(
     };
     let status = TaskStatus::parse(&status)
         .ok_or_else(|| anyhow::anyhow!("unknown task.status {status:?}"))?;
-    finish_cancel(tx, id, status, &format!("{via}:{}", actor.0)).await
+    finish_cancel(tx, id, status, cancelled_by, events).await
 }
 
 /// Cancels `id` for a capability: like `cancel_task_as`, but `cancelled_by` is the given label, and the same transaction writes
@@ -1634,7 +1673,7 @@ pub async fn cancel_task_labelled(
         .execute(&mut *tx)
         .await?;
     }
-    finish_cancel(tx, id, status, cancelled_by).await
+    finish_cancel(tx, id, status, cancelled_by, CancelEvents::Send).await
 }
 
 /// The `cancelled_by` prefix of a task a capability cancelled itself. Never starts with `self:` (the erase marker of
@@ -1663,7 +1702,8 @@ pub enum CapabilityCancelOutcome {
 
 /// A capability cancels its own running task. The row is found by `(source = 'capability', capability, external_key)`, not
 /// erased, and locked. One transaction writes the cancelled row (delivery pending, so the user hears of it through the same
-/// queue as a timeout; the capability's own notice closed, so it is never told of its own cancel) and one `authz_audit` row.
+/// queue as a timeout; the capability's own notice closed, so it is never told of its own cancel), one `authz_audit` row and the
+/// task's `on_task_complete` event rows.
 /// `note` is the reason as the output rules left it; it is not validated here beyond the table CHECK.
 pub async fn cancel_by_capability(
     pool: &PgPool,
@@ -1705,6 +1745,7 @@ pub async fn cancel_by_capability(
     .bind(via_label("capability", capability))
     .execute(&mut *tx)
     .await?;
+    crate::task_event_outbox::enqueue_in_tx(&mut tx, id, None).await?;
     tx.commit().await?;
     Ok(CapabilityCancelOutcome::Cancelled(TaskRow::try_from(raw)?))
 }
