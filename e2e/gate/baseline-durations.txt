@@ -196,4 +196,4 @@
 141.00 capability_notices 12
 0.00 docs_capability_notices 10
 0.00 docs_notice_grants 8
-0.00 docs_self_cancel 8
+0.00 docs_self_cancel 9
