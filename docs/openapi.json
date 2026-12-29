@@ -9347,6 +9347,16 @@
               }
             ]
           },
+          "cancel_note": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "cancel_reason": {
             "oneOf": [
               {
@@ -9361,6 +9371,16 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/UserRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cancelled_by_capability": {
+            "oneOf": [
+              {
+                "type": "string"
               },
               {
                 "type": "null"
@@ -9566,7 +9586,9 @@
           "delivered_at",
           "group",
           "cancelled_by",
+          "cancelled_by_capability",
           "cancel_reason",
+          "cancel_note",
           "progress",
           "progress_at",
           "result_is_error",
@@ -9623,6 +9645,16 @@
               }
             ]
           },
+          "cancel_note": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "cancel_reason": {
             "oneOf": [
               {
@@ -9637,6 +9669,16 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/UserRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cancelled_by_capability": {
+            "oneOf": [
+              {
+                "type": "string"
               },
               {
                 "type": "null"
@@ -9843,7 +9885,9 @@
           "delivered_at",
           "group",
           "cancelled_by",
+          "cancelled_by_capability",
           "cancel_reason",
+          "cancel_note",
           "progress",
           "progress_at",
           "result_is_error",
@@ -9887,6 +9931,16 @@
               }
             ]
           },
+          "cancel_note": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "cancel_reason": {
             "oneOf": [
               {
@@ -9901,6 +9955,16 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/UserRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cancelled_by_capability": {
+            "oneOf": [
+              {
+                "type": "string"
               },
               {
                 "type": "null"
@@ -10072,7 +10136,9 @@
           "delivered_at",
           "group",
           "cancelled_by",
+          "cancelled_by_capability",
           "cancel_reason",
+          "cancel_note",
           "result_is_error",
           "result_filtered",
           "result_pruned_at",

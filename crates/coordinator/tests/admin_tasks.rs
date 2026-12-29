@@ -574,6 +574,83 @@ async fn task_object_has_progress_and_cancel_reason_keys() {
     }
 }
 
+#[tokio::test]
+async fn task_object_has_both_new_keys_always() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice", None, "active").await;
+    insert_channel(&pool, "chan-a", "none").await;
+    let plain = task_for(&pool, alice, "c1", "n-plain").await;
+    let tool = tool_call_task(&pool, alice, "n-tool").await;
+    let w = tasks_world(&pool).await;
+    let list = w.get("/admin/tasks?limit=50").await;
+    for id in [plain.id.0, tool.id.0] {
+        let item = list["items"].as_array().unwrap().iter().find(|i| i["id"] == id.to_string()).expect("listed").clone();
+        let detail = w.get(&format!("/admin/tasks/{id}")).await;
+        for v in [&item, &detail] {
+            for k in ["cancelled_by_capability", "cancel_note"] {
+                assert!(v.as_object().unwrap().contains_key(k), "{k}: {v}");
+                assert!(v[k].is_null(), "{k}: {v}");
+            }
+        }
+    }
+    let cancelled = w.cancel(plain.id.0).await;
+    for k in ["cancelled_by_capability", "cancel_note"] {
+        assert!(cancelled[k].is_null() && cancelled.as_object().unwrap().contains_key(k), "{k}: {cancelled}");
+    }
+}
+
+#[tokio::test]
+async fn a_self_cancelled_task_shows_the_capability_and_the_note() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice", None, "active").await;
+    insert_channel(&pool, "chan-a", "none").await;
+    let mine = task_for(&pool, alice, "c1", "sc-1").await;
+    let other = task_for(&pool, alice, "c1", "sc-2").await;
+    let w = tasks_world(&pool).await;
+    assert!(matches!(
+        task::cancel_by_capability(&pool, "echo", "sc-1", Some("the plan changed")).await.unwrap(),
+        task::CapabilityCancelOutcome::Cancelled(_)
+    ));
+    let list = w.get("/admin/tasks?limit=50").await;
+    let item = |id: uuid::Uuid| list["items"].as_array().unwrap().iter().find(|i| i["id"] == id.to_string()).expect("listed").clone();
+    let detail = w.get(&format!("/admin/tasks/{}", mine.id.0)).await;
+    for v in [item(mine.id.0), detail] {
+        assert_eq!(v["status"], "cancelled", "{v}");
+        assert!(v["cancelled_by"].is_null(), "{v}");
+        assert_eq!(v["cancelled_by_capability"], "echo", "{v}");
+        assert_eq!(v["cancel_note"], "the plan changed", "{v}");
+        assert_eq!(v["cancel_reason"], "cancelled", "{v}");
+        assert_eq!(v["delivery"], "pending", "{v}");
+    }
+    let v = item(other.id.0);
+    assert!(v["cancelled_by_capability"].is_null() && v["cancel_note"].is_null(), "{v}");
+}
+
+#[tokio::test]
+async fn a_child_cancelled_through_the_agent_runs_route_reads_capability() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice", None, "active").await;
+    insert_channel(&pool, "chan-a", "none").await;
+    let parent = task_for(&pool, alice, "c1", "par-1").await;
+    let child = task_for(&pool, alice, "c1", "child-1").await;
+    sqlx::query("UPDATE task SET source = 'agent', capability = 'general', external_id = 'agent:' || id::text, external_key = 'agent:' || id::text, parent_task_id = $2 WHERE id = $1")
+        .bind(child.id.0)
+        .bind(parent.id.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    task::cancel_task_labelled(&pool, child.id, PrincipalId(alice), "capability:echo", "capability:echo")
+        .await
+        .unwrap();
+    let w = tasks_world(&pool).await;
+    let v = w.get(&format!("/admin/tasks/{}", child.id.0)).await;
+    assert_eq!(v["cancelled_by_capability"], "echo", "{v}");
+    assert!(v["cancel_note"].is_null() && v["cancelled_by"].is_null(), "{v}");
+    assert_eq!(v["delivery"], "none", "{v}");
+    let p = w.get(&format!("/admin/tasks/{}", parent.id.0)).await;
+    assert!(p["cancelled_by_capability"].is_null() && p["status"] == "running", "{p}");
+}
+
 /// A task row of any source on `chan-a` / `c1`; `capability` is the capability name, the tool or the profile.
 async fn sourced_task(pool: &PgPool, who: uuid::Uuid, conv: uuid::Uuid, source: &str, capability: &str) -> uuid::Uuid {
     let id = uuid::Uuid::new_v4();

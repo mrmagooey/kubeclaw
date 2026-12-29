@@ -192,7 +192,11 @@ fn the_read_vocabulary_matches_the_source_and_the_notice_is_unchanged() {
     let reasons = str_array(&src, "READ_END_REASONS");
     let actors = str_array(&src, "READ_ACTORS");
     assert_eq!(reasons.len(), 9, "{reasons:?}");
-    assert_eq!(actors, ["user", "operator", "system"], "{actors:?}");
+    assert_eq!(
+        actors,
+        ["user", "operator", "capability", "system"],
+        "{actors:?}"
+    );
     let guide = read_raw(GUIDE);
     let vocab = between(
         &guide,
@@ -253,10 +257,7 @@ fn the_read_vocabulary_matches_the_source_and_the_notice_is_unchanged() {
         11,
         "seven end reasons and four actors: {notice_values:?}"
     );
-    for v in notice_values
-        .iter()
-        .filter(|v| !matches!(**v, "capability"))
-    {
+    for v in &notice_values {
         assert!(
             reasons.iter().any(|r| r == v) || actors.iter().any(|a| a == v),
             "{v} is in the read vocabulary"

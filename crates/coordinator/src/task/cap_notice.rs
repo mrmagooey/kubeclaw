@@ -83,7 +83,7 @@ impl EndReason {
 pub enum Actor {
     User,
     Operator,
-    /// Reserved for a capability cancelling its own task; nothing stores it today.
+    /// A capability that cancelled its own task, or the child of an agent run it cancelled through the agent-runs route.
     Capability,
     System,
 }
@@ -124,6 +124,9 @@ pub fn end_reason_and_actor(
         Some("cancelled") => match cancelled_by.map(prefix) {
             Some("tool" | "api") => (EndReason::Cancelled, Actor::User),
             Some("admin") => (EndReason::Cancelled, Actor::Operator),
+            // A capability ending its own task (`capability-self`), or a child cancelled through the agent-runs route
+            // (`capability`).
+            Some("capability-self" | "capability") => (EndReason::Cancelled, Actor::Capability),
             _ => (EndReason::Other, Actor::System),
         },
         _ => (EndReason::Other, Actor::System),
@@ -228,7 +231,6 @@ mod tests {
         }
         // The catch-alls.
         for by in [
-            "capability:x",
             "system:parent_ended",
             "system:agent_start_failed",
             "system:principal_disabled",
@@ -255,6 +257,36 @@ mod tests {
         }
         assert_eq!(m("cancelled", None, None), (R::Other, A::System));
         assert_eq!(m("completed", None, None), (R::Other, A::System));
+    }
+
+    #[test]
+    fn capability_prefixes_map_to_the_capability_actor() {
+        for by in ["capability-self:echo", "capability:echo"] {
+            assert_eq!(
+                m("cancelled", Some("cancelled"), Some(by)),
+                (R::Cancelled, A::Capability),
+                "{by}"
+            );
+        }
+        for reason in ["quota", "capability_removed"] {
+            let (_, a) = m("cancelled", Some(reason), Some("capability:echo"));
+            assert_ne!(a, A::Capability, "{reason}");
+        }
+        assert_eq!(
+            m("cancelled", None, Some("capability:echo")),
+            (R::Other, A::System)
+        );
+        for by in [
+            "capabilityx:echo",
+            "capability-selfx:echo",
+            "xcapability:echo",
+        ] {
+            assert_eq!(
+                m("cancelled", Some("cancelled"), Some(by)),
+                (R::Other, A::System),
+                "{by}"
+            );
+        }
     }
 
     #[test]

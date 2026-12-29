@@ -108,6 +108,13 @@ fn parent_task_json(row: &TaskRow, parents: &Parents) -> serde_json::Value {
     })
 }
 
+/// The capability named by a `cancelled_by` label of the prefixes `capability-self` (a capability ended its own task) and
+/// `capability` (a child cancelled through the agent-runs route): the text after the first `:`. Any other label is `None`.
+pub(crate) fn cancelled_by_capability(cancelled_by: Option<&str>) -> Option<&str> {
+    let (prefix, name) = cancelled_by?.split_once(':')?;
+    matches!(prefix, "capability-self" | "capability").then_some(name)
+}
+
 fn task_object(row: &TaskRow, users: &UserRefs, parents: &Parents) -> serde_json::Value {
     let (budget, spent) = crate::task_budget::views(
         kubeclaw_store::task_budget::TaskBudgetValues { tokens: row.budget_tokens, cost_microusd: row.budget_cost_microusd },
@@ -134,7 +141,9 @@ fn task_object(row: &TaskRow, users: &UserRefs, parents: &Parents) -> serde_json
         "delivered_at": timefmt::value(row.delivered_at),
         "group": row.group_id.map(|g| g.to_string()),
         "cancelled_by": users.actor(row.cancelled_by.as_deref()),
+        "cancelled_by_capability": cancelled_by_capability(row.cancelled_by.as_deref()),
         "cancel_reason": row.cancel_reason,
+        "cancel_note": row.cancel_note,
         "progress": row.progress_note,
         "progress_at": timefmt::value(row.progress_at),
         "result_is_error": row.result_is_error,
@@ -404,6 +413,24 @@ mod tests {
             (Some("capability"), Some("echo".into()))
         );
         assert_eq!(fault(Some("usage"), Some("Bad Name")).unwrap().0, "invalid_source");
+    }
+
+    #[test]
+    fn cancelled_by_capability_derivation() {
+        assert_eq!(cancelled_by_capability(Some("capability-self:echo")), Some("echo"));
+        assert_eq!(cancelled_by_capability(Some("capability:echo")), Some("echo"));
+        for by in [
+            Some("admin:6f1c2a52-0b1e-4a55-9d0c-1f2e3d4c5b6a"),
+            Some("system:x"),
+            Some("tool:x"),
+            Some("task:6f1c2a52-0b1e-4a55-9d0c-1f2e3d4c5b6a"),
+            Some("capabilityx:echo"),
+            Some("capability"),
+            Some(""),
+            None,
+        ] {
+            assert_eq!(cancelled_by_capability(by), None, "{by:?}");
+        }
     }
 
     fn child(profile: &str) -> TreeChild {

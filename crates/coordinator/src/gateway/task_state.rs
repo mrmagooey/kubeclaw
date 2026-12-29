@@ -48,7 +48,7 @@ pub(crate) const READ_END_REASONS: &[&str] = &[
 ];
 
 /// Every non-null `actor` the read can answer.
-pub(crate) const READ_ACTORS: &[&str] = &["user", "operator", "system"];
+pub(crate) const READ_ACTORS: &[&str] = &["user", "operator", "capability", "system"];
 
 /// The effective state of one task as the read presents it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -512,6 +512,8 @@ mod tests {
             (Some("anonymous"), Some("system:anonymous")),
             (Some("task_limit"), Some("system:task_limit")),
             (Some("parent_ended"), Some("system:parent_ended")),
+            (Some("cancelled"), Some("capability-self:echo")),
+            (Some("cancelled"), Some("capability:echo")),
             (None, None),
         ];
         for (reason, by) in causes {
@@ -603,7 +605,7 @@ mod tests {
         ] {
             assert!(READ_END_REASONS.contains(&r.as_str()), "{}", r.as_str());
         }
-        assert!(!READ_ACTORS.contains(&"capability"));
+        assert!(READ_ACTORS.contains(&"capability"));
     }
 
     #[test]
@@ -889,6 +891,21 @@ mod tests {
     }
 
     #[test]
+    fn read_actors_contains_capability_and_item_json_keeps_it() {
+        assert_eq!(READ_ACTORS, ["user", "operator", "capability", "system"]);
+        let v = view(
+            TaskStatus::Cancelled,
+            false,
+            Some("cancelled"),
+            Some("capability-self:echo"),
+            "c",
+        );
+        let s = state_view(&v).unwrap();
+        assert_eq!(s.actor, Some("capability"));
+        assert_eq!(item_json(&v, &s)["actor"], "capability");
+    }
+
+    #[test]
     fn item_vocabulary_is_closed() {
         let v = view(TaskStatus::Cancelled, false, None, None, "c");
         let s = TaskState {
@@ -899,7 +916,12 @@ mod tests {
         };
         let item = item_json(&v, &s);
         assert_eq!(item["end_reason"], "other");
-        assert_eq!(item["actor"], "system");
+        assert_eq!(item["actor"], "capability");
+        let s = TaskState {
+            actor: Some("robot"),
+            ..s
+        };
+        assert_eq!(item_json(&v, &s)["actor"], "system");
         let s = TaskState {
             end_reason: Some("deadline"),
             actor: Some("operator"),

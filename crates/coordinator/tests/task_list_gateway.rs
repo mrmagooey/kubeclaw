@@ -299,6 +299,24 @@ async fn a_capability_lists_only_its_own_tasks() {
 }
 
 #[tokio::test]
+async fn a_self_cancelled_task_lists_actor_capability() {
+    let gw = world().await;
+    new_task(&gw, "echo", "sc-1").await;
+    assert!(matches!(
+        task::cancel_by_capability(&gw.pool, "echo", "sc-1", Some("secret reason text"))
+            .await
+            .unwrap(),
+        task::CapabilityCancelOutcome::Cancelled(_)
+    ));
+    let page = list(&gw, "").await;
+    let item = &page["items"][0];
+    assert_eq!(item["external_id"], "sc-1");
+    assert_eq!(item["end_reason"], "cancelled");
+    assert_eq!(item["actor"], "capability");
+    assert!(!page.to_string().contains("secret reason"), "{page}");
+}
+
+#[tokio::test]
 async fn a_capability_with_no_tasks_gets_an_empty_page() {
     let gw = world().await;
     assert_eq!(
