@@ -44,6 +44,7 @@ pub(super) const MIN_ROWS: &[(&str, usize)] = &[
     ("/admin/users/:username/api-keys", 3),
     ("/v1/access-grants", 3),
     ("/v1/approvals", 3),
+    ("/v1/notice-grants", 3),
     ("/v1/activity/turns", 1),
     ("/v1/agent-runs", 3),
     ("/v1/tool-calls", 2),
@@ -284,6 +285,12 @@ async fn runtime_rows(w: &World, alice: PrincipalId) {
             .bind(format!("seed-conv-{i}"))
             .bind(owner)
             .execute(pool)
+            .await
+            .unwrap();
+    }
+    // Three notice grants of alice (the store call the `/notices on` command uses).
+    for cap in ["seed_cap_a", "seed_cap_b", "seed_cap_c"] {
+        kubeclaw_store::notice_grant::grant(pool, alice.0, cap, "chan-1", "seed-conv-0")
             .await
             .unwrap();
     }

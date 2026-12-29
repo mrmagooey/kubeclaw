@@ -468,6 +468,7 @@ mod tests {
             ("mod.rs", ".layer(axum::middleware::from_fn(openapi::check::layer))", 1),
             ("mod.rs", ".merge(api_key_routes::own_routes())", 1),
             ("mod.rs", ".merge(approval_api::routes())", 1),
+            ("mod.rs", ".merge(notice_grant_routes::routes())", 1),
             ("mod.rs", ".merge(agent_run_api::routes())", 1),
             ("mod.rs", ".merge(tool_call_api::routes())", 1),
             ("mod.rs", ".merge(discovery_routes::routes())", 1),
