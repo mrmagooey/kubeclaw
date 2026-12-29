@@ -6055,8 +6055,12 @@ pub struct TaskInjection {
     pub header: String,
     /// The RAW `{"content": [...], "isError": bool}`, moved out of the row, never copied.
     pub raw: serde_json::Value,
-    /// True for a timed-out task: the core timeout text, never guarded.
+    /// True for a timed-out task (the core timeout text) and for a self-cancelled task without a reason (nothing to guard): never
+    /// guarded.
     pub core_text: bool,
+    /// `Some(task::cancel_core_line(..))` only for a task its capability cancelled: framed under the header by `finish_member`,
+    /// never in `raw`, so no guard sees it and no verdict removes it.
+    pub core_line: Option<String>,
     /// The typed failure to report with this follow-up's End: `tool_timed_out` for a timed-out task, `tool_error` for a
     /// failed job, `capability_error` for a failed capability task, none for a completed one
     /// (docs/specs/2026-10-30-v2-typed-tool-failures.md 4.8).
