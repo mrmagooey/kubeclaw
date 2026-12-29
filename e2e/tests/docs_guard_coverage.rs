@@ -529,7 +529,7 @@ fn the_cancellation_text_states_the_new_contract() {
             "`tasks_undeclared`",
             "`conversation_deleted`",
             "`refused`",
-            "`capability`: reserved",
+            "`capability` the capability itself, when it cancelled its own task",
         ],
     );
     for value in [

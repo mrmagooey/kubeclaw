@@ -91,7 +91,7 @@ fn new_text() -> Vec<(&'static str, String)> {
     let mut bullets = String::new();
     for lead in [
         "- **Following an engine task.**",
-        "- **Reading and extending a task (capability routes).**",
+        "- **Reading, extending and cancelling a task (capability routes).**",
         "- **Nested-call limit per capability.**",
         "- **`kubeclaw/tasks_allowed`.**",
     ] {
@@ -403,7 +403,7 @@ fn install_states_the_paragraphs_and_the_upgrade_note() {
             "at most 256 children (`truncated` says more exist)",
             "an empty list for a task that is not a capability task",
             "a client shows it as text and never acts on it",
-            "**Reading and extending a task (capability routes).**",
+            "**Reading, extending and cancelling a task (capability routes).**",
             "**Nested-call limit per capability.**",
             "`uses.nested_calls_per_task` (an integer from 1 to 100000)",
             "it never rises above the deployment value",

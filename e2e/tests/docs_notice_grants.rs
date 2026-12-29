@@ -272,8 +272,11 @@ fn project_state_has_the_row_and_the_bullet_and_no_new_risk() {
         normalise(&raw).contains("no admin route in that change"),
         "the notices bullet no longer says there is no admin route at all"
     );
-    assert_eq!(highest_risk(&raw), 608, "no accepted risk is added");
-    assert!(!risk_exists(&raw, 609), "risk 609 stays unused");
+    assert!(
+        risk_exists(&raw, 608),
+        "the last risk before this change stays"
+    );
+    assert!(highest_risk(&raw) >= 608, "no accepted risk is removed");
 }
 
 #[test]

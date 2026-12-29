@@ -488,6 +488,8 @@ pub(crate) async fn cancel_handler(
 
 /// Refusal order: the body (400, no row read), unknown or foreign or erased (404), ended or overdue (409). The reason goes
 /// through the tool output rules before the write; the store writes the cancel and its audit row in one transaction.
+/// Unlike `extend`, the route does not re-check that the user may still run or that the grant holds: cancelling lends no
+/// time, so a disabled user's task is cancelled and its follow-up is refused at delivery.
 async fn cancel_run(
     state: &Arc<GatewayState>,
     external_id: &str,

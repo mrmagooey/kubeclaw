@@ -95,10 +95,10 @@ fn project_state_records_risks_441_to_444_and_the_narrowed_417() {
         assert_risk_exists(n);
     }
     let raw = read_raw("docs/PROJECT-STATE.md");
-    // The highest accepted risk moves with every new risk: risk 608 (a capability learns who granted it, and direct and hook notices share one budget; capability notices) is the last (docs_governance.rs pins it).
+    // The highest accepted risk moves with every new risk: risk 610 (a capability's reason reaches the model; capability self-cancel) is the last (docs_governance.rs pins it).
     assert_eq!(
         highest_risk(&raw),
-        608,
+        610,
         "a new accepted risk changes the highest number: update this pin and docs_governance.rs"
     );
     assert_table_row(
