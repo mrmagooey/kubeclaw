@@ -361,6 +361,11 @@ async fn a_guard_never_sees_or_removes_the_core_line() {
         );
         let t = seen(&d, 0, &row);
         assert_eq!(
+            result_block(&d.llm.requests()[0], &tool_use_id(&row))["is_error"],
+            false,
+            "{why}: a self-cancel follow-up is never an error result"
+        );
+        assert_eq!(
             t,
             format!("{}\n{}\n{third}", header(&row), core_line(&row)),
             "{why}"
