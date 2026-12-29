@@ -439,8 +439,9 @@ fn project_state_has_the_row_the_bullet_the_statements_and_the_four_risks() {
         "`notice_granted` and `notice_revoked`",
         "`Notices` client with `GatewayError::NotGranted`",
         "`kubeclaw_capability_notices_total{outcome}`",
-        "No admin route and no `/v1/notices` in OpenAPI or ADMIN-API",
+        "`POST /v1/notices` is not in OpenAPI or ADMIN-API",
         "`docs/openapi.json` gains only the manifest property `notices`",
+        "the user routes to list and turn off grants came later",
         "Risks 605 to 608",
     ] {
         assert!(
@@ -647,7 +648,7 @@ fn openapi_and_admin_api_have_no_notices_route_and_the_specs_say_so() {
         "openapi.json must not mention /v1/notices"
     );
     assert!(
-        !openapi.contains("notice_grant") && !openapi.contains("/notices"),
+        !openapi.contains("\"notice_grant\"") && !openapi.contains("/notices"),
         "openapi.json has no notices route or table"
     );
     assert!(
@@ -657,7 +658,11 @@ fn openapi_and_admin_api_have_no_notices_route_and_the_specs_say_so() {
     let admin = read_raw("docs/ADMIN-API.md");
     assert!(
         !admin.contains("/v1/notices") && !admin.contains("notice_grant"),
-        "ADMIN-API.md must not mention the notices route or table"
+        "ADMIN-API.md must not mention the gateway notices route or the table name"
+    );
+    assert!(
+        admin.contains("### GET /v1/notice-grants"),
+        "ADMIN-API.md documents the user routes for notice grants, which are not the gateway route"
     );
     let spec = normalise(&read_raw(SPEC));
     assert_mentions(

@@ -193,7 +193,7 @@ pub const CODES: &[CodeSpec] = &[
     c(
         "approvals_key_required",
         403,
-        "the route needs an API key with the approvals flag",
+        "the route needs an API key with the approvals flag (`/v1/approvals*` and `/v1/notice-grants*`)",
     ),
     c(
         "approvals_key_self_only",
@@ -278,7 +278,7 @@ pub const CODES: &[CodeSpec] = &[
     c(
         "invalid_capability",
         400,
-        "the capability filter is not a capability name",
+        "the capability filter or path segment is not a capability name",
     ),
     c(
         "invalid_idempotency_key",

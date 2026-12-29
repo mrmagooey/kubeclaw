@@ -599,6 +599,16 @@ fn build_schemas() -> Map<String, Value> {
         "ApprovalParentTask",
         obj(vec![("id", uuid()), ("external_id", string())]),
     );
+    put(
+        "NoticeGrant",
+        obj(vec![
+            ("capability", string()),
+            ("channel_instance", string()),
+            ("conversation_ref", string()),
+            ("created_at", ts()),
+            ("expires_at", ts()),
+        ]),
+    );
     put("Approval", obj(approval_props()));
     put(
         "ApprovalDetail",

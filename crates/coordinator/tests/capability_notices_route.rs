@@ -407,7 +407,9 @@ async fn every_no_grant_cause_is_one_empty_404() {
         .bind(u).execute(&gw.pool).await.unwrap();
     causes.push(("expired", u));
     let u = granted_user(&gw, "revoked").await;
-    notice_grant::revoke(&gw.pool, u, Some(CAP)).await.unwrap();
+    notice_grant::revoke(&gw.pool, u, Some(CAP), "self")
+        .await
+        .unwrap();
     causes.push(("revoked", u));
     let u = insert_user(&gw.pool, "ghost-instance", "human").await;
     common::grant_role(
@@ -826,7 +828,7 @@ async fn two_gateway_states_on_one_database_agree() {
         json!({"status": "duplicate"})
     );
     // A revoke through the database is seen by both at once.
-    notice_grant::revoke(&gw.pool, gw.alice, Some(CAP))
+    notice_grant::revoke(&gw.pool, gw.alice, Some(CAP), "self")
         .await
         .unwrap();
     for addr in [gw.addr, other] {

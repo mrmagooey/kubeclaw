@@ -15,6 +15,8 @@ pub struct Grant {
     pub capability: String,
     pub channel_instance: String,
     pub conversation_ref: String,
+    /// When the grant was made or last renewed.
+    pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -128,11 +130,13 @@ pub async fn grant(
 }
 
 /// Delete the principal's grant for `capability` (`None`: every grant) and write one `notice_revoked` audit row per row
-/// that was ACTIVE, in the same transaction. Expired rows are deleted silently. Returns the names of the active rows.
+/// that was ACTIVE, in the same transaction, recording `via` (`"self"` for the chat command, `"api"` for the admin API).
+/// Expired rows are deleted silently. Returns the names of the active rows.
 pub async fn revoke(
     pool: &PgPool,
     principal: Uuid,
     capability: Option<&str>,
+    via: &str,
 ) -> anyhow::Result<Vec<String>> {
     let mut tx = pool.begin().await.context("notice_grant revoke: begin")?;
     let rows: Vec<(String, bool)> = sqlx::query_as(
@@ -158,7 +162,7 @@ pub async fn revoke(
             &format!("notice-grant:{name}"),
             "allow",
             "notice_revoked",
-            Some("self"),
+            Some(via),
         )
         .await
         .context("notice_grant revoke: audit")?;
@@ -167,27 +171,32 @@ pub async fn revoke(
     Ok(names)
 }
 
+/// The `(capability, channel_instance, conversation_ref, created_at, expires_at)` columns of a grant row.
+type GrantRow = (String, String, String, DateTime<Utc>, DateTime<Utc>);
+
+fn grant_from_row(
+    (capability, channel_instance, conversation_ref, created_at, expires_at): GrantRow,
+) -> Grant {
+    Grant {
+        capability,
+        channel_instance,
+        conversation_ref,
+        created_at,
+        expires_at,
+    }
+}
+
 /// The principal's active grants, in capability-name order.
 pub async fn list_active(pool: &PgPool, principal: Uuid) -> anyhow::Result<Vec<Grant>> {
-    let rows: Vec<(String, String, String, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT capability, channel_instance, conversation_ref, expires_at FROM notice_grant \
+    let rows: Vec<GrantRow> = sqlx::query_as(
+        "SELECT capability, channel_instance, conversation_ref, created_at, expires_at FROM notice_grant \
          WHERE principal = $1 AND expires_at > now() ORDER BY capability",
     )
     .bind(principal)
     .fetch_all(pool)
     .await
     .context("notice_grant: list")?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |(capability, channel_instance, conversation_ref, expires_at)| Grant {
-                capability,
-                channel_instance,
-                conversation_ref,
-                expires_at,
-            },
-        )
-        .collect())
+    Ok(rows.into_iter().map(grant_from_row).collect())
 }
 
 /// The destination `(channel_instance, conversation_ref)` of the pair's active grant, if any.
@@ -288,6 +297,15 @@ mod tests {
     #[test]
     fn constants_are_the_documented_values() {
         assert_eq!(NOTICE_GRANT_DAYS, 90);
+    }
+
+    #[test]
+    fn grant_carries_created_at() {
+        let c = "2026-01-02T03:04:05Z".parse().unwrap();
+        let e = "2026-04-02T03:04:05Z".parse().unwrap();
+        let g = grant_from_row(("echo".into(), "c1".into(), "r1".into(), c, e));
+        assert_eq!((g.created_at, g.expires_at), (c, e));
+        assert_eq!(g.capability, "echo");
     }
 
     #[test]

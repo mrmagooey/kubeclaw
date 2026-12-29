@@ -422,6 +422,9 @@ fn user_apis_and_delegated() -> Vec<R> {
         r("GET", "/v1/approvals/:id", Alice, Item),
         r("POST", "/v1/approvals/:id/decision", Alice, Item).b(DECISION_BODY),
         r("GET", "/v1/approval-events", Alice, Stream).stream(),
+        r("GET", "/v1/notice-grants", Alice, LIST).collection(),
+        r("DELETE", "/v1/notice-grants", Alice, Item),
+        r("DELETE", "/v1/notice-grants/:capability", Alice, Item),
         r("GET", "/v1/activity/turns", Alice, LIST).collection(),
         r("GET", "/v1/activity/turns/:turn_id", Alice, Item),
         r("GET", "/v1/activity/events", Alice, Stream).stream(),
@@ -584,6 +587,7 @@ impl World {
             .replace(":period", "day")
             .replace(":kind", "llm_call")
             .replace(":name", "zz")
+            .replace(":capability", "zz")
     }
 
     /// The credential of the route's caller; `None` for a public route.
