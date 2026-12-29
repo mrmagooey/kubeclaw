@@ -273,6 +273,9 @@ pub struct TaskRow {
     /// write, kept after the task ends, nulled (note only) by the erase paths. Always NULL for a `job` row.
     pub progress_note: Option<String>,
     pub progress_at: Option<DateTime<Utc>>,
+    /// The reason a capability gave when it cancelled its own task (<= 200 characters, untrusted text, as stored); NULL for
+    /// every other row. Nulled by the erase paths.
+    pub cancel_note: Option<String>,
     /// Raw name of the capability tool whose call started the task (safe names only); NULL for jobs and for older rows.
     pub origin_tool: Option<String>,
     /// The task group this row belongs to (`kubeclaw/join_tasks`); `None` for an ungrouped row and after a detach. Kept on a
@@ -327,6 +330,7 @@ pub(crate) struct TaskRowRaw {
     notice_sent_at: Option<DateTime<Utc>>,
     progress_note: Option<String>,
     progress_at: Option<DateTime<Utc>>,
+    cancel_note: Option<String>,
     origin_tool: Option<String>,
     group_id: Option<uuid::Uuid>,
     result_pruned_at: Option<DateTime<Utc>>,
@@ -379,6 +383,7 @@ impl TryFrom<TaskRowRaw> for TaskRow {
             notice_sent_at: r.notice_sent_at,
             progress_note: r.progress_note,
             progress_at: r.progress_at,
+            cancel_note: r.cancel_note,
             origin_tool: r.origin_tool,
             group_id: r.group_id,
             result_pruned_at: r.result_pruned_at,
@@ -397,7 +402,7 @@ const COLS: &str = "id, source, capability, external_id, principal, channel_inst
     delivery_attempts, delivery_reason, next_attempt_at, created_at, deadline_at, ended_at, \
     delivered_at, cancelled_by, cancel_reason, result_is_error, result_preview, result_content, \
     result_filtered, nested_calls, cap_notified_at, cap_notify_attempts, cap_notify_next_at, notice_sent_at, \
-    progress_note, progress_at, origin_tool, group_id, result_pruned_at, parent_task_id, \
+    progress_note, progress_at, cancel_note, origin_tool, group_id, result_pruned_at, parent_task_id, \
     budget_tokens, budget_cost_microusd, spent_tokens, spent_cost_microusd";
 
 pub(crate) fn rows(raw: Vec<TaskRowRaw>) -> anyhow::Result<Vec<TaskRow>> {
@@ -1632,6 +1637,78 @@ pub async fn cancel_task_labelled(
     finish_cancel(tx, id, status, cancelled_by).await
 }
 
+/// The `cancelled_by` prefix of a task a capability cancelled itself. Never starts with `self:` (the erase marker of
+/// `NOT_ERASED_SQL`) and is not the `capability:` label the agent-runs cancel writes on child tasks.
+pub const SELF_CANCEL_LABEL_PREFIX: &str = "capability-self:";
+
+/// The `cancelled_by` label of a capability's own cancel: `capability-self:<capability>`.
+pub fn self_cancel_label(capability: &str) -> String {
+    format!("{SELF_CANCEL_LABEL_PREFIX}{capability}")
+}
+
+/// `true` for a `cancelled_by` written by [`cancel_by_capability`].
+pub fn is_self_cancelled(cancelled_by: Option<&str>) -> bool {
+    cancelled_by.is_some_and(|l| l.starts_with(SELF_CANCEL_LABEL_PREFIX))
+}
+
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // a short-lived value, like the other task outcomes
+pub enum CapabilityCancelOutcome {
+    Cancelled(TaskRow),
+    /// Ended, or running but past its deadline (the sweep owns that row).
+    NotRunning,
+    /// Unknown, another capability's, not a capability row, or erased: deliberately indistinguishable.
+    NotFound,
+}
+
+/// A capability cancels its own running task. The row is found by `(source = 'capability', capability, external_key)`, not
+/// erased, and locked. One transaction writes the cancelled row (delivery pending, so the user hears of it through the same
+/// queue as a timeout; the capability's own notice closed, so it is never told of its own cancel) and one `authz_audit` row.
+/// `note` is the reason as the output rules left it; it is not validated here beyond the table CHECK.
+pub async fn cancel_by_capability(
+    pool: &PgPool,
+    capability: &str,
+    external_id: &str,
+    note: Option<&str>,
+) -> anyhow::Result<CapabilityCancelOutcome> {
+    let mut tx = pool.begin().await?;
+    let locked: Option<(uuid::Uuid, uuid::Uuid, String, bool)> = sqlx::query_as(&format!(
+        "SELECT id, principal, status, deadline_at <= now() FROM task \
+         WHERE source = 'capability' AND capability = $1 AND external_key = $2 AND {NOT_ERASED_SQL} FOR UPDATE"
+    ))
+    .bind(capability)
+    .bind(external_key(external_id))
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((id, principal, status, overdue)) = locked else {
+        return Ok(CapabilityCancelOutcome::NotFound);
+    };
+    if status != "running" || overdue {
+        return Ok(CapabilityCancelOutcome::NotRunning);
+    }
+    let raw: TaskRowRaw = sqlx::query_as(&format!(
+        "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = $2, cancel_reason = 'cancelled', \
+                cancel_note = $3, delivery_status = 'pending', next_attempt_at = now(), cap_notified_at = now() \
+         WHERE id = $1 AND status = 'running' RETURNING {COLS}"
+    ))
+    .bind(id)
+    .bind(self_cancel_label(capability))
+    .bind(note.map(|n| scrub_nul_str(n).into_owned()))
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
+         VALUES ($1, 'invoke', $2, 'allow', 'task cancelled by capability', $3)",
+    )
+    .bind(principal)
+    .bind(format!("task:{id}"))
+    .bind(via_label("capability", capability))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(CapabilityCancelOutcome::Cancelled(TaskRow::try_from(raw)?))
+}
+
 /// What gateway admission needs about a LIVE task.
 #[derive(Debug, Clone)]
 pub struct RunningTask {
@@ -2798,6 +2875,35 @@ mod own_list_tests {
 
     fn non_test_source() -> &'static str {
         &SRC[..SRC.find("#[cfg(test)]\nmod own_list_tests").unwrap()]
+    }
+
+    #[test]
+    fn self_cancel_label_never_starts_with_self_colon() {
+        for name in ["echo", "self", "self:x", "a:b", ""] {
+            let l = self_cancel_label(name);
+            assert_eq!(l, format!("capability-self:{name}"));
+            assert!(!l.starts_with("self:"));
+            assert!(is_self_cancelled(Some(&l)));
+        }
+        // the erase marker of NOT_ERASED_SQL is the `self:` prefix; the self label must not match it
+        assert!(NOT_ERASED_SQL.contains("left(cancelled_by, 5) = 'self:'"));
+        assert!(!SELF_CANCEL_LABEL_PREFIX.starts_with("self:"));
+    }
+
+    #[test]
+    fn is_self_cancelled_table() {
+        for (v, want) in [
+            (Some("capability-self:echo"), true),
+            (Some("capability-self:"), true),
+            (Some("capability:echo"), false),
+            (Some("self:x"), false),
+            (Some("capability-self"), false),
+            (Some("capability-selfx:"), false),
+            (Some(""), false),
+            (None, false),
+        ] {
+            assert_eq!(is_self_cancelled(v), want, "{v:?}");
+        }
     }
 
     #[test]

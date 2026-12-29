@@ -2104,7 +2104,7 @@ async fn erase_attempt(
     let tasks_scrubbed = sqlx::query(
         "UPDATE task SET description = '[erased]', \
                 result_preview = CASE WHEN result_preview IS NULL THEN NULL ELSE '[erased]' END, \
-                result_content = NULL, progress_note = NULL, output_sha256 = NULL, output_size = NULL, \
+                result_content = NULL, progress_note = NULL, cancel_note = NULL, output_sha256 = NULL, output_size = NULL, \
                 output_staged = 0, conversation_ref = $3 \
          WHERE (channel_instance_id = $1 AND conversation_ref = $2) OR conversation_id = $4",
     )

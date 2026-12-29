@@ -715,6 +715,7 @@ mod tests {
             notice_sent_at: None,
             progress_note: None,
             progress_at: None,
+            cancel_note: None,
             origin_tool: None,
             group_id: None,
             result_pruned_at: None,
