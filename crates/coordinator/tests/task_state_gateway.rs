@@ -1043,7 +1043,7 @@ async fn extend_is_409_when_the_user_is_disabled_or_lost_the_capability_grant() 
 }
 
 #[tokio::test]
-async fn an_erased_task_id_answers_the_one_empty_404_on_all_five_routes() {
+async fn an_erased_task_id_answers_the_one_empty_404_on_every_task_route() {
     let gw = world().await;
     let erased = new_task(&gw, "echo", "erased-one").await;
     task::admin_cancel_task(&gw.pool, erased, PrincipalId(gw.user))
@@ -1090,6 +1090,7 @@ async fn an_erased_task_id_answers_the_one_empty_404_on_all_five_routes() {
             ("complete", r#"{"content": [], "isError": false}"#),
             ("progress", r#"{"note": "halfway"}"#),
             ("delegation", "{}"),
+            ("cancel", r#"{"reason": "x"}"#),
         ] {
             outs.push(post_body(&gw, &format!("/v1/tasks/{ext}/{route}"), t, body).await);
         }
