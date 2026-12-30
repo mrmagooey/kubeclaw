@@ -7,12 +7,33 @@ use std::{
 };
 use tokio::process::{Child, Command};
 
-pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// A loopback port held for a child process to bind, for as long as this value lives.
+///
+/// Binding port 0 and closing the socket before the child binds (a plain `free_port()`) is a race: the kernel may hand
+/// the same port to a parallel test, or use it as the source port of an outgoing connection, before the child binds it.
+/// A child that cannot bind exits, and its test then talks to whichever process does listen there: the other test's
+/// capability verifies with the other test's keys and refuses every token (`InvalidSignature`).
+///
+/// This socket is bound with SO_REUSEADDR and never listens. Linux then keeps the port out of every automatic choice
+/// (`bind` to port 0 and the source port of `connect`), while a child that binds the same address explicitly with
+/// SO_REUSEADDR (tokio's and std's `TcpListener::bind` both set it) still succeeds and listens.
+pub struct ReservedPort {
+    pub port: u16,
+    _socket: socket2::Socket,
+}
+
+pub fn reserve_port() -> ReservedPort {
+    use socket2::{Domain, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    socket.set_reuse_address(true).unwrap();
+    socket
+        .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+        .unwrap();
+    let port = socket.local_addr().unwrap().as_socket().unwrap().port();
+    ReservedPort {
+        port,
+        _socket: socket,
+    }
 }
 
 pub fn new_ring() -> SharedRing {
@@ -53,9 +74,17 @@ pub fn echo_binary() -> PathBuf {
     .clone()
 }
 
-/// capability-echo named `echo`, verifying against `http://127.0.0.1:<keys_port>/keys`, serving /mcp on the returned port.
-pub fn spawn_echo(keys_port: u16) -> (Child, u16) {
-    let port = free_port();
+/// A running capability-echo; the process is killed and its port released on drop.
+pub struct Echo {
+    pub port: u16,
+    _child: Child,
+    _reserved: ReservedPort,
+}
+
+/// capability-echo named `echo`, verifying against `http://127.0.0.1:<keys_port>/keys`, serving /mcp on `Echo::port`.
+pub fn spawn_echo(keys_port: u16) -> Echo {
+    let reserved = reserve_port();
+    let port = reserved.port;
     let child = Command::new(echo_binary())
         .env(
             "KUBECLAW_BROKER_URL",
@@ -68,5 +97,9 @@ pub fn spawn_echo(keys_port: u16) -> (Child, u16) {
         .kill_on_drop(true)
         .spawn()
         .expect("spawn capability-echo");
-    (child, port)
+    Echo {
+        port,
+        _child: child,
+        _reserved: reserved,
+    }
 }

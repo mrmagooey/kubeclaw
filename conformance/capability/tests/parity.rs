@@ -13,7 +13,8 @@ async fn suite_driver_and_coordinator_client_list_the_same_tools() {
     let keys = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let keys_port = keys.local_addr().unwrap().port();
     tokio::spawn(serve_keys(keys, ring.clone()));
-    let (_child, port) = spawn_echo(keys_port);
+    let echo = spawn_echo(keys_port);
+    let port = echo.port;
     let url = format!("http://127.0.0.1:{port}/mcp");
 
     // Wait for echo to come up (list_tool_names retries nothing).
