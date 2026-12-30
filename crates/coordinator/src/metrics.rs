@@ -43,6 +43,7 @@ pub fn render_all() -> String {
     crate::turn::metrics::render(&mut out);
     crate::gateway::metrics::render(&mut out);
     crate::gateway::notices::render(&mut out);
+    crate::export::metrics::render(&mut out);
     out
 }
 
@@ -103,6 +104,15 @@ mod tests {
             ("kubeclaw_tool_output_rule_hits_total", "counter"),
             ("kubeclaw_tool_output_scan_overruns_total", "counter"),
             ("kubeclaw_tool_output_rule_build_errors_total", "counter"),
+            ("kubeclaw_export_files_total", "counter"),
+            ("kubeclaw_export_bytes_total", "counter"),
+            ("kubeclaw_export_move_seconds", "histogram"),
+            ("kubeclaw_export_stored_bytes", "gauge"),
+            ("kubeclaw_export_objects", "gauge"),
+            ("kubeclaw_export_sweep_deleted_total", "counter"),
+            ("kubeclaw_export_sweep_failures_total", "counter"),
+            ("kubeclaw_export_reads_total", "counter"),
+            ("kubeclaw_export_storage_available", "gauge"),
             ("kubeclaw_loop_passes_total", "counter"),
             ("kubeclaw_loop_last_success_timestamp_seconds", "gauge"),
             ("kubeclaw_loop_running", "gauge"),

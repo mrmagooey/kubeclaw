@@ -141,6 +141,14 @@ async fn main() -> anyhow::Result<()> {
             );
             return run_mint_workload_token(args);
         }
+        if cmd == "export-check" {
+            // Operator check of the export bucket from inside the coordinator pod: reads the same KUBECLAW_EXPORT_* settings, runs every
+            // call the export makes and prints one line per call. No database, no export row.
+            if argv.next().is_some() {
+                anyhow::bail!("export-check takes no arguments");
+            }
+            return kubeclaw_coordinator::export::check::run_cli().await;
+        }
         if cmd == "unpack-workspace" {
             // A5: no database, no Kubernetes client, no network at all --
             // this subcommand only ever reads stdin and writes to the

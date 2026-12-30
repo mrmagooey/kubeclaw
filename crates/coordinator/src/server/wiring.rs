@@ -332,6 +332,7 @@ async fn build_control_parts(
         crate::turn::control::TurnControl::from_config(config)
             .with_output_rules(output_rules.clone())
             .with_stt(stt)
+            .with_exports(build_exports(pool, replica).await?)
             .with_approval_waits(crate::turn::approval_wait::ApprovalWaits::unstarted(pool.clone(), bus, config.signal_poll)),
         pool,
         config,
@@ -352,6 +353,24 @@ async fn build_control_parts(
         None => health,
     };
     Ok(ControlParts { live_turns, pending_attachments, large_reads, output_rules, turn_control, health })
+}
+
+/// The run file export service (docs/specs/2026-12-30-v2-run-file-export.md section 9): `None` unless `KUBECLAW_EXPORTS` is true. A bad
+/// setting aborts startup. The first probe runs here, before any listener serves; a failure is logged, leaves the feature on and
+/// `unavailable`, and the loop of `spawn_export_probe` re-probes it. With exports off and rows left behind, one warning names the count.
+async fn build_exports(pool: &PgPool, replica: Option<&Replica>) -> anyhow::Result<Option<Arc<crate::export::Exports>>> {
+    let Some(config) = crate::export::ExportConfig::from_lookup(&|k| std::env::var_os(k))? else {
+        match kubeclaw_store::run_export::row_count(pool).await {
+            Ok(n) if n > 0 => tracing::warn!(rows = n, "exports are off but export rows exist; their files stay in the bucket and are not served"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "could not count export rows"),
+        }
+        return Ok(None);
+    };
+    let store = Arc::new(crate::export::store::S3Store::new(&config)?);
+    let exports = crate::export::Exports::new(config, store);
+    exports.probe(replica.map(|r| r.id()).unwrap_or_else(uuid::Uuid::new_v4)).await;
+    Ok(Some(exports))
 }
 
 /// Active mode only: queued turns wait in their database rows, so the turn control gets the slot waiter. Single mode keeps its
@@ -748,6 +767,7 @@ fn build_gateway_state(
         .with_catalog(Arc::new(catalog.clone()))
         .with_services(deps.services.clone())
         .with_usage(deps.usage.clone())
+        .with_exports(deps.turn_control.exports().cloned())
         .with_pending_attachments(deps.pending_attachments.clone())
         .with_large_reads(large_reads.clone())
         .with_task_output_max_bytes(config.background.task_output_max_bytes)

@@ -535,6 +535,8 @@ pub struct GatewayState {
     pub usage: Arc<crate::usage::UsageSettings>,
     /// D11: the in-flight reservations of LLM calls against usage budgets (single replica).
     pub reservations: Arc<crate::usage::Reservations>,
+    /// The run file export service; `None` unless `KUBECLAW_EXPORTS` is true.
+    pub(crate) exports: Option<Arc<crate::export::Exports>>,
     /// C17: the SAME `Arc` the turn loop registers the current message's not-yet-persisted attachments into.
     pub pending_attachments: Arc<crate::turn::live::PendingAttachments>,
     /// The SAME `Arc` as `BlobState.large_reads` (`MAX_LARGE_READS` permits): a fetch of a blob above `MAX_ATTACHMENT_BYTES` holds one.
@@ -720,6 +722,7 @@ impl GatewayState {
             services: Arc::new(Default::default()),
             usage: Default::default(),
             reservations: Default::default(),
+            exports: None,
             pending_attachments: Default::default(),
             large_reads: Arc::new(Semaphore::new(crate::blob::MAX_LARGE_READS)),
             agents: std::sync::OnceLock::new(),
@@ -802,6 +805,12 @@ impl GatewayState {
     /// The service context (production: the one `main` builds for the turn loop).
     pub fn with_services(mut self, services: Arc<crate::secrets::resolve::ServiceContext>) -> Self {
         self.services = services;
+        self
+    }
+
+    /// The run file export service (production: the one the turn loop holds).
+    pub fn with_exports(mut self, exports: Option<Arc<crate::export::Exports>>) -> Self {
+        self.exports = exports;
         self
     }
 

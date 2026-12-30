@@ -128,6 +128,8 @@ unicode-normalization = "0.1"
 # already in Cargo.lock.
 regex = "1"
 aho-corasick = "1"
+# S3-compatible export bucket client (`export/store.rs`): reuses the reqwest + ring-only rustls stack already in the tree.
+object_store = { version = "0.12", default-features = false, features = ["aws"] }
 
 [dev-dependencies]
 # tests/task_list_sdk.rs drives the SDK's `Tasks` client against the real gateway router (a path dependency; no new package).

@@ -15,6 +15,7 @@ pub mod config;
 pub mod db_metrics;
 pub mod delegation;
 pub mod egress;
+pub mod export;
 pub mod fake_sync;
 pub mod forward;
 pub mod gateway;

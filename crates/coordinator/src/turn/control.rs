@@ -461,6 +461,8 @@ pub struct TurnControl {
     output_rules: Arc<crate::output_rules::OutputRules>,
     /// The speech-to-text fallback handle (docs/specs/2026-12-03-v2-voice.md E3); `None` unless `KUBECLAW_STT_UPSTREAM` is set.
     stt: Option<Arc<super::stt::Stt>>,
+    /// The run file export service (docs/specs/2026-12-30-v2-run-file-export.md); `None` unless `KUBECLAW_EXPORTS` is true.
+    exports: Option<Arc<crate::export::Exports>>,
     /// The database slot waiter; `Some` in active mode only (docs/specs/2026-12-11-v2-coordinator-ha.md HA-D9).
     db_slots: Option<Arc<super::db_slots::DbSlots>>,
     /// The owner's approval waiters (docs/specs/2026-12-11-v2-coordinator-ha.md HA-D12): installed by the wiring in both modes, else
@@ -684,6 +686,7 @@ impl TurnControl {
             max_running_tasks_per_principal: DEFAULT_TASK_MAX_RUNNING_PER_PRINCIPAL,
             output_rules: crate::output_rules::OutputRules::empty(),
             stt: None,
+            exports: None,
             db_slots: None,
             approval_waits: std::sync::OnceLock::new(),
             instance_id: None,
@@ -809,6 +812,16 @@ impl TurnControl {
 
     pub fn stt(&self) -> Option<&Arc<super::stt::Stt>> {
         self.stt.as_ref()
+    }
+
+    /// Installs the run file export service (`None` keeps exports off).
+    pub fn with_exports(mut self, exports: Option<Arc<crate::export::Exports>>) -> Self {
+        self.exports = exports;
+        self
+    }
+
+    pub fn exports(&self) -> Option<&Arc<crate::export::Exports>> {
+        self.exports.as_ref()
     }
 
     /// Installs the database slot waiter and this replica's instance id (active mode), the owner of its maintenance rows. One setter
