@@ -352,8 +352,12 @@ pub(super) async fn run_turn_body(
         drive_turn_batch(env, &tool_calls, &mut ctxw, &mut turn_rich, images_enabled).await?;
     }
 
-    // The limit is reached: name the tasks this turn started that are still running (read by turn id, so a resumed turn that is
-    // already at its limit still finds those of its earlier execution).
+    Err(round_trip_limit(deps, ctx).await)
+}
+
+/// The error a turn ends with at its round-trip limit. It names the tasks this turn started that are still running (read by turn id,
+/// so a resumed turn that is already at its limit still finds those of its earlier execution); a read error names none.
+async fn round_trip_limit(deps: &TurnDeps, ctx: &TurnContext) -> anyhow::Error {
     let running_tasks = match kubeclaw_store::task::running_ids_of_turn(&deps.pool, &ctx.channel_instance, &ctx.conversation_ref, &ctx.turn_id.0).await {
         Ok(ids) => ids.into_iter().map(|id| id.0).collect(),
         Err(e) => {
@@ -361,7 +365,7 @@ pub(super) async fn run_turn_body(
             Vec::new()
         }
     };
-    Err(anyhow::Error::new(super::RoundTripLimit { running_tasks }))
+    anyhow::Error::new(super::RoundTripLimit { running_tasks })
 }
 
 /// What `visible_tools_and_hook_seed` hands back: the step 6 tool list and the step 7 hook outputs.
