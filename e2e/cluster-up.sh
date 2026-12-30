@@ -31,9 +31,11 @@
 # KUBECLAW_E2E_COORDINATOR_REPLICAS=3 is the HA profile: it applies e2e/manifests-ha (three active replicas, RollingUpdate, drain 120,
 # grace 165, PDB) for the ha_* suite; use it on the fixture-less kubeclaw-e2e-2 only (KUBECLAW_E2E_HOST_FIXTURES=0).
 # Both multi-replica profiles need the iptables statistic match in the node kernel (kube-proxy balances a Service's ready endpoints
-# with it). cilium-kernel-compat.sh probes for it once Cilium is up and, without it, ends the bring-up there unless
+# with it). Before anything is deleted (dry run included), `cilium-kernel-compat.sh --check-statistic-host` asks the host kernel in
+# a throwaway `--network none` container of the cached kicbase image and refuses (exit 1; exit 3 when the probe cannot answer) unless
 #   KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1   run the 2- or 3-replica profile anyway (Service routing is then unreliable).
-# The single-replica profile only gets a warning.
+# The node probe after Cilium is up repeats the check (it is the only one when no kicbase image was cached yet). The single-replica
+# profile only gets a warning.
 #
 # Overlap (docs/specs/2026-10-27-v2-test-speed.md): steps that do not depend on each other run as background jobs
 # (harness-lib.sh harness_bg / harness_wait: each is waited on by PID, its log replayed, and a failure ends this script;
@@ -53,6 +55,14 @@ harness_check_shard_config || exit 1
 harness_check_fixture_ca || exit 1
 harness_preflight
 harness_check_subnet_free || exit 1
+# Several coordinator replicas need the iptables statistic match. Asked of the host kernel (the docker driver's node kernel) in a
+# throwaway container BEFORE the profile is deleted, so a refusal destroys nothing; exit 4 (no kicbase image cached yet) leaves the
+# answer to the node probe after start.
+if [ "${HARNESS_COORDINATOR_REPLICAS}" != 1 ]; then
+  statistic_rc=0
+  "${SCRIPT_DIR}/cilium-kernel-compat.sh" --check-statistic-host || statistic_rc=$?
+  case "${statistic_rc}" in 0 | 4) ;; *) exit "${statistic_rc}" ;; esac
+fi
 if dry_run; then
   harness_stop_port_forwards
   harness_delete_profile

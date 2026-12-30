@@ -51,7 +51,7 @@ start_profile() {
     sleep 2
   done
   kc -n kube-system rollout status daemonset/cilium --timeout=600s
-  KUBECLAW_E2E_PROFILE="$PROFILE" "$ROOT/e2e/cilium-kernel-compat.sh"
+  KUBECLAW_E2E_PROFILE="$PROFILE" KUBECLAW_E2E_COORDINATOR_REPLICAS=1 "$ROOT/e2e/cilium-kernel-compat.sh"
   for n in broker coordinator operator; do
     log "loading $n into the node"
     mk image load "$REG/kubeclaw-$n:$TAG"

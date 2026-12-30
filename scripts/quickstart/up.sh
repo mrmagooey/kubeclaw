@@ -107,8 +107,9 @@ done
 kc -n kube-system rollout status daemonset/cilium --timeout=600s
 # e2e/cilium-kernel-compat.sh probes the NODE (through `minikube ssh`, no host sudo) and is a no-op on a kernel that has the iptables
 # CT target. Otherwise it mounts a shim into the cilium agent. harness-lib.sh names the profile from KUBECLAW_E2E_PROFILE and pins
-# every kubectl call to that context, so the profile name is all it needs.
-KUBECLAW_E2E_PROFILE="$QS_PROFILE" "$QS_REPO_ROOT/e2e/cilium-kernel-compat.sh"
+# every kubectl call to that context, so the profile name is all it needs. The quick start runs one pod per Service, so the replica
+# count is pinned to 1: a KUBECLAW_E2E_COORDINATOR_REPLICAS left over in the caller's shell must not make the statistic check refuse.
+KUBECLAW_E2E_PROFILE="$QS_PROFILE" KUBECLAW_E2E_COORDINATOR_REPLICAS=1 "$QS_REPO_ROOT/e2e/cilium-kernel-compat.sh"
 
 # ---- 4. images ----
 TAG="$(qs_content_tag "$CARGO_PROFILE")"

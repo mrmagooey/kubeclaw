@@ -226,6 +226,10 @@ check "  the overrides name the bootstrap script as the container command (the i
 grep -q 'delete pod -l app=channel-http' "$STUB/kubectl.log"; check "the channel-http pod is deleted to skip the mount back-off" $?
 for d in postgres broker coordinator channel-http; do grep -q "rollout status deployment/$d" "$STUB/kubectl.log"; check "  waits for deployment/$d" $?; done
 grep -q 'daemonset/cilium' "$STUB/kubectl.log" && grep -q ' ssh ' "$STUB/minikube.log"; check "Cilium is awaited and the kernel-compat probe runs through minikube ssh" $?
+for f in "$QS/up.sh" "$REPO/scripts/chart/e2e-lib.sh"; do
+  grep -q 'KUBECLAW_E2E_COORDINATOR_REPLICAS=1 "[^"]*/e2e/cilium-kernel-compat.sh"' "$f"
+  check "  $(basename "$f") pins the replica count to 1, so a leftover KUBECLAW_E2E_COORDINATOR_REPLICAS cannot make the statistic check refuse" $?
+done
 for k in password database-url; do [ -f "$STUB/secret-postgres-credentials-$k" ]; check "  postgres-credentials has the key $k" $?; done
 PGPW="$(cat "$STUB/secret-postgres-credentials-password")"
 [ "$(cat "$STUB/secret-postgres-credentials-database-url")" = "postgres://kubeclaw:$PGPW@postgres.kubeclaw.svc.cluster.local:5432/kubeclaw" ]; check "  database-url is built from the same password and the fully qualified Service name (the pinned DNS has no search domains)" $?

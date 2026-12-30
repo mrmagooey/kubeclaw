@@ -394,10 +394,6 @@ impl Drop for LivenessRelaxed {
     }
 }
 
-/// `n` Ready coordinator pods in active mode, switching the Deployment (stop, set env, scale up) when it is not already so.
-/// A switch from single mode also sets the drain to 0 (the base grace is 30 s and a longer drain would be SIGKILLed; the HA
-/// component sets grace = drain + 45 instead) and removes it on restore. On the HA profile it never scales: it returns the three pods,
-/// and a caller that asked for any other count gets an error (the `replica_*` suites ask for 2 and run on the single or 2-replica profile).
 /// Several ready coordinators behind one Service need the node kernel's iptables statistic match (kube-proxy balances endpoints
 /// with it; see e2e/cilium-kernel-compat.sh). Switching a profile without it is refused unless KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1.
 fn check_statistic_match(n: u32) -> Result<()> {
@@ -417,6 +413,11 @@ fn check_statistic_match(n: u32) -> Result<()> {
     Ok(())
 }
 
+/// `n` Ready coordinator pods in active mode, switching the Deployment (stop, set env, scale up) when it is not already so.
+/// A switch from single mode also sets the drain to 0 (the base grace is 30 s and a longer drain would be SIGKILLed; the HA
+/// component sets grace = drain + 45 instead) and removes it on restore. On the HA profile it never scales: it returns the three pods,
+/// and a caller that asked for any other count gets an error (the `replica_*` suites ask for 2 and run on the single or 2-replica profile).
+/// A switch first checks the node kernel for the iptables statistic match (`check_statistic_match`).
 pub fn ensure_active_replicas(n: u32) -> Result<ActiveReplicas> {
     if is_ha_profile()? {
         if n as usize != HA_REPLICAS {

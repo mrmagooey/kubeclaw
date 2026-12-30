@@ -18,6 +18,10 @@ const SHIM: &str = r#"#!/bin/sh
 name="$(basename "$0")"
 echo "$name $*" >> "$SHIM_LOG"
 unexpected() { echo "UNEXPECTED $name $*" >> "$SHIM_LOG"; echo "shim: unexpected $name $*" >&2; exit 99; }
+statistic_answer() {
+  [ -z "$SHIM_PROBE_FAIL" ] || exit 1
+  if [ -n "$SHIM_NO_STATISTIC" ]; then echo kubeclaw-statistic-probe=20; else echo kubeclaw-statistic-probe=0; fi
+}
 case "$name" in
   minikube)
     [ "$1" != -p ] || shift 2   # `minikube -p P ssh ...` (cilium-kernel-compat.sh)
@@ -32,11 +36,12 @@ case "$name" in
         [ -z "$SHIM_START_FAIL" ] || exit 1
         rm -f "$SHIM_API_DOWN" ;;
       delete) ;;
-      # cilium-kernel-compat.sh's node probes: exit 4 (iptables' "rule append failed") when the fixture says the kernel lacks it.
+      # cilium-kernel-compat.sh's node probes. The statistic probe prints its answer (SHIM_NO_STATISTIC: the kernel lacks the
+      # match; SHIM_PROBE_FAIL: ssh fails, no answer); the CT probe exits non-zero when SHIM_NO_CT says the kernel lacks it.
       ssh)
         case "$*" in
-          *"-m statistic"*) [ -z "$SHIM_NO_STATISTIC" ] || exit 4 ;;
-          *"-j CT --notrack"*) [ -z "$SHIM_NO_CT" ] || exit 4 ;;
+          *"-m statistic"*) statistic_answer ;;
+          *"-j CT --notrack"*) [ -z "$SHIM_NO_CT" ] || exit 1 ;;
           *) unexpected "$@" ;;
         esac ;;
       *) unexpected "$@" ;;
@@ -82,6 +87,13 @@ case "$name" in
           *) unexpected "$@" ;;
         esac ;;
       rm) ;;
+      # cilium-kernel-compat.sh --check-statistic-host: the cached kicbase image (none with SHIM_NO_KICBASE), then the probe container.
+      images) [ -n "$SHIM_NO_KICBASE" ] || echo 0123456789ab ;;
+      run)
+        case "$*" in
+          *"--network none"*"-m statistic"*) statistic_answer ;;
+          *) unexpected "$@" ;;
+        esac ;;
       *) unexpected "$@" ;;
     esac ;;
   *) unexpected "$@" ;;
@@ -1589,6 +1601,71 @@ fn a_kernel_with_the_statistic_match_is_quiet_and_check_statistic_skips_the_ct_p
     let out = sb.run_args("cilium-kernel-compat.sh", &["--bogus"], &[]);
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     assert!(!sb.log().contains("minikube"), "{}", sb.log());
+}
+
+/// A probe that cannot answer (ssh fails, or iptables refuses even the control rule) is not blamed on the kernel: it says
+/// "could not probe", exits 3 for several replicas (same override) and only warns for one.
+#[test]
+fn a_probe_that_cannot_answer_says_so_and_still_refuses_several_replicas() {
+    let sb = Sandbox::new();
+    let out = sb.run_args("cilium-kernel-compat.sh", &["--check-statistic"], &[("SHIM_PROBE_FAIL", "1"), ("KUBECLAW_E2E_COORDINATOR_REPLICAS", "2")]);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("could not probe the node kernel") && err.contains("KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1"), "{err}");
+    assert!(!err.contains("has no iptables statistic match"), "an unanswered probe must not blame the kernel: {err}");
+    let out = sb.run_args(
+        "cilium-kernel-compat.sh",
+        &["--check-statistic"],
+        &[("SHIM_PROBE_FAIL", "1"), ("KUBECLAW_E2E_COORDINATOR_REPLICAS", "2"), ("KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC", "1")],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = sb.run_args("cilium-kernel-compat.sh", &["--check-statistic"], &[("SHIM_PROBE_FAIL", "1")]);
+    assert!(out.status.success() && stderr(&out).contains("could not probe"), "{}", stderr(&out));
+}
+
+/// cluster-up.sh asks the host kernel (a throwaway `--network none` kicbase container) before it deletes anything, so a 2/3-replica
+/// bring-up on a kernel without the match is refused with the old profile intact, dry run included. No kicbase image cached: the
+/// early probe is skipped and the node probe after start decides. One replica never runs the early probe.
+#[test]
+fn cluster_up_refuses_several_replicas_before_deleting_the_profile() {
+    for dry in [false, true] {
+        let sb = Sandbox::new();
+        let mut env = vec![("SHIM_NO_STATISTIC", "1"), ("KUBECLAW_E2E_COORDINATOR_REPLICAS", "2")];
+        if dry {
+            env.push(("KUBECLAW_E2E_DRY_RUN", "1"));
+        }
+        let out = sb.run("cluster-up.sh", &env);
+        assert_eq!(out.status.code(), Some(1), "dry={dry}: {}", stderr(&out));
+        assert!(stderr(&out).contains("REFUSING: KUBECLAW_E2E_COORDINATOR_REPLICAS=2 needs the statistic match"), "{}", stderr(&out));
+        let log = sb.log();
+        assert!(log.contains("docker run --rm --privileged --network none"), "{log}");
+        for forbidden in ["minikube delete", "minikube start", "ssh", "docker rm", "DRY-RUN"] {
+            assert!(!log.contains(forbidden) && !stdout(&out).contains(forbidden), "{forbidden}: {log}");
+        }
+    }
+    // the probe could not answer: refused with exit 3, nothing deleted
+    let sb = Sandbox::new();
+    let out = sb.run("cluster-up.sh", &[("SHIM_PROBE_FAIL", "1"), ("KUBECLAW_E2E_COORDINATOR_REPLICAS", "2")]);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(!sb.log().contains("minikube delete"), "{}", sb.log());
+    // match present, the override, or no cached kicbase image: the dry run goes on to its plan
+    for env in [
+        vec![],
+        vec![("SHIM_NO_STATISTIC", "1"), ("KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC", "1")],
+        vec![("SHIM_NO_STATISTIC", "1"), ("SHIM_NO_KICBASE", "1")],
+    ] {
+        let sb = Sandbox::new();
+        let mut all = vec![("KUBECLAW_E2E_DRY_RUN", "1"), ("KUBECLAW_E2E_COORDINATOR_REPLICAS", "2")];
+        all.extend(env.iter().copied());
+        let out = sb.run("cluster-up.sh", &all);
+        assert!(out.status.success(), "{env:?}: {}", stderr(&out));
+        assert!(stdout(&out).contains("DRY-RUN would: minikube delete -p kubeclaw-e2e"), "{env:?}: {}", stdout(&out));
+        assert_eq!(sb.log().contains("docker run"), env.iter().all(|(k, _)| *k != "SHIM_NO_KICBASE"), "{}", sb.log());
+    }
+    let sb = Sandbox::new();
+    let out = sb.run("cluster-up.sh", &[("KUBECLAW_E2E_DRY_RUN", "1"), ("SHIM_NO_STATISTIC", "1")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!sb.log().contains("docker images") && !sb.log().contains("docker run"), "{}", sb.log());
 }
 
 /// cluster-refresh.sh can switch a running profile to 2 or 3 replicas, so it runs the same check first (dry run included: the
