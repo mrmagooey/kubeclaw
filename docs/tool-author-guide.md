@@ -780,6 +780,7 @@ Write a JSON file and register it with `kubeclaw-admin sandbox put --file box.js
 | `limits` | see below | `timeout_seconds` (default 60, 1 to 3600), `cpu` (default `"1"`, at most 64), `memory` (default `"512Mi"`, at most 256Gi), `output_max_bytes` (default 262144, at most 1048576), `work_mib` (default 256). Quantities are Kubernetes quantities. |
 | `approval` | `always` | `always`, `never` or `first_use` (below; `first_use` needs `warm`, `commands.mode: allowlist` and no shell or interpreter in `commands.allow`). |
 | `run_as` | uid and gid 65532 | `run_as.uid` and `run_as.gid`, as for tools (section 2). Uid 0 and gid 0 are refused. |
+| `export` | `true` | `false` opts the sandbox out of run file export (files a call leaves in `/work/out` are then not moved to the export bucket). Meaningful only on warm sandboxes; not part of the pod fingerprint. GET shows it only when `false`. |
 
 GET always returns the explicit defaults. A bad field is a `400` with `{code: "invalid_sandbox", field, message}`; `kubeclaw-admin` prints `sandbox rejected: <field>: <message>`.
 

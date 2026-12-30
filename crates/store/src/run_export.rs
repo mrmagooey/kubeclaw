@@ -183,7 +183,7 @@ pub enum Reserved {
     AnchorFull,
     PrincipalFull,
     TotalFull,
-    /// The task or run is not running any more, or is another principal's (a turn anchor has no row and is never gone).
+    /// The task or run is not running any more, or is another principal's, or the principal is erased or unknown.
     AnchorGone,
 }
 
@@ -209,6 +209,17 @@ pub async fn reserve(
     caps: ExportCaps,
 ) -> anyhow::Result<Reserved> {
     let mut tx = pool.begin().await?;
+    // The principal's row, first of all locks (the erase takes it FOR UPDATE before anything else, so taking it first here keeps the
+    // order and cannot deadlock): an export of an erased principal is never reserved, whatever the anchor kind. A turn anchor has no
+    // row of its own to serialise against the erase.
+    let live: Option<i32> =
+        sqlx::query_scalar(r#"SELECT 1 FROM "user" WHERE id = $1 AND erased_at IS NULL FOR SHARE"#)
+            .bind(new.principal)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if live.is_none() {
+        return Ok(Reserved::AnchorGone);
+    }
     let capability = match new.anchor {
         Anchor::Task(id) => {
             let row: Option<(String, String, Uuid)> =
@@ -393,15 +404,25 @@ pub async fn get(pool: &PgPool, id: Uuid, retain: Duration) -> anyhow::Result<Op
     Ok(row.map(Into::into))
 }
 
-/// Filters of [`list`]; every set field narrows. `states` empty = every state.
-#[derive(Debug, Clone, Default)]
+/// Which states [`list`] returns; spelled out at every call site (the user and gateway lists show only `ready`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum States {
+    All,
+    Only(&'static [&'static str]),
+}
+
+/// Only `ready` rows.
+pub const READY: States = States::Only(&["ready"]);
+
+/// Filters of [`list`]; every set field narrows. There is no `Default`: `states` must be chosen.
+#[derive(Debug, Clone)]
 pub struct ListFilter {
     pub principal: Option<Uuid>,
     pub anchor: Option<Anchor>,
     pub capability: Option<String>,
     /// The run whose call moved the file (`run_id`).
     pub run: Option<Uuid>,
-    pub states: &'static [&'static str],
+    pub states: States,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -427,12 +448,15 @@ pub async fn list(
         .anchor
         .as_ref()
         .map_or((None, None, None), Anchor::columns);
-    let states: Vec<String> = f.states.iter().map(|s| s.to_string()).collect();
+    let (all_states, states): (bool, Vec<String>) = match f.states {
+        States::All => (true, Vec::new()),
+        States::Only(list) => (false, list.iter().map(|s| s.to_string()).collect()),
+    };
     let sql = format!(
         "{} WHERE ($2::uuid IS NULL OR e.principal = $2) \
            AND ($3::uuid IS NULL OR e.anchor_task = $3) AND ($4::uuid IS NULL OR e.anchor_run = $4) AND ($5::text IS NULL OR e.anchor_turn = $5) \
            AND ($6::text IS NULL OR e.capability = $6) AND ($7::uuid IS NULL OR e.run_id = $7) \
-           AND (cardinality($8::text[]) = 0 OR e.state = ANY($8)) \
+           AND ($12 OR e.state = ANY($8)) \
            AND ($9::timestamptz IS NULL OR (e.created_at, e.id) {cmp} ($9::timestamptz, $10::uuid)) \
          ORDER BY e.created_at {dir}, e.id {dir} LIMIT $11",
         select_with_expiry()
@@ -449,6 +473,7 @@ pub async fn list(
         .bind(after.map(|a| a.0))
         .bind(after.map(|a| a.1))
         .bind(limit)
+        .bind(all_states)
         .fetch_all(pool)
         .await?;
     Ok(rows.into_iter().map(Into::into).collect())

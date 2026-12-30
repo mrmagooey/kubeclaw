@@ -8279,6 +8279,10 @@
           "description": {
             "type": "string"
           },
+          "export": {
+            "description": "Default true. false opts this sandbox out of run file export (files left in /work/out are not moved to the export bucket). Meaningful only on warm sandboxes; not part of the pod fingerprint.",
+            "type": "boolean"
+          },
           "image": {
             "type": "string"
           },
@@ -8442,6 +8446,10 @@
             "maxLength": 1000,
             "minLength": 1,
             "type": "string"
+          },
+          "export": {
+            "description": "Default true. false opts this sandbox out of run file export (files left in /work/out are not moved to the export bucket). Meaningful only on warm sandboxes; not part of the pod fingerprint.",
+            "type": "boolean"
           },
           "image": {
             "pattern": "^[^\\s]+@sha256:[a-f0-9]{64}$",
@@ -8621,6 +8629,10 @@
           },
           "description": {
             "type": "string"
+          },
+          "export": {
+            "description": "Default true. false opts this sandbox out of run file export (files left in /work/out are not moved to the export bucket). Meaningful only on warm sandboxes; not part of the pod fingerprint.",
+            "type": "boolean"
           },
           "image": {
             "type": "string"

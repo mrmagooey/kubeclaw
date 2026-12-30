@@ -3,7 +3,8 @@
 use chrono::{DateTime, Utc};
 use kubeclaw_store::conversation::load_or_create_conversation;
 use kubeclaw_store::run_export::{
-    self, Anchor, ExportCaps, ListFilter, NewExport, Order, Reserved, ANCHOR_MAX_FILES,
+    self, Anchor, ExportCaps, ListFilter, NewExport, Order, Reserved, States, ANCHOR_MAX_FILES,
+    READY,
 };
 use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
 use sqlx::PgPool;
@@ -504,7 +505,7 @@ async fn list_orders_filters_and_pages() {
         anchor: None,
         capability: None,
         run: None,
-        states: &["ready"],
+        states: READY,
     };
     let got = |f: &ListFilter, o, after, limit| {
         let pool = w.pool.clone();
@@ -588,7 +589,7 @@ async fn list_orders_filters_and_pages() {
     assert_eq!(
         by(ListFilter {
             principal: Some(bob),
-            states: &["uploading"],
+            states: States::Only(&["uploading"]),
             ..filter_of(&all)
         })
         .await,
@@ -597,7 +598,7 @@ async fn list_orders_filters_and_pages() {
     assert_eq!(
         by(ListFilter {
             principal: Some(bob),
-            states: &["ready"],
+            states: READY,
             ..filter_of(&all)
         })
         .await,
@@ -606,7 +607,7 @@ async fn list_orders_filters_and_pages() {
     assert_eq!(
         by(ListFilter {
             principal: None,
-            states: &[],
+            states: States::All,
             ..filter_of(&all)
         })
         .await
@@ -1046,4 +1047,66 @@ fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             out.push(p);
         }
     }
+}
+
+#[tokio::test]
+async fn reserve_refuses_an_erased_or_unknown_principal_for_every_anchor_kind() {
+    let w = world().await;
+    let t = task(&w, "capability", "echo", w.user).await;
+    let r = run(&w, None, "running").await;
+    let anchors = [
+        Anchor::Turn("turn-erased".into()),
+        Anchor::Task(t),
+        Anchor::Run(r),
+    ];
+    for (i, anchor) in anchors.iter().enumerate() {
+        let key = format!("k/before-{i}");
+        let got = run_export::reserve(
+            &w.pool,
+            &new(Uuid::new_v4(), anchor, w.user, 1, &key),
+            NO_CAPS,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(got, Reserved::Ok { .. }), "{got:?}");
+    }
+    let admin = insert_user(&w.pool, "admin", None, "active").await;
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(w.user)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    kubeclaw_store::principal_erase::erase_principal_rows(
+        &w.pool,
+        w.user,
+        kubeclaw_store::PrincipalId(admin),
+        "admin",
+    )
+    .await
+    .unwrap();
+    for (i, anchor) in anchors.iter().enumerate() {
+        let key = format!("k/after-{i}");
+        let got = run_export::reserve(
+            &w.pool,
+            &new(Uuid::new_v4(), anchor, w.user, 1, &key),
+            NO_CAPS,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, Reserved::AnchorGone, "{anchor:?}");
+    }
+    let stranger = Anchor::Turn("turn-stranger".into());
+    let got = run_export::reserve(
+        &w.pool,
+        &new(Uuid::new_v4(), &stranger, Uuid::new_v4(), 1, "k/stranger"),
+        NO_CAPS,
+    )
+    .await
+    .unwrap();
+    assert_eq!(got, Reserved::AnchorGone, "an unknown principal");
+    let live: i64 = sqlx::query_scalar("SELECT count(*) FROM run_export WHERE state <> 'erasing'")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(live, 0, "nothing survives the erase");
 }
