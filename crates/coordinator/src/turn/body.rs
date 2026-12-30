@@ -733,6 +733,8 @@ async fn inject_task_followups(
                 let call = hooks::ToolResultCall {
                     tool: &inj.tool,
                     source: hooks::ToolResultSource::Task,
+                    capability: inj.capability_tool.as_ref().map(|(c, _)| c.as_str()),
+                    raw_tool: inj.capability_tool.as_ref().map(|(_, t)| t.as_str()),
                     tool_use_id: &inj.tool_use_id,
                     result: &inj.raw,
                     max_response_bytes: context::response_budget_bytes(deps.context_window_tokens, n),

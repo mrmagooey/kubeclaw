@@ -401,10 +401,11 @@ pub struct OnToolResultArgs {
     /// The capability that made a nested `/mcp` call (turn kind `gateway` only; absent when a tool Job called).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calling_capability: Option<String>,
-    /// The callee of a nested `/mcp` call (turn kind `gateway` only; together with `raw_tool`).
+    /// The capability whose tool this result is: present for every result of source `capability` (a nested `/mcp` call included) and
+    /// for a `task` result of a capability task that recorded its tool; together with `raw_tool`, never for another source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability: Option<String>,
-    /// The tool as the callee lists it (turn kind `gateway` only; together with `capability`).
+    /// The tool as the capability lists it (the same value `on_tool_call` sent for the call); together with `capability`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_tool: Option<String>,
     /// The task that holds the call's target scope, a UUID (turn kind `gateway` only; together with `target_scope`).

@@ -3648,15 +3648,19 @@ async fn finish_call(
     if let Some(by) = &rewritten_by {
         hooks::prepend_modified_note(&mut result, by);
     }
-    let source = match &tool.source {
-        ToolSource::Builtin(_) | ToolSource::Agent { .. } => hooks::ToolResultSource::Builtin,
-        ToolSource::Registry(_) => hooks::ToolResultSource::Registry,
-        ToolSource::Capability { .. } => hooks::ToolResultSource::Capability,
-        ToolSource::Sandbox(_) => hooks::ToolResultSource::Sandbox,
+    let (source, capability, raw_tool) = match &tool.source {
+        ToolSource::Builtin(_) | ToolSource::Agent { .. } => (hooks::ToolResultSource::Builtin, None, None),
+        ToolSource::Registry(_) => (hooks::ToolResultSource::Registry, None, None),
+        ToolSource::Capability { capability, raw_tool_name } => {
+            (hooks::ToolResultSource::Capability, Some(capability.name.as_str()), Some(raw_tool_name.as_str()))
+        }
+        ToolSource::Sandbox(_) => (hooks::ToolResultSource::Sandbox, None, None),
     };
     let hook_call = hooks::ToolResultCall {
         tool: call.name,
         source,
+        capability,
+        raw_tool,
         tool_use_id: call.id,
         result: &result,
         max_response_bytes: context::response_budget_bytes(env.window, env.meta.group_size),
@@ -6080,6 +6084,9 @@ pub struct TaskInjection {
     /// The tool name the output rules select by (`task::store_result::rule_tool_of`, the writers' own rule): NOT `tool`, which is the
     /// row's `capability` column.
     pub rule_tool: Option<String>,
+    /// `(row capability, origin_tool)` for a `capability` row whose `origin_tool` is not null; `None` otherwise: the guard's `capability`
+    /// and `raw_tool`.
+    pub capability_tool: Option<(String, String)>,
 }
 
 /// A task's finished output as the follow-up turn sees it (docs/specs/2026-10-30-v2-task-progress-and-output.md 4.7).

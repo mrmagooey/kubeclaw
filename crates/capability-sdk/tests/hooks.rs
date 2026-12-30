@@ -190,6 +190,28 @@ fn on_tool_result() {
     tolerates_extra_field::<OnToolResultArgs>(
         json!({"tool": "t", "source": "task", "is_error": false, "turn_kind": "inbound"}),
     );
+    let native = check::<OnToolResultArgs>(
+        SchemaKind::HookOnToolResultArgs,
+        json!({
+            "tool": "echo__say", "source": "capability", "is_error": false, "turn_kind": "agent_run",
+            "capability": "echo", "raw_tool": "say"
+        }),
+    );
+    assert_eq!(
+        (native.capability.as_deref(), native.raw_tool.as_deref()),
+        (Some("echo"), Some("say"))
+    );
+    let task = check::<OnToolResultArgs>(
+        SchemaKind::HookOnToolResultArgs,
+        json!({
+            "tool": "echo", "source": "task", "is_error": false, "turn_kind": "task_result",
+            "capability": "echo", "raw_tool": "start_scan"
+        }),
+    );
+    assert_eq!(
+        (task.capability.as_deref(), task.raw_tool.as_deref()),
+        (Some("echo"), Some("start_scan"))
+    );
 }
 
 #[test]

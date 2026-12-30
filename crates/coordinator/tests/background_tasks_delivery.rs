@@ -1251,6 +1251,31 @@ fn deny() -> Option<(CallResult, Option<Value>)> {
 }
 
 #[tokio::test]
+async fn the_result_guard_of_a_capability_task_names_its_tool_and_a_task_without_one_does_not() {
+    for (origin, want) in [
+        (Some("slow_task"), json!({"capability": "echo", "raw_tool": "slow_task"})),
+        (None, json!({})),
+    ] {
+        let d = world(1).await;
+        let (deps, cap) = guarded(&d, json!({}), None).await;
+        let row = completed(&d, "scan-1", text("scan output"), false).await;
+        set_origin(&d, row.id, origin).await;
+        assert_eq!(tick_on(&deps).await, vec![(row.id, DeliveryOutcome::Started)]);
+        let args: Vec<Value> = cap
+            .arguments()
+            .into_iter()
+            .filter(|(e, _)| e == "http://ga.test/mcp")
+            .map(|(_, a)| a)
+            .collect();
+        let mut expected = json!({"tool": "echo", "source": "task", "is_error": false, "turn_kind": "task_result"});
+        for (k, v) in want.as_object().unwrap() {
+            expected[k] = v.clone();
+        }
+        assert_eq!(args, vec![expected], "origin_tool {origin:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_denied_task_result_persists_the_withheld_pair_marks_delivered_and_is_audited() {
     let d = world(1).await;
     let (deps, cap) = guarded(&d, json!({"include_content": true}), deny()).await;

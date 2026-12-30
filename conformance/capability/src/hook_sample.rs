@@ -44,7 +44,7 @@ pub fn is_turn_pre_hook(name: &str) -> bool {
 /// The `arguments` of the C17 `tools/call` for an `on_tool_result` hook (an opted-in capability's view: `content` present).
 pub fn sample_tool_result_arguments() -> Value {
     json!({"tool": "echo__echo", "source": "capability", "is_error": false, "turn_kind": "inbound",
-           "content": [{"type": "text", "text": "conformance sample result"}]})
+           "capability": "echo", "raw_tool": "echo", "content": [{"type": "text", "text": "conformance sample result"}]})
 }
 
 /// Either spelling of the tool-result hook.

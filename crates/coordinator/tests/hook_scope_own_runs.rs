@@ -415,6 +415,59 @@ async fn an_own_run_calls_both_hooks_for_sandbox_registry_and_capability_calls_w
     assert_eq!(rows, vec![("allow".to_string(), Some(run))]);
 }
 
+/// The guard's own tool inside a run it started: one request per phase, naming the capability and its tool in both, and the same
+/// `kubeclaw/tool_use_id` joins them.
+#[tokio::test]
+async fn an_own_run_calls_both_hooks_for_the_guards_own_capability_tool_with_capability_and_raw_tool(
+) {
+    let w = world_of(
+        vec![call("x1", "echo__say"), reply("REPORT")],
+        fake(&[ECHO]),
+    )
+    .await;
+    echo_own_runs(&w).await;
+    agent_profile::put(&w.pool, &profile("ownecho", &["echo__say"]))
+        .await
+        .unwrap();
+    grant_both(&w.pool, &w.alice, "chan-1", "agent:ownecho").await;
+    set_uses(&w, json!({"tasks": true, "agents": ["general", "ownecho"]})).await;
+    echo_run(&w, "ownecho").await;
+    drain(&w).await;
+
+    assert_eq!(answer(&w, "x1"), "said");
+    assert_eq!(seen_for(&w.cap, ECHO, "echo__say"), (1, 1));
+    let s = seen(&w.cap, ECHO);
+    let call = s
+        .iter()
+        .find(|s| s.hook == CALL_HOOK && s.args["tool"] == "echo__say")
+        .unwrap();
+    let result = s
+        .iter()
+        .find(|s| s.hook == RESULT_HOOK && s.args["tool"] == "echo__say")
+        .unwrap();
+    assert_eq!(
+        result.args,
+        json!({"tool": "echo__say", "source": "capability", "is_error": false, "turn_kind": "agent_run",
+               "capability": "echo", "raw_tool": "say", "agent_started_via": "capability:echo"})
+    );
+    assert_eq!(
+        (&call.args["capability"], &call.args["raw_tool"]),
+        (&result.args["capability"], &result.args["raw_tool"])
+    );
+    let ids: Vec<_> = w
+        .cap
+        .contexts()
+        .into_iter()
+        .filter(|(t, _)| t == CALL_HOOK || t == RESULT_HOOK)
+        .map(|(_, ctx)| ctx.meta().unwrap()["kubeclaw/tool_use_id"].clone())
+        .collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert!(
+        ids[0].is_string() && ids[0] == ids[1],
+        "the same tool use id in both phases: {ids:?}"
+    );
+}
+
 /// A matching run is still a `granted` row: the grant and the channel ceiling decide. Without either, nothing is dialled and no allow
 /// row for `capability:echo` is written; the control (both held) is called.
 #[tokio::test]
