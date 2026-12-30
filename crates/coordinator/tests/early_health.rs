@@ -37,7 +37,6 @@ async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
     SERIAL.lock().await
 }
 
-/// A loopback address that was free a moment ago.
 fn config(url: &str, mode: CoordinatorMode) -> CoordinatorConfig {
     let mut cfg = server_world::config();
     cfg.database_url = url.to_string();
