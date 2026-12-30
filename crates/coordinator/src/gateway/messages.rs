@@ -78,10 +78,14 @@ pub(crate) struct Usage {
     pub cache_read_tokens: Option<u64>,
 }
 
-/// Reads usage out of one SSE event block for the LOG LINE only.
+/// Reads usage out of one SSE event block for the log line and the usage ledger.
 /// `llm::anthropic::decode_sse_event` is not reused: it yields only the
-/// cache-summed prompt size and never reads `message_delta`'s
-/// `output_tokens`; the gateway wants the raw pair.
+/// cache-summed prompt size; the gateway wants the raw figures.
+/// `message_start` gives the input and cache counts and `message_delta` the
+/// output count. A `message_delta` that also carries `input_tokens` or a cache
+/// field replaces that figure: the delta's counts are cumulative, and some
+/// Anthropic-compatible servers send zeros at `message_start` and the real
+/// counts only there. A field the delta leaves out keeps its earlier value.
 pub(crate) fn scan_sse_block(block: &str, usage: &mut Usage) {
     let Some(data) = block
         .lines()
@@ -102,8 +106,18 @@ pub(crate) fn scan_sse_block(block: &str, usage: &mut Usage) {
             }
         }
         Some("message_delta") => {
-            if let Some(n) = v["usage"]["output_tokens"].as_u64() {
+            let u = &v["usage"];
+            if let Some(n) = u["output_tokens"].as_u64() {
                 usage.output_tokens = Some(n);
+            }
+            if let Some(n) = u["input_tokens"].as_u64() {
+                usage.input_tokens = Some(n);
+            }
+            if let Some(n) = u["cache_creation_input_tokens"].as_u64() {
+                usage.cache_creation_tokens = Some(n);
+            }
+            if let Some(n) = u["cache_read_input_tokens"].as_u64() {
+                usage.cache_read_tokens = Some(n);
             }
         }
         _ => {}
@@ -249,6 +263,93 @@ mod tests {
             scan_sse_block(junk, &mut u);
         }
         assert_eq!(u, before);
+    }
+
+    fn start_block(usage: serde_json::Value) -> String {
+        let v = serde_json::json!({"type": "message_start", "message": {"usage": usage}});
+        format!("event: message_start\ndata: {v}\n\n")
+    }
+    fn delta_block(usage: serde_json::Value) -> String {
+        let v = serde_json::json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": usage});
+        format!("event: message_delta\ndata: {v}\n\n")
+    }
+    fn scanned(blocks: &[String]) -> Usage {
+        let mut u = Usage::default();
+        for b in blocks {
+            scan_sse_block(b, &mut u);
+        }
+        u
+    }
+
+    #[test]
+    fn message_delta_input_and_cache_counts_replace_zeros_from_message_start() {
+        // Some Anthropic-compatible servers send zeros at message_start and the real cumulative figures in message_delta.
+        let u = scanned(&[
+            start_block(serde_json::json!({"input_tokens": 0, "output_tokens": 0})),
+            delta_block(serde_json::json!({
+                "input_tokens": 435, "cache_creation_input_tokens": 30,
+                "cache_read_input_tokens": 20, "output_tokens": 13
+            })),
+        ]);
+        assert_eq!(
+            u,
+            Usage {
+                input_tokens: Some(435),
+                output_tokens: Some(13),
+                cache_creation_tokens: Some(30),
+                cache_read_tokens: Some(20),
+            }
+        );
+    }
+
+    #[test]
+    fn message_delta_without_input_or_cache_counts_keeps_the_message_start_values() {
+        let u = scanned(&[
+            start_block(serde_json::json!({
+                "input_tokens": 12, "cache_creation_input_tokens": 3, "cache_read_input_tokens": 5
+            })),
+            delta_block(serde_json::json!({"output_tokens": 4})),
+            delta_block(serde_json::json!({"output_tokens": 9, "input_tokens": null})),
+            delta_block(serde_json::json!({"output_tokens": 9, "input_tokens": -1})),
+        ]);
+        assert_eq!(
+            u,
+            Usage {
+                input_tokens: Some(12),
+                output_tokens: Some(9),
+                cache_creation_tokens: Some(3),
+                cache_read_tokens: Some(5),
+            }
+        );
+    }
+
+    #[test]
+    fn message_delta_with_only_cache_counts_replaces_those_and_keeps_the_input() {
+        let u = scanned(&[
+            start_block(serde_json::json!({
+                "input_tokens": 12, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0
+            })),
+            delta_block(serde_json::json!({"cache_read_input_tokens": 40, "output_tokens": 2})),
+        ]);
+        assert_eq!(
+            u,
+            Usage {
+                input_tokens: Some(12),
+                output_tokens: Some(2),
+                cache_creation_tokens: Some(0),
+                cache_read_tokens: Some(40),
+            }
+        );
+    }
+
+    #[test]
+    fn the_last_message_delta_input_count_wins() {
+        let u = scanned(&[
+            start_block(serde_json::json!({"input_tokens": 0})),
+            delta_block(serde_json::json!({"input_tokens": 100, "output_tokens": 1})),
+            delta_block(serde_json::json!({"input_tokens": 435, "output_tokens": 13})),
+        ]);
+        assert_eq!((u.input_tokens, u.output_tokens), (Some(435), Some(13)));
     }
 
     #[test]

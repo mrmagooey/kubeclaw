@@ -59,6 +59,10 @@
 //!   too, so use the `fake-down` model fault when a fallback must answer). Recorded in `/debug/calls` like any request.
 //! - The model `fake-down` -- answered 503 on both routes; the `FAIL_STATUS` directive wins over it.
 //! - `PAD_TOKENS:<n>` -- inflates reported `usage.input_tokens` by `n`.
+//! - `USAGE_IN_DELTA` (anywhere in any user-role message, so a tool follow-up of the same conversation behaves the same) -- a
+//!   streamed reply reports zeros in `message_start.usage` and the real cumulative counts only in `message_delta.usage`: the usual
+//!   `input_tokens`, `cache_creation_input_tokens` 30, `cache_read_input_tokens` 20 and `output_tokens` 13, as some
+//!   Anthropic-compatible servers do. A non-streamed reply is unchanged.
 //! - `RECALL` (as the last user message) -- replies with the first message's text.
 //! - `RETRY_ONCE_429` -- answers the first request with this text with a bare 429.
 //! - `CUT_AT_LIMIT` (anywhere in the trailing user messages) -- a text reply whose `stop_reason` is `max_tokens`, the provider's
@@ -215,6 +219,11 @@ const REPLY_SUMMARY_FAIL_DIRECTIVE: &str = "REPLY_SUMMARY_FAIL";
 const RUN_COUNT_IMAGES_PREFIX: &str = "RUN_CALL_TOOL_COUNT_IMAGES:";
 const SUBAGENT_SYSTEM_PREFIX: &str = "kubeclaw-subagent-v1";
 const PAD_TOKENS_DIRECTIVE: &str = "PAD_TOKENS:";
+const USAGE_IN_DELTA_DIRECTIVE: &str = "USAGE_IN_DELTA";
+/// The cache and output counts a `USAGE_IN_DELTA` reply reports in `message_delta.usage`.
+pub const USAGE_IN_DELTA_CACHE_CREATION: u32 = 30;
+pub const USAGE_IN_DELTA_CACHE_READ: u32 = 20;
+pub const USAGE_IN_DELTA_OUTPUT: u32 = 13;
 const DELAY_MS_DIRECTIVE: &str = "DELAY_MS:";
 /// Upper bound on `DELAY_MS:<n>` so a typo cannot park a handler for days.
 const DELAY_MS_CAP: u64 = 600_000;
@@ -411,6 +420,11 @@ pub fn pad_tokens(messages: &[WireMessage]) -> u32 {
         .filter(|m| m.role == "user")
         .map(|m| sum_pad_directives(&extract_text(&m.content)))
         .fold(0u32, |acc, n| acc.saturating_add(n))
+}
+
+/// Whether any user-role message carries `USAGE_IN_DELTA`: the streamed reply then reports its usage only in `message_delta`.
+pub fn usage_in_delta(messages: &[WireMessage]) -> bool {
+    messages.iter().filter(|m| m.role == "user").any(|m| extract_text(&m.content).contains(USAGE_IN_DELTA_DIRECTIVE))
 }
 
 /// The `usage.input_tokens` value the handler reports: the message count
@@ -1343,7 +1357,19 @@ fn push_reply(push: &mut impl FnMut(&'static str, Value), reply: &ScriptedReply,
 /// tokens to fragment meaningfully. A tool call's JSON arguments are the
 /// exception: they are always split via `split_into_fragments`, matching
 /// how a real provider actually streams `input_json_delta` events.
-fn streaming_events(model: &str, reply: &ScriptedReply, input_tokens: u32) -> Vec<Event> {
+/// With `usage_in_delta`, `message_start.usage` reports zeros and `message_delta.usage` the real counts (`USAGE_IN_DELTA`).
+fn streaming_events(model: &str, reply: &ScriptedReply, input_tokens: u32, usage_in_delta: bool) -> Vec<Event> {
+    let (start_usage, delta_usage) = if usage_in_delta {
+        (
+            json!({ "input_tokens": 0, "output_tokens": 0 }),
+            json!({ "input_tokens": input_tokens,
+                    "cache_creation_input_tokens": USAGE_IN_DELTA_CACHE_CREATION,
+                    "cache_read_input_tokens": USAGE_IN_DELTA_CACHE_READ,
+                    "output_tokens": USAGE_IN_DELTA_OUTPUT }),
+        )
+    } else {
+        (json!({ "input_tokens": input_tokens, "output_tokens": 0 }), json!({ "output_tokens": 1 }))
+    };
     let mut events = Vec::new();
     let mut push = |name: &'static str, data: Value| {
         events.push(Event::default().event(name).data(data.to_string()));
@@ -1356,7 +1382,7 @@ fn streaming_events(model: &str, reply: &ScriptedReply, input_tokens: u32) -> Ve
                 "id": "msg_fake_001", "type": "message", "role": "assistant",
                 "model": model, "content": [], "stop_reason": Value::Null,
                 "stop_sequence": Value::Null,
-                "usage": { "input_tokens": input_tokens, "output_tokens": 0 },
+                "usage": start_usage,
             }
         }),
     );
@@ -1365,7 +1391,7 @@ fn streaming_events(model: &str, reply: &ScriptedReply, input_tokens: u32) -> Ve
         "message_delta",
         json!({ "type": "message_delta",
                 "delta": { "stop_reason": stop_reason(reply), "stop_sequence": Value::Null },
-                "usage": { "output_tokens": 1 } }),
+                "usage": delta_usage }),
     );
     push("message_stop", json!({ "type": "message_stop" }));
     events
@@ -1483,7 +1509,7 @@ async fn messages(
     };
 
     if req.stream {
-        let events = streaming_events(&model, &reply, input_tokens);
+        let events = streaming_events(&model, &reply, input_tokens, usage_in_delta(&req.messages));
         let stream: EventStream = Box::pin(stream::iter(events.into_iter().map(Ok)));
         Sse::new(stream).into_response()
     } else {
@@ -2295,9 +2321,26 @@ mod tests {
     }
 
     #[test]
+    fn usage_in_delta_reports_zeros_at_message_start_and_the_real_counts_in_message_delta() {
+        let reply = ScriptedReply::Text("echo".into());
+        let text = format!("{:?}", streaming_events("m", &reply, 435, true)).replace('\\', "");
+        assert!(text.contains(r#""usage":{"input_tokens":0,"output_tokens":0}"#), "{text}");
+        assert!(
+            text.contains(r#""usage":{"cache_creation_input_tokens":30,"cache_read_input_tokens":20,"input_tokens":435,"output_tokens":13}"#),
+            "{text}"
+        );
+        // off: the usual shape
+        let text = format!("{:?}", streaming_events("m", &reply, 435, false)).replace('\\', "");
+        assert!(text.contains(r#""usage":{"input_tokens":435,"output_tokens":0}"#), "{text}");
+        assert!(text.contains(r#""usage":{"output_tokens":1}"#), "{text}");
+        assert!(usage_in_delta(&[msg("user", json!("hi USAGE_IN_DELTA")), msg("assistant", json!("x")), msg("user", json!("y"))]));
+        assert!(!usage_in_delta(&[msg("assistant", json!("USAGE_IN_DELTA")), msg("user", json!("y"))]));
+    }
+
+    #[test]
     fn a_streamed_call_tools_reply_has_one_start_fragments_and_stop_per_index() {
         let reply = call_tools_reply(r#"CALL_TOOLS:[{"name":"a","input":{"ms":1000}},{"name":"b","input":{"ms":2000}}]"#).unwrap();
-        let events = streaming_events("m", &reply, 1);
+        let events = streaming_events("m", &reply, 1, false);
         let text = format!("{events:?}").replace('\\', ""); // Debug escapes the quotes of the payload; drop the backslashes
         for i in 0..2 {
             assert_eq!(text.matches(&format!("\"index\":{i}")).count(), 1 + 2 + 1, "index {i}: one start, >=2 fragments (here 2), one stop: {text}");

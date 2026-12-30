@@ -110,7 +110,8 @@ pub struct Measured {
 }
 
 /// Collects the `Usage` events of ONE call: a later event replaces an earlier one (the stream sends the input figures at
-/// `message_start` and again, with the output count, at `message_delta`), and `finish` yields the call's single `Measured`.
+/// `message_start` and again, with the output count and any input figures the delta itself carries, at `message_delta`), and
+/// `finish` yields the call's single `Measured`.
 #[derive(Debug, Default)]
 pub struct CallUsage {
     split: Option<Split>,

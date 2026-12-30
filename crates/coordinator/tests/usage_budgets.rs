@@ -2563,3 +2563,95 @@ async fn a_counter_write_for_a_deleted_task_is_not_an_error() {
         before
     );
 }
+
+// ------------------------------------------------------------------------------------------------ usage reported in message_delta
+
+/// The reference fake LLM served in-process; its `USAGE_IN_DELTA` directive streams zeros in `message_start.usage` and the real
+/// counts only in `message_delta.usage`, as some Anthropic-compatible servers do.
+async fn fake_llm_base() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, fake_llm::app()).await.unwrap() });
+    url
+}
+
+const DELTA_CACHE: i64 =
+    (fake_llm::USAGE_IN_DELTA_CACHE_CREATION + fake_llm::USAGE_IN_DELTA_CACHE_READ) as i64;
+
+#[tokio::test]
+async fn a_turn_whose_stream_reports_usage_only_in_message_delta_records_the_real_counts() {
+    let provider = Arc::new(
+        kubeclaw_coordinator::llm::AnthropicProvider::new(fake_llm_base().await)
+            .with_keyring(KeyRing::generate("k1")),
+    );
+    let w = world(provider, PRICES).await;
+    budget(&w.pool, user("alice"), Metric::Tokens, Period::Day, 100).await;
+    turn(&w, "room", "USAGE_IN_DELTA PAD_TOKENS:400").await;
+    assert!(w.sink.last_end().error.is_none(), "{:?}", w.sink.last_end());
+    let rows = ledger(&w.pool).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let r = &rows[0];
+    assert!(r.input > 400, "the delta's input count, not 0: {r:?}");
+    assert_eq!(
+        (r.cache_creation, r.cache_read, r.output),
+        (
+            i64::from(fake_llm::USAGE_IN_DELTA_CACHE_CREATION),
+            i64::from(fake_llm::USAGE_IN_DELTA_CACHE_READ),
+            i64::from(fake_llm::USAGE_IN_DELTA_OUTPUT)
+        ),
+        "{r:?}"
+    );
+    // The measured prompt size the context window works from is the delta's too.
+    let measured: Option<i32> =
+        sqlx::query_scalar("SELECT prompt_tokens FROM message WHERE role = 'assistant'")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(measured.map(i64::from), Some(r.input + DELTA_CACHE));
+    // The token budget saw the real counts: 100 tokens are used up, so the next turn is refused.
+    turn(&w, "room", "USAGE_IN_DELTA again").await;
+    refusal_pattern(
+        &w.sink.last_end().error.expect("refusal text"),
+        "user alice",
+        "day",
+    );
+}
+
+#[tokio::test]
+async fn a_gateway_stream_that_reports_usage_only_in_message_delta_records_the_real_counts() {
+    let gw = gateway_on(PRICES, Some(fake_llm_base().await)).await;
+    let (_user, tok) = turn_world(&gw).await;
+    budget(
+        &gw.pool,
+        user_subject("u"),
+        Metric::Tokens,
+        Period::Month,
+        50,
+    )
+    .await;
+    // One message plus 434 padding tokens: the fake reports 435 input tokens.
+    let body = json!({"model": MODEL, "max_tokens": 10, "stream": true,
+        "messages": [{"role": "user", "content": "USAGE_IN_DELTA PAD_TOKENS:434"}]});
+    let (s, text, _) = post(&gw, "/v1/messages", &tok, &body).await;
+    assert_eq!(s, 200, "{text}");
+    assert!(
+        text.contains("\"input_tokens\":0"),
+        "message_start reports zeros: {text}"
+    );
+    let rows = ledger(&gw.pool).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let r = &rows[0];
+    assert_eq!(
+        (r.input, r.cache_creation, r.cache_read, r.output),
+        (
+            435,
+            i64::from(fake_llm::USAGE_IN_DELTA_CACHE_CREATION),
+            i64::from(fake_llm::USAGE_IN_DELTA_CACHE_READ),
+            i64::from(fake_llm::USAGE_IN_DELTA_OUTPUT)
+        ),
+        "{r:?}"
+    );
+    // The token budget saw the real counts: 50 tokens are used up, so the next call is refused.
+    let (s, text, _) = post(&gw, "/v1/messages", &tok, &body).await;
+    assert_eq!(s, 429, "{text}");
+}
