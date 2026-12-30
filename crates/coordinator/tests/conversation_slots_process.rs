@@ -658,12 +658,11 @@ async fn delete_conversation_on_b_ends_a_turn_running_on_a() {
         })
         .await;
         // The turn on A is already cancelled and no model call ran for the queued ones; the delete is blocked on the lock.
-        let blocked: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted",
+        let blocked = kubeclaw_test_support::locks::waiting(
+            &r.pool,
+            kubeclaw_test_support::locks::LockWait::advisory(),
         )
-        .fetch_one(&r.pool)
-        .await
-        .unwrap();
+        .await;
         gate.commit().await.unwrap();
         (held, blocked)
     };

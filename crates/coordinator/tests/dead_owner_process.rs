@@ -188,6 +188,15 @@ async fn start_turn(
     (adapter, turn, a_id, user)
 }
 
+/// A replica's count of completed inbound turns, once it shows one. The counter moves when the turn's execution returns, AFTER its row
+/// ended and its End was sent (both of which the tests wait on first), and a scrape of a loaded replica can fail, so the read polls.
+async fn completed(c: &Coordinator) -> f64 {
+    until("the completed-turn counter", || async {
+        c.metric(COMPLETED).filter(|n| *n > 0.0)
+    })
+    .await
+}
+
 fn logs(a: &Coordinator, b: &Coordinator) -> String {
     format!("A:\n{}\nB:\n{}", a.log(), b.log())
 }
@@ -231,7 +240,7 @@ async fn a_killed_owners_turn_is_resumed_by_its_peer_before_its_lease_lapses() {
     .await;
     assert_eq!(*adapter.ends.lock().unwrap(), vec![turn.to_string()]);
     assert!(adapter.end_errors.lock().unwrap().is_empty());
-    assert_eq!(b.metric(COMPLETED), Some(1.0), "{}", logs(&a, &b));
+    assert_eq!(completed(&b).await, 1.0, "{}", logs(&a, &b));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -348,7 +357,7 @@ async fn a_frozen_owner_is_recovered_when_its_heartbeat_ages_before_the_lease_la
         (a.metric(FENCED) == Some(1.0)).then_some(())
     })
     .await;
-    assert_eq!(b.metric(COMPLETED), Some(1.0), "{}", logs(&a, &b));
+    assert_eq!(completed(&b).await, 1.0, "{}", logs(&a, &b));
     assert_eq!(a.metric(COMPLETED).unwrap_or(0.0), 0.0, "{}", logs(&a, &b));
     // The adapter is attached to A, and an End is delivered by the replica holding the instance's current session: B's End of the
     // resumed turn is stored and reaches it once A is alive again, exactly once, and the fenced A sent none of its own.

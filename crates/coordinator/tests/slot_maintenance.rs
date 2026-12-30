@@ -117,10 +117,8 @@ async fn maintenance_rows(pool: &PgPool) -> Vec<(String, Uuid, Option<String>, S
 /// Polls until `n` lock waits are blocked.
 async fn until_blocked(pool: &PgPool, n: i64) {
     until(&format!("{n} backends wait for a lock"), || async {
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_locks WHERE NOT granted")
-            .fetch_one(pool)
+        kubeclaw_test_support::locks::waiting(pool, kubeclaw_test_support::locks::LockWait::any())
             .await
-            .unwrap()
             >= n
     })
     .await;

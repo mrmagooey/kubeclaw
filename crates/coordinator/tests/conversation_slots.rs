@@ -70,10 +70,8 @@ async fn end_row_sql(pool: &PgPool, id: Uuid) {
 /// Polls until a statement of another backend is blocked on a lock.
 async fn until_a_lock_wait(pool: &PgPool) {
     until("a backend waits for a lock", || async {
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_locks WHERE NOT granted")
-            .fetch_one(pool)
+        kubeclaw_test_support::locks::waiting(pool, kubeclaw_test_support::locks::LockWait::any())
             .await
-            .unwrap()
             > 0
     })
     .await;

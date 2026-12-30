@@ -331,6 +331,7 @@ async fn concurrent_creators_cannot_exceed_the_cap() {
 fn key_state_sql(which: &str) -> String {
     format!(
         "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted = {which} \
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
          AND ((classid::bigint << 32) | objid::bigint) = hashtextextended($1, 0)"
     )
 }

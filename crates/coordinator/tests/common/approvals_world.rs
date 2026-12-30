@@ -576,12 +576,10 @@ impl Peer {
     }
 }
 
-/// The count of backends waiting on a lock (a decider or a gate blocked on a held row).
+/// The count of backends of THIS database waiting on a lock (a decider or a gate blocked on a held row); see
+/// `kubeclaw_test_support::locks` for why it is not a server-wide count.
 pub async fn blocked(pool: &PgPool) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE NOT granted")
-        .fetch_one(pool)
-        .await
-        .unwrap()
+    kubeclaw_test_support::locks::waiting(pool, kubeclaw_test_support::locks::LockWait::any()).await
 }
 
 /// Polls until `n` backends are blocked on a lock.

@@ -915,12 +915,11 @@ fn run_ended_statuses(w: &W, run: Uuid) -> Vec<String> {
 /// Waits until `n` backends wait for a lock inside the park transaction (its first statement locks the child task row).
 async fn until_park_blocked(pool: &PgPool, n: i64) {
     until("a park transaction to wait for its task row", || async {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%FOR UPDATE OF t%'",
+        kubeclaw_test_support::locks::waiting(
+            pool,
+            kubeclaw_test_support::locks::LockWait::query("%FOR UPDATE OF t%"),
         )
-        .fetch_one(pool)
         .await
-        .unwrap()
             >= n
     })
     .await;

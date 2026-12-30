@@ -658,6 +658,7 @@ async fn leader_pid(url: &str) -> Option<i32> {
     let key = kubeclaw_store::singleton::lock_key(&mut c).await.unwrap();
     sqlx::query_scalar(
         "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
          AND classid = (($1::bigint >> 32) & 4294967295)::bigint::oid AND objid = ($1::bigint & 4294967295)::bigint::oid",
     )
     .bind(key)

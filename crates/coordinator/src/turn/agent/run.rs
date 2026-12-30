@@ -426,7 +426,10 @@ fn refused_call(refusal: crate::task_budget::Refusal) -> (RunStatus, String) {
 
 /// The budget checks before every model call of the loop: the usage budget first (a broken read fails open), then the task budget
 /// (a call in a budgeted tree that cannot be checked is refused). A refusal fails the run with its reason.
-async fn refused_before_call(deps: &TurnDeps, adm: &AgentAdmission, state: &RunState) -> Option<(RunStatus, String)> {
+async fn refused_before_call(deps: &TurnDeps, adm: &AgentAdmission, state: &RunState, deadline: tokio::time::Instant) -> Option<(RunStatus, String)> {
+    if let Some(ended) = past_deadline(state, deadline) {
+        return Some(ended);
+    }
     if let Err(refused) = state.check_budget(&deps.pool).await {
         tracing::info!(run = %adm.run_id, "a subagent run's model call was refused: {refused}");
         return Some((RunStatus::Failed, refused.to_string()));
@@ -436,6 +439,14 @@ async fn refused_before_call(deps: &TurnDeps, adm: &AgentAdmission, state: &RunS
         return Some(refused_call(refusal));
     }
     None
+}
+
+/// A run never starts a model call at or past its deadline: it ends `TimedOut` with its last text, as its deadline's timer ends it.
+/// The timer alone does not suffice: it fires only when the runtime next processes timers, so under load a run can keep going briefly
+/// past its deadline (for example after a nested run bounded by the same deadline returned) and call the model, or even finish, after
+/// it. Reading the clock here closes that.
+fn past_deadline(state: &RunState, deadline: tokio::time::Instant) -> Option<(RunStatus, String)> {
+    (tokio::time::Instant::now() >= deadline).then(|| (RunStatus::TimedOut, state.last_text.clone()))
 }
 
 /// One task budget check for a call with `tree`; a call with no tree is `Ok` and never touches the store.
@@ -833,12 +844,12 @@ async fn drive(
         while estimate >= limit {
             let previous = estimate;
             if state.compactions >= MAX_RUN_COMPACTIONS {
-                return end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted).await;
+                return end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted, deadline).await;
             }
             match compact_run(deps, adm, state, trail, shared, &model, window, mode, deadline, call_budget.is_some()).await {
                 Compaction::Done => {}
                 Compaction::Unavailable => {
-                    return end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted).await;
+                    return end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted, deadline).await;
                 }
                 Compaction::Fenced => return fenced_end(state),
                 Compaction::Refused(text) => return (RunStatus::Failed, text),
@@ -848,11 +859,11 @@ async fn drive(
             (rendered, estimate) = prompt_and_estimate(state, rich, window, &tool_defs, &system, call_budget.is_some());
             // No progress (a summary as large as what it replaced): compacting again would only burn summariser calls up to the cap.
             if estimate >= limit && estimate >= previous {
-                return end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted).await;
+                return end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted, deadline).await;
             }
         }
         let req = CompletionRequest { model: model.clone(), system: Some(system.clone()), messages: rendered, tools: tool_defs.clone(), max_tokens: max_out, thinking_budget: call_budget };
-        if let Some(ended) = refused_before_call(deps, adm, state).await {
+        if let Some(ended) = refused_before_call(deps, adm, state, deadline).await {
             return ended;
         }
         // The model call's activity scope: `model.started` before the call, `model.finished` when it drops, however the call ends.
@@ -964,7 +975,7 @@ async fn drive(
             return fenced_end(state);
         }
     }
-    end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::MaxIterations).await
+    end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::MaxIterations, deadline).await
 }
 
 enum Compaction {
@@ -1419,7 +1430,8 @@ async fn approved_step(s: &ParkedStep<'_>, state: &mut RunState, rich: &mut rich
 }
 
 /// The ending of Q10 / N3: ONE tool-less call with the fixed user line, after making the transcript fit. A failing or skipped call
-/// returns the last assistant text with the ending status, never `failed`.
+/// returns the last assistant text with the ending status, never `failed`; at or past the run's deadline there is no call and the run
+/// ends `TimedOut`, as its deadline's timer ends it.
 #[allow(clippy::too_many_arguments)]
 async fn end_with_report(
     deps: &TurnDeps,
@@ -1432,6 +1444,7 @@ async fn end_with_report(
     max_out: u32,
     window: u32,
     status: RunStatus,
+    deadline: tokio::time::Instant,
 ) -> (RunStatus, String) {
     let limit = context::threshold(window).saturating_sub(u64::from(max_out));
     let transcript = Transcript::Memory(&state.next_id);
@@ -1456,6 +1469,10 @@ async fn end_with_report(
     // The usage budget check before the report call too: a refusal skips the call and keeps the run's own outcome and last text (this
     // function never fails the run). A broken budget read fails open.
     let led = state.usage_for(kubeclaw_store::usage::Source::Agent);
+    // As before every call of the loop: no report call at or past the deadline (the timer would have ended the run there as well).
+    if let Some(ended) = past_deadline(state, deadline) {
+        return ended;
+    }
     if let Err(refused) = state.check_budget(&deps.pool).await {
         tracing::info!("a subagent run's final report call was refused: {refused}");
         return (status, state.last_text.clone());
@@ -1503,6 +1520,90 @@ mod tests {
         let refused = task_budget_gate(&dead_pool(), Some(Uuid::new_v4())).await;
         assert_eq!(refused, Err(crate::task_budget::Refusal::Unavailable));
         assert_eq!(crate::task_budget::REFUSALS.with(&["unavailable"]).get(), before + 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_model_call_starts_at_or_past_the_run_deadline() {
+        let state = RunState { last_text: "so far".to_string(), ..RunState::default() };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        assert_eq!(past_deadline(&state, deadline), None, "before the deadline the call goes ahead");
+        tokio::time::advance(std::time::Duration::from_millis(999)).await;
+        assert_eq!(past_deadline(&state, deadline), None);
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        assert_eq!(past_deadline(&state, deadline), Some((RunStatus::TimedOut, "so far".to_string())), "at the deadline: timed out");
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        assert_eq!(past_deadline(&state, deadline), Some((RunStatus::TimedOut, "so far".to_string())), "past it: timed out");
+    }
+
+    /// Unit-test deps on a pool that cannot reach a database, with `llm` as the model.
+    fn offline_deps(llm: std::sync::Arc<crate::llm::FakeLlm>) -> TurnDeps {
+        let mut deps = crate::turn::claims_site_tests::deps(&dead_pool(), &kubeclaw_broker::KeyRing::generate("k1"));
+        deps.llm = llm;
+        deps
+    }
+
+    /// A run state in a budgeted task tree: its task budget check reads the store.
+    fn budgeted_state() -> RunState {
+        let usage = crate::usage::UsageContext {
+            principal: Uuid::new_v4(),
+            channel_instance: None,
+            conversation_id: None,
+            turn_id: None,
+            agent_run_id: None,
+            source: kubeclaw_store::usage::Source::Agent,
+            via: None,
+            tree: Some(Uuid::new_v4()),
+        };
+        RunState { usage: Some(usage), last_text: "so far".to_string(), ..RunState::default() }
+    }
+
+    fn admission() -> AgentAdmission {
+        AgentAdmission {
+            owner: Uuid::new_v4(),
+            run_id: Uuid::new_v4(),
+            profile: crate::turn::agent::tool_call_profile("t"),
+            effective: Vec::new(),
+            task: String::new(),
+            tool_use_id: String::new(),
+            deadline: None,
+            guard: None,
+            attachments: Vec::new(),
+            run_depth: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_pre_call_checks_end_a_run_past_its_deadline_before_any_store_read() {
+        let deps = offline_deps(std::sync::Arc::new(crate::llm::FakeLlm::scripted(vec![])));
+        let (adm, state) = (admission(), budgeted_state());
+        let past = tokio::time::Instant::now();
+        assert_eq!(
+            refused_before_call(&deps, &adm, &state, past).await,
+            Some((RunStatus::TimedOut, "so far".to_string())),
+            "the deadline is checked first: no budget read, no refusal"
+        );
+        // Control: before the deadline the task budget is read, and the unreachable store refuses the call.
+        let ahead = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert_eq!(refused_before_call(&deps, &adm, &state, ahead).await, Some(refused_call(crate::task_budget::Refusal::Unavailable)));
+    }
+
+    #[tokio::test]
+    async fn no_report_call_starts_at_or_past_the_run_deadline() {
+        let report = |llm: std::sync::Arc<crate::llm::FakeLlm>, deadline: tokio::time::Instant| async move {
+            let deps = offline_deps(llm);
+            let mut state = RunState { last_text: "so far".to_string(), ..RunState::default() };
+            let (rich, trail, shared) = (rich::TurnRichState::default(), TurnTrail::default(), SharedCounts::default());
+            end_with_report(&deps, &mut state, &rich, &trail, &shared, "m", "s", 1024, 200_000, RunStatus::MaxIterations, deadline).await
+        };
+        let llm = std::sync::Arc::new(crate::llm::FakeLlm::scripted(vec![]));
+        let ended = report(llm.clone(), tokio::time::Instant::now()).await;
+        assert_eq!(ended, (RunStatus::TimedOut, "so far".to_string()));
+        assert!(llm.requests().is_empty(), "no report call at the deadline");
+        // Control: before the deadline the report call is made (the empty script fails it, which keeps the run's own ending).
+        let llm = std::sync::Arc::new(crate::llm::FakeLlm::scripted(vec![]));
+        let ended = report(llm.clone(), tokio::time::Instant::now() + std::time::Duration::from_secs(60)).await;
+        assert_eq!(ended, (RunStatus::MaxIterations, "so far".to_string()));
+        assert_eq!(llm.requests().len(), 1, "the report call was made");
     }
 
     #[test]

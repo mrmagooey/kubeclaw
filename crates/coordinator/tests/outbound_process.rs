@@ -721,7 +721,14 @@ async fn a_frozen_owners_second_end_is_not_delivered_and_its_audit_is_written_on
             .await
             .unwrap()
     };
-    assert_eq!(audits().await, 1, "{}", r.logs());
+    // The takeover audits the cancel AFTER it stored and sent the End (only a newly stored End is audited), so the row can trail the
+    // frame: wait for it, then hold it to exactly one.
+    let n = until("B audits the cancel", || async {
+        let n = audits().await;
+        (n > 0).then_some(n)
+    })
+    .await;
+    assert_eq!(n, 1, "{}", r.logs());
 
     // The held call finishes and A thaws: it ends its own execution of the turn too (its End is refused, not stored or delivered).
     r.stub.release_first();

@@ -265,7 +265,9 @@ async fn killing_the_lock_session_leaves_the_row_unstopped_and_the_peer_sees_it_
         .unwrap();
     assert!(!lock_takeable(&mut probe, key).await.unwrap());
     let (pid,): (i32,) = sqlx::query_as(
-        "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1 AND classid = (($1::bigint >> 32) & 4294967295)::bigint::oid AND objid = ($1::bigint & 4294967295)::bigint::oid",
+        "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+         AND classid = (($1::bigint >> 32) & 4294967295)::bigint::oid AND objid = ($1::bigint & 4294967295)::bigint::oid",
     )
     .bind(key)
     .fetch_one(&pool)
@@ -307,6 +309,7 @@ async fn leader_pid(url: &str) -> Option<i32> {
     let key = lock_key(&mut c).await.unwrap();
     sqlx::query_scalar(
         "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
          AND classid = (($1::bigint >> 32) & 4294967295)::bigint::oid AND objid = ($1::bigint & 4294967295)::bigint::oid",
     )
     .bind(key)
@@ -335,6 +338,7 @@ async fn two_replicas_elect_exactly_one_leader() {
     let key = lock_key(&mut c).await.unwrap();
     let n: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
          AND classid = (($1::bigint >> 32) & 4294967295)::bigint::oid AND objid = ($1::bigint & 4294967295)::bigint::oid",
     )
     .bind(key)

@@ -50,10 +50,11 @@ fn later() -> chrono::DateTime<chrono::Utc> {
 async fn until_blocked(pool: &PgPool) {
     let deadline = tokio::time::Instant::now() + HANG;
     loop {
-        let blocked: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE NOT granted")
-            .fetch_one(pool)
-            .await
-            .unwrap();
+        let blocked = kubeclaw_test_support::locks::waiting(
+            pool,
+            kubeclaw_test_support::locks::LockWait::any(),
+        )
+        .await;
         if blocked > 0 {
             return;
         }

@@ -442,12 +442,10 @@ async fn with_no_session_anywhere_two_replicas_that_both_read_the_due_row_count_
     let both = async { tokio::join!(task_tick_and_wait(&da), task_tick_and_wait(&db)) };
     let release = async {
         outbound_world::until("both deferrals to wait on the row lock", || async {
-            let n: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%FROM task WHERE id = $1%FOR UPDATE%'",
-            )
-            .fetch_one(&w.pool)
-            .await
-            .unwrap();
+            let row_lock = kubeclaw_test_support::locks::LockWait::query(
+                "%FROM task WHERE id = $1%FOR UPDATE%",
+            );
+            let n = kubeclaw_test_support::locks::waiting(&w.pool, row_lock).await;
             n >= 2
         })
         .await;
