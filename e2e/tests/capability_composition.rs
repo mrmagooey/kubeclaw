@@ -18,6 +18,8 @@
 //   * A turn-mode delegation is minted ONLY if the callee's live `uses` is non-empty (spec D5).
 //     So `uses` EMPTY -> summarise gets no delegation and never calls the gateway ("no
 //     delegation token on this call"); `not_declared` needs a NON-EMPTY `uses` without `llm`.
+//   * `the_gateway_messages_route_reaches_the_prefixed_provider_path` relies on the e2e overlay's
+//     `KUBECLAW_LLM_PROVIDERS` value `anthropic=anthropic:anthropic:/anthropic/v1/messages;...`: fake-llm records `request_path`.
 //   * Depth-exceeded is cycle 2 (the gateway's `/mcp`): the depth test mints delegation tokens
 //     at chosen depths with the shared signing key.
 //   * capability-echo's logs carry ANSI colour codes: callee-dial counts strip them and match
@@ -745,6 +747,52 @@ fn a_minted_service_token_drives_the_same_call_without_any_turn() -> Result<()> 
         "the caller's token must never reach the upstream: {:#?}",
         delta[0]
     );
+    Ok(())
+}
+
+/// The gateway's `/v1/messages` posts to the path of the provider named `anthropic` (the e2e overlay
+/// puts it on `/anthropic/v1/messages`), buffered and streamed; the broker still stamps its own key.
+#[test]
+fn the_gateway_messages_route_reaches_the_prefixed_provider_path() -> Result<()> {
+    summarise_ready()?;
+    let admin = Admin::start("prefix")?;
+    admin.prepare_summarise_service()?;
+    let token = admin.service_token("mint", "prefix")?;
+    let before = llm_calls()?;
+    let (status, raw, _) = gateway_post_raw(
+        "/v1/messages",
+        &[("x-api-key", &token)],
+        &json!({"model": MODEL, "max_tokens": 17, "messages": [{"role": "user", "content": "prefix buffered"}]}),
+    )?;
+    assert_eq!(status, 200, "{raw}");
+    let (status, raw, headers) = gateway_post_raw(
+        "/v1/messages",
+        &[("x-api-key", &token)],
+        &json!({"model": MODEL, "max_tokens": 18, "stream": true, "messages": [{"role": "user", "content": "prefix streamed"}]}),
+    )?;
+    assert_eq!(status, 200, "{raw}");
+    let ctype = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ctype.contains("text/event-stream"), "{ctype}: {raw}");
+    let delta: Vec<Value> = calls_since(before)?
+        .into_iter()
+        .filter(|c| matches!(c["max_tokens"].as_u64(), Some(17) | Some(18)))
+        .collect();
+    assert_eq!(delta.len(), 2, "one buffered and one streamed call: {delta:#?}");
+    for call in &delta {
+        assert_eq!(
+            call["request_path"].as_str(),
+            Some("/anthropic/v1/messages"),
+            "{call:#?}"
+        );
+        assert!(any_header_value_contains(call, FAKE_ANTHROPIC_KEY));
+        assert!(
+            !any_header_value_contains(call, &token),
+            "the caller's token must never reach the upstream: {call:#?}"
+        );
+    }
     Ok(())
 }
 

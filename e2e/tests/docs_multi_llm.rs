@@ -145,9 +145,38 @@ fn the_e2e_overlay_sets_both_variables() {
     let k = read_raw("e2e/manifests/kustomization.yaml");
     assert!(
         k.contains("name: KUBECLAW_LLM_PROVIDERS")
-            && k.contains("value: \"openai=openai_chat:chat\"")
+            && k.contains(
+                "value: \"anthropic=anthropic:anthropic:/anthropic/v1/messages;openai=openai_chat:chat\""
+            )
     );
     assert!(
         k.contains("name: KUBECLAW_MODEL_ROUTES") && k.contains("value: \"fake-openai=openai\"")
     );
+}
+
+#[test]
+fn the_gateway_messages_route_follows_the_anthropic_provider() {
+    let install = read_norm("docs/INSTALL.md");
+    assert_mentions(
+        "docs/INSTALL.md",
+        &install,
+        &[
+            "A server that serves the Messages API under a path prefix is supported: declare the full path in `KUBECLAW_LLM_PROVIDERS`, for example `anthropic=anthropic:anthropic:/anthropic/v1/messages`; the coordinator's own calls and the workload gateway's `/v1/messages` both use that entry and path.",
+            "`/v1/messages` posts to the catalog entry and path of the provider named `anthropic` (when its kind is `anthropic`; otherwise entry `anthropic`, path `/v1/messages`).",
+            "`/v1/messages` has no variable of its own: it uses the catalog entry and path of the provider named `anthropic` in `KUBECLAW_LLM_PROVIDERS` (default entry `anthropic`, path `/v1/messages`).",
+            "The provider named `anthropic`, when its kind is `anthropic`, also sets the entry and path of the workload gateway's `/v1/messages`.",
+        ],
+    );
+    let state = read_norm("docs/PROJECT-STATE.md");
+    assert_mentions(
+        "docs/PROJECT-STATE.md",
+        &state,
+        &[
+            "`/v1/messages` uses the catalog entry and path of the provider named `anthropic` (kind `anthropic`), so a prefixed Anthropic-compatible server works for both; it is still one upstream with no routing or fallback.",
+            "| **Gateway messages path** |",
+        ],
+    );
+    assert_changelog_mentions(&[
+        "`POST /v1/messages` now posts to the catalog entry and path of the provider named `anthropic`",
+    ]);
 }

@@ -141,6 +141,8 @@
 //! (`kubeclaw/run_agent` answers as `kubeclaw_run_agent`). Every tool and tool-call name must match `^[a-zA-Z0-9_-]{1,64}$` and every
 //! tool message must answer an earlier call, else a loud `400` naming the offender: the e2e proof of the coordinator's name encoding.
 //! `max_tokens` and `max_completion_tokens` are accepted and recorded in `/debug/calls` (with `model` and the `tools` count).
+//! The Messages route is also served under the prefix `/anthropic/v1/messages`. Each Messages call is recorded in `/debug/calls` with `path`
+//! always `/v1/messages` and `request_path` the path the request actually arrived on, so a test can tell the two routes apart.
 //! `POST /v1/audio/transcriptions` (docs/specs/2026-12-03-v2-voice.md, the OpenAI speech-to-text shape) takes the coordinator's hand-built
 //! multipart body, requires a `model` field and a `file` part named with an extension on OpenAI's list (flac, m4a, mp3, mp4, mpeg, mpga,
 //! oga, ogg, wav, webm; else `400`, like the real endpoint), and answers `{"text": "fake transcript of <n> bytes"}` with `<n>` the length of the file part. A file
@@ -1450,12 +1452,15 @@ async fn ws_echo(
 
 async fn messages(
     State(state): State<AppState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     Json(req): Json<MessagesRequest>,
 ) -> Response {
     // TEST-ONLY call recorder (see `AppState::calls`).
     state.calls.lock().unwrap().push(json!({
         "path": "/v1/messages",
+        // the path this request actually arrived on (`/v1/messages` or the prefixed `/anthropic/v1/messages`)
+        "request_path": uri.path(),
         "headers": headers_json(&headers),
         "max_tokens": req.max_tokens,
         "model": req.model,
@@ -2149,6 +2154,44 @@ mod tests {
         // `system` is recorded verbatim, null when absent; `messages` are not recorded
         assert!(v["calls"][0]["system"].is_null());
         assert!(v["calls"][0].get("messages").is_none());
+    }
+
+    #[tokio::test]
+    async fn messages_record_the_request_path() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let app = app();
+        let get_calls = |app: Router| async move {
+            let resp = app
+                .oneshot(Request::get("/debug/calls").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let bytes = http_body_util::BodyExt::collect(resp.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        let post = |app: Router, uri: &'static str| async move {
+            app.oneshot(
+                Request::post(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        };
+        assert_eq!(post(app.clone(), "/anthropic/v1/messages").await.status(), 200);
+        assert_eq!(post(app.clone(), "/v1/messages").await.status(), 200);
+        let v = get_calls(app).await;
+        assert_eq!(v["calls"][0]["request_path"], "/anthropic/v1/messages");
+        assert_eq!(v["calls"][1]["request_path"], "/v1/messages");
+        assert_eq!(v["calls"][0]["path"], "/v1/messages");
+        assert_eq!(v["calls"][1]["path"], "/v1/messages");
     }
 
     #[tokio::test]

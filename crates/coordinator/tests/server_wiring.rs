@@ -1041,3 +1041,36 @@ async fn the_configured_issuers_are_reserved_for_channel_overrides_in_admin_and_
         "the refusal came from the override rules (the install issuer was reserved), not from a later failure"
     );
 }
+
+/// The gateway's `/v1/messages` route comes from the `anthropic` provider of the configured LLM routing (the wiring calls
+/// `with_messages_route`): a prefixed provider gives its entry and path, and no provider gives the built-in `anthropic` and `/v1/messages`.
+#[tokio::test]
+async fn the_gateway_messages_route_comes_from_the_configured_anthropic_provider() {
+    use kubeclaw_coordinator::llm::routing_config::LlmRouting;
+    use kubeclaw_coordinator::llm::upstream::UpstreamRoute;
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let mut cfg = config();
+    cfg.llm = LlmRouting::parse(
+        Some(std::ffi::OsStr::new(
+            "anthropic=anthropic:compat:/anthropic/v1/messages",
+        )),
+        None,
+    )
+    .unwrap();
+    let mut catalog = Catalog::default();
+    catalog.entries.push(host_entry("compat"));
+    let w = wiring(pool, cfg, catalog, trusting()).await.unwrap();
+    assert_eq!(
+        w.gateway_state.messages_route(),
+        &UpstreamRoute::new("compat", "/anthropic/v1/messages")
+    );
+
+    let (pool, _g2) = kubeclaw_test_support::fresh_db().await;
+    let w = wiring(pool, config(), Catalog::default(), trusting())
+        .await
+        .unwrap();
+    assert_eq!(
+        w.gateway_state.messages_route(),
+        &UpstreamRoute::new("anthropic", "/v1/messages")
+    );
+}

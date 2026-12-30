@@ -1,6 +1,8 @@
 // e2e/tests/llm_routing.rs
 //
-// Multiple LLM providers, routing (docs/specs/2026-12-02-v2-multi-llm.md, cycle 7a). The e2e coordinator declares the second provider
+// Multiple LLM providers, routing (docs/specs/2026-12-02-v2-multi-llm.md, 7a). The e2e coordinator sets `KUBECLAW_LLM_PROVIDERS` to
+// `anthropic=anthropic:anthropic:/anthropic/v1/messages;openai=openai_chat:chat`: it redefines `anthropic` on the prefixed Messages
+// path and declares the second provider
 // `openai=openai_chat:chat` (the broker catalog entry `chat`, fake-llm's `/v1/chat/completions`) and routes the model `fake-openai` to it
 // (`KUBECLAW_LLM_PROVIDERS` / `KUBECLAW_MODEL_ROUTES` in e2e/manifests/kustomization.yaml). No other test uses that model, so every
 // other suite sees no change.
