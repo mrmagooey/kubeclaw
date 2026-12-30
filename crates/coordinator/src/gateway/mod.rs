@@ -481,8 +481,6 @@ pub trait GatewayApprover: Send + Sync {
 }
 
 pub struct GatewayState {
-    /// The `/v1/messages` upstream (entry and path), from the `anthropic` provider; set once at startup by `with_messages_route`.
-    messages_route: crate::llm::upstream::UpstreamRoute,
     pub pool: PgPool,
     pub policy: Arc<dyn PolicyEngine + Send + Sync>,
     /// The signing keyring. The verifying snapshot below is built from it once at startup, so key rotation needs a
@@ -564,6 +562,8 @@ pub struct GatewayState {
     /// `KUBECLAW_GATEWAY_SERVICE_GUARDS` (C8), read once at construction: whether a service-mode `/mcp` call runs the `on_tool_call` and `on_tool_result`
     /// guards (default on). Off: no guard is dialled for a service call and no `guard_hops_required`; the `guard_chain_too_deep` limit still applies.
     pub(crate) service_guards: bool,
+    /// The `/v1/messages` upstream (entry and path), from the `anthropic` provider; set once at startup by `with_messages_route`.
+    messages_route: crate::llm::upstream::UpstreamRoute,
     /// `KUBECLAW_FLOW_READER_SERVICE_ACCOUNT` (E3) as the TokenReview username `system:serviceaccount:<ns>:<sa>`: the one identity that may
     /// post `source: cni` to `/v1/egress-events`. `None`: CNI posting is off.
     pub(crate) flow_reader: Option<String>,
@@ -738,6 +738,11 @@ impl GatewayState {
             service_window: service_window::ServiceWindow::new(exchange::system_clock()),
             capability_tool_timeout_max: std::time::Duration::from_secs(120),
         })
+    }
+
+    /// The `/v1/messages` upstream route (entry and path) the gateway forwards to.
+    pub fn messages_route(&self) -> &crate::llm::upstream::UpstreamRoute {
+        &self.messages_route
     }
 
     /// Sets the `/v1/messages` upstream route (see `LlmRouting::gateway_messages_route`).

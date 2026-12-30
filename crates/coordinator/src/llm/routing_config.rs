@@ -455,12 +455,11 @@ pub(crate) fn routable_entry(catalog: &kubeclaw_broker::Catalog, id: &str) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::upstream::UpstreamRoute;
 
     fn os(s: &str) -> Option<&OsStr> {
         Some(OsStr::new(s))
     }
-
-    use crate::llm::upstream::UpstreamRoute;
 
     #[test]
     fn gateway_messages_route_defaults_to_the_builtin() {
@@ -507,6 +506,24 @@ mod tests {
         assert_eq!(
             r.gateway_messages_route(),
             UpstreamRoute::new("compat", "/x?v=1")
+        );
+    }
+
+    #[test]
+    fn gateway_messages_route_follows_only_the_provider_named_anthropic() {
+        let r = LlmRouting::parse(
+            os("anthropic=anthropic:compat:/p/v1/messages;b=anthropic:other:/x"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            r.gateway_messages_route(),
+            UpstreamRoute::new("compat", "/p/v1/messages")
+        );
+        let r = LlmRouting::parse(os("b=anthropic:other:/x"), None).unwrap();
+        assert_eq!(
+            r.gateway_messages_route(),
+            UpstreamRoute::new("anthropic", "/v1/messages")
         );
     }
 
