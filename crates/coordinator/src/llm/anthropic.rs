@@ -636,8 +636,9 @@ struct DecodeState {
 }
 
 /// The counts a `message_delta`'s `usage` carries, each `None` unless present as a valid non-negative integer (saturating at
-/// `u32::MAX`). The delta's counts are cumulative for the message: `input_tokens` and the cache fields, when present, replace what
-/// `message_start` reported (some Anthropic-compatible servers send zeros there and the real counts only here).
+/// `u32::MAX`). The delta's counts are cumulative for the message: `input_tokens` and each cache field, when present, set that
+/// figure to the larger of what `message_start` (or an earlier delta) reported and the delta's (some Anthropic-compatible servers send
+/// zeros at `message_start` and the real counts only here, others zeros here, so a delta never lowers a count).
 #[derive(Default)]
 struct DeltaUsage {
     output: Option<u32>,
@@ -689,8 +690,8 @@ fn error_event(block: &str) -> anyhow::Error {
 }
 
 /// `decode_sse_event` plus the usage that spans two events: before a `message_delta`'s `End`, a `Usage` carrying its output count
-/// and the input total `message_start` reported, with any input or cache count the delta itself carries replacing the earlier one
-/// (`DeltaUsage`). A delta with neither a valid output count nor an input or cache count, or a message with no usable input total
+/// and the input total `message_start` reported, each input or cache count the delta itself carries taken when larger than the
+/// earlier one (`DeltaUsage`). A delta with neither a valid output count nor an input or cache count, or a message with no usable input total
 /// (no valid `input_tokens` at `message_start` or in a delta), adds nothing.
 fn decode_sse_events(block: &str, st: &mut DecodeState) -> anyhow::Result<Vec<StreamEvent>> {
     let (kind, delta_usage) = message_kind_and_usage(block);
@@ -743,9 +744,10 @@ fn decode_sse_events(block: &str, st: &mut DecodeState) -> anyhow::Result<Vec<St
                 d.input.map(|uncached| InputSplit { total: uncached, uncached, cache_creation: 0, cache_read: 0 })
             });
             if let Some(base) = base {
-                let uncached = d.input.unwrap_or(base.uncached);
-                let cache_creation = d.cache_creation.unwrap_or(base.cache_creation);
-                let cache_read = d.cache_read.unwrap_or(base.cache_read);
+                // The counts are cumulative: a delta never lowers one (some servers send zeros in the delta).
+                let uncached = d.input.map_or(base.uncached, |n| n.max(base.uncached));
+                let cache_creation = d.cache_creation.map_or(base.cache_creation, |n| n.max(base.cache_creation));
+                let cache_read = d.cache_read.map_or(base.cache_read, |n| n.max(base.cache_read));
                 let input = InputSplit {
                     total: uncached.saturating_add(cache_creation).saturating_add(cache_read),
                     uncached,
@@ -1636,6 +1638,33 @@ mod tests {
         ])
         .await;
         assert_eq!(got, vec![usage_split(12, 5, 0, None), usage_split(12, 5, 40, Some(2)), end()]);
+    }
+
+    #[tokio::test]
+    async fn a_lower_message_delta_count_never_reduces_the_message_start_count() {
+        let start_full = || start(serde_json::json!({"input_tokens": 435, "cache_creation_input_tokens": 30, "cache_read_input_tokens": 20}));
+        // start non-zero + delta 0: each field keeps the start value
+        let got = events_of(&[
+            start_full(),
+            delta(Some(serde_json::json!({"input_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 13}))),
+        ])
+        .await;
+        assert_eq!(got, vec![usage_split(435, 30, 20, None), usage_split(435, 30, 20, Some(13)), end()]);
+        // start non-zero + delta higher takes the delta; a lower value keeps the start; per field, independently
+        for (field, higher) in [
+            ("input_tokens", usage_split(500, 30, 20, Some(13))),
+            ("cache_creation_input_tokens", usage_split(435, 500, 20, Some(13))),
+            ("cache_read_input_tokens", usage_split(435, 30, 500, Some(13))),
+        ] {
+            let mut d = serde_json::json!({"output_tokens": 13});
+            d[field] = serde_json::json!(500);
+            let got = events_of(&[start_full(), delta(Some(d))]).await;
+            assert_eq!(got[1], higher, "{field}");
+            let mut d = serde_json::json!({"output_tokens": 13});
+            d[field] = serde_json::json!(1);
+            let got = events_of(&[start_full(), delta(Some(d))]).await;
+            assert_eq!(got[1], usage_split(435, 30, 20, Some(13)), "{field}");
+        }
     }
 
     #[tokio::test]

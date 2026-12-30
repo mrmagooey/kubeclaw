@@ -83,9 +83,11 @@ pub(crate) struct Usage {
 /// cache-summed prompt size; the gateway wants the raw figures.
 /// `message_start` gives the input and cache counts and `message_delta` the
 /// output count. A `message_delta` that also carries `input_tokens` or a cache
-/// field replaces that figure: the delta's counts are cumulative, and some
-/// Anthropic-compatible servers send zeros at `message_start` and the real
-/// counts only there. A field the delta leaves out keeps its earlier value.
+/// field sets that figure to the larger of the earlier value and the delta's:
+/// the counts are cumulative, some Anthropic-compatible servers send zeros at
+/// `message_start` and the real counts only there, and others send zeros in the
+/// delta, so a delta never lowers a count. A field the delta leaves out keeps
+/// its earlier value.
 pub(crate) fn scan_sse_block(block: &str, usage: &mut Usage) {
     let Some(data) = block
         .lines()
@@ -111,13 +113,14 @@ pub(crate) fn scan_sse_block(block: &str, usage: &mut Usage) {
                 usage.output_tokens = Some(n);
             }
             if let Some(n) = u["input_tokens"].as_u64() {
-                usage.input_tokens = Some(n);
+                usage.input_tokens = Some(usage.input_tokens.map_or(n, |m| m.max(n)));
             }
             if let Some(n) = u["cache_creation_input_tokens"].as_u64() {
-                usage.cache_creation_tokens = Some(n);
+                usage.cache_creation_tokens =
+                    Some(usage.cache_creation_tokens.map_or(n, |m| m.max(n)));
             }
             if let Some(n) = u["cache_read_input_tokens"].as_u64() {
-                usage.cache_read_tokens = Some(n);
+                usage.cache_read_tokens = Some(usage.cache_read_tokens.map_or(n, |m| m.max(n)));
             }
         }
         _ => {}
@@ -340,6 +343,61 @@ mod tests {
                 cache_read_tokens: Some(40),
             }
         );
+    }
+
+    #[test]
+    fn a_lower_message_delta_count_never_reduces_the_message_start_count() {
+        // start non-zero + delta 0: each field keeps the start value
+        let u = scanned(&[
+            start_block(serde_json::json!({
+                "input_tokens": 435, "cache_creation_input_tokens": 30, "cache_read_input_tokens": 20
+            })),
+            delta_block(serde_json::json!({
+                "input_tokens": 0, "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0, "output_tokens": 13
+            })),
+        ]);
+        assert_eq!(
+            (u.input_tokens, u.cache_creation_tokens, u.cache_read_tokens),
+            (Some(435), Some(30), Some(20))
+        );
+        // start non-zero + delta higher: each field takes the delta, independently
+        for (field, want) in [
+            ("input_tokens", (Some(500), Some(30), Some(20))),
+            (
+                "cache_creation_input_tokens",
+                (Some(435), Some(500), Some(20)),
+            ),
+            ("cache_read_input_tokens", (Some(435), Some(30), Some(500))),
+        ] {
+            let mut d = serde_json::json!({"output_tokens": 13});
+            d[field] = serde_json::json!(500);
+            let u = scanned(&[
+                start_block(serde_json::json!({
+                    "input_tokens": 435, "cache_creation_input_tokens": 30, "cache_read_input_tokens": 20
+                })),
+                delta_block(d),
+            ]);
+            assert_eq!(
+                (u.input_tokens, u.cache_creation_tokens, u.cache_read_tokens),
+                want,
+                "{field}"
+            );
+            // and a lower value in that field keeps the start value
+            let mut d = serde_json::json!({"output_tokens": 13});
+            d[field] = serde_json::json!(1);
+            let u = scanned(&[
+                start_block(serde_json::json!({
+                    "input_tokens": 435, "cache_creation_input_tokens": 30, "cache_read_input_tokens": 20
+                })),
+                delta_block(d),
+            ]);
+            assert_eq!(
+                (u.input_tokens, u.cache_creation_tokens, u.cache_read_tokens),
+                (Some(435), Some(30), Some(20)),
+                "{field}"
+            );
+        }
     }
 
     #[test]

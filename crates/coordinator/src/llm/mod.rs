@@ -98,8 +98,8 @@ pub enum StreamEvent {
     },
     /// The provider's own count of one call's usage. `input_tokens` is the prompt size read off `message_start.usage` -- `input_tokens`
     /// plus both cache fields (creation and read), all tokens the provider charged against this turn's context window -- and is what
-    /// the context-window budget measures; a `message_delta.usage` that carries `input_tokens` or a cache field replaces that figure
-    /// (its counts are cumulative). `output_tokens` is the completion size when the provider reported it (`message_delta`);
+    /// the context-window budget measures; a `message_delta.usage` that carries `input_tokens` or a cache field raises that figure to
+    /// the delta's when larger (the counts are cumulative; a delta never lowers one). `output_tokens` is the completion size when the provider reported it (`message_delta`);
     /// `None` when it did not (a provider that never reports it sends `None`; a count of 0 is a real measurement and is `Some(0)`).
     /// A call may send several `Usage` events: the latest one's figures replace the earlier ones' for that call.
     ///

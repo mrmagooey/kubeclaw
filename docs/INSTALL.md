@@ -4449,7 +4449,7 @@ with the model id sent upstream, the principal, the channel instance (when the c
 - `compaction`: the summarising call that compacts a long conversation;
 - `gateway`: calls made through the workload gateway by a capability or tool (messages, chat completions, embeddings), with `via` naming the calling capability.
 
-For a streamed Messages call the input and cache counts are read from `message_start` and replaced by the ones the final `message_delta` carries, when it carries them (some Anthropic-compatible servers report zeros at the start and the real counts only at the end); the output count comes from `message_delta`.
+For a streamed Messages call the input and cache counts are read from `message_start` and raised to the ones the final `message_delta` carries when those are larger (the counts are cumulative; some Anthropic-compatible servers report zeros at the start and the real counts only at the end, and a zero in the delta never lowers a count); the output count comes from `message_delta`.
 
 A call that ends without a usage block (an upstream error, a stream the client dropped before the final usage event) leaves **no row**; it is counted in `kubeclaw_llm_usage_unmeasured_total{source}` only,
 so its cost is invisible. A failed ledger write is logged and counted (`kubeclaw_usage_write_failures_total`) and the call carries on, so accounting can undercount but never fails a call. Each call writes the per-call ledger row and adds to a daily rollup in
