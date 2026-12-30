@@ -1065,8 +1065,8 @@ pub fn user_credentials_errors(names: &[String]) -> Vec<String> {
 /// `on_task_complete`; `on_error` (open|closed) only on `on_turn_pre`,
 /// `on_turn_reply` and `on_tool_result`; `include_content` only on `on_tool_result`; `include_metadata` only on `on_turn_post`; `include_rich` only on `on_turn_reply`; `by_handle` only on
 /// `on_attachment`; `retain` only on `on_attachment`; `mime` only on `on_attachment`, each entry `type/*` or `type/subtype` (lowercase, no whitespace, no
-/// parameters, not `*/*`); `scope` (`granted`|`all`) only on the four guard hooks (`on_turn_pre`, `on_turn_reply`, `on_tool_result`,
-/// `on_tool_call`). Duplicate MIME entries are accepted (see `dedupe_hook_mime`).
+/// parameters, not `*/*`); `scope` (`granted`|`all`|`own_runs`) only on the four guard hooks (`on_turn_pre`, `on_turn_reply`, `on_tool_result`,
+/// `on_tool_call`), `own_runs` only on `on_tool_call` and `on_tool_result`. Duplicate MIME entries are accepted (see `dedupe_hook_mime`).
 pub fn hook_config_errors(
     hooks: &[String],
     config: &std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,
@@ -1165,8 +1165,15 @@ pub fn hook_config_errors(
                     HookKind::OnToolCall.dotted(),
                     kind.dotted()
                 ));
-            } else if !matches!(scope.as_str(), "granted" | "all") {
-                errs.push("hook_config scope must be \"granted\" or \"all\"".to_string());
+            } else if scope == "own_runs" && !matches!(kind, HookKind::OnToolCall | HookKind::OnToolResult) {
+                errs.push(format!(
+                    "hook_config scope own_runs is only allowed on {} and {}, not {}",
+                    HookKind::OnToolCall.dotted(),
+                    HookKind::OnToolResult.dotted(),
+                    kind.dotted()
+                ));
+            } else if !matches!(scope.as_str(), "granted" | "all" | "own_runs") {
+                errs.push("hook_config scope must be \"granted\", \"all\" or \"own_runs\"".to_string());
             }
         }
         if c.include_metadata.is_some() && kind != HookKind::OnTurnPost {
@@ -3835,13 +3842,48 @@ mod tests {
     }
 
     #[test]
+    fn hook_config_errors_own_runs_table() {
+        for h in ["kubeclaw.on_tool_call", "kubeclaw.on_tool_result", "kubeclaw/on_tool_call", "kubeclaw/on_tool_result"] {
+            assert!(hook_config_errors(&hooks(&[h]), &hc(serde_json::json!({ h: {"scope": "own_runs"} }))).is_empty(), "{h}");
+        }
+        for h in ["kubeclaw.on_turn_pre", "kubeclaw.on_turn_reply"] {
+            let errs = hook_config_errors(&hooks(&[h]), &hc(serde_json::json!({ h: {"scope": "own_runs"} })));
+            assert_eq!(
+                errs,
+                vec![format!("hook_config scope own_runs is only allowed on kubeclaw.on_tool_call and kubeclaw.on_tool_result, not {h}")],
+                "{h}"
+            );
+        }
+        for h in ["kubeclaw.on_attachment", "kubeclaw.on_turn_post", "kubeclaw.on_task_complete", "kubeclaw.on_principal_disabled"] {
+            let errs = hook_config_errors(&hooks(&[h]), &hc(serde_json::json!({ h: {"scope": "own_runs"} })));
+            assert_eq!(
+                errs,
+                vec![format!("hook_config scope is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply, kubeclaw.on_tool_result and kubeclaw.on_tool_call, not {h}")],
+                "{h}"
+            );
+        }
+        let errs = hook_config_errors(&hooks(&["kubeclaw.on_tool_call"]), &hc(serde_json::json!({"kubeclaw.on_tool_call": {"scope": "bogus"}})));
+        assert_eq!(errs, vec!["hook_config scope must be \"granted\", \"all\" or \"own_runs\"".to_string()]);
+    }
+
+    #[test]
+    fn own_runs_adds_no_mandatory_warning_and_no_log() {
+        let own = hc(serde_json::json!({"kubeclaw.on_tool_call": {"scope": "own_runs"}}));
+        let all = hc(serde_json::json!({"kubeclaw.on_tool_call": {"scope": "all"}}));
+        let h = vec!["kubeclaw.on_tool_call".to_string()];
+        assert!(newly_mandatory_hooks(None, &h, &own).is_empty());
+        assert!(newly_mandatory_hooks(Some((&h, &all)), &h, &own).is_empty(), "all to own_runs is no event");
+        assert_eq!(newly_mandatory_hooks(Some((&h, &own)), &h, &all).len(), 1, "own_runs to all is");
+    }
+
+    #[test]
     fn hook_config_errors_scope_values() {
         for bad in ["All", "everyone", "", " all", "ALL"] {
             let errs = hook_config_errors(
                 &hooks(&["kubeclaw.on_turn_pre"]),
                 &hc(serde_json::json!({"kubeclaw.on_turn_pre": {"scope": bad}})),
             );
-            assert_eq!(errs, vec!["hook_config scope must be \"granted\" or \"all\"".to_string()], "{bad:?}");
+            assert_eq!(errs, vec!["hook_config scope must be \"granted\", \"all\" or \"own_runs\"".to_string()], "{bad:?}");
         }
         // a scope entry for an undeclared hook is the existing "does not declare" error, nothing more
         let errs = hook_config_errors(&hooks(&[]), &hc(serde_json::json!({"kubeclaw.on_turn_pre": {"scope": "all"}})));

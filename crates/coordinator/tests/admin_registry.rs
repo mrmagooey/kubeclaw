@@ -4457,3 +4457,98 @@ async fn putting_an_exec_tool_validates_the_template_and_get_returns_it() {
     let (status, text) = put(bg).await;
     assert_eq!(status, 200, "{text}");
 }
+
+// ---------- scope own_runs: no admin:roles on the way in, but replacing or deleting an `all` or unreadable guard still needs it ----------
+
+/// A tool-call guard manifest; `scope` is the value of `hook_config.kubeclaw.on_tool_call.scope` (None = no hook declared).
+fn tool_call_guard(name: &str, scope: Option<&str>) -> serde_json::Value {
+    let mut m = capability_json(name, &[]);
+    m["endpoint"] = serde_json::json!("https://tc.caps.svc.cluster.local:8443/mcp");
+    if let Some(s) = scope {
+        m["hooks"] = serde_json::json!(["kubeclaw.on_tool_call"]);
+        m["hook_config"] = serde_json::json!({"kubeclaw.on_tool_call": {"on_error": "closed", "scope": s}});
+    }
+    m
+}
+
+/// Seeds `name` with the given stored scope, written directly so that a value the PUT refuses can be stored too.
+async fn seed_stored_scope(pool: &PgPool, c: &reqwest::Client, addr: std::net::SocketAddr, roles_token: &str, name: &str, scope: serde_json::Value) {
+    let r = put_cap(c, addr, roles_token, name, &tool_call_guard(name, Some("granted"))).await;
+    assert_eq!(r.status(), 201, "seeding {name}");
+    sqlx::query("UPDATE capability_manifest SET hook_config = $2 WHERE name = $1")
+        .bind(name)
+        .bind(serde_json::json!({"kubeclaw.on_tool_call": {"on_error": "closed", "scope": scope}}))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn registry_put_roles_table() {
+    use serde_json::json;
+    let (pool, _g, addr, c, caps, both) = two_admins().await;
+    // (old stored scope: None = not registered yet / no hook, new scope, needs admin:roles)
+    let rows: [(Option<serde_json::Value>, Option<&str>, bool); 9] = [
+        (None, Some("own_runs"), false),
+        (Some(json!("granted")), Some("own_runs"), false),
+        (Some(json!("own_runs")), Some("own_runs"), false),
+        (Some(json!("own_runs")), None, false),
+        (Some(json!("all")), Some("own_runs"), true),
+        (Some(json!("all")), Some("granted"), true),
+        (Some(json!("own_runs")), Some("all"), true),
+        (Some(json!("alll")), Some("own_runs"), true),
+        (Some(json!(7)), Some("granted"), true),
+    ];
+    for (i, (old, new, needs_roles)) in rows.iter().enumerate() {
+        let name = format!("rt{i}");
+        if let Some(old) = old {
+            seed_stored_scope(&pool, &c, addr, &both, &name, old.clone()).await;
+        }
+        let body = tool_call_guard(&name, *new);
+        if *needs_roles {
+            let r = put_cap(&c, addr, &caps, &name, &body).await;
+            assert_eq!(r.status(), 403, "row {i}: {old:?} -> {new:?} without admin:roles");
+            assert_eq!(r.json::<serde_json::Value>().await.unwrap()["code"], "escalation_refused", "row {i}");
+            assert_eq!(put_cap(&c, addr, &both, &name, &body).await.status(), 200, "row {i} with admin:roles");
+        } else {
+            let want = if old.is_some() { 200 } else { 201 };
+            assert_eq!(put_cap(&c, addr, &caps, &name, &body).await.status(), want, "row {i}: {old:?} -> {new:?} needs only admin:capabilities");
+        }
+    }
+    // delete: an `all` or unreadable guard needs admin:roles; an own_runs one does not
+    for (name, scope, needs_roles) in [("dall", json!("all"), true), ("dunk", json!("nope"), true), ("down", json!("own_runs"), false)] {
+        seed_stored_scope(&pool, &c, addr, &both, name, scope).await;
+        let del = |t: &str| c.delete(format!("http://{addr}/admin/registry/capabilities/{name}")).bearer_auth(t.to_string()).send();
+        if needs_roles {
+            assert_eq!(del(&caps).await.unwrap().status(), 403, "delete {name} without admin:roles");
+            assert_eq!(del(&both).await.unwrap().status(), 204, "delete {name} with admin:roles");
+        } else {
+            assert_eq!(del(&caps).await.unwrap().status(), 204, "delete {name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn own_runs_on_the_wrong_hook_is_400_with_the_fixed_text() {
+    let (_pool, _g, addr, c, caps, _both) = two_admins().await;
+    let mut m = reply_guard("orwrong", Some("own_runs"));
+    let r = put_cap(&c, addr, &caps, "orwrong", &m).await;
+    assert_eq!(r.status(), 400);
+    let body = r.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(
+        body["message"],
+        "hook_config scope own_runs is only allowed on kubeclaw.on_tool_call and kubeclaw.on_tool_result, not kubeclaw.on_turn_reply",
+        "{body}"
+    );
+    // control: the same manifest with a permitted hook
+    m = tool_call_guard("orwrong", Some("own_runs"));
+    assert_eq!(put_cap(&c, addr, &caps, "orwrong", &m).await.status(), 201);
+}
+
+#[tokio::test]
+async fn a_get_shows_own_runs_as_stored() {
+    let (_pool, _g, addr, c, caps, _both) = two_admins().await;
+    assert_eq!(put_cap(&c, addr, &caps, "orget", &tool_call_guard("orget", Some("own_runs"))).await.status(), 201);
+    let got = stored(&c, addr, &caps, "orget").await.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(got["hook_config"]["kubeclaw.on_tool_call"]["scope"], "own_runs", "{got}");
+}

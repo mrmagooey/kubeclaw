@@ -3023,10 +3023,11 @@
                   "type": "boolean"
                 },
                 "scope": {
-                  "description": "on_turn_pre, on_tool_result, on_turn_reply and on_tool_call only: \"granted\" (default) runs the guard for principals holding invoke capability:<name> under the channel ceiling; \"all\" runs it for every principal, including the anonymous principal and unverified-channel senders. Setting, changing or removing an \"all\" hook (or replacing or deleting a capability that has one) needs admin:roles as well as admin:capabilities. Checked at PUT by hook_config_errors.",
+                  "description": "on_turn_pre, on_tool_result, on_turn_reply and on_tool_call only: \"granted\" (default) runs the guard for principals holding invoke capability:<name> under the channel ceiling; \"own_runs\" (on_tool_call and on_tool_result only) runs it like granted, only for the inner calls of runs this capability started, and needs no admin:roles; \"all\" runs it for every principal, including the anonymous principal and unverified-channel senders. Setting, changing or removing an \"all\" hook (or replacing or deleting a capability that has one) needs admin:roles as well as admin:capabilities. Checked at PUT by hook_config_errors.",
                   "enum": [
                     "granted",
-                    "all"
+                    "all",
+                    "own_runs"
                   ],
                   "type": "string"
                 }
@@ -3441,10 +3442,11 @@
                   "type": "boolean"
                 },
                 "scope": {
-                  "description": "on_turn_pre, on_tool_result, on_turn_reply and on_tool_call only: \"granted\" (default) runs the guard for principals holding invoke capability:<name> under the channel ceiling; \"all\" runs it for every principal, including the anonymous principal and unverified-channel senders. Setting, changing or removing an \"all\" hook (or replacing or deleting a capability that has one) needs admin:roles as well as admin:capabilities. Checked at PUT by hook_config_errors.",
+                  "description": "on_turn_pre, on_tool_result, on_turn_reply and on_tool_call only: \"granted\" (default) runs the guard for principals holding invoke capability:<name> under the channel ceiling; \"own_runs\" (on_tool_call and on_tool_result only) runs it like granted, only for the inner calls of runs this capability started, and needs no admin:roles; \"all\" runs it for every principal, including the anonymous principal and unverified-channel senders. Setting, changing or removing an \"all\" hook (or replacing or deleting a capability that has one) needs admin:roles as well as admin:capabilities. Checked at PUT by hook_config_errors.",
                   "enum": [
                     "granted",
-                    "all"
+                    "all",
+                    "own_runs"
                   ],
                   "type": "string"
                 }
@@ -3855,10 +3857,11 @@
                   "type": "boolean"
                 },
                 "scope": {
-                  "description": "on_turn_pre, on_tool_result, on_turn_reply and on_tool_call only: \"granted\" (default) runs the guard for principals holding invoke capability:<name> under the channel ceiling; \"all\" runs it for every principal, including the anonymous principal and unverified-channel senders. Setting, changing or removing an \"all\" hook (or replacing or deleting a capability that has one) needs admin:roles as well as admin:capabilities. Checked at PUT by hook_config_errors.",
+                  "description": "on_turn_pre, on_tool_result, on_turn_reply and on_tool_call only: \"granted\" (default) runs the guard for principals holding invoke capability:<name> under the channel ceiling; \"own_runs\" (on_tool_call and on_tool_result only) runs it like granted, only for the inner calls of runs this capability started, and needs no admin:roles; \"all\" runs it for every principal, including the anonymous principal and unverified-channel senders. Setting, changing or removing an \"all\" hook (or replacing or deleting a capability that has one) needs admin:roles as well as admin:capabilities. Checked at PUT by hook_config_errors.",
                   "enum": [
                     "granted",
-                    "all"
+                    "all",
+                    "own_runs"
                   ],
                   "type": "string"
                 }
