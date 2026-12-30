@@ -40,3 +40,13 @@ pub fn reserve_port() -> ReservedPort {
         _socket: socket,
     }
 }
+
+/// A loopback port nothing listens on: a connection to it is refused. It stays reserved (see [`ReservedPort`]) for the rest of
+/// the process, so no other listener can appear on it, unlike a port bound and dropped.
+pub fn closed_port() -> u16 {
+    static HELD: std::sync::Mutex<Vec<ReservedPort>> = std::sync::Mutex::new(Vec::new());
+    let r = reserve_port();
+    let port = r.port;
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).push(r);
+    port
+}

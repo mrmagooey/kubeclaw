@@ -1774,10 +1774,7 @@ async fn a_created_put_clears_a_stale_memory_entry_and_delete_forgets_and_cascad
 #[tokio::test]
 async fn last_error_never_leaks_the_endpoint_userinfo_or_query_token() {
     let a = admin("admin:capabilities").await;
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let port = kubeclaw_test_support::ports::closed_port();
     let leaky = cap_body(
         "leaky",
         &format!("http://user:s3cret@127.0.0.1:{port}/mcp?token=abc"),

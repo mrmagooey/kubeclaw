@@ -21,6 +21,7 @@ use kubeclaw_coordinator::CoordinatorConfig;
 use kubeclaw_store::approval_request::{self as ar, NewApproval};
 use kubeclaw_store::coordinator_instance as ci;
 use kubeclaw_store::singleton::{instance_lock_name, lock_key_for, lock_takeable};
+use kubeclaw_test_support::ports::reserve_port;
 use serde_json::json;
 use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
@@ -37,11 +38,6 @@ async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
 }
 
 /// A loopback address that was free a moment ago.
-fn free_addr() -> std::net::SocketAddr {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap()
-}
-
 fn config(url: &str, mode: CoordinatorMode) -> CoordinatorConfig {
     let mut cfg = server_world::config();
     cfg.database_url = url.to_string();
@@ -113,8 +109,9 @@ async fn open_database_in_single_mode_registers_a_row_and_serves_health_before_m
     let _s = serial().await;
     let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
     let mut cfg = config(&url, CoordinatorMode::Single);
-    // The address must be known before `open_database` returns, so a free port is picked up front.
-    cfg.blob_bind = free_addr();
+    // The address must be known before `open_database` returns, so a free port is reserved up front (held to the end of the test).
+    let reserved = reserve_port();
+    cfg.blob_bind = reserved.addr();
     let early = cfg.blob_bind;
     // Migrations block on `_sqlx_migrations` until this transaction ends.
     let mut blocker = PgConnection::connect(&url).await.unwrap();

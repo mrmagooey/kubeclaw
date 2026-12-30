@@ -9,6 +9,8 @@ use std::net::TcpStream;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use kubeclaw_broker::envoy::testkit::{reserve_port, ReservedPort};
+
 const HOSTS: &str = r#"{"entries":[{"id":"web-public","public":{"hosts":["*.example.org"]}}]}"#;
 const ANY: &str = r#"{"entries":[{"id":"web-public","public":{"any_public":true}}]}"#;
 const RANGES: &str = "10.244.0.0/16,10.96.0.0/12";
@@ -17,6 +19,7 @@ struct Env {
     dir: tempfile::TempDir,
     catalog: std::path::PathBuf,
     keyring: std::path::PathBuf,
+    port: ReservedPort,
 }
 
 fn env_with_catalog(catalog_json: &str) -> Env {
@@ -30,7 +33,7 @@ fn env_with_catalog(catalog_json: &str) -> Env {
         .output()
         .unwrap();
     assert!(init.status.success());
-    Env { dir, catalog, keyring }
+    Env { dir, catalog, keyring, port: reserve_port() }
 }
 
 fn base_command(e: &Env, bind: &str) -> Command {
@@ -49,9 +52,11 @@ fn base_command(e: &Env, bind: &str) -> Command {
     c
 }
 
-fn free_addr() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    format!("127.0.0.1:{}", l.local_addr().unwrap().port())
+impl Env {
+    /// The broker's main listener address, reserved for the life of this value (every run of one `Env` is sequential).
+    fn addr(&self) -> String {
+        self.port.addr().to_string()
+    }
 }
 
 /// Runs the binary expecting it to refuse to start; returns (success, stderr). Killed after 30 s and reported as a panic.
@@ -103,7 +108,7 @@ fn run_expecting_serving(mut c: Command, addr: &str) -> (String, String) {
 #[test]
 fn a_public_entry_without_internal_ranges_stops_the_broker() {
     let e = env_with_catalog(HOSTS);
-    let (ok, stderr) = run_expecting_exit(base_command(&e, &free_addr()));
+    let (ok, stderr) = run_expecting_exit(base_command(&e, &e.addr()));
     assert!(!ok);
     assert!(
         stderr.contains("Range, public or tcp entry but KUBECLAW_INTERNAL_RANGES is unset"),
@@ -114,7 +119,7 @@ fn a_public_entry_without_internal_ranges_stops_the_broker() {
 #[test]
 fn the_same_public_entry_with_internal_ranges_boots_and_is_announced() {
     let e = env_with_catalog(HOSTS);
-    let addr = free_addr();
+    let addr = e.addr();
     let mut c = base_command(&e, &addr);
     c.env("KUBECLAW_INTERNAL_RANGES", RANGES);
     let (stdout, stderr) = run_expecting_serving(c, &addr);
@@ -131,7 +136,7 @@ fn the_same_public_entry_with_internal_ranges_boots_and_is_announced() {
 #[test]
 fn an_any_public_entry_warns_at_startup() {
     let e = env_with_catalog(ANY);
-    let addr = free_addr();
+    let addr = e.addr();
     let mut c = base_command(&e, &addr);
     c.env("KUBECLAW_INTERNAL_RANGES", RANGES);
     let (stdout, stderr) = run_expecting_serving(c, &addr);
@@ -151,7 +156,7 @@ fn an_allow_private_list_overlapping_the_internal_ranges_stops_the_broker() {
     let e = env_with_catalog(
         r#"{"entries":[{"id":"web-public","public":{"hosts":["a.example.org"],"allow_private_cidrs":["10.96.0.0/16"]}}]}"#,
     );
-    let mut c = base_command(&e, &free_addr());
+    let mut c = base_command(&e, &e.addr());
     c.env("KUBECLAW_INTERNAL_RANGES", RANGES);
     let (ok, stderr) = run_expecting_exit(c);
     assert!(!ok);
@@ -164,7 +169,7 @@ fn an_allow_private_list_overlapping_the_internal_ranges_stops_the_broker() {
 #[test]
 fn a_hostname_api_server_stops_a_public_only_catalog_and_not_an_empty_one() {
     let public = env_with_catalog(HOSTS);
-    let mut c = base_command(&public, &free_addr());
+    let mut c = base_command(&public, &public.addr());
     c.env("KUBECLAW_INTERNAL_RANGES", RANGES)
         .env("KUBERNETES_SERVICE_HOST", "kubernetes.default.svc");
     let (ok, stderr) = run_expecting_exit(c);
@@ -172,7 +177,7 @@ fn a_hostname_api_server_stops_a_public_only_catalog_and_not_an_empty_one() {
     assert!(stderr.contains("kubernetes.default.svc"), "{stderr}");
     // Control: the same environment does not stop a catalog with nothing to protect.
     let empty = env_with_catalog(r#"{"entries":[]}"#);
-    let addr = free_addr();
+    let addr = empty.addr();
     let mut c = base_command(&empty, &addr);
     c.env("KUBECLAW_INTERNAL_RANGES", RANGES)
         .env("KUBERNETES_SERVICE_HOST", "kubernetes.default.svc");
@@ -188,14 +193,14 @@ fn a_bad_pod_binding_or_grace_setting_refuses_to_start_and_the_default_says_what
         ("KUBECLAW_BROKER_JOB_REGISTRY_GRACE_SECONDS", "901"),
         ("KUBECLAW_BROKER_JOB_REGISTRY_GRACE_SECONDS", "ten"),
     ] {
-        let mut c = base_command(&e, &free_addr());
+        let mut c = base_command(&e, &e.addr());
         c.env(var, value);
         let (ok, stderr) = run_expecting_exit(c);
         assert!(!ok, "{var}={value}");
         assert!(stderr.contains(var), "{var}={value}: {stderr}");
     }
     // The default (audit, no gateway entry) starts and says so, once each.
-    let addr = free_addr();
+    let addr = e.addr();
     let mut c = base_command(&e, &addr);
     c.env_remove("KUBECLAW_BROKER_POD_BINDING")
         .env_remove("KUBECLAW_BROKER_JOB_REGISTRY_GRACE_SECONDS");

@@ -117,6 +117,13 @@ pub struct ReservedPort {
     _socket: tokio::net::TcpSocket,
 }
 
+impl ReservedPort {
+    /// `127.0.0.1:<port>`.
+    pub fn addr(&self) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], self.port))
+    }
+}
+
 /// Reserves a free loopback port (see [`ReservedPort`]). Needs no runtime.
 pub fn reserve_port() -> ReservedPort {
     let socket = tokio::net::TcpSocket::new_v4().expect("socket");
@@ -144,6 +151,16 @@ pub struct Ports {
     /// The broker's own health listener (Envoy mode), not Envoy's `health`.
     pub broker_health: u16,
     _held: Arc<[ReservedPort]>,
+}
+
+/// A loopback port nothing listens on: a connection to it is refused. It stays reserved (see [`ReservedPort`]) for the rest of
+/// the process, so no other listener can appear on it, unlike a port bound and dropped.
+pub fn closed_port() -> u16 {
+    static HELD: std::sync::Mutex<Vec<ReservedPort>> = std::sync::Mutex::new(Vec::new());
+    let r = reserve_port();
+    let port = r.port;
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).push(r);
+    port
 }
 
 /// `N` reserved loopback ports. Each stays held while the next is drawn, so no two are equal.

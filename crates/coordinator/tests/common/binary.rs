@@ -6,19 +6,7 @@ use std::net::TcpStream;
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
-pub fn free_addr() -> String {
-    free_addrs::<1>().remove(0)
-}
-
-/// `N` distinct free addresses: every listener is held until all are chosen, so one call never returns a port twice.
-pub fn free_addrs<const N: usize>() -> Vec<String> {
-    let held: Vec<std::net::TcpListener> = (0..N)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    held.iter()
-        .map(|l| format!("127.0.0.1:{}", l.local_addr().unwrap().port()))
-        .collect()
-}
+use kubeclaw_test_support::ports::{reserve_port, ReservedPort};
 
 /// A running (or exited) coordinator process and the addresses it was told to bind.
 pub struct Coordinator {
@@ -35,6 +23,8 @@ pub struct Coordinator {
     /// What the process was launched with, to start it again on other addresses when a bind loses a race (see `wait_ready`).
     db_url: String,
     extra_env: Vec<(String, String)>,
+    /// The five addresses above, reserved until the process is killed (after `drop`).
+    _ports: [ReservedPort; 5],
     _dir: tempfile::TempDir,
 }
 
@@ -70,8 +60,8 @@ impl Coordinator {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&keyring, std::fs::Permissions::from_mode(0o400)).unwrap();
         }
-        let [grpc, blob, admin, gateway, metrics]: [String; 5] =
-            free_addrs::<5>().try_into().unwrap();
+        let ports: [ReservedPort; 5] = std::array::from_fn(|_| reserve_port());
+        let [grpc, blob, admin, gateway, metrics] = ports.each_ref().map(|r| r.addr().to_string());
         let stderr_path = dir.path().join("coordinator.stderr");
         let stderr_file = std::fs::File::create(&stderr_path).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_kubeclaw-coordinator"))
@@ -110,6 +100,7 @@ impl Coordinator {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
+            _ports: ports,
             _dir: dir,
         }
     }
@@ -224,10 +215,10 @@ impl Coordinator {
 
     /// Polls `/readyz` on the blob address until 200; panics if the process exits first or on `timeout`.
     ///
-    /// The addresses come from [`free_addrs`], which can only release them before the process binds them, so another process of the
-    /// run (a peer replica's outbound connection takes ephemeral ports of the same range) can take one in between. A process that
-    /// exits because a bind found its address in use is started again on new addresses (the addresses of `self` change, so a caller
-    /// reads them after this returns); any other early exit is a failure.
+    /// The addresses are reserved ([`ReservedPort`]), so no other bind to port 0 or outgoing connection can take one before the
+    /// process binds it. Should a bind still find its address in use (a port taken some other way), the process is started again
+    /// on new addresses (the addresses of `self` change, so a caller reads them after this returns); any other early exit is a
+    /// failure.
     pub fn wait_ready(&mut self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         let mut retries = 0;

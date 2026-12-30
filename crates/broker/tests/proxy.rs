@@ -568,10 +568,7 @@ async fn spawn_broker_core(
         },
     ));
     // A closed port: a connection error whose reqwest Display would embed the stamped URL.
-    let dead_port = {
-        let l = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let dead_port = kubeclaw_broker::envoy::testkit::closed_port();
     entries.push(pos_host_entry(
         "pos-query-dead",
         dead_port,
@@ -4536,10 +4533,7 @@ async fn a_long_streamed_response_holds_no_budget() {
 
 #[tokio::test]
 async fn a_dial_failure_releases_the_budget() {
-    let dead = {
-        let l = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-        l.local_addr().unwrap()
-    };
+    let dead = SocketAddr::from(([0, 0, 0, 0], kubeclaw_broker::envoy::testkit::closed_port()));
     let dir = tempfile::tempdir().unwrap();
     let (broker, budget) = spawn_limited(dead, dir.path(), KeyRing::generate("k1"), Limits::default()).await;
     let full = budget.available_kib();

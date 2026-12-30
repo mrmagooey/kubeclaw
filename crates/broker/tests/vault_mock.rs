@@ -797,10 +797,10 @@ async fn vault_unavailable_then_recovers() {
 #[tokio::test]
 async fn connection_refused_is_unavailable() {
     ensure_crypto_provider();
-    let closed = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
-    };
+    let closed = std::net::SocketAddr::from((
+        [127, 0, 0, 1],
+        kubeclaw_broker::envoy::testkit::closed_port(),
+    ));
     let jwt = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(jwt.path(), "sa-jwt").unwrap();
     let store = VaultSecretStore::new(config(closed, jwt.path())).unwrap();

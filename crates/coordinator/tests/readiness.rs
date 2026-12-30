@@ -29,12 +29,8 @@ async fn the_checker_becomes_ready_against_a_live_database() {
 
 #[tokio::test]
 async fn an_unreachable_database_never_becomes_ready() {
-    // A port that was just closed: connections are refused immediately.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // A port nothing listens on: connections are refused immediately.
+    let port = kubeclaw_test_support::ports::closed_port();
     let r = Readiness::new(INTERVAL);
     let h = spawn_checker(r.clone(), &format!("postgres://u:p@127.0.0.1:{port}/db")).unwrap();
     tokio::time::sleep(Duration::from_millis(600)).await;

@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kubeclaw_test_support::ports::{reserve_port, ReservedPort};
+use kubeclaw_broker::envoy::testkit::{reserve_port, ReservedPort};
 
 struct Broker {
     child: Child,
@@ -65,7 +65,7 @@ fn spawn(dir: &tempfile::TempDir, addr: &str, health: &str, internal: &str) -> C
 fn start_broker() -> Broker {
     let dir = tempfile::tempdir().unwrap();
     let ports = [reserve_port(), reserve_port(), reserve_port()];
-    let [addr, health, internal] = [0, 1, 2].map(|i| ports[i].addr().to_string());
+    let [addr, health, internal] = ports.each_ref().map(|r| r.addr().to_string());
     let child = spawn(&dir, &addr, &health, &internal);
     let mut b = Broker {
         child,

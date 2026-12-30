@@ -325,7 +325,7 @@ impl Opts {
 }
 
 fn closed_port() -> u16 {
-    std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port()
+    kubeclaw_broker::envoy::testkit::closed_port()
 }
 
 struct Fixture {

@@ -8,9 +8,9 @@ use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use kubeclaw_broker::envoy::testkit::{reserve_port, ReservedPort};
 use kubeclaw_broker::token::secret_admin_op_hash;
 use kubeclaw_broker::{InternalSecretWrite, KeyRing, INTERNAL_TOKEN_HEADER};
-use kubeclaw_test_support::ports::{reserve_port, ReservedPort};
 
 struct Broker {
     child: Child,

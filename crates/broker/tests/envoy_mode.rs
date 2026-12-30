@@ -10,7 +10,7 @@ use kubeclaw_broker::envoy::api::envoy::service::auth::v3::{
     check_response::HttpResponse,
     AttributeContext, CheckRequest, CheckResponse,
 };
-use kubeclaw_test_support::ports::{reserve_port, ReservedPort};
+use kubeclaw_broker::envoy::testkit::{reserve_port, ReservedPort};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tonic_health::pb::{
@@ -24,7 +24,7 @@ struct Broker {
     health: u16,
     main: u16,
     /// Every port the broker was given, held until it is killed (after `drop`).
-    _ports: Vec<ReservedPort>,
+    _ports: [ReservedPort; 5],
     dir: tempfile::TempDir,
 }
 
@@ -69,8 +69,8 @@ async fn start() -> Broker {
 /// SERVING `grpc.health.v1` answer on the authz port.
 async fn start_with(poll: Duration, check_grpc: bool) -> Broker {
     let dir = prepare();
-    let ports: Vec<ReservedPort> = (0..5).map(|_| reserve_port()).collect();
-    let [authz, router, health, main, internal] = [0, 1, 2, 3, 4].map(|i| ports[i].port);
+    let ports: [ReservedPort; 5] = std::array::from_fn(|_| reserve_port());
+    let [authz, router, health, main, internal] = ports.each_ref().map(|r| r.port);
     let stderr = std::fs::File::create(dir.path().join("stderr")).unwrap();
     let child = command(dir.path())
         .env("KUBECLAW_BROKER_AUTHZ_BIND", format!("127.0.0.1:{authz}"))
