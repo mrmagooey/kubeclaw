@@ -15,8 +15,9 @@ use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
 
 use super::GatewayState;
-use crate::output_rules::{withheld_value, Filtered, Hit, Scope, Shape};
+use crate::output_rules::{withheld_value, Filtered, Hit, Scope, Shape, WITHHELD};
 use crate::task::store_result::{record_pass, AuditSubject};
+use crate::turn::hooks::ToolResultVerdict;
 
 /// The most string leaves, object keys and numbers of a `structuredContent` one pass scans; more withholds the whole result (fail closed).
 pub(crate) const MAX_NESTED_LEAVES: usize = 4096;
@@ -35,12 +36,7 @@ pub(crate) async fn filter_nested(
     if !rules.any_nested_for(qualified) {
         return (result, Filtered::None);
     }
-    let subject = AuditSubject {
-        principal: Some(principal.0),
-        subject: format!("gateway:{}", claims.via),
-        tool: Some(qualified.to_string()),
-        agent_run: super::run_of(claims),
-    };
+    let subject = audit_subject(claims, principal, qualified);
     let mut structured = result
         .as_object_mut()
         .and_then(|o| o.remove("structuredContent"));
@@ -124,6 +120,61 @@ pub(crate) async fn filter_nested(
     )
     .await;
     (out, acc.filtered)
+}
+
+/// The audit subject of a nested pass: `gateway:<via>`, the qualified tool and the call's agent run.
+fn audit_subject(
+    claims: &DelegationClaims,
+    principal: PrincipalId,
+    qualified: &str,
+) -> AuditSubject {
+    AuditSubject {
+        principal: Some(principal.0),
+        subject: format!("gateway:{}", claims.via),
+        tool: Some(qualified.to_string()),
+        agent_run: super::run_of(claims),
+    }
+}
+
+/// The second rule pass over a result guard's replacement (docs/specs/2026-12-29-v2-nested-result-guards.md, the native order's
+/// second pass): a `Replaced(text)` is scanned by the `Scope::Nested` rules as plain text; a withhold outcome (or an overrun) becomes
+/// `Withheld(WITHHELD)`, never a replacement that keeps the text, and a redaction a `Replaced` of the filtered text. `Pass` and
+/// `Withheld` carry no guard text and come back as they are. With no `apply_to_nested` rule for `qualified` nothing is scanned. Audit
+/// rows go through `record_pass` under the gateway subject. Returns the verdict and what this pass found.
+pub(crate) async fn filter_nested_replacement(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+    principal: PrincipalId,
+    qualified: &str,
+    verdict: ToolResultVerdict,
+) -> (ToolResultVerdict, Filtered) {
+    let ToolResultVerdict::Replaced(text) = verdict else {
+        return (verdict, Filtered::None);
+    };
+    let applied = state
+        .output_rules()
+        .apply_scoped(
+            Value::String(text),
+            Shape::Plain,
+            Some(qualified),
+            Scope::Nested,
+        )
+        .await;
+    let subject = audit_subject(claims, principal, qualified);
+    record_pass(
+        &state.pool,
+        Some(qualified),
+        &applied.hits,
+        applied.overrun,
+        &subject,
+    )
+    .await;
+    let verdict = match (applied.filtered, applied.value) {
+        (Filtered::Withheld, _) => ToolResultVerdict::Withheld(WITHHELD.to_string()),
+        (_, Value::String(t)) => ToolResultVerdict::Replaced(t),
+        (_, _) => ToolResultVerdict::Withheld(WITHHELD.to_string()),
+    };
+    (verdict, applied.filtered)
 }
 
 /// The withhold-only pass (D10): each object key and number (already in its decimal text form) is scanned as plain text; any hit,
@@ -276,5 +327,176 @@ mod tests {
         collect_scalars(&v, &mut out);
         assert!(out.contains(&serde_json::to_string(&v["n"]).unwrap()));
         assert!(out.contains(&serde_json::to_string(&v["m"]).unwrap()));
+    }
+
+    fn gateway(pool: sqlx::PgPool) -> GatewayState {
+        GatewayState::try_new(
+            pool.clone(),
+            std::sync::Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool)),
+            Some(kubeclaw_broker::KeyRing::generate("k1")),
+            std::sync::Arc::new(crate::turn::live::LiveTurns::default()),
+            super::super::GatewayConfig::from_lookup(|_| None).unwrap(),
+            "http://b",
+        )
+        .unwrap()
+    }
+
+    fn claims() -> DelegationClaims {
+        DelegationClaims {
+            tree: None,
+            cid: None,
+            agent_run: None,
+            guard_hops: None,
+            sub: uuid::Uuid::nil().to_string(),
+            via: "capability:caller".into(),
+            mode: kubeclaw_broker::DelegationMode::Service,
+            turn_id: None,
+            channel_instance: None,
+            conversation_ref: None,
+            depth: 1,
+            epoch: Some(0),
+            task_id: None,
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
+        }
+    }
+
+    fn rule(
+        name: &str,
+        value: &str,
+        action: &str,
+        tools: &[&str],
+        nested: bool,
+    ) -> kubeclaw_store::tool_output_rule::ToolOutputRule {
+        kubeclaw_store::tool_output_rule::ToolOutputRule {
+            name: name.into(),
+            matcher: kubeclaw_store::tool_output_rule::Matcher {
+                kind: "literal".into(),
+                value: value.into(),
+            },
+            action: action.into(),
+            tools: tools.iter().map(|t| t.to_string()).collect(),
+            label: None,
+            rich: "keep".into(),
+            enabled: true,
+            apply_to_nested: nested,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    /// (resource, verdict, reason) of every rule audit row.
+    async fn rule_rows(pool: &sqlx::PgPool) -> Vec<(String, String, String)> {
+        sqlx::query_as("SELECT resource, verdict, reason FROM authz_audit WHERE resource LIKE 'tool_output_rule:%' ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_replacement_is_redacted_withheld_or_left_by_the_nested_rules() {
+        let (pool, _db) = kubeclaw_test_support::fresh_db().await;
+        let state = gateway(pool.clone());
+        let rules = OutputRules::empty();
+        rules.install_rows(vec![
+            rule("red", "SECRET", "redact", &["cap__tool"], true),
+            rule("wh", "BLOCK", "withhold", &["cap__tool"], true),
+            rule("model-only", "MODEL", "withhold", &["cap__tool"], false),
+        ]);
+        state.set_output_rules(rules);
+        let replaced = |t: &str| ToolResultVerdict::Replaced(t.to_string());
+        let caller = claims();
+        let pass = |t: &str| {
+            filter_nested_replacement(
+                &state,
+                &caller,
+                PrincipalId(uuid::Uuid::nil()),
+                "cap__tool",
+                replaced(t),
+            )
+        };
+        let (v, f) = pass("a SECRET b").await;
+        assert_eq!(f, Filtered::Redacted);
+        let ToolResultVerdict::Replaced(t) = v else {
+            panic!("{v:?}")
+        };
+        assert!(
+            !t.contains("SECRET") && t.starts_with("a ") && t.ends_with(" b"),
+            "{t}"
+        );
+        assert_eq!(
+            pass("a BLOCK b").await,
+            (
+                ToolResultVerdict::Withheld(WITHHELD.into()),
+                Filtered::Withheld
+            )
+        );
+        // a rule without apply_to_nested is not a nested rule
+        assert_eq!(
+            pass("a MODEL b").await,
+            (replaced("a MODEL b"), Filtered::None)
+        );
+        // leaf scope: a nested rule for another tool does not apply to this one
+        let other = filter_nested_replacement(
+            &state,
+            &claims(),
+            PrincipalId(uuid::Uuid::nil()),
+            "other__tool",
+            replaced("a BLOCK b"),
+        )
+        .await;
+        assert_eq!(other, (replaced("a BLOCK b"), Filtered::None));
+        assert_eq!(
+            rule_rows(&pool).await,
+            vec![
+                (
+                    "tool_output_rule:red".to_string(),
+                    "allow".to_string(),
+                    "redact: cap__tool (gateway:capability:caller)".to_string()
+                ),
+                (
+                    "tool_output_rule:wh".to_string(),
+                    "deny".to_string(),
+                    "withhold: cap__tool (gateway:capability:caller)".to_string()
+                ),
+            ],
+            "the audit rows under the gateway subject"
+        );
+    }
+
+    #[tokio::test]
+    async fn pass_and_withheld_verdicts_are_returned_as_they_came() {
+        let (pool, _db) = kubeclaw_test_support::fresh_db().await;
+        let state = gateway(pool.clone());
+        state.set_output_rules(OutputRules::withhold_all());
+        let p = PrincipalId(uuid::Uuid::nil());
+        for v in [
+            ToolResultVerdict::Pass,
+            ToolResultVerdict::Withheld("tool result withheld by g".into()),
+        ] {
+            assert_eq!(
+                filter_nested_replacement(&state, &claims(), p, "cap__tool", v.clone()).await,
+                (v, Filtered::None)
+            );
+        }
+        assert!(
+            rule_rows(&pool).await.is_empty(),
+            "nothing scanned, nothing written"
+        );
+        // control: the same handle withholds a replacement
+        let (v, f) = filter_nested_replacement(
+            &state,
+            &claims(),
+            p,
+            "cap__tool",
+            ToolResultVerdict::Replaced("x".into()),
+        )
+        .await;
+        assert_eq!(
+            (v, f),
+            (
+                ToolResultVerdict::Withheld(WITHHELD.into()),
+                Filtered::Withheld
+            )
+        );
     }
 }

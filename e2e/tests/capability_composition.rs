@@ -3455,7 +3455,7 @@ fn a_guard_own_token_call_is_refused_guard_hops_required() -> Result<()> {
     assert_eq!(v["error"]["type"], "permission_error", "{v}");
     assert_eq!(
         v["error"]["message"],
-        "guard_hops_required: a capability that declares an on_tool_call hook must call through the delegation it was handed, not its own token",
+        "guard_hops_required: a capability that declares an on_tool_call or on_tool_result hook must call through the delegation it was handed, not its own token",
         "{v}"
     );
 

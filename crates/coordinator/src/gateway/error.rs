@@ -31,7 +31,7 @@ pub enum Reason {
     OutsideKeyScope,
     /// The callee tool is covered by its capability's `approval_tools`; no human is present on the gateway.
     ApprovalRequired,
-    /// C8: a service-mode `/mcp` call whose caller declares an `on_tool_call` guard but whose delegation carries no `guard_hops` claim: the
+    /// C8: a service-mode `/mcp` call whose caller declares an `on_tool_call` or `on_tool_result` guard but whose delegation carries no `guard_hops` claim: the
     /// guard's own service token (it would reset the guard hop count). Service mode only.
     GuardHopsRequired,
     WrongKind,
@@ -263,7 +263,7 @@ impl Reason {
             Reason::GuardHopsRequired => (
                 S::FORBIDDEN,
                 "permission_error",
-                "guard_hops_required: a capability that declares an on_tool_call hook must call through the delegation it was handed, not its own token",
+                "guard_hops_required: a capability that declares an on_tool_call or on_tool_result hook must call through the delegation it was handed, not its own token",
             ),
             _ => self.background_parts(),
         }

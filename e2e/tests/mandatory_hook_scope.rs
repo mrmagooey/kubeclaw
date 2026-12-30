@@ -30,6 +30,7 @@ const DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b78
 const ADMIN_PASSWORD: &str = "correct-horse-battery-mhs-e2e";
 const PRE: &str = "kubeclaw.on_turn_pre";
 const CALL: &str = "kubeclaw.on_tool_call";
+const RESULT: &str = "kubeclaw.on_tool_result";
 const USER: &str = "e2e-user";
 /// echo's rewrite trigger; its rewrite (`guard-call-rewritten`) still contains it, so the gateway pass rewrites again.
 /// echo appends " [tagged]" to a string carrying this and KEEPS the trigger, so every guard pass (turn path, then `/mcp`) rewrites again.
@@ -298,6 +299,95 @@ fn an_on_tool_call_guard_guards_a_capability_to_capability_mcp_call() -> Result<
     let hw = audit_high_water()?;
     let _conv = relay_turn(&adapter2, "mhs-noecho-granted")?;
     assert_eq!(guard_rows_total(hw, &principal2)?, 0, "scope granted and no grant: not guarded");
+    Ok(())
+}
+
+/// One turn in which the model calls `summarise__summarise_via_echo` with `text`; echo returns that text, so a trigger in it
+/// reaches the nested result. Returns the conversation ref.
+fn relay_text_turn(adapter: &ChannelHttpProcess, tag: &str, text: &str) -> Result<String> {
+    let conv = unique(tag);
+    let say = format!(r#"CALL_TOOL:summarise__summarise_via_echo:{{"text":"{text}"}}"#);
+    let _done = adapter.say_done(USER, &conv, &say, &unique("k"))?;
+    Ok(conv)
+}
+
+/// An `all` `on_tool_result` guard judges the result of summarise's nested call to echo and replaces it before summarise sees it.
+#[test]
+fn an_on_tool_result_guard_replaces_a_capability_to_capability_mcp_result() -> Result<()> {
+    ensure_control_plane()?;
+    ready("capability-echo")?;
+    ready("capability-summarise")?;
+    let admin = admin_session("mhs-admin-res-rep", ADMIN_PASSWORD)?;
+    let _restore_summarise = Restore::snapshot(&admin, "summarise");
+    let _restore_echo = Restore::snapshot(&admin, "echo");
+    let all = json!({RESULT: {"budget_secs": 10, "scope": "all", "include_content": true}});
+    let nested = "gateway:capability:summarise";
+
+    let instance = "http-e2e-mhs-res-rep";
+    let user = "mhs-res-rep-user";
+    let (adapter, _pf) = setup(&admin, instance, user, &["capability:summarise", "capability:echo", "llm:messages"], &[RESULT], all)?;
+    let principal = principal_uuid(user)?;
+    let hw = audit_high_water()?;
+    let conv = relay_text_turn(&adapter, "mhs-res-rep", "relay guard-redact please")?;
+    assert_eq!(guard_rows(hw, &principal, "result_replaced", nested)?, 1, "the nested result was replaced under the gateway via");
+    assert_eq!(
+        guard_rows(hw, &principal, "result_replaced", &format!("channel:{instance}"))?,
+        0,
+        "the replacement carries no trigger, so the turn-path guard had nothing to replace"
+    );
+    assert_eq!(rows_containing(&conv, "tool", "[redacted by echo]")?, 1, "the caller got the replacement: {conv}");
+    assert_eq!(rows_containing(&conv, "tool", "verified principal")?, 0, "the callee's original never reached the caller: {conv}");
+
+    // Control: no guard declared. The same turn writes no guard row and the original text is in the tool row.
+    put_echo(&admin, &[], json!({}), None)?;
+    let hw = audit_high_water()?;
+    let conv = relay_text_turn(&adapter, "mhs-res-rep-ctl", "relay guard-redact please")?;
+    assert_eq!(guard_rows_total(hw, &principal)?, 0, "no guard declared, no guard rows");
+    assert!(rows_containing(&conv, "tool", "verified principal")? >= 1, "the nested call ran and its original text is in history: {conv}");
+    Ok(())
+}
+
+/// An `all` `on_tool_result` guard that denies a nested result: the caller gets the fixed withheld error, never the callee text.
+#[test]
+fn an_on_tool_result_guard_denies_a_nested_result_and_the_caller_never_gets_it() -> Result<()> {
+    ensure_control_plane()?;
+    ready("capability-echo")?;
+    ready("capability-summarise")?;
+    let admin = admin_session("mhs-admin-res-deny", ADMIN_PASSWORD)?;
+    let _restore_summarise = Restore::snapshot(&admin, "summarise");
+    let _restore_echo = Restore::snapshot(&admin, "echo");
+    let all = json!({RESULT: {"budget_secs": 10, "scope": "all", "include_content": true}});
+    let granted = json!({RESULT: {"budget_secs": 10, "include_content": true}});
+    let nested = "gateway:capability:summarise";
+
+    let instance = "http-e2e-mhs-res-deny";
+    let user = "mhs-res-deny-user";
+    let (adapter, _pf) = setup(&admin, instance, user, &["capability:summarise", "capability:echo", "llm:messages"], &[RESULT], all)?;
+    let principal = principal_uuid(user)?;
+    let hw = audit_high_water()?;
+    let conv = relay_text_turn(&adapter, "mhs-res-deny", "relay guard-withhold please")?;
+    assert_eq!(guard_rows(hw, &principal, "result_denied", nested)?, 1, "the nested result was denied under the gateway via");
+    assert_eq!(
+        guard_rows(hw, &principal, "result_denied", &format!("channel:{instance}"))?,
+        0,
+        "the withheld text carries no trigger, so the turn-path guard was not the one that denied"
+    );
+    assert!(rows_containing(&conv, "tool", "tool result withheld by echo")? >= 1, "the caller got the fixed withheld error: {conv}");
+    assert_eq!(rows_containing(&conv, "tool", "verified principal")?, 0, "the callee's text never reached the caller: {conv}");
+
+    // Control: scope `granted` and a user who may call summarise but not echo. The nested /mcp call is attempted and refused at
+    // the check phase, before there is a result, so the guard is never asked (this tests a refused call, not grant selection;
+    // the denied user above, for the same trigger, is the positive control).
+    let instance2 = "http-e2e-mhs-res-deny2";
+    let user2 = "mhs-res-deny-nogrant";
+    let (adapter2, _pf2) = setup(&admin, instance2, user2, &["capability:summarise", "llm:messages"], &[RESULT], granted)?;
+    let principal2 = principal_uuid(user2)?;
+    let hw = audit_high_water()?;
+    let conv2 = relay_text_turn(&adapter2, "mhs-res-deny-ctl", "relay guard-withhold please")?;
+    assert!(rows_containing(&conv2, "tool", "")? >= 1, "the nested call was attempted: the turn has a tool row: {conv2}");
+    assert_eq!(rows_containing(&conv2, "tool", "verified principal")?, 0, "the refused call returned no callee text: {conv2}");
+    assert_eq!(guard_rows(hw, &principal2, "result_denied", nested)?, 0, "the refused nested call was never shown to the guard");
+    assert_eq!(guard_rows_total(hw, &principal2)?, 0, "no guard row of any kind for the ungranted user");
     Ok(())
 }
 

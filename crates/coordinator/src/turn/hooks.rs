@@ -828,7 +828,9 @@ pub enum TurnPreOutcome {
     },
 }
 
+/// A `Replaced` or `Withheld` verdict means the original result must not reach its consumer: apply it (`apply_verdict`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "a replaced or withheld result must never reach its consumer in its original form"]
 pub enum ToolResultVerdict {
     Pass,
     /// The one valid replacement text.
@@ -1434,11 +1436,12 @@ pub fn tool_result_args(call: &ToolResultCall<'_>, kind: TurnKind, started_via: 
     v
 }
 
-/// One row's `on_tool_result` arguments: `args`, plus the raw `content` array only when the row opted in. Anything that is
-/// not an array sends `[]`.
+/// One row's `on_tool_result` arguments: `args`, plus the raw `content` array and the result's `structured` content (as
+/// `structured_content`, when there is one) only when the row opted in. A `content` that is not an array sends `[]`.
 pub(super) fn tool_result_row_payload(
     args: &serde_json::Value,
     content: Option<&serde_json::Value>,
+    structured: Option<&serde_json::Value>,
     include_content: bool,
 ) -> serde_json::Value {
     let mut payload = args.clone();
@@ -1447,8 +1450,27 @@ pub(super) fn tool_result_row_payload(
             Some(c) if c.is_array() => c.clone(),
             _ => serde_json::json!([]),
         };
+        if let Some(s) = structured {
+            payload["structured_content"] = s.clone();
+        }
     }
     payload
+}
+
+/// The bytes [`tool_result_row_payload`] adds to an opted-in row's serialised payload: `,"content":` (11 bytes) and the array
+/// (`[]` when it is not one), plus `,"structured_content":` (22 bytes) and the value when there is one. The inline ceiling counts
+/// both, so a row is never sent more than it would be refused for.
+fn opted_in_result_bytes(content: Option<&serde_json::Value>, structured: Option<&serde_json::Value>) -> anyhow::Result<usize> {
+    let len = |v: &serde_json::Value| serde_json::to_vec(v).map(|b| b.len()).map_err(|e| anyhow::anyhow!("serialising hook payload: {e}"));
+    let content = match content {
+        Some(c) if c.is_array() => len(c)?,
+        _ => 2,
+    };
+    let structured = match structured {
+        Some(s) => len(s)? + 22,
+        None => 0,
+    };
+    Ok(content + 11 + structured)
 }
 
 /// Per-turn memo of the `invoke capability:<guard>` decision, so a guard is authorized (and so audited in `authz_audit`) once
@@ -1499,7 +1521,8 @@ pub async fn run_tool_result_hooks(
         Payload::ToolResult {
             args: tool_result_args(call, ctx.kind, ctx.started_via.as_deref()),
             content: call.result.get("content"),
-            tool_use_id: call.tool_use_id,
+            structured: None,
+            tool_use_id: Some(call.tool_use_id),
             authz,
         },
         None,
@@ -1733,11 +1756,14 @@ pub(crate) async fn run_gateway_tool_call_hooks(
     Ok(settle_rejudge(outcome, second_outcome))
 }
 
-/// The longest time budget among the `on_tool_call` guards a `/mcp` call may run (0 when none): the rows `run_phase_in` starts from (every
-/// manifest declaring the hook, less the caller's own). Scope and authorization may drop some later, so this is an upper bound; the
-/// caller stretches the request deadline by it and the stretch refunds what the guards did not use (C10 D5).
-pub(crate) async fn max_gateway_guard_budget(env: &GuardEnv<'_>, subject: &GuardSubject<'_>) -> anyhow::Result<std::time::Duration> {
-    let kind = HookKind::OnToolCall;
+/// The longest time budget among the `kind` guards (`on_tool_call` or `on_tool_result`) a `/mcp` call may run (0 when none): the rows
+/// `run_phase_in` starts from (every manifest declaring the hook, less the caller's own). Scope and authorization may drop some later, so
+/// this is an upper bound; the caller stretches the request deadline by it and the stretch refunds what the guards did not use (C10 D5).
+pub(crate) async fn max_gateway_guard_budget(
+    env: &GuardEnv<'_>,
+    subject: &GuardSubject<'_>,
+    kind: HookKind,
+) -> anyhow::Result<std::time::Duration> {
     let rows = load_all_capability_manifests(env.pool).await?;
     Ok(rows
         .iter()
@@ -1746,6 +1772,75 @@ pub(crate) async fn max_gateway_guard_budget(env: &GuardEnv<'_>, subject: &Guard
         .map(|r| r.hook_budget(kind.hook()))
         .max()
         .unwrap_or_default())
+}
+
+/// One nested `/mcp` result about to reach the calling capability (docs/specs/2026-12-29-v2-nested-result-guards.md 5.2).
+pub(crate) struct GatewayResult<'a> {
+    /// The qualified `<callee>__<raw_tool>`.
+    pub tool: &'a str,
+    /// The callee.
+    pub capability: &'a str,
+    /// The tool as the callee lists it.
+    pub raw_tool: &'a str,
+    /// The capability that made the call; `None` for a tool Job caller.
+    pub calling_capability: Option<&'a str>,
+    /// The callee's answer after the nested output rules: `{"content": [...], "isError": bool, "structuredContent"?: ...}`.
+    pub result: &'a serde_json::Value,
+    /// The call's target scope claim: `Scoped` adds `task_id` and `target_scope`.
+    pub scope: &'a kubeclaw_broker::ScopeClaim,
+}
+
+/// The `on_tool_result` arguments of a nested `/mcp` result (pinned to `hook-on-tool-result-args.schema.json`, minus the opt-in
+/// `content` and `structured_content`): `turn_kind` is `"gateway"`, `source` is `capability`, `calling_capability` is present only for
+/// a capability caller, and `task_id` with `target_scope` only for a scoped claim, as [`tool_call_args_for`] has them.
+pub(crate) fn tool_result_args_for(call: &GatewayResult<'_>) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "tool": call.tool,
+        "source": ToolResultSource::Capability.as_str(),
+        "is_error": result_is_error(call.result),
+        "turn_kind": "gateway",
+        "capability": call.capability,
+        "raw_tool": call.raw_tool,
+    });
+    if let Some(caller) = call.calling_capability {
+        v["calling_capability"] = serde_json::json!(caller);
+    }
+    if let kubeclaw_broker::ScopeClaim::Scoped { root, scope } = call.scope {
+        v["task_id"] = serde_json::json!(root.to_string());
+        v["target_scope"] = scope.canonical_json();
+    }
+    v
+}
+
+/// `on_tool_result` for a nested `/mcp` result (docs/specs/2026-12-29-v2-nested-result-guards.md 5.2): the row selection, verdicts,
+/// `on_error`, budget and audit reasons of the turn path (`run_phase_in`, `combine_tool_result`) over the gateway input
+/// ([`tool_result_args_for`]), with no `kubeclaw/tool_use_id`, the replacement ceiling `MAX_RESPONSE_BYTES`, and the audit rows under
+/// `subject.audit_id` / `subject.audit_via`. The caller must apply the verdict: anything but `Pass` keeps the callee's original from the
+/// caller. The notices are returned, never delivered here. `Err` only for infrastructure failures.
+pub(crate) async fn run_gateway_tool_result_hooks(
+    env: &GuardEnv<'_>,
+    subject: &GuardSubject<'_>,
+    call: &GatewayResult<'_>,
+) -> anyhow::Result<ToolResultHooks> {
+    // A fresh memo per call: there is no turn on /mcp, so a granted guard is authorized (and audited) once per guarded result.
+    let authz = GuardAuthz::default();
+    let records = run_phase_in(
+        env,
+        subject,
+        HookKind::OnToolResult,
+        Payload::ToolResult {
+            args: tool_result_args_for(call),
+            content: call.result.get("content"),
+            structured: call.result.get("structuredContent"),
+            tool_use_id: None,
+            authz: &authz,
+        },
+    )
+    .await?;
+    let notices = notices_from(&records, HookKind::OnToolResult);
+    let (verdict, audits) = combine_tool_result(&records, crate::capability::MAX_RESPONSE_BYTES);
+    write_guard_audits_in_run(env.pool, subject.principal, &subject.audit_id, &subject.audit_via, subject.agent_run, &audits).await;
+    Ok(ToolResultHooks { verdict, notices })
 }
 
 /// Prepends the `arguments were modified by guard <cap>` text block to a dispatched result's `content` (spec 4.6). A result that
@@ -2087,12 +2182,14 @@ enum Payload<'a> {
         plan: &'a ReplyPlan,
         rich: ReplyRich<'a>,
     },
-    /// Built per row (never shared): `content` reaches only rows that opted in with `include_content`. `tool_use_id` is the
-    /// hook call's request `_meta["kubeclaw/tool_use_id"]`, shared by every row.
+    /// Built per row (never shared): `content` and `structured` (sent as `structured_content`) reach only rows that opted in
+    /// with `include_content`. `structured` is `None` on the turn path, so its payloads are what they always were. `tool_use_id`
+    /// is the hook call's request `_meta["kubeclaw/tool_use_id"]`, shared by every row; `None` on `/mcp` (there is no tool use).
     ToolResult {
         args: serde_json::Value,
         content: Option<&'a serde_json::Value>,
-        tool_use_id: &'a str,
+        structured: Option<&'a serde_json::Value>,
+        tool_use_id: Option<&'a str>,
         authz: &'a GuardAuthz,
     },
     /// Built once and shared by every row (the arguments reach every guard that declares the hook). `tool_use_id` is the request's
@@ -2403,25 +2500,16 @@ async fn run_phase_in(
         let mut payload_bytes = serde_json::to_vec(&payload)
             .map_err(|e| anyhow::anyhow!("serialising hook payload: {e}"))?
             .len();
-        if let Payload::ToolResult { content, .. } = &source {
+        if let Payload::ToolResult { content, structured, .. } = &source {
             if row.hook_include_content(kind.hook()) {
                 // Serialised once for the whole phase; the clone happens only when the row will actually be called.
-                let len = match content_len {
+                let extra = match content_len {
                     Some(n) => n,
-                    None => {
-                        let n = match content {
-                            Some(c) if c.is_array() => serde_json::to_vec(c)
-                                .map_err(|e| anyhow::anyhow!("serialising hook payload: {e}"))?
-                                .len(),
-                            _ => 2,
-                        };
-                        *content_len.insert(n)
-                    }
+                    None => *content_len.insert(opted_in_result_bytes(*content, *structured)?),
                 };
-                // `,"content":` is 11 bytes
-                payload_bytes += len + 11;
+                payload_bytes += extra;
                 if payload_bytes <= MAX_INLINE_CONTENT_BYTES {
-                    payload = tool_result_row_payload(&payload, *content, true);
+                    payload = tool_result_row_payload(&payload, *content, *structured, true);
                 }
             }
         }
@@ -2531,8 +2619,7 @@ async fn run_phase_in(
     // the called capabilities, and a fail-open hook that times out loses only
     // its own contribution, not those of capabilities that answered in time.
     let tool_use_id: Option<String> = match &source {
-        Payload::ToolResult { tool_use_id, .. } => Some((*tool_use_id).to_string()),
-        Payload::ToolCall { tool_use_id, .. } => tool_use_id.map(str::to_string),
+        Payload::ToolResult { tool_use_id, .. } | Payload::ToolCall { tool_use_id, .. } => tool_use_id.map(str::to_string),
         _ => None,
     };
     // `call_tool_with_meta` so the result's `_meta` is readable. It cannot start a task: nothing here calls the task-meta parser.
@@ -4376,8 +4463,8 @@ mod tests {
                 args,
                 serde_json::json!({"tool": "echo__echo", "source": source.as_str(), "is_error": true, "turn_kind": kind.as_str()})
             );
-            let without = tool_result_row_payload(&args, result.get("content"), false);
-            let with = tool_result_row_payload(&args, result.get("content"), true);
+            let without = tool_result_row_payload(&args, result.get("content"), None, false);
+            let with = tool_result_row_payload(&args, result.get("content"), None, true);
             assert!(
                 without.get("content").is_none(),
                 "content never reaches a row that did not opt in"
@@ -4398,7 +4485,7 @@ mod tests {
         // a result with no/non-array content sends an empty array, not garbage
         let weird = serde_json::json!({"content": "text", "isError": false});
         assert_eq!(
-            tool_result_row_payload(&serde_json::json!({}), weird.get("content"), true)["content"],
+            tool_result_row_payload(&serde_json::json!({}), weird.get("content"), None, true)["content"],
             serde_json::json!([])
         );
     }
@@ -5413,6 +5500,180 @@ mod tests {
         assert_eq!(stripped, before, "only the two members differ");
     }
 
+    fn nested_scope() -> (uuid::Uuid, kubeclaw_broker::TargetScope, kubeclaw_broker::ScopeClaim) {
+        let root = uuid::Uuid::new_v4();
+        let scope = kubeclaw_broker::TargetScope::parse(&serde_json::json!({"targets": [{"host": "A.example.com"}]})).unwrap();
+        let claim = kubeclaw_broker::ScopeClaim::Scoped { root, scope: std::sync::Arc::new(scope.clone()) };
+        (root, scope, claim)
+    }
+
+    fn nested_result<'a>(result: &'a serde_json::Value, caller: Option<&'a str>, scope: &'a kubeclaw_broker::ScopeClaim) -> GatewayResult<'a> {
+        GatewayResult { tool: "echo__say", capability: "echo", raw_tool: "say", calling_capability: caller, result, scope }
+    }
+
+    #[test]
+    fn gateway_result_args_carry_the_nested_members() {
+        let result = serde_json::json!({"content": [{"type": "text", "text": "body"}], "isError": true, "structuredContent": {"k": 1}});
+        let v = tool_result_args_for(&nested_result(&result, Some("summarise"), &kubeclaw_broker::ScopeClaim::Unscoped));
+        let want = serde_json::json!({
+            "tool": "echo__say", "source": "capability", "is_error": true, "turn_kind": "gateway",
+            "capability": "echo", "raw_tool": "say", "calling_capability": "summarise",
+        });
+        assert_eq!(v, want, "metadata only: content and structured_content are per row and opt-in");
+        kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnToolResultArgs, &v).unwrap();
+        let ok = serde_json::json!({"content": [], "isError": false});
+        assert_eq!(tool_result_args_for(&nested_result(&ok, Some("summarise"), &kubeclaw_broker::ScopeClaim::Unscoped))["is_error"], false);
+    }
+
+    #[test]
+    fn gateway_result_args_omit_calling_capability_for_a_tool_caller() {
+        let result = serde_json::json!({"content": []});
+        let v = tool_result_args_for(&nested_result(&result, None, &kubeclaw_broker::ScopeClaim::Unscoped));
+        assert!(v.get("calling_capability").is_none(), "{v}");
+        assert_eq!(v.as_object().unwrap().len(), 6, "{v}");
+        kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnToolResultArgs, &v).unwrap();
+    }
+
+    #[test]
+    fn gateway_result_args_add_task_id_and_target_scope_together_for_a_scoped_claim() {
+        let result = serde_json::json!({"content": [], "isError": false});
+        let (root, scope, scoped) = nested_scope();
+        let v = tool_result_args_for(&nested_result(&result, Some("summarise"), &scoped));
+        assert_eq!(v["task_id"], serde_json::json!(root.to_string()));
+        assert_eq!(v["target_scope"], scope.canonical_json());
+        kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnToolResultArgs, &v).unwrap();
+        let unscoped = tool_result_args_for(&nested_result(&result, Some("summarise"), &kubeclaw_broker::ScopeClaim::Unscoped));
+        assert!(unscoped.get("task_id").is_none() && unscoped.get("target_scope").is_none(), "{unscoped}");
+        let mut stripped = v.clone();
+        stripped.as_object_mut().unwrap().remove("task_id");
+        stripped.as_object_mut().unwrap().remove("target_scope");
+        assert_eq!(stripped, unscoped, "only the two members differ");
+    }
+
+    #[test]
+    fn the_result_schema_accepts_and_rejects_the_gateway_shapes() {
+        use kubeclaw_proto::{validate, SchemaKind};
+        let base = serde_json::json!({
+            "tool": "echo__say", "source": "capability", "is_error": false, "turn_kind": "gateway",
+            "capability": "echo", "raw_tool": "say",
+        });
+        let with = |pairs: &[(&str, serde_json::Value)]| {
+            let mut b = base.clone();
+            for (k, v) in pairs {
+                b[*k] = v.clone();
+            }
+            b
+        };
+        let without = |v: serde_json::Value, keys: &[&str]| {
+            let mut v = v;
+            for k in keys {
+                v.as_object_mut().unwrap().remove(*k);
+            }
+            v
+        };
+        let task = serde_json::json!(uuid::Uuid::new_v4().to_string());
+        let target = serde_json::json!({"targets": [{"host": "a.example.com"}]});
+        let accepted = [
+            base.clone(),
+            with(&[("calling_capability", serde_json::json!("summarise"))]),
+            with(&[("task_id", task.clone()), ("target_scope", target.clone())]),
+            with(&[("content", serde_json::json!([{"type": "text", "text": "x"}])), ("structured_content", serde_json::json!({"k": [1]}))]),
+            with(&[
+                ("calling_capability", serde_json::json!("summarise")),
+                ("task_id", task.clone()),
+                ("target_scope", target.clone()),
+                ("content", serde_json::json!([])),
+                ("structured_content", serde_json::json!({})),
+                ("is_error", serde_json::json!(true)),
+            ]),
+            // a gateway result without the callee members is still well-formed (the builder always sends them)
+            without(base.clone(), &["capability", "raw_tool"]),
+        ];
+        for v in &accepted {
+            assert!(validate(SchemaKind::HookOnToolResultArgs, v).is_ok(), "accepted: {v}");
+        }
+        let inbound = |pairs: &[(&str, serde_json::Value)]| {
+            let mut v = without(base.clone(), &["capability", "raw_tool"]);
+            v["turn_kind"] = serde_json::json!("inbound");
+            for (k, val) in pairs {
+                v[*k] = val.clone();
+            }
+            v
+        };
+        assert!(validate(SchemaKind::HookOnToolResultArgs, &inbound(&[])).is_ok(), "positive control: a native result");
+        let refused = [
+            ("capability without raw_tool", without(base.clone(), &["raw_tool"])),
+            ("raw_tool without capability", without(base.clone(), &["capability"])),
+            ("task_id without target_scope", with(&[("task_id", task.clone())])),
+            ("target_scope without task_id", with(&[("target_scope", target.clone())])),
+            ("calling_capability inbound", inbound(&[("calling_capability", serde_json::json!("c"))])),
+            ("callee inbound", inbound(&[("capability", serde_json::json!("echo")), ("raw_tool", serde_json::json!("say"))])),
+            ("scope inbound", inbound(&[("task_id", task.clone()), ("target_scope", target.clone())])),
+            ("structured_content inbound", inbound(&[("structured_content", serde_json::json!({}))])),
+            ("an unknown member", with(&[("caller", serde_json::json!("c"))])),
+            ("calling_capability not a string", with(&[("calling_capability", serde_json::json!(1))])),
+            ("target_scope not an object", with(&[("task_id", task.clone()), ("target_scope", serde_json::json!("x"))])),
+        ];
+        for (why, v) in &refused {
+            assert!(validate(SchemaKind::HookOnToolResultArgs, v).is_err(), "refused ({why}): {v}");
+        }
+        for kind in ["scheduled", "task_result", "agent_run"] {
+            let mut v = inbound(&[("structured_content", serde_json::json!({}))]);
+            v["turn_kind"] = serde_json::json!(kind);
+            assert!(validate(SchemaKind::HookOnToolResultArgs, &v).is_err(), "{kind}");
+        }
+    }
+
+    /// Native result input is byte-identical to before: exactly the four members (plus `agent_started_via` when set), in every kind.
+    #[test]
+    fn native_result_args_are_unchanged() {
+        let result = serde_json::json!({"content": [{"type": "text", "text": "x"}], "isError": false, "structuredContent": {"k": 1}});
+        let run = TurnKind::AgentRun { run: uuid::Uuid::nil(), user_present: false, depth: 0, nest: false, scope_task: None, budget_root: None };
+        for (kind, spelled) in [(TurnKind::Inbound, "inbound"), (TurnKind::Scheduled, "scheduled"), (TurnKind::TaskResult, "task_result"), (run, "agent_run")] {
+            let call = ToolResultCall { tool: "echo__say", source: ToolResultSource::Capability, tool_use_id: "toolu_1", result: &result, max_response_bytes: 10 };
+            let golden = format!(r#"{{"is_error":false,"source":"capability","tool":"echo__say","turn_kind":"{spelled}"}}"#);
+            assert_eq!(serde_json::to_string(&tool_result_args(&call, kind, None)).unwrap(), golden);
+            let golden = format!(r#"{{"agent_started_via":"capability:mail","is_error":false,"source":"capability","tool":"echo__say","turn_kind":"{spelled}"}}"#);
+            assert_eq!(serde_json::to_string(&tool_result_args(&call, kind, Some("capability:mail"))).unwrap(), golden);
+        }
+    }
+
+    #[test]
+    fn row_payload_adds_structured_content_only_with_include_content() {
+        let args = serde_json::json!({"tool": "echo__say", "source": "capability", "is_error": false, "turn_kind": "gateway", "capability": "echo", "raw_tool": "say"});
+        let content = serde_json::json!([{"type": "text", "text": "x"}, {"type": "image", "data": "AA==", "mimeType": "image/png"}]);
+        let structured = serde_json::json!({"rows": [1, 2]});
+        assert_eq!(tool_result_row_payload(&args, Some(&content), Some(&structured), false), args, "no opt-in: metadata only");
+        assert_eq!(tool_result_row_payload(&args, Some(&content), None, false), args);
+        let mut both = args.clone();
+        both["content"] = content.clone();
+        both["structured_content"] = structured.clone();
+        assert_eq!(tool_result_row_payload(&args, Some(&content), Some(&structured), true), both);
+        let mut content_only = args.clone();
+        content_only["content"] = content.clone();
+        assert_eq!(tool_result_row_payload(&args, Some(&content), None, true), content_only, "no structured content: no member");
+        // a non-array content is sent as [] and the structured content still travels
+        let weird = serde_json::json!("text");
+        let p = tool_result_row_payload(&args, Some(&weird), Some(&structured), true);
+        assert_eq!((p["content"].clone(), p["structured_content"].clone()), (serde_json::json!([]), structured.clone()));
+        for p in [tool_result_row_payload(&args, Some(&content), Some(&structured), true), tool_result_row_payload(&args, None, None, true)] {
+            kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnToolResultArgs, &p).unwrap();
+        }
+    }
+
+    /// The accounting matches what the row is sent: the serialised payload grows by exactly the bytes counted.
+    #[test]
+    fn opted_in_result_bytes_count_content_and_structured_content() {
+        let args = serde_json::json!({"tool": "t", "source": "capability", "is_error": false, "turn_kind": "gateway"});
+        let base = serde_json::to_vec(&args).unwrap().len();
+        let content = serde_json::json!([{"type": "text", "text": "hello"}]);
+        let structured = serde_json::json!({"rows": ["a", "b"]});
+        for (c, s) in [(Some(&content), Some(&structured)), (Some(&content), None), (None, Some(&structured)), (None, None)] {
+            let sent = serde_json::to_vec(&tool_result_row_payload(&args, c, s, true)).unwrap().len();
+            assert_eq!(base + opted_in_result_bytes(c, s).unwrap(), sent, "{c:?} {s:?}");
+        }
+    }
+
     /// G3: `agent_started_via` is present only when the context carries a starter, and both shapes validate against the pinned schemas.
     #[test]
     fn hook_payloads_carry_agent_started_via_only_when_set() {
@@ -5856,7 +6117,7 @@ mod all_lists_hookkind {
                 turn: None,
             };
             let env = &env;
-            async move { max_gateway_guard_budget(env, &subject).await.unwrap().as_secs() }
+            async move { max_gateway_guard_budget(env, &subject, HookKind::OnToolCall).await.unwrap().as_secs() }
         };
         assert_eq!(budget(None, None).await, 90);
         assert_eq!(budget(Some("long"), None).await, 20, "the caller's own guard is left out");
@@ -5879,5 +6140,247 @@ mod all_lists_hookkind {
             .unwrap();
         assert_eq!(run_chanless(&pool, &ring, ids[0], None).await.calls().len(), 1, "the granted principal's guard is dialled with no channel");
         assert_eq!(run_chanless(&pool, &ring, ids[1], None).await.calls().len(), 0, "a principal without the grant is not guarded");
+    }
+}
+
+/// `run_gateway_tool_result_hooks` and `max_gateway_guard_budget` against a real database (docs/specs/2026-12-29-v2-nested-result-guards.md 5.2).
+#[cfg(test)]
+mod gateway_result_hooks {
+    use super::*;
+    use crate::capability::{CallResult, FakeCapability};
+
+    const RESULT_HOOK: &str = "kubeclaw.on_tool_result";
+
+    fn ep(name: &str) -> String {
+        format!("http://{name}:8080/mcp")
+    }
+
+    /// A database with the service principal `svc:caller` and one capability per `(name, hooks, hook_config)`.
+    async fn world(caps: &[(&str, serde_json::Value, serde_json::Value)]) -> (sqlx::PgPool, impl Sized, kubeclaw_store::PrincipalId) {
+        let (pool, g) = kubeclaw_test_support::fresh_db().await;
+        let id: uuid::Uuid = sqlx::query_scalar(r#"INSERT INTO "user" (username, kind) VALUES ('svc:caller', 'service') RETURNING id"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        for (name, hooks, config) in caps {
+            let m: kubeclaw_store::registry::CapabilityManifest = serde_json::from_value(serde_json::json!({
+                "name": name,
+                "image": format!("registry.example/{name}@sha256:{}", "0".repeat(64)),
+                "endpoint": ep(name),
+                "hooks": hooks,
+                "hook_config": config,
+            }))
+            .unwrap();
+            kubeclaw_store::registry::put_capability(&pool, &m).await.unwrap();
+        }
+        (pool, g, kubeclaw_store::PrincipalId(id))
+    }
+
+    /// `all`-scoped `on_tool_result` guards (no grant needed) with `on_error: closed`; `content` lists the names that opt in.
+    async fn guard_world(names: &[&str], content: &[&str]) -> (sqlx::PgPool, impl Sized, kubeclaw_store::PrincipalId) {
+        let caps: Vec<_> = names
+            .iter()
+            .map(|n| {
+                let config = serde_json::json!({ RESULT_HOOK: {"scope": "all", "on_error": "closed", "include_content": content.contains(n)} });
+                (*n, serde_json::json!([RESULT_HOOK]), config)
+            })
+            .collect();
+        world(&caps).await
+    }
+
+    fn answer(fake: FakeCapability, guard: &str, content: serde_json::Value, is_error: bool, meta: Option<serde_json::Value>) -> FakeCapability {
+        fake.with_endpoint_answer(&ep(guard), RESULT_HOOK, CallResult { content, is_error, structured_content: None }, meta)
+    }
+
+    fn verdict(v: &str) -> Option<serde_json::Value> {
+        Some(serde_json::json!({VERDICT_META_KEY: v}))
+    }
+
+    struct Run {
+        hooks: ToolResultHooks,
+        fake: FakeCapability,
+        audits: Vec<(String, String, String, String)>,
+    }
+
+    /// One nested result phase for `svc:caller` (service mode: audit id `service:caller`, via `gateway:capability:caller`).
+    async fn run(pool: &sqlx::PgPool, principal: kubeclaw_store::PrincipalId, fake: FakeCapability, result: &serde_json::Value) -> Run {
+        let ring = kubeclaw_broker::KeyRing::generate("k1");
+        let policy = kubeclaw_policy::SqlPolicyEngine::new(pool.clone());
+        let health = crate::capability::health::CapabilityHealth::new(pool.clone());
+        let env = GuardEnv {
+            pool,
+            policy: &policy,
+            keyring: &ring,
+            capabilities: &fake,
+            health: &health,
+            token_ttl: std::time::Duration::from_secs(30),
+            identity_token_max_bytes: 4096,
+        };
+        let no_delegation = |_: &kubeclaw_store::capability::CapabilityRow, _: u8| Ok(None);
+        let subject = GuardSubject {
+            principal,
+            channel_instance: None,
+            judged_hops: 0,
+            conversation_ref: "",
+            audit_id: "service:caller".into(),
+            audit_via: "gateway:capability:caller".into(),
+            call_turn_id: None,
+            agent_run: None,
+            skip_capability: Some("caller"),
+            rejudge_skip: None,
+            granted_delegation: &no_delegation,
+            turn: None,
+        };
+        let call = GatewayResult {
+            tool: "echo__say",
+            capability: "echo",
+            raw_tool: "say",
+            calling_capability: Some("caller"),
+            result,
+            scope: &kubeclaw_broker::ScopeClaim::Unscoped,
+        };
+        let hooks = run_gateway_tool_result_hooks(&env, &subject, &call).await.unwrap();
+        let audits = sqlx::query_as("SELECT resource, reason, turn_id, via FROM authz_audit WHERE resource LIKE 'guard:%' ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+        Run { hooks, fake, audits }
+    }
+
+    fn row(guard: &str, reason: &str) -> (String, String, String, String) {
+        (format!("guard:{guard}"), reason.into(), "service:caller".into(), "gateway:capability:caller".into())
+    }
+
+    fn result() -> serde_json::Value {
+        serde_json::json!({"content": [{"type": "text", "text": "callee body"}], "isError": false, "structuredContent": {"secret": 1}})
+    }
+
+    #[tokio::test]
+    async fn run_gateway_tool_result_hooks_returns_the_native_verdicts_and_writes_audit_rows_under_the_gateway_via() {
+        let replacement = serde_json::json!([{"type": "text", "text": "[r]"}]);
+        let notice = Some(serde_json::json!({VERDICT_META_KEY: "replace", NOTICE_META_KEY: "seen"}));
+        type Case = (&'static str, &'static [&'static str], fn(FakeCapability, serde_json::Value, Option<serde_json::Value>) -> FakeCapability, ToolResultVerdict, Vec<(&'static str, &'static str)>, usize);
+        let cases: Vec<Case> = vec![
+            ("pass", &["ga"], |f, _, _| answer(f, "ga", serde_json::json!([]), false, None), ToolResultVerdict::Pass, vec![], 0),
+            ("replace", &["ga"], |f, r, n| answer(f, "ga", r, false, n), ToolResultVerdict::Replaced("[r]".into()), vec![("ga", "result_replaced")], 1),
+            ("deny", &["ga"], |f, _, _| answer(f, "ga", serde_json::json!([]), false, verdict("deny")), ToolResultVerdict::Withheld("tool result withheld by ga".into()), vec![("ga", "result_denied")], 0),
+            ("closed failure", &["ga"], |f, _, _| answer(f, "ga", serde_json::json!([]), true, None), ToolResultVerdict::Withheld("tool result withheld: guard ga unavailable".into()), vec![("ga", "result_guard_failed")], 0),
+            (
+                "two replaces",
+                &["ga", "gb"],
+                |f, r, _| answer(answer(f, "ga", r.clone(), false, verdict("replace")), "gb", r, false, verdict("replace")),
+                ToolResultVerdict::Withheld("tool result withheld by ga".into()),
+                vec![("ga", "result_ambiguous"), ("gb", "result_ambiguous")],
+                0,
+            ),
+        ];
+        for (name, guards, script, want, rows, notices) in cases {
+            let (pool, _g, principal) = guard_world(guards, &[]).await;
+            let fake = script(FakeCapability::new(Vec::new(), Default::default()), replacement.clone(), notice.clone());
+            let r = run(&pool, principal, fake, &result()).await;
+            assert_eq!(r.hooks.verdict, want, "{name}");
+            let want_rows: Vec<_> = rows.iter().map(|(g, reason)| row(g, reason)).collect();
+            assert_eq!(r.audits, want_rows, "{name}: the native reasons under the call's audit id and the gateway via");
+            assert_eq!(r.hooks.notices.len(), notices, "{name}: the notices are returned, not delivered");
+            if notices > 0 {
+                assert_eq!((r.hooks.notices[0].capability.as_str(), r.hooks.notices[0].text.as_str()), ("ga", "seen"));
+            }
+            let mut dialled: Vec<_> = r.fake.calls().into_iter().map(|(e, _, t)| (e, t)).collect();
+            dialled.sort();
+            let want_dialled: Vec<_> = guards.iter().map(|g| (ep(g), RESULT_HOOK.to_string())).collect();
+            assert_eq!(dialled, want_dialled, "{name}");
+        }
+    }
+
+    /// What each guard receives: the gateway input; `content` and `structured_content` only for a row that opted in; no tool use id.
+    #[tokio::test]
+    async fn a_guard_receives_the_gateway_input_and_content_only_with_include_content() {
+        let (pool, _g, principal) = guard_world(&["ga", "gb", "caller"], &["ga", "caller"]).await;
+        let fake = answer(answer(FakeCapability::new(Vec::new(), Default::default()), "ga", serde_json::json!([]), false, None), "gb", serde_json::json!([]), false, None);
+        let r = run(&pool, principal, fake, &result()).await;
+        assert_eq!(r.hooks.verdict, ToolResultVerdict::Pass);
+        let meta = serde_json::json!({
+            "tool": "echo__say", "source": "capability", "is_error": false, "turn_kind": "gateway",
+            "capability": "echo", "raw_tool": "say", "calling_capability": "caller",
+        });
+        let mut full = meta.clone();
+        full["content"] = result()["content"].clone();
+        full["structured_content"] = serde_json::json!({"secret": 1});
+        let mut got = r.fake.arguments();
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(got, vec![(ep("ga"), full), (ep("gb"), meta)], "the caller's own guard is never asked");
+        for (_, p) in &got {
+            kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnToolResultArgs, p).unwrap();
+        }
+        assert!(r.fake.contexts().iter().all(|(_, c)| c.tool_use_id.is_none() && c.turn_id.is_none()), "no tool use and no turn on /mcp");
+    }
+
+    /// The inline ceiling counts `structured_content`: over it is that row's failure under its `on_error`, and the row is not dialled.
+    #[tokio::test]
+    async fn a_row_over_the_inline_ceiling_with_structured_content_is_that_rows_failure() {
+        let big = serde_json::json!({"content": [{"type": "text", "text": "small"}], "isError": false, "structuredContent": {"blob": "x".repeat(MAX_INLINE_CONTENT_BYTES)}});
+        let (pool, _g, principal) = guard_world(&["ga", "gb"], &["ga"]).await;
+        let fake = answer(answer(FakeCapability::new(Vec::new(), Default::default()), "ga", serde_json::json!([]), false, None), "gb", serde_json::json!([]), false, None);
+        let r = run(&pool, principal, fake, &big).await;
+        assert_eq!(r.hooks.verdict, ToolResultVerdict::Withheld("tool result withheld: guard ga unavailable".into()));
+        assert_eq!(r.audits, vec![row("ga", "result_guard_failed")]);
+        let dialled: Vec<_> = r.fake.calls().into_iter().map(|(e, _, _)| e).collect();
+        assert_eq!(dialled, vec![ep("gb")], "the opted-in row is never sent the oversized payload; the metadata-only row is");
+        // positive control: the same result without the structured content fits
+        let (pool, _g, principal) = guard_world(&["ga", "gb"], &["ga"]).await;
+        let fake = answer(answer(FakeCapability::new(Vec::new(), Default::default()), "ga", serde_json::json!([]), false, None), "gb", serde_json::json!([]), false, None);
+        let mut small = big.clone();
+        small.as_object_mut().unwrap().remove("structuredContent");
+        assert_eq!(run(&pool, principal, fake, &small).await.hooks.verdict, ToolResultVerdict::Pass);
+    }
+
+    #[tokio::test]
+    async fn max_gateway_guard_budget_reads_the_asked_kind() {
+        let both = serde_json::json!(["kubeclaw.on_tool_call", RESULT_HOOK]);
+        let budgets = |call: u64, result: u64| serde_json::json!({"kubeclaw.on_tool_call": {"budget_secs": call}, RESULT_HOOK: {"budget_secs": result}});
+        let (pool, _g, principal) = world(&[
+            ("caller", both.clone(), budgets(100, 110)),
+            ("calls", serde_json::json!(["kubeclaw.on_tool_call"]), serde_json::json!({"kubeclaw.on_tool_call": {"budget_secs": 40}})),
+            ("results", serde_json::json!([RESULT_HOOK]), serde_json::json!({RESULT_HOOK: {"budget_secs": 25}})),
+            ("mixed", both, budgets(7, 30)),
+        ])
+        .await;
+        let ring = kubeclaw_broker::KeyRing::generate("k1");
+        let fake = FakeCapability::new(Vec::new(), Default::default());
+        let policy = kubeclaw_policy::SqlPolicyEngine::new(pool.clone());
+        let health = crate::capability::health::CapabilityHealth::new(pool.clone());
+        let env = GuardEnv {
+            pool: &pool,
+            policy: &policy,
+            keyring: &ring,
+            capabilities: &fake,
+            health: &health,
+            token_ttl: std::time::Duration::from_secs(30),
+            identity_token_max_bytes: 4096,
+        };
+        let no_delegation = |_: &kubeclaw_store::capability::CapabilityRow, _: u8| Ok(None);
+        let subject = |skip: Option<&'static str>| GuardSubject {
+            principal,
+            channel_instance: None,
+            judged_hops: 0,
+            conversation_ref: "",
+            audit_id: String::new(),
+            audit_via: String::new(),
+            call_turn_id: None,
+            agent_run: None,
+            skip_capability: skip,
+            rejudge_skip: None,
+            granted_delegation: &no_delegation,
+            turn: None,
+        };
+        let secs = |kind, skip| {
+            let env = &env;
+            let subject = subject(skip);
+            async move { max_gateway_guard_budget(env, &subject, kind).await.unwrap().as_secs() }
+        };
+        assert_eq!(secs(HookKind::OnToolCall, Some("caller")).await, 40);
+        assert_eq!(secs(HookKind::OnToolResult, Some("caller")).await, 30);
+        assert_eq!(secs(HookKind::OnToolCall, None).await, 100, "positive control: the caller's own row counts when not skipped");
+        assert_eq!(secs(HookKind::OnToolResult, None).await, 110);
     }
 }

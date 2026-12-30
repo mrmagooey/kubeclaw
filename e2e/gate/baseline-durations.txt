@@ -69,7 +69,7 @@
 11.00 matrix 1
 10.00 capability 5
 9.00 group_policy 3
-8.00 mandatory_hook_scope 2
+16.00 mandatory_hook_scope 4
 7.00 public_egress 9
 6.00 admin_login 2
 6.00 audit_admin 2
@@ -198,3 +198,4 @@
 0.00 docs_notice_grants 8
 0.00 docs_self_cancel 9
 0.00 docs_cancel_events 8
+0.00 docs_nested_result_guards 9
