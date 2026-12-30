@@ -1301,6 +1301,9 @@ pub(crate) struct GuardSubject<'a> {
     /// The subagent run the guarded call belongs to: lineage on the guard's authorization rows and `kubeclaw/agent_run_id` on its
     /// call (Q14, Q20). `None` on the `/mcp` gateway and in every ordinary turn.
     pub agent_run: Option<uuid::Uuid>,
+    /// `capability:<name>` when the guarded call is an inner call of a run that capability started (the turn's `started_via`); `None`
+    /// on `/mcp` and in every other turn. An `own_runs` row is called only when it names that row ([`GuardSubject::runs_started_by`]).
+    pub started_via: Option<&'a str>,
     /// A capability whose hook rows are skipped (the caller's own guard on `/mcp`); `None` on the turn path.
     pub skip_capability: Option<&'a str>,
     /// The guard that rewrote the call, skipped on the second pass only (it is never asked about its own rewrite); `None` otherwise.
@@ -1317,6 +1320,12 @@ impl GuardSubject<'_> {
     /// Whether `name`'s hook rows are skipped: the caller's own guard on `/mcp`, and the rewriter on the second pass.
     pub(crate) fn skips(&self, name: &str) -> bool {
         self.skip_capability == Some(name) || self.rejudge_skip == Some(name)
+    }
+
+    /// Whether the guarded call belongs to a run `capability` started: `started_via` is exactly `capability:<capability>`. Never for
+    /// an empty name, a call with no starter, or a starter named any other way.
+    pub(crate) fn runs_started_by(&self, capability: &str) -> bool {
+        !capability.is_empty() && self.started_via.and_then(|v| v.strip_prefix("capability:")) == Some(capability)
     }
 
     /// The `guard_hops` every hook delegation of this phase carries: the judged call's hops + 1.
@@ -1738,6 +1747,7 @@ pub(crate) async fn run_gateway_tool_call_hooks(
         audit_via: subject.audit_via.clone(),
         call_turn_id: subject.call_turn_id,
         agent_run: subject.agent_run,
+        started_via: subject.started_via,
         skip_capability: subject.skip_capability,
         rejudge_skip: Some(by),
         granted_delegation: subject.granted_delegation,
@@ -1757,8 +1767,9 @@ pub(crate) async fn run_gateway_tool_call_hooks(
 }
 
 /// The longest time budget among the `kind` guards (`on_tool_call` or `on_tool_result`) a `/mcp` call may run (0 when none): the rows
-/// `run_phase_in` starts from (every manifest declaring the hook, less the caller's own). Scope and authorization may drop some later, so
-/// this is an upper bound; the caller stretches the request deadline by it and the stretch refunds what the guards did not use (C10 D5).
+/// `run_phase_in` may dial (every manifest declaring the hook, less the caller's own and the rows its scope never dials for this
+/// subject). Authorization may drop some later, so this is an upper bound; the caller stretches the request deadline by it and the
+/// stretch refunds what the guards did not use (C10 D5).
 pub(crate) async fn max_gateway_guard_budget(
     env: &GuardEnv<'_>,
     subject: &GuardSubject<'_>,
@@ -1769,6 +1780,13 @@ pub(crate) async fn max_gateway_guard_budget(
         .iter()
         .filter(|r| !subject.skips(&r.name))
         .filter(|r| kubeclaw_store::hook_names::declared_spelling(&r.hooks, kind.hook()).is_some())
+        // Only a row `run_phase_in` may dial counts: an `own_runs` row of a call it did not start (every `/mcp` call) is never shown
+        // the call or its result, and an unreadable scope is a closed failure that is never dialled; neither may stretch the deadline.
+        .filter(|r| match r.hook_scope(kind.hook()) {
+            HookScope::Granted | HookScope::All => true,
+            HookScope::OwnRuns => subject.runs_started_by(&r.name),
+            HookScope::Unknown => false,
+        })
         .map(|r| r.hook_budget(kind.hook()))
         .max()
         .unwrap_or_default())
@@ -2274,9 +2292,74 @@ fn skip_row(
     }
 }
 
+/// What the scope of a row decides before anything else is done for it in `run_phase_in`.
+enum ScopeGate {
+    /// `granted`, `all`, or an `own_runs` row of a run its own capability started: on to authorization (`row_in_scope`).
+    Proceed,
+    /// An `own_runs` row of any other call: skipped with no trace (no record, no authorization, no request).
+    Skip,
+    /// An unreadable scope: this closed failure, never authorized or dialled.
+    Fail(HookRecord),
+}
+
+/// The selection by scope: an `own_runs` row only for the inner calls of a run its own capability started
+/// ([`GuardSubject::runs_started_by`]); an `Unknown` row fails closed for every call of its phase, whatever its `on_error`, with one
+/// `error` line naming the capability and the hook (never the stored value).
+fn row_scope_gate(
+    subject: &GuardSubject<'_>,
+    row: &kubeclaw_store::capability::CapabilityRow,
+    scope: HookScope,
+    declared: &'static str,
+) -> ScopeGate {
+    match scope {
+        HookScope::Granted | HookScope::All => ScopeGate::Proceed,
+        HookScope::OwnRuns if subject.runs_started_by(&row.name) => ScopeGate::Proceed,
+        HookScope::OwnRuns => ScopeGate::Skip,
+        HookScope::Unknown => {
+            tracing::error!(capability = %row.name, hook = declared, "guard hook scope cannot be read; the guard fails closed");
+            ScopeGate::Fail(unreadable_scope_record(row, declared))
+        }
+    }
+}
+
+/// The record of a guard row whose stored scope cannot be read: `NotCalled` with `on_error` forced `closed`, so `judge` and
+/// `combine_*` give the guard's closed failure (the fixed `unavailable` texts) whatever the row's own `on_error` says.
+fn unreadable_scope_record(row: &kubeclaw_store::capability::CapabilityRow, declared: &'static str) -> HookRecord {
+    HookRecord {
+        capability: row.name.clone(),
+        hook: declared,
+        received_audio: false,
+        received: vec![],
+        content: serde_json::json!([]),
+        meta: None,
+        outcome: HookOutcome::NotCalled,
+        on_error: OnError::Closed,
+        retain: false,
+    }
+}
+
+/// The `granted` question of `row_in_scope` for `capability` in this phase: a reply row was authorized when the plan was taken; a tool
+/// row is decided once per turn through the memo; any other row is authorized now.
+async fn row_granted(env: &GuardEnv<'_>, subject: &GuardSubject<'_>, source: &Payload<'_>, capability: &str) -> anyhow::Result<bool> {
+    match source {
+        // Authorized once, when the plan was taken (spec 4.1): a revocation mid-turn does not reach a planned row.
+        Payload::TurnReply { .. } => Ok(true),
+        // decided (and audited) once per turn, however many concurrent calls ask: `decide` runs one initialiser at a time
+        Payload::ToolResult { authz, .. } | Payload::ToolCall { authz, .. } => {
+            authz
+                .decide(
+                    capability,
+                    authorize_capability_for_subject(env.policy, subject.principal, subject.channel_instance, capability, subject.agent_run),
+                )
+                .await
+        }
+        _ => authorize_capability_for_subject(env.policy, subject.principal, subject.channel_instance, capability, subject.agent_run).await,
+    }
+}
+
 /// Whether a hook row is in scope for the guarded principal. `All` is in scope for everyone and NEVER asks `granted` (no
 /// `authorize` call, so no `capability:<guard>` authz row and no `GuardAuthz` entry); `Granted` and `OwnRuns` ask it. `Unknown` is in
-/// scope for everyone without asking, so a reply plan keeps the row.
+/// scope for everyone without asking, so a reply plan keeps the row; `run_phase_in` never asks for one (`row_scope_gate` fails it first).
 pub(crate) async fn row_in_scope<F, Fut>(scope: HookScope, granted: F) -> anyhow::Result<bool>
 where
     F: FnOnce() -> Fut,
@@ -2359,6 +2442,7 @@ async fn run_phase_skipping(
         audit_via,
         call_turn_id: Some(&ctx.turn_id.0),
         agent_run: ctx.agent_run(),
+        started_via: ctx.started_via.as_deref(),
         skip_capability: None,
         rejudge_skip,
         granted_delegation: &granted,
@@ -2400,6 +2484,17 @@ async fn run_phase_in(
         // The caller's own guard never guards its own calls (`/mcp`), nor does the rewriter judge its own rewrite.
         if subject.skips(&row.name) {
             continue;
+        }
+        // D1-D3: scope is a per-hook setting of the GUARD kinds only (`scope_for` reads `Granted` for every other hook). It selects the
+        // row before anything is built, asked, minted or dialled for it.
+        let scope = row.hook_scope(kind.hook());
+        match row_scope_gate(subject, &row, scope, declared) {
+            ScopeGate::Proceed => {}
+            ScopeGate::Skip => continue,
+            ScopeGate::Fail(record) => {
+                records.push(record);
+                continue;
+            }
         }
         // This capability's own payload: for `on_attachment` only the attachments its filter accepts.
         let (mut payload, received_audio, received) = match &source {
@@ -2473,26 +2568,9 @@ async fn run_phase_in(
                 )
             }
         };
-        // D1-D3: scope is a per-hook setting of the GUARD kinds only (`scope_for` reads `Granted` for every other hook).
-        let scope = row.hook_scope(kind.hook());
+        // A matching `own_runs` row goes on as a `granted` one: authorized, with the user-mode delegation.
         let is_all = scope == HookScope::All;
-        let allowed = row_in_scope(scope, || async {
-            match &source {
-                // Authorized once, when the plan was taken (spec 4.1): a revocation mid-turn does not reach a planned row.
-                Payload::TurnReply { .. } => Ok(true),
-                // decided (and audited) once per turn, however many concurrent calls ask: `decide` runs one initialiser at a time
-                Payload::ToolResult { authz, .. } | Payload::ToolCall { authz, .. } => {
-                    authz
-                        .decide(
-                            &row.name,
-                            authorize_capability_for_subject(env.policy, subject.principal, subject.channel_instance, &row.name, subject.agent_run),
-                        )
-                        .await
-                }
-                _ => authorize_capability_for_subject(env.policy, subject.principal, subject.channel_instance, &row.name, subject.agent_run).await,
-            }
-        })
-        .await?;
+        let allowed = row_in_scope(scope, || row_granted(env, subject, &source, &row.name)).await?;
         if !allowed {
             continue;
         }
@@ -5953,6 +6031,7 @@ mod tests {
             audit_via: String::new(),
             call_turn_id: None,
             agent_run: None,
+            started_via: None,
             skip_capability: skip,
             rejudge_skip: rejudge,
             granted_delegation: &no_delegation,
@@ -6046,6 +6125,7 @@ mod all_lists_hookkind {
             audit_via: "gateway:capability:caller".into(),
             call_turn_id: None,
             agent_run: None,
+            started_via: None,
             skip_capability: None,
             rejudge_skip: None,
             granted_delegation: &no_delegation,
@@ -6112,6 +6192,7 @@ mod all_lists_hookkind {
                 audit_via: String::new(),
                 call_turn_id: None,
                 agent_run: None,
+                started_via: None,
                 skip_capability: skip,
                 rejudge_skip: rejudge,
                 granted_delegation: &no_delegation,
@@ -6227,6 +6308,7 @@ mod gateway_result_hooks {
             audit_via: "gateway:capability:caller".into(),
             call_turn_id: None,
             agent_run: None,
+            started_via: None,
             skip_capability: Some("caller"),
             rejudge_skip: None,
             granted_delegation: &no_delegation,
@@ -6369,6 +6451,7 @@ mod gateway_result_hooks {
             audit_via: String::new(),
             call_turn_id: None,
             agent_run: None,
+            started_via: None,
             skip_capability: skip,
             rejudge_skip: None,
             granted_delegation: &no_delegation,
@@ -6383,5 +6466,452 @@ mod gateway_result_hooks {
         assert_eq!(secs(HookKind::OnToolResult, Some("caller")).await, 30);
         assert_eq!(secs(HookKind::OnToolCall, None).await, 100, "positive control: the caller's own row counts when not skipped");
         assert_eq!(secs(HookKind::OnToolResult, None).await, 110);
+    }
+}
+
+/// Selection by scope in `run_phase_in` against a real database: an `own_runs` row is called only for the inner calls of a run its own
+/// capability started, before anything else is done for it; an unreadable scope is a closed failure that is never authorized or dialled.
+#[cfg(test)]
+mod scope_selection {
+    use super::*;
+    use crate::capability::{CallResult, FakeCapability};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const CALL_HOOK: &str = "kubeclaw.on_tool_call";
+    const RESULT_HOOK: &str = "kubeclaw.on_tool_result";
+    const PRE_HOOK: &str = "kubeclaw.on_turn_pre";
+    const REPLY_HOOK: &str = "kubeclaw.on_turn_reply";
+    const POST_HOOK: &str = "kubeclaw.on_turn_post";
+    const USER_DELEGATION: &str = "user-delegation";
+
+    fn ep(name: &str) -> String {
+        format!("http://{name}:8080/mcp")
+    }
+
+    fn hook_of(kind: HookKind) -> &'static str {
+        match kind {
+            HookKind::OnToolCall => CALL_HOOK,
+            HookKind::OnToolResult => RESULT_HOOK,
+            HookKind::OnTurnPre => PRE_HOOK,
+            HookKind::OnTurnReply => REPLY_HOOK,
+            HookKind::OnTurnPost => POST_HOOK,
+            HookKind::OnAttachment => "kubeclaw.on_attachment",
+        }
+    }
+
+    struct World {
+        pool: sqlx::PgPool,
+        _g: kubeclaw_test_support::Guard,
+        /// Holds `invoke capability:<name>` for every name in `granted`.
+        granted: kubeclaw_store::PrincipalId,
+        /// Holds nothing.
+        bare: kubeclaw_store::PrincipalId,
+    }
+
+    /// Channels `chan` (its ceiling lists every name in `granted`) and `narrow` (its ceiling lists only `capability:other`), the users
+    /// `u` (granted) and `v` (bare), and one capability per `(name, hooks, hook_config)`. `hook_config` is stored as given, so a value
+    /// no PUT accepts can be seeded.
+    async fn world(caps: &[(&str, &[&str], serde_json::Value)], granted: &[&str]) -> World {
+        use kubeclaw_test_support::fixtures;
+        let (pool, g) = kubeclaw_test_support::fresh_db().await;
+        fixtures::insert_channel(&pool, "chan", "oidc_jwt").await;
+        fixtures::insert_channel(&pool, "narrow", "oidc_jwt").await;
+        fixtures::grant_role(&pool, "channel_instance", "narrow", "capability:other").await;
+        let u = fixtures::insert_user(&pool, "u", None, "active").await;
+        let v = fixtures::insert_user(&pool, "v", None, "active").await;
+        for name in granted {
+            fixtures::grant_role(&pool, "channel_instance", "chan", &format!("capability:{name}")).await;
+            fixtures::grant_role(&pool, "user", &u.to_string(), &format!("capability:{name}")).await;
+        }
+        for (name, hooks, config) in caps {
+            sqlx::query("INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, hook_config) VALUES ($1, $2, $3, '{}', $4, $5)")
+                .bind(name)
+                .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+                .bind(ep(name))
+                .bind(hooks.iter().map(|h| h.to_string()).collect::<Vec<_>>())
+                .bind(config)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        World { pool, _g: g, granted: kubeclaw_store::PrincipalId(u), bare: kubeclaw_store::PrincipalId(v) }
+    }
+
+    /// The guarded call: who, on which channel, and the run (and its starter) it is an inner call of.
+    #[derive(Clone, Copy)]
+    struct Call<'a> {
+        principal: kubeclaw_store::PrincipalId,
+        channel: Option<&'a str>,
+        started_via: Option<&'a str>,
+        run: Option<uuid::Uuid>,
+    }
+
+    struct Ran {
+        records: Vec<HookRecord>,
+        fake: FakeCapability,
+        /// The `GuardAuthz` entries the phase left.
+        memo: usize,
+        /// How often the user-mode delegation of a `granted` row was minted.
+        delegated: usize,
+        /// `capability:*` authorization rows, in order.
+        authz: Vec<String>,
+    }
+
+    fn subject<'a>(
+        call: Call<'a>,
+        granted: &'a (dyn Fn(&kubeclaw_store::capability::CapabilityRow, u8) -> anyhow::Result<Option<String>> + Sync),
+    ) -> GuardSubject<'a> {
+        GuardSubject {
+            principal: call.principal,
+            channel_instance: call.channel,
+            judged_hops: 0,
+            conversation_ref: "conv",
+            audit_id: "t1".into(),
+            audit_via: "channel:chan".into(),
+            call_turn_id: Some("t1"),
+            agent_run: call.run,
+            started_via: call.started_via,
+            skip_capability: None,
+            rejudge_skip: None,
+            granted_delegation: granted,
+            turn: None,
+        }
+    }
+
+    async fn authz_rows(pool: &sqlx::PgPool) -> Vec<String> {
+        sqlx::query_scalar("SELECT resource FROM authz_audit WHERE resource LIKE 'capability:%' ORDER BY id").fetch_all(pool).await.unwrap()
+    }
+
+    /// One `kind` phase over the world's capabilities for `call`; the arguments are built as the turn path builds them.
+    async fn run(w: &World, call: Call<'_>, kind: HookKind, fake: FakeCapability) -> Ran {
+        let ring = kubeclaw_broker::KeyRing::generate("k1");
+        let policy = kubeclaw_policy::SqlPolicyEngine::new(w.pool.clone());
+        let health = crate::capability::health::CapabilityHealth::new(w.pool.clone());
+        let env = GuardEnv {
+            pool: &w.pool,
+            policy: &policy,
+            keyring: &ring,
+            capabilities: &fake,
+            health: &health,
+            token_ttl: std::time::Duration::from_secs(30),
+            identity_token_max_bytes: 4096,
+        };
+        let minted = AtomicUsize::new(0);
+        let granted = |_: &kubeclaw_store::capability::CapabilityRow, _: u8| {
+            minted.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(USER_DELEGATION.to_string()))
+        };
+        let subject = subject(call, &granted);
+        let turn_kind = match call.run {
+            Some(run) => TurnKind::AgentRun { run, user_present: false, depth: 0, nest: false, scope_task: None, budget_root: None },
+            None => TurnKind::Inbound,
+        };
+        let authz = GuardAuthz::default();
+        let arguments = serde_json::json!({"text": "x"});
+        let request = ToolCallRequest {
+            tool: "echo__say",
+            source: ToolCallSource::Capability,
+            capability: Some("echo"),
+            raw_tool: Some("say"),
+            tool_use_id: "tu1",
+            arguments: &arguments,
+            scope: None,
+        };
+        let result = serde_json::json!({"content": [{"type": "text", "text": "body"}], "isError": false});
+        let result_call = ToolResultCall { tool: "echo__say", source: ToolResultSource::Capability, tool_use_id: "tu1", result: &result, max_response_bytes: MAX_INLINE_CONTENT_BYTES };
+        let content = result["content"].clone();
+        let mut plan = ReplyPlan { rows: load_all_capability_manifests(&w.pool).await.unwrap() };
+        plan.rows.retain(|r| kubeclaw_store::hook_names::declared_spelling(&r.hooks, HookKind::OnTurnReply.hook()).is_some());
+        let payload = match kind {
+            HookKind::OnToolCall => Payload::ToolCall { args: tool_call_args(&request, turn_kind, call.started_via), tool_use_id: Some("tu1"), authz: &authz },
+            HookKind::OnToolResult => Payload::ToolResult {
+                args: tool_result_args(&result_call, turn_kind, call.started_via),
+                content: Some(&content),
+                structured: None,
+                tool_use_id: Some("tu1"),
+                authz: &authz,
+            },
+            HookKind::OnTurnPre => Payload::TurnPre { args: turn_pre_args(turn_kind, false), text: None },
+            HookKind::OnTurnReply => Payload::TurnReply { args: turn_reply_args(turn_kind, "reply"), text: None, plan: &plan, rich: ReplyRich::NoRich },
+            HookKind::OnTurnPost => Payload::TurnPost { args: turn_post_args(turn_kind, "replied"), text: None, reply: None, metadata: None },
+            HookKind::OnAttachment => unreachable!("not used here"),
+        };
+        let records = run_phase_in(&env, &subject, kind, payload).await.unwrap();
+        let memo = authz.decided.lock().unwrap().len();
+        Ran { records, fake, memo, delegated: minted.load(Ordering::SeqCst), authz: authz_rows(&w.pool).await }
+    }
+
+    fn own_runs_echo() -> (&'static str, &'static [&'static str], serde_json::Value) {
+        (
+            "echo",
+            &[CALL_HOOK, RESULT_HOOK],
+            serde_json::json!({CALL_HOOK: {"scope": "own_runs", "on_error": "closed"}, RESULT_HOOK: {"scope": "own_runs", "on_error": "closed"}}),
+        )
+    }
+
+    fn calls_to(fake: &FakeCapability, name: &str) -> usize {
+        fake.calls().iter().filter(|(e, _, _)| e == &ep(name)).count()
+    }
+
+    #[test]
+    fn runs_started_by_table() {
+        let no_delegation = |_: &kubeclaw_store::capability::CapabilityRow, _: u8| Ok(None);
+        let by = |started_via: Option<&str>, name: &str| {
+            let call = Call { principal: kubeclaw_store::PrincipalId(uuid::Uuid::nil()), channel: None, started_via, run: None };
+            subject(call, &no_delegation).runs_started_by(name)
+        };
+        assert!(by(Some("capability:echo"), "echo"), "the run's own starter");
+        for name in ["ech", "echo2", "Echo", "", "capability:echo"] {
+            assert!(!by(Some("capability:echo"), name), "{name:?} is not the starter");
+        }
+        assert!(!by(None, "echo"), "no starter");
+        assert!(!by(Some("echo"), "echo"), "a starter without the prefix");
+        assert!(!by(Some("capability:"), ""), "an empty name");
+        assert!(!by(Some("capability:capability:echo"), "echo"), "the prefix is stripped once");
+        assert!(!by(Some("capability:echo2"), "echo"), "a longer name");
+        assert!(!by(Some("Capability:echo"), "echo"), "the prefix is exact");
+    }
+
+    #[tokio::test]
+    async fn row_in_scope_for_the_new_values() {
+        use kubeclaw_store::hook_config::HookScope;
+        for answer in [true, false] {
+            let asked = AtomicUsize::new(0);
+            let own = row_in_scope(HookScope::OwnRuns, || async {
+                asked.fetch_add(1, Ordering::SeqCst);
+                Ok(answer)
+            })
+            .await
+            .unwrap();
+            assert_eq!((own, asked.load(Ordering::SeqCst)), (answer, 1), "own_runs asks the grant and follows it");
+        }
+        let down = || async { Err(anyhow::anyhow!("policy down")) };
+        assert!(row_in_scope(HookScope::OwnRuns, down).await.is_err(), "a failing grant on an own_runs row is an Err");
+        let asked = AtomicUsize::new(0);
+        let unknown = row_in_scope(HookScope::Unknown, || async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        })
+        .await
+        .unwrap();
+        assert!(unknown, "an unreadable row is in scope for everyone, so a reply plan keeps it");
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "and the grant is never asked");
+    }
+
+    /// No call but one of a run `echo` started reaches an `own_runs` row: nothing is authorized, memoised, recorded or dialled.
+    #[tokio::test]
+    async fn a_foreign_call_leaves_no_authz_row_no_record_and_no_request() {
+        for kind in [HookKind::OnToolCall, HookKind::OnToolResult] {
+            let w = world(&[own_runs_echo()], &["echo"]).await;
+            let run = Some(uuid::Uuid::new_v4());
+            let foreign = [
+                (None, None),
+                (None, run),
+                (Some("capability:other"), run),
+                (Some("capability:echo2"), run),
+                (Some("capability:ech"), run),
+                (Some("echo"), run),
+            ];
+            for (started_via, run) in foreign {
+                let call = Call { principal: w.granted, channel: Some("chan"), started_via, run };
+                let r = run_with_fresh_fake(&w, call, kind).await;
+                assert!(r.fake.calls().is_empty(), "{kind:?} {started_via:?}: no request");
+                assert!(r.authz.is_empty(), "{kind:?} {started_via:?}: no authorization row: {:?}", r.authz);
+                assert_eq!(r.memo, 0, "{kind:?} {started_via:?}: the memo is untouched");
+                assert_eq!(r.delegated, 0, "{kind:?} {started_via:?}: nothing minted");
+                assert!(r.records.is_empty(), "{kind:?} {started_via:?}: no record, even for a closed row");
+            }
+            // positive control: the run echo started
+            let call = Call { principal: w.granted, channel: Some("chan"), started_via: Some("capability:echo"), run };
+            let r = run_with_fresh_fake(&w, call, kind).await;
+            assert_eq!(calls_to(&r.fake, "echo"), 1, "{kind:?}: the own call is dialled");
+            assert_eq!(r.authz, vec!["capability:echo".to_string()], "{kind:?}");
+        }
+    }
+
+    async fn run_with_fresh_fake(w: &World, call: Call<'_>, kind: HookKind) -> Ran {
+        run(w, call, kind, FakeCapability::new(Vec::new(), Default::default())).await
+    }
+
+    /// The own call is a `granted` row: authorized once for `capability:echo`, given the user-mode delegation, dialled once with the
+    /// run id in `_meta` and the starter in the arguments; without the grant or under a ceiling without the capability, not dialled.
+    #[tokio::test]
+    async fn an_own_call_is_authorised_dialled_once_and_carries_the_run_id() {
+        for kind in [HookKind::OnToolCall, HookKind::OnToolResult] {
+            let w = world(&[own_runs_echo()], &["echo"]).await;
+            let run = uuid::Uuid::new_v4();
+            let own = Call { principal: w.granted, channel: Some("chan"), started_via: Some("capability:echo"), run: Some(run) };
+            let r = run_with_fresh_fake(&w, own, kind).await;
+            assert_eq!(r.authz, vec!["capability:echo".to_string()], "{kind:?}: one authorization");
+            assert_eq!((r.memo, r.delegated), (1, 1), "{kind:?}: memoised once, the user-mode delegation");
+            let calls = r.fake.calls_with_delegation();
+            assert_eq!(calls.len(), 1, "{kind:?}: one request");
+            assert_eq!((calls[0].0 .0.as_str(), calls[0].0 .2.as_str(), calls[0].1.as_deref()), (ep("echo").as_str(), hook_of(kind), Some(USER_DELEGATION)));
+            let ctx = &r.fake.contexts()[0].1;
+            assert_eq!(ctx.meta().unwrap()[crate::capability::META_AGENT_RUN_ID], run.to_string(), "{kind:?}");
+            let args = &r.fake.arguments()[0].1;
+            assert_eq!((args["agent_started_via"].as_str(), args["turn_kind"].as_str()), (Some("capability:echo"), Some("agent_run")), "{kind:?}: {args}");
+            assert_eq!(r.records.len(), 1, "{kind:?}");
+            // without the grant, and under a ceiling that lacks the capability: not dialled
+            for (who, call) in [("no grant", Call { principal: w.bare, ..own }), ("narrow ceiling", Call { channel: Some("narrow"), ..own })] {
+                let r = run_with_fresh_fake(&w, call, kind).await;
+                assert!(r.fake.calls().is_empty(), "{kind:?} {who}: no request");
+                assert!(r.records.is_empty(), "{kind:?} {who}: no record");
+            }
+        }
+    }
+
+    /// `ga` (`all`) rewrites the call; the second pass judges the rewrite with `ga` left out and the own guard `echo` asked again. A
+    /// second-pass subject without the starter would not ask `echo` the second time.
+    #[tokio::test]
+    async fn the_second_pass_keeps_started_via() {
+        let w = world(
+            &[
+                ("ga", &[CALL_HOOK], serde_json::json!({CALL_HOOK: {"scope": "all"}})),
+                ("echo", &[CALL_HOOK], serde_json::json!({CALL_HOOK: {"scope": "own_runs"}})),
+            ],
+            &["echo"],
+        )
+        .await;
+        let rewrite = serde_json::json!({VERDICT_META_KEY: "rewrite", REWRITE_ARGUMENTS_META_KEY: {"text": "rewritten"}});
+        let answered = || CallResult { content: serde_json::json!([]), is_error: false, structured_content: None };
+        let fake = FakeCapability::new(Vec::new(), Default::default())
+            .with_endpoint_answer(&ep("ga"), CALL_HOOK, answered(), Some(rewrite))
+            .with_endpoint_answer(&ep("echo"), CALL_HOOK, answered(), None);
+        let ring = kubeclaw_broker::KeyRing::generate("k1");
+        let policy = kubeclaw_policy::SqlPolicyEngine::new(w.pool.clone());
+        let health = crate::capability::health::CapabilityHealth::new(w.pool.clone());
+        let env = GuardEnv {
+            pool: &w.pool,
+            policy: &policy,
+            keyring: &ring,
+            capabilities: &fake,
+            health: &health,
+            token_ttl: std::time::Duration::from_secs(30),
+            identity_token_max_bytes: 4096,
+        };
+        let no_delegation = |_: &kubeclaw_store::capability::CapabilityRow, _: u8| Ok(None);
+        let call = Call { principal: w.granted, channel: Some("chan"), started_via: Some("capability:echo"), run: Some(uuid::Uuid::new_v4()) };
+        let subject = subject(call, &no_delegation);
+        let args = serde_json::json!({"text": "x"});
+        let outcome = run_gateway_tool_call_hooks(&env, &subject, "other__say", "other", "say", &args, &kubeclaw_broker::ScopeClaim::Unscoped).await.unwrap();
+        assert!(matches!(outcome.verdict, ToolCallVerdict::Rewritten { ref by, .. } if by == "ga"), "{:?}", outcome.verdict);
+        assert_eq!(calls_to(&fake, "ga"), 1, "the rewriter is not asked about its own rewrite");
+        assert_eq!(calls_to(&fake, "echo"), 2, "the own guard is asked on both passes");
+        let echo_args: Vec<_> = fake.arguments().into_iter().filter(|(e, _)| e == &ep("echo")).map(|(_, a)| a["arguments"].clone()).collect();
+        assert_eq!(echo_args, vec![serde_json::json!({"text": "x"}), serde_json::json!({"text": "rewritten"})]);
+    }
+
+    /// A stored scope no reader understands, on every guard kind, under either `on_error`: one closed `NotCalled` record, nothing
+    /// authorized or dialled, for a principal without the grant too; the phase's closed failure follows. A non-guard hook ignores it.
+    #[tokio::test]
+    async fn an_unknown_scope_row_is_a_closed_failure_even_when_on_error_is_open() {
+        let kinds = [HookKind::OnToolCall, HookKind::OnToolResult, HookKind::OnTurnPre, HookKind::OnTurnReply];
+        for kind in kinds {
+            let mut scopes = vec![serde_json::json!("bogus"), serde_json::json!(3), serde_json::json!("ALL")];
+            if matches!(kind, HookKind::OnTurnPre | HookKind::OnTurnReply) {
+                scopes.push(serde_json::json!("own_runs"));
+            }
+            for scope in scopes {
+                for on_error in ["open", "closed"] {
+                    let hook = hook_of(kind);
+                    let w = world(&[("gx", &[hook], serde_json::json!({hook: {"scope": scope, "on_error": on_error}}))], &["gx"]).await;
+                    let case = format!("{kind:?} scope {scope} on_error {on_error}");
+                    for (who, principal, started_via) in [("granted", w.granted, Some("capability:gx")), ("bare", w.bare, None)] {
+                        let call = Call { principal, channel: Some("chan"), started_via, run: None };
+                        let r = run_with_fresh_fake(&w, call, kind).await;
+                        assert!(r.fake.calls().is_empty(), "{case} {who}: never dialled");
+                        assert!(r.authz.is_empty(), "{case} {who}: never authorized: {:?}", r.authz);
+                        assert_eq!((r.memo, r.delegated), (0, 0), "{case} {who}");
+                        assert_eq!(r.records.len(), 1, "{case} {who}");
+                        let rec = &r.records[0];
+                        assert_eq!(
+                            (rec.capability.as_str(), rec.hook, rec.outcome, rec.on_error),
+                            ("gx", hook, HookOutcome::NotCalled, OnError::Closed),
+                            "{case} {who}"
+                        );
+                        match kind {
+                            HookKind::OnToolCall => {
+                                let (outcome, _) = combine_tool_call(&r.records, &|_| Ok(()));
+                                assert_eq!(outcome.verdict, ToolCallVerdict::Refused("tool call refused: guard gx unavailable".into()), "{case}");
+                            }
+                            HookKind::OnToolResult => {
+                                let (verdict, _) = combine_tool_result(&r.records, MAX_INLINE_CONTENT_BYTES);
+                                assert_eq!(verdict, ToolResultVerdict::Withheld("tool result withheld: guard gx unavailable".into()), "{case}");
+                            }
+                            HookKind::OnTurnPre => {
+                                let (outcome, _) = combine_turn_pre(&r.records);
+                                assert!(matches!(outcome, TurnPreOutcome::GuardFailed { ref capability, .. } if capability == "gx"), "{case}: {outcome:?}");
+                            }
+                            HookKind::OnTurnReply => {
+                                let (verdict, _) = combine_reply_for(&r.records, false);
+                                assert_eq!(verdict, ReplyVerdict::Withheld(reply_withheld_unavailable("gx")), "{case}");
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+            }
+        }
+        // A non-guard hook ignores a seeded scope: authorized as before and called.
+        let w = world(&[("post", &[POST_HOOK], serde_json::json!({POST_HOOK: {"scope": "bogus"}}))], &["post"]).await;
+        let call = Call { principal: w.granted, channel: Some("chan"), started_via: None, run: None };
+        let r = run_with_fresh_fake(&w, call, HookKind::OnTurnPost).await;
+        assert_eq!(calls_to(&r.fake, "post"), 1, "the non-guard hook is called");
+        assert_eq!(r.authz, vec!["capability:post".to_string()], "and authorized as a granted row");
+    }
+
+    /// The `/mcp` stretch counts only rows the phase may dial: an `own_runs` row (never in scope on `/mcp`) and an unreadable one
+    /// (never dialled) do not lengthen it, whatever their budget.
+    #[tokio::test]
+    async fn the_gateway_guard_budget_counts_no_own_runs_or_unreadable_row() {
+        let row = |name, scope: serde_json::Value, secs: u64| {
+            (name, &[CALL_HOOK, RESULT_HOOK][..], serde_json::json!({CALL_HOOK: {"scope": scope, "budget_secs": secs}, RESULT_HOOK: {"scope": scope, "budget_secs": secs}}))
+        };
+        let w = world(&[row("own", serde_json::json!("own_runs"), 60), row("odd", serde_json::json!("bogus"), 50), row("ga", serde_json::json!("all"), 7)], &[]).await;
+        let ring = kubeclaw_broker::KeyRing::generate("k1");
+        let fake = FakeCapability::new(Vec::new(), Default::default());
+        let policy = kubeclaw_policy::SqlPolicyEngine::new(w.pool.clone());
+        let health = crate::capability::health::CapabilityHealth::new(w.pool.clone());
+        let env = GuardEnv {
+            pool: &w.pool,
+            policy: &policy,
+            keyring: &ring,
+            capabilities: &fake,
+            health: &health,
+            token_ttl: std::time::Duration::from_secs(30),
+            identity_token_max_bytes: 4096,
+        };
+        let no_delegation = |_: &kubeclaw_store::capability::CapabilityRow, _: u8| Ok(None);
+        for kind in [HookKind::OnToolCall, HookKind::OnToolResult] {
+            let secs = |started_via| {
+                let call = Call { principal: w.bare, channel: None, started_via, run: None };
+                let subject = subject(call, &no_delegation);
+                let env = &env;
+                async move { max_gateway_guard_budget(env, &subject, kind).await.unwrap().as_secs() }
+            };
+            assert_eq!(secs(None).await, 7, "{kind:?}: a /mcp subject has no starter");
+            // positive control: the helper follows the selection rule, so a subject of `own`'s run would count it
+            assert_eq!(secs(Some("capability:own")).await, 60, "{kind:?}");
+        }
+    }
+
+    /// An `all` row is untouched by the selection: called for any call (here a principal without the grant and no starter), never
+    /// authorized, and given its service delegation, never the user-mode one.
+    #[tokio::test]
+    async fn an_all_row_is_unchanged() {
+        let w = world(&[("ga", &[CALL_HOOK, RESULT_HOOK], serde_json::json!({CALL_HOOK: {"scope": "all"}, RESULT_HOOK: {"scope": "all"}}))], &[]).await;
+        sqlx::query(r#"INSERT INTO "user" (username, kind) VALUES ('svc:ga', 'service')"#).execute(&w.pool).await.unwrap();
+        sqlx::query(r#"UPDATE capability_manifest SET uses = '{"capabilities": ["echo"]}'::jsonb WHERE name = 'ga'"#).execute(&w.pool).await.unwrap();
+        for kind in [HookKind::OnToolCall, HookKind::OnToolResult] {
+            let call = Call { principal: w.bare, channel: Some("chan"), started_via: None, run: None };
+            let r = run_with_fresh_fake(&w, call, kind).await;
+            let calls = r.fake.calls_with_delegation();
+            assert_eq!(calls.len(), 1, "{kind:?}: called");
+            assert!(r.authz.is_empty(), "{kind:?}: never authorized: {:?}", r.authz);
+            assert_eq!((r.memo, r.delegated), (0, 0), "{kind:?}: no memo, no user-mode delegation");
+            let token = calls[0].1.as_deref().expect("a service delegation");
+            assert_ne!(token, USER_DELEGATION, "{kind:?}");
+        }
     }
 }

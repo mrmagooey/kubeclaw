@@ -16,6 +16,7 @@ use kubeclaw_coordinator::activity::{
 use kubeclaw_coordinator::capability::fake::Responded;
 use kubeclaw_coordinator::capability::health::CapabilityHealth;
 use kubeclaw_coordinator::capability::ErrorClass;
+use kubeclaw_coordinator::fake_sync::Gate;
 use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
 use kubeclaw_coordinator::output_rules::{OutputRules, WITHHELD};
 use kubeclaw_coordinator::turn::live::LiveTurns;
@@ -2088,6 +2089,69 @@ async fn a_callee_answer_longer_than_the_default_timeout_keeps_both_stretches() 
         took < Duration::from_secs(12),
         "both stretches refunded: the call ends when the guard answers: {took:?}"
     );
+}
+
+/// An `own_runs` result guard is never shown a nested result (a nested call is no inner call of a run) and its budget does not stretch
+/// the request deadline. `gr` (`all`) has a 1 s budget when the stretch is read, before the dial; while the callee holds the dial its
+/// budget is raised to 30 s, so the phase waits for its answer after 8 s: past the 3 s base deadline plus the 2 s stretch `gr` earned,
+/// so the call ends in a 504 unless another row's budget stretched the deadline. The control makes `own` an `all` row: its 60 s budget
+/// then carries `gr`'s answer.
+#[tokio::test]
+async fn an_own_runs_guard_gets_no_nested_result_and_no_deadline_stretch() {
+    for own_scope in ["own_runs", "all"] {
+        let dial = Arc::new(Gate::new());
+        let fake = passes(denies(base(), "gr"), "own")
+            .with_delay(&ep("gr"), Duration::from_secs(8))
+            .with_wait_for("echo", dial.clone());
+        let own = GuardDef {
+            name: "own",
+            hook: RESULT,
+            cfg: json!({"scope": own_scope, "budget_secs": 60}),
+            granted: true,
+            uses: json!({}),
+        };
+        let w = world_deadline(
+            Duration::from_secs(3),
+            &[rg("gr", json!({"budget_secs": 1})), own],
+            fake,
+        )
+        .await;
+        let pending = tokio::spawn(call_raw(w.addr, w.turn_token.clone()));
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while callee_dials(&w) == 0 {
+            assert!(
+                std::time::Instant::now() < until,
+                "{own_scope}: the callee was never dialled"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        sqlx::query("UPDATE capability_manifest SET hook_config = jsonb_set(hook_config, '{kubeclaw.on_tool_result,budget_secs}', '30') WHERE name = 'gr'")
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        dial.open();
+        let (status, body) = pending.await.unwrap();
+        let own_rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM authz_audit WHERE resource = 'capability:own'",
+        )
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        if own_scope == "own_runs" {
+            assert_eq!(
+                status, 504,
+                "the deadline was not stretched by the own_runs row: {body}"
+            );
+            assert_eq!(guard_dials(&w, "own"), 0, "never shown the nested result");
+            assert_eq!(own_rows, 0, "never authorized");
+        } else {
+            assert_eq!(status, 200, "control: the 60 s budget stretched it: {body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["result"], withheld_text(DENIED));
+            assert_eq!(guard_dials(&w, "own"), 1);
+        }
+        assert_eq!(guard_dials(&w, "gr"), 1, "{own_scope}");
+    }
 }
 
 /// A result over the inline ceiling cannot be sent to a guard with `include_content`: that guard fails under its `on_error` (closed

@@ -646,6 +646,9 @@ fn mcp_guard_subject<'a>(
         audit_via: ids.audit_via.clone(),
         call_turn_id: claims.turn_id.as_deref(),
         agent_run: run_of(claims),
+        // A nested call is made by a capability's pod, never as an inner call of a run the coordinator drives: no `own_runs` row is in
+        // scope for it, in the call phase or the result phase.
+        started_via: None,
         skip_capability: ids.skip_capability.as_deref(),
         rejudge_skip: None,
         granted_delegation: granted,
