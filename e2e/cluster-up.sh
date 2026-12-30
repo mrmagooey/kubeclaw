@@ -30,6 +30,10 @@
 # profile is for e2e/tests/replica_recovery.rs only; the other suites assume one coordinator.
 # KUBECLAW_E2E_COORDINATOR_REPLICAS=3 is the HA profile: it applies e2e/manifests-ha (three active replicas, RollingUpdate, drain 120,
 # grace 165, PDB) for the ha_* suite; use it on the fixture-less kubeclaw-e2e-2 only (KUBECLAW_E2E_HOST_FIXTURES=0).
+# Both multi-replica profiles need the iptables statistic match in the node kernel (kube-proxy balances a Service's ready endpoints
+# with it). cilium-kernel-compat.sh probes for it once Cilium is up and, without it, ends the bring-up there unless
+#   KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1   run the 2- or 3-replica profile anyway (Service routing is then unreliable).
+# The single-replica profile only gets a warning.
 #
 # Overlap (docs/specs/2026-10-27-v2-test-speed.md): steps that do not depend on each other run as background jobs
 # (harness-lib.sh harness_bg / harness_wait: each is waited on by PID, its log replayed, and a failure ends this script;
@@ -168,7 +172,8 @@ echo "== waiting for Cilium to be ready =="
 harness_while_bg kubectl -n kube-system rollout status daemonset/cilium --timeout=600s
 
 # A no-op on a kernel with the iptables CT target; on one without it, Cilium never installs its host-traffic mark rule and
-# kubelet probes to every NetworkPolicy-selected pod are dropped as WORLD (see the script's header).
+# kubelet probes to every NetworkPolicy-selected pod are dropped as WORLD (see the script's header). It also refuses the
+# multi-replica profiles on a kernel without the iptables statistic match (KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1 overrides).
 "${SCRIPT_DIR}/cilium-kernel-compat.sh"
 
 echo "== enabling the minikube registry addon and pushing tool-http-get by digest (A20) =="

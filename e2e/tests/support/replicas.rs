@@ -398,6 +398,25 @@ impl Drop for LivenessRelaxed {
 /// A switch from single mode also sets the drain to 0 (the base grace is 30 s and a longer drain would be SIGKILLed; the HA
 /// component sets grace = drain + 45 instead) and removes it on restore. On the HA profile it never scales: it returns the three pods,
 /// and a caller that asked for any other count gets an error (the `replica_*` suites ask for 2 and run on the single or 2-replica profile).
+/// Several ready coordinators behind one Service need the node kernel's iptables statistic match (kube-proxy balances endpoints
+/// with it; see e2e/cilium-kernel-compat.sh). Switching a profile without it is refused unless KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1.
+fn check_statistic_match(n: u32) -> Result<()> {
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cilium-kernel-compat.sh");
+    let out = std::process::Command::new("bash")
+        .arg(&script)
+        .arg("--check-statistic")
+        .env("KUBECLAW_E2E_PROFILE", kube_context())
+        .env("KUBECLAW_E2E_COORDINATOR_REPLICAS", n.to_string())
+        .output()?;
+    if !out.status.success() {
+        bail!(
+            "ensure_active_replicas({n}): {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 pub fn ensure_active_replicas(n: u32) -> Result<ActiveReplicas> {
     if is_ha_profile()? {
         if n as usize != HA_REPLICAS {
@@ -421,6 +440,7 @@ pub fn ensure_active_replicas(n: u32) -> Result<ActiveReplicas> {
             added: PeerConfig::default(),
         });
     }
+    check_statistic_match(n)?;
     let was_active = mode_is_active()?;
     // The guard exists before the first change, so a failure at any step restores single mode (idempotent).
     let mut guard = ActiveReplicas {
