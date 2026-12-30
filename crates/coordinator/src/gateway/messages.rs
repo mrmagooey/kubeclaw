@@ -5,7 +5,7 @@ use super::error::{ErrorShape, Reason};
 use super::operation::{Operation, RequestLog};
 use super::wire::{check_tool_policy, has_duplicate_top_level_key};
 use super::{GatewayConfig, GatewayState, Target};
-use crate::llm::anthropic::{ANTHROPIC_API_VERSION, ANTHROPIC_CREDENTIAL};
+use crate::llm::anthropic::ANTHROPIC_API_VERSION;
 use crate::llm::upstream::UpstreamRoute;
 use crate::quota::QuotaKind;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
@@ -173,8 +173,8 @@ impl Operation for Messages {
     fn quota_kind() -> QuotaKind {
         QuotaKind::LlmCall
     }
-    fn route(_state: &GatewayState) -> Result<UpstreamRoute, Reason> {
-        Ok(UpstreamRoute::new(ANTHROPIC_CREDENTIAL, "/v1/messages"))
+    fn route(state: &GatewayState) -> Result<UpstreamRoute, Reason> {
+        Ok(state.messages_route.clone())
     }
     fn max_response_bytes(_state: &GatewayState) -> usize {
         MAX_BUFFERED_RESPONSE_BYTES
@@ -780,6 +780,12 @@ mod tests {
             UpstreamRoute::new("anthropic", "/v1/messages")
         );
         assert_eq!(Messages::max_response_bytes(&state), 8 * 1024 * 1024);
+        let state =
+            state.with_messages_route(UpstreamRoute::new("compat", "/anthropic/v1/messages"));
+        assert_eq!(
+            Messages::route(&state).unwrap(),
+            UpstreamRoute::new("compat", "/anthropic/v1/messages")
+        );
     }
 
     #[test]

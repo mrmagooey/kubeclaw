@@ -281,6 +281,18 @@ fn parse_fallbacks(raw: Option<&OsStr>) -> anyhow::Result<BTreeMap<String, Vec<S
 }
 
 impl LlmRouting {
+    /// The workload gateway's `/v1/messages` upstream: the entry and path of the provider named `anthropic` when its kind is
+    /// `anthropic`, otherwise the built-in route. Read once at startup.
+    pub fn gateway_messages_route(&self) -> crate::llm::upstream::UpstreamRoute {
+        let fallback = builtin();
+        let spec = self
+            .providers
+            .get(DEFAULT_PROVIDER)
+            .filter(|p| p.kind == ProviderKind::Anthropic)
+            .unwrap_or(&fallback);
+        crate::llm::upstream::UpstreamRoute::new(&spec.entry, &spec.path)
+    }
+
     /// Parses the two provider variables (unset or empty means none); every violation is a startup error naming the variable and
     /// the entry. Fallbacks are applied separately by [`with_fallbacks`](Self::with_fallbacks).
     pub fn parse(providers: Option<&OsStr>, routes: Option<&OsStr>) -> anyhow::Result<Self> {
@@ -446,6 +458,66 @@ mod tests {
 
     fn os(s: &str) -> Option<&OsStr> {
         Some(OsStr::new(s))
+    }
+
+    use crate::llm::upstream::UpstreamRoute;
+
+    #[test]
+    fn gateway_messages_route_defaults_to_the_builtin() {
+        for p in [
+            None,
+            os(""),
+            os("anthropic=anthropic:anthropic"),
+            os("o=openai_chat:chat"),
+        ] {
+            let r = LlmRouting::parse(p, None).unwrap();
+            assert_eq!(
+                r.gateway_messages_route(),
+                UpstreamRoute::new("anthropic", "/v1/messages")
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_messages_route_follows_the_anthropic_provider() {
+        let r = LlmRouting::parse(
+            os("anthropic=anthropic:anthropic:/anthropic/v1/messages;o=openai_chat:chat"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            r.gateway_messages_route(),
+            UpstreamRoute::new("anthropic", "/anthropic/v1/messages")
+        );
+        let r = LlmRouting::parse(os("anthropic=anthropic:compat"), None).unwrap();
+        assert_eq!(
+            r.gateway_messages_route(),
+            UpstreamRoute::new("compat", "/v1/messages")
+        );
+    }
+
+    #[test]
+    fn gateway_messages_route_keeps_the_path_verbatim() {
+        let r = LlmRouting::parse(os("anthropic=anthropic:compat:/x/v1/messages/"), None).unwrap();
+        assert_eq!(
+            r.gateway_messages_route(),
+            UpstreamRoute::new("compat", "/x/v1/messages/")
+        );
+        let r = LlmRouting::parse(os("anthropic=anthropic:compat:/x?v=1"), None).unwrap();
+        assert_eq!(
+            r.gateway_messages_route(),
+            UpstreamRoute::new("compat", "/x?v=1")
+        );
+    }
+
+    #[test]
+    fn gateway_messages_route_ignores_a_non_anthropic_kind() {
+        let r = LlmRouting::parse(os("anthropic=openai_chat:other:/v1/chat/completions"), None)
+            .unwrap();
+        assert_eq!(
+            r.gateway_messages_route(),
+            UpstreamRoute::new("anthropic", "/v1/messages")
+        );
     }
 
     fn fb(raw: &str) -> anyhow::Result<LlmRouting> {

@@ -481,6 +481,8 @@ pub trait GatewayApprover: Send + Sync {
 }
 
 pub struct GatewayState {
+    /// The `/v1/messages` upstream (entry and path), from the `anthropic` provider; set once at startup by `with_messages_route`.
+    messages_route: crate::llm::upstream::UpstreamRoute,
     pub pool: PgPool,
     pub policy: Arc<dyn PolicyEngine + Send + Sync>,
     /// The signing keyring. The verifying snapshot below is built from it once at startup, so key rotation needs a
@@ -685,6 +687,7 @@ impl GatewayState {
             config.pools.run_waiters.per_caller,
         );
         Ok(GatewayState {
+            messages_route: crate::llm::routing_config::LlmRouting::default().gateway_messages_route(),
             pool,
             policy,
             verifying: keyring.verifying_only(),
@@ -735,6 +738,12 @@ impl GatewayState {
             service_window: service_window::ServiceWindow::new(exchange::system_clock()),
             capability_tool_timeout_max: std::time::Duration::from_secs(120),
         })
+    }
+
+    /// Sets the `/v1/messages` upstream route (see `LlmRouting::gateway_messages_route`).
+    pub fn with_messages_route(mut self, route: crate::llm::upstream::UpstreamRoute) -> Self {
+        self.messages_route = route;
+        self
     }
 
     /// Test and startup override of the service-guard switch (production reads `KUBECLAW_GATEWAY_SERVICE_GUARDS` in `try_new`).

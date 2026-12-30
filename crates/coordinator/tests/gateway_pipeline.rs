@@ -198,6 +198,22 @@ async fn start_full_poll(
     upstream_url: Option<String>,
     task_poll: Option<Duration>,
 ) -> Gw {
+    start_gw(config, max_in_flight, body_timeout, upstream_url, task_poll, None).await
+}
+
+/// A gateway whose `/v1/messages` upstream is `route` (the `anthropic` provider's entry and path).
+async fn start_routed(config: GatewayConfig, route: kubeclaw_coordinator::llm::upstream::UpstreamRoute) -> Gw {
+    start_gw(config, None, None, None, None, Some(route)).await
+}
+
+async fn start_gw(
+    config: GatewayConfig,
+    max_in_flight: Option<usize>,
+    body_timeout: Option<Duration>,
+    upstream_url: Option<String>,
+    task_poll: Option<Duration>,
+    messages_route: Option<kubeclaw_coordinator::llm::upstream::UpstreamRoute>,
+) -> Gw {
     install_log_capture();
     let upstream = MockServer::start().await;
     // Default LOWER-priority 200 (wiremock tries lower numbers first, default 5),
@@ -246,6 +262,9 @@ async fn start_full_poll(
     }
     if let Some(d) = task_poll {
         state = state.with_task_poll_interval(d);
+    }
+    if let Some(r) = messages_route {
+        state = state.with_messages_route(r);
     }
     let agents = common::wire_launcher(
         &state,
@@ -1636,6 +1655,75 @@ async fn sse_passes_through_in_order_with_its_content_type() {
         sse,
         "events arrive complete and in order"
     );
+}
+
+fn prefixed_route() -> kubeclaw_coordinator::llm::upstream::UpstreamRoute {
+    kubeclaw_coordinator::llm::routing_config::LlmRouting::parse(
+        Some(std::ffi::OsStr::new("anthropic=anthropic:compat:/anthropic/v1/messages")),
+        None,
+    )
+    .unwrap()
+    .gateway_messages_route()
+}
+
+#[tokio::test]
+async fn messages_follow_the_anthropic_provider_path_buffered() {
+    let gw = start_routed(cfg(), prefixed_route()).await;
+    let (_svc, tok) = rag_with_llm(&gw).await;
+    let upstream_body = "{ \"id\":\"msg_9\",  \"type\":\"message\",\n \"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"usage\":{\"input_tokens\":7,\"output_tokens\":3} }";
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/compat/anthropic/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(upstream_body, "application/json"))
+        .mount(&gw.upstream)
+        .await;
+    let raw_req = "{\"model\":\"test-model\",   \"max_tokens\": 10,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}";
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/messages", gw.addr))
+        .header("x-api-key", &tok)
+        .header("content-type", "application/json")
+        .body(raw_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(resp.text().await.unwrap(), upstream_body);
+    let reqs = gw.upstream.received_requests().await.unwrap();
+    let posted: Vec<_> = reqs.iter().filter(|r| r.url.path().ends_with("/v1/messages")).collect();
+    assert_eq!(posted.len(), 1, "exactly one messages call: {posted:?}");
+    assert_eq!(posted[0].url.path(), "/compat/anthropic/v1/messages");
+    assert_eq!(posted[0].body, raw_req.as_bytes());
+    let tok_hdr = posted[0].headers.get(kubeclaw_proto::TOKEN_HEADER).unwrap().to_str().unwrap();
+    assert_eq!(gw.ring.verify(tok_hdr).unwrap().creds, vec!["compat".to_string()]);
+    assert!(reqs.iter().all(|r| r.url.path() != "/anthropic/v1/messages"));
+}
+
+#[tokio::test]
+async fn messages_follow_the_anthropic_provider_path_streamed() {
+    let gw = start_routed(cfg(), prefixed_route()).await;
+    let (_svc, tok) = rag_with_llm(&gw).await;
+    let sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n\
+               event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"a\"}}\n\n\
+               event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n\
+               event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/compat/anthropic/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .mount(&gw.upstream)
+        .await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/messages", gw.addr))
+        .header("x-api-key", &tok)
+        .json(&json!({"model": MODEL, "max_tokens": 10, "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert!(resp.headers().get("content-type").unwrap().to_str().unwrap().starts_with("text/event-stream"));
+    assert_eq!(resp.text().await.unwrap(), sse);
+    let reqs = gw.upstream.received_requests().await.unwrap();
+    let posted: Vec<_> = reqs.iter().filter(|r| r.url.path().ends_with("/v1/messages")).collect();
+    assert_eq!(posted.len(), 1, "exactly one messages call: {posted:?}");
+    assert_eq!(posted[0].url.path(), "/compat/anthropic/v1/messages");
 }
 
 #[tokio::test]

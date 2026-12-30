@@ -741,6 +741,7 @@ fn build_gateway_state(
             config.gateway.clone().with_default_model(&deps.model),
             broker_bare_base_url,
         )?
+        .with_messages_route(config.llm.gateway_messages_route())
         .with_capabilities(deps.capabilities.clone())
         .with_capability_tool_timeout_max(std::time::Duration::from_secs(config.capability_tool_timeout_max_seconds))
         .with_health(deps.health.clone())
