@@ -490,30 +490,11 @@ fn a_capabilities_only_admin_cannot_set_scope_all_and_a_roles_admin_can() -> Res
     echo_ready()?;
     let admin = admin_session("gh-admin-roles", ADMIN_PASSWORD)?;
     let _restore = RestoreEcho::snapshot(&admin);
-    let cli = |args: &[&str], stdin: Option<&str>| run_admin_cli(&admin.binary, &admin.addr, args, stdin);
-    let tok = admin.token.as_str();
     let operators = [("gh-caps-operator", "gh-caps-role", vec![json!({"verb": "admin", "resource": "admin:capabilities"})]),
                      ("gh-both-operator", "gh-both-role", vec![json!({"verb": "admin", "resource": "admin:capabilities"}), json!({"verb": "admin", "resource": "admin:roles"})])];
-    let mut tokens = Vec::new();
     let _cleanup = OperatorCleanup { admin: &admin, operators: operators.iter().map(|(u, r, _)| (*u, *r)).collect() };
-    for (user, role, perms) in &operators {
-        // idempotent re-run
-        let _ = cli(&["binding", "delete", "--role", role, "--subject-kind", "user", "--subject", user, "--token", tok], None);
-        let _ = cli(&["role", "delete", role, "--token", tok], None);
-        let _ = psql_scalar(&format!(r#"DELETE FROM "user" WHERE username = '{user}'"#));
-        let file = temp_file(&format!("{role}-body"), &json!({"permissions": perms}).to_string());
-        let (ok, _o, err) = cli(&["role", "put", role, "--file", file.to_str().unwrap(), "--token", tok], None)?;
-        let _ = std::fs::remove_file(&file);
-        ensure_ok(ok, "role put", &err)?;
-        let password = format!("{user}-password-1");
-        let (ok, _o, err) = cli(&["user", "create", "--username", user, "--password-stdin", "--token", tok], Some(&format!("{password}\n")))?;
-        ensure_ok(ok, "user create", &err)?;
-        let (ok, _o, err) = cli(&["binding", "create", "--role", role, "--subject-kind", "user", "--subject", user, "--token", tok], None)?;
-        ensure_ok(ok, "binding create", &err)?;
-        let (ok, token, err) = cli(&["login", "--username", user, "--password-stdin"], Some(&format!("{password}\n")))?;
-        ensure_ok(ok, "login", &err)?;
-        tokens.push(token.trim().to_string());
-    }
+    let tokens = make_operators(&admin, &operators)?;
+    let cli = |args: &[&str], stdin: Option<&str>| run_admin_cli(&admin.binary, &admin.addr, args, stdin);
     let put_as = |token: &str, body: &Value| -> Result<(bool, String)> {
         let file = temp_file("op-body", &body.to_string());
         let r = run_admin_cli(&admin.binary, &admin.addr, &["registry", "put", "capability", "--file", file.to_str().unwrap(), "--token", token], None);
@@ -546,6 +527,102 @@ fn a_capabilities_only_admin_cannot_set_scope_all_and_a_roles_admin_can() -> Res
     assert_eq!(stored["hook_config"][PRE]["scope"], "all", "still mandatory: {stored}");
 
     Ok(())
+}
+
+/// `own_runs` is registered by a capabilities-only operator on the two tool hooks (it needs no `admin:roles`), is refused with the
+/// fixed texts on the turn hooks and for an unknown value, and a capabilities-only operator still cannot replace an `all` guard,
+/// not even with an `own_runs` one. Positive control: the same operator registers `granted` and `own_runs` on the tool hooks.
+#[test]
+fn an_own_runs_registration_is_refused_on_other_hooks_and_needs_no_roles() -> Result<()> {
+    ensure_control_plane()?;
+    echo_ready()?;
+    let admin = admin_session("gh-admin-ownruns", ADMIN_PASSWORD)?;
+    let _restore = RestoreEcho::snapshot(&admin);
+    let operators = [("gh-or-caps-operator", "gh-or-caps-role", vec![json!({"verb": "admin", "resource": "admin:capabilities"})]),
+                     ("gh-or-both-operator", "gh-or-both-role", vec![json!({"verb": "admin", "resource": "admin:capabilities"}), json!({"verb": "admin", "resource": "admin:roles"})])];
+    let _cleanup = OperatorCleanup { admin: &admin, operators: operators.iter().map(|(u, r, _)| (*u, *r)).collect() };
+    let tokens = make_operators(&admin, &operators)?;
+    let put_as = |token: &str, body: &Value| -> Result<(bool, String)> {
+        let file = temp_file("or-op-body", &body.to_string());
+        let r = run_admin_cli(&admin.binary, &admin.addr, &["registry", "put", "capability", "--file", file.to_str().unwrap(), "--token", token], None);
+        let _ = std::fs::remove_file(&file);
+        let (ok, _o, err) = r?;
+        Ok((ok, err))
+    };
+    let manifest = |hooks: &[&str], hook_config: Value| {
+        json!({"name": "echo", "image": format!("ghcr.io/kubeclaw/echo@sha256:{DIGEST}"), "endpoint": ECHO_ENDPOINT,
+               "credentials": [], "hooks": hooks, "hook_config": hook_config})
+    };
+    let scope = |hook: &str, value: &str| manifest(&[hook], json!({hook: {"scope": value, "budget_secs": 10}}));
+
+    // positive controls: the capabilities-only operator registers granted, then own_runs, on both tool hooks
+    for hook in [CALL, RES] {
+        let (ok, err) = put_as(&tokens[0], &scope(hook, "granted"))?;
+        assert!(ok, "{hook} granted: {err}");
+        let (ok, err) = put_as(&tokens[0], &scope(hook, "own_runs"))?;
+        assert!(ok, "a capabilities-only operator may register own_runs on {hook}: {err}");
+        let stored = admin.json(&["registry", "get", "capability", "--name", "echo"])?;
+        assert_eq!(stored["hook_config"][hook]["scope"], "own_runs", "{stored}");
+    }
+    // the slash spelling is accepted too
+    let (ok, err) = put_as(&tokens[0], &manifest(&["kubeclaw/on_tool_call"], json!({"kubeclaw/on_tool_call": {"scope": "own_runs"}})))?;
+    assert!(ok, "slash spelling: {err}");
+
+    // refused on the turn hooks with the fixed text, and nothing is written
+    let before = admin.json(&["registry", "get", "capability", "--name", "echo"])?;
+    for hook in [PRE, REPLY] {
+        let (ok, err) = put_as(&tokens[0], &scope(hook, "own_runs"))?;
+        assert!(!ok, "{hook}: own_runs is refused");
+        let want = format!("hook_config scope own_runs is only allowed on kubeclaw.on_tool_call and kubeclaw.on_tool_result, not {hook}");
+        assert!(err.contains(&want), "{hook}: {err}");
+    }
+    // a value outside the enum is refused by the manifest schema first, with its own message
+    let (ok, err) = put_as(&tokens[0], &scope(CALL, "bogus"))?;
+    assert!(!ok && err.contains("invalid_manifest") && err.contains("hook_config.kubeclaw.on_tool_call.scope"), "an unknown value: {err}");
+    // "" passes the schema (it is what an unreadable stored scope reads as) and is refused with the value text
+    let (ok, err) = put_as(&tokens[0], &scope(CALL, ""))?;
+    assert!(!ok && err.contains(r#"hook_config scope must be "granted", "all" or "own_runs""#), "an empty value: {err}");
+    assert_eq!(admin.json(&["registry", "get", "capability", "--name", "echo"])?, before, "a refused PUT wrote nothing");
+
+    // setting all still needs roles; replacing an all guard needs roles even with an own_runs manifest
+    let (ok, err) = put_as(&tokens[0], &scope(CALL, "all"))?;
+    assert!(!ok && err.contains("admin admin:roles"), "all needs roles: {err}");
+    let (ok, err) = put_as(&tokens[1], &scope(CALL, "all"))?;
+    assert!(ok, "positive control: an operator with admin:roles may set all: {err}");
+    let (ok, err) = put_as(&tokens[0], &scope(CALL, "own_runs"))?;
+    assert!(!ok && err.contains("admin admin:roles"), "replacing an all guard by own_runs needs roles: {err}");
+    let stored = admin.json(&["registry", "get", "capability", "--name", "echo"])?;
+    assert_eq!(stored["hook_config"][CALL]["scope"], "all", "still mandatory: {stored}");
+    let (ok, err) = put_as(&tokens[1], &scope(CALL, "own_runs"))?;
+    assert!(ok, "the roles operator may narrow all to own_runs: {err}");
+    Ok(())
+}
+
+/// Creates each operator (user, role, binding; idempotent re-run) and logs it in; returns the tokens in order. The caller holds an
+/// `OperatorCleanup` for the same operators BEFORE calling, so a failure part-way still removes them.
+fn make_operators(admin: &AdminSession, operators: &[(&str, &str, Vec<Value>)]) -> Result<Vec<String>> {
+    let cli = |args: &[&str], stdin: Option<&str>| run_admin_cli(&admin.binary, &admin.addr, args, stdin);
+    let tok = admin.token.as_str();
+    let mut tokens = Vec::new();
+    for (user, role, perms) in operators {
+        // idempotent re-run
+        let _ = cli(&["binding", "delete", "--role", role, "--subject-kind", "user", "--subject", user, "--token", tok], None);
+        let _ = cli(&["role", "delete", role, "--token", tok], None);
+        let _ = psql_scalar(&format!(r#"DELETE FROM "user" WHERE username = '{user}'"#));
+        let file = temp_file(&format!("{role}-body"), &json!({"permissions": perms}).to_string());
+        let (ok, _o, err) = cli(&["role", "put", role, "--file", file.to_str().unwrap(), "--token", tok], None)?;
+        let _ = std::fs::remove_file(&file);
+        ensure_ok(ok, "role put", &err)?;
+        let password = format!("{user}-password-1");
+        let (ok, _o, err) = cli(&["user", "create", "--username", user, "--password-stdin", "--token", tok], Some(&format!("{password}\n")))?;
+        ensure_ok(ok, "user create", &err)?;
+        let (ok, _o, err) = cli(&["binding", "create", "--role", role, "--subject-kind", "user", "--subject", user, "--token", tok], None)?;
+        ensure_ok(ok, "binding create", &err)?;
+        let (ok, token, err) = cli(&["login", "--username", user, "--password-stdin"], Some(&format!("{password}\n")))?;
+        ensure_ok(ok, "login", &err)?;
+        tokens.push(token.trim().to_string());
+    }
+    Ok(tokens)
 }
 
 /// Removes the two operators, their roles and bindings on drop (also when an assertion fails).

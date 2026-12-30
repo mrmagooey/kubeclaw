@@ -76,7 +76,8 @@ impl CapabilityRow {
         crate::hook_config::on_error_for(&self.hook_config, kind)
     }
 
-    /// Who this capability's `kind` guard hook runs for (`hook_config.scope`; `Granted` unless exactly `"all"` on a guard kind).
+    /// Who this capability's `kind` guard hook runs for (`hook_config.scope`, read by `hook_config::scope_for`: `Granted` when unset,
+    /// `Unknown` for a stored value a guard kind cannot read).
     pub fn hook_scope(&self, kind: crate::hook_names::HookKind) -> crate::hook_config::HookScope {
         crate::hook_config::scope_for(&self.hook_config, kind)
     }
@@ -124,7 +125,7 @@ fn into_row(
     let uses = crate::registry::uses_from_db("capability", &name, uses);
     let identity_claims =
         crate::registry::identity_claims_from_db("capability", &name, identity_claims);
-    let hook_config = crate::hook_config::hook_config_from_db("capability", &name, hook_config);
+    let hook_config = crate::hook_config::hook_config_from_db("capability", &name, &hooks, hook_config);
     let approval_tools = crate::registry::approval_tools_from_db(&name, approval_tools);
     let parallel_tools = crate::registry::parallel_tools_from_db(&name, parallel_tools);
     let upstream = crate::registry::upstream_from_db(&name, upstream);
@@ -223,11 +224,20 @@ mod tests {
         let row = into_row((
             "g".to_string(),
             "http://g/mcp".to_string(),
-            vec!["kubeclaw.on_turn_pre".to_string(), "kubeclaw.on_tool_call".to_string()],
+            vec![
+                "kubeclaw.on_turn_pre".to_string(),
+                "kubeclaw.on_tool_call".to_string(),
+                "kubeclaw/on_tool_result".to_string(),
+                "kubeclaw.on_turn_reply".to_string(),
+            ],
             vec![],
             serde_json::json!({}),
             None,
-            serde_json::json!({"kubeclaw.on_turn_pre": {"scope": "all"}}),
+            serde_json::json!({
+                "kubeclaw.on_turn_pre": {"scope": "all"},
+                "kubeclaw/on_tool_result": {"scope": "own_runs"},
+                "kubeclaw.on_turn_reply": {"scope": "everyone"},
+            }),
             serde_json::json!([]),
             serde_json::json!([]),
             None,
@@ -236,6 +246,8 @@ mod tests {
         ));
         assert_eq!(row.hook_scope(HookKind::OnTurnPre), HookScope::All);
         assert_eq!(row.hook_scope(HookKind::OnToolCall), HookScope::Granted, "a hook without an entry is granted");
+        assert_eq!(row.hook_scope(HookKind::OnToolResult), HookScope::OwnRuns);
+        assert_eq!(row.hook_scope(HookKind::OnTurnReply), HookScope::Unknown, "an unreadable scope is its own value");
     }
 
     #[test]
@@ -266,9 +278,9 @@ mod tests {
         use crate::hook_names::HookKind;
         let mut r = row(&[]);
         assert!(!r.hook_retain(HookKind::OnAttachment));
-        r.hook_config = crate::hook_config::hook_config_from_db("capability", "c", serde_json::json!({"kubeclaw/on_attachment": {"retain": true}}));
+        r.hook_config = crate::hook_config::hook_config_from_db("capability", "c", &[], serde_json::json!({"kubeclaw/on_attachment": {"retain": true}}));
         assert!(r.hook_retain(HookKind::OnAttachment) && !r.hook_retain(HookKind::OnTurnPre));
-        r.hook_config = crate::hook_config::hook_config_from_db("capability", "c", serde_json::json!({"kubeclaw.on_attachment": {"retain": false}}));
+        r.hook_config = crate::hook_config::hook_config_from_db("capability", "c", &[], serde_json::json!({"kubeclaw.on_attachment": {"retain": false}}));
         assert!(!r.hook_retain(HookKind::OnAttachment));
     }
 
@@ -277,7 +289,7 @@ mod tests {
         use crate::hook_names::HookKind;
         let mut r = row(&[]);
         assert!(!r.hook_by_handle(HookKind::OnAttachment));
-        r.hook_config = crate::hook_config::hook_config_from_db("capability", "c", serde_json::json!({"kubeclaw/on_attachment": {"by_handle": true}}));
+        r.hook_config = crate::hook_config::hook_config_from_db("capability", "c", &[], serde_json::json!({"kubeclaw/on_attachment": {"by_handle": true}}));
         assert!(r.hook_by_handle(HookKind::OnAttachment) && !r.hook_by_handle(HookKind::OnTurnPre));
     }
 }

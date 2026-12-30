@@ -442,6 +442,7 @@ fn the_recipes_are_present() {
         "#### 6. A gated call under a task: the parked agent-run route",
         "#### 7. A task handle that was dropped",
         "#### 8. A guard for nested results",
+        "#### 9. Verify the evidence of your own runs",
     ] {
         assert!(
             section.contains(&format!("\n{h}\n")),

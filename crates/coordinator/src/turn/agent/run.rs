@@ -1612,6 +1612,41 @@ mod tests {
         }
     }
 
+    /// What an `own_runs` guard sees below an own run, as the tree decides it today: a child context copies its parent's `started_via`,
+    /// so a run below a capability-started run would be that capability's own run too; but a capability-started run is never offered
+    /// `run_agent` (`nests` needs a model-started run), so no such child is ever started.
+    #[test]
+    fn a_run_below_an_own_run_follows_started_via_and_a_capability_started_run_never_nests() {
+        let adm = AgentAdmission {
+            owner: Uuid::new_v4(),
+            run_id: Uuid::new_v4(),
+            profile: crate::turn::agent::tool_call_profile("t"),
+            effective: Vec::new(),
+            task: String::new(),
+            tool_use_id: String::new(),
+            deadline: None,
+            guard: None,
+            attachments: Vec::new(),
+            run_depth: 1,
+        };
+        let parent = TurnContext {
+            started_via: Some("capability:echo".into()),
+            kind: TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: false, scope_task: None, budget_root: None },
+            native_identity: None,
+            native_message_id: None,
+            origin: Default::default(),
+            conversation: crate::ids::ConversationId(Uuid::new_v4()),
+            principal: kubeclaw_store::PrincipalId(Uuid::new_v4()),
+            channel_instance: "chan".into(),
+            conversation_ref: "conv".into(),
+            turn_id: crate::ids::TurnId("t".into()),
+        };
+        assert_eq!(inner_context_with(&parent, &adm, true).started_via.as_deref(), Some("capability:echo"), "the child keeps the starter");
+        let names = vec![crate::turn::agent::RUN_AGENT_TOOL.to_string()];
+        assert!(!crate::turn::agent::nests(&names, parent.started_via.is_none(), 0, 8), "a capability-started run is never offered run_agent");
+        assert!(crate::turn::agent::nests(&names, true, 0, 8), "positive control: a model-started run with room is");
+    }
+
     #[test]
     fn dropping_a_pair_removes_both_halves_oldest_first_and_clears_measurements() {
         let mut m = vec![

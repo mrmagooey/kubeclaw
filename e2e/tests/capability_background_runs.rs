@@ -1216,3 +1216,150 @@ fn denied_request_blocks_the_sibling_call() -> Result<()> {
     );
     Ok(())
 }
+
+// ---------- hook scope own_runs ----------
+
+/// PUTs the manifest `m` of `echo` through the admin CLI (a PUT is a full replace).
+fn put_echo_manifest(admin: &AdminSession, m: &Value) -> Result<()> {
+    let file = std::env::temp_dir().join(unique("cbr-echo-manifest"));
+    std::fs::write(&file, m.to_string()).context("writing the echo manifest")?;
+    let r = run_admin_cli(
+        &admin.binary,
+        &admin.addr,
+        &[
+            "registry",
+            "put",
+            "capability",
+            "--file",
+            file.to_str().context("temp path")?,
+            "--token",
+            &admin.token,
+        ],
+        None,
+    );
+    let _ = std::fs::remove_file(&file);
+    let (ok, _out, err) = r?;
+    ensure!(ok, "registry put capability echo: {err}");
+    Ok(())
+}
+
+/// On drop, puts `echo`'s registration (its `uses` ceiling included) back as it was when the guard was taken.
+struct EchoRestore<'a> {
+    admin: &'a AdminSession,
+    original: Value,
+}
+
+impl<'a> EchoRestore<'a> {
+    /// The registration of `echo` as served, without its `health` (served, not part of the manifest).
+    fn snapshot(admin: &'a AdminSession) -> Result<Self> {
+        let mut original = admin.json(&["registry", "get", "capability", "--name", "echo"])?;
+        original
+            .as_object_mut()
+            .context("the echo registration is an object")?
+            .remove("health");
+        Ok(EchoRestore { admin, original })
+    }
+}
+
+impl Drop for EchoRestore<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = put_echo_manifest(self.admin, &self.original) {
+            eprintln!("EchoRestore: putting echo back failed: {e:#}");
+        }
+    }
+}
+
+/// `guard:echo` rows after `hw` for `user_id` with `reason` (the guard writes a row for a denial, none for a pass).
+fn guard_rows(hw: i64, user_id: &str, reason: &str) -> Result<i64> {
+    sql(&format!(
+        "SELECT count(*) FROM authz_audit WHERE id > {hw} AND principal = '{user_id}' AND resource = 'guard:echo' AND reason = '{reason}'"
+    ))?
+    .parse()
+    .context("guard rows")
+}
+
+/// Every `guard:%` row after `hw` for `user_id`, whatever its reason.
+fn guard_rows_total(hw: i64, user_id: &str) -> Result<i64> {
+    sql(&format!(
+        "SELECT count(*) FROM authz_audit WHERE id > {hw} AND principal = '{user_id}' AND resource LIKE 'guard:%'"
+    ))?
+    .parse()
+    .context("guard rows total")
+}
+
+fn audit_high_water() -> Result<i64> {
+    sql("SELECT coalesce(max(id), 0) FROM authz_audit")?
+        .parse()
+        .context("max(authz_audit.id)")
+}
+
+/// An `own_runs` `on_tool_call` and `on_tool_result` guard (`echo`, which also starts the run) is called for the registry call inside a
+/// capability-started run and for nothing else of the same user. The call carries echo's deny trigger, so a guard that is called leaves
+/// a `call_denied` row and a guard that is not leaves none. The ordinary turn comes first with the same arguments and the same tool;
+/// the own run is the positive control (without it the empty ordinary window would prove nothing), and the tool really ran in the turn.
+#[test]
+fn an_own_runs_guard_is_called_only_for_its_own_runs() -> Result<()> {
+    let w = World::new(&[ALICE], &["http_get"])?;
+    let _restore = EchoRestore::snapshot(&w.admin)?;
+    let mut m = _restore.original.clone();
+    m["hooks"] = json!(["kubeclaw.on_tool_call", "kubeclaw.on_tool_result"]);
+    m["hook_config"] = json!({
+        "kubeclaw.on_tool_call": {"scope": "own_runs", "budget_secs": 10},
+        "kubeclaw.on_tool_result": {"scope": "own_runs", "budget_secs": 10, "include_content": true}
+    });
+    put_echo_manifest(&w.admin, &m)?;
+    let p = w.start_parent(0)?;
+    let call = format!("CALL_TOOL:{GATED}:{{\"path\":\"/get?m=guard-call-deny\"}}");
+
+    // the same user's ordinary turn: the tool runs and the guard is not called
+    let hw = audit_high_water()?;
+    let conv = unique("cbr-own-ordinary");
+    let reply = w.seats[0]
+        .adapter
+        .say(NATIVE_USER, &conv, &call, &unique("cbr-key"))?;
+    assert!(
+        !reply.contains("tool call refused by echo"),
+        "the ordinary call was not refused: {reply}"
+    );
+    assert_eq!(
+        guard_rows_total(hw, &p.user_id)?,
+        0,
+        "an own_runs guard is not called for an ordinary turn"
+    );
+    assert_eq!(
+        sql(&format!(
+            "SELECT count(*) FROM message m JOIN conversation c ON c.id = m.conversation_id \
+             WHERE c.conversation_ref = '{conv}' AND m.role = 'tool'"
+        ))?,
+        "1",
+        "the tool ran in the ordinary turn"
+    );
+
+    // positive control: the guard's own run with the same call is judged and denied
+    let hw = audit_high_water()?;
+    let engine = w.engine(&p);
+    let rt = runtime()?;
+    let key = format!("{}:own", p.ext);
+    let started = rt.block_on(engine.start(&call, Some(&key)))?;
+    let view = rt.block_on(engine.wait_terminal(&started.run.id))?;
+    assert_eq!(view.status, "completed", "{view:?}");
+    assert_eq!(
+        guard_rows(hw, &p.user_id, "call_denied")?,
+        1,
+        "the own run's registry call was shown to the guard and denied"
+    );
+
+    // the parent ends after its run results were read
+    let (status, body) = gateway_post_via_broker(
+        w.broker_pf.local_port,
+        &format!("/v1/tasks/{}/complete", p.ext),
+        &w.svc_echo,
+        &json!({"content": [{"type": "text", "text": "done"}], "isError": false}),
+    )?;
+    ensure!(
+        status == 202,
+        "completing the parent {}: {status} {body}",
+        p.ext
+    );
+    Ok(())
+}

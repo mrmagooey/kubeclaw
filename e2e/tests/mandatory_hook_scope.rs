@@ -302,6 +302,40 @@ fn an_on_tool_call_guard_guards_a_capability_to_capability_mcp_call() -> Result<
     Ok(())
 }
 
+/// An `own_runs` guard is never shown a nested `/mcp` call (summarise's call to echo): no guard row on either path, while the same
+/// turn under `granted` is guarded on the gateway path (positive control) and the nested call really ran in both.
+#[test]
+fn an_own_runs_guard_gets_no_nested_mcp_call() -> Result<()> {
+    ensure_control_plane()?;
+    ready("capability-echo")?;
+    ready("capability-summarise")?;
+    let admin = admin_session("mhs-admin-own", ADMIN_PASSWORD)?;
+    let _restore_summarise = Restore::snapshot(&admin, "summarise");
+    let _restore_echo = Restore::snapshot(&admin, "echo");
+    let own = json!({CALL: {"budget_secs": 10, "scope": "own_runs"}});
+    let instance = "http-e2e-mhs-own";
+    let user = "mhs-own-user";
+    let (adapter, _pf) = setup(&admin, instance, user, &["capability:summarise", "capability:echo", "llm:messages"], &[CALL], own)?;
+    let principal = principal_uuid(user)?;
+
+    // own_runs: neither the turn-path call to summarise nor the nested /mcp call to echo reaches the guard, and the nested call ran
+    let hw = audit_high_water()?;
+    let conv = relay_turn(&adapter, "mhs-own")?;
+    assert_eq!(guard_rows_total(hw, &principal)?, 0, "an own_runs guard is shown no call of an ordinary turn, nested or not");
+    assert!(rows_containing(&conv, "tool", "verified principal")? >= 1, "the nested echo call ran: {conv}");
+
+    // positive control: the same user and turn under `granted` ARE guarded on the nested path
+    put_echo(&admin, &[CALL], json!({CALL: {"budget_secs": 10}}), None)?;
+    let hw = audit_high_water()?;
+    let _conv = relay_turn(&adapter, "mhs-own-granted")?;
+    assert_eq!(
+        guard_rows(hw, &principal, "call_rewritten", "gateway:capability:summarise")?,
+        1,
+        "the granted guard is shown the nested call"
+    );
+    Ok(())
+}
+
 /// One turn in which the model calls `summarise__summarise_via_echo` with `text`; echo returns that text, so a trigger in it
 /// reaches the nested result. Returns the conversation ref.
 fn relay_text_turn(adapter: &ChannelHttpProcess, tag: &str, text: &str) -> Result<String> {

@@ -804,7 +804,7 @@ pub async fn put_capability_route(
     })?;
     let old_mandatory = stored_before
         .as_ref()
-        .is_some_and(|m| !kubeclaw_store::hook_config::mandatory_guard_hooks(&m.hooks, &m.hook_config).is_empty());
+        .is_some_and(|m| !kubeclaw_store::hook_config::roles_guarded_hooks(&m.hooks, &m.hook_config).is_empty());
     let new_mandatory = !kubeclaw_store::hook_config::mandatory_guard_hooks(&manifest.hooks, &manifest.hook_config).is_empty();
     if old_mandatory || new_mandatory {
         let action = if old_mandatory { "replace_mandatory_scope" } else { "set_mandatory_scope" };
@@ -993,7 +993,7 @@ pub async fn delete_capability_route(
     })?;
     if stored_before
         .as_ref()
-        .is_some_and(|m| !kubeclaw_store::hook_config::mandatory_guard_hooks(&m.hooks, &m.hook_config).is_empty())
+        .is_some_and(|m| !kubeclaw_store::hook_config::roles_guarded_hooks(&m.hooks, &m.hook_config).is_empty())
     {
         require_roles_for_mandatory_scope(&state, principal, &name, "delete_mandatory_scope").await?;
     }

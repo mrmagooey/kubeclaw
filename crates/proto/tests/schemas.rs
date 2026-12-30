@@ -2574,11 +2574,15 @@ fn uses_attachments_is_a_boolean_on_tools_and_capabilities() {
 }
 
 #[test]
-fn hook_config_scope_is_a_closed_enum_of_two_strings() {
+fn hook_config_scope_is_a_closed_enum_of_three_strings() {
     let ok = |v: serde_json::Value| validate(SchemaKind::ManifestCapability, &cap_with(v)).is_ok();
     assert!(ok(json!({"hook_config": {"kubeclaw.on_turn_pre": {"scope": "all"}}})));
     assert!(ok(json!({"hook_config": {"kubeclaw/on_tool_call": {"scope": "granted", "on_error": "closed"}}})));
-    for bad in [json!("All"), json!("everyone"), json!(""), json!(true), json!(1), json!(null), json!(["all"])] {
+    assert!(ok(json!({"hook_config": {"kubeclaw.on_tool_call": {"scope": "own_runs"}}})));
+    assert!(!ok(json!({"hook_config": {"kubeclaw.on_tool_call": {"scope": "owns"}}})));
+    // the empty string is what a read shows for a stored scope that cannot be read; the PUT check refuses it
+    assert!(ok(json!({"hook_config": {"kubeclaw.on_turn_pre": {"scope": ""}}})));
+    for bad in [json!("All"), json!("everyone"), json!(true), json!(1), json!(null), json!(["all"])] {
         assert!(!ok(json!({"hook_config": {"kubeclaw.on_turn_pre": {"scope": bad.clone()}}})), "{bad}");
     }
 }

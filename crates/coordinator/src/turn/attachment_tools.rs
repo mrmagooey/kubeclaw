@@ -371,7 +371,7 @@ mod tests {
             user_credentials: vec![],
             uses: Default::default(),
             identity_claims: None,
-            hook_config: kubeclaw_store::hook_config::hook_config_from_db("capability", name, hook_config),
+            hook_config: kubeclaw_store::hook_config::hook_config_from_db("capability", name, &hooks.iter().map(|h| h.to_string()).collect::<Vec<_>>(), hook_config),
             approval_tools: vec![],
             parallel_tools: vec![],
             tool_timeouts: Default::default(),
