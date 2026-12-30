@@ -281,8 +281,9 @@ impl RunFeed {
         }
         match approval_for(&self.state, self.principal, &self.credential, approval).await {
             // No arguments: the approval is no longer the pending, unexpired parked call of a waiting run (the run moved on after this
-            // look read it, or the approval expired). It is not announced: the frame promises the arguments to a caller that may read
-            // them, and for a key it would go out without the argument-delivery audit row. The next look reports what changed.
+            // look read it, or the approval expired). It is not announced: an `approval.created` without the arguments the API
+            // documents for this caller would be a stale, incomplete frame (and, once marked announced, never sent again). The next look
+            // reports what changed.
             Ok(Some(object)) if object.get("arguments").is_none() => Built::Later,
             Ok(Some(object)) => Built::Frame(self.frame("approval.created", &object)),
             Ok(None) => Built::Later,

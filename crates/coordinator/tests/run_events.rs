@@ -586,8 +586,9 @@ async fn while_the_argument_audit_row_cannot_be_written_no_arguments_are_deliver
 
 #[tokio::test]
 async fn an_approval_whose_arguments_cannot_be_read_is_not_announced() {
-    // The run still reads as waiting on the approval, but its arguments are no longer readable (here: it expired; in a race, the run
-    // moved on between the stream's read of the run and of the approval). No `approval.created` without arguments, and no audit row.
+    // The run still reads as waiting on the approval, but its arguments are no longer readable because the approval expired. This
+    // covers the expired path deterministically; the race (the run moving on between the stream's read of the run and of the
+    // approval) takes the same branch but is not timed here. No `approval.created` without arguments, and no audit row.
     let w = world().await;
     let (run, approval) = w.parked(RunKind::Agent, Some(&w.starter)).await;
     sqlx::query(
@@ -601,7 +602,7 @@ async fn an_approval_whose_arguments_cannot_be_read_is_not_announced() {
         .open(&w.starter.1, &format!("/v1/agent-runs/{run}/events"))
         .await;
     assert_eq!(sse.next().await.name, "snapshot");
-    // A few polls go by with the run waiting on it.
+    // Several polls (40 ms each) look at the run while it still reads as waiting on the expired approval; none may announce it.
     tokio::time::sleep(Duration::from_millis(200)).await;
     set_status(w.pool(), run, "completed").await;
     let rest = until_closed(&mut sse).await;
