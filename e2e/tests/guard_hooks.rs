@@ -576,8 +576,12 @@ fn an_own_runs_registration_is_refused_on_other_hooks_and_needs_no_roles() -> Re
         let want = format!("hook_config scope own_runs is only allowed on kubeclaw.on_tool_call and kubeclaw.on_tool_result, not {hook}");
         assert!(err.contains(&want), "{hook}: {err}");
     }
+    // a value outside the enum is refused by the manifest schema first, with its own message
     let (ok, err) = put_as(&tokens[0], &scope(CALL, "bogus"))?;
-    assert!(!ok && err.contains(r#"hook_config scope must be "granted", "all" or "own_runs""#), "an unknown value: {err}");
+    assert!(!ok && err.contains("invalid_manifest") && err.contains("hook_config.kubeclaw.on_tool_call.scope"), "an unknown value: {err}");
+    // "" passes the schema (it is what an unreadable stored scope reads as) and is refused with the value text
+    let (ok, err) = put_as(&tokens[0], &scope(CALL, ""))?;
+    assert!(!ok && err.contains(r#"hook_config scope must be "granted", "all" or "own_runs""#), "an empty value: {err}");
     assert_eq!(admin.json(&["registry", "get", "capability", "--name", "echo"])?, before, "a refused PUT wrote nothing");
 
     // setting all still needs roles; replacing an all guard needs roles even with an own_runs manifest
