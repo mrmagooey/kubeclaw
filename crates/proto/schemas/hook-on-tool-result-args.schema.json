@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "HookOnToolResultArguments",
-  "description": "The `arguments` of a `kubeclaw/on_tool_result` call. additionalProperties is false: this is the exact object the turn loop or the workload gateway builds. `tool` is the model-visible tool name (for source `task`, the originating tool's name; for a nested call, the qualified `<capability>__<tool>`); `content` is the raw MCP content array exactly as the tool returned it (after the output rules) and is present only for a capability whose hook_config opted in with `include_content`. Tool arguments are never sent. `agent_started_via` (`capability:<name>`) is present only inside a subagent run that a capability started, never for a model-started run or an ordinary turn. turn_kind is \"gateway\" for the result of a call a capability made through the workload gateway's /mcp (no model turn exists there); only then may `calling_capability` (the capability that made the call, absent when the caller is a tool Job), `capability` and `raw_tool` (the callee and the tool as it lists it, together), `task_id` and `target_scope` (together, only under a task that has a target scope) and `structured_content` (the result's structuredContent, only with `include_content`) appear. The tool_use id travels in the request `_meta[\"kubeclaw/tool_use_id\"]`, not here.",
+  "description": "The `arguments` of a `kubeclaw/on_tool_result` call. additionalProperties is false: this is the exact object the turn loop or the workload gateway builds. `tool` is the model-visible tool name (for source `task`, the originating tool's name; for a nested call, the qualified `<capability>__<tool>`); `content` is the raw MCP content array exactly as the tool returned it (after the output rules) and is present only for a capability whose hook_config opted in with `include_content`. Tool arguments are never sent. `agent_started_via` (`capability:<name>`) is present only inside a subagent run that a capability started, never for a model-started run or an ordinary turn. turn_kind is \"gateway\" for the result of a call a capability made through the workload gateway's /mcp (no model turn exists there); only then may `calling_capability` (the capability that made the call, absent when the caller is a tool Job), `task_id` and `target_scope` (together, only under a task that has a target scope) and `structured_content` (the result's structuredContent, only with `include_content`) appear. `capability` and `raw_tool` (together: the capability and the tool as it lists it) are present for every source `capability` result, nested or not, and for a source `task` result of a capability task that recorded its tool; never for another source. The tool_use id travels in the request `_meta[\"kubeclaw/tool_use_id\"]`, not here.",
   "type": "object",
   "required": ["tool", "source", "is_error", "turn_kind"],
   "additionalProperties": false,
@@ -32,13 +32,19 @@
         "not": {
           "anyOf": [
             { "required": ["calling_capability"] },
-            { "required": ["capability"] },
-            { "required": ["raw_tool"] },
             { "required": ["task_id"] },
             { "required": ["target_scope"] },
             { "required": ["structured_content"] }
           ]
         }
+      }
+    },
+    {
+      "if": { "properties": { "source": { "const": "capability" } }, "required": ["source"] },
+      "then": { "required": ["capability", "raw_tool"] },
+      "else": {
+        "if": { "properties": { "source": { "const": "task" } }, "required": ["source"] },
+        "else": { "not": { "anyOf": [{ "required": ["capability"] }, { "required": ["raw_tool"] }] } }
       }
     }
   ]

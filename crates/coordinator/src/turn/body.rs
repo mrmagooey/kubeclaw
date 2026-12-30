@@ -352,9 +352,16 @@ pub(super) async fn run_turn_body(
         drive_turn_batch(env, &tool_calls, &mut ctxw, &mut turn_rich, images_enabled).await?;
     }
 
-    anyhow::bail!(
-        "turn exceeded the maximum of {MAX_TURN_ITERATIONS} LLM/tool round trips without completing"
-    )
+    // The limit is reached: name the tasks this turn started that are still running (read by turn id, so a resumed turn that is
+    // already at its limit still finds those of its earlier execution).
+    let running_tasks = match kubeclaw_store::task::running_ids_of_turn(&deps.pool, &ctx.channel_instance, &ctx.conversation_ref, &ctx.turn_id.0).await {
+        Ok(ids) => ids.into_iter().map(|id| id.0).collect(),
+        Err(e) => {
+            tracing::warn!(turn_id = %ctx.turn_id.0, error = %e, "reading the running tasks of a turn at its round-trip limit failed");
+            Vec::new()
+        }
+    };
+    Err(anyhow::Error::new(super::RoundTripLimit { running_tasks }))
 }
 
 /// What `visible_tools_and_hook_seed` hands back: the step 6 tool list and the step 7 hook outputs.
@@ -733,6 +740,8 @@ async fn inject_task_followups(
                 let call = hooks::ToolResultCall {
                     tool: &inj.tool,
                     source: hooks::ToolResultSource::Task,
+                    capability: inj.capability_tool.as_ref().map(|(c, _)| c.as_str()),
+                    raw_tool: inj.capability_tool.as_ref().map(|(_, t)| t.as_str()),
                     tool_use_id: &inj.tool_use_id,
                     result: &inj.raw,
                     max_response_bytes: context::response_budget_bytes(deps.context_window_tokens, n),

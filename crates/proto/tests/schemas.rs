@@ -2127,13 +2127,21 @@ fn manifest_accepts_include_rich_and_refuses_a_non_boolean() {
 #[test]
 fn on_tool_result_args_accept_all_five_sources_with_and_without_content() {
     for source in ["builtin", "registry", "capability", "sandbox", "task"] {
-        let v = json!({"tool": "echo__echo", "source": source, "is_error": false, "turn_kind": "inbound"});
+        let mut v = json!({"tool": "echo__echo", "source": source, "is_error": false, "turn_kind": "inbound"});
+        if source == "capability" {
+            v["capability"] = json!("echo");
+            v["raw_tool"] = json!("echo");
+        }
         assert!(
             validate(SchemaKind::HookOnToolResultArgs, &v).is_ok(),
             "{source}"
         );
-        let v = json!({"tool": "t", "source": source, "is_error": true, "turn_kind": "task_result",
+        let mut v = json!({"tool": "t", "source": source, "is_error": true, "turn_kind": "task_result",
                        "content": [{"type": "text", "text": "x"}, {"type": "image", "data": "AA==", "mimeType": "image/png"}]});
+        if source == "capability" {
+            v["capability"] = json!("c");
+            v["raw_tool"] = json!("t");
+        }
         assert!(
             validate(SchemaKind::HookOnToolResultArgs, &v).is_ok(),
             "{source}"

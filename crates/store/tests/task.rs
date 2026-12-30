@@ -3416,3 +3416,41 @@ async fn tree_children_list_a_child_task_once_when_it_has_two_runs() {
     assert_eq!(kids.len(), 1);
     assert_eq!(kids[0].run_id, Some(run_ids[1]), "the newest run is the one shown");
 }
+
+#[tokio::test]
+async fn running_ids_of_turn_names_only_running_rows_of_that_turn_in_creation_order() {
+    let w = world().await;
+    insert_channel(&w.pool, "chan-2", "none").await;
+    let conv2 = load_or_create_conversation(&w.pool, "chan-1", "c2").await.unwrap();
+    let conv_other_chan = load_or_create_conversation(&w.pool, "chan-2", "c1").await.unwrap();
+    let a = created(&w, "scanner", "ext-a").await;
+    let b = created(&w, "scanner", "ext-b").await;
+    let c = created(&w, "scanner", "ext-c").await;
+    task::complete_task(&w.pool, "capability", "scanner", "ext-c", &json!([{"type": "text", "text": "done"}]), false, task::ResultFiltered::None)
+        .await
+        .unwrap();
+    let mut other_turn = nt(&w, "scanner", "ext-d");
+    other_turn.origin_turn_id = "turn-2";
+    task::create_task(&w.pool, &other_turn).await.unwrap();
+    let mut other_chan = nt(&w, "scanner", "ext-e");
+    other_chan.channel_instance = "chan-2";
+    other_chan.conversation_id = conv_other_chan.0;
+    task::create_task(&w.pool, &other_chan).await.unwrap();
+    let mut other_ref = nt(&w, "scanner", "ext-f");
+    other_ref.conversation_ref = "c2";
+    other_ref.conversation_id = conv2.0;
+    task::create_task(&w.pool, &other_ref).await.unwrap();
+
+    // A child row (a run a capability task started) carries the turn's origin but has a parent: it is not named.
+    let child = created(&w, "scanner", "ext-g").await.id;
+    sqlx::query("UPDATE task SET parent_task_id = $1, source = 'agent', external_id = 'agent:' || id::text, external_key = 'agent:' || id::text WHERE id = $2")
+        .bind(a.id.0)
+        .bind(child.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let ids = task::running_ids_of_turn(&w.pool, "chan-1", "c1", "turn-1").await.unwrap();
+    assert_eq!(ids, vec![a.id, b.id]);
+    assert!(!ids.contains(&c.id), "an ended row is not named");
+    assert!(!ids.contains(&child), "a child task is not named");
+}

@@ -1363,3 +1363,70 @@ fn an_own_runs_guard_is_called_only_for_its_own_runs() -> Result<()> {
     );
     Ok(())
 }
+
+/// An `own_runs` `on_tool_result` guard (`echo`, with `include_content`) judges the result of its own tool `echo__echo` called inside a run
+/// it started: the call carries the guard's `guard-withhold` trigger, which the tool returns in its output, so the guard denies the
+/// result and writes one `result_denied` row. The same user's ordinary turn with the same call writes none (the tool ran there, so the
+/// empty window is not a call that never happened); the own run is the positive control.
+#[test]
+fn an_own_runs_result_guard_judges_its_own_tool_in_its_own_run() -> Result<()> {
+    let w = World::new(&[ALICE], &["http_get", "echo__echo"])?;
+    let _restore = EchoRestore::snapshot(&w.admin)?;
+    let mut m = _restore.original.clone();
+    m["hooks"] = json!(["kubeclaw.on_tool_call", "kubeclaw.on_tool_result"]);
+    m["hook_config"] = json!({
+        "kubeclaw.on_tool_call": {"scope": "own_runs", "budget_secs": 10},
+        "kubeclaw.on_tool_result": {"scope": "own_runs", "budget_secs": 10, "include_content": true}
+    });
+    put_echo_manifest(&w.admin, &m)?;
+    let p = w.start_parent(0)?;
+    let call = "CALL_TOOL:echo__echo:{\"text\":\"guard-withhold\"}";
+
+    // the same user's ordinary turn: the tool runs and the result guard is not called
+    let hw = audit_high_water()?;
+    let conv = unique("cbr-own-result-ordinary");
+    w.seats[0]
+        .adapter
+        .say(NATIVE_USER, &conv, call, &unique("cbr-key"))?;
+    assert_eq!(
+        guard_rows(hw, &p.user_id, "result_denied")?,
+        0,
+        "an own_runs result guard is not called for an ordinary turn"
+    );
+    assert_eq!(
+        sql(&format!(
+            "SELECT count(*) FROM message m JOIN conversation c ON c.id = m.conversation_id \
+             WHERE c.conversation_ref = '{conv}' AND m.role = 'tool'"
+        ))?,
+        "1",
+        "the tool ran in the ordinary turn"
+    );
+
+    // positive control: the guard's own run with the same call has its own tool's result judged and denied
+    let hw = audit_high_water()?;
+    let engine = w.engine(&p);
+    let rt = runtime()?;
+    let key = format!("{}:own-result", p.ext);
+    let started = rt.block_on(engine.start(call, Some(&key)))?;
+    let view = rt.block_on(engine.wait_terminal(&started.run.id))?;
+    assert_eq!(view.status, "completed", "{view:?}");
+    assert_eq!(
+        guard_rows(hw, &p.user_id, "result_denied")?,
+        1,
+        "the own run's result of the guard's own tool was shown to the guard and denied"
+    );
+
+    // the parent ends after its run results were read
+    let (status, body) = gateway_post_via_broker(
+        w.broker_pf.local_port,
+        &format!("/v1/tasks/{}/complete", p.ext),
+        &w.svc_echo,
+        &json!({"content": [{"type": "text", "text": "done"}], "isError": false}),
+    )?;
+    ensure!(
+        status == 202,
+        "completing the parent {}: {status} {body}",
+        p.ext
+    );
+    Ok(())
+}

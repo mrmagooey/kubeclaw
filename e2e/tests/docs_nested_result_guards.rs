@@ -256,7 +256,7 @@ fn what_you_receive_lists_every_member_of_the_schema() {
         &[
             "\"turn_kind\": \"inbound\" | \"scheduled\" | \"task_result\" | \"agent_run\" | \"gateway\"",
             "The result of a nested `/mcp` call (a capability calling another through the gateway) has `turn_kind: \"gateway\"` and `source: \"capability\"`",
-            "`calling_capability` (the capability that made the call; absent when the caller is a tool Job), `capability` and `raw_tool` (the callee and the tool as it lists it, together), `task_id` and `target_scope` (together, only under a task that has a target scope) and, with `include_content` only, `structured_content`",
+            "`calling_capability` (the capability that made the call; absent when the caller is a tool Job), `task_id` and `target_scope` (together, only under a task that has a target scope) and, with `include_content` only, `structured_content`",
             "A nested result has no `kubeclaw/tool_use_id`. A guard must therefore accept `turn_kind: \"gateway\"` on results.",
         ],
     );

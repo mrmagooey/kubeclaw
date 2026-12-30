@@ -107,3 +107,4 @@ docs_self_cancel
 docs_cancel_events
 docs_nested_result_guards
 docs_hook_scope_own_runs
+docs_tool_result_ids_round_trip

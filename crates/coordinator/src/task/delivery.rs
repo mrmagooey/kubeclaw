@@ -208,6 +208,14 @@ pub fn truncate_model_text(text: &str, cap: usize) -> String {
     format!("{kept}{}", truncation_marker(total - cap))
 }
 
+/// `(capability, origin_tool)` for a `capability` row whose `origin_tool` is set: the guard's `capability` and `raw_tool`.
+fn capability_tool_of(row: &TaskRow) -> Option<(String, String)> {
+    if row.source != "capability" {
+        return None;
+    }
+    row.origin_tool.as_ref().map(|t| (row.capability.clone(), t.clone()))
+}
+
 /// The follow-up turn's input for a pending row (spec §9.1-§9.2). Pure: no database. Takes the row BY VALUE and
 /// moves its `result_content` out (never cloned: the content may be 16 MiB). An `Err` means the row cannot be
 /// injected (not a deliverable status, or its content is absent/already gone): the worker defers, it never
@@ -244,6 +252,7 @@ pub fn build_injection(mut row: TaskRow) -> anyhow::Result<TaskInjection> {
         lazy_output: None,
         agent_run: (row.source == "agent").then_some(row.id.0),
         rule_tool: super::store_result::rule_tool_of(&row),
+        capability_tool: capability_tool_of(&row),
     })
 }
 
@@ -278,6 +287,7 @@ pub fn build_group_injection(row: &TaskRow) -> anyhow::Result<TaskInjection> {
         lazy_output: (row.source == "job").then(|| row.channel_instance.clone()),
         agent_run: (row.source == "agent").then_some(row.id.0),
         rule_tool: super::store_result::rule_tool_of(row),
+        capability_tool: capability_tool_of(row),
     })
 }
 
@@ -1701,6 +1711,23 @@ mod tests {
         // A completed row whose content was already dropped (delivered) must not become "[no content]".
         assert!(build_injection(row(TaskStatus::Completed, None, Some(false))).is_err());
         assert!(build_injection(row(TaskStatus::Completed, Some(json!([])), None)).is_err());
+    }
+
+    #[test]
+    fn both_injection_builders_name_the_capability_tool_of_a_capability_row_that_recorded_one() {
+        let both = |r: TaskRow| (build_injection(r.clone()).unwrap().capability_tool, build_group_injection(&r).unwrap().capability_tool);
+        let mut cap = row(TaskStatus::Completed, Some(json!([])), Some(false));
+        cap.origin_tool = Some("scan".into());
+        let want = Some(("echo".to_string(), "scan".to_string()));
+        assert_eq!(both(cap.clone()), (want.clone(), want));
+        let mut none = cap.clone();
+        none.origin_tool = None;
+        assert_eq!(both(none), (None, None));
+        for source in ["job", "agent"] {
+            let mut other = cap.clone();
+            other.source = source.into();
+            assert_eq!(both(other), (None, None), "{source}");
+        }
     }
 
     #[test]

@@ -29,6 +29,10 @@
 //!   object with a non-empty string `name` and an object `input`; anything else is the same `400` as a malformed `CALL_TOOL:`. A
 //!   single element is equivalent to `CALL_TOOL`. Like `CALL_TOOL`, the directive wins over the image echo. After the results
 //!   arrive the ordinary tool-result rule answers, so the turn ends (docs/specs/2026-11-08-v2-parallel-tool-calls.md 12.1).
+//! - `LOOP_CALL_TOOL:<name>:<json args>` -- like `CALL_TOOL:`, but every reply is that one `tool_use` (id `toolu_fake_01`), tool-result
+//!   follow-ups included, so a turn never ends by itself: the most recent user message that carries text (walking back past
+//!   `tool_result`-only user messages) must start with it. Malformed arguments are the same `400` as `CALL_TOOL:`. For a test of
+//!   the turn round-trip limit.
 //! - `NARRATE_CALL_TOOL:<text>|<name>:<json args>` -- the reply is a text block `<text>` and then a `tool_use` block for that tool (a
 //!   call that narrates before using a tool; channel-output e2e uses it to make an interim text a `final` or `summary` reply mode
 //!   withholds). After the result arrives the ordinary tool-result rule answers.
@@ -830,6 +834,7 @@ pub struct ToolUseCall {
 
 const TOOL_TRIGGER_PREFIX: &str = "CALL_TOOL:";
 const NARRATE_TRIGGER_PREFIX: &str = "NARRATE_CALL_TOOL:";
+const LOOP_TRIGGER_PREFIX: &str = "LOOP_CALL_TOOL:";
 const CHAIN_TRIGGER_PREFIX: &str = "CHAIN_START_AGENT:";
 const CHAIN_JOB_PREFIX: &str = "CHAIN_START_JOB:";
 
@@ -1081,6 +1086,24 @@ pub fn decide_reply(
     // it has its own find, first, and like `CALL_TOOL:` it wins over the image echo.
     if let Some(rest) = trailing_user_texts.iter().find_map(|t| t.strip_prefix(TOOLS_TRIGGER_PREFIX)) {
         return parse_call_tools(rest);
+    }
+    // `LOOP_CALL_TOOL:<name>:<json args>`: the most recent user message that carries text (a `tool_result`-only user message has none)
+    // decides, so a follow-up carrying only a tool result is answered with the same call again.
+    if let Some(rest) = messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == "user")
+        .map(|m| extract_text(&m.content))
+        .find(|t| !t.is_empty())
+        .and_then(|t| t.strip_prefix(LOOP_TRIGGER_PREFIX).map(str::to_string))
+    {
+        let (name, args_json) = rest
+            .split_once(':')
+            .filter(|(n, _)| !n.is_empty())
+            .ok_or_else(|| format!("malformed {LOOP_TRIGGER_PREFIX} directive, want <tool>:<json>: {rest:?}"))?;
+        let input: Value = serde_json::from_str(args_json)
+            .map_err(|e| format!("{LOOP_TRIGGER_PREFIX} arguments are not valid JSON: {args_json:?}: {e}"))?;
+        return Ok(ScriptedReply::ToolUse { id: "toolu_fake_01".to_string(), name: name.to_string(), input });
     }
     // `NARRATE_CALL_TOOL:<text>|<name>:<json args>`: the reply is that text and then the tool call (for channel-output e2e, where
     // the interim call's text is what a `final` or `summary` reply mode withholds).
@@ -2413,6 +2436,29 @@ mod tests {
                 input: json!({"path": "/get"}),
             }
         );
+    }
+
+    #[test]
+    fn loop_call_tool_answers_every_follow_up_with_the_same_call() {
+        let want = ScriptedReply::ToolUse {
+            id: "toolu_fake_01".into(),
+            name: "echo__echo".into(),
+            input: json!({"text": "x"}),
+        };
+        let first = vec![msg("user", json!("LOOP_CALL_TOOL:echo__echo:{\"text\":\"x\"}"))];
+        assert_eq!(decide_reply(None, &first).unwrap(), want);
+        let follow_up = vec![
+            first[0].clone(),
+            msg("assistant", json!([{"type": "tool_use", "id": "toolu_fake_01", "name": "echo__echo", "input": {"text": "x"}}])),
+            msg("user", json!([{"type": "tool_result", "tool_use_id": "toolu_fake_01", "content": "ok"}])),
+        ];
+        assert_eq!(decide_reply(None, &follow_up).unwrap(), want);
+        // control: the same follow-up under a plain CALL_TOOL ends with text, so the loop is the directive's doing
+        let mut plain = follow_up.clone();
+        plain[0] = msg("user", json!("CALL_TOOL:echo__echo:{\"text\":\"x\"}"));
+        assert!(matches!(decide_reply(None, &plain).unwrap(), ScriptedReply::Text(_)));
+        // malformed arguments are an error, not a silent echo
+        assert!(decide_reply(None, &[msg("user", json!("LOOP_CALL_TOOL:echo__echo:{nope"))]).is_err());
     }
 
     /// M2b Task 8 regression: a capability's `on_turn_pre` hook appends its

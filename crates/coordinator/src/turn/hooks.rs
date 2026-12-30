@@ -1413,6 +1413,10 @@ pub struct ToolResultCall<'a> {
     /// The model-visible tool name; for `Task`, the task row's capability.
     pub tool: &'a str,
     pub source: ToolResultSource,
+    /// The capability and the tool as it lists it; set together, for `Capability` and for a `Task` of a capability row that
+    /// recorded its tool; `None` for every other source.
+    pub capability: Option<&'a str>,
+    pub raw_tool: Option<&'a str>,
     /// The request's `_meta["kubeclaw/tool_use_id"]`.
     pub tool_use_id: &'a str,
     /// The RAW MCP result `{"content": [...], "isError": bool}`.
@@ -1439,6 +1443,13 @@ pub fn tool_result_args(call: &ToolResultCall<'_>, kind: TurnKind, started_via: 
         "is_error": result_is_error(call.result),
         "turn_kind": kind.as_str(),
     });
+    debug_assert_eq!(call.capability.is_some(), call.raw_tool.is_some());
+    debug_assert!(call.source != ToolResultSource::Capability || call.capability.is_some());
+    debug_assert!(matches!(call.source, ToolResultSource::Capability | ToolResultSource::Task) || call.capability.is_none());
+    if let (Some(capability), Some(raw_tool)) = (call.capability, call.raw_tool) {
+        v["capability"] = serde_json::json!(capability);
+        v["raw_tool"] = serde_json::json!(raw_tool);
+    }
     if let Some(via) = started_via {
         v["agent_started_via"] = serde_json::json!(via);
     }
@@ -4530,18 +4541,23 @@ mod tests {
             (ToolResultSource::Task, TurnKind::TaskResult),
             (ToolResultSource::Builtin, TurnKind::AgentRun { run: uuid::Uuid::nil(), user_present: false, depth: 0, nest: false, scope_task: None, budget_root: None }),
         ] {
+            let pair = (source == ToolResultSource::Capability).then_some("echo");
             let call = ToolResultCall {
                 tool: "echo__echo",
                 source,
+                capability: pair,
+                raw_tool: pair.map(|_| "echo"),
                 tool_use_id: "toolu_1",
                 result: &result,
                 max_response_bytes: 10,
             };
             let args = tool_result_args(&call, kind, None);
-            assert_eq!(
-                args,
-                serde_json::json!({"tool": "echo__echo", "source": source.as_str(), "is_error": true, "turn_kind": kind.as_str()})
-            );
+            let mut want = serde_json::json!({"tool": "echo__echo", "source": source.as_str(), "is_error": true, "turn_kind": kind.as_str()});
+            if pair.is_some() {
+                want["capability"] = serde_json::json!("echo");
+                want["raw_tool"] = serde_json::json!("echo");
+            }
+            assert_eq!(args, want);
             let without = tool_result_row_payload(&args, result.get("content"), None, false);
             let with = tool_result_row_payload(&args, result.get("content"), None, true);
             assert!(
@@ -5665,28 +5681,55 @@ mod tests {
                 ("structured_content", serde_json::json!({})),
                 ("is_error", serde_json::json!(true)),
             ]),
-            // a gateway result without the callee members is still well-formed (the builder always sends them)
-            without(base.clone(), &["capability", "raw_tool"]),
         ];
+        let task_result = |pairs: &[(&str, serde_json::Value)]| {
+            let mut v = without(base.clone(), &["capability", "raw_tool"]);
+            v["source"] = serde_json::json!("task");
+            v["turn_kind"] = serde_json::json!("task_result");
+            for (k, val) in pairs {
+                v[*k] = val.clone();
+            }
+            v
+        };
+        let pair = [("capability", serde_json::json!("echo")), ("raw_tool", serde_json::json!("start_scan"))];
+        let accepted: Vec<serde_json::Value> = accepted
+            .into_iter()
+            .chain([task_result(&[]), task_result(&pair)])
+            .collect();
         for v in &accepted {
             assert!(validate(SchemaKind::HookOnToolResultArgs, v).is_ok(), "accepted: {v}");
         }
         let inbound = |pairs: &[(&str, serde_json::Value)]| {
-            let mut v = without(base.clone(), &["capability", "raw_tool"]);
+            let mut v = base.clone();
             v["turn_kind"] = serde_json::json!("inbound");
             for (k, val) in pairs {
                 v[*k] = val.clone();
             }
             v
         };
-        assert!(validate(SchemaKind::HookOnToolResultArgs, &inbound(&[])).is_ok(), "positive control: a native result");
+        assert!(validate(SchemaKind::HookOnToolResultArgs, &inbound(&[])).is_ok(), "positive control: a native capability result");
+        assert!(
+            validate(SchemaKind::HookOnToolResultArgs, &inbound(&[("capability", serde_json::json!("echo")), ("raw_tool", serde_json::json!("say"))])).is_ok(),
+            "a native capability result carries the pair"
+        );
+        let other_source = |source: &str| {
+            let mut v = base.clone();
+            v["source"] = serde_json::json!(source);
+            v["turn_kind"] = serde_json::json!("inbound");
+            v
+        };
         let refused = [
             ("capability without raw_tool", without(base.clone(), &["raw_tool"])),
             ("raw_tool without capability", without(base.clone(), &["capability"])),
             ("task_id without target_scope", with(&[("task_id", task.clone())])),
             ("target_scope without task_id", with(&[("target_scope", target.clone())])),
             ("calling_capability inbound", inbound(&[("calling_capability", serde_json::json!("c"))])),
-            ("callee inbound", inbound(&[("capability", serde_json::json!("echo")), ("raw_tool", serde_json::json!("say"))])),
+            ("a capability result without the pair", without(base.clone(), &["capability", "raw_tool"])),
+            ("a native capability result without the pair", without(inbound(&[]), &["capability", "raw_tool"])),
+            ("registry with the pair", other_source("registry")),
+            ("builtin with the pair", other_source("builtin")),
+            ("sandbox with the pair", other_source("sandbox")),
+            ("task with capability only", task_result(&[("capability", serde_json::json!("echo"))])),
             ("scope inbound", inbound(&[("task_id", task.clone()), ("target_scope", target.clone())])),
             ("structured_content inbound", inbound(&[("structured_content", serde_json::json!({}))])),
             ("an unknown member", with(&[("caller", serde_json::json!("c"))])),
@@ -5703,17 +5746,30 @@ mod tests {
         }
     }
 
-    /// Native result input is byte-identical to before: exactly the four members (plus `agent_started_via` when set), in every kind.
+    /// Native result input: the four members, the capability pair for a capability result (plus `agent_started_via` when set), in every kind.
     #[test]
     fn native_result_args_are_unchanged() {
         let result = serde_json::json!({"content": [{"type": "text", "text": "x"}], "isError": false, "structuredContent": {"k": 1}});
         let run = TurnKind::AgentRun { run: uuid::Uuid::nil(), user_present: false, depth: 0, nest: false, scope_task: None, budget_root: None };
         for (kind, spelled) in [(TurnKind::Inbound, "inbound"), (TurnKind::Scheduled, "scheduled"), (TurnKind::TaskResult, "task_result"), (run, "agent_run")] {
-            let call = ToolResultCall { tool: "echo__say", source: ToolResultSource::Capability, tool_use_id: "toolu_1", result: &result, max_response_bytes: 10 };
-            let golden = format!(r#"{{"is_error":false,"source":"capability","tool":"echo__say","turn_kind":"{spelled}"}}"#);
+            let call = ToolResultCall { tool: "echo__say", source: ToolResultSource::Capability, capability: Some("echo"), raw_tool: Some("say"), tool_use_id: "toolu_1", result: &result, max_response_bytes: 10 };
+            let golden = format!(r#"{{"capability":"echo","is_error":false,"raw_tool":"say","source":"capability","tool":"echo__say","turn_kind":"{spelled}"}}"#);
             assert_eq!(serde_json::to_string(&tool_result_args(&call, kind, None)).unwrap(), golden);
-            let golden = format!(r#"{{"agent_started_via":"capability:mail","is_error":false,"source":"capability","tool":"echo__say","turn_kind":"{spelled}"}}"#);
+            let golden = format!(r#"{{"agent_started_via":"capability:mail","capability":"echo","is_error":false,"raw_tool":"say","source":"capability","tool":"echo__say","turn_kind":"{spelled}"}}"#);
             assert_eq!(serde_json::to_string(&tool_result_args(&call, kind, Some("capability:mail"))).unwrap(), golden);
+        }
+    }
+
+    #[test]
+    fn a_task_result_args_carry_the_pair_only_when_the_row_recorded_its_tool() {
+        let result = serde_json::json!({"content": [], "isError": false});
+        let mk = |capability, raw_tool| ToolResultCall { tool: "echo", source: ToolResultSource::Task, capability, raw_tool, tool_use_id: "toolu_task_1", result: &result, max_response_bytes: 10 };
+        let with = tool_result_args(&mk(Some("echo"), Some("start_scan")), TurnKind::TaskResult, None);
+        assert_eq!(with, serde_json::json!({"tool": "echo", "source": "task", "is_error": false, "turn_kind": "task_result", "capability": "echo", "raw_tool": "start_scan"}));
+        let without = tool_result_args(&mk(None, None), TurnKind::TaskResult, None);
+        assert_eq!(without, serde_json::json!({"tool": "echo", "source": "task", "is_error": false, "turn_kind": "task_result"}));
+        for v in [&with, &without] {
+            kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnToolResultArgs, v).unwrap();
         }
     }
 
@@ -5776,7 +5832,7 @@ mod tests {
         assert!(validate(SchemaKind::HookOnToolCallArgs, &bad).is_err());
 
         let result = serde_json::json!({"content": []});
-        let rcall = ToolResultCall { tool: "echo__say", source: ToolResultSource::Capability, tool_use_id: "c1", result: &result, max_response_bytes: 1024 };
+        let rcall = ToolResultCall { tool: "echo__say", source: ToolResultSource::Capability, capability: Some("echo"), raw_tool: Some("say"), tool_use_id: "c1", result: &result, max_response_bytes: 1024 };
         let without = tool_result_args(&rcall, kind, None);
         assert!(without.get("agent_started_via").is_none(), "{without}");
         validate(SchemaKind::HookOnToolResultArgs, &without).unwrap();
@@ -6618,7 +6674,7 @@ mod scope_selection {
             scope: None,
         };
         let result = serde_json::json!({"content": [{"type": "text", "text": "body"}], "isError": false});
-        let result_call = ToolResultCall { tool: "echo__say", source: ToolResultSource::Capability, tool_use_id: "tu1", result: &result, max_response_bytes: MAX_INLINE_CONTENT_BYTES };
+        let result_call = ToolResultCall { tool: "echo__say", source: ToolResultSource::Capability, capability: Some("echo"), raw_tool: Some("say"), tool_use_id: "tu1", result: &result, max_response_bytes: MAX_INLINE_CONTENT_BYTES };
         let content = result["content"].clone();
         let mut plan = ReplyPlan { rows: load_all_capability_manifests(&w.pool).await.unwrap() };
         plan.rows.retain(|r| kubeclaw_store::hook_names::declared_spelling(&r.hooks, HookKind::OnTurnReply.hook()).is_some());
