@@ -4919,7 +4919,9 @@ fn refusal_reason(err: &anyhow::Error) -> Option<&'static str> {
 /// error gets a clear wire message, never `TURN_ERROR_MESSAGE`") holds
 /// regardless of which layer a `BlobGone` happens to surface at.
 fn wire_error_text(err: &anyhow::Error) -> String {
-    if let Some(q) = err.downcast_ref::<QuotaExceeded>() {
+    if let Some(l) = err.downcast_ref::<RoundTripLimit>() {
+        l.to_string()
+    } else if let Some(q) = err.downcast_ref::<QuotaExceeded>() {
         q.to_string()
     } else if let Some(b) = err.downcast_ref::<crate::usage::UsageBudgetExceeded>() {
         // Usage budget (docs/specs/2026-12-01-v2-usage-budgets.md 7): names the subject and the reset, nothing internal.
@@ -5051,6 +5053,7 @@ fn ending_outcome(ending: &Ending) -> (&'static str, Option<&'static str>) {
     match ending {
         Ending::Finished(Ok(_)) => ("completed", None),
         Ending::Finished(Err(e)) if is_refusal(e) => ("refused", refusal_reason(e)),
+        Ending::Finished(Err(e)) if e.downcast_ref::<RoundTripLimit>().is_some() => ("failed", Some("round_trip_limit")),
         Ending::Finished(Err(_)) => ("failed", None),
         Ending::Interrupted(Interrupt::Cancelled(_)) => ("cancelled", None),
         Ending::Interrupted(Interrupt::TimedOut | Interrupt::LeaseLost) => ("failed", None),
@@ -5139,6 +5142,11 @@ async fn send_ending(deps: &TurnDeps, ctx: &TurnContext, ending: Ending, trail: 
                 }
                 sent
             }
+        }
+        Ending::Finished(Err(e)) if e.downcast_ref::<RoundTripLimit>().is_some() => {
+            let l = e.downcast_ref::<RoundTripLimit>().expect("checked by the guard");
+            tracing::warn!(turn_id = %ctx.turn_id.0, limit = MAX_TURN_ITERATIONS, background_tasks = l.running_tasks.len(), "turn stopped at the round-trip limit");
+            deps.outbound.send_end_coded_with_failures(&ctx.turn_id.0, TURN_ROUND_TRIP_LIMIT_CODE, &l.to_string(), trail.failures()).await
         }
         Ending::Finished(Err(e)) => {
             // Never relay `e`'s text to the channel (unchanged rule): full detail to the log,
@@ -5619,7 +5627,7 @@ enum EndingError {
 impl EndingError {
     fn of(ending: &Ending) -> Self {
         match ending {
-            Ending::Finished(Err(e)) if is_refusal(e) || withholds_post_text(e) => Self::Refusal,
+            Ending::Finished(Err(e)) if is_refusal(e) || withholds_post_text(e) || e.downcast_ref::<RoundTripLimit>().is_some() => Self::Refusal,
             Ending::Finished(Err(_)) => Self::Other,
             _ => Self::None,
         }
@@ -6331,6 +6339,37 @@ pub const TURN_CANCELLED_CODE: &str = "turn_cancelled";
 pub const TURN_CANCELLED_MESSAGE: &str = "this turn was cancelled";
 pub const TURN_TIMED_OUT_CODE: &str = "turn_timed_out";
 pub const TURN_TIMED_OUT_MESSAGE: &str = "this turn exceeded its time limit and was stopped";
+/// The End code of a turn stopped at `MAX_TURN_ITERATIONS` model and tool round trips without a final reply.
+pub const TURN_ROUND_TRIP_LIMIT_CODE: &str = "turn_round_trip_limit";
+
+/// A turn stopped at its round-trip limit; `running_tasks` are the background tasks it started that are still running.
+#[derive(Debug)]
+pub struct RoundTripLimit {
+    pub running_tasks: Vec<uuid::Uuid>,
+}
+
+impl std::fmt::Display for RoundTripLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&round_trip_limit_message(&self.running_tasks))
+    }
+}
+
+impl std::error::Error for RoundTripLimit {}
+
+/// The fixed End text of a turn stopped at its round-trip limit, naming up to ten still-running tasks the turn started.
+pub fn round_trip_limit_message(ids: &[uuid::Uuid]) -> String {
+    const SHOWN: usize = 10;
+    let head = format!("this turn stopped at its limit of {MAX_TURN_ITERATIONS} model and tool round trips");
+    match ids {
+        [] => format!("{head}; any background task it started keeps running and its result will arrive in this conversation"),
+        [one] => format!("{head}; background task {one} that it started keeps running and its result will arrive in this conversation"),
+        many => {
+            let shown = many.iter().take(SHOWN).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+            let more = if many.len() > SHOWN { format!(" and {} more", many.len() - SHOWN) } else { String::new() };
+            format!("{head}; background tasks {shown}{more} that it started keep running and their results will arrive in this conversation")
+        }
+    }
+}
 /// HA-D2: the End of a turn this process stopped itself because its lease renewals stalled, while the turn row was still its own
 /// (`conclude_turn`'s recheck, or the orphan sweep for a row the database never answered about). The code is an open string on the wire.
 pub const LEASE_LOST_CODE: &str = "lease_lost";
@@ -8263,6 +8302,30 @@ mod tests {
         assert!(!left(Failed, &EndingError::Refusal, true), "a refusal is final");
         assert!(!left(Failed, &EndingError::Other, false), "outside the drain every failure ends the row");
         assert!(!left(Completed, &EndingError::None, true));
+    }
+
+    #[test]
+    fn round_trip_limit_texts_and_classification() {
+        use super::{ending_outcome, failed_row_left_running as left, round_trip_limit_message as msg, Ending, EndingError, RoundTripLimit};
+        let ids: Vec<uuid::Uuid> = (1..=12u128).map(uuid::Uuid::from_u128).collect();
+        let head = "this turn stopped at its limit of 25 model and tool round trips";
+        assert_eq!(super::MAX_TURN_ITERATIONS, 25);
+        assert_eq!(super::TURN_ROUND_TRIP_LIMIT_CODE, "turn_round_trip_limit");
+        assert_eq!(msg(&[]), format!("{head}; any background task it started keeps running and its result will arrive in this conversation"));
+        let a = ids[0];
+        assert_eq!(msg(&[a]), format!("{head}; background task {a} that it started keeps running and its result will arrive in this conversation"));
+        let b = ids[1];
+        assert_eq!(msg(&[a, b]), format!("{head}; background tasks {a}, {b} that it started keep running and their results will arrive in this conversation"));
+        let ten = ids[..10].iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+        assert_eq!(msg(&ids[..10]), format!("{head}; background tasks {ten} that it started keep running and their results will arrive in this conversation"));
+        assert_eq!(msg(&ids), format!("{head}; background tasks {ten} and 2 more that it started keep running and their results will arrive in this conversation"));
+        let err = anyhow::Error::new(RoundTripLimit { running_tasks: vec![a] });
+        assert_eq!(super::wire_error_text(&err), msg(&[a]));
+        let ending = Ending::Finished(Err(err));
+        assert_eq!(ending_outcome(&ending), ("failed", Some("round_trip_limit")));
+        assert_eq!(EndingError::of(&ending), EndingError::Refusal);
+        assert!(!left(kubeclaw_store::turn::EndReason::Failed, &EndingError::of(&ending), true));
+        assert!(!super::is_refusal(&anyhow::Error::new(RoundTripLimit { running_tasks: vec![] })), "not a refusal elsewhere");
     }
 
     #[test]

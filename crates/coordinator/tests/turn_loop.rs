@@ -837,14 +837,11 @@ async fn run_turn_terminates_with_a_turn_error_instead_of_looping_forever() {
         .unwrap()
         .clone()
         .expect("send_end was called");
-    // Fix D: the wire only ever gets the fixed generic message, never the
-    // internal error text (which here would have named MAX_TURN_ITERATIONS
-    // and "LLM/tool round trips" -- internal detail with no business
-    // reaching an external channel).
+    // The wire gets the fixed round-trip-limit message (no background task here), never the internal error text.
     assert_eq!(
         error.as_deref(),
-        Some(TURN_ERROR_MESSAGE),
-        "an unbounded tool-call loop must surface as a turn error, but only the fixed generic message, got {error:?}"
+        Some(kubeclaw_coordinator::turn::round_trip_limit_message(&[]).as_str()),
+        "an unbounded tool-call loop must surface as the round-trip-limit error, got {error:?}"
     );
 
     // Positive control: the loop actually ran up to the bound (not zero,

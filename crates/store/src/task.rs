@@ -1008,6 +1008,20 @@ pub async fn max_chain_depth(pool: &PgPool, ids: &[TaskId]) -> anyhow::Result<Op
     Ok(sqlx::query_scalar("SELECT max(chain_depth) FROM task WHERE id = ANY($1)").bind(&ids).fetch_one(pool).await?)
 }
 
+/// The running tasks a turn started, in creation order: the rows of this conversation whose `origin_turn_id` is the turn's id.
+pub async fn running_ids_of_turn(pool: &PgPool, channel_instance: &str, conversation_ref: &str, origin_turn_id: &str) -> anyhow::Result<Vec<TaskId>> {
+    let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM task WHERE channel_instance_id = $1 AND conversation_ref = $2 AND origin_turn_id = $3 AND status = 'running' \
+         ORDER BY created_at, id",
+    )
+    .bind(channel_instance)
+    .bind(conversation_ref)
+    .bind(origin_turn_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().map(TaskId).collect())
+}
+
 pub async fn get_task(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<TaskRow>> {
     let raw: Option<TaskRowRaw> = sqlx::query_as(&format!("SELECT {COLS} FROM task WHERE id = $1"))
         .bind(id.0)
