@@ -559,7 +559,7 @@ pub struct GatewayState {
     /// The turn control whose approval registry `POST /v1/peer/live-approvals` answers from, set once at startup; unset: that route
     /// answers no entries.
     turn_control: std::sync::OnceLock<Arc<crate::turn::control::TurnControl>>,
-    /// `KUBECLAW_GATEWAY_SERVICE_GUARDS` (C8), read once at construction: whether a service-mode `/mcp` call runs the `on_tool_call`
+    /// `KUBECLAW_GATEWAY_SERVICE_GUARDS` (C8), read once at construction: whether a service-mode `/mcp` call runs the `on_tool_call` and `on_tool_result`
     /// guards (default on). Off: no guard is dialled for a service call and no `guard_hops_required`; the `guard_chain_too_deep` limit still applies.
     pub(crate) service_guards: bool,
     /// `KUBECLAW_FLOW_READER_SERVICE_ACCOUNT` (E3) as the TokenReview username `system:serviceaccount:<ns>:<sa>`: the one identity that may

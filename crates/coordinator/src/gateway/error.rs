@@ -31,7 +31,7 @@ pub enum Reason {
     OutsideKeyScope,
     /// The callee tool is covered by its capability's `approval_tools`; no human is present on the gateway.
     ApprovalRequired,
-    /// C8: a service-mode `/mcp` call whose caller declares an `on_tool_call` guard but whose delegation carries no `guard_hops` claim: the
+    /// C8: a service-mode `/mcp` call whose caller declares an `on_tool_call` or `on_tool_result` guard but whose delegation carries no `guard_hops` claim: the
     /// guard's own service token (it would reset the guard hop count). Service mode only.
     GuardHopsRequired,
     WrongKind,

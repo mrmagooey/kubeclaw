@@ -198,3 +198,4 @@
 0.00 docs_notice_grants 8
 0.00 docs_self_cancel 9
 0.00 docs_cancel_events 8
+0.00 docs_nested_result_guards 9

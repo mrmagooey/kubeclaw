@@ -94,15 +94,15 @@ const MATRIX: [(&str, [&str; 5]); 13] = [
     ),
     (
         "A nested `/mcp` call, user mode",
-        ["yes", "no", "lever", "yes", "n/a"],
+        ["yes", "yes", "lever", "yes", "n/a"],
     ),
     (
         "A nested `/mcp` call, task mode",
-        ["yes", "no", "lever", "no", "n/a"],
+        ["yes", "yes", "lever", "no", "n/a"],
     ),
     (
         "A nested `/mcp` call, service mode",
-        ["yes", "no", "lever", "no", "n/a"],
+        ["yes", "yes", "lever", "no", "n/a"],
     ),
     (
         "A task result delivered in a follow-up turn",
@@ -180,9 +180,10 @@ fn the_guide_has_the_new_section_in_place() {
         &norm,
         &[
             "every inner call of a native run goes through one admission step and one result step",
-            "A nested result is not shown to any `on_tool_result` guard",
-            "an output rule reaches it only when the rule sets `apply_to_nested`",
-            "That is not true of every call an engine makes",
+            "its result is shown to the `on_tool_result` guards before it comes back to you",
+            "An output rule reaches the result only when the rule sets `apply_to_nested`",
+            "A guard's notice on a nested result is dropped",
+            "so do not describe all of its calls as covered the same way",
         ],
     );
 }
@@ -216,7 +217,7 @@ fn the_matrix_has_its_rows_columns_and_pinned_cells() {
             );
         }
     }
-    // The nested rows: `on_tool_result` is `no` and the output rules are a lever that names its setting.
+    // The nested rows: `on_tool_result` is `yes` and the output rules are a lever that names its setting.
     for label in [
         "A nested `/mcp` call, user mode",
         "A nested `/mcp` call, task mode",
@@ -225,7 +226,7 @@ fn the_matrix_has_its_rows_columns_and_pinned_cells() {
         let row = body.iter().find(|r| r[0] == label).expect(label);
         assert_eq!(
             (row[2].as_str(), row[3].as_str()),
-            ("no", "lever"),
+            ("yes", "lever"),
             "{label}"
         );
     }
@@ -238,7 +239,7 @@ fn the_matrix_has_its_rows_columns_and_pinned_cells() {
             "`lever`: it runs only when the named setting is also made",
             "`apply_to_nested`",
             "kubeclaw-admin tool-output-rule put --apply-to-nested",
-            "No `on_tool_result` guard sees a nested result",
+            "Every `on_tool_result` guard in scope judges the result of a nested `/mcp` call",
             "A coordinator built without a keyring runs no guard hook",
             "the shipped coordinator refuses to start without `KUBECLAW_KEYRING_PATH`",
             "`KUBECLAW_GATEWAY_SERVICE_GUARDS=off`",
@@ -252,7 +253,7 @@ fn the_matrix_has_its_rows_columns_and_pinned_cells() {
 #[test]
 fn the_nested_rows_rest_on_tests_that_exist() {
     // The cells of the nested rows are checked against these tests; a deleted or renamed one breaks the page until it is re-checked.
-    let evidence: [(&str, &[&str]); 5] = [
+    let evidence: [(&str, &[&str]); 6] = [
         (
             "crates/coordinator/tests/mcp_tool_call_guard.rs",
             &[
@@ -291,6 +292,19 @@ fn the_nested_rows_rest_on_tests_that_exist() {
             &["mint_child_inherits_the_parents_scope"],
         ),
         (
+            "crates/coordinator/tests/mcp_tool_result_guard.rs",
+            &[
+                "a_replace_returns_the_replacement_and_drops_structured_content_and_non_text_blocks",
+                "a_denied_or_failed_result_never_reaches_the_caller_on_any_path",
+                "result_and_call_phases_select_the_same_guards",
+                "the_callers_own_guard_never_sees_its_own_result_and_a_callee_that_is_a_guard_is_judged",
+                "a_nested_result_notice_is_dropped_and_counted_in_every_mode",
+                "structured_content_reaches_an_opted_in_guard_and_is_never_forwarded_after_a_replace",
+                "a_callee_answer_at_the_deadline_still_gets_its_guard_time",
+                "result_only_guards_calling_mcp_with_their_own_tokens_are_refused_guard_hops_required",
+            ],
+        ),
+        (
             "crates/coordinator/tests/hook_extensions_turn.rs",
             &["no_declaring_capability_or_no_keyring_means_no_plan"],
         ),
@@ -304,11 +318,16 @@ fn the_nested_rows_rest_on_tests_that_exist() {
             );
         }
     }
-    // `on_tool_result` has one dispatch for model calls and one for delivered task results, and none in the gateway.
+    // `on_tool_result` has one dispatch for model calls and one for delivered task results; the gateway has its own entry, which
+    // it calls and the turn path's function it does not.
     let gateway = read_raw("crates/coordinator/src/gateway/mcp.rs");
     assert!(
+        gateway.contains("run_gateway_tool_result_hooks"),
+        "the gateway runs the result guards through its own entry: the nested rows of the matrix rest on it"
+    );
+    assert!(
         !gateway.contains("run_tool_result_hooks"),
-        "a nested result now reaches the result guards: the matrix, the gaps table and risk 586 must change"
+        "the gateway never calls the turn path's result dispatch"
     );
     let nested = read_raw("crates/coordinator/src/gateway/nested_rules.rs");
     assert!(
@@ -334,8 +353,8 @@ fn the_known_gaps_each_name_their_lever() {
     );
     let want: [(&str, &[&str]); 11] = [
         (
-            "Nested `/mcp` results reach no `on_tool_result` guard",
-            &["`apply_to_nested: true`", "risk 586"],
+            "A nested `/mcp` result is guarded with limits: your own guard never judges it, `KUBECLAW_GATEWAY_SERVICE_GUARDS=off` leaves service-mode results unguarded, a guard's notice on it is dropped, and a closed guard that is down withholds it",
+            &["separate guard capability", "kubeclaw_gateway_nested_result_notices_dropped_total", "risk 586"],
         ),
         (
             "No keyring: hooks and cancel notices are skipped silently",
@@ -422,6 +441,7 @@ fn the_recipes_are_present() {
         "#### 5. Cancellation signals",
         "#### 6. A gated call under a task: the parked agent-run route",
         "#### 7. A task handle that was dropped",
+        "#### 8. A guard for nested results",
     ] {
         assert!(
             section.contains(&format!("\n{h}\n")),
@@ -683,10 +703,11 @@ fn project_state_has_the_row_numbers_and_risks_582_to_586() {
         (
             586,
             &[
-                "Nested `/mcp` results reach no `on_tool_result` guard in user, task and service mode",
+                "Nested `/mcp` results are guarded with limits in user, task and service mode",
                 "`apply_to_nested: true`",
                 "default false",
                 "risk 499",
+                "risk 613",
                 "native loop",
             ],
         ),

@@ -105,3 +105,4 @@ docs_capability_notices
 docs_notice_grants
 docs_self_cancel
 docs_cancel_events
+docs_nested_result_guards

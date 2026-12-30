@@ -292,9 +292,8 @@ fn project_state_has_the_row_the_bullet_the_replaced_bullet_and_the_risks() {
         normalise(&raw).contains("a user at its running-task limit, or an anonymous sender in a public channel, produces one per refused start"),
         "risk 611 names the anonymous refused start"
     );
-    assert_eq!(highest_risk(&raw), 612);
+    assert!(highest_risk(&raw) >= 612, "no accepted risk is removed");
     assert!(risk_exists(&raw, 611) && risk_exists(&raw, 612));
-    assert!(!risk_exists(&raw, 613), "risk 613 stays unused");
 }
 
 #[test]
