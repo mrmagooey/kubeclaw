@@ -182,6 +182,15 @@ impl Env {
         Ok(())
     }
 
+    /// The capability cancelling its own task through the gateway, with an optional reason.
+    fn cancel_as_capability(&self, ext: &str, reason: Option<&str>) -> Result<(u16, String)> {
+        let body = match reason {
+            Some(r) => json!({ "reason": r }),
+            None => json!({}),
+        };
+        gateway_post_via_broker(self.broker_pf.local_port, &format!("/v1/tasks/{ext}/cancel"), &self.svc_echo, &body)
+    }
+
     /// What echo has been told so far, read through a normal user turn calling `echo__task_complete_events`.
     fn events(&self) -> Result<Vec<Value>> {
         let text = self.adapter()?.say(NATIVE_USER, &unique("tc-conv"), "CALL_TOOL:echo__task_complete_events:{}", &unique("tc-key"))?;
@@ -263,7 +272,7 @@ fn capability_tasks_report_completed_failed_and_timed_out() -> Result<()> {
 }
 
 #[test]
-fn a_cancelled_task_sends_nothing_while_a_completed_control_does() -> Result<()> {
+fn a_cancelled_task_is_told_to_a_notifier_with_the_end_reason_and_the_actor() -> Result<()> {
     let env = env()?;
     let (a_ext, b_ext) = (unique("tc-cancel"), unique("tc-control"));
     let a = env.start_task(&a_ext, 3600)?;
@@ -271,13 +280,55 @@ fn a_cancelled_task_sends_nothing_while_a_completed_control_does() -> Result<()>
     env.admin.json(&["task", "cancel", &a])?;
     ensure!(psql_scalar(&format!("SELECT status FROM task WHERE id = '{a}'"))? == "cancelled", "the cancel did not take");
     env.complete(&b_ext, "done", false)?;
-    env.wait_event(&b)?; // positive control: the probe CAN see an event
-    // More than one worker tick plus the first retry, derived from the overlay's KUBECLAW_TASK_EVENT_TICK_SECS (support::ticks): a
-    // pass that leased an event for `a` (one tick), its first retry after a failed attempt (the fixed 5 s backoff) and the pass that
-    // picks the retry up (one more tick), plus 2 s for the delivery. 11 s at the overlay's 2 s tick (15 s at the production 5 s).
-    std::thread::sleep(ticks::TASK_EVENT_TICK * 2 + ticks::TASK_EVENT_FIRST_RETRY + Duration::from_secs(2));
-    assert!(env.event_for(&a)?.is_none(), "a cancelled task sends no event");
-    assert_eq!(psql_scalar(&format!("SELECT count(*) FROM task_event_outbox WHERE task_id = '{a}'"))?, "0", "and no outbox row");
+    let e = env.wait_event(&a)?;
+    assert_eq!(e["status"], "cancelled");
+    assert_eq!(e["end_reason"], "cancelled");
+    assert_eq!(e["actor"], "operator", "an admin cancel is an operator act: {e}");
+    let keys: Vec<&str> = e["payload_keys"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(keys.contains(&"end_reason") && keys.contains(&"actor"), "{keys:?}");
+    assert!(!keys.contains(&"result") && !keys.contains(&"cancel_note") && !keys.contains(&"cancelled_by"), "{keys:?}");
+    assert!(e["result_chars"].is_null(), "a cancel carries no result: {e}");
+    assert_eq!(env.outbox(&a, "echo", "status")?, "cancelled");
+    assert_eq!(env.outbox(&a, "echo", "delivered_at IS NOT NULL")?, "true");
+    let control = env.wait_event(&b)?; // the completed control: neither key
+    assert_eq!(control["status"], "completed");
+    let control_keys: Vec<&str> = control["payload_keys"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(!control_keys.contains(&"end_reason") && !control_keys.contains(&"actor"), "{control_keys:?}");
+    Ok(())
+}
+
+#[test]
+fn a_self_cancel_and_a_conversation_delete_are_told_to_a_notifier() -> Result<()> {
+    let env = env()?;
+    // Separate conversations (start_task opens a new one each time), so the follow-up turns cannot overlap.
+    let (s_ext, c_ext) = (unique("tc-self"), unique("tc-convdel"));
+    let s = env.start_task(&s_ext, 3600)?;
+    let c = env.start_task(&c_ext, 3600)?;
+    let (status, body) = env.cancel_as_capability(&s_ext, Some("no longer needed"))?;
+    ensure!(status == 200 || status == 202, "self-cancel {s_ext}: {status} {body}");
+    let e = env.wait_event(&s)?;
+    assert_eq!((e["status"].as_str(), e["end_reason"].as_str(), e["actor"].as_str()), (Some("cancelled"), Some("cancelled"), Some("capability")), "{e}");
+    // The notifier without the grant is given up, as for a completion.
+    wait_for("echo2's row for the self-cancel to be given up", || env.describe(&s), || {
+        Ok((env.outbox(&s, "echo2", "gave_up_at IS NOT NULL")? == "true").then_some(()))
+    })?;
+    assert_eq!(env.outbox(&s, "echo2", "last_error")?, "not_authorized");
+    let audit = psql_scalar(&format!("SELECT reason FROM authz_audit WHERE via = 'task_event' AND resource = 'capability:echo2' AND reason LIKE '%task={s} %'"))?;
+    assert!(audit.contains("outcome=skipped:not_authorized"), "{audit}");
+
+    // Deleting the conversation cancels the running task through the trigger, which writes the event rows.
+    let conv = psql_scalar(&format!("SELECT conversation_id FROM task WHERE id = '{c}'"))?;
+    ensure!(!conv.is_empty(), "task {c} has no conversation");
+    psql_scalar(&format!("DELETE FROM conversation WHERE id = '{conv}'"))?;
+    ensure!(psql_scalar(&format!("SELECT status FROM task WHERE id = '{c}'"))? == "cancelled", "the conversation delete did not cancel the task");
+    let e = env.wait_event(&c)?;
+    assert_eq!((e["status"].as_str(), e["end_reason"].as_str(), e["actor"].as_str()), (Some("cancelled"), Some("conversation_deleted"), Some("user")), "{e}");
+    let event_id = env.outbox(&c, "echo", "event_id")?;
+    assert!(!event_id.is_empty());
+    assert_eq!(
+        psql_scalar(&format!("SELECT count(*) FROM hook_notice WHERE dedupe_key = 'event:{event_id}:echo'"))?, "0",
+        "a conversation-deleted cancel queues no hook notice"
+    );
     Ok(())
 }
 
