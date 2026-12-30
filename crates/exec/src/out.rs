@@ -109,8 +109,17 @@ fn open_at(dir: RawFd, path: &CStr, flags: i32) -> Result<OwnedFd, i32> {
         }
         match errno() {
             libc::EINTR => continue,
-            e => return Err(e),
+            e => return Err(openat2_errno(e)),
         }
+    }
+}
+
+/// A seccomp profile that blocks `openat2` answers EPERM; report it like a kernel without the call.
+fn openat2_errno(e: i32) -> i32 {
+    if e == libc::EPERM {
+        libc::ENOSYS
+    } else {
+        e
     }
 }
 
@@ -293,7 +302,7 @@ fn clear_entry(parent: RawFd, name: &[u8], depth: usize, count: &mut u64) -> Res
         }
         match errno() {
             libc::ENOENT => return Ok(()),
-            // Something created an entry in the meantime: go round again, a few times.
+            // Something created an entry in the meantime: try again, a few times.
             libc::ENOTEMPTY | libc::EEXIST if attempt < 2 => {}
             e => return Err(e),
         }
@@ -341,14 +350,25 @@ fn op_list(root: &Path) -> Value {
 fn display(path: &[u8]) -> String {
     String::from_utf8_lossy(path)
         .chars()
-        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .map(|c| if spoofing(c) { '\u{fffd}' } else { c })
         .collect()
+}
+
+/// Characters that can make a name read differently from what it is: control characters plus the Unicode
+/// format (Cf) and line/paragraph separator (Zl, Zp) characters.
+fn spoofing(c: char) -> bool {
+    c.is_control()
+        || matches!(c as u32,
+            0xad | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x8e2 | 0x180e
+            | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f | 0xfeff
+            | 0xfff9..=0xfffb | 0x110bd | 0x110cd | 0x13430..=0x1343f
+            | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a | 0xe0001 | 0xe0020..=0xe007f)
 }
 
 fn name_ok(name: &[u8], path_len: usize) -> bool {
     name.len() <= MAX_COMPONENT
         && path_len <= MAX_PATH
-        && std::str::from_utf8(name).is_ok_and(|s| !s.chars().any(char::is_control))
+        && std::str::from_utf8(name).is_ok_and(|s| !s.chars().any(spoofing))
 }
 
 /// Collect the entries below `dir` (whose own path is `prefix`, at component depth `depth - 1`).
@@ -499,16 +519,25 @@ fn op_read(root: &Path, s: &ReadSpec, out: &mut dyn Write) -> u8 {
     let Some(path) = cstr(s.path.as_bytes()) else {
         return fail("path");
     };
-    // O_NONBLOCK so a file swapped for a FIFO cannot block the open; O_NOCTTY for the same reason on devices.
+    // Look first without opening: a device node, FIFO or socket is never opened.
+    let Ok(probe) = open_at(rootfd.as_raw_fd(), &path, libc::O_PATH | libc::O_NOFOLLOW) else {
+        return fail("open");
+    };
+    match fstat(probe.as_raw_fd()) {
+        Ok(st) if is_regular_with(&st, s.dev, s.ino, s.size) => {}
+        _ => return fail("the file is not the one that was listed"),
+    }
+    drop(probe);
+    // O_NONBLOCK and O_NOCTTY as defence in depth should the name be swapped between the probe and the open.
     let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
     let Ok(file) = open_at(rootfd.as_raw_fd(), &path, flags) else {
         return fail("open");
     };
     let fd = file.as_raw_fd();
-    match fstat(fd) {
-        Ok(st) if is_regular_with(&st, s.dev, s.ino, s.size) => {}
+    let before = match fstat(fd) {
+        Ok(st) if is_regular_with(&st, s.dev, s.ino, s.size) => st,
         _ => return fail("the file is not the one that was listed"),
-    }
+    };
     let mut buf = vec![0u8; 64 * 1024];
     let mut left = s.size;
     while left > 0 {
@@ -529,11 +558,21 @@ fn op_read(root: &Path, s: &ReadSpec, out: &mut dyn Write) -> u8 {
     if out.flush().is_err() {
         return fail("write");
     }
-    // The file grew or shrank while it was copied: the bytes sent are not one version of it.
+    // Any write to the file while it was copied (even one that kept the length) makes the bytes sent a mix.
     match fstat(fd) {
-        Ok(st) if st.st_size as u64 == s.size => 0,
+        Ok(after) if same_version(&before, &after) => 0,
         _ => fail("the file changed while it was read"),
     }
+}
+
+fn same_version(a: &libc::stat, b: &libc::stat) -> bool {
+    a.st_dev == b.st_dev
+        && a.st_ino == b.st_ino
+        && a.st_size == b.st_size
+        && a.st_mtime == b.st_mtime
+        && a.st_mtime_nsec == b.st_mtime_nsec
+        && a.st_ctime == b.st_ctime
+        && a.st_ctime_nsec == b.st_ctime_nsec
 }
 
 fn op_remove(root: &Path, s: &RemoveSpec) -> Value {
@@ -846,6 +885,82 @@ mod tests {
         assert!(out.is_empty());
     }
 
+    /// Rewrites the file in place (same length) after the first chunk has been written.
+    struct RewriteMidRead {
+        path: PathBuf,
+        done: bool,
+        out: Vec<u8>,
+    }
+
+    impl Write for RewriteMidRead {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.out.extend_from_slice(b);
+            if !self.done {
+                self.done = true;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&self.path)
+                    .unwrap();
+                f.write_all(b"X").unwrap();
+            }
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn read_refuses_a_same_length_rewrite_during_the_copy() {
+        let e = env();
+        write(&e.root, "f", &vec![b'a'; 200_000]);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let spec = read_spec(&e.root, "f");
+        let mut w = RewriteMidRead {
+            path: e.root.join("f"),
+            done: false,
+            out: Vec::new(),
+        };
+        let code = exec(&e.root, spec.to_string().as_bytes(), &mut w);
+        assert_ne!(code, 0);
+    }
+
+    #[test]
+    fn read_never_opens_a_fifo() {
+        let e = env();
+        let fifo = std::ffi::CString::new(e.root.join("fifo").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        // A writer-less FIFO opened O_RDONLY without O_NONBLOCK would block; opened with one it would
+        // succeed. Either way the kind check refuses it before the open: exit 1, no bytes.
+        let fm = std::fs::symlink_metadata(e.root.join("fifo")).unwrap();
+        let s = json!({"v":1,"op":"read","path":"fifo","size":0,"dev":fm.dev(),"ino":fm.ino()});
+        let (code, out) = call(&e.root, &s);
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn list_refuses_format_and_separator_characters() {
+        let e = env();
+        for (i, c) in [
+            '\u{202e}', '\u{200b}', '\u{2066}', '\u{feff}', '\u{2028}', '\u{2029}',
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            write(&e.root, &format!("f{i}{c}.bin"), b"1");
+        }
+        write(&e.root, "ok-ü-日本.bin", b"1");
+        let v = list(&e.root);
+        assert_eq!(paths(&v, "files"), ["ok-ü-日本.bin"]);
+        let r = v["refused"].as_array().unwrap();
+        assert_eq!(r.len(), 6);
+        for x in r {
+            assert_eq!(x["why"], "bad_name");
+            assert!(!x["path"].as_str().unwrap().chars().any(spoofing));
+        }
+    }
+
     #[test]
     fn read_refuses_a_changed_size() {
         let e = env();
@@ -1002,5 +1117,9 @@ mod tests {
         assert_eq!(classify(libc::EXDEV), "out_cross_mount");
         assert_eq!(classify(libc::ENOSYS), "unsupported");
         assert_eq!(classify(libc::EIO), "clear_failed");
+        // A seccomp-blocked openat2 (EPERM) is reported like a missing one.
+        assert_eq!(classify(openat2_errno(libc::EPERM)), "unsupported");
+        assert_eq!(classify(openat2_errno(libc::ENOSYS)), "unsupported");
+        assert_eq!(openat2_errno(libc::EXDEV), libc::EXDEV);
     }
 }
