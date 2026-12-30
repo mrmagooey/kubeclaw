@@ -73,18 +73,10 @@ pub(crate) fn check_ttl(ttl_secs: u64, max: u64) -> Result<Duration, AdminError>
     Ok(Duration::from_secs(ttl_secs))
 }
 
-/// Unix seconds `ttl` from now (the token's own `exp` is computed the same way, whole seconds).
-pub(crate) fn expires_at(ttl: Duration) -> i64 {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    i64::try_from(now + ttl.as_secs()).unwrap_or(i64::MAX)
-}
-
 /// The shared tail of every channel-token mint (the admin route and the blob listener's renewal): re-checks
 /// `requested` against the live catalog (B9), then signs a `TYP_TUNNEL` (credential_mode `local`) or `TYP_BROKER`
-/// (`brokered`) token. Anything else fails closed.
+/// (`brokered`) token. Anything else fails closed. Returns the token with the `exp` it carries: the expiry is read from
+/// the clock once, so a response that reports it can never differ from the token's own by a second boundary.
 pub(crate) fn mint_for_entries(
     keyring: &kubeclaw_broker::KeyRing,
     catalog: &kubeclaw_broker::Catalog,
@@ -93,7 +85,7 @@ pub(crate) fn mint_for_entries(
     workload: &str,
     principal: &str,
     ttl: Duration,
-) -> Result<String, AdminError> {
+) -> Result<(String, i64), AdminError> {
     let unknown = validation::unknown_allowed_entries(requested, catalog);
     if !unknown.is_empty() {
         tracing::info!(
@@ -117,16 +109,17 @@ pub(crate) fn mint_for_entries(
         .collect();
     // Explicit three-arm match, not `"local" => mint_tunnel, _ => mint`: this match's own fail-closed behaviour must
     // not depend on the mismatch check above running first.
-    match manifest.credential_mode.as_str() {
-        "brokered" => keyring.mint(
+    let exp = kubeclaw_broker::KeyRing::expiry_secs(ttl).map_err(|_| AdminError::internal())?;
+    let minted = match manifest.credential_mode.as_str() {
+        "brokered" => keyring.mint_until(
             workload,
             principal,
             &creds,
-            ttl,
+            exp,
             // unscoped: channel broker token
             &kubeclaw_broker::ScopeClaim::Unscoped,
         ),
-        "local" => keyring.mint_tunnel(workload, principal, &creds, ttl),
+        "local" => keyring.mint_tunnel_until(workload, principal, &creds, exp),
         other => {
             tracing::info!(
                 channel_type = ?manifest.type_, credential_mode = ?other,
@@ -134,8 +127,8 @@ pub(crate) fn mint_for_entries(
             );
             return Err(AdminError::internal());
         }
-    }
-    .map_err(|_| AdminError::internal())
+    };
+    minted.map(|token| (token, exp)).map_err(|_| AdminError::internal())
 }
 
 /// Writes the `authz_audit` row for a mint or renewal. `principal` is the admin for a mint and `None` for a
@@ -281,7 +274,7 @@ pub async fn mint_channel_token_route(
 
     // B9: re-check the effective entry list against the CURRENT catalog -- it may have drifted since this manifest
     // was registered (see `mint_for_entries`, shared with the blob listener's renewal).
-    let token = mint_for_entries(
+    let (token, exp) = mint_for_entries(
         &state.keyring,
         &state.catalog,
         &manifest,
@@ -313,7 +306,7 @@ pub async fn mint_channel_token_route(
         Json(MintChannelTokenResponse {
             token,
             expires_at: super::timefmt::rfc3339(
-                chrono::Utc::now() + chrono::Duration::seconds(i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX / 2)),
+                chrono::DateTime::from_timestamp(exp, 0).unwrap_or_default(),
             ),
         }),
     ))
@@ -331,4 +324,41 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
         .body(body)
         .ok(201, r("ChannelToken"))
         .errors(&["invalid_ttl", "invalid_principal", "invalid_entries", "no_allowed_entries", "unknown_workload", "unknown_channel_type", "reserved_channel"])]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(mode: &str) -> kubeclaw_store::registry::ChannelManifest {
+        kubeclaw_store::registry::ChannelManifest {
+            type_: "chan".into(),
+            image: None,
+            credential_mode: mode.into(),
+            verification: "none".into(),
+            features: None,
+            allowed_entries: Vec::new(),
+            verification_config: None,
+        }
+    }
+
+    /// The expiry a mint reports is the `exp` the token carries (one clock read), for both credential modes. The old
+    /// response re-read the clock, so a second boundary between the mint and that read made the two differ by 1 s.
+    #[test]
+    fn the_reported_expiry_is_the_exp_the_minted_token_carries() {
+        let keyring = kubeclaw_broker::KeyRing::generate("k1");
+        let catalog = kubeclaw_broker::Catalog::default();
+        let ttl = Duration::from_secs(300);
+        for mode in ["brokered", "local"] {
+            let (token, exp) =
+                mint_for_entries(&keyring, &catalog, &manifest(mode), &[], "w", "p", ttl).unwrap();
+            let claims = if mode == "local" {
+                keyring.verify_tunnel(&token)
+            } else {
+                keyring.verify(&token)
+            }
+            .unwrap();
+            assert_eq!(claims.exp, exp, "{mode}");
+        }
+    }
 }

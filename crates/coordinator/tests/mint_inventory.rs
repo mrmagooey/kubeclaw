@@ -42,11 +42,15 @@ const SITES: &[(&str, &str, &str)] = &[
     ),
     ("gateway/exchange.rs", "run", "mint_delegation"),
     ("admin/service_token_routes.rs", "mint", "mint_delegation"),
-    ("admin/channel_token_routes.rs", "mint_for_entries", "mint"),
     (
         "admin/channel_token_routes.rs",
         "mint_for_entries",
-        "mint_tunnel",
+        "mint_until",
+    ),
+    (
+        "admin/channel_token_routes.rs",
+        "mint_for_entries",
+        "mint_tunnel_until",
     ),
     ("capability/mcp.rs", "authorize", "mint"),
     ("auth/signed_webhook.rs", "verify", "mint"),
@@ -69,6 +73,7 @@ const METHODS: &[&str] = &[
     "mint_with_services_until",
     "mint_user_credentials",
     "mint_tunnel",
+    "mint_tunnel_until",
     "mint_delegation",
 ];
 
