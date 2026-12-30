@@ -426,7 +426,10 @@ fn refused_call(refusal: crate::task_budget::Refusal) -> (RunStatus, String) {
 
 /// The budget checks before every model call of the loop: the usage budget first (a broken read fails open), then the task budget
 /// (a call in a budgeted tree that cannot be checked is refused). A refusal fails the run with its reason.
-async fn refused_before_call(deps: &TurnDeps, adm: &AgentAdmission, state: &RunState) -> Option<(RunStatus, String)> {
+async fn refused_before_call(deps: &TurnDeps, adm: &AgentAdmission, state: &RunState, deadline: tokio::time::Instant) -> Option<(RunStatus, String)> {
+    if let Some(ended) = past_deadline(state, deadline) {
+        return Some(ended);
+    }
     if let Err(refused) = state.check_budget(&deps.pool).await {
         tracing::info!(run = %adm.run_id, "a subagent run's model call was refused: {refused}");
         return Some((RunStatus::Failed, refused.to_string()));
@@ -436,6 +439,13 @@ async fn refused_before_call(deps: &TurnDeps, adm: &AgentAdmission, state: &RunS
         return Some(refused_call(refusal));
     }
     None
+}
+
+/// A run never starts a model call at or past its deadline: it ends `TimedOut` with its last text, as its deadline's timer ends it.
+/// That timer alone does not suffice: `timeout_at` polls the run before the timer, so a run that waited on something ending at the
+/// same instant (a nested run bounded by this run's deadline) could otherwise go on to call the model, and even finish, after it.
+fn past_deadline(state: &RunState, deadline: tokio::time::Instant) -> Option<(RunStatus, String)> {
+    (tokio::time::Instant::now() >= deadline).then(|| (RunStatus::TimedOut, state.last_text.clone()))
 }
 
 /// One task budget check for a call with `tree`; a call with no tree is `Ok` and never touches the store.
@@ -852,7 +862,7 @@ async fn drive(
             }
         }
         let req = CompletionRequest { model: model.clone(), system: Some(system.clone()), messages: rendered, tools: tool_defs.clone(), max_tokens: max_out, thinking_budget: call_budget };
-        if let Some(ended) = refused_before_call(deps, adm, state).await {
+        if let Some(ended) = refused_before_call(deps, adm, state, deadline).await {
             return ended;
         }
         // The model call's activity scope: `model.started` before the call, `model.finished` when it drops, however the call ends.
@@ -1503,6 +1513,19 @@ mod tests {
         let refused = task_budget_gate(&dead_pool(), Some(Uuid::new_v4())).await;
         assert_eq!(refused, Err(crate::task_budget::Refusal::Unavailable));
         assert_eq!(crate::task_budget::REFUSALS.with(&["unavailable"]).get(), before + 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_model_call_starts_at_or_past_the_run_deadline() {
+        let state = RunState { last_text: "so far".to_string(), ..RunState::default() };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        assert_eq!(past_deadline(&state, deadline), None, "before the deadline the call goes ahead");
+        tokio::time::advance(std::time::Duration::from_millis(999)).await;
+        assert_eq!(past_deadline(&state, deadline), None);
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        assert_eq!(past_deadline(&state, deadline), Some((RunStatus::TimedOut, "so far".to_string())), "at the deadline: timed out");
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        assert_eq!(past_deadline(&state, deadline), Some((RunStatus::TimedOut, "so far".to_string())), "past it: timed out");
     }
 
     #[test]

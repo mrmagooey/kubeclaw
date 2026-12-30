@@ -595,8 +595,21 @@ async fn a_child_never_outlives_its_parent_run_deadline() {
     let started = std::time::Instant::now();
     go(&w).await;
     assert!(started.elapsed() < Duration::from_secs(15), "the parent's 1 s deadline bounded the child's 300 s");
-    let (p, c) = (row_of(&w.pool, "nester").await, row_of(&w.pool, "child").await);
+    let p = row_of(&w.pool, "nester").await;
     assert_eq!(p.status, "timed_out");
+    // The child's end races its parent's, both at the parent's deadline: it is `timed_out` when its own end was written, or `cancelled`
+    // when the parent's timeout dropped it first. That close is a task the dropped row guard spawns, so it can trail the turn's end.
+    let c = tokio::time::timeout(WAIT, async {
+        loop {
+            let c = row_of(&w.pool, "child").await;
+            if c.status != "running" {
+                return c;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the child's row was never closed");
     assert!(c.status == "timed_out" || c.status == "cancelled", "the child ended with its parent: {}", c.status);
 }
 
