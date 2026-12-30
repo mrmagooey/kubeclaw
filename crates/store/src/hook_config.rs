@@ -34,12 +34,17 @@ impl OnError {
     }
 }
 
-/// Who a guard hook runs for (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md D1): `Granted` is the grant rule (`invoke
-/// capability:<name>` under the channel ceiling), `All` is every principal.
+/// Who a guard hook runs for (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md D1, docs/specs/2026-12-29-v2-hook-scope-own-runs.md):
+/// `Granted` is the grant rule (`invoke capability:<name>` under the channel ceiling), `All` is every principal, `OwnRuns` is the grant
+/// rule limited to the inner calls of runs the capability itself started (`on_tool_call` and `on_tool_result` only). `Unknown` is a
+/// stored value the reader does not understand: it could be an `all` with a typo, so the guard fails closed rather than reading as any
+/// of the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookScope {
     Granted,
     All,
+    OwnRuns,
+    Unknown,
 }
 
 impl HookScope {
@@ -47,6 +52,8 @@ impl HookScope {
         match self {
             HookScope::Granted => "granted",
             HookScope::All => "all",
+            HookScope::OwnRuns => "own_runs",
+            HookScope::Unknown => "unknown",
         }
     }
 }
@@ -85,8 +92,9 @@ pub struct HookConfig {
     /// `kubeclaw/read_attachment` (docs/specs/2026-11-08-v2-retained-attachment-text.md D4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retain: Option<bool>,
-    /// The four guard hooks only: `"granted"` (default) or `"all"` (the guard runs for every principal). A stored value other than
-    /// exactly `"all"` reads as granted; PUT admits it only with the extra `admin:roles` grant.
+    /// The four guard hooks only: `"granted"` (default), `"all"` (the guard runs for every principal; PUT admits it only with the extra
+    /// `admin:roles` grant) or, on `on_tool_call` and `on_tool_result`, `"own_runs"` (only the inner calls of runs this capability
+    /// started). Kept as stored; `scope_for` gives it meaning, and a value it cannot read is `HookScope::Unknown`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
 }
@@ -232,14 +240,18 @@ pub fn hook_config_from_db(
                         tracing::warn!(kind, name, hook = %k, "stored hook_config retain is not a boolean; read as false")
                     }
                 },
-                // Coverage fails toward the narrower rule: anything that is not exactly "all" or "granted" is dropped with a warning
-                // and reads as granted.
-                "scope" => match &mv {
-                    serde_json::Value::String(s) if s == "all" || s == "granted" => c.scope = Some(s.clone()),
-                    _ => {
-                        tracing::warn!(kind, name, hook = %k, "stored hook_config scope is not \"all\" or \"granted\"; read as granted")
+                // Kept as stored (a non-string as ""), so `scope_for` can tell an unreadable value from an absent one: an unreadable
+                // scope on a guard fails closed, it never reads as granted.
+                "scope" => {
+                    let s = match mv {
+                        serde_json::Value::String(s) => s,
+                        _ => String::new(),
+                    };
+                    if !matches!(s.as_str(), "granted" | "all" | "own_runs") {
+                        tracing::warn!(kind, name, hook = %k, "stored hook_config scope is not \"granted\", \"all\" or \"own_runs\"");
                     }
-                },
+                    c.scope = Some(s);
+                }
                 _ => {
                     tracing::warn!(kind, name, hook = %k, member = %m, "stored hook_config has an unknown member; ignored")
                 }
@@ -334,13 +346,19 @@ pub fn on_error_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> On
     }
 }
 
-/// The scope of `kind`'s hook: `All` only for a guard kind whose entry says exactly `"all"`. Kind-gated like `include_text_for`, so a
-/// seeded `scope` on `on_attachment`, `on_turn_post`, `on_task_complete` or a lifecycle hook is never honoured.
+/// The scope of `kind`'s hook, the one reader of the stored value's meaning. For a guard kind: none or `"granted"` is `Granted`, `"all"`
+/// is `All`, `"own_runs"` is `OwnRuns` on `on_tool_call` and `on_tool_result` and `Unknown` on the other two guards, anything else
+/// (including the `""` a non-string is stored as) is `Unknown`. Kind-gated like `include_text_for`: a seeded `scope` on `on_attachment`,
+/// `on_turn_post`, `on_task_complete` or a lifecycle hook is never honoured, whatever it says.
 pub fn scope_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> HookScope {
-    if kind.is_guard() && entry_for(config, kind).and_then(|c| c.scope.as_deref()) == Some("all") {
-        HookScope::All
-    } else {
-        HookScope::Granted
+    if !kind.is_guard() {
+        return HookScope::Granted;
+    }
+    match entry_for(config, kind).and_then(|c| c.scope.as_deref()) {
+        None | Some("granted") => HookScope::Granted,
+        Some("all") => HookScope::All,
+        Some("own_runs") if matches!(kind, HookKind::OnToolCall | HookKind::OnToolResult) => HookScope::OwnRuns,
+        Some(_) => HookScope::Unknown,
     }
 }
 
@@ -351,6 +369,20 @@ pub fn mandatory_guard_hooks(hooks: &[String], config: &BTreeMap<String, HookCon
     HookKind::ALL
         .into_iter()
         .filter(|&k| k.is_guard() && declared_spelling(hooks, k).is_some() && scope_for(config, k) == HookScope::All)
+        .collect()
+}
+
+/// The declared guard kinds whose replacement or deletion needs `admin:roles`: effective scope `All`, or `Unknown` (an unreadable value
+/// may be an `all` with a typo), in `HookKind::ALL` order. `own_runs` and `granted` are not in it. Read from the OLD stored manifest of a
+/// PUT or DELETE; the new manifest of a PUT keeps using [`mandatory_guard_hooks`] (an `Unknown` value cannot be PUT).
+pub fn roles_guarded_hooks(hooks: &[String], config: &BTreeMap<String, HookConfig>) -> Vec<HookKind> {
+    HookKind::ALL
+        .into_iter()
+        .filter(|&k| {
+            k.is_guard()
+                && declared_spelling(hooks, k).is_some()
+                && matches!(scope_for(config, k), HookScope::All | HookScope::Unknown)
+        })
         .collect()
 }
 
@@ -394,29 +426,116 @@ mod tests {
         hook_config_from_db("capability", "c", v)
     }
 
+    /// The expected `scope_for` of a stored `value` (`None`: no `scope` member) on `kind` (spec 5.5).
+    fn expected_scope(kind: HookKind, value: Option<&serde_json::Value>) -> HookScope {
+        if !kind.is_guard() {
+            return HookScope::Granted;
+        }
+        match value.map(|v| v.as_str()) {
+            None | Some(Some("granted")) => HookScope::Granted,
+            Some(Some("all")) => HookScope::All,
+            Some(Some("own_runs")) if matches!(kind, HookKind::OnToolCall | HookKind::OnToolResult) => HookScope::OwnRuns,
+            _ => HookScope::Unknown,
+        }
+    }
+
     #[test]
-    fn scope_reads_all_only_for_the_exact_string_and_defaults_to_granted() {
+    fn scope_for_table() {
+        let long = json!("a".repeat(200));
+        let values = [
+            None,
+            Some(json!("granted")),
+            Some(json!("all")),
+            Some(json!("own_runs")),
+            Some(json!("ALL")),
+            Some(json!("own runs")),
+            Some(json!("")),
+            Some(long),
+            Some(json!(7)),
+            Some(json!(null)),
+            Some(json!({"scope": "all"})),
+        ];
+        for kind in HookKind::ALL {
+            for spelling in kind.spellings() {
+                for value in &values {
+                    let mut entry = json!({"budget_secs": 7});
+                    if let Some(v) = value {
+                        entry["scope"] = v.clone();
+                    }
+                    let c = cfg(json!({ (spelling): entry }));
+                    assert_eq!(scope_for(&c, kind), expected_scope(kind, value.as_ref()), "{spelling} scope {value:?}");
+                    assert_eq!(entry_for(&c, kind).and_then(|e| e.budget_secs), Some(7), "{spelling} {value:?}: the other member survives");
+                }
+            }
+        }
+        // the cells that matter most, spelled out
+        let own = |k: HookKind| cfg(json!({ (k.dotted()): {"scope": "own_runs"} }));
+        assert_eq!(scope_for(&own(HookKind::OnToolCall), HookKind::OnToolCall), HookScope::OwnRuns);
+        assert_eq!(scope_for(&own(HookKind::OnToolResult), HookKind::OnToolResult), HookScope::OwnRuns);
+        assert_eq!(scope_for(&own(HookKind::OnTurnPre), HookKind::OnTurnPre), HookScope::Unknown, "own_runs is not a turn scope");
+        assert_eq!(scope_for(&own(HookKind::OnTurnReply), HookKind::OnTurnReply), HookScope::Unknown);
+        assert_eq!(scope_for(&own(HookKind::OnAttachment), HookKind::OnAttachment), HookScope::Granted, "a non-guard ignores scope");
+        let typo = cfg(json!({"kubeclaw/on_turn_pre": {"scope": "al"}}));
+        assert_eq!(scope_for(&typo, HookKind::OnTurnPre), HookScope::Unknown, "a typo never reads as granted");
+        // another hook's entry does not leak
         let all = cfg(json!({"kubeclaw.on_turn_pre": {"scope": "all"}}));
-        assert_eq!(scope_for(&all, HookKind::OnTurnPre), HookScope::All);
-        let slash = cfg(json!({"kubeclaw/on_turn_reply": {"scope": "all"}}));
-        assert_eq!(scope_for(&slash, HookKind::OnTurnReply), HookScope::All, "either spelling keys the entry");
-        for bad in [json!("All"), json!("everyone"), json!(true), json!(1), json!(null), json!(["all"]), json!({}), json!(" all"), json!("")] {
-            let c = cfg(json!({"kubeclaw.on_turn_pre": {"scope": bad, "budget_secs": 7}}));
-            assert_eq!(scope_for(&c, HookKind::OnTurnPre), HookScope::Granted, "{bad}");
-            assert_eq!(budget_for(&c, HookKind::OnTurnPre), Duration::from_secs(7), "{bad}: the other member survives");
-        }
-        assert_eq!(scope_for(&cfg(json!({})), HookKind::OnTurnPre), HookScope::Granted);
-        let granted = cfg(json!({"kubeclaw.on_turn_pre": {"scope": "granted"}}));
-        assert_eq!(scope_for(&granted, HookKind::OnTurnPre), HookScope::Granted);
-        // another hook's entry does not leak, and a seeded scope on a non-guard kind is never honoured
         assert_eq!(scope_for(&all, HookKind::OnToolCall), HookScope::Granted);
-        let seeded = cfg(json!({
-            "kubeclaw.on_attachment": {"scope": "all"}, "kubeclaw.on_turn_post": {"scope": "all"},
-            "kubeclaw.on_task_complete": {"scope": "all"}, "kubeclaw.on_principal_erased": {"scope": "all"},
-        }));
-        for k in [HookKind::OnAttachment, HookKind::OnTurnPost, HookKind::OnTaskComplete, HookKind::OnPrincipalErased] {
-            assert_eq!(scope_for(&seeded, k), HookScope::Granted, "{k:?}");
+        assert_eq!(scope_for(&cfg(json!({})), HookKind::OnTurnPre), HookScope::Granted);
+    }
+
+    #[test]
+    fn reader_keeps_the_stored_scope_string() {
+        let read = |v: serde_json::Value| {
+            let c = cfg(json!({"kubeclaw.on_tool_result": {"scope": v, "include_content": true}}));
+            let e = entry_for(&c, HookKind::OnToolResult).cloned().expect("the entry survives");
+            assert!(e.include_content == Some(true), "the other member survives");
+            e.scope
+        };
+        assert_eq!(read(json!("own_runs")).as_deref(), Some("own_runs"));
+        assert_eq!(read(json!("granted")).as_deref(), Some("granted"));
+        assert_eq!(read(json!("all")).as_deref(), Some("all"));
+        assert_eq!(read(json!("everyone")).as_deref(), Some("everyone"), "an unknown string is kept as stored");
+        assert_eq!(read(json!("")).as_deref(), Some(""));
+        for non_string in [json!(7), json!(null), json!({"a": 1}), json!(true), json!(["all"])] {
+            assert_eq!(read(non_string.clone()).as_deref(), Some(""), "{non_string}: a non-string is the empty string");
         }
+        // a non-guard entry keeps its stored value too (it is inert: scope_for ignores it)
+        let seeded = cfg(json!({"kubeclaw.on_attachment": {"scope": "own_runs"}}));
+        assert_eq!(entry_for(&seeded, HookKind::OnAttachment).and_then(|c| c.scope.as_deref()), Some("own_runs"));
+    }
+
+    #[test]
+    fn roles_guarded_hooks_is_all_or_unknown() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let hooks = s(&["kubeclaw.on_turn_pre", "kubeclaw/on_tool_call", "kubeclaw.on_tool_result", "kubeclaw.on_attachment"]);
+        let case = |config: serde_json::Value| {
+            let c = cfg(config);
+            (roles_guarded_hooks(&hooks, &c), mandatory_guard_hooks(&hooks, &c))
+        };
+        assert_eq!(case(json!({"kubeclaw.on_turn_pre": {"scope": "all"}})), (vec![HookKind::OnTurnPre], vec![HookKind::OnTurnPre]));
+        assert_eq!(case(json!({"kubeclaw.on_turn_pre": {"scope": "al"}})), (vec![HookKind::OnTurnPre], vec![]), "an unknown scope may be all");
+        assert_eq!(case(json!({"kubeclaw.on_tool_call": {"scope": 3}})), (vec![HookKind::OnToolCall], vec![]), "so may a non-string");
+        assert_eq!(case(json!({"kubeclaw.on_turn_pre": {"scope": "own_runs"}})), (vec![HookKind::OnTurnPre], vec![]), "own_runs on a turn hook is unknown");
+        assert_eq!(case(json!({"kubeclaw.on_tool_call": {"scope": "own_runs"}})), (vec![], vec![]), "own_runs needs no roles");
+        assert_eq!(case(json!({"kubeclaw.on_tool_result": {"scope": "granted"}})), (vec![], vec![]));
+        assert_eq!(case(json!({"kubeclaw.on_turn_reply": {"scope": "all"}})), (vec![], vec![]), "an undeclared hook has no effect");
+        assert_eq!(case(json!({"kubeclaw.on_attachment": {"scope": "all"}})), (vec![], vec![]), "a non-guard has no effect");
+        assert_eq!(
+            case(json!({
+                "kubeclaw/on_tool_result": {"scope": "all"}, "kubeclaw.on_tool_call": {"scope": "x"}, "kubeclaw.on_turn_pre": {"scope": "granted"},
+            })),
+            (vec![HookKind::OnToolResult, HookKind::OnToolCall], vec![HookKind::OnToolResult]),
+            "HookKind::ALL order"
+        );
+        assert!(roles_guarded_hooks(&s(&[]), &cfg(json!({"kubeclaw.on_turn_pre": {"scope": "x"}}))).is_empty());
+    }
+
+    #[test]
+    fn hook_scope_as_str_values() {
+        assert_eq!(HookScope::Granted.as_str(), "granted");
+        assert_eq!(HookScope::All.as_str(), "all");
+        assert_eq!(HookScope::OwnRuns.as_str(), "own_runs");
+        assert_eq!(HookScope::Unknown.as_str(), "unknown");
     }
 
     #[test]
@@ -427,20 +546,6 @@ mod tests {
         assert_eq!(all.scope.as_deref(), Some("all"));
         assert_eq!(serde_json::to_value(&all).unwrap(), json!({"scope": "all", "on_error": "closed"}));
         assert!(serde_json::from_value::<HookConfig>(json!({"scope": "all", "bogus": 1})).is_err(), "deny_unknown_fields still holds");
-        assert_eq!(HookScope::All.as_str(), "all");
-        assert_eq!(HookScope::Granted.as_str(), "granted");
-    }
-
-    #[test]
-    fn a_malformed_stored_scope_reads_as_granted() {
-        for bad in [json!("All"), json!(7), json!(true), json!(null), json!(["all"])] {
-            let c = cfg(json!({"kubeclaw.on_tool_result": {"scope": bad.clone(), "include_content": true}}));
-            assert_eq!(scope_for(&c, HookKind::OnToolResult), HookScope::Granted, "{bad}");
-            assert!(include_content_for(&c, HookKind::OnToolResult), "{bad}: the other member survives");
-        }
-        // positive control: the reader does keep a well-formed value
-        let ok = cfg(json!({"kubeclaw.on_tool_result": {"scope": "all"}}));
-        assert_eq!(scope_for(&ok, HookKind::OnToolResult), HookScope::All);
     }
 
     #[test]

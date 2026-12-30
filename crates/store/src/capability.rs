@@ -76,7 +76,8 @@ impl CapabilityRow {
         crate::hook_config::on_error_for(&self.hook_config, kind)
     }
 
-    /// Who this capability's `kind` guard hook runs for (`hook_config.scope`; `Granted` unless exactly `"all"` on a guard kind).
+    /// Who this capability's `kind` guard hook runs for (`hook_config.scope`, read by `hook_config::scope_for`: `Granted` when unset,
+    /// `Unknown` for a stored value a guard kind cannot read).
     pub fn hook_scope(&self, kind: crate::hook_names::HookKind) -> crate::hook_config::HookScope {
         crate::hook_config::scope_for(&self.hook_config, kind)
     }
@@ -223,11 +224,20 @@ mod tests {
         let row = into_row((
             "g".to_string(),
             "http://g/mcp".to_string(),
-            vec!["kubeclaw.on_turn_pre".to_string(), "kubeclaw.on_tool_call".to_string()],
+            vec![
+                "kubeclaw.on_turn_pre".to_string(),
+                "kubeclaw.on_tool_call".to_string(),
+                "kubeclaw/on_tool_result".to_string(),
+                "kubeclaw.on_turn_reply".to_string(),
+            ],
             vec![],
             serde_json::json!({}),
             None,
-            serde_json::json!({"kubeclaw.on_turn_pre": {"scope": "all"}}),
+            serde_json::json!({
+                "kubeclaw.on_turn_pre": {"scope": "all"},
+                "kubeclaw/on_tool_result": {"scope": "own_runs"},
+                "kubeclaw.on_turn_reply": {"scope": "everyone"},
+            }),
             serde_json::json!([]),
             serde_json::json!([]),
             None,
@@ -236,6 +246,8 @@ mod tests {
         ));
         assert_eq!(row.hook_scope(HookKind::OnTurnPre), HookScope::All);
         assert_eq!(row.hook_scope(HookKind::OnToolCall), HookScope::Granted, "a hook without an entry is granted");
+        assert_eq!(row.hook_scope(HookKind::OnToolResult), HookScope::OwnRuns);
+        assert_eq!(row.hook_scope(HookKind::OnTurnReply), HookScope::Unknown, "an unreadable scope is its own value");
     }
 
     #[test]

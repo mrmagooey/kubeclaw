@@ -2275,8 +2275,8 @@ fn skip_row(
 }
 
 /// Whether a hook row is in scope for the guarded principal. `All` is in scope for everyone and NEVER asks `granted` (no
-/// `authorize` call, so no `capability:<guard>` authz row and no `GuardAuthz` entry); `Granted` asks it. The one place the two
-/// scope values differ.
+/// `authorize` call, so no `capability:<guard>` authz row and no `GuardAuthz` entry); `Granted` and `OwnRuns` ask it. `Unknown` is in
+/// scope for everyone without asking, so a reply plan keeps the row.
 pub(crate) async fn row_in_scope<F, Fut>(scope: HookScope, granted: F) -> anyhow::Result<bool>
 where
     F: FnOnce() -> Fut,
@@ -2284,7 +2284,8 @@ where
 {
     match scope {
         HookScope::All => Ok(true),
-        HookScope::Granted => granted().await,
+        HookScope::Granted | HookScope::OwnRuns => granted().await,
+        HookScope::Unknown => Ok(true),
     }
 }
 
