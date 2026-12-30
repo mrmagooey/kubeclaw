@@ -1006,6 +1006,7 @@ delays later messages of the same session from being accepted, at most 30 s, aft
   | `conversation_busy` | the conversation's queue is full (8 waiting) or you already have 4 waiting; try again shortly (one user-facing text for both reasons) | yes |
   | `turn_cancelled` | this message's turn was cancelled (running or queued) | yes |
   | `turn_timed_out` | the turn exceeded the install's time limit and was stopped | yes |
+  | `turn_round_trip_limit` | the turn reached its limit of 25 model and tool round trips and stopped; the message says so and names the background tasks it started that are still running | yes |
   | `nothing_to_cancel` | your CANCEL found nothing of yours running or queued | yes |
   | `cancel_not_supported` | CANCEL is not available on this channel (see below) | yes |
   | `approval_control_not_supported` | an APPROVE or DENY control on a channel whose scheme does not cover `control` (`matrix_event`, `signed_webhook`); reply with `/approve` or `/deny` text instead. The message is `approval controls are not available on this channel; reply with /approve or /deny` | yes |
