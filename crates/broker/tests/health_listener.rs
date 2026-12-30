@@ -8,10 +8,14 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kubeclaw_test_support::ports::{reserve_port, ReservedPort};
+
 struct Broker {
     child: Child,
     addr: String,
     health: String,
+    /// The ports the broker was given, held until it is killed (after `drop`).
+    _ports: [ReservedPort; 3],
     _dir: tempfile::TempDir,
 }
 
@@ -20,14 +24,6 @@ impl Drop for Broker {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// One `GET path` with `Connection: close`; the whole response, or `None` when the connection fails.
@@ -41,7 +37,7 @@ fn get(addr: &str, path: &str) -> Option<String> {
     Some(out)
 }
 
-fn spawn(dir: &tempfile::TempDir, addr: &str, health: &str) -> Child {
+fn spawn(dir: &tempfile::TempDir, addr: &str, health: &str, internal: &str) -> Child {
     let catalog = dir.path().join("catalog.json");
     std::fs::write(&catalog, r#"{"entries":[]}"#).unwrap();
     let keyring = dir.path().join("keyring.json");
@@ -59,10 +55,7 @@ fn spawn(dir: &tempfile::TempDir, addr: &str, health: &str) -> Child {
         .env("KUBECLAW_SECRETS_DIR", dir.path())
         .env("KUBECLAW_BROKER_BIND", addr)
         .env("KUBECLAW_BROKER_HEALTH_BIND", health)
-        .env(
-            "KUBECLAW_INTERNAL_LISTEN",
-            format!("127.0.0.1:{}", free_port()),
-        )
+        .env("KUBECLAW_INTERNAL_LISTEN", internal)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -71,13 +64,14 @@ fn spawn(dir: &tempfile::TempDir, addr: &str, health: &str) -> Child {
 
 fn start_broker() -> Broker {
     let dir = tempfile::tempdir().unwrap();
-    let addr = format!("127.0.0.1:{}", free_port());
-    let health = format!("127.0.0.1:{}", free_port());
-    let child = spawn(&dir, &addr, &health);
+    let ports = [reserve_port(), reserve_port(), reserve_port()];
+    let [addr, health, internal] = [0, 1, 2].map(|i| ports[i].addr().to_string());
+    let child = spawn(&dir, &addr, &health, &internal);
     let mut b = Broker {
         child,
         addr,
         health,
+        _ports: ports,
         _dir: dir,
     };
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -112,8 +106,13 @@ fn a_clash_on_the_health_port_is_a_startup_error_naming_the_variable() {
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let health = taken.local_addr().unwrap().to_string();
     let dir = tempfile::tempdir().unwrap();
-    let addr = format!("127.0.0.1:{}", free_port());
-    let mut child = spawn(&dir, &addr, &health);
+    let (addr, internal) = (reserve_port(), reserve_port());
+    let mut child = spawn(
+        &dir,
+        &addr.addr().to_string(),
+        &health,
+        &internal.addr().to_string(),
+    );
     let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
         if let Some(st) = child.try_wait().unwrap() {
@@ -139,8 +138,13 @@ fn a_clash_on_the_health_port_is_a_startup_error_naming_the_variable() {
 #[test]
 fn an_unparsable_health_bind_is_a_startup_error_naming_the_variable() {
     let dir = tempfile::tempdir().unwrap();
-    let addr = format!("127.0.0.1:{}", free_port());
-    let mut child = spawn(&dir, &addr, "not-an-address");
+    let (addr, internal) = (reserve_port(), reserve_port());
+    let mut child = spawn(
+        &dir,
+        &addr.addr().to_string(),
+        "not-an-address",
+        &internal.addr().to_string(),
+    );
     let st = child.wait().unwrap();
     let mut err = String::new();
     child

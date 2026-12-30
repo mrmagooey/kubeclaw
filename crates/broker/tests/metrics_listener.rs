@@ -6,9 +6,13 @@ use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use kubeclaw_test_support::ports::{reserve_port, ReservedPort};
+
 struct Broker {
     child: Child,
     addr: String,
+    /// The ports the broker was given, held until it is killed (after `drop`).
+    _ports: [ReservedPort; 2],
     _dir: tempfile::TempDir,
 }
 
@@ -19,10 +23,6 @@ impl Drop for Broker {
     }
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
 fn spawn(metrics_bind: Option<&str>) -> Broker {
     let dir = tempfile::tempdir().unwrap();
     let catalog = dir.path().join("catalog.json");
@@ -30,21 +30,22 @@ fn spawn(metrics_bind: Option<&str>) -> Broker {
     let keyring = dir.path().join("keyring.json");
     let init = Command::new(env!("CARGO_BIN_EXE_kubeclaw-broker")).arg("init-keyring").arg(&keyring).output().unwrap();
     assert!(init.status.success());
-    let addr = format!("127.0.0.1:{}", free_port());
+    let ports = [reserve_port(), reserve_port()];
+    let addr = ports[0].addr().to_string();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_kubeclaw-broker"));
     cmd.env("KUBECLAW_CATALOG_PATH", &catalog)
         .env("KUBECLAW_KEYRING_PATH", &keyring)
         .env("KUBECLAW_SECRETS_DIR", dir.path())
         .env("KUBECLAW_BROKER_BIND", &addr)
         .env("KUBECLAW_BROKER_HEALTH_BIND", "127.0.0.1:0")
-        .env("KUBECLAW_INTERNAL_LISTEN", format!("127.0.0.1:{}", free_port()))
+        .env("KUBECLAW_INTERNAL_LISTEN", ports[1].addr().to_string())
         .env_remove("KUBECLAW_BROKER_METRICS_BIND")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(v) = metrics_bind {
         cmd.env("KUBECLAW_BROKER_METRICS_BIND", v);
     }
-    Broker { child: cmd.spawn().unwrap(), addr, _dir: dir }
+    Broker { child: cmd.spawn().unwrap(), addr, _ports: ports, _dir: dir }
 }
 
 fn http(addr: &str, request: &str) -> Option<String> {
@@ -69,7 +70,8 @@ fn wait_serving(b: &mut Broker) {
 
 #[test]
 fn the_metrics_listener_serves_when_the_variable_is_set() {
-    let bind = format!("127.0.0.1:{}", free_port());
+    let reserved = reserve_port();
+    let bind = reserved.addr().to_string();
     let mut b = spawn(Some(&bind));
     wait_serving(&mut b);
     let deadline = Instant::now() + Duration::from_secs(10);

@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 use kubeclaw_broker::envoy::api::envoy::data::accesslog::v3::AccessLogType;
 use kubeclaw_broker::envoy::api::envoy::service::auth::v3::CheckRequest;
 use kubeclaw_broker::envoy::testkit::{
-    deny_response, docker_available, eventually, free_port, ok_response, render, AlsRecord,
-    CheckHandler, EnvoyContainer, Layout, Mounts, Overrides, Ports, ScriptedAuthz, SlotCarrier,
-    StripMode, ENVOY_YAML, LAYOUT, SLOT_CARRIER, STRIP_MODE, WS_REFRESH,
+    deny_response, docker_available, eventually, ok_response, render, reserve_port, AlsRecord,
+    CheckHandler, EnvoyContainer, Layout, Mounts, Overrides, Ports, ReservedPort, ScriptedAuthz,
+    SlotCarrier, StripMode, ENVOY_YAML, LAYOUT, SLOT_CARRIER, STRIP_MODE, WS_REFRESH,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -686,10 +686,16 @@ fn targets(plain: &Upstream, tls: &Upstream, ws: u16, echo: u16) -> Targets {
         tls: tls.port,
         ws,
         echo,
-        closed: free_port(),
+        closed: closed_port(),
         slow: 0,
         slot: None,
     }
+}
+
+/// A loopback port nothing listens on, reserved for the whole test binary so that no other listener can take it.
+fn closed_port() -> u16 {
+    static CLOSED: std::sync::OnceLock<ReservedPort> = std::sync::OnceLock::new();
+    CLOSED.get_or_init(reserve_port).port
 }
 
 fn stat(prom: &str, metric: &str, cluster: &str) -> Option<u64> {

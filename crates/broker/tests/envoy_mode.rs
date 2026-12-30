@@ -10,6 +10,7 @@ use kubeclaw_broker::envoy::api::envoy::service::auth::v3::{
     check_response::HttpResponse,
     AttributeContext, CheckRequest, CheckResponse,
 };
+use kubeclaw_test_support::ports::{reserve_port, ReservedPort};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tonic_health::pb::{
@@ -22,7 +23,9 @@ struct Broker {
     router: u16,
     health: u16,
     main: u16,
-    _dir: tempfile::TempDir,
+    /// Every port the broker was given, held until it is killed (after `drop`).
+    _ports: Vec<ReservedPort>,
+    dir: tempfile::TempDir,
 }
 
 impl Drop for Broker {
@@ -30,14 +33,6 @@ impl Drop for Broker {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn command(dir: &std::path::Path) -> Command {
@@ -74,19 +69,19 @@ async fn start() -> Broker {
 /// SERVING `grpc.health.v1` answer on the authz port.
 async fn start_with(poll: Duration, check_grpc: bool) -> Broker {
     let dir = prepare();
-    let (authz, router, health, main) = (free_port(), free_port(), free_port(), free_port());
+    let ports: Vec<ReservedPort> = (0..5).map(|_| reserve_port()).collect();
+    let [authz, router, health, main, internal] = [0, 1, 2, 3, 4].map(|i| ports[i].port);
+    let stderr = std::fs::File::create(dir.path().join("stderr")).unwrap();
     let child = command(dir.path())
         .env("KUBECLAW_BROKER_AUTHZ_BIND", format!("127.0.0.1:{authz}"))
         .env("KUBECLAW_BROKER_ROUTER_BIND", format!("127.0.0.1:{router}"))
         .env("KUBECLAW_BROKER_HEALTH_BIND", format!("127.0.0.1:{health}"))
-        // Where the Rust plane would listen: nothing may bind it in Envoy mode.
+        // Where the Rust plane would listen: nothing may bind it in Envoy mode. The reservation keeps any other
+        // listener off it too, so a refused connection there can only mean the broker did not bind it.
         .env("KUBECLAW_BROKER_BIND", format!("127.0.0.1:{main}"))
-        .env(
-            "KUBECLAW_INTERNAL_LISTEN",
-            format!("127.0.0.1:{}", free_port()),
-        )
+        .env("KUBECLAW_INTERNAL_LISTEN", format!("127.0.0.1:{internal}"))
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .spawn()
         .expect("spawn kubeclaw-broker");
     let mut b = Broker {
@@ -95,7 +90,8 @@ async fn start_with(poll: Duration, check_grpc: bool) -> Broker {
         router,
         health,
         main,
-        _dir: dir,
+        _ports: ports,
+        dir,
     };
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -117,7 +113,8 @@ async fn start_with(poll: Duration, check_grpc: bool) -> Broker {
             return b;
         }
         if let Some(st) = b.child.try_wait().unwrap() {
-            panic!("broker exited during startup: {st}");
+            let err = std::fs::read_to_string(b.dir.path().join("stderr")).unwrap_or_default();
+            panic!("broker exited during startup: {st}; stderr:\n{err}");
         }
         assert!(Instant::now() < deadline, "broker never served /healthz");
         tokio::time::sleep(poll).await;
@@ -278,21 +275,13 @@ async fn sigterm_exits_zero() {
 #[test]
 fn a_non_loopback_authz_bind_refuses_to_start() {
     let dir = prepare();
+    let [router, health, main, internal] = [(); 4].map(|_| reserve_port());
     let out = command(dir.path())
         .env("KUBECLAW_BROKER_AUTHZ_BIND", "0.0.0.0:18081")
-        .env(
-            "KUBECLAW_BROKER_ROUTER_BIND",
-            format!("127.0.0.1:{}", free_port()),
-        )
-        .env(
-            "KUBECLAW_BROKER_HEALTH_BIND",
-            format!("127.0.0.1:{}", free_port()),
-        )
-        .env("KUBECLAW_BROKER_BIND", format!("127.0.0.1:{}", free_port()))
-        .env(
-            "KUBECLAW_INTERNAL_LISTEN",
-            format!("127.0.0.1:{}", free_port()),
-        )
+        .env("KUBECLAW_BROKER_ROUTER_BIND", router.addr().to_string())
+        .env("KUBECLAW_BROKER_HEALTH_BIND", health.addr().to_string())
+        .env("KUBECLAW_BROKER_BIND", main.addr().to_string())
+        .env("KUBECLAW_INTERNAL_LISTEN", internal.addr().to_string())
         .output()
         .unwrap();
     assert!(!out.status.success(), "must exit non-zero");

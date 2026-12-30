@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -99,15 +99,41 @@ pub fn docker_available() -> Result<(), String> {
     Ok(())
 }
 
-/// A free loopback TCP port (bound and released; racy by nature, fine for tests).
-pub fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-    l.local_addr().expect("addr").port()
+/// A loopback port held for a child process (or a container on the host network) to bind, for as long as this value
+/// lives.
+///
+/// Binding port 0 and closing the socket before the child binds (a plain `free_port()`) is a race: the kernel may hand
+/// the same port to a parallel test, or use it as the source port of an outgoing connection, before the child binds it.
+/// A child that cannot bind exits, and a test that expects nothing to listen on the port finds the other test's
+/// listener there.
+///
+/// This socket is bound with SO_REUSEADDR and never listens. Linux then keeps the port out of every automatic choice
+/// (`bind` to port 0 and the source port of `connect`), while a child that binds the same address explicitly with
+/// SO_REUSEADDR (tokio's and std's `TcpListener::bind` both set it, and so does Envoy) still succeeds and listens.
+/// Until something listens there, a connection to the port is refused, as to a free port.
+#[derive(Debug)]
+pub struct ReservedPort {
+    pub port: u16,
+    _socket: tokio::net::TcpSocket,
+}
+
+/// Reserves a free loopback port (see [`ReservedPort`]). Needs no runtime.
+pub fn reserve_port() -> ReservedPort {
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+    socket.set_reuseaddr(true).expect("SO_REUSEADDR");
+    socket
+        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("bind 127.0.0.1:0");
+    let port = socket.local_addr().expect("local_addr").port();
+    ReservedPort {
+        port,
+        _socket: socket,
+    }
 }
 
 /// The listener ports of one test instance (Envoy's http, proxy, stats and health; the broker's authz, router and
-/// health).
-#[derive(Clone, Copy, Debug)]
+/// health), reserved (see [`ReservedPort`]) until the last clone of this value is dropped.
+#[derive(Clone, Debug)]
 pub struct Ports {
     pub http: u16,
     pub proxy: u16,
@@ -117,23 +143,19 @@ pub struct Ports {
     pub router: u16,
     /// The broker's own health listener (Envoy mode), not Envoy's `health`.
     pub broker_health: u16,
+    _held: Arc<[ReservedPort]>,
 }
 
-/// `n` distinct free loopback ports: every listener is held until all are drawn, so no two draws can be equal.
-pub fn distinct_free_ports<const N: usize>() -> [u16; N] {
-    let held: Vec<TcpListener> = (0..N)
-        .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind"))
-        .collect();
-    let mut out = [0u16; N];
-    for (slot, l) in out.iter_mut().zip(&held) {
-        *slot = l.local_addr().expect("addr").port();
-    }
-    out
+/// `N` reserved loopback ports. Each stays held while the next is drawn, so no two are equal.
+pub fn reserve_ports<const N: usize>() -> [ReservedPort; N] {
+    std::array::from_fn(|_| reserve_port())
 }
 
 impl Ports {
     pub fn new() -> Ports {
-        let [http, proxy, stats, health, authz, router, broker_health] = distinct_free_ports();
+        let held = reserve_ports::<7>();
+        let [http, proxy, stats, health, authz, router, broker_health] =
+            held.each_ref().map(|r| r.port);
         Ports {
             http,
             proxy,
@@ -142,6 +164,7 @@ impl Ports {
             authz,
             router,
             broker_health,
+            _held: Arc::new(held),
         }
     }
     /// Where a CONNECT client dials (`LAYOUT` decides; later tasks read only this).
@@ -919,7 +942,7 @@ pub fn pending_periodic_count(wire: &[Vec<u8>], needle: &str) -> usize {
 mod tests {
     use super::*;
 
-    /// The ports of one start never collide with each other (B-I3): all listeners are held until every port is
+    /// The ports of one start never collide with each other (B-I3): every reservation is held until every port is
     /// drawn. (A collision of independent bind-and-release draws is a matter of chance, so this repeats.)
     #[test]
     fn the_ports_of_one_instance_are_distinct() {
@@ -937,8 +960,26 @@ mod tests {
             let set: std::collections::HashSet<u16> = all.into_iter().collect();
             assert_eq!(set.len(), all.len(), "{all:?}");
         }
-        let many: [u16; 64] = distinct_free_ports();
-        let set: std::collections::HashSet<u16> = many.into_iter().collect();
+        let many = reserve_ports::<64>();
+        let set: std::collections::HashSet<u16> = many.iter().map(|r| r.port).collect();
         assert_eq!(set.len(), 64);
+    }
+
+    /// A reserved port refuses connections, is never handed out by a bind to port 0, and is still bindable by the
+    /// child it is meant for.
+    #[test]
+    fn a_reserved_port_is_kept_for_an_explicit_bind() {
+        let r = reserve_port();
+        let addr = SocketAddr::from(([127, 0, 0, 1], r.port));
+        assert!(std::net::TcpStream::connect(addr).is_err());
+        let others: Vec<std::net::TcpListener> = (0..2000)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        assert!(others
+            .iter()
+            .all(|l| l.local_addr().unwrap().port() != r.port));
+        let child = std::net::TcpListener::bind(addr).expect("the explicit bind succeeds");
+        std::net::TcpStream::connect(addr).expect("and listens");
+        drop(child);
     }
 }

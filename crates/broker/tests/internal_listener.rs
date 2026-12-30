@@ -10,12 +10,15 @@ use std::time::{Duration, Instant};
 
 use kubeclaw_broker::token::secret_admin_op_hash;
 use kubeclaw_broker::{InternalSecretWrite, KeyRing, INTERNAL_TOKEN_HEADER};
+use kubeclaw_test_support::ports::{reserve_port, ReservedPort};
 
 struct Broker {
     child: Child,
     main_addr: String,
     internal_addr: String,
     ring: KeyRing,
+    /// The ports the broker was given, held until it is killed (after `drop`).
+    _ports: [ReservedPort; 2],
     _dir: tempfile::TempDir,
 }
 
@@ -24,14 +27,6 @@ impl Drop for Broker {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn ensure_crypto_provider() {
@@ -58,8 +53,9 @@ fn start_broker() -> Broker {
     let dir = tempfile::tempdir().unwrap();
     let (catalog, keyring) = prepare(dir.path());
     let ring = KeyRing::load(&keyring).expect("loading the generated keyring");
-    let main_addr = format!("127.0.0.1:{}", free_port());
-    let internal_addr = format!("127.0.0.1:{}", free_port());
+    let ports = [reserve_port(), reserve_port()];
+    let main_addr = ports[0].addr().to_string();
+    let internal_addr = ports[1].addr().to_string();
     let child = Command::new(env!("CARGO_BIN_EXE_kubeclaw-broker"))
         .env("KUBECLAW_CATALOG_PATH", &catalog)
         .env("KUBECLAW_KEYRING_PATH", &keyring)
@@ -77,6 +73,7 @@ fn start_broker() -> Broker {
         main_addr,
         internal_addr,
         ring,
+        _ports: ports,
         _dir: dir,
     };
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -183,7 +180,8 @@ fn sigterm_drains_both_listeners_and_exits_zero() {
 fn a_taken_internal_port_fails_startup_with_exit_one() {
     let dir = tempfile::tempdir().unwrap();
     let (catalog, keyring) = prepare(dir.path());
-    let clash = format!("127.0.0.1:{}", free_port());
+    let reserved = reserve_port();
+    let clash = reserved.addr().to_string();
     let out = Command::new(env!("CARGO_BIN_EXE_kubeclaw-broker"))
         .env("KUBECLAW_CATALOG_PATH", &catalog)
         .env("KUBECLAW_KEYRING_PATH", &keyring)
