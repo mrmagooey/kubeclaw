@@ -2718,7 +2718,11 @@ fn put_echo_rule<'a>(
 
 /// Best-effort delete of both C6 rule names, so a rule a SIGKILLed run left behind cannot skew the test.
 fn clear_c6_rules(admin: &Admin) {
-    for name in ["c6-nested-withhold", "c6-nested-unflagged"] {
+    for name in [
+        "c6-nested-withhold",
+        "c6-nested-unflagged",
+        "c6-nested-redact",
+    ] {
         let _ = admin.cli(&["tool-output-rule", "delete", name]);
     }
 }
@@ -2766,6 +2770,10 @@ fn nested_withhold_rule_hides_a_callee_result_from_the_caller() -> Result<()> {
         !v.to_string().contains("nested-secret") && !v.to_string().contains("c6-nested-withhold"),
         "neither the match nor the rule name reaches the caller: {v}"
     );
+    assert_eq!(
+        v["result"]["_meta"]["kubeclaw/filtered"], true,
+        "a withheld nested result is marked filtered: {v}"
+    );
 
     let (s, v) = mcp_post(
         &token,
@@ -2803,6 +2811,10 @@ fn rule_without_the_flag_does_not_until_the_flag_is_set() -> Result<()> {
             json!({"echo": "has nested-secret inside"}),
             "an unflagged rule leaves the nested result alone: {v}"
         );
+        assert!(
+            v["result"].get("_meta").is_none(),
+            "an untouched nested result carries no filtered mark: {v}"
+        );
         std::thread::sleep(Duration::from_secs(1));
     }
 
@@ -2822,6 +2834,66 @@ fn rule_without_the_flag_does_not_until_the_flag_is_set() -> Result<()> {
     assert!(
         v["result"].get("structuredContent").is_none(),
         "a withheld result keeps no structuredContent: {v}"
+    );
+    assert_eq!(
+        v["result"]["_meta"]["kubeclaw/filtered"], true,
+        "once the rule applies, the result is marked filtered: {v}"
+    );
+    Ok(())
+}
+
+/// A `redact` rule flagged `apply_to_nested` rewrites the matched text in both the content block and `structuredContent`, and the
+/// result is marked `_meta["kubeclaw/filtered"]` without naming the rule. Control: the unmatched call carries no mark.
+#[test]
+fn nested_redact_rule_marks_the_result_filtered() -> Result<()> {
+    summarise_ready()?;
+    echo_ready()?;
+    let admin = Admin::start("mcp-nested-redact")?;
+    clear_c6_rules(&admin);
+    let _restore = RestoreSummarise(&admin);
+    let (token, _svc, _hw) = echo_service_token(&admin, "mcp-nested-redact")?;
+    let _rule = put_echo_rule(&admin, "c6-nested-redact", "redact", Some(true))?;
+
+    let v = wait_until(
+        "the nested redaction",
+        Duration::from_secs(30),
+        Duration::from_secs(1),
+        || {
+            let v = nested_secret_call(&token)?;
+            Ok(result_text(&v).contains("[redacted]").then_some(v))
+        },
+        || "the call stayed unredacted".to_string(),
+    )?;
+    assert_eq!(result_text(&v), "has [redacted] inside", "{v}");
+    assert_eq!(
+        v["result"]["structuredContent"],
+        json!({"echo": "has [redacted] inside"}),
+        "{v}"
+    );
+    assert_eq!(
+        v["result"]["_meta"],
+        json!({"kubeclaw/filtered": true}),
+        "{v}"
+    );
+    assert!(
+        !v.to_string().contains("nested-secret") && !v.to_string().contains("c6-nested-redact"),
+        "neither the match nor the rule name reaches the caller: {v}"
+    );
+
+    let (s, v) = mcp_post(
+        &token,
+        "tools/call",
+        json!({"name": "echo__structured_echo", "arguments": {"value": "plain"}}),
+    )?;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        v["result"]["structuredContent"],
+        json!({"echo": "plain"}),
+        "{v}"
+    );
+    assert!(
+        v["result"].get("_meta").is_none(),
+        "an unmatched result carries no filtered mark: {v}"
     );
     Ok(())
 }
