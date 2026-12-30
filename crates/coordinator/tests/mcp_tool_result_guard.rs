@@ -1911,20 +1911,21 @@ async fn timed_call(w: &W) -> (u16, Value, Duration) {
     (status, r, started.elapsed())
 }
 
-/// The dial may run to one second before the request deadline: a callee that answers there leaves the guards less than their
-/// budget, and the result phase's stretch gives it back.
+/// The dial may run to one second before the request deadline: a callee that answers late leaves the guards less than their
+/// budget, and the result phase's stretch gives it back. Slack: the 3.5 s callee is 1.5 s inside the dial's 5 s bound; the guard's
+/// 4 s answer is 2 s inside its 6 s budget and ends 1.5 s past the base deadline (what the stretch must cover).
 #[tokio::test]
 async fn a_callee_answer_at_the_deadline_still_gets_its_guard_time() {
-    let slow_callee = || base().with_delay(&ep("echo"), Duration::from_millis(2700));
-    // control: with no result guard, the answer 1.3 s inside the 4 s deadline reaches the caller
-    let w = world_deadline(Duration::from_secs(4), &[], slow_callee()).await;
+    let slow_callee = || base().with_delay(&ep("echo"), Duration::from_millis(3500));
+    // control: with no result guard, the answer 2.5 s inside the 6 s deadline reaches the caller
+    let w = world_deadline(Duration::from_secs(6), &[], slow_callee()).await;
     let (status, r, _) = timed_call(&w).await;
     assert_eq!((status, r), (200, echoed()));
-    // a guard (3 s budget) that takes 2 s after it: past the base deadline, so only the stretch lets its verdict apply
-    let fake = denies(slow_callee(), "gr").with_delay(&ep("gr"), Duration::from_secs(2));
+    // a guard (6 s budget) that takes 4 s after it: past the base deadline, so only the stretch lets its verdict apply
+    let fake = denies(slow_callee(), "gr").with_delay(&ep("gr"), Duration::from_secs(4));
     let w = world_deadline(
-        Duration::from_secs(4),
-        &[rg("gr", json!({"budget_secs": 3}))],
+        Duration::from_secs(6),
+        &[rg("gr", json!({"budget_secs": 6}))],
         fake,
     )
     .await;
@@ -1932,16 +1933,17 @@ async fn a_callee_answer_at_the_deadline_still_gets_its_guard_time() {
     assert_eq!(status, 200, "the verdict, not gateway_timeout: {r}");
     assert_eq!(r, withheld_text(DENIED));
     assert!(
-        took > Duration::from_secs(4),
+        took > Duration::from_millis(7500),
         "positive control: the guard answered past the base deadline: {took:?}"
     );
     assert_eq!((guard_dials(&w, "gr"), callee_dials(&w)), (1, 1));
 }
 
-/// A guard that takes longer than the whole request deadline, inside its own budget, still has its verdict applied.
+/// A guard that takes longer than the whole request deadline, inside its own budget, still has its verdict applied. Slack: the 4.5 s
+/// answer ends 1.5 s past the 3 s base deadline and far inside the 30 s budget.
 #[tokio::test]
 async fn a_slow_guard_inside_its_budget_returns_its_verdict_not_a_gateway_timeout() {
-    let fake = denies(base(), "gr").with_delay(&ep("gr"), Duration::from_secs(4));
+    let fake = denies(base(), "gr").with_delay(&ep("gr"), Duration::from_millis(4500));
     let w = world_deadline(
         Duration::from_secs(3),
         &[rg("gr", json!({"budget_secs": 30}))],
@@ -1952,24 +1954,26 @@ async fn a_slow_guard_inside_its_budget_returns_its_verdict_not_a_gateway_timeou
     assert_eq!(status, 200, "not a 504: {r}");
     assert_eq!(r, withheld_text(DENIED));
     assert!(
-        took > Duration::from_secs(4),
+        took > Duration::from_millis(4500),
         "positive control: the guard outlasted the base deadline: {took:?}"
     );
 }
 
 /// A guard over its budget, after a callee that answered just inside the deadline, is a closed failure (withheld, not a 504) or,
-/// with `on_error: open`, skipped; either way the call ends at the guard's budget, not at the stretched deadline.
+/// with `on_error: open`, skipped; either way the call ends at the guard's budget, not at the stretched deadline. Slack: the 3.5 s
+/// callee is 1.5 s inside the dial's 5 s bound; the budget ends at about 7.5 s, 1.5 s past the 6 s base deadline, 3.5 s before the
+/// upper bound and well before the 14 s stretched deadline or the guard's 30 s answer.
 #[tokio::test]
 async fn a_guard_over_its_budget_is_a_closed_failure_and_the_call_ends_cleanly() {
     for open in [false, true] {
-        let mut cfg = json!({"budget_secs": 2});
+        let mut cfg = json!({"budget_secs": 4});
         if open {
             cfg["on_error"] = json!("open");
         }
         let fake = passes(base(), "gr")
-            .with_delay(&ep("echo"), Duration::from_millis(2700))
+            .with_delay(&ep("echo"), Duration::from_millis(3500))
             .with_delay(&ep("gr"), Duration::from_secs(30));
-        let w = world_deadline(Duration::from_secs(4), &[rg("gr", cfg)], fake).await;
+        let w = world_deadline(Duration::from_secs(6), &[rg("gr", cfg)], fake).await;
         let (status, r, took) = timed_call(&w).await;
         assert_eq!(status, 200, "open={open}: a clean result, not a 504: {r}");
         let want = if open {
@@ -1979,11 +1983,11 @@ async fn a_guard_over_its_budget_is_a_closed_failure_and_the_call_ends_cleanly()
         };
         assert_eq!(r, want, "open={open}");
         assert!(
-            took > Duration::from_secs(4),
+            took > Duration::from_millis(7500),
             "open={open}: positive control, the guard's budget ran past the base deadline: {took:?}"
         );
         assert!(
-            took < Duration::from_secs(7),
+            took < Duration::from_secs(11),
             "open={open}: ended at the guard's budget, not the guard's answer or the stretched deadline: {took:?}"
         );
         let rows = guard_rows(&w).await;
@@ -2070,14 +2074,14 @@ async fn a_callee_answer_longer_than_the_default_timeout_keeps_both_stretches() 
     let w = extended_world(vec![], slow_callee()).await;
     let (status, r, _) = timed_call(&w).await;
     assert_eq!((status, r), (200, echoed()));
-    // then a guard that takes 3.5 s of its 5 s budget, longer than the 3 s the request has left after the dial
-    let fake = denies(slow_callee(), "gr").with_delay(&ep("gr"), Duration::from_millis(3500));
-    let w = extended_world(vec![rg("gr", json!({"budget_secs": 5}))], fake).await;
+    // then a guard that takes 4.5 s of its 6 s budget, 1.5 s longer than the 3 s the request has left after the dial
+    let fake = denies(slow_callee(), "gr").with_delay(&ep("gr"), Duration::from_millis(4500));
+    let w = extended_world(vec![rg("gr", json!({"budget_secs": 6}))], fake).await;
     let (status, r, took) = timed_call(&w).await;
     assert_eq!(status, 200, "not a 504: {r}");
     assert_eq!(r, withheld_text(DENIED));
     assert!(
-        took > Duration::from_millis(6500),
+        took > Duration::from_millis(8000),
         "positive control: both waits ran past what one deadline gave: {took:?}"
     );
     assert!(
