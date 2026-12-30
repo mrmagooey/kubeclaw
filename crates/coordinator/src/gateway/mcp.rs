@@ -837,7 +837,8 @@ async fn tools_call_steps(
     out
 }
 
-/// C8: a service-mode call, or a task-mode call on a task delegation fetched with the capability's own service token, from a capability that declares an `on_tool_call` hook (any scope, granted guards included)
+/// C8: a service-mode call, or a task-mode call on a task delegation fetched with the capability's own service token, from a capability that declares a hook the nested
+/// guard phases dispatch (`on_tool_call` or `on_tool_result`, any scope, granted guards included; see [`declares_a_nested_guard`])
 /// must carry the `guard_hops` claim, which only a delegation minted for a guard's hook call (or derived from one) has. Without it the
 /// call is the guard's OWN service token (or a task delegation fetched with it), which would reset the hop count and let a guard chain
 /// run unbounded: refused 403 `guard_hops_required`. Turn mode is not gated; it needs a live user turn. Applies only with the switch on.
@@ -851,9 +852,7 @@ async fn guard_hops_gate(state: &GatewayState, claims: &DelegationClaims, princi
     let run = run_of(claims);
     let guarded = match claims.via.split_once(':') {
         Some(("capability", name)) => match registry::get_capability(&state.pool, name).await {
-            Ok(m) => m.is_some_and(|m| {
-                kubeclaw_store::hook_names::declared_spelling(&m.hooks, kubeclaw_store::hook_names::HookKind::OnToolCall).is_some()
-            }),
+            Ok(m) => m.is_some_and(|m| declares_a_nested_guard(&m.hooks)),
             Err(e) => {
                 tracing::error!(error = ?e, "gateway manifest read failed");
                 return Err(Reason::Internal);
@@ -865,6 +864,14 @@ async fn guard_hops_gate(state: &GatewayState, claims: &DelegationClaims, princi
         return Err(refuse(state, principal, &claims.via, "mcp:tools/call", Reason::GuardHopsRequired, run).await);
     }
     Ok(())
+}
+
+/// Whether `hooks` declare a hook the nested `/mcp` guard phases dispatch: `on_tool_call` (the call phase) or `on_tool_result` (the
+/// result phase), either spelling. A call such a capability makes while it is being called as a guard of either phase must carry the
+/// hop count it was handed, or two guards could call each other without bound.
+fn declares_a_nested_guard(hooks: &[String]) -> bool {
+    use kubeclaw_store::hook_names::{declared_spelling, HookKind};
+    [HookKind::OnToolCall, HookKind::OnToolResult].into_iter().any(|k| declared_spelling(hooks, k).is_some())
 }
 
 /// Steps 4-13 of a call whose callee is known.
@@ -2032,6 +2039,16 @@ mod tests {
         assert_eq!(guarded_value(noted.clone(), hooks::ToolResultVerdict::Pass, Filtered::None, Some("zz")), noted, "once");
         let replaced = guarded_value(noted, hooks::ToolResultVerdict::Replaced("new".into()), Filtered::None, Some("zz"));
         assert_eq!(replaced["content"], json!([note, {"type": "text", "text": "new"}]));
+    }
+
+    #[test]
+    fn a_nested_guard_is_a_call_or_a_result_hook_in_either_spelling() {
+        let h = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for yes in [["kubeclaw.on_tool_call"], ["kubeclaw/on_tool_call"], ["kubeclaw.on_tool_result"], ["kubeclaw/on_tool_result"]] {
+            assert!(declares_a_nested_guard(&h(&yes)), "{yes:?}");
+        }
+        assert!(!declares_a_nested_guard(&h(&["kubeclaw.on_turn_pre", "kubeclaw.on_task_complete"])));
+        assert!(!declares_a_nested_guard(&[]));
     }
 
     #[tokio::test]

@@ -1753,3 +1753,133 @@ async fn a_nested_result_notice_is_dropped_and_counted_in_every_mode() {
         "a notice's text is never logged"
     );
 }
+
+/// A capability that declares only `on_tool_result` is a guard of the nested result phase: a `/mcp` call it makes with its own
+/// service token (or a task delegation fetched with it) carries no hop count, so it is refused `guard_hops_required` like an
+/// `on_tool_call` guard's; only the delegation its hook was handed (hops counted, `guard_chain_too_deep` above the limit) gets through.
+/// Without this two result guards that call `/mcp` while judging would trigger each other without bound.
+#[tokio::test]
+async fn result_only_guards_calling_mcp_with_their_own_tokens_are_refused_guard_hops_required() {
+    let uses = json!({"capabilities": ["echo"]});
+    let guards = [
+        GuardDef {
+            uses: uses.clone(),
+            ..rg("ga", json!({}))
+        },
+        GuardDef {
+            uses,
+            ..rg("gb", json!({}))
+        },
+    ];
+    let w = world(&guards, passes(passes(base(), "ga"), "gb")).await;
+    let mut own = HashMap::new();
+    for g in ["ga", "gb"] {
+        let id = common::seed_service_principal(&w.pool, g).await;
+        common::grant_role(
+            &w.pool,
+            "user",
+            &id.0.to_string(),
+            "invoke",
+            "capability:echo",
+        )
+        .await;
+        let mut c = service_claims(id.0);
+        c.via = format!("capability:{g}");
+        own.insert(
+            g,
+            (
+                id,
+                w.ring
+                    .mint_delegation(&c, Duration::from_secs(120))
+                    .unwrap(),
+            ),
+        );
+    }
+    // the judged call: both result guards run and are handed hop-1 delegations
+    let (_, r) = call(&w).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(
+        (
+            hook_delegation(&w, "ga", RESULT).guard_hops,
+            hook_delegation(&w, "gb", RESULT).guard_hops
+        ),
+        (Some(1), Some(1))
+    );
+    let refused_rows = |w: &W| {
+        let pool = w.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM authz_audit WHERE reason = 'guard_hops_required' AND verdict = 'deny'")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    for g in ["ga", "gb"] {
+        // its own service token: refused before any guard and before the dial
+        let (dials, callee) = (
+            guard_dials(&w, "ga") + guard_dials(&w, "gb"),
+            callee_dials(&w),
+        );
+        let (status, body) = call_raw(w.addr, own[g].1.clone()).await;
+        assert_eq!(status, 403, "{g}: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("guard_hops_required: "),
+            "{g}: {v}"
+        );
+        assert_eq!(
+            (
+                guard_dials(&w, "ga") + guard_dials(&w, "gb"),
+                callee_dials(&w)
+            ),
+            (dials, callee),
+            "{g}"
+        );
+        // a task delegation fetched with its own token (depth 1, its own `via`, no hops): refused the same way
+        let task = common::create_task_row(
+            &w.pool,
+            PrincipalId(w.user),
+            CHAN,
+            "conv",
+            g,
+            &Uuid::new_v4().to_string(),
+            None,
+        )
+        .await;
+        let c = DelegationClaims {
+            cid: None,
+            mode: DelegationMode::Task,
+            turn_id: None,
+            epoch: Some(0),
+            task_id: Some(task.id.0.to_string()),
+            via: format!("capability:{g}"),
+            ..turn_claims(w.user)
+        };
+        let (status, body) = call_raw(
+            w.addr,
+            w.ring
+                .mint_delegation(&c, Duration::from_secs(120))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, 403, "{g} task: {body}");
+        assert!(body.contains("guard_hops_required: "), "{g} task: {body}");
+    }
+    assert_eq!(refused_rows(&w).await, 4, "each refusal is audited");
+    // twins: the delegation the hook was handed passes the gate; a caller that declares no guard hook needs no hops
+    let handed = w
+        .fake
+        .calls_with_delegation()
+        .into_iter()
+        .rev()
+        .find(|((e, _, t), _)| e == &ep("ga") && t == RESULT)
+        .and_then(|(_, d)| d)
+        .unwrap();
+    let (status, r) = call_as(&w, &handed).await;
+    assert_eq!((status, r["isError"].clone()), (200, json!(false)), "{r}");
+    let (status, r) = call_as(&w, &w.service_token).await;
+    assert_eq!((status, r["isError"].clone()), (200, json!(false)), "{r}");
+}
