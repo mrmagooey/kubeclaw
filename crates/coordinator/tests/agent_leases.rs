@@ -865,6 +865,8 @@ async fn an_old_execution_in_the_same_process_is_fenced() {
     // The old execution (0) is still alive, so the spawn is refused and the claim is handed back: pending, no owner, no lease.
     lapse_background_leases(&w.pool).await;
     agent_pass(&w.a).await;
+    // The hand-back is a detached write, so the row may still read `running` and owned right after the pass: wait for it.
+    settled_handed_back(&w.pool).await;
     let (status, execution, resume_count, owner, ..) = execution_state(&w.pool).await;
     assert_eq!((status.as_str(), execution, resume_count, owner), ("pending", 1, 1, None));
     assert!(row_json(&w.pool).await["lease_until"].is_null(), "the hand-back clears the lease");
@@ -951,6 +953,22 @@ async fn a_reclaim_while_the_old_execution_lives_hands_the_claim_back() {
     let ended: u64 = ["completed", "failed", "cancelled", "timed_out"].iter().map(|s| run_metrics::runs_total("general", "background", s)).sum();
     assert_eq!(ended, ended_before, "no run end was recorded");
     assert!(w.a.background.is_agent_inflight(TaskId(task)), "the old execution is still in flight");
+}
+
+/// A pass hands a refused claim back before it returns, and never claims that row again: while the old execution lives, a re-claim
+/// would only be refused and handed back again, so a pass that did not skip it would loop until the old execution ended.
+#[tokio::test]
+async fn a_pass_hands_a_refused_claim_back_once_and_does_not_reclaim_it() {
+    let _s = SERIAL.lock().await;
+    let w = world_with(Duration::from_secs(60), Script::Never, 2).await;
+    freeze(&w.a);
+    lapse_background_leases(&w.pool).await;
+    // The old execution never ends (Script::Never), so only the exclusion lets this pass end.
+    tokio::time::timeout(Duration::from_secs(10), agent_pass(&w.a)).await.expect("the pass ends: the handed-back row is not claimed again");
+    // The hand-back is awaited by the pass: no settling wait.
+    let (status, execution, resume_count, owner, ..) = execution_state(&w.pool).await;
+    assert_eq!((status.as_str(), execution, resume_count, owner), ("pending", 1, 1, None));
+    assert!(w.a.background.is_agent_inflight(TaskId(the_background_row(&w.pool).await.task_id.unwrap())), "the old execution is still in flight");
 }
 
 #[tokio::test]

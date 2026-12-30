@@ -11,9 +11,13 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use kubeclaw_broker::envoy::testkit::{reserve_port, ReservedPort};
+
 struct Broker {
     child: Child,
     addr: String,
+    /// The ports the broker was given, held until it is killed (after `drop`).
+    _ports: [ReservedPort; 2],
     _dir: tempfile::TempDir,
 }
 
@@ -22,14 +26,6 @@ impl Drop for Broker {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn prepare(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -45,21 +41,19 @@ fn prepare(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     (catalog, keyring)
 }
 
-fn command(dir: &Path, addr: &str) -> Command {
+/// A broker command listening on `ports[0]` (the main listener) and `ports[1]` (the internal one).
+fn command(dir: &Path, ports: &[ReservedPort; 2]) -> Command {
     let (catalog, keyring) = prepare(dir);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_kubeclaw-broker"));
     cmd.env("KUBECLAW_CATALOG_PATH", &catalog)
         .env("KUBECLAW_KEYRING_PATH", &keyring)
         .env("KUBECLAW_SECRETS_DIR", dir)
-        .env("KUBECLAW_BROKER_BIND", addr)
+        .env("KUBECLAW_BROKER_BIND", ports[0].addr().to_string())
         .env("KUBECLAW_BROKER_HEALTH_BIND", "127.0.0.1:0")
         // Required at startup once the backend is not `file` (spec §4.4); any valid CIDR list.
         .env("KUBECLAW_INTERNAL_RANGES", "10.244.0.0/16,10.96.0.0/12")
         // Task 4 adds a second listener; keep parallel test binaries off the fixed 8444.
-        .env(
-            "KUBECLAW_INTERNAL_LISTEN",
-            format!("127.0.0.1:{}", free_port()),
-        )
+        .env("KUBECLAW_INTERNAL_LISTEN", ports[1].addr().to_string())
         .env("KUBECLAW_SECRET_BACKEND", "kubernetes")
         .env("HOME", dir)
         .env_remove("KUBERNETES_SERVICE_HOST")
@@ -84,10 +78,10 @@ fn write_kubeconfig(dir: &Path, server: &str) -> std::path::PathBuf {
 #[test]
 fn the_binary_boots_and_serves_with_a_kubernetes_client_and_no_installed_provider() {
     let dir = tempfile::tempdir().unwrap();
-    let addr = format!("127.0.0.1:{}", free_port());
+    let ports = [reserve_port(), reserve_port()];
     // An apiserver nobody listens on: building the client must not call it.
     let kubeconfig = write_kubeconfig(dir.path(), "http://127.0.0.1:1");
-    let child = command(dir.path(), &addr)
+    let child = command(dir.path(), &ports)
         .env("KUBECONFIG", &kubeconfig)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -95,7 +89,8 @@ fn the_binary_boots_and_serves_with_a_kubernetes_client_and_no_installed_provide
         .expect("spawn kubeclaw-broker");
     let mut b = Broker {
         child,
-        addr,
+        addr: ports[0].addr().to_string(),
+        _ports: ports,
         _dir: dir,
     };
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -119,8 +114,8 @@ fn the_binary_boots_and_serves_with_a_kubernetes_client_and_no_installed_provide
 #[test]
 fn an_unconfigurable_cluster_exits_one_with_a_message_never_a_panic() {
     let dir = tempfile::tempdir().unwrap();
-    let addr = format!("127.0.0.1:{}", free_port());
-    let out = command(dir.path(), &addr)
+    let ports = [reserve_port(), reserve_port()];
+    let out = command(dir.path(), &ports)
         .env("KUBECONFIG", dir.path().join("does-not-exist"))
         .output()
         .expect("run kubeclaw-broker");

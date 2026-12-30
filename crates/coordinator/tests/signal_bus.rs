@@ -8,6 +8,7 @@ use kubeclaw_coordinator::signal_bus::{
     CancelTopic, QueueTopic, RegistryTopic, SignalBus, Subscription, Topic, Wake,
 };
 use kubeclaw_store::signal::{self, Channel, APPLICATION_NAME};
+use kubeclaw_test_support::ports::reserve_port;
 use sqlx::PgPool;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -176,23 +177,15 @@ async fn forward(port: u16, to: String) -> tokio::task::JoinSet<()> {
     set
 }
 
-/// A port that refuses connections until a forwarder binds it.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 #[tokio::test]
 async fn a_database_outage_leaves_the_poll_working() {
     let _s = SERIAL.lock().await;
     let (real_url, _g) = kubeclaw_test_support::fresh_db_url().await;
     let real: sqlx::postgres::PgConnectOptions = real_url.parse().unwrap();
     let real_addr = format!("{}:{}", real.get_host(), real.get_port());
-    // A port that refuses connections now and is served later.
-    let port = free_port();
+    // A port that refuses connections now and is served later; held for the whole test so nothing else can take it.
+    let reserved = reserve_port();
+    let port = reserved.port;
     let url = real_url.replace(&real_addr, &format!("127.0.0.1:{port}"));
     let failed = |s: &str| {
         s.lines()
@@ -227,7 +220,9 @@ async fn a_cut_established_connection_degrades_to_the_poll_and_recovers_with_a_r
     let (real_url, _g) = kubeclaw_test_support::fresh_db_url().await;
     let real: sqlx::postgres::PgConnectOptions = real_url.parse().unwrap();
     let real_addr = format!("{}:{}", real.get_host(), real.get_port());
-    let port = free_port();
+    // Held for the whole test: the forwarder binds it twice, and nothing else may take it in between.
+    let reserved = reserve_port();
+    let port = reserved.port;
     let url = real_url.replace(&real_addr, &format!("127.0.0.1:{port}"));
     let mut proxy = forward(port, real_addr.clone()).await;
     let before = reconnects();

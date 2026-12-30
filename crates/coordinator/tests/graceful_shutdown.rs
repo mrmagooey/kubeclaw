@@ -11,11 +11,15 @@ use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use kubeclaw_test_support::ports::{reserve_port, ReservedPort};
+
 struct Coordinator {
     child: Child,
     admin: String,
     ports: Vec<String>,
     stderr_path: std::path::PathBuf,
+    /// The addresses in `ports`, reserved until the process is killed (after `drop`).
+    _reserved: [ReservedPort; 5],
     _dir: tempfile::TempDir,
     _db: kubeclaw_test_support::Guard,
 }
@@ -26,11 +30,6 @@ impl Drop for Coordinator {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-fn free_addr() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    format!("127.0.0.1:{}", l.local_addr().unwrap().port())
 }
 
 const FAKE_KUBECONFIG: &str = r#"apiVersion: v1
@@ -64,7 +63,8 @@ async fn start() -> Coordinator {
     }
     let kubeconfig = dir.path().join("kubeconfig");
     std::fs::write(&kubeconfig, FAKE_KUBECONFIG).unwrap();
-    let (grpc, blob, admin, gateway, metrics) = (free_addr(), free_addr(), free_addr(), free_addr(), free_addr());
+    let reserved: [ReservedPort; 5] = std::array::from_fn(|_| reserve_port());
+    let [grpc, blob, admin, gateway, metrics] = reserved.each_ref().map(|r| r.addr().to_string());
     // stderr goes to a file so a startup failure is diagnosable.
     let stderr_path = dir.path().join("coordinator.stderr");
     let stderr_file = std::fs::File::create(&stderr_path).unwrap();
@@ -96,6 +96,7 @@ async fn start() -> Coordinator {
         admin: admin.clone(),
         ports: vec![grpc, blob, admin, gateway, metrics],
         stderr_path,
+        _reserved: reserved,
         _dir: dir,
         _db: guard,
     };

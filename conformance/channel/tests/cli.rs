@@ -8,6 +8,33 @@ use std::{path::PathBuf, process::Stdio, time::Duration};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
+/// A loopback port held for a child process to bind, for as long as this value lives.
+///
+/// Binding port 0 and closing the socket before the child binds (a plain `free_port()`) is a race: the kernel may hand
+/// the same port to a parallel test, or use it as the source port of an outgoing connection, before the child binds it.
+/// A child that cannot bind exits, and its test then talks to whichever process does listen there.
+///
+/// This socket is bound with SO_REUSEADDR and never listens. Linux then keeps the port out of every automatic choice
+/// (`bind` to port 0 and the source port of `connect`), while a child that binds the same address explicitly with
+/// SO_REUSEADDR (tokio's and std's `TcpListener::bind` both set it) still succeeds and listens.
+struct ReservedPort {
+    port: u16,
+    _socket: tokio::net::TcpSocket,
+}
+
+fn reserve_port() -> ReservedPort {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket
+        .bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        .unwrap();
+    let port = socket.local_addr().unwrap().port();
+    ReservedPort {
+        port,
+        _socket: socket,
+    }
+}
+
 /// The adapter is another package's binary, so `CARGO_BIN_EXE_*` does not cover it: build it explicitly,
 /// the same pattern as `device_adapter.rs` (honours `CARGO_TARGET_DIR`). The CLI under test is this
 /// package's own binary and uses `CARGO_BIN_EXE_kubeclaw-conformance-channel`.
@@ -34,10 +61,9 @@ fn adapter_binary() -> PathBuf {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_conformant_adapter_exits_zero_through_the_cli_with_the_size_check_not_exercisable() {
     let adapter_bin = adapter_binary();
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    // Held until the test ends: the harness process binds it.
+    let reserved = reserve_port();
+    let port = reserved.port;
     // KUBECLAW_CONFORMANCE_CMD lets the release check run the BUILT artifact (the static binary, or
     // `docker run --rm --network host IMAGE`) through this same test; the bind address is appended.
     let mut harness: Vec<String> = std::env::var("KUBECLAW_CONFORMANCE_CMD")

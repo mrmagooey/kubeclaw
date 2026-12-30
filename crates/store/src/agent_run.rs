@@ -332,11 +332,17 @@ pub(crate) async fn insert_in_tx(
 /// statement (`FOR UPDATE SKIP LOCKED`, so concurrent claimers never get the same row), which also sets `owner_instance = owner` and
 /// `lease_until = now() + lease` (L4). Oldest first.
 pub async fn claim_pending(pool: &PgPool, limit: i64, owner: Uuid, lease: Duration) -> anyhow::Result<Vec<RunRow>> {
+    claim_pending_excluding(pool, limit, owner, lease, &[]).await
+}
+
+/// [`claim_pending`] that never claims a row whose id is in `exclude`: the runs the calling pass already handed back with [`unclaim`]
+/// (an older execution of each is still alive in this process), so the pass does not claim and hand back the same row again.
+pub async fn claim_pending_excluding(pool: &PgPool, limit: i64, owner: Uuid, lease: Duration, exclude: &[Uuid]) -> anyhow::Result<Vec<RunRow>> {
     debug_assert!(!owner.is_nil(), "an agent_run owner is a real instance id, never nil");
     Ok(sqlx::query_as(&format!(
         "WITH picked AS MATERIALIZED ( \
              SELECT r.id FROM agent_run r JOIN task t ON t.id = r.task_id \
-             WHERE r.status = 'pending' AND t.status = 'running' \
+             WHERE r.status = 'pending' AND t.status = 'running' AND r.id <> ALL($4) \
              ORDER BY r.created_at, r.id LIMIT $1 FOR UPDATE OF r SKIP LOCKED) \
          UPDATE agent_run SET status = 'running', started_at = COALESCE(started_at, now()), owner_instance = $2, \
             execution = resume_count + approvals, \
@@ -347,6 +353,7 @@ pub async fn claim_pending(pool: &PgPool, limit: i64, owner: Uuid, lease: Durati
     .bind(limit)
     .bind(owner)
     .bind(secs(lease))
+    .bind(exclude)
     .fetch_all(pool)
     .await?)
 }

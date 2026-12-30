@@ -133,10 +133,9 @@ impl Blackhole {
     }
 }
 
-/// A port nothing listens on.
+/// A port nothing listens on, kept that way for the rest of the process (see `ReservedPort`).
 pub fn closed_port() -> u16 {
-    let l = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-    l.local_addr().unwrap().port()
+    kubeclaw_broker::envoy::testkit::closed_port()
 }
 
 fn find_head_end(buf: &[u8]) -> Option<usize> {

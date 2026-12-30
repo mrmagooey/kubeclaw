@@ -73,9 +73,9 @@ async fn open_port() -> (TcpListener, u16) {
     (l, p)
 }
 
-/// A port nothing listens on: bound, then dropped.
+/// A port nothing listens on, kept that way for the rest of the test process.
 async fn closed_port() -> u16 {
-    open_port().await.1
+    kubeclaw_test_support::ports::closed_port()
 }
 
 async fn replica(pool: &PgPool, id: Uuid, gateway: u16, admin: u16) {

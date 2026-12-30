@@ -76,6 +76,8 @@ struct Guard {
     // Field order is drop order: the container goes first.
     container: Option<Arc<EnvoyContainer>>,
     services: Shared,
+    /// The start's ports, reserved until both above are gone (a decision-service restart rebinds them).
+    _ports: Ports,
 }
 
 impl Drop for Guard {
@@ -383,6 +385,7 @@ impl EnvoyPlane {
         let mut guard = Guard {
             container: None,
             services,
+            _ports: ports.clone(),
         };
         let container = Arc::new(EnvoyContainer::start(cfg, Mounts::new(roots))?);
         guard.container = Some(container.clone());

@@ -485,10 +485,7 @@ async fn a_shutdown_leaves_the_lock_held_until_release() {
 async fn a_refused_connect_and_a_bad_url_are_fatal() {
     let _s = SERIAL.lock().await;
     // A port nothing listens on: an unreachable host fails at once (the kubelet restarts the process), it is not waited for.
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let port = kubeclaw_test_support::ports::closed_port();
     let url = format!("postgres://u:p@127.0.0.1:{port}/db");
     let started = std::time::Instant::now();
     let err = acquire_with(

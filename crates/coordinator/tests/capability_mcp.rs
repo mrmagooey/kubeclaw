@@ -1207,11 +1207,8 @@ async fn invalid_responses_are_classified_invalid_response() {
 
 #[tokio::test]
 async fn a_refused_connection_is_connect_refused() {
-    // Bind then drop: the port is free and nothing listens.
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    // Nothing listens there, and the reservation keeps any other listener off it.
+    let port = kubeclaw_test_support::ports::closed_port();
     // The endpoint carries userinfo and a query token: neither may reach the code.
     let endpoint = format!("http://user:s3cret@127.0.0.1:{port}/mcp?token=abc");
     let (class, _, code, _) = failure_of(&client(), &endpoint).await;
@@ -1382,13 +1379,7 @@ async fn notify_task_ended_failures_are_typed() {
         .unwrap_err();
     assert_eq!(classify(&e), Some((ErrorClass::Http4xx, Some(404))));
     // connection refused on the notification path
-    let port = {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    };
+    let port = kubeclaw_test_support::ports::closed_port();
     let e = client()
         .notify_task_ended(
             &format!("http://127.0.0.1:{port}/mcp"),

@@ -7,12 +7,16 @@ use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use kubeclaw_broker::envoy::testkit::{reserve_port, ReservedPort};
+
 struct Broker {
     child: Child,
     addr: String,
     /// A coordinator token for the `v` verify entry: a `/verify/v` request that carries it is read, not refused on its
     /// headers, so it is in flight while its body is incomplete.
     token: String,
+    /// The ports the broker was given, held until it is killed (after `drop`).
+    _ports: [ReservedPort; 2],
     _dir: tempfile::TempDir,
 }
 
@@ -22,14 +26,6 @@ impl Drop for Broker {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn start_broker() -> Broker {
@@ -61,17 +57,15 @@ fn start_broker_with(extra_env: &[(&str, &str)]) -> Broker {
             &kubeclaw_broker::ScopeClaim::Unscoped,
         )
         .unwrap();
-    let addr = format!("127.0.0.1:{}", free_port());
+    let ports = [reserve_port(), reserve_port()];
+    let addr = ports[0].addr().to_string();
     let child = Command::new(env!("CARGO_BIN_EXE_kubeclaw-broker"))
         .env("KUBECLAW_CATALOG_PATH", &catalog)
         .env("KUBECLAW_KEYRING_PATH", &keyring)
         .env("KUBECLAW_SECRETS_DIR", dir.path())
         .env("KUBECLAW_BROKER_BIND", &addr)
         .env("KUBECLAW_BROKER_HEALTH_BIND", "127.0.0.1:0")
-        .env(
-            "KUBECLAW_INTERNAL_LISTEN",
-            format!("127.0.0.1:{}", free_port()),
-        )
+        .env("KUBECLAW_INTERNAL_LISTEN", ports[1].addr().to_string())
         .envs(extra_env.iter().copied())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -81,6 +75,7 @@ fn start_broker_with(extra_env: &[(&str, &str)]) -> Broker {
         child,
         addr,
         token,
+        _ports: ports,
         _dir: dir,
     };
     // Serving once /keys answers.

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use kubeclaw_broker::envoy::api::envoy::data::accesslog::v3::AccessLogType;
 use kubeclaw_broker::envoy::api::envoy::service::auth::v3::CheckRequest;
 use kubeclaw_broker::envoy::testkit::{
-    deny_response, docker_available, eventually, free_port, ok_response, render, AlsRecord,
+    closed_port, deny_response, docker_available, eventually, ok_response, render, AlsRecord,
     CheckHandler, EnvoyContainer, Layout, Mounts, Overrides, Ports, ScriptedAuthz, SlotCarrier,
     StripMode, ENVOY_YAML, LAYOUT, SLOT_CARRIER, STRIP_MODE, WS_REFRESH,
 };
@@ -686,7 +686,7 @@ fn targets(plain: &Upstream, tls: &Upstream, ws: u16, echo: u16) -> Targets {
         tls: tls.port,
         ws,
         echo,
-        closed: free_port(),
+        closed: closed_port(),
         slow: 0,
         slot: None,
     }

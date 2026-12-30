@@ -128,6 +128,20 @@ async fn unclaim_moves_only_the_matching_owner_execution_running_row() {
 }
 
 #[tokio::test]
+async fn claim_pending_excluding_skips_the_excluded_rows_only() {
+    let w = world().await;
+    let (t1, t2) = (agent_task(&w, "running").await, agent_task(&w, "running").await);
+    let excluded = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(t1)), OWNER, LEASE, None).await.unwrap();
+    let taken = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(t2)), OWNER, LEASE, None).await.unwrap();
+    let got = agent_run::claim_pending_excluding(&w.pool, 10, OWNER, LEASE, &[excluded]).await.unwrap();
+    assert_eq!(got.iter().map(|r| r.id).collect::<Vec<_>>(), vec![taken]);
+    assert_eq!(agent_run::get(&w.pool, excluded).await.unwrap().unwrap().status, "pending");
+    // An empty list excludes nothing.
+    let got = agent_run::claim_pending_excluding(&w.pool, 10, OWNER, LEASE, &[]).await.unwrap();
+    assert_eq!(got.iter().map(|r| r.id).collect::<Vec<_>>(), vec![excluded]);
+}
+
+#[tokio::test]
 async fn claim_skips_rows_whose_task_is_not_running() {
     let w = world().await;
     let done = agent_task(&w, "cancelled").await;

@@ -19,20 +19,19 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::MetadataValue;
 use tonic::Request;
 
+use kubeclaw_test_support::ports::{reserve_port, ReservedPort};
+
 /// The test database relaxes nothing: the image reference needs a digest.
 const IMAGE: &str =
     "tool-echo@sha256:0000000000000000000000000000000000000000000000000000000000000000";
-
-fn free_addr() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    format!("127.0.0.1:{}", l.local_addr().unwrap().port())
-}
 
 struct Coordinator {
     child: Child,
     grpc: String,
     gateway: String,
     stderr_path: std::path::PathBuf,
+    /// The four bind addresses, reserved until the process is killed (after `drop`).
+    _ports: [ReservedPort; 4],
     _dir: tempfile::TempDir,
 }
 
@@ -81,7 +80,8 @@ fn launch_none(db_url: &str, llm_addr: &str, url_suffix: &str, extra_env: &[(&st
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&keyring, std::fs::Permissions::from_mode(0o400)).unwrap();
     }
-    let (grpc, blob, admin, gateway) = (free_addr(), free_addr(), free_addr(), free_addr());
+    let ports: [ReservedPort; 4] = std::array::from_fn(|_| reserve_port());
+    let [grpc, blob, admin, gateway] = ports.each_ref().map(|r| r.addr().to_string());
     let stderr_path = dir.path().join("coordinator.stderr");
     let stderr_file = std::fs::File::create(&stderr_path).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_kubeclaw-coordinator"))
@@ -109,6 +109,7 @@ fn launch_none(db_url: &str, llm_addr: &str, url_suffix: &str, extra_env: &[(&st
         grpc,
         gateway,
         stderr_path,
+        _ports: ports,
         _dir: dir,
     }
 }
@@ -342,7 +343,8 @@ async fn the_metrics_listener_is_off_by_default_serves_when_configured_and_a_fai
     drop(off);
 
     // Configured: serves.
-    let metrics = free_addr();
+    let metrics_port = reserve_port();
+    let metrics = metrics_port.addr().to_string();
     let (url, l, m) = (db_url.clone(), llm.clone(), metrics.clone());
     let on = tokio::task::spawn_blocking(move || spawn_none_with(&url, &l, "/", &[("KUBECLAW_METRICS_BIND", &m)]))
         .await
@@ -359,6 +361,7 @@ async fn the_metrics_listener_is_off_by_default_serves_when_configured_and_a_fai
     // In use: fatal.
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let busy = held.local_addr().unwrap().to_string();
+    let spare: [ReservedPort; 4] = std::array::from_fn(|_| reserve_port());
     let (dir, catalog, keyring) = {
         let dir = tempfile::tempdir().unwrap();
         let c = dir.path().join("catalog.json");
@@ -379,10 +382,10 @@ async fn the_metrics_listener_is_off_by_default_serves_when_configured_and_a_fai
         .env("KUBECLAW_CATALOG_PATH", &catalog)
         .env("KUBECLAW_KEYRING_PATH", &keyring)
         .env("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", format!("http://{llm}/anthropic"))
-        .env("KUBECLAW_GRPC_BIND", free_addr())
-        .env("KUBECLAW_BLOB_BIND", free_addr())
-        .env("KUBECLAW_ADMIN_BIND", free_addr())
-        .env("KUBECLAW_GATEWAY_BIND", free_addr())
+        .env("KUBECLAW_GRPC_BIND", spare[0].addr().to_string())
+        .env("KUBECLAW_BLOB_BIND", spare[1].addr().to_string())
+        .env("KUBECLAW_ADMIN_BIND", spare[2].addr().to_string())
+        .env("KUBECLAW_GATEWAY_BIND", spare[3].addr().to_string())
         .env("KUBECLAW_METRICS_BIND", &busy)
         .output()
         .unwrap();

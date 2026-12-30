@@ -9,12 +9,15 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use kubeclaw_broker::envoy::testkit::{reserve_port, ReservedPort};
+
 const POLICY_OK: &str = r#"{"host_patterns":["*.acme.test"],"ports":[443],"max_services_per_user":20,"allow_private_cidrs":[]}"#;
 
 struct Env {
     dir: tempfile::TempDir,
     catalog: std::path::PathBuf,
     keyring: std::path::PathBuf,
+    port: ReservedPort,
 }
 
 fn env_with_catalog(catalog_json: &str) -> Env {
@@ -32,6 +35,7 @@ fn env_with_catalog(catalog_json: &str) -> Env {
         dir,
         catalog,
         keyring,
+        port: reserve_port(),
     }
 }
 
@@ -51,9 +55,11 @@ fn base_command(e: &Env, bind: &str) -> Command {
     c
 }
 
-fn free_addr() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    format!("127.0.0.1:{}", l.local_addr().unwrap().port())
+impl Env {
+    /// The broker's main listener address, reserved for the life of this value (every run of one `Env` is sequential).
+    fn addr(&self) -> String {
+        self.port.addr().to_string()
+    }
 }
 
 /// Runs the binary and returns (success, stderr). Only for cases where the broker must refuse to start: if it is
@@ -129,7 +135,7 @@ fn a_catalog_entry_with_the_reserved_id_s_stops_the_broker() {
     let e = env_with_catalog(
         r#"{"entries":[{"id":"s","host":"example.com","port":443,"position":"header","base_url_envs":{}}]}"#,
     );
-    let (ok, stderr) = run_expecting_exit(base_command(&e, &free_addr()));
+    let (ok, stderr) = run_expecting_exit(base_command(&e, &e.addr()));
     assert!(!ok);
     assert!(stderr.contains("reserved for dynamic services"), "{stderr}");
 }
@@ -139,7 +145,7 @@ fn a_present_policy_without_internal_ranges_stops_the_broker() {
     let e = env_with_catalog(r#"{"entries":[]}"#);
     let policy = e.dir.path().join("policy.json");
     write(&policy, POLICY_OK);
-    let mut c = base_command(&e, &free_addr());
+    let mut c = base_command(&e, &e.addr());
     c.env("KUBECLAW_SERVICE_POLICY_PATH", &policy);
     let (ok, stderr) = run_expecting_exit(c);
     assert!(!ok);
@@ -154,7 +160,7 @@ fn a_malformed_policy_stops_the_broker_instead_of_disabling_the_boundary() {
     let e = env_with_catalog(r#"{"entries":[]}"#);
     let policy = e.dir.path().join("policy.json");
     write(&policy, "{ nope");
-    let mut c = base_command(&e, &free_addr());
+    let mut c = base_command(&e, &e.addr());
     c.env("KUBECLAW_SERVICE_POLICY_PATH", &policy)
         .env("KUBECLAW_INTERNAL_RANGES", "10.244.0.0/16,10.96.0.0/12");
     let (ok, _) = run_expecting_exit(c);
@@ -169,7 +175,7 @@ fn allow_private_cidrs_overlapping_an_internal_range_stops_the_broker() {
         &policy,
         r#"{"host_patterns":["*.acme.test"],"ports":[443],"max_services_per_user":20,"allow_private_cidrs":["10.96.0.0/16"]}"#,
     );
-    let mut c = base_command(&e, &free_addr());
+    let mut c = base_command(&e, &e.addr());
     c.env("KUBECLAW_SERVICE_POLICY_PATH", &policy)
         .env("KUBECLAW_INTERNAL_RANGES", "10.244.0.0/16,10.96.0.0/12");
     let (ok, stderr) = run_expecting_exit(c);
@@ -180,7 +186,7 @@ fn allow_private_cidrs_overlapping_an_internal_range_stops_the_broker() {
 #[test]
 fn an_unreadable_dynamic_ca_bundle_stops_the_broker() {
     let e = env_with_catalog(r#"{"entries":[]}"#);
-    let mut c = base_command(&e, &free_addr());
+    let mut c = base_command(&e, &e.addr());
     c.env(
         "KUBECLAW_DYNAMIC_CA_BUNDLE",
         e.dir.path().join("missing.pem"),
@@ -193,7 +199,7 @@ fn an_unreadable_dynamic_ca_bundle_stops_the_broker() {
 #[test]
 fn a_file_backend_without_a_policy_serves_and_logs_user_services_disabled() {
     let e = env_with_catalog(r#"{"entries":[]}"#);
-    let addr = free_addr();
+    let addr = e.addr();
     let stdout = run_expecting_serving(base_command(&e, &addr), &addr);
     assert!(stdout.contains("user-owned services DISABLED"), "{stdout}");
 }
@@ -206,7 +212,7 @@ fn a_valid_policy_with_internal_ranges_serves_and_logs_user_services_enabled() {
         &policy,
         r#"{"host_patterns":["*.acme.test"],"ports":[443],"max_services_per_user":20,"allow_private_cidrs":["192.168.58.7/32"]}"#,
     );
-    let addr = free_addr();
+    let addr = e.addr();
     let mut c = base_command(&e, &addr);
     c.env("KUBECLAW_SERVICE_POLICY_PATH", &policy)
         .env("KUBECLAW_INTERNAL_RANGES", "10.244.0.0/16,10.96.0.0/12");
@@ -218,7 +224,7 @@ fn a_valid_policy_with_internal_ranges_serves_and_logs_user_services_enabled() {
 #[test]
 fn a_policy_file_that_does_not_exist_means_user_services_are_disabled() {
     let e = env_with_catalog(r#"{"entries":[]}"#);
-    let addr = free_addr();
+    let addr = e.addr();
     let mut c = base_command(&e, &addr);
     // Optional ConfigMap not created: the path simply does not exist. Internal
     // ranges are not required (no policy, file backend).

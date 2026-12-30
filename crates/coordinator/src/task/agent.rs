@@ -193,19 +193,28 @@ pub async fn start_pending(deps: &Arc<TurnDeps>) -> anyhow::Result<usize> {
     }
     let (owner, lease) = (deps.background.instance_id(), deps.background.agent_lease());
     let mut started = 0;
+    // The runs this pass handed back (an older execution of each is still alive here): never claimed again by this pass, which would
+    // only be refused and handed back again for as long as that execution lives.
+    let mut handed_back: Vec<Uuid> = Vec::new();
     loop {
         // Taken BEFORE the statement: the lease the claim grants runs from the statement's `now()`, which is no earlier than this.
         if deps.background.is_stopping() {
             return Ok(started);
         }
         let claimed_at = tokio::time::Instant::now();
-        let rows = agent_run::claim_pending(&deps.pool, CLAIM_BATCH, owner, lease).await?;
+        let rows = agent_run::claim_pending_excluding(&deps.pool, CLAIM_BATCH, owner, lease, &handed_back).await?;
         if rows.is_empty() {
             return Ok(started);
         }
         for row in rows {
-            spawn_run(deps, row, claimed_at);
-            started += 1;
+            match spawn_run(deps, row, claimed_at) {
+                Spawn::Started => started += 1,
+                Spawn::NotStarted => {}
+                Spawn::Refused { id, execution } => {
+                    hand_back(deps, id, owner, execution).await;
+                    handed_back.push(id);
+                }
+            }
         }
     }
 }
@@ -261,19 +270,26 @@ async fn recover_dead_runs(deps: &Arc<TurnDeps>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Hands a duplicate claim back to `pending` (owner and lease cleared; conditional on this owner and execution). A failure leaves the row
-/// `running` and owned, which the lease expiry recovers as before.
-fn hand_back(deps: &TurnDeps, id: Uuid, owner: Uuid, execution: i32) {
-    let pool = deps.pool.clone();
-    tokio::spawn(async move {
-        if let Err(error) = agent_run::unclaim(&pool, id, owner, execution).await {
-            tracing::warn!(?error, run = %id, "handing a duplicate claim back failed; the lease expiry recovers the run");
-        }
-    });
+/// Hands a duplicate claim back to `pending` (owner and lease cleared; conditional on this owner and execution), before the pass goes on:
+/// when the pass ends the row is `pending` again. A failure leaves the row `running` and owned, which the lease expiry recovers as before.
+async fn hand_back(deps: &TurnDeps, id: Uuid, owner: Uuid, execution: i32) {
+    if let Err(error) = agent_run::unclaim(&deps.pool, id, owner, execution).await {
+        tracing::warn!(?error, run = %id, "handing a duplicate claim back failed; the lease expiry recovers the run");
+    }
+}
+
+/// What [`spawn_run`] did with a claimed row.
+enum Spawn {
+    /// The run was spawned.
+    Started,
+    /// Nothing runs and nothing is to be handed back (the task is gone, or the process is shutting down).
+    NotStarted,
+    /// An older execution of the run is still alive in this process: the caller hands the claim back.
+    Refused { id: Uuid, execution: i32 },
 }
 
 /// Registers the run in the in-flight set and spawns it. A panic is caught and ends the run failed.
-fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow, claimed_at: tokio::time::Instant) {
+fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow, claimed_at: tokio::time::Instant) -> Spawn {
     let owner = deps.background.instance_id();
     let Some(task_id) = row.task_id.map(TaskId) else {
         // A claimed row always has its task (the claim joins it); a SET NULL since then means the task was erased.
@@ -281,18 +297,17 @@ fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow, claimed_at: tokio::time::Instant
         tokio::spawn(async move {
             let _ = agent_run::finish_pooled(&pool, id, owner, execution, RunStatus::Cancelled, &RunCounts::default(), "the task of this run no longer exists").await;
         });
-        return;
+        return Spawn::NotStarted;
     };
     // T14 belt: an older execution of this run still alive in this process (a frozen process whose lease lapsed, recovered and re-claimed
     // by this same instance) holds the task's in-flight slot and the run registry. Both registrations refuse atomically (neither
-    // overwrites), and a refusal ends nothing: ending the row here would fail the NEW claim. The claim is handed back instead (`pending`,
-    // no owner, no lease), so the next pass takes the row; the old execution is fenced by its next execution-conditional write. The
-    // window is real: a self-refused park leaves the row `pending` while its execution is still winding down, and a fast approval
+    // overwrites), and a refusal ends nothing: ending the row here would fail the NEW claim. The caller hands the claim back instead
+    // (`pending`, no owner, no lease) and skips the row for the rest of its pass, so the next pass takes the row; the old execution is
+    // fenced by its next execution-conditional write. The window is real: a self-refused park leaves the row `pending` while its execution is still winding down, and a fast approval
     // decision after a normal park does the same.
     let Some(inflight) = deps.background.register_agent(task_id) else {
         tracing::warn!(run = %row.id, task = %task_id.0, execution = row.execution, "a claimed subagent run was refused as a duplicate: an older execution of it is still in flight in this process; the claim is handed back");
-        hand_back(deps, row.id, owner, row.execution);
-        return;
+        return Spawn::Refused { id: row.id, execution: row.execution };
     };
     // L5: the stop handle and the lease clock of this run; registered here, before the spawn, so a heartbeat in between sees it. Refused
     // once the process is shutting down: the row stays `running` and owned, `shutdown_agents` releases its lease and the next process
@@ -301,12 +316,11 @@ fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow, claimed_at: tokio::time::Instant
         Ok(stop) => stop,
         Err(RegisterRefused::Stopping) => {
             tracing::warn!(run = %row.id, "a claimed subagent run was not started: the process is shutting down; its lease is released with the rest");
-            return;
+            return Spawn::NotStarted;
         }
         Err(RegisterRefused::Present) => {
             tracing::warn!(run = %row.id, task = %task_id.0, execution = row.execution, "a claimed subagent run was refused as a duplicate: an older execution of it is still registered; the claim is handed back");
-            hand_back(deps, row.id, owner, row.execution);
-            return;
+            return Spawn::Refused { id: row.id, execution: row.execution };
         }
     };
     let deps = deps.clone();
@@ -321,6 +335,7 @@ fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow, claimed_at: tokio::time::Instant
         drop(guard);
         drop(inflight); // after the final writes: nothing can see "not in flight, still running" mid-finish
     });
+    Spawn::Started
 }
 
 /// How a watched run ended.
