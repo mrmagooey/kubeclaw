@@ -1,6 +1,6 @@
 # v2 gateway `/v1/messages` follows the `anthropic` provider's entry and path
 
-Status: approved design, not built. Date 2026-12-30. Base: `main`. Paths are relative to the repository root. It changes where the workload gateway's `POST /v1/messages` sends a call: to the catalog entry and path of the provider named `anthropic` in `KUBECLAW_LLM_PROVIDERS` instead of the fixed entry `anthropic` and path `/v1/messages`. It adds no migration, no environment variable, no metric, no log line, no RBAC rule, no network rule, no chart value, no wire message, no route and no accepted risk; it amends risk 457 and the INSTALL texts. There are no current deployments, so no stop release and no rollout handling are designed.
+Status: built; cluster e2e passes. Date 2026-12-30. Base: `main`. Paths are relative to the repository root. It changes where the workload gateway's `POST /v1/messages` sends a call: to the catalog entry and path of the provider named `anthropic` in `KUBECLAW_LLM_PROVIDERS` instead of the fixed entry `anthropic` and path `/v1/messages`. It adds no migration, no environment variable, no metric, no log line, no RBAC rule, no network rule, no chart value, no wire message, no route and no accepted risk; it amends risk 457 and the INSTALL texts. There are no current deployments, so no stop release and no rollout handling are designed.
 
 ## 1. Context and request
 
