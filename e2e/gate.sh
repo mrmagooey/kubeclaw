@@ -6,6 +6,8 @@
 #   e2e/gate.sh [--dry-run] [--out DIR] [--resume DIR] --tier affected <base-ref>
 #   e2e/gate.sh [--dry-run] [--out DIR] [--resume DIR] --tier files <stem>...
 #
+# On a host kernel without the iptables statistic match the replica_* and ha_* files are dropped and named, not failed
+# (KERNEL FILTER below; KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1 runs them).
 # No-cluster files (e2e/gate/no-cluster.txt) run in a BACKGROUND section concurrently with the cluster section (no probe, no load
 # check, no port-forward reaping: they never use a cluster, so they have nothing to reap and must not reap the cluster file's forwards).
 # The two sections never share a record file: the no-cluster one appends to ${OUT}/summary.nocluster.part and gate.sh merges it into
@@ -119,6 +121,45 @@ if [ "${HARNESS_HOST_FIXTURES}" = 0 ]; then
 fi
 DROPPED="$(printf '%s\n%s\n%s\n' "$DROPPED_HA" "$DROPPED_FIX" "$DROPPED_SINGLE" | grep -v '^$' | sort -u || true)"
 if [ -n "$DROPPED" ]; then CLUSTER_ALL="$(comm -23 <(echo "$CLUSTER_ALL") <(echo "$DROPPED"))"; fi
+# KERNEL FILTER: the `replica_*` files switch the profile to two active coordinators (support::replicas::ensure_active_replicas) and
+# the `ha_*` files run on three; both need the node kernel's iptables statistic match (kube-proxy balances a Service's ready
+# endpoints with it; e2e/cilium-kernel-compat.sh). When any of them is still in the profile's set, the gate asks ONCE, before
+# selecting, with `cilium-kernel-compat.sh --check-statistic-host` (a throwaway `--network none` kicbase container on the host
+# kernel, which the docker driver's nodes share; no cluster is touched, so --dry-run asks too). On a kernel without the match they
+# are DROPPED, not failed, and named in the selection output and the totals ("dropped (node kernel lacks the iptables statistic
+# match; ...)"); a probe that cannot answer drops them the same way with its own reason, and a `--tier files` request for one is
+# refused. KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1 skips the probe and runs them as before (on such a kernel their Service routing
+# is unreliable). GATE_STATISTIC_MATCH=present|missing|unknown replaces the probe's answer (the selection tests use it).
+DROPPED_STAT=""; STAT_REASON=""
+STAT_CANDIDATES="$(grep -E '^(replica|ha)_' <<<"$CLUSTER_ALL" || true)"
+if [ "$TIER" = files ] && [ -n "$STAT_CANDIDATES" ]; then
+  STAT_CANDIDATES="$(comm -12 <(echo "$STAT_CANDIDATES") <(printf '%s\n' "${TIER_ARGS[@]}" | sort -u))"
+fi
+if [ -n "$STAT_CANDIDATES" ] && [ "${KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC:-0}" != 1 ]; then
+  case "${GATE_STATISTIC_MATCH:-}" in
+    "") stat_rc=0
+        KUBECLAW_E2E_COORDINATOR_REPLICAS=2 KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=0 \
+          "${SCRIPT_DIR}/cilium-kernel-compat.sh" --check-statistic-host >/dev/null 2>&1 || stat_rc=$? ;;
+    present) stat_rc=0 ;;
+    missing) stat_rc=1 ;;
+    unknown) stat_rc=3 ;;
+    *) echo "gate: GATE_STATISTIC_MATCH='${GATE_STATISTIC_MATCH}' must be present, missing or unknown" >&2; exit 2 ;;
+  esac
+  case "$stat_rc" in
+    0) ;;
+    1) STAT_REASON="node kernel lacks the iptables statistic match" ;;
+    3) STAT_REASON="could not probe the node kernel for the iptables statistic match" ;;
+    4) STAT_REASON="no kicbase image is cached, so the node kernel's iptables statistic match could not be probed" ;;
+    *) echo "gate: the iptables statistic probe (e2e/cilium-kernel-compat.sh --check-statistic-host) failed with exit ${stat_rc}" >&2; exit 2 ;;
+  esac
+  if [ -n "$STAT_REASON" ]; then
+    DROPPED_STAT="$STAT_CANDIDATES"
+    DROPPED="$(printf '%s\n%s\n' "$DROPPED" "$DROPPED_STAT" | grep -v '^$' | sort -u)"
+    CLUSTER_ALL="$(comm -23 <(echo "$CLUSTER_ALL") <(echo "$DROPPED_STAT"))"
+  fi
+fi
+STAT_DROP_LINE=""
+[ -z "$DROPPED_STAT" ] || STAT_DROP_LINE="dropped (${STAT_REASON}; set KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1 to run them): $(echo $DROPPED_STAT)"
 SEL_NO=""; SEL_CLUSTER=""
 
 is_stem() { grep -qxF -- "$1" <<<"$ALL"; }
@@ -199,6 +240,7 @@ case "$TIER" in
   files)
     for s in "${TIER_ARGS[@]}"; do
       if ! is_stem "$s"; then echo "gate: unknown file '$s' (--tier files takes stems from e2e/tests, not paths)" >&2; exit 2; fi
+      if grep -qxF -- "$s" <<<"$DROPPED_STAT"; then echo "gate: '$s' does not run here: ${STAT_REASON}; set KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1 to run it" >&2; exit 2; fi
       if grep -qxF -- "$s" <<<"$DROPPED"; then echo "gate: '$s' does not run on this profile (ha_* need KUBECLAW_E2E_COORDINATOR_REPLICAS=3; gate/shard1-only.txt files need KUBECLAW_E2E_HOST_FIXTURES=1; gate/single-coordinator.txt files do not run with KUBECLAW_E2E_COORDINATOR_REPLICAS=3)" >&2; exit 2; fi
     done
     sorted="$(printf '%s\n' "${TIER_ARGS[@]}" | sort -u)"
@@ -216,6 +258,7 @@ print_selection() {
   [ -z "$DROPPED_HA" ] || echo "dropped (not the HA profile, KUBECLAW_E2E_COORDINATOR_REPLICAS=3): $(echo $DROPPED_HA)"
   [ -z "$DROPPED_FIX" ] || echo "dropped (fixture-less profile, KUBECLAW_E2E_HOST_FIXTURES=0; gate/shard1-only.txt): $(echo $DROPPED_FIX)"
   [ -z "$DROPPED_SINGLE" ] || echo "dropped (HA profile, KUBECLAW_E2E_COORDINATOR_REPLICAS=3; gate/single-coordinator.txt): $(echo $DROPPED_SINGLE)"
+  [ -z "$STAT_DROP_LINE" ] || echo "$STAT_DROP_LINE"
   local n=0
   [ -z "$SEL_NO" ] || n=$((n + $(echo "$SEL_NO" | wc -l)))
   [ -z "$SEL_CLUSTER" ] || n=$((n + $(echo "$SEL_CLUSTER" | wc -l)))
@@ -497,6 +540,7 @@ echo "OUTAGE: ${OUTAGE:-none}"
 echo "NOT_READY: ${NOTREADY:-none}"
 echo "NO_RESULT (cargo produced no test result; build failure?): ${NORESULT:-none}"
 echo "UNKNOWN: ${OTHER:-none}"
+[ -z "$STAT_DROP_LINE" ] || echo "$STAT_DROP_LINE"
 [ "$NOT_READY_HIT" = 0 ] || echo "cluster not ready: fix the cluster, then re-run with --resume ${OUT}"
 echo "test seconds (all attempts): ${TOTAL_SECS}; wall seconds: $((SECONDS - START))"
 if [ "$TIER" = full ]; then

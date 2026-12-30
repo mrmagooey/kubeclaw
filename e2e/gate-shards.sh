@@ -20,6 +20,10 @@
 # shard 2 while it runs; see the THE HA GATE RUN comment in gate.sh for what it selects and drops (shard-1-only stems and the
 # gate/single-coordinator.txt stems, `replica_*` among them, are dropped and named). The plan's own selection (gate.sh --dry-run)
 # always runs with KUBECLAW_E2E_HOST_FIXTURES=1, so a value of 0 exported for an HA run cannot drop the shard-1 files from the plan.
+# KERNEL FILTER: on a host whose kernel lacks the iptables statistic match, gate.sh's selection drops the `replica_*` files (and the
+# `ha_*` files of the HA run) instead of failing them (see the KERNEL FILTER comment in gate.sh). The plan never has them; the
+# "dropped (... iptables statistic match ...)" line is printed with the plan and again with the totals, and kept in DIR/dropped.txt
+# for --resume. KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1 runs them as before.
 # BASELINE: refresh e2e/gate/baseline-durations.txt (gate/refresh-baseline.sh) only from a SERIAL full run (gate.sh alone):
 # per-file seconds from a sharded run are inflated by the other shards' load and would skew every later plan.
 #
@@ -101,6 +105,8 @@ make_plan() {
   local sel profiles
   # Shard 1 owns the host fixtures: the plan selects with them, whatever the caller's shell exported.
   sel="$(KUBECLAW_E2E_HOST_FIXTURES=1 bash "${GATE_SH}" --dry-run "${TIER_ARGS[@]}")" || { echo "gate-shards: gate.sh --dry-run failed" >&2; return 2; }
+  # gate.sh's kernel-filter line (replica_*/ha_* dropped for a kernel without the iptables statistic match), kept for the output
+  grep '^dropped (.*iptables statistic match' <<<"$sel" >"${STAT_DROP_TMP}" || true
   if [ -n "${GATE_SHARD_PROFILES:-}" ]; then
     profiles="${GATE_SHARD_PROFILES}"
     [ "$(wc -w <<<"$profiles")" -eq "$N" ] || { echo "gate-shards: GATE_SHARD_PROFILES names $(wc -w <<<"$profiles") profiles for --shards $N" >&2; return 2; }
@@ -153,9 +159,12 @@ print_plan() {
     }' "$1"
 }
 
+STAT_DROP_TMP="$(mktemp)"
+trap 'rm -f "${STAT_DROP_TMP}"' EXIT
 if [ -n "$RESUME" ]; then
   PLAN="${OUT}/plan.txt"
   N="$(awk 'END { print n + 0 } { if ($1 > n) n = $1 }' "$PLAN")"
+  cat "${OUT}/dropped.txt" >"${STAT_DROP_TMP}" 2>/dev/null || true
 else
   plan_text="$(make_plan | awk 'NF')" || exit 2
   if [ -z "$plan_text" ]; then
@@ -164,15 +173,18 @@ else
   fi
   if [ "$DRY" = 1 ]; then
     tmp="$(mktemp)"; printf '%s\n' "$plan_text" >"$tmp"; print_plan "$tmp"; rm -f "$tmp"
+    cat "${STAT_DROP_TMP}"
     exit 0
   fi
   OUT="${OUT:-${TMPDIR:-/tmp}/kubeclaw-gate-shards-$(date -u +%Y%m%dT%H%M%SZ)}"
   mkdir -p "$OUT"
   PLAN="${OUT}/plan.txt"
   printf '%s\n' "$plan_text" >"$PLAN"
+  cp "${STAT_DROP_TMP}" "${OUT}/dropped.txt"
 fi
 echo "gate-shards output: ${OUT}"
 print_plan "$PLAN"
+cat "${STAT_DROP_TMP}"
 
 # ---------- run ----------
 command -v cargo >/dev/null 2>&1 || { echo "gate-shards: cargo is not on PATH (export PATH=\$HOME/.cargo/bin:\$PATH)" >&2; exit 2; }
@@ -270,6 +282,7 @@ for i in "${SHARDS[@]}"; do
   printf 'shard %d %s: exit=%s wall=%ss log=%s\n' "$i" "${PROFILE_OF[$i]}" "${RC[$i]:-?}" "${WALL[$i]:-?}" "${OUT}/${PROFILE_OF[$i]}.log"
   [ "${RC[$i]:-1}" = 0 ] || all_rc=1
 done
+cat "${STAT_DROP_TMP}"
 echo "merged summary: ${OUT}/summary.txt (resume with: e2e/gate-shards.sh --resume ${OUT})"
 [ "$INTERRUPTED" = 0 ] || exit "$INTERRUPTED"
 [ "$files_ok" = 0 ] && [ "$all_rc" = 0 ]

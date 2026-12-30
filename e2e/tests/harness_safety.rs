@@ -1136,6 +1136,35 @@ fn every_fixture_file_and_every_no_cluster_file_runs_on_shard_one_and_each_file_
     assert!(makespan - min <= longest + 1, "{makespan} vs {min} (longest file {longest})");
 }
 
+/// On a host kernel without the iptables statistic match (the shimmed kicbase probe says so) the shard plan has no `replica_*`
+/// file and names them in gate.sh's "dropped (...)" line; KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1 plans them again.
+#[test]
+fn gate_shards_drops_and_names_the_replica_files_on_a_kernel_without_the_statistic_match() {
+    for allow in [false, true] {
+        let sb = Sandbox::new();
+        let mut env = vec![("SHIM_NO_STATISTIC", "1")];
+        if allow {
+            env.push(("KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC", "1"));
+        }
+        let out = shards_cmd(&sb, &["--dry-run", "--tier", "full"], &env);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let text = stdout(&out);
+        let (shards, _) = parse_shard_plan(&text);
+        let planned: Vec<&String> = shards.iter().flat_map(|s| s.2.iter()).filter(|s| s.starts_with("replica_")).collect();
+        let line = text.lines().find(|l| l.starts_with("dropped (node kernel lacks the iptables statistic match"));
+        if allow {
+            assert_eq!(planned.len(), 8, "{text}");
+            assert!(line.is_none(), "{text}");
+            assert!(!sb.log().contains("docker run"), "the override skips the probe: {}", sb.log());
+        } else {
+            assert!(planned.is_empty(), "{planned:?}");
+            let line = line.unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(line.matches(" replica_").count(), 8, "{line}");
+            assert!(line.contains("KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1"), "{line}");
+        }
+    }
+}
+
 /// The pin list must equal what the fixture markers find in the cluster test sources (the same markers as its header).
 #[test]
 fn the_shard_one_pin_list_matches_the_fixture_markers_in_the_sources() {
