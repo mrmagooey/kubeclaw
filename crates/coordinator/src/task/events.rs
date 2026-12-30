@@ -37,7 +37,7 @@ pub const TASK_EVENT_BATCH: i64 = 8;
 pub const TASK_EVENT_LEASE: Duration = Duration::from_secs(150);
 /// A failing row older than this is given up on (`max_age`). Lifecycle events keep seven days.
 pub const TASK_EVENT_MAX_AGE: chrono::Duration = chrono::Duration::hours(24);
-/// The payload's `event` member: one name for all three statuses.
+/// The payload's `event` member: one name for all four statuses.
 pub const EVENT_NAME: &str = "task_completed";
 
 #[derive(Clone)]
@@ -49,11 +49,12 @@ pub struct TaskEventDeps {
     pub identity_token_max_bytes: usize,
 }
 
-/// Rows 1 and 2 of the decision table: `Some(give-up reason)` when the task row cannot back an event.
+/// Rows 1 and 2 of the decision table: `Some(give-up reason)` when the task row cannot back an event. A cancelled task is as
+/// terminal as a completed one.
 pub fn precheck_task(task: Option<&TaskRow>) -> Option<&'static str> {
     match task {
         None => Some("task_missing"), // unreachable under the FK; defensive
-        Some(t) if matches!(t.status, TaskStatus::Completed | TaskStatus::Failed | TaskStatus::TimedOut) => None,
+        Some(t) if matches!(t.status, TaskStatus::Completed | TaskStatus::Failed | TaskStatus::TimedOut | TaskStatus::Cancelled) => None,
         Some(_) => Some("task_not_terminal"),
     }
 }
@@ -64,7 +65,9 @@ fn rfc3339(t: DateTime<Utc>) -> String {
 
 /// The `arguments` of the hook call, built from the LIVE task row (the status is the row's, never the outbox column) and the leased
 /// outbox row. Returns `(arguments, result_included)`. `result` / `result_truncated` are present only when the row has a snapshot AND
-/// the manifest still opts in (`include_result`); they are absent, never null. There is no `conversation_ref` anywhere.
+/// the manifest still opts in (`include_result`); they are absent, never null. There is no `conversation_ref` anywhere. A cancelled
+/// task carries `end_reason` and `actor` (the cancel-notice vocabulary, from the live row) and never a result, a cancel note or the
+/// canceller's id.
 pub fn build_payload(row: &OutboxRow, task: &TaskRow, include_result: bool) -> (serde_json::Value, bool) {
     let mut p = serde_json::json!({
         "event": EVENT_NAME,
@@ -82,6 +85,12 @@ pub fn build_payload(row: &OutboxRow, task: &TaskRow, include_result: bool) -> (
         "description": task.description,
     });
     let mut included = false;
+    if task.status == TaskStatus::Cancelled {
+        let (end_reason, actor) = super::cap_notice::pair_of(task);
+        p["end_reason"] = serde_json::Value::String(end_reason.as_str().to_string());
+        p["actor"] = serde_json::Value::String(actor.as_str().to_string());
+        return (p, false);
+    }
     if let (true, Some(text)) = (include_result, row.result_text.as_ref()) {
         p["result"] = serde_json::Value::String(text.clone());
         p["result_truncated"] = serde_json::Value::Bool(row.result_truncated.unwrap_or(false));
@@ -317,19 +326,23 @@ async fn deliver_one(deps: &TaskEventDeps, row: OutboxRow) -> Outcome {
     }
 }
 
+/// `true` for a task whose conversation shows no notice: a child (a capability's own background run) has no conversation turn to
+/// notify (the outbox never holds one, and this is the belt); an `erased:` conversation reference is what `store::conversation::erase`
+/// leaves and the worker would drop the notice; the system API channel has no adapter to show one
+/// (docs/specs/2026-12-02-v2-agent-run-api.md 10.3), as `turn::notice` does; a task cancelled because its conversation was deleted
+/// has no conversation left to show it in.
+fn skips_notice(task: &TaskRow) -> bool {
+    task.parent_task_id.is_some()
+        || task.conversation_ref.starts_with("erased:")
+        || task.channel_instance == kubeclaw_store::registry::API_CHANNEL_INSTANCE
+        || (task.status == TaskStatus::Cancelled && task.cancel_reason.as_deref() == Some("conversation_deleted"))
+}
+
 /// Queues the capability's notice for the task's own conversation. A task whose conversation was erased (the `erased:` placeholder
 /// `store::conversation::erase` leaves in `conversation_ref`) gets none: the worker would drop it; neither does a task of the system API channel (no adapter). A store failure is logged with ids
 /// only (never the text) and changes nothing else: the event is delivered and recorded as usual.
 async fn queue_notice(deps: &TaskEventDeps, row: &OutboxRow, task: &TaskRow, text: String) {
-    // A child (a capability's own background run) has no conversation turn to notify: the outbox never holds one, and this is the belt.
-    if task.parent_task_id.is_some() {
-        return;
-    }
-    if task.conversation_ref.starts_with("erased:") {
-        return;
-    }
-    // The system API channel has no adapter to show a notice (docs/specs/2026-12-02-v2-agent-run-api.md 10.3): as `turn::notice` does.
-    if task.channel_instance == kubeclaw_store::registry::API_CHANNEL_INSTANCE {
+    if skips_notice(task) {
         return;
     }
     let notice = NewNotice {
@@ -513,14 +526,86 @@ mod tests {
     }
 
     #[test]
-    fn precheck_covers_a_missing_task_and_every_non_terminal_status() {
+    fn precheck_accepts_cancelled_and_still_refuses_running() {
         assert_eq!(precheck_task(None), Some("task_missing"));
-        for s in [TaskStatus::Running, TaskStatus::Cancelled] {
-            assert_eq!(precheck_task(Some(&task_row(s))), Some("task_not_terminal"), "{s:?}");
-        }
-        for s in [TaskStatus::Completed, TaskStatus::Failed, TaskStatus::TimedOut] {
+        assert_eq!(precheck_task(Some(&task_row(TaskStatus::Running))), Some("task_not_terminal"));
+        for s in [TaskStatus::Completed, TaskStatus::Failed, TaskStatus::TimedOut, TaskStatus::Cancelled] {
             assert_eq!(precheck_task(Some(&task_row(s))), None, "{s:?}");
         }
+    }
+
+    fn cancelled_row(reason: &str, by: Option<&str>) -> TaskRow {
+        let mut t = task_row(TaskStatus::Cancelled);
+        t.cancel_reason = Some(reason.into());
+        t.cancelled_by = by.map(str::to_string);
+        t.cancel_note = Some("SECRET-note".into());
+        t
+    }
+
+    #[test]
+    fn build_payload_adds_end_reason_and_actor_only_for_cancelled() {
+        let u = "11111111-1111-1111-1111-111111111111";
+        let table: [(TaskRow, &str, &str); 8] = [
+            (cancelled_row("cancelled", Some(&format!("tool:{u}"))), "cancelled", "user"),
+            (cancelled_row("cancelled", Some(&format!("api:{u}"))), "cancelled", "user"),
+            (cancelled_row("cancelled", Some(&format!("admin:{u}"))), "cancelled", "operator"),
+            (cancelled_row("cancelled", Some("capability-self:scanner")), "cancelled", "capability"),
+            (cancelled_row("capability_removed", None), "capability_removed", "operator"),
+            (cancelled_row("tasks_undeclared", None), "tasks_undeclared", "operator"),
+            (cancelled_row("conversation_deleted", None), "conversation_deleted", "user"),
+            (cancelled_row("quota", None), "refused", "system"),
+        ];
+        for (t, end_reason, actor) in table {
+            // a snapshot and include_result must not leak a result into a cancel
+            let (p, included) = build_payload(&outbox_row("cancelled", Some("SECRET-result")), &t, true);
+            assert!(!included);
+            assert_eq!((p["end_reason"].as_str(), p["actor"].as_str()), (Some(end_reason), Some(actor)), "{p}");
+            assert_eq!(p["status"], "cancelled");
+            for k in ["result", "result_truncated", "cancel_note", "cancelled_by", "deadline"] {
+                assert!(p.get(k).is_none(), "{k}: {p}");
+            }
+            assert!(!p.to_string().contains("SECRET"));
+            assert_eq!(p["event"], "task_completed");
+        }
+        for s in [TaskStatus::Completed, TaskStatus::Failed, TaskStatus::TimedOut] {
+            let (p, _) = build_payload(&outbox_row("completed", None), &task_row(s), true);
+            assert!(p.get("end_reason").is_none() && p.get("actor").is_none(), "{s:?}: {p}");
+        }
+    }
+
+    #[test]
+    fn the_event_vocabulary_is_the_notice_vocabulary() {
+        let end_reasons = ["cancelled", "capability_removed", "tasks_undeclared", "conversation_deleted", "refused", "other"];
+        let actors = ["user", "operator", "capability", "system"];
+        let cases = [
+            ("cancelled", Some("tool:x")), ("cancelled", Some("api:x")), ("cancelled", Some("admin:x")),
+            ("cancelled", Some("capability-self:c")), ("cancelled", Some("capability:x")), ("cancelled", Some("system:principal_erased")),
+            ("cancelled", None), ("capability_removed", None), ("tasks_undeclared", None), ("conversation_deleted", None),
+            ("quota", None), ("anonymous", None), ("task_limit", None), ("something_new", None),
+        ];
+        for (reason, by) in cases {
+            let (p, _) = build_payload(&outbox_row("cancelled", None), &cancelled_row(reason, by), false);
+            let (e, a) = (p["end_reason"].as_str().unwrap(), p["actor"].as_str().unwrap());
+            assert!(end_reasons.contains(&e), "{reason} {by:?}: {e}");
+            assert!(actors.contains(&a), "{reason} {by:?}: {a}");
+        }
+    }
+
+    #[test]
+    fn queue_notice_skips_a_conversation_deleted_cancel() {
+        assert!(skips_notice(&cancelled_row("conversation_deleted", None)));
+        // controls: a user cancel queues; each other rule still skips
+        assert!(!skips_notice(&cancelled_row("cancelled", Some("tool:x"))));
+        assert!(!skips_notice(&task_row(TaskStatus::Completed)));
+        let mut child = cancelled_row("cancelled", Some("tool:x"));
+        child.parent_task_id = Some(Uuid::nil());
+        assert!(skips_notice(&child));
+        let mut erased = cancelled_row("cancelled", Some("tool:x"));
+        erased.conversation_ref = "erased:principal".into();
+        assert!(skips_notice(&erased));
+        let mut api = cancelled_row("cancelled", Some("tool:x"));
+        api.channel_instance = kubeclaw_store::registry::API_CHANNEL_INSTANCE.into();
+        assert!(skips_notice(&api));
     }
 
     #[test]
