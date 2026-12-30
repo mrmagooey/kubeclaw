@@ -100,12 +100,11 @@ async fn count(pool: &PgPool, filter: &str) -> i64 {
 async fn until_waiting(pool: &PgPool, n: i64) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted",
+        let waiting = kubeclaw_test_support::locks::waiting(
+            pool,
+            kubeclaw_test_support::locks::LockWait::advisory(),
         )
-        .fetch_one(pool)
-        .await
-        .unwrap();
+        .await;
         if waiting >= n {
             return;
         }

@@ -16,8 +16,12 @@
 //!
 //! What is NOT isolated: server-wide state. Roles and tablespaces are
 //! cluster-wide; `pg_locks`, `pg_stat_activity` and `pg_database` show every
-//! concurrently running test's databases, so scope such queries with
-//! `database = (SELECT oid FROM pg_database WHERE datname = current_database())`;
+//! concurrently running test's databases, so scope such queries to this
+//! database: `pg_stat_activity` with `datname = current_database()`, or
+//! `pg_locks` with `database = (SELECT oid FROM pg_database WHERE datname =
+//! current_database())` for advisory locks only (a row-lock waiter waits on a
+//! `transactionid` lock whose `database` is NULL). To wait for a lock waiter,
+//! use [`locks::waiting`];
 //! `ALTER SYSTEM` and other server settings, restarts and connection slots
 //! are shared too. A test that needs server-level configuration, its own
 //! roles, or a server restart must keep a dedicated container instead.
@@ -57,6 +61,7 @@
 //!   their own pool/connection/subprocess is finished with the database.
 
 pub mod fixtures;
+pub mod locks;
 pub mod ports;
 pub mod vault;
 

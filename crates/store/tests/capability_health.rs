@@ -416,12 +416,9 @@ async fn an_upsert_racing_a_delete_reports_foreign_key_race_and_leaves_no_row() 
     };
     let mut waited = false;
     for _ in 0..1000 {
-        let blocked: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'INSERT INTO capability_health%'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let insert =
+            kubeclaw_test_support::locks::LockWait::query("INSERT INTO capability_health%");
+        let blocked = kubeclaw_test_support::locks::waiting(&pool, insert).await;
         if blocked == 1 {
             waited = true;
             break;

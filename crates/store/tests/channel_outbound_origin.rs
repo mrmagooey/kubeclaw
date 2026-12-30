@@ -336,12 +336,11 @@ async fn an_erase_deleting_the_turn_row_serialises_with_the_end_enqueue_and_leav
     // The enqueue is seen waiting for the turn row's lock (forced, not timed).
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_locks WHERE locktype = 'transactionid' AND NOT granted",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let row_wait = kubeclaw_test_support::locks::LockWait {
+            event: Some("transactionid"),
+            query_like: None,
+        };
+        let waiting = kubeclaw_test_support::locks::waiting(&pool, row_wait).await;
         if waiting > 0 {
             break;
         }

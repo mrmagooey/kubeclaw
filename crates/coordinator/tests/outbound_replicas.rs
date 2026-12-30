@@ -284,10 +284,8 @@ async fn two_drains_of_one_instance_send_each_row_once() {
     let release = async {
         // Both drains hold a slot and wait for the row lock of the Start's claim.
         until("both claims to wait", || async {
-            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%UPDATE channel_outbound%'")
-                .fetch_one(&w.pool)
-                .await
-                .unwrap();
+            let claim = kubeclaw_test_support::locks::LockWait::query("%UPDATE channel_outbound%");
+            let n = kubeclaw_test_support::locks::waiting(&w.pool, claim).await;
             n >= 2
         })
         .await;

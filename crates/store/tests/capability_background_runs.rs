@@ -525,13 +525,12 @@ async fn end_child(w: &World, id: TaskId) {
 /// Poll `pg_stat_activity` until a backend running a query containing `fragment` waits on a lock (20 ms steps, 10 s cap).
 async fn wait_blocked(pool: &PgPool, fragment: &str) {
     for _ in 0..500 {
-        let n: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1 AND pid <> pg_backend_pid()",
+        let pattern = format!("%{fragment}%");
+        let n = kubeclaw_test_support::locks::waiting(
+            pool,
+            kubeclaw_test_support::locks::LockWait::query(&pattern),
         )
-        .bind(format!("%{fragment}%"))
-        .fetch_one(pool)
-        .await
-        .unwrap();
+        .await;
         if n > 0 {
             return;
         }

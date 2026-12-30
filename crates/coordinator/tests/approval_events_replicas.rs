@@ -417,12 +417,11 @@ async fn two_events_committed_while_a_stream_opens_are_delivered_once() {
     let release = async {
         let deadline = Instant::now() + WITHIN;
         loop {
-            let blocked: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted",
+            let blocked = kubeclaw_test_support::locks::waiting(
+                &pool,
+                kubeclaw_test_support::locks::LockWait::advisory(),
             )
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+            .await;
             if blocked > 0 {
                 break;
             }
