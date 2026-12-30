@@ -2860,11 +2860,18 @@ fn nested_redact_rule_marks_the_result_filtered() -> Result<()> {
         Duration::from_secs(1),
         || {
             let v = nested_secret_call(&token)?;
-            Ok(result_text(&v).contains("[redacted]").then_some(v))
+            let redacted = v["result"]["structuredContent"]["echo"]
+                .as_str()
+                .is_some_and(|t| t.contains("[redacted]"));
+            Ok(redacted.then_some(v))
         },
         || "the call stayed unredacted".to_string(),
     )?;
-    assert_eq!(result_text(&v), "has [redacted] inside", "{v}");
+    assert_eq!(
+        v["result"]["content"],
+        json!([]),
+        "the echo returns its value only in structuredContent: {v}"
+    );
     assert_eq!(
         v["result"]["structuredContent"],
         json!({"echo": "has [redacted] inside"}),

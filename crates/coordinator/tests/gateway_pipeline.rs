@@ -8264,6 +8264,27 @@ async fn nested_redaction_applies_to_content_and_structured_leaves() {
     assert!(!v.to_string().contains("\"r\""), "{v}");
 }
 
+/// The gateway's own structured-content mismatch text is run through the nested rules; when a rule changes it, the result is marked.
+#[tokio::test]
+async fn nested_redaction_of_the_structured_content_mismatch_text_marks_the_result() {
+    let rec = Recorder::default()
+        .with_listed(&ep("zstruct"), vec![structured_tool()])
+        .answering(structured_result(json!({"n": "secret-not-an-integer"})));
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["zstruct"], &[("zstruct", json!({}))], &["zstruct"]).await;
+    let mut rule = nested_rule("r", "redact", true);
+    rule.matcher.value = "output schema".into();
+    rule.tools = vec!["zstruct__echo".into()];
+    gw.rules.install_rows(vec![rule]);
+    let (s, v) = call(&gw, &tok, "zstruct__echo").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        v["result"],
+        json!({"content": [{"type": "text", "text": "tool returned structured content that does not match its [redacted]"}], "isError": true, "_meta": {"kubeclaw/filtered": true}}),
+        "{v}"
+    );
+}
+
 #[tokio::test]
 async fn nested_withhold_replaces_the_result_and_drops_structured_content() {
     let (gw, tok) = nested_world(vec![nested_rule("w", "withhold", true)]).await;

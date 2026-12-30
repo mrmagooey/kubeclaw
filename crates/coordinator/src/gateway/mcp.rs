@@ -1766,22 +1766,49 @@ mod tests {
     #[test]
     fn delivered_filtered_is_the_text_the_caller_gets() {
         use crate::output_rules::Filtered::{self, Redacted, Withheld};
-        let outcomes = [Filtered::None, Redacted, Withheld];
-        for first in outcomes {
-            for second in outcomes {
-                for guard in [GuardKind::None, GuardKind::Passed, GuardKind::Replaced, GuardKind::Withheld] {
-                    let want = if first == Withheld {
-                        true
-                    } else {
-                        match guard {
-                            GuardKind::None | GuardKind::Passed => first != Filtered::None,
-                            GuardKind::Replaced => second != Filtered::None,
-                            GuardKind::Withheld => false,
-                        }
-                    };
-                    assert_eq!(delivered_filtered(first, guard, second), want, "{first:?} {guard:?} {second:?}");
-                }
-            }
+        use GuardKind::{None as NoGuard, Passed, Replaced, Withheld as GuardWithheld};
+        let none = Filtered::None;
+        // (first pass, guard, second pass, delivered text is marked)
+        let table = [
+            (none, NoGuard, none, false),
+            (none, NoGuard, Redacted, false),
+            (none, NoGuard, Withheld, false),
+            (none, Passed, none, false),
+            (none, Passed, Redacted, false),
+            (none, Passed, Withheld, false),
+            (none, Replaced, none, false),
+            (none, Replaced, Redacted, true),
+            (none, Replaced, Withheld, true),
+            (none, GuardWithheld, none, false),
+            (none, GuardWithheld, Redacted, false),
+            (none, GuardWithheld, Withheld, false),
+            (Redacted, NoGuard, none, true),
+            (Redacted, NoGuard, Redacted, true),
+            (Redacted, NoGuard, Withheld, true),
+            (Redacted, Passed, none, true),
+            (Redacted, Passed, Redacted, true),
+            (Redacted, Passed, Withheld, true),
+            (Redacted, Replaced, none, false),
+            (Redacted, Replaced, Redacted, true),
+            (Redacted, Replaced, Withheld, true),
+            (Redacted, GuardWithheld, none, false),
+            (Redacted, GuardWithheld, Redacted, false),
+            (Redacted, GuardWithheld, Withheld, false),
+            (Withheld, NoGuard, none, true),
+            (Withheld, NoGuard, Redacted, true),
+            (Withheld, NoGuard, Withheld, true),
+            (Withheld, Passed, none, true),
+            (Withheld, Passed, Redacted, true),
+            (Withheld, Passed, Withheld, true),
+            (Withheld, Replaced, none, true),
+            (Withheld, Replaced, Redacted, true),
+            (Withheld, Replaced, Withheld, true),
+            (Withheld, GuardWithheld, none, true),
+            (Withheld, GuardWithheld, Redacted, true),
+            (Withheld, GuardWithheld, Withheld, true),
+        ];
+        for (first, guard, second, want) in table {
+            assert_eq!(delivered_filtered(first, guard, second), want, "{first:?} {guard:?} {second:?}");
         }
         assert!(!delivered_filtered(Redacted, GuardKind::Replaced, Filtered::None), "a clean replacement is not marked");
         assert!(!delivered_filtered(Redacted, GuardKind::Withheld, Filtered::None), "a guard's own text is not marked");
