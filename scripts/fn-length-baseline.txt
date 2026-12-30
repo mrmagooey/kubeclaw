@@ -28,7 +28,7 @@ crates/coordinator/src/jobs/k8s/spec.rs::build_job_json 403
 crates/coordinator/src/llm/anthropic.rs::decode_sse_event 217
 crates/coordinator/src/task/agent.rs::execute 208
 crates/coordinator/src/turn/agent/run.rs::drive 247
-crates/coordinator/src/turn/body.rs::run_turn_body 348
+crates/coordinator/src/turn/body.rs::run_turn_body 346
 crates/coordinator/src/turn/hooks.rs::run_phase_in 393
 crates/coordinator/src/turn/mod.rs::admit_tool_call_steps 277
 # reason: egress visibility E1 (V6) registers the tool Job's id before dispatch
