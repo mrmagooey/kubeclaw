@@ -865,6 +865,8 @@ async fn an_old_execution_in_the_same_process_is_fenced() {
     // The old execution (0) is still alive, so the spawn is refused and the claim is handed back: pending, no owner, no lease.
     lapse_background_leases(&w.pool).await;
     agent_pass(&w.a).await;
+    // The hand-back is a detached write, so the row may still read `running` and owned right after the pass: wait for it.
+    settled_handed_back(&w.pool).await;
     let (status, execution, resume_count, owner, ..) = execution_state(&w.pool).await;
     assert_eq!((status.as_str(), execution, resume_count, owner), ("pending", 1, 1, None));
     assert!(row_json(&w.pool).await["lease_until"].is_null(), "the hand-back clears the lease");
