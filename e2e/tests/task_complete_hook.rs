@@ -162,9 +162,14 @@ impl Env {
 
     /// One model turn calling `echo__slow_task` (a capability task); returns the task id from the row.
     fn start_task(&self, ext: &str, deadline_seconds: u64) -> Result<String> {
+        self.start_task_described(ext, deadline_seconds, "e2e scan")
+    }
+
+    /// As `start_task` with the given description (echo's hook returns a notice when the text contains `notice-me`).
+    fn start_task_described(&self, ext: &str, deadline_seconds: u64, description: &str) -> Result<String> {
         let reply = self.adapter()?.say(
             NATIVE_USER, &unique("tc-conv"),
-            &format!("CALL_TOOL:echo__slow_task:{{\"external_id\":\"{ext}\",\"deadline_seconds\":{deadline_seconds},\"description\":\"e2e scan\"}}"),
+            &format!("CALL_TOOL:echo__slow_task:{{\"external_id\":\"{ext}\",\"deadline_seconds\":{deadline_seconds},\"description\":\"{description}\"}}"),
             &unique("tc-key"),
         )?;
         let id = psql_scalar(&format!("SELECT id FROM task WHERE capability = 'echo' AND external_id = '{ext}'"))?;
@@ -288,6 +293,8 @@ fn a_cancelled_task_is_told_to_a_notifier_with_the_end_reason_and_the_actor() ->
     assert!(keys.contains(&"end_reason") && keys.contains(&"actor"), "{keys:?}");
     assert!(!keys.contains(&"result") && !keys.contains(&"cancel_note") && !keys.contains(&"cancelled_by"), "{keys:?}");
     assert!(e["result_chars"].is_null(), "a cancel carries no result: {e}");
+    let told = env.events()?.iter().filter(|x| x["task_id"] == a.as_str()).count();
+    assert_eq!(told, 1, "told exactly once");
     assert_eq!(env.outbox(&a, "echo", "status")?, "cancelled");
     assert_eq!(env.outbox(&a, "echo", "delivered_at IS NOT NULL")?, "true");
     let control = env.wait_event(&b)?; // the completed control: neither key
@@ -301,9 +308,11 @@ fn a_cancelled_task_is_told_to_a_notifier_with_the_end_reason_and_the_actor() ->
 fn a_self_cancel_and_a_conversation_delete_are_told_to_a_notifier() -> Result<()> {
     let env = env()?;
     // Separate conversations (start_task opens a new one each time), so the follow-up turns cannot overlap.
-    let (s_ext, c_ext) = (unique("tc-self"), unique("tc-convdel"));
+    let (s_ext, c_ext, n_ext) = (unique("tc-self"), unique("tc-convdel"), unique("tc-notice"));
     let s = env.start_task(&s_ext, 3600)?;
-    let c = env.start_task(&c_ext, 3600)?;
+    // `notice-me` makes echo's hook return a notice, so a skipped notice is observable; `n` is the positive control.
+    let c = env.start_task_described(&c_ext, 3600, "notice-me conversation delete")?;
+    let n = env.start_task_described(&n_ext, 3600, "notice-me operator cancel")?;
     let (status, body) = env.cancel_as_capability(&s_ext, Some("no longer needed"))?;
     ensure!(status == 200 || status == 202, "self-cancel {s_ext}: {status} {body}");
     let e = env.wait_event(&s)?;
@@ -323,6 +332,14 @@ fn a_self_cancel_and_a_conversation_delete_are_told_to_a_notifier() -> Result<()
     ensure!(psql_scalar(&format!("SELECT status FROM task WHERE id = '{c}'"))? == "cancelled", "the conversation delete did not cancel the task");
     let e = env.wait_event(&c)?;
     assert_eq!((e["status"].as_str(), e["end_reason"].as_str(), e["actor"].as_str()), (Some("cancelled"), Some("conversation_deleted"), Some("user")), "{e}");
+    // Positive control: an operator cancel of a `notice-me` task does queue its notice.
+    env.admin.json(&["task", "cancel", &n])?;
+    env.wait_event(&n)?;
+    let n_event = env.outbox(&n, "echo", "event_id")?;
+    ensure!(!n_event.is_empty(), "no outbox event id for {n}");
+    wait_for("the operator cancel's hook notice to be queued", || env.describe(&n), || {
+        Ok((psql_scalar(&format!("SELECT count(*) FROM hook_notice WHERE dedupe_key = 'event:{n_event}:echo'"))? == "1").then_some(()))
+    })?;
     let event_id = env.outbox(&c, "echo", "event_id")?;
     assert!(!event_id.is_empty());
     assert_eq!(
