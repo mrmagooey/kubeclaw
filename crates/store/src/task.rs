@@ -1008,10 +1008,11 @@ pub async fn max_chain_depth(pool: &PgPool, ids: &[TaskId]) -> anyhow::Result<Op
     Ok(sqlx::query_scalar("SELECT max(chain_depth) FROM task WHERE id = ANY($1)").bind(&ids).fetch_one(pool).await?)
 }
 
-/// The running tasks a turn started, in creation order: the rows of this conversation whose `origin_turn_id` is the turn's id.
+/// The running tasks a turn started, in creation order: the rows of this conversation whose `origin_turn_id` is the turn's id. A child
+/// row (one with a parent, e.g. a run a capability task started) inherits the origin but was not started by a tool call of the turn.
 pub async fn running_ids_of_turn(pool: &PgPool, channel_instance: &str, conversation_ref: &str, origin_turn_id: &str) -> anyhow::Result<Vec<TaskId>> {
     let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
-        "SELECT id FROM task WHERE channel_instance_id = $1 AND conversation_ref = $2 AND origin_turn_id = $3 AND status = 'running' \
+        "SELECT id FROM task WHERE channel_instance_id = $1 AND conversation_ref = $2 AND origin_turn_id = $3 AND status = 'running' AND parent_task_id IS NULL \
          ORDER BY created_at, id",
     )
     .bind(channel_instance)

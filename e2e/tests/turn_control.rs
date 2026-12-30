@@ -168,7 +168,7 @@ fn a_cancelled_tool_turn_ends_turn_cancelled_reaps_its_job_and_the_conversation_
 }
 
 /// A turn whose model answers every round trip with another tool call stops at the limit of 25 model and tool round trips and ends with
-/// its own code and the fixed message, not the generic turn error. Positive control: a one-call turn on the same adapter and tool ends normally.
+/// its own code and the fixed message, not the generic turn error. Positive control: a one-call turn on the same adapter ends without reaching the limit.
 #[test]
 fn a_turn_at_the_round_trip_limit_ends_turn_round_trip_limit() -> Result<()> {
     let _ring = shared_ring();
@@ -184,6 +184,10 @@ fn a_turn_at_the_round_trip_limit_ends_turn_round_trip_limit() -> Result<()> {
     assert!(
         !ok.contains("turn_round_trip_limit"),
         "a one-call turn does not reach the limit: {ok}"
+    );
+    assert!(
+        !ok.contains("turn_error"),
+        "a one-call turn does not end in the generic turn error: {ok}"
     );
 
     let text = env.adapter.say(

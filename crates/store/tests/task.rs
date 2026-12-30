@@ -3441,7 +3441,16 @@ async fn running_ids_of_turn_names_only_running_rows_of_that_turn_in_creation_or
     other_ref.conversation_id = conv2.0;
     task::create_task(&w.pool, &other_ref).await.unwrap();
 
-    let _ = c;
+    // A child row (a run a capability task started) carries the turn's origin but has a parent: it is not named.
+    let child = created(&w, "scanner", "ext-g").await.id;
+    sqlx::query("UPDATE task SET parent_task_id = $1, source = 'agent', external_id = 'agent:' || id::text, external_key = 'agent:' || id::text WHERE id = $2")
+        .bind(a.id.0)
+        .bind(child.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
     let ids = task::running_ids_of_turn(&w.pool, "chan-1", "c1", "turn-1").await.unwrap();
     assert_eq!(ids, vec![a.id, b.id]);
+    assert!(!ids.contains(&c.id), "an ended row is not named");
+    assert!(!ids.contains(&child), "a child task is not named");
 }

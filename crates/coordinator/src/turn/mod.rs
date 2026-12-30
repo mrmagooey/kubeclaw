@@ -5143,25 +5143,26 @@ async fn send_ending(deps: &TurnDeps, ctx: &TurnContext, ending: Ending, trail: 
                 sent
             }
         }
-        Ending::Finished(Err(e)) if e.downcast_ref::<RoundTripLimit>().is_some() => {
-            let l = e.downcast_ref::<RoundTripLimit>().expect("checked by the guard");
-            tracing::warn!(turn_id = %ctx.turn_id.0, limit = MAX_TURN_ITERATIONS, background_tasks = l.running_tasks.len(), "turn stopped at the round-trip limit");
-            deps.outbound.send_end_coded_with_failures(&ctx.turn_id.0, TURN_ROUND_TRIP_LIMIT_CODE, &l.to_string(), trail.failures()).await
-        }
-        Ending::Finished(Err(e)) => {
-            // Never relay `e`'s text to the channel (unchanged rule): full detail to the log,
-            // a fixed generic message on the wire, chosen by the pure `wire_error_text`.
-            tracing::error!(error = %e, reason = refusal_reason(&e), turn_id = %ctx.turn_id.0, "run_turn_body failed");
-            let wire = wire_error_text(&e);
-            deps.outbound
-                .send_end(
-                    &ctx.turn_id.0,
-                    "",
-                    Some(wire),
-                    OutboundRich { tool_failures: trail.failures(), ..Default::default() },
-                )
-                .await
-        }
+        Ending::Finished(Err(e)) => match e.downcast_ref::<RoundTripLimit>() {
+            Some(l) => {
+                tracing::warn!(turn_id = %ctx.turn_id.0, limit = MAX_TURN_ITERATIONS, background_tasks = l.running_tasks.len(), "turn stopped at the round-trip limit");
+                deps.outbound.send_end_coded_with_failures(&ctx.turn_id.0, TURN_ROUND_TRIP_LIMIT_CODE, &l.to_string(), trail.failures()).await
+            }
+            None => {
+                // Never relay `e`'s text to the channel (unchanged rule): full detail to the log,
+                // a fixed generic message on the wire, chosen by the pure `wire_error_text`.
+                tracing::error!(error = %e, reason = refusal_reason(&e), turn_id = %ctx.turn_id.0, "run_turn_body failed");
+                let wire = wire_error_text(&e);
+                deps.outbound
+                    .send_end(
+                        &ctx.turn_id.0,
+                        "",
+                        Some(wire),
+                        OutboundRich { tool_failures: trail.failures(), ..Default::default() },
+                    )
+                    .await
+            }
+        },
         Ending::Interrupted(why) => end_interrupted(deps, ctx, why, trail).await,
     };
     (outcome, drain_left)

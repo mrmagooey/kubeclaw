@@ -17,7 +17,9 @@ use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
 use kubeclaw_coordinator::turn::control::{Canceller, RestartPolicy, TurnCancel};
 use kubeclaw_coordinator::turn::durable::Phase1Gate;
 use kubeclaw_coordinator::turn::recovery::{recover_startup, Recovery};
-use kubeclaw_coordinator::turn::{TurnDeps, TURN_CANCELLED_CODE};
+use kubeclaw_coordinator::turn::{
+    TurnDeps, MAX_TURN_ITERATIONS, TURN_CANCELLED_CODE, TURN_ROUND_TRIP_LIMIT_CODE,
+};
 use kubeclaw_coordinator::{ConnectionRegistry, FakeJobRunner, RegistryOutboundSink};
 use kubeclaw_proto::channel::channel_service_client::ChannelServiceClient;
 use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
@@ -785,6 +787,45 @@ async fn an_erroring_turn_ends_its_row_failed_and_keeps_its_key() {
     ended_with(&pool, &start.turn_id, EndReason::Failed).await;
     assert!(
         inbound_seen_exists(&pool, "chan-err", "conv", "k1").await,
+        "a started turn never releases its key"
+    );
+}
+
+#[tokio::test]
+async fn a_turn_stopped_at_the_round_trip_limit_ends_its_row_failed_and_keeps_its_key() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-lim", "cred").await;
+    link_identity(&pool, "chan-lim", "alice-native").await;
+    let script: Vec<_> = (0..MAX_TURN_ITERATIONS)
+        .map(|i| {
+            vec![
+                StreamEvent::ToolCall {
+                    id: format!("call-{i}"),
+                    name: "echo__nothing".to_string(),
+                    arguments: serde_json::json!({}),
+                },
+                StreamEvent::End {
+                    stop_reason: "tool_use".to_string(),
+                },
+            ]
+        })
+        .collect();
+    let (_deps, _registry, addr) =
+        spawn_server(pool.clone(), Arc::new(FakeLlm::scripted(script))).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-lim", "cred").await;
+    send_in(&tx, inbound("conv", "k1")).await;
+    let start = recv_start(&mut stream).await;
+    assert_eq!(
+        recv_end(&mut stream)
+            .await
+            .error
+            .expect("a limit error")
+            .code,
+        TURN_ROUND_TRIP_LIMIT_CODE
+    );
+    ended_with(&pool, &start.turn_id, EndReason::Failed).await;
+    assert!(
+        inbound_seen_exists(&pool, "chan-lim", "conv", "k1").await,
         "a started turn never releases its key"
     );
 }

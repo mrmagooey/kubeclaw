@@ -4058,7 +4058,7 @@ mod tests {
     fn on_tool_result_guard_triggers() {
         let content = |t: &str| json!([{"type": "text", "text": t}]);
         for name in ["kubeclaw/on_tool_result", "kubeclaw.on_tool_result"] {
-            let args = |t: &str| json!({"tool": "echo__echo", "source": "capability", "is_error": false, "turn_kind": "inbound", "content": content(t)});
+            let args = |t: &str| json!({"tool": "echo__echo", "capability": "echo", "raw_tool": "echo", "source": "capability", "is_error": false, "turn_kind": "inbound", "content": content(t)});
             let withhold = call(name, args("x guard-withhold y"));
             assert_eq!(withhold["_meta"]["kubeclaw/verdict"], "deny");
             let redact = call(name, args("guard-redact"));
@@ -4078,7 +4078,7 @@ mod tests {
     fn on_tool_result_returns_the_notice_on_notice_me_and_keeps_the_guard_verdict() {
         let content = |t: &str| json!([{"type": "text", "text": t}]);
         for name in ["kubeclaw/on_tool_result", "kubeclaw.on_tool_result"] {
-            let args = |t: &str| json!({"tool": "echo__echo", "source": "capability", "is_error": false, "turn_kind": "inbound", "content": content(t)});
+            let args = |t: &str| json!({"tool": "echo__echo", "capability": "echo", "raw_tool": "echo", "source": "capability", "is_error": false, "turn_kind": "inbound", "content": content(t)});
             let n = call(name, args("please notice-me now"));
             assert_eq!(n["_meta"]["kubeclaw/notice"], "echo noticed a tool result", "{name}");
             assert!(n["_meta"].get("kubeclaw/verdict").is_none(), "a notice alone is not a verdict");

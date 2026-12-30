@@ -94,8 +94,9 @@ struct Ran {
     llm: Arc<FakeLlm>,
 }
 
-/// Runs one turn whose model calls `calls[i % calls.len()]` for `MAX_TURN_ITERATIONS` rounds.
-async fn run(w: &W, f: Arc<FakeCapability>, calls: &[&str]) -> Ran {
+/// Runs one turn whose model calls `calls[i % calls.len()]` for `MAX_TURN_ITERATIONS` rounds. `seed` is a task row of the turn itself
+/// (external id, ended) created before the turn runs.
+async fn run(w: &W, f: Arc<FakeCapability>, calls: &[&str], seed: Option<(&str, bool)>) -> Ran {
     let script: Vec<_> = (0..MAX_TURN_ITERATIONS)
         .map(|i| tool_call(&format!("call-{i}"), calls[i % calls.len()], json!({})))
         .collect();
@@ -103,6 +104,9 @@ async fn run(w: &W, f: Arc<FakeCapability>, calls: &[&str]) -> Ran {
     let sink = Arc::new(RecordingSink::default());
     let deps: TurnDeps = rich_deps(w.pool.clone(), llm.clone(), f, sink.clone());
     let ctx = turn_ctx(&w.pool, w.t.principal, "chan-1", "c1").await;
+    if let Some((external_id, done)) = seed {
+        seed_task(w, &ctx.turn_id.0, external_id, done).await;
+    }
     tokio::time::timeout(
         std::time::Duration::from_secs(60),
         run_turn(&deps, ctx, Some("go".into()), Vec::new()),
@@ -144,6 +148,7 @@ async fn a_turn_at_the_limit_with_no_task_ends_coded_with_the_no_task_text() {
         &w,
         fake(&[("slow_task", None)], false),
         &["echo__slow_task"],
+        None,
     )
     .await;
     assert_limit_end(&r, &[]);
@@ -157,7 +162,7 @@ async fn a_task_the_turn_started_is_named() {
         &[("slow_task", Some(slow_task_meta("ext-1", 600, "scan")))],
         false,
     );
-    let r = run(&w, f, &["echo__slow_task"]).await;
+    let r = run(&w, f, &["echo__slow_task"], None).await;
     let ids = task_ids(&w.pool, &["ext-1"]).await;
     assert_limit_end(&r, &ids);
 }
@@ -172,7 +177,7 @@ async fn two_tasks_are_named_in_creation_order() {
         ],
         false,
     );
-    let r = run(&w, f, &["echo__slow_a", "echo__slow_b"]).await;
+    let r = run(&w, f, &["echo__slow_a", "echo__slow_b"], None).await;
     let ids = task_ids(&w.pool, &["ext-a", "ext-b"]).await;
     assert_limit_end(&r, &ids);
 }
@@ -181,7 +186,7 @@ async fn two_tasks_are_named_in_creation_order() {
 async fn a_task_that_already_ended_is_not_named() {
     let w = world().await;
     let f = fake(&[("slow_task", None)], false);
-    let r = run_seeded(&w, f, "echo__slow_task", "done-1", true).await;
+    let r = run(&w, f, &["echo__slow_task"], Some(("done-1", true))).await;
     assert_limit_end(&r, &[]);
 }
 
@@ -189,7 +194,7 @@ async fn a_task_that_already_ended_is_not_named() {
 async fn a_running_row_of_the_same_turn_from_an_earlier_execution_is_named() {
     let w = world().await;
     let f = fake(&[("slow_task", None)], false);
-    let r = run_seeded(&w, f, "echo__slow_task", "earlier-1", false).await;
+    let r = run(&w, f, &["echo__slow_task"], Some(("earlier-1", false))).await;
     let ids = task_ids(&w.pool, &["earlier-1"]).await;
     assert_limit_end(&r, &ids);
 }
@@ -197,37 +202,16 @@ async fn a_running_row_of_the_same_turn_from_an_earlier_execution_is_named() {
 #[tokio::test]
 async fn the_end_carries_the_turns_tool_failures() {
     let w = world().await;
-    let r = run(&w, fake(&[("slow_task", None)], true), &["echo__slow_task"]).await;
+    let r = run(
+        &w,
+        fake(&[("slow_task", None)], true),
+        &["echo__slow_task"],
+        None,
+    )
+    .await;
     assert_limit_end(&r, &[]);
     assert!(
         !r.sink.last_end().rich.tool_failures.is_empty(),
         "the failures ride the coded End"
     );
-}
-
-/// Like `run`, with a task row of the turn itself seeded before the turn runs.
-async fn run_seeded(
-    w: &W,
-    f: Arc<FakeCapability>,
-    call: &str,
-    external_id: &str,
-    done: bool,
-) -> Ran {
-    let script: Vec<_> = (0..MAX_TURN_ITERATIONS)
-        .map(|i| tool_call(&format!("call-{i}"), call, json!({})))
-        .collect();
-    let llm = Arc::new(FakeLlm::scripted(script));
-    let sink = Arc::new(RecordingSink::default());
-    let deps: TurnDeps = rich_deps(w.pool.clone(), llm.clone(), f, sink.clone());
-    let ctx = turn_ctx(&w.pool, w.t.principal, "chan-1", "c1").await;
-    let turn_id = ctx.turn_id.0.clone();
-    seed_task(w, &turn_id, external_id, done).await;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        run_turn(&deps, ctx, Some("go".into()), Vec::new()),
-    )
-    .await
-    .expect("run_turn must not hang")
-    .expect("run_turn itself must not error");
-    Ran { sink, llm }
 }
