@@ -6,7 +6,7 @@
 130.00 device_identity 10
 112.00 journeys 6
 111.00 journeys_interfaces 4
-110.00 task_complete_hook 9
+291.00 task_complete_hook 10
 104.00 task_progress_output 6
 97.00 capability_user_credentials 6
 92.00 hook_notices 6
