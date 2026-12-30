@@ -262,6 +262,11 @@ fn guard_saw(w: &W) -> String {
     w.cap.arguments().into_iter().filter(|(e, _)| e == GUARD_URL).map(|(_, a)| a.to_string()).collect::<Vec<_>>().join("\n")
 }
 
+/// The `filtered` member of every `on_tool_result` request the guard received.
+fn guard_filtered(w: &W) -> Vec<serde_json::Value> {
+    w.cap.arguments().into_iter().filter(|(e, a)| e == GUARD_URL && a.get("is_error").is_some()).map(|(_, a)| a["filtered"].clone()).collect()
+}
+
 fn guard_hits(w: &W) -> usize {
     w.cap.calls().iter().filter(|(e, _, t)| e == GUARD_URL && t == RESULT_HOOK).count()
 }
@@ -341,6 +346,23 @@ async fn guard_sees_redacted_text_never_the_secret() {
     assert_eq!(guard_hits(&w), 1, "positive control: the guard ran");
     let saw = guard_saw(&w);
     assert!(saw.contains(MARKER) && !saw.contains(SECRET), "the guard saw the filtered text: {saw}");
+    assert_eq!(guard_filtered(&w), vec![json!(true)], "the guard is told the rules acted, never which rule");
+}
+
+#[tokio::test]
+async fn a_guard_shown_a_clean_result_is_told_false() {
+    let script = vec![calls(&[("c1", "mail__peek", json!({}))]), text_turn("end")];
+    let w = world(
+        Router::new(script),
+        vec![key_rule(&["*"])],
+        text_result("nothing to see", false),
+        Some((CallResult { content: json!([]), is_error: false, structured_content: None }, None)),
+        None,
+    )
+    .await;
+    turn(&w).await;
+    assert_eq!(guard_hits(&w), 1, "positive control: the guard ran");
+    assert_eq!(guard_filtered(&w), vec![json!(false)]);
 }
 
 #[tokio::test]
@@ -375,6 +397,7 @@ async fn rule_withhold_shown_to_guard_as_fixed_text() {
     assert_eq!(guard_hits(&w), 1);
     let saw = guard_saw(&w);
     assert!(saw.contains(WITHHELD) && !saw.contains(SECRET) && !saw.contains("block"), "the guard saw the fixed text: {saw}");
+    assert_eq!(guard_filtered(&w), vec![json!(true)]);
     assert_eq!(parent_saw(&w, 1, "c1"), (WITHHELD.to_string(), true));
     let e = finished(&w, &turn_id);
     assert_eq!(e[0].3, Filtered::Withheld);

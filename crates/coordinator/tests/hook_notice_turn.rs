@@ -499,7 +499,7 @@ async fn run_tool_result_hooks_returns_the_notice_it_read() {
     let w = world(scripted(vec![]), &[RES], json!({}), fake(vec![notice_for(RES, json!("  direct\n notice "))]), |_| {}).await;
     let ctx = turn_ctx(&w.pool, w.alice, CHAN, "conv-1").await;
     let raw = json!({"content": [{"type": "text", "text": "mail body"}], "isError": false});
-    let call = ToolResultCall { tool: "mail__peek", source: ToolResultSource::Capability, capability: Some("mail"), raw_tool: Some("peek"), tool_use_id: "c1", result: &raw, max_response_bytes: 100_000 };
+    let call = ToolResultCall { tool: "mail__peek", source: ToolResultSource::Capability, capability: Some("mail"), raw_tool: Some("peek"), tool_use_id: "c1", result: &raw, max_response_bytes: 100_000, filtered: false };
     let got = run_tool_result_hooks(&w.deps, &ctx, &call, &GuardAuthz::default()).await.unwrap();
     assert_eq!(got.notices, vec![Notice { capability: "nf".into(), hook: "kubeclaw/on_tool_result", text: "direct notice".into() }]);
     assert!(matches!(got.verdict, ToolResultVerdict::Pass), "the notice does not alter the verdict");

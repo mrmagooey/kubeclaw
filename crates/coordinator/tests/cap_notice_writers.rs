@@ -72,9 +72,15 @@ async fn every_writer_maps_as_the_table_says() {
     // A capability ending its own task.
     let t = mark_ended(&pool, p, "self-cancel").await;
     assert!(matches!(
-        task::cancel_by_capability(&pool, "echo", "self-cancel", Some("done early"))
-            .await
-            .unwrap(),
+        task::cancel_by_capability(
+            &pool,
+            "echo",
+            "self-cancel",
+            Some("done early"),
+            task::ResultFiltered::None
+        )
+        .await
+        .unwrap(),
         task::CapabilityCancelOutcome::Cancelled(_)
     ));
     let row = stored(&pool, t.id).await;

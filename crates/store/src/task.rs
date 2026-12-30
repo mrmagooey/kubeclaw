@@ -1719,12 +1719,14 @@ pub enum CapabilityCancelOutcome {
 /// erased, and locked. One transaction writes the cancelled row (delivery pending, so the user hears of it through the same
 /// queue as a timeout; the capability's own notice closed, so it is never told of its own cancel), one `authz_audit` row and the
 /// task's `on_task_complete` event rows.
-/// `note` is the reason as the output rules left it; it is not validated here beyond the table CHECK.
+/// `note` is the reason as the output rules left it; it is not validated here beyond the table CHECK. `filtered` is what the rules
+/// did to it, stored as the row's `result_filtered`.
 pub async fn cancel_by_capability(
     pool: &PgPool,
     capability: &str,
     external_id: &str,
     note: Option<&str>,
+    filtered: ResultFiltered,
 ) -> anyhow::Result<CapabilityCancelOutcome> {
     let mut tx = pool.begin().await?;
     let locked: Option<(uuid::Uuid, uuid::Uuid, String, bool)> = sqlx::query_as(&format!(
@@ -1743,12 +1745,13 @@ pub async fn cancel_by_capability(
     }
     let raw: TaskRowRaw = sqlx::query_as(&format!(
         "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = $2, cancel_reason = 'cancelled', \
-                cancel_note = $3, delivery_status = 'pending', next_attempt_at = now(), cap_notified_at = now() \
+                cancel_note = $3, result_filtered = $4, delivery_status = 'pending', next_attempt_at = now(), cap_notified_at = now() \
          WHERE id = $1 AND status = 'running' RETURNING {COLS}"
     ))
     .bind(id)
     .bind(self_cancel_label(capability))
     .bind(note.map(|n| scrub_nul_str(n).into_owned()))
+    .bind(filtered.as_str())
     .fetch_one(&mut *tx)
     .await?;
     sqlx::query(

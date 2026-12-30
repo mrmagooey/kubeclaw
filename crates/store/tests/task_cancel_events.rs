@@ -299,9 +299,15 @@ async fn every_cancel_path_writes_one_event_per_declaring_capability() {
     // a capability cancels its own task
     let t = running(p, Start::new(w.alice, "capability", "own-1", "c1")).await;
     assert!(matches!(
-        task::cancel_by_capability(p, "echo", "own-1", Some("not needed"))
-            .await
-            .unwrap(),
+        task::cancel_by_capability(
+            p,
+            "echo",
+            "own-1",
+            Some("not needed"),
+            task::ResultFiltered::None
+        )
+        .await
+        .unwrap(),
         CapabilityCancelOutcome::Cancelled(_)
     ));
     assert_one_cancel_event(p, t.id, w.alice, "cancel_by_capability").await;
@@ -589,9 +595,11 @@ async fn a_failed_enqueue_rolls_the_cancel_back() {
     assert!(task::cancel_task_as(p, as_admin.id, admin, "admin")
         .await
         .is_err());
-    assert!(task::cancel_by_capability(p, "echo", "own", None)
-        .await
-        .is_err());
+    assert!(
+        task::cancel_by_capability(p, "echo", "own", None, task::ResultFiltered::None)
+            .await
+            .is_err()
+    );
     assert!(erase(p, "chan-1", "doomed").await.is_err());
     for t in [&owned, &as_admin, &own, &conv] {
         assert_eq!(status_of(p, t.id).await, "running", "rolled back");

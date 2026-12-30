@@ -93,6 +93,25 @@ fn cancelled(o: CapabilityCancelOutcome) -> TaskRow {
 }
 
 #[tokio::test]
+async fn cancel_by_capability_stores_the_reason_outcome() {
+    let w = world().await;
+    for (ext, outcome) in [
+        ("f-1", ResultFiltered::Redacted),
+        ("f-2", ResultFiltered::Withheld),
+        ("f-3", ResultFiltered::None),
+    ] {
+        let row = cap(&w, ext).await;
+        let got = cancelled(
+            task::cancel_by_capability(&w.pool, "echo", ext, Some("why"), outcome)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(got.result_filtered, outcome);
+        assert_eq!(reload(&w, row.id).await.result_filtered, outcome);
+    }
+}
+
+#[tokio::test]
 async fn cancel_by_capability_writes_every_column_audit_and_closes_the_notice() {
     let w = world().await;
     // the cancelling capability declares the task-complete hook: it is told of its own cancel like any other recipient
@@ -106,9 +125,15 @@ async fn cancel_by_capability_writes_every_column_audit_and_closes_the_notice() 
     .unwrap();
     let row = cap(&w, "t-1").await;
     let got = cancelled(
-        task::cancel_by_capability(&w.pool, "echo", "T-1", Some("the plan changed"))
-            .await
-            .unwrap(),
+        task::cancel_by_capability(
+            &w.pool,
+            "echo",
+            "T-1",
+            Some("the plan changed"),
+            task::ResultFiltered::None,
+        )
+        .await
+        .unwrap(),
     );
     assert_eq!(got.id, row.id);
     for r in [got.clone(), reload(&w, row.id).await] {
@@ -150,7 +175,7 @@ async fn cancel_by_capability_writes_every_column_audit_and_closes_the_notice() 
     // without a reason the note is NULL
     cap(&w, "t-2").await;
     let r = cancelled(
-        task::cancel_by_capability(&w.pool, "echo", "t-2", None)
+        task::cancel_by_capability(&w.pool, "echo", "t-2", None, task::ResultFiltered::None)
             .await
             .unwrap(),
     );
@@ -163,14 +188,26 @@ async fn a_second_cancel_is_not_running_and_changes_nothing() {
     let w = world().await;
     let row = cap(&w, "t-1").await;
     cancelled(
-        task::cancel_by_capability(&w.pool, "echo", "t-1", Some("first"))
-            .await
-            .unwrap(),
+        task::cancel_by_capability(
+            &w.pool,
+            "echo",
+            "t-1",
+            Some("first"),
+            task::ResultFiltered::None,
+        )
+        .await
+        .unwrap(),
     );
     let before = reload(&w, row.id).await;
-    let o = task::cancel_by_capability(&w.pool, "echo", "t-1", Some("second"))
-        .await
-        .unwrap();
+    let o = task::cancel_by_capability(
+        &w.pool,
+        "echo",
+        "t-1",
+        Some("second"),
+        task::ResultFiltered::None,
+    )
+    .await
+    .unwrap();
     assert!(matches!(o, CapabilityCancelOutcome::NotRunning), "{o:?}");
     let after = reload(&w, row.id).await;
     assert_eq!(
@@ -191,7 +228,7 @@ async fn a_second_cancel_is_not_running_and_changes_nothing() {
     )
     .await
     .unwrap();
-    let o = task::cancel_by_capability(&w.pool, "echo", "t-3", None)
+    let o = task::cancel_by_capability(&w.pool, "echo", "t-3", None, task::ResultFiltered::None)
         .await
         .unwrap();
     assert!(matches!(o, CapabilityCancelOutcome::NotRunning), "{o:?}");
@@ -269,9 +306,15 @@ async fn foreign_job_agent_unknown_and_erased_rows_are_not_found() {
         ("echo", "erased-2"),
         ("echo", "self"),
     ] {
-        let o = task::cancel_by_capability(&w.pool, cap_name, id, Some("x"))
-            .await
-            .unwrap();
+        let o = task::cancel_by_capability(
+            &w.pool,
+            cap_name,
+            id,
+            Some("x"),
+            task::ResultFiltered::None,
+        )
+        .await
+        .unwrap();
         assert!(
             matches!(o, CapabilityCancelOutcome::NotFound),
             "{cap_name}/{id}: {o:?}"
@@ -294,9 +337,15 @@ async fn an_overdue_row_is_not_running_and_is_not_written() {
         .execute(&w.pool)
         .await
         .unwrap();
-    let o = task::cancel_by_capability(&w.pool, "echo", "t-1", Some("late"))
-        .await
-        .unwrap();
+    let o = task::cancel_by_capability(
+        &w.pool,
+        "echo",
+        "t-1",
+        Some("late"),
+        task::ResultFiltered::None,
+    )
+    .await
+    .unwrap();
     assert!(matches!(o, CapabilityCancelOutcome::NotRunning), "{o:?}");
     let r = reload(&w, row.id).await;
     assert_eq!(
@@ -324,9 +373,15 @@ async fn a_cancel_races_complete_timeout_user_and_admin_cancel_with_one_winner()
             let mine = {
                 let (pool, ext) = (w.pool.clone(), ext.clone());
                 tokio::spawn(async move {
-                    task::cancel_by_capability(&pool, "echo", &ext, Some("mine"))
-                        .await
-                        .unwrap()
+                    task::cancel_by_capability(
+                        &pool,
+                        "echo",
+                        &ext,
+                        Some("mine"),
+                        task::ResultFiltered::None,
+                    )
+                    .await
+                    .unwrap()
                 })
             };
             let theirs = {
@@ -366,9 +421,15 @@ async fn a_cancel_races_complete_timeout_user_and_admin_cancel_with_one_winner()
                                 == CancelTaskOutcome::Cancelled
                         }
                         _ => matches!(
-                            task::cancel_by_capability(&pool, "echo", &ext, Some("theirs"))
-                                .await
-                                .unwrap(),
+                            task::cancel_by_capability(
+                                &pool,
+                                "echo",
+                                &ext,
+                                Some("theirs"),
+                                task::ResultFiltered::None
+                            )
+                            .await
+                            .unwrap(),
                             CapabilityCancelOutcome::Cancelled(_)
                         ),
                     }
@@ -453,7 +514,7 @@ async fn children_of_the_task_end_parent_ended() {
     .await
     .unwrap();
     cancelled(
-        task::cancel_by_capability(&w.pool, "echo", "parent", None)
+        task::cancel_by_capability(&w.pool, "echo", "parent", None, task::ResultFiltered::None)
             .await
             .unwrap(),
     );
@@ -469,9 +530,15 @@ async fn the_row_is_delivered_by_the_queue_and_never_noticed() {
     let w = world().await;
     let row = cap(&w, "t-1").await;
     cancelled(
-        task::cancel_by_capability(&w.pool, "echo", "t-1", Some("why"))
-            .await
-            .unwrap(),
+        task::cancel_by_capability(
+            &w.pool,
+            "echo",
+            "t-1",
+            Some("why"),
+            task::ResultFiltered::None,
+        )
+        .await
+        .unwrap(),
     );
     let due = task::pending_deliveries(&w.pool, 10, None).await.unwrap();
     assert_eq!(due.len(), 1);
@@ -582,9 +649,15 @@ async fn the_erase_paths_null_the_note_and_keep_the_check() {
     for (ext, deliver) in [("pending", false), ("delivered", true)] {
         let row = cap(&w, ext).await;
         cancelled(
-            task::cancel_by_capability(&w.pool, "echo", ext, Some("secret reason"))
-                .await
-                .unwrap(),
+            task::cancel_by_capability(
+                &w.pool,
+                "echo",
+                ext,
+                Some("secret reason"),
+                task::ResultFiltered::None,
+            )
+            .await
+            .unwrap(),
         );
         if deliver {
             let asst = json!([{"type":"tool_use","id":"toolu_x","name":"kubeclaw/task_result","input":{"task_id": row.id.0}}]);

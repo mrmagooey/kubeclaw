@@ -10,7 +10,7 @@
 104.00 task_progress_output 6
 97.00 capability_user_credentials 6
 92.00 hook_notices 6
-237.00 capability_composition 41
+297.00 capability_composition 42
 77.00 turn 7
 74.00 signed_webhook 1
 67.00 hook_extensions 6
@@ -201,3 +201,4 @@
 0.00 docs_nested_result_guards 9
 0.00 docs_hook_scope_own_runs 11
 0.00 docs_tool_result_ids_round_trip 11
+0.00 docs_tool_result_filtered_flag 5

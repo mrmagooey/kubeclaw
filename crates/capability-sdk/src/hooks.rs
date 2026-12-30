@@ -390,6 +390,10 @@ pub struct OnToolResultArgs {
     pub source: ToolSource,
     /// Whether the result was an error.
     pub is_error: bool,
+    /// Whether the tool output rules redacted or withheld any part of the result you are shown (never which rule). Always sent by a
+    /// coordinator of this release; reads `false` when absent.
+    #[serde(default)]
+    pub filtered: bool,
     /// What started the turn.
     pub turn_kind: TurnKind,
     /// The raw MCP content array (only with `include_content`).

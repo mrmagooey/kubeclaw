@@ -1049,7 +1049,12 @@ async fn after_charge(
     // Step 11: the dial.
     let dialled = dial_call(state, claims, headers, principal, plan, guard_note.clone(), listed).await?;
     if !dialled.callee_answered {
-        return Ok(dialled.value);
+        // A gateway-made result carries the mark only for the structured-content mismatch, which the first pass already changed.
+        let mut value = dialled.value;
+        if plan.filtered != crate::output_rules::Filtered::None {
+            super::nested_rules::mark_filtered(&mut value);
+        }
+        return Ok(value);
     }
     // The `on_tool_result` guards judge what the callee answered before the caller gets it (a gateway-made result is never shown).
     result_guard_phase(state, headers, claims, principal, plan, guard_note.as_deref(), result_budget, dialled.value).await
@@ -1107,7 +1112,13 @@ async fn result_guard_phase(
     let _stretch = result_stretch(longest).map(stretch_deadline);
     match guards_apply(state, claims) {
         Ok(true) => {}
-        Ok(false) => return Ok(value),
+        Ok(false) => {
+            let mut value = value;
+            if delivered_filtered(plan.filtered, GuardKind::None, crate::output_rules::Filtered::None) {
+                super::nested_rules::mark_filtered(&mut value);
+            }
+            return Ok(value);
+        }
         // `guard_phase` refused this call before the charge, so it never reaches here; fail closed all the same.
         Err(reason) => {
             tracing::error!(reason = reason.code(), "gateway on_tool_result phase reached for an unguardable call; failing closed");
@@ -1126,6 +1137,7 @@ async fn result_guard_phase(
         calling_capability: ids.skip_capability.as_deref(),
         result: &value,
         scope: &claims.scope,
+        filtered: plan.filtered != crate::output_rules::Filtered::None,
     };
     let guarded = match hooks::run_gateway_tool_result_hooks(&env, &subject, &call).await {
         Ok(g) => g,
@@ -1137,16 +1149,47 @@ async fn result_guard_phase(
     // A nested result has no user turn to carry a notice: dropped and counted in every mode, never delivered or logged with its text.
     super::metrics::record_nested_result_notice_dropped(guarded.notices.len() as u64);
     drop(guarded.notices);
+    let kind = match &guarded.verdict {
+        hooks::ToolResultVerdict::Pass => GuardKind::Passed,
+        hooks::ToolResultVerdict::Replaced(_) => GuardKind::Replaced,
+        hooks::ToolResultVerdict::Withheld(_) => GuardKind::Withheld,
+    };
     let (verdict, second_pass) =
         super::nested_rules::filter_nested_replacement(state, claims, principal, &plan.name, guarded.verdict).await;
     let withheld = matches!(verdict, hooks::ToolResultVerdict::Withheld(_));
     let first_pass = plan.filtered;
     plan.filtered = first_pass.max(second_pass);
-    let value = guarded_value(value, verdict, first_pass, guard_note);
+    let mut value = guarded_value(value, verdict, first_pass, guard_note);
+    if delivered_filtered(first_pass, kind, second_pass) {
+        super::nested_rules::mark_filtered(&mut value);
+    }
     if withheld {
         return Err(Early::Tagged { value, code: CODE_GUARD_REFUSED, by: Some(RefusedBy::Guard) });
     }
     Ok(value)
+}
+
+/// What the result guards answered, before the second rule pass over a replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuardKind {
+    /// No guard phase ran.
+    None,
+    Passed,
+    Replaced,
+    Withheld,
+}
+
+/// Whether the nested rules changed the text the caller receives: a first-pass withhold always (the caller gets the rules' fixed
+/// withheld form), else the first pass when no guard ran or the guards passed, the second pass over a replacement, and never over a
+/// guard's own withheld text.
+fn delivered_filtered(first: crate::output_rules::Filtered, guard: GuardKind, second: crate::output_rules::Filtered) -> bool {
+    use crate::output_rules::Filtered;
+    first == Filtered::Withheld
+        || match guard {
+            GuardKind::None | GuardKind::Passed => first != Filtered::None,
+            GuardKind::Replaced => second != Filtered::None,
+            GuardKind::Withheld => false,
+        }
 }
 
 /// What the caller gets once the result guards decided: the verdict applied, the fixed withheld form when the first rule pass
@@ -1719,6 +1762,58 @@ fn mint_failure_reason(e: &ClaimsMintError) -> Reason {
 mod tests {
     use super::*;
     use kubeclaw_broker::{DelegationMode, KeyRing};
+
+    #[test]
+    fn delivered_filtered_is_the_text_the_caller_gets() {
+        use crate::output_rules::Filtered::{self, Redacted, Withheld};
+        use GuardKind::{None as NoGuard, Passed, Replaced, Withheld as GuardWithheld};
+        let none = Filtered::None;
+        // (first pass, guard, second pass, delivered text is marked)
+        let table = [
+            (none, NoGuard, none, false),
+            (none, NoGuard, Redacted, false),
+            (none, NoGuard, Withheld, false),
+            (none, Passed, none, false),
+            (none, Passed, Redacted, false),
+            (none, Passed, Withheld, false),
+            (none, Replaced, none, false),
+            (none, Replaced, Redacted, true),
+            (none, Replaced, Withheld, true),
+            (none, GuardWithheld, none, false),
+            (none, GuardWithheld, Redacted, false),
+            (none, GuardWithheld, Withheld, false),
+            (Redacted, NoGuard, none, true),
+            (Redacted, NoGuard, Redacted, true),
+            (Redacted, NoGuard, Withheld, true),
+            (Redacted, Passed, none, true),
+            (Redacted, Passed, Redacted, true),
+            (Redacted, Passed, Withheld, true),
+            (Redacted, Replaced, none, false),
+            (Redacted, Replaced, Redacted, true),
+            (Redacted, Replaced, Withheld, true),
+            (Redacted, GuardWithheld, none, false),
+            (Redacted, GuardWithheld, Redacted, false),
+            (Redacted, GuardWithheld, Withheld, false),
+            (Withheld, NoGuard, none, true),
+            (Withheld, NoGuard, Redacted, true),
+            (Withheld, NoGuard, Withheld, true),
+            (Withheld, Passed, none, true),
+            (Withheld, Passed, Redacted, true),
+            (Withheld, Passed, Withheld, true),
+            (Withheld, Replaced, none, true),
+            (Withheld, Replaced, Redacted, true),
+            (Withheld, Replaced, Withheld, true),
+            (Withheld, GuardWithheld, none, true),
+            (Withheld, GuardWithheld, Redacted, true),
+            (Withheld, GuardWithheld, Withheld, true),
+        ];
+        for (first, guard, second, want) in table {
+            assert_eq!(delivered_filtered(first, guard, second), want, "{first:?} {guard:?} {second:?}");
+        }
+        assert!(!delivered_filtered(Redacted, GuardKind::Replaced, Filtered::None), "a clean replacement is not marked");
+        assert!(!delivered_filtered(Redacted, GuardKind::Withheld, Filtered::None), "a guard's own text is not marked");
+        assert!(delivered_filtered(Withheld, GuardKind::Withheld, Filtered::None), "a rule withhold stays marked");
+    }
 
     fn caps(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()

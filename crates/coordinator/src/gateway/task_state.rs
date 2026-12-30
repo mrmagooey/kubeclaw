@@ -28,8 +28,8 @@ use chrono::{DateTime, Utc};
 use kubeclaw_broker::DelegationClaims;
 use kubeclaw_policy::{AuthzRequest, Decision, ResourceRef, Verb};
 use kubeclaw_store::task::{
-    self, CapabilityCancelOutcome, ExtendOutcome, OwnListStatus, OwnTaskView, TaskRow, TaskStatus,
-    MAX_DEADLINE_SECONDS,
+    self, CapabilityCancelOutcome, ExtendOutcome, OwnListStatus, OwnTaskView, ResultFiltered,
+    TaskRow, TaskStatus, MAX_DEADLINE_SECONDS,
 };
 use kubeclaw_store::ChannelInstanceId;
 use serde_json::{json, Value};
@@ -527,6 +527,7 @@ async fn cancel_run(
         &caller.capability,
         external_id,
         note.text.as_deref(),
+        note.filtered,
     )
     .await
     .map_err(internal("gateway task cancel failed"))?;
@@ -547,6 +548,8 @@ struct CancelNote {
     overrun: bool,
     /// The redaction left a string the description rule refuses, so the fixed withheld text was stored.
     unfit: bool,
+    /// What the rules did to the reason, as the row stores it: `Withheld` whenever the stored text is the fixed withheld text.
+    filtered: ResultFiltered,
 }
 
 /// Scans the reason as plain text with the rules of the task's tool. A withhold, a non-text result and a redaction that
@@ -560,15 +563,26 @@ async fn filter_reason(state: &GatewayState, row: &TaskRow, reason: Option<Strin
             hits: Vec::new(),
             overrun: false,
             unfit: false,
+            filtered: ResultFiltered::None,
         };
     };
     let applied = state
         .output_rules()
         .apply(Value::String(reason), Shape::Plain, tool.as_deref())
         .await;
-    let unfit = matches!(&applied.value, Value::String(s) if !task::valid_description(s));
+    let valid = match &applied.value {
+        Value::String(s) => Some(task::valid_description(s)),
+        _ => None,
+    };
+    let unfit = valid == Some(false);
+    let fit = valid == Some(true);
+    let filtered = if fit {
+        applied.filtered.stored()
+    } else {
+        ResultFiltered::Withheld
+    };
     let text = match applied.value {
-        Value::String(s) if task::valid_description(&s) => s,
+        Value::String(s) if fit => s,
         _ => WITHHELD.to_string(),
     };
     CancelNote {
@@ -577,6 +591,7 @@ async fn filter_reason(state: &GatewayState, row: &TaskRow, reason: Option<Strin
         hits: applied.hits,
         overrun: applied.overrun,
         unfit,
+        filtered,
     }
 }
 

@@ -608,7 +608,7 @@ async fn a_self_cancelled_task_shows_the_capability_and_the_note() {
     let other = task_for(&pool, alice, "c1", "sc-2").await;
     let w = tasks_world(&pool).await;
     assert!(matches!(
-        task::cancel_by_capability(&pool, "echo", "sc-1", Some("the plan changed")).await.unwrap(),
+        task::cancel_by_capability(&pool, "echo", "sc-1", Some("the plan changed"), task::ResultFiltered::None).await.unwrap(),
         task::CapabilityCancelOutcome::Cancelled(_)
     ));
     let list = w.get("/admin/tasks?limit=50").await;

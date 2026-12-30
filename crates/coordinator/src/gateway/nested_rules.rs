@@ -22,6 +22,20 @@ use crate::turn::hooks::ToolResultVerdict;
 /// The most string leaves, object keys and numbers of a `structuredContent` one pass scans; more withholds the whole result (fail closed).
 pub(crate) const MAX_NESTED_LEAVES: usize = 4096;
 
+/// The `_meta` key of a nested result whose text the rules changed.
+pub(crate) const FILTERED_META_KEY: &str = "kubeclaw/filtered";
+
+/// Marks an object result as changed by the rules: `_meta["kubeclaw/filtered"] = true`, creating `_meta`. A value that is not an
+/// object is left alone.
+pub(crate) fn mark_filtered(value: &mut Value) {
+    if let Value::Object(map) = value {
+        let meta = map.entry("_meta").or_insert_with(|| json!({}));
+        if let Value::Object(m) = meta {
+            m.insert(FILTERED_META_KEY.to_string(), Value::Bool(true));
+        }
+    }
+}
+
 /// Filters `result` (`{content, isError, structuredContent?}`) for the caller. `qualified` is `<Y>__<raw>`, the tool name rules match.
 /// Returns at once, untouched, when no rule with `apply_to_nested` applies to `qualified`. Otherwise all scans of the call share ONE budget (the rules' scan
 /// budget); writes the audit rows (subject `gateway:<via>`); returns the filtered result and the strongest outcome over all parts.
@@ -274,6 +288,20 @@ fn collect_scalars(v: &Value, out: &mut Vec<String>) {
 mod tests {
     use super::*;
     use crate::output_rules::OutputRules;
+
+    #[test]
+    fn mark_filtered_adds_only_the_flag() {
+        assert_eq!(FILTERED_META_KEY, "kubeclaw/filtered");
+        let mut v = json!({"content": [], "isError": false});
+        mark_filtered(&mut v);
+        assert_eq!(
+            v,
+            json!({"content": [], "isError": false, "_meta": {"kubeclaw/filtered": true}})
+        );
+        let mut s = json!("x");
+        mark_filtered(&mut s);
+        assert_eq!(s, json!("x"));
+    }
 
     #[tokio::test]
     async fn the_fail_closed_handle_withholds_in_nested_scope() {

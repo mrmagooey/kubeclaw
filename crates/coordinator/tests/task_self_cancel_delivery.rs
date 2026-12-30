@@ -110,7 +110,17 @@ async fn running(d: &D, ext: &str) -> TaskRow {
 
 /// `echo` cancels its own task `ext`.
 async fn self_cancel(d: &D, ext: &str, note: Option<&str>) -> TaskRow {
-    match task::cancel_by_capability(&d.pool, "echo", ext, note)
+    self_cancel_with(d, ext, note, task::ResultFiltered::None).await
+}
+
+/// `self_cancel`, recording what the rules did to the reason.
+async fn self_cancel_with(
+    d: &D,
+    ext: &str,
+    note: Option<&str>,
+    filtered: task::ResultFiltered,
+) -> TaskRow {
+    match task::cancel_by_capability(&d.pool, "echo", ext, note, filtered)
         .await
         .unwrap()
     {
@@ -311,6 +321,29 @@ async fn a_self_cancel_without_a_reason_runs_no_guard() {
 }
 
 #[tokio::test]
+async fn a_reason_the_rules_redacted_is_shown_to_the_guard_as_filtered() {
+    for (stored, want) in [
+        (task::ResultFiltered::Redacted, true),
+        (task::ResultFiltered::Withheld, true),
+        (task::ResultFiltered::None, false),
+    ] {
+        let d = world(1).await;
+        let (deps, cap) = guarded(&d, json!({}), None, true).await;
+        running(&d, "sc-1").await;
+        let row = self_cancel_with(&d, "sc-1", Some("the plan [redacted] changed"), stored).await;
+        assert_eq!(
+            tick_on(&deps).await,
+            vec![(row.id, DeliveryOutcome::Started)]
+        );
+        let told: Vec<Value> = guard_args(&cap)
+            .iter()
+            .map(|a| a["filtered"].clone())
+            .collect();
+        assert_eq!(told, vec![json!(want)], "{stored:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_guard_never_sees_or_removes_the_core_line() {
     let inc = json!({"include_content": true});
     let cases: Vec<(&str, Value, Answer, bool, String)> = vec![
@@ -378,7 +411,7 @@ async fn a_guard_never_sees_or_removes_the_core_line() {
         for a in &args {
             assert_eq!(
                 a,
-                &json!({"tool": "echo", "source": "task", "is_error": false, "turn_kind": "task_result",
+                &json!({"tool": "echo", "source": "task", "is_error": false, "turn_kind": "task_result", "filtered": false,
                         "content": text(&format!("reason: {HOSTILE}"))}),
                 "{why}"
             );

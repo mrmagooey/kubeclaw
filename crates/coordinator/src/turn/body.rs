@@ -749,6 +749,7 @@ async fn inject_task_followups(
                     tool_use_id: &inj.tool_use_id,
                     result: &inj.raw,
                     max_response_bytes: context::response_budget_bytes(deps.context_window_tokens, n),
+                    filtered: inj.result_filtered,
                 };
                 let guarded = hooks::run_tool_result_hooks(deps, ctx, &call, &guard_authz).await?;
                 trail.add_notices(guarded.notices, notice::DELIVERY_POS); // at most one per (hook, capability) however many members triggered it

@@ -253,6 +253,7 @@ pub fn build_injection(mut row: TaskRow) -> anyhow::Result<TaskInjection> {
         agent_run: (row.source == "agent").then_some(row.id.0),
         rule_tool: super::store_result::rule_tool_of(&row),
         capability_tool: capability_tool_of(&row),
+        result_filtered: row.result_filtered != kubeclaw_store::task::ResultFiltered::None,
     })
 }
 
@@ -288,6 +289,7 @@ pub fn build_group_injection(row: &TaskRow) -> anyhow::Result<TaskInjection> {
         agent_run: (row.source == "agent").then_some(row.id.0),
         rule_tool: super::store_result::rule_tool_of(row),
         capability_tool: capability_tool_of(row),
+        result_filtered: row.result_filtered != kubeclaw_store::task::ResultFiltered::None,
     })
 }
 
@@ -1261,6 +1263,17 @@ mod tests {
         let mut inj = build_injection(row).unwrap();
         inj.output = Some(o);
         finish_injection(inj, true, verdict)
+    }
+
+    #[test]
+    fn injection_carries_whether_the_stored_result_was_filtered() {
+        use kubeclaw_store::task::ResultFiltered;
+        for (stored, want) in [(ResultFiltered::Redacted, true), (ResultFiltered::Withheld, true), (ResultFiltered::None, false)] {
+            let mut r = row(TaskStatus::Completed, Some(json!([{"type": "text", "text": "x"}])), Some(false));
+            r.result_filtered = stored;
+            assert_eq!(build_group_injection(&r).unwrap().result_filtered, want, "{stored:?} group");
+            assert_eq!(build_injection(r).unwrap().result_filtered, want, "{stored:?}");
+        }
     }
 
     #[test]

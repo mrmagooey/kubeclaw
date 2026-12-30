@@ -646,7 +646,7 @@ async fn the_guard_payload_is_exact_content_only_for_include_content_and_carries
         say(&w, "c1", "t-1", "go").await.unwrap();
         let args: Vec<Value> = args_to(&w, &ep("ga"));
         assert_eq!(args.len(), 1);
-        let mut want = json!({"tool": "mail__peek", "source": "capability", "is_error": false, "turn_kind": "inbound", "capability": "mail", "raw_tool": "peek"});
+        let mut want = json!({"tool": "mail__peek", "source": "capability", "is_error": false, "turn_kind": "inbound", "capability": "mail", "raw_tool": "peek", "filtered": false});
         if include {
             want["content"] = text("body text");
         }
