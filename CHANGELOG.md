@@ -19,6 +19,8 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 - e2e: the profile `KUBECLAW_E2E_DATA_PLANE=envoy` runs the egress e2e files against the Envoy overlay `e2e/manifests-envoy`.
 - Operator change (egress events): the new egress-event reason `unsupported_position` (`/v1/egress-events`, OpenAPI, coordinator phrase table).
 - CI: the `conformance-envoy` job runs the egress conformance suite against the pinned Envoy image in docker (needs docker).
+- Gateway: a nested `/mcp tools/call` result whose text the output rules redacted or withheld carries `_meta["kubeclaw/filtered"]: true` (absent otherwise); it never names a rule.
+- SDK (`kubeclaw-capability-sdk`): `OnToolResultArgs::filtered`.
 - Gateway: `POST /v1/tasks/<external_id>/cancel` lets a capability end its own running task as `cancelled` with an optional reason of up to 200 characters. The capability gets no cancel notice for it; the user hears of it through one follow-up turn (a core line `task <id> cancelled by <capability>` and the reason as guarded, untrusted text), and the capability's task read and list answer `actor` `capability`.
 - Admin API: the task views gain `cancelled_by_capability` and `cancel_note` (both always present, `null` when not set).
 - SDK (`kubeclaw-capability-sdk`, feature `gateway`): `Tasks::cancel`.
@@ -95,6 +97,9 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 
 ### Changed
 
+- Capability hooks: `kubeclaw.on_tool_result` arguments carry a required boolean `filtered`: `true` when the tool output rules redacted or withheld any part of the result the guard is shown, `false` otherwise; it never names a rule. A guard whose parser refuses unknown members must take the new schema.
+- Conformance (capability): the C17 `on_tool_result` sample carries `"filtered": false`.
+- Admin API: `result_filtered` of a task its capability cancelled is what the output rules did to the cancel reason (it read `none` before).
 - Capability hooks: `kubeclaw.on_tool_result` arguments: `capability` and `raw_tool` on every capability tool result and on a capability task's result that recorded its tool; the schema requires them with `source: "capability"`, allows them with `source: "task"`, and no longer ties them to `turn_kind: "gateway"`; a guard that took `capability` as the mark of a nested call must read `turn_kind`.
 - Channel wire: a turn stopped at the round-trip limit ends with `turn_round_trip_limit` and a fixed message naming its running background tasks, instead of `turn_error` with the generic text.
 - Conformance (capability): the C17 `on_tool_result` sample carries `capability` and `raw_tool`.

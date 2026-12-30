@@ -1193,7 +1193,7 @@ A rule applies to the text blocks of a tool result (text `resource` blocks, incl
 
 Order: rules run first, then `on_tool_result` guards see the redacted text (never a redacted span or a withheld original); a guard's `replace` text is filtered again before it is applied. Rules are not retroactive: a write applies to results produced after it, and stored results, conversation history and delivered task results keep what they held. A result stored by a task writer is filtered once, when stored; at delivery only the spill preview (the first 16 000 characters of a Job's spilled output file, including for `core_text` results) and a guard `replace` text are filtered again. A capability's `progress_note` text (the notes shown by `task_status` and `list_tasks`, and task events) is not filtered.
 
-Where it shows: `result_filtered` on the task views, and `filtered` on `tool.finished` in [Activity](#activity) (the activity `result_text` is the redacted text). Both carry the status only. The model never sees a flag.
+Where it shows: `result_filtered` on the task views, and `filtered` on `tool.finished` in [Activity](#activity) (the activity `result_text` is the redacted text). Both carry the status only. The model never sees a flag. Capabilities see a boolean only: `filtered` in the `kubeclaw.on_tool_result` arguments and `_meta["kubeclaw/filtered"]` on a nested `/mcp` result the rules changed (capability author guide 5n-1 and 5a). For a task its capability cancelled, `result_filtered` is what the rules did to the cancel reason.
 
 ### Rule set size
 
