@@ -1542,6 +1542,51 @@ mod tests {
         deps
     }
 
+    /// A run state in a budgeted task tree: its task budget check reads the store.
+    fn budgeted_state() -> RunState {
+        let usage = crate::usage::UsageContext {
+            principal: Uuid::new_v4(),
+            channel_instance: None,
+            conversation_id: None,
+            turn_id: None,
+            agent_run_id: None,
+            source: kubeclaw_store::usage::Source::Agent,
+            via: None,
+            tree: Some(Uuid::new_v4()),
+        };
+        RunState { usage: Some(usage), last_text: "so far".to_string(), ..RunState::default() }
+    }
+
+    fn admission() -> AgentAdmission {
+        AgentAdmission {
+            owner: Uuid::new_v4(),
+            run_id: Uuid::new_v4(),
+            profile: crate::turn::agent::tool_call_profile("t"),
+            effective: Vec::new(),
+            task: String::new(),
+            tool_use_id: String::new(),
+            deadline: None,
+            guard: None,
+            attachments: Vec::new(),
+            run_depth: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_pre_call_checks_end_a_run_past_its_deadline_before_any_store_read() {
+        let deps = offline_deps(std::sync::Arc::new(crate::llm::FakeLlm::scripted(vec![])));
+        let (adm, state) = (admission(), budgeted_state());
+        let past = tokio::time::Instant::now();
+        assert_eq!(
+            refused_before_call(&deps, &adm, &state, past).await,
+            Some((RunStatus::TimedOut, "so far".to_string())),
+            "the deadline is checked first: no budget read, no refusal"
+        );
+        // Control: before the deadline the task budget is read, and the unreachable store refuses the call.
+        let ahead = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert_eq!(refused_before_call(&deps, &adm, &state, ahead).await, Some(refused_call(crate::task_budget::Refusal::Unavailable)));
+    }
+
     #[tokio::test]
     async fn no_report_call_starts_at_or_past_the_run_deadline() {
         let report = |llm: std::sync::Arc<crate::llm::FakeLlm>, deadline: tokio::time::Instant| async move {
