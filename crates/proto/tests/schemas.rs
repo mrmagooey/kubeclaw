@@ -2580,7 +2580,9 @@ fn hook_config_scope_is_a_closed_enum_of_three_strings() {
     assert!(ok(json!({"hook_config": {"kubeclaw/on_tool_call": {"scope": "granted", "on_error": "closed"}}})));
     assert!(ok(json!({"hook_config": {"kubeclaw.on_tool_call": {"scope": "own_runs"}}})));
     assert!(!ok(json!({"hook_config": {"kubeclaw.on_tool_call": {"scope": "owns"}}})));
-    for bad in [json!("All"), json!("everyone"), json!(""), json!(true), json!(1), json!(null), json!(["all"])] {
+    // the empty string is what a read shows for a stored scope that cannot be read; the PUT check refuses it
+    assert!(ok(json!({"hook_config": {"kubeclaw.on_turn_pre": {"scope": ""}}})));
+    for bad in [json!("All"), json!("everyone"), json!(true), json!(1), json!(null), json!(["all"])] {
         assert!(!ok(json!({"hook_config": {"kubeclaw.on_turn_pre": {"scope": bad.clone()}}})), "{bad}");
     }
 }

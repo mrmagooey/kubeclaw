@@ -3645,6 +3645,82 @@ async fn on_turn_reply_and_include_metadata_round_trip_and_are_refused_where_not
     assert!(r.text().await.unwrap().contains("kubeclaw.on_turn_reply"));
 }
 
+/// A guard `hook_config` entry the reader cannot understand (an unknown scope string, an entry that is not an object, a scope that is
+/// not a string) is shown by GET as `{"scope": ""}`: the stored value is never echoed. A readable neighbour entry is shown as stored.
+#[tokio::test]
+async fn an_unreadable_guard_hook_config_entry_is_shown_as_an_empty_scope_and_never_echoed() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let mut body = capability_json("echo", &[]);
+    body["hooks"] = serde_json::json!(["kubeclaw.on_tool_call", "kubeclaw.on_tool_result"]);
+    let r = client
+        .put(format!("http://{addr}/admin/registry/capabilities/echo"))
+        .bearer_auth(&token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status() == 201 || r.status() == 200, "{}", r.status());
+    let get = || {
+        let (client, token) = (client.clone(), token.clone());
+        async move {
+            client
+                .get(format!("http://{addr}/admin/registry/capabilities/echo"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        }
+    };
+    let seed = |config: serde_json::Value| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("UPDATE capability_manifest SET hook_config = $1 WHERE name = 'echo'")
+                .bind(config)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    // positive control: a readable scope is shown as stored
+    seed(serde_json::json!({"kubeclaw.on_tool_call": {"scope": "all"}})).await;
+    let text = get().await;
+    let got: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(got["hook_config"]["kubeclaw.on_tool_call"]["scope"], "all", "{text}");
+
+    let secret = "sekrit-scope-value";
+    for (what, config) in [
+        (
+            "an unknown scope string",
+            serde_json::json!({"kubeclaw.on_tool_call": {"scope": secret, "on_error": "open"}}),
+        ),
+        (
+            "an entry that is not an object",
+            serde_json::json!({"kubeclaw.on_tool_call": secret}),
+        ),
+        (
+            "a scope that is not a string",
+            serde_json::json!({"kubeclaw.on_tool_call": {"scope": {"x": secret}}}),
+        ),
+    ] {
+        seed(config).await;
+        let text = get().await;
+        let got: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            got["hook_config"]["kubeclaw.on_tool_call"]["scope"], "",
+            "{what}: {text}"
+        );
+        assert!(!text.contains(secret), "{what}: the stored value is never echoed: {text}");
+    }
+}
+
 /// Forgejo #122 #123: `hook_config` is validated at PUT, stored deduplicated, round-trips on GET and is omitted when empty.
 #[tokio::test]
 async fn capability_hook_config_is_validated_stored_deduplicated_and_round_trips_on_get() {

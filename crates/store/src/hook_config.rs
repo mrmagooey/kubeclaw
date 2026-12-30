@@ -253,16 +253,17 @@ pub fn hook_config_from_db(
                         tracing::warn!(kind, name, hook = %k, "stored hook_config retain is not a boolean; read as false")
                     }
                 },
-                // Kept as stored (a non-string as ""), so `scope_for` can tell an unreadable value from an absent one: an unreadable
-                // scope on a guard fails closed, it never reads as granted.
+                // A readable value is kept as stored. Anything else (an unknown string, a non-string) becomes "" and the stored value is
+                // never kept or shown, so `scope_for` can tell an unreadable value from an absent one: an unreadable scope on a guard
+                // fails closed, it never reads as granted.
                 "scope" => {
                     let s = match mv {
-                        serde_json::Value::String(s) => s,
-                        _ => String::new(),
+                        serde_json::Value::String(s) if matches!(s.as_str(), "granted" | "all" | "own_runs") => s,
+                        _ => {
+                            tracing::warn!(kind, name, hook = %k, "stored hook_config scope is not \"granted\", \"all\" or \"own_runs\"");
+                            String::new()
+                        }
                     };
-                    if !matches!(s.as_str(), "granted" | "all" | "own_runs") {
-                        tracing::warn!(kind, name, hook = %k, "stored hook_config scope is not \"granted\", \"all\" or \"own_runs\"");
-                    }
                     c.scope = Some(s);
                 }
                 _ => {
@@ -563,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn reader_keeps_the_stored_scope_string() {
+    fn reader_keeps_a_readable_scope_and_blanks_any_other() {
         let read = |v: serde_json::Value| {
             let c = cfg(json!({"kubeclaw.on_tool_result": {"scope": v, "include_content": true}}));
             let e = entry_for(&c, HookKind::OnToolResult).cloned().expect("the entry survives");
@@ -573,7 +574,7 @@ mod tests {
         assert_eq!(read(json!("own_runs")).as_deref(), Some("own_runs"));
         assert_eq!(read(json!("granted")).as_deref(), Some("granted"));
         assert_eq!(read(json!("all")).as_deref(), Some("all"));
-        assert_eq!(read(json!("everyone")).as_deref(), Some("everyone"), "an unknown string is kept as stored");
+        assert_eq!(read(json!("everyone")).as_deref(), Some(""), "an unknown string is never kept");
         assert_eq!(read(json!("")).as_deref(), Some(""));
         for non_string in [json!(7), json!(null), json!({"a": 1}), json!(true), json!(["all"])] {
             assert_eq!(read(non_string.clone()).as_deref(), Some(""), "{non_string}: a non-string is the empty string");

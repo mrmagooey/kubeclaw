@@ -3027,7 +3027,8 @@
                   "enum": [
                     "granted",
                     "all",
-                    "own_runs"
+                    "own_runs",
+                    ""
                   ],
                   "type": "string"
                 }
@@ -3446,7 +3447,8 @@
                   "enum": [
                     "granted",
                     "all",
-                    "own_runs"
+                    "own_runs",
+                    ""
                   ],
                   "type": "string"
                 }
@@ -3861,7 +3863,8 @@
                   "enum": [
                     "granted",
                     "all",
-                    "own_runs"
+                    "own_runs",
+                    ""
                   ],
                   "type": "string"
                 }

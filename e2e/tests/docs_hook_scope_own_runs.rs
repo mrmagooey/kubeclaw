@@ -231,7 +231,13 @@ fn the_texts_match_the_source() {
 
 #[test]
 fn the_scope_table_row_matches_the_schema() {
-    let (values, description) = schema_scope();
+    let (mut values, description) = schema_scope();
+    // The empty string is what a read shows for a stored scope that cannot be read; a PUT refuses it, and it is no value to document.
+    assert_eq!(
+        values.pop().as_deref(),
+        Some(""),
+        "the schema enum ends with the read-only empty string"
+    );
     assert_eq!(values, ["granted", "all", "own_runs"], "the schema enum");
     let raw = read_raw(GUIDE);
     assert_table_row(GUIDE, &raw, "| `scope` |");
