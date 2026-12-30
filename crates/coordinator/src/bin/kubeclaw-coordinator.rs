@@ -50,6 +50,8 @@ fn init_tracing() {
             Targets::new().with_default(tracing_subscriber::fmt::Subscriber::DEFAULT_MAX_LEVEL)
         }
     };
+    // The bucket client logs request URLs and retries at info and debug: kept at warn unless `RUST_LOG` names it.
+    let targets = kubeclaw_coordinator::export::quiet_object_store(targets);
     tracing_subscriber::fmt()
         .with_ansi(log_ansi(std::io::stdout().is_terminal()))
         .with_max_level(LevelFilter::TRACE)

@@ -3959,7 +3959,7 @@ async fn run() -> anyhow::Result<()> {
     // A usage error (exit 2, clap's message) before any client or CA setup.
     let offline = matches!(&cli.command, Command::Openapi(OpenapiArgs { offline: true, .. }));
     let base_url = require_url(cli.url.clone(), offline).unwrap_or_else(|e| e.exit());
-    let mut builder = reqwest::Client::builder().timeout(REQUEST_TIMEOUT);
+    let mut builder = reqwest::Client::builder().tls_built_in_native_certs(false).timeout(REQUEST_TIMEOUT);
     if let Some(path) = &cli.ca_file {
         let pem = std::fs::read(path)
             .with_context(|| format!("reading KUBECLAW_ADMIN_CA_FILE {}", path.display()))?;
@@ -5690,7 +5690,7 @@ async fn run() -> anyhow::Result<()> {
                     }
                 }
                 // An export has no overall deadline (it runs as long as the log is long); only connecting is bounded.
-                let mut builder = reqwest::Client::builder().connect_timeout(REQUEST_TIMEOUT);
+                let mut builder = reqwest::Client::builder().tls_built_in_native_certs(false).connect_timeout(REQUEST_TIMEOUT);
                 if let Some(path) = &cli.ca_file {
                     let pem = std::fs::read(path).with_context(|| format!("reading KUBECLAW_ADMIN_CA_FILE {}", path.display()))?;
                     builder = builder.add_root_certificate(

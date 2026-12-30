@@ -238,6 +238,7 @@ impl Forwarder {
         watch_every: Duration,
     ) -> Arc<Self> {
         let client = reqwest::Client::builder()
+            .tls_built_in_native_certs(false)
             .connect_timeout(connect)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()

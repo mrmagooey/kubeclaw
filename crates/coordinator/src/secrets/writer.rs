@@ -101,6 +101,7 @@ impl BrokerSecretWriter {
             "the broker internal URL must be an http(s) origin, got {base_url:?}"
         );
         let client = reqwest::Client::builder()
+            .tls_built_in_native_certs(false)
             .timeout(WRITE_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()

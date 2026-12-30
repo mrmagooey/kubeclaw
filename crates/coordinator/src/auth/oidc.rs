@@ -233,7 +233,7 @@ impl OidcVerifier {
         broker_jwks_url: String,
         follow_redirects: bool,
     ) -> Self {
-        let mut http = reqwest::Client::builder().timeout(JWKS_FETCH_TIMEOUT);
+        let mut http = reqwest::Client::builder().tls_built_in_native_certs(false).timeout(JWKS_FETCH_TIMEOUT);
         if !follow_redirects {
             http = http.redirect(reqwest::redirect::Policy::none());
         }

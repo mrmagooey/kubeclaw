@@ -378,7 +378,7 @@ impl HttpMcpClient {
     /// `danger_accept_invalid_*` anywhere. Redirects are never followed: a capability answering 3xx must not steer the
     /// coordinator, with its identity bearer and `x-kubeclaw-delegation` header, to another host.
     pub fn with_extra_roots(timeout: Duration, roots: Vec<reqwest::Certificate>) -> Self {
-        let mut builder = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder().tls_built_in_native_certs(false)
             .redirect(reqwest::redirect::Policy::none());
         for root in roots {
             builder = builder.add_root_certificate(root);

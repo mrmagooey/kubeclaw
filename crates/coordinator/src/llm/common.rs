@@ -221,6 +221,7 @@ pub(crate) fn http_client() -> reqwest::Client {
 /// [`http_client`] with a caller-chosen total timeout (the audio client uses shorter ones); still never follows a redirect.
 pub(crate) fn http_client_with(timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
+        .tls_built_in_native_certs(false)
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()

@@ -595,7 +595,7 @@ pub fn load_extra_roots(path: &std::path::Path) -> anyhow::Result<Vec<reqwest::C
     // `from_pem_bundle` only base64-decodes: a CERTIFICATE block holding garbage DER would load here and then PANIC in
     // `with_extra_roots`' `.build().expect(..)` with no variable or path named. Prove each one is usable NOW.
     for cert in &certs {
-        reqwest::Client::builder()
+        reqwest::Client::builder().tls_built_in_native_certs(false)
             .add_root_certificate(cert.clone())
             .build()
             .map_err(|e| {

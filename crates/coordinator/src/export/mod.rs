@@ -19,6 +19,8 @@ use uuid::Uuid;
 pub use config::ExportConfig;
 pub use store::{ExportStore, PartTag, StoreError};
 
+/// The deadline of one probe.
+pub const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// How often the bucket is probed again.
 pub const PROBE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 /// Concurrent pod-to-bucket transfers per replica.
@@ -38,6 +40,17 @@ pub fn object_key(prefix: &str, anchor: &Anchor, id: Uuid) -> String {
             hex::encode(Sha256::digest(turn.as_bytes()))
         ),
     }
+}
+
+/// Pins the bucket client's own logging to `warn` (it logs request URLs and retries at info and debug) unless the directives already name
+/// it.
+pub fn quiet_object_store(
+    targets: tracing_subscriber::filter::Targets,
+) -> tracing_subscriber::filter::Targets {
+    if targets.iter().any(|(t, _)| t.starts_with("object_store")) {
+        return targets;
+    }
+    targets.with_target("object_store", tracing::Level::WARN)
 }
 
 /// What the files of a call made under `ctx` are filed under: the task whose resources the run uses, else the run, else the turn.
@@ -129,15 +142,25 @@ impl Exports {
 
     /// There is no HeadBucket in the client, so the probe is a zero-byte put and a delete of `<prefix>/probe/<replica>`: it also proves
     /// write and delete rights. Records the answer in the availability flag and the gauge.
+    /// Bounded by [`PROBE_TIMEOUT`] (a bucket that accepts the connection and never answers is unavailable, not a stalled startup).
     pub async fn probe(&self, replica: Uuid) -> bool {
+        self.probe_within(replica, PROBE_TIMEOUT).await
+    }
+
+    async fn probe_within(&self, replica: Uuid, deadline: std::time::Duration) -> bool {
         let key = format!("{}/probe/{replica}", self.config.prefix);
-        let result = match self.store.put(&key, bytes::Bytes::new()).await {
-            Ok(()) => self.store.delete(&key).await,
-            Err(e) => Err(e),
+        let attempt = async {
+            self.store.put(&key, bytes::Bytes::new()).await?;
+            self.store.delete(&key).await
         };
-        let up = result.is_ok();
-        if let Err(e) = &result {
-            tracing::error!(error = %e, "export bucket probe failed");
+        let up = matches!(tokio::time::timeout(deadline, attempt).await, Ok(Ok(())));
+        // Only the transition is logged, and never the store's error text (it can carry a response body); `export-check` shows the cause.
+        if up != self.available() {
+            if up {
+                tracing::info!("export bucket probe succeeded; exports are available");
+            } else {
+                tracing::error!("export bucket probe failed or timed out; exports are unavailable");
+            }
         }
         self.set_available(up);
         up
@@ -210,6 +233,60 @@ mod tests {
     }
 
     #[test]
+    fn object_store_logging_is_pinned_to_warn_unless_named() {
+        use tracing_subscriber::filter::Targets;
+        let t = quiet_object_store("debug".parse::<Targets>().unwrap());
+        assert!(!t.would_enable("object_store::client::retry", &tracing::Level::INFO));
+        assert!(t.would_enable("object_store::client::retry", &tracing::Level::WARN));
+        assert!(t.would_enable("kubeclaw_coordinator", &tracing::Level::DEBUG));
+        let named = quiet_object_store("info,object_store=debug".parse::<Targets>().unwrap());
+        assert!(named.would_enable("object_store::aws", &tracing::Level::DEBUG));
+    }
+
+    /// The export bucket client (object_store's own reqwest) is the only client that may trust the operating system's roots; every
+    /// client the coordinator builds itself stays on the bundled roots.
+    #[test]
+    fn reqwest_clients_trust_webpki_roots_only() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        let needle = ["reqwest::Client", "::builder()"].concat();
+        let (mut sites, mut bad) = (0, Vec::new());
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap();
+            for (at, _) in text.match_indices(&needle) {
+                if text[..at].trim_end().ends_with("let needle =") || f.ends_with("export/mod.rs") {
+                    continue;
+                }
+                sites += 1;
+                if !text[at + needle.len()..]
+                    .trim_start()
+                    .starts_with(".tls_built_in_native_certs(false)")
+                {
+                    bad.push(format!("{}", f.display()));
+                }
+            }
+        }
+        assert!(sites >= 10, "the scan found only {sites} builder sites");
+        assert!(
+            bad.is_empty(),
+            "client builders that do not turn native roots off: {bad:?}"
+        );
+    }
+
+    #[test]
     fn object_keys_follow_the_scheme() {
         let id = Uuid::from_u128(1);
         let t = Uuid::from_u128(2);
@@ -279,6 +356,30 @@ mod tests {
         );
         assert!(e.probe(replica).await);
         assert!(e.available());
+    }
+
+    #[tokio::test]
+    async fn a_hanging_bucket_is_unavailable_within_the_probe_deadline() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        // Accepts and never answers.
+        let held = tokio::spawn(async move {
+            let mut socks = Vec::new();
+            while let Ok((s, _)) = l.accept().await {
+                socks.push(s);
+            }
+        });
+        let mut cfg = config();
+        cfg.endpoint = format!("http://{addr}");
+        let e = Exports::new(cfg.clone(), Arc::new(store::S3Store::new(&cfg).unwrap()));
+        let started = std::time::Instant::now();
+        assert!(
+            !e.probe_within(Uuid::nil(), std::time::Duration::from_millis(500))
+                .await
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(!e.available());
+        held.abort();
     }
 
     #[test]

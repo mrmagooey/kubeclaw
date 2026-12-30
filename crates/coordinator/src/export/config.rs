@@ -3,7 +3,7 @@
 
 use kubeclaw_store::run_export::ExportCaps;
 use std::ffi::OsString;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 pub const EXPORTS_VAR: &str = "KUBECLAW_EXPORTS";
@@ -105,49 +105,42 @@ fn number(
     Ok(n)
 }
 
-/// `scheme://host[:port]` with an optional trailing `/`. `https` takes any host; `http` only an in-cluster address.
-fn check_endpoint(endpoint: &str) -> anyhow::Result<()> {
-    let (https, rest) = if let Some(r) = endpoint.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = endpoint.strip_prefix("http://") {
-        (false, r)
-    } else {
-        anyhow::bail!("{ENDPOINT_VAR} must start with http:// or https://");
+/// Validates the endpoint on its NORMALISED form (the `url` crate's, the one the client will use: decimal, hex and octal IPv4 spellings,
+/// percent-encoded and full-width dots are all resolved before the decision) and returns that form without a trailing `/`. `https` takes
+/// any host; `http` only an in-cluster address.
+fn check_endpoint(endpoint: &str) -> anyhow::Result<String> {
+    let url = reqwest::Url::parse(endpoint)
+        .map_err(|e| anyhow::anyhow!("{ENDPOINT_VAR} is not a URL: {e}"))?;
+    let https = match url.scheme() {
+        "https" => true,
+        "http" => false,
+        _ => anyhow::bail!("{ENDPOINT_VAR} must start with http:// or https://"),
     };
-    let rest = rest.strip_suffix('/').unwrap_or(rest);
-    if rest.is_empty() || rest.contains(['/', '?', '#', '@', ' ']) {
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         anyhow::bail!("{ENDPOINT_VAR} must be scheme://host[:port]");
     }
-    let (host, port) = match rest.strip_prefix('[') {
-        Some(v6) => {
-            let (h, after) = v6.split_once(']').ok_or_else(|| {
-                anyhow::anyhow!("{ENDPOINT_VAR} has an unterminated IPv6 literal")
-            })?;
-            (h, after.strip_prefix(':'))
-        }
-        None => match rest.split_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (rest, None),
-        },
-    };
-    if host.is_empty() {
-        anyhow::bail!("{ENDPOINT_VAR} has no host");
-    }
-    if let Some(p) = port {
-        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err() {
-            anyhow::bail!("{ENDPOINT_VAR} has a bad port");
-        }
-    }
+    let host = url
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("{ENDPOINT_VAR} has no host"))?;
     if !https && !in_cluster_host(host) {
         anyhow::bail!("{ENDPOINT_VAR} may use http:// only for an in-cluster address (a single-label name, *.svc, *.svc.cluster.local, or a loopback or private address); use https://");
     }
-    Ok(())
+    Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
+/// `host` is the normalised host text: a lowercase domain, a dotted IPv4, or a bracketed IPv6.
 fn in_cluster_host(host: &str) -> bool {
-    match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(a)) => v4_local(a),
-        Ok(IpAddr::V6(a)) => v6_local(a),
+    if let Some(v6) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return v6.parse::<Ipv6Addr>().is_ok_and(v6_local);
+    }
+    match host.parse::<Ipv4Addr>() {
+        Ok(a) => v4_local(a),
         Err(_) => {
             !host.contains('.') || host.ends_with(".svc") || host.ends_with(".svc.cluster.local")
         }
@@ -171,7 +164,7 @@ impl ExportConfig {
             Some(_) => anyhow::bail!("{EXPORTS_VAR} must be true or false"),
         }
         let endpoint = required(lookup, ENDPOINT_VAR)?;
-        check_endpoint(&endpoint)?;
+        let endpoint = check_endpoint(&endpoint)?;
         let file_max_bytes = number(
             lookup,
             FILE_MAX_VAR,
@@ -189,7 +182,11 @@ impl ExportConfig {
         }
         let prefix = read(lookup, PREFIX_VAR)?.unwrap_or_else(|| DEFAULT_PREFIX.to_string());
         let prefix = prefix.trim_matches('/').to_string();
-        if prefix.is_empty() || prefix.contains("//") || prefix.chars().any(char::is_control) {
+        if prefix.is_empty()
+            || prefix.contains("//")
+            || prefix.chars().any(char::is_control)
+            || object_store::path::Path::parse(&prefix).is_err()
+        {
             anyhow::bail!("{PREFIX_VAR} is malformed");
         }
         Ok(Some(ExportConfig {
@@ -360,6 +357,7 @@ mod tests {
             "https://s3.example.com",
             "https://s3.example.com:9000/",
             "https://8.8.8.8",
+            "http://Garage:3900",
         ] {
             assert!(load(&[(ENDPOINT_VAR, ok)], &[]).is_ok(), "{ok}");
         }
@@ -374,10 +372,32 @@ mod tests {
             "https://h/path",
             "https://h:notaport",
             "https://u@h",
+            "http://134744072:3900",
+            "http://0x08080808:3900",
+            "http://010.8.8.8:3900",
+            "http://s3%2eexample%2ecom:3900",
+            "http://s3\u{3002}example\u{3002}com:3900",
+            "http://s3.example.com.:3900",
+            "http://evil.com#.svc",
+            "http://[::ffff:8.8.8.8]:3900",
         ] {
             let e = load(&[(ENDPOINT_VAR, bad)], &[]).unwrap_err().to_string();
             assert!(e.contains(ENDPOINT_VAR), "{bad}: {e}");
         }
+    }
+
+    #[test]
+    fn the_endpoint_is_stored_normalised_and_the_prefix_must_be_a_valid_key_path() {
+        let c = load(&[(ENDPOINT_VAR, "https://S3.Example.com:9000/")], &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.endpoint, "https://s3.example.com:9000");
+        assert!(load(&[(PREFIX_VAR, "a/../b")], &[]).is_err());
+        assert!(load(&[(PREFIX_VAR, "a/./b")], &[]).is_err());
+        assert_eq!(
+            load(&[(PREFIX_VAR, "/a/b/")], &[]).unwrap().unwrap().prefix,
+            "a/b"
+        );
     }
 
     #[test]
