@@ -22,8 +22,10 @@ fn harness() -> Command {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cli_passes_echo_with_exit_zero() {
-    let keys_port = free_port();
-    let (_child, port) = spawn_echo(keys_port);
+    let keys = reserve_port();
+    let keys_port = keys.port;
+    let echo = spawn_echo(keys_port);
+    let port = echo.port;
     let out = tokio::time::timeout(
         Duration::from_secs(150),
         harness()
@@ -64,8 +66,10 @@ async fn cli_passes_echo_with_exit_zero() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cli_hook_flag_runs_c17_against_echo() {
-    let keys_port = free_port();
-    let (_child, port) = spawn_echo(keys_port);
+    let keys = reserve_port();
+    let keys_port = keys.port;
+    let echo = spawn_echo(keys_port);
+    let port = echo.port;
     let out = tokio::time::timeout(
         Duration::from_secs(150),
         harness()
@@ -192,8 +196,10 @@ async fn cli_usage_errors_exit_two() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cli_hook_flag_runs_c17_and_c18_for_the_task_complete_hook_against_echo() {
-    let keys_port = free_port();
-    let (_child, port) = spawn_echo(keys_port);
+    let keys = reserve_port();
+    let keys_port = keys.port;
+    let echo = spawn_echo(keys_port);
+    let port = echo.port;
     let out = tokio::time::timeout(
         Duration::from_secs(150),
         harness()

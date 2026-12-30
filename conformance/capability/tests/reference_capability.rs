@@ -13,7 +13,8 @@ async fn echo_passes_all_checks_in_default_mode() {
     let ring = new_ring();
     let keys = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let keys_port = keys.local_addr().unwrap().port();
-    let (_child, port) = spawn_echo(keys_port);
+    let echo = spawn_echo(keys_port);
+    let port = echo.port;
     let report = run_capability_suite(SuiteConfig {
         url: format!("http://127.0.0.1:{port}/mcp"),
         audience: "echo".into(),
@@ -54,7 +55,8 @@ async fn echo_in_file_mode_skips_only_rotation() {
     let keys = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let keys_port = keys.local_addr().unwrap().port();
     let server = tokio::spawn(serve_keys(keys, ring.clone()));
-    let (_child, port) = spawn_echo(keys_port);
+    let echo = spawn_echo(keys_port);
+    let port = echo.port;
     let report = run_capability_suite(SuiteConfig {
         url: format!("http://127.0.0.1:{port}/mcp"),
         audience: "echo".into(),
@@ -98,7 +100,8 @@ async fn echo_passes_the_opt_in_hook_check_with_either_spelling() {
         let ring = new_ring();
         let keys = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let keys_port = keys.local_addr().unwrap().port();
-        let (_child, port) = spawn_echo(keys_port);
+        let echo = spawn_echo(keys_port);
+        let port = echo.port;
         let report = run_capability_suite(SuiteConfig {
             url: format!("http://127.0.0.1:{port}/mcp"),
             audience: "echo".into(),

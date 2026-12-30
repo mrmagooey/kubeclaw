@@ -9,7 +9,8 @@ use tokio::process::Command;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn any_token_server_fails_the_auth_checks() {
-    let port = free_port();
+    let reserved = reserve_port();
+    let port = reserved.port;
     let _child = Command::new(env!("CARGO_BIN_EXE_nonconforming-any-token-stub"))
         .env("KUBECLAW_HTTP_BIND", format!("127.0.0.1:{port}"))
         .stdout(Stdio::null())
