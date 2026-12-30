@@ -303,9 +303,15 @@ async fn a_self_cancelled_task_lists_actor_capability() {
     let gw = world().await;
     new_task(&gw, "echo", "sc-1").await;
     assert!(matches!(
-        task::cancel_by_capability(&gw.pool, "echo", "sc-1", Some("secret reason text"), task::ResultFiltered::None)
-            .await
-            .unwrap(),
+        task::cancel_by_capability(
+            &gw.pool,
+            "echo",
+            "sc-1",
+            Some("secret reason text"),
+            task::ResultFiltered::None
+        )
+        .await
+        .unwrap(),
         task::CapabilityCancelOutcome::Cancelled(_)
     ));
     let page = list(&gw, "").await;

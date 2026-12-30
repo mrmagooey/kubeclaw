@@ -114,7 +114,12 @@ async fn self_cancel(d: &D, ext: &str, note: Option<&str>) -> TaskRow {
 }
 
 /// `self_cancel`, recording what the rules did to the reason.
-async fn self_cancel_with(d: &D, ext: &str, note: Option<&str>, filtered: task::ResultFiltered) -> TaskRow {
+async fn self_cancel_with(
+    d: &D,
+    ext: &str,
+    note: Option<&str>,
+    filtered: task::ResultFiltered,
+) -> TaskRow {
     match task::cancel_by_capability(&d.pool, "echo", ext, note, filtered)
         .await
         .unwrap()
@@ -317,13 +322,23 @@ async fn a_self_cancel_without_a_reason_runs_no_guard() {
 
 #[tokio::test]
 async fn a_reason_the_rules_redacted_is_shown_to_the_guard_as_filtered() {
-    for (stored, want) in [(task::ResultFiltered::Redacted, true), (task::ResultFiltered::Withheld, true), (task::ResultFiltered::None, false)] {
+    for (stored, want) in [
+        (task::ResultFiltered::Redacted, true),
+        (task::ResultFiltered::Withheld, true),
+        (task::ResultFiltered::None, false),
+    ] {
         let d = world(1).await;
         let (deps, cap) = guarded(&d, json!({}), None, true).await;
         running(&d, "sc-1").await;
         let row = self_cancel_with(&d, "sc-1", Some("the plan [redacted] changed"), stored).await;
-        assert_eq!(tick_on(&deps).await, vec![(row.id, DeliveryOutcome::Started)]);
-        let told: Vec<Value> = guard_args(&cap).iter().map(|a| a["filtered"].clone()).collect();
+        assert_eq!(
+            tick_on(&deps).await,
+            vec![(row.id, DeliveryOutcome::Started)]
+        );
+        let told: Vec<Value> = guard_args(&cap)
+            .iter()
+            .map(|a| a["filtered"].clone())
+            .collect();
         assert_eq!(told, vec![json!(want)], "{stored:?}");
     }
 }

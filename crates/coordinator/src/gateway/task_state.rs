@@ -28,8 +28,8 @@ use chrono::{DateTime, Utc};
 use kubeclaw_broker::DelegationClaims;
 use kubeclaw_policy::{AuthzRequest, Decision, ResourceRef, Verb};
 use kubeclaw_store::task::{
-    self, CapabilityCancelOutcome, ExtendOutcome, OwnListStatus, OwnTaskView, ResultFiltered, TaskRow,
-    TaskStatus, MAX_DEADLINE_SECONDS,
+    self, CapabilityCancelOutcome, ExtendOutcome, OwnListStatus, OwnTaskView, ResultFiltered,
+    TaskRow, TaskStatus, MAX_DEADLINE_SECONDS,
 };
 use kubeclaw_store::ChannelInstanceId;
 use serde_json::{json, Value};
@@ -570,9 +570,17 @@ async fn filter_reason(state: &GatewayState, row: &TaskRow, reason: Option<Strin
         .output_rules()
         .apply(Value::String(reason), Shape::Plain, tool.as_deref())
         .await;
-    let unfit = matches!(&applied.value, Value::String(s) if !task::valid_description(s));
-    let fit = matches!(&applied.value, Value::String(s) if task::valid_description(s));
-    let filtered = if fit { applied.filtered.stored() } else { ResultFiltered::Withheld };
+    let valid = match &applied.value {
+        Value::String(s) => Some(task::valid_description(s)),
+        _ => None,
+    };
+    let unfit = valid == Some(false);
+    let fit = valid == Some(true);
+    let filtered = if fit {
+        applied.filtered.stored()
+    } else {
+        ResultFiltered::Withheld
+    };
     let text = match applied.value {
         Value::String(s) if fit => s,
         _ => WITHHELD.to_string(),

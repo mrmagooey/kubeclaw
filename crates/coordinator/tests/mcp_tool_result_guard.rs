@@ -786,7 +786,11 @@ async fn rules_run_before_guards_and_a_guard_replacement_is_filtered_again() {
         "{r}"
     );
     assert_eq!(r["isError"], false, "{r}");
-    assert_eq!(r["_meta"], json!({"kubeclaw/filtered": true}), "the second pass changed the replacement: {r}");
+    assert_eq!(
+        r["_meta"],
+        json!({"kubeclaw/filtered": true}),
+        "the second pass changed the replacement: {r}"
+    );
     // a replacement a withhold rule matches becomes the fixed withheld result
     let w = world(&[rg("gr", json!({}))], replaces(base(), "gr", "c BLOCK d")).await;
     w.rules
@@ -808,29 +812,109 @@ async fn the_filtered_flag_describes_the_text_the_caller_gets() {
     type Wrap = fn(FakeCapability, &str) -> FakeCapability;
     let clean: Wrap = |c, g| replaces(c, g, "all clean");
     let dirty: Wrap = |c, g| replaces(c, g, "x SECRET y");
-    // (what, rule value or none, action, callee text, guard, caller is marked, the guard was told)
-    let cases: [(&str, Option<&str>, &str, Wrap, bool, bool); 9] = [
-        ("redact, guard passes", Some("redact"), "a SECRET b", passes, true, true),
-        ("redact, guard replaces with clean text", Some("redact"), "a SECRET b", clean, false, true),
-        ("no hit, guard replaces with text a rule matches", Some("redact"), "clean", dirty, true, false),
-        ("redact, guard denies", Some("redact"), "a SECRET b", denies, false, true),
-        ("withhold, guard passes", Some("withhold"), "a SECRET b", passes, true, true),
-        ("withhold, guard replaces", Some("withhold"), "a SECRET b", clean, true, true),
-        ("withhold, guard denies", Some("withhold"), "a SECRET b", denies, true, true),
-        ("no rule, guard passes", None, "a SECRET b", passes, false, false),
-        ("no hit, guard denies", Some("redact"), "clean", denies, false, false),
+    // (what, rule action or none, callee text, guard, caller is marked, the guard was told)
+    type Case = (
+        &'static str,
+        Option<&'static str>,
+        &'static str,
+        Wrap,
+        bool,
+        bool,
+    );
+    let cases: [Case; 9] = [
+        (
+            "redact, guard passes",
+            Some("redact"),
+            "a SECRET b",
+            passes,
+            true,
+            true,
+        ),
+        (
+            "redact, guard replaces with clean text",
+            Some("redact"),
+            "a SECRET b",
+            clean,
+            false,
+            true,
+        ),
+        (
+            "no hit, guard replaces with text a rule matches",
+            Some("redact"),
+            "clean",
+            dirty,
+            true,
+            false,
+        ),
+        (
+            "redact, guard denies",
+            Some("redact"),
+            "a SECRET b",
+            denies,
+            false,
+            true,
+        ),
+        (
+            "withhold, guard passes",
+            Some("withhold"),
+            "a SECRET b",
+            passes,
+            true,
+            true,
+        ),
+        (
+            "withhold, guard replaces",
+            Some("withhold"),
+            "a SECRET b",
+            clean,
+            true,
+            true,
+        ),
+        (
+            "withhold, guard denies",
+            Some("withhold"),
+            "a SECRET b",
+            denies,
+            true,
+            true,
+        ),
+        (
+            "no rule, guard passes",
+            None,
+            "a SECRET b",
+            passes,
+            false,
+            false,
+        ),
+        (
+            "no hit, guard denies",
+            Some("redact"),
+            "clean",
+            denies,
+            false,
+            false,
+        ),
     ];
     for (why, action, callee_text, guard, marked, told) in cases {
-        let w = world(&[rg("gr", json!({}))], guard(callee(text(callee_text)), "gr")).await;
+        let w = world(
+            &[rg("gr", json!({}))],
+            guard(callee(text(callee_text)), "gr"),
+        )
+        .await;
         if let Some(action) = action {
-            w.rules.install_rows(vec![nested_rule("r", "SECRET", action)]);
+            w.rules
+                .install_rows(vec![nested_rule("r", "SECRET", action)]);
         }
         let (_, r) = call(&w).await;
         let mark = r.get("_meta").cloned();
         let want = marked.then(|| json!({"kubeclaw/filtered": true}));
         assert_eq!(mark, want, "{why}: {r}");
         assert_eq!(hook_args(&w, "gr")[0]["filtered"], json!(told), "{why}");
-        assert!(!r.to_string().contains("\"r\"") && !hook_args(&w, "gr")[0].to_string().contains("SECRET"), "{why}: no rule name or text");
+        assert!(
+            !r.to_string().contains("\"r\"")
+                && !hook_args(&w, "gr")[0].to_string().contains("SECRET"),
+            "{why}: no rule name or text"
+        );
     }
 }
 

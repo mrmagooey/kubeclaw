@@ -294,7 +294,10 @@ mod tests {
         assert_eq!(FILTERED_META_KEY, "kubeclaw/filtered");
         let mut v = json!({"content": [], "isError": false});
         mark_filtered(&mut v);
-        assert_eq!(v, json!({"content": [], "isError": false, "_meta": {"kubeclaw/filtered": true}}));
+        assert_eq!(
+            v,
+            json!({"content": [], "isError": false, "_meta": {"kubeclaw/filtered": true}})
+        );
         let mut s = json!("x");
         mark_filtered(&mut s);
         assert_eq!(s, json!("x"));
