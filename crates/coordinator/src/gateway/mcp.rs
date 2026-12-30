@@ -1056,7 +1056,7 @@ async fn after_charge(
 }
 
 /// The longest `on_tool_result` budget among the guards a nested result may be shown to (zero when the result phase will not run):
-/// every manifest declaring the hook, less the caller's own, as `max_gateway_guard_budget` reads them. It is read before the dial (a
+/// every manifest declaring the hook, less the caller's own, as `max_gateway_guard_budget` reads them, less the rows its scope never dials (an `own_runs` row, an unreadable one). It is read before the dial (a
 /// manifest read after a callee that answered just inside the request deadline could outlast it); a read error is `Internal`.
 async fn result_guard_budget(
     state: &GatewayState,

@@ -332,7 +332,7 @@ fn the_engine_section_has_the_note_the_recipe_and_the_nested_exception() {
             "not the same user's ordinary turns that use the same tools, not another capability's runs, not a nested `/mcp` call",
             "`turn_kind: \"agent_run\"`",
             "`agent_started_via: \"capability:<your name>\"`",
-            "`content` and `structured_content`",
+            "`content` (a result's `structuredContent` is not sent on this path",
             "`kubeclaw/agent_run_id` in the request `_meta` is the run's id",
             "Registering it needs `admin:capabilities` only.",
             "a guard that must judge every conversation or every nested call uses `granted` or `all`",
@@ -447,6 +447,17 @@ fn project_state_has_the_row_the_bullet_the_risk_and_the_amended_notes() {
         STATE,
         &state,
         &["is read as `granted` and logs a warning on every manifest load (not once); the hook silently stays non-mandatory"],
+    );
+    let install = normalise(&read_raw("docs/INSTALL.md"));
+    assert_mentions(
+        "INSTALL mandatory scope",
+        &install,
+        &["fails closed: the guard is never called, its phase refuses or withholds, the admin GET shows `{\"scope\": \"\"}`, and replacing or deleting it needs `admin:roles` (risk 614)"],
+    );
+    assert_absent(
+        "INSTALL mandatory scope",
+        &install,
+        &["is read as `granted`, and the coordinator logs a warning each time the manifest is loaded"],
     );
     assert!(risk_exists(&raw, 613) && risk_exists(&raw, 614));
     assert!(highest_risk(&raw) >= 614, "no accepted risk is removed");

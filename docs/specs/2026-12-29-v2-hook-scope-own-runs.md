@@ -71,7 +71,7 @@ A guard registered `own_runs` for an engine can therefore verify evidence from i
 
 - a hook that is not a guard kind: the existing sentence (unchanged);
 - a guard kind that is not `on_tool_call` or `on_tool_result`, with `own_runs`: `hook_config scope own_runs is only allowed on kubeclaw.on_tool_call and kubeclaw.on_tool_result, not <dotted hook>`;
-- a value other than `granted`, `all` and `own_runs`: `hook_config scope must be "granted", "all" or "own_runs"` (replaces `hook_config scope must be "granted" or "all"`; the manifest schema enum is also widened, so a value outside the three is refused by the schema first with its own message, which is unchanged in form).
+- a value other than `granted`, `all` and `own_runs`: `hook_config scope must be "granted", "all" or "own_runs"` (replaces `hook_config scope must be "granted" or "all"`; the manifest schema enum is also widened, so a value outside the three is refused by the schema first with its own message, which is unchanged in form; the enum also lists `""`, which the admin GET shows for an unreadable stored scope, so a PUT of `""` passes the schema and is refused here with the value message; the schema description says so).
 
 Either spelling of the hook is accepted (`entry_for` and `canonical` already read both). The unchanged `all` text (`hook_config scope is only allowed on ...`) lists the four guards and stays; the `own_runs` sentence is separate because it names two hooks.
 
@@ -127,7 +127,7 @@ Pins that move with the text, each edited in the docs task: the quoted `hook_con
 
 ### 8.1 Unit (no database)
 
-- `crates/store/src/hook_config.rs`: `scope_for` over every (kind, value) cell (granted, all, own_runs, unknown string, non-string, absent) for all hook kinds; the reader keeps strings and maps a non-string to `""`; `roles_guarded_hooks` versus `mandatory_guard_hooks`.
+- `crates/store/src/hook_config.rs`: `scope_for` over every (kind, value) cell (granted, all, own_runs, unknown string, non-string, absent) for all hook kinds; the reader keeps strings and maps a non-string to `""` (which the schema admits for read-back only; a PUT of `""` is refused by `hook_config_errors`); `roles_guarded_hooks` versus `mandatory_guard_hooks`.
 - `crates/coordinator/src/admin/validation.rs`: `own_runs` accepted on both tool hooks in both spellings; refused with the fixed text on `on_turn_pre`, `on_turn_reply` and on non-guard hooks; the value message; `all` rules unchanged.
 - `crates/coordinator/src/turn/hooks.rs`: `runs_started_by` table (match, other capability, none, a name that is a prefix of another, `capability:` with an empty name); `row_in_scope` for the new values; `run_phase_in` with a fake capability client: an `own_runs` row gets no request, no `authz_audit` row and no record for each non-own call of section 4, and one request, one authorisation and the right `agent_run_id` for an own call; an `Unknown` row yields a `NotCalled` closed record without a request even when its `on_error` is `open`; the second pass keeps `started_via`.
 
