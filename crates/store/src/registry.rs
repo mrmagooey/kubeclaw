@@ -630,7 +630,7 @@ fn map_workload_taken(e: sqlx::Error) -> anyhow::Error {
     e.into()
 }
 
-/// `credentials, user_credentials, identity_claims, workload_namespace, workload_service_account, hook_config` of the row
+/// `credentials, user_credentials, identity_claims, workload_namespace, workload_service_account, hook_config, hooks` of the row
 /// `put_capability` replaces.
 type ExistingCapability = (
     Vec<String>,
@@ -639,6 +639,7 @@ type ExistingCapability = (
     Option<String>,
     Option<String>,
     serde_json::Value,
+    Vec<String>,
 );
 
 fn workload_from_columns(ns: Option<String>, sa: Option<String>) -> Option<WorkloadDecl> {
@@ -1055,7 +1056,7 @@ pub async fn put_capability_with_principal(
         .await?;
     let tools = normalize_tools(m.tools.clone());
     let existing: Option<ExistingCapability> = sqlx::query_as(
-        "SELECT credentials, user_credentials, identity_claims, workload_namespace, workload_service_account, hook_config \
+        "SELECT credentials, user_credentials, identity_claims, workload_namespace, workload_service_account, hook_config, hooks \
          FROM capability_manifest WHERE name = $1",
     )
     .bind(&m.name)
@@ -1063,7 +1064,7 @@ pub async fn put_capability_with_principal(
     .await?;
     let old_workload = existing
         .as_ref()
-        .and_then(|(_, _, _, ns, sa, _)| workload_from_columns(ns.clone(), sa.clone()));
+        .and_then(|(_, _, _, ns, sa, _, _)| workload_from_columns(ns.clone(), sa.clone()));
     // `tool_timeouts` is deliberately NOT compared: a timeout change must not reset the capability's health.
     // G6c SD12: did the manifest CHANGE? A SQL row comparison inside the transaction (under the advisory lock), so an
     // identical helm re-apply does NOT reset health. Casts keep the parameter types unambiguous.
@@ -1173,7 +1174,7 @@ pub async fn put_capability_with_principal(
     crate::registry_generation::bump(&mut tx).await?;
     tx.commit().await?;
     let outcome = match existing {
-        Some((old_credentials, old_user_credentials, old_claims, _, _, old_hook_config)) => {
+        Some((old_credentials, old_user_credentials, old_claims, _, _, old_hook_config, old_hooks)) => {
             PutOutcome::Updated {
                 old_credentials,
                 old_identity_claims: identity_claims_from_db("capability", &m.name, old_claims),
@@ -1181,6 +1182,7 @@ pub async fn put_capability_with_principal(
                 old_hook_config: crate::hook_config::hook_config_from_db(
                     "capability",
                     &m.name,
+                    &old_hooks,
                     old_hook_config,
                 ),
                 manifest_changed: changed,
@@ -1232,7 +1234,7 @@ fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
     let tool_timeouts = tool_timeouts_from_db(&name, &tool_timeouts);
     let uses = uses_from_db("capability", &name, uses);
     let identity_claims = identity_claims_from_db("capability", &name, identity_claims);
-    let hook_config = crate::hook_config::hook_config_from_db("capability", &name, hook_config);
+    let hook_config = crate::hook_config::hook_config_from_db("capability", &name, &hooks, hook_config);
     let approval_tools = approval_tools_from_db(&name, approval_tools);
     let parallel_tools = parallel_tools_from_db(&name, parallel_tools);
     let upstream = upstream_from_db(&name, upstream);

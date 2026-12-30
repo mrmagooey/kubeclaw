@@ -123,6 +123,8 @@ pub struct Opts {
     pub output_rules: Option<Arc<kubeclaw_coordinator::output_rules::OutputRules>>,
     /// Switches the per-task network policy gate on or off with these ranges (`TurnControl::with_task_network_policies`).
     pub task_network_policies: Option<kubeclaw_coordinator::turn::control::TaskNetworkPolicies>,
+    /// Wraps the model as the coordinator does for direct tool calls (`DirectCallProvider`): `POST /v1/tool-calls` runs answer in process.
+    pub direct: bool,
 }
 
 /// Holds model requests from number `hold_from` on; counts every request.
@@ -228,6 +230,11 @@ pub async fn world_opts(opts: Opts) -> W {
     );
     let client: Arc<dyn kubeclaw_coordinator::CapabilityClient> =
         opts.client.unwrap_or_else(|| cap.clone());
+    let held = if opts.direct {
+        kubeclaw_coordinator::llm::direct::DirectCallProvider::wrap(held)
+    } else {
+        held
+    };
     let mut deps = rich_deps(pool.clone(), held, client, sink.clone());
     let jobs = opts.jobs.unwrap_or_else(plain_jobs);
     deps.jobs = jobs.clone();

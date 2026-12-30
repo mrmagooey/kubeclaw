@@ -125,7 +125,7 @@ fn into_row(
     let uses = crate::registry::uses_from_db("capability", &name, uses);
     let identity_claims =
         crate::registry::identity_claims_from_db("capability", &name, identity_claims);
-    let hook_config = crate::hook_config::hook_config_from_db("capability", &name, hook_config);
+    let hook_config = crate::hook_config::hook_config_from_db("capability", &name, &hooks, hook_config);
     let approval_tools = crate::registry::approval_tools_from_db(&name, approval_tools);
     let parallel_tools = crate::registry::parallel_tools_from_db(&name, parallel_tools);
     let upstream = crate::registry::upstream_from_db(&name, upstream);
@@ -278,9 +278,9 @@ mod tests {
         use crate::hook_names::HookKind;
         let mut r = row(&[]);
         assert!(!r.hook_retain(HookKind::OnAttachment));
-        r.hook_config = crate::hook_config::hook_config_from_db("capability", "c", serde_json::json!({"kubeclaw/on_attachment": {"retain": true}}));
+        r.hook_config = crate::hook_config::hook_config_from_db("capability", "c", &[], serde_json::json!({"kubeclaw/on_attachment": {"retain": true}}));
         assert!(r.hook_retain(HookKind::OnAttachment) && !r.hook_retain(HookKind::OnTurnPre));
-        r.hook_config = crate::hook_config::hook_config_from_db("capability", "c", serde_json::json!({"kubeclaw.on_attachment": {"retain": false}}));
+        r.hook_config = crate::hook_config::hook_config_from_db("capability", "c", &[], serde_json::json!({"kubeclaw.on_attachment": {"retain": false}}));
         assert!(!r.hook_retain(HookKind::OnAttachment));
     }
 
@@ -289,7 +289,7 @@ mod tests {
         use crate::hook_names::HookKind;
         let mut r = row(&[]);
         assert!(!r.hook_by_handle(HookKind::OnAttachment));
-        r.hook_config = crate::hook_config::hook_config_from_db("capability", "c", serde_json::json!({"kubeclaw/on_attachment": {"by_handle": true}}));
+        r.hook_config = crate::hook_config::hook_config_from_db("capability", "c", &[], serde_json::json!({"kubeclaw/on_attachment": {"by_handle": true}}));
         assert!(r.hook_by_handle(HookKind::OnAttachment) && !r.hook_by_handle(HookKind::OnTurnPre));
     }
 }

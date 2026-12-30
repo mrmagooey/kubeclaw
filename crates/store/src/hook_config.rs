@@ -139,21 +139,34 @@ pub fn mime_matches(filter: &[String], mime: &str) -> bool {
     })
 }
 
-/// Lenient read of the stored JSONB: a non-object is empty; within an entry a mistyped member is dropped (with a warning) and
-/// the other member kept; an entry that is not an object is dropped.
+/// Lenient read of the stored JSONB: within an entry a mistyped member is dropped (with a warning) and the other member kept. An entry
+/// that is not an object is dropped, except for a guard hook: it may have hidden an `all` scope, so it reads as an entry whose scope
+/// cannot be read (`HookScope::Unknown`, the guard fails closed). A whole value that is not an object reads that way for every guard
+/// hook in `hooks` (the capability's declared hooks, keyed by the declared spelling) and as empty for every other hook.
 pub fn hook_config_from_db(
     kind: &str,
     name: &str,
+    hooks: &[String],
     value: serde_json::Value,
 ) -> BTreeMap<String, HookConfig> {
     let serde_json::Value::Object(map) = value else {
-        tracing::warn!(kind, name, "stored hook_config is not an object; ignored");
-        return BTreeMap::new();
+        tracing::warn!(kind, name, "stored hook_config is not an object; every declared guard hook fails closed");
+        return HookKind::ALL
+            .into_iter()
+            .filter(|k| k.is_guard())
+            .filter_map(|k| declared_spelling(hooks, k))
+            .map(|spelling| (spelling.to_string(), unreadable_guard_entry()))
+            .collect();
     };
     let mut out = BTreeMap::new();
     for (k, v) in map {
         let serde_json::Value::Object(members) = v else {
-            tracing::warn!(kind, name, hook = %k, "stored hook_config entry is not an object; ignored");
+            if canonical(&k).is_some_and(HookKind::is_guard) {
+                tracing::warn!(kind, name, hook = %k, "stored hook_config entry of a guard hook is not an object; the guard fails closed");
+                out.insert(k, unreadable_guard_entry());
+            } else {
+                tracing::warn!(kind, name, hook = %k, "stored hook_config entry is not an object; ignored");
+            }
             continue;
         };
         let mut c = HookConfig::default();
@@ -260,6 +273,12 @@ pub fn hook_config_from_db(
         out.insert(k, c);
     }
     out
+}
+
+/// What a guard entry that cannot be read becomes: a scope kept as the empty string (as a non-string scope is), so `scope_for` reads
+/// `HookScope::Unknown`; every other member absent.
+fn unreadable_guard_entry() -> HookConfig {
+    HookConfig { scope: Some(String::new()), ..HookConfig::default() }
 }
 
 /// The entry for `kind`, whichever spelling keyed it (the first, in key order, if a seeded row has both).
@@ -423,7 +442,67 @@ mod tests {
     use serde_json::json;
 
     fn cfg(v: serde_json::Value) -> BTreeMap<String, HookConfig> {
-        hook_config_from_db("capability", "c", v)
+        hook_config_from_db("capability", "c", &[], v)
+    }
+
+    /// The four guard hooks and two others, declared in a mix of spellings.
+    fn declared() -> Vec<String> {
+        ["kubeclaw.on_turn_pre", "kubeclaw/on_tool_call", "kubeclaw.on_tool_result", "kubeclaw/on_turn_reply", "kubeclaw.on_attachment", "kubeclaw.on_turn_post"]
+            .iter()
+            .map(|h| h.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_guard_entry_that_is_not_an_object_fails_closed_and_a_non_guard_one_is_dropped() {
+        // `on_turn_post` carries the entry that must survive
+        for kind in HookKind::ALL.into_iter().filter(|&k| k != HookKind::OnTurnPost) {
+            for spelling in kind.spellings() {
+                for bad in [json!("all"), json!(5), json!(null), json!(true), json!(["all"])] {
+                    let c = hook_config_from_db("capability", "c", &declared(), json!({ (spelling): bad.clone(), "kubeclaw.on_turn_post": {"budget_secs": 7} }));
+                    let want = if kind.is_guard() { HookScope::Unknown } else { HookScope::Granted };
+                    assert_eq!(scope_for(&c, kind), want, "{spelling} = {bad}");
+                    assert_eq!(c.contains_key(spelling), kind.is_guard(), "{spelling} = {bad}: kept only for a guard");
+                    assert_eq!(budget_for(&c, HookKind::OnTurnPost), Duration::from_secs(7), "{spelling} = {bad}: the other entry survives");
+                }
+            }
+        }
+        // It counts like `all` for the admin:roles rule (declared only), never as mandatory.
+        let c = hook_config_from_db("capability", "c", &declared(), json!({"kubeclaw.on_tool_call": "all", "kubeclaw.on_attachment": 1}));
+        assert_eq!(roles_guarded_hooks(&declared(), &c), vec![HookKind::OnToolCall]);
+        assert!(mandatory_guard_hooks(&declared(), &c).is_empty());
+        assert!(roles_guarded_hooks(&[], &c).is_empty(), "an undeclared hook has no effect");
+        // its other members read as absent: the kind's defaults
+        assert_eq!(budget_for(&c, HookKind::OnToolCall), Duration::from_secs(DEFAULT_BUDGET_SECS));
+        assert!(!include_content_for(&c, HookKind::OnToolResult));
+    }
+
+    #[test]
+    fn a_hook_config_that_is_not_an_object_fails_every_declared_guard_closed() {
+        for whole in [json!([1, 2]), json!("x"), json!(null), json!(3), json!(true)] {
+            let c = hook_config_from_db("capability", "c", &declared(), whole.clone());
+            for kind in HookKind::ALL {
+                let want = if kind.is_guard() { HookScope::Unknown } else { HookScope::Granted };
+                assert_eq!(scope_for(&c, kind), want, "{whole}: {kind:?}");
+            }
+            assert_eq!(
+                roles_guarded_hooks(&declared(), &c),
+                vec![HookKind::OnTurnPre, HookKind::OnToolResult, HookKind::OnToolCall, HookKind::OnTurnReply],
+                "{whole}"
+            );
+            assert!(mandatory_guard_hooks(&declared(), &c).is_empty(), "{whole}");
+            // keyed by the declared spelling only: no entry for a non-guard or an undeclared hook
+            let keys: Vec<&str> = c.keys().map(String::as_str).collect();
+            assert_eq!(keys, ["kubeclaw.on_tool_result", "kubeclaw.on_turn_pre", "kubeclaw/on_tool_call", "kubeclaw/on_turn_reply"], "{whole}");
+            // nothing declared: nothing to fail
+            assert!(hook_config_from_db("capability", "c", &[], whole.clone()).is_empty(), "{whole}");
+            let only_post = hook_config_from_db("capability", "c", &["kubeclaw.on_turn_post".to_string()], whole.clone());
+            assert!(only_post.is_empty(), "{whole}: a non-guard keeps today's rule");
+        }
+        // an object (even an empty one) is read as before
+        let c = hook_config_from_db("capability", "c", &declared(), json!({}));
+        assert!(c.is_empty());
+        assert_eq!(scope_for(&c, HookKind::OnToolCall), HookScope::Granted);
     }
 
     /// The expected `scope_for` of a stored `value` (`None`: no `scope` member) on `kind` (spec 5.5).
@@ -854,7 +933,7 @@ mod tests {
         assert_eq!(budget_for(&c, HookKind::OnTurnPost), Duration::from_secs(5));
         assert_eq!(budget_for(&c, HookKind::OnTurnPre), Duration::from_secs(10));
         assert_eq!(mime_filter_for(&c, HookKind::OnAttachment), None);
-        assert!(!cfg(json!({"kubeclaw.on_turn_pre": 5})).contains_key("kubeclaw.on_turn_pre"));
+        assert!(!cfg(json!({"kubeclaw.on_turn_post": 5})).contains_key("kubeclaw.on_turn_post"));
     }
 
     #[test]
