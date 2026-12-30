@@ -1165,6 +1165,17 @@ fn gate_shards_drops_and_names_the_replica_files_on_a_kernel_without_the_statist
     }
 }
 
+/// gate-shards.sh with the HA profile on such a kernel stops before planning, with gate.sh's reason.
+#[test]
+fn gate_shards_stops_for_the_ha_profile_on_a_kernel_without_the_statistic_match() {
+    let sb = Sandbox::new();
+    let env = [("SHIM_NO_STATISTIC", "1"), ("KUBECLAW_E2E_COORDINATOR_REPLICAS", "3")];
+    let out = shards_cmd(&sb, &["--dry-run", "--tier", "full"], &env);
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(stderr(&out).contains("the HA profile (KUBECLAW_E2E_COORDINATOR_REPLICAS=3) cannot be brought up here"), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("== shard"), "{}", stdout(&out));
+}
+
 /// The pin list must equal what the fixture markers find in the cluster test sources (the same markers as its header).
 #[test]
 fn the_shard_one_pin_list_matches_the_fixture_markers_in_the_sources() {

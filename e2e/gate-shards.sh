@@ -23,7 +23,8 @@
 # KERNEL FILTER: on a host whose kernel lacks the iptables statistic match, gate.sh's selection drops the `replica_*` files (and the
 # `ha_*` files of the HA run) instead of failing them (see the KERNEL FILTER comment in gate.sh). The plan never has them; the
 # "dropped (... iptables statistic match ...)" line is printed with the plan and again with the totals, and kept in DIR/dropped.txt
-# for --resume. KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1 runs them as before.
+# for --resume. KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1 runs them as before. With KUBECLAW_E2E_COORDINATOR_REPLICAS=3 (the HA profile)
+# gate.sh's planning dry run exits 2 on such a kernel, so this script stops with its message before planning anything.
 # BASELINE: refresh e2e/gate/baseline-durations.txt (gate/refresh-baseline.sh) only from a SERIAL full run (gate.sh alone):
 # per-file seconds from a sharded run are inflated by the other shards' load and would skew every later plan.
 #

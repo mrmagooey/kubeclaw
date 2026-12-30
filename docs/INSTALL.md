@@ -131,7 +131,7 @@ coordinator like any adapter); not a production install: read sections 0 to 13 a
   for the match and prints a warning naming the option. The quick start runs one pod per Service and works on such a kernel. The e2e
   harness's 2- and 3-replica coordinator profiles (`KUBECLAW_E2E_COORDINATOR_REPLICAS=2` or `3` for `e2e/cluster-up.sh` and
   `e2e/cluster-refresh.sh`) are refused there (`cluster-up.sh` asks before it deletes the old profile), and `e2e/gate.sh` and
-  `e2e/gate-shards.sh` drop the `replica_*` and `ha_*` test files with a `dropped (...)` line; `KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1`
+  `e2e/gate-shards.sh` drop the `replica_*` test files with a `dropped (...)` line (on the HA profile they exit 2 with the same reason); `KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1`
   runs them anyway, with unreliable Service routing.
   Running several coordinators on such a kernel needs a kernel with the option (or a service proxy that does not need it).
 - A foreign profile is refused: a minikube profile named `kubeclaw-quickstart` exists that has neither the state-dir marker nor the

@@ -128,14 +128,15 @@ if [ -n "$DROPPED" ]; then CLUSTER_ALL="$(comm -23 <(echo "$CLUSTER_ALL") <(echo
 # kernel, which the docker driver's nodes share; no cluster is touched, so --dry-run asks too). On a kernel without the match they
 # are DROPPED, not failed, and named in the selection output and the totals ("dropped (node kernel lacks the iptables statistic
 # match; ...)"); a probe that cannot answer drops them the same way with its own reason, and a `--tier files` request for one is
-# refused. KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1 skips the probe and runs them as before (on such a kernel their Service routing
+# refused. On the HA profile (KUBECLAW_E2E_COORDINATOR_REPLICAS=3) the gate always asks and, on such a kernel, exits 2 with the
+# same reason instead: cluster-up.sh refuses that profile there, so none of its files could run against it. KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1 skips the probe and runs them as before (on such a kernel their Service routing
 # is unreliable). GATE_STATISTIC_MATCH=present|missing|unknown replaces the probe's answer (the selection tests use it).
 DROPPED_STAT=""; STAT_REASON=""
 STAT_CANDIDATES="$(grep -E '^(replica|ha)_' <<<"$CLUSTER_ALL" || true)"
 if [ "$TIER" = files ] && [ -n "$STAT_CANDIDATES" ]; then
   STAT_CANDIDATES="$(comm -12 <(echo "$STAT_CANDIDATES") <(printf '%s\n' "${TIER_ARGS[@]}" | sort -u))"
 fi
-if [ -n "$STAT_CANDIDATES" ] && [ "${KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC:-0}" != 1 ]; then
+if { [ -n "$STAT_CANDIDATES" ] || [ "${HARNESS_COORDINATOR_REPLICAS}" = 3 ]; } && [ "${KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC:-0}" != 1 ]; then
   case "${GATE_STATISTIC_MATCH:-}" in
     "") stat_rc=0
         KUBECLAW_E2E_COORDINATOR_REPLICAS=2 KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=0 \
@@ -152,6 +153,10 @@ if [ -n "$STAT_CANDIDATES" ] && [ "${KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC:-0}" != 
     4) STAT_REASON="no kicbase image is cached, so the node kernel's iptables statistic match could not be probed" ;;
     *) echo "gate: the iptables statistic probe (e2e/cilium-kernel-compat.sh --check-statistic-host) failed with exit ${stat_rc}" >&2; exit 2 ;;
   esac
+  if [ -n "$STAT_REASON" ] && [ "${HARNESS_COORDINATOR_REPLICAS}" = 3 ]; then
+    echo "gate: ${STAT_REASON}; the HA profile (KUBECLAW_E2E_COORDINATOR_REPLICAS=3) cannot be brought up here, so no file of it runs; set KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1 to run them" >&2
+    exit 2
+  fi
   if [ -n "$STAT_REASON" ]; then
     DROPPED_STAT="$STAT_CANDIDATES"
     DROPPED="$(printf '%s\n%s\n' "$DROPPED" "$DROPPED_STAT" | grep -v '^$' | sort -u)"

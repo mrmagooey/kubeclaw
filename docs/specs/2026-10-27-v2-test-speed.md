@@ -171,7 +171,8 @@ e2e/gate.sh [--dry-run] [--out DIR] [--resume DIR] --tier files <stem>...
   throwaway `--network none` kicbase container on the host kernel; no cluster is touched, so `--dry-run` asks too). On a kernel
   without the match they are dropped, not failed, and named in the selection output and the totals: `dropped (node kernel lacks
   the iptables statistic match; set KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1 to run them): ...`. A probe that cannot answer drops
-  them with its own reason, and `--tier files` refuses such a stem. `KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1` skips the probe and
+  them with its own reason, and `--tier files` refuses such a stem. On the HA profile (`KUBECLAW_E2E_COORDINATOR_REPLICAS=3`) the
+  gate instead exits 2 with the same reason, because that profile cannot be brought up there. `KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1` skips the probe and
   runs them as before. `GATE_STATISTIC_MATCH=present|missing|unknown` replaces the probe's answer (test input). `gate-shards.sh`
   plans from the same selection and prints the line with its plan and totals.
 

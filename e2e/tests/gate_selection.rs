@@ -428,15 +428,25 @@ fn a_kernel_without_the_statistic_match_drops_and_names_the_multi_replica_files(
         let out = gate_env(&["--tier", "files", "irc"], None, &[("GATE_STATISTIC_MATCH", answer)]);
         assert!(!String::from_utf8_lossy(&out.stdout).contains("statistic"), "{}", String::from_utf8_lossy(&out.stdout));
     }
-    // the HA run: its ha_* files are dropped the same way
-    let env = [("KUBECLAW_E2E_COORDINATOR_REPLICAS", "3"), ("KUBECLAW_E2E_HOST_FIXTURES", "0"), ("GATE_STATISTIC_MATCH", "missing")];
-    let out = gate_env(&["--tier", "full"], None, &env);
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let s = parse(&out);
-    assert!(s.cluster.iter().all(|c| !c.starts_with("ha_")), "{:?}", s.cluster);
-    let line = dropped_line(&text, "node kernel lacks").expect(&text);
-    let named: BTreeSet<String> = line.split("): ").nth(1).unwrap().split_whitespace().map(str::to_string).collect();
-    assert_eq!(named, ha_stems(), "{line}");
+    // the HA profile cannot be brought up on such a kernel: the gate exits 2 with the reason for any selection, even one without
+    // an ha_* file, instead of running the other files against no HA cluster; the override and a present match select as before
+    for answer in ["missing", "unknown"] {
+        for tier in [vec!["--tier", "full"], vec!["--tier", "files", "turn"]] {
+            let env = [("KUBECLAW_E2E_COORDINATOR_REPLICAS", "3"), ("KUBECLAW_E2E_HOST_FIXTURES", "0"), ("GATE_STATISTIC_MATCH", answer)];
+            let out = gate_env(&tier, None, &env);
+            assert_eq!(out.status.code(), Some(2), "{answer} {tier:?}: {}", String::from_utf8_lossy(&out.stdout));
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("iptables statistic match") && err.contains("HA profile"), "{err}");
+            assert!(err.contains("KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1"), "{err}");
+            assert!(out.stdout.is_empty(), "nothing is selected: {}", String::from_utf8_lossy(&out.stdout));
+        }
+    }
+    for extra in [vec![("GATE_STATISTIC_MATCH", "present")], vec![("GATE_STATISTIC_MATCH", "missing"), ("KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC", "1")]] {
+        let mut env = vec![("KUBECLAW_E2E_COORDINATOR_REPLICAS", "3"), ("KUBECLAW_E2E_HOST_FIXTURES", "0")];
+        env.extend(extra.iter().copied());
+        let s = parse(&gate_env(&["--tier", "full"], None, &env));
+        assert_eq!(s.cluster.iter().filter(|c| c.starts_with("ha_")).cloned().collect::<BTreeSet<_>>(), ha_stems(), "{extra:?}");
+    }
     // the override: everything runs as before, and the probe answer is not even consulted (an invalid one would be refused)
     for answer in ["missing", "bogus"] {
         let out = gate_env(&["--tier", "full"], None, &[("GATE_STATISTIC_MATCH", answer), ("KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC", "1")]);
