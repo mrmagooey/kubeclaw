@@ -140,7 +140,7 @@ fn install_admin_api_state_and_changelog() {
             "`_meta[\"kubeclaw/filtered\"]: true`",
             "`crates/coordinator/src/gateway/nested_rules.rs`",
             "`e2e/tests/docs_tool_result_filtered_flag.rs`",
-            "Unit and integration binaries pass; the cluster case is compile-checked.",
+            "Unit, integration and cluster e2e cases pass.",
         ],
     );
     let bullet = normalise(line_starting(&raw, BULLET));
