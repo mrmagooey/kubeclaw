@@ -27,6 +27,7 @@ fn sandbox(name: &str) -> SandboxManifest {
         warm: None,
         run_as: None,
         volumes: vec![],
+        export: true,
     }
 }
 

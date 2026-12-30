@@ -123,6 +123,14 @@ fn is_lock_timeout(e: &anyhow::Error) -> bool {
     })
 }
 
+/// The erase's marking of the stores whose objects a sweep deletes: managed volumes (the returned PVC names) and run exports
+/// (docs/specs/2026-12-30-v2-run-file-export.md 8.10, to `erasing`).
+async fn mark_volumes_and_exports(tx: &mut sqlx::PgConnection, user: uuid::Uuid) -> anyhow::Result<Vec<String>> {
+    let volumes = crate::volume::erase_principal(tx, user).await?;
+    crate::run_export::erase_principal(tx, user).await?;
+    Ok(volumes)
+}
+
 async fn erase_principal_rows_once(
     pool: &PgPool,
     user: uuid::Uuid,
@@ -228,7 +236,7 @@ async fn erase_principal_rows_once(
             .map_err(PrincipalEraseError::Db)?;
     erase_notice_rows(&mut tx, user, &mut c).await?;
     c.warm_pods = crate::warm_sandbox::erase_principal(&mut tx, user).await.map_err(PrincipalEraseError::Db)?;
-    c.volumes_pending = crate::volume::erase_principal(&mut tx, user).await.map_err(PrincipalEraseError::Db)?;
+    c.volumes_pending = mark_volumes_and_exports(&mut tx, user).await.map_err(PrincipalEraseError::Db)?;
     c.schedules_removed = sqlx::query("DELETE FROM schedule WHERE principal = $1")
         .bind(user)
         .execute(&mut *tx)

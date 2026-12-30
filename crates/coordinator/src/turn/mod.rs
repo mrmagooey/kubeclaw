@@ -7193,6 +7193,7 @@ pub(crate) mod claims_site_tests {
             warm: Some(serde_json::json!({"idle_seconds": 900, "max_seconds": 3600, "scope": "task"})),
             run_as: None,
             volumes: vec![],
+            export: true,
         };
         let entry = sandbox::SandboxEntry::from_manifest(&manifest).unwrap().with_warm_switch(true);
         assert!(entry.task_scoped());

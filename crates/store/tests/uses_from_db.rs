@@ -315,3 +315,14 @@ fn uses_agents_scoped_round_trips_and_old_decoder_refuses() {
     }
     assert!(serde_json::from_value::<OldScopedAgentUse>(serde_json::json!({"profile": "recon", "scoped": true})).is_err());
 }
+
+#[test]
+fn uses_exports_round_trips_and_is_omitted_when_false() {
+    let declared = Uses { exports: true, ..Default::default() };
+    assert_eq!(serde_json::to_value(&declared).unwrap(), serde_json::json!({"llm": false, "capabilities": [], "exports": true}));
+    assert_eq!(serde_json::from_value::<Uses>(serde_json::json!({"exports": true})).unwrap(), declared);
+    let undeclared = serde_json::to_value(Uses::default()).unwrap();
+    assert!(undeclared.get("exports").is_none(), "an undeclared exports is omitted: existing manifests serialise unchanged");
+    // Not a gateway target: declaring it alone mints no turn delegation.
+    assert!(declared.is_empty());
+}

@@ -39,10 +39,13 @@ pub struct WarmRow {
     pub approved_commands: Vec<String>,
     /// The task of a task-scoped pod; `None` for a conversation pod.
     pub task_id: Option<Uuid>,
+    /// Set while the holding call moves its exported files out of the pod (docs/specs/2026-12-30-v2-run-file-export.md 8.3 step 4):
+    /// waiters keep waiting until then. Cleared at `release`.
+    pub moving_until: Option<DateTime<Utc>>,
 }
 
 const COLUMNS: &str = "id, sandbox, principal, conversation_id, pod_name, fingerprint, state, owner_instance, lease_until, stop_reason, \
-    created_at, last_used_at, expires_at, generation, approved_commands, task_id";
+    created_at, last_used_at, expires_at, generation, approved_commands, task_id, moving_until";
 
 /// A row a sweep or lapse moved to `stopping`.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -440,7 +443,7 @@ pub async fn release(
     approved: Option<&str>,
 ) -> anyhow::Result<bool> {
     let res = sqlx::query(
-        "UPDATE warm_sandbox SET state = 'ready', last_used_at = now(), owner_instance = NULL, lease_until = NULL, \
+        "UPDATE warm_sandbox SET state = 'ready', last_used_at = now(), owner_instance = NULL, lease_until = NULL, moving_until = NULL, \
             approved_commands = CASE WHEN $3::text IS NULL OR $3::text = ANY(approved_commands) THEN approved_commands \
                                      ELSE array_append(approved_commands, $3::text) END \
          WHERE id = $1 AND owner_instance = $2 AND state = 'busy'",
@@ -448,6 +451,25 @@ pub async fn release(
     .bind(id)
     .bind(owner)
     .bind(approved)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// Records that the call holding the row moves its exported files until `now() + until`. Conditional on id, `owner` and state `busy`;
+/// false = the row is not held by `owner` (stopped, released or another call's). `release` clears it.
+pub async fn begin_move(
+    pool: &PgPool,
+    id: Uuid,
+    owner: Uuid,
+    until: Duration,
+) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        "UPDATE warm_sandbox SET moving_until = now() + make_interval(secs => $3) WHERE id = $1 AND owner_instance = $2 AND state = 'busy'",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(secs(until))
     .execute(pool)
     .await?;
     Ok(res.rows_affected() == 1)

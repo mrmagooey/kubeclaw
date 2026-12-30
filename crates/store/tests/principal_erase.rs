@@ -729,3 +729,32 @@ async fn principal_erase_removes_notice_grants_and_reports_the_count() {
         .unwrap();
     assert_eq!(again.notice_grants_removed, 0, "idempotent");
 }
+
+/// docs/specs/2026-12-30-v2-run-file-export.md 8.10: the principal's exports go to `erasing` in the erase transaction.
+#[tokio::test]
+async fn the_erase_marks_exports_in_its_transaction() {
+    let (pool, _g, victim, bystander, _shared) = populated().await;
+    for (who, key) in [(victim, "k/victim"), (bystander, "k/bystander")] {
+        sqlx::query(
+            "INSERT INTO run_export (id, anchor_turn, principal, sandbox, path, size, object_key, state) \
+             VALUES (gen_random_uuid(), 'turn-1', $1, 'box', 'secret-name.txt', 3, $2, 'uploading')",
+        )
+        .bind(who)
+        .bind(key)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    erase_principal_rows(&pool, victim, PrincipalId(bystander), "admin").await.unwrap();
+    let rows: Vec<(String, String, String)> = sqlx::query_as("SELECT object_key, state, path FROM run_export ORDER BY object_key")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("k/bystander".to_string(), "uploading".to_string(), "secret-name.txt".to_string()),
+            ("k/victim".to_string(), "erasing".to_string(), "[erased]".to_string()),
+        ]
+    );
+}

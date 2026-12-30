@@ -1501,6 +1501,7 @@ mod calls {
                 warm,
                 run_as: None,
                 volumes: vec![],
+                export: true,
             },
         )
         .await

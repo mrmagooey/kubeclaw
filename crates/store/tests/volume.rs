@@ -526,6 +526,7 @@ async fn put_sandbox_guarded_compares_the_pre_image() {
         warm: None,
         run_as: None,
         volumes: vec![decl("scratch", "/work")],
+        export: true,
     };
     assert!(matches!(
         put_guarded(&w.pool, &m, false, &[]).await,

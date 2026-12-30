@@ -19,6 +19,7 @@ fn sandbox(name: &str) -> SandboxManifest {
         warm: None,
         run_as: None,
         volumes: vec![],
+        export: true,
     }
 }
 
@@ -83,4 +84,27 @@ async fn the_table_enforces_name_digest_network_and_approval() {
     let mut m = sandbox("box");
     m.approval = "sometimes".to_string();
     assert!(put(&pool, &m).await.is_err());
+}
+
+/// docs/specs/2026-12-30-v2-run-file-export.md 9: `export` defaults to true, is stored by column, and is omitted from the serialised
+/// manifest while true.
+#[tokio::test]
+async fn export_false_round_trips_and_default_is_true() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let mut m = sandbox("box");
+    assert!(m.export);
+    put(&pool, &m).await.unwrap();
+    assert!(get(&pool, "box").await.unwrap().unwrap().export);
+    m.export = false;
+    assert_eq!(put(&pool, &m).await.unwrap(), SandboxPutOutcome::Updated);
+    assert!(!get(&pool, "box").await.unwrap().unwrap().export);
+    let column: bool = sqlx::query_scalar("SELECT export FROM sandbox_manifest WHERE name = 'box'").fetch_one(&pool).await.unwrap();
+    assert!(!column);
+    assert_eq!(serde_json::to_value(&m).unwrap()["export"], false);
+    m.export = true;
+    assert!(serde_json::to_value(&m).unwrap().get("export").is_none(), "true is omitted: stored manifests serialise unchanged");
+    let parsed: SandboxManifest = serde_json::from_value(serde_json::to_value(&m).unwrap()).unwrap();
+    assert!(parsed.export, "a manifest without the key reads as true");
+    put(&pool, &m).await.unwrap();
+    assert!(get(&pool, "box").await.unwrap().unwrap().export);
 }

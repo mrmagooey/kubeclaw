@@ -699,6 +699,7 @@ mod dispatch_tests {
             warm: Some(serde_json::json!({"scope": scope})),
             run_as: None,
             volumes: vec![],
+            export: true,
         };
         SandboxEntry::from_manifest(&manifest)
             .unwrap()

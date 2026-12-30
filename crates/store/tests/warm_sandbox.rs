@@ -984,3 +984,26 @@ async fn mark_busy_is_conditional_on_owner_and_starting() {
         "stopping"
     );
 }
+
+/// docs/specs/2026-12-30-v2-run-file-export.md 8.3 step 4: a busy row records `moving_until`; release clears it.
+#[tokio::test]
+async fn begin_move_sets_moving_until_and_release_clears_it() {
+    let w = world().await;
+    let conv = Uuid::new_v4();
+    let r = ready(&w, conv).await;
+    let moving = |id: Uuid| {
+        let pool = w.pool.clone();
+        async move { warm::get(&pool, id).await.unwrap().unwrap().moving_until }
+    };
+    assert_eq!(moving(r.id).await, None, "a fresh row is not moving");
+    assert!(!warm::begin_move(&w.pool, r.id, w.me, Duration::from_secs(630)).await.unwrap(), "a ready row is not busy");
+    assert!(matches!(claim(&w, conv).await, Claim::Claimed(_)));
+    assert!(!warm::begin_move(&w.pool, r.id, Uuid::new_v4(), Duration::from_secs(630)).await.unwrap(), "another owner cannot start a move");
+    assert!(warm::begin_move(&w.pool, r.id, w.me, Duration::from_secs(630)).await.unwrap());
+    let until = moving(r.id).await.expect("set");
+    let secs = (until - chrono::Utc::now()).num_seconds();
+    assert!((620..=630).contains(&secs), "{secs}");
+    assert!(warm::release(&w.pool, r.id, w.me, None).await.unwrap());
+    assert_eq!(moving(r.id).await, None);
+    assert!(!warm::begin_move(&w.pool, r.id, w.me, Duration::from_secs(630)).await.unwrap(), "released: not busy");
+}

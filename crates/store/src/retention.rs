@@ -115,7 +115,7 @@ pub async fn prune_task_results_batch(pool: &PgPool, older_than: Duration, limit
 pub type RunCursor = (DateTime<Utc>, Uuid);
 
 /// `(examined, deleted, last created_at, last id, conversations of deleted API runs)` of one batch statement.
-type RunBatchRow = (i64, i64, Option<DateTime<Utc>>, Option<Uuid>, Option<Vec<Uuid>>);
+type RunBatchRow = (i64, i64, Option<DateTime<Utc>>, Option<Uuid>, Option<Vec<Uuid>>, Option<Vec<Uuid>>);
 
 /// What one agent-run batch did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +128,8 @@ pub struct RunBatch {
     /// Warm sandbox and managed volume rows of those conversations moved to `stopping` / `erasing` (the sweeps delete the pods and PVCs).
     pub warm_stopped: u64,
     pub volumes_erasing: u64,
+    /// Run export rows (anchored to the deleted runs, or in the removed API conversations) moved to `erasing`.
+    pub exports_erasing: u64,
     /// The cursor of the last row examined; `None` when fewer than `limit` rows were examined (the end of the scan).
     pub next: Option<RunCursor>,
 }
@@ -155,7 +157,7 @@ pub async fn prune_agent_runs_batch(
     };
     let terminal: Vec<String> = crate::agent_run::TERMINAL_STATUSES.iter().map(|s| s.to_string()).collect();
     let mut tx = begin_batch(pool).await?;
-    let (taken, deleted, last_at, last_id, api_conversations): RunBatchRow = sqlx::query_as(
+    let (taken, deleted, last_at, last_id, api_conversations, deleted_runs): RunBatchRow = sqlx::query_as(
         "WITH win AS (SELECT id, created_at FROM agent_run \
                       WHERE created_at < now() - $5 \
                         AND ($1::timestamptz IS NULL OR (created_at, id) > ($1::timestamptz, $2::uuid)) \
@@ -168,7 +170,8 @@ pub async fn prune_agent_runs_batch(
               last AS (SELECT created_at, id FROM win ORDER BY created_at DESC, id DESC LIMIT 1) \
          SELECT (SELECT count(*) FROM win), (SELECT count(*) FROM del), \
                 (SELECT created_at FROM last), (SELECT id FROM last), \
-                (SELECT array_agg(conversation_id) FROM del WHERE started_by = 'api')",
+                (SELECT array_agg(conversation_id) FROM del WHERE started_by = 'api'), \
+                (SELECT array_agg(id) FROM del)",
     )
     .bind(after_at)
     .bind(after_id)
@@ -182,7 +185,8 @@ pub async fn prune_agent_runs_batch(
     // warm sandboxes and managed volumes (both are keyed by `conversation_id` without a foreign key, so an API run's exec tools can own
     // them): the rows are moved to `stopping` / `erasing` and the existing sweeps delete the pods and PVCs.
     let (mut conversations_deleted, mut warm_stopped, mut volumes_erasing) = (0, 0, 0);
-    for conversation in api_conversations.unwrap_or_default() {
+    let api_conversations = api_conversations.unwrap_or_default();
+    for &conversation in &api_conversations {
         let gone = sqlx::query(
             "DELETE FROM conversation c WHERE c.id = $1 AND NOT EXISTS (SELECT 1 FROM agent_run r WHERE r.conversation_id = c.id) \
              AND NOT EXISTS (SELECT 1 FROM task t WHERE t.conversation_id = c.id AND t.status = 'running')",
@@ -197,9 +201,12 @@ pub async fn prune_agent_runs_batch(
             volumes_erasing += crate::volume::erase_conversation(&mut tx, conversation).await?.len() as u64;
         }
     }
+    // Exports go with their run row and with the API conversations removed above (all that were returned, whether or not another run
+    // kept the conversation: an export keyed to a deleted run is the only thing that names it).
+    let exports_erasing = crate::run_export::erase_runs(&mut tx, &deleted_runs.unwrap_or_default(), &api_conversations).await?;
     tx.commit().await?;
     let next = if taken < limit { None } else { last_at.zip(last_id) };
-    Ok(RunBatch { examined: taken as u64, deleted: deleted as u64, conversations_deleted, warm_stopped, volumes_erasing, next })
+    Ok(RunBatch { examined: taken as u64, deleted: deleted as u64, conversations_deleted, warm_stopped, volumes_erasing, exports_erasing, next })
 }
 
 /// Deletes up to `limit` `turn` rows that ended more than `older_than` ago (docs/specs/2026-11-30-v2-durable-turns.md T12), oldest

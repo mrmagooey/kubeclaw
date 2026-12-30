@@ -378,6 +378,7 @@ pub fn validate_sandbox(
         super::volume_routes::check_decls(&volumes, true).map_err(|(field, msg)| invalid(&field, msg))?;
     }
 
+    let export = export_flag(obj)?;
     Ok(SandboxManifest {
         name,
         image,
@@ -391,7 +392,16 @@ pub fn validate_sandbox(
         warm,
         run_as,
         volumes,
+        export,
     })
+}
+
+/// `export` (docs/specs/2026-12-30-v2-run-file-export.md 9): an optional boolean, default true.
+fn export_flag(obj: &serde_json::Map<String, serde_json::Value>) -> Result<bool, AdminError> {
+    match obj.get("export") {
+        None => Ok(true),
+        Some(v) => v.as_bool().ok_or_else(|| invalid("export", "export is not a boolean")),
+    }
 }
 
 /// Whether a validated `warm` block is task-scoped (`validate_warm` writes `scope` only for a task block).

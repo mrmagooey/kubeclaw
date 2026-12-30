@@ -634,3 +634,51 @@ async fn the_batches_can_use_their_partial_indexes() {
     .await;
     assert!(p.contains("task_result_retention_idx"), "task_result_retention_idx unused:\n{p}");
 }
+
+/// docs/specs/2026-12-30-v2-run-file-export.md 8.10: pruning runs marks the exports anchored to the deleted runs and those of the API
+/// conversations removed with them; the exports of a retained run stay.
+#[tokio::test]
+async fn pruning_runs_marks_their_exports_and_their_api_conversations_exports() {
+    let w = world().await;
+    let api_conv = kubeclaw_store::conversation::load_or_create_conversation(&w.pool, "c1", "run:api-old").await.unwrap().0;
+    let old = run(&w, "completed", 100, 90, None).await;
+    let api_old = run(&w, "completed", 100, 90, None).await;
+    let live = run(&w, "running", 100, 0, None).await;
+    sqlx::query("UPDATE agent_run SET conversation_id = $2, started_by = 'api' WHERE id = $1")
+        .bind(api_old)
+        .bind(api_conv)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let export = |key: &'static str, run: Option<Uuid>, conv: Option<Uuid>| {
+        let pool = w.pool.clone();
+        let user = w.user;
+        async move {
+            // Run anchor when `run` is set, else a turn anchor in the conversation.
+            sqlx::query(
+                "INSERT INTO run_export (id, anchor_run, anchor_turn, principal, conversation_id, sandbox, path, size, object_key, state) \
+                 VALUES (gen_random_uuid(), $1, CASE WHEN $1::uuid IS NULL THEN 'turn-1' END, $2, $3, 'box', 'name.txt', 1, $4, 'uploading')",
+            )
+            .bind(run)
+            .bind(user)
+            .bind(conv)
+            .bind(key)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    export("k/old-run", Some(old), None).await;
+    export("k/live-run", Some(live), None).await;
+    export("k/api-conv", None, Some(api_conv)).await;
+    export("k/elsewhere", None, Some(w.conv)).await;
+    let r = prune_agent_runs_batch(&w.pool, 30 * DAY, 100, None).await.unwrap();
+    assert_eq!((r.deleted, r.conversations_deleted, r.exports_erasing), (2, 1, 2));
+    let rows: Vec<(String, String, String)> = sqlx::query_as("SELECT object_key, state, path FROM run_export ORDER BY object_key")
+        .fetch_all(&w.pool)
+        .await
+        .unwrap();
+    let kept = |k: &str| (k.to_string(), "uploading".to_string(), "name.txt".to_string());
+    let erased = |k: &str| (k.to_string(), "erasing".to_string(), "[erased]".to_string());
+    assert_eq!(rows, [erased("k/api-conv"), kept("k/elsewhere"), kept("k/live-run"), erased("k/old-run")]);
+}

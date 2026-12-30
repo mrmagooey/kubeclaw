@@ -1246,6 +1246,7 @@ mod tests {
             warm: Some(warm),
             run_as: None,
             volumes: vec![],
+            export: true,
         };
         let w = |m: &kubeclaw_store::sandbox::SandboxManifest| SandboxEntry::from_manifest(m).unwrap().warm.unwrap();
         assert_eq!(w(&base(json!({"idle_seconds": 120}))).scope, WarmScope::Conversation);
@@ -1297,6 +1298,7 @@ mod tests {
             warm: Some(json!({"idle_seconds": 120})),
             run_as: None,
             volumes: vec![],
+            export: true,
         };
         let e = SandboxEntry::from_manifest(&base()).unwrap();
         assert_eq!((e.approval, e.warm), (Approval::FirstUse, Some(Warm { idle_seconds: 120, max_seconds: 3600, scope: WarmScope::Conversation })));
@@ -1394,6 +1396,7 @@ mod tests {
             warm: None,
             run_as: None,
             volumes: vec![],
+            export: true,
         };
         assert!(SandboxEntry::from_manifest(&good()).is_ok());
         for bad in ["bin/cat", "/bin/cat/", "/bin//cat", "/bin/./cat", "/bin/../cat", "/bin/c at", "/bin/c\tat", "/bin/c\u{0}at", "/bin/c\u{200b}at", "/", ""] {

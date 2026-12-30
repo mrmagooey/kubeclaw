@@ -215,6 +215,7 @@ mod tests {
             warm: Some(warm),
             run_as: None,
             volumes: vec![],
+            export: true,
         };
         SandboxEntry::from_manifest(&manifest)
             .unwrap()

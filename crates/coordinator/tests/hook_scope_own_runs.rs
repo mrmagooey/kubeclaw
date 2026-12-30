@@ -330,6 +330,7 @@ async fn own_run_world(events: Vec<Vec<StreamEvent>>, cap: FakeCapability) -> W 
             warm: None,
             run_as: None,
             volumes: vec![],
+            export: true,
         },
     )
     .await

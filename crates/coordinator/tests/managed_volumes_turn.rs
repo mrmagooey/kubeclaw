@@ -312,6 +312,7 @@ async fn add_sandbox(w: &W, name: &str, volumes: Vec<VolumeDecl>) {
             warm: None,
             run_as: None,
             volumes: volumes.clone(),
+            export: true,
         },
     )
     .await

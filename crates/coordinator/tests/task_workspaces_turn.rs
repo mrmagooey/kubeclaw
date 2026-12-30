@@ -188,6 +188,7 @@ async fn add_sandbox_with(
             warm,
             run_as: None,
             volumes: volumes.clone(),
+            export: true,
         },
     )
     .await
@@ -1103,6 +1104,7 @@ async fn a_capability_child_runs_sandbox_pod_belongs_to_the_parent_task() {
             warm: task_warm(),
             run_as: None,
             volumes: vec![],
+            export: true,
         },
     )
     .await
@@ -1350,6 +1352,7 @@ async fn capability_child_tools(profile_tools: &[&str], grant: bool) -> Value {
         warm: task_warm(),
         run_as: None,
         volumes: vec![],
+        export: true,
     };
     kubeclaw_store::sandbox::put(&w.pool, &manifest)
         .await
