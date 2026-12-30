@@ -200,6 +200,8 @@ struct Opts {
     grant_callee: bool,
     /// `KUBECLAW_GATEWAY_SERVICE_GUARDS=off`
     service_guards_off: bool,
+    /// the operator ceiling of a declared tool timeout
+    tool_max: Option<Duration>,
 }
 
 async fn start_gateway_with(
@@ -226,6 +228,9 @@ async fn start_gateway_with(
     }
     if let Some(h) = &opts.health {
         state = state.with_health(h.clone());
+    }
+    if let Some(m) = opts.tool_max {
+        state = state.with_capability_tool_timeout_max(m);
     }
     state.set_activity(hub);
     let rules = OutputRules::empty();
@@ -1648,38 +1653,10 @@ async fn result_guards_calling_mcp_stop_at_the_hop_limit() {
 
 const NOTICE: &str = "NOTICEMARK from the guard";
 
-#[derive(Clone)]
-struct LogCap(Arc<std::sync::Mutex<Vec<u8>>>);
-impl std::io::Write for LogCap {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCap {
-    type Writer = LogCap;
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
 /// Every log line of this binary at INFO and above (the level the coordinator ships with; hook-authored text is DEBUG-only by the
 /// native notice rule), captured from the first call on.
 fn captured_log() -> String {
-    static BUF: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<u8>>>> = std::sync::OnceLock::new();
-    let buf = BUF.get_or_init(|| {
-        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(LogCap(buf.clone()))
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .finish();
-        let _ = tracing::subscriber::set_global_default(subscriber);
-        buf
-    });
-    String::from_utf8_lossy(&buf.lock().unwrap()).into_owned()
+    String::from_utf8_lossy(&common::shared_log_buf().lock().unwrap()).into_owned()
 }
 fn notices_dropped() -> f64 {
     kubeclaw_coordinator::metrics::render_all()
@@ -1748,8 +1725,28 @@ async fn a_nested_result_notice_is_dropped_and_counted_in_every_mode() {
             assert_eq!(rows, 0, "{mode:?} {verdict}: no notice row or outbox entry");
         }
     }
+    // positive control: a line the same hook path logs reaches the capture (a non-string notice is warned about with its guard's name)
+    let w = world(
+        &[rg("gnlog", json!({}))],
+        result_answer(
+            base(),
+            "gnlog",
+            json!([]),
+            false,
+            Some(json!({"kubeclaw/notice": 42})),
+        ),
+    )
+    .await;
+    let (status, r) = call(&w).await;
+    assert_eq!(status, 200, "{r}");
+    let log = captured_log();
     assert!(
-        !captured_log().contains("NOTICEMARK"),
+        log.lines()
+            .any(|l| l.contains("hook notice ignored") && l.contains("gnlog")),
+        "positive control: the capture holds this binary's gateway log lines"
+    );
+    assert!(
+        !log.contains("NOTICEMARK"),
         "a notice's text is never logged"
     );
 }
@@ -1882,4 +1879,338 @@ async fn result_only_guards_calling_mcp_with_their_own_tokens_are_refused_guard_
     assert_eq!((status, r["isError"].clone()), (200, json!(false)), "{r}");
     let (status, r) = call_as(&w, &w.service_token).await;
     assert_eq!((status, r["isError"].clone()), (200, json!(false)), "{r}");
+}
+
+// ------------------------------------------------------------------------------------------------ deadline, size and structured content
+
+const UNAVAILABLE: &str = "tool result withheld: guard gr unavailable";
+const DENIED: &str = "tool result withheld by gr";
+
+fn withheld_text(t: &str) -> Value {
+    json!({"content": [{"type": "text", "text": t}], "isError": true})
+}
+fn echoed() -> Value {
+    json!({"content": [{"type": "text", "text": "echoed"}], "isError": false})
+}
+async fn world_deadline(deadline: Duration, guards: &[GuardDef], fake: FakeCapability) -> W {
+    world_opts(
+        Opts {
+            deadline: Some(deadline),
+            grant_callee: true,
+            ..Opts::default()
+        },
+        guards,
+        fake,
+    )
+    .await
+}
+/// One timed call of `echo__echo`.
+async fn timed_call(w: &W) -> (u16, Value, Duration) {
+    let started = std::time::Instant::now();
+    let (status, r) = call(w).await;
+    (status, r, started.elapsed())
+}
+
+/// The dial may run to one second before the request deadline: a callee that answers there leaves the guards less than their
+/// budget, and the result phase's stretch gives it back.
+#[tokio::test]
+async fn a_callee_answer_at_the_deadline_still_gets_its_guard_time() {
+    let slow_callee = || base().with_delay(&ep("echo"), Duration::from_millis(2700));
+    // control: with no result guard, the answer 1.3 s inside the 4 s deadline reaches the caller
+    let w = world_deadline(Duration::from_secs(4), &[], slow_callee()).await;
+    let (status, r, _) = timed_call(&w).await;
+    assert_eq!((status, r), (200, echoed()));
+    // a guard (3 s budget) that takes 2 s after it: past the base deadline, so only the stretch lets its verdict apply
+    let fake = denies(slow_callee(), "gr").with_delay(&ep("gr"), Duration::from_secs(2));
+    let w = world_deadline(
+        Duration::from_secs(4),
+        &[rg("gr", json!({"budget_secs": 3}))],
+        fake,
+    )
+    .await;
+    let (status, r, took) = timed_call(&w).await;
+    assert_eq!(status, 200, "the verdict, not gateway_timeout: {r}");
+    assert_eq!(r, withheld_text(DENIED));
+    assert!(
+        took > Duration::from_secs(4),
+        "positive control: the guard answered past the base deadline: {took:?}"
+    );
+    assert_eq!((guard_dials(&w, "gr"), callee_dials(&w)), (1, 1));
+}
+
+/// A guard that takes longer than the whole request deadline, inside its own budget, still has its verdict applied.
+#[tokio::test]
+async fn a_slow_guard_inside_its_budget_returns_its_verdict_not_a_gateway_timeout() {
+    let fake = denies(base(), "gr").with_delay(&ep("gr"), Duration::from_secs(4));
+    let w = world_deadline(
+        Duration::from_secs(3),
+        &[rg("gr", json!({"budget_secs": 30}))],
+        fake,
+    )
+    .await;
+    let (status, r, took) = timed_call(&w).await;
+    assert_eq!(status, 200, "not a 504: {r}");
+    assert_eq!(r, withheld_text(DENIED));
+    assert!(
+        took > Duration::from_secs(4),
+        "positive control: the guard outlasted the base deadline: {took:?}"
+    );
+}
+
+/// A guard over its budget, after a callee that answered just inside the deadline, is a closed failure (withheld, not a 504) or,
+/// with `on_error: open`, skipped; either way the call ends at the guard's budget, not at the stretched deadline.
+#[tokio::test]
+async fn a_guard_over_its_budget_is_a_closed_failure_and_the_call_ends_cleanly() {
+    for open in [false, true] {
+        let mut cfg = json!({"budget_secs": 2});
+        if open {
+            cfg["on_error"] = json!("open");
+        }
+        let fake = passes(base(), "gr")
+            .with_delay(&ep("echo"), Duration::from_millis(2700))
+            .with_delay(&ep("gr"), Duration::from_secs(30));
+        let w = world_deadline(Duration::from_secs(4), &[rg("gr", cfg)], fake).await;
+        let (status, r, took) = timed_call(&w).await;
+        assert_eq!(status, 200, "open={open}: a clean result, not a 504: {r}");
+        let want = if open {
+            echoed()
+        } else {
+            withheld_text(UNAVAILABLE)
+        };
+        assert_eq!(r, want, "open={open}");
+        assert!(
+            took > Duration::from_secs(4),
+            "open={open}: positive control, the guard's budget ran past the base deadline: {took:?}"
+        );
+        assert!(
+            took < Duration::from_secs(7),
+            "open={open}: ended at the guard's budget, not the guard's answer or the stretched deadline: {took:?}"
+        );
+        let rows = guard_rows(&w).await;
+        if open {
+            assert!(rows.is_empty(), "{rows:?}");
+        } else {
+            assert_eq!(rows, vec![row("guard:gr", "deny", "result_guard_failed")]);
+        }
+    }
+}
+
+/// `notifications/cancelled` for the call's own id while its result guard runs: the call ends at once as cancelled, the callee is
+/// not dialled again, and the in-flight entry is gone (the same id, called again, is registered and cancellable again).
+#[tokio::test]
+async fn a_dropped_call_refunds_the_stretch() {
+    let fake = passes(base(), "gr").with_delay(&ep("gr"), Duration::from_secs(20));
+    let w = world(&[rg("gr", json!({"budget_secs": 30}))], fake).await;
+    for attempt in 1..=2usize {
+        let started = std::time::Instant::now();
+        let pending = tokio::spawn(call_raw(w.addr, w.turn_token.clone()));
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while guard_dials(&w, "gr") < attempt {
+            assert!(
+                std::time::Instant::now() < until,
+                "attempt {attempt}: the guard was never asked"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let cancel = reqwest::Client::new()
+            .post(format!("http://{}/mcp", w.addr))
+            .header("x-kubeclaw-delegation", w.turn_token.clone())
+            .json(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cancel.status().as_u16(), 202);
+        let (status, body) = pending.await.unwrap();
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(status, 200, "attempt {attempt}: {body}");
+        assert_eq!(
+            v["result"],
+            json!({"content": [{"type": "text", "text": "the caller cancelled the call"}], "isError": true}),
+            "attempt {attempt}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "attempt {attempt}: ended by the cancel, not by the guard: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            callee_dials(&w),
+            attempt,
+            "attempt {attempt}: one dial per call, never again"
+        );
+    }
+}
+
+/// A tool declared with a timeout longer than the client default stretches the deadline for its dial, and the result guards stretch
+/// it again for their own time: a callee that answers past the base deadline, then a guard that takes longer than what is left.
+#[tokio::test]
+async fn a_callee_answer_longer_than_the_default_timeout_keeps_both_stretches() {
+    let extended_world = |guards: Vec<GuardDef>, fake: FakeCapability| async move {
+        let w = world_opts(
+            Opts {
+                deadline: Some(Duration::from_secs(3)),
+                grant_callee: true,
+                // above the fake client's 120 s default, so a declared 200 s is an extended call
+                tool_max: Some(Duration::from_secs(300)),
+                ..Opts::default()
+            },
+            &guards,
+            fake,
+        )
+        .await;
+        sqlx::query("UPDATE capability_manifest SET tool_timeouts = $1 WHERE name = 'echo'")
+            .bind(json!({"echo": 200}))
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        w
+    };
+    let slow_callee = || base().with_delay(&ep("echo"), Duration::from_millis(3500));
+    // control: the dial's own stretch carries the answer past the 3 s base deadline
+    let w = extended_world(vec![], slow_callee()).await;
+    let (status, r, _) = timed_call(&w).await;
+    assert_eq!((status, r), (200, echoed()));
+    // then a guard that takes 3.5 s of its 5 s budget, longer than the 3 s the request has left after the dial
+    let fake = denies(slow_callee(), "gr").with_delay(&ep("gr"), Duration::from_millis(3500));
+    let w = extended_world(vec![rg("gr", json!({"budget_secs": 5}))], fake).await;
+    let (status, r, took) = timed_call(&w).await;
+    assert_eq!(status, 200, "not a 504: {r}");
+    assert_eq!(r, withheld_text(DENIED));
+    assert!(
+        took > Duration::from_millis(6500),
+        "positive control: both waits ran past what one deadline gave: {took:?}"
+    );
+    assert!(
+        took < Duration::from_secs(12),
+        "both stretches refunded: the call ends when the guard answers: {took:?}"
+    );
+}
+
+/// A result over the inline ceiling cannot be sent to a guard with `include_content`: that guard fails under its `on_error` (closed
+/// withholds, open is skipped) and is never dialled, while a guard without `include_content` still judges the metadata.
+#[tokio::test]
+async fn a_result_over_the_inline_ceiling_follows_the_guards_on_error() {
+    let big_text = format!("{MARK}{}", "x".repeat(8 * 1024 * 1024));
+    let big = || callee(text(&big_text));
+    let content = |cfg: Value| {
+        let mut c = json!({"include_content": true});
+        c.as_object_mut()
+            .unwrap()
+            .extend(cfg.as_object().unwrap().clone());
+        c
+    };
+    // closed: withheld, and the metadata guard was asked all the same
+    let w = world(
+        &[rg("gc", content(json!({}))), rg("gm", json!({}))],
+        passes(passes(big(), "gc"), "gm"),
+    )
+    .await;
+    let (status, body) = call_raw(w.addr, w.turn_token.clone()).await;
+    assert_eq!(status, 200);
+    assert!(
+        !body.contains(MARK),
+        "the original never reaches the caller"
+    );
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        v["result"],
+        withheld_text("tool result withheld: guard gc unavailable")
+    );
+    assert_eq!((guard_dials(&w, "gc"), guard_dials(&w, "gm")), (0, 1));
+    assert_eq!(hook_args(&w, "gm"), vec![meta_args(false)]);
+    assert_eq!(
+        guard_rows(&w).await,
+        vec![row("guard:gc", "deny", "result_guard_failed")]
+    );
+    // open: skipped; the metadata guard's deny decides
+    let w = world(
+        &[
+            rg("go", content(json!({"on_error": "open"}))),
+            rg("gm", json!({})),
+        ],
+        denies(passes(big(), "go"), "gm"),
+    )
+    .await;
+    let (_, r) = call(&w).await;
+    assert_eq!(r, withheld_text("tool result withheld by gm"));
+    assert_eq!((guard_dials(&w, "go"), guard_dials(&w, "gm")), (0, 1));
+    // open, and the metadata guard passes: the result reaches the caller whole
+    let w = world(
+        &[
+            rg("go", content(json!({"on_error": "open"}))),
+            rg("gm", json!({})),
+        ],
+        passes(passes(big(), "go"), "gm"),
+    )
+    .await;
+    let (_, r) = call(&w).await;
+    assert_eq!(texts(&r), vec![big_text.clone()]);
+    assert_eq!((guard_dials(&w, "go"), guard_dials(&w, "gm")), (0, 1));
+}
+
+/// An opted-in guard is shown the `structuredContent` the caller would get (after the nested rules); a pass forwards that same value, a
+/// replace never forwards it, and a result a withhold rule matched is shown to the guard in its withheld form.
+#[tokio::test]
+async fn structured_content_reaches_an_opted_in_guard_and_is_never_forwarded_after_a_replace() {
+    let structured = || {
+        callee(CallResult {
+            content: json!([{"type": "text", "text": "t"}]),
+            is_error: false,
+            structured_content: Some(json!({"k": "a SECRET b", "n": 7, "deep": {"s": "SECRET"}})),
+        })
+    };
+    let opted = || [rg("gr", json!({"include_content": true}))];
+    // pass
+    let w = world(&opted(), passes(structured(), "gr")).await;
+    w.rules
+        .install_rows(vec![nested_rule("redact-secret", "SECRET", "redact")]);
+    let (_, r) = call(&w).await;
+    let seen = hook_args(&w, "gr")[0]["structured_content"].clone();
+    assert!(seen.is_object(), "{seen}");
+    assert!(
+        !seen.to_string().contains("SECRET"),
+        "after the rules: {seen}"
+    );
+    assert_eq!(seen["n"], 7, "{seen}");
+    assert_eq!(
+        r["structuredContent"], seen,
+        "a pass forwards what the guard saw, unchanged"
+    );
+    // replace
+    let w = world(&opted(), replaces(structured(), "gr", "R")).await;
+    w.rules
+        .install_rows(vec![nested_rule("redact-secret", "SECRET", "redact")]);
+    let (_, r) = call(&w).await;
+    assert_eq!(
+        r,
+        json!({"content": [{"type": "text", "text": "R"}], "isError": false})
+    );
+    assert!(
+        hook_args(&w, "gr")[0]["structured_content"].is_object(),
+        "positive control: the guard was shown the structured content"
+    );
+    // a withhold rule hitting a key: the guard is shown the withheld form, with no structured content
+    let keyed = || {
+        callee(CallResult {
+            content: json!([{"type": "text", "text": "t"}]),
+            is_error: false,
+            structured_content: Some(json!({"BLOCK": 1})),
+        })
+    };
+    let w = world(&opted(), passes(keyed(), "gr")).await;
+    w.rules
+        .install_rows(vec![nested_rule("withhold-block", "BLOCK", "withhold")]);
+    let (_, r) = call(&w).await;
+    let seen = &hook_args(&w, "gr")[0];
+    assert_eq!(
+        seen["content"],
+        json!([{"type": "text", "text": WITHHELD}]),
+        "{seen}"
+    );
+    assert_eq!(seen["is_error"], true, "{seen}");
+    assert!(seen.get("structured_content").is_none(), "{seen}");
+    assert_eq!(
+        r,
+        json!({"content": [{"type": "text", "text": WITHHELD}], "isError": true})
+    );
 }

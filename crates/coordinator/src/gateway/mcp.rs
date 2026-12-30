@@ -1041,13 +1041,43 @@ async fn after_charge(
     if let Some(n) = nested.as_ref().filter(|_| gated || !asked.is_empty()) {
         nested_approval::gate(state, claims, principal, plan, n, &nested_approval::Hold { statically_gated: gated, asked: &asked, rewritten_by: guard_note.as_deref() }).await?;
     }
+    // The result guards' budget is read before the dial, so that once the callee answers their stretch is taken with no await first.
+    let result_budget = result_guard_budget(state, headers, claims, principal).await?;
     // Step 11: the dial.
     let dialled = dial_call(state, claims, headers, principal, plan, guard_note.clone(), listed).await?;
     if !dialled.callee_answered {
         return Ok(dialled.value);
     }
     // The `on_tool_result` guards judge what the callee answered before the caller gets it (a gateway-made result is never shown).
-    result_guard_phase(state, headers, claims, principal, plan, guard_note.as_deref(), dialled.value).await
+    result_guard_phase(state, headers, claims, principal, plan, guard_note.as_deref(), result_budget, dialled.value).await
+}
+
+/// The longest `on_tool_result` budget among the guards a nested result may be shown to (zero when the result phase will not run):
+/// every manifest declaring the hook, less the caller's own, as `max_gateway_guard_budget` reads them. It is read before the dial (a
+/// manifest read after a callee that answered just inside the request deadline could outlast it); a read error is `Internal`.
+async fn result_guard_budget(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    claims: &DelegationClaims,
+    principal: PrincipalId,
+) -> Result<Duration, Early> {
+    if !matches!(guards_apply(state, claims), Ok(true)) {
+        return Ok(Duration::ZERO);
+    }
+    let ids = gateway_guard_ids(claims);
+    let parent = extract_token(headers).unwrap_or_default();
+    let granted = granted_minter(state, claims, &parent);
+    let subject = mcp_guard_subject(claims, principal, &ids, &granted);
+    hooks::max_gateway_guard_budget(&mcp_guard_env(state), &subject, hooks::HookKind::OnToolResult).await.map_err(|e| {
+        tracing::error!(error = ?e, "gateway on_tool_result budget read failed");
+        Early::Reason(Reason::Internal)
+    })
+}
+
+/// How long the result phase stretches the request deadline: twice the longest result guard budget, the call phase's rule (each
+/// guard runs under its own budget, concurrently, so one pass lasts at most `longest`); `None` when no result guard may run.
+fn result_stretch(longest: Duration) -> Option<Duration> {
+    (!longest.is_zero()).then(|| longest.saturating_mul(2))
 }
 
 /// The `on_tool_result` guards over a nested result the callee answered (docs/specs/2026-12-29-v2-nested-result-guards.md 5.1), with
@@ -1056,6 +1086,11 @@ async fn after_charge(
 /// `isError`; a withhold (deny, closed failure, ambiguous replace, a withheld replacement) is the fixed text, tagged `guard_refused`; a
 /// result the first rule pass withheld stays the fixed withheld form whatever the guards answered. An infrastructure error is
 /// `Internal` (500, no result). On no path but a pass does `value` reach the caller.
+///
+/// `longest` is `result_guard_budget`'s read: the guards run inside the request deadline (C10 D5), so the phase first holds it open by
+/// `result_stretch(longest)`, with no await before; the stretch lives to the end of the function and refunds what the guards did not use,
+/// also when this future is dropped (a cancel, a turn end).
+#[allow(clippy::too_many_arguments)]
 async fn result_guard_phase(
     state: &GatewayState,
     headers: &HeaderMap,
@@ -1063,8 +1098,10 @@ async fn result_guard_phase(
     principal: PrincipalId,
     plan: &mut CallPlan,
     guard_note: Option<&str>,
+    longest: Duration,
     value: Value,
 ) -> Result<Value, Early> {
+    let _stretch = result_stretch(longest).map(stretch_deadline);
     match guards_apply(state, claims) {
         Ok(true) => {}
         Ok(false) => return Ok(value),
@@ -1776,6 +1813,37 @@ mod tests {
     #[test]
     fn deadline_remaining_is_none_outside_a_run() {
         assert_eq!(deadline_remaining(), None);
+    }
+
+    #[test]
+    fn result_stretch_is_twice_the_longest_budget_and_none_for_zero() {
+        assert_eq!(result_stretch(Duration::ZERO), None, "no result guard: no stretch");
+        assert_eq!(result_stretch(Duration::from_secs(3)), Some(Duration::from_secs(6)));
+        assert_eq!(result_stretch(Duration::from_millis(1500)), Some(Duration::from_secs(3)));
+        assert_eq!(result_stretch(Duration::MAX), Some(Duration::MAX), "saturates, never panics");
+    }
+
+    /// The result stretch holds the request deadline open while the future holding it lives, and a drop mid-await (a cancel) refunds
+    /// what it did not use: the deadline afterwards is where it was, give or take the time the dropped future ran.
+    #[tokio::test]
+    async fn the_result_stretch_holds_the_deadline_and_refunds_it_on_drop() {
+        let stretch = Arc::new(Stretch::default());
+        stretch.set_base(tokio::time::Instant::now() + Duration::from_secs(10));
+        DEADLINE_STRETCH
+            .scope(stretch, async {
+                let before = deadline_remaining().expect("inside a request");
+                let held = async {
+                    let _stretch = result_stretch(Duration::from_secs(5)).map(stretch_deadline);
+                    let during = deadline_remaining().expect("inside a request");
+                    assert!(during > before + Duration::from_secs(9), "held open by twice the budget: {during:?} vs {before:?}");
+                    std::future::pending::<()>().await
+                };
+                assert!(tokio::time::timeout(Duration::from_millis(50), held).await.is_err(), "dropped mid-await");
+                let after = deadline_remaining().expect("inside a request");
+                assert!(after < before + Duration::from_secs(1), "refunded: {after:?} vs {before:?}");
+                assert!(after + Duration::from_secs(1) > before, "only the time used is kept: {after:?} vs {before:?}");
+            })
+            .await;
     }
 
     #[tokio::test]
