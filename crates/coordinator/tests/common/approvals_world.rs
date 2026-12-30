@@ -576,12 +576,15 @@ impl Peer {
     }
 }
 
-/// The count of backends waiting on a lock (a decider or a gate blocked on a held row).
+/// The count of backends of THIS database waiting on a lock (a decider or a gate blocked on a held row). Every test of a binary has its
+/// own database on one shared server, so `pg_locks` alone would also count a lock wait of a test running alongside.
 pub async fn blocked(pool: &PgPool) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE NOT granted")
-        .fetch_one(pool)
-        .await
-        .unwrap()
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 /// Polls until `n` backends are blocked on a lock.
