@@ -955,6 +955,22 @@ async fn a_reclaim_while_the_old_execution_lives_hands_the_claim_back() {
     assert!(w.a.background.is_agent_inflight(TaskId(task)), "the old execution is still in flight");
 }
 
+/// A pass hands a refused claim back before it returns, and never claims that row again: while the old execution lives, a re-claim
+/// would only be refused and handed back again, so a pass that did not skip it would loop until the old execution ended.
+#[tokio::test]
+async fn a_pass_hands_a_refused_claim_back_once_and_does_not_reclaim_it() {
+    let _s = SERIAL.lock().await;
+    let w = world_with(Duration::from_secs(60), Script::Never, 2).await;
+    freeze(&w.a);
+    lapse_background_leases(&w.pool).await;
+    // The old execution never ends (Script::Never), so only the exclusion lets this pass end.
+    tokio::time::timeout(Duration::from_secs(10), agent_pass(&w.a)).await.expect("the pass ends: the handed-back row is not claimed again");
+    // The hand-back is awaited by the pass: no settling wait.
+    let (status, execution, resume_count, owner, ..) = execution_state(&w.pool).await;
+    assert_eq!((status.as_str(), execution, resume_count, owner), ("pending", 1, 1, None));
+    assert!(w.a.background.is_agent_inflight(TaskId(the_background_row(&w.pool).await.task_id.unwrap())), "the old execution is still in flight");
+}
+
 #[tokio::test]
 async fn max_resumes_zero_fails_as_before() {
     let _s = SERIAL.lock().await;
