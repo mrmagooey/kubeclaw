@@ -1087,7 +1087,8 @@ async fn result_guard_phase(
             return Err(Reason::Internal.into());
         }
     };
-    // A nested result has no user turn to carry a notice: dropped, never delivered or logged with its text.
+    // A nested result has no user turn to carry a notice: dropped and counted in every mode, never delivered or logged with its text.
+    super::metrics::record_nested_result_notice_dropped(guarded.notices.len() as u64);
     drop(guarded.notices);
     let (verdict, second_pass) =
         super::nested_rules::filter_nested_replacement(state, claims, principal, &plan.name, guarded.verdict).await;

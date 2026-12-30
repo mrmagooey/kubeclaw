@@ -1,7 +1,8 @@
 //! Nested `/mcp` results under the `on_tool_result` guards (docs/specs/2026-12-29-v2-nested-result-guards.md): the real gateway router
 //! and a real Postgres, a `FakeCapability` answering per (endpoint, tool). Capabilities: `summarise` (the caller,
 //! `uses.capabilities = ["echo"]`), `echo` (the callee, tool `echo`) and the guards, each at `http://<name>:8080/mcp`. User `u` holds
-//! `capability:echo` (grants ∩ channel ceiling) on `chan`. User mode: every call here runs under a turn delegation of turn `t1`.
+//! `capability:echo` (grants ∩ channel ceiling) on `chan`; the service principal `svc:summarise` holds it through a role binding. The
+//! calls run under a turn delegation of turn `t1` (user mode) unless a test mints a task or a service delegation.
 mod common;
 
 use std::collections::HashMap;
@@ -147,6 +148,8 @@ struct GuardDef {
     cfg: Value,
     /// does `u` hold `invoke capability:<name>` under the channel ceiling
     granted: bool,
+    /// the manifest's `uses` (a guard that is also the caller or the callee keeps that row's)
+    uses: Value,
 }
 /// An `all` result guard with `cfg` merged in.
 fn rg(name: &'static str, extra: Value) -> GuardDef {
@@ -159,6 +162,7 @@ fn rg(name: &'static str, extra: Value) -> GuardDef {
         hook: RESULT,
         cfg,
         granted: false,
+        uses: json!({}),
     }
 }
 /// An `all` call guard.
@@ -168,18 +172,24 @@ fn cg(name: &'static str) -> GuardDef {
         hook: CALL,
         cfg: json!({"scope": "all"}),
         granted: false,
+        uses: json!({}),
     }
 }
 
 struct W {
     addr: std::net::SocketAddr,
     pool: PgPool,
+    ring: KeyRing,
+    live: Arc<LiveTurns>,
+    user: Uuid,
     fake: Arc<FakeCapability>,
     hub: Arc<ActivityHub>,
     rules: Arc<OutputRules>,
     /// Keeps the activity entry of turn `t1` open.
     _entry: ActivityTurn,
     turn_token: String,
+    /// A service delegation of `svc:summarise` (`via` `capability:summarise`).
+    service_token: String,
     _g: kubeclaw_test_support::Guard,
 }
 
@@ -188,6 +198,8 @@ struct Opts {
     deadline: Option<Duration>,
     health: Option<CapabilityHealth>,
     grant_callee: bool,
+    /// `KUBECLAW_GATEWAY_SERVICE_GUARDS=off`
+    service_guards_off: bool,
 }
 
 async fn start_gateway_with(
@@ -208,7 +220,7 @@ async fn start_gateway_with(
     )
     .unwrap()
     .with_capabilities(fake)
-    .with_service_guards(true);
+    .with_service_guards(!opts.service_guards_off);
     if let Some(d) = opts.deadline {
         state = state.with_mcp_deadline(d);
     }
@@ -244,6 +256,19 @@ fn turn_claims(sub: Uuid) -> DelegationClaims {
     }
 }
 
+fn service_claims(svc: Uuid) -> DelegationClaims {
+    DelegationClaims {
+        cid: None,
+        sub: svc.to_string(),
+        mode: DelegationMode::Service,
+        turn_id: None,
+        channel_instance: None,
+        conversation_ref: None,
+        epoch: Some(0),
+        ..turn_claims(svc)
+    }
+}
+
 async fn world(guards: &[GuardDef], fake: FakeCapability) -> W {
     world_opts(
         Opts {
@@ -260,6 +285,13 @@ async fn world_opts(opts: Opts, guards: &[GuardDef], fake: FakeCapability) -> W 
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     common::insert_channel(&pool, CHAN).await;
     let user = common::insert_user(&pool, "u").await.0;
+    let svc: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, kind) VALUES ('svc:summarise', 'service') RETURNING id"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    common::grant_role(&pool, "user", &svc.to_string(), "invoke", "capability:echo").await;
     for (name, uses) in [
         ("summarise", json!({"capabilities": ["echo"]})),
         ("echo", json!({})),
@@ -277,7 +309,7 @@ async fn world_opts(opts: Opts, guards: &[GuardDef], fake: FakeCapability) -> W 
         // A second def of the same name adds its hook and its config to the row.
         sqlx::query(
             "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses, hook_config) \
-             VALUES ($1, $2, $3, '{}', ARRAY[$4], '{}', $5) \
+             VALUES ($1, $2, $3, '{}', ARRAY[$4], $6, $5) \
              ON CONFLICT (name) DO UPDATE SET hooks = capability_manifest.hooks || EXCLUDED.hooks, \
              hook_config = capability_manifest.hook_config || EXCLUDED.hook_config",
         )
@@ -286,6 +318,7 @@ async fn world_opts(opts: Opts, guards: &[GuardDef], fake: FakeCapability) -> W 
         .bind(ep(gdef.name))
         .bind(gdef.hook)
         .bind(json!({ gdef.hook: gdef.cfg }))
+        .bind(&gdef.uses)
         .execute(&pool)
         .await
         .unwrap();
@@ -332,9 +365,16 @@ async fn world_opts(opts: Opts, guards: &[GuardDef], fake: FakeCapability) -> W 
     let mut c = turn_claims(user);
     common::bind_call(&live, &mut c);
     let turn_token = ring.mint_delegation(&c, Duration::from_secs(120)).unwrap();
+    let service_token = ring
+        .mint_delegation(&service_claims(svc), Duration::from_secs(120))
+        .unwrap();
     W {
         addr,
         pool,
+        ring,
+        live,
+        user,
+        service_token,
         fake,
         hub,
         rules,
@@ -995,4 +1035,721 @@ async fn deny_replace_and_failure_write_the_native_audit_rows_under_the_gateway_
         let _ = call(&w).await;
         assert_eq!(guard_rows(&w).await, vec![want], "{how}");
     }
+}
+
+// ------------------------------------------------------------------------------------------------ task and service mode
+
+/// A running task of `summarise` on `chan` (conversation `conv`) and a task delegation for it, scoped when `scope` is given.
+async fn task_token(w: &W, scope: Option<&kubeclaw_broker::TargetScope>) -> (String, Uuid) {
+    let task = common::create_task_row(
+        &w.pool,
+        PrincipalId(w.user),
+        CHAN,
+        "conv",
+        "summarise",
+        &Uuid::new_v4().to_string(),
+        None,
+    )
+    .await;
+    let scope = match scope {
+        Some(s) => kubeclaw_broker::ScopeClaim::Scoped {
+            root: task.id.0,
+            scope: Arc::new(s.clone()),
+        },
+        None => kubeclaw_broker::ScopeClaim::Unscoped,
+    };
+    let c = DelegationClaims {
+        cid: None,
+        mode: DelegationMode::Task,
+        turn_id: None,
+        epoch: Some(0),
+        task_id: Some(task.id.0.to_string()),
+        scope,
+        ..turn_claims(w.user)
+    };
+    (
+        w.ring
+            .mint_delegation(&c, Duration::from_secs(120))
+            .unwrap(),
+        task.id.0,
+    )
+}
+
+/// A turn delegation of `u` with `via` (a turn-mode delegation is bound to a call opened on the live turn).
+fn turn_token_via(w: &W, via: &str, hops: Option<u8>) -> String {
+    let mut c = turn_claims(w.user);
+    c.via = via.into();
+    c.guard_hops = hops;
+    common::bind_call(&w.live, &mut c);
+    w.ring
+        .mint_delegation(&c, Duration::from_secs(120))
+        .unwrap()
+}
+
+/// One `tools/call` of `echo__echo` under `token`: the status and the `result` member.
+async fn call_as(w: &W, token: &str) -> (u16, Value) {
+    let (status, body) = call_raw(w.addr, token.to_string()).await;
+    let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    (status, v["result"].clone())
+}
+
+/// `guard` declares both hooks with the same config.
+fn both(name: &'static str, cfg: Value, granted: bool) -> [GuardDef; 2] {
+    [
+        GuardDef {
+            name,
+            hook: CALL,
+            cfg: cfg.clone(),
+            granted,
+            uses: json!({}),
+        },
+        GuardDef {
+            name,
+            hook: RESULT,
+            cfg,
+            granted,
+            uses: json!({}),
+        },
+    ]
+}
+/// `guard` passes both its `on_tool_call` and its `on_tool_result`.
+fn passes_both(cap: FakeCapability, guard: &str) -> FakeCapability {
+    passes(cap, guard).with_endpoint_answer(
+        &ep(guard),
+        CALL,
+        CallResult {
+            content: json!([]),
+            is_error: false,
+            structured_content: None,
+        },
+        None,
+    )
+}
+/// The guards dialled for `hook`, by name.
+fn dialled(w: &W, hook: &str) -> std::collections::BTreeSet<String> {
+    w.fake
+        .calls()
+        .into_iter()
+        .filter(|(_, _, t)| t == hook)
+        .map(|(e, _, _)| {
+            e.trim_start_matches("http://")
+                .trim_end_matches(":8080/mcp")
+                .to_string()
+        })
+        .collect()
+}
+/// The `on_tool_call` arguments `guard` received (they carry `arguments`).
+fn call_hook_args(w: &W, guard: &str) -> Vec<Value> {
+    w.fake
+        .arguments()
+        .into_iter()
+        .filter(|(e, a)| e == &ep(guard) && a.get("arguments").is_some())
+        .map(|(_, a)| a)
+        .collect()
+}
+#[derive(Clone, Copy, Debug)]
+enum Mode {
+    User,
+    Task,
+    Service,
+}
+async fn token_for(w: &W, mode: Mode) -> String {
+    match mode {
+        Mode::User => w.turn_token.clone(),
+        Mode::Task => task_token(w, None).await.0,
+        Mode::Service => w.service_token.clone(),
+    }
+}
+async fn svc_summarise(w: &W) -> Uuid {
+    sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'svc:summarise'"#)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn result_and_call_phases_select_the_same_guards() {
+    struct Case {
+        label: &'static str,
+        guards: Vec<GuardDef>,
+        mode: Mode,
+        service_guards_off: bool,
+        /// a `granted` guard bound to `svc:summarise` through a role binding
+        bind_service: Option<&'static str>,
+        want: &'static [&'static str],
+    }
+    let case = |label, guards: Vec<[GuardDef; 2]>, mode, want| Case {
+        label,
+        guards: guards.into_iter().flatten().collect(),
+        mode,
+        service_guards_off: false,
+        bind_service: None,
+        want,
+    };
+    let all = || json!({"scope": "all"});
+    let cases = vec![
+        case(
+            "all, user",
+            vec![both("ga", all(), false)],
+            Mode::User,
+            &["ga"],
+        ),
+        case(
+            "all, task",
+            vec![both("ga", all(), false)],
+            Mode::Task,
+            &["ga"],
+        ),
+        case(
+            "all, service",
+            vec![both("ga", all(), false)],
+            Mode::Service,
+            &["ga"],
+        ),
+        case(
+            "granted without the grant",
+            vec![both("gb", json!({}), false)],
+            Mode::User,
+            &[],
+        ),
+        case(
+            "granted with the grant",
+            vec![both("gb", json!({}), true)],
+            Mode::User,
+            &["gb"],
+        ),
+        case(
+            "the caller's own guard and a name with its prefix",
+            vec![
+                both("summarise", all(), false),
+                both("summarise_x", all(), false),
+            ],
+            Mode::User,
+            &["summarise_x"],
+        ),
+        Case {
+            bind_service: Some("gb"),
+            ..case(
+                "granted, bound for the service",
+                vec![both("gb", json!({}), false)],
+                Mode::Service,
+                &["gb"],
+            )
+        },
+        case(
+            "granted, unbound for the service",
+            vec![both("gb", json!({}), false)],
+            Mode::Service,
+            &[],
+        ),
+        Case {
+            service_guards_off: true,
+            ..case(
+                "service guards off, service",
+                vec![both("ga", all(), false)],
+                Mode::Service,
+                &[],
+            )
+        },
+        Case {
+            service_guards_off: true,
+            ..case(
+                "service guards off, user",
+                vec![both("ga", all(), false)],
+                Mode::User,
+                &["ga"],
+            )
+        },
+    ];
+    for c in cases {
+        let mut fake = base();
+        for g in &c.guards {
+            fake = passes_both(fake, g.name);
+        }
+        let w = world_opts(
+            Opts {
+                grant_callee: true,
+                service_guards_off: c.service_guards_off,
+                ..Opts::default()
+            },
+            &c.guards,
+            fake,
+        )
+        .await;
+        if let Some(g) = c.bind_service {
+            let svc = svc_summarise(&w).await.to_string();
+            common::grant_role(&w.pool, "user", &svc, "invoke", &format!("capability:{g}")).await;
+        }
+        let token = token_for(&w, c.mode).await;
+        let (status, r) = call_as(&w, &token).await;
+        assert_eq!(
+            (status, r["isError"].clone()),
+            (200, json!(false)),
+            "{}: {r}",
+            c.label
+        );
+        let want: std::collections::BTreeSet<String> =
+            c.want.iter().map(|s| s.to_string()).collect();
+        assert_eq!(dialled(&w, CALL), want, "{}: the call phase", c.label);
+        assert_eq!(
+            dialled(&w, RESULT),
+            want,
+            "{}: the result phase selects as the call phase",
+            c.label
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_result_input_carries_the_nested_members_in_each_mode() {
+    let guards: Vec<GuardDef> = both("ga", json!({"scope": "all"}), false)
+        .into_iter()
+        .collect();
+    let w = world(&guards, passes_both(base(), "ga")).await;
+    let scope =
+        kubeclaw_broker::TargetScope::parse(&json!({"targets": [{"host": "A.example.test"}]}))
+            .unwrap();
+    let (scoped, task_id) = task_token(&w, Some(&scope)).await;
+    common::insert_tool(&w.pool, "scan").await;
+    sqlx::query("UPDATE tool_manifest SET uses = $1 WHERE name = 'scan'")
+        .bind(json!({"capabilities": ["echo"]}))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let tool_caller = turn_token_via(&w, "tool:scan", None);
+    let mut without_caller = meta_args(false);
+    without_caller
+        .as_object_mut()
+        .unwrap()
+        .remove("calling_capability");
+    let mut with_scope = meta_args(false);
+    with_scope["task_id"] = json!(task_id.to_string());
+    with_scope["target_scope"] = scope.canonical_json();
+    let cases = [
+        ("user", w.turn_token.clone(), meta_args(false)),
+        ("task, scoped", scoped, with_scope),
+        (
+            "task, unscoped",
+            task_token(&w, None).await.0,
+            meta_args(false),
+        ),
+        ("service", w.service_token.clone(), meta_args(false)),
+        ("a tool caller", tool_caller, without_caller),
+    ];
+    for (i, (label, token, want)) in cases.into_iter().enumerate() {
+        let (status, r) = call_as(&w, &token).await;
+        assert_eq!(
+            (status, r["isError"].clone()),
+            (200, json!(false)),
+            "{label}: {r}"
+        );
+        let sent = hook_args(&w, "ga");
+        assert_eq!(sent.len(), i + 1, "{label}");
+        let got = &sent[i];
+        assert_eq!(got, &want, "{label}");
+        kubeclaw_proto::validate(SchemaKind::HookOnToolResultArgs, got)
+            .unwrap_or_else(|e| panic!("{label}: the nested input is pinned to the schema: {e:?}"));
+        // the scope members are the call phase's, member for member
+        let seen = &call_hook_args(&w, "ga")[i];
+        assert_eq!(
+            (got.get("task_id"), got.get("target_scope")),
+            (seen.get("task_id"), seen.get("target_scope")),
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn include_content_gates_content_and_structured_content() {
+    let w = world(
+        &[
+            rg("gi", json!({"include_content": true})),
+            rg("gm", json!({})),
+        ],
+        passes(passes(callee(marked()), "gi"), "gm"),
+    )
+    .await;
+    let (status, r) = call(&w).await;
+    assert_eq!(status, 200, "{r}");
+    assert_eq!(
+        r["structuredContent"],
+        json!({"k": MARK, MARK: 1}),
+        "a pass forwards it: {r}"
+    );
+    let opted = &hook_args(&w, "gi")[0];
+    assert_eq!(opted["content"], json!(marked().content));
+    assert_eq!(opted["structured_content"], json!({"k": MARK, MARK: 1}));
+    let meta = &hook_args(&w, "gm")[0];
+    assert_eq!(meta, &meta_args(false), "metadata only");
+    assert!(!meta.to_string().contains(MARK), "{meta}");
+    for a in [opted, meta] {
+        kubeclaw_proto::validate(SchemaKind::HookOnToolResultArgs, a)
+            .expect("pinned to the schema");
+    }
+}
+
+#[tokio::test]
+async fn a_guard_without_include_content_still_denies_and_replaces() {
+    let w = world(&[rg("gm", json!({}))], denies(callee(marked()), "gm")).await;
+    let (status, r) = call(&w).await;
+    assert_eq!(status, 200, "{r}");
+    assert_eq!(
+        r,
+        json!({"content": [{"type": "text", "text": "tool result withheld by gm"}], "isError": true})
+    );
+    assert!(!hook_args(&w, "gm")[0].to_string().contains(MARK));
+    let w = world(
+        &[rg("gm", json!({}))],
+        replaces(callee(marked()), "gm", "R"),
+    )
+    .await;
+    let (_, r) = call(&w).await;
+    assert_eq!(
+        r,
+        json!({"content": [{"type": "text", "text": "R"}], "isError": false})
+    );
+}
+
+/// The delegation `who` received for its `hook` call, verified.
+fn hook_delegation(w: &W, who: &str, hook: &str) -> DelegationClaims {
+    let d = w
+        .fake
+        .calls_with_delegation()
+        .into_iter()
+        .rev()
+        .find(|((e, _, t), _)| e == &ep(who) && t == hook)
+        .and_then(|(_, d)| d)
+        .unwrap_or_else(|| panic!("{who} got no delegation for {hook}"));
+    w.ring.verify_delegation(&d).unwrap()
+}
+
+#[tokio::test]
+async fn the_result_guard_gets_the_same_delegations_as_the_call_guard() {
+    let mut guards: Vec<GuardDef> = both("gb", json!({}), true).into_iter().collect();
+    guards.extend(both("ga", json!({"scope": "all"}), false));
+    for g in &mut guards {
+        g.uses = json!({"llm": true});
+    }
+    let w = world(&guards, passes_both(passes_both(base(), "gb"), "ga")).await;
+    let ga_svc = common::seed_service_principal(&w.pool, "ga").await;
+    let (_, r) = call(&w).await;
+    assert_eq!(r["isError"], false, "{r}");
+    let b = hook_delegation(&w, "gb", RESULT);
+    assert_eq!(
+        (
+            b.mode,
+            b.sub.as_str(),
+            b.via.as_str(),
+            b.depth,
+            b.guard_hops
+        ),
+        (
+            DelegationMode::Turn,
+            w.user.to_string().as_str(),
+            "capability:gb",
+            2,
+            Some(1)
+        ),
+        "a child of the caller's delegation: same user, depth + 1, hops + 1"
+    );
+    assert_eq!(
+        (b.turn_id.as_deref(), b.channel_instance.as_deref()),
+        (Some("t1"), Some(CHAN))
+    );
+    let a = hook_delegation(&w, "ga", RESULT);
+    assert_eq!(
+        (
+            a.mode,
+            a.sub.as_str(),
+            a.via.as_str(),
+            a.depth,
+            a.epoch,
+            a.guard_hops
+        ),
+        (
+            DelegationMode::Service,
+            ga_svc.0.to_string().as_str(),
+            "capability:ga",
+            1,
+            Some(0),
+            Some(1)
+        )
+    );
+    // the call phase handed each guard the same shape
+    for g in ["ga", "gb"] {
+        let (c, r) = (hook_delegation(&w, g, CALL), hook_delegation(&w, g, RESULT));
+        assert_eq!(
+            (
+                c.mode,
+                c.sub,
+                c.via,
+                c.depth,
+                c.epoch,
+                c.guard_hops,
+                c.turn_id,
+                c.channel_instance
+            ),
+            (
+                r.mode,
+                r.sub,
+                r.via,
+                r.depth,
+                r.epoch,
+                r.guard_hops,
+                r.turn_id,
+                r.channel_instance
+            ),
+            "{g}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_callers_own_guard_never_sees_its_own_result_and_a_callee_that_is_a_guard_is_judged() {
+    // `summarise` (the caller) would deny its own call's result: never asked
+    let w = world(&[rg("summarise", json!({}))], denies(base(), "summarise")).await;
+    let (_, r) = call(&w).await;
+    assert_eq!(
+        r,
+        json!({"content": [{"type": "text", "text": "echoed"}], "isError": false})
+    );
+    assert_eq!((guard_dials(&w, "summarise"), callee_dials(&w)), (0, 1));
+    // `echo` (the callee) declares the hook: it judges the result of its own tool
+    let w = world(&[rg("echo", json!({}))], denies(base(), "echo")).await;
+    let (_, r) = call(&w).await;
+    assert_eq!(
+        r,
+        json!({"content": [{"type": "text", "text": "tool result withheld by echo"}], "isError": true})
+    );
+    assert_eq!((guard_dials(&w, "echo"), callee_dials(&w)), (1, 1));
+}
+
+async fn tool_invocation_tokens(w: &W) -> f64 {
+    sqlx::query_scalar(
+        "SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'tool_invocation'",
+    )
+    .bind(w.user)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn two_result_guards_spend_no_extra_nested_budget_or_quota() {
+    for n in [0usize, 1, 3] {
+        let names = ["ra", "rb", "rc"];
+        let guards: Vec<GuardDef> = names[..n].iter().map(|g| rg(g, json!({}))).collect();
+        let fake = names[..n].iter().fold(base(), |f, g| passes(f, g));
+        let w = world(&guards, fake).await;
+        sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'tool_invocation', 5, 5, 0)")
+            .bind(w.user)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        let (tokens, nested) = (
+            tool_invocation_tokens(&w).await,
+            w.live.nested_calls("t1").unwrap(),
+        );
+        let (_, r) = call(&w).await;
+        assert_eq!(r["isError"], false, "{n}: {r}");
+        assert_eq!(
+            names[..n].iter().map(|g| guard_dials(&w, g)).sum::<usize>(),
+            n,
+            "{n}: every guard ran"
+        );
+        assert_eq!(
+            tokens - tool_invocation_tokens(&w).await,
+            1.0,
+            "{n} guards: one quota unit"
+        );
+        assert_eq!(
+            w.live.nested_calls("t1").unwrap() - nested,
+            1,
+            "{n} guards: one nested-call unit"
+        );
+    }
+}
+
+/// Two `all` result guards that each call `/mcp` through the delegation their result hook was handed: hops 1 and 2 are judged, hop 3 is
+/// refused, and every judged call finishes.
+#[tokio::test]
+async fn result_guards_calling_mcp_stop_at_the_hop_limit() {
+    let uses = json!({"capabilities": ["echo"]});
+    let guards = [
+        GuardDef {
+            uses: uses.clone(),
+            ..rg("ga", json!({}))
+        },
+        GuardDef {
+            uses,
+            ..rg("gb", json!({}))
+        },
+    ];
+    let w = world(&guards, passes(passes(base(), "ga"), "gb")).await;
+    for g in ["ga", "gb"] {
+        let id = common::seed_service_principal(&w.pool, g).await;
+        common::grant_role(
+            &w.pool,
+            "user",
+            &id.0.to_string(),
+            "invoke",
+            "capability:echo",
+        )
+        .await;
+    }
+    let deleg = |w: &W, who: &str| -> String {
+        w.fake
+            .calls_with_delegation()
+            .into_iter()
+            .rev()
+            .find(|((e, _, t), _)| e == &ep(who) && t == RESULT)
+            .and_then(|(_, d)| d)
+            .unwrap_or_else(|| panic!("{who} got no delegation"))
+    };
+    let hops = |w: &W, who: &str| hook_delegation(w, who, RESULT).guard_hops;
+    // the summarise service call (no hops) is judged by both; each is handed hops 1
+    let (_, r) = call_as(&w, &w.service_token).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!((hops(&w, "ga"), hops(&w, "gb")), (Some(1), Some(1)));
+    // ga calls /mcp through its hop-1 delegation: judged by gb only (ga skips itself), which is handed hops 2
+    let (a0, b0) = (guard_dials(&w, "ga"), guard_dials(&w, "gb"));
+    let (_, r) = call_as(&w, &deleg(&w, "ga")).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(
+        (guard_dials(&w, "ga") - a0, guard_dials(&w, "gb") - b0),
+        (0, 1)
+    );
+    assert_eq!(hops(&w, "gb"), Some(2));
+    // gb calls through its hop-2 delegation: judged by ga, which is handed hops 3
+    let (_, r) = call_as(&w, &deleg(&w, "gb")).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(hops(&w, "ga"), Some(3));
+    // ga calls through its hop-3 delegation: refused before any guard runs, nothing dialled
+    let (dials, callee) = (
+        guard_dials(&w, "ga") + guard_dials(&w, "gb"),
+        callee_dials(&w),
+    );
+    let (status, r) = call_as(&w, &deleg(&w, "ga")).await;
+    assert_eq!(status, 200, "{r}");
+    assert_eq!(
+        r["content"][0]["text"], "guard_chain_too_deep: the guard call chain is too deep",
+        "{r}"
+    );
+    assert_eq!(
+        (
+            guard_dials(&w, "ga") + guard_dials(&w, "gb"),
+            callee_dials(&w)
+        ),
+        (dials, callee)
+    );
+}
+
+// ------------------------------------------------------------------------------------------------ notices
+
+const NOTICE: &str = "NOTICEMARK from the guard";
+
+#[derive(Clone)]
+struct LogCap(Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for LogCap {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCap {
+    type Writer = LogCap;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+/// Every log line of this binary at INFO and above (the level the coordinator ships with; hook-authored text is DEBUG-only by the
+/// native notice rule), captured from the first call on.
+fn captured_log() -> String {
+    static BUF: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<u8>>>> = std::sync::OnceLock::new();
+    let buf = BUF.get_or_init(|| {
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(LogCap(buf.clone()))
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let _ = tracing::subscriber::set_global_default(subscriber);
+        buf
+    });
+    String::from_utf8_lossy(&buf.lock().unwrap()).into_owned()
+}
+fn notices_dropped() -> f64 {
+    kubeclaw_coordinator::metrics::render_all()
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("kubeclaw_gateway_nested_result_notices_dropped_total ")
+                .and_then(|r| r.trim().parse::<f64>().ok())
+        })
+        .unwrap_or(0.0)
+}
+
+#[tokio::test]
+async fn a_nested_result_notice_is_dropped_and_counted_in_every_mode() {
+    let _ = captured_log();
+    for mode in [Mode::User, Mode::Task, Mode::Service] {
+        for verdict in ["pass", "replace", "deny"] {
+            let (content, meta) = match verdict {
+                "pass" => (json!([]), json!({"kubeclaw/notice": NOTICE})),
+                "replace" => (
+                    json!([{"type": "text", "text": "R"}]),
+                    json!({"kubeclaw/notice": NOTICE, "kubeclaw/verdict": "replace"}),
+                ),
+                _ => (
+                    json!([]),
+                    json!({"kubeclaw/notice": NOTICE, "kubeclaw/verdict": "deny"}),
+                ),
+            };
+            let w = world(
+                &[rg("gn", json!({}))],
+                result_answer(base(), "gn", content, false, Some(meta)),
+            )
+            .await;
+            let token = token_for(&w, mode).await;
+            let before = notices_dropped();
+            let (status, body) = call_raw(w.addr, token).await;
+            // exact: no other test of this binary attaches a notice
+            assert_eq!(
+                notices_dropped() - before,
+                1.0,
+                "{mode:?} {verdict}: one notice, counted once"
+            );
+            assert_eq!(status, 200, "{mode:?} {verdict}: {body}");
+            assert_eq!(
+                guard_dials(&w, "gn"),
+                1,
+                "{mode:?} {verdict}: positive control, the guard answered"
+            );
+            assert!(!body.contains("NOTICEMARK"), "{mode:?} {verdict}: {body}");
+            let want = match verdict {
+                "pass" => "echoed",
+                "replace" => "R",
+                _ => "tool result withheld by gn",
+            };
+            let r: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                texts(&r["result"]),
+                vec![want.to_string()],
+                "{mode:?} {verdict}"
+            );
+            let rows: i64 = sqlx::query_scalar(
+                "SELECT (SELECT count(*) FROM hook_notice) + (SELECT count(*) FROM task_event_outbox)",
+            )
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+            assert_eq!(rows, 0, "{mode:?} {verdict}: no notice row or outbox entry");
+        }
+    }
+    assert!(
+        !captured_log().contains("NOTICEMARK"),
+        "a notice's text is never logged"
+    );
 }

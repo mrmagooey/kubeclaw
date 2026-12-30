@@ -8,6 +8,8 @@
 //!   one observation per `/mcp tools/call` exit from the check phase on (`record_tool_call`, called once per call from `gateway::mcp`).
 //!
 //! - `kubeclaw_gateway_listing_total{result}`: one count per cached callee listing, `hit`, `miss` or `failed` (D2).
+//! - `kubeclaw_gateway_nested_result_notices_dropped_total`: one count per notice an `on_tool_result` guard attached to a nested
+//!   `/mcp` result; a nested result has no user turn to carry it, so it is dropped (never delivered or logged with its text).
 //!
 //! `outcome` is a `Reason::code()` (including `outside_run_scope` and `outside_key_scope`) or one of `ok`, `callee_error`, `cancelled` (the turn or task ended), `client_cancelled` (the caller sent `notifications/cancelled`), `capability_unavailable`,
 //! `tool_unknown`, `tool_unverified`, `deadline` (no time left after the guards), `timed_out` (the dial did not answer in time), `invalid_arguments`, `already_finished` (a second finish on the task self route), plus `method_not_found` / `invalid_request` (a JSON-RPC error answer on `/mcp`)
@@ -126,6 +128,16 @@ static EGRESS_REGISTRATION_FAILURES: kubeclaw_metrics::Counter = kubeclaw_metric
     "kubeclaw_egress_workload_registration_failures_total",
     "Tool Jobs and background tasks whose job registry row could not be written; the call fails and no token is minted.",
 );
+
+static NESTED_RESULT_NOTICES_DROPPED: kubeclaw_metrics::Counter = kubeclaw_metrics::Counter::new(
+    "kubeclaw_gateway_nested_result_notices_dropped_total",
+    "Notices on_tool_result guards attached to nested /mcp tool results; a nested result has no user turn to carry one, so each is dropped.",
+);
+
+/// Counts `n` dropped notices of the `on_tool_result` guards over one nested `/mcp` result.
+pub fn record_nested_result_notice_dropped(n: u64) {
+    NESTED_RESULT_NOTICES_DROPPED.add(n);
+}
 
 /// Counts one failed egress workload registration.
 pub fn registration_failed() {
@@ -357,6 +369,7 @@ pub fn render(out: &mut String) {
     EGRESS_EVENTS.render(out);
     EGRESS_DROPPED.render(out);
     EGRESS_REGISTRATION_FAILURES.render(out);
+    NESTED_RESULT_NOTICES_DROPPED.render(out);
     FORWARDED.render(out);
     NOT_OWNER.render(out);
     crate::forward::render(out);
@@ -414,6 +427,22 @@ mod tests {
             !text.contains("pool=\"all\""),
             "the C2 pool `all` is retired: {text}"
         );
+    }
+
+    #[test]
+    fn the_nested_result_notice_counter_renders_at_zero_with_help_and_type() {
+        let name = "kubeclaw_gateway_nested_result_notices_dropped_total";
+        let text = rendered();
+        assert!(text.contains(&format!("# HELP {name} ")), "{text}");
+        assert!(text.contains(&format!("# TYPE {name} counter\n")), "{text}");
+        // Present from the start (scrapeable at 0 before any drop), unlabelled.
+        assert!(
+            text.lines().any(|l| l.starts_with(&format!("{name} "))),
+            "{text}"
+        );
+        let before = value(&text, name);
+        record_nested_result_notice_dropped(2);
+        assert!(value(&rendered(), name) >= before + 2.0);
     }
 
     #[test]
