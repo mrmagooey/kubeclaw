@@ -3,19 +3,39 @@
 //! through the admin routes (which enforce `admin:roles` for a mandatory hook) or be added here deliberately.
 use std::path::{Path, PathBuf};
 
-const ALLOWED: [&str; 3] = [
-    "crates/store/src/registry.rs",
-    "crates/store/src/fixture.rs",
-    "crates/coordinator/src/gateway/mod.rs",
-];
+const ALLOWED: [&str; 2] = ["crates/store/src/registry.rs", "crates/store/src/fixture.rs"];
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf()
 }
 
-/// True when `text` (whitespace collapsed, lower-cased) contains a statement writing `capability_manifest`.
+/// `text` without its top-level unit-test modules: each `#[cfg(test)]` line at column 0 that is followed by a `mod` line, up to
+/// and including the next line that is `}` at column 0 (rustfmt's close of a top-level item). A test module's fixture writes are
+/// not production writers; an inline `#[cfg(test)]` item is kept.
+fn without_test_modules(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let starts_test_mod = lines[i] == "#[cfg(test)]" && lines.get(i + 1).is_some_and(|l| l.starts_with("mod ") || l.starts_with("pub mod "));
+        if starts_test_mod {
+            i += 2;
+            while i < lines.len() && lines[i] != "}" {
+                i += 1;
+            }
+            i += 1;
+        } else {
+            out.push(lines[i]);
+            i += 1;
+        }
+    }
+    out.join("\n")
+}
+
+/// True when `text` (unit-test modules removed, whitespace collapsed, lower-cased) contains a statement writing
+/// `capability_manifest`.
 fn writes_capability_manifest(text: &str) -> bool {
-    let norm = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let norm = without_test_modules(text).split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     ["insert into capability_manifest", "update capability_manifest", "delete from capability_manifest"].iter().any(|n| norm.contains(n))
 }
 
@@ -41,6 +61,16 @@ fn the_scanner_recognises_the_statements_across_case_and_line_breaks() {
     assert!(writes_capability_manifest("DELETE FROM   capability_manifest WHERE name = $1"));
     assert!(!writes_capability_manifest("SELECT name FROM capability_manifest"));
     assert!(!writes_capability_manifest("INSERT INTO capability_health (name)"));
+}
+
+#[test]
+fn a_unit_test_module_is_not_a_writer_but_code_after_it_and_inline_test_items_are_scanned() {
+    let in_test_mod = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() {\n        q(\"INSERT INTO capability_manifest (name)\");\n    }\n}\n";
+    assert!(!writes_capability_manifest(in_test_mod));
+    let after = format!("{in_test_mod}fn h() {{\n    q(\"DELETE FROM capability_manifest\");\n}}\n");
+    assert!(writes_capability_manifest(&after), "production code after a test module is still scanned");
+    let inline = "#[cfg(test)]\nfn helper() {}\nfn p() {\n    q(\"UPDATE capability_manifest SET hooks = 1\");\n}\n";
+    assert!(writes_capability_manifest(inline), "an inline #[cfg(test)] item hides nothing after it");
 }
 
 #[test]
