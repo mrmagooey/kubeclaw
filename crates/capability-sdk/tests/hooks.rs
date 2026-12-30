@@ -193,6 +193,64 @@ fn on_tool_result() {
 }
 
 #[test]
+fn on_tool_result_reads_the_nested_members_of_a_gateway_result() {
+    let nested = check::<OnToolResultArgs>(
+        SchemaKind::HookOnToolResultArgs,
+        json!({
+            "tool": "echo__say", "source": "capability", "is_error": false, "turn_kind": "gateway",
+            "capability": "echo", "raw_tool": "say", "calling_capability": "summarise",
+            "task_id": UUID, "target_scope": {"targets": [{"host": "a.example.com"}]},
+            "content": [{"type": "text", "text": "x"}], "structured_content": {"rows": [1]}
+        }),
+    );
+    assert_eq!(nested.turn_kind, TurnKind::Gateway);
+    assert_eq!(
+        (
+            nested.capability.as_deref(),
+            nested.raw_tool.as_deref(),
+            nested.calling_capability.as_deref(),
+            nested.task_id.as_deref()
+        ),
+        (Some("echo"), Some("say"), Some("summarise"), Some(UUID))
+    );
+    assert_eq!(
+        nested.target_scope,
+        Some(json!({"targets": [{"host": "a.example.com"}]}))
+    );
+    assert_eq!(nested.structured_content, Some(json!({"rows": [1]})));
+    // a tool Job caller and no target scope: those members are absent
+    let job = check::<OnToolResultArgs>(
+        SchemaKind::HookOnToolResultArgs,
+        json!({"tool": "echo__say", "source": "capability", "is_error": true, "turn_kind": "gateway", "capability": "echo", "raw_tool": "say"}),
+    );
+    assert_eq!(
+        (
+            job.calling_capability,
+            job.task_id,
+            job.target_scope,
+            job.structured_content
+        ),
+        (None, None, None, None)
+    );
+    // a native result carries none of them
+    let native = check::<OnToolResultArgs>(
+        SchemaKind::HookOnToolResultArgs,
+        json!({"tool": "t", "source": "registry", "is_error": false, "turn_kind": "inbound", "content": []}),
+    );
+    assert_eq!(
+        (
+            native.calling_capability,
+            native.capability,
+            native.raw_tool,
+            native.task_id,
+            native.target_scope,
+            native.structured_content
+        ),
+        (None, None, None, None, None, None)
+    );
+}
+
+#[test]
 fn a_cancelled_event_parses_with_end_reason_and_actor() {
     let v = json!({
         "event": "task_completed", "event_id": UUID, "occurred_at": TS, "task_id": UUID2, "principal": UUID,

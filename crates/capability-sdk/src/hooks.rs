@@ -48,7 +48,7 @@ pub enum TurnKind {
     Scheduled,
     /// A finished background task's result.
     TaskResult,
-    /// A call a capability makes through the workload gateway (`on_tool_call` only).
+    /// A call a capability makes through the workload gateway, and its result (`on_tool_call` and `on_tool_result`).
     Gateway,
     /// A subagent run (`on_tool_call` and `on_tool_result`).
     AgentRun,
@@ -398,6 +398,24 @@ pub struct OnToolResultArgs {
     /// `capability:<name>` inside a subagent run that a capability started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_started_via: Option<String>,
+    /// The capability that made a nested `/mcp` call (turn kind `gateway` only; absent when a tool Job called).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calling_capability: Option<String>,
+    /// The callee of a nested `/mcp` call (turn kind `gateway` only; together with `raw_tool`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability: Option<String>,
+    /// The tool as the callee lists it (turn kind `gateway` only; together with `capability`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_tool: Option<String>,
+    /// The task that holds the call's target scope, a UUID (turn kind `gateway` only; together with `target_scope`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// The task's canonical target scope, `{"targets": [...]}` (turn kind `gateway` only; together with `task_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_scope: Option<Value>,
+    /// The nested result's `structuredContent` (turn kind `gateway` only, and only with `include_content`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_content: Option<Value>,
 }
 
 /// The arguments of `kubeclaw/on_task_complete`. Unknown fields are tolerated (the schema allows them).
