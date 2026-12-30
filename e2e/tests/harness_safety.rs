@@ -18,8 +18,13 @@ const SHIM: &str = r#"#!/bin/sh
 name="$(basename "$0")"
 echo "$name $*" >> "$SHIM_LOG"
 unexpected() { echo "UNEXPECTED $name $*" >> "$SHIM_LOG"; echo "shim: unexpected $name $*" >&2; exit 99; }
+statistic_answer() {
+  [ -z "$SHIM_PROBE_FAIL" ] || exit 1
+  if [ -n "$SHIM_NO_STATISTIC" ]; then echo kubeclaw-statistic-probe=20; else echo kubeclaw-statistic-probe=0; fi
+}
 case "$name" in
   minikube)
+    [ "$1" != -p ] || shift 2   # `minikube -p P ssh ...` (cilium-kernel-compat.sh)
     case "$1" in
       profile)
         [ "$2" = list ] || unexpected "$@"
@@ -31,6 +36,14 @@ case "$name" in
         [ -z "$SHIM_START_FAIL" ] || exit 1
         rm -f "$SHIM_API_DOWN" ;;
       delete) ;;
+      # cilium-kernel-compat.sh's node probes. The statistic probe prints its answer (SHIM_NO_STATISTIC: the kernel lacks the
+      # match; SHIM_PROBE_FAIL: ssh fails, no answer); the CT probe exits non-zero when SHIM_NO_CT says the kernel lacks it.
+      ssh)
+        case "$*" in
+          *"-m statistic"*) statistic_answer ;;
+          *"-j CT --notrack"*) [ -z "$SHIM_NO_CT" ] || exit 1 ;;
+          *) unexpected "$@" ;;
+        esac ;;
       *) unexpected "$@" ;;
     esac ;;
   kubectl)
@@ -74,6 +87,13 @@ case "$name" in
           *) unexpected "$@" ;;
         esac ;;
       rm) ;;
+      # cilium-kernel-compat.sh --check-statistic-host: the cached kicbase image (none with SHIM_NO_KICBASE), then the probe container.
+      images) [ -n "$SHIM_NO_KICBASE" ] || echo 0123456789ab ;;
+      run)
+        case "$*" in
+          *"--network none"*"-m statistic"*) statistic_answer ;;
+          *) unexpected "$@" ;;
+        esac ;;
       *) unexpected "$@" ;;
     esac ;;
   *) unexpected "$@" ;;
@@ -1116,6 +1136,46 @@ fn every_fixture_file_and_every_no_cluster_file_runs_on_shard_one_and_each_file_
     assert!(makespan - min <= longest + 1, "{makespan} vs {min} (longest file {longest})");
 }
 
+/// On a host kernel without the iptables statistic match (the shimmed kicbase probe says so) the shard plan has no `replica_*`
+/// file and names them in gate.sh's "dropped (...)" line; KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1 plans them again.
+#[test]
+fn gate_shards_drops_and_names_the_replica_files_on_a_kernel_without_the_statistic_match() {
+    for allow in [false, true] {
+        let sb = Sandbox::new();
+        let mut env = vec![("SHIM_NO_STATISTIC", "1")];
+        if allow {
+            env.push(("KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC", "1"));
+        }
+        let out = shards_cmd(&sb, &["--dry-run", "--tier", "full"], &env);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let text = stdout(&out);
+        let (shards, _) = parse_shard_plan(&text);
+        let planned: Vec<&String> = shards.iter().flat_map(|s| s.2.iter()).filter(|s| s.starts_with("replica_")).collect();
+        let line = text.lines().find(|l| l.starts_with("dropped (node kernel lacks the iptables statistic match"));
+        if allow {
+            assert_eq!(planned.len(), 8, "{text}");
+            assert!(line.is_none(), "{text}");
+            assert!(!sb.log().contains("docker run"), "the override skips the probe: {}", sb.log());
+        } else {
+            assert!(planned.is_empty(), "{planned:?}");
+            let line = line.unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(line.matches(" replica_").count(), 8, "{line}");
+            assert!(line.contains("KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1"), "{line}");
+        }
+    }
+}
+
+/// gate-shards.sh with the HA profile on such a kernel stops before planning, with gate.sh's reason.
+#[test]
+fn gate_shards_stops_for_the_ha_profile_on_a_kernel_without_the_statistic_match() {
+    let sb = Sandbox::new();
+    let env = [("SHIM_NO_STATISTIC", "1"), ("KUBECLAW_E2E_COORDINATOR_REPLICAS", "3")];
+    let out = shards_cmd(&sb, &["--dry-run", "--tier", "full"], &env);
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(stderr(&out).contains("the HA profile (KUBECLAW_E2E_COORDINATOR_REPLICAS=3) cannot be brought up here"), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("== shard"), "{}", stdout(&out));
+}
+
 /// The pin list must equal what the fixture markers find in the cluster test sources (the same markers as its header).
 #[test]
 fn the_shard_one_pin_list_matches_the_fixture_markers_in_the_sources() {
@@ -1519,6 +1579,156 @@ fn shards_up_plans_each_secondary_shard_fixture_less_on_its_own_subnet_and_never
         for l in log.lines().filter(|l| l.starts_with("kubectl")) {
             assert!(!l.starts_with("kubectl --context kc-a "), "{mode:?}: touched the fixture profile: {l}");
         }
+    }
+}
+
+// ---------- cilium-kernel-compat.sh: the iptables statistic match ----------
+
+/// A node kernel without xt_statistic breaks kube-proxy's iptables-mode load balancing over two or more ready endpoints. One
+/// coordinator replica gets a warning and the CT probe as before; 2 and 3 replicas are refused before anything else runs, unless
+/// KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1.
+#[test]
+fn a_kernel_without_the_statistic_match_warns_for_one_replica_and_refuses_several() {
+    let sb = Sandbox::new();
+    let out = sb.run("cilium-kernel-compat.sh", &[("SHIM_NO_STATISTIC", "1")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    for want in [
+        "CONFIG_NETFILTER_XT_MATCH_STATISTIC",
+        "two or more ready endpoints",
+        "Extension statistic revision 0 not supported",
+        "CONFIG_NFT_NUMGEN",
+    ] {
+        assert!(err.contains(want), "{want}: {err}");
+    }
+    assert!(!err.contains("REFUSING"), "{err}");
+    let log = sb.log();
+    assert!(log.contains("-m statistic") && log.contains("-j CT --notrack"), "{log}");
+    assert!(stdout(&out).contains("has the iptables CT target; nothing to do"), "{}", stdout(&out));
+
+    for n in ["2", "3"] {
+        let sb = Sandbox::new();
+        let out = sb.run("cilium-kernel-compat.sh", &[("SHIM_NO_STATISTIC", "1"), ("KUBECLAW_E2E_COORDINATOR_REPLICAS", n)]);
+        assert!(!out.status.success(), "{n}: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(err.contains(&format!("REFUSING: KUBECLAW_E2E_COORDINATOR_REPLICAS={n} needs the statistic match")), "{err}");
+        assert!(err.contains("KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1"), "{err}");
+        let log = sb.log();
+        assert!(!log.contains("-j CT --notrack") && !log.contains("kubectl"), "refused before the CT probe: {log}");
+
+        let sb = Sandbox::new();
+        let out = sb.run(
+            "cilium-kernel-compat.sh",
+            &[("SHIM_NO_STATISTIC", "1"), ("KUBECLAW_E2E_COORDINATOR_REPLICAS", n), ("KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC", "1")],
+        );
+        assert!(out.status.success(), "{n}: {}", stderr(&out));
+        assert!(stderr(&out).contains(&format!("continuing with {n} coordinator replicas")), "{}", stderr(&out));
+        assert!(sb.log().contains("-j CT --notrack"), "{}", sb.log());
+    }
+}
+
+#[test]
+fn a_kernel_with_the_statistic_match_is_quiet_and_check_statistic_skips_the_ct_probe() {
+    let sb = Sandbox::new();
+    let out = sb.run_args("cilium-kernel-compat.sh", &["--check-statistic"], &[("KUBECLAW_E2E_COORDINATOR_REPLICAS", "3")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("WARNING"), "{}", stderr(&out));
+    assert!(stdout(&out).contains("has the iptables statistic match"), "{}", stdout(&out));
+    let log = sb.log();
+    assert!(log.contains("-m statistic") && !log.contains("-j CT --notrack"), "{log}");
+
+    let sb = Sandbox::new();
+    let out = sb.run_args("cilium-kernel-compat.sh", &["--bogus"], &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(!sb.log().contains("minikube"), "{}", sb.log());
+}
+
+/// A probe that cannot answer (ssh fails, or iptables refuses even the control rule) is not blamed on the kernel: it says
+/// "could not probe", exits 3 for several replicas (same override) and only warns for one.
+#[test]
+fn a_probe_that_cannot_answer_says_so_and_still_refuses_several_replicas() {
+    let sb = Sandbox::new();
+    let out = sb.run_args("cilium-kernel-compat.sh", &["--check-statistic"], &[("SHIM_PROBE_FAIL", "1"), ("KUBECLAW_E2E_COORDINATOR_REPLICAS", "2")]);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("could not probe the node kernel") && err.contains("KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1"), "{err}");
+    assert!(!err.contains("has no iptables statistic match"), "an unanswered probe must not blame the kernel: {err}");
+    let out = sb.run_args(
+        "cilium-kernel-compat.sh",
+        &["--check-statistic"],
+        &[("SHIM_PROBE_FAIL", "1"), ("KUBECLAW_E2E_COORDINATOR_REPLICAS", "2"), ("KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC", "1")],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = sb.run_args("cilium-kernel-compat.sh", &["--check-statistic"], &[("SHIM_PROBE_FAIL", "1")]);
+    assert!(out.status.success() && stderr(&out).contains("could not probe"), "{}", stderr(&out));
+}
+
+/// cluster-up.sh asks the host kernel (a throwaway `--network none` kicbase container) before it deletes anything, so a 2/3-replica
+/// bring-up on a kernel without the match is refused with the old profile intact, dry run included. No kicbase image cached: the
+/// early probe is skipped and the node probe after start decides. One replica never runs the early probe.
+#[test]
+fn cluster_up_refuses_several_replicas_before_deleting_the_profile() {
+    for dry in [false, true] {
+        let sb = Sandbox::new();
+        let mut env = vec![("SHIM_NO_STATISTIC", "1"), ("KUBECLAW_E2E_COORDINATOR_REPLICAS", "2")];
+        if dry {
+            env.push(("KUBECLAW_E2E_DRY_RUN", "1"));
+        }
+        let out = sb.run("cluster-up.sh", &env);
+        assert_eq!(out.status.code(), Some(1), "dry={dry}: {}", stderr(&out));
+        assert!(stderr(&out).contains("REFUSING: KUBECLAW_E2E_COORDINATOR_REPLICAS=2 needs the statistic match"), "{}", stderr(&out));
+        let log = sb.log();
+        assert!(log.contains("docker run --rm --privileged --network none"), "{log}");
+        for forbidden in ["minikube delete", "minikube start", "ssh", "docker rm", "DRY-RUN"] {
+            assert!(!log.contains(forbidden) && !stdout(&out).contains(forbidden), "{forbidden}: {log}");
+        }
+    }
+    // the probe could not answer: refused with exit 3, nothing deleted
+    let sb = Sandbox::new();
+    let out = sb.run("cluster-up.sh", &[("SHIM_PROBE_FAIL", "1"), ("KUBECLAW_E2E_COORDINATOR_REPLICAS", "2")]);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(!sb.log().contains("minikube delete"), "{}", sb.log());
+    // match present, the override, or no cached kicbase image: the dry run goes on to its plan
+    for env in [
+        vec![],
+        vec![("SHIM_NO_STATISTIC", "1"), ("KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC", "1")],
+        vec![("SHIM_NO_STATISTIC", "1"), ("SHIM_NO_KICBASE", "1")],
+    ] {
+        let sb = Sandbox::new();
+        let mut all = vec![("KUBECLAW_E2E_DRY_RUN", "1"), ("KUBECLAW_E2E_COORDINATOR_REPLICAS", "2")];
+        all.extend(env.iter().copied());
+        let out = sb.run("cluster-up.sh", &all);
+        assert!(out.status.success(), "{env:?}: {}", stderr(&out));
+        assert!(stdout(&out).contains("DRY-RUN would: minikube delete -p kubeclaw-e2e"), "{env:?}: {}", stdout(&out));
+        assert_eq!(sb.log().contains("docker run"), env.iter().all(|(k, _)| *k != "SHIM_NO_KICBASE"), "{}", sb.log());
+    }
+    let sb = Sandbox::new();
+    let out = sb.run("cluster-up.sh", &[("KUBECLAW_E2E_DRY_RUN", "1"), ("SHIM_NO_STATISTIC", "1")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!sb.log().contains("docker images") && !sb.log().contains("docker run"), "{}", sb.log());
+}
+
+/// cluster-refresh.sh can switch a running profile to 2 or 3 replicas, so it runs the same check first (dry run included: the
+/// probe only adds and removes a scratch chain on the node) and never for one replica.
+#[test]
+fn refresh_to_several_replicas_checks_the_statistic_match_first() {
+    for (replicas, missing, refused) in [("3", true, true), ("3", false, false), ("1", true, false)] {
+        let sb = Sandbox::new();
+        let ca = with_ca(&sb);
+        let mut env: Vec<(&str, &str)> = vec![
+            ("KUBECLAW_E2E_DRY_RUN", "1"),
+            ("KUBECLAW_E2E_ACME_TLS_DIR", &ca),
+            ("KUBECLAW_E2E_HOST_FIXTURES", "0"),
+            ("KUBECLAW_E2E_COORDINATOR_REPLICAS", replicas),
+        ];
+        if missing {
+            env.push(("SHIM_NO_STATISTIC", "1"));
+        }
+        let out = sb.run("cluster-refresh.sh", &env);
+        assert_eq!(!out.status.success(), refused, "{replicas} {missing}: {}", stderr(&out));
+        assert_eq!(stderr(&out).contains("REFUSING: KUBECLAW_E2E_COORDINATOR_REPLICAS=3"), refused, "{}", stderr(&out));
+        assert_eq!(stdout(&out).contains("DRY-RUN would: build the e2e images"), !refused, "{}", stdout(&out));
+        assert_eq!(sb.log().contains("-m statistic"), replicas != "1", "{}", sb.log());
     }
 }
 

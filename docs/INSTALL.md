@@ -123,6 +123,17 @@ coordinator like any adapter); not a production install: read sections 0 to 13 a
 - Cilium needs the conntrack kernel module on the minikube node. `up.sh` runs `e2e/cilium-kernel-compat.sh` through `minikube ssh`
   (the Cilium kernel shim) when the node needs it; it needs no host sudo. If pods stay `Pending` or the network policies do not take
   effect, read the shim's output in the `up.sh` log.
+- Several replicas behind one Service need the iptables `statistic` match (`CONFIG_NETFILTER_XT_MATCH_STATISTIC`, module
+  `xt_statistic`) in the node kernel (with the docker driver, the host kernel): kube-proxy's iptables mode uses it to spread a Service's
+  connections over two or more ready endpoints. Without it the kube-proxy log repeats `Extension statistic revision 0 not supported,
+  missing kernel module?` and `Sync failed`, and Service changes can stay unapplied until a later sync works, which looks like random
+  connection failures. kube-proxy's nftables mode needs `CONFIG_NFT_NUMGEN` instead, so it is no way out. `cilium-kernel-compat.sh` probes
+  for the match and prints a warning naming the option. The quick start runs one pod per Service and works on such a kernel. The e2e
+  harness's 2- and 3-replica coordinator profiles (`KUBECLAW_E2E_COORDINATOR_REPLICAS=2` or `3` for `e2e/cluster-up.sh` and
+  `e2e/cluster-refresh.sh`) are refused there (`cluster-up.sh` asks before it deletes the old profile), and `e2e/gate.sh` and
+  `e2e/gate-shards.sh` drop the `replica_*` test files with a `dropped (...)` line (on the HA profile they exit 2 with the same reason); `KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1`
+  runs them anyway, with unreliable Service routing.
+  Running several coordinators on such a kernel needs a kernel with the option (or a service proxy that does not need it).
 - A foreign profile is refused: a minikube profile named `kubeclaw-quickstart` exists that has neither the state-dir marker nor the
   cluster ConfigMap `kubeclaw-quickstart`. The scripts leave it alone; rename or delete it yourself if it is yours to delete.
 - `chat.sh` exits non-zero when the turn fails; `status.sh` shows which Deployment is down. The admin password in

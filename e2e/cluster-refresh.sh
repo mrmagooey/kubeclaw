@@ -11,6 +11,8 @@
 # grace 165 s) and its rollout wait is 900 s instead of 300 s. A refresh runs on an idle cluster, so each drain ends at once.
 # Refreshing a profile into the other coordinator mode (single <-> active, e.g. kubeclaw-e2e-2 with REPLICAS=3) is a full stop:
 # harness_apply_overlay scales the coordinator to 0 and waits until no coordinator pod is left before it applies the overlay.
+# With 2 or 3 replicas the refresh first runs `cilium-kernel-compat.sh --check-statistic`, which refuses a node kernel without the
+# iptables statistic match unless KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1.
 #
 # When to use which (docs/specs/2026-10-27-v2-test-speed.md):
 #   refresh   between code changes while iterating on the affected or smoke tier (gate.sh --tier affected|smoke|files).
@@ -95,6 +97,11 @@ if [ "${HARNESS_HOST_FIXTURES}" = 1 ]; then
       exit 1
     fi
   done
+fi
+# Several coordinator replicas need the node kernel's iptables statistic match (cilium-kernel-compat.sh header); refused without it
+# unless KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1.
+if [ "${HARNESS_COORDINATOR_REPLICAS}" != 1 ]; then
+  "${SCRIPT_DIR}/cilium-kernel-compat.sh" --check-statistic || exit 1
 fi
 
 if dry_run; then

@@ -232,6 +232,8 @@ fn gate_env(args: &[&str], changed: Option<&str>, env: &[(&str, &str)]) -> Outpu
     let mut cmd = Command::new("bash");
     cmd.arg(e2e_root().join("gate.sh")).arg("--dry-run").args(args);
     clear_gate_env(&mut cmd);
+    // the host kernel's answer is pinned (a test that needs another one passes GATE_STATISTIC_MATCH in `env`)
+    cmd.env("GATE_STATISTIC_MATCH", "present");
     cmd.envs(env.iter().copied());
     if let Some(c) = changed {
         cmd.env("GATE_CHANGED_PATHS", c);
@@ -387,6 +389,76 @@ fn the_ha_profile_drops_and_names_the_single_coordinator_files() {
     let out = gate_env(&["--tier", "files", "singleton_lock"], None, &env);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("gate/single-coordinator.txt"));
+}
+
+fn replica_stems() -> BTreeSet<String> {
+    all_stems().into_iter().filter(|s| s.starts_with("replica_")).collect()
+}
+
+fn dropped_line<'a>(text: &'a str, reason: &str) -> Option<&'a str> {
+    text.lines().find(|l| l.starts_with(&format!("dropped ({reason}")))
+}
+
+/// On a kernel without the iptables statistic match the `replica_*` files (and the HA run's `ha_*` files) are dropped and named,
+/// not failed; a probe that cannot answer drops them with its own reason; KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1 keeps them.
+#[test]
+fn a_kernel_without_the_statistic_match_drops_and_names_the_multi_replica_files() {
+    let replicas = replica_stems();
+    assert_eq!(replicas.len(), 8, "{replicas:?}");
+    for (answer, reason) in [
+        ("missing", "node kernel lacks the iptables statistic match"),
+        ("unknown", "could not probe the node kernel for the iptables statistic match"),
+    ] {
+        let out = gate_env(&["--tier", "full"], None, &[("GATE_STATISTIC_MATCH", answer)]);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let s = parse(&out);
+        for stem in &replicas {
+            assert!(!s.cluster.contains(stem), "{stem} selected with the match {answer}");
+        }
+        assert_eq!(s.cluster.iter().cloned().collect::<BTreeSet<_>>(), cluster_all().difference(&replicas).cloned().collect());
+        let line = dropped_line(&text, reason).unwrap_or_else(|| panic!("no named drop line: {text}"));
+        assert!(line.contains("set KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1 to run them"), "{line}");
+        let named: BTreeSet<String> = line.split("): ").nth(1).unwrap().split_whitespace().map(str::to_string).collect();
+        assert_eq!(named, replicas, "{line}");
+        // asking for one by name is refused with the override named, never silently emptied
+        let out = gate_env(&["--tier", "files", "replica_recovery"], None, &[("GATE_STATISTIC_MATCH", answer)]);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1"));
+        // a selection without any of them does not mention it
+        let out = gate_env(&["--tier", "files", "irc"], None, &[("GATE_STATISTIC_MATCH", answer)]);
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("statistic"), "{}", String::from_utf8_lossy(&out.stdout));
+    }
+    // the HA profile cannot be brought up on such a kernel: the gate exits 2 with the reason for any selection, even one without
+    // an ha_* file, instead of running the other files against no HA cluster; the override and a present match select as before
+    for answer in ["missing", "unknown"] {
+        for tier in [vec!["--tier", "full"], vec!["--tier", "files", "turn"]] {
+            let env = [("KUBECLAW_E2E_COORDINATOR_REPLICAS", "3"), ("KUBECLAW_E2E_HOST_FIXTURES", "0"), ("GATE_STATISTIC_MATCH", answer)];
+            let out = gate_env(&tier, None, &env);
+            assert_eq!(out.status.code(), Some(2), "{answer} {tier:?}: {}", String::from_utf8_lossy(&out.stdout));
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("iptables statistic match") && err.contains("HA profile"), "{err}");
+            assert!(err.contains("KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC=1"), "{err}");
+            assert!(out.stdout.is_empty(), "nothing is selected: {}", String::from_utf8_lossy(&out.stdout));
+        }
+    }
+    for extra in [vec![("GATE_STATISTIC_MATCH", "present")], vec![("GATE_STATISTIC_MATCH", "missing"), ("KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC", "1")]] {
+        let mut env = vec![("KUBECLAW_E2E_COORDINATOR_REPLICAS", "3"), ("KUBECLAW_E2E_HOST_FIXTURES", "0")];
+        env.extend(extra.iter().copied());
+        let s = parse(&gate_env(&["--tier", "full"], None, &env));
+        assert_eq!(s.cluster.iter().filter(|c| c.starts_with("ha_")).cloned().collect::<BTreeSet<_>>(), ha_stems(), "{extra:?}");
+    }
+    // the override: everything runs as before, and the probe answer is not even consulted (an invalid one would be refused)
+    for answer in ["missing", "bogus"] {
+        let out = gate_env(&["--tier", "full"], None, &[("GATE_STATISTIC_MATCH", answer), ("KUBECLAW_E2E_ALLOW_NO_XT_STATISTIC", "1")]);
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("statistic"));
+        assert_eq!(parse(&out).cluster.iter().cloned().collect::<BTreeSet<_>>(), cluster_all());
+    }
+    let out = gate_env(&["--tier", "full"], None, &[("GATE_STATISTIC_MATCH", "bogus")]);
+    assert_eq!(out.status.code(), Some(2));
+    // the totals of a real run repeat the line
+    let gate = std::fs::read_to_string(e2e_root().join("gate.sh")).unwrap();
+    let totals = &gate[gate.find("echo \"== totals\"").unwrap()..];
+    assert!(totals.contains("echo \"$STAT_DROP_LINE\""), "the totals must name the dropped files");
 }
 
 #[test]
@@ -645,6 +717,7 @@ exit 0
             .env("TMPDIR", &self.dir)
             // never the real gates' directory: harness-lib would otherwise take XDG_RUNTIME_DIR and reap their forwards
             .env("KUBECLAW_E2E_RUN_DIR", self.dir.join("rundir"))
+            .env("GATE_STATISTIC_MATCH", "present")
             .envs(envs.iter().copied());
         cmd
     }

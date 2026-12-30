@@ -382,6 +382,7 @@ mod volume_tests {
         assert_eq!(calls.load(Ordering::SeqCst), before);
         let body: Value = serde_json::from_slice(&seen.lock().unwrap()[0].2).unwrap();
         assert_eq!(body["spec"]["resourceAttributes"]["resource"], "persistentvolumeclaims");
+        assert_eq!(body["spec"]["resourceAttributes"]["group"], "", "persistentvolumeclaims are in the core API group");
         assert_eq!(body["spec"]["resourceAttributes"]["verb"], "create");
         assert!(body["spec"]["resourceAttributes"].get("subresource").is_none());
         assert_eq!(body["spec"]["resourceAttributes"]["namespace"], "kubeclaw");

@@ -424,7 +424,7 @@ mod warm_tests {
             assert_eq!(r.warm_available(), allowed);
             let seen = seen.lock().unwrap();
             let body: Value = serde_json::from_slice(&seen[0].2).unwrap();
-            assert_eq!(body["spec"]["resourceAttributes"], json!({"namespace": "kubeclaw", "verb": "create", "resource": "pods", "subresource": "exec"}));
+            assert_eq!(body["spec"]["resourceAttributes"], json!({"namespace": "kubeclaw", "verb": "create", "group": "", "resource": "pods", "subresource": "exec"}));
         }
     }
 
