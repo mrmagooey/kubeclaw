@@ -1,4 +1,4 @@
-//! Cached `SelfSubjectAccessReview` probes (pods/exec, persistentvolumeclaims) with background re-probing.
+//! Cached `SelfSubjectAccessReview` probes (pods/exec, persistentvolumeclaims, networkpolicies) with background re-probing.
 
 use super::*;
 
@@ -14,27 +14,51 @@ pub(super) struct AccessProbe {
 
 const WARM_REPROBE_EVERY: Duration = Duration::from_secs(30);
 
-/// One `SelfSubjectAccessReview` for `create pods/exec` in `namespace`: `Some(answer)` only when the API server answered.
-pub(super) async fn probe_exec_access(client: kube::Client, namespace: &str) -> Option<bool> {
-    probe_access(client, namespace, "pods", Some("exec")).await
+/// What an access probe asks about: `create <resource>[/<subresource>]` in the API group `group` ("" is the core group). The
+/// review must name the group the Role grants the resource in, or the API server answers for another resource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AccessTarget {
+    pub(super) group: &'static str,
+    pub(super) resource: &'static str,
+    pub(super) subresource: Option<&'static str>,
 }
 
-/// One `SelfSubjectAccessReview` for `create <resource>[/<subresource>]` in `namespace`.
-pub(super) async fn probe_access(client: kube::Client, namespace: &str, resource: &str, subresource: Option<&str>) -> Option<bool> {
+/// `create pods/exec` (core group), for warm sandboxes.
+pub(super) const PODS_EXEC: AccessTarget = AccessTarget { group: "", resource: "pods", subresource: Some("exec") };
+/// `create persistentvolumeclaims` (core group), for managed volumes.
+pub(super) const PERSISTENT_VOLUME_CLAIMS: AccessTarget = AccessTarget { group: "", resource: "persistentvolumeclaims", subresource: None };
+/// `create networkpolicies.networking.k8s.io`, for per-task network policies.
+pub(super) const NETWORK_POLICIES: AccessTarget = AccessTarget { group: "networking.k8s.io", resource: "networkpolicies", subresource: None };
+
+/// One `SelfSubjectAccessReview` for `create pods/exec` in `namespace`: `Some(answer)` only when the API server answered.
+pub(super) async fn probe_exec_access(client: kube::Client, namespace: &str) -> Option<bool> {
+    probe_access(client, namespace, PODS_EXEC).await
+}
+
+/// The `SelfSubjectAccessReview` asking whether the caller may `create` `target` in `namespace`.
+fn access_review(namespace: &str, target: AccessTarget) -> k8s_openapi::api::authorization::v1::SelfSubjectAccessReview {
     use k8s_openapi::api::authorization::v1::{ResourceAttributes, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec};
-    let review = SelfSubjectAccessReview {
+    SelfSubjectAccessReview {
         spec: SelfSubjectAccessReviewSpec {
             resource_attributes: Some(ResourceAttributes {
                 namespace: Some(namespace.to_string()),
                 verb: Some("create".into()),
-                resource: Some(resource.into()),
-                subresource: subresource.map(str::to_string),
+                group: Some(target.group.to_string()),
+                resource: Some(target.resource.into()),
+                subresource: target.subresource.map(str::to_string),
                 ..Default::default()
             }),
             ..Default::default()
         },
         ..Default::default()
-    };
+    }
+}
+
+/// One `SelfSubjectAccessReview` for `create` `target` (its API group, resource and subresource) in `namespace`.
+pub(super) async fn probe_access(client: kube::Client, namespace: &str, target: AccessTarget) -> Option<bool> {
+    use k8s_openapi::api::authorization::v1::SelfSubjectAccessReview;
+    let review = access_review(namespace, target);
+    let resource = target.resource;
     let api: Api<SelfSubjectAccessReview> = Api::all(client);
     match timeout(SANDBOX_GET_TIMEOUT, api.create(&PostParams::default(), &review)).await {
         Ok(Ok(r)) => r.status.map(|s| s.allowed),
@@ -71,7 +95,7 @@ impl AccessProbe {
     }
 
     /// The cached answer; while unknown, re-probes in the background at most every `WARM_REPROBE_EVERY` and answers false.
-    pub(super) fn available(self: &std::sync::Arc<Self>, client: &kube::Client, namespace: &str, resource: &'static str, subresource: Option<&'static str>) -> bool {
+    pub(super) fn available(self: &std::sync::Arc<Self>, client: &kube::Client, namespace: &str, target: AccessTarget) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
         match self.state.load(SeqCst) {
             1 => true,
@@ -89,8 +113,8 @@ impl AccessProbe {
                     if let Ok(h) = tokio::runtime::Handle::try_current() {
                         let (probe, client, ns) = (self.clone(), client.clone(), namespace.to_string());
                         h.spawn(async move {
-                            let answer = probe_access(client, &ns, resource, subresource).await;
-                            probe.record(answer, &ns, &access_name(resource, subresource));
+                            let answer = probe_access(client, &ns, target).await;
+                            probe.record(answer, &ns, &access_name(target));
                         });
                     }
                 }
@@ -100,8 +124,8 @@ impl AccessProbe {
     }
 }
 
-fn access_name(resource: &str, subresource: Option<&str>) -> String {
-    subresource.map_or_else(|| resource.to_string(), |s| format!("{resource}/{s}"))
+fn access_name(target: AccessTarget) -> String {
+    target.subresource.map_or_else(|| target.resource.to_string(), |s| format!("{}/{s}", target.resource))
 }
 
 /// The base NetworkPolicy that denies all traffic of `kubeclaw.io/sandbox: "none"` pods.
@@ -175,5 +199,57 @@ where
         Ok(o) => Ok(Some(o)),
         Err(kube::Error::Api(e)) if e.code == 404 => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn attrs(target: AccessTarget) -> k8s_openapi::api::authorization::v1::ResourceAttributes {
+        access_review("kubeclaw", target).spec.resource_attributes.expect("resource attributes")
+    }
+
+    /// The review names the API group the RBAC components grant each resource in: networkpolicies live in
+    /// networking.k8s.io, and a review without that group asks about a core-group resource the Role never grants.
+    #[test]
+    fn each_probe_asks_about_create_in_the_resource_s_own_api_group() {
+        let cases = [
+            (NETWORK_POLICIES, "networking.k8s.io", "networkpolicies", None),
+            (PODS_EXEC, "", "pods", Some("exec")),
+            (PERSISTENT_VOLUME_CLAIMS, "", "persistentvolumeclaims", None),
+        ];
+        for (target, group, resource, subresource) in cases {
+            let a = attrs(target);
+            assert_eq!(a.group.as_deref(), Some(group), "{target:?}");
+            assert_eq!(a.resource.as_deref(), Some(resource), "{target:?}");
+            assert_eq!(a.subresource.as_deref(), subresource, "{target:?}");
+            assert_eq!(a.verb.as_deref(), Some("create"), "{target:?}");
+            assert_eq!(a.namespace.as_deref(), Some("kubeclaw"), "{target:?}");
+        }
+        assert_eq!(access_name(PODS_EXEC), "pods/exec");
+        assert_eq!(access_name(NETWORK_POLICIES), "networkpolicies");
+    }
+
+    /// The startup probe behind KUBECLAW_TASK_NETWORK_POLICIES sends the networking.k8s.io group: without it the API server
+    /// answers for a core-group "networkpolicies" that no Role grants, and the coordinator warned that an installed Role was missing.
+    #[tokio::test]
+    async fn the_task_policy_probe_asks_about_networkpolicies_in_networking_k8s_io() {
+        use crate::jobs::k8s::background::background_tests::{path_of, route_client, runner};
+        let (client, seen) = route_client(|method, path, _| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/selfsubjectaccessreviews") => (
+                201,
+                serde_json::json!({"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview", "metadata": {}, "spec": {}, "status": {"allowed": true}}).to_string(),
+            ),
+            _ => (500, String::new()),
+        });
+        assert_eq!(runner(client).probe_task_policies().await, Some(true));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&seen[0].2).unwrap();
+        assert_eq!(
+            body["spec"]["resourceAttributes"],
+            serde_json::json!({"namespace": "kubeclaw", "verb": "create", "group": "networking.k8s.io", "resource": "networkpolicies"})
+        );
     }
 }

@@ -135,11 +135,11 @@ impl K8sJobRunner {
         self
     }
 
-    /// Asks the API server (a `SelfSubjectAccessReview`) whether the coordinator may `create networkpolicies` in its namespace and logs the answer.
+    /// Asks the API server (a `SelfSubjectAccessReview`) whether the coordinator may `create networkpolicies` (API group networking.k8s.io) in its namespace and logs the answer.
     /// `main` calls this once at startup with the gate on. A denial is a warning, not a startup failure: scoped starts that need a policy are then refused
     /// ("the task's network rules could not be applied"). A timeout or API error is logged by `probe_access` and returns `None`.
     pub async fn probe_task_policies(&self) -> Option<bool> {
-        let answer = probe_access(self.client.clone(), &self.namespace, "networkpolicies", None).await;
+        let answer = probe_access(self.client.clone(), &self.namespace, NETWORK_POLICIES).await;
         match answer {
             Some(true) => tracing::info!(namespace = %self.namespace, "the coordinator may create networkpolicies; per-task network policies are available"),
             Some(false) => tracing::warn!(
@@ -166,7 +166,7 @@ impl K8sJobRunner {
     /// and caches a definitive one for `volume_available`. `main` calls this once at startup when `KUBECLAW_VOLUMES` is on (with it off `volume_available` probes lazily instead).
     /// A timeout or API error is not cached (unknown, false here; `volume_available` re-probes lazily every 30 s).
     pub async fn probe_volumes(&self) -> bool {
-        let answer = probe_access(self.client.clone(), &self.namespace, "persistentvolumeclaims", None).await;
+        let answer = probe_access(self.client.clone(), &self.namespace, PERSISTENT_VOLUME_CLAIMS).await;
         self.volume_probe.record(answer, &self.namespace, "persistentvolumeclaims");
         answer == Some(true)
     }
@@ -361,7 +361,7 @@ impl JobRunner for K8sJobRunner {
     }
 
     fn warm_available(&self) -> bool {
-        self.warm_probe.available(&self.client, &self.namespace, "pods", Some("exec"))
+        self.warm_probe.available(&self.client, &self.namespace, PODS_EXEC)
     }
 
     async fn task_policy_ensure(&self, root: uuid::Uuid, set: &scope_policy::PolicySet) -> anyhow::Result<()> {
@@ -552,7 +552,7 @@ impl JobRunner for K8sJobRunner {
     }
 
     fn volume_available(&self) -> bool {
-        self.volume_probe.available(&self.client, &self.namespace, "persistentvolumeclaims", None)
+        self.volume_probe.available(&self.client, &self.namespace, PERSISTENT_VOLUME_CLAIMS)
     }
 
     async fn sandbox_network_ready(&self) -> bool {
