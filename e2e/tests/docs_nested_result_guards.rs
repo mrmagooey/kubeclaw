@@ -203,7 +203,7 @@ fn recipe_two_and_the_new_recipe_eight() {
         "recipes",
         &norm,
         &[
-            "Eight recipes follow; the ninth, what is visible about progress and activity today, is the last subsection.",
+            "Nine recipes follow; the tenth, what is visible about progress and activity today, is the last subsection.",
             "Both reach a nested result: a rule when it was stored with `apply_to_nested`, a guard in scope always (recipe 8).",
         ],
     );
@@ -212,6 +212,7 @@ fn recipe_two_and_the_new_recipe_eight() {
         &norm,
         &[
             "Seven recipes follow",
+            "Eight recipes follow",
             "Only a rule reaches a nested result.",
         ],
     );

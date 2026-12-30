@@ -150,7 +150,7 @@ pub fn hook_config_from_db(
     value: serde_json::Value,
 ) -> BTreeMap<String, HookConfig> {
     let serde_json::Value::Object(map) = value else {
-        tracing::warn!(kind, name, "stored hook_config is not an object; every declared guard hook fails closed");
+        tracing::warn!(kind, name, "stored hook_config is not an object; any declared guard hook fails closed");
         return HookKind::ALL
             .into_iter()
             .filter(|k| k.is_guard())
