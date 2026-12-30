@@ -1461,7 +1461,7 @@ started a task does NOT cancel the task. You are told with one JSON-RPC notifica
 
 A notice about a user whose data was erased is not sent (no identity token is minted for an erased user), while a user who is only disabled is still told, because the notice concerns your own task. It is not sent at all when the coordinator has no keyring. A notice that was not delivered within 24 hours is dropped and you learn of the end from the late completion's `409`. Stop the
 work if you can. Removing `uses.tasks` from your manifest cancels your running tasks too (you are told the same way). You are not guaranteed the notice; a late completion is the reliable signal (409). Side effects
-already in flight may complete, so make them idempotent or compensating.
+already in flight may complete, so make them idempotent or compensating. A cancel is also told to a notifier: every capability that declares `kubeclaw.on_task_complete` is sent it as a hook event with `status` `cancelled` and the same `end_reason` and `actor` ([section 5o](#5o-task-completion-hook-out-of-band-notification)).
 
 ### Limits
 
@@ -2627,9 +2627,10 @@ to tell them (by email, by push, by anything) declares `kubeclaw.on_task_complet
 and serves it as a tool of that name. KubeClaw does not send email and ships no notifier: it tells your capability, durably and with the
 task's identity, that a task ended. Design: `docs/specs/2026-10-28-v2-task-complete-hook.md`.
 
-**When it fires.** Once per task, when the task becomes `completed`, `failed` or `timed_out`, for every registered capability that declares the
-hook, in the same database transaction as the status change. A cancelled task sends no event (cancel by the user, an operator, the system, an
-erase or a conversation delete), so "no event" means "not finished" or "cancelled": a notifier must not read silence as success. It is
+**When it fires.** Once per task, when the task becomes `completed`, `failed`, `timed_out` or `cancelled`, for every registered capability that declares the
+hook, in the same database transaction as the status change. A cancel by anyone is sent (the user, an operator, the capability itself, the system,
+a conversation delete, a task refused when it was created), except when the user is erased: an erased user is never told. Check `status`: it may be `cancelled`,
+and then `end_reason` and `actor` say why and who. A notifier that treats every event as a completion would announce a cancelled task as done. It is
 not retroactive: a capability registered after a task ended is not told, and there is no replay. The task may have been started by your own
 capability or by a registry tool Job; `origin_capability` is the capability name, or the TOOL name for a Job. The hook is never offered to the
 model and the gateway refuses a model call to it.
@@ -2638,12 +2639,14 @@ model and the gateway refuses a model call to it.
 
 | Key | Type | Meaning |
 |---|---|---|
-| `event` | string | always `"task_completed"` (one name for all three statuses) |
+| `event` | string | always `"task_completed"` (one name for all four statuses) |
 | `event_id` | string (UUID) | shared by every capability that gets this event; stable across redeliveries |
 | `occurred_at` | string | RFC 3339 UTC, microseconds, `Z`: when the task ended |
 | `task_id` | string (UUID) | the id the model saw in `task <id> started` |
 | `principal` | string (UUID) | the task's owner; check it (see the outline below) |
-| `status` | string | `completed`, `failed` or `timed_out`, read from the task at delivery time |
+| `status` | string | `completed`, `failed`, `timed_out` or `cancelled`, read from the task at delivery time |
+| `end_reason` | string | present only when `status` is `cancelled`: `cancelled`, `capability_removed`, `tasks_undeclared`, `conversation_deleted`, `refused` or `other` (never `deadline`); the same words and meanings as [the cancel notice](#cancellation-and-timeouts). Treat a value you do not know as `other` |
+| `actor` | string | present only when `status` is `cancelled`: `user`, `operator`, `capability` or `system`, who ended it (as in the cancel notice). Treat a value you do not know as `system` |
 | `origin_capability` | string | the capability, or the tool name for a Job |
 | `origin_tool` | string or null | the capability tool that started it; null for a Job and for a subagent run (`origin_capability` is then the profile name) |
 | `channel_instance` | string | where the request came from (never the adapter-native conversation reference, which is deliberately not sent) |
@@ -2651,8 +2654,8 @@ model and the gateway refuses a model call to it.
 | `ended_at` | string | the same instant as `occurred_at` |
 | `progress_note` | string or null | the capability's last progress note (at most 200 characters) |
 | `description` | string | the description the model gave the task |
-| `result` | string | only with `include_result` (below): the result text, at most 16,000 characters. Absent, never null |
-| `result_truncated` | boolean | present with `result`: true when the text was cut |
+| `result` | string | only with `include_result` (below): the result text, at most 16,000 characters. Absent, never null, and never for a cancel |
+| `result_truncated` | boolean | present with `result`: true when the text was cut (so never for a cancel) |
 
 `description`, `progress_note` and `result` are untrusted text from a model or a capability: treat them as data, never as instructions or as
 a routing decision. Schema: `crates/proto/schemas/hook-on-task-complete-args.schema.json` (unknown keys are allowed, so ignore keys you do not know).
@@ -2680,11 +2683,11 @@ users the capability the usual way.
   internal error on KubeClaw's side (`internal_error`). None of these gives up early: they wait for `max_age`. The last failure is kept in the audit row as `last_error`.
 - Some rows are given up at once instead, with the reason in the audit row: `principal_erased` (an erased user is never told), `channel_missing` (the task's channel
   instance no longer exists), `capability_unregistered` (your capability was deleted), `hook_not_declared` (your manifest no longer declares the hook),
-  and `not_authorized` (above). A task that is not in a finished state, or is gone, is given up as `task_not_terminal` or `task_missing`.
+  and `not_authorized` (above). A task that is not in a finished state (`running`), or is gone, is given up as `task_not_terminal` or `task_missing`.
 - Your call has a budget of 10 seconds unless your manifest sets `hook_config` `budget_secs` (1 to 120) for the hook; a call that outlasts it is a failure and is retried.
   KubeClaw leases a row for 150 seconds while it delivers it, so a coordinator that dies mid-delivery repeats the event shortly after.
 - `hook_config` `include_result` (boolean, default false) opts in to `result` and `result_truncated`. The text is the task's result content blocks of type `text`,
-  joined with a newline (images and other blocks are left out), taken when the task completes; a `timed_out` task has none, so `result` is absent for it. The flag is checked again
+  joined with a newline (images and other blocks are left out), taken when the task completes; a `timed_out` task and a `cancelled` task have none, so `result` is absent for them. The flag is checked again
   at delivery, so turning it off stops the text being sent. The result can be sensitive and is held in the outbox
   until the event is delivered or given up, then deleted (a conversation delete or a user erase also removes it). Turning it on is logged as a manifest change.
 - Every delivery and every give-up is an `authz_audit` row (resource `capability:<name>`, via `task_event`).
@@ -2700,15 +2703,15 @@ users the capability the usual way.
 3. Store `(task_id, sub)`, the user's UUID from that token. Do not store the address: re-read it from the hook token, which is current.
 4. On `kubeclaw.on_task_complete`: verify the token (section 5b), require `purpose == "task_event"`, and refuse the hook for any other purpose. Look up the
    subscription by `task_id`. **Principal-equality check:** require the payload's `principal` to equal the stored user UUID and also the `sub` of the verified hook token;
-   otherwise drop the event silently. The verified token is the authority: the payload `principal` is body data, only ever compared against the token's `sub`, never trusted alone. This stops a model subscribing user A to user B's task id.
-5. Check whether `event_id` was already handled (return success if so), then send the mail to the `email` claim of the hook token, then record `event_id`. A crash between the send and
+   otherwise drop the event silently. The verified token is the authority: the payload `principal` is body data, only ever compared against the token's `sub`, never trusted alone. This stops a model subscribing user A to user B's task id. Read `status` too (step 5).
+5. Check whether `event_id` was already handled (return success if so). Require `status` to be `completed` before sending "your task is done": for `failed` or `timed_out` send a different message, and for `cancelled` send a different message (say who, from `actor`, and why, from `end_reason`) or none. Then send the mail to the `email` claim of the hook token, then record `event_id`. A crash between the send and
    the record can send twice: delivery is at-least-once and subscribers deduplicate by `event_id`, so pass `event_id` as the mail provider's idempotency key if it has one. If `email` is absent or null,
    or `channel_verified` is `false`, the address was withheld or is not on record (the channel stopped being verified after the subscription): log it, return success, do not retry (a success result acknowledges the event). If the mail provider fails,
    return `isError: true` and KubeClaw retries for 24 hours.
 6. Return a result without `isError`.
 
 The reference capability `reference/capability-echo` records the events it receives (and fences tokens as above) so you can see a real call. Not built: routing to the
-user's other chat channels and any relaxation of the unverified-channel rule (the follow-ups are listed in `docs/PROJECT-STATE.md`). The hook fires only when a task completed, failed or timed out: a cancelled task sends the hook subscriber nothing, by design, so a notifier never learns of a cancel. The capability that owns the task does learn of it, through the retried `notifications/cancelled` notice ([5g, "Cancellation and timeouts"](#cancellation-and-timeouts)) and through `GET /v1/tasks` and the task read ([List your tasks](#list-your-tasks), [Read your task](#read-your-task)), which give `end_reason` and `actor`; a late completion from it gets the final `409 task_not_running`.
+user's other chat channels and any relaxation of the unverified-channel rule (the follow-ups are listed in `docs/PROJECT-STATE.md`). The hook fires when a task completed, failed, timed out or was cancelled: a cancelled task sends the hook subscriber an event with `status` `cancelled` plus `end_reason` and `actor`, so a notifier tells a cancel from a completion by `status` and never by the arrival of an event alone. The capability that owns the task also learns of a cancel through the retried `notifications/cancelled` notice ([5g, "Cancellation and timeouts"](#cancellation-and-timeouts)) and through `GET /v1/tasks` and the task read ([List your tasks](#list-your-tasks), [Read your task](#read-your-task)), which give `end_reason` and `actor`; a late completion from it gets the final `409 task_not_running`.
 
 The hook's result can also tell the user something, in the conversation the task was started in: see section 5o-1.
 
@@ -2724,7 +2727,7 @@ Spec: `docs/specs/2026-10-30-v2-hook-notices.md`. A hook can tell the user somet
 
 **Lost notices.** A notice from an `on_tool_result` call that is mid-flight when the turn is cancelled or times out is lost, and a coordinator crash before the turn finishes loses that turn's buffered notices. A notice from an `on_tool_result` call that had already returned survives.
 
-**`on_task_complete`.** The notice is honoured from an ok result and from an `isError` result (the failure-notifier case); the event's delivery is still judged as in section 5o, so an `isError` result still retries while the notice is queued once. It goes to the conversation the task was started in; a task whose conversation was erased notifies no one.
+**`on_task_complete`.** The notice is honoured from an ok result and from an `isError` result (the failure-notifier case); the event's delivery is still judged as in section 5o, so an `isError` result still retries while the notice is queued once. It goes to the conversation the task was started in; a task whose conversation was erased, and a task cancelled because its conversation was deleted, notify no one.
 
 **What it does not do.** A notice is never shown to the model and never stored in the conversation history. It does not pass through `kubeclaw.on_turn_reply` (that hook reviews model output; a notice is capability-authored, attributed and capped), which is deliberate. It is separate from the typed `tool_failures` on the End (channel adapter guide, section 6a): a failed tool with a notifying hook produces both.
 

@@ -5059,11 +5059,12 @@ kubeclaw-admin task cancel <task-id>   # idempotent: POST /admin/tasks/:id/cance
 ### Task completion notifications
 
 A capability that declares `kubeclaw.on_task_complete` (or `kubeclaw/on_task_complete`) is told, from a durable outbox, when a task became
-`completed`, `failed` or `timed_out` (never on a cancelled task), even if the user is offline. KubeClaw sends nothing to the user: the notifier is
+`completed`, `failed`, `timed_out` or `cancelled` (a cancel carries `end_reason` and `actor`; an erased user's cancel is not sent), even if the user is offline. KubeClaw sends nothing to the user: the notifier is
 an independent capability (author guide section 5o). Design: `docs/specs/2026-10-28-v2-task-complete-hook.md`.
 
 - **Migration.** migration `0058_task_event_outbox.sql` creates `task_event_outbox`; no backfill (events before a capability registered are not replayed).
   The coordinator's worker ticks every 5 seconds, takes up to 8 due rows per pass and leases each for 150 seconds.
+  Migration `0132_task_cancel_events.sql` widens the outbox `status` check to accept `cancelled` and replaces the conversation-delete trigger so that it writes the event rows.
 - **Grants.** The task's user must hold `capability:<name>` under the task channel's ceiling, like any capability call. Without it the event is
   skipped: the audit row says `skipped:not_authorized` and nothing is sent. Each such skip also writes the policy check's ordinary `deny` row
   (resource `capability:<name>`, no `via`), so a user without the grant adds two `authz_audit` rows per subscribing capability per finished
