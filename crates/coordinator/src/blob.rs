@@ -742,7 +742,7 @@ async fn renew_channel_token(
         }
     };
     // Principal label: the instance id (the adapter holds no admin identity; the audit row's `via` names it too).
-    let token = crate::admin::mint_for_entries(
+    let (token, exp) = crate::admin::mint_for_entries(
         &minting.keyring,
         &minting.catalog,
         &manifest,
@@ -762,7 +762,7 @@ async fn renew_channel_token(
     .await;
     Ok(Json(json!({
         "token": token,
-        "expires_at": crate::admin::channel_token_expires_at(ttl),
+        "expires_at": exp,
     })))
 }
 

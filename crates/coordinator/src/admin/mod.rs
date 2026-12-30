@@ -47,10 +47,7 @@ pub mod catalog_drift;
 mod channel_instance_routes;
 mod channel_token_routes;
 mod conversation_routes;
-pub(crate) use channel_token_routes::{
-    audit_mint as audit_channel_token_mint, check_ttl, expires_at as channel_token_expires_at,
-    mint_for_entries,
-};
+pub(crate) use channel_token_routes::{audit_mint as audit_channel_token_mint, check_ttl, mint_for_entries};
 mod delegated_activity;
 mod delegated_api;
 mod delegated_approvals;

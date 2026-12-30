@@ -911,6 +911,12 @@ impl KeyRing {
         self.sign(claims)
     }
 
+    /// The absolute expiry (unix seconds) a token minted now with `ttl` carries: one clock read, to be passed to
+    /// `mint_until` / `mint_tunnel_until` by a caller that also reports the expiry.
+    pub fn expiry_secs(ttl: Duration) -> anyhow::Result<i64> {
+        kubeclaw_capability_sdk::KeyRing::expiry_secs(ttl)
+    }
+
     /// Mints a tunnel token -- structurally identical to `mint` (same
     /// `Claims` payload: `sub`/`workload`/`creds`/`exp`), differing only in
     /// `typ`. No separate claims struct (unlike `mint_identity`'s
@@ -927,6 +933,18 @@ impl KeyRing {
         ttl: Duration,
     ) -> anyhow::Result<String> {
         let exp = kubeclaw_capability_sdk::KeyRing::expiry_secs(ttl)?;
+        self.mint_tunnel_until(workload, principal, creds, exp)
+    }
+
+    /// Like `mint_tunnel`, but the caller states the absolute expiry (unix seconds), so a caller that also reports the
+    /// expiry reads the clock once and the token's `exp` and the reported instant are one integer.
+    pub fn mint_tunnel_until(
+        &self,
+        workload: &str,
+        principal: &str,
+        creds: &[CredentialId],
+        exp: i64,
+    ) -> anyhow::Result<String> {
         let claims = Claims {
             sub: principal.to_string(),
             workload: workload.to_string(),
