@@ -8260,13 +8260,15 @@ async fn nested_redaction_applies_to_content_and_structured_leaves() {
         "leaves are redacted, the JSON shape and the keys are kept"
     );
     assert_eq!(v["result"]["isError"], json!(false), "{v}");
+    assert_eq!(v["result"]["_meta"], json!({"kubeclaw/filtered": true}), "a redaction marks the result, never naming a rule");
+    assert!(!v.to_string().contains("\"r\""), "{v}");
 }
 
 #[tokio::test]
 async fn nested_withhold_replaces_the_result_and_drops_structured_content() {
     let (gw, tok) = nested_world(vec![nested_rule("w", "withhold", true)]).await;
     let (_, v) = call(&gw, &tok, "znest__echo").await;
-    assert_eq!(v["result"], json!({"content": [{"type": "text", "text": "tool output withheld"}], "isError": true}), "{v}");
+    assert_eq!(v["result"], json!({"content": [{"type": "text", "text": "tool output withheld"}], "isError": true, "_meta": {"kubeclaw/filtered": true}}), "{v}");
 }
 
 /// A withhold found only in a structured leaf also replaces the whole result.
@@ -8281,7 +8283,7 @@ async fn nested_withhold_found_only_in_a_structured_leaf_replaces_the_result() {
     let (_svc, tok) = mcp_world(&gw, &["znest"], &[("znest", json!({}))], &["znest"]).await;
     gw.rules.install_rows(vec![nested_rule("w", "withhold", true)]);
     let (_, v) = call(&gw, &tok, "znest__echo").await;
-    assert_eq!(v["result"], json!({"content": [{"type": "text", "text": "tool output withheld"}], "isError": true}), "{v}");
+    assert_eq!(v["result"], json!({"content": [{"type": "text", "text": "tool output withheld"}], "isError": true, "_meta": {"kubeclaw/filtered": true}}), "{v}");
 }
 
 #[tokio::test]
@@ -8291,6 +8293,7 @@ async fn rule_without_the_flag_leaves_nested_results_untouched() {
     let want = secret_result();
     assert_eq!(v["result"]["content"], want.content, "{v}");
     assert_eq!(v["result"]["structuredContent"], want.structured_content.unwrap(), "{v}");
+    assert!(v["result"].get("_meta").is_none(), "{v}");
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource LIKE 'tool_output_rule:%'").fetch_one(&gw.pool).await.unwrap();
     assert_eq!(rows, 0);
 }
@@ -8325,7 +8328,7 @@ async fn nested_hit_writes_one_audit_row_naming_the_gateway() {
     assert!(kubeclaw_coordinator::output_rules::metrics::hits_total("redact") > hits0, "nested hits are counted");
 }
 
-const WITHHELD_RESULT: &str = r#"{"content":[{"type":"text","text":"tool output withheld"}],"isError":true}"#;
+const WITHHELD_RESULT: &str = r#"{"content":[{"type":"text","text":"tool output withheld"}],"isError":true,"_meta":{"kubeclaw/filtered":true}}"#;
 
 #[tokio::test]
 async fn nested_overrun_withholds() {

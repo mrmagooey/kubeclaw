@@ -1423,6 +1423,8 @@ pub struct ToolResultCall<'a> {
     pub result: &'a serde_json::Value,
     /// The replacement ceiling.
     pub max_response_bytes: usize,
+    /// Whether the output rules redacted or withheld any part of `result`; never a guard's answer.
+    pub filtered: bool,
 }
 
 /// Whether `result` is an error. Fails closed: only an absent `isError` or JSON `false` is success.
@@ -1442,6 +1444,7 @@ pub fn tool_result_args(call: &ToolResultCall<'_>, kind: TurnKind, started_via: 
         "source": call.source.as_str(),
         "is_error": result_is_error(call.result),
         "turn_kind": kind.as_str(),
+        "filtered": call.filtered,
     });
     debug_assert_eq!(call.capability.is_some(), call.raw_tool.is_some());
     debug_assert!(call.source != ToolResultSource::Capability || call.capability.is_some());
@@ -1817,6 +1820,8 @@ pub(crate) struct GatewayResult<'a> {
     pub result: &'a serde_json::Value,
     /// The call's target scope claim: `Scoped` adds `task_id` and `target_scope`.
     pub scope: &'a kubeclaw_broker::ScopeClaim,
+    /// The first nested pass changed `result`.
+    pub filtered: bool,
 }
 
 /// The `on_tool_result` arguments of a nested `/mcp` result (pinned to `hook-on-tool-result-args.schema.json`, minus the opt-in
@@ -1830,6 +1835,7 @@ pub(crate) fn tool_result_args_for(call: &GatewayResult<'_>) -> serde_json::Valu
         "turn_kind": "gateway",
         "capability": call.capability,
         "raw_tool": call.raw_tool,
+        "filtered": call.filtered,
     });
     if let Some(caller) = call.calling_capability {
         v["calling_capability"] = serde_json::json!(caller);
@@ -4550,9 +4556,10 @@ mod tests {
                 tool_use_id: "toolu_1",
                 result: &result,
                 max_response_bytes: 10,
+                filtered: false,
             };
             let args = tool_result_args(&call, kind, None);
-            let mut want = serde_json::json!({"tool": "echo__echo", "source": source.as_str(), "is_error": true, "turn_kind": kind.as_str()});
+            let mut want = serde_json::json!({"tool": "echo__echo", "source": source.as_str(), "is_error": true, "turn_kind": kind.as_str(), "filtered": false});
             if pair.is_some() {
                 want["capability"] = serde_json::json!("echo");
                 want["raw_tool"] = serde_json::json!("echo");
@@ -5603,7 +5610,7 @@ mod tests {
     }
 
     fn nested_result<'a>(result: &'a serde_json::Value, caller: Option<&'a str>, scope: &'a kubeclaw_broker::ScopeClaim) -> GatewayResult<'a> {
-        GatewayResult { tool: "echo__say", capability: "echo", raw_tool: "say", calling_capability: caller, result, scope }
+        GatewayResult { tool: "echo__say", capability: "echo", raw_tool: "say", calling_capability: caller, result, scope, filtered: false }
     }
 
     #[test]
@@ -5612,7 +5619,7 @@ mod tests {
         let v = tool_result_args_for(&nested_result(&result, Some("summarise"), &kubeclaw_broker::ScopeClaim::Unscoped));
         let want = serde_json::json!({
             "tool": "echo__say", "source": "capability", "is_error": true, "turn_kind": "gateway",
-            "capability": "echo", "raw_tool": "say", "calling_capability": "summarise",
+            "capability": "echo", "raw_tool": "say", "calling_capability": "summarise", "filtered": false,
         });
         assert_eq!(v, want, "metadata only: content and structured_content are per row and opt-in");
         kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnToolResultArgs, &v).unwrap();
@@ -5625,7 +5632,7 @@ mod tests {
         let result = serde_json::json!({"content": []});
         let v = tool_result_args_for(&nested_result(&result, None, &kubeclaw_broker::ScopeClaim::Unscoped));
         assert!(v.get("calling_capability").is_none(), "{v}");
-        assert_eq!(v.as_object().unwrap().len(), 6, "{v}");
+        assert_eq!(v.as_object().unwrap().len(), 7, "{v}");
         kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnToolResultArgs, &v).unwrap();
     }
 
@@ -5650,7 +5657,7 @@ mod tests {
         use kubeclaw_proto::{validate, SchemaKind};
         let base = serde_json::json!({
             "tool": "echo__say", "source": "capability", "is_error": false, "turn_kind": "gateway",
-            "capability": "echo", "raw_tool": "say",
+            "capability": "echo", "raw_tool": "say", "filtered": false,
         });
         let with = |pairs: &[(&str, serde_json::Value)]| {
             let mut b = base.clone();
@@ -5668,9 +5675,17 @@ mod tests {
         };
         let task = serde_json::json!(uuid::Uuid::new_v4().to_string());
         let target = serde_json::json!({"targets": [{"host": "a.example.com"}]});
+        let inbound_true = || {
+            let mut v = base.clone();
+            v["turn_kind"] = serde_json::json!("inbound");
+            v["filtered"] = serde_json::json!(true);
+            v
+        };
         let accepted = [
             base.clone(),
             with(&[("calling_capability", serde_json::json!("summarise"))]),
+            with(&[("filtered", serde_json::json!(true))]),
+            inbound_true(),
             with(&[("task_id", task.clone()), ("target_scope", target.clone())]),
             with(&[("content", serde_json::json!([{"type": "text", "text": "x"}])), ("structured_content", serde_json::json!({"k": [1]}))]),
             with(&[
@@ -5719,6 +5734,9 @@ mod tests {
             v
         };
         let refused = [
+            ("filtered missing", without(base.clone(), &["filtered"])),
+            ("filtered a string", with(&[("filtered", serde_json::json!("true"))])),
+            ("filtered a number", with(&[("filtered", serde_json::json!(1))])),
             ("capability without raw_tool", without(base.clone(), &["raw_tool"])),
             ("raw_tool without capability", without(base.clone(), &["capability"])),
             ("task_id without target_scope", with(&[("task_id", task.clone())])),
@@ -5752,22 +5770,42 @@ mod tests {
         let result = serde_json::json!({"content": [{"type": "text", "text": "x"}], "isError": false, "structuredContent": {"k": 1}});
         let run = TurnKind::AgentRun { run: uuid::Uuid::nil(), user_present: false, depth: 0, nest: false, scope_task: None, budget_root: None };
         for (kind, spelled) in [(TurnKind::Inbound, "inbound"), (TurnKind::Scheduled, "scheduled"), (TurnKind::TaskResult, "task_result"), (run, "agent_run")] {
-            let call = ToolResultCall { tool: "echo__say", source: ToolResultSource::Capability, capability: Some("echo"), raw_tool: Some("say"), tool_use_id: "toolu_1", result: &result, max_response_bytes: 10 };
-            let golden = format!(r#"{{"capability":"echo","is_error":false,"raw_tool":"say","source":"capability","tool":"echo__say","turn_kind":"{spelled}"}}"#);
+            let call = ToolResultCall { tool: "echo__say", source: ToolResultSource::Capability, capability: Some("echo"), raw_tool: Some("say"), tool_use_id: "toolu_1", result: &result, max_response_bytes: 10, filtered: false };
+            let golden = format!(r#"{{"capability":"echo","filtered":false,"is_error":false,"raw_tool":"say","source":"capability","tool":"echo__say","turn_kind":"{spelled}"}}"#);
             assert_eq!(serde_json::to_string(&tool_result_args(&call, kind, None)).unwrap(), golden);
-            let golden = format!(r#"{{"agent_started_via":"capability:mail","capability":"echo","is_error":false,"raw_tool":"say","source":"capability","tool":"echo__say","turn_kind":"{spelled}"}}"#);
+            let golden = format!(r#"{{"agent_started_via":"capability:mail","capability":"echo","filtered":false,"is_error":false,"raw_tool":"say","source":"capability","tool":"echo__say","turn_kind":"{spelled}"}}"#);
             assert_eq!(serde_json::to_string(&tool_result_args(&call, kind, Some("capability:mail"))).unwrap(), golden);
+        }
+    }
+
+    #[test]
+    fn result_args_carry_filtered_on_every_path() {
+        use kubeclaw_proto::{validate, SchemaKind};
+        let result = serde_json::json!({"content": [], "isError": false});
+        for filtered in [true, false] {
+            for source in [ToolResultSource::Builtin, ToolResultSource::Registry, ToolResultSource::Capability, ToolResultSource::Sandbox, ToolResultSource::Task] {
+                let pair = matches!(source, ToolResultSource::Capability | ToolResultSource::Task).then_some("echo");
+                let call = ToolResultCall { tool: "echo", source, capability: pair, raw_tool: pair.map(|_| "say"), tool_use_id: "t", result: &result, max_response_bytes: 10, filtered };
+                let args = tool_result_args(&call, TurnKind::Inbound, None);
+                assert_eq!(args["filtered"], serde_json::json!(filtered), "{}", source.as_str());
+                validate(SchemaKind::HookOnToolResultArgs, &args).unwrap();
+            }
+            let mut call = nested_result(&result, Some("c"), &kubeclaw_broker::ScopeClaim::Unscoped);
+            call.filtered = filtered;
+            let args = tool_result_args_for(&call);
+            assert_eq!(args["filtered"], serde_json::json!(filtered));
+            validate(SchemaKind::HookOnToolResultArgs, &args).unwrap();
         }
     }
 
     #[test]
     fn a_task_result_args_carry_the_pair_only_when_the_row_recorded_its_tool() {
         let result = serde_json::json!({"content": [], "isError": false});
-        let mk = |capability, raw_tool| ToolResultCall { tool: "echo", source: ToolResultSource::Task, capability, raw_tool, tool_use_id: "toolu_task_1", result: &result, max_response_bytes: 10 };
+        let mk = |capability, raw_tool| ToolResultCall { tool: "echo", source: ToolResultSource::Task, capability, raw_tool, tool_use_id: "toolu_task_1", result: &result, max_response_bytes: 10, filtered: false };
         let with = tool_result_args(&mk(Some("echo"), Some("start_scan")), TurnKind::TaskResult, None);
-        assert_eq!(with, serde_json::json!({"tool": "echo", "source": "task", "is_error": false, "turn_kind": "task_result", "capability": "echo", "raw_tool": "start_scan"}));
+        assert_eq!(with, serde_json::json!({"tool": "echo", "source": "task", "is_error": false, "turn_kind": "task_result", "capability": "echo", "raw_tool": "start_scan", "filtered": false}));
         let without = tool_result_args(&mk(None, None), TurnKind::TaskResult, None);
-        assert_eq!(without, serde_json::json!({"tool": "echo", "source": "task", "is_error": false, "turn_kind": "task_result"}));
+        assert_eq!(without, serde_json::json!({"tool": "echo", "source": "task", "is_error": false, "turn_kind": "task_result", "filtered": false}));
         for v in [&with, &without] {
             kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnToolResultArgs, v).unwrap();
         }
@@ -5775,7 +5813,7 @@ mod tests {
 
     #[test]
     fn row_payload_adds_structured_content_only_with_include_content() {
-        let args = serde_json::json!({"tool": "echo__say", "source": "capability", "is_error": false, "turn_kind": "gateway", "capability": "echo", "raw_tool": "say"});
+        let args = serde_json::json!({"tool": "echo__say", "source": "capability", "is_error": false, "turn_kind": "gateway", "filtered": false, "capability": "echo", "raw_tool": "say"});
         let content = serde_json::json!([{"type": "text", "text": "x"}, {"type": "image", "data": "AA==", "mimeType": "image/png"}]);
         let structured = serde_json::json!({"rows": [1, 2]});
         assert_eq!(tool_result_row_payload(&args, Some(&content), Some(&structured), false), args, "no opt-in: metadata only");
@@ -5799,7 +5837,7 @@ mod tests {
     /// The accounting matches what the row is sent: the serialised payload grows by exactly the bytes counted.
     #[test]
     fn opted_in_result_bytes_count_content_and_structured_content() {
-        let args = serde_json::json!({"tool": "t", "source": "capability", "is_error": false, "turn_kind": "gateway"});
+        let args = serde_json::json!({"tool": "t", "source": "capability", "is_error": false, "turn_kind": "gateway", "filtered": false});
         let base = serde_json::to_vec(&args).unwrap().len();
         let content = serde_json::json!([{"type": "text", "text": "hello"}]);
         let structured = serde_json::json!({"rows": ["a", "b"]});
@@ -5832,7 +5870,7 @@ mod tests {
         assert!(validate(SchemaKind::HookOnToolCallArgs, &bad).is_err());
 
         let result = serde_json::json!({"content": []});
-        let rcall = ToolResultCall { tool: "echo__say", source: ToolResultSource::Capability, capability: Some("echo"), raw_tool: Some("say"), tool_use_id: "c1", result: &result, max_response_bytes: 1024 };
+        let rcall = ToolResultCall { tool: "echo__say", source: ToolResultSource::Capability, capability: Some("echo"), raw_tool: Some("say"), tool_use_id: "c1", result: &result, max_response_bytes: 1024, filtered: false };
         let without = tool_result_args(&rcall, kind, None);
         assert!(without.get("agent_started_via").is_none(), "{without}");
         validate(SchemaKind::HookOnToolResultArgs, &without).unwrap();
@@ -6377,6 +6415,7 @@ mod gateway_result_hooks {
             calling_capability: Some("caller"),
             result,
             scope: &kubeclaw_broker::ScopeClaim::Unscoped,
+            filtered: false,
         };
         let hooks = run_gateway_tool_result_hooks(&env, &subject, &call).await.unwrap();
         let audits = sqlx::query_as("SELECT resource, reason, turn_id, via FROM authz_audit WHERE resource LIKE 'guard:%' ORDER BY id")
@@ -6439,7 +6478,7 @@ mod gateway_result_hooks {
         let r = run(&pool, principal, fake, &result()).await;
         assert_eq!(r.hooks.verdict, ToolResultVerdict::Pass);
         let meta = serde_json::json!({
-            "tool": "echo__say", "source": "capability", "is_error": false, "turn_kind": "gateway",
+            "tool": "echo__say", "source": "capability", "is_error": false, "turn_kind": "gateway", "filtered": false,
             "capability": "echo", "raw_tool": "say", "calling_capability": "caller",
         });
         let mut full = meta.clone();
@@ -6674,7 +6713,7 @@ mod scope_selection {
             scope: None,
         };
         let result = serde_json::json!({"content": [{"type": "text", "text": "body"}], "isError": false});
-        let result_call = ToolResultCall { tool: "echo__say", source: ToolResultSource::Capability, capability: Some("echo"), raw_tool: Some("say"), tool_use_id: "tu1", result: &result, max_response_bytes: MAX_INLINE_CONTENT_BYTES };
+        let result_call = ToolResultCall { tool: "echo__say", source: ToolResultSource::Capability, capability: Some("echo"), raw_tool: Some("say"), tool_use_id: "tu1", result: &result, max_response_bytes: MAX_INLINE_CONTENT_BYTES, filtered: false };
         let content = result["content"].clone();
         let mut plan = ReplyPlan { rows: load_all_capability_manifests(&w.pool).await.unwrap() };
         plan.rows.retain(|r| kubeclaw_store::hook_names::declared_spelling(&r.hooks, HookKind::OnTurnReply.hook()).is_some());

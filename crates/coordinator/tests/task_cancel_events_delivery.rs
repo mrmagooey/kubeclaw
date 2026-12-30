@@ -246,7 +246,7 @@ async fn a_user_an_operator_and_a_self_cancel_are_delivered_with_end_reason_and_
         .await
         .unwrap();
     let by_capability = running(&w, "chan", "c-self").await;
-    let out = task::cancel_by_capability(&w.pool, "scanner", "c-self", Some("done early"))
+    let out = task::cancel_by_capability(&w.pool, "scanner", "c-self", Some("done early"), task::ResultFiltered::None)
         .await
         .unwrap();
     assert!(matches!(out, task::CapabilityCancelOutcome::Cancelled(_)));

@@ -174,26 +174,32 @@ fn on_tool_call() {
 fn on_tool_result() {
     check::<OnToolResultArgs>(
         SchemaKind::HookOnToolResultArgs,
-        json!({"tool": "t", "source": "registry", "is_error": false, "turn_kind": "inbound"}),
+        json!({"tool": "t", "source": "registry", "is_error": false, "filtered": false, "turn_kind": "inbound"}),
     );
     let max = check::<OnToolResultArgs>(
         SchemaKind::HookOnToolResultArgs,
         json!({
-            "tool": "t", "source": "task", "is_error": true, "turn_kind": "agent_run",
+            "tool": "t", "source": "task", "is_error": true, "filtered": false, "turn_kind": "agent_run",
             "content": [{"type": "text", "text": "x"}], "agent_started_via": "capability:c"
         }),
     );
     assert_eq!(max.source, ToolSource::Task);
+    assert!(!max.filtered);
+    let filtered = check::<OnToolResultArgs>(
+        SchemaKind::HookOnToolResultArgs,
+        json!({"tool": "t", "source": "registry", "is_error": false, "turn_kind": "inbound", "filtered": true}),
+    );
+    assert!(filtered.filtered);
     refuses::<OnToolResultArgs>(
-        json!({"tool": "t", "source": "task", "is_error": "no", "turn_kind": "inbound"}),
+        json!({"tool": "t", "source": "task", "is_error": "no", "filtered": false, "turn_kind": "inbound"}),
     );
     tolerates_extra_field::<OnToolResultArgs>(
-        json!({"tool": "t", "source": "task", "is_error": false, "turn_kind": "inbound"}),
+        json!({"tool": "t", "source": "task", "is_error": false, "filtered": false, "turn_kind": "inbound"}),
     );
     let native = check::<OnToolResultArgs>(
         SchemaKind::HookOnToolResultArgs,
         json!({
-            "tool": "echo__say", "source": "capability", "is_error": false, "turn_kind": "agent_run",
+            "tool": "echo__say", "source": "capability", "is_error": false, "filtered": false, "turn_kind": "agent_run",
             "capability": "echo", "raw_tool": "say"
         }),
     );
@@ -204,7 +210,7 @@ fn on_tool_result() {
     let task = check::<OnToolResultArgs>(
         SchemaKind::HookOnToolResultArgs,
         json!({
-            "tool": "echo", "source": "task", "is_error": false, "turn_kind": "task_result",
+            "tool": "echo", "source": "task", "is_error": false, "filtered": false, "turn_kind": "task_result",
             "capability": "echo", "raw_tool": "start_scan"
         }),
     );
@@ -219,7 +225,7 @@ fn on_tool_result_reads_the_nested_members_of_a_gateway_result() {
     let nested = check::<OnToolResultArgs>(
         SchemaKind::HookOnToolResultArgs,
         json!({
-            "tool": "echo__say", "source": "capability", "is_error": false, "turn_kind": "gateway",
+            "tool": "echo__say", "source": "capability", "is_error": false, "filtered": false, "turn_kind": "gateway",
             "capability": "echo", "raw_tool": "say", "calling_capability": "summarise",
             "task_id": UUID, "target_scope": {"targets": [{"host": "a.example.com"}]},
             "content": [{"type": "text", "text": "x"}], "structured_content": {"rows": [1]}
@@ -243,7 +249,7 @@ fn on_tool_result_reads_the_nested_members_of_a_gateway_result() {
     // a tool Job caller and no target scope: those members are absent
     let job = check::<OnToolResultArgs>(
         SchemaKind::HookOnToolResultArgs,
-        json!({"tool": "echo__say", "source": "capability", "is_error": true, "turn_kind": "gateway", "capability": "echo", "raw_tool": "say"}),
+        json!({"tool": "echo__say", "source": "capability", "is_error": true, "filtered": false, "turn_kind": "gateway", "capability": "echo", "raw_tool": "say"}),
     );
     assert_eq!(
         (
@@ -257,7 +263,7 @@ fn on_tool_result_reads_the_nested_members_of_a_gateway_result() {
     // a native result carries none of them
     let native = check::<OnToolResultArgs>(
         SchemaKind::HookOnToolResultArgs,
-        json!({"tool": "t", "source": "registry", "is_error": false, "turn_kind": "inbound", "content": []}),
+        json!({"tool": "t", "source": "registry", "is_error": false, "filtered": false, "turn_kind": "inbound", "content": []}),
     );
     assert_eq!(
         (

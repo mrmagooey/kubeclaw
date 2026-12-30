@@ -447,7 +447,7 @@ async fn an_own_run_calls_both_hooks_for_the_guards_own_capability_tool_with_cap
         .unwrap();
     assert_eq!(
         result.args,
-        json!({"tool": "echo__say", "source": "capability", "is_error": false, "turn_kind": "agent_run",
+        json!({"tool": "echo__say", "source": "capability", "is_error": false, "turn_kind": "agent_run", "filtered": false,
                "capability": "echo", "raw_tool": "say", "agent_started_via": "capability:echo"})
     );
     assert_eq!(

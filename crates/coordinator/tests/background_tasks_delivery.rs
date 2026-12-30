@@ -1267,11 +1267,34 @@ async fn the_result_guard_of_a_capability_task_names_its_tool_and_a_task_without
             .filter(|(e, _)| e == "http://ga.test/mcp")
             .map(|(_, a)| a)
             .collect();
-        let mut expected = json!({"tool": "echo", "source": "task", "is_error": false, "turn_kind": "task_result"});
+        let mut expected = json!({"tool": "echo", "source": "task", "is_error": false, "turn_kind": "task_result", "filtered": false});
         for (k, v) in want.as_object().unwrap() {
             expected[k] = v.clone();
         }
         assert_eq!(args, vec![expected], "origin_tool {origin:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_task_result_stored_redacted_is_shown_to_the_guard_as_filtered() {
+    for (stored, want) in [("redacted", true), ("withheld", true), ("none", false)] {
+        let d = world(1).await;
+        let (deps, cap) = guarded(&d, json!({}), None).await;
+        let row = completed(&d, "scan-1", text("scan output"), false).await;
+        sqlx::query("UPDATE task SET result_filtered = $2 WHERE id = $1")
+            .bind(row.id.0)
+            .bind(stored)
+            .execute(&d.pool)
+            .await
+            .unwrap();
+        assert_eq!(tick_on(&deps).await, vec![(row.id, DeliveryOutcome::Started)]);
+        let told: Vec<Value> = cap
+            .arguments()
+            .into_iter()
+            .filter(|(e, _)| e == "http://ga.test/mcp")
+            .map(|(_, a)| a["filtered"].clone())
+            .collect();
+        assert_eq!(told, vec![json!(want)], "result_filtered {stored}");
     }
 }
 
@@ -1316,7 +1339,7 @@ async fn a_denied_task_result_persists_the_withheld_pair_marks_delivered_and_is_
     assert_eq!(
         args,
         vec![
-            json!({"tool": "echo", "source": "task", "is_error": false, "turn_kind": "task_result", "content": text("TOP-SECRET scan output")})
+            json!({"tool": "echo", "source": "task", "is_error": false, "turn_kind": "task_result", "filtered": false, "content": text("TOP-SECRET scan output")})
         ]
     );
     let ctxs = cap.contexts();

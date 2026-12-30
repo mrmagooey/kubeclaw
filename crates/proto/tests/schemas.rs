@@ -2127,7 +2127,7 @@ fn manifest_accepts_include_rich_and_refuses_a_non_boolean() {
 #[test]
 fn on_tool_result_args_accept_all_five_sources_with_and_without_content() {
     for source in ["builtin", "registry", "capability", "sandbox", "task"] {
-        let mut v = json!({"tool": "echo__echo", "source": source, "is_error": false, "turn_kind": "inbound"});
+        let mut v = json!({"tool": "echo__echo", "source": source, "is_error": false, "filtered": false, "turn_kind": "inbound"});
         if source == "capability" {
             v["capability"] = json!("echo");
             v["raw_tool"] = json!("echo");
@@ -2136,7 +2136,7 @@ fn on_tool_result_args_accept_all_five_sources_with_and_without_content() {
             validate(SchemaKind::HookOnToolResultArgs, &v).is_ok(),
             "{source}"
         );
-        let mut v = json!({"tool": "t", "source": source, "is_error": true, "turn_kind": "task_result",
+        let mut v = json!({"tool": "t", "source": source, "is_error": true, "filtered": false, "turn_kind": "task_result",
                        "content": [{"type": "text", "text": "x"}, {"type": "image", "data": "AA==", "mimeType": "image/png"}]});
         if source == "capability" {
             v["capability"] = json!("c");
@@ -2148,7 +2148,7 @@ fn on_tool_result_args_accept_all_five_sources_with_and_without_content() {
         );
     }
     for kind in ["inbound", "scheduled", "task_result", "agent_run"] {
-        let v = json!({"tool": "t", "source": "builtin", "is_error": false, "turn_kind": kind});
+        let v = json!({"tool": "t", "source": "builtin", "is_error": false, "filtered": false, "turn_kind": kind});
         assert!(
             validate(SchemaKind::HookOnToolResultArgs, &v).is_ok(),
             "{kind}"
@@ -2165,7 +2165,7 @@ fn agent_run_is_a_turn_kind_of_the_tool_hooks_only() {
     let mut twin = call.clone();
     twin["turn_kind"] = json!("inbound");
     assert!(validate(SchemaKind::HookOnToolCallArgs, &twin).is_ok(), "the twin differs only in the kind");
-    let result = json!({"tool": "t", "source": "builtin", "is_error": false, "turn_kind": "agent_run"});
+    let result = json!({"tool": "t", "source": "builtin", "is_error": false, "filtered": false, "turn_kind": "agent_run"});
     assert!(validate(SchemaKind::HookOnToolResultArgs, &result).is_ok());
     let turn_level = json!({"turn_kind": "agent_run", "first_turn": true});
     assert!(validate(SchemaKind::HookOnTurnPreArgs, &turn_level).is_err());
@@ -2176,7 +2176,7 @@ fn agent_run_is_a_turn_kind_of_the_tool_hooks_only() {
 
 #[test]
 fn on_tool_result_args_reject_drift() {
-    let base = json!({"tool": "t", "source": "builtin", "is_error": false, "turn_kind": "inbound"});
+    let base = json!({"tool": "t", "source": "builtin", "is_error": false, "filtered": false, "turn_kind": "inbound"});
     let with = |k: &str, v: serde_json::Value| {
         let mut b = base.clone();
         b[k] = v;
@@ -2192,9 +2192,12 @@ fn on_tool_result_args_reject_drift() {
     assert!(bad(with("source", json!("gateway"))));
     assert!(bad(with("turn_kind", json!("nope"))));
     assert!(bad(with("is_error", json!("no"))));
+    assert!(bad(with("filtered", json!("true"))));
+    assert!(bad(with("filtered", json!(1))));
+    assert!(!bad(with("filtered", json!(true))));
     assert!(bad(with("tool", json!(1))));
     assert!(bad(with("content", json!("text"))));
-    for required in ["tool", "source", "is_error", "turn_kind"] {
+    for required in ["tool", "source", "is_error", "turn_kind", "filtered"] {
         let mut b = base.clone();
         b.as_object_mut().unwrap().remove(required);
         assert!(bad(b), "{required} is required");

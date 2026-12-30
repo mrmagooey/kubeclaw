@@ -22,7 +22,7 @@ use kubeclaw_coordinator::turn::live::LiveTurns;
 use kubeclaw_coordinator::FakeCapability;
 use kubeclaw_policy::SqlPolicyEngine;
 use kubeclaw_store::conversation::{append_message, ConversationId};
-use kubeclaw_store::task::{self, DeliveryStatus, TaskId, TaskRow, TaskStatus};
+use kubeclaw_store::task::{self, DeliveryStatus, ResultFiltered, TaskId, TaskRow, TaskStatus};
 use kubeclaw_store::tool_output_rule::{Matcher, ToolOutputRule};
 use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
@@ -313,6 +313,7 @@ async fn cancel_with_and_without_a_reason_answers_the_read_object() {
     assert_eq!(r.cancel_reason.as_deref(), Some("cancelled"));
     assert_eq!(r.cancelled_by.as_deref(), Some("capability-self:echo"));
     assert_eq!(r.cancel_note.as_deref(), Some("upstream gone"), "trimmed");
+    assert_eq!(r.result_filtered, ResultFiltered::None, "no rule matched the reason");
     assert_eq!(r.delivery, DeliveryStatus::Pending);
     assert!(r.next_attempt_at.is_some() && r.cap_notified_at.is_some());
     assert_eq!(v["ended_at"], r.ended_at.unwrap().to_rfc3339());
@@ -345,6 +346,7 @@ async fn cancel_with_and_without_a_reason_answers_the_read_object() {
         );
         let r = row_of(&w, row.id).await;
         assert_eq!(r.cancel_note, None, "{ext}");
+        assert_eq!(r.result_filtered, ResultFiltered::None, "{ext}");
         assert_eq!(r.cancelled_by.as_deref(), Some("capability-self:echo"));
         assert_eq!(r.delivery, DeliveryStatus::Pending);
     }
@@ -860,6 +862,7 @@ async fn rules_redact_and_withhold_the_reason_before_it_is_stored() {
         note.starts_with("key ") && note.ends_with(" leaked"),
         "{note}"
     );
+    assert_eq!(row_of(&w, red.id).await.result_filtered, ResultFiltered::Redacted);
     assert_eq!(
         rule_audits(&w, red.id).await,
         vec![(
@@ -880,6 +883,7 @@ async fn rules_redact_and_withhold_the_reason_before_it_is_stored() {
         row_of(&w, held.id).await.cancel_note.as_deref(),
         Some(WITHHELD)
     );
+    assert_eq!(row_of(&w, held.id).await.result_filtered, ResultFiltered::Withheld);
     assert_eq!(
         rule_audits(&w, held.id).await,
         vec![(
@@ -901,6 +905,7 @@ async fn rules_redact_and_withhold_the_reason_before_it_is_stored() {
         row_of(&w, grown.id).await.cancel_note.as_deref(),
         Some(WITHHELD)
     );
+    assert_eq!(row_of(&w, grown.id).await.result_filtered, ResultFiltered::Withheld);
     // The withhold is audited as a deny row, beside the redaction's own row.
     let withheld_rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT resource, verdict FROM authz_audit WHERE resource = 'tool_output_rule:-' AND reason LIKE $1",

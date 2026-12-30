@@ -44,7 +44,8 @@ pub fn is_turn_pre_hook(name: &str) -> bool {
 /// The `arguments` of the C17 `tools/call` for an `on_tool_result` hook (an opted-in capability's view: `content` present).
 pub fn sample_tool_result_arguments() -> Value {
     json!({"tool": "echo__echo", "source": "capability", "is_error": false, "turn_kind": "inbound",
-           "capability": "echo", "raw_tool": "echo", "content": [{"type": "text", "text": "conformance sample result"}]})
+           "capability": "echo", "raw_tool": "echo", "filtered": false,
+           "content": [{"type": "text", "text": "conformance sample result"}]})
 }
 
 /// Either spelling of the tool-result hook.
@@ -268,6 +269,7 @@ mod tests {
         let a = sample_tool_result_arguments();
         kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnToolResultArgs, &a).unwrap();
         assert_eq!(a["source"], "capability");
+        assert_eq!(a["filtered"], false);
     }
 
     #[test]

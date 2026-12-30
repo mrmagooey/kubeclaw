@@ -3664,6 +3664,7 @@ async fn finish_call(
         tool_use_id: call.id,
         result: &result,
         max_response_bytes: context::response_budget_bytes(env.window, env.meta.group_size),
+        filtered: filtered != crate::output_rules::Filtered::None,
     };
     let guarded = match hooks::run_tool_result_hooks(env.deps, env.ctx, &hook_call, env.guard_authz).await {
         Ok(g) => g,
@@ -6096,6 +6097,8 @@ pub struct TaskInjection {
     /// `(row capability, origin_tool)` for a `capability` row whose `origin_tool` is not null; `None` otherwise: the guard's `capability`
     /// and `raw_tool`.
     pub capability_tool: Option<(String, String)>,
+    /// The row's `result_filtered` is not `none`: the writer's pass over `raw`.
+    pub result_filtered: bool,
 }
 
 /// A task's finished output as the follow-up turn sees it (docs/specs/2026-10-30-v2-task-progress-and-output.md 4.7).
