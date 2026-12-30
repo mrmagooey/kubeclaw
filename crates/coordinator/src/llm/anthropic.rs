@@ -630,6 +630,9 @@ struct InputSplit {
 struct DecodeState {
     open_blocks: HashMap<u64, BlockState>,
     input_total: Option<InputSplit>,
+    /// The latest valid `message_delta` output count of the current message: a later delta that carries input or cache counts but no
+    /// output count re-reports it, so the call's output is not lost (consumers keep only the latest `Usage`).
+    output: Option<u32>,
     /// An invalid-JSON tool block seen at `content_block_stop`, not yet resolved: only a `message_delta` whose `stop_reason` is exactly
     /// `max_tokens` discards it (the block was cut); anything else returns it unchanged (spec 5.3).
     pending_tool_error: Option<anyhow::Error>,
@@ -638,7 +641,9 @@ struct DecodeState {
 /// The counts a `message_delta`'s `usage` carries, each `None` unless present as a valid non-negative integer (saturating at
 /// `u32::MAX`). The delta's counts are cumulative for the message: `input_tokens` and each cache field, when present, set that
 /// figure to the larger of what `message_start` (or an earlier delta) reported and the delta's (some Anthropic-compatible servers send
-/// zeros at `message_start` and the real counts only here, others zeros here, so a delta never lowers a count).
+/// zeros at `message_start` and the real counts only here, others zeros here, so a delta never lowers a count). A malformed field here
+/// is ignored (the earlier value stands), unlike at `message_start`, where it makes the call unmeasured: on purpose, a bad delta must
+/// not discard a count `message_start` already measured.
 #[derive(Default)]
 struct DeltaUsage {
     output: Option<u32>,
@@ -720,6 +725,7 @@ fn decode_sse_events(block: &str, st: &mut DecodeState) -> anyhow::Result<Vec<St
     let mut out = Vec::new();
     match kind.as_deref() {
         Some("message_start") => {
+            st.output = None;
             st.input_total = match &decoded {
                 Some(StreamEvent::Usage {
                     input_tokens,
@@ -738,8 +744,11 @@ fn decode_sse_events(block: &str, st: &mut DecodeState) -> anyhow::Result<Vec<St
         }
         Some("message_delta") => {
             let d = delta_usage;
+            let output = d.output.or(st.output);
+            st.output = output;
             let replaces_input = d.input.is_some() || d.cache_creation.is_some() || d.cache_read.is_some();
-            // The delta's own input count measures a message whose `message_start` had no usable usage; cache fields alone do not.
+            // The delta's own input count measures a message whose `message_start` had no usable usage; cache fields alone do not, and
+            // such a message's split takes only the delta's cache counts (an unmeasured `message_start`'s are not carried over).
             let base = st.input_total.or_else(|| {
                 d.input.map(|uncached| InputSplit { total: uncached, uncached, cache_creation: 0, cache_read: 0 })
             });
@@ -761,7 +770,7 @@ fn decode_sse_events(block: &str, st: &mut DecodeState) -> anyhow::Result<Vec<St
                         uncached_input_tokens: input.uncached,
                         cache_creation_tokens: input.cache_creation,
                         cache_read_tokens: input.cache_read,
-                        output_tokens: d.output,
+                        output_tokens: output,
                     });
                 }
             }
@@ -1668,7 +1677,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_last_message_delta_input_count_wins() {
+    async fn a_later_message_delta_without_an_output_count_keeps_the_earlier_output() {
+        let got = events_of(&[
+            start(serde_json::json!({"input_tokens": 0})),
+            delta(Some(serde_json::json!({"input_tokens": 435, "output_tokens": 13}))),
+            delta(Some(serde_json::json!({"input_tokens": 435, "cache_read_input_tokens": 20}))),
+        ])
+        .await;
+        assert_eq!(got, vec![usage(0, None), usage(435, Some(13)), end(), usage_split(435, 0, 20, Some(13)), end()]);
+        // the output does not leak into a second message
+        let got = events_of(&[
+            start(serde_json::json!({"input_tokens": 1})),
+            delta(Some(serde_json::json!({"output_tokens": 13}))),
+            start(serde_json::json!({"input_tokens": 2})),
+            delta(Some(serde_json::json!({"input_tokens": 5}))),
+        ])
+        .await;
+        assert_eq!(got, vec![usage(1, None), usage(1, Some(13)), end(), usage(2, None), usage(5, None), end()]);
+    }
+
+    #[tokio::test]
+    async fn a_message_delta_count_beyond_u32_saturates() {
+        let got = events_of(&[
+            start(serde_json::json!({"input_tokens": 1, "cache_read_input_tokens": 1})),
+            delta(Some(serde_json::json!({"input_tokens": 5_000_000_000u64, "output_tokens": 1}))),
+        ])
+        .await;
+        assert_eq!(
+            got[1],
+            StreamEvent::Usage { input_tokens: u32::MAX, uncached_input_tokens: u32::MAX, cache_creation_tokens: 0, cache_read_tokens: 1, output_tokens: Some(1) }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_larger_later_message_delta_input_count_wins() {
         let got = events_of(&[
             start(serde_json::json!({"input_tokens": 0})),
             delta(Some(serde_json::json!({"input_tokens": 100, "output_tokens": 1}))),

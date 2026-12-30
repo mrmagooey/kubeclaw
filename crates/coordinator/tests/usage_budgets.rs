@@ -2601,6 +2601,8 @@ async fn a_turn_whose_stream_reports_usage_only_in_message_delta_records_the_rea
         ),
         "{r:?}"
     );
+    // Priced on the corrected split: input * 1 + output 13 * 2 + cache write 30 * 0.5 + cache read 20 * 0.1.
+    assert_eq!(r.cost, Some(r.input + 26 + 15 + 2), "{r:?}");
     // The measured prompt size the context window works from is the delta's too.
     let measured: Option<i32> =
         sqlx::query_scalar("SELECT prompt_tokens FROM message WHERE role = 'assistant'")
@@ -2650,6 +2652,11 @@ async fn a_gateway_stream_that_reports_usage_only_in_message_delta_records_the_r
             i64::from(fake_llm::USAGE_IN_DELTA_OUTPUT)
         ),
         "{r:?}"
+    );
+    assert_eq!(
+        r.cost,
+        Some(435 + 26 + 15 + 2),
+        "priced on the corrected split: {r:?}"
     );
     // The token budget saw the real counts: 50 tokens are used up, so the next call is refused.
     let (s, text, _) = post(&gw, "/v1/messages", &tok, &body).await;

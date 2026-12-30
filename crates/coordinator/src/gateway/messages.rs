@@ -85,8 +85,8 @@ pub(crate) struct Usage {
 /// output count. A `message_delta` that also carries `input_tokens` or a cache
 /// field sets that figure to the larger of the earlier value and the delta's:
 /// the counts are cumulative, some Anthropic-compatible servers send zeros at
-/// `message_start` and the real counts only there, and others send zeros in the
-/// delta, so a delta never lowers a count. A field the delta leaves out keeps
+/// `message_start` and the real counts only in the delta, and others send zeros in
+/// the delta, so a delta never lowers a count. A field the delta leaves out keeps
 /// its earlier value.
 pub(crate) fn scan_sse_block(block: &str, usage: &mut Usage) {
     let Some(data) = block
@@ -401,7 +401,20 @@ mod tests {
     }
 
     #[test]
-    fn the_last_message_delta_input_count_wins() {
+    fn a_later_message_delta_without_an_output_count_keeps_the_earlier_output() {
+        let u = scanned(&[
+            start_block(serde_json::json!({"input_tokens": 0})),
+            delta_block(serde_json::json!({"input_tokens": 435, "output_tokens": 13})),
+            delta_block(serde_json::json!({"input_tokens": 435, "cache_read_input_tokens": 20})),
+        ]);
+        assert_eq!(
+            (u.input_tokens, u.cache_read_tokens, u.output_tokens),
+            (Some(435), Some(20), Some(13))
+        );
+    }
+
+    #[test]
+    fn a_larger_later_message_delta_input_count_wins() {
         let u = scanned(&[
             start_block(serde_json::json!({"input_tokens": 0})),
             delta_block(serde_json::json!({"input_tokens": 100, "output_tokens": 1})),
