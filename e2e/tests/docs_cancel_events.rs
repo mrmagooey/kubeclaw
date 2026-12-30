@@ -15,7 +15,7 @@ const INSTALL: &str = "docs/INSTALL.md";
 const STATE: &str = "docs/PROJECT-STATE.md";
 const HOOK_SPEC: &str = "docs/specs/2026-10-28-v2-task-complete-hook.md";
 const CAP_NOTICE: &str = "crates/coordinator/src/task/cap_notice.rs";
-const ROW_TITLE: &str = "| **Task cancel events (task cancel events)** |";
+const ROW_TITLE: &str = "| **Task cancel events** |";
 const BULLET: &str = "- **Task cancel events (";
 const RISK_611: &str = "611. **Every cancel is now an event, so a notifier sees more traffic and the volume is not opt-out (task cancel events).**";
 const RISK_612: &str = "612. **A notifier that reads only that an event arrived can announce a cancelled task as done (task cancel events).**";
@@ -140,7 +140,15 @@ fn the_author_guide_says_a_cancel_is_sent_and_how_to_read_it() {
     assert_mentions(
         "guide cancellation section",
         &guide,
-        &["A cancel is also told to a notifier: every capability that declares `kubeclaw.on_task_complete` is sent it as a hook event"],
+        &[
+            "A cancel is also told to a notifier: every capability that declares `kubeclaw.on_task_complete` is sent it as a hook event",
+            "is told when a task completed, failed, timed out or was cancelled (a cancel carries `end_reason` and `actor`)",
+        ],
+    );
+    assert_absent(
+        "guide (whole)",
+        &guide,
+        &["is told when a task completed, failed or timed out"],
     );
 }
 

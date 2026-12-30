@@ -1930,7 +1930,7 @@ These are limits of the contract, recorded so you design around them instead of 
   one-off reconcile against the users you still serve. What KubeClaw itself does on `kubeclaw-admin user erase` is limited to its own data:
   conversations, tasks, schedules, API keys, secrets and the like (see INSTALL.md, "Erasing a person"); erasing your copy is your hook's job. A disabled user's next turn is
   refused, so new calls stop (a token already minted for an in-flight turn still reaches you until it expires).
-- **A task ending is announced, not delivered to the user.** A capability that declares `kubeclaw.on_task_complete` is told when a task completed, failed or timed out
+- **A task ending is announced, not delivered to the user.** A capability that declares `kubeclaw.on_task_complete` is told when a task completed, failed, timed out or was cancelled (a cancel carries `end_reason` and `actor`)
   ([section 5o](#5o-task-completion-hook-out-of-band-notification)). KubeClaw sends nothing to the user itself: a notifier is a capability you write, and it is only
   called for users who hold the `capability:<name>` grant. A capability that works on its own clock can send a direct notice (section 5o-2) only to a user who switched it on, and only to the one conversation that user chose; there is still no routing from a user to "any channel".
 - **A retraction is not propagated to you.** When a user retracts a message, KubeClaw tombstones its own stored copy: the model sees "[message retracted by the sender]",
