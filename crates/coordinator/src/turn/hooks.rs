@@ -1775,7 +1775,6 @@ pub(crate) async fn max_gateway_guard_budget(
 }
 
 /// One nested `/mcp` result about to reach the calling capability (docs/specs/2026-12-29-v2-nested-result-guards.md 5.2).
-#[cfg_attr(not(test), allow(dead_code))] // until the /mcp result phase calls it
 pub(crate) struct GatewayResult<'a> {
     /// The qualified `<callee>__<raw_tool>`.
     pub tool: &'a str,
@@ -1794,7 +1793,6 @@ pub(crate) struct GatewayResult<'a> {
 /// The `on_tool_result` arguments of a nested `/mcp` result (pinned to `hook-on-tool-result-args.schema.json`, minus the opt-in
 /// `content` and `structured_content`): `turn_kind` is `"gateway"`, `source` is `capability`, `calling_capability` is present only for
 /// a capability caller, and `task_id` with `target_scope` only for a scoped claim, as [`tool_call_args_for`] has them.
-#[cfg_attr(not(test), allow(dead_code))] // until the /mcp result phase calls it
 pub(crate) fn tool_result_args_for(call: &GatewayResult<'_>) -> serde_json::Value {
     let mut v = serde_json::json!({
         "tool": call.tool,
@@ -1819,7 +1817,6 @@ pub(crate) fn tool_result_args_for(call: &GatewayResult<'_>) -> serde_json::Valu
 /// ([`tool_result_args_for`]), with no `kubeclaw/tool_use_id`, the replacement ceiling `MAX_RESPONSE_BYTES`, and the audit rows under
 /// `subject.audit_id` / `subject.audit_via`. The caller must apply the verdict: anything but `Pass` keeps the callee's original from the
 /// caller. The notices are returned, never delivered here. `Err` only for infrastructure failures.
-#[cfg_attr(not(test), allow(dead_code))] // until the /mcp result phase calls it
 pub(crate) async fn run_gateway_tool_result_hooks(
     env: &GuardEnv<'_>,
     subject: &GuardSubject<'_>,

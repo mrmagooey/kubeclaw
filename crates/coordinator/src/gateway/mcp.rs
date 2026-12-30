@@ -616,6 +616,72 @@ pub(crate) fn gateway_guard_ids(claims: &DelegationClaims) -> GatewayGuardIds {
     }
 }
 
+/// The guard environment of a `/mcp` guard phase; the call phase and the result phase share it, so they cannot drift.
+fn mcp_guard_env(state: &GatewayState) -> GuardEnv<'_> {
+    GuardEnv {
+        pool: &state.pool,
+        policy: state.policy.as_ref(),
+        keyring: &state.keyring,
+        capabilities: state.capabilities.as_ref(),
+        health: &state.health,
+        token_ttl: delegation_ttl(),
+        identity_token_max_bytes: state.config.identity_token_max_bytes,
+    }
+}
+
+/// The guard subject of a `/mcp` guard phase (shared by the call phase and the result phase): the guarded principal, the call's
+/// channel, hops, audit identity and the caller's own guard to skip.
+fn mcp_guard_subject<'a>(
+    claims: &'a DelegationClaims,
+    principal: PrincipalId,
+    ids: &'a GatewayGuardIds,
+    granted: &'a (dyn Fn(&CapabilityRow, u8) -> anyhow::Result<Option<String>> + Sync),
+) -> GuardSubject<'a> {
+    GuardSubject {
+        principal,
+        channel_instance: claims.channel_instance.as_deref(),
+        judged_hops: claims.guard_hops.unwrap_or(0),
+        conversation_ref: claims.conversation_ref.as_deref().unwrap_or(""),
+        audit_id: ids.audit_id.clone(),
+        audit_via: ids.audit_via.clone(),
+        call_turn_id: claims.turn_id.as_deref(),
+        agent_run: run_of(claims),
+        skip_capability: ids.skip_capability.as_deref(),
+        rejudge_skip: None,
+        granted_delegation: granted,
+        turn: None,
+    }
+}
+
+/// The delegation of a `granted` guard row: a child of the caller's delegation `parent` (same user and context, `via` the guard,
+/// depth + 1); a depth overflow or a mint error is that row's failure (`skip_row`). A guard without `uses` gets none.
+fn granted_minter<'a>(
+    state: &'a GatewayState,
+    claims: &'a DelegationClaims,
+    parent: &'a str,
+) -> impl Fn(&CapabilityRow, u8) -> anyhow::Result<Option<String>> + Sync + 'a {
+    let child_depth = claims.depth.checked_add(1);
+    move |row: &CapabilityRow, hops: u8| -> anyhow::Result<Option<String>> {
+        if row.uses.is_empty() {
+            return Ok(None);
+        }
+        let depth = child_depth.ok_or_else(|| anyhow::anyhow!("delegation depth overflow"))?;
+        mint_child(state, claims, &row.name, depth, parent, Some(hops)).map(Some)
+    }
+}
+
+/// Whether the `/mcp` guards (call phase and result phase alike) judge a call under `claims`. A service-mode call is a capability
+/// acting as itself (C8): guarded as `svc:<capability>` with no channel, unless `KUBECLAW_GATEWAY_SERVICE_GUARDS=off` restores the
+/// old skip. `Err(BadToken)` for a service `via` that is not a capability, which has no audit identity (never audit with "").
+fn guards_apply(state: &GatewayState, claims: &DelegationClaims) -> Result<bool, Reason> {
+    // Exhaustive on purpose: a new delegation mode must choose guarded or not here (compile error), never fall open.
+    match claims.mode {
+        DelegationMode::Service if !state.service_guards => Ok(false),
+        DelegationMode::Service if gateway_guard_ids(claims).audit_id.is_empty() => Err(Reason::BadToken),
+        DelegationMode::Service | DelegationMode::Turn | DelegationMode::Task => Ok(true),
+    }
+}
+
 /// Shows a user-mode `/mcp` call to every `on_tool_call` guard in scope (see `hooks::run_gateway_tool_call_hooks`).
 #[allow(clippy::too_many_arguments)]
 async fn run_mcp_guards(
@@ -628,41 +694,11 @@ async fn run_mcp_guards(
     raw_tool: &str,
     arguments: &Value,
 ) -> anyhow::Result<hooks::ToolCallOutcome> {
-    let GatewayGuardIds { audit_id, audit_via, skip_capability } = gateway_guard_ids(claims);
+    let ids = gateway_guard_ids(claims);
     let parent = extract_token(headers).unwrap_or_default();
-    let child_depth = claims.depth.checked_add(1);
-    // A granted guard gets a child of the caller's delegation (same user and context, `via` the guard, depth + 1); a depth overflow or a
-    // mint error is that row's failure (`skip_row`).
-    let granted = |row: &CapabilityRow, hops: u8| -> anyhow::Result<Option<String>> {
-        if row.uses.is_empty() {
-            return Ok(None);
-        }
-        let depth = child_depth.ok_or_else(|| anyhow::anyhow!("delegation depth overflow"))?;
-        mint_child(state, claims, &row.name, depth, &parent, Some(hops)).map(Some)
-    };
-    let env = GuardEnv {
-        pool: &state.pool,
-        policy: state.policy.as_ref(),
-        keyring: &state.keyring,
-        capabilities: state.capabilities.as_ref(),
-        health: &state.health,
-        token_ttl: delegation_ttl(),
-        identity_token_max_bytes: state.config.identity_token_max_bytes,
-    };
-    let subject = GuardSubject {
-        principal,
-        channel_instance: claims.channel_instance.as_deref(),
-        judged_hops: claims.guard_hops.unwrap_or(0),
-        conversation_ref: claims.conversation_ref.as_deref().unwrap_or(""),
-        audit_id,
-        audit_via,
-        call_turn_id: claims.turn_id.as_deref(),
-        agent_run: run_of(claims),
-        skip_capability: skip_capability.as_deref(),
-        rejudge_skip: None,
-        granted_delegation: &granted,
-        turn: None,
-    };
+    let granted = granted_minter(state, claims, &parent);
+    let env = mcp_guard_env(state);
+    let subject = mcp_guard_subject(claims, principal, &ids, &granted);
     // The guards run inside the request deadline (C10 D5): hold it open by the longest guard budget while they run. The stretch refunds
     // what they did not use, also when this future is dropped (a D7 cancel, a turn end).
     // The budget is computed on the first-pass subject by design: its guards are a superset of the second pass's (the rewriter is left
@@ -999,7 +1035,88 @@ async fn after_charge(
         nested_approval::gate(state, claims, principal, plan, n, &nested_approval::Hold { statically_gated: gated, asked: &asked, rewritten_by: guard_note.as_deref() }).await?;
     }
     // Step 11: the dial.
-    dial_call(state, claims, headers, principal, plan, guard_note, listed).await
+    let dialled = dial_call(state, claims, headers, principal, plan, guard_note.clone(), listed).await?;
+    if !dialled.callee_answered {
+        return Ok(dialled.value);
+    }
+    // The `on_tool_result` guards judge what the callee answered before the caller gets it (a gateway-made result is never shown).
+    result_guard_phase(state, headers, claims, principal, plan, guard_note.as_deref(), dialled.value).await
+}
+
+/// The `on_tool_result` guards over a nested result the callee answered (docs/specs/2026-12-29-v2-nested-result-guards.md 5.1), with
+/// the call phase's selection (`guards_apply`, `mcp_guard_env`, `mcp_guard_subject`). `value` is the result after the structured check,
+/// the nested rules and the rewrite note. A pass returns it; a replacement goes through the nested rules again and keeps the original
+/// `isError`; a withhold (deny, closed failure, ambiguous replace, a withheld replacement) is the fixed text, tagged `guard_refused`; a
+/// result the first rule pass withheld stays the fixed withheld form whatever the guards answered. An infrastructure error is
+/// `Internal` (500, no result). On no path but a pass does `value` reach the caller.
+async fn result_guard_phase(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    claims: &DelegationClaims,
+    principal: PrincipalId,
+    plan: &mut CallPlan,
+    guard_note: Option<&str>,
+    value: Value,
+) -> Result<Value, Early> {
+    match guards_apply(state, claims) {
+        Ok(true) => {}
+        Ok(false) => return Ok(value),
+        // `guard_phase` refused this call before the charge, so it never reaches here; fail closed all the same.
+        Err(reason) => {
+            tracing::error!(reason = reason.code(), "gateway on_tool_result phase reached for an unguardable call; failing closed");
+            return Err(Reason::Internal.into());
+        }
+    }
+    let ids = gateway_guard_ids(claims);
+    let parent = extract_token(headers).unwrap_or_default();
+    let granted = granted_minter(state, claims, &parent);
+    let env = mcp_guard_env(state);
+    let subject = mcp_guard_subject(claims, principal, &ids, &granted);
+    let call = hooks::GatewayResult {
+        tool: &plan.name,
+        capability: &plan.y,
+        raw_tool: &plan.raw,
+        calling_capability: ids.skip_capability.as_deref(),
+        result: &value,
+        scope: &claims.scope,
+    };
+    let guarded = match hooks::run_gateway_tool_result_hooks(&env, &subject, &call).await {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::error!(error = ?e, capability = ?plan.y, "gateway on_tool_result guard phase failed");
+            return Err(Reason::Internal.into());
+        }
+    };
+    // A nested result has no user turn to carry a notice: dropped, never delivered or logged with its text.
+    drop(guarded.notices);
+    let (verdict, second_pass) =
+        super::nested_rules::filter_nested_replacement(state, claims, principal, &plan.name, guarded.verdict).await;
+    let withheld = matches!(verdict, hooks::ToolResultVerdict::Withheld(_));
+    let first_pass = plan.filtered;
+    plan.filtered = first_pass.max(second_pass);
+    let value = guarded_value(value, verdict, first_pass, guard_note);
+    if withheld {
+        return Err(Early::Tagged { value, code: CODE_GUARD_REFUSED, by: Some(RefusedBy::Guard) });
+    }
+    Ok(value)
+}
+
+/// What the caller gets once the result guards decided: the verdict applied, the fixed withheld form when the first rule pass
+/// withheld the result (a guard's replacement never brings text back), then the rewrite note again (a no-op when it already leads).
+fn guarded_value(
+    value: Value,
+    verdict: hooks::ToolResultVerdict,
+    first_pass: crate::output_rules::Filtered,
+    guard_note: Option<&str>,
+) -> Value {
+    let mut value = hooks::apply_verdict(value, verdict);
+    if first_pass == crate::output_rules::Filtered::Withheld {
+        value = crate::output_rules::withheld_value(crate::output_rules::Shape::McpResult);
+    }
+    if let Some(by) = guard_note {
+        hooks::prepend_modified_note(&mut value, by);
+    }
+    value
 }
 
 /// The `tool.started` / `tool.finished` pair of a nested gateway call (spec C2-6). Only a call with a turn id publishes (turn mode and
@@ -1221,14 +1338,11 @@ async fn guard_phase(
     plan: &mut CallPlan,
     can_prompt: bool,
 ) -> Result<(Option<String>, Vec<hooks::AskedGuard>), Early> {
-    // Exhaustive on purpose: a new delegation mode must choose guarded or not here (compile error), never fall open.
-    match claims.mode {
-        DelegationMode::Service if !state.service_guards => return Ok((None, Vec::new())),
+    match guards_apply(state, claims) {
+        Ok(true) => {}
+        Ok(false) => return Ok((None, Vec::new())),
         // The audit identity is `service:<capability>`: a service `via` that is not a capability has none, so never audit with "".
-        DelegationMode::Service if gateway_guard_ids(claims).audit_id.is_empty() => {
-            return Err(refuse(state, principal, &claims.via, "mcp:tools/call", Reason::BadToken, run_of(claims)).await.into());
-        }
-        DelegationMode::Service | DelegationMode::Turn | DelegationMode::Task => {}
+        Err(reason) => return Err(refuse(state, principal, &claims.via, "mcp:tools/call", reason, run_of(claims)).await.into()),
     }
     let outcome = match run_mcp_guards(state, headers, claims, principal, &plan.name, &plan.y, &plan.raw, &plan.arguments).await {
         Ok(o) => o,
@@ -1366,6 +1480,39 @@ fn nested_call_timeout(state: &GatewayState, plan: &CallPlan) -> (Duration, Dura
     (crate::capability::effective_call_timeout(declared, state.capability_tool_timeout_max, default, None), default)
 }
 
+/// What `dial_call` hands back: the result for the caller and whether it is the callee's own answer. Only a callee answer is shown to
+/// the `on_tool_result` guards; a result the gateway made (`capability call failed`, the structured-content mismatch) never is.
+pub(super) struct Dialled {
+    pub(super) value: Value,
+    pub(super) callee_answered: bool,
+}
+
+/// The dial's outcome before the nested rules: `Ok` for an answer, as MCP JSON after the structured check (`callee_answered` false
+/// for a mismatch, whose fixed error the gateway made), `Err` with the fixed `capability call failed` for a failed dial.
+fn dial_answer(y: &str, raw: &str, called: anyhow::Result<crate::capability::CallResult>, listed: &ListedTool) -> Result<Dialled, Value> {
+    match called {
+        Ok(r) => {
+            // C5 policy: the callee's `structuredContent` is forwarded verbatim in every case MCP allows it (no `outputSchema` listed,
+            // a schema that does not compile (fail open), an `isError` result). It is dropped ONLY on a validation mismatch, which is
+            // the fixed isError (the caller never sees the invalid data) that the metric and the activity event count as a callee error.
+            // The isError result already yields callee_error for the metric and the activity event (asserted in tests/gateway_pipeline.rs tools_call_replaces_invalid_structured_content_with_the_fixed_error).
+            let (r, mismatch) = match listed.tool.output_schema.as_ref() {
+                Some(schema) => structured::finish(y, raw, r, Some(schema), &listed.output_check),
+                None => (r, false),
+            };
+            let mut v = json!({"content": r.content, "isError": r.is_error});
+            if let Some(structured) = r.structured_content {
+                v["structuredContent"] = structured;
+            }
+            Ok(Dialled { value: v, callee_answered: !mismatch })
+        }
+        Err(e) => {
+            tracing::warn!(error = ?e, capability = ?y, "gateway tools/call: the callee failed");
+            Err(is_error_result("capability call failed"))
+        }
+    }
+}
+
 /// Step 11: dials the callee with a FRESH identity token and, iff it declares `uses`, a child delegation.
 async fn dial_call(
     state: &GatewayState,
@@ -1375,14 +1522,14 @@ async fn dial_call(
     plan: &mut CallPlan,
     guard_note: Option<String>,
     listed: &ListedTool,
-) -> Result<Value, Early> {
+) -> Result<Dialled, Early> {
     let arguments = std::mem::take(&mut plan.arguments);
     let y = plan.y.as_str();
     let target = match state.capabilities.target_for(&plan.cap.endpoint, plan.cap.upstream.as_ref()) {
         Ok(t) => t,
         Err(e) => {
             tracing::error!(error = ?e, capability = ?y, "gateway tools/call: the transport could not be resolved");
-            return Ok(is_error_result("capability call failed"));
+            return Ok(Dialled { value: is_error_result("capability call failed"), callee_answered: false });
         }
     };
     let upstream = target.is_broker();
@@ -1426,34 +1573,18 @@ async fn dial_call(
         crate::capability::metrics::record_call_timeout(y, extended && in_call);
         return Err(tool_exit(state, claims, principal, plan, CODE_CALL_TIMED_OUT, TEXT_CALL_TIMED_OUT).await);
     }
-    Ok(match called {
-        Ok(r) => {
-            // C5 policy: the callee's `structuredContent` is forwarded verbatim in every case MCP allows it (no `outputSchema` listed,
-            // a schema that does not compile (fail open), an `isError` result). It is dropped ONLY on a validation mismatch, which is
-            // the fixed isError (the caller never sees the invalid data) that the metric and the activity event count as a callee error.
-            // The isError result already yields callee_error for the metric and the activity event (asserted in tests/gateway_pipeline.rs tools_call_replaces_invalid_structured_content_with_the_fixed_error).
-            let (r, _mismatch) = match listed.tool.output_schema.as_ref() {
-                Some(schema) => structured::finish(y, raw, r, Some(schema), &listed.output_check),
-                None => (r, false),
-            };
-            let mut v = json!({"content": r.content, "isError": r.is_error});
-            if let Some(structured) = r.structured_content {
-                v["structuredContent"] = structured;
-            }
-            // Step 13: the nested output rules, after the structured validation and before the caller sees anything.
-            let (filtered_v, filtered) = super::nested_rules::filter_nested(state, claims, principal, &plan.name, v).await;
-            v = filtered_v;
-            plan.filtered = filtered;
-            if let Some(by) = &guard_note {
-                hooks::prepend_modified_note(&mut v, by);
-            }
-            v
-        }
-        Err(e) => {
-            tracing::warn!(error = ?e, capability = ?y, "gateway tools/call: the callee failed");
-            is_error_result("capability call failed")
-        }
-    })
+    let mut dialled = match dial_answer(y, raw, called, listed) {
+        Ok(d) => d,
+        Err(failed) => return Ok(Dialled { value: failed, callee_answered: false }),
+    };
+    // Step 13: the nested output rules, after the structured validation and before the caller (or a result guard) sees anything.
+    let (filtered_v, filtered) = super::nested_rules::filter_nested(state, claims, principal, &plan.name, dialled.value).await;
+    dialled.value = filtered_v;
+    plan.filtered = filtered;
+    if let Some(by) = &guard_note {
+        hooks::prepend_modified_note(&mut dialled.value, by);
+    }
+    Ok(dialled)
 }
 
 /// Resolves once the turn or task a delegation belongs to has ended. Built by [`end_signal`]; `Unpin`, so it can be polled by
@@ -1851,5 +1982,67 @@ mod tests {
         );
         let tool = DelegationClaims { via: "tool:scan".into(), ..svc };
         assert_eq!(gateway_guard_ids(&tool).audit_id, "", "a non-capability service via has no audit id (guard_phase refuses it)");
+    }
+
+    fn listed(output_schema: Option<Value>) -> ListedTool {
+        let tool = McpTool { name: "t".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema, annotations: None };
+        ListedTool { tool, output_check: Arc::new(crate::turn::tools::ToolArgsCheck::default()) }
+    }
+
+    #[test]
+    fn only_the_dial_ok_branch_is_callee_answered() {
+        let answer = |is_error: bool, structured: Option<Value>| {
+            Ok(crate::capability::CallResult { content: json!([{"type": "text", "text": "x"}]), is_error, structured_content: structured })
+        };
+        let d = dial_answer("y", "t", answer(false, Some(json!({"n": 1}))), &listed(None)).unwrap();
+        assert!(d.callee_answered);
+        assert_eq!(d.value, json!({"content": [{"type": "text", "text": "x"}], "isError": false, "structuredContent": {"n": 1}}));
+        assert!(dial_answer("y", "t", answer(true, None), &listed(None)).unwrap().callee_answered, "a callee's own isError answer");
+        let schema = Some(json!({"type": "object", "required": ["n"]}));
+        let valid = dial_answer("y", "t", answer(false, Some(json!({"n": 1}))), &listed(schema.clone())).unwrap();
+        assert!(valid.callee_answered, "a structured answer that matches its schema");
+        let mismatch = dial_answer("y", "t", answer(false, Some(json!({}))), &listed(schema)).unwrap();
+        assert!(!mismatch.callee_answered, "the mismatch error is the gateway's: {}", mismatch.value);
+        assert_eq!(mismatch.value["isError"], true);
+        let failed = dial_answer("y", "t", Err(anyhow::anyhow!("down")), &listed(None)).err().expect("a failed dial is no answer");
+        assert_eq!(failed, is_error_result("capability call failed"));
+    }
+
+    #[test]
+    fn a_result_the_first_rule_pass_withheld_stays_withheld_and_the_note_leads_once() {
+        use crate::output_rules::{withheld_value, Filtered, Shape};
+        let result = || json!({"content": [{"type": "text", "text": "orig"}], "isError": false});
+        let withheld = withheld_value(Shape::McpResult);
+        for verdict in [
+            hooks::ToolResultVerdict::Pass,
+            hooks::ToolResultVerdict::Replaced("new".into()),
+            hooks::ToolResultVerdict::Withheld("tool result withheld by g".into()),
+        ] {
+            assert_eq!(guarded_value(withheld.clone(), verdict.clone(), Filtered::Withheld, None), withheld, "{verdict:?}");
+        }
+        assert_eq!(
+            guarded_value(result(), hooks::ToolResultVerdict::Replaced("new".into()), Filtered::Redacted, None),
+            json!({"content": [{"type": "text", "text": "new"}], "isError": false}),
+            "control: a redacted first pass lets a replacement stand"
+        );
+        let mut noted = result();
+        hooks::prepend_modified_note(&mut noted, "zz");
+        let note = json!({"type": "text", "text": "arguments were modified by guard zz"});
+        assert_eq!(guarded_value(noted.clone(), hooks::ToolResultVerdict::Pass, Filtered::None, Some("zz")), noted, "once");
+        let replaced = guarded_value(noted, hooks::ToolResultVerdict::Replaced("new".into()), Filtered::None, Some("zz"));
+        assert_eq!(replaced["content"], json!([note, {"type": "text", "text": "new"}]));
+    }
+
+    #[tokio::test]
+    async fn the_guards_apply_to_every_mode_but_a_switched_off_service_call() {
+        let turn = turn_claims(uuid::Uuid::nil(), Some("chan"));
+        let svc = parent_claims();
+        assert_eq!(guards_apply(&state(), &turn), Ok(true));
+        assert_eq!(guards_apply(&state(), &DelegationClaims { mode: DelegationMode::Task, ..turn.clone() }), Ok(true));
+        assert_eq!(guards_apply(&state(), &svc), Ok(true));
+        assert_eq!(guards_apply(&state().with_service_guards(false), &svc), Ok(false));
+        assert_eq!(guards_apply(&state().with_service_guards(false), &turn), Ok(true), "the switch is service mode only");
+        let tool = DelegationClaims { via: "tool:scan".into(), ..svc };
+        assert_eq!(guards_apply(&state(), &tool), Err(Reason::BadToken), "no audit identity: refused, never audited with \"\"");
     }
 }

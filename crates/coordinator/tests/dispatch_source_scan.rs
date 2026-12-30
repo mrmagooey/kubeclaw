@@ -657,3 +657,83 @@ fn source_scan_raw_capability_calls_in_the_gateway_are_inside_dial_call() {
     )];
     assert_eq!(raw_call_violations(&bad).len(), 1);
 }
+
+/// The nested result guards: in the gateway's `after_charge`, exactly one `dial_call(` and after it exactly one
+/// `result_guard_phase(`; `result_guard_phase` has no other caller, and `run_gateway_tool_result_hooks(` (defined outside the
+/// gateway) is called inside `gateway/` exactly once, from `result_guard_phase`.
+fn result_guard_violations(gateway: &[File]) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(f) = gateway.iter().find(|f| f.rel == "gateway/mcp.rs") else {
+        return vec!["gateway/mcp.rs not found".into()];
+    };
+    match fn_body(&f.code, "after_charge") {
+        None => out.push("fn after_charge not found".into()),
+        Some((a, b)) => {
+            let body = &f.code[a..=b];
+            let (_, dials) = occurrences(body, "dial_call");
+            let (_, phases) = occurrences(body, "result_guard_phase");
+            if dials.len() != 1 || phases.len() != 1 {
+                out.push(format!(
+                    "after_charge has {} dial_call( and {} result_guard_phase( calls, expected 1 each",
+                    dials.len(),
+                    phases.len()
+                ));
+            } else if phases[0] < dials[0] {
+                out.push("result_guard_phase( comes before dial_call( in after_charge".into());
+            }
+        }
+    }
+    out.extend(stray_calls(
+        gateway,
+        "result_guard_phase",
+        &[("gateway/mcp.rs", "after_charge")],
+    ));
+    let mut hook_calls = 0;
+    for f in gateway {
+        let (_, calls) = occurrences(&f.code, "run_gateway_tool_result_hooks");
+        for c in calls {
+            hook_calls += 1;
+            if !(f.rel == "gateway/mcp.rs" && inside(fn_body(&f.code, "result_guard_phase"), c)) {
+                out.push(format!(
+                    "{}:{}: run_gateway_tool_result_hooks( outside result_guard_phase",
+                    f.rel,
+                    line_of(&f.code, c)
+                ));
+            }
+        }
+    }
+    if hook_calls != 1 {
+        out.push(format!(
+            "run_gateway_tool_result_hooks has {hook_calls} calls in gateway/, expected 1"
+        ));
+    }
+    out
+}
+
+#[test]
+fn source_scan_gateway_result_guards_run_after_the_dial_and_have_one_caller() {
+    let gateway = gateway_only(files());
+    let found = result_guard_violations(&gateway);
+    assert!(found.is_empty(), "{}", found.join("\n"));
+    let src = "async fn dial_call() {}\nasync fn result_guard_phase() { hooks::run_gateway_tool_result_hooks(e) }\nasync fn after_charge() { let d = dial_call(1).await?; result_guard_phase(d).await }\n";
+    assert!(result_guard_violations(&[fake("gateway/mcp.rs", src)]).is_empty());
+    // positive controls: the order swapped, a stray phase call, a stray hook call in another gateway file
+    let swapped = src.replace(
+        "let d = dial_call(1).await?; result_guard_phase(d).await",
+        "result_guard_phase(d).await; dial_call(1).await",
+    );
+    assert_eq!(
+        result_guard_violations(&[fake("gateway/mcp.rs", &swapped)]),
+        vec!["result_guard_phase( comes before dial_call( in after_charge".to_string()]
+    );
+    let stray = format!("{src}async fn other() {{ result_guard_phase(3) }}\n");
+    assert!(!result_guard_violations(&[fake("gateway/mcp.rs", &stray)]).is_empty());
+    let elsewhere = [
+        fake("gateway/mcp.rs", src),
+        fake(
+            "gateway/x.rs",
+            "fn f() { hooks::run_gateway_tool_result_hooks(e) }",
+        ),
+    ];
+    assert_eq!(result_guard_violations(&elsewhere).len(), 2);
+}
