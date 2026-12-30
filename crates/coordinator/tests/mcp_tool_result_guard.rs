@@ -2093,15 +2093,18 @@ async fn a_callee_answer_longer_than_the_default_timeout_keeps_both_stretches() 
 
 /// An `own_runs` result guard is never shown a nested result (a nested call is no inner call of a run) and its budget does not stretch
 /// the request deadline. `gr` (`all`) has a 1 s budget when the stretch is read, before the dial; while the callee holds the dial its
-/// budget is raised to 30 s, so the phase waits for its answer after 8 s: past the 3 s base deadline plus the 2 s stretch `gr` earned,
+/// budget is raised to 30 s, so the phase waits for its answer after 14 s: past the 7 s base deadline plus the 2 s stretch `gr` earned,
 /// so the call ends in a 504 unless another row's budget stretched the deadline. The control makes `own` an `all` row: its 60 s budget
-/// then carries `gr`'s answer.
+/// then carries `gr`'s answer. The unit test of `max_gateway_guard_budget` pins the helper; this one pins that the gateway uses it.
+///
+/// Margins: the dial is bounded by what is left of the deadline less 1 s and refused under 2 s, so the work before the dial has 4 s
+/// (the poll waits that long); `gr` answers 5 s after the unstretched deadline (9 s) and 106 s inside the control's stretched one.
 #[tokio::test]
 async fn an_own_runs_guard_gets_no_nested_result_and_no_deadline_stretch() {
     for own_scope in ["own_runs", "all"] {
         let dial = Arc::new(Gate::new());
         let fake = passes(denies(base(), "gr"), "own")
-            .with_delay(&ep("gr"), Duration::from_secs(8))
+            .with_delay(&ep("gr"), Duration::from_secs(14))
             .with_wait_for("echo", dial.clone());
         let own = GuardDef {
             name: "own",
@@ -2111,13 +2114,13 @@ async fn an_own_runs_guard_gets_no_nested_result_and_no_deadline_stretch() {
             uses: json!({}),
         };
         let w = world_deadline(
-            Duration::from_secs(3),
+            Duration::from_secs(7),
             &[rg("gr", json!({"budget_secs": 1})), own],
             fake,
         )
         .await;
         let pending = tokio::spawn(call_raw(w.addr, w.turn_token.clone()));
-        let until = std::time::Instant::now() + Duration::from_secs(2);
+        let until = std::time::Instant::now() + Duration::from_secs(4);
         while callee_dials(&w) == 0 {
             assert!(
                 std::time::Instant::now() < until,
