@@ -90,6 +90,7 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 - Operator change: the migration `0130_notice_grant.sql` (the table `notice_grant`). The release carries a migration, so it is a `stop` release in active mode: scale the coordinators to 0, apply, scale up (INSTALL "Upgrading to capability notices (migration 0130)"). Upgrade every replica before registering a manifest with `uses.notices`. No new environment variable, RBAC rule, network rule or chart value. Erasing a person or a conversation deletes the matching grants.
 - `GET /v1/notice-grants`, `DELETE /v1/notice-grants/:capability` and `DELETE /v1/notice-grants` let a user list and turn off their own capability notices (a session or an `approvals` key).
 - Capability hooks: the `kubeclaw.on_tool_result` guard input gains the member `structured_content` and, for the result of a nested `/mcp` call, `calling_capability`, `capability`, `raw_tool`, `task_id` and `target_scope`; `turn_kind` gains the value `gateway` (schema `hook-on-tool-result-args`; only a nested result carries the new members, and `structured_content` only with `include_content`). The counter `kubeclaw_gateway_nested_result_notices_dropped_total` counts the notices that guards attached to nested results, which are dropped.
+- SDK (`kubeclaw-capability-sdk`): `OnToolResultArgs` gains six members for a nested result (`calling_capability`, `capability`, `raw_tool`, `task_id`, `target_scope`, `structured_content`); additive, the struct is `#[non_exhaustive]`.
 
 ### Changed
 
