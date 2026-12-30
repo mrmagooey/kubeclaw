@@ -36,7 +36,7 @@
 32.00 capability_upstream 3
 31.00 egress 4
 24.00 attachment_handles 3
-24.00 guard_hooks 8
+32.00 guard_hooks 10
 23.00 parallel_tool_calls 2
 21.00 principal_lifecycle 1
 21.00 tool_call_api 1
@@ -69,7 +69,7 @@
 11.00 matrix 1
 10.00 capability 5
 9.00 group_policy 3
-16.00 mandatory_hook_scope 4
+19.00 mandatory_hook_scope 5
 7.00 public_egress 9
 6.00 admin_login 2
 6.00 audit_admin 2
@@ -186,7 +186,7 @@
 780.00 ha_cross 6 estimate
 300.00 ha_adapters 2 estimate
 0.00 docs_coordinator_ha 8
-240.00 capability_background_runs 5 estimate
+78.00 capability_background_runs 8
 800.00 task_workspaces 3 estimate
 360.00 long_running_tools 1 estimate
 720.00 task_target_scope 7 estimate
