@@ -101,12 +101,14 @@ patches:
           name: KUBECLAW_AGENT_RUN_API
           value: "true"
       # docs/specs/2026-12-02-v2-multi-llm.md: a second provider (Chat Completions on the catalog entry `chat`, fake-llm's /v1/chat/completions) and one
-      # routed model; no test but e2e/tests/llm_routing.rs uses model `fake-openai`, so every other suite sees no change.
+      # routed model; no test but e2e/tests/llm_routing.rs uses model `fake-openai`, so every other suite sees no change. The default provider
+      # `anthropic` is redefined on the prefixed path `/anthropic/v1/messages`, which fake-llm also serves, so the gateway's Messages route is
+      # exercised under a prefix and no test's behaviour changes.
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value:
           name: KUBECLAW_LLM_PROVIDERS
-          value: "openai=openai_chat:chat"
+          value: "anthropic=anthropic:anthropic:/anthropic/v1/messages;openai=openai_chat:chat"
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value:

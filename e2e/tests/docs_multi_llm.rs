@@ -145,7 +145,9 @@ fn the_e2e_overlay_sets_both_variables() {
     let k = read_raw("e2e/manifests/kustomization.yaml");
     assert!(
         k.contains("name: KUBECLAW_LLM_PROVIDERS")
-            && k.contains("value: \"openai=openai_chat:chat\"")
+            && k.contains(
+                "value: \"anthropic=anthropic:anthropic:/anthropic/v1/messages;openai=openai_chat:chat\""
+            )
     );
     assert!(
         k.contains("name: KUBECLAW_MODEL_ROUTES") && k.contains("value: \"fake-openai=openai\"")
