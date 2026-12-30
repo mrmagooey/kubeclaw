@@ -24,9 +24,9 @@ fn section_5o_documents_the_whole_contract() {
     assert_mentions("guide 5o", s, &PAYLOAD_KEYS);
     assert_mentions("guide 5o", s, &[
         "`kubeclaw.on_task_complete`", "`kubeclaw/on_task_complete`",
-        "`completed`, `failed` or `timed_out`",
-        "A cancelled task sends no event",
-        "\"no event\" means \"not finished\"",
+        "`completed`, `failed`, `timed_out` or `cancelled`",
+        "A cancel by anyone is sent",
+        "Check `status`: it may be `cancelled`, and then `end_reason` and `actor` say why and who",
         "`purpose` = `task_event`",
         "`conversation_ref` is empty",
         "no `x-kubeclaw-delegation`",
@@ -111,7 +111,7 @@ fn install_documents_the_migration_the_audit_query_the_retry_and_the_grant() {
         "sensitive",
         "FROM task_event_outbox WHERE delivered_at IS NULL AND gave_up_at IS NULL",
         "`principal_not_active`",
-        "never on a cancelled task",
+        "(a cancel carries `end_reason` and `actor`; an erased user's cancel is not sent)",
         "takes up to 8 due rows per pass and leases each for 150 seconds",
         "ticks every 5 seconds",
         "capped at 1 hour",
@@ -130,6 +130,6 @@ fn the_changelog_the_state_file_and_the_breaking_note_record_the_feature() {
     ]);
     assert_mentions("PROJECT-STATE.md", &read_norm("docs/PROJECT-STATE.md"), &[
         "From the task completion hook, `docs/specs/2026-10-28-v2-task-complete-hook.md`",
-        "principal-to-channel routing", "cancel is not notified", "relaxing D4",
+        "principal-to-channel routing", "A cancel is sent to a notifier as an event with `status` `cancelled`", "relaxing D4",
     ]);
 }

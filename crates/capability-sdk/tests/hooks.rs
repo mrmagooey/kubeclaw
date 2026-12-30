@@ -193,6 +193,45 @@ fn on_tool_result() {
 }
 
 #[test]
+fn a_cancelled_event_parses_with_end_reason_and_actor() {
+    let v = json!({
+        "event": "task_completed", "event_id": UUID, "occurred_at": TS, "task_id": UUID2, "principal": UUID,
+        "status": "cancelled", "end_reason": "tasks_undeclared", "actor": "system", "origin_capability": "c", "origin_tool": null,
+        "channel_instance": "ci", "created_at": TS, "ended_at": TS, "progress_note": null, "description": "d"
+    });
+    let typed = check::<OnTaskCompleteArgs>(SchemaKind::HookOnTaskCompleteArgs, v);
+    assert_eq!(typed.status, TaskStatus::Cancelled);
+    assert_eq!(
+        (typed.end_reason.as_deref(), typed.actor.as_deref()),
+        (Some("tasks_undeclared"), Some("system"))
+    );
+}
+
+#[test]
+fn an_unknown_status_still_parses_as_unknown() {
+    let v = json!({
+        "event": "task_completed", "event_id": UUID, "occurred_at": TS, "task_id": UUID2, "principal": UUID,
+        "status": "paused", "origin_capability": "c", "origin_tool": null, "channel_instance": "ci",
+        "created_at": TS, "ended_at": TS, "progress_note": null, "description": "d"
+    });
+    let typed: OnTaskCompleteArgs = serde_json::from_value(v).unwrap();
+    assert_eq!(typed.status, TaskStatus::Unknown);
+}
+
+#[test]
+fn a_completed_event_has_no_end_reason() {
+    let v = json!({
+        "event": "task_completed", "event_id": UUID, "occurred_at": TS, "task_id": UUID2, "principal": UUID,
+        "status": "completed", "origin_capability": "c", "origin_tool": null, "channel_instance": "ci",
+        "created_at": TS, "ended_at": TS, "progress_note": null, "description": "d"
+    });
+    let typed = check::<OnTaskCompleteArgs>(SchemaKind::HookOnTaskCompleteArgs, v);
+    assert!((typed.end_reason.is_none(), typed.actor.is_none()) == (true, true));
+    let back = serde_json::to_value(&typed).unwrap();
+    assert!(back.get("end_reason").is_none() && back.get("actor").is_none());
+}
+
+#[test]
 fn on_task_complete() {
     let min = json!({
         "event": "task_completed", "event_id": UUID, "occurred_at": TS, "task_id": UUID2, "principal": UUID,

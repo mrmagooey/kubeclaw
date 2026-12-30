@@ -95,6 +95,15 @@ fn cancelled(o: CapabilityCancelOutcome) -> TaskRow {
 #[tokio::test]
 async fn cancel_by_capability_writes_every_column_audit_and_closes_the_notice() {
     let w = world().await;
+    // the cancelling capability declares the task-complete hook: it is told of its own cancel like any other recipient
+    sqlx::query(
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks) \
+         VALUES ('echo', 'registry.example/echo@sha256:' || repeat('0', 64), 'http://echo:8080/mcp', '{}'::text[], \
+                 ARRAY['kubeclaw.on_task_complete'])",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
     let row = cap(&w, "t-1").await;
     let got = cancelled(
         task::cancel_by_capability(&w.pool, "echo", "T-1", Some("the plan changed"))
@@ -126,7 +135,18 @@ async fn cancel_by_capability_writes_every_column_audit_and_closes_the_notice() 
         .await
         .unwrap()
         .is_empty());
-    assert_eq!(count(&w, "SELECT count(*) FROM task_event_outbox").await, 0);
+    let events: Vec<(Uuid, String, String, bool)> = sqlx::query_as(
+        "SELECT o.task_id, o.capability, o.status, o.occurred_at = t.ended_at \
+         FROM task_event_outbox o JOIN task t ON t.id = o.task_id",
+    )
+    .fetch_all(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        events,
+        vec![(row.id.0, "echo".to_string(), "cancelled".to_string(), true)],
+        "one event row, written in the cancelling transaction"
+    );
     // without a reason the note is NULL
     cap(&w, "t-2").await;
     let r = cancelled(

@@ -186,7 +186,7 @@ pub async fn erase_principal(
         {
             crate::task::cap_notice::count(crate::task::cap_notice::Outcome::Skipped, 1);
         }
-        let outcome = kubeclaw_store::task::cancel_task_as(pool, id, actor_id, actor.via())
+        let outcome = kubeclaw_store::task::cancel_task_for_erase(pool, id, actor_id, actor.via())
             .await
             .map_err(internal)?;
         if matches!(outcome, kubeclaw_store::task::CancelTaskOutcome::Cancelled) {

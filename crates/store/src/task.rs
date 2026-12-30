@@ -721,6 +721,10 @@ async fn create_task_inner(
     if let (Some((run, owner, lease)), CreateOutcome::Created(_)) = (run, &outcome) {
         crate::agent_run::insert_in_tx(&mut tx, run, owner, lease).await?;
     }
+    // A start refused at creation is inserted already cancelled: its event is written with it.
+    if let CreateOutcome::Refused { row, .. } = &outcome {
+        crate::task_event_outbox::enqueue_in_tx(&mut tx, row.id.0, None).await?;
+    }
     tx.commit().await?;
     Ok(outcome)
 }
@@ -1513,11 +1517,22 @@ pub enum CancelTaskOutcome {
     NotFound,
 }
 
+/// Whether a cancel writes the task's `on_task_complete` event rows (docs/specs/2026-12-29-v2-task-cancel-events.md 4.1). Only a
+/// principal erase skips them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelEvents {
+    Send,
+    Skip,
+}
+
+/// The tail of every single-task cancel: the caller holds the row lock, so the guarded `UPDATE` moves a running row, and the
+/// event rows (unless `Skip`) are written before the commit, in the same transaction as the status change.
 async fn finish_cancel(
     mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
     id: TaskId,
     status: TaskStatus,
     cancelled_by: &str,
+    events: CancelEvents,
 ) -> anyhow::Result<CancelTaskOutcome> {
     if status != TaskStatus::Running {
         tx.commit().await?;
@@ -1535,6 +1550,9 @@ async fn finish_cancel(
     .bind(cancelled_by)
     .execute(&mut *tx)
     .await?;
+    if events == CancelEvents::Send {
+        crate::task_event_outbox::enqueue_in_tx(&mut tx, id.0, None).await?;
+    }
     tx.commit().await?;
     Ok(CancelTaskOutcome::Cancelled)
 }
@@ -1566,7 +1584,7 @@ pub async fn cancel_owned_task(
     };
     let status = TaskStatus::parse(&status)
         .ok_or_else(|| anyhow::anyhow!("unknown task.status {status:?}"))?;
-    finish_cancel(tx, id, status, &format!("tool:{}", principal.0)).await
+    finish_cancel(tx, id, status, &format!("tool:{}", principal.0), CancelEvents::Send).await
 }
 
 pub async fn admin_cancel_task(
@@ -1577,13 +1595,34 @@ pub async fn admin_cancel_task(
     cancel_task_as(pool, id, actor, "admin").await
 }
 
-/// Unscoped cancel by an actor (`via` `'admin'` or `'self'`): `task.cancelled_by` = `<via>:<actor uuid>`.
-/// `admin_cancel_task` is the `'admin'` wrapper.
+/// Unscoped cancel by an actor (`via` `'admin'`, `'api'` or `'self'`): `task.cancelled_by` = `<via>:<actor uuid>`, and the task's
+/// `on_task_complete` event is written. `admin_cancel_task` is the `'admin'` wrapper. A principal erase uses
+/// [`cancel_task_for_erase`] instead.
 pub async fn cancel_task_as(
     pool: &PgPool,
     id: TaskId,
     actor: PrincipalId,
     via: &str,
+) -> anyhow::Result<CancelTaskOutcome> {
+    cancel_unscoped(pool, id, &format!("{via}:{}", actor.0), CancelEvents::Send).await
+}
+
+/// [`cancel_task_as`] for a principal erase: the same row and outcome, but no `on_task_complete` event is written for a user being
+/// erased (docs/specs/2026-12-29-v2-task-cancel-events.md 4.3).
+pub async fn cancel_task_for_erase(
+    pool: &PgPool,
+    id: TaskId,
+    actor: PrincipalId,
+    via: &str,
+) -> anyhow::Result<CancelTaskOutcome> {
+    cancel_unscoped(pool, id, &format!("{via}:{}", actor.0), CancelEvents::Skip).await
+}
+
+async fn cancel_unscoped(
+    pool: &PgPool,
+    id: TaskId,
+    cancelled_by: &str,
+    events: CancelEvents,
 ) -> anyhow::Result<CancelTaskOutcome> {
     let mut tx = pool.begin().await?;
     let status: Option<String> =
@@ -1596,7 +1635,7 @@ pub async fn cancel_task_as(
     };
     let status = TaskStatus::parse(&status)
         .ok_or_else(|| anyhow::anyhow!("unknown task.status {status:?}"))?;
-    finish_cancel(tx, id, status, &format!("{via}:{}", actor.0)).await
+    finish_cancel(tx, id, status, cancelled_by, events).await
 }
 
 /// Cancels `id` for a capability: like `cancel_task_as`, but `cancelled_by` is the given label, and the same transaction writes
@@ -1634,7 +1673,7 @@ pub async fn cancel_task_labelled(
         .execute(&mut *tx)
         .await?;
     }
-    finish_cancel(tx, id, status, cancelled_by).await
+    finish_cancel(tx, id, status, cancelled_by, CancelEvents::Send).await
 }
 
 /// The `cancelled_by` prefix of a task a capability cancelled itself. Never starts with `self:` (the erase marker of
@@ -1663,7 +1702,8 @@ pub enum CapabilityCancelOutcome {
 
 /// A capability cancels its own running task. The row is found by `(source = 'capability', capability, external_key)`, not
 /// erased, and locked. One transaction writes the cancelled row (delivery pending, so the user hears of it through the same
-/// queue as a timeout; the capability's own notice closed, so it is never told of its own cancel) and one `authz_audit` row.
+/// queue as a timeout; the capability's own notice closed, so it is never told of its own cancel), one `authz_audit` row and the
+/// task's `on_task_complete` event rows.
 /// `note` is the reason as the output rules left it; it is not validated here beyond the table CHECK.
 pub async fn cancel_by_capability(
     pool: &PgPool,
@@ -1705,6 +1745,7 @@ pub async fn cancel_by_capability(
     .bind(via_label("capability", capability))
     .execute(&mut *tx)
     .await?;
+    crate::task_event_outbox::enqueue_in_tx(&mut tx, id, None).await?;
     tx.commit().await?;
     Ok(CapabilityCancelOutcome::Cancelled(TaskRow::try_from(raw)?))
 }
@@ -1882,12 +1923,29 @@ pub async fn timeout_overdue(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<Ta
     Ok(ids.into_iter().map(TaskId).collect())
 }
 
+/// The `ev` and `ins` CTEs of a batch cancel (docs/specs/2026-12-29-v2-task-cancel-events.md 4.1): one `event_id` per cancelled task
+/// and one `task_event_outbox` row per capability declaring `on_task_complete`, `status` `cancelled`, `occurred_at = ended_at`, no
+/// result, nothing for a parent-linked child. `upd` must return `id`, `principal`, `ended_at` and `parent_task_id`;
+/// `$<hooks_param>` is bound to `task_event_outbox::hook_names()`. Written in the statement that moves the tasks.
+fn cancel_event_ctes(hooks_param: u8) -> String {
+    format!(
+        "ev AS (SELECT id, gen_random_uuid() AS event_id FROM upd), \
+         ins AS ( \
+             INSERT INTO task_event_outbox (event_id, task_id, principal, capability, status, occurred_at) \
+             SELECT ev.event_id, upd.id, upd.principal, m.name, 'cancelled', upd.ended_at \
+             FROM upd JOIN ev ON ev.id = upd.id JOIN capability_manifest m ON m.upstream IS NULL AND m.hooks && ${hooks_param}::text[] \
+             WHERE upd.parent_task_id IS NULL)"
+    )
+}
+
 /// Sweeper step 2: up to `limit` running tasks whose capability manifest is gone, or no longer declares
 /// `uses.tasks` (final fix E), are cancelled (`system:capability_removed` / `system:tasks_undeclared`), audited
 /// with a NULL principal in the same statement. Batched and `SKIP LOCKED` like `timeout_overdue`: a row another
-/// transaction holds is left for the next tick, and a backlog is drained over several ticks.
+/// transaction holds is left for the next tick, and a backlog is drained over several ticks. Writes each task's event rows in the
+/// same statement.
 pub async fn cancel_removed_capabilities(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
-    let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+    let hooks = crate::task_event_outbox::hook_names();
+    let ids: Vec<uuid::Uuid> = sqlx::query_scalar(&format!(
         "WITH due AS ( \
              SELECT id FROM task \
              WHERE status = 'running' AND source = 'capability' \
@@ -1901,14 +1959,17 @@ pub async fn cancel_removed_capabilities(pool: &PgPool, limit: i64) -> anyhow::R
                     cancel_reason = CASE WHEN EXISTS (SELECT 1 FROM capability_manifest m WHERE m.name = task.capability) \
                                          THEN 'tasks_undeclared' ELSE 'capability_removed' END \
              FROM due WHERE task.id = due.id \
-             RETURNING task.id, task.capability, task.cancel_reason), \
+             RETURNING task.id, task.capability, task.cancel_reason, task.principal, task.ended_at, task.parent_task_id), \
          aud AS ( \
              INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
              SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
-                    'task cancelled by system: ' || cancel_reason, 'capability:' || capability FROM upd) \
+                    'task cancelled by system: ' || cancel_reason, 'capability:' || capability FROM upd), \
+         {} \
          SELECT id FROM upd",
-    )
+        cancel_event_ctes(2)
+    ))
     .bind(limit)
+    .bind(&hooks[..])
     .fetch_all(pool)
     .await?;
     Ok(ids.len() as u64)
@@ -2074,8 +2135,10 @@ pub async fn mark_job_reaped(pool: &PgPool, id: TaskId) -> anyhow::Result<bool> 
 /// the same statement, exactly like `cancel_removed_capabilities`. A re-registration with a new digest or narrowed
 /// `uses` does NOT cancel (D7): only the declaration matters.
 /// Ends the registry rows of the `job` tasks it moves in the same statement; `limit` is silently clamped to `egress::MAX_END_BATCH`.
+/// Writes each task's event rows in the same statement.
 pub async fn cancel_removed_tools(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
-    let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+    let hooks = crate::task_event_outbox::hook_names();
+    let ids: Vec<uuid::Uuid> = sqlx::query_scalar(&format!(
         "WITH due AS ( \
              SELECT id FROM task \
              WHERE status = 'running' AND source = 'job' \
@@ -2089,16 +2152,19 @@ pub async fn cancel_removed_tools(pool: &PgPool, limit: i64) -> anyhow::Result<u
                     cancel_reason = CASE WHEN EXISTS (SELECT 1 FROM tool_manifest m WHERE m.name = task.capability) \
                                          THEN 'background_undeclared' ELSE 'tool_removed' END \
              FROM due WHERE task.id = due.id \
-             RETURNING task.id, task.capability, task.cancel_reason), \
+             RETURNING task.id, task.capability, task.cancel_reason, task.principal, task.ended_at, task.parent_task_id), \
          ended AS (UPDATE egress_workload w SET ended_at = now() FROM upd \
                    WHERE w.job_id = upd.id AND w.ended_at IS NULL), \
          aud AS ( \
              INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
              SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
-                    'task cancelled by system: ' || cancel_reason, 'tool:' || capability FROM upd) \
+                    'task cancelled by system: ' || cancel_reason, 'tool:' || capability FROM upd), \
+         {} \
          SELECT id FROM upd",
-    )
+        cancel_event_ctes(2)
+    ))
     .bind(limit.min(crate::egress::MAX_END_BATCH as i64))
+    .bind(&hooks[..])
     .fetch_all(pool)
     .await?;
     Ok(ids.len() as u64)
@@ -2110,8 +2176,10 @@ pub async fn cancel_removed_tools(pool: &PgPool, limit: i64) -> anyhow::Result<u
 /// `SKIP LOCKED`, audited with a NULL principal in the same
 /// statement, exactly like `cancel_removed_tools`. Capability rows are not touched (their delivery is refused).
 /// Ends the registry rows of the `job` tasks it moves in the same statement; `limit` is silently clamped to `egress::MAX_END_BATCH`.
+/// Writes each task's event rows in the same statement.
 pub async fn cancel_disabled_principal_jobs(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
-    let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+    let hooks = crate::task_event_outbox::hook_names();
+    let ids: Vec<uuid::Uuid> = sqlx::query_scalar(&format!(
         "WITH due AS ( \
              SELECT t.id FROM task t \
              WHERE t.status = 'running' AND t.source IN ('job', 'agent') \
@@ -2121,16 +2189,19 @@ pub async fn cancel_disabled_principal_jobs(pool: &PgPool, limit: i64) -> anyhow
              UPDATE task SET status = 'cancelled', ended_at = now(), \
                     cancelled_by = 'system:principal_disabled', cancel_reason = 'principal_disabled' \
              FROM due WHERE task.id = due.id \
-             RETURNING task.id, task.capability, task.source, task.cancel_reason), \
+             RETURNING task.id, task.capability, task.source, task.cancel_reason, task.principal, task.ended_at, task.parent_task_id), \
          ended AS (UPDATE egress_workload w SET ended_at = now() FROM upd \
                    WHERE upd.source = 'job' AND w.job_id = upd.id AND w.ended_at IS NULL), \
          aud AS ( \
              INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
              SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
-                    'task cancelled by system: ' || cancel_reason, CASE WHEN source = 'agent' THEN 'agent:' ELSE 'tool:' END || capability FROM upd) \
+                    'task cancelled by system: ' || cancel_reason, CASE WHEN source = 'agent' THEN 'agent:' ELSE 'tool:' END || capability FROM upd), \
+         {} \
          SELECT id FROM upd",
-    )
+        cancel_event_ctes(2)
+    ))
     .bind(limit.min(crate::egress::MAX_END_BATCH as i64))
+    .bind(&hooks[..])
     .fetch_all(pool)
     .await?;
     Ok(ids.len() as u64)
@@ -2138,17 +2209,22 @@ pub async fn cancel_disabled_principal_jobs(pool: &PgPool, limit: i64) -> anyhow
 
 /// Ends ONE running task as cancelled by the system (`system:<reason>`), unaudited: the caller is undoing its own half-finished
 /// start (an agent run whose `agent_run` row could not be written), so the task never runs or delivers. `true` when it moved.
+/// Its event rows are written in the same statement: a notifier watching every task of the user hears of it.
 pub async fn cancel_task_system(pool: &PgPool, id: TaskId, reason: &'static str) -> anyhow::Result<bool> {
-    let moved: i64 = sqlx::query_scalar(
+    let hooks = crate::task_event_outbox::hook_names();
+    let moved: i64 = sqlx::query_scalar(&format!(
         "WITH upd AS ( \
              UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:' || $2::text, cancel_reason = $2 \
-             WHERE id = $1 AND status = 'running' RETURNING id, source), \
+             WHERE id = $1 AND status = 'running' RETURNING id, source, principal, ended_at, parent_task_id), \
          ended AS (UPDATE egress_workload w SET ended_at = now() FROM upd \
-                   WHERE upd.source = 'job' AND w.job_id = upd.id AND w.ended_at IS NULL) \
+                   WHERE upd.source = 'job' AND w.job_id = upd.id AND w.ended_at IS NULL), \
+         {} \
          SELECT count(*) FROM upd",
-    )
+        cancel_event_ctes(3)
+    ))
     .bind(id.0)
     .bind(reason)
+    .bind(&hooks[..])
     .fetch_one(pool)
     .await?;
     Ok(moved == 1)
@@ -2955,5 +3031,25 @@ mod own_list_tests {
         assert!(body.contains("status.map_or(\"TRUE\", OwnListStatus::clause)"));
         assert_eq!(body.matches("{}").count(), 1);
         assert_eq!(body.matches("format!").count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod cancel_event_ctes_tests {
+    use super::cancel_event_ctes;
+
+    /// The text the batch sweeps embed, whitespace collapsed: the two CTEs of `timeout_overdue` with status `cancelled`, the hooks
+    /// array at the named parameter, and nothing else.
+    #[test]
+    fn cancel_event_ctes_is_the_ev_and_ins_ctes_and_nothing_else() {
+        let text = cancel_event_ctes(7).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            text,
+            "ev AS (SELECT id, gen_random_uuid() AS event_id FROM upd), ins AS ( \
+             INSERT INTO task_event_outbox (event_id, task_id, principal, capability, status, occurred_at) \
+             SELECT ev.event_id, upd.id, upd.principal, m.name, 'cancelled', upd.ended_at \
+             FROM upd JOIN ev ON ev.id = upd.id JOIN capability_manifest m ON m.upstream IS NULL AND m.hooks && $7::text[] \
+             WHERE upd.parent_task_id IS NULL)"
+        );
     }
 }

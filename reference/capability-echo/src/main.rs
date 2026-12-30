@@ -89,7 +89,7 @@ fn record_task_complete(log: &Mutex<Vec<Value>>, arguments: &Value, purpose: Opt
     else {
         return error_result("task completion call needs string event_id, task_id, principal and status".into());
     };
-    if !["completed", "failed", "timed_out"].contains(&status) {
+    if !["completed", "failed", "timed_out", "cancelled"].contains(&status) {
         return error_result(format!("unknown task status {status:?}"));
     }
     let mut keys: Vec<&str> = arguments.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
@@ -99,6 +99,7 @@ fn record_task_complete(log: &Mutex<Vec<Value>>, arguments: &Value, purpose: Opt
         "event_id": event_id, "task_id": task_id, "principal": principal, "status": status,
         "origin_capability": arguments.get("origin_capability"), "origin_tool": arguments.get("origin_tool"),
         "channel_instance": arguments.get("channel_instance"), "description": arguments.get("description"),
+        "end_reason": arguments.get("end_reason"), "actor": arguments.get("actor"),
         "result_chars": arguments.get("result").and_then(Value::as_str).map(|s| s.chars().count()),
         "result_truncated": arguments.get("result_truncated"),
         "payload_keys": keys, "purpose": purpose, "token_principal": token_principal,
@@ -996,7 +997,7 @@ fn slash_tools_list() -> Value {
             },
             {
                 "name": "kubeclaw/on_task_complete",
-                "description": "Reserved hook (task completion): a background task ended (completed, failed or timed_out; never cancelled). Needs a task_event token. This vehicle only records what it is told. Trigger (the description always matches; the result only with include_result in hook_config): text containing `notice-me` also returns _meta[\"kubeclaw/notice\"] (a fixed text; `notice-me-long` returns 600 characters), never changing a verdict. Never offered to the model.",
+                "description": "Reserved hook (task completion): a background task ended (completed, failed, timed_out or cancelled; a cancelled one carries end_reason and actor and no result). Needs a task_event token. This vehicle only records what it is told. Trigger (the description always matches; the result only with include_result in hook_config): text containing `notice-me` also returns _meta[\"kubeclaw/notice\"] (a fixed text; `notice-me-long` returns 600 characters), never changing a verdict. Never offered to the model.",
                 "inputSchema": {"type": "object"}
             },
             {
@@ -3949,9 +3950,29 @@ mod tests {
     }
 
     #[test]
+    fn echo_records_a_cancelled_event_with_its_end_reason_and_actor() {
+        let log = Mutex::new(Vec::new());
+        let mut a = task_args("cancelled");
+        a["end_reason"] = json!("capability_removed");
+        a["actor"] = json!("system");
+        assert_eq!(record_task_complete(&log, &a, Some("task_event"), "p-1", &json!({}))["isError"], false);
+        record_task_complete(&log, &task_args("completed"), Some("task_event"), "p-1", &json!({}));
+        let got: Vec<Value> = serde_json::from_str(events_result(&log)["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!((got[0]["status"].as_str(), got[0]["end_reason"].as_str(), got[0]["actor"].as_str()), (Some("cancelled"), Some("capability_removed"), Some("system")));
+        assert!(got[1]["end_reason"].is_null() && got[1]["actor"].is_null());
+    }
+
+    #[test]
+    fn echo_still_refuses_an_unknown_status() {
+        let log = Mutex::new(Vec::new());
+        assert_eq!(record_task_complete(&log, &task_args("running"), Some("task_event"), "p", &json!({}))["isError"], true);
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn a_malformed_or_unknown_status_task_completion_is_an_error_result_and_the_log_is_bounded() {
         let log = Mutex::new(Vec::new());
-        for bad in [json!({}), json!({"event_id": "e", "task_id": "t", "principal": "p"}), task_args("cancelled"), task_args("running")] {
+        for bad in [json!({}), json!({"event_id": "e", "task_id": "t", "principal": "p"}), task_args("running")] {
             let r = record_task_complete(&log, &bad, Some("task_event"), "p", &json!({}));
             assert_eq!(r["isError"], true, "{bad}");
         }

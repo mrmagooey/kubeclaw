@@ -4,8 +4,8 @@
 //! gate lists, and the words the public docs avoid. No cluster: string presence in the shipped docs, whitespace-normalised.
 mod support_docs;
 use support_docs::{
-    assert_absent, assert_mentions, assert_table_row, highest_risk, normalise, read_norm, read_raw,
-    repo_root, risk_exists,
+    assert_absent, assert_mentions, assert_table_row, normalise, read_norm, read_raw, repo_root,
+    risk_exists,
 };
 
 const ADMIN: &str = "docs/ADMIN-API.md";
@@ -289,9 +289,8 @@ fn project_state_has_the_row_the_bullet_and_the_risks() {
         raw.lines().any(|l| l.starts_with(RISK_610)),
         "risk 610 starts a line"
     );
-    assert_eq!(highest_risk(&raw), 610);
+    // the highest-risk pin belongs to the newest change (docs_cancel_events.rs)
     assert!(risk_exists(&raw, 609) && risk_exists(&raw, 610));
-    assert!(!risk_exists(&raw, 611), "risk 611 stays unused");
 }
 
 #[test]

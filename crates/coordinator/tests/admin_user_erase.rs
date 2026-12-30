@@ -686,6 +686,10 @@ async fn erase_cancels_the_targets_running_background_job_so_the_reaper_deletes_
     insert_channel(&pool, "c1").await;
     let victim = seed_local_user(&pool, "victim", "correct-horse-battery-318").await;
     let running = job(&pool, victim, "r-job").await;
+    // a capability that declares the completion hook: a cancel by anything but the erase would give it an event row
+    sqlx::query("INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks) VALUES ('notifier', $1, 'http://notifier.invalid/mcp', '{}'::text[], ARRAY['kubeclaw.on_task_complete'])")
+        .bind(format!("registry.example/notifier@sha256:{}", "0".repeat(64)))
+        .execute(&pool).await.unwrap();
     set_status(&pool, "victim", "disabled").await;
     let addr = spawn_admin(
         pool.clone(),
@@ -706,6 +710,14 @@ async fn erase_cancels_the_targets_running_background_job_so_the_reaper_deletes_
             .await
             .unwrap();
     assert_eq!(status, "cancelled");
+    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM task_event_outbox WHERE task_id = $1")
+        .bind(running)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    // smoke check only: the erase deletes the user's undelivered rows either way, so this holds even if a sending cancel ran;
+    // the scans in task_cancel_paths_scan.rs and cap_notice_writers.rs are what pin the erase call.
+    assert_eq!(events, 0, "the erase cancels without an event");
     assert!(
         by.as_deref().unwrap().starts_with("admin:"),
         "cancelled through the admin task-cancel path, got {by:?}"
