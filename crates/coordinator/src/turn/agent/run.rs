@@ -442,8 +442,9 @@ async fn refused_before_call(deps: &TurnDeps, adm: &AgentAdmission, state: &RunS
 }
 
 /// A run never starts a model call at or past its deadline: it ends `TimedOut` with its last text, as its deadline's timer ends it.
-/// That timer alone does not suffice: `timeout_at` polls the run before the timer, so a run that waited on something ending at the
-/// same instant (a nested run bounded by this run's deadline) could otherwise go on to call the model, and even finish, after it.
+/// The timer alone does not suffice: it fires only when the runtime next processes timers, so under load a run can keep going briefly
+/// past its deadline (for example after a nested run bounded by the same deadline returned) and call the model, or even finish, after
+/// it. Reading the clock here closes that.
 fn past_deadline(state: &RunState, deadline: tokio::time::Instant) -> Option<(RunStatus, String)> {
     (tokio::time::Instant::now() >= deadline).then(|| (RunStatus::TimedOut, state.last_text.clone()))
 }
