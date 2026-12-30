@@ -1897,7 +1897,6 @@ fn task_complete_args_accept_and_reject() {
         ("event_id", json!("not-a-uuid")),
         ("task_id", json!(7)),
         ("principal", json!("x")),
-        ("status", json!("cancelled")),
         ("status", json!("running")),
         ("occurred_at", json!("yesterday")),
         ("channel_instance", json!(null)),
@@ -1916,6 +1915,51 @@ fn task_complete_args_accept_and_reject() {
         b.as_object_mut().unwrap().remove(k);
         assert!(validate(K, &b).is_err(), "{k} is required");
     }
+}
+
+#[test]
+fn a_cancelled_payload_requires_both_members_and_no_other_status_may_carry_them() {
+    use kubeclaw_proto::SchemaKind::HookOnTaskCompleteArgs as K;
+    let cancelled = || {
+        let mut b = task_complete();
+        b["status"] = json!("cancelled");
+        b["end_reason"] = json!("capability_removed");
+        b["actor"] = json!("system");
+        b
+    };
+    assert!(validate(K, &cancelled()).is_ok());
+    for k in ["end_reason", "actor"] {
+        let mut b = cancelled();
+        b.as_object_mut().unwrap().remove(k);
+        assert!(validate(K, &b).is_err(), "cancelled without {k}");
+    }
+    for status in ["completed", "failed", "timed_out"] {
+        for (k, v) in [("end_reason", "cancelled"), ("actor", "user")] {
+            let mut b = task_complete();
+            b["status"] = json!(status);
+            b[k] = json!(v);
+            assert!(validate(K, &b).is_err(), "{status} with {k}");
+        }
+    }
+    for r in ["cancelled", "capability_removed", "tasks_undeclared", "conversation_deleted", "refused", "other"] {
+        let mut b = cancelled();
+        b["end_reason"] = json!(r);
+        assert!(validate(K, &b).is_ok(), "{r}");
+    }
+    for a in ["user", "operator", "capability", "system"] {
+        let mut b = cancelled();
+        b["actor"] = json!(a);
+        assert!(validate(K, &b).is_ok(), "{a}");
+    }
+    for (k, v) in [("end_reason", "deadline"), ("end_reason", "nope"), ("actor", "nobody")] {
+        let mut b = cancelled();
+        b[k] = json!(v);
+        assert!(validate(K, &b).is_err(), "{k}={v}");
+    }
+    let mut extra = cancelled();
+    extra["future_field"] = json!(1);
+    extra["result"] = json!("text");
+    assert!(validate(K, &extra).is_ok(), "unknown keys and a result still validate; the worker never sends a result");
 }
 
 #[test]

@@ -172,6 +172,8 @@ pub enum TaskStatus {
     Failed,
     /// The task timed out.
     TimedOut,
+    /// The task was cancelled; `end_reason` and `actor` say why and by whom.
+    Cancelled,
     /// A value this version of the SDK does not know (a newer coordinator sent it); serialises as `unknown`.
     #[serde(other)]
     Unknown,
@@ -434,6 +436,13 @@ pub struct OnTaskCompleteArgs {
     /// Whether `result` was truncated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_truncated: Option<bool>,
+    /// Why the task was cancelled (`cancelled`, `capability_removed`, `tasks_undeclared`, `conversation_deleted`, `refused` or
+    /// `other`); present exactly when `status` is `cancelled`. Kept a string so a newer value still parses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_reason: Option<String>,
+    /// Who cancelled the task (`user`, `operator`, `capability` or `system`); present exactly when `status` is `cancelled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
 /// The arguments of a principal-lifecycle hook (`on_principal_disabled`, `on_principal_enabled`, `on_principal_erased`).
