@@ -96,6 +96,7 @@ fn the_author_guide_says_a_cancel_is_sent_and_how_to_read_it() {
             "when the task becomes `completed`, `failed`, `timed_out` or `cancelled`",
             "A cancel by anyone is sent",
             "except when the user is erased: an erased user is never told",
+            "The tasks of a deleted channel instance are the other exception: their rows are given up `channel_missing`, like a completion after its channel is gone, so you are not told of them",
             "Check `status`: it may be `cancelled`, and then `end_reason` and `actor` say why and who",
             "always `\"task_completed\"` (one name for all four statuses)",
             "`completed`, `failed`, `timed_out` or `cancelled`, read from the task at delivery time",
@@ -141,7 +142,7 @@ fn the_author_guide_says_a_cancel_is_sent_and_how_to_read_it() {
         "guide cancellation section",
         &guide,
         &[
-            "A cancel is also told to a notifier: every capability that declares `kubeclaw.on_task_complete` is sent it as a hook event",
+            "A cancel is also told to a notifier (except for an erased user): every capability that declares `kubeclaw.on_task_complete` is sent it as a hook event",
             "is told when a task completed, failed, timed out or was cancelled (a cancel carries `end_reason` and `actor`)",
         ],
     );
@@ -218,8 +219,14 @@ fn the_hook_spec_marks_each_amended_statement_and_carries_the_dated_note() {
         "- **Cancel is not notified (T2).**",
     ] {
         let line = row_of(&raw, prefix);
+        // the T2 line is a table row: the mark sits in its last real cell, before the closing pipe
+        let want = if prefix == "| T2 |" {
+            format!("{AMENDED} |")
+        } else {
+            AMENDED.to_string()
+        };
         assert!(
-            normalise(line).ends_with(&normalise(AMENDED)),
+            normalise(line).ends_with(&normalise(&want)),
             "the line starting {prefix:?} lacks the amendment mark"
         );
     }
@@ -281,6 +288,10 @@ fn project_state_has_the_row_the_bullet_the_replaced_bullet_and_the_risks() {
             "{risk:?} starts a line"
         );
     }
+    assert!(
+        normalise(&raw).contains("a user at its running-task limit, or an anonymous sender in a public channel, produces one per refused start"),
+        "risk 611 names the anonymous refused start"
+    );
     assert_eq!(highest_risk(&raw), 612);
     assert!(risk_exists(&raw, 611) && risk_exists(&raw, 612));
     assert!(!risk_exists(&raw, 613), "risk 613 stays unused");
@@ -515,5 +526,29 @@ fn requirement_ids_appear_only_in_the_spec_and_this_file() {
             && !is_requirement_id("CE")
             && !is_requirement_id("CE0")
             && !is_requirement_id("CEO")
+    );
+}
+
+#[test]
+fn the_channel_instance_delete_is_stated_as_given_up_and_5g_names_the_erase_exception() {
+    let spec = read_norm("docs/specs/2026-12-29-v2-task-cancel-events.md");
+    assert_mentions(
+        "cancel events spec",
+        &spec,
+        &[
+            "| A conversation erase or delete | trigger `cancel_tasks_of_conversation` | sent (`conversation_deleted`, `user`) |",
+            "| A channel-instance delete (cascade) | trigger `cancel_tasks_of_conversation` | row written, then given up `channel_missing`",
+        ],
+    );
+    assert_absent(
+        "cancel events spec",
+        &spec,
+        &["erase, delete or channel cascade"],
+    );
+    let guide = read_norm(GUIDE);
+    assert_mentions(
+        "guide",
+        &guide,
+        &["A cancel is also told to a notifier (except for an erased user): every capability that declares `kubeclaw.on_task_complete`"],
     );
 }

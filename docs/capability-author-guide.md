@@ -1461,7 +1461,7 @@ started a task does NOT cancel the task. You are told with one JSON-RPC notifica
 
 A notice about a user whose data was erased is not sent (no identity token is minted for an erased user), while a user who is only disabled is still told, because the notice concerns your own task. It is not sent at all when the coordinator has no keyring. A notice that was not delivered within 24 hours is dropped and you learn of the end from the late completion's `409`. Stop the
 work if you can. Removing `uses.tasks` from your manifest cancels your running tasks too (you are told the same way). You are not guaranteed the notice; a late completion is the reliable signal (409). Side effects
-already in flight may complete, so make them idempotent or compensating. A cancel is also told to a notifier: every capability that declares `kubeclaw.on_task_complete` is sent it as a hook event with `status` `cancelled` and the same `end_reason` and `actor` ([section 5o](#5o-task-completion-hook-out-of-band-notification)).
+already in flight may complete, so make them idempotent or compensating. A cancel is also told to a notifier (except for an erased user): every capability that declares `kubeclaw.on_task_complete` is sent it as a hook event with `status` `cancelled` and the same `end_reason` and `actor` ([section 5o](#5o-task-completion-hook-out-of-band-notification)).
 
 ### Limits
 
@@ -2629,7 +2629,7 @@ task's identity, that a task ended. Design: `docs/specs/2026-10-28-v2-task-compl
 
 **When it fires.** Once per task, when the task becomes `completed`, `failed`, `timed_out` or `cancelled`, for every registered capability that declares the
 hook, in the same database transaction as the status change. A cancel by anyone is sent (the user, an operator, the capability itself, the system,
-a conversation delete, a task refused when it was created), except when the user is erased: an erased user is never told. Check `status`: it may be `cancelled`,
+a conversation delete, a task refused when it was created), except when the user is erased: an erased user is never told. The tasks of a deleted channel instance are the other exception: their rows are given up `channel_missing`, like a completion after its channel is gone, so you are not told of them. Check `status`: it may be `cancelled`,
 and then `end_reason` and `actor` say why and who. A notifier that treats every event as a completion would announce a cancelled task as done. It is
 not retroactive: a capability registered after a task ended is not told, and there is no replay. The task may have been started by your own
 capability or by a registry tool Job; `origin_capability` is the capability name, or the TOOL name for a Job. The hook is never offered to the

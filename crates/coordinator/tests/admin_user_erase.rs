@@ -715,6 +715,8 @@ async fn erase_cancels_the_targets_running_background_job_so_the_reaper_deletes_
         .fetch_one(&pool)
         .await
         .unwrap();
+    // smoke check only: the erase deletes the user's undelivered rows either way, so this holds even if a sending cancel ran;
+    // the scans in task_cancel_paths_scan.rs and cap_notice_writers.rs are what pin the erase call.
     assert_eq!(events, 0, "the erase cancels without an event");
     assert!(
         by.as_deref().unwrap().starts_with("admin:"),
