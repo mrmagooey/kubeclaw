@@ -273,13 +273,27 @@ mod tests {
         .await
         .unwrap();
         let times = times.into_inner().unwrap();
+        // The jitter is random, so the count is bounded by the schedule itself: every wait at its longest (jitter 1) gives the
+        // fewest dials, every wait at its shortest (jitter 0) the most. Both include the immediate first dial.
+        let dials_within = |jitter: f64| {
+            let (mut at, mut n) = (Duration::ZERO, 1usize);
+            loop {
+                at += backoff(n as u32 - 1, jitter);
+                if at >= Duration::from_secs(300) {
+                    return n;
+                }
+                n += 1;
+            }
+        };
+        let (fewest, most) = (dials_within(1.0), dials_within(0.0));
+        assert_eq!((fewest, most), (15, 25), "the schedule's bounds");
         assert!(
-            times.len() >= 10,
+            times.len() >= fewest,
             "it keeps redialling: {} dials",
             times.len()
         );
         assert!(
-            times.len() <= 20,
+            times.len() <= most,
             "no tight loop: {} dials in 300 s",
             times.len()
         );

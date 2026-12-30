@@ -585,6 +585,34 @@ async fn while_the_argument_audit_row_cannot_be_written_no_arguments_are_deliver
 }
 
 #[tokio::test]
+async fn an_approval_whose_arguments_cannot_be_read_is_not_announced() {
+    // The run still reads as waiting on the approval, but its arguments are no longer readable because the approval expired. This
+    // covers the expired path deterministically; the race (the run moving on between the stream's read of the run and of the
+    // approval) takes the same branch but is not timed here. No `approval.created` without arguments, and no audit row.
+    let w = world().await;
+    let (run, approval) = w.parked(RunKind::Agent, Some(&w.starter)).await;
+    sqlx::query(
+        "UPDATE approval_request SET expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(approval)
+    .execute(w.pool())
+    .await
+    .unwrap();
+    let mut sse = w
+        .open(&w.starter.1, &format!("/v1/agent-runs/{run}/events"))
+        .await;
+    assert_eq!(sse.next().await.name, "snapshot");
+    // Several polls (40 ms each) look at the run while it still reads as waiting on the expired approval; none may announce it.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    set_status(w.pool(), run, "completed").await;
+    let rest = until_closed(&mut sse).await;
+    let names: Vec<_> = rest.iter().map(|f| f.name.as_str()).collect();
+    assert!(!names.contains(&"approval.created"), "{names:?}");
+    assert_eq!(names.last(), Some(&"run.updated"), "{names:?}");
+    assert!(rows_for(&w, approval).await.is_empty());
+}
+
+#[tokio::test]
 async fn run_stream_ids_are_a_namespace_of_their_own_and_a_resume_is_a_reset_with_a_reason() {
     let w = world().await;
     let run = insert_run(w.pool(), "alice", RunKind::Agent, None).await;
