@@ -136,6 +136,38 @@ struct Warm {
     vanishing: HashMap<String, u32>,
     /// `warm_exec` stays in flight (after recording the call) until this gate opens.
     exec_gate: Option<Arc<Gate>>,
+    /// The `/work/out` tree of each pod, the files the next `warm_exec` calls drop, and the toggles of the out operations.
+    out: OutState,
+}
+
+/// One file of a fake pod's `/work/out`. A rewrite gets a new inode and modification time, as on a real filesystem.
+#[derive(Clone)]
+struct OutFile {
+    bytes: Vec<u8>,
+    ino: u64,
+    mtime_ns: i64,
+}
+
+#[derive(Default)]
+struct OutState {
+    trees: HashMap<String, std::collections::BTreeMap<String, OutFile>>,
+    /// Files the next `warm_exec` calls leave behind, one entry per call.
+    exec_files: VecDeque<Vec<(String, Vec<u8>)>>,
+    /// Operations that fail once.
+    fail: Vec<&'static str>,
+    short_read: Option<usize>,
+    read_gate: Option<Arc<Gate>>,
+    /// (pod, operation) in call order: `exec`, `clear`, `list`, `read`, `remove`.
+    calls: Vec<(String, &'static str)>,
+    next_ino: u64,
+}
+
+impl OutState {
+    fn put(&mut self, pod: &str, path: &str, bytes: Vec<u8>) {
+        self.next_ino += 1;
+        let f = OutFile { bytes, ino: 1000 + self.next_ino, mtime_ns: 1_700_000_000_000_000_000 + self.next_ino as i64 };
+        self.trees.entry(pod.to_string()).or_default().insert(path.to_string(), f);
+    }
 }
 
 /// One in-memory PVC of the fake.
@@ -464,6 +496,35 @@ impl FakeJobRunner {
     /// `warm_exec` calls.
     pub fn warm_execs(&self) -> usize {
         self.warm.lock().unwrap().execs.len()
+    }
+    /// The files the next `warm_exec` leaves in the pod's `/work/out` (one script per call, consumed in order).
+    pub fn script_exec_out(&self, files: Vec<(String, Vec<u8>)>) {
+        self.warm.lock().unwrap().out.exec_files.push_back(files);
+    }
+    /// Put one file into the pod's `/work/out` now; replacing a name gives it a new inode.
+    pub fn put_out_file(&self, pod: &str, path: &str, bytes: Vec<u8>) {
+        self.warm.lock().unwrap().out.put(pod, path, bytes);
+    }
+    /// The pod's `/work/out` as path to bytes.
+    pub fn out_files(&self, pod: &str) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let w = self.warm.lock().unwrap();
+        w.out.trees.get(pod).map(|t| t.iter().map(|(k, v)| (k.clone(), v.bytes.clone())).collect()).unwrap_or_default()
+    }
+    /// The next out operation named `op` (`clear`, `list`, `read` or `remove`) fails with a connection error, once.
+    pub fn fail_next_out(&self, op: &'static str) {
+        self.warm.lock().unwrap().out.fail.push(op);
+    }
+    /// The next `read` streams only `bytes` bytes and then reports a failed exec status.
+    pub fn short_next_read(&self, bytes: usize) {
+        self.warm.lock().unwrap().out.short_read = Some(bytes);
+    }
+    /// (pod, operation) of every exec and out operation, in call order.
+    pub fn warm_call_log(&self) -> Vec<(String, &'static str)> {
+        self.warm.lock().unwrap().out.calls.clone()
+    }
+    /// From now on every `read` waits (after being recorded) until `gate` opens; `None` removes the gate.
+    pub fn out_read_gate(&self, gate: Option<Arc<Gate>>) {
+        self.warm.lock().unwrap().out.read_gate = gate;
     }
     /// The (pod, stdin bytes) of every `warm_exec` call.
     pub fn warm_exec_log(&self) -> Vec<(String, Vec<u8>)> {
@@ -908,6 +969,7 @@ impl JobRunner for FakeJobRunner {
         let gate = {
             let mut w = self.warm.lock().unwrap();
             w.execs.push((pod.to_string(), spec.clone()));
+            w.out.calls.push((pod.to_string(), "exec"));
             w.exec_gate.clone()
         };
         if let Some(gate) = gate {
@@ -921,6 +983,11 @@ impl JobRunner for FakeJobRunner {
         }
         // The same single-line invariant as the real runner (`kubeclaw-exec line`).
         crate::jobs::k8s::warm_exec_line(&spec).map_err(WarmExecError::Connection)?;
+        if let Some(files) = w.out.exec_files.pop_front() {
+            for (path, bytes) in files {
+                w.out.put(pod, &path, bytes);
+            }
+        }
         let out = match w.exec_script.pop_front() {
             Some(r) => r?,
             None => echo_exec_result(&spec),
@@ -929,6 +996,113 @@ impl JobRunner for FakeJobRunner {
             return Err(WarmExecError::OutputTooLarge);
         }
         Ok(out)
+    }
+
+    async fn warm_out_op(
+        &self,
+        pod: &str,
+        spec: Vec<u8>,
+        _deadline: std::time::Duration,
+        cap: usize,
+    ) -> Result<Vec<u8>, WarmExecError> {
+        use serde_json::json;
+        let line = crate::jobs::k8s::warm_exec_line(&spec).map_err(WarmExecError::Connection)?;
+        let v: serde_json::Value = serde_json::from_slice(&line).map_err(|e| WarmExecError::Connection(e.into()))?;
+        let op: &'static str = match v["op"].as_str() {
+            Some("clear") => "clear",
+            Some("list") => "list",
+            Some("remove") => "remove",
+            _ => return Ok(br#"{"v":1,"error":"bad_spec"}"#.to_vec()),
+        };
+        let mut w = self.warm.lock().unwrap();
+        w.out.calls.push((pod.to_string(), op));
+        if let Some(i) = w.out.fail.iter().position(|f| *f == op) {
+            w.out.fail.remove(i);
+            return Err(WarmExecError::Connection(anyhow::anyhow!("FakeJobRunner: out {op} is scripted to fail")));
+        }
+        match w.pods.get(pod).map(|p| p.phase) {
+            Some(WarmPhase::Running) => {}
+            _ => return Err(WarmExecError::Connection(anyhow::anyhow!("FakeJobRunner: no running pod '{pod}'"))),
+        }
+        let tree = w.out.trees.entry(pod.to_string()).or_default();
+        let answer = match op {
+            "clear" => {
+                let n = tree.len();
+                tree.clear();
+                json!({"v":1,"cleared":n})
+            }
+            "list" => {
+                let files: Vec<_> = tree
+                    .iter()
+                    .map(|(p, f)| json!({"path":p,"size":f.bytes.len(),"dev":1,"ino":f.ino,"mtime_ns":f.mtime_ns}))
+                    .collect();
+                json!({"v":1,"files":files,"refused":[],"more":false})
+            }
+            _ => {
+                let path = v["path"].as_str().unwrap_or_default();
+                let same = tree.get(path).is_some_and(|f| {
+                    v["ino"] == f.ino && v["size"] == f.bytes.len() && v["dev"] == 1 && v["mtime_ns"] == f.mtime_ns
+                });
+                if same {
+                    tree.remove(path);
+                }
+                json!({"v":1,"removed":same})
+            }
+        };
+        let out = format!("{answer}\n").into_bytes();
+        if out.len() > cap {
+            return Err(WarmExecError::OutputTooLarge);
+        }
+        Ok(out)
+    }
+
+    async fn warm_out_read(
+        &self,
+        pod: &str,
+        spec: Vec<u8>,
+        _deadline: std::time::Duration,
+    ) -> Result<crate::jobs::OutRead, WarmExecError> {
+        let line = crate::jobs::k8s::warm_exec_line(&spec).map_err(WarmExecError::Connection)?;
+        let v: serde_json::Value = serde_json::from_slice(&line).map_err(|e| WarmExecError::Connection(e.into()))?;
+        let gate = {
+            let mut w = self.warm.lock().unwrap();
+            w.out.calls.push((pod.to_string(), "read"));
+            w.out.read_gate.clone()
+        };
+        if let Some(gate) = gate {
+            gate.wait().await;
+        }
+        let mut w = self.warm.lock().unwrap();
+        if let Some(i) = w.out.fail.iter().position(|f| *f == "read") {
+            w.out.fail.remove(i);
+            return Err(WarmExecError::Connection(anyhow::anyhow!("FakeJobRunner: out read is scripted to fail")));
+        }
+        if w.pods.get(pod).map(|p| p.phase) != Some(WarmPhase::Running) {
+            return Err(WarmExecError::Connection(anyhow::anyhow!("FakeJobRunner: no running pod '{pod}'")));
+        }
+        let path = v["path"].as_str().unwrap_or_default();
+        let found = w.out.trees.get(pod).and_then(|t| t.get(path)).filter(|f| {
+            v["ino"] == f.ino && v["size"] == f.bytes.len() && v["dev"] == 1
+        });
+        let Some(file) = found else {
+            // The executor exits non-zero before the first byte: an empty body and a failed status.
+            return Ok(crate::jobs::OutRead {
+                body: Box::pin(std::io::Cursor::new(Vec::new())),
+                done: Box::pin(async { Err(WarmExecError::Status("command terminated with non-zero exit code: exit status 1".into())) }),
+            });
+        };
+        let mut bytes = file.bytes.clone();
+        let short = w.out.short_read.take().filter(|n| *n < bytes.len());
+        if let Some(n) = short {
+            bytes.truncate(n);
+        }
+        let done = async move {
+            match short {
+                Some(_) => Err(WarmExecError::Status("command terminated with non-zero exit code: exit status 1".into())),
+                None => Ok(()),
+            }
+        };
+        Ok(crate::jobs::OutRead { body: Box::pin(std::io::Cursor::new(bytes)), done: Box::pin(done) })
     }
 
     async fn warm_delete(&self, pod: &str) -> anyhow::Result<()> {
@@ -1991,5 +2165,119 @@ mod tests {
         f.set_warm_delete_leaves_pod(false);
         f.warm_delete("kc-warm-a").await.unwrap();
         assert_eq!(f.pods_with_volume(id).await.unwrap(), 0);
+    }
+
+    fn running_pod(f: &FakeJobRunner, name: &str) {
+        let s = crate::jobs::WarmPodSpec {
+            pod_name: name.into(),
+            warm_id: vid(1),
+            tool: tool("t"),
+            lifetime: std::time::Duration::from_secs(60),
+            work: crate::jobs::WorkSource::Pvc,
+            mounts: vec![],
+            // unscoped: warm pod spec fixture
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
+        };
+        f.insert_warm_pod(s, WarmPhase::Running, chrono::Utc::now());
+    }
+
+    async fn out_op(f: &FakeJobRunner, spec: Vec<u8>) -> Vec<u8> {
+        f.warm_out_op("p", spec, std::time::Duration::from_secs(5), crate::export::protocol::OUT_JSON_CAP).await.unwrap()
+    }
+
+    async fn out_read(f: &FakeJobRunner, l: &crate::export::protocol::Listed) -> (Vec<u8>, Result<(), WarmExecError>) {
+        use tokio::io::AsyncReadExt;
+        let mut r = f.warm_out_read("p", crate::export::protocol::read_spec(l), std::time::Duration::from_secs(5)).await.unwrap();
+        let mut got = Vec::new();
+        r.body.read_to_end(&mut got).await.unwrap();
+        (got, r.done.await)
+    }
+
+    #[tokio::test]
+    async fn fake_out_ops_follow_the_scripted_tree() {
+        use crate::export::protocol::*;
+        let f = FakeJobRunner::new(HashMap::new());
+        running_pod(&f, "p");
+        f.put_out_file("p", "stale.txt", b"old".to_vec());
+        f.script_exec_out(vec![("b/two.bin".into(), vec![2; 5]), ("a.txt".into(), b"one".to_vec())]);
+        assert_eq!(parse_cleared(&out_op(&f, clear_spec()).await), Ok(1));
+        assert!(f.out_files("p").is_empty());
+        f.warm_exec("p", br#"{"v":1}"#.to_vec(), std::time::Duration::from_secs(5), 1 << 20).await.unwrap();
+        let l = parse_listing(&out_op(&f, list_spec()).await).unwrap();
+        assert_eq!(l.files.iter().map(|x| (x.path.as_str(), x.size)).collect::<Vec<_>>(), [("a.txt", 3), ("b/two.bin", 5)]);
+        assert!(!l.more && l.refused.is_empty());
+        let (got, done) = out_read(&f, &l.files[1]).await;
+        assert_eq!(got, vec![2; 5]);
+        done.unwrap();
+        // A rewritten file is a different inode: the read is refused and a remove keeps it.
+        let old = l.files[0].clone();
+        f.put_out_file("p", "a.txt", b"rewritten".to_vec());
+        let (got, done) = out_read(&f, &old).await;
+        assert!(got.is_empty() && matches!(done, Err(WarmExecError::Status(_))));
+        assert_eq!(parse_removed(&out_op(&f, remove_spec(&old)).await), Ok(false));
+        assert_eq!(parse_removed(&out_op(&f, remove_spec(&l.files[1])).await), Ok(true));
+        assert_eq!(f.out_files("p").keys().collect::<Vec<_>>(), ["a.txt"]);
+        let log: Vec<&str> = f.warm_call_log().iter().map(|(_, op)| *op).collect();
+        assert_eq!(log, ["clear", "exec", "list", "read", "read", "remove", "remove"]);
+        // A missing pod is a connection error.
+        assert!(f.warm_out_op("nope", list_spec(), std::time::Duration::from_secs(5), 1024).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn fake_out_ops_honor_the_cap_and_scripted_failures() {
+        use crate::export::protocol::*;
+        let f = FakeJobRunner::new(HashMap::new());
+        running_pod(&f, "p");
+        f.put_out_file("p", "a.txt", b"x".to_vec());
+        assert!(matches!(f.warm_out_op("p", list_spec(), std::time::Duration::from_secs(5), 10).await, Err(WarmExecError::OutputTooLarge)));
+        for op in ["clear", "list", "remove"] {
+            f.fail_next_out(op);
+            let spec = match op {
+                "clear" => clear_spec(),
+                "list" => list_spec(),
+                _ => remove_spec(&Listed { path: "a.txt".into(), size: 1, dev: 1, ino: 1, mtime_ns: 1 }),
+            };
+            assert!(f.warm_out_op("p", spec.clone(), std::time::Duration::from_secs(5), 1 << 20).await.is_err(), "{op}");
+            assert!(f.warm_out_op("p", spec, std::time::Duration::from_secs(5), 1 << 20).await.is_ok(), "{op} fails once");
+        }
+        f.put_out_file("p", "a.txt", b"x".to_vec());
+        f.fail_next_out("read");
+        let l = parse_listing(&out_op(&f, list_spec()).await).unwrap();
+        assert!(f.warm_out_read("p", read_spec(&l.files[0]), std::time::Duration::from_secs(5)).await.is_err());
+        assert!(f.warm_out_read("p", read_spec(&l.files[0]), std::time::Duration::from_secs(5)).await.is_ok(), "fails once");
+    }
+
+    #[tokio::test]
+    async fn fake_short_read_reports_a_status_error() {
+        use crate::export::protocol::*;
+        let f = FakeJobRunner::new(HashMap::new());
+        running_pod(&f, "p");
+        f.put_out_file("p", "a.bin", vec![9; 100]);
+        let l = parse_listing(&out_op(&f, list_spec()).await).unwrap();
+        f.short_next_read(40);
+        let (got, done) = out_read(&f, &l.files[0]).await;
+        assert_eq!(got.len(), 40);
+        assert!(matches!(done, Err(WarmExecError::Status(_))));
+        let (got, done) = out_read(&f, &l.files[0]).await;
+        assert_eq!(got.len(), 100);
+        done.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_fake_read_waits_for_its_gate() {
+        use crate::export::protocol::*;
+        let f = std::sync::Arc::new(FakeJobRunner::new(HashMap::new()));
+        running_pod(&f, "p");
+        f.put_out_file("p", "a.bin", vec![1; 4]);
+        let l = parse_listing(&out_op(&f, list_spec()).await).unwrap();
+        let gate = Arc::new(Gate::new());
+        f.out_read_gate(Some(gate.clone()));
+        let f2 = f.clone();
+        let spec = read_spec(&l.files[0]);
+        let t = tokio::spawn(async move { f2.warm_out_read("p", spec, std::time::Duration::from_secs(5)).await.is_ok() });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!t.is_finished());
+        gate.open();
+        assert!(t.await.unwrap());
     }
 }

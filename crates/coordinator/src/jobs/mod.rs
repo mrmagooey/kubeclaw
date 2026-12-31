@@ -218,6 +218,14 @@ impl std::fmt::Display for WarmExecError {
 
 impl std::error::Error for WarmExecError {}
 
+/// A raw byte stream from `kubeclaw-exec out` (a `read`): `body` is the file's bytes, `done` resolves when the exec
+/// finished, `Ok` only on a success status. A caller must read `body` to its end and then await `done`; a body that
+/// ended short of the declared size with a failed `done` is a failed read. Dropping both ends the exec.
+pub struct OutRead {
+    pub body: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>,
+    pub done: futures::future::BoxFuture<'static, Result<(), WarmExecError>>,
+}
+
 pub(crate) const WARM_NOT_AVAILABLE: &str = "warm sandboxes are not available";
 pub(crate) const TASK_POLICIES_NOT_AVAILABLE: &str = "per-task network policies are not available";
 pub(crate) const TOOL_JOBS_NOT_AVAILABLE: &str = "listing tool jobs is not available";
@@ -623,6 +631,28 @@ pub trait JobRunner: Send + Sync {
         _deadline: std::time::Duration,
         _cap: usize,
     ) -> Result<Vec<u8>, WarmExecError> {
+        Err(WarmExecError::Connection(anyhow::anyhow!(WARM_NOT_AVAILABLE)))
+    }
+    /// Run `/.kubeclaw/exec out` in the pod with `spec` (one of the JSON operations of `export::protocol`) on stdin and return its
+    /// stdout (at most `cap` bytes).
+    async fn warm_out_op(
+        &self,
+        _pod: &str,
+        _spec: Vec<u8>,
+        _deadline: std::time::Duration,
+        _cap: usize,
+    ) -> Result<Vec<u8>, WarmExecError> {
+        Err(WarmExecError::Connection(anyhow::anyhow!(WARM_NOT_AVAILABLE)))
+    }
+    /// Run the `read` operation of `/.kubeclaw/exec out` in the pod and return its raw stdout as a stream. The stream ends after
+    /// the declared size plus one byte at most (so a longer file is seen to be longer), fails after `OUT_READ_IDLE` without a
+    /// byte, and the whole exec ends at `deadline`. Nothing is buffered.
+    async fn warm_out_read(
+        &self,
+        _pod: &str,
+        _spec: Vec<u8>,
+        _deadline: std::time::Duration,
+    ) -> Result<OutRead, WarmExecError> {
         Err(WarmExecError::Connection(anyhow::anyhow!(WARM_NOT_AVAILABLE)))
     }
     /// Delete the pod with a 5 s grace period; a 404 is `Ok`.

@@ -279,58 +279,62 @@ impl JobRunner for K8sJobRunner {
         deadline: Duration,
         cap: usize,
     ) -> Result<Vec<u8>, crate::jobs::WarmExecError> {
+        self.exec_capped(pod, "line", spec, deadline, cap).await
+    }
+
+    async fn warm_out_op(
+        &self,
+        pod: &str,
+        spec: Vec<u8>,
+        deadline: Duration,
+        cap: usize,
+    ) -> Result<Vec<u8>, crate::jobs::WarmExecError> {
+        self.exec_capped(pod, "out", spec, deadline, cap).await
+    }
+
+    async fn warm_out_read(
+        &self,
+        pod: &str,
+        spec: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<crate::jobs::OutRead, crate::jobs::WarmExecError> {
         use crate::jobs::WarmExecError as E;
-        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
-        let call = async {
-            let ap = AttachParams::default()
-                .container(super::TOOL_CONTAINER_NAME)
-                .stdin(true)
-                .stdout(true)
-                .stderr(false)
-                .tty(false);
-            let mut attached = pods
-                .exec(pod, [format!("{EXEC_MOUNT_PATH}/exec"), "line".to_string()], &ap)
-                .await
-                .map_err(|e| E::Connection(anyhow::Error::new(e).context("opening pods/exec")))?;
-            let mut stdin = attached.stdin().ok_or_else(|| E::Connection(anyhow::anyhow!("no stdin writer")))?;
-            let line = warm_exec_line(&spec).map_err(E::Connection)?;
-            let stdout = attached.stdout().ok_or_else(|| E::Connection(anyhow::anyhow!("no stdout reader")))?;
-            let status = attached.take_status().ok_or_else(|| E::Connection(anyhow::anyhow!("no status channel")))?;
-            // Write and read concurrently: a program that answers before it has read everything must not stall on a full pipe.
-            // stdin is deliberately NOT shut down or dropped: kube-client ends its message loop (closing the whole
-            // websocket, so stdout and the status are never read) on stdin EOF. The executor's `line` form reads
-            // up to the newline and does not wait for EOF; the writer lives until the status arrives (`stdin` is
-            // dropped only when this block ends).
-            let write = async {
-                stdin.write_all(&line).await?;
-                stdin.flush().await?;
-                Ok::<(), std::io::Error>(())
-            };
-            let read = read_capped(stdout, cap);
-            let (w, out) = tokio::join!(write, read);
-            let out = match out {
-                Err(E::OutputTooLarge) => {
-                    attached.abort();
-                    return Err(E::OutputTooLarge);
-                }
-                other => other?,
-            };
-            // The status is awaited (within the deadline) before a write error is reported: when the executor refused
-            // or died, the kube status message says why, and it is more useful than "broken pipe".
-            let st = status.await;
-            match st {
-                Some(st) if st.status.as_deref() == Some("Success") => {}
-                Some(st) => return Err(E::Status(st.message.unwrap_or_else(|| st.reason.unwrap_or_default()))),
-                None if w.is_ok() => return Err(E::Status("no exec status was reported".into())),
-                None => {}
-            }
-            w.map_err(|e| E::Connection(anyhow::Error::new(e).context("writing the spec to stdin")))?;
-            Ok(out)
-        };
-        match timeout(deadline, call).await {
-            Ok(r) => r,
-            Err(_) => Err(E::Deadline),
+        let size = out_read_size(&spec).ok_or_else(|| E::Connection(anyhow::anyhow!("the read spec has no size")))?;
+        let line = warm_exec_line(&spec).map_err(E::Connection)?;
+        let start = tokio::time::Instant::now();
+        let mut attached = timeout(deadline, self.attach(pod, "out")).await.map_err(|_| E::Deadline)??;
+        let mut stdin = attached.stdin().ok_or_else(|| E::Connection(anyhow::anyhow!("no stdin writer")))?;
+        let stdout = attached.stdout().ok_or_else(|| E::Connection(anyhow::anyhow!("no stdout reader")))?;
+        let status = attached.take_status().ok_or_else(|| E::Connection(anyhow::anyhow!("no status channel")))?;
+        let left = deadline.saturating_sub(start.elapsed());
+        // The spec is one short line: it is written before any byte is read, within the deadline.
+        let wrote = timeout(left, async {
+            stdin.write_all(&line).await?;
+            stdin.flush().await
+        })
+        .await;
+        match wrote {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(E::Connection(anyhow::Error::new(e).context("writing the spec to stdin"))),
+            Err(_) => return Err(E::Deadline),
         }
+        let left = deadline.saturating_sub(start.elapsed());
+        let body = Guarded::new(stdout, size.saturating_add(1), crate::export::protocol::OUT_READ_IDLE, left);
+        // stdin and the attached process live in `done` (see `warm_exec`: stdin is never shut down); `status` is awaited within
+        // what is left of the deadline.
+        let done = async move {
+            let _stdin = stdin;
+            match timeout(left, status).await {
+                Err(_) => {
+                    attached.abort();
+                    Err(E::Deadline)
+                }
+                Ok(Some(st)) if st.status.as_deref() == Some("Success") => Ok(()),
+                Ok(Some(st)) => Err(E::Status(st.message.unwrap_or_else(|| st.reason.unwrap_or_default()))),
+                Ok(None) => Err(E::Status("no exec status was reported".into())),
+            }
+        };
+        Ok(crate::jobs::OutRead { body: Box::pin(body), done: Box::pin(done) })
     }
 
     async fn warm_delete(&self, pod: &str) -> anyhow::Result<()> {

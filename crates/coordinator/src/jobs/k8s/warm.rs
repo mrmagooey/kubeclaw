@@ -46,6 +46,136 @@ pub(crate) async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R, cap: 
     }
 }
 
+/// The declared size of a `read` spec; `None` when the spec is not one.
+pub(crate) fn out_read_size(spec: &[u8]) -> Option<u64> {
+    serde_json::from_slice::<serde_json::Value>(spec).ok().filter(|v| v["op"] == "read")?["size"].as_u64()
+}
+
+/// A byte stream bounded by count and by progress: it reports end of stream after `left` bytes (the caller asks for the declared
+/// size plus one, so a file that grew is seen to be longer without reading the rest), fails with `TimedOut` when no byte
+/// arrives for `idle`, and fails when the overall deadline passes. It buffers nothing.
+pub(crate) struct Guarded<R> {
+    inner: R,
+    left: u64,
+    idle: Duration,
+    stall: std::pin::Pin<Box<tokio::time::Sleep>>,
+    overall: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<R> Guarded<R> {
+    pub(crate) fn new(inner: R, left: u64, idle: Duration, overall: Duration) -> Self {
+        Guarded { inner, left, idle, stall: Box::pin(tokio::time::sleep(idle)), overall: Box::pin(tokio::time::sleep(overall)) }
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Guarded<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::future::Future;
+        use std::task::Poll;
+        let timed_out = |what: &str| Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, what.to_string())));
+        let this = &mut *self;
+        if this.left == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if this.overall.as_mut().poll(cx).is_ready() {
+            return timed_out("the read ran past its deadline");
+        }
+        let before = buf.filled().len();
+        match std::pin::Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                let n = (buf.filled().len() - before) as u64;
+                if n > this.left {
+                    buf.set_filled(before + this.left as usize);
+                    this.left = 0;
+                } else {
+                    this.left -= n;
+                }
+                if n > 0 {
+                    let next = tokio::time::Instant::now() + this.idle;
+                    this.stall.as_mut().reset(next);
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => {
+                if this.stall.as_mut().poll(cx).is_ready() {
+                    return timed_out("no byte arrived within the idle limit");
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl K8sJobRunner {
+    /// Open `pods/exec` on `/.kubeclaw/exec <sub>` with stdin and stdout (stderr off).
+    pub(super) async fn attach(&self, pod: &str, sub: &str) -> Result<kube::api::AttachedProcess, crate::jobs::WarmExecError> {
+        use crate::jobs::WarmExecError as E;
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+        let ap = AttachParams::default().container(super::TOOL_CONTAINER_NAME).stdin(true).stdout(true).stderr(false).tty(false);
+        pods.exec(pod, [format!("{EXEC_MOUNT_PATH}/exec"), sub.to_string()], &ap)
+            .await
+            .map_err(|e| E::Connection(anyhow::Error::new(e).context("opening pods/exec")))
+    }
+
+    /// One spec line in, one answer out (at most `cap` bytes), under `deadline`: the body of `warm_exec` and `warm_out_op`.
+    pub(super) async fn exec_capped(
+        &self,
+        pod: &str,
+        sub: &str,
+        spec: Vec<u8>,
+        deadline: Duration,
+        cap: usize,
+    ) -> Result<Vec<u8>, crate::jobs::WarmExecError> {
+        use crate::jobs::WarmExecError as E;
+        let call = async {
+            let mut attached = self.attach(pod, sub).await?;
+            let mut stdin = attached.stdin().ok_or_else(|| E::Connection(anyhow::anyhow!("no stdin writer")))?;
+            let line = warm_exec_line(&spec).map_err(E::Connection)?;
+            let stdout = attached.stdout().ok_or_else(|| E::Connection(anyhow::anyhow!("no stdout reader")))?;
+            let status = attached.take_status().ok_or_else(|| E::Connection(anyhow::anyhow!("no status channel")))?;
+            // Write and read concurrently: a program that answers before it has read everything must not stall on a full pipe.
+            // stdin is deliberately NOT shut down or dropped: kube-client ends its message loop (closing the whole
+            // websocket, so stdout and the status are never read) on stdin EOF. The executor's `line` and `out` forms read
+            // up to the newline and do not wait for EOF; the writer lives until the status arrives (`stdin` is
+            // dropped only when this block ends).
+            let write = async {
+                stdin.write_all(&line).await?;
+                stdin.flush().await?;
+                Ok::<(), std::io::Error>(())
+            };
+            let read = read_capped(stdout, cap);
+            let (w, out) = tokio::join!(write, read);
+            let out = match out {
+                Err(E::OutputTooLarge) => {
+                    attached.abort();
+                    return Err(E::OutputTooLarge);
+                }
+                other => other?,
+            };
+            // The status is awaited (within the deadline) before a write error is reported: when the executor refused
+            // or died, the kube status message says why, and it is more useful than "broken pipe".
+            let st = status.await;
+            match st {
+                Some(st) if st.status.as_deref() == Some("Success") => {}
+                Some(st) => return Err(E::Status(st.message.unwrap_or_else(|| st.reason.unwrap_or_default()))),
+                None if w.is_ok() => return Err(E::Status("no exec status was reported".into())),
+                None => {}
+            }
+            w.map_err(|e| E::Connection(anyhow::Error::new(e).context("writing the spec to stdin")))?;
+            Ok(out)
+        };
+        match timeout(deadline, call).await {
+            Ok(r) => r,
+            Err(_) => Err(E::Deadline),
+        }
+    }
+}
+
 /// A listed pod as a `WarmPod`.
 pub(super) fn warm_pod_of(p: &Pod) -> crate::jobs::WarmPod {
     use crate::jobs::WarmPhase;
@@ -586,5 +716,87 @@ mod warm_tests {
         f.set_warm_delete_leaves_pod(false);
         f.warm_delete("kc-warm-1").await.unwrap();
         assert!(!f.warm_pod_exists("kc-warm-1").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn warm_out_calls_exec_out_not_line() {
+        use super::background_tests::{route_client, runner, status_json};
+        use crate::jobs::JobRunner;
+        let (client, seen) = route_client(|_, _, _| (404, status_json(404)));
+        let r = runner(client);
+        let f = crate::export::protocol::Listed { path: "a.bin".into(), size: 3, dev: 1, ino: 2, mtime_ns: 5 };
+        assert!(r.warm_out_op("kc-warm-1", crate::export::protocol::list_spec(), Duration::from_secs(5), 1024).await.is_err());
+        assert!(r.warm_out_read("kc-warm-1", crate::export::protocol::read_spec(&f), Duration::from_secs(5)).await.is_err());
+        assert!(r.warm_exec("kc-warm-1", br#"{"v":1}"#.to_vec(), Duration::from_secs(5), 1024).await.is_err());
+        let seen = seen.lock().unwrap();
+        let execs: Vec<&String> = seen.iter().map(|(_, p, _)| p).filter(|p| p.contains("/pods/kc-warm-1/exec")).collect();
+        assert_eq!(execs.len(), 3, "{seen:?}");
+        let cmd = |p: &str| -> Vec<String> {
+            p.split(['?', '&']).filter_map(|kv| kv.strip_prefix("command=")).map(str::to_string).collect()
+        };
+        let mount = EXEC_MOUNT_PATH;
+        let exec = format!("{mount}/exec").replace('/', "%2F");
+        assert_eq!(cmd(execs[0]), [exec.clone(), "out".to_string()], "{}", execs[0]);
+        assert_eq!(cmd(execs[1]), [exec.clone(), "out".to_string()], "{}", execs[1]);
+        assert_eq!(cmd(execs[2]), [exec, "line".to_string()], "{}", execs[2]);
+        // The file name is on stdin, never in the request line.
+        assert!(execs.iter().all(|p| !p.contains("a.bin")));
+    }
+
+    #[tokio::test]
+    async fn a_read_spec_without_a_size_is_refused_before_any_exec() {
+        use super::background_tests::{route_client, runner, status_json};
+        use crate::jobs::JobRunner;
+        let (client, seen) = route_client(|_, _, _| (404, status_json(404)));
+        let r = runner(client);
+        let e = r.warm_out_read("kc-warm-1", crate::export::protocol::list_spec(), Duration::from_secs(5)).await.err().unwrap();
+        assert!(e.to_string().contains("no size"), "{e}");
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_guarded_stream_stops_one_byte_past_the_size() {
+        use tokio::io::AsyncReadExt;
+        let data = vec![7u8; 100_000];
+        let mut g = Guarded::new(&data[..], 10_001, Duration::from_secs(5), Duration::from_secs(60));
+        let mut out = Vec::new();
+        g.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out.len(), 10_001, "never buffers the rest");
+        let mut short = Guarded::new(&data[..50], 10_001, Duration::from_secs(5), Duration::from_secs(60));
+        let mut out = Vec::new();
+        short.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out.len(), 50);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_guarded_stream_fails_without_progress_and_past_the_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let mut g = Guarded::new(rx, 1000, Duration::from_secs(30), Duration::from_secs(600));
+        tx.write_all(b"abc").await.unwrap();
+        let mut b = [0u8; 3];
+        g.read_exact(&mut b).await.unwrap();
+        let start = tokio::time::Instant::now();
+        let e = g.read(&mut b).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
+        // A slow trickle keeps resetting the idle limit but not the overall deadline.
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let mut g = Guarded::new(rx, 100_000, Duration::from_secs(30), Duration::from_secs(100));
+        let writer = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                if tx.write_all(b"x").await.is_err() {
+                    return;
+                }
+            }
+        });
+        let start = tokio::time::Instant::now();
+        let mut out = Vec::new();
+        let e = g.read_to_end(&mut out).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() <= Duration::from_secs(120), "{:?}", start.elapsed());
+        assert!(!out.is_empty());
+        writer.abort();
     }
 }

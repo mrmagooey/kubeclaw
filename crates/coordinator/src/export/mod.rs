@@ -6,6 +6,7 @@ pub mod check;
 pub mod config;
 pub mod memory;
 pub mod metrics;
+pub mod protocol;
 pub mod store;
 
 use crate::turn::{TurnContext, TurnKind};
