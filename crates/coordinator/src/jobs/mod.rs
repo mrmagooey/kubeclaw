@@ -646,9 +646,10 @@ pub trait JobRunner: Send + Sync {
     ) -> Result<Vec<u8>, WarmExecError> {
         Err(WarmExecError::Connection(anyhow::anyhow!(WARM_NOT_AVAILABLE)))
     }
-    /// Run the `read` operation of `/.kubeclaw/exec out` in the pod and return its raw stdout as a stream. The stream ends after
-    /// the declared size plus one byte at most (so a longer file is seen to be longer), fails after `OUT_READ_IDLE` without a
-    /// byte, and the whole exec ends at `deadline`. Nothing is buffered.
+    /// Run the `read` operation of `/.kubeclaw/exec out` in the pod and return its raw stdout as a stream (the [`OutRead`] contract).
+    /// A read is good only when the body yields exactly the declared size and then ends, and `done` is `Ok`. The body fails with
+    /// `InvalidData` on the first byte past the size (and `done` fails at once), `UnexpectedEof` when it ends short, and `TimedOut`
+    /// after `OUT_READ_IDLE` without a byte or at `deadline`, when the whole exec ends. Nothing is buffered.
     async fn warm_out_read(
         &self,
         _pod: &str,

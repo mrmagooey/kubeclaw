@@ -467,6 +467,40 @@ async fn refused_rows_never_hold_up_a_newer_erasure() {
 }
 
 #[tokio::test]
+async fn a_row_that_runs_out_of_time_is_backed_off_and_holds_up_no_other_row() {
+    let _s = SERIAL.lock().await;
+    let w = world().await;
+    let (slow, slow_key) = seed(&w, &Anchor::Turn("slow".into()), "s", true).await;
+    run_export::mark_erasing(&w.pool, slow).await.unwrap();
+    age(&w, slow, 3600).await;
+    w.mem.stall_key(&slow_key);
+    let (newer, key) = seed(&w, &Anchor::Turn("new".into()), "n", true).await;
+    run_export::mark_erasing(&w.pool, newer).await.unwrap();
+    // The slow row goes first (oldest) and takes its whole row budget; the newer one still goes in the same pass.
+    let r = export_sweep::sweep_once(&w.deps).await.unwrap();
+    assert_eq!((r.deleted, r.failures), (1, 1), "{r:?}");
+    assert_eq!(state(&w, newer).await, None);
+    assert!(!w.mem.objects().contains_key(&key));
+    let (after, attempts): (Option<chrono::DateTime<chrono::Utc>>, i32) =
+        sqlx::query_as("SELECT sweep_after, sweep_attempts FROM run_export WHERE id = $1")
+            .bind(slow)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert!(
+        after.is_some() && attempts == 1,
+        "the slow row is backed off"
+    );
+    // The next pass leaves it alone: no bucket call, no row budget spent.
+    let before = w.mem.calls().len();
+    let started = std::time::Instant::now();
+    let r = export_sweep::sweep_once(&w.deps).await.unwrap();
+    assert_eq!(r, ExportSweepReport::default());
+    assert_eq!(w.mem.calls().len(), before);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[tokio::test]
 async fn a_transport_outage_gives_up_early_and_costs_no_backoff() {
     let _s = SERIAL.lock().await;
     let w = world().await;

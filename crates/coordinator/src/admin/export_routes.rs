@@ -385,7 +385,8 @@ async fn content(
         tracing::error!(export = %row.id, "a ready export has no digest");
         return Err(AdminError::internal());
     };
-    let Some(permit) = exports.try_read(&format!("{via}:{}", principal.0)) else {
+    // Keyed by the person, not the route: reading as a user and as an operator shares the two slots of spec 8.8.
+    let Some(permit) = exports.try_read(&format!("principal:{}", principal.0)) else {
         return Err(AdminError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",

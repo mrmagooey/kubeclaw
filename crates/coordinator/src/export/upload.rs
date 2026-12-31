@@ -74,8 +74,8 @@ struct Started {
 
 /// Streams `body` (exactly `size` bytes, then its end) to `key`, under `deadline`, and returns the sha256 of the bytes. A file of at
 /// most [`PART_BYTES`] is one put; a longer one is a multipart upload whose id is written to the `uploading` row `export` before the
-/// first part (`Gone` when the row is no longer `uploading`). On any error the upload is aborted (or the single object deleted) and the
-/// failure says whether that worked. The row itself is left to the caller.
+/// first part (`Gone` when the row is no longer `uploading`). On any error the upload is aborted and its key deleted (or the single
+/// object deleted) and the failure says whether that worked. The row itself is left to the caller.
 pub async fn upload(
     store: &dyn ExportStore,
     pool: &PgPool,
@@ -104,11 +104,12 @@ pub async fn upload(
     }
 }
 
-/// Aborts the multipart upload, or deletes the single object. False when that failed (logged without the key): the caller leaves the
-/// row `uploading` for the sweep.
+/// Aborts the multipart upload and then deletes the key (a complete may have taken effect although its answer was lost, and the abort
+/// of a completed upload answers "no such upload"), or deletes the single object. Both calls treat a missing upload or object as done.
+/// False when either failed (logged without the key): the caller leaves the row `uploading` for the sweep.
 async fn undo(store: &dyn ExportStore, key: &str, started: &Started) -> bool {
     let r = match (&started.upload_id, started.put) {
-        (Some(id), _) => store.abort_multipart(key, id).await,
+        (Some(id), _) => remove(store, key, Some(id.as_str())).await,
         (None, true) => store.delete(key).await,
         (None, false) => return true,
     };
@@ -116,6 +117,19 @@ async fn undo(store: &dyn ExportStore, key: &str, started: &Started) -> bool {
         tracing::warn!("undoing a failed export upload failed; the sweep finishes it");
     }
     r.is_ok()
+}
+
+/// Removes everything a move may have left under `key`: the multipart upload `upload_id` (when there is one), then the object. A missing
+/// upload or object is done, so this is safe whether or not a complete took effect.
+pub async fn remove(
+    store: &dyn ExportStore,
+    key: &str,
+    upload_id: Option<&str>,
+) -> Result<(), super::StoreError> {
+    if let Some(id) = upload_id {
+        store.abort_multipart(key, id).await?;
+    }
+    store.delete(key).await
 }
 
 /// Fills `buf` with up to `want` more bytes of `body`, hashing them. Fewer at the stream's end is `Short`.
@@ -415,14 +429,14 @@ mod tests {
         assert!(matches!(r, Err(UploadError::Store(_))), "{r:?}");
         assert_eq!(store.open_uploads(), 0);
         assert!(store.objects().is_empty());
-        assert_eq!(store.calls(), ["create", "part", "abort"]);
+        assert_eq!(store.calls(), ["create", "part", "abort", "delete"]);
         // A failing single put deletes whatever it may have left.
         let export = reserved(&pool, 4).await;
         store.fail_next("put");
         let r = up(&store, &pool, export, 4, b"abcd".to_vec()).await;
         assert!(matches!(r, Err(UploadError::Store(_))), "{r:?}");
         assert!(store.objects().is_empty());
-        assert_eq!(store.calls()[3..], ["put", "delete"]);
+        assert_eq!(store.calls()[4..], ["put", "delete"]);
     }
 
     #[tokio::test]
@@ -434,7 +448,7 @@ mod tests {
         let store = MemoryStore::new();
         let r = up(&store, &pool, export, size as u64, bytes(size)).await;
         assert!(matches!(r, Err(UploadError::Gone)), "{r:?}");
-        assert_eq!(store.calls(), ["create", "abort"]);
+        assert_eq!(store.calls(), ["create", "abort", "delete"]);
         assert_eq!(store.open_uploads(), 0);
     }
 
@@ -461,7 +475,7 @@ mod tests {
         );
         assert_eq!(store.open_uploads(), 0);
         assert!(store.objects().is_empty());
-        assert_eq!(store.calls(), ["create", "part", "abort"]);
+        assert_eq!(store.calls(), ["create", "part", "abort", "delete"]);
     }
 
     struct Pending;
@@ -540,6 +554,51 @@ mod tests {
             ),
             "{r:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_complete_whose_answer_was_lost_is_undone_by_deleting_the_object() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let size = PART_BYTES + 10;
+        let export = reserved(&pool, size as u64).await;
+        let store = MemoryStore::new();
+        store.lose_next_complete();
+        let r = up_undone(&store, &pool, export, size as u64, bytes(size)).await;
+        assert!(
+            matches!(
+                r,
+                Err(UploadFailure {
+                    error: UploadError::Store(_),
+                    undone: true
+                })
+            ),
+            "{r:?}"
+        );
+        assert!(
+            store.objects().is_empty(),
+            "the completed object is deleted"
+        );
+        assert_eq!(store.open_uploads(), 0);
+        assert_eq!(
+            store.calls(),
+            ["create", "part", "part", "complete", "abort", "delete"]
+        );
+        // The same, but the delete fails: not undone, so the caller keeps the row for the sweep.
+        let export = reserved(&pool, size as u64).await;
+        store.lose_next_complete();
+        store.fail_next("delete");
+        let r = up_undone(&store, &pool, export, size as u64, bytes(size)).await;
+        assert!(
+            matches!(
+                r,
+                Err(UploadFailure {
+                    error: UploadError::Store(_),
+                    undone: false
+                })
+            ),
+            "{r:?}"
+        );
+        assert_eq!(store.objects().len(), 1, "the object stays for the sweep");
     }
 
     #[test]

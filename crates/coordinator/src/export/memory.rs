@@ -23,6 +23,10 @@ struct Inner {
     refused: HashSet<String>,
     /// Every call fails as an unreachable bucket does.
     unreachable: bool,
+    /// Calls that take effect once and then answer with an error (an answer lost on the way back).
+    lost: HashSet<&'static str>,
+    /// Keys whose `delete` and `abort` never answer (a stalled request).
+    stalled: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -73,9 +77,27 @@ impl MemoryStore {
         self.lock().fail.insert(op);
     }
 
+    /// The next `complete` takes effect and then fails once, as a complete whose answer was lost does.
+    pub fn lose_next_complete(&self) {
+        self.lock().lost.insert("complete");
+    }
+
     /// `delete` and `abort_multipart` of `key` fail from now on (a refusal that names the object, not a transport failure).
     pub fn refuse_key(&self, key: &str) {
         self.lock().refused.insert(key.to_string());
+    }
+
+    /// `delete` and `abort_multipart` of `key` never answer from now on.
+    pub fn stall_key(&self, key: &str) {
+        self.lock().stalled.insert(key.to_string());
+    }
+
+    /// Waits forever when `key` is stalled (the lock is not held while waiting).
+    async fn stall(&self, key: &str) {
+        let stalled = self.lock().stalled.contains(key);
+        if stalled {
+            std::future::pending::<()>().await;
+        }
     }
 
     /// Every call fails as an unreachable bucket does, until called with `false`.
@@ -157,10 +179,16 @@ impl ExportStore for MemoryStore {
         }
         g.uploads.remove(&slot);
         g.objects.insert(key.to_string(), joined);
+        if g.lost.remove("complete") {
+            return Err(StoreError::Other(anyhow::anyhow!(
+                "the complete answer was lost"
+            )));
+        }
         Ok(())
     }
 
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<(), StoreError> {
+        self.stall(key).await;
         let mut g = self.enter("abort")?;
         if g.refused.contains(key) {
             return Err(StoreError::Other(anyhow::anyhow!(
@@ -189,6 +217,7 @@ impl ExportStore for MemoryStore {
     }
 
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.stall(key).await;
         let mut g = self.enter("delete")?;
         if g.refused.contains(key) {
             return Err(StoreError::Other(anyhow::anyhow!(

@@ -61,14 +61,21 @@ impl StoreError {
                 }
                 None => false,
             }
-        }) || {
-            // object_store's retry layer reports exhausted retries and server answers as text only.
-            let t = format!("{e:#}");
-            t.contains("error sending request")
-                || t.contains("timed out")
-                || t.contains("Server error")
-        }
+        }) || transport_text(&format!("{e:#}"))
     }
+}
+
+/// object_store's retry layer reports exhausted retries and server answers as text only. The text after "Server returned" is the
+/// server's status and body (the body is the server's to choose), so the connection markers are looked for only before it; a 5xx status
+/// is the server failing, not a refusal of the object.
+fn transport_text(t: &str) -> bool {
+    let (before, answer) = match t.find("Server returned") {
+        Some(at) => t.split_at(at),
+        None => (t, ""),
+    };
+    before.contains("error sending request")
+        || before.contains("timed out")
+        || answer.starts_with("Server returned non-2xx status code: 5")
 }
 
 /// The tag a part upload returned (the part's ETag on S3), kept in upload order for `complete_multipart`.
@@ -285,6 +292,48 @@ mod tests {
                 "{shown}"
             );
         }
+    }
+
+    #[test]
+    fn transport_text_reads_only_before_the_server_answer_and_counts_a_5xx() {
+        let retried = "Error performing PUT http://b/k in 3s, after 2 retries, max_retries: 2, retry_timeout: 180s  - ";
+        for (text, want) in [
+            (format!("{retried}HTTP error: error sending request"), true),
+            (
+                format!("{retried}request or response body error: operation timed out"),
+                true,
+            ),
+            (
+                format!("{retried}Server returned non-2xx status code: 503 Service Unavailable: "),
+                true,
+            ),
+            (
+                format!("{retried}Server returned non-2xx status code: 502 Bad Gateway: busy"),
+                true,
+            ),
+            // A refusal whose body happens to carry a connection marker is still a refusal of the object.
+            (
+                "Server returned non-2xx status code: 403 Forbidden: lock timed out".to_string(),
+                false,
+            ),
+            (
+                "Server returned non-2xx status code: 404 Not Found: error sending request"
+                    .to_string(),
+                false,
+            ),
+            (
+                "Server returned error response: <Error>InternalError</Error>".to_string(),
+                false,
+            ),
+            ("Server error".to_string(), false),
+            ("access denied".to_string(), false),
+        ] {
+            assert_eq!(transport_text(&text), want, "{text}");
+            let e = StoreError::Other(anyhow::anyhow!(text.clone()));
+            assert_eq!(e.is_transport(), want, "{text}");
+        }
+        assert!(StoreError::Other(anyhow::Error::new(Unreachable)).is_transport());
+        assert!(!StoreError::NotFound.is_transport());
     }
 
     #[test]

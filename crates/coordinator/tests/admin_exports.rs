@@ -810,6 +810,71 @@ async fn a_deleted_export_is_404_for_user_and_capability_at_once() {
 }
 
 #[tokio::test]
+async fn one_person_holds_two_read_slots_across_the_user_and_admin_routes() {
+    let w = world_with(
+        Duration::ZERO,
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+    )
+    .await;
+    // `reader` owns an export and may also read every export as an operator.
+    let reader = common::delegated_http::uid(&w.pool, "reader").await;
+    let big = bytes(2 * 1024 * 1024);
+    let id = seed(
+        &w,
+        reader,
+        Anchor::Turn("turn-r".into()),
+        "big.bin",
+        &big,
+        true,
+    )
+    .await;
+    let mine = seed(
+        &w,
+        w.alice,
+        Anchor::Turn("turn-a".into()),
+        "big.bin",
+        &big,
+        true,
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let mut held = Vec::new();
+    for path in [
+        format!("/v1/exports/{id}/content"),
+        format!("/admin/exports/{id}/content"),
+    ] {
+        let r = client
+            .get(format!("{}{path}", w.admin))
+            .bearer_auth(&w.sessions["reader"])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+        held.push(r);
+    }
+    for path in [
+        format!("/admin/exports/{id}/content"),
+        format!("/v1/exports/{id}/content"),
+    ] {
+        let third = get(&w, &path, "reader").await;
+        assert_eq!(
+            (third.status, third.code().as_str()),
+            (429, "rate_limited"),
+            "{path}"
+        );
+    }
+    // Another person is not held up by them.
+    assert_eq!(
+        get(&w, &format!("/v1/exports/{mine}/content"), "alice")
+            .await
+            .status,
+        200
+    );
+    drop(held);
+}
+
+#[tokio::test]
 async fn a_third_read_is_429_and_a_store_failure_is_502() {
     let w = world_with(
         Duration::ZERO,

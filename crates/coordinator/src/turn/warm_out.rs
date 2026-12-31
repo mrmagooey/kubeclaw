@@ -547,7 +547,9 @@ impl Move<'_> {
             Ok(true) => Ok(sha256),
             Ok(false) => {
                 // The sweep reclaimed the row or an erase marked it: its object goes, the row is theirs.
-                let _ = self.exports.store.delete(key).await;
+                if self.exports.store.delete(key).await.is_err() {
+                    tracing::warn!(export = %id, "deleting the object of an export whose row was taken failed");
+                }
                 Err(NotExported::TransferFailed)
             }
             Err(e) => {

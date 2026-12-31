@@ -359,7 +359,7 @@ fn display(path: &[u8]) -> String {
 fn spoofing(c: char) -> bool {
     c.is_control()
         || matches!(c as u32,
-            0xad | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x8e2 | 0x180e
+            0xad | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x890..=0x891 | 0x8e2 | 0x180e
             | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f | 0xfeff
             | 0xfff9..=0xfffb | 0x110bd | 0x110cd | 0x13430..=0x1343f
             | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a | 0xe0001 | 0xe0020..=0xe007f)
@@ -943,7 +943,8 @@ mod tests {
     fn list_refuses_format_and_separator_characters() {
         let e = env();
         for (i, c) in [
-            '\u{202e}', '\u{200b}', '\u{2066}', '\u{feff}', '\u{2028}', '\u{2029}',
+            '\u{202e}', '\u{200b}', '\u{2066}', '\u{feff}', '\u{2028}', '\u{2029}', '\u{890}',
+            '\u{891}',
         ]
         .into_iter()
         .enumerate()
@@ -954,7 +955,7 @@ mod tests {
         let v = list(&e.root);
         assert_eq!(paths(&v, "files"), ["ok-ü-日本.bin"]);
         let r = v["refused"].as_array().unwrap();
-        assert_eq!(r.len(), 6);
+        assert_eq!(r.len(), 8);
         for x in r {
             assert_eq!(x["why"], "bad_name");
             assert!(!x["path"].as_str().unwrap().chars().any(spoofing));

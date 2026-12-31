@@ -156,8 +156,9 @@ fn reason(row: &ExportRow) -> &'static str {
 /// Takes each row's object out of the bucket, then the row. Returns `(rows finished, rows kept for the next pass)`.
 ///
 /// A refusal that names one object (403, an object lock) backs that row off (`note_sweep_failure`) and the pass moves on to the next row,
-/// so a few undeletable rows never hold up newer ones. A failure of the connection to the bucket (or a row that ran out of time) says
-/// nothing about the row: the pass gives up after [`GIVE_UP_AFTER`] of those in a row and the rows are tried again at the next pass.
+/// so a few undeletable rows never hold up newer ones. A failure of the connection to the bucket says nothing about the row: the pass
+/// gives up after [`GIVE_UP_AFTER`] of those in a row and the rows are tried again at the next pass. A row that ran out of time counts
+/// toward giving up and is backed off as well, so a slow row cannot hold up the batch pass after pass.
 async fn finish_rows(
     deps: &Arc<TurnDeps>,
     exports: &Exports,
@@ -169,7 +170,8 @@ async fn finish_rows(
         if streak >= GIVE_UP_AFTER {
             break;
         }
-        let transport = match tokio::time::timeout(ROW_BUDGET, remove_object(exports, &row)).await {
+        let outcome = tokio::time::timeout(ROW_BUDGET, remove_object(exports, &row)).await;
+        let transport = match &outcome {
             Ok(Ok(())) => {
                 streak = 0;
                 match run_export::delete_row(&deps.pool, row.id, state).await {
@@ -187,13 +189,18 @@ async fn finish_rows(
             Ok(Err(e)) => e.is_transport(),
             Err(_) => true,
         };
+        let timed_out = outcome.is_err();
         // The error text can carry a response body, so only the fact is logged.
         failed += 1;
-        tracing::warn!(export = %row.id, state, transport, "an export object could not be removed; its row stays for the next pass");
+        tracing::warn!(export = %row.id, state, transport, timed_out, "an export object could not be removed; its row stays for the next pass");
         if transport {
             streak += 1;
         } else {
             streak = 0;
+        }
+        // A row that ran out of time may be the slow one (a huge multipart abort, a stalled key): it is backed off too, so it cannot
+        // take the row budget of every pass while the rows behind it wait; it still counts toward giving up on the bucket.
+        if !transport || timed_out {
             if let Err(e) = run_export::note_sweep_failure(&deps.pool, row.id, state).await {
                 tracing::warn!(error = ?e, "an export row's backoff could not be recorded");
             }
@@ -208,11 +215,10 @@ async fn remove_object(
     exports: &Exports,
     row: &ExportRow,
 ) -> Result<(), crate::export::StoreError> {
-    if let Some(upload) = row.upload_id.as_deref() {
-        exports
-            .store
-            .abort_multipart(&row.object_key, upload)
-            .await?;
-    }
-    exports.store.delete(&row.object_key).await
+    crate::export::upload::remove(
+        exports.store.as_ref(),
+        &row.object_key,
+        row.upload_id.as_deref(),
+    )
+    .await
 }

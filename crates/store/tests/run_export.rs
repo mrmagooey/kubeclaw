@@ -268,6 +268,82 @@ async fn reserve_refuses_an_ended_anchor() {
 }
 
 #[tokio::test]
+async fn reserve_refuses_a_conversation_that_was_erased_for_every_anchor_kind() {
+    let w = world().await;
+    // The anchors live in c1; the exports name c2, which is erased first.
+    let t = task(&w, "capability", "echo", w.user).await;
+    let r = run(&w, None, "running").await;
+    let conv2 = load_or_create_conversation(&w.pool, "chan-1", "c2")
+        .await
+        .unwrap()
+        .0;
+    kubeclaw_store::conversation::erase(&w.pool, "chan-1", "c2")
+        .await
+        .unwrap()
+        .expect("c2 is erased");
+    for (anchor, key) in [
+        (Anchor::Task(t), "k/t"),
+        (Anchor::Run(r), "k/r"),
+        (Anchor::Turn("turn-c2".into()), "k/turn"),
+    ] {
+        let got = run_export::reserve(
+            &w.pool,
+            &NewExport {
+                conversation_id: Some(conv2),
+                ..new(Uuid::new_v4(), &anchor, w.user, 1, key)
+            },
+            NO_CAPS,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, Reserved::AnchorGone, "{anchor:?}");
+    }
+    // A reservation that waits behind an erase holding the conversation row finds it gone once the erase commits.
+    let conv3 = load_or_create_conversation(&w.pool, "chan-1", "c3")
+        .await
+        .unwrap()
+        .0;
+    let mut eraser = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM conversation WHERE id = $1 FOR UPDATE")
+        .bind(conv3)
+        .execute(&mut *eraser)
+        .await
+        .unwrap();
+    let pool = w.pool.clone();
+    let user = w.user;
+    let waiting = tokio::spawn(async move {
+        let anchor = Anchor::Task(t);
+        run_export::reserve(
+            &pool,
+            &NewExport {
+                conversation_id: Some(conv3),
+                ..new(Uuid::new_v4(), &anchor, user, 1, "k/wait")
+            },
+            NO_CAPS,
+        )
+        .await
+        .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !waiting.is_finished(),
+        "the reservation waits for the erase"
+    );
+    sqlx::query("DELETE FROM conversation WHERE id = $1")
+        .bind(conv3)
+        .execute(&mut *eraser)
+        .await
+        .unwrap();
+    eraser.commit().await.unwrap();
+    assert_eq!(waiting.await.unwrap(), Reserved::AnchorGone);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM run_export")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test]
 async fn reserve_refuses_a_task_of_another_principal() {
     let w = world().await;
     let bob = insert_user(&w.pool, "bob", None, "active").await;
@@ -938,6 +1014,51 @@ async fn erase_runs_marks_run_anchors_and_listed_conversations() {
     );
     assert_eq!(state_and_path(&w, in_conv).await.0, "erasing");
     assert_eq!(state_and_path(&w, kept).await.0, "ready");
+}
+
+async fn backoff(w: &World, id: Uuid) -> (Option<DateTime<Utc>>, i32) {
+    sqlx::query_as("SELECT sweep_after, sweep_attempts FROM run_export WHERE id = $1")
+        .bind(id)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn marking_a_row_erasing_clears_the_sweep_backoff() {
+    let w = world().await;
+    let t = task(&w, "capability", "echo", w.user).await;
+    let anchor = Anchor::Task(t);
+    let by_id = reserve_ok(&w, &anchor, 1).await;
+    let owned = ready(&w, &anchor, 1).await;
+    let by_erase = reserve_ok(&w, &anchor, 1).await;
+    for id in [by_id, owned, by_erase] {
+        // A ready row has no backoff of its own; the commit kept whatever the uploading row had.
+        sqlx::query("UPDATE run_export SET sweep_attempts = 3, sweep_after = now() + interval '1 hour' WHERE id = $1")
+            .bind(id)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    run_export::note_sweep_failure(&w.pool, by_id, "uploading")
+        .await
+        .unwrap();
+    assert_eq!(backoff(&w, by_id).await.1, 4);
+    assert!(run_export::mark_erasing(&w.pool, by_id).await.unwrap());
+    assert!(
+        run_export::mark_erasing_owned(&w.pool, owned, &anchor, "echo")
+            .await
+            .unwrap()
+    );
+    let mut tx = w.pool.begin().await.unwrap();
+    run_export::erase_principal(&mut tx, w.user).await.unwrap();
+    tx.commit().await.unwrap();
+    for id in [by_id, owned, by_erase] {
+        assert_eq!(state_and_path(&w, id).await.0, "erasing");
+        assert_eq!(backoff(&w, id).await, (None, 0), "{id}");
+    }
+    let next = run_export::erasing(&w.pool, 10).await.unwrap();
+    assert_eq!(next.len(), 3, "the sweep takes them at once");
 }
 
 #[test]

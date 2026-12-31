@@ -801,7 +801,7 @@ async fn a_large_short_stream_aborts_its_multipart_upload() {
     );
     assert!(exports(&w).await.is_empty());
     assert_eq!(w.store.open_uploads(), 0);
-    assert_eq!(w.store.calls(), ["create", "part", "abort"]);
+    assert_eq!(w.store.calls(), ["create", "part", "abort", "delete"]);
 }
 
 #[tokio::test]
@@ -1097,6 +1097,31 @@ async fn an_undo_that_fails_keeps_the_row_for_the_sweep() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].state, "uploading");
     assert!(rows[0].object_key.starts_with("pre/turn/"));
+}
+
+#[tokio::test]
+async fn a_complete_whose_answer_was_lost_is_deleted_or_kept_for_the_sweep() {
+    // The complete took effect but its answer was lost: the undo aborts (a no-op) and deletes the object, then the row goes.
+    let w = world(script(&[("c1", "box")]), Opts::default()).await;
+    w.store.lose_next_complete();
+    let big = vec![1u8; 10 << 20];
+    let text = one_call(&w, &[("big", &big)]).await;
+    assert_eq!(notes(&text), [not_line("big", "the transfer failed")]);
+    assert!(
+        w.store.objects().is_empty(),
+        "the completed object was deleted"
+    );
+    assert!(exports(&w).await.is_empty(), "the row was released");
+
+    // The delete fails too: the row stays `uploading` for the sweep, with the object.
+    let w = world(script(&[("c1", "box")]), Opts::default()).await;
+    w.store.lose_next_complete();
+    w.store.fail_next("delete");
+    let text = one_call(&w, &[("big", &big)]).await;
+    assert_eq!(notes(&text), [not_line("big", "the transfer failed")]);
+    let rows = exports(&w).await;
+    assert_eq!((rows.len(), rows[0].state.as_str()), (1, "uploading"));
+    assert_eq!(w.store.objects().len(), 1);
 }
 
 #[tokio::test]

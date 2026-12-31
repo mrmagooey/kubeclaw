@@ -420,7 +420,7 @@ fn install_names_garage_and_seaweedfs_and_does_not_recommend_minio() {
             "Neither is shipped in the chart.",
             "**MinIO is not recommended**: the project is no longer maintained",
             "set `metadata_fsync = true` and `data_fsync = true`, and on a single node use the `sqlite` metadata engine (`db_engine = \"sqlite\"`)",
-            "`garage bucket create <bucket>`, `garage key create <name>`, `garage bucket allow --read --write --owner <bucket> --key <name>`",
+            "`garage bucket create <bucket>`, `garage key create <name>`, `garage bucket allow --read --write <bucket> --key <name>`",
             "put a TLS proxy in front of it",
             "Scope the key to that bucket alone",
             "**A Secret** `export-bucket-credentials`",

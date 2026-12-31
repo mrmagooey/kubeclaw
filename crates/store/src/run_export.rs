@@ -202,7 +202,8 @@ fn owner_of_run(started_via: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Reserves a file: in one transaction locks the anchor row (a running task or a non-terminal run, `FOR SHARE`, so the reservation
+/// Reserves a file: in one transaction locks the principal's row and the conversation's (both `FOR SHARE`; an erased one is
+/// `AnchorGone`), then the anchor row (a running task or a non-terminal run, `FOR SHARE`, so the reservation
 /// serialises against the anchor ending), takes the advisory locks of the anchor and of the principal (in that order), checks the anchor,
 /// principal and install totals over `uploading` and `ready` rows, and inserts the row in `uploading`. The install total is checked under
 /// the two locks only, so concurrent reservations of different principals may overshoot it by what is in flight.
@@ -222,6 +223,19 @@ pub async fn reserve(
             .await?;
     if live.is_none() {
         return Ok(Reserved::AnchorGone);
+    }
+    // The conversation's row, next: the conversation erase locks it FOR UPDATE before its tasks and runs (and a principal erase takes
+    // the user row first), so user, conversation, anchor is the order every erase uses (as `warm_sandbox::start` and the volume create
+    // do). A reservation waiting behind an erase then finds no row; one that commits first is marked by the erase's later UPDATE.
+    if let Some(conv) = new.conversation_id {
+        let found: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM conversation WHERE id = $1 FOR SHARE")
+                .bind(conv)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if found.is_none() {
+            return Ok(Reserved::AnchorGone);
+        }
     }
     let capability = match new.anchor {
         Anchor::Task(id) => {
@@ -491,11 +505,11 @@ pub async fn list(
     Ok(rows.into_iter().map(Into::into).collect())
 }
 
-/// Any state but `erasing` -> `erasing`, path scrubbed (the sweep deletes the object, then the row). False = no such row, or already
+/// Any state but `erasing` -> `erasing`, path scrubbed, the sweep's backoff cleared (the sweep deletes the object, then the row). False = no such row, or already
 /// `erasing`. An `uploading` row marked here makes its move delete its own object at commit.
 pub async fn mark_erasing(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
     let r = sqlx::query(
-        "UPDATE run_export SET state = 'erasing', path = $2 WHERE id = $1 AND state <> 'erasing'",
+        "UPDATE run_export SET state = 'erasing', path = $2, sweep_after = NULL, sweep_attempts = 0 WHERE id = $1 AND state <> 'erasing'",
     )
     .bind(id)
     .bind(ERASED_PATH)
@@ -517,7 +531,7 @@ pub async fn mark_erasing_owned(
         "id = $1 AND anchor_task IS NOT DISTINCT FROM $2 AND anchor_run IS NOT DISTINCT FROM $3 \
                  AND anchor_turn IS NOT DISTINCT FROM $4 AND capability = $5";
     let marked = sqlx::query(&format!(
-        "UPDATE run_export SET state = 'erasing', path = $6 WHERE {owned} AND state = 'ready'"
+        "UPDATE run_export SET state = 'erasing', path = $6, sweep_after = NULL, sweep_attempts = 0 WHERE {owned} AND state = 'ready'"
     ))
     .bind(id)
     .bind(task)
@@ -548,7 +562,7 @@ pub async fn mark_erasing_owned(
 /// with the path scrubbed. Returns how many.
 pub async fn expire(pool: &PgPool, retain: Duration, limit: i64) -> anyhow::Result<u64> {
     let sql = format!(
-        "UPDATE run_export SET state = 'erasing', path = $3 WHERE state = 'ready' AND id IN ( \
+        "UPDATE run_export SET state = 'erasing', path = $3, sweep_after = NULL, sweep_attempts = 0 WHERE state = 'ready' AND id IN ( \
              SELECT e.id {JOINS} WHERE e.state = 'ready' AND ({}) < now() \
              ORDER BY e.committed_at, e.id LIMIT $2 FOR UPDATE OF e SKIP LOCKED)",
         expiry_expr("$1")
@@ -652,8 +666,9 @@ pub async fn row_count(pool: &PgPool) -> anyhow::Result<i64> {
         .await?)
 }
 
-const MARK: &str =
-    "UPDATE run_export SET state = 'erasing', path = '[erased]' WHERE state <> 'erasing' AND ";
+/// Marks clear the sweep's backoff: an `uploading` row the sweep backed off from is erased at the next pass, not after its old backoff.
+const MARK: &str = "UPDATE run_export SET state = 'erasing', path = '[erased]', sweep_after = NULL, sweep_attempts = 0 \
+                    WHERE state <> 'erasing' AND ";
 
 /// The erase transaction's step (8.10): every export of `user` goes to `erasing`. Returns how many changed.
 pub async fn erase_principal(tx: &mut PgConnection, user: Uuid) -> anyhow::Result<u64> {

@@ -997,23 +997,23 @@ fn a_256_mib_file_arrives_bit_identical_after_the_task_ended() -> Result<()> {
         item["size"] == BIG && item["sha256"] == note.sha256.as_str() && item["path"] == "big.bin",
         "{item}"
     );
-    for round in ["first", "second"] {
+    for fetch in ["first", "second"] {
         let got = w.gw_stream(&note.id, &token)?;
-        ensure!(got.status == 200, "{round} fetch: {}", got.status);
+        ensure!(got.status == 200, "{fetch} fetch: {}", got.status);
         ensure!(
             got.length == Some(BIG) && got.count == BIG,
-            "{round} fetch length: {:?} / {}",
+            "{fetch} fetch length: {:?} / {}",
             got.length,
             got.count
         );
         ensure!(
             got.sha_header == note.sha256,
-            "{round} fetch header: {}",
+            "{fetch} fetch header: {}",
             got.sha_header
         );
         ensure!(
             got.sha256 == note.sha256,
-            "{round} fetch: the bytes differ ({} vs {})",
+            "{fetch} fetch: the bytes differ ({} vs {})",
             got.sha256,
             note.sha256
         );
