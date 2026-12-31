@@ -7,10 +7,10 @@
 //! * `DELETE /v1/exports/:id`: `204`; the row goes to `erasing` and the sweep deletes the object.
 //!
 //! Every use re-reads the revocation state: the token's `sub` must be the capability's service principal, that principal `active` with
-//! a `token_epoch` not above the token's, and the capability still registered. An id that is not a UUID, of another anchor or capability,
-//! `uploading`, `erasing` (for a read) or past its retention is the one `404 unknown export`, its probe audited under
-//! `export-probe:<capability>` at most once a minute. A read writes its audit allow row before any byte (no row, no bytes). The token is
-//! never logged.
+//! a `token_epoch` not above the token's, the capability still registered and its live manifest still declaring `uses.exports`. An id
+//! that is not a UUID, of another anchor or capability, `uploading`, `erasing` (for a read) or past its retention is the one
+//! `404 unknown export`, its probe audited under `export-probe:<capability>` at most once a minute. A read writes its audit allow row
+//! before any byte (no row, no bytes). The token is never logged.
 
 use super::agent_runs_bg::{digits, query_pairs, BAD_CURSOR_TEXT, BAD_QUERY_TEXT};
 use super::error::Reason;
@@ -20,12 +20,12 @@ use crate::admin::pagination::{decode_cursor, parse_ts_id, ts_id_key, Page};
 use crate::export::serve;
 use crate::export::Exports;
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use kubeclaw_broker::{ExportAnchorClaim, ExportReadClaims};
-use kubeclaw_store::run_export::{self, Anchor, ExportRow, ListFilter, Order, READY};
+use kubeclaw_store::run_export::{self, Anchor, ExportRow, ListFilter, Order, READABLE};
 use kubeclaw_store::{audit, registry, PrincipalId};
 use serde_json::json;
 use std::sync::Arc;
@@ -48,13 +48,11 @@ pub(crate) fn export_token(headers: &HeaderMap) -> Result<String, Reason> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
     };
-    let bearer = value(header::AUTHORIZATION.as_str()).map(|v| {
-        // Any other scheme is not a retrieval token; it fails verification as an invalid token.
-        v.strip_prefix("Bearer ")
-            .or_else(|| v.strip_prefix("bearer "))
-            .unwrap_or(v)
-            .trim()
-            .to_string()
+    // The scheme is case-insensitive (RFC 7235), as in the gateway's other bearer parsers; any other scheme is not a retrieval token
+    // and fails verification as an invalid token.
+    let bearer = value(header::AUTHORIZATION.as_str()).map(|v| match v.split_once(' ') {
+        Some((scheme, token)) if scheme.eq_ignore_ascii_case("bearer") => token.trim().to_string(),
+        _ => v.to_string(),
     });
     match (bearer, value(EXPORT_TOKEN_HEADER).map(str::to_string)) {
         (Some(a), Some(b)) if a != b => Err(Reason::ConflictingCredentials),
@@ -122,7 +120,8 @@ async fn admit(state: &GatewayState, headers: &HeaderMap) -> Result<Reader, Reas
 }
 
 /// The revocation state, read on every use: the capability's service principal exists and is the token's `sub`, is `active`, its epoch
-/// is not above the token's, and the capability is still registered.
+/// is not above the token's, the capability is still registered, and its live manifest still declares `uses.exports` (the opt-in the
+/// token was issued under).
 async fn check_holder(
     state: &GatewayState,
     claims: &ExportReadClaims,
@@ -144,14 +143,14 @@ async fn check_holder(
         Some(_) => return Err(Reason::TokenRevoked),
         None => return Err(Reason::ViaUnknown),
     }
-    let registered = registry::get_capability(&state.pool, &claims.cap)
+    let manifest = registry::get_capability(&state.pool, &claims.cap)
         .await
-        .map_err(internal("export reader manifest read failed"))?
-        .is_some();
-    if !registered {
-        return Err(Reason::ViaUnknown);
+        .map_err(internal("export reader manifest read failed"))?;
+    match manifest {
+        None => Err(Reason::ViaUnknown),
+        Some(m) if !m.uses.exports => Err(Reason::NotDeclared),
+        Some(_) => Ok(()),
     }
-    Ok(())
 }
 
 /// The one `404 unknown export`: its probe audited under the reader's own bucket at most once a minute (the task routes' limiter, keyed
@@ -277,7 +276,7 @@ async fn list(state: &GatewayState, headers: &HeaderMap, uri: &Uri) -> Result<Re
         anchor: Some(reader.anchor.clone()),
         capability: Some(reader.capability.clone()),
         run: None,
-        states: READY,
+        states: READABLE,
     };
     let rows = run_export::list(
         &state.pool,
@@ -290,22 +289,22 @@ async fn list(state: &GatewayState, headers: &HeaderMap, uri: &Uri) -> Result<Re
     .await
     .map_err(internal("gateway export list failed"))?;
     let page = Page::from_probe(rows, limit, |r| ts_id_key(r.created_at, r.id));
-    let now = Utc::now();
-    let items: Vec<_> = page
-        .items
-        .iter()
-        .filter(|r| !expired(r, now))
-        .map(serve::item_json)
-        .collect();
+    let items: Vec<_> = page.items.iter().map(serve::item_json).collect();
     let body = json!({"items": items, "next_cursor": page.next_cursor});
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
 }
 
+/// `GET` only: axum routes `HEAD` to a `get` handler, and a `HEAD` must neither take a read permit nor write a read audit row, so it is
+/// `405` before anything else.
 pub(crate) async fn get_handler(
     State(state): State<Arc<GatewayState>>,
+    method: Method,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
+    if method == Method::HEAD {
+        return Reason::MethodNotAllowed.into_response();
+    }
     match read(&state, &id, &headers).await {
         Ok(resp) => resp,
         Err(reason) => reason.into_response(),
@@ -358,15 +357,15 @@ pub(crate) async fn delete_handler(
     }
 }
 
-/// A `ready` row of the reader's is audited (`delete`, fail closed) and marked `erasing`; one already `erasing` is `204` again; anything
-/// else is the one `404`.
+/// A `ready` row of the reader's within its retention is audited (`delete`, fail closed) and marked `erasing`; one already `erasing` is
+/// `204` again; anything else (past retention included, as for a read) is the one `404`.
 async fn delete(state: &GatewayState, id: &str, headers: &HeaderMap) -> Result<Response, Reason> {
     let reader = admit(state, headers).await?;
     let Some(row) = owned(state, &reader, id).await? else {
         return Err(unknown(state, &reader).await);
     };
     match row.state.as_str() {
-        "ready" => {
+        "ready" if !expired(&row, Utc::now()) => {
             audit_row(state, &reader, "delete", &row).await?;
             // False only when the row went meanwhile (the sweep, an erase): it was the reader's, and it is gone, so `204` too.
             run_export::mark_erasing_owned(&state.pool, row.id, &reader.anchor, &reader.capability)

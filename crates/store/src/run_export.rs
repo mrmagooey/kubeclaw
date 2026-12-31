@@ -409,10 +409,15 @@ pub async fn get(pool: &PgPool, id: Uuid, retain: Duration) -> anyhow::Result<Op
 pub enum States {
     All,
     Only(&'static [&'static str]),
+    /// `ready` rows whose retention has not run out (the anchor runs, or it ended less than the retention ago): what a reader may read.
+    Readable,
 }
 
 /// Only `ready` rows.
 pub const READY: States = States::Only(&["ready"]);
+
+/// Only `ready` rows within their retention.
+pub const READABLE: States = States::Readable;
 
 /// Filters of [`list`]; every set field narrows. There is no `Default`: `states` must be chosen.
 #[derive(Debug, Clone)]
@@ -448,18 +453,21 @@ pub async fn list(
         .anchor
         .as_ref()
         .map_or((None, None, None), Anchor::columns);
-    let (all_states, states): (bool, Vec<String>) = match f.states {
-        States::All => (true, Vec::new()),
-        States::Only(list) => (false, list.iter().map(|s| s.to_string()).collect()),
+    let (all_states, states, unexpired): (bool, Vec<String>, bool) = match f.states {
+        States::All => (true, Vec::new(), false),
+        States::Only(list) => (false, list.iter().map(|s| s.to_string()).collect(), false),
+        States::Readable => (false, vec!["ready".to_string()], true),
     };
     let sql = format!(
         "{} WHERE ($2::uuid IS NULL OR e.principal = $2) \
            AND ($3::uuid IS NULL OR e.anchor_task = $3) AND ($4::uuid IS NULL OR e.anchor_run = $4) AND ($5::text IS NULL OR e.anchor_turn = $5) \
            AND ($6::text IS NULL OR e.capability = $6) AND ($7::uuid IS NULL OR e.run_id = $7) \
            AND ($12 OR e.state = ANY($8)) \
+           AND (NOT $13 OR ({expiry}) IS NULL OR ({expiry}) > now()) \
            AND ($9::timestamptz IS NULL OR (e.created_at, e.id) {cmp} ($9::timestamptz, $10::uuid)) \
          ORDER BY e.created_at {dir}, e.id {dir} LIMIT $11",
-        select_with_expiry()
+        select_with_expiry(),
+        expiry = expiry_expr("$1")
     );
     let rows: Vec<Row> = sqlx::query_as(&sql)
         .bind(retain)
@@ -474,6 +482,7 @@ pub async fn list(
         .bind(after.map(|a| a.1))
         .bind(limit)
         .bind(all_states)
+        .bind(unexpired)
         .fetch_all(pool)
         .await?;
     Ok(rows.into_iter().map(Into::into).collect())

@@ -565,6 +565,44 @@ async fn revocation_is_read_on_every_use() {
     )
     .await;
     assert!(revoked >= 2, "every revoked use is audited");
+    // Re-registered without `uses.exports`: an old, otherwise valid token is refused on every route.
+    set(r#"UPDATE capability_manifest SET uses = '{"tasks": true}' WHERE name = 'echo'"#).await;
+    for (method, p) in [
+        (reqwest::Method::GET, "/v1/exports"),
+        (reqwest::Method::GET, path.as_str()),
+        (reqwest::Method::DELETE, path.as_str()),
+    ] {
+        let g = send(
+            &gw,
+            method.clone(),
+            p,
+            &[("authorization", &format!("Bearer {fresh}"))],
+        )
+        .await;
+        assert_eq!(
+            (g.status, g.code().as_str()),
+            (403, "not_declared"),
+            "{method} {p}"
+        );
+    }
+    let undeclared = count(
+        &gw.pool,
+        "SELECT count(*) FROM authz_audit WHERE resource = $1 AND reason = 'not_declared' AND verdict = 'deny'",
+        "export-probe:echo",
+    )
+    .await;
+    assert!(undeclared >= 1, "the refusal is audited");
+    assert_eq!(
+        state_of(&gw, id).await.as_deref(),
+        Some("ready"),
+        "the delete was refused"
+    );
+    set(r#"UPDATE capability_manifest SET uses = '{"tasks": true, "exports": true}' WHERE name = 'echo'"#).await;
+    assert_eq!(
+        get(&gw, &path, &fresh).await.status,
+        200,
+        "declared again, it reads again"
+    );
     set("DELETE FROM capability_manifest WHERE name = 'echo'").await;
     let g = get(&gw, &path, &fresh).await;
     assert_eq!(g.status, 403);
@@ -809,4 +847,128 @@ async fn exports_off_answers_unknown_export() {
         assert_eq!(g.status, 404, "{path}");
         assert_eq!(g.json()["error"]["message"], "not_found: unknown export");
     }
+}
+
+/// Ends `task` (cancelled) `ago` in the past.
+async fn end_task(gw: &Gw, task: Uuid, ago_secs: i64) {
+    sqlx::query("UPDATE task SET status = 'cancelled', cancelled_by = 'system:test', ended_at = now() - make_interval(secs => $2) WHERE id = $1")
+        .bind(task)
+        .bind(ago_secs as f64)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn expired_rows_are_unknown_and_never_fill_a_page() {
+    let gw = world().await;
+    let ids = [
+        seed(&gw, gw.t1, "a", b"a").await,
+        seed(&gw, gw.t1, "b", b"b").await,
+        seed(&gw, gw.t1, "c", b"c").await,
+    ];
+    let t = token(&gw);
+    // Ended an hour ago: within the two-hour retention, still listed and readable, with its expiry.
+    end_task(&gw, gw.t1, 3600).await;
+    let p1 = get(&gw, "/v1/exports?limit=2", &t).await.json();
+    assert_eq!(p1["items"].as_array().unwrap().len(), 2);
+    assert!(p1["items"][0]["expires_at"].is_string(), "{p1}");
+    assert!(p1["next_cursor"].is_string());
+    assert_eq!(
+        get(&gw, &format!("/v1/exports/{}", ids[0]), &t)
+            .await
+            .status,
+        200
+    );
+    // Ended three hours ago: past retention, before the sweep. The page is empty AND the last one.
+    end_task(&gw, gw.t1, 3 * 3600).await;
+    let listed = get(&gw, "/v1/exports?limit=2", &t).await.json();
+    assert_eq!(listed, json!({"items": [], "next_cursor": null}));
+    let reference = get(&gw, &format!("/v1/exports/{}", Uuid::new_v4()), &t).await;
+    assert_eq!(reference.status, 404);
+    for method in [reqwest::Method::GET, reqwest::Method::DELETE] {
+        let g = send(
+            &gw,
+            method.clone(),
+            &format!("/v1/exports/{}", ids[1]),
+            &[("authorization", &format!("Bearer {t}"))],
+        )
+        .await;
+        assert_eq!(
+            (g.status, &g.body),
+            (reference.status, &reference.body),
+            "{method}"
+        );
+    }
+    assert_eq!(
+        state_of(&gw, ids[1]).await.as_deref(),
+        Some("ready"),
+        "the sweep, not the reader, takes it"
+    );
+}
+
+#[tokio::test]
+async fn a_tampered_cursor_is_a_bad_request() {
+    let gw = world().await;
+    seed(&gw, gw.t1, "a", b"a").await;
+    seed(&gw, gw.t1, "b", b"b").await;
+    let t = token(&gw);
+    let cursor = get(&gw, "/v1/exports?limit=1", &t).await.json()["next_cursor"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut flipped = cursor.clone().into_bytes();
+    flipped[2] = if flipped[2] == b'A' { b'B' } else { b'A' };
+    let flipped = String::from_utf8(flipped).unwrap();
+    for bad in [
+        format!("{cursor}x"),
+        flipped,
+        "e30".to_string(),
+        "!!!".to_string(),
+        String::new(),
+    ] {
+        let g = get(&gw, &format!("/v1/exports?cursor={bad}"), &t).await;
+        assert_eq!(g.status, 400, "{bad}");
+        assert_eq!(
+            g.json()["error"]["message"],
+            "invalid_request_error: the cursor is not valid",
+            "{bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn head_is_refused_without_a_read() {
+    let gw = world().await;
+    let id = seed(&gw, gw.t1, "a", b"abc").await;
+    let calls = gw.store.calls().len();
+    let g = send(
+        &gw,
+        reqwest::Method::HEAD,
+        &format!("/v1/exports/{id}"),
+        &[("authorization", &format!("Bearer {}", token(&gw)))],
+    )
+    .await;
+    assert_eq!(g.status, 405);
+    assert!(!gw.store.calls()[calls..].contains(&"get"));
+    let reads = count(
+        &gw.pool,
+        "SELECT count(*) FROM authz_audit WHERE resource = $1",
+        &format!("export:{id}"),
+    )
+    .await;
+    assert_eq!(reads, 0, "no read audit row");
+    // The permits are untouched: two GETs still go through.
+    assert_eq!(
+        get(&gw, &format!("/v1/exports/{id}"), &token(&gw))
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        get(&gw, &format!("/v1/exports/{id}"), &token(&gw))
+            .await
+            .status,
+        200
+    );
 }
