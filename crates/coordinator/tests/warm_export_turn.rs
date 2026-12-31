@@ -1059,3 +1059,137 @@ async fn no_bytes_reach_the_database() {
     }
     assert!(scanned["run_export"] >= 1 && scanned["authz_audit"] >= 1);
 }
+
+// ---------- undo failures, lost commits, listing limits ----------
+
+#[tokio::test]
+async fn an_undo_that_fails_keeps_the_row_for_the_sweep() {
+    // A refused abort of a multipart upload: the row keeps its upload id and stays counted.
+    let w = world(script(&[("c1", "box")]), Opts::default()).await;
+    w.jobs.short_next_read(9 << 20);
+    w.store.fail_next("abort");
+    let big = vec![1u8; 10 << 20];
+    let text = one_call(&w, &[("big", &big)]).await;
+    assert_eq!(
+        notes(&text),
+        [not_line("big", "the file changed while it was read")]
+    );
+    let rows = exports(&w).await;
+    assert_eq!(rows.len(), 1, "the row stays for the sweep");
+    assert_eq!(rows[0].state, "uploading");
+    let upload_id: Option<String> =
+        sqlx::query_scalar("SELECT upload_id FROM run_export WHERE id = $1")
+            .bind(rows[0].id)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert!(upload_id.is_some());
+    assert_eq!(w.store.open_uploads(), 1);
+    assert_eq!(w.jobs.out_files(&pod(&w)).len(), 1, "the file stays");
+
+    // A failed put whose delete fails too: the row keeps its object key.
+    let w = world(script(&[("c1", "box")]), Opts::default()).await;
+    w.store.fail_next("put");
+    w.store.fail_next("delete");
+    let text = one_call(&w, &[("a", b"abc")]).await;
+    assert_eq!(notes(&text), [not_line("a", "the transfer failed")]);
+    let rows = exports(&w).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, "uploading");
+    assert!(rows[0].object_key.starts_with("pre/turn/"));
+}
+
+#[tokio::test]
+async fn a_full_body_with_a_failed_status_is_a_change() {
+    let w = world(script(&[("c1", "box")]), Opts::default()).await;
+    w.jobs.fail_next_read_after_body();
+    let text = one_call(&w, &[("a", b"abc")]).await;
+    assert_eq!(
+        notes(&text),
+        [not_line("a", "the file changed while it was read")]
+    );
+    assert!(w.store.objects().is_empty(), "the object was deleted");
+    assert!(exports(&w).await.is_empty(), "the row was released");
+    assert_eq!(w.jobs.out_files(&pod(&w)).len(), 1);
+
+    // The delete fails: the row stays for the sweep with the object.
+    let w = world(script(&[("c1", "box")]), Opts::default()).await;
+    w.jobs.fail_next_read_after_body();
+    w.store.fail_next("delete");
+    let text = one_call(&w, &[("a", b"abc")]).await;
+    assert_eq!(
+        notes(&text),
+        [not_line("a", "the file changed while it was read")]
+    );
+    let rows = exports(&w).await;
+    assert_eq!((rows.len(), rows[0].state.as_str()), (1, "uploading"));
+    assert_eq!(w.store.objects().len(), 1);
+}
+
+#[tokio::test]
+async fn a_commit_error_leaves_the_upload_for_the_sweep() {
+    let w = world(script(&[("c1", "box")]), Opts::default()).await;
+    sqlx::query(
+        "CREATE FUNCTION refuse_ready() RETURNS trigger AS $$ BEGIN \
+         IF NEW.state = 'ready' THEN RAISE EXCEPTION 'injected commit failure'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER refuse_ready BEFORE UPDATE ON run_export FOR EACH ROW EXECUTE FUNCTION refuse_ready()")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let text = one_call(&w, &[("a", b"abc")]).await;
+    assert_eq!(notes(&text), [not_line("a", "the transfer failed")]);
+    let rows = exports(&w).await;
+    assert_eq!((rows.len(), rows[0].state.as_str()), (1, "uploading"));
+    assert_eq!(
+        w.store.objects()[&rows[0].object_key],
+        b"abc",
+        "nothing is deleted on a guess"
+    );
+    assert_eq!(w.jobs.out_files(&pod(&w)).len(), 1);
+}
+
+#[tokio::test]
+async fn a_listing_that_stopped_at_its_limit_says_so() {
+    let w = world(script(&[("c1", "box")]), Opts::default()).await;
+    w.jobs.set_out_more(true);
+    let text = one_call(&w, &[("a", b"a")]).await;
+    let rows = exports(&w).await;
+    assert_eq!(
+        notes(&text),
+        [
+            exported_line(&rows[0]),
+            "[/work/out held more entries than could be listed; those were not exported and will be deleted before the next command \
+             in this sandbox]"
+                .to_string(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn refused_entries_past_64_are_counted_in_one_line() {
+    let w = world(script(&[("c1", "box"), ("c2", "box")]), Opts::default()).await;
+    run_in(&w, live(&w).await).await;
+    let p = pod(&w);
+    let gate = Arc::new(Gate::new());
+    w.jobs.set_warm_exec_gate(Some(gate.clone()));
+    let h = spawn_in(&w, live(&w).await);
+    until("the second command", || async { w.jobs.warm_execs() == 2 }).await;
+    for i in 0..70 {
+        w.jobs
+            .put_out_refused(&p, &format!("link{i:02}"), "not_regular");
+    }
+    gate.open();
+    finish(h).await;
+    let n = notes(&seen(&w, "c2"));
+    assert_eq!(n.len(), 65);
+    assert_eq!(n[63], not_line("link63", "not a regular file"));
+    assert_eq!(
+        n[64],
+        "[6 more entries in /work/out were not exported (not regular files or names that are not allowed); they will be deleted \
+         before the next command in this sandbox]"
+    );
+}

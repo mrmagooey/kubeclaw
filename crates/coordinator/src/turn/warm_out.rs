@@ -92,8 +92,14 @@ pub(super) enum NoteLine {
         path: String,
         why: NotExported,
     },
-    /// Files beyond the per-call limits.
+    /// Files beyond the per-call file limit.
     More(usize),
+    /// Files not tried because the move's time ran out (or the sandbox was stopped).
+    OutOfTime(usize),
+    /// Refused entries beyond the per-call limit on note lines.
+    MoreRefused(usize),
+    /// The listing stopped at its entry limit: there were more entries than it could list.
+    Unlisted,
     /// `/work/out` could not be listed.
     Unreadable,
 }
@@ -125,6 +131,17 @@ impl NoteLine {
                 "[{n} more file(s) in /work/out were not exported (at most {MOVE_FILES} per call); they will be deleted before the \
                  next command in this sandbox]"
             ),
+            NoteLine::OutOfTime(n) => format!(
+                "[{n} more file(s) in /work/out were not exported (the move ran out of time); they will be deleted before the next \
+                 command in this sandbox]"
+            ),
+            NoteLine::MoreRefused(n) => format!(
+                "[{n} more entries in /work/out were not exported (not regular files or names that are not allowed); they will be \
+                 deleted before the next command in this sandbox]"
+            ),
+            NoteLine::Unlisted => "[/work/out held more entries than could be listed; those were not exported and will be deleted \
+                                   before the next command in this sandbox]"
+                .into(),
             NoteLine::Unreadable => "[/work/out could not be read; nothing was exported, and it will be cleared before the next \
                                      command in this sandbox]"
                 .into(),
@@ -307,6 +324,11 @@ impl Entry {
     }
 }
 
+/// Whether a commit whose answer was lost took effect, by the state the row is read back in (`None`: unreadable or gone).
+fn lost_commit(state: Option<&str>) -> bool {
+    state == Some("ready")
+}
+
 fn refusal(why: Why) -> NotExported {
     match why {
         Why::NotRegular => NotExported::NotRegular,
@@ -325,19 +347,30 @@ impl Move<'_> {
         );
         entries.sort_by(|a, b| a.path().cmp(b.path()));
         let mut lines = Vec::new();
-        let (mut tried, mut left) = (0usize, 0usize);
+        // Tried files, refused entries named, and what is only counted: over the file limit, out of time, refused beyond the limit.
+        let (mut tried, mut named) = (0usize, 0usize);
+        let (mut over, mut late, mut unnamed) = (0usize, 0usize, 0usize);
         for e in entries {
             let f = match e {
                 Entry::Refused(path, why) => {
                     let why = refusal(why);
                     metrics::record_file(why.label());
-                    lines.push(NoteLine::NotExported { path, why });
+                    if named < MOVE_FILES {
+                        named += 1;
+                        lines.push(NoteLine::NotExported { path, why });
+                    } else {
+                        unnamed += 1;
+                    }
                     continue;
                 }
                 Entry::File(f) => f,
             };
-            if tried >= MOVE_FILES || stop.fired_now() || Instant::now() >= self.end {
-                left += 1;
+            if tried >= MOVE_FILES {
+                over += 1;
+                continue;
+            }
+            if stop.fired_now() || Instant::now() >= self.end {
+                late += 1;
                 continue;
             }
             tried += 1;
@@ -347,8 +380,19 @@ impl Move<'_> {
             }
             lines.push(line);
         }
-        if left > 0 {
-            lines.push(NoteLine::More(left));
+        let counted = [
+            (over, NoteLine::More as fn(usize) -> NoteLine),
+            (late, NoteLine::OutOfTime),
+            (unnamed, NoteLine::MoreRefused),
+        ];
+        lines.extend(
+            counted
+                .into_iter()
+                .filter(|(n, _)| *n > 0)
+                .map(|(n, line)| line(n)),
+        );
+        if listing.more {
+            lines.push(NoteLine::Unlisted);
         }
         lines
     }
@@ -468,15 +512,20 @@ impl Move<'_> {
         };
         let sha256 = match uploaded {
             Ok(h) => h,
-            Err(e) => {
+            Err(failure) => {
                 // The read's completion is dropped, never awaited: it would wait for its deadline after a failed body.
                 drop(read);
-                let why = match e {
+                let why = match failure.error {
                     UploadError::Short | UploadError::Long => NotExported::Changed,
-                    UploadError::Gone => return Err(NotExported::TransferFailed),
-                    UploadError::Deadline | UploadError::Store(_) => NotExported::TransferFailed,
+                    UploadError::Deadline | UploadError::Store(_) | UploadError::Gone => {
+                        NotExported::TransferFailed
+                    }
                 };
-                self.discard(id).await;
+                // A gone row is someone else's; an upload that could not be undone keeps its row (still counted against the caps)
+                // so the sweep can abort or delete what the bucket holds.
+                if failure.undone && !matches!(failure.error, UploadError::Gone) {
+                    self.discard(id).await;
+                }
                 return Err(why);
             }
         };
@@ -502,9 +551,18 @@ impl Move<'_> {
                 Err(NotExported::TransferFailed)
             }
             Err(e) => {
+                // The answer is lost, not necessarily the update: the row says which. Nothing is deleted on a guess; a row still
+                // `uploading` is the sweep's (it deletes the object with the row).
                 tracing::error!(export = %id, error = ?e, "committing an export failed");
-                self.drop_object(id, key).await;
-                Err(NotExported::TransferFailed)
+                let state = rx::get(&self.deps.pool, id, self.exports.config.retain)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|r| r.state);
+                match lost_commit(state.as_deref()) {
+                    true => Ok(sha256),
+                    false => Err(NotExported::TransferFailed),
+                }
             }
         }
     }
@@ -661,9 +719,32 @@ mod tests {
             note_text(&[NoteLine::Unreadable]).unwrap(),
             "[/work/out could not be read; nothing was exported, and it will be cleared before the next command in this sandbox]"
         );
+        assert_eq!(
+            note_text(&[NoteLine::OutOfTime(2)]).unwrap(),
+            "[2 more file(s) in /work/out were not exported (the move ran out of time); they will be deleted before the next command \
+             in this sandbox]"
+        );
+        assert_eq!(
+            note_text(&[NoteLine::MoreRefused(3)]).unwrap(),
+            "[3 more entries in /work/out were not exported (not regular files or names that are not allowed); they will be deleted \
+             before the next command in this sandbox]"
+        );
+        assert_eq!(
+            note_text(&[NoteLine::Unlisted]).unwrap(),
+            "[/work/out held more entries than could be listed; those were not exported and will be deleted before the next command \
+             in this sandbox]"
+        );
         let two = note_text(&[exported, NoteLine::More(1)]).unwrap();
         assert_eq!(two.lines().count(), 2);
         assert!(!two.ends_with('\n'));
+    }
+
+    #[test]
+    fn a_lost_commit_counts_only_when_the_row_reads_ready() {
+        assert!(lost_commit(Some("ready")));
+        for state in [Some("uploading"), Some("erasing"), None] {
+            assert!(!lost_commit(state), "{state:?}");
+        }
     }
 
     #[test]

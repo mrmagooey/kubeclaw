@@ -42,6 +42,15 @@ impl std::fmt::Display for UploadError {
 
 impl std::error::Error for UploadError {}
 
+/// A failed upload: why, and whether what it had started in the bucket was undone. Only an undone failure may release the export row;
+/// otherwise the row stays `uploading` (with its object key and any upload id, still counted against the caps) for the sweep to finish.
+#[derive(Debug)]
+pub struct UploadFailure {
+    pub error: UploadError,
+    /// The multipart upload was aborted or the single object deleted (or nothing had been started).
+    pub undone: bool,
+}
+
 fn of_io(e: std::io::Error) -> UploadError {
     match e.kind() {
         std::io::ErrorKind::UnexpectedEof => UploadError::Short,
@@ -65,8 +74,8 @@ struct Started {
 
 /// Streams `body` (exactly `size` bytes, then its end) to `key`, under `deadline`, and returns the sha256 of the bytes. A file of at
 /// most [`PART_BYTES`] is one put; a longer one is a multipart upload whose id is written to the `uploading` row `export` before the
-/// first part (`Gone` when the row is no longer `uploading`). On any error the upload is aborted (or the single object deleted).
-/// The row itself is left to the caller.
+/// first part (`Gone` when the row is no longer `uploading`). On any error the upload is aborted (or the single object deleted) and the
+/// failure says whether that worked. The row itself is left to the caller.
 pub async fn upload(
     store: &dyn ExportStore,
     pool: &PgPool,
@@ -75,7 +84,7 @@ pub async fn upload(
     size: u64,
     body: &mut (dyn AsyncRead + Send + Unpin),
     deadline: tokio::time::Instant,
-) -> Result<[u8; 32], UploadError> {
+) -> Result<[u8; 32], UploadFailure> {
     let mut started = Started::default();
     let outcome = match tokio::time::timeout_at(
         deadline,
@@ -86,23 +95,27 @@ pub async fn upload(
         Ok(r) => r,
         Err(_) => Err(UploadError::Deadline),
     };
-    if outcome.is_err() {
-        undo(store, key, &started).await;
+    match outcome {
+        Ok(h) => Ok(h),
+        Err(error) => Err(UploadFailure {
+            error,
+            undone: undo(store, key, &started).await,
+        }),
     }
-    outcome
 }
 
-/// Aborts the multipart upload, or deletes the single object, best effort. A failure is logged (without the key's anchor) and left to
-/// the sweep: the row stays `uploading` with its upload id.
-async fn undo(store: &dyn ExportStore, key: &str, started: &Started) {
+/// Aborts the multipart upload, or deletes the single object. False when that failed (logged without the key): the caller leaves the
+/// row `uploading` for the sweep.
+async fn undo(store: &dyn ExportStore, key: &str, started: &Started) -> bool {
     let r = match (&started.upload_id, started.put) {
         (Some(id), _) => store.abort_multipart(key, id).await,
         (None, true) => store.delete(key).await,
-        (None, false) => return,
+        (None, false) => return true,
     };
     if r.is_err() {
         tracing::warn!("undoing a failed export upload failed; the sweep finishes it");
     }
+    r.is_ok()
 }
 
 /// Fills `buf` with up to `want` more bytes of `body`, hashing them. Fewer at the stream's end is `Short`.
@@ -304,6 +317,21 @@ mod tests {
         size: u64,
         data: Vec<u8>,
     ) -> Result<[u8; 32], UploadError> {
+        up_undone(store, pool, export, size, data)
+            .await
+            .map_err(|f| {
+                assert!(f.undone, "{:?}", f.error);
+                f.error
+            })
+    }
+
+    async fn up_undone(
+        store: &dyn ExportStore,
+        pool: &PgPool,
+        export: Uuid,
+        size: u64,
+        data: Vec<u8>,
+    ) -> Result<[u8; 32], UploadFailure> {
         let mut body = std::io::Cursor::new(data);
         upload(store, pool, export, "k", size, &mut body, later(30)).await
     }
@@ -421,7 +449,16 @@ mod tests {
         let mut body = first.chain(Pending);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
         let r = upload(&store, &pool, export, "k", size as u64, &mut body, deadline).await;
-        assert!(matches!(r, Err(UploadError::Deadline)), "{r:?}");
+        assert!(
+            matches!(
+                r,
+                Err(UploadFailure {
+                    error: UploadError::Deadline,
+                    undone: true
+                })
+            ),
+            "{r:?}"
+        );
         assert_eq!(store.open_uploads(), 0);
         assert!(store.objects().is_empty());
         assert_eq!(store.calls(), ["create", "part", "abort"]);
@@ -453,6 +490,56 @@ mod tests {
             assert_eq!(h, want, "{size}");
             assert_eq!(store.objects()["k"], data, "{size}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_undo_is_reported_not_undone() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        // A refused abort leaves the parts in the bucket.
+        let size = PART_BYTES + 10;
+        let export = reserved(&pool, size as u64).await;
+        let store = MemoryStore::new();
+        store.fail_next("abort");
+        let r = up_undone(&store, &pool, export, size as u64, bytes(size - 1)).await;
+        assert!(
+            matches!(
+                r,
+                Err(UploadFailure {
+                    error: UploadError::Short,
+                    undone: false
+                })
+            ),
+            "{r:?}"
+        );
+        assert_eq!(store.open_uploads(), 1);
+        // A failed put whose delete fails too.
+        let export = reserved(&pool, 3).await;
+        store.fail_next("put");
+        store.fail_next("delete");
+        let r = up_undone(&store, &pool, export, 3, b"abc".to_vec()).await;
+        assert!(
+            matches!(
+                r,
+                Err(UploadFailure {
+                    error: UploadError::Store(_),
+                    undone: false
+                })
+            ),
+            "{r:?}"
+        );
+        // Nothing started (a short small file): nothing to undo.
+        let export = reserved(&pool, 3).await;
+        let r = up_undone(&store, &pool, export, 3, b"ab".to_vec()).await;
+        assert!(
+            matches!(
+                r,
+                Err(UploadFailure {
+                    error: UploadError::Short,
+                    undone: true
+                })
+            ),
+            "{r:?}"
+        );
     }
 
     #[test]

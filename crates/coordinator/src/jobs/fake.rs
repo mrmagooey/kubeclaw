@@ -171,6 +171,8 @@ enum ReadMode {
     Stall(usize),
     /// The identity the spec carries does not match: no byte and a failed status.
     Mismatch,
+    /// The whole file, then a failed status (the executor found it changed after it was read).
+    FailAfter,
 }
 
 #[derive(Default)]
@@ -561,6 +563,10 @@ impl FakeJobRunner {
     /// The next `read` streams `bytes` bytes and then stalls with the stream open.
     pub fn stall_next_read(&self, bytes: usize) {
         self.warm.lock().unwrap().out.read_mode = Some(ReadMode::Stall(bytes));
+    }
+    /// The next `read` streams the whole file and then reports a failed exec status.
+    pub fn fail_next_read_after_body(&self) {
+        self.warm.lock().unwrap().out.read_mode = Some(ReadMode::FailAfter);
     }
     /// The next `read` finds a different file than the one listed.
     pub fn mismatch_next_read(&self) {
@@ -1171,6 +1177,7 @@ impl JobRunner for FakeJobRunner {
                 ok = false;
             }
             Some(ReadMode::ShortExitOk(n)) => bytes.truncate(n),
+            Some(ReadMode::FailAfter) => ok = false,
             Some(ReadMode::Long(extra)) => bytes.extend(std::iter::repeat_n(0xee, extra)),
             Some(ReadMode::Stall(n)) => {
                 bytes.truncate(n);
