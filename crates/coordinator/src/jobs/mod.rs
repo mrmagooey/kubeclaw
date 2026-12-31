@@ -218,9 +218,11 @@ impl std::fmt::Display for WarmExecError {
 
 impl std::error::Error for WarmExecError {}
 
-/// A raw byte stream from `kubeclaw-exec out` (a `read`): `body` is the file's bytes, `done` resolves when the exec
-/// finished, `Ok` only on a success status. A caller must read `body` to its end and then await `done`; a body that
-/// ended short of the declared size with a failed `done` is a failed read. Dropping both ends the exec.
+/// A raw byte stream from `kubeclaw-exec out` (a `read`). `body` is the file's bytes and `done` resolves when the exec finished.
+/// A read is good only when `body` yielded exactly the declared size and then ended cleanly, and `done` is `Ok`: the body yields
+/// an error for a stream shorter than the size (`UnexpectedEof`), for one longer (`InvalidData`, and then `done` fails at once),
+/// for no byte within the idle limit and for the overall deadline (`TimedOut`). Read `body` to its end, then await `done`.
+/// Dropping both ends the exec.
 pub struct OutRead {
     pub body: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>,
     pub done: futures::future::BoxFuture<'static, Result<(), WarmExecError>>,

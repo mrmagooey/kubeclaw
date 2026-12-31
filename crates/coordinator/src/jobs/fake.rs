@@ -10,6 +10,7 @@ use super::{
     StartOutcome, ToolInvocation, ToolManifestRow, WorkspaceAttachment,
 };
 use crate::fake_sync::{Gate, Rendezvous};
+use crate::jobs::k8s::{assemble_out_read, OutStatus};
 use async_trait::async_trait;
 use kubeclaw_store::task::TaskId;
 use kubeclaw_store::PrincipalId;
@@ -148,6 +149,30 @@ struct OutFile {
     mtime_ns: i64,
 }
 
+/// A reader that never has a byte and never ends.
+struct PendingForever;
+
+impl tokio::io::AsyncRead for PendingForever {
+    fn poll_read(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, _: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+/// A way the fake's next `read` departs from the file as listed.
+#[derive(Clone, Copy)]
+enum ReadMode {
+    /// Only this many bytes, then a failed exec status.
+    Short(usize),
+    /// Only this many bytes, then a successful status (a pod that lies).
+    ShortExitOk(usize),
+    /// The file's bytes plus this many more, then a successful status.
+    Long(usize),
+    /// This many bytes, then nothing, ever (the stream stays open).
+    Stall(usize),
+    /// The identity the spec carries does not match: no byte and a failed status.
+    Mismatch,
+}
+
 #[derive(Default)]
 struct OutState {
     trees: HashMap<String, std::collections::BTreeMap<String, OutFile>>,
@@ -155,7 +180,14 @@ struct OutState {
     exec_files: VecDeque<Vec<(String, Vec<u8>)>>,
     /// Operations that fail once.
     fail: Vec<&'static str>,
-    short_read: Option<usize>,
+    /// How the next `read` goes wrong (`None`: it does not).
+    read_mode: Option<ReadMode>,
+    /// Entries `list` reports as refused, per pod, in the order given.
+    refused: HashMap<String, Vec<(String, &'static str)>>,
+    /// `list` reports `more: true`.
+    more: bool,
+    /// The next answer of an operation is this in-band error code.
+    errors: Vec<(&'static str, &'static str)>,
     read_gate: Option<Arc<Gate>>,
     /// (pod, operation) in call order: `exec`, `clear`, `list`, `read`, `remove`.
     calls: Vec<(String, &'static str)>,
@@ -516,7 +548,35 @@ impl FakeJobRunner {
     }
     /// The next `read` streams only `bytes` bytes and then reports a failed exec status.
     pub fn short_next_read(&self, bytes: usize) {
-        self.warm.lock().unwrap().out.short_read = Some(bytes);
+        self.warm.lock().unwrap().out.read_mode = Some(ReadMode::Short(bytes));
+    }
+    /// The next `read` streams only `bytes` bytes and then reports success.
+    pub fn short_next_read_exit_ok(&self, bytes: usize) {
+        self.warm.lock().unwrap().out.read_mode = Some(ReadMode::ShortExitOk(bytes));
+    }
+    /// The next `read` streams `extra` bytes more than the file holds and then reports success.
+    pub fn long_next_read(&self, extra: usize) {
+        self.warm.lock().unwrap().out.read_mode = Some(ReadMode::Long(extra));
+    }
+    /// The next `read` streams `bytes` bytes and then stalls with the stream open.
+    pub fn stall_next_read(&self, bytes: usize) {
+        self.warm.lock().unwrap().out.read_mode = Some(ReadMode::Stall(bytes));
+    }
+    /// The next `read` finds a different file than the one listed.
+    pub fn mismatch_next_read(&self) {
+        self.warm.lock().unwrap().out.read_mode = Some(ReadMode::Mismatch);
+    }
+    /// The next answer of `op` (`clear`, `list` or `remove`) is `{"v":1,"error":code}`, once.
+    pub fn error_next_out(&self, op: &'static str, code: &'static str) {
+        self.warm.lock().unwrap().out.errors.push((op, code));
+    }
+    /// `list` reports this entry as refused (`not_regular`, `bad_name` or `too_deep`) until the next `clear`.
+    pub fn put_out_refused(&self, pod: &str, path: &str, why: &'static str) {
+        self.warm.lock().unwrap().out.refused.entry(pod.to_string()).or_default().push((path.to_string(), why));
+    }
+    /// `list` reports `more: true` (or not).
+    pub fn set_out_more(&self, more: bool) {
+        self.warm.lock().unwrap().out.more = more;
     }
     /// (pod, operation) of every exec and out operation, in call order.
     pub fn warm_call_log(&self) -> Vec<(String, &'static str)> {
@@ -1024,10 +1084,19 @@ impl JobRunner for FakeJobRunner {
             Some(WarmPhase::Running) => {}
             _ => return Err(WarmExecError::Connection(anyhow::anyhow!("FakeJobRunner: no running pod '{pod}'"))),
         }
+        if let Some(i) = w.out.errors.iter().position(|(o, _)| *o == op) {
+            let (_, code) = w.out.errors.remove(i);
+            return Ok(format!("{}\n", json!({"v":1,"error":code})).into_bytes());
+        }
+        let refused = w.out.refused.get(pod).cloned().unwrap_or_default();
+        let more = w.out.more;
+        if op == "clear" {
+            w.out.refused.remove(pod);
+        }
         let tree = w.out.trees.entry(pod.to_string()).or_default();
         let answer = match op {
             "clear" => {
-                let n = tree.len();
+                let n = tree.len() + refused.len();
                 tree.clear();
                 json!({"v":1,"cleared":n})
             }
@@ -1036,7 +1105,8 @@ impl JobRunner for FakeJobRunner {
                     .iter()
                     .map(|(p, f)| json!({"path":p,"size":f.bytes.len(),"dev":1,"ino":f.ino,"mtime_ns":f.mtime_ns}))
                     .collect();
-                json!({"v":1,"files":files,"refused":[],"more":false})
+                let refused: Vec<_> = refused.iter().map(|(p, why)| json!({"path":p,"why":why})).collect();
+                json!({"v":1,"files":files,"refused":refused,"more":more})
             }
             _ => {
                 let path = v["path"].as_str().unwrap_or_default();
@@ -1060,7 +1130,7 @@ impl JobRunner for FakeJobRunner {
         &self,
         pod: &str,
         spec: Vec<u8>,
-        _deadline: std::time::Duration,
+        deadline: std::time::Duration,
     ) -> Result<crate::jobs::OutRead, WarmExecError> {
         let line = crate::jobs::k8s::warm_exec_line(&spec).map_err(WarmExecError::Connection)?;
         let v: serde_json::Value = serde_json::from_slice(&line).map_err(|e| WarmExecError::Connection(e.into()))?;
@@ -1081,28 +1151,40 @@ impl JobRunner for FakeJobRunner {
             return Err(WarmExecError::Connection(anyhow::anyhow!("FakeJobRunner: no running pod '{pod}'")));
         }
         let path = v["path"].as_str().unwrap_or_default();
+        let mode = w.out.read_mode.take();
         let found = w.out.trees.get(pod).and_then(|t| t.get(path)).filter(|f| {
             v["ino"] == f.ino && v["size"] == f.bytes.len() && v["dev"] == 1
         });
-        let Some(file) = found else {
-            // The executor exits non-zero before the first byte: an empty body and a failed status.
-            return Ok(crate::jobs::OutRead {
-                body: Box::pin(std::io::Cursor::new(Vec::new())),
-                done: Box::pin(async { Err(WarmExecError::Status("command terminated with non-zero exit code: exit status 1".into())) }),
-            });
+        let end = tokio::time::Instant::now() + deadline;
+        let failed = || Some(Err("command terminated with non-zero exit code: exit status 1".to_string()));
+        // The executor exits non-zero before the first byte when the file is not the one listed.
+        let (Some(file), false) = (found, matches!(mode, Some(ReadMode::Mismatch))) else {
+            return Ok(assemble_out_read(Box::new(std::io::Cursor::new(Vec::new())), Box::pin(async move { failed() }), Box::new(()), Box::new(|| {}), v["size"].as_u64().unwrap_or(0), end));
         };
+        let size = file.bytes.len() as u64;
         let mut bytes = file.bytes.clone();
-        let short = w.out.short_read.take().filter(|n| *n < bytes.len());
-        if let Some(n) = short {
-            bytes.truncate(n);
-        }
-        let done = async move {
-            match short {
-                Some(_) => Err(WarmExecError::Status("command terminated with non-zero exit code: exit status 1".into())),
-                None => Ok(()),
+        let mut ok = true;
+        let mut stall = false;
+        match mode {
+            Some(ReadMode::Short(n)) => {
+                bytes.truncate(n);
+                ok = false;
             }
+            Some(ReadMode::ShortExitOk(n)) => bytes.truncate(n),
+            Some(ReadMode::Long(extra)) => bytes.extend(std::iter::repeat(0xee).take(extra)),
+            Some(ReadMode::Stall(n)) => {
+                bytes.truncate(n);
+                stall = true;
+            }
+            _ => {}
+        }
+        let body: Box<dyn tokio::io::AsyncRead + Send + Unpin> = if stall {
+            Box::new(tokio::io::AsyncReadExt::chain(std::io::Cursor::new(bytes), PendingForever))
+        } else {
+            Box::new(std::io::Cursor::new(bytes))
         };
-        Ok(crate::jobs::OutRead { body: Box::pin(std::io::Cursor::new(bytes)), done: Box::pin(done) })
+        let status: OutStatus = if stall { Box::pin(futures::future::pending()) } else { Box::pin(async move { if ok { Some(Ok(())) } else { failed() } }) };
+        Ok(assemble_out_read(body, status, Box::new(()), Box::new(|| {}), size, end))
     }
 
     async fn warm_delete(&self, pod: &str) -> anyhow::Result<()> {
@@ -2186,11 +2268,18 @@ mod tests {
     }
 
     async fn out_read(f: &FakeJobRunner, l: &crate::export::protocol::Listed) -> (Vec<u8>, Result<(), WarmExecError>) {
+        let (got, body, done) = out_read_all(f, l).await;
+        body.expect("the body ended cleanly");
+        (got, done)
+    }
+
+    /// The bytes, the body's own result and `done`.
+    async fn out_read_all(f: &FakeJobRunner, l: &crate::export::protocol::Listed) -> (Vec<u8>, std::io::Result<usize>, Result<(), WarmExecError>) {
         use tokio::io::AsyncReadExt;
         let mut r = f.warm_out_read("p", crate::export::protocol::read_spec(l), std::time::Duration::from_secs(5)).await.unwrap();
         let mut got = Vec::new();
-        r.body.read_to_end(&mut got).await.unwrap();
-        (got, r.done.await)
+        let body = r.body.read_to_end(&mut got).await;
+        (got, body, r.done.await)
     }
 
     #[tokio::test]
@@ -2212,8 +2301,8 @@ mod tests {
         // A rewritten file is a different inode: the read is refused and a remove keeps it.
         let old = l.files[0].clone();
         f.put_out_file("p", "a.txt", b"rewritten".to_vec());
-        let (got, done) = out_read(&f, &old).await;
-        assert!(got.is_empty() && matches!(done, Err(WarmExecError::Status(_))));
+        let (got, body, done) = out_read_all(&f, &old).await;
+        assert!(got.is_empty() && body.is_err() && matches!(done, Err(WarmExecError::Status(_))));
         assert_eq!(parse_removed(&out_op(&f, remove_spec(&old)).await), Ok(false));
         assert_eq!(parse_removed(&out_op(&f, remove_spec(&l.files[1])).await), Ok(true));
         assert_eq!(f.out_files("p").keys().collect::<Vec<_>>(), ["a.txt"]);
@@ -2255,8 +2344,9 @@ mod tests {
         f.put_out_file("p", "a.bin", vec![9; 100]);
         let l = parse_listing(&out_op(&f, list_spec()).await).unwrap();
         f.short_next_read(40);
-        let (got, done) = out_read(&f, &l.files[0]).await;
+        let (got, body, done) = out_read_all(&f, &l.files[0]).await;
         assert_eq!(got.len(), 40);
+        assert_eq!(body.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
         assert!(matches!(done, Err(WarmExecError::Status(_))));
         let (got, done) = out_read(&f, &l.files[0]).await;
         assert_eq!(got.len(), 100);
@@ -2279,5 +2369,87 @@ mod tests {
         assert!(!t.is_finished());
         gate.open();
         assert!(t.await.unwrap());
+    }
+
+    async fn one_file_fake() -> (FakeJobRunner, crate::export::protocol::Listed) {
+        use crate::export::protocol::*;
+        let f = FakeJobRunner::new(HashMap::new());
+        running_pod(&f, "p");
+        f.put_out_file("p", "a.bin", vec![9; 100]);
+        let l = parse_listing(&out_op(&f, list_spec()).await).unwrap();
+        (f, l.files[0].clone())
+    }
+
+    #[tokio::test]
+    async fn the_fake_answers_in_band_errors_once() {
+        use crate::export::protocol::*;
+        let (f, l) = one_file_fake().await;
+        f.error_next_out("clear", "clear_failed");
+        assert_eq!(parse_cleared(&out_op(&f, clear_spec()).await), Err(OutError::ClearFailed));
+        assert_eq!(f.out_files("p").len(), 1, "a refused clear removes nothing");
+        f.error_next_out("list", "unsupported");
+        assert_eq!(parse_listing(&out_op(&f, list_spec()).await), Err(OutError::Unsupported));
+        f.error_next_out("list", "out_not_directory");
+        assert_eq!(parse_listing(&out_op(&f, list_spec()).await), Err(OutError::NotDirectory));
+        f.error_next_out("remove", "out_cross_mount");
+        assert_eq!(parse_removed(&out_op(&f, remove_spec(&l)).await), Err(OutError::CrossMount));
+        assert!(parse_listing(&out_op(&f, list_spec()).await).is_ok());
+        assert_eq!(parse_cleared(&out_op(&f, clear_spec()).await), Ok(1));
+    }
+
+    #[tokio::test]
+    async fn the_fake_lists_refused_entries_and_more() {
+        use crate::export::protocol::*;
+        let (f, _) = one_file_fake().await;
+        f.put_out_refused("p", "link", "not_regular");
+        f.put_out_refused("p", "a/b/c/d/e/f/g/h/i", "too_deep");
+        f.set_out_more(true);
+        let l = parse_listing(&out_op(&f, list_spec()).await).unwrap();
+        assert_eq!(l.files.len(), 1);
+        assert_eq!(l.refused, vec![("link".to_string(), Why::NotRegular), ("a/b/c/d/e/f/g/h/i".to_string(), Why::TooDeep)]);
+        assert!(l.more);
+        assert_eq!(parse_cleared(&out_op(&f, clear_spec()).await), Ok(3));
+        f.set_out_more(false);
+        let l = parse_listing(&out_op(&f, list_spec()).await).unwrap();
+        assert!(l.files.is_empty() && l.refused.is_empty() && !l.more);
+    }
+
+    #[tokio::test]
+    async fn the_fake_read_modes_all_fail_the_body_or_done() {
+        let (f, l) = one_file_fake().await;
+        // Too long: the body fails after exactly the size, done fails at once.
+        f.long_next_read(5);
+        let (got, body, done) = out_read_all(&f, &l).await;
+        assert_eq!((got.len(), body.unwrap_err().kind()), (100, std::io::ErrorKind::InvalidData));
+        assert!(matches!(done, Err(WarmExecError::Status(m)) if m.contains("longer")));
+        // Too short with a successful status: only the body tells.
+        f.short_next_read_exit_ok(10);
+        let (got, body, done) = out_read_all(&f, &l).await;
+        assert_eq!((got.len(), body.unwrap_err().kind()), (10, std::io::ErrorKind::UnexpectedEof));
+        assert!(done.is_ok());
+        // Identity mismatch: no byte, failed status.
+        f.mismatch_next_read();
+        let (got, body, done) = out_read_all(&f, &l).await;
+        assert!(got.is_empty() && body.is_err() && matches!(done, Err(WarmExecError::Status(_))));
+        // Every mode is for one read only.
+        let (got, body, done) = out_read_all(&f, &l).await;
+        assert!(got.len() == 100 && body.is_ok() && done.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_fake_read_times_out_mid_body() {
+        use tokio::io::AsyncReadExt;
+        use crate::export::protocol::*;
+        let (f, l) = one_file_fake().await;
+        f.stall_next_read(30);
+        let mut r = f.warm_out_read("p", read_spec(&l), std::time::Duration::from_secs(600)).await.unwrap();
+        let start = tokio::time::Instant::now();
+        let mut got = Vec::new();
+        let e = r.body.read_to_end(&mut got).await.unwrap_err();
+        assert_eq!((got.len(), e.kind()), (30, std::io::ErrorKind::TimedOut));
+        assert_eq!(start.elapsed(), OUT_READ_IDLE);
+        // The exec never reported: done ends at the read's own deadline.
+        assert!(matches!(r.done.await, Err(WarmExecError::Deadline)));
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(600));
     }
 }

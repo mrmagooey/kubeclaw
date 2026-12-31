@@ -139,21 +139,44 @@ pub fn parse_removed(bytes: &[u8]) -> Result<bool, OutError> {
         .ok_or(OutError::Malformed)
 }
 
-/// A path the executor's walk could have produced and the coordinator is willing to pass back to it: no empty, `.` or `..`
-/// component, not absolute, no control character, no NUL, at most 1024 bytes.
-fn path_ok(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= MAX_PATH
-        && !path.chars().any(char::is_control)
-        && path
-            .split('/')
-            .all(|c| !c.is_empty() && c != "." && c != "..")
+/// Characters that can make a name read differently from what it is: control characters plus the Unicode format (Cf) and
+/// line/paragraph separator (Zl, Zp) characters. At least as strict as the executor's table (`crates/exec/src/out.rs`); a test
+/// pins every codepoint of that table. U+0890 and U+0891 are Cf characters the executor's table lacks.
+fn spoofing(c: char) -> bool {
+    c.is_control()
+        || matches!(c as u32,
+            0xad | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x890..=0x891 | 0x8e2 | 0x180e
+            | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f | 0xfeff
+            | 0xfff9..=0xfffb | 0x110bd | 0x110cd | 0x13430..=0x1343f
+            | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a | 0xe0001 | 0xe0020..=0xe007f)
 }
 
-/// A refused entry's path as it may be shown: control characters replaced.
+const MAX_COMPONENT: usize = 255;
+const MAX_DEPTH: usize = 8;
+
+/// A path the executor's walk could have produced and the coordinator is willing to pass back to it: no empty, `.` or `..`
+/// component, not absolute, no spoofing character or NUL, components at most 255 bytes, at most 8 of them, at most 1024 bytes.
+fn path_check(path: &str) -> Result<(), Why> {
+    if path.is_empty() || path.len() > MAX_PATH || path.chars().any(spoofing) {
+        return Err(Why::BadName);
+    }
+    let mut depth = 0;
+    for c in path.split('/') {
+        if c.is_empty() || c == "." || c == ".." || c.len() > MAX_COMPONENT {
+            return Err(Why::BadName);
+        }
+        depth += 1;
+    }
+    if depth > MAX_DEPTH {
+        return Err(Why::TooDeep);
+    }
+    Ok(())
+}
+
+/// A refused entry's path as it may be shown: spoofing characters replaced.
 fn shown(path: &str) -> String {
     path.chars()
-        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .map(|c| if spoofing(c) { '\u{fffd}' } else { c })
         .collect()
 }
 
@@ -184,10 +207,9 @@ pub fn parse_listing(bytes: &[u8]) -> Result<Listing, OutError> {
     };
     for f in files {
         let l = listed_of(f).ok_or(OutError::Malformed)?;
-        if path_ok(&l.path) {
-            out.files.push(l);
-        } else {
-            out.refused.push((shown(&l.path), Why::BadName));
+        match path_check(&l.path) {
+            Ok(()) => out.files.push(l),
+            Err(why) => out.refused.push((shown(&l.path), why)),
         }
     }
     for r in refused {
@@ -207,6 +229,7 @@ pub fn parse_listing(bytes: &[u8]) -> Result<Listing, OutError> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::ops::Add;
 
     fn file() -> Listed {
         Listed {
@@ -313,6 +336,70 @@ mod tests {
                     .as_bytes()
             ),
             Err(OutError::Malformed)
+        );
+    }
+
+    #[test]
+    fn the_recheck_is_as_strict_as_the_executor() {
+        // Every codepoint the executor refuses is refused here (the executor source is the other table).
+        let src =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../exec/src/out.rs"))
+                .unwrap();
+        let start = src.find("fn spoofing(c: char) -> bool {").unwrap();
+        let body = &src[start..src[start..].find("\n}\n").unwrap() + start];
+        let mut checked = 0;
+        for tok in body
+            .split(|c: char| !(c.is_ascii_hexdigit() || matches!(c, 'x' | '.' | '=')))
+            .filter(|t| t.starts_with("0x"))
+        {
+            let (lo, hi) = tok.split_once("..=").unwrap_or((tok, tok));
+            let n = |t: &str| u32::from_str_radix(t.trim_start_matches("0x"), 16).unwrap();
+            for cp in n(lo)..=n(hi) {
+                let c = char::from_u32(cp).unwrap();
+                assert!(spoofing(c), "U+{cp:04X}");
+                assert_eq!(
+                    path_check(&format!("a{c}b")),
+                    Err(Why::BadName),
+                    "U+{cp:04X}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 100, "the executor table was read ({checked})");
+        for cp in [0x890, 0x891, 0x202e, 0x7f, 0] {
+            assert!(spoofing(char::from_u32(cp).unwrap()), "U+{cp:04X}");
+        }
+        assert!(!spoofing('a') && !spoofing('\u{e9}') && !spoofing(' '));
+    }
+
+    #[test]
+    fn the_recheck_bounds_components_and_depth() {
+        assert_eq!(path_check(&"a/".repeat(7).add("a")), Ok(()));
+        assert_eq!(path_check(&"a/".repeat(8).add("a")), Err(Why::TooDeep));
+        assert_eq!(path_check(&"x".repeat(255)), Ok(()));
+        assert_eq!(path_check(&"x".repeat(256)), Err(Why::BadName));
+        assert_eq!(path_check(&"é".repeat(128)), Err(Why::BadName), "256 bytes");
+        assert_eq!(
+            path_check(&"x/".repeat(600)),
+            Err(Why::BadName),
+            "over 1024 bytes"
+        );
+        let l = parse_listing(
+            json!({"v":1,"files":[
+            {"path":"a\u{202e}txt.exe","size":1,"dev":1,"ino":1,"mtime_ns":1},
+            {"path":"a/b/c/d/e/f/g/h/i","size":1,"dev":1,"ino":2,"mtime_ns":1}
+        ],"refused":[],"more":false})
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(l.files.is_empty());
+        assert_eq!(
+            l.refused,
+            vec![
+                ("a\u{fffd}txt.exe".to_string(), Why::BadName),
+                ("a/b/c/d/e/f/g/h/i".to_string(), Why::TooDeep)
+            ]
         );
     }
 

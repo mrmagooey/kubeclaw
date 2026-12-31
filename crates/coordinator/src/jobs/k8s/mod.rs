@@ -318,23 +318,15 @@ impl JobRunner for K8sJobRunner {
             Ok(Err(e)) => return Err(E::Connection(anyhow::Error::new(e).context("writing the spec to stdin"))),
             Err(_) => return Err(E::Deadline),
         }
-        let left = deadline.saturating_sub(start.elapsed());
-        let body = Guarded::new(stdout, size.saturating_add(1), crate::export::protocol::OUT_READ_IDLE, left);
-        // stdin and the attached process live in `done` (see `warm_exec`: stdin is never shut down); `status` is awaited within
-        // what is left of the deadline.
-        let done = async move {
-            let _stdin = stdin;
-            match timeout(left, status).await {
-                Err(_) => {
-                    attached.abort();
-                    Err(E::Deadline)
-                }
-                Ok(Some(st)) if st.status.as_deref() == Some("Success") => Ok(()),
-                Ok(Some(st)) => Err(E::Status(st.message.unwrap_or_else(|| st.reason.unwrap_or_default()))),
-                Ok(None) => Err(E::Status("no exec status was reported".into())),
-            }
-        };
-        Ok(crate::jobs::OutRead { body: Box::pin(body), done: Box::pin(done) })
+        let end = start + deadline;
+        let status: OutStatus = Box::pin(async move {
+            status.await.map(|st| match st.status.as_deref() {
+                Some("Success") => Ok(()),
+                _ => Err(st.message.unwrap_or_else(|| st.reason.unwrap_or_default())),
+            })
+        });
+        // stdin and the attached process live in `done` (see `exec_capped`: stdin is never shut down).
+        Ok(assemble_out_read(Box::new(stdout), status, Box::new(stdin), Box::new(move || attached.abort()), size, end))
     }
 
     async fn warm_delete(&self, pod: &str) -> anyhow::Result<()> {
@@ -748,3 +740,4 @@ pub use warm::warm_forbidden;
 pub(crate) use egress::{egress_gate_of, warm_policy_failed, warm_scope_refusal};
 pub(crate) use exit::tool_job_failed;
 pub(crate) use warm::warm_exec_line;
+pub(crate) use warm::{assemble_out_read, OutStatus};
