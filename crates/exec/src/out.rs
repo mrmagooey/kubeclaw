@@ -878,8 +878,11 @@ mod tests {
         let e = env();
         write(&e.root, "f", b"original");
         let spec = read_spec(&e.root, "f");
-        std::fs::remove_file(e.root.join("f")).unwrap();
+        // Move the original aside instead of deleting it: a freed inode is often handed straight back (ext4), and a new file with the
+        // same inode and size is the same identity. The original stays alive, so the replacement's inode differs.
+        std::fs::rename(e.root.join("f"), e.root.join("f.old")).unwrap();
         write(&e.root, "f", b"original");
+        assert_ne!(std::fs::metadata(e.root.join("f")).unwrap().ino(), spec["ino"].as_u64().unwrap());
         let (code, out) = call(&e.root, &spec);
         assert_ne!(code, 0);
         assert!(out.is_empty());

@@ -536,7 +536,11 @@ fn path_204_reply_carries_no_content_length(plane: &dyn DataPlane) -> BoxFuture<
         let req = RawReq::get(&format!("/{}/x", s.id)).token(&s.token);
         let resp = send(handle.workload, req).await.expect("response");
         assert_eq!(resp.status, 204, "{}", resp.text());
-        assert!(resp.header("content-length").is_none(), "{:?}", resp.headers);
+        assert!(
+            resp.header("content-length").is_none(),
+            "{:?}",
+            resp.headers
+        );
     }
     .boxed()
 }

@@ -56,7 +56,11 @@ fn scope_from_none_only_for_the_api_key_start() {
     let mut seen: Vec<(String, bool)> = Vec::new();
     for f in files {
         let src = std::fs::read_to_string(&f).unwrap();
-        for lit in literals(&src) {
+        // Production code only: everything from the file's first inline test module on is a test fixture.
+        let src = src
+            .find("\n#[cfg(test)]\nmod ")
+            .map_or(src.as_str(), |i| &src[..i]);
+        for lit in literals(src) {
             if lit.contains("struct") {
                 continue;
             }
