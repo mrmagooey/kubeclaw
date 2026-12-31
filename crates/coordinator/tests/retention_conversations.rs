@@ -470,6 +470,7 @@ async fn warm_row(pool: &PgPool, jobs: &FakeJobRunner, principal: Uuid, conv: Uu
         warm: None,
         run_as: None,
         volumes: vec![],
+        export: true,
     })
     .unwrap();
     jobs.insert_warm_pod(

@@ -117,6 +117,8 @@ pub struct BackgroundJobs {
     scope_policy_sweep_last: Mutex<Option<std::time::Instant>>,
     /// When this process last ran the Job registry sweep (`task::job_registry_sweep::tick`, at most every 30 s).
     job_registry_sweep_last: Mutex<Option<std::time::Instant>>,
+    /// When this process last ran the export sweep (`task::export_sweep::tick`, at most every 60 s).
+    export_sweep_last: Mutex<Option<std::time::Instant>>,
     /// Policies whose replacement create has not finished (leader-process local; see `task::scope_policy_sweep`).
     scope_policy_owed: crate::task::scope_policy_sweep::Owed,
     /// Test seam: while set the runs' self-stop timers never fire (a process frozen as a whole cannot stop itself either; it finds out
@@ -306,6 +308,7 @@ impl BackgroundJobs {
             volume_sweep_last: Mutex::new(None),
             scope_policy_sweep_last: Mutex::new(None),
             job_registry_sweep_last: Mutex::new(None),
+            export_sweep_last: Mutex::new(None),
             scope_policy_owed: Default::default(),
             self_stop_disabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stopping: std::sync::atomic::AtomicBool::new(false),
@@ -427,6 +430,18 @@ impl BackgroundJobs {
     /// yet is always due.
     pub fn job_registry_sweep_due(&self, every: Duration) -> bool {
         let mut last = self.job_registry_sweep_last.lock().unwrap();
+        let now = std::time::Instant::now();
+        if last.is_some_and(|t| now.duration_since(t) < every) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+
+    /// True (and the clock restarts) when `every` has passed since this process's last export sweep; a process that has not swept yet is
+    /// always due.
+    pub fn export_sweep_due(&self, every: Duration) -> bool {
+        let mut last = self.export_sweep_last.lock().unwrap();
         let now = std::time::Instant::now();
         if last.is_some_and(|t| now.duration_since(t) < every) {
             return false;

@@ -1131,3 +1131,40 @@ async fn conversation_erase_removes_only_grants_to_that_conversation() {
     let again = erase(&pool, "chan-a", REF).await.unwrap();
     assert!(again.is_none_or(|c| c.notice_grants == 0), "idempotent");
 }
+
+/// docs/specs/2026-12-30-v2-run-file-export.md 8.10: the conversation's exports go to `erasing` in the erase transaction.
+#[tokio::test]
+async fn the_erase_marks_exports_in_its_transaction() {
+    let (pool, _g) = db().await;
+    insert_channel(&pool, "c1").await;
+    let admin: Uuid = sqlx::query_scalar(r#"INSERT INTO "user" (username, status) VALUES ('adm','active') RETURNING id"#)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let (conv, _sha) = conv_with_attachment(&pool, "c1", REF, b"bytes").await;
+    let (other, _) = conv_with_attachment(&pool, "c1", "other-room", b"more").await;
+    for (c, key) in [(conv, "k/mine"), (other, "k/other")] {
+        sqlx::query(
+            "INSERT INTO run_export (id, anchor_turn, principal, conversation_id, sandbox, path, size, object_key, state) \
+             VALUES (gen_random_uuid(), 'turn-1', $1, $2, 'box', 'secret-name.txt', 3, $3, 'uploading')",
+        )
+        .bind(admin)
+        .bind(c)
+        .bind(key)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    kubeclaw_store::conversation::erase_by_id(&pool, conv, PrincipalId(admin)).await.unwrap().expect("found");
+    let rows: Vec<(String, String, String)> = sqlx::query_as("SELECT object_key, state, path FROM run_export ORDER BY object_key")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("k/mine".to_string(), "erasing".to_string(), "[erased]".to_string()),
+            ("k/other".to_string(), "uploading".to_string(), "secret-name.txt".to_string()),
+        ]
+    );
+}

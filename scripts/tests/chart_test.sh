@@ -76,6 +76,8 @@ cat >"$T/rows.want" <<'ROWS'
 25 envoy-broker-volumes
 26 broker-binding-env
 27 broker-resources
+28 exports-env
+29 exports-egress
 ROWS
 find scripts/chart -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
 diff -u "$T/rows.want" "$T/rows" >/dev/null; check "the substitution table is in the pinned execution order" $?
@@ -105,9 +107,14 @@ allowed = re.compile(
     r"|\. \| quote"
     r"|if eq \.Values\.broker\.dataPlane \"envoy\"|toYaml \.Values\.broker\.(?:envoy\.)?resources \| nindent 10"
     r"|\.Values\.broker\.envoy\.image\.(?:repository|tag)"
-    r"|if \.Values\.coordinator\.ha\.enabled|include \"kubeclaw\.coordinator\.(?:drain|replicas)\" \.(?: \| quote)?"
+    r"|if \.Values\.coordinator\.(?:ha|exports)\.enabled|include \"kubeclaw\.coordinator\.(?:drain|replicas)\" \.(?: \| quote)?"
     r"|add \(include \"kubeclaw\.coordinator\.drain\" \. \| int\) 45"
     r"|include \"kubeclaw\.broker\.(?:podBinding|jobRegistryGrace)\" \. \| quote"
+    r"|required \"coordinator\.exports\.[A-Za-z0-9.]+ is required when coordinator\.exports\.enabled\" \.Values\.coordinator\.exports\.[A-Za-z0-9.]+ \| quote"
+    r"|\.Values\.coordinator\.exports\.(?:credentialsSecret \| quote|egress\.port \| int|[A-Za-z]+ \| int64 \| quote)"
+    r"|with \.Values\.coordinator\.exports\.(?:s3\.prefix|egress\.cidr|egress\.to)|if not \(or \.Values\.coordinator\.exports\.egress\.cidr \.Values\.coordinator\.exports\.egress\.to\)"
+    r"|fail \"coordinator\.exports\.egress\.cidr or coordinator\.exports\.egress\.to is required when coordinator\.exports\.enabled\"|toYaml \. \| nindent 4"
+    r"|if ne \(toString \.Values\.coordinator\.exports\.[A-Za-z]+\) \"\""
     r"|\.Release\.Namespace(?: \| quote)?"
     r"|\.Values\.(?:image|network|postgres\.storage|oidc|broker\.catalogJson)\b.*"
     r") -?\}\}$"
@@ -221,6 +228,18 @@ else
   fails extraenv-ha-mode 'KUBECLAW_COORDINATOR_MODE is already set by the chart: use coordinator.ha' --set coordinator.extraEnv[0].name=KUBECLAW_COORDINATOR_MODE --set coordinator.extraEnv[0].value=x
   fails extraenv-ha-drain 'KUBECLAW_COORDINATOR_DRAIN_SECONDS is already set by the chart: use coordinator.ha' --set coordinator.extraEnv[0].name=KUBECLAW_COORDINATOR_DRAIN_SECONDS --set coordinator.extraEnv[0].value=x
   fails extraenv-ha-podip 'KUBECLAW_POD_IP is already set by the chart: use coordinator.ha' --set coordinator.extraEnv[0].name=KUBECLAW_POD_IP --set coordinator.extraEnv[0].value=x
+  EXP=(--set coordinator.exports.enabled=true --set coordinator.exports.s3.endpoint=http://garage.storage.svc:3900 --set coordinator.exports.s3.region=garage --set coordinator.exports.s3.bucket=exports --set coordinator.exports.egress.cidr=10.20.30.40/32)
+  EXPS=(--set coordinator.exports.enabled=true --set coordinator.exports.s3.endpoint=http://garage.storage.svc:3900 --set coordinator.exports.s3.region=garage --set coordinator.exports.s3.bucket=exports --set 'coordinator.exports.egress.to[0].namespaceSelector.matchLabels.kubernetes\.io/metadata\.name=storage' --set coordinator.exports.egress.to[0].podSelector.matchLabels.app=garage)
+  render exports "${EXP[@]}"; check "helm template (coordinator.exports.enabled)" $?
+  render exportscaps "${EXP[@]}" --set coordinator.exports.s3.prefix=inst1 --set coordinator.exports.credentialsSecret=my-keys --set coordinator.exports.fileMaxBytes=2147483648 --set coordinator.exports.principalMaxBytes=0 --set coordinator.exports.retainSeconds=86400 --set coordinator.exports.egress.port=9000; check "helm template (exports, caps, secret, port)" $?
+  render exportssel "${EXPS[@]}"; check "helm template (exports, in-cluster selector peer)" $?
+  render exportsboth "${EXPS[@]}" --set coordinator.exports.egress.cidr=10.20.30.40/32; check "helm template (exports, selector peer and cidr)" $?
+  render exportsoff --set coordinator.exports.enabled=false --set coordinator.exports.s3.endpoint=http://x:1 --set coordinator.exports.egress.cidr=10.0.0.1/32; check "helm template (exports off, exports values ignored)" $?
+  fails exports-endpoint 'coordinator.exports.s3.endpoint is required' --set coordinator.exports.enabled=true --set coordinator.exports.s3.region=r --set coordinator.exports.s3.bucket=b --set coordinator.exports.egress.cidr=10.0.0.1/32
+  fails exports-region 'coordinator.exports.s3.region is required' --set coordinator.exports.enabled=true --set coordinator.exports.s3.endpoint=http://x:1 --set coordinator.exports.s3.bucket=b --set coordinator.exports.egress.cidr=10.0.0.1/32
+  fails exports-bucket 'coordinator.exports.s3.bucket is required' --set coordinator.exports.enabled=true --set coordinator.exports.s3.endpoint=http://x:1 --set coordinator.exports.s3.region=r --set coordinator.exports.egress.cidr=10.0.0.1/32
+  fails exports-cidr 'coordinator.exports.egress.cidr or coordinator.exports.egress.to is required' --set coordinator.exports.enabled=true --set coordinator.exports.s3.endpoint=http://x:1 --set coordinator.exports.s3.region=r --set coordinator.exports.s3.bucket=b
+  fails extraenv-exports 'KUBECLAW_EXPORT_S3_BUCKET is already set by the chart' --set coordinator.extraEnv[0].name=KUBECLAW_EXPORT_S3_BUCKET --set coordinator.extraEnv[0].value=x
   fails extraegress-not-a-list 'broker.extraEgress must be a list' --set-string broker.extraEgress=oops
   fails podcidr-empty 'network.podCIDR must be set' --set broker.publicHttpsEgress=true --set network.podCIDR=
   fails servicecidr-empty 'network.serviceCIDR must be set' --set broker.publicHttpsEgress=true --set network.serviceCIDR=
@@ -396,6 +415,45 @@ tp = cdep(ha30)["spec"]["template"]["spec"]
 check("drainSeconds 30: grace 75 and the drain variable 30 (grace is computed from the drain)",
       tp["terminationGracePeriodSeconds"] == 75
       and {e["name"]: e.get("value") for e in tp["containers"][0]["env"]}["KUBECLAW_COORDINATOR_DRAIN_SECONDS"] == "30")
+
+# coordinator.exports
+ex, exc, exo = load("exports"), load("exportscaps"), load("exportsoff")
+def cenv(o): return {e["name"]: e for e in cdep(o)["spec"]["template"]["spec"]["containers"][0]["env"]}
+def egress_rules(o): return o["NetworkPolicy/kubeclaw/coordinator-egress"]["spec"]["egress"]
+check("exports off: byte-equal to the default whatever the other exports values are", exo == d)
+check("exports off: no export variable and no bucket egress rule",
+      not [n for n in cenv(d) if n.startswith("KUBECLAW_EXPORT")] and len(egress_rules(d)) == len(egress_rules(exo)))
+ee = cenv(ex)
+check("exports on: the switch and the three required settings",
+      ee["KUBECLAW_EXPORTS"]["value"] == "true" and ee["KUBECLAW_EXPORT_S3_ENDPOINT"]["value"] == "http://garage.storage.svc:3900"
+      and ee["KUBECLAW_EXPORT_S3_REGION"]["value"] == "garage" and ee["KUBECLAW_EXPORT_S3_BUCKET"]["value"] == "exports", str(ee))
+check("exports on: the keys come from the Secret export-bucket-credentials and are never literal",
+      ee["KUBECLAW_EXPORT_S3_ACCESS_KEY_ID"] == {"name": "KUBECLAW_EXPORT_S3_ACCESS_KEY_ID", "valueFrom": {"secretKeyRef": {"name": "export-bucket-credentials", "key": "access-key-id"}}}
+      and ee["KUBECLAW_EXPORT_S3_SECRET_ACCESS_KEY"] == {"name": "KUBECLAW_EXPORT_S3_SECRET_ACCESS_KEY", "valueFrom": {"secretKeyRef": {"name": "export-bucket-credentials", "key": "secret-access-key"}}}, str(ee))
+check("exports on, no caps given: no cap, retention or prefix variable (the coordinator's defaults apply)",
+      not {"KUBECLAW_EXPORT_S3_PREFIX", "KUBECLAW_EXPORT_FILE_MAX_BYTES", "KUBECLAW_EXPORT_TASK_MAX_BYTES", "KUBECLAW_EXPORT_PRINCIPAL_MAX_BYTES",
+           "KUBECLAW_EXPORT_TOTAL_MAX_BYTES", "KUBECLAW_EXPORT_RETAIN_SECONDS"} & set(ee))
+bucket_rule = {"ports": [{"port": 3900, "protocol": "TCP"}], "to": [{"ipBlock": {"cidr": "10.20.30.40/32"}}]}
+check("exports on: coordinator-egress gains exactly one rule, the endpoint's address and port",
+      len(egress_rules(ex)) == len(egress_rules(d)) + 1 and bucket_rule in egress_rules(ex), str(egress_rules(ex)))
+check("exports on: only the coordinator Deployment and coordinator-egress differ from the default",
+      set(ex) == set(d) and {k for k in d if ex[k] != d[k]} == {"Deployment/kubeclaw/coordinator", "NetworkPolicy/kubeclaw/coordinator-egress"})
+ec = cenv(exc)
+check("exports caps: strings of whole numbers (no exponent), 0 kept, prefix and secret name applied",
+      ec["KUBECLAW_EXPORT_FILE_MAX_BYTES"]["value"] == "2147483648" and ec["KUBECLAW_EXPORT_PRINCIPAL_MAX_BYTES"]["value"] == "0"
+      and ec["KUBECLAW_EXPORT_RETAIN_SECONDS"]["value"] == "86400" and ec["KUBECLAW_EXPORT_S3_PREFIX"]["value"] == "inst1"
+      and ec["KUBECLAW_EXPORT_S3_ACCESS_KEY_ID"]["valueFrom"]["secretKeyRef"]["name"] == "my-keys" and "KUBECLAW_EXPORT_TASK_MAX_BYTES" not in ec, str(ec))
+check("exports port: the egress rule follows egress.port",
+      {"ports": [{"port": 9000, "protocol": "TCP"}], "to": [{"ipBlock": {"cidr": "10.20.30.40/32"}}]} in egress_rules(exc))
+sel_peer = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "storage"}}, "podSelector": {"matchLabels": {"app": "garage"}}}
+exs, exb = load("exportssel"), load("exportsboth")
+check("exports selector form: one rule, TCP 3900, the single peer carrying both selectors, no ipBlock",
+      {"ports": [{"port": 3900, "protocol": "TCP"}], "to": [sel_peer]} in egress_rules(exs)
+      and len(egress_rules(exs)) == len(egress_rules(d)) + 1, str(egress_rules(exs)))
+check("exports selector and cidr: both peers in the one rule",
+      {"ports": [{"port": 3900, "protocol": "TCP"}], "to": [{"ipBlock": {"cidr": "10.20.30.40/32"}}, sel_peer]} in egress_rules(exb), str(egress_rules(exb)))
+check("exports: no rendered object carries an access key value",
+      "secret-access-key" not in json.dumps([v for k, v in ex.items() if not k.startswith("Deployment/")]))
 
 # the hook
 h = load("hook")

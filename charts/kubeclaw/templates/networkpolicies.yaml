@@ -164,6 +164,22 @@ spec:
         matchLabels:
           app: coordinator
 {{- end }}
+{{- if .Values.coordinator.exports.enabled }}
+{{- if not (or .Values.coordinator.exports.egress.cidr .Values.coordinator.exports.egress.to) }}
+{{- fail "coordinator.exports.egress.cidr or coordinator.exports.egress.to is required when coordinator.exports.enabled" }}
+{{- end }}
+  - ports:
+    - port: {{ .Values.coordinator.exports.egress.port | int }}
+      protocol: TCP
+    to:
+{{- with .Values.coordinator.exports.egress.cidr }}
+    - ipBlock:
+        cidr: {{ . | quote }}
+{{- end }}
+{{- with .Values.coordinator.exports.egress.to }}
+{{- toYaml . | nindent 4 }}
+{{- end }}
+{{- end }}
   podSelector:
     matchLabels:
       app: coordinator

@@ -147,6 +147,10 @@ fn the_data_governance_routes_carry_their_grants() {
     let table = route_table();
     for (m, p, resource, verb) in [
         ("GET", "/admin/audit/authz/export", "admin:audit", Verb::Read),
+        ("GET", "/admin/exports", "admin:exports", Verb::Read),
+        ("GET", "/admin/exports/:id", "admin:exports", Verb::Read),
+        ("GET", "/admin/exports/:id/content", "admin:exports", Verb::Read),
+        ("DELETE", "/admin/exports/:id", "admin:exports", Verb::Admin),
         ("GET", "/admin/volume-orphans", "admin:volumes", Verb::Read),
         ("POST", "/admin/volume-orphans/release", "admin:volumes", Verb::Admin),
     ] {
@@ -277,6 +281,9 @@ const HANDLER_ENFORCED: &[Route] = &[
     ("POST", "/v1/approvals/:id/decision"),
     ("GET", "/v1/approval-events"),
     ("GET", "/v1/notice-grants"),
+    ("GET", "/v1/exports"),
+    ("GET", "/v1/exports/:id"),
+    ("GET", "/v1/exports/:id/content"),
     ("DELETE", "/v1/notice-grants"),
     ("DELETE", "/v1/notice-grants/:capability"),
     ("POST", "/v1/agent-runs"),

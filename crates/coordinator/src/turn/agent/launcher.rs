@@ -47,6 +47,8 @@ pub struct AgentRunResult {
     pub is_error: bool,
     /// `result_block`'s content: one text block, then at most 20 resource links.
     pub content: Vec<Value>,
+    /// What the run's exports are filed under (`export::anchor_of` of the run's context): its scope task, else the run.
+    pub anchor: kubeclaw_store::run_export::Anchor,
 }
 
 #[derive(Debug, Clone)]
@@ -255,7 +257,8 @@ impl TurnAgentLauncher {
             Some(Value::Array(c)) => c,
             _ => Vec::new(),
         };
-        Ok(AgentRunOutcome::Ok(AgentRunResult { run_id: adm.run_id, status: outcome.status, is_error, content }))
+        let anchor = crate::export::anchor_of(&inner);
+        Ok(AgentRunOutcome::Ok(AgentRunResult { run_id: adm.run_id, status: outcome.status, is_error, content, anchor }))
     }
 }
 

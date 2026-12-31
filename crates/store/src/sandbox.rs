@@ -35,6 +35,18 @@ pub struct SandboxManifest {
     /// A sandbox may use `/work` as a path to replace its emptyDir with the volume.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<crate::volume::VolumeDecl>,
+    /// `export` (docs/specs/2026-12-30-v2-run-file-export.md 9): false opts the sandbox out of run file export. Default true, omitted from
+    /// the serialised manifest while true; meaningful only on warm sandboxes and not part of the pod fingerprint.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub export: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,9 +69,10 @@ struct Row {
     warm: Option<serde_json::Value>,
     run_as: Option<serde_json::Value>,
     volumes: Option<serde_json::Value>,
+    export: bool,
 }
 
-const COLUMNS: &str = "name, image, description, commands, network, credentials, runtime_class, limits, approval, warm, run_as, volumes";
+const COLUMNS: &str = "name, image, description, commands, network, credentials, runtime_class, limits, approval, warm, run_as, volumes, export";
 
 fn from_row(r: Row) -> SandboxManifest {
     let run_as = run_as_from_db(&r.name, r.run_as);
@@ -77,6 +90,7 @@ fn from_row(r: Row) -> SandboxManifest {
         warm: r.warm,
         run_as,
         volumes,
+        export: r.export,
     }
 }
 
@@ -123,13 +137,13 @@ pub async fn put_guarded(
     let volumes_json = crate::volume::decls_to_json(&m.volumes).map_err(PutToolError::Db)?;
     let created: bool = sqlx::query_scalar(
         "INSERT INTO sandbox_manifest
-            (name, image, description, commands, network, credentials, runtime_class, limits, approval, warm, run_as, volumes)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            (name, image, description, commands, network, credentials, runtime_class, limits, approval, warm, run_as, volumes, export)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, description = EXCLUDED.description, commands = EXCLUDED.commands,
             network = EXCLUDED.network, credentials = EXCLUDED.credentials, runtime_class = EXCLUDED.runtime_class,
             limits = EXCLUDED.limits, approval = EXCLUDED.approval, warm = EXCLUDED.warm, run_as = EXCLUDED.run_as,
-            volumes = EXCLUDED.volumes, updated_at = now()
+            volumes = EXCLUDED.volumes, export = EXCLUDED.export, updated_at = now()
          RETURNING (xmax = 0)",
     )
     .bind(&m.name)
@@ -144,6 +158,7 @@ pub async fn put_guarded(
     .bind(&m.warm)
     .bind(m.run_as.as_ref().map(serde_json::to_value).transpose().map_err(|e| PutToolError::Db(e.into()))?)
     .bind(&volumes_json)
+    .bind(m.export)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;

@@ -23,6 +23,22 @@ fn spawn_registry_sync(wiring: &Wiring, shutdown: &Shutdown) {
     crate::registry_sync::RegistrySync::new(wiring.pool.clone(), targets, gate).with_bus(&wiring.signal_bus).spawn(shutdown.clone());
 }
 
+/// With exports on: re-probes the bucket every 60 s (a bucket that was down at startup, or went down, comes back by itself) until shutdown.
+fn spawn_export_probe(wiring: &Wiring, shutdown: &Shutdown) {
+    let Some(exports) = wiring.turn_control.exports().cloned() else { return };
+    let replica = wiring.deps.background.instance_id();
+    let shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        let mut stop = std::pin::pin!(shutdown.wait());
+        loop {
+            tokio::select! {
+                _ = &mut stop => return,
+                _ = tokio::time::sleep(crate::export::PROBE_EVERY) => { exports.probe(replica).await; }
+            }
+        }
+    });
+}
+
 /// Active mode only (HA R10): the peer self-check, which connects to the lowest-id alive peer's listeners every 60 s and sets
 /// `kubeclaw_peer_reachable`. Single mode has no peer and starts nothing.
 fn spawn_peer_check(wiring: &Wiring, shutdown: &Shutdown) {
@@ -147,6 +163,7 @@ pub fn spawn_background_loops(
     output_rules.spawn_refresher(pool.clone(), crate::output_rules::REFRESH_EVERY);
     spawn_registry_sync(wiring, shutdown);
     spawn_peer_check(wiring, shutdown);
+    spawn_export_probe(wiring, shutdown);
     spawn_signal_bus(wiring, shutdown);
     spawn_turn_cancel_poll(wiring, shutdown);
     spawn_session_presence(wiring, shutdown);

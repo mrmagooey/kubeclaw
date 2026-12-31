@@ -437,8 +437,8 @@ pub async fn insert_exchange_audit(
     Ok(())
 }
 
-/// A system-originated event with no acting principal (`principal` NULL). Verb is `admin` (the verb CHECK allows only
-/// invoke/read/admin; `admin` is what the lifecycle worker's rows use), verdict `allow`. #155 uses it for
+/// A system-originated event with no acting principal (`principal` NULL). Verb is `admin` (the verb CHECK allows
+/// invoke/read/admin and the export verbs write/delete; `admin` is what the lifecycle worker's rows use), verdict `allow`. #155 uses it for
 /// `channel_delivery_failed`.
 pub async fn insert_system_audit(
     db: impl sqlx::PgExecutor<'_>,

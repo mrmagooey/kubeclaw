@@ -13,7 +13,7 @@
 //!   route would refuse.
 //! - `operators`: the ACTIVE users who see every user's data by role: bound to roles (directly or through a group) that grant `read` or
 //!   `admin` on at least one of [`SEES`] (`admin:approvals`, `admin:turns`, `admin:agent_runs`, `admin:tasks`, `admin:usage`,
-//!   `admin:audit`, `admin:conversations`) or on `admin:*`. `sees` names which of them the operator holds (the engine's own matching
+//!   `admin:audit`, `admin:conversations`, `admin:exports`) or on `admin:*`. `sees` names which of them the operator holds (the engine's own matching
 //!   decides: `admin:*` covers all, `admin` covers `read`); `via` the role and binding each came through, sorted and without repeats.
 //!   Disabled, pending and erased users are not listed. The user asked about appears in `operators` when they are one.
 //! - `truncated`: more than [`MAX`] operators or delegates existed; the lists hold the first [`MAX`] (by username; newest first).
@@ -42,7 +42,7 @@ use super::strict::{AdminPath, StrictQuery};
 use super::{userref, AdminState};
 
 /// The `admin:` resources whose `read` lets an operator see every user's data, in report order.
-pub(crate) const SEES: [&str; 7] = [
+pub(crate) const SEES: [&str; 8] = [
     "approvals",
     "turns",
     "agent_runs",
@@ -50,6 +50,7 @@ pub(crate) const SEES: [&str; 7] = [
     "usage",
     "audit",
     "conversations",
+    "exports",
 ];
 
 /// The most operators (and delegates) the report lists.

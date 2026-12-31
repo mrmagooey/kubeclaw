@@ -319,6 +319,7 @@ impl SignedWebhookVerifier {
         Self {
             broker_base_url,
             http: reqwest::Client::builder()
+                .tls_built_in_native_certs(false)
                 .timeout(VERIFY_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()

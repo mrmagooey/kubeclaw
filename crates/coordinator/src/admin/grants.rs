@@ -17,6 +17,7 @@ pub const ADMIN_RESOURCES: &[&str] = &[
     "channel_tokens",
     "channels",
     "conversations",
+    "exports",
     "groups",
     "quota",
     "registration",

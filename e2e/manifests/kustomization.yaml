@@ -13,6 +13,8 @@ resources:
   - vault.yaml
   - service-policy.yaml
   - egress-profiles.yaml
+  # docs/specs/2026-12-30-v2-run-file-export.md 5.1: the export bucket (Garage single-node), bootstrapped by e2e/harness-lib.sh harness_garage_up.
+  - garage.yaml
 components:
   - ../../deploy/components/secret-backend-kubernetes
   - ../../deploy/components/service-policy
@@ -24,7 +26,48 @@ components:
   # (get/list/create/delete). Inert here: the gate KUBECLAW_TASK_NETWORK_POLICIES stays off in these
   # shared manifests; only the task_target_scope overlay turns it on.
   - ../../deploy/components/task-network-policies
+  # docs/specs/2026-12-30-v2-run-file-export.md section 9: files a warm sandbox call leaves in /work/out move to the Garage fixture
+  # (garage.yaml). The component's placeholders are patched below; the keys come from the Secret export-bucket-credentials, which
+  # harness_garage_up writes. Only e2e/tests/run_file_export.rs writes to /work/out on purpose; every other warm sandbox call just
+  # clears an empty /work/out first, and the result text of a call that leaves nothing there is unchanged.
+  - ../../deploy/components/exports
 patches:
+  - target:
+      kind: Deployment
+      name: coordinator
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: coordinator
+      spec:
+        template:
+          spec:
+            containers:
+              - name: coordinator
+                env:
+                  - name: KUBECLAW_EXPORT_S3_ENDPOINT
+                    value: http://kubeclaw-garage.kubeclaw-e2e.svc.cluster.local:3900
+                  - name: KUBECLAW_EXPORT_S3_REGION
+                    value: garage
+                  - name: KUBECLAW_EXPORT_S3_BUCKET
+                    value: kubeclaw-exports
+  # The exports component's egress peer, an in-cluster store: the Garage pods of this namespace, on the pod port.
+  - target:
+      kind: NetworkPolicy
+      name: coordinator-export-egress
+    patch: |-
+      - op: replace
+        path: /spec/egress/0/to
+        value:
+          - podSelector:
+              matchLabels:
+                app: kubeclaw-garage
+      - op: replace
+        path: /spec/egress/0/ports
+        value:
+          - protocol: TCP
+            port: 3900
   - target:
       kind: Namespace
       name: kubeclaw

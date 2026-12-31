@@ -38,7 +38,8 @@
 #            Deployments (same tag, new image ID; or a changed overlay ConfigMap/Secret); Vault's `post` configuration (dev mode is in-memory and idempotent);
 #            tcp-echo-ext when kubeclaw-tcp-echo:e2e changed; ergo-ext / acme-https-ext with fresh TLS material when they
 #            do not serve HARNESS_ERGO_TLS_DIR / HARNESS_ACME_TLS_DIR (acme also rewrites dynamic-ca and rolls the broker;
-#            host fixtures only).
+#            host fixtures only); the export bucket bootstrap (harness_garage_up: bucket, key, grant; idempotent, and the coordinator
+#            rolls only when the key had to be created anew).
 #   keeps    the profile, Cilium, the registry addon, every Secret (conduit-registration is random per cluster and Conduit
 #            only reads it at start, so regenerating it would break the matrix tests; broker-signing-key and the marker
 #            annotations are the tests' adoption state; dynamic-ca and the acme-tls dir match the running fixtures), the
@@ -109,6 +110,7 @@ if dry_run; then
   echo "DRY-RUN would: push tool-http-get:e2e and tool-http-request:e2e to the registry addon"
   echo "DRY-RUN would: kubectl apply -k e2e/$(harness_overlay_dir) and e2e/secret-namespaces"
   echo "DRY-RUN would: roll the :e2e Deployments in ${NAMESPACE} ($([ "${RESTART_ALL}" = 1 ] && echo all || echo 'those with a changed image'))"
+  echo "DRY-RUN would: bootstrap the export bucket (harness_garage_up: Garage bucket, key, grant, Secret ${HARNESS_GARAGE_SECRET})"
   [ "${RESET_DB}" = 0 ] || echo "DRY-RUN would: delete the postgres pod and secret/broker-signing-key in ${NAMESPACE}"
   echo "== dry run: checks passed, exiting before any change =="
   exit 0
@@ -322,6 +324,21 @@ else
     if [ "${d}" = coordinator ] && [ "${HARNESS_COORDINATOR_REPLICAS}" = 3 ]; then rollout_timeout=900; fi
     kubectl -n "${NAMESPACE}" rollout status "deployment/${d}" --timeout="${rollout_timeout}s"
   done
+fi
+
+# The export bucket (harness-lib.sh harness_garage_up): after the rolls, since a rolled kubeclaw-garage pod starts with no bucket and no
+# key. A key it had to create (not import) changes the Secret under a coordinator that read the old one: roll the coordinator then.
+harness_garage_up || exit 1
+if [ "${HARNESS_GARAGE_KEY_CHANGED}" = 1 ] && [ -n "$(kubectl -n "${NAMESPACE}" get deployment coordinator --ignore-not-found -o name)" ]; then
+  echo "== coordinator: the export bucket key changed =="
+  kubectl -n "${NAMESPACE}" rollout restart deployment/coordinator
+  if kubectl -n "${NAMESPACE}" get secret broker-signing-key -o name >/dev/null 2>&1; then
+    rollout_timeout=300
+    if [ "${HARNESS_COORDINATOR_REPLICAS}" = 3 ]; then rollout_timeout=900; fi
+    kubectl -n "${NAMESPACE}" rollout status deployment/coordinator --timeout="${rollout_timeout}s"
+  else
+    echo "== not waiting for coordinator: broker-signing-key is not seeded (the gate seeds it) =="
+  fi
 fi
 
 echo "== secret backends: re-running Vault's post configuration (idempotent; dev-mode Vault is in-memory) =="

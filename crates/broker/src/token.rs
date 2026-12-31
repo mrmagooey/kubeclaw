@@ -1360,6 +1360,126 @@ impl BrokerJobQueryVerify for VerifyingKeyRing {
     }
 }
 
+/// `typ` of a file retrieval token (docs/specs/2026-12-30-v2-run-file-export.md 8.6).
+pub const TYP_EXPORT_READ: &str = "export-read";
+/// The `aud` a file retrieval token is pinned to: never the gateway's, so it can never act as a delegation, and no delegation as it.
+pub const EXPORT_AUDIENCE: &str = "kubeclaw-export";
+/// Longest `exp - iat` a file retrieval token may have: 30 days plus the longest export retention (90 days).
+pub const EXPORT_READ_MAX_LIFETIME_SECS: i64 = 30 * 86400 + 7_776_000;
+/// How far in the future a retrieval token's `iat` may be (clock skew between replicas).
+const EXPORT_READ_MAX_IAT_SKEW_SECS: i64 = 60;
+const EXPORT_READ_MAX_JTI_LEN: usize = 64;
+const EXPORT_READ_MAX_CAP_LEN: usize = 128;
+
+/// The one anchor a retrieval token reads: a capability task or a capability-started run. A turn is never one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportAnchorClaim {
+    Task(Uuid),
+    Run(Uuid),
+}
+
+/// Claims of a file retrieval token. It authorises exactly: list, read and delete the exports of `anchor` whose owning capability is
+/// `cap`, while `sub` (that capability's service principal) is active and its `token_epoch` is not above `epoch`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportReadClaims {
+    pub typ: String,
+    pub aud: String,
+    pub sub: String,
+    pub cap: String,
+    pub anchor: ExportAnchorClaim,
+    pub epoch: i32,
+    pub iat: i64,
+    pub exp: i64,
+    pub jti: String,
+}
+
+/// The shape rules of a retrieval token, at mint and at verify.
+fn check_export_read_shape(c: &ExportReadClaims) -> anyhow::Result<()> {
+    if c.typ != TYP_EXPORT_READ {
+        anyhow::bail!("token typ '{}' is not an export-read token", c.typ);
+    }
+    if c.aud != EXPORT_AUDIENCE {
+        anyhow::bail!("export-read token audience is not {EXPORT_AUDIENCE}");
+    }
+    if !is_canonical_uuid(&c.sub) {
+        anyhow::bail!("export-read token sub is not a canonical uuid");
+    }
+    if c.cap.is_empty() || c.cap.len() > EXPORT_READ_MAX_CAP_LEN {
+        anyhow::bail!("export-read token has no usable cap");
+    }
+    if c.epoch < 0 {
+        anyhow::bail!("export-read token epoch must not be negative");
+    }
+    let lifetime = c
+        .exp
+        .checked_sub(c.iat)
+        .ok_or_else(|| anyhow::anyhow!("export-read token timestamps overflow"))?;
+    if !(1..=EXPORT_READ_MAX_LIFETIME_SECS).contains(&lifetime) {
+        anyhow::bail!(
+            "export-read token lifetime {lifetime}s is outside 1..={EXPORT_READ_MAX_LIFETIME_SECS}s"
+        );
+    }
+    if c.jti.is_empty() || c.jti.len() > EXPORT_READ_MAX_JTI_LEN {
+        anyhow::bail!("export-read token has no usable jti");
+    }
+    Ok(())
+}
+
+impl KeyRing {
+    /// Mints a file retrieval token (`typ` `export-read`, `aud` `kubeclaw-export`) for the capability `cap`, whose service principal
+    /// is `sub` at `epoch`, over the exports of `anchor`. No other verifier accepts it. Coordinator-side only.
+    pub fn mint_export_read(
+        &self,
+        sub: Uuid,
+        cap: &str,
+        anchor: ExportAnchorClaim,
+        epoch: i32,
+        ttl: Duration,
+    ) -> anyhow::Result<String> {
+        let iat = kubeclaw_capability_sdk::KeyRing::expiry_secs(Duration::ZERO)?;
+        let secs = i64::try_from(ttl.as_secs())
+            .map_err(|_| anyhow::anyhow!("export-read token ttl overflows i64"))?;
+        let exp = iat
+            .checked_add(secs)
+            .ok_or_else(|| anyhow::anyhow!("export-read token expiry overflows i64"))?;
+        let claims = ExportReadClaims {
+            typ: TYP_EXPORT_READ.to_string(),
+            aud: EXPORT_AUDIENCE.to_string(),
+            sub: sub.hyphenated().to_string(),
+            cap: cap.to_string(),
+            anchor,
+            epoch,
+            iat,
+            exp,
+            jti: Uuid::new_v4().to_string(),
+        };
+        check_export_read_shape(&claims)?;
+        self.sign(&claims)
+    }
+
+    /// Fully fail-closed verification of a file retrieval token: unknown `kid`, bad signature, expiry (zero leeway), `aud` other
+    /// than `kubeclaw-export` (absent included), `typ` other than `export-read`, a lifetime outside `1..=EXPORT_READ_MAX_LIFETIME_SECS`,
+    /// an `iat` more than a minute ahead, a `sub` that is not a canonical uuid, an empty `cap`, a negative `epoch`, an anchor that is
+    /// not exactly one of `{"task": uuid}` / `{"run": uuid}`, or a missing or oversized `jti` are all `Err`. A retired signing key
+    /// still verifies: revocation is the caller's state check (the service principal active, its epoch not above `epoch`).
+    pub fn verify_export_read(&self, token: &str) -> anyhow::Result<ExportReadClaims> {
+        let decoding_key = self.decoding_key(token)?;
+        let mut validation = Validation::new(Algorithm::EdDSA);
+        validation.leeway = 0;
+        validation.set_audience(&[EXPORT_AUDIENCE]);
+        validation.set_required_spec_claims(&["exp", "aud"]);
+        let claims =
+            jsonwebtoken::decode::<ExportReadClaims>(token, &decoding_key, &validation)?.claims;
+        check_export_read_shape(&claims)?;
+        let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+        if claims.iat > now.saturating_add(EXPORT_READ_MAX_IAT_SKEW_SECS) {
+            anyhow::bail!("export-read token iat is in the future");
+        }
+        Ok(claims)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4894,4 +5014,176 @@ mod tests {
             .unwrap();
         assert_eq!(tunnel.job_kind(), JobTokenKind::NotJob);
     }
+
+    // ---- file retrieval tokens (`export-read`) ----
+
+    const EXPORT_SUB: Uuid = Uuid::from_u128(0x5e5e_0000_0000_4000_8000_0000_0000_0001);
+    const EXPORT_TASK: Uuid = Uuid::from_u128(0x7a5c_0000_0000_4000_8000_0000_0000_0002);
+    const EXPORT_TTL: Duration = Duration::from_secs(30 * 86_400 + 259_200);
+
+    fn export_now() -> i64 {
+        sdk_expiry_secs(Duration::ZERO).unwrap()
+    }
+
+    /// An `export-read` wire claim set signed as-is (no mint-side checks), so one claim at a time can be wrong.
+    fn signed_export(ring: &KeyRing, patch: impl FnOnce(&mut serde_json::Value)) -> String {
+        let iat = export_now();
+        let mut v = serde_json::json!({
+            "typ": TYP_EXPORT_READ,
+            "aud": EXPORT_AUDIENCE,
+            "sub": EXPORT_SUB.to_string(),
+            "cap": "echo",
+            "anchor": {"task": EXPORT_TASK.to_string()},
+            "epoch": 2,
+            "iat": iat,
+            "exp": iat + 3600,
+            "jti": Uuid::new_v4().to_string(),
+        });
+        patch(&mut v);
+        ring.sign(&v).unwrap()
+    }
+
+    #[test]
+    fn export_read_round_trips() {
+        let ring = KeyRing::generate("k1");
+        for anchor in [ExportAnchorClaim::Task(EXPORT_TASK), ExportAnchorClaim::Run(EXPORT_TASK)] {
+            let token = ring.mint_export_read(EXPORT_SUB, "echo", anchor.clone(), 4, EXPORT_TTL).unwrap();
+            let c = ring.verify_export_read(&token).unwrap();
+            assert_eq!(
+                (c.typ.as_str(), c.aud.as_str(), c.sub.clone(), c.cap.as_str(), c.anchor.clone(), c.epoch),
+                (TYP_EXPORT_READ, EXPORT_AUDIENCE, EXPORT_SUB.to_string(), "echo", anchor, 4)
+            );
+            assert_eq!(c.exp - c.iat, i64::try_from(EXPORT_TTL.as_secs()).unwrap());
+            assert!(!c.jti.is_empty());
+        }
+        // The anchor's wire form is `{"task": uuid}` / `{"run": uuid}`.
+        let token = ring.mint_export_read(EXPORT_SUB, "echo", ExportAnchorClaim::Run(EXPORT_TASK), 0, EXPORT_TTL).unwrap();
+        assert_eq!(payload_of(&token)["anchor"], serde_json::json!({"run": EXPORT_TASK.to_string()}));
+        assert_eq!(payload_of(&token)["typ"], "export-read");
+        assert_eq!(payload_of(&token)["aud"], "kubeclaw-export");
+        // Each mint is a distinct token.
+        let a = ring.mint_export_read(EXPORT_SUB, "echo", ExportAnchorClaim::Task(EXPORT_TASK), 0, EXPORT_TTL).unwrap();
+        let b = ring.mint_export_read(EXPORT_SUB, "echo", ExportAnchorClaim::Task(EXPORT_TASK), 0, EXPORT_TTL).unwrap();
+        assert_ne!(payload_of(&a)["jti"], payload_of(&b)["jti"]);
+        // A retired key still verifies what it signed: key rotation is not revocation.
+        let mut rotated = ring.clone();
+        rotated.rotate("k2");
+        assert!(rotated.verify_export_read(&a).is_ok());
+        // The mint refuses what the verifier would refuse.
+        assert!(ring.mint_export_read(EXPORT_SUB, "", ExportAnchorClaim::Task(EXPORT_TASK), 0, EXPORT_TTL).is_err());
+        assert!(ring.mint_export_read(EXPORT_SUB, "echo", ExportAnchorClaim::Task(EXPORT_TASK), -1, EXPORT_TTL).is_err());
+        assert!(ring.mint_export_read(EXPORT_SUB, "echo", ExportAnchorClaim::Task(EXPORT_TASK), 0, Duration::ZERO).is_err());
+        let over = Duration::from_secs(u64::try_from(EXPORT_READ_MAX_LIFETIME_SECS).unwrap() + 1);
+        assert!(ring.mint_export_read(EXPORT_SUB, "echo", ExportAnchorClaim::Task(EXPORT_TASK), 0, over).is_err());
+        let max = Duration::from_secs(u64::try_from(EXPORT_READ_MAX_LIFETIME_SECS).unwrap());
+        let longest = ring.mint_export_read(EXPORT_SUB, "echo", ExportAnchorClaim::Task(EXPORT_TASK), 0, max).unwrap();
+        assert!(ring.verify_export_read(&longest).is_ok(), "the longest allowed lifetime verifies");
+    }
+
+    #[test]
+    fn a_delegation_never_verifies_as_export_read_and_the_reverse() {
+        let ring = KeyRing::generate("k1");
+        let export = ring.mint_export_read(EXPORT_SUB, "rag", ExportAnchorClaim::Task(EXPORT_TASK), 3, EXPORT_TTL).unwrap();
+        // An export-read token is refused by every other verifier of the ring.
+        assert!(ring.verify_delegation(&export).is_err(), "gateway, task and service delegations");
+        assert!(ring.verify(&export).is_err(), "broker tokens");
+        assert!(ring.verify_tunnel(&export).is_err(), "tunnel tokens");
+        let verifying = ring.verifying_only();
+        for aud in [GATEWAY_AUDIENCE, EXPORT_AUDIENCE, "capability:rag"] {
+            assert!(verifying.verify_identity(&export, aud).is_err(), "identity tokens ({aud})");
+        }
+        assert!(verifying.verify_secret_admin(&export).is_err());
+        assert!(verifying.verify_egress_report(&export).is_err());
+        assert!(verifying.verify_broker_job_query(&export).is_err());
+        // No delegation of any mode verifies as an export-read token.
+        let mut task = service_claims();
+        task.mode = DelegationMode::Task;
+        task.task_id = Some(EXPORT_TASK.to_string());
+        task.channel_instance = Some("chan-1".into());
+        task.conversation_ref = Some("conv-1".into());
+        for c in [turn_claims("capability:rag"), service_claims(), task] {
+            let token = ring.mint_delegation(&c, Duration::from_secs(600)).unwrap();
+            assert!(ring.verify_delegation(&token).is_ok(), "positive control: {:?}", c.mode);
+            assert!(ring.verify_export_read(&token).is_err(), "{:?}", c.mode);
+        }
+        // Nor does a broker, tunnel or identity token.
+        let creds = [CredentialId("x".into())];
+        assert!(ring.verify_export_read(&ring.mint("w", "u", &creds, Duration::from_secs(60), &ScopeClaim::Unscoped).unwrap()).is_err());
+        assert!(ring.verify_export_read(&ring.mint_tunnel("w", "u", &creds, Duration::from_secs(60)).unwrap()).is_err());
+        assert!(ring.verify_export_read(&ring.mint_egress_report().unwrap()).is_err());
+        // An export-read body with the delegation's audience, or a delegation `typ` with the export audience, is refused by both.
+        let gw_aud = signed_export(&ring, |v| v["aud"] = GATEWAY_AUDIENCE.into());
+        assert!(ring.verify_export_read(&gw_aud).is_err());
+        assert!(ring.verify_delegation(&gw_aud).is_err());
+        let deleg_typ = signed_export(&ring, |v| v["typ"] = TYP_DELEGATION.into());
+        assert!(ring.verify_export_read(&deleg_typ).is_err());
+        assert!(ring.verify_delegation(&deleg_typ).is_err());
+    }
+
+    #[test]
+    fn expired_and_overlong_and_wrong_typ_are_refused() {
+        let ring = KeyRing::generate("k1");
+        assert!(ring.verify_export_read(&signed_export(&ring, |_| {})).is_ok(), "positive control");
+        let now = export_now();
+        type Patch = Box<dyn Fn(&mut serde_json::Value)>;
+        let cases: Vec<(&str, Patch)> = vec![
+            ("expired", Box::new(move |v| { v["iat"] = (now - 7200).into(); v["exp"] = (now - 1).into(); })),
+            ("overlong", Box::new(move |v| v["exp"] = (now + EXPORT_READ_MAX_LIFETIME_SECS + 1).into())),
+            ("exp before iat", Box::new(move |v| { v["iat"] = (now + 10).into(); v["exp"] = (now + 5).into(); })),
+            ("iat in the future", Box::new(move |v| { v["iat"] = (now + 86_400).into(); v["exp"] = (now + 90_000).into(); })),
+            ("wrong typ", Box::new(|v| v["typ"] = "export".into())),
+            ("broker typ", Box::new(|v| v["typ"] = TYP_BROKER.into())),
+            ("wrong aud", Box::new(|v| v["aud"] = "kubeclaw-exports".into())),
+            ("no aud", Box::new(|v| { v.as_object_mut().unwrap().remove("aud"); })),
+            ("no exp", Box::new(|v| { v.as_object_mut().unwrap().remove("exp"); })),
+            ("no iat", Box::new(|v| { v.as_object_mut().unwrap().remove("iat"); })),
+            ("no jti", Box::new(|v| { v.as_object_mut().unwrap().remove("jti"); })),
+            ("empty jti", Box::new(|v| v["jti"] = "".into())),
+            ("long jti", Box::new(|v| v["jti"] = "j".repeat(65).into())),
+            ("sub not a uuid", Box::new(|v| v["sub"] = "svc:echo".into())),
+            ("upper-case sub", Box::new(|v| v["sub"] = EXPORT_SUB.to_string().to_uppercase().into())),
+            ("empty cap", Box::new(|v| v["cap"] = "".into())),
+            ("no cap", Box::new(|v| { v.as_object_mut().unwrap().remove("cap"); })),
+            ("negative epoch", Box::new(|v| v["epoch"] = (-1).into())),
+            ("no epoch", Box::new(|v| { v.as_object_mut().unwrap().remove("epoch"); })),
+        ];
+        for (what, patch) in cases {
+            let token = signed_export(&ring, |v| patch(v));
+            assert!(ring.verify_export_read(&token).is_err(), "{what}");
+        }
+        // Another ring's signature, and a tampered payload, are refused.
+        let other = KeyRing::generate("k1");
+        assert!(ring.verify_export_read(&signed_export(&other, |_| {})).is_err());
+        let token = signed_export(&ring, |_| {});
+        let mut parts: Vec<String> = token.split('.').map(str::to_string).collect();
+        let mut payload = payload_of(&token);
+        payload["cap"] = "other".into();
+        parts[1] = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
+        assert!(ring.verify_export_read(&parts.join(".")).is_err());
+    }
+
+    #[test]
+    fn the_anchor_claim_is_task_or_run_only() {
+        let ring = KeyRing::generate("k1");
+        let id = EXPORT_TASK.to_string();
+        let ok = |anchor: serde_json::Value| ring.verify_export_read(&signed_export(&ring, |v| v["anchor"] = anchor)).map(|c| c.anchor);
+        assert_eq!(ok(serde_json::json!({"task": id})).unwrap(), ExportAnchorClaim::Task(EXPORT_TASK));
+        assert_eq!(ok(serde_json::json!({"run": id})).unwrap(), ExportAnchorClaim::Run(EXPORT_TASK));
+        for bad in [
+            serde_json::json!({"turn": "t-1"}),
+            serde_json::json!({"turn": id}),
+            serde_json::json!({"Task": id}),
+            serde_json::json!({"task": id, "run": id}),
+            serde_json::json!({"task": "not-a-uuid"}),
+            serde_json::json!({}),
+            serde_json::json!(id),
+            serde_json::json!("task"),
+            serde_json::Value::Null,
+        ] {
+            assert!(ok(bad.clone()).is_err(), "{bad}");
+        }
+        let missing = signed_export(&ring, |v| { v.as_object_mut().unwrap().remove("anchor"); });
+        assert!(ring.verify_export_read(&missing).is_err());
+    }
+
 }

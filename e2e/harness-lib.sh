@@ -742,3 +742,76 @@ harness_apply_overlay() {
   fi
   kubectl set env -n "${NAMESPACE}" deployment/coordinator "${unset_env[@]}" >/dev/null
 }
+
+# ---------- export bucket (Garage) ----------
+# The run file export fixture (e2e/manifests/garage.yaml; docs/specs/2026-12-30-v2-run-file-export.md 5.1). Garage keeps its state in
+# emptyDirs, so a new pod has no bucket and no key; this makes both, idempotently, through the garage CLI inside the pod:
+#   * the bucket HARNESS_GARAGE_BUCKET (created when `bucket info` cannot find it);
+#   * the key: when the Secret HARNESS_GARAGE_SECRET (keys access-key-id, secret-access-key: what the coordinator reads) names a key
+#     Garage knows, it is kept; when it names one Garage lost (the pod restarted), the same pair is imported again, so the coordinator
+#     keeps working without a restart; with no Secret yet a key is created and the Secret written from its "Key ID" / "Secret key"
+#     lines. HARNESS_GARAGE_KEY_CHANGED=1 tells the caller the Secret changed under a coordinator that may have read the old one;
+#   * the grant: read and write on the bucket, nothing more (no owner rights; the coordinator never manages buckets).
+# The coordinator's own check (`kubeclaw-coordinator export-check`) runs in e2e/tests/run_file_export.rs: at bring-up the coordinator
+# is not running yet (it waits for the signing key the first test seeds).
+HARNESS_GARAGE_BUCKET=kubeclaw-exports
+HARNESS_GARAGE_SECRET=export-bucket-credentials
+HARNESS_GARAGE_KEY_NAME=kubeclaw-e2e
+HARNESS_GARAGE_KEY_CHANGED=0
+
+harness_garage() { kubectl -n "${NAMESPACE}" exec deploy/kubeclaw-garage -c garage -- /garage "$@"; }
+
+# The value of one key of the export Secret, or empty when the Secret or the key is absent.
+harness_garage_secret_value() {
+  local b64
+  b64="$(kubectl -n "${NAMESPACE}" get secret "${HARNESS_GARAGE_SECRET}" --ignore-not-found -o "go-template={{index .data \"$1\"}}" 2>/dev/null)" || return 0
+  case "${b64}" in "" | "<no value>") return 0 ;; esac
+  base64 -d <<<"${b64}"
+}
+
+harness_garage_up() {
+  local deadline id secret out
+  HARNESS_GARAGE_KEY_CHANGED=0
+  echo "== export bucket: bootstrapping the Garage fixture (bucket ${HARNESS_GARAGE_BUCKET}, Secret ${HARNESS_GARAGE_SECRET}) =="
+  kubectl -n "${NAMESPACE}" rollout status deployment/kubeclaw-garage --timeout=180s || return 1
+  deadline=$((SECONDS + 90))
+  until harness_garage status >/dev/null 2>&1; do
+    if [ "${SECONDS}" -ge "${deadline}" ]; then
+      echo "harness_garage_up: 'garage status' did not answer within 90 s" >&2
+      harness_garage status >&2 || true
+      return 1
+    fi
+    sleep 2
+  done
+  harness_garage bucket info "${HARNESS_GARAGE_BUCKET}" >/dev/null 2>&1 \
+    || harness_garage bucket create "${HARNESS_GARAGE_BUCKET}" >/dev/null || return 1
+  id="$(harness_garage_secret_value access-key-id)"
+  secret="$(harness_garage_secret_value secret-access-key)"
+  if [ -n "${id}" ] && [ -n "${secret}" ]; then
+    if ! harness_garage key info "${id}" >/dev/null 2>&1; then
+      echo "== export bucket: Garage lost key ${id} (a new pod): importing the pair the Secret holds =="
+      if ! harness_garage key import --yes -n "${HARNESS_GARAGE_KEY_NAME}" "${id}" "${secret}" >/dev/null; then
+        echo "== export bucket: the import was refused; creating a new key instead =="
+        id=""
+      fi
+    fi
+  else
+    id=""
+  fi
+  if [ -z "${id}" ]; then
+    out="$(harness_garage key create "${HARNESS_GARAGE_KEY_NAME}")" || return 1
+    id="$(sed -nE 's/^[[:space:]]*Key ID:[[:space:]]*([^[:space:]]+).*/\1/p' <<<"${out}" | head -n1)"
+    secret="$(sed -nE 's/^[[:space:]]*Secret key:[[:space:]]*([^[:space:]]+).*/\1/p' <<<"${out}" | head -n1)"
+    if [ -z "${id}" ] || [ -z "${secret}" ]; then
+      echo "harness_garage_up: no 'Key ID' / 'Secret key' line in the output of 'garage key create'" >&2
+      return 1
+    fi
+    kubectl -n "${NAMESPACE}" create secret generic "${HARNESS_GARAGE_SECRET}" \
+      --from-literal=access-key-id="${id}" --from-literal=secret-access-key="${secret}" \
+      --dry-run=client -o yaml | kubectl apply -f - >/dev/null || return 1
+    HARNESS_GARAGE_KEY_CHANGED=1
+    echo "== export bucket: created key ${id} and wrote it to the Secret ${HARNESS_GARAGE_SECRET} =="
+  fi
+  harness_garage bucket allow --read --write "${HARNESS_GARAGE_BUCKET}" --key "${id}" >/dev/null || return 1
+  echo "== export bucket: ready (key ${id} may read and write ${HARNESS_GARAGE_BUCKET}) =="
+}

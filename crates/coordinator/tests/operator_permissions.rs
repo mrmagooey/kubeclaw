@@ -984,7 +984,7 @@ async fn watchers_lists_the_operators_who_see_every_user_by_role_and_how() {
     assert_eq!(r.body["user"]["username"], "nobody");
     assert_eq!(r.body["truncated"], false);
     let ops = operators_by_name(&r.body);
-    let seven = [
+    let every = [
         "approvals",
         "turns",
         "agent_runs",
@@ -992,9 +992,10 @@ async fn watchers_lists_the_operators_who_see_every_user_by_role_and_how() {
         "usage",
         "audit",
         "conversations",
+        "exports",
     ];
     // The superuser sees everything (wildcard); alice's `read admin:users` is not one of the resources.
-    assert_eq!(ops["root"].0, seven);
+    assert_eq!(ops["root"].0, every);
     assert_eq!(
         ops["op-direct"],
         (

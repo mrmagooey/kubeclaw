@@ -401,6 +401,10 @@ fn usage_conversations_volumes() -> Vec<R> {
         r("PUT", "/admin/conversations/:id/hold", Root, Item).b(r#"{"hold":true}"#),
         r("GET", "/admin/retention/conversations/preview", Root, Report).report(),
         r("GET", "/admin/volumes", Root, LIST).collection(),
+        r("GET", "/admin/exports", Root, LIST).collection(),
+        r("GET", "/admin/exports/:id", Root, Item),
+        r("DELETE", "/admin/exports/:id", Root, Item),
+        r("GET", "/admin/exports/:id/content", Root, Stream).stream(),
         r("GET", "/admin/volume-orphans", Root, Report).report(),
         r("POST", "/admin/volume-orphans/release", Root, Item).b(r#"{"expected_orphans":0}"#),
         r("GET", "/admin/volumes/:name", Root, Item),
@@ -423,6 +427,9 @@ fn user_apis_and_delegated() -> Vec<R> {
         r("POST", "/v1/approvals/:id/decision", Alice, Item).b(DECISION_BODY),
         r("GET", "/v1/approval-events", Alice, Stream).stream(),
         r("GET", "/v1/notice-grants", Alice, LIST).collection(),
+        r("GET", "/v1/exports", Alice, LIST).collection(),
+        r("GET", "/v1/exports/:id", Alice, Item),
+        r("GET", "/v1/exports/:id/content", Alice, Stream).stream(),
         r("DELETE", "/v1/notice-grants", Alice, Item),
         r("DELETE", "/v1/notice-grants/:capability", Alice, Item),
         r("GET", "/v1/activity/turns", Alice, LIST).collection(),
@@ -496,6 +503,7 @@ async fn world() -> (World, Vec<kubeclaw_coordinator::activity::ActivityTurn>) {
     let aw = activity_world::world_with(None, vec![], |s| {
         s.with_agent_run_api_enabled(true)
             .with_agent_run_api(discovery_stub::weak())
+            .with_exports(Some(seed::exports_service()))
     })
     .await;
     add(&aw, "carol").await;

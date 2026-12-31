@@ -50,6 +50,8 @@ fn init_tracing() {
             Targets::new().with_default(tracing_subscriber::fmt::Subscriber::DEFAULT_MAX_LEVEL)
         }
     };
+    // The bucket client logs request URLs and retries at info and debug: kept at warn unless `RUST_LOG` names it.
+    let targets = kubeclaw_coordinator::export::quiet_object_store(targets);
     tracing_subscriber::fmt()
         .with_ansi(log_ansi(std::io::stdout().is_terminal()))
         .with_max_level(LevelFilter::TRACE)
@@ -140,6 +142,14 @@ async fn main() -> anyhow::Result<()> {
                 std::iter::once("kubeclaw-coordinator mint-workload-token".to_string()).chain(argv),
             );
             return run_mint_workload_token(args);
+        }
+        if cmd == "export-check" {
+            // Operator check of the export bucket from inside the coordinator pod: reads the same KUBECLAW_EXPORT_* settings, runs every
+            // call the export makes and prints one line per call. No database, no export row.
+            if argv.next().is_some() {
+                anyhow::bail!("export-check takes no arguments");
+            }
+            return kubeclaw_coordinator::export::check::run_cli().await;
         }
         if cmd == "unpack-workspace" {
             // A5: no database, no Kubernetes client, no network at all --

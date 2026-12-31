@@ -53,6 +53,8 @@ pub enum Resp {
     Events,
     /// `application/x-ndjson`: one JSON document per line, each matching the schema (the audit export).
     Ndjson(Value),
+    /// `application/octet-stream`: raw bytes (an export's content), not inspected by the traffic check.
+    Binary,
 }
 
 /// The declaration of one route.
@@ -195,6 +197,12 @@ impl RouteDoc {
     /// A streamed `application/x-ndjson` success whose every line matches `row`.
     pub fn ok_ndjson(mut self, status: u16, row: Value) -> Self {
         self.responses.push((status, Resp::Ndjson(row)));
+        self
+    }
+
+    /// A raw `application/octet-stream` success (a file's bytes).
+    pub fn ok_binary(mut self, status: u16) -> Self {
+        self.responses.push((status, Resp::Binary));
         self
     }
 

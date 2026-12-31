@@ -46,6 +46,224 @@ pub(crate) async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R, cap: 
     }
 }
 
+/// The declared size of a `read` spec; `None` when the spec is not one.
+pub(crate) fn out_read_size(spec: &[u8]) -> Option<u64> {
+    serde_json::from_slice::<serde_json::Value>(spec).ok().filter(|v| v["op"] == "read")?["size"].as_u64()
+}
+
+/// The body of an `out` read: exactly `size` bytes or an error. It never buffers.
+/// - More than `size` bytes: `InvalidData` on the first byte past the end, the inner stream is dropped (so the exec ends at once)
+///   and `too_long` is notified, which makes the read's `done` fail without waiting for the status.
+/// - End of stream before `size` bytes: `UnexpectedEof`.
+/// - No byte delivered for `idle`, or the overall deadline `end` passes: `TimedOut`.
+pub(crate) struct Guarded<R> {
+    inner: Option<R>,
+    size: u64,
+    seen: u64,
+    /// The first byte past `size` arrived in the poll that delivered the last in-size bytes.
+    over: bool,
+    failed: Option<std::io::ErrorKind>,
+    too_long: std::sync::Arc<tokio::sync::Notify>,
+    idle: Duration,
+    stall: std::pin::Pin<Box<tokio::time::Sleep>>,
+    overall: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<R> Guarded<R> {
+    pub(crate) fn new(inner: R, size: u64, idle: Duration, end: tokio::time::Instant, too_long: std::sync::Arc<tokio::sync::Notify>) -> Self {
+        Guarded {
+            inner: Some(inner),
+            size,
+            seen: 0,
+            over: false,
+            failed: None,
+            too_long,
+            idle,
+            stall: Box::pin(tokio::time::sleep(idle)),
+            overall: Box::pin(tokio::time::sleep_until(end)),
+        }
+    }
+
+    fn fail(&mut self, kind: std::io::ErrorKind, what: &str) -> std::task::Poll<std::io::Result<()>> {
+        self.failed = Some(kind);
+        self.inner = None;
+        if kind == std::io::ErrorKind::InvalidData {
+            self.too_long.notify_one();
+        }
+        std::task::Poll::Ready(Err(std::io::Error::new(kind, what.to_string())))
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Guarded<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::future::Future;
+        use std::task::Poll;
+        let this = &mut *self;
+        if let Some(kind) = this.failed {
+            return Poll::Ready(Err(std::io::Error::new(kind, "the read already failed")));
+        }
+        if this.over {
+            return this.fail(std::io::ErrorKind::InvalidData, "the file is longer than its declared size");
+        }
+        if this.overall.as_mut().poll(cx).is_ready() {
+            return this.fail(std::io::ErrorKind::TimedOut, "the read ran past its deadline");
+        }
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let Some(inner) = this.inner.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        let before = buf.filled().len();
+        match std::pin::Pin::new(inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                let n = (buf.filled().len() - before) as u64;
+                if n == 0 {
+                    // End of the stream.
+                    return if this.seen < this.size {
+                        this.fail(std::io::ErrorKind::UnexpectedEof, "the file is shorter than its declared size")
+                    } else {
+                        this.inner = None;
+                        Poll::Ready(Ok(()))
+                    };
+                }
+                let room = this.size - this.seen;
+                if n > room {
+                    buf.set_filled(before + room as usize);
+                    this.seen = this.size;
+                    if room == 0 {
+                        return this.fail(std::io::ErrorKind::InvalidData, "the file is longer than its declared size");
+                    }
+                    // Deliver the in-size bytes now; the next poll reports the surplus.
+                    this.over = true;
+                } else {
+                    this.seen += n;
+                }
+                let next = tokio::time::Instant::now() + this.idle;
+                this.stall.as_mut().reset(next);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => {
+                if this.stall.as_mut().poll(cx).is_ready() {
+                    return this.fail(std::io::ErrorKind::TimedOut, "no byte arrived within the idle limit");
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+/// The exec status of a finished read: `Some(Ok)` on success, `Some(Err(message))` otherwise, `None` when none was reported.
+pub(crate) type OutStatus = futures::future::BoxFuture<'static, Option<Result<(), String>>>;
+
+/// Build an `OutRead` from the pieces of an exec: the guarded body, and a `done` that
+/// - fails at once when the body proved too long (it aborts the exec instead of waiting for a status that cannot arrive),
+/// - fails at `end` (the same instant that bounds the body),
+/// - otherwise maps the status.
+///
+/// `hold` is kept alive until `done` is dropped (the stdin writer: never shut it down); `abort` ends the exec.
+pub(crate) fn assemble_out_read(
+    stdout: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+    status: OutStatus,
+    hold: Box<dyn Send>,
+    abort: Box<dyn FnOnce() + Send>,
+    size: u64,
+    end: tokio::time::Instant,
+) -> crate::jobs::OutRead {
+    use crate::jobs::WarmExecError as E;
+    let too_long = std::sync::Arc::new(tokio::sync::Notify::new());
+    let body = Guarded::new(stdout, size, crate::export::protocol::OUT_READ_IDLE, end, too_long.clone());
+    let done = async move {
+        let _hold = hold;
+        // Biased: a body that proved too long fails `done` even when the status is already there and successful.
+        let outcome = tokio::select! {
+            biased;
+            _ = too_long.notified() => Err(E::Status("the file is longer than its declared size".into())),
+            r = tokio::time::timeout_at(end, status) => match r {
+                Err(_) => Err(E::Deadline),
+                Ok(Some(Ok(()))) => Ok(()),
+                Ok(Some(Err(m))) => Err(E::Status(m)),
+                Ok(None) => Err(E::Status("no exec status was reported".into())),
+            },
+        };
+        if outcome.is_err() {
+            abort();
+        }
+        outcome
+    };
+    crate::jobs::OutRead { body: Box::pin(body), done: Box::pin(done) }
+}
+
+impl K8sJobRunner {
+    /// Open `pods/exec` on `/.kubeclaw/exec <sub>` with stdin and stdout (stderr off).
+    pub(super) async fn attach(&self, pod: &str, sub: &str) -> Result<kube::api::AttachedProcess, crate::jobs::WarmExecError> {
+        use crate::jobs::WarmExecError as E;
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+        let ap = AttachParams::default().container(super::TOOL_CONTAINER_NAME).stdin(true).stdout(true).stderr(false).tty(false);
+        pods.exec(pod, [format!("{EXEC_MOUNT_PATH}/exec"), sub.to_string()], &ap)
+            .await
+            .map_err(|e| E::Connection(anyhow::Error::new(e).context("opening pods/exec")))
+    }
+
+    /// One spec line in, one answer out (at most `cap` bytes), under `deadline`: the body of `warm_exec` and `warm_out_op`.
+    pub(super) async fn exec_capped(
+        &self,
+        pod: &str,
+        sub: &str,
+        spec: Vec<u8>,
+        deadline: Duration,
+        cap: usize,
+    ) -> Result<Vec<u8>, crate::jobs::WarmExecError> {
+        use crate::jobs::WarmExecError as E;
+        let call = async {
+            let mut attached = self.attach(pod, sub).await?;
+            let mut stdin = attached.stdin().ok_or_else(|| E::Connection(anyhow::anyhow!("no stdin writer")))?;
+            let line = warm_exec_line(&spec).map_err(E::Connection)?;
+            let stdout = attached.stdout().ok_or_else(|| E::Connection(anyhow::anyhow!("no stdout reader")))?;
+            let status = attached.take_status().ok_or_else(|| E::Connection(anyhow::anyhow!("no status channel")))?;
+            // Write and read concurrently: a program that answers before it has read everything must not stall on a full pipe.
+            // stdin is deliberately NOT shut down or dropped: kube-client ends its message loop (closing the whole
+            // websocket, so stdout and the status are never read) on stdin EOF. The executor's `line` and `out` forms read
+            // up to the newline and do not wait for EOF; the writer lives until the status arrives (`stdin` is
+            // dropped only when this block ends).
+            let write = async {
+                stdin.write_all(&line).await?;
+                stdin.flush().await?;
+                Ok::<(), std::io::Error>(())
+            };
+            let read = read_capped(stdout, cap);
+            let (w, out) = tokio::join!(write, read);
+            let out = match out {
+                Err(E::OutputTooLarge) => {
+                    attached.abort();
+                    return Err(E::OutputTooLarge);
+                }
+                other => other?,
+            };
+            // The status is awaited (within the deadline) before a write error is reported: when the executor refused
+            // or died, the kube status message says why, and it is more useful than "broken pipe".
+            let st = status.await;
+            match st {
+                Some(st) if st.status.as_deref() == Some("Success") => {}
+                Some(st) => return Err(E::Status(st.message.unwrap_or_else(|| st.reason.unwrap_or_default()))),
+                None if w.is_ok() => return Err(E::Status("no exec status was reported".into())),
+                None => {}
+            }
+            w.map_err(|e| E::Connection(anyhow::Error::new(e).context("writing the spec to stdin")))?;
+            Ok(out)
+        };
+        match timeout(deadline, call).await {
+            Ok(r) => r,
+            Err(_) => Err(E::Deadline),
+        }
+    }
+}
+
 /// A listed pod as a `WarmPod`.
 pub(super) fn warm_pod_of(p: &Pod) -> crate::jobs::WarmPod {
     use crate::jobs::WarmPhase;
@@ -586,5 +804,175 @@ mod warm_tests {
         f.set_warm_delete_leaves_pod(false);
         f.warm_delete("kc-warm-1").await.unwrap();
         assert!(!f.warm_pod_exists("kc-warm-1").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn warm_out_calls_exec_out_not_line() {
+        use super::background_tests::{route_client, runner, status_json};
+        use crate::jobs::JobRunner;
+        let (client, seen) = route_client(|_, _, _| (404, status_json(404)));
+        let r = runner(client);
+        let f = crate::export::protocol::Listed { path: "a.bin".into(), size: 3, dev: 1, ino: 2, mtime_ns: 5 };
+        assert!(r.warm_out_op("kc-warm-1", crate::export::protocol::list_spec(), Duration::from_secs(5), 1024).await.is_err());
+        assert!(r.warm_out_read("kc-warm-1", crate::export::protocol::read_spec(&f), Duration::from_secs(5)).await.is_err());
+        assert!(r.warm_exec("kc-warm-1", br#"{"v":1}"#.to_vec(), Duration::from_secs(5), 1024).await.is_err());
+        let seen = seen.lock().unwrap();
+        let execs: Vec<&String> = seen.iter().map(|(_, p, _)| p).filter(|p| p.contains("/pods/kc-warm-1/exec")).collect();
+        assert_eq!(execs.len(), 3, "{seen:?}");
+        let cmd = |p: &str| -> Vec<String> {
+            p.split(['?', '&']).filter_map(|kv| kv.strip_prefix("command=")).map(str::to_string).collect()
+        };
+        let mount = EXEC_MOUNT_PATH;
+        let exec = format!("{mount}/exec").replace('/', "%2F");
+        assert_eq!(cmd(execs[0]), [exec.clone(), "out".to_string()], "{}", execs[0]);
+        assert_eq!(cmd(execs[1]), [exec.clone(), "out".to_string()], "{}", execs[1]);
+        assert_eq!(cmd(execs[2]), [exec, "line".to_string()], "{}", execs[2]);
+        // The file name is on stdin, never in the request line.
+        assert!(execs.iter().all(|p| !p.contains("a.bin")));
+    }
+
+    #[tokio::test]
+    async fn a_read_spec_without_a_size_is_refused_before_any_exec() {
+        use super::background_tests::{route_client, runner, status_json};
+        use crate::jobs::JobRunner;
+        let (client, seen) = route_client(|_, _, _| (404, status_json(404)));
+        let r = runner(client);
+        let e = r.warm_out_read("kc-warm-1", crate::export::protocol::list_spec(), Duration::from_secs(5)).await.err().unwrap();
+        assert!(e.to_string().contains("no size"), "{e}");
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    fn guarded<R>(r: R, size: u64, idle: u64, end: u64) -> Guarded<R> {
+        let end = tokio::time::Instant::now() + Duration::from_secs(end);
+        Guarded::new(r, size, Duration::from_secs(idle), end, Default::default())
+    }
+
+    #[tokio::test]
+    async fn the_guarded_stream_yields_exactly_the_size() {
+        use tokio::io::AsyncReadExt;
+        let data = vec![7u8; 10_000];
+        let mut g = guarded(&data[..], 10_000, 5, 60);
+        let mut out = Vec::new();
+        g.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, data);
+        let mut empty = guarded(&b""[..], 0, 5, 60);
+        let mut out = Vec::new();
+        empty.read_to_end(&mut out).await.unwrap();
+        assert!(out.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_short_body_is_an_error_not_an_end() {
+        use tokio::io::AsyncReadExt;
+        let data = vec![7u8; 100_000];
+        let mut short = guarded(&data[..50], 10_001, 5, 60);
+        let mut out = Vec::new();
+        let e = short.read_to_end(&mut out).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(out.len(), 50);
+        let e = short.read_to_end(&mut out).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof, "an error stays an error");
+    }
+
+    #[tokio::test]
+    async fn a_long_body_is_an_error_after_exactly_size_bytes() {
+        use tokio::io::AsyncReadExt;
+        let data = vec![7u8; 100_000];
+        let mut g = guarded(&data[..], 10_000, 5, 60);
+        let mut out = Vec::new();
+        let e = g.read_to_end(&mut out).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(out.len(), 10_000, "the surplus is never delivered or buffered");
+        // The surplus arrives alone, after a read ended exactly at the size.
+        let mut g = guarded(&data[..], 10_000, 5, 60);
+        let mut b = vec![0u8; 10_000];
+        g.read_exact(&mut b).await.unwrap();
+        assert_eq!(g.read(&mut b).await.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_too_long_body_ends_done_at_once_and_drops_the_source() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut tx, rx) = tokio::io::duplex(64 * 1024);
+        tx.write_all(&[1u8; 1500]).await.unwrap();
+        let aborted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = aborted.clone();
+        let end = tokio::time::Instant::now() + Duration::from_secs(600);
+        // The exec never reports a status while the surplus is unread: the source stays open.
+        let r = assemble_out_read(
+            Box::new(rx),
+            Box::pin(futures::future::pending()),
+            Box::new(()),
+            Box::new(move || flag.store(true, std::sync::atomic::Ordering::SeqCst)),
+            1000,
+            end,
+        );
+        let (mut body, done) = (r.body, r.done);
+        let mut out = Vec::new();
+        assert_eq!(body.read_to_end(&mut out).await.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(out.len(), 1000);
+        let start = tokio::time::Instant::now();
+        let e = done.await.unwrap_err();
+        assert!(matches!(&e, crate::jobs::WarmExecError::Status(m) if m.contains("longer")), "{e}");
+        assert_eq!(start.elapsed(), Duration::ZERO, "no wait for the deadline");
+        assert!(aborted.load(std::sync::atomic::Ordering::SeqCst), "the exec is aborted");
+        assert!(tx.write_all(b"more").await.is_err(), "the source reader was dropped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn body_and_done_share_one_deadline() {
+        use tokio::io::AsyncReadExt;
+        let (_tx, rx) = tokio::io::duplex(64);
+        let t0 = tokio::time::Instant::now();
+        let r = assemble_out_read(Box::new(rx), Box::pin(futures::future::pending()), Box::new(()), Box::new(|| {}), 10, t0 + Duration::from_secs(100));
+        let (mut body, done) = (r.body, r.done);
+        let mut out = Vec::new();
+        // The idle limit (30 s) fires first, as a body error; then done is awaited only later.
+        assert_eq!(body.read_to_end(&mut out).await.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        tokio::time::sleep(Duration::from_secs(50)).await;
+        assert!(matches!(done.await, Err(crate::jobs::WarmExecError::Deadline)));
+        assert_eq!(t0.elapsed(), Duration::from_secs(100), "done ends at the read's deadline, not 100 s after it was first polled");
+    }
+
+    #[tokio::test]
+    async fn done_maps_the_status() {
+        use crate::jobs::WarmExecError as E;
+        let end = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mk = |s: Option<Result<(), String>>| assemble_out_read(Box::new(&b""[..]), Box::pin(async move { s }), Box::new(()), Box::new(|| {}), 0, end).done;
+        assert!(mk(Some(Ok(()))).await.is_ok());
+        assert!(matches!(mk(Some(Err("boom".into()))).await, Err(E::Status(m)) if m == "boom"));
+        assert!(matches!(mk(None).await, Err(E::Status(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_guarded_stream_fails_without_progress_and_past_the_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let mut g = guarded(rx, 1000, 30, 600);
+        tx.write_all(b"abc").await.unwrap();
+        let mut b = [0u8; 3];
+        g.read_exact(&mut b).await.unwrap();
+        let start = tokio::time::Instant::now();
+        let e = g.read(&mut b).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
+        // A slow trickle keeps resetting the idle limit but not the overall deadline.
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let mut g = guarded(rx, 100_000, 30, 100);
+        let writer = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                if tx.write_all(b"x").await.is_err() {
+                    return;
+                }
+            }
+        });
+        let start = tokio::time::Instant::now();
+        let mut out = Vec::new();
+        let e = g.read_to_end(&mut out).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() <= Duration::from_secs(120), "{:?}", start.elapsed());
+        assert!(!out.is_empty());
+        writer.abort();
     }
 }

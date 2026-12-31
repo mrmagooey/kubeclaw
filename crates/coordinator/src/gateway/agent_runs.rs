@@ -411,13 +411,19 @@ async fn foreground(
         })
         .await;
     match outcome {
-        AgentRunOutcome::Ok(r) => Ok(Json(json!({
-            "run_id": r.run_id,
-            "status": r.status.as_str(),
-            "isError": r.is_error,
-            "content": r.content,
-        }))
-        .into_response()),
+        AgentRunOutcome::Ok(r) => {
+            let mut answer = json!({
+                "run_id": r.run_id,
+                "status": r.status.as_str(),
+                "isError": r.is_error,
+                "content": r.content,
+            });
+            // The file retrieval token of the run's anchor (its scope task when it has one, else the run), when one is issued.
+            if let Some(token) = super::export_token::for_start(state, &via, &r.anchor).await {
+                answer["export_token"] = Value::String(token);
+            }
+            Ok(Json(answer).into_response())
+        }
         // A refusal at admission started nothing: the budget unit goes back. Its deny row was written by the policy check (`Denied`) or
         // is written here (`Refused`: the per-turn limit, the quota, a profile or attachment the run cannot use).
         AgentRunOutcome::Denied(text) => {

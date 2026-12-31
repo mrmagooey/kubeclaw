@@ -56,6 +56,7 @@ pub mod speaker;
 pub mod volume;
 pub mod volume_metrics;
 pub(crate) mod warm;
+mod warm_out;
 mod warm_task;
 mod warm_volumes;
 mod schedule;
@@ -2627,7 +2628,7 @@ async fn dispatch_sandbox(
         // Deleted: the name is no longer a registered one, so it counts under `unknown`; changed: the name is still registered, so it is the label.
         Ok(None) => return refused("unknown", "refused", failure::FailureCode::ToolUnavailable, sandbox::NO_SUCH_SANDBOX),
         Ok(Some(stored)) => match sandbox::SandboxEntry::from_manifest(&stored) {
-            Ok(now) if now.clone().with_warm_switch(deps.turn_control.sandbox_warm()).fingerprint() == entry.fingerprint() => {}
+            Ok(now) if now.clone().with_warm_switch(deps.turn_control.sandbox_warm()).with_export_switch(deps.turn_control.exports().is_some()).fingerprint() == entry.fingerprint() => {}
             _ => return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, sandbox::SANDBOX_CHANGED),
         },
         Err(e) => {
@@ -7193,6 +7194,7 @@ pub(crate) mod claims_site_tests {
             warm: Some(serde_json::json!({"idle_seconds": 900, "max_seconds": 3600, "scope": "task"})),
             run_as: None,
             volumes: vec![],
+            export: true,
         };
         let entry = sandbox::SandboxEntry::from_manifest(&manifest).unwrap().with_warm_switch(true);
         assert!(entry.task_scoped());

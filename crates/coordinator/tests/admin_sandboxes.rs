@@ -264,6 +264,30 @@ async fn put_get_list_delete_round_trip_with_defaults_applied() {
     assert_eq!(del.status(), 204, "deleting a missing sandbox is the repeat of a delete");
 }
 
+/// docs/specs/2026-12-30-v2-run-file-export.md 9: `export: false` opts a sandbox out; true is the default and is not echoed.
+#[tokio::test]
+async fn export_false_is_accepted_stored_and_shown_and_a_non_boolean_is_refused() {
+    let f = Fixture::new().await;
+    let mut b = box_json("box");
+    b["export"] = false.into();
+    let (status, v) = f.put("box", &b).await;
+    assert_eq!(status, 201, "{v}");
+    assert_eq!(v["export"], false);
+    assert_eq!(f.get("/admin/sandboxes/box").await.1["export"], false);
+    let stored: bool = sqlx::query_scalar("SELECT export FROM sandbox_manifest WHERE name = 'box'").fetch_one(&f.pool).await.unwrap();
+    assert!(!stored);
+    b["export"] = true.into();
+    assert_eq!(f.put("box", &b).await.0, 200);
+    assert!(f.get("/admin/sandboxes/box").await.1.get("export").is_none(), "the default is not echoed");
+    let again: bool = sqlx::query_scalar("SELECT export FROM sandbox_manifest WHERE name = 'box'").fetch_one(&f.pool).await.unwrap();
+    assert!(again);
+    let mut bad = box_json("bad");
+    bad["export"] = "no".into();
+    let (status, v) = f.put("bad", &bad).await;
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(f.get("/admin/sandboxes/bad").await.0, 404);
+}
+
 #[tokio::test]
 async fn put_again_updates_with_200_and_replaces_the_row() {
     let f = Fixture::new().await;

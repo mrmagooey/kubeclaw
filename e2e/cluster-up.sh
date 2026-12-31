@@ -163,6 +163,10 @@ harness_bg load "${SCRIPT_DIR}/build-images.sh" --load-only "${PROFILE}"
 CONDUIT_IMAGE="matrixconduit/matrix-conduit:v0.10.13@sha256:b0d24248e94f944ca49f90f10c429e3d65f4472bdde25661ecea9840134fb133"
 echo "== pulling the real Conduit Matrix homeserver image into minikube's docker daemon (M2d Task 1), in the background =="
 harness_bg conduit-pull node_docker pull "${CONDUIT_IMAGE}"
+# The run file export bucket (e2e/manifests/garage.yaml), digest-pinned like conduit, so also a node-side pull.
+GARAGE_IMAGE="dxflrs/garage:v2.6.0@sha256:4b5a318fc9fe2fbec5d3af590eeafe05d83492e6411266fa0b9e215c20264013"
+echo "== pulling the Garage export bucket image into minikube's docker daemon, in the background =="
+harness_bg garage-pull node_docker pull "${GARAGE_IMAGE}"
 if [ "${HARNESS_HOST_FIXTURES}" = 1 ]; then
   harness_bg host-fixtures host_fixtures_up
 else
@@ -252,6 +256,7 @@ kubectl create secret generic conduit-registration \
 harness_apply_overlay
 
 harness_wait conduit-pull
+harness_wait garage-pull
 
 echo "== waiting for workloads to come up =="
 kubectl -n "${NAMESPACE}" rollout status deployment/restricted-dns --timeout=120s
@@ -262,6 +267,8 @@ kubectl -n "${NAMESPACE}" rollout status deployment/postgres --timeout=120s
 kubectl -n "${NAMESPACE}" rollout status deployment/fake-llm --timeout=120s
 kubectl -n "${NAMESPACE}" rollout status deployment/dex --timeout=120s
 kubectl -n "${NAMESPACE}" rollout status deployment/conduit --timeout=120s
+# The export bucket and its key (harness-lib.sh): the coordinator reads the Secret it writes, so this runs before any test starts it.
+harness_garage_up || exit 1
 # NOT waiting on deployment/broker, deployment/coordinator or
 # deployment/capability-echo or deployment/capability-summarise here: broker and coordinator both mount the
 # broker-signing-key Secret, which doesn't exist yet - e2e/tests/support/

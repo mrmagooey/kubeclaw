@@ -218,6 +218,16 @@ impl std::fmt::Display for WarmExecError {
 
 impl std::error::Error for WarmExecError {}
 
+/// A raw byte stream from `kubeclaw-exec out` (a `read`). `body` is the file's bytes and `done` resolves when the exec finished.
+/// A read is good only when `body` yielded exactly the declared size and then ended cleanly, and `done` is `Ok`: the body yields
+/// an error for a stream shorter than the size (`UnexpectedEof`), for one longer (`InvalidData`, and then `done` fails at once),
+/// for no byte within the idle limit and for the overall deadline (`TimedOut`). Read `body` to its end, then await `done`.
+/// Dropping both ends the exec.
+pub struct OutRead {
+    pub body: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>,
+    pub done: futures::future::BoxFuture<'static, Result<(), WarmExecError>>,
+}
+
 pub(crate) const WARM_NOT_AVAILABLE: &str = "warm sandboxes are not available";
 pub(crate) const TASK_POLICIES_NOT_AVAILABLE: &str = "per-task network policies are not available";
 pub(crate) const TOOL_JOBS_NOT_AVAILABLE: &str = "listing tool jobs is not available";
@@ -623,6 +633,29 @@ pub trait JobRunner: Send + Sync {
         _deadline: std::time::Duration,
         _cap: usize,
     ) -> Result<Vec<u8>, WarmExecError> {
+        Err(WarmExecError::Connection(anyhow::anyhow!(WARM_NOT_AVAILABLE)))
+    }
+    /// Run `/.kubeclaw/exec out` in the pod with `spec` (one of the JSON operations of `export::protocol`) on stdin and return its
+    /// stdout (at most `cap` bytes).
+    async fn warm_out_op(
+        &self,
+        _pod: &str,
+        _spec: Vec<u8>,
+        _deadline: std::time::Duration,
+        _cap: usize,
+    ) -> Result<Vec<u8>, WarmExecError> {
+        Err(WarmExecError::Connection(anyhow::anyhow!(WARM_NOT_AVAILABLE)))
+    }
+    /// Run the `read` operation of `/.kubeclaw/exec out` in the pod and return its raw stdout as a stream (the [`OutRead`] contract).
+    /// A read is good only when the body yields exactly the declared size and then ends, and `done` is `Ok`. The body fails with
+    /// `InvalidData` on the first byte past the size (and `done` fails at once), `UnexpectedEof` when it ends short, and `TimedOut`
+    /// after `OUT_READ_IDLE` without a byte or at `deadline`, when the whole exec ends. Nothing is buffered.
+    async fn warm_out_read(
+        &self,
+        _pod: &str,
+        _spec: Vec<u8>,
+        _deadline: std::time::Duration,
+    ) -> Result<OutRead, WarmExecError> {
         Err(WarmExecError::Connection(anyhow::anyhow!(WARM_NOT_AVAILABLE)))
     }
     /// Delete the pod with a 5 s grace period; a 404 is `Ok`.

@@ -809,7 +809,7 @@ mod runtime_tests {
                 held.push(s);
             }
         });
-        let client = reqwest::Client::builder().timeout(std::time::Duration::from_millis(50)).build().unwrap();
+        let client = reqwest::Client::builder().tls_built_in_native_certs(false).timeout(std::time::Duration::from_millis(50)).build().unwrap();
         let err = client.get(format!("http://{addr}/")).send().await.unwrap_err();
         let e = anyhow::Error::new(err).context("calling broker");
         assert_eq!(LlmOutcome::from_error(&e), LlmOutcome::Timeout);

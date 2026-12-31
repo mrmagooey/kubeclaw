@@ -295,7 +295,7 @@ spec:
 {{- if has .name (list "KUBECLAW_COORDINATOR_MODE" "KUBECLAW_COORDINATOR_DRAIN_SECONDS" "KUBECLAW_POD_IP") }}
 {{- fail (printf "coordinator.extraEnv: %s is already set by the chart: use coordinator.ha" .name) }}
 {{- end }}
-{{- if has .name (list "KUBECLAW_ADMIN_BIND" "KUBECLAW_ADMIN_OIDC_AUDIENCE" "KUBECLAW_BLOB_BIND" "KUBECLAW_BROKER_ANTHROPIC_BASE_URL" "KUBECLAW_BROKER_INTERNAL_URL" "KUBECLAW_BROKER_MATRIX_VERIFY_URL" "KUBECLAW_BROKER_OIDC_JWKS_URL" "KUBECLAW_BROKER_PROXY_URL" "KUBECLAW_BROKER_VERIFY_BASE_URL" "KUBECLAW_CATALOG_PATH" "KUBECLAW_COORDINATOR_DRAIN_SECONDS" "KUBECLAW_COORDINATOR_MODE" "KUBECLAW_DATABASE_URL" "KUBECLAW_GATEWAY_BIND" "KUBECLAW_GRPC_BIND" "KUBECLAW_KEYRING_PATH" "KUBECLAW_MODEL" "KUBECLAW_NAMESPACE" "KUBECLAW_OIDC_AUDIENCE" "KUBECLAW_OIDC_ISSUER" "KUBECLAW_POD_IP" "KUBECLAW_RESTRICTED_DNS_IP" "KUBECLAW_SECRET_BACKEND" "KUBECLAW_SERVICE_POLICY_PATH" "KUBECLAW_WORKSPACE_INIT_IMAGE") }}
+{{- if has .name (list "KUBECLAW_ADMIN_BIND" "KUBECLAW_ADMIN_OIDC_AUDIENCE" "KUBECLAW_BLOB_BIND" "KUBECLAW_BROKER_ANTHROPIC_BASE_URL" "KUBECLAW_BROKER_INTERNAL_URL" "KUBECLAW_BROKER_MATRIX_VERIFY_URL" "KUBECLAW_BROKER_OIDC_JWKS_URL" "KUBECLAW_BROKER_PROXY_URL" "KUBECLAW_BROKER_VERIFY_BASE_URL" "KUBECLAW_CATALOG_PATH" "KUBECLAW_COORDINATOR_DRAIN_SECONDS" "KUBECLAW_COORDINATOR_MODE" "KUBECLAW_DATABASE_URL" "KUBECLAW_EXPORTS" "KUBECLAW_EXPORT_FILE_MAX_BYTES" "KUBECLAW_EXPORT_PRINCIPAL_MAX_BYTES" "KUBECLAW_EXPORT_RETAIN_SECONDS" "KUBECLAW_EXPORT_S3_ACCESS_KEY_ID" "KUBECLAW_EXPORT_S3_BUCKET" "KUBECLAW_EXPORT_S3_ENDPOINT" "KUBECLAW_EXPORT_S3_PREFIX" "KUBECLAW_EXPORT_S3_REGION" "KUBECLAW_EXPORT_S3_SECRET_ACCESS_KEY" "KUBECLAW_EXPORT_TASK_MAX_BYTES" "KUBECLAW_EXPORT_TOTAL_MAX_BYTES" "KUBECLAW_GATEWAY_BIND" "KUBECLAW_GRPC_BIND" "KUBECLAW_KEYRING_PATH" "KUBECLAW_MODEL" "KUBECLAW_NAMESPACE" "KUBECLAW_OIDC_AUDIENCE" "KUBECLAW_OIDC_ISSUER" "KUBECLAW_POD_IP" "KUBECLAW_RESTRICTED_DNS_IP" "KUBECLAW_SECRET_BACKEND" "KUBECLAW_SERVICE_POLICY_PATH" "KUBECLAW_WORKSPACE_INIT_IMAGE") }}
 {{- fail (printf "coordinator.extraEnv: %s is already set by the chart" .name) }}
 {{- end }}
         - name: {{ .name | quote }}
@@ -339,6 +339,50 @@ spec:
             secretKeyRef:
               key: database-url
               name: postgres-credentials
+{{- if .Values.coordinator.exports.enabled }}
+        - name: KUBECLAW_EXPORTS
+          value: "true"
+        - name: KUBECLAW_EXPORT_S3_ENDPOINT
+          value: {{ required "coordinator.exports.s3.endpoint is required when coordinator.exports.enabled" .Values.coordinator.exports.s3.endpoint | quote }}
+        - name: KUBECLAW_EXPORT_S3_REGION
+          value: {{ required "coordinator.exports.s3.region is required when coordinator.exports.enabled" .Values.coordinator.exports.s3.region | quote }}
+        - name: KUBECLAW_EXPORT_S3_BUCKET
+          value: {{ required "coordinator.exports.s3.bucket is required when coordinator.exports.enabled" .Values.coordinator.exports.s3.bucket | quote }}
+        - name: KUBECLAW_EXPORT_S3_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              key: access-key-id
+              name: {{ .Values.coordinator.exports.credentialsSecret | quote }}
+        - name: KUBECLAW_EXPORT_S3_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              key: secret-access-key
+              name: {{ .Values.coordinator.exports.credentialsSecret | quote }}
+{{- with .Values.coordinator.exports.s3.prefix }}
+        - name: KUBECLAW_EXPORT_S3_PREFIX
+          value: {{ . | quote }}
+{{- end }}
+{{- if ne (toString .Values.coordinator.exports.fileMaxBytes) "" }}
+        - name: KUBECLAW_EXPORT_FILE_MAX_BYTES
+          value: {{ .Values.coordinator.exports.fileMaxBytes | int64 | quote }}
+{{- end }}
+{{- if ne (toString .Values.coordinator.exports.taskMaxBytes) "" }}
+        - name: KUBECLAW_EXPORT_TASK_MAX_BYTES
+          value: {{ .Values.coordinator.exports.taskMaxBytes | int64 | quote }}
+{{- end }}
+{{- if ne (toString .Values.coordinator.exports.principalMaxBytes) "" }}
+        - name: KUBECLAW_EXPORT_PRINCIPAL_MAX_BYTES
+          value: {{ .Values.coordinator.exports.principalMaxBytes | int64 | quote }}
+{{- end }}
+{{- if ne (toString .Values.coordinator.exports.totalMaxBytes) "" }}
+        - name: KUBECLAW_EXPORT_TOTAL_MAX_BYTES
+          value: {{ .Values.coordinator.exports.totalMaxBytes | int64 | quote }}
+{{- end }}
+{{- if ne (toString .Values.coordinator.exports.retainSeconds) "" }}
+        - name: KUBECLAW_EXPORT_RETAIN_SECONDS
+          value: {{ .Values.coordinator.exports.retainSeconds | int64 | quote }}
+{{- end }}
+{{- end }}
 {{- if .Values.coordinator.ha.enabled }}
         - name: KUBECLAW_COORDINATOR_MODE
           value: active

@@ -223,7 +223,6 @@ static_resources:
                       and headers:get("sec-websocket-key") ~= nil
                       and conn ~= nil and string.find(string.lower(conn), "upgrade", 1, true) ~= nil
                     meta:set("kc", "upgrade", handshake)
-                    meta:set("kc", "head", headers:get(":method") == "HEAD")
                   end
                   function envoy_on_response(handle)
                     local headers = handle:headers()
@@ -257,11 +256,9 @@ static_resources:
                       for _, key in ipairs(drop) do
                         headers:remove(key)
                       end
-                    elseif from_upstream and not meta:get("kc").head and status ~= "204" and status ~= "304" then
-                      -- path_response_headers_stripped: the Rust plane re-frames every body as chunked and never
-                      -- forwards the upstream's content-length; without it Envoy chunks the response as well.
-                      headers:remove("content-length")
                     end
+                    -- path_response_headers_stripped: the upstream's content-length is relayed (Envoy keeps it, as the
+                    -- Rust plane does), so a streamed download keeps its size and an early end is a short body.
                   end
           # 2. the decision service.
           - name: envoy.filters.http.ext_authz

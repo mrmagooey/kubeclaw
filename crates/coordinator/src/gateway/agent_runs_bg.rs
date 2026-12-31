@@ -28,6 +28,7 @@ use chrono::{DateTime, Utc};
 use kubeclaw_broker::{DelegationClaims, DelegationMode};
 use kubeclaw_store::agent_run::{self, ChildRun, RunStatus};
 use kubeclaw_store::audit;
+use kubeclaw_store::run_export::Anchor;
 use kubeclaw_store::task::{CancelTaskOutcome, TaskId};
 use kubeclaw_store::PrincipalId;
 use serde_json::{json, Map, Value};
@@ -113,12 +114,21 @@ fn progress_json(child: &ChildRun) -> Value {
     }
 }
 
-/// The answer of a new start: the run object with no result yet (202). A replay (200) answers the full view, result included.
-fn run_response(child: &ChildRun, status: StatusCode) -> Response {
+/// The answer of a new start: the run object with no result yet (202), with the file retrieval token when one is issued. A replay
+/// (200) answers the full view, result included.
+fn run_response(child: &ChildRun, status: StatusCode, export_token: Option<String>) -> Response {
     let mut view = view_json(child);
     view.insert("result".to_string(), Value::Null);
     view.insert("result_source".to_string(), Value::Null);
+    if let Some(token) = export_token {
+        view.insert("export_token".to_string(), Value::String(token));
+    }
     (status, Json(Value::Object(view))).into_response()
+}
+
+/// The file retrieval token of a start's answer: the new run files its exports under the capability's own task, its parent.
+async fn export_token(state: &GatewayState, via: &str, child: &ChildRun) -> Option<String> {
+    super::export_token::for_start(state, via, &Anchor::Task(child.parent_id)).await
 }
 
 /// The 429 `capacity_reached` (amended in final review): the launcher's dynamic sentence behind the code, `Retry-After: 5`, one deny
@@ -160,11 +170,19 @@ async fn answer(
     outcome: BackgroundRunOutcome,
 ) -> Result<Response, Reason> {
     match outcome {
-        BackgroundRunOutcome::Started(child) => Ok(run_response(&child, StatusCode::ACCEPTED)),
+        BackgroundRunOutcome::Started(child) => {
+            let token = export_token(state, via, &child).await;
+            Ok(run_response(&child, StatusCode::ACCEPTED, token))
+        }
         // A replay shows the CURRENT state with its result, as a GET does: the run may have ended since the first answer (a worker
-        // that restarted and replays its key must not read a finished run as one with no result).
+        // that restarted and replays its key must not read a finished run as one with no result). It carries a fresh token too.
         BackgroundRunOutcome::Replayed(child) => {
-            let view = run_view(state, &child, true).await?;
+            let mut view = run_view(state, &child, true).await?;
+            if let (Some(token), Some(m)) =
+                (export_token(state, via, &child).await, view.as_object_mut())
+            {
+                m.insert("export_token".to_string(), Value::String(token));
+            }
             Ok((StatusCode::OK, Json(view)).into_response())
         }
         // The policy check wrote the deny row, so there is no second one; otherwise the gateway writes it.

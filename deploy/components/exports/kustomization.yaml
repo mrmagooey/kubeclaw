@@ -1,0 +1,26 @@
+# Opt-in: run file export (docs/specs/2026-12-30-v2-run-file-export.md section 9). Files a warm sandbox call leaves under /work/out are
+# moved into an S3-compatible bucket the operator runs. NOT part of the base; the base keeps exports off. Enable from an overlay:
+#
+#   components:
+#     - ../../components/exports
+#
+# Settings it makes, and nothing else:
+#   - the coordinator's KUBECLAW_EXPORTS=true and the S3 endpoint, region and bucket (PLACEHOLDERS in coordinator-env.yaml: replace them
+#     with an overlay patch of your own; the placeholder endpoint is plain http to a dotted name, which the coordinator refuses, so an install that still names it fails to start);
+#   - the two bucket keys, read from the Secret `export-bucket-credentials` (keys `access-key-id` and `secret-access-key`) with
+#     secretKeyRef. The component carries no key value and does not create the Secret: create it before the coordinator starts, or the
+#     pod stays in CreateContainerConfigError;
+#   - the NetworkPolicy `coordinator-export-egress` (networkpolicy.yaml): TCP from the coordinator to ONE address and port, placeholders
+#     there too. Allow rules of several policies union, so it adds to coordinator-egress without patching it.
+#
+# Needs warm sandboxes (deploy/components/warm-sandboxes, KUBECLAW_SANDBOX_EXEC and KUBECLAW_SANDBOX_WARM); the caps and retention keep
+# the coordinator's defaults (docs/INSTALL.md, "Run file export", names the variables that change them).
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - networkpolicy.yaml
+patches:
+  - path: coordinator-env.yaml
+    target:
+      kind: Deployment
+      name: coordinator

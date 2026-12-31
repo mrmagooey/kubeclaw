@@ -1069,7 +1069,7 @@ async fn list_for(deps: &TurnDeps, ctx: &TurnContext, approval_reachable: bool, 
         deps.keyring.as_ref(),
         deps.capability_token_ttl,
         &deps.health,
-        Some(crate::turn::sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable, jobs: deps.jobs.as_ref(), volumes: crate::turn::volume::available(deps), scope_task }),
+        Some(crate::turn::sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), exports: deps.turn_control.exports().is_some(), approval_reachable, jobs: deps.jobs.as_ref(), volumes: crate::turn::volume::available(deps), scope_task }),
     )
     .await?
     .tools)

@@ -53,6 +53,7 @@ impl UpstreamClient {
         UpstreamClient {
             broker_base_url,
             http: reqwest::Client::builder()
+                .tls_built_in_native_certs(false)
                 .timeout(REQUEST_TIMEOUT)
                 // The broker is the only upstream; a redirect is never followed
                 // (the gateway passes responses through as-is).

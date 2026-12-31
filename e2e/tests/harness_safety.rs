@@ -1771,7 +1771,7 @@ case "$name" in
       *"get configmap kubeclaw-e2e-refresh-state -o go-template"*) cat "$RS/state" ;;
       *"create configmap kubeclaw-e2e-refresh-state "*)
         for x in "$@"; do case "$x" in --from-literal=*) y="${x#--from-literal=}"; printf '%s\t%s\n' "${y%%=*}" "${y#*=}" ;; esac; done ;;
-      "apply -f -") cat > "$RS/state" ;;
+      "apply -f -") body="$(cat)"; [ "${body%%$'\n'*}" = "export-bucket-secret-marker" ] || printf '%s\n' "$body" > "$RS/state" ;;
       *"get deployments -o go-template"*) cat "$RS/deploys" ;;
       *"get configmaps,secrets -o go-template"*) if [ -f "$RS/applied" ]; then cat "$RS/versions.post"; else cat "$RS/versions.pre"; fi ;;
       *"get svc registry"*) printf 10.96.0.9 ;;
@@ -1782,6 +1782,26 @@ case "$name" in
       *"rollout restart "*) [ -z "$RS_RESTART_FAIL" ] || exit 1; echo "$a" >> "$RS/restarted" ;;
       *"rollout status "*) echo "$a" >> "$RS/waited" ;;
       *"get secret broker-signing-key"*|*"create token"*) ;;
+      # The Garage export bucket (harness_garage_up): $RS/garage-bucket exists once the bucket does; $RS/garage-keys lists the key
+      # ids Garage knows; $RS/secret.<key> holds the export Secret's values.
+      *"get secret export-bucket-credentials "*)
+        k="${a#*index .data \"}"; k="${k%%\"*}"; [ -f "$RS/secret.$k" ] && base64 -w0 < "$RS/secret.$k" ;;
+      *"create secret generic export-bucket-credentials "*)
+        for x in "$@"; do case "$x" in --from-literal=*) y="${x#--from-literal=}"; printf '%s' "${y#*=}" > "$RS/secret.${y%%=*}" ;; esac; done
+        echo "export-bucket-secret-marker" ;;
+      *"exec deploy/kubeclaw-garage "*)
+        g="${a#*/garage }"
+        case "$g" in
+          status) ;;
+          "bucket info "*) [ -f "$RS/garage-bucket" ] || exit 1 ;;
+          "bucket create "*) touch "$RS/garage-bucket" ;;
+          "key info "*) grep -qx -- "${g#key info }" "$RS/garage-keys" 2>/dev/null || exit 1 ;;
+          "key create "*) n=$(( $(wc -l < "$RS/garage-keys" 2>/dev/null || echo 0) + 1 )); echo "GKfake$n" >> "$RS/garage-keys"
+            printf '==== ACCESS KEY INFORMATION ====\nKey ID:              GKfake%s\nKey name:            x\nSecret key:          s3cret%s\n' "$n" "$n" ;;
+          "key import "*) set -- $g; echo "${@: -2:1}" >> "$RS/garage-keys" ;;
+          "bucket allow "*) echo "$g" >> "$RS/garage-grants" ;;
+          *) echo "UNEXPECTED garage $g" >> "$SHIM_LOG"; exit 99 ;;
+        esac ;;
       *" exec "*) case "$a" in *"auth list"*) echo '"kubernetes/"' ;; *"read -field"*) echo broker ;; esac ;;
       *) echo "UNEXPECTED kubectl $a" >> "$SHIM_LOG"; exit 99 ;;
     esac ;;
@@ -1925,6 +1945,43 @@ fn a_refresh_that_failed_after_its_apply_still_rolls_on_the_next_run() {
     let out = fc.refresh(&[]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(fc.rolled(), "", "{}", stdout(&out));
+}
+
+#[test]
+fn refresh_bootstraps_the_export_bucket_and_keeps_its_key_across_a_garage_restart() {
+    let fc = FakeCluster::new();
+    fc.put("versions.pre", "");
+    fc.put("versions.post", "");
+    fc.put("applyout", "");
+    fc.put("coordinator.mode", "deployment.apps/coordinator|");
+    // First refresh: no bucket, no key, no Secret. All three are made, the grant is read and write only, and the coordinator
+    // (which may have read an older Secret) rolls.
+    let out = fc.refresh(&[]);
+    assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+    assert!(fc.sb.dir.join("garage-bucket").exists(), "{}", fc.sb.log());
+    assert_eq!(fc.get("secret.access-key-id"), "GKfake1");
+    assert_eq!(fc.get("secret.secret-access-key"), "s3cret1");
+    assert_eq!(fc.get("garage-grants").trim(), "bucket allow --read --write kubeclaw-exports --key GKfake1");
+    assert!(!fc.get("garage-grants").contains("--owner"));
+    assert!(fc.rolled().contains("deployment/coordinator"), "{}", fc.rolled());
+    assert!(!fc.get("state").contains("export-bucket-secret-marker"), "the Secret never lands in the refresh state");
+    // Garage restarted (emptyDir): it knows no key. The Secret's pair is imported again; nothing new is created and the
+    // coordinator does not roll.
+    fc.put("garage-keys", "");
+    let _ = std::fs::remove_file(fc.sb.dir.join("garage-bucket"));
+    let out = fc.refresh(&[]);
+    assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+    assert!(fc.sb.log().contains("key import --yes -n kubeclaw-e2e GKfake1 s3cret1"), "{}", fc.sb.log());
+    assert_eq!(fc.get("garage-keys").trim(), "GKfake1");
+    assert_eq!(fc.get("secret.access-key-id"), "GKfake1");
+    assert!(fc.sb.dir.join("garage-bucket").exists());
+    assert!(!fc.rolled().contains("deployment/coordinator"), "{}", fc.rolled());
+    // A Garage that still has the key: nothing changes.
+    let out = fc.refresh(&[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(fc.get("garage-keys").trim(), "GKfake1");
+    assert!(!fc.rolled().contains("deployment/coordinator"), "{}", fc.rolled());
+    assert!(!fc.sb.log().contains("UNEXPECTED"), "{}", fc.sb.log());
 }
 
 #[test]

@@ -375,6 +375,7 @@ pub const CODES: &[CodeSpec] = &[
     c("invalid_unowned", 400, "the `unowned` filter is not a boolean"),
     c("invalid_operator", 400, "the `operator` filter is not a boolean"),
     c("invalid_profile", 400, "`profile` is not valid"),
+    c("invalid_run", 400, "`run` is not an id"),
     c("invalid_task", 400, "`task` is not valid"),
     c("invalid_tool", 400, "`tool` is not valid"),
     c("invalid_turn_id", 400, "the turn id is not a UUID"),

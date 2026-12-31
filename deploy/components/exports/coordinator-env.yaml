@@ -1,0 +1,30 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coordinator
+spec:
+  template:
+    spec:
+      containers:
+        - name: coordinator
+          env:
+            - name: KUBECLAW_EXPORTS
+              value: "true"
+            # REPLACE the endpoint, region and bucket with your object store's (the endpoint's address and port must match
+            # networkpolicy.yaml). Plain http is accepted only for an in-cluster or private address.
+            - name: KUBECLAW_EXPORT_S3_ENDPOINT
+              value: "http://object-store.example.com:3900"
+            - name: KUBECLAW_EXPORT_S3_REGION
+              value: "REPLACE-region"
+            - name: KUBECLAW_EXPORT_S3_BUCKET
+              value: "REPLACE-bucket"
+            - name: KUBECLAW_EXPORT_S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: export-bucket-credentials
+                  key: access-key-id
+            - name: KUBECLAW_EXPORT_S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: export-bucket-credentials
+                  key: secret-access-key

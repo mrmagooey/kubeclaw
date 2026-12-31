@@ -19,6 +19,29 @@ fn user() -> Value {
     ])
 }
 
+/// An export as the user routes show it: the metadata of one file a run left under `/work/out`.
+fn export_item() -> Value {
+    obj(vec![
+        ("id", uuid()),
+        ("path", string()),
+        ("size", integer()),
+        ("sha256", nullable(string())),
+        ("run_id", nullable(uuid())),
+        ("sandbox", string()),
+        ("created_at", ts()),
+        ("expires_at", ts_or_null()),
+        (
+            "anchor",
+            one_of(vec![
+                obj(vec![("task", uuid())]),
+                obj(vec![("run", uuid())]),
+                obj(vec![("turn", string())]),
+            ]),
+        ),
+        ("capability", nullable(string())),
+    ])
+}
+
 fn erase_report() -> Value {
     obj(vec![
         ("conversations_erased", integer()),
@@ -174,18 +197,7 @@ fn watchers() -> Value {
     let operator = obj(vec![
         ("user", r("UserRef")),
         ("via", array(r("PermissionVia"))),
-        (
-            "sees",
-            array(enum_of(&[
-                "approvals",
-                "turns",
-                "agent_runs",
-                "tasks",
-                "usage",
-                "audit",
-                "conversations",
-            ])),
-        ),
+        ("sees", array(enum_of(&crate::admin::watchers_routes::SEES))),
     ]);
     obj(vec![
         ("user", r("UserRef")),
@@ -909,8 +921,20 @@ pub fn schemas() -> Vec<(&'static str, Value)> {
             obj(vec![("user", r("UserRef")), ("source", string())]),
         ),
     ];
-    all.extend(task_tree_schemas());
+    all.extend(task_tree_schemas().into_iter().chain(export_schemas()));
     all
+}
+
+/// The export item and its operator form.
+fn export_schemas() -> Vec<(&'static str, Value)> {
+    let operator = extend(
+        &export_item(),
+        vec![
+            ("status", enum_of(&["uploading", "ready", "erasing"])),
+            ("user", r("UserRef")),
+        ],
+    );
+    vec![("ExportItem", export_item()), ("AdminExport", operator)]
 }
 
 /// The task tree view: the task, and each child with its run (a direct tool call's child has no progress keys).

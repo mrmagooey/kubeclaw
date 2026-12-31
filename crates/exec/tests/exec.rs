@@ -845,3 +845,84 @@ fn line_form_newline_in_a_later_chunk_and_trailing_bytes_are_ignored() {
     drop(w);
     assert!(c.wait().unwrap().success());
 }
+
+#[test]
+fn out_takes_its_spec_on_stdin_and_refuses_extra_arguments() {
+    let o = Command::new(BIN).args(["out", "x"]).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(o.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("usage"));
+    // The spec line is enough: stdin is never closed.
+    let mut c = Command::new(BIN)
+        .arg("out")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut w = c.stdin.take().unwrap();
+    w.write_all(b"{\"v\":1,\"op\":\"nonsense\"}\n").unwrap();
+    w.flush().unwrap();
+    let o = c.wait_with_output().unwrap();
+    assert!(o.status.success());
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v, json!({"v":1,"error":"bad_spec"}));
+    drop(w);
+}
+
+#[test]
+fn out_with_a_bad_spec_answers_one_error_line() {
+    for input in ["{\"v\":2}\n", "not json\n", "{\"v\":1,\"op\":\"remove\"}\n"] {
+        let mut c = Command::new(BIN)
+            .arg("out")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let o = c.wait_with_output().unwrap();
+        assert!(o.status.success(), "{input}");
+        let text = String::from_utf8(o.stdout).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v, json!({"v":1,"error":"bad_spec"}), "{input}");
+    }
+}
+
+#[test]
+fn out_read_with_a_bad_spec_prints_nothing_and_fails() {
+    let mut c = Command::new(BIN)
+        .arg("out")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let spec = "{\"v\":1,\"op\":\"read\",\"path\":\"../etc/passwd\",\"size\":1,\"dev\":1,\"ino\":1}\n";
+    c.stdin.take().unwrap().write_all(spec.as_bytes()).unwrap();
+    let o = c.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(o.stdout.is_empty());
+}
+
+#[test]
+fn existing_forms_are_unchanged() {
+    let v = run_spec(&spec(&["/bin/echo", "same"], json!({})));
+    assert_eq!(text(&v), "same\n");
+    let mut c = Command::new(BIN)
+        .arg("line")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut doc = spec(&["/bin/echo", "same"], json!({})).to_string();
+    doc.push('\n');
+    c.stdin.take().unwrap().write_all(doc.as_bytes()).unwrap();
+    let o = c.wait_with_output().unwrap();
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(text(&v), "same\n");
+    let o = Command::new(BIN).arg("nonsense").stdin(Stdio::null()).output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
+}

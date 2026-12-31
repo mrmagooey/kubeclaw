@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use super::sandbox::{self, Prepared, SandboxEntry};
 use super::scope;
+use super::warm_out;
 use super::warm_task;
 use super::warm_volumes::{self, Blocked};
 use super::{
@@ -159,8 +160,8 @@ pub(super) async fn dispatch(
         Ok(t) => t,
         Err(text) => return refuse("refused", failure::FailureCode::ToolUnavailable, text),
     };
-    let wait_deadline =
-        Instant::now() + warm_task::busy_wait_budget(entry.task_scoped(), call_timeout);
+    let wait_budget = warm_task::busy_wait_budget(entry.task_scoped(), call_timeout);
+    let mut wait_deadline = Instant::now() + wait_budget;
     let db_failure = |e: anyhow::Error| {
         tracing::error!(error = ?e, sandbox = %entry.name, "a warm sandbox store call failed");
         refuse(
@@ -192,8 +193,14 @@ pub(super) async fn dispatch(
                 break (row, hb, false);
             }
             Claim::Busy(row) => {
-                if warm_task::wait_busy(&deps.pool, row.id, wait_deadline, entry.task_scoped())
-                    .await
+                if warm_task::wait_busy(
+                    &deps.pool,
+                    row.id,
+                    &mut wait_deadline,
+                    wait_budget,
+                    entry.task_scoped(),
+                )
+                .await
                 {
                     return refuse("busy", failure::FailureCode::ToolUnavailable, BUSY);
                 }
@@ -248,65 +255,109 @@ pub(super) async fn dispatch(
     // Only a gated (approved) first_use call seeds the list, and only the row it ran in.
     let approved =
         (entry.approval == sandbox::Approval::FirstUse && pre.is_none()).then_some(argv0);
-
-    let spec = sandbox::executor_spec(entry, prepared);
-    let spec_bytes = serde_json::to_vec(&spec)?;
-    let exec_timeout =
-        Duration::from_millis(spec.get("timeout_ms").and_then(Value::as_u64).unwrap_or(0));
-    let cap = usize::try_from(entry.limits.output_max_bytes)
-        .unwrap_or(usize::MAX)
-        .saturating_add(OUTPUT_SLACK);
-    let mut hb = hb;
-    let outcome = tokio::select! {
-        r = deps.jobs.warm_exec(&row.pod_name, spec_bytes, exec_timeout + EXEC_GRACE, cap) => Some(r),
-        _ = &mut hb.0 => None,
-    };
-    let bytes = match outcome {
-        Some(Ok(bytes)) => bytes,
-        Some(Err(e)) => {
-            tracing::warn!(warm = %row.id, sandbox = %entry.name, error = %e, "a warm sandbox call failed: the sandbox is stopped");
-            return fail_row(deps, entry, &row).await;
-        }
-        None => {
-            // The heartbeat found the row stopped or erased: the call is cancelled and its output (none) is dropped.
-            tracing::warn!(warm = %row.id, sandbox = %entry.name, "the warm sandbox was stopped during a call");
-            return refuse(
-                "refused",
-                failure::FailureCode::ToolUnavailable,
-                CONNECTION_FAILED,
-            );
-        }
-    };
-    let value: Value = match serde_json::from_slice(bytes.trim_ascii()) {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!(warm = %row.id, sandbox = %entry.name, error = %e, "a warm sandbox call returned no result line");
-            return fail_row(deps, entry, &row).await;
-        }
-    };
-    // Release (conditional, with the approved command) BEFORE the heartbeat stops (it stops when `hb` drops below).
-    match store::release(&deps.pool, row.id, me, approved).await {
-        Ok(true) => {}
-        Ok(false) => {
-            tracing::info!(warm = %row.id, sandbox = %entry.name, "the warm sandbox was stopped before its call finished: the output is discarded");
-            return refuse(
-                "refused",
-                failure::FailureCode::ToolUnavailable,
-                CONNECTION_FAILED,
-            );
-        }
-        Err(e) => {
-            tracing::error!(warm = %row.id, error = ?e, "releasing a warm sandbox failed: the output is discarded");
-            return refuse(
-                "refused",
-                failure::FailureCode::ToolUnavailable,
-                CONNECTION_FAILED,
-            );
-        }
+    // `/work/out` is emptied inside the claim, before the command: whatever an earlier call left there is never exported under this
+    // call's anchor. A clear that fails refuses the call and replaces the pod.
+    let exports = deps.turn_control.exports().filter(|_| entry.export);
+    if exports.is_some() && !warm_out::clear(deps, &row.pod_name).await {
+        drop(hb);
+        stop_and_delete(deps, &entry.name, &row, "failed").await;
+        return refuse(
+            "refused",
+            failure::FailureCode::ToolUnavailable,
+            warm_out::CLEAR_REFUSAL,
+        );
     }
-    drop(hb);
+    let call = Call {
+        deps,
+        ctx,
+        entry,
+        row: &row,
+        me,
+        approved,
+        started,
+        exports: exports.map(|e| e.as_ref()),
+    };
+    call.run(prepared, hb).await
+}
 
-    Ok(finish(deps, entry, &row, &spec, value, started).await)
+/// A claimed call: its row, and what the exec, the move and the release need.
+struct Call<'a> {
+    deps: &'a TurnDeps,
+    ctx: &'a TurnContext,
+    entry: &'a SandboxEntry,
+    row: &'a WarmRow,
+    me: Uuid,
+    approved: Option<&'a str>,
+    started: bool,
+    /// Set when this call clears and exports `/work/out`.
+    exports: Option<&'a crate::export::Exports>,
+}
+
+impl Call<'_> {
+    /// Runs the command, moves `/work/out` while the claim is still held, releases the row and shapes the result.
+    async fn run(self, prepared: &Prepared, mut hb: Heartbeat) -> anyhow::Result<DispatchResult> {
+        let (deps, entry, row) = (self.deps, self.entry, self.row);
+        let refuse = |text: &str| -> anyhow::Result<DispatchResult> {
+            sandbox::record(&entry.name, "refused");
+            Ok(DispatchResult::failed(
+                failure::FailureCode::ToolUnavailable,
+                error_result(text),
+            ))
+        };
+        let spec = sandbox::executor_spec(entry, prepared);
+        let spec_bytes = serde_json::to_vec(&spec)?;
+        let exec_timeout =
+            Duration::from_millis(spec.get("timeout_ms").and_then(Value::as_u64).unwrap_or(0));
+        let cap = usize::try_from(entry.limits.output_max_bytes)
+            .unwrap_or(usize::MAX)
+            .saturating_add(OUTPUT_SLACK);
+        let outcome = tokio::select! {
+            r = deps.jobs.warm_exec(&row.pod_name, spec_bytes, exec_timeout + EXEC_GRACE, cap) => Some(r),
+            _ = &mut hb.0 => None,
+        };
+        let bytes = match outcome {
+            Some(Ok(bytes)) => bytes,
+            Some(Err(e)) => {
+                tracing::warn!(warm = %row.id, sandbox = %entry.name, error = %e, "a warm sandbox call failed: the sandbox is stopped");
+                return fail_row(deps, entry, row).await;
+            }
+            None => {
+                // The heartbeat found the row stopped or erased: the call is cancelled and its output (none) is dropped.
+                tracing::warn!(warm = %row.id, sandbox = %entry.name, "the warm sandbox was stopped during a call");
+                return refuse(CONNECTION_FAILED);
+            }
+        };
+        let value: Value = match serde_json::from_slice(bytes.trim_ascii()) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(warm = %row.id, sandbox = %entry.name, error = %e, "a warm sandbox call returned no result line");
+                return fail_row(deps, entry, row).await;
+            }
+        };
+        // The move runs after the result line and before the release, while the heartbeat still holds the claim; a heartbeat that
+        // finds the row stopped ends it like a failed transfer.
+        let notes = match self.exports {
+            Some(exports) => {
+                let mut stopped = futures::FutureExt::map(&mut hb.0, |_| ());
+                warm_out::move_out(deps, exports, self.ctx, entry, row, self.me, &mut stopped).await
+            }
+            None => Vec::new(),
+        };
+        // Release (conditional, with the approved command) BEFORE the heartbeat stops (it stops when `hb` drops below).
+        match store::release(&deps.pool, row.id, self.me, self.approved).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::info!(warm = %row.id, sandbox = %entry.name, "the warm sandbox was stopped before its call finished: the output is discarded");
+                return refuse(CONNECTION_FAILED);
+            }
+            Err(e) => {
+                tracing::error!(warm = %row.id, error = ?e, "releasing a warm sandbox failed: the output is discarded");
+                return refuse(CONNECTION_FAILED);
+            }
+        }
+        drop(hb);
+        Ok(finish(deps, entry, row, &spec, value, self.started, &notes).await)
+    }
 }
 
 /// The result of a call that ran: recorded, shaped into the tool result, with the restart note of a replacement pod.
@@ -317,6 +368,7 @@ async fn finish(
     spec: &Value,
     value: Value,
     started: bool,
+    notes: &[warm_out::NoteLine],
 ) -> DispatchResult {
     let mut result = JobResult::Ok(value);
     sandbox::record(&entry.name, sandbox::result_outcome(&result));
@@ -329,6 +381,13 @@ async fn finish(
             &mut content,
             warm_volumes::restart_note(&deps.pool, entry, row).await,
         );
+    }
+    // The export note comes after the call's own blocks, so the output rules and the guards see it like any result text.
+    if let (Some(note), Some(blocks)) = (
+        warm_out::note_text(notes),
+        content.get_mut("content").and_then(Value::as_array_mut),
+    ) {
+        blocks.push(serde_json::json!({"type": "text", "text": note}));
     }
     DispatchResult::of(content, failure)
 }
@@ -699,6 +758,7 @@ mod dispatch_tests {
             warm: Some(serde_json::json!({"scope": scope})),
             run_as: None,
             volumes: vec![],
+            export: true,
         };
         SandboxEntry::from_manifest(&manifest)
             .unwrap()

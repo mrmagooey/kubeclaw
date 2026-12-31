@@ -1,0 +1,147 @@
+# e2e/manifests/garage.yaml
+#
+# The run file export bucket of the e2e cluster (docs/specs/2026-12-30-v2-run-file-export.md 5.1): Garage single-node, the
+# smallest S3-compatible store that passes every call the coordinator makes. Test fixture only; the chart ships no store.
+#
+#   - Pinned by digest (v2.6.0), so it is pulled node-side like conduit (e2e/build-images.sh header: a digest reference cannot
+#     ride the docker save stream); cluster-up.sh pulls it in the background.
+#   - Metadata and data are emptyDirs: a new pod starts with no bucket and no key. e2e/harness-lib.sh harness_garage_up (run by
+#     cluster-up.sh and cluster-refresh.sh after the overlay apply) creates the bucket `kubeclaw-exports`, creates a key the first
+#     time and imports the same key again after a restart (the Secret `export-bucket-credentials` it writes keeps the pair the
+#     coordinator reads), and grants that key read and write on the bucket, nothing more.
+#   - The `sqlite` metadata engine (safe after an unclean shutdown, which the default is not) and fsync on, as the install guide
+#     tells an operator; region `garage`. The S3 port has no TLS: the coordinator accepts plain http to an in-cluster `.svc`
+#     name only.
+#   - The coordinator reaches it on 3900 through the exports component's NetworkPolicy, patched in kustomization.yaml to a
+#     podSelector on `app: kubeclaw-garage`; the policy below admits only the coordinator and gives Garage no egress (single node:
+#     its RPC address is its own loopback).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kubeclaw-garage-config
+  namespace: kubeclaw-e2e
+data:
+  garage.toml: |
+    metadata_dir = "/var/lib/garage/meta"
+    data_dir = "/var/lib/garage/data"
+    db_engine = "sqlite"
+    metadata_fsync = true
+    data_fsync = true
+    replication_factor = 1
+    rpc_bind_addr = "0.0.0.0:3901"
+    rpc_public_addr = "127.0.0.1:3901"
+    # A fixed test-only value: the RPC port is reachable from nowhere but the pod itself.
+    rpc_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+    [s3_api]
+    api_bind_addr = "0.0.0.0:3900"
+    s3_region = "garage"
+
+    [admin]
+    api_bind_addr = "127.0.0.1:3903"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kubeclaw-garage
+  namespace: kubeclaw-e2e
+  labels:
+    app: kubeclaw-garage
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: kubeclaw-garage
+  template:
+    metadata:
+      labels:
+        app: kubeclaw-garage
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: garage
+          image: dxflrs/garage:v2.6.0@sha256:4b5a318fc9fe2fbec5d3af590eeafe05d83492e6411266fa0b9e215c20264013
+          imagePullPolicy: IfNotPresent
+          args: ["/garage", "server", "--single-node"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: s3
+              containerPort: 3900
+          volumeMounts:
+            - name: config
+              mountPath: /etc/garage.toml
+              subPath: garage.toml
+              readOnly: true
+            - name: meta
+              mountPath: /var/lib/garage/meta
+            - name: data
+              mountPath: /var/lib/garage/data
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            tcpSocket:
+              port: 3900
+            initialDelaySeconds: 1
+            periodSeconds: 3
+      volumes:
+        - name: config
+          configMap:
+            name: kubeclaw-garage-config
+        - name: meta
+          emptyDir: {}
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kubeclaw-garage
+  namespace: kubeclaw-e2e
+  labels:
+    app: kubeclaw-garage
+spec:
+  selector:
+    app: kubeclaw-garage
+  ports:
+    - name: s3
+      port: 3900
+      targetPort: 3900
+---
+# Ingress from the coordinator on the S3 port only; no egress at all (the bootstrap runs through `kubectl exec`, which no
+# NetworkPolicy sees).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kubeclaw-garage
+  namespace: kubeclaw-e2e
+spec:
+  podSelector:
+    matchLabels:
+      app: kubeclaw-garage
+  policyTypes:
+    - Ingress
+    - Egress
+  egress: []
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: coordinator
+      ports:
+        - protocol: TCP
+          port: 3900

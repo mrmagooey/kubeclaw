@@ -228,6 +228,7 @@ impl MatrixVerifier {
         Self {
             broker_base_url,
             http: reqwest::Client::builder()
+                .tls_built_in_native_certs(false)
                 .timeout(MATRIX_VERIFY_TIMEOUT)
                 // Never follow a redirect: the request carries the
                 // coordinator's own minted capability token

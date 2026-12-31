@@ -58,6 +58,7 @@ pub mod registration_policy;
 pub mod registry;
 pub mod registry_generation;
 pub mod retention;
+pub mod run_export;
 pub mod pool;
 pub mod schedule;
 pub mod secret_meta;

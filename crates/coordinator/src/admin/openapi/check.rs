@@ -197,7 +197,7 @@ fn check_success_body(doc: &RouteDoc, status: StatusCode, body: &Bytes) -> Resul
         Resp::NoContent => Err("a body where none is declared".to_string()),
         Resp::Text(t) if body.as_ref() == t.as_bytes() => Ok(()),
         Resp::Text(t) => Err(format!("the body is not the text `{t}`")),
-        Resp::Events | Resp::Ndjson(_) => {
+        Resp::Events | Resp::Ndjson(_) | Resp::Binary => {
             Err("a buffered body where a stream is declared".to_string())
         }
         Resp::Json(schema) => {
@@ -485,6 +485,21 @@ pub(crate) async fn layer(req: Request, next: Next) -> Response {
     if let Some(row) = ndjson_row {
         let (parts, body) = resp.into_parts();
         return Response::from_parts(parts, validated_ndjson(doc, status, row, body));
+    }
+    let declared_binary = doc
+        .responses
+        .iter()
+        .any(|(s, r)| *s == status.as_u16() && matches!(r, Resp::Binary));
+    if declared_binary
+        && resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|t| t.starts_with("application/octet-stream"))
+    {
+        // The bytes of a file are not inspected; the declared status and content type are what the exchange validates.
+        record_success(doc, status);
+        return resp;
     }
     if !is_json_or_text(resp.headers()) {
         return resp;

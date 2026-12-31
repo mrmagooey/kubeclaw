@@ -1706,6 +1706,14 @@ pub struct EraseCounts {
     pub rationale_scrubbed: u64,
 }
 
+/// The erase's marking of the stores whose objects a sweep deletes: managed volumes (the returned PVC names) and run exports
+/// (docs/specs/2026-12-30-v2-run-file-export.md 8.10, to `erasing`).
+async fn mark_volumes_and_exports(tx: &mut sqlx::PgConnection, conv: uuid::Uuid) -> anyhow::Result<Vec<String>> {
+    let volumes = crate::volume::erase_conversation(tx, conv).await?;
+    crate::run_export::erase_conversation(tx, conv).await?;
+    Ok(volumes)
+}
+
 /// Erases the conversation `(instance, conversation_ref)` and everything derived from it, in ONE transaction
 /// (docs/specs/2026-10-14-v2-conversation-deletion.md section 3.3; issue #50). `Ok(None)` = no such conversation FOR THIS
 /// INSTANCE (another instance's conversation with the same ref is indistinguishable from a missing one) and nothing changed.
@@ -2269,7 +2277,7 @@ async fn erase_attempt(
     let warm_pods = crate::warm_sandbox::erase_conversation(&mut tx, conv).await.context("erase: stop warm sandboxes")?;
 
     // Managed volumes (V10): the same plain UPDATE to `erasing`; the PVCs are deleted by the sweep (and after commit by the caller).
-    let volumes_pending = crate::volume::erase_conversation(&mut tx, conv).await.context("erase: mark managed volumes")?;
+    let volumes_pending = mark_volumes_and_exports(&mut tx, conv).await.context("erase: mark managed volumes and run exports")?;
 
     // Blobs nobody references any more (this conversation's own tasks were scrubbed above, so they no longer count as holders).
     let blobs = crate::attachment::delete_unreferenced_blobs(&mut tx, instance, &shas).await.context("erase: delete blobs")?;

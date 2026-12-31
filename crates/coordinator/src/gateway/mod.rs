@@ -16,6 +16,8 @@ pub mod egress_events;
 pub mod embeddings;
 pub mod error;
 pub mod exchange;
+pub(crate) mod export_token;
+pub mod exports;
 mod forward_step;
 mod peer_routes;
 pub(crate) mod inflight;
@@ -535,6 +537,8 @@ pub struct GatewayState {
     pub usage: Arc<crate::usage::UsageSettings>,
     /// D11: the in-flight reservations of LLM calls against usage budgets (single replica).
     pub reservations: Arc<crate::usage::Reservations>,
+    /// The run file export service; `None` unless `KUBECLAW_EXPORTS` is true.
+    pub(crate) exports: Option<Arc<crate::export::Exports>>,
     /// C17: the SAME `Arc` the turn loop registers the current message's not-yet-persisted attachments into.
     pub pending_attachments: Arc<crate::turn::live::PendingAttachments>,
     /// The SAME `Arc` as `BlobState.large_reads` (`MAX_LARGE_READS` permits): a fetch of a blob above `MAX_ATTACHMENT_BYTES` holds one.
@@ -720,6 +724,7 @@ impl GatewayState {
             services: Arc::new(Default::default()),
             usage: Default::default(),
             reservations: Default::default(),
+            exports: None,
             pending_attachments: Default::default(),
             large_reads: Arc::new(Semaphore::new(crate::blob::MAX_LARGE_READS)),
             agents: std::sync::OnceLock::new(),
@@ -802,6 +807,12 @@ impl GatewayState {
     /// The service context (production: the one `main` builds for the turn loop).
     pub fn with_services(mut self, services: Arc<crate::secrets::resolve::ServiceContext>) -> Self {
         self.services = services;
+        self
+    }
+
+    /// The run file export service (production: the one the turn loop holds).
+    pub fn with_exports(mut self, exports: Option<Arc<crate::export::Exports>>) -> Self {
+        self.exports = exports;
         self
     }
 
@@ -1620,13 +1631,15 @@ async fn peer_method_fallback(axum::extract::State(state): axum::extract::State<
 /// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `POST /v1/chat/completions`,
 /// `GET /healthz`, `POST /mcp`, `POST /v1/agent-runs` (a background start), `GET /v1/agent-runs`, `GET /v1/agent-runs/:id`,
 /// `POST /v1/agent-runs/:id/cancel` (the read, list and cancel routes of capability-started runs), `POST /v1/notices` (a capability's notice for a user who switched it on), `POST /v1/tasks/:external_id/complete` and
-/// `POST /v1/tasks/:external_id/delegation`, `POST /v1/tasks/:external_id/progress`, `GET /v1/tasks` (a capability's list of its own tasks), `GET /v1/tasks/:external_id` (a capability's read of its own task), `POST /v1/tasks/:external_id/extend` (it moves the deadline of its own running task later), `POST /v1/tasks/:external_id/cancel` (it ends its own running task as cancelled), `POST /v1/egress-events` (the broker's egress reports), the Job-side routes
+/// `POST /v1/tasks/:external_id/delegation`, `POST /v1/tasks/:external_id/export-token` (a file retrieval token for its own task's
+/// exports), `POST /v1/tasks/:external_id/progress`, `GET /v1/tasks` (a capability's list of its own tasks), `GET /v1/tasks/:external_id` (a capability's read of its own task), `POST /v1/tasks/:external_id/extend` (it moves the deadline of its own running task later), `POST /v1/tasks/:external_id/cancel` (it ends its own running task as cancelled), `POST /v1/egress-events` (the broker's egress reports), the Job-side routes
 /// `POST /v1/tasks/self/progress`, `POST /v1/tasks/self/output` and `POST /v1/tasks/self/output/finish`
 /// (keyed by the delegation's own task id; the static `self` segment wins for these three paths only: matchit
 /// backtracks to `:external_id` for `/v1/tasks/self/complete`, `/self/delegation` and `/self/cancel`. `self` is still a reserved
 /// external id, because a capability task named `self` could never report progress through
 /// `/v1/tasks/self/progress`), and
-/// `GET /v1/attachments/:handle`, and `POST /v1/service-token` (the workload-identity exchange of a
+/// `GET /v1/attachments/:handle`, `GET /v1/exports`, `GET /v1/exports/:id` and `DELETE /v1/exports/:id` (a capability's exports, with a
+/// file retrieval token, not a delegation), and `POST /v1/service-token` (the workload-identity exchange of a
 /// ServiceAccount token for a service delegation; it is NOT behind `authenticate`);
 /// anything else is a 404/405 in the Anthropic error shape. `GET /v1/broker/jobs/:jid` and `POST /v1/egress-events` check the broker's
 /// own token before taking any permit and then take the `broker_jobs` and `egress` pools directly.
@@ -1680,6 +1693,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             post(tasks::delegation_handler).fallback(method_not_allowed),
         )
         .route(
+            "/v1/tasks/:external_id/export-token",
+            post(export_token::handler).fallback(method_not_allowed),
+        )
+        .route(
             "/v1/tasks/:external_id/progress",
             post(tasks::progress_handler).fallback(method_not_allowed),
         )
@@ -1702,6 +1719,16 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route(
             "/v1/tasks/self/output/finish",
             post(task_self::finish_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/exports",
+            get(exports::list_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/exports/:id",
+            get(exports::get_handler)
+                .delete(exports::delete_handler)
+                .fallback(method_not_allowed),
         )
         .route(
             "/v1/attachments/:handle",

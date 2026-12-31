@@ -51,7 +51,10 @@ async-trait = { workspace = true }
 futures = "0.3"
 rand = "0.8"
 async-stream = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "rustls-tls-native-roots"] }
+# `rustls-tls-native-roots` is named here because `object_store` (the export bucket client) turns it on for the whole binary and the
+# coordinator's own clients call `tls_built_in_native_certs(false)`, which exists only with it. Every `reqwest::Client::builder()` in
+# src sets that (source scan `reqwest_clients_trust_webpki_roots_only`); only the export bucket client trusts the operating system roots.
 bytes = "1"
 # The task network policy deny list (`KUBECLAW_TASK_NETWORK_POLICY_DENY_CIDRS`) and the scope policy builder.
 ipnet = { version = "2", features = ["serde"] }
@@ -128,6 +131,8 @@ unicode-normalization = "0.1"
 # already in Cargo.lock.
 regex = "1"
 aho-corasick = "1"
+# S3-compatible export bucket client (`export/store.rs`): reuses the reqwest + ring-only rustls stack already in the tree.
+object_store = { version = "0.12", default-features = false, features = ["aws"] }
 
 [dev-dependencies]
 # tests/task_list_sdk.rs drives the SDK's `Tasks` client against the real gateway router (a path dependency; no new package).

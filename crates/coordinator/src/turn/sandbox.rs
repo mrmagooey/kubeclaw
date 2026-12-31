@@ -122,6 +122,9 @@ pub struct SandboxEntry {
     pub profile_requires_approval: bool,
     /// The managed volumes the sandbox mounts (docs/specs/2026-11-26-v2-managed-volumes.md V4); empty = none.
     pub volumes: Vec<kubeclaw_store::volume::VolumeDecl>,
+    /// A warm sandbox clears `/work/out` before each command and exports what the command left there (only while exports are
+    /// configured: see `with_export_switch`). Not part of the fingerprint: it changes nothing the command may do or run as.
+    pub export: bool,
 }
 
 /// The payload of `ToolSource::Sandbox`: the offered sandboxes by name.
@@ -252,6 +255,7 @@ impl SandboxEntry {
             run_as: m.run_as,
             profile_requires_approval: false,
             volumes: m.volumes.clone(),
+            export: m.export,
         })
     }
 
@@ -286,6 +290,14 @@ impl SandboxEntry {
             if self.approval == Approval::FirstUse {
                 self.approval = Approval::Always;
             }
+        }
+        self
+    }
+
+    /// The entry as it behaves with exports configured on the install (`on`) or not: off, nothing is cleared or exported.
+    pub fn with_export_switch(mut self, on: bool) -> Self {
+        if !on {
+            self.export = false;
         }
         self
     }
@@ -586,6 +598,8 @@ pub struct SandboxOffer<'a> {
     pub enabled: bool,
     /// `KUBECLAW_SANDBOX_WARM`: off, warm sandboxes are described and run per call and `first_use` is `always`.
     pub warm: bool,
+    /// Run file exports are configured: off, no warm sandbox clears or exports `/work/out`.
+    pub exports: bool,
     /// An approval is reachable for the context being listed: `user_present` for a turn; for a background run's restart the value
     /// decided once at admission (the run's own context has no user, but its parked approvals reach the one who started it).
     pub approval_reachable: bool,
@@ -630,6 +644,10 @@ fn human_seconds(s: u64) -> String {
     }
 }
 
+/// What a warm sandbox that exports says about `/work/out`.
+pub const EXPORT_SENTENCE: &str = "/work/out/ is emptied before each command; files your command leaves there are exported after it and listed in \
+     the result (they can be read later outside this conversation's tools), then removed. Keep files you need between calls elsewhere in /work.";
+
 /// What a sandbox says about its state, per sandbox.
 fn state_sentence(e: &SandboxEntry, scopes: &BTreeMap<String, String>) -> String {
     let mut out = match e.warm {
@@ -649,6 +667,10 @@ fn state_sentence(e: &SandboxEntry, scopes: &BTreeMap<String, String>) -> String
         None if e.volumes.iter().any(|v| v.path == "/work") => String::new(),
         None => "Every call starts a fresh container: files written to /work are lost when the call ends.".to_string(),
     };
+    if e.warm.is_some() && e.export {
+        out.push(' ');
+        out.push_str(EXPORT_SENTENCE);
+    }
     match e.approval {
         Approval::Never => {}
         Approval::Always => out.push_str(" Commands are approved on every call."),
@@ -782,7 +804,7 @@ async fn offer_inner(
     let mut entries = BTreeMap::new();
     for row in &granted {
         let mut entry = match SandboxEntry::from_manifest(row) {
-            Ok(e) => e.with_warm_switch(offer.warm),
+            Ok(e) => e.with_warm_switch(offer.warm).with_export_switch(offer.exports),
             Err(why) => {
                 tracing::warn!(sandbox = %row.name, error = %why, "a stored sandbox does not parse: it is not offered");
                 continue;
@@ -991,6 +1013,7 @@ mod tests {
             run_as: None,
             profile_requires_approval: false,
             volumes: vec![],
+            export: true,
         }
     }
 
@@ -1246,6 +1269,7 @@ mod tests {
             warm: Some(warm),
             run_as: None,
             volumes: vec![],
+            export: true,
         };
         let w = |m: &kubeclaw_store::sandbox::SandboxManifest| SandboxEntry::from_manifest(m).unwrap().warm.unwrap();
         assert_eq!(w(&base(json!({"idle_seconds": 120}))).scope, WarmScope::Conversation);
@@ -1267,6 +1291,44 @@ mod tests {
         let mut task_creds = base(json!({"scope": "task"}));
         task_creds.credentials = vec!["c".into()];
         assert!(SandboxEntry::from_manifest(&task_creds).is_err(), "a task warm sandbox refuses credentials");
+    }
+
+    #[test]
+    fn the_export_sentence_shows_only_for_warm_exporting_entries() {
+        let scopes = BTreeMap::new();
+        let mut e = allow(&["/bin/cat"]);
+        e.approval = Approval::Never;
+        assert!(!state_sentence(&e, &scopes).contains("/work/out"), "a per-call sandbox never exports");
+        e.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600, scope: WarmScope::Conversation });
+        assert_eq!(
+            state_sentence(&e, &scopes),
+            format!("Files in /work persist between calls in this conversation (up to 15 min idle, 1 h total); processes do not. {EXPORT_SENTENCE}")
+        );
+        assert_eq!(
+            EXPORT_SENTENCE,
+            "/work/out/ is emptied before each command; files your command leaves there are exported after it and listed in the result (they \
+             can be read later outside this conversation's tools), then removed. Keep files you need between calls elsewhere in /work."
+        );
+        let off = e.clone().with_export_switch(false);
+        assert!(!off.export);
+        assert!(!state_sentence(&off, &scopes).contains("/work/out"), "exports not configured");
+        assert_eq!(e.clone().with_export_switch(true), e);
+        let mut opted_out = e.clone();
+        opted_out.export = false;
+        assert!(!state_sentence(&opted_out.with_export_switch(true), &scopes).contains("/work/out"), "the sandbox opts out");
+        let mut task = e;
+        task.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600, scope: WarmScope::Task });
+        assert!(state_sentence(&task, &scopes).ends_with(EXPORT_SENTENCE), "every warm scope");
+    }
+
+    #[test]
+    fn export_is_not_in_the_fingerprint() {
+        let mut e = allow(&["/bin/cat"]);
+        e.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600, scope: WarmScope::Conversation });
+        let mut off = e.clone();
+        off.export = false;
+        assert_eq!(e.fingerprint(), off.fingerprint());
+        assert_eq!(e.fingerprint(), e.clone().with_export_switch(false).fingerprint());
     }
 
     #[test]
@@ -1297,6 +1359,7 @@ mod tests {
             warm: Some(json!({"idle_seconds": 120})),
             run_as: None,
             volumes: vec![],
+            export: true,
         };
         let e = SandboxEntry::from_manifest(&base()).unwrap();
         assert_eq!((e.approval, e.warm), (Approval::FirstUse, Some(Warm { idle_seconds: 120, max_seconds: 3600, scope: WarmScope::Conversation })));
@@ -1394,6 +1457,7 @@ mod tests {
             warm: None,
             run_as: None,
             volumes: vec![],
+            export: true,
         };
         assert!(SandboxEntry::from_manifest(&good()).is_ok());
         for bad in ["bin/cat", "/bin/cat/", "/bin//cat", "/bin/./cat", "/bin/../cat", "/bin/c at", "/bin/c\tat", "/bin/c\u{0}at", "/bin/c\u{200b}at", "/", ""] {

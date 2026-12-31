@@ -45,6 +45,8 @@ pub(super) const MIN_ROWS: &[(&str, usize)] = &[
     ("/v1/access-grants", 3),
     ("/v1/approvals", 3),
     ("/v1/notice-grants", 3),
+    ("/v1/exports", 3),
+    ("/admin/exports", 3),
     ("/v1/activity/turns", 1),
     ("/v1/agent-runs", 3),
     ("/v1/tool-calls", 2),
@@ -111,7 +113,57 @@ pub(super) async fn seed(w: &World) -> Held {
         .await
         .unwrap();
     usage_and_volumes(w).await;
+    exports(w, alice).await;
     Held(live_turns(w, alice))
+}
+
+/// The export service of the world: the in-memory bucket (the convention checks read metadata and error answers, not bytes).
+pub(super) fn exports_service() -> std::sync::Arc<kubeclaw_coordinator::export::Exports> {
+    use kubeclaw_coordinator::export::{memory::MemoryStore, ExportConfig, Exports};
+    let config = ExportConfig {
+        endpoint: "http://garage:3900".into(),
+        region: "garage".into(),
+        bucket: "exports".into(),
+        prefix: "pre".into(),
+        access_key_id: "key".into(),
+        secret_access_key: "secret".into(),
+        file_max_bytes: 1 << 30,
+        task_max_bytes: 1 << 30,
+        principal_max_bytes: 0,
+        total_max_bytes: 0,
+        retain: std::time::Duration::from_secs(7200),
+    };
+    Exports::new(config, std::sync::Arc::new(MemoryStore::new()))
+}
+
+/// Three committed exports of alice's live turns.
+async fn exports(w: &World, alice: PrincipalId) {
+    use kubeclaw_store::run_export::{self, Anchor, ExportCaps, NewExport, Reserved};
+    let pool = &w.aw.w.pool;
+    for i in 0..3 {
+        let (id, turn) = (Uuid::new_v4(), format!("t-seed-{i}"));
+        let anchor = Anchor::Turn(turn.clone());
+        let key = format!("pre/turn/{turn}/{id}");
+        let new = NewExport {
+            id,
+            anchor: &anchor,
+            principal: alice.0,
+            conversation_id: None,
+            run_id: None,
+            sandbox: "sbx-1",
+            path: &format!("f{i}.txt"),
+            size: 1,
+            object_key: &key,
+        };
+        let caps = ExportCaps {
+            anchor_bytes: 1 << 20,
+            principal_bytes: 0,
+            total_bytes: 0,
+        };
+        let reserved = run_export::reserve(pool, &new, caps).await.unwrap();
+        assert!(matches!(reserved, Reserved::Ok { .. }));
+        assert!(run_export::commit(pool, id, &[7u8; 32]).await.unwrap());
+    }
 }
 
 async fn configuration(w: &World) {

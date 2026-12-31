@@ -60,6 +60,7 @@
         "gid": { "type": "integer", "minimum": 1, "maximum": 2147483647 }
       },
       "description": "Run as this non-root uid and gid. Default 65532:65532."
-    }
+    },
+    "export": { "type": "boolean", "description": "Default true. false opts this sandbox out of run file export (files left in /work/out are not moved to the export bucket). Meaningful only on warm sandboxes; not part of the pod fingerprint." }
   }
 }

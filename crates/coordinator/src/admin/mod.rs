@@ -42,6 +42,7 @@ mod approval_routes;
 pub mod audit_export;
 mod audit_routes;
 mod egress_routes;
+mod export_routes;
 mod binding_routes;
 pub mod catalog_drift;
 mod channel_instance_routes;
@@ -318,6 +319,8 @@ pub struct AdminState {
     pub agent_run_api: Option<std::sync::Weak<dyn crate::turn::agent::api::ApiRunStarter>>,
     /// Open `GET /v1/agent-runs/:id?wait=` long-polls, capped per process and per principal.
     pub agent_run_waiters: agent_run_api::AgentRunWaiters,
+    /// The run file export service (`None` = exports off): the user and operator export routes read through it.
+    pub exports: Option<Arc<crate::export::Exports>>,
 }
 
 /// F1 follow-up: whole-request timeout for the admin REST listener
@@ -388,7 +391,14 @@ impl AdminState {
             agent_run_api_enabled: false,
             agent_run_api: None,
             agent_run_waiters: agent_run_api::AgentRunWaiters::default(),
+            exports: None,
         }
+    }
+
+    /// The run file export service the export routes read through (`None` keeps exports off).
+    pub fn with_exports(mut self, exports: Option<Arc<crate::export::Exports>>) -> Self {
+        self.exports = exports;
+        self
     }
 
     /// The external agent-run API's starter (a `Weak`: the wiring keeps the only strong reference).
@@ -646,6 +656,7 @@ fn stream_routes() -> AdminRoutes {
         .merge(delegated_activity::stream_routes())
         .merge(run_events::stream_routes())
         .merge(audit_export::stream_routes())
+        .merge(export_routes::stream_routes())
 }
 
 /// The specs of every route the admin listener serves (needs no state).
@@ -709,6 +720,7 @@ fn router_routes() -> AdminRoutes {
         .put("/admin/registration", registration_routes::put_registration_route, Access::admin("admin:registration"))
         .merge(approval_api::routes())
         .merge(notice_grant_routes::routes())
+        .merge(export_routes::routes())
         .merge(agent_run_api::routes())
         .merge(tool_call_api::routes())
         .merge(discovery_routes::routes())

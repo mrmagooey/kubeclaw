@@ -27,6 +27,27 @@ pub(super) fn busy_wait_budget(task_scoped: bool, call_timeout: Duration) -> Dur
     max.min(call_timeout)
 }
 
+/// The deadline of a waiter while the holder moves files out of the pod (`moving_left` is the time to the holder's `moving_until`):
+/// it keeps waiting past its own deadline for as long as the move may last, and then for its usual `budget` again. A waiter never waits
+/// on a move longer than the move's own limit.
+pub(super) fn move_wait_deadline(
+    deadline: Instant,
+    now: Instant,
+    moving_left: Option<Duration>,
+    budget: Duration,
+) -> Instant {
+    match moving_left {
+        Some(left) => deadline.max(now + left + budget),
+        None => deadline,
+    }
+}
+
+/// The time left to a holder's `moving_until`, `None` when it is unset or past.
+fn moving_left(row: &WarmRow) -> Option<Duration> {
+    let until = row.moving_until?;
+    (until - chrono::Utc::now()).to_std().ok()
+}
+
 /// One poll interval of a task pod's wait: 250 ms plus or minus 25 %, so waiting siblings do not poll in step. `unit` is in `0.0..=1.0`.
 pub(super) fn jittered_poll(unit: f64) -> Duration {
     BUSY_POLL.mul_f64(0.75 + 0.5 * unit.clamp(0.0, 1.0))
@@ -104,11 +125,13 @@ const POLL_WARN_EVERY: Duration = Duration::from_secs(30);
 
 /// Polls the row with non-locking reads until it is no longer `starting`/`busy` (`false`: claim again) or `deadline` passes (`true`).
 /// A task pod polls with jitter; a dropped call stops polling at its next await. A wait is counted (and timed) only when the first poll
-/// found the row still busy: a row that freed between the claim and the poll never waited.
+/// found the row still busy: a row that freed between the claim and the poll never waited. While the holder moves files out
+/// (`moving_until`), the deadline moves with [`move_wait_deadline`] (`budget` is the waiter's own busy-wait budget).
 pub(super) async fn wait_busy(
     pool: &sqlx::PgPool,
     id: Uuid,
-    deadline: Instant,
+    deadline: &mut Instant,
+    budget: Duration,
     task_scoped: bool,
 ) -> bool {
     let scope = if task_scoped { "task" } else { "conversation" };
@@ -121,6 +144,7 @@ pub(super) async fn wait_busy(
                     scope,
                     started: Instant::now(),
                 });
+                *deadline = move_wait_deadline(*deadline, Instant::now(), moving_left(&r), budget);
             }
             Ok(_) => return false,
             Err(e) => {
@@ -131,7 +155,7 @@ pub(super) async fn wait_busy(
             }
         }
         let now = Instant::now();
-        if now >= deadline {
+        if now >= *deadline {
             return true;
         }
         let poll = if task_scoped {
@@ -139,7 +163,7 @@ pub(super) async fn wait_busy(
         } else {
             BUSY_POLL
         };
-        tokio::time::sleep(poll.min(deadline - now)).await;
+        tokio::time::sleep(poll.min(*deadline - now)).await;
     }
 }
 
@@ -215,6 +239,7 @@ mod tests {
             warm: Some(warm),
             run_as: None,
             volumes: vec![],
+            export: true,
         };
         SandboxEntry::from_manifest(&manifest)
             .unwrap()
@@ -266,7 +291,8 @@ mod tests {
         let timed_out = wait_busy(
             &pool,
             row.id,
-            Instant::now() + Duration::from_millis(300),
+            &mut (Instant::now() + Duration::from_millis(300)),
+            Duration::from_millis(300),
             true,
         )
         .await;
@@ -278,8 +304,14 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let timed_out =
-            wait_busy(&pool, row.id, Instant::now() + Duration::from_secs(5), true).await;
+        let timed_out = wait_busy(
+            &pool,
+            row.id,
+            &mut (Instant::now() + Duration::from_secs(5)),
+            s(5),
+            true,
+        )
+        .await;
         assert!(!timed_out);
         assert_eq!(sandbox::warm_waits("task"), before + 1);
     }
@@ -336,6 +368,65 @@ mod tests {
         assert_eq!(busy_wait_budget(true, s(30)), s(30));
         assert_eq!(busy_wait_budget(false, s(900)), s(30));
         assert_eq!(busy_wait_budget(false, s(10)), s(10));
+    }
+
+    #[test]
+    fn move_wait_deadline_extends_only_while_moving() {
+        let now = Instant::now();
+        let deadline = now + s(30);
+        assert_eq!(
+            move_wait_deadline(deadline, now, None, s(30)),
+            deadline,
+            "no move"
+        );
+        assert_eq!(
+            move_wait_deadline(deadline, now, Some(Duration::ZERO), s(1)),
+            deadline,
+            "a move ending before the deadline changes nothing"
+        );
+        assert_eq!(
+            move_wait_deadline(deadline, now, Some(s(600)), s(30)),
+            now + s(630),
+            "a move ending after it: its end plus the budget"
+        );
+        assert_eq!(
+            move_wait_deadline(now + s(5), now, Some(s(10)), s(1)),
+            now + s(11)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_waiter_keeps_waiting_while_the_holder_moves_and_stops_at_the_move_end() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let row = starting_row(&pool).await;
+        sqlx::query(
+            "UPDATE warm_sandbox SET moving_until = now() + interval '1 second' WHERE id = $1",
+        )
+        .bind(row.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let started = Instant::now();
+        let mut deadline = started + Duration::from_millis(100);
+        assert!(
+            wait_busy(
+                &pool,
+                row.id,
+                &mut deadline,
+                Duration::from_millis(100),
+                false
+            )
+            .await
+        );
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(900),
+            "kept waiting while moving: {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(5),
+            "bounded by the move: {waited:?}"
+        );
     }
 
     #[test]

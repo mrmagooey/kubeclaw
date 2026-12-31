@@ -67,7 +67,7 @@ Each admin route has one of three access kinds (Public, Authenticated, Grant), d
 - **Grant**: every other route needs one `admin:<resource>` grant, stated in its section or in the intro of its group. `GET` routes need
 the `read` verb on it; everything that changes state needs `admin`. A holder of `admin` on a resource also has `read`.
 `admin:*` covers every resource. The canonical resources are `admin:access_grants`, `admin:agent_profiles`, `admin:agent_runs`, `admin:approvals`, `admin:audit`, `admin:capabilities`,
-`admin:channel_instances`, `admin:channel_tokens`, `admin:channels`, `admin:conversations`, `admin:groups`, `admin:quota`, `admin:registration`, `admin:roles`,
+`admin:channel_instances`, `admin:channel_tokens`, `admin:channels`, `admin:conversations`, `admin:exports`, `admin:groups`, `admin:quota`, `admin:registration`, `admin:roles`,
 `admin:sandboxes`, `admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tool_output_rules`, `admin:tools`, `admin:turns`, `admin:usage`, `admin:users` and `admin:volumes`
 (underscores, not hyphens). A role created with any other `admin:<x>` grant is refused with a `400`.
 
@@ -173,6 +173,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `invalid_resource` | 400 | - | an unknown admin resource |
 | `invalid_role_name` | 400 | - | the role name is not valid |
 | `invalid_rule` | 400 | - | the tool output rule does not validate |
+| `invalid_run` | 400 | - | `run` is not an id |
 | `invalid_sandbox` | 400 | - | the sandbox does not validate |
 | `invalid_secret_mode` | 400 | - | exactly one of `secret` and `per_user` is required |
 | `invalid_since` | 400 | - | `since` is not an RFC 3339 timestamp |
@@ -617,7 +618,7 @@ A report, not a collection:
 
 - `permissions` are the user's EFFECTIVE grants exactly as the policy engine computes them for the admin listener (`effective_grants`: the user's own and their groups', no ceiling), sorted by resource then verb. Each carries `via`: every role that holds the grant and the binding that reaches the user (`subject_kind` `user` with `group` `null`, or `group` with the group's name). The set of `(verb, resource)` equals the engine's set (a test pins it).
 - A user who is not `active` (`disabled`, `pending`; an erased user keeps its row and shows `disabled`) is denied everything by `authorize`, so `permissions` is empty and `is_operator` false; `status` says why. The roles and bindings routes show what such a user would hold again once enabled.
-- `is_operator` is true when an effective grant is on an `admin:*` resource. Operators holding `read admin:approvals`, `admin:turns`, `admin:agent_runs`, `admin:tasks`, `admin:usage`, `admin:audit` or `admin:conversations` see every user's data: [Who can see a user](#who-can-see-a-user) lists them.
+- `is_operator` is true when an effective grant is on an `admin:*` resource. Operators holding `read admin:approvals`, `admin:turns`, `admin:agent_runs`, `admin:tasks`, `admin:usage`, `admin:audit`, `admin:conversations` or `admin:exports` see every user's data: [Who can see a user](#who-can-see-a-user) lists them.
 - `delegated` lists the access grants of the user as delegate (`target`) and as target (`delegate`), active and past, newest first, at most 200 per side (`truncated` is true when a side has more: use `GET /admin/access-grants?delegate=` or `?target=`). Access grants are what `GET /admin/access-grants` serves under `read admin:access_grants`, so the section is included **only for a caller who holds that read**; for any other caller the key is present and `null`, because the report must not show counterpart usernames, scopes and expiry that the grants route would refuse (the equivalence rule above covers roles, bindings, users and groups, not grants). `api_keys` counts the keys in force (not revoked, not expired) and how many of them are approvals keys and tool-scoped keys; never a key or a name.
 - With `channel_instance`: `ceiling` is `{channel_instance, roles, cap_role, permissions}` (the roles bound to the instance, the protected cap role of an unverified or attested channel or `null`, and the engine's ceiling: those roles' permissions narrowed by the cap) and `effective_on_channel` is `[{verb, resource}]`, the engine's own intersection of the user's grants with it (what the user may do through that channel instance). Both are `null` without it.
 
@@ -643,7 +644,7 @@ A report, not a collection:
 ```
 
 - `delegates` are the access grants whose target is the user, as `GET /admin/access-grants?target=` shows them (in force now; with `all=true` every grant), newest first. It is `null` (the key is present) when the caller lacks `read admin:access_grants`, the grant that route needs: the report never shows what the grants route would refuse.
-- `operators` are the **active** users (disabled, pending and erased users are left out) who see every user's data of some kind by role: bound, directly or through a group, to roles that grant `read` (or `admin`) on at least one of `admin:approvals`, `admin:turns`, `admin:agent_runs`, `admin:tasks`, `admin:usage`, `admin:audit`, `admin:conversations`, or on `admin:*` (the policy engine's own matching decides, so the wildcard covers all seven). `sees` names which of the seven the operator holds (without the `admin:` prefix, in that order); `via` is each role and binding that carries one of them (`subject_kind` `user` with `group` `null`, or `group` with its name), sorted, each once. Ordered by username.
+- `operators` are the **active** users (disabled, pending and erased users are left out) who see every user's data of some kind by role: bound, directly or through a group, to roles that grant `read` (or `admin`) on at least one of `admin:approvals`, `admin:turns`, `admin:agent_runs`, `admin:tasks`, `admin:usage`, `admin:audit`, `admin:conversations`, `admin:exports`, or on `admin:*` (the policy engine's own matching decides, so the wildcard covers all eight). `sees` names which of the eight the operator holds (without the `admin:` prefix, in that order); `via` is each role and binding that carries one of them (`subject_kind` `user` with `group` `null`, or `group` with its name), sorted, each once. Ordered by username.
 - `truncated` is true when more than 500 operators or delegates existed; the lists hold the first 500. The operators part is one query over role permissions, bindings and memberships.
 
 `kubeclaw-admin user watchers <username> [--all]`.
@@ -744,7 +745,7 @@ A delegated object carries `user`: `{"id", "username", "integration"}`. A `?user
 "Who can see user X" has two parts, and `GET /admin/users/:username/watchers` ([above](#get-adminusersusernamewatchers)) answers both in one report:
 
 - **Delegates** (a person granted access to X's data): the access grants onto X, in force now (`all=true`: every grant). They are the same objects as `GET /admin/access-grants?target=<X>&active=true` (`delegate`, `scopes`, `reason`, `granted_by`, `created_at`, `expires_at`, `active`, `grantor_qualifies`). The key is `null` for a caller without `read admin:access_grants`. There is no separate alias route for the grants themselves: that query is the grants route.
-- **Operators**: a holder of `read admin:approvals`, `admin:turns`, `admin:agent_runs`, `admin:tasks`, `admin:usage`, `admin:audit` or `admin:conversations` (or `admin:*`) sees every user's data of that kind without any grant. The report lists the active users who hold one, with the role and binding each came through and which resources they hold. `GET /admin/users/:username/effective-permissions` answers the same for one operator (`is_operator`, and the roles that give each grant).
+- **Operators**: a holder of `read admin:approvals`, `admin:turns`, `admin:agent_runs`, `admin:tasks`, `admin:usage`, `admin:audit`, `admin:conversations` or `admin:exports` (or `admin:*`) sees every user's data of that kind without any grant. The report lists the active users who hold one, with the role and binding each came through and which resources they hold. `GET /admin/users/:username/effective-permissions` answers the same for one operator (`is_operator`, and the roles that give each grant).
 
 `kubeclaw-admin user watchers <X>` prints both parts.
 
@@ -1723,6 +1724,40 @@ Owner. Turns off the caller's notices from one capability. `204` with no body wh
 ### DELETE /v1/notice-grants
 
 Owner. Turns off every one of the caller's notices. `204` with no body whether or not any grant existed. No query parameters and no body.
+
+## Exports
+
+The files a sandbox call left under `/work/out/` are moved to the export bucket and read by export id. The owning user reads their own exports with their own credential (a session or an API key; no `admin:*` grant, and delegated access grants never reach exports); an operator needs `admin:exports`. On the user routes and the content routes, an id that is unknown, belongs to another user, is not `ready` or is past its retention is the one `404 not_found`; the operator's item route shows a row in any state and answers `404` only for an unknown id. A malformed id is `400 invalid_id`. A content read answers `application/octet-stream` with `Content-Length`, `Cache-Control: no-store`, `X-Kubeclaw-Export-Sha256` and `X-Kubeclaw-Export-Path` (RFC 5987), takes a read permit (`429 rate_limited` with `Retry-After: 1` when the replica or the caller holds too many reads), writes its audit row before the first byte, and answers `502 bad_gateway` when the bucket fails before the first byte. The bytes are verified as they stream: a mismatch ends the connection early. `HEAD` is `405`. Exports are off unless the bucket is configured; the lists are then empty and an id is `404`.
+
+An item is `{id, path, size, sha256, run_id, sandbox, created_at, expires_at, anchor, capability}`; the operator item adds `status` (`uploading`, `ready` or `erasing`) and `user`. The lists take `limit` and `cursor`, newest first, and the filters `task`, `run` (the run whose call moved the file; `400 invalid_run`) and `turn`; the operator list adds `user`, `capability` and `status`.
+
+### GET /v1/exports
+
+Owner. The caller's own `ready` exports within retention, newest first, with the filters `task`, `run` and `turn`.
+
+### GET /v1/exports/:id
+
+Owner. One of the caller's own readable exports (metadata).
+
+### GET /v1/exports/:id/content
+
+Owner. The bytes of one of the caller's own readable exports. Not subject to the 30 second request timeout; a read that makes no progress for 30 seconds is ended.
+
+### GET /admin/exports
+
+Grant `admin:exports`, read. Every export, every status unless `status` narrows it, with the filters `user` (a username; `404` when unknown), `task`, `run`, `turn`, `capability` and `status` (`400 invalid_status`).
+
+### GET /admin/exports/:id
+
+Grant `admin:exports`, read. One export in any status, or `404`.
+
+### GET /admin/exports/:id/content
+
+Grant `admin:exports`, read. The bytes of one `ready` export; the read is audited (`read`, via `admin`).
+
+### DELETE /admin/exports/:id
+
+Grant `admin:exports`, admin. `204`: the row goes to `erasing` with its path replaced by `[erased]` and the sweep deletes the object; audited (verb `delete`, via `admin`). A repeated or unknown id is `204` too, because the row is deleted after the sweep and a gone id cannot be told from one that never existed. Users have no delete.
 
 ## Activity
 

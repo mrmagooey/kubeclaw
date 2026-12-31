@@ -113,6 +113,7 @@ fn manifest(s: &Sb) -> SandboxManifest {
         warm: s.warm.clone(),
         run_as: None,
         volumes: vec![],
+        export: true,
     }
 }
 

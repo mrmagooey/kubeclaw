@@ -57,6 +57,11 @@ pub struct Uses {
     /// gateway target, so `is_empty` ignores it like `tasks`: declaring `notices` alone mints no turn delegation.
     #[serde(default, skip_serializing_if = "is_false")]
     pub notices: bool,
+    /// May read, list and delete the files its own background work left under `/work/out` through `GET /v1/exports`
+    /// (docs/specs/2026-12-30-v2-run-file-export.md; capability manifests only). Omitted from the serialised JSONB when false. NOT a
+    /// gateway target, so `is_empty` ignores it like `tasks`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exports: bool,
     /// The operator's model-spend ceiling for every task this capability creates (capability manifests only; the
     /// tool schema refuses it). A capability may only narrow it with `budget` in its task metadata. Omitted from the
     /// serialised JSONB when absent. Not a gateway target, so `is_empty` ignores it like `tasks`.
@@ -204,7 +209,7 @@ impl Uses {
         self.agents.iter().find(|a| a.profile() == profile)
     }
 
-    /// `attachments` and `agents` count (each is a gateway target); `tasks` and `notices` do not.
+    /// `attachments` and `agents` count (each is a gateway target); `tasks`, `notices` and `exports` do not.
     pub fn is_empty(&self) -> bool {
         !self.llm && !self.embeddings && !self.chat && !self.attachments && self.agents.is_empty() && self.capabilities.is_empty()
     }

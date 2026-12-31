@@ -373,6 +373,7 @@ async fn sandbox_world(network: &str, credentials: &[&str], classes: &[&str]) ->
                     warm: None,
                     run_as: None,
                     volumes,
+                    export: true,
                 },
             )
             .await

@@ -563,3 +563,17 @@ crates/coordinator/src/metrics.rs capability_notices
 crates/coordinator/src/gateway/* capability_notices
 crates/capability-sdk/src/gateway.rs capability_notices
 reference/capability-echo/* capability_notices
+# docs/specs/2026-12-30-v2-run-file-export.md: run file export. The e2e overlay turns exports on for every warm sandbox call (clear before,
+# move after), so the move selects the warm sandbox families too; crates/coordinator/src/export/ stays unmapped (@full): every coordinator of
+# the overlay reads its configuration at startup.
+e2e/manifests/garage.yaml run_file_export install_render
+deploy/components/exports/* run_file_export install_render
+crates/coordinator/src/turn/warm_out.rs run_file_export warm_sandboxes task_workspaces sandbox_exec managed_volumes
+crates/exec/* run_file_export
+crates/coordinator/src/gateway/export*.rs run_file_export capability_background_runs
+crates/coordinator/src/admin/export_routes.rs run_file_export
+crates/coordinator/src/task/export_sweep.rs run_file_export
+crates/store/src/run_export.rs run_file_export
+crates/store/src/principal_erase.rs run_file_export
+crates/store/src/retention.rs run_file_export
+crates/store/migrations/0133_run_exports.sql @full

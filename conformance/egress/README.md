@@ -95,7 +95,9 @@ What any plane (N3 Envoy) must honour without editing a case:
   `kubeclaw_broker_token_rejections_total{reason}`, `kubeclaw_broker_dns_denied_total` and
   `kubeclaw_broker_tunnels_active`; **`audit_lines`** must keep the `kubeclaw-broker: audit ` and
   `kubeclaw-broker: tunnel_audit ` prefixes and field formats.
-- **Response framing** (chunked) is pinned for the Rust plane by the range-entry cases.
+- **Response framing**: an upstream's `content-length` is relayed and frames the body (`path_response_headers_stripped`);
+  a reply without one is chunked. A 204 never carries one, whatever the upstream sent (`path_204_reply_carries_no_content_length`;
+  Envoy's HTTP/1 codec drops it, the Rust plane does not relay it).
 - **Concurrent start:** `entry_ids_isolate_parallel_cases` starts two planes at once; `start` must support that.
 - **One test binary per plane.** `EVENTS` and `LOG_LINES` are process-global and keyed by entry id, so each plane's
   tests live in their own `tests/*.rs`.
