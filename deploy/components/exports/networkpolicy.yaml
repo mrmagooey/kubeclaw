@@ -1,6 +1,17 @@
-# Coordinator egress to the export bucket: one address, one port. Additive to coordinator-egress (not patched).
-# REPLACE the CIDR (192.0.2.0/24 is a documentation range that matches nothing real) with the object store's address, a /32 for one
-# host, and the port with the endpoint's port. The coordinator never needs any other destination for this feature.
+# Coordinator egress to the export bucket: one destination, one port. Additive to coordinator-egress (not patched).
+# REPLACE the destination and the port (the endpoint's port in coordinator-env.yaml) before use; the coordinator never needs any other
+# destination for this feature.
+#  - A store OUTSIDE the cluster: keep the ipBlock and replace 192.0.2.0/24 (a documentation range that matches nothing real) with its
+#    address, a /32 for one host. An ipBlock never matches an in-cluster Service (a ClusterIP is translated before policy is evaluated,
+#    and Cilium applies no CIDR rule to cluster pods).
+#  - A store INSIDE the cluster: replace the ipBlock peer with ONE peer carrying both selectors (two peers would be an OR), for example
+#        - namespaceSelector:
+#            matchLabels:
+#              kubernetes.io/metadata.name: storage
+#          podSelector:
+#            matchLabels:
+#              app: garage
+#    and use the pod port, not the Service port, when they differ.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

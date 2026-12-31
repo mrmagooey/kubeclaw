@@ -13,7 +13,7 @@ spec:
             # REPLACE the endpoint, region and bucket with your object store's (the endpoint's address and port must match
             # networkpolicy.yaml). Plain http is accepted only for an in-cluster or private address.
             - name: KUBECLAW_EXPORT_S3_ENDPOINT
-              value: "http://object-store.example.svc:3900"
+              value: "http://object-store.example.com:3900"
             - name: KUBECLAW_EXPORT_S3_REGION
               value: "REPLACE-region"
             - name: KUBECLAW_EXPORT_S3_BUCKET

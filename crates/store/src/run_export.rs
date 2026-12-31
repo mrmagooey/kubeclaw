@@ -17,6 +17,9 @@ pub const ANCHOR_MAX_FILES: i64 = 1000;
 /// The path an erased row keeps (the file name is user data and goes with the export).
 pub const ERASED_PATH: &str = "[erased]";
 
+/// The path an expired row keeps (the sweep tells expiry from an erase by it, for its metric).
+pub const EXPIRED_PATH: &str = "[expired]";
+
 /// What an export belongs to: the task, the agent run, or the live chat turn whose call left the file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -553,7 +556,7 @@ pub async fn expire(pool: &PgPool, retain: Duration, limit: i64) -> anyhow::Resu
     let r = sqlx::query(&sql)
         .bind(retain)
         .bind(limit)
-        .bind(ERASED_PATH)
+        .bind(EXPIRED_PATH)
         .execute(pool)
         .await?;
     Ok(r.rows_affected())
@@ -566,7 +569,8 @@ pub async fn stale_uploading(
     limit: i64,
 ) -> anyhow::Result<Vec<ExportRow>> {
     let rows: Vec<Row> = sqlx::query_as(&format!(
-        "{} WHERE e.state = 'uploading' AND e.created_at < now() - $1 ORDER BY e.created_at, e.id LIMIT $2",
+        "{} WHERE e.state = 'uploading' AND e.created_at < now() - $1 AND (e.sweep_after IS NULL OR e.sweep_after <= now()) \
+         ORDER BY e.sweep_after NULLS FIRST, e.created_at, e.id LIMIT $2",
         select_plain()
     ))
     .bind(older_than)
@@ -579,7 +583,8 @@ pub async fn stale_uploading(
 /// Sweep step 3: up to `limit` `erasing` rows, oldest first.
 pub async fn erasing(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<ExportRow>> {
     let rows: Vec<Row> = sqlx::query_as(&format!(
-        "{} WHERE e.state = 'erasing' ORDER BY e.created_at, e.id LIMIT $1",
+        "{} WHERE e.state = 'erasing' AND (e.sweep_after IS NULL OR e.sweep_after <= now()) \
+         ORDER BY e.sweep_after NULLS FIRST, e.created_at, e.id LIMIT $1",
         select_plain()
     ))
     .bind(limit)
@@ -598,13 +603,46 @@ pub async fn delete_row(pool: &PgPool, id: Uuid, state: &str) -> anyhow::Result<
     Ok(r.rows_affected() == 1)
 }
 
-/// `(bytes, objects)` over `uploading` and `ready` rows (the gauges).
+/// `(bytes, objects)` over `uploading` and `ready` rows (the caps' view).
 pub async fn stored_totals(pool: &PgPool) -> anyhow::Result<(i64, i64)> {
     Ok(sqlx::query_as(
         "SELECT COALESCE(sum(size), 0)::bigint, count(*) FROM run_export WHERE state IN ('uploading', 'ready')",
     )
     .fetch_one(pool)
     .await?)
+}
+
+/// `(bytes, objects)` over every row whose object may still be in the bucket: `erasing` rows too (the gauges).
+pub async fn held_totals(pool: &PgPool) -> anyhow::Result<(i64, i64)> {
+    Ok(
+        sqlx::query_as("SELECT COALESCE(sum(size), 0)::bigint, count(*) FROM run_export")
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+/// A bucket call for this row failed: count it and push the next attempt back (60 s doubling, at most an hour), by the database clock.
+/// `state` guards against a row that changed state meanwhile.
+pub async fn note_sweep_failure(pool: &PgPool, id: Uuid, state: &str) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE run_export SET sweep_attempts = sweep_attempts + 1, \
+             sweep_after = now() + make_interval(secs => least(3600.0, 60.0 * power(2, least(sweep_attempts, 10)))) \
+         WHERE id = $1 AND state = $2",
+    )
+    .bind(id)
+    .bind(state)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Rows the sweep is backing off from (the gauge).
+pub async fn backed_off(pool: &PgPool) -> anyhow::Result<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT count(*) FROM run_export WHERE sweep_after > now()")
+            .fetch_one(pool)
+            .await?,
+    )
 }
 
 /// Every row, whatever its state (the startup warning when exports are switched off while rows remain).

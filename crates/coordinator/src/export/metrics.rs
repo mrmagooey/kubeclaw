@@ -28,8 +28,12 @@ static OBJECTS: Gauge = Gauge::new(
 );
 static SWEPT: CounterVec = CounterVec::new(
     "kubeclaw_export_sweep_deleted_total",
-    "Export rows the sweep took out, by reason: expired, erased, deleted or reclaimed.",
+    "Export rows the sweep took out, by reason: expired, erased or reclaimed.",
     &["reason"],
+);
+static BACKED_OFF: Gauge = Gauge::new(
+    "kubeclaw_export_sweep_backed_off",
+    "Export rows the sweep is backing off from after their object could not be removed (set by the leader sweep).",
 );
 static SWEEP_FAILURES: Counter = Counter::new(
     "kubeclaw_export_sweep_failures_total",
@@ -62,6 +66,10 @@ pub fn set_stored(bytes: i64, objects: i64) {
     OBJECTS.set(objects as f64);
 }
 
+pub fn set_backed_off(rows: i64) {
+    BACKED_OFF.set(rows as f64);
+}
+
 pub fn record_sweep(reason: &'static str, n: u64) {
     SWEPT.add(&[reason], n);
 }
@@ -87,6 +95,7 @@ pub fn render(out: &mut String) {
     OBJECTS.render(out);
     SWEPT.render(out);
     SWEEP_FAILURES.render(out);
+    BACKED_OFF.render(out);
     READS.render(out);
     AVAILABLE.render(out);
 }
@@ -107,6 +116,7 @@ mod tests {
             ("kubeclaw_export_objects", "gauge"),
             ("kubeclaw_export_sweep_deleted_total", "counter"),
             ("kubeclaw_export_sweep_failures_total", "counter"),
+            ("kubeclaw_export_sweep_backed_off", "gauge"),
             ("kubeclaw_export_reads_total", "counter"),
             ("kubeclaw_export_storage_available", "gauge"),
         ] {

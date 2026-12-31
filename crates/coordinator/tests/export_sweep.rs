@@ -313,7 +313,11 @@ async fn a_failed_delete_keeps_the_row_and_counts() {
     let r2 = export_sweep::sweep_once(&w.deps).await.unwrap();
     assert!(r2.failures >= 1, "{r2:?}");
     assert_eq!(state(&w, multi).await.as_deref(), Some("erasing"));
-    // The next pass finishes everything.
+    // Once the backoff lapses, the next pass finishes everything.
+    sqlx::query("UPDATE run_export SET sweep_after = now() - interval '1 second'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
     let r3 = export_sweep::sweep_once(&w.deps).await.unwrap();
     assert_eq!(r3.failures, 0, "{r3:?}");
     assert_eq!(rows(&w).await, 0);
@@ -408,4 +412,132 @@ async fn gauges_follow_the_rows() {
     export_sweep::sweep_once(&w.deps).await.unwrap();
     assert_eq!(metric("kubeclaw_export_objects "), 4.0);
     let _ = e;
+}
+
+/// Seeds `n` erasing rows whose delete the bucket always refuses, oldest first.
+async fn refused_rows(w: &W, n: usize) -> Vec<Uuid> {
+    let mut ids = vec![];
+    for i in 0..n {
+        let (id, key) = seed(w, &Anchor::Turn(format!("bad-{i}")), "b", true).await;
+        run_export::mark_erasing(&w.pool, id).await.unwrap();
+        age(w, id, 3600 + 100 * (n - i) as i64).await;
+        w.mem.refuse_key(&key);
+        ids.push(id);
+    }
+    ids
+}
+
+#[tokio::test]
+async fn refused_rows_never_hold_up_a_newer_erasure() {
+    let _s = SERIAL.lock().await;
+    let w = world().await;
+    let bad = refused_rows(&w, 6).await;
+    let (newer, key) = seed(&w, &Anchor::Turn("new".into()), "n", true).await;
+    run_export::mark_erasing(&w.pool, newer).await.unwrap();
+    let r1 = export_sweep::sweep_once(&w.deps).await.unwrap();
+    assert_eq!(r1.failures, 6, "{r1:?}");
+    assert_eq!(
+        r1.deleted, 1,
+        "the newer row went in the first pass: {r1:?}"
+    );
+    assert_eq!(state(&w, newer).await, None);
+    assert!(!w.mem.objects().contains_key(&key));
+    for id in &bad {
+        assert_eq!(state(&w, *id).await.as_deref(), Some("erasing"));
+    }
+    assert_eq!(metric("kubeclaw_export_sweep_backed_off "), 6.0);
+    // Backed off: the next pass does not touch them (no bucket call), and the gauges still count their objects.
+    let before = w.mem.calls().len();
+    let r2 = export_sweep::sweep_once(&w.deps).await.unwrap();
+    assert_eq!(r2, ExportSweepReport::default());
+    assert_eq!(w.mem.calls().len(), before);
+    assert_eq!(metric("kubeclaw_export_objects "), 6.0);
+    // Once the backoff lapses they are tried again, and a lifted refusal lets them go.
+    sqlx::query("UPDATE run_export SET sweep_after = now() - interval '1 second'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let r3 = export_sweep::sweep_once(&w.deps).await.unwrap();
+    assert_eq!(r3.failures, 6, "{r3:?}");
+    let attempts: i32 = sqlx::query_scalar("SELECT min(sweep_attempts) FROM run_export")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts, 2);
+}
+
+#[tokio::test]
+async fn a_transport_outage_gives_up_early_and_costs_no_backoff() {
+    let _s = SERIAL.lock().await;
+    let w = world().await;
+    for i in 0..8 {
+        let (id, _) = seed(&w, &Anchor::Turn(format!("t{i}")), "x", true).await;
+        run_export::mark_erasing(&w.pool, id).await.unwrap();
+    }
+    w.mem.set_unreachable(true);
+    let before = w.mem.calls().len();
+    let r = export_sweep::sweep_once(&w.deps).await.unwrap();
+    assert_eq!(r.deleted, 0);
+    assert_eq!(r.failures, 5, "the pass gave up after five: {r:?}");
+    assert_eq!(w.mem.calls().len() - before, 5);
+    assert_eq!(rows(&w).await, 8);
+    let backed: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM run_export WHERE sweep_after IS NOT NULL")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(backed, 0, "an outage says nothing about the rows");
+    w.mem.set_unreachable(false);
+    let r = export_sweep::sweep_once(&w.deps).await.unwrap();
+    assert_eq!(r.deleted, 8, "{r:?}");
+}
+
+#[tokio::test]
+async fn deleted_objects_are_counted_by_why_they_went() {
+    let _s = SERIAL.lock().await;
+    let w = world().await;
+    let get = |r: &str| {
+        metric(&format!(
+            "kubeclaw_export_sweep_deleted_total{{reason=\"{r}\"}} "
+        ))
+    };
+    let (e0, x0, c0) = (get("erased"), get("expired"), get("reclaimed"));
+    let (erased, _) = seed(&w, &Anchor::Turn("a".into()), "a", true).await;
+    run_export::mark_erasing(&w.pool, erased).await.unwrap();
+    let (old, _) = seed(&w, &Anchor::Turn("b".into()), "b", true).await;
+    age(&w, old, RETAIN.as_secs() as i64 + 60).await;
+    let (stale, _) = seed(&w, &Anchor::Turn("c".into()), "c", false).await;
+    age(&w, stale, 20 * 60).await;
+    export_sweep::sweep_once(&w.deps).await.unwrap();
+    assert_eq!(
+        (
+            get("erased") - e0,
+            get("expired") - x0,
+            get("reclaimed") - c0
+        ),
+        (1.0, 1.0, 1.0)
+    );
+}
+
+#[tokio::test]
+async fn a_failed_pass_counts_once_and_a_demoted_replica_zeroes_its_gauges() {
+    let _s = SERIAL.lock().await;
+    let w = world().await;
+    let (id, _) = seed(&w, &Anchor::Turn("a".into()), "a", true).await;
+    run_export::mark_erasing(&w.pool, id).await.unwrap();
+    export_sweep::sweep_once(&w.deps).await.unwrap();
+    let (gone, _) = seed(&w, &Anchor::Turn("b".into()), "b", true).await;
+    run_export::mark_erasing(&w.pool, gone).await.unwrap();
+    let before = metric("kubeclaw_export_sweep_failures_total ");
+    w.mem.fail_next("delete");
+    export_sweep::sweep_once(&w.deps).await.unwrap();
+    assert_eq!(
+        metric("kubeclaw_export_sweep_failures_total ") - before,
+        1.0
+    );
+    assert_eq!(metric("kubeclaw_export_objects "), 1.0);
+    let follower = deps_with(&w.pool, &w.exports, LeaderGate::follower());
+    export_sweep::tick(&follower).await;
+    assert_eq!(metric("kubeclaw_export_objects "), 0.0);
+    assert_eq!(metric("kubeclaw_export_stored_bytes "), 0.0);
 }

@@ -111,6 +111,7 @@ mod tests {
             ("kubeclaw_export_objects", "gauge"),
             ("kubeclaw_export_sweep_deleted_total", "counter"),
             ("kubeclaw_export_sweep_failures_total", "counter"),
+            ("kubeclaw_export_sweep_backed_off", "gauge"),
             ("kubeclaw_export_reads_total", "counter"),
             ("kubeclaw_export_storage_available", "gauge"),
             ("kubeclaw_loop_passes_total", "counter"),

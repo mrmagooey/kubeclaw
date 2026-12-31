@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 pub use config::ExportConfig;
-pub use store::{ExportStore, PartTag, StoreError};
+pub use store::{ExportStore, PartTag, StoreError, Unreachable};
 
 /// The deadline of one probe.
 pub const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);

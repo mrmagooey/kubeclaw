@@ -29,6 +29,48 @@ impl std::fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+/// The marker of a failure that says nothing about one object: the bucket could not be reached (the in-memory store raises it for tests).
+#[derive(Debug)]
+pub struct Unreachable;
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the bucket is unreachable")
+    }
+}
+
+impl std::error::Error for Unreachable {}
+
+impl StoreError {
+    /// True for a failure of the connection to the bucket (connect, timeout, a 5xx answer): another object would fail the same way.
+    /// A refusal that names one object (403, Object Lock, a bad key) is not.
+    pub fn is_transport(&self) -> bool {
+        let StoreError::Other(e) = self else {
+            return false;
+        };
+        e.chain().any(|c| {
+            if c.is::<Unreachable>() {
+                return true;
+            }
+            match c.downcast_ref::<reqwest::Error>() {
+                Some(r) => {
+                    r.is_connect()
+                        || r.is_timeout()
+                        || r.is_request()
+                        || r.status().is_some_and(|s| s.is_server_error())
+                }
+                None => false,
+            }
+        }) || {
+            // object_store's retry layer reports exhausted retries and server answers as text only.
+            let t = format!("{e:#}");
+            t.contains("error sending request")
+                || t.contains("timed out")
+                || t.contains("Server error")
+        }
+    }
+}
+
 /// The tag a part upload returned (the part's ETag on S3), kept in upload order for `complete_multipart`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartTag(pub String);

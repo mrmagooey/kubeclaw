@@ -163,11 +163,20 @@ EXPORT_ENV = (
 )
 EXPORT_EGRESS = (
     f"{{{{- if {_EXPORTS}.enabled }}}}\n"
+    f"{{{{- if not (or {_EXPORTS}.egress.cidr {_EXPORTS}.egress.to) }}}}\n"
+    '{{- fail "coordinator.exports.egress.cidr or coordinator.exports.egress.to is required when coordinator.exports.enabled" }}\n'
+    "{{- end }}\n"
     "  - ports:\n"
     f"    - port: {{{{ {_EXPORTS}.egress.port | int }}}}\n"
     "      protocol: TCP\n"
-    "    to:\n    - ipBlock:\n"
-    f'        cidr: {{{{ required "coordinator.exports.egress.cidr is required when coordinator.exports.enabled" {_EXPORTS}.egress.cidr | quote }}}}\n'
+    "    to:\n"
+    f"{{{{- with {_EXPORTS}.egress.cidr }}}}\n"
+    "    - ipBlock:\n"
+    "        cidr: {{ . | quote }}\n"
+    "{{- end }}\n"
+    f"{{{{- with {_EXPORTS}.egress.to }}}}\n"
+    "{{- toYaml . | nindent 4 }}\n"
+    "{{- end }}\n"
     "{{- end }}\n"
 )
 

@@ -112,7 +112,9 @@ allowed = re.compile(
     r"|include \"kubeclaw\.broker\.(?:podBinding|jobRegistryGrace)\" \. \| quote"
     r"|required \"coordinator\.exports\.[A-Za-z0-9.]+ is required when coordinator\.exports\.enabled\" \.Values\.coordinator\.exports\.[A-Za-z0-9.]+ \| quote"
     r"|\.Values\.coordinator\.exports\.(?:credentialsSecret \| quote|egress\.port \| int|[A-Za-z]+ \| int64 \| quote)"
-    r"|with \.Values\.coordinator\.exports\.s3\.prefix|if ne \(toString \.Values\.coordinator\.exports\.[A-Za-z]+\) \"\""
+    r"|with \.Values\.coordinator\.exports\.(?:s3\.prefix|egress\.cidr|egress\.to)|if not \(or \.Values\.coordinator\.exports\.egress\.cidr \.Values\.coordinator\.exports\.egress\.to\)"
+    r"|fail \"coordinator\.exports\.egress\.cidr or coordinator\.exports\.egress\.to is required when coordinator\.exports\.enabled\"|toYaml \. \| nindent 4"
+    r"|if ne \(toString \.Values\.coordinator\.exports\.[A-Za-z]+\) \"\""
     r"|\.Release\.Namespace(?: \| quote)?"
     r"|\.Values\.(?:image|network|postgres\.storage|oidc|broker\.catalogJson)\b.*"
     r") -?\}\}$"
@@ -227,13 +229,16 @@ else
   fails extraenv-ha-drain 'KUBECLAW_COORDINATOR_DRAIN_SECONDS is already set by the chart: use coordinator.ha' --set coordinator.extraEnv[0].name=KUBECLAW_COORDINATOR_DRAIN_SECONDS --set coordinator.extraEnv[0].value=x
   fails extraenv-ha-podip 'KUBECLAW_POD_IP is already set by the chart: use coordinator.ha' --set coordinator.extraEnv[0].name=KUBECLAW_POD_IP --set coordinator.extraEnv[0].value=x
   EXP=(--set coordinator.exports.enabled=true --set coordinator.exports.s3.endpoint=http://garage.storage.svc:3900 --set coordinator.exports.s3.region=garage --set coordinator.exports.s3.bucket=exports --set coordinator.exports.egress.cidr=10.20.30.40/32)
+  EXPS=(--set coordinator.exports.enabled=true --set coordinator.exports.s3.endpoint=http://garage.storage.svc:3900 --set coordinator.exports.s3.region=garage --set coordinator.exports.s3.bucket=exports --set 'coordinator.exports.egress.to[0].namespaceSelector.matchLabels.kubernetes\.io/metadata\.name=storage' --set coordinator.exports.egress.to[0].podSelector.matchLabels.app=garage)
   render exports "${EXP[@]}"; check "helm template (coordinator.exports.enabled)" $?
   render exportscaps "${EXP[@]}" --set coordinator.exports.s3.prefix=inst1 --set coordinator.exports.credentialsSecret=my-keys --set coordinator.exports.fileMaxBytes=2147483648 --set coordinator.exports.principalMaxBytes=0 --set coordinator.exports.retainSeconds=86400 --set coordinator.exports.egress.port=9000; check "helm template (exports, caps, secret, port)" $?
+  render exportssel "${EXPS[@]}"; check "helm template (exports, in-cluster selector peer)" $?
+  render exportsboth "${EXPS[@]}" --set coordinator.exports.egress.cidr=10.20.30.40/32; check "helm template (exports, selector peer and cidr)" $?
   render exportsoff --set coordinator.exports.enabled=false --set coordinator.exports.s3.endpoint=http://x:1 --set coordinator.exports.egress.cidr=10.0.0.1/32; check "helm template (exports off, exports values ignored)" $?
   fails exports-endpoint 'coordinator.exports.s3.endpoint is required' --set coordinator.exports.enabled=true --set coordinator.exports.s3.region=r --set coordinator.exports.s3.bucket=b --set coordinator.exports.egress.cidr=10.0.0.1/32
   fails exports-region 'coordinator.exports.s3.region is required' --set coordinator.exports.enabled=true --set coordinator.exports.s3.endpoint=http://x:1 --set coordinator.exports.s3.bucket=b --set coordinator.exports.egress.cidr=10.0.0.1/32
   fails exports-bucket 'coordinator.exports.s3.bucket is required' --set coordinator.exports.enabled=true --set coordinator.exports.s3.endpoint=http://x:1 --set coordinator.exports.s3.region=r --set coordinator.exports.egress.cidr=10.0.0.1/32
-  fails exports-cidr 'coordinator.exports.egress.cidr is required' --set coordinator.exports.enabled=true --set coordinator.exports.s3.endpoint=http://x:1 --set coordinator.exports.s3.region=r --set coordinator.exports.s3.bucket=b
+  fails exports-cidr 'coordinator.exports.egress.cidr or coordinator.exports.egress.to is required' --set coordinator.exports.enabled=true --set coordinator.exports.s3.endpoint=http://x:1 --set coordinator.exports.s3.region=r --set coordinator.exports.s3.bucket=b
   fails extraenv-exports 'KUBECLAW_EXPORT_S3_BUCKET is already set by the chart' --set coordinator.extraEnv[0].name=KUBECLAW_EXPORT_S3_BUCKET --set coordinator.extraEnv[0].value=x
   fails extraegress-not-a-list 'broker.extraEgress must be a list' --set-string broker.extraEgress=oops
   fails podcidr-empty 'network.podCIDR must be set' --set broker.publicHttpsEgress=true --set network.podCIDR=
@@ -440,6 +445,13 @@ check("exports caps: strings of whole numbers (no exponent), 0 kept, prefix and 
       and ec["KUBECLAW_EXPORT_S3_ACCESS_KEY_ID"]["valueFrom"]["secretKeyRef"]["name"] == "my-keys" and "KUBECLAW_EXPORT_TASK_MAX_BYTES" not in ec, str(ec))
 check("exports port: the egress rule follows egress.port",
       {"ports": [{"port": 9000, "protocol": "TCP"}], "to": [{"ipBlock": {"cidr": "10.20.30.40/32"}}]} in egress_rules(exc))
+sel_peer = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "storage"}}, "podSelector": {"matchLabels": {"app": "garage"}}}
+exs, exb = load("exportssel"), load("exportsboth")
+check("exports selector form: one rule, TCP 3900, the single peer carrying both selectors, no ipBlock",
+      {"ports": [{"port": 3900, "protocol": "TCP"}], "to": [sel_peer]} in egress_rules(exs)
+      and len(egress_rules(exs)) == len(egress_rules(d)) + 1, str(egress_rules(exs)))
+check("exports selector and cidr: both peers in the one rule",
+      {"ports": [{"port": 3900, "protocol": "TCP"}], "to": [{"ipBlock": {"cidr": "10.20.30.40/32"}}, sel_peer]} in egress_rules(exb), str(egress_rules(exb)))
 check("exports: no rendered object carries an access key value",
       "secret-access-key" not in json.dumps([v for k, v in ex.items() if not k.startswith("Deployment/")]))
 

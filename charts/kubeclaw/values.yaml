@@ -73,9 +73,19 @@ coordinator:
     principalMaxBytes: ""
     totalMaxBytes: ""
     retainSeconds: ""
-    # The one egress rule the coordinator gets for the bucket: TCP egress.port to egress.cidr (required when enabled).
+    # The one egress rule the coordinator gets for the bucket: TCP `egress.port` to the peers below, nothing else. Set the port to the port
+    # of s3.endpoint (the chart does not check that they agree; 3900 is Garage's S3 port, an https endpoint is usually 443).
+    # - `cidr`: an address block for a store OUTSIDE the cluster (a /32 for one host). It never matches an in-cluster Service: a ClusterIP is
+    #   translated before policy is evaluated, and Cilium applies no CIDR rule to cluster pods.
+    # - `to`: NetworkPolicy peers (a list, as in broker.extraEgress) for a store INSIDE the cluster, for example
+    #     to:
+    #       - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: storage}}
+    #         podSelector: {matchLabels: {app: garage}}
+    #   one peer carrying both selectors; two peers would be an OR.
+    # At least one of the two is required when enabled; both may be set.
     egress:
       cidr: ""
+      to: []
       port: 3900
 
 broker:

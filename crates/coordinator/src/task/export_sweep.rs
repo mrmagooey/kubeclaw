@@ -55,10 +55,16 @@ pub struct ExportSweepReport {
 /// The task tick's entry: when this process is the leader and the sweep is due, it runs in its own bounded task (panics caught), so a
 /// slow bucket never delays the tick. A follower returns before the timer is consumed, so it sweeps at once when promoted.
 pub async fn tick(deps: &Arc<TurnDeps>) {
-    if deps.turn_control.exports().is_none()
-        || !deps.background.singletons().gate().is_leader()
-        || !deps.background.export_sweep_due(EVERY)
-    {
+    if deps.turn_control.exports().is_none() {
+        return;
+    }
+    if !deps.background.singletons().gate().is_leader() {
+        // The gauges are the leader's: a replica that lost leadership must not keep exporting its last values.
+        metrics::set_stored(0, 0);
+        metrics::set_backed_off(0);
+        return;
+    }
+    if !deps.background.export_sweep_due(EVERY) {
         return;
     }
     let deps = deps.clone();
@@ -70,7 +76,7 @@ pub async fn tick(deps: &Arc<TurnDeps>) {
             Ok(Ok(Ok(r))) if r == ExportSweepReport::default() => {}
             Ok(Ok(Ok(r))) => tracing::info!(report = ?r, "export sweep"),
             Ok(Ok(Err(e))) => {
-                metrics::record_sweep_failure();
+                // `sweep_once` has counted the failed pass.
                 tracing::error!(error = ?e, "the export sweep failed");
             }
             Ok(Err(_)) => {
@@ -118,27 +124,40 @@ async fn run_steps(
             break;
         }
     }
-    metrics::record_sweep("expired", report.expired);
     if exports.available() && deps.background.singletons().gate().verify().await {
         let stale = run_export::stale_uploading(&deps.pool, RECLAIM_AGE, DELETE_BATCH).await?;
         let (done, failed) = finish_rows(deps, exports, stale, "uploading").await;
         report.reclaimed += done;
         report.failures += failed;
-        metrics::record_sweep("reclaimed", done);
     }
     if exports.available() && deps.background.singletons().gate().verify().await {
         let erasing = run_export::erasing(&deps.pool, DELETE_BATCH).await?;
         let (done, failed) = finish_rows(deps, exports, erasing, "erasing").await;
         report.deleted += done;
         report.failures += failed;
-        metrics::record_sweep("deleted", done);
     }
-    let (bytes, objects) = run_export::stored_totals(&deps.pool).await?;
+    let (bytes, objects) = run_export::held_totals(&deps.pool).await?;
     metrics::set_stored(bytes, objects);
+    metrics::set_backed_off(run_export::backed_off(&deps.pool).await?);
     Ok(())
 }
 
+/// The metric reason of a finished row: a stale upload is `reclaimed`; an `erasing` row is `expired` (the retention mark) or `erased`.
+fn reason(row: &ExportRow) -> &'static str {
+    if row.state == "uploading" {
+        "reclaimed"
+    } else if row.path == run_export::EXPIRED_PATH {
+        "expired"
+    } else {
+        "erased"
+    }
+}
+
 /// Takes each row's object out of the bucket, then the row. Returns `(rows finished, rows kept for the next pass)`.
+///
+/// A refusal that names one object (403, an object lock) backs that row off (`note_sweep_failure`) and the pass moves on to the next row,
+/// so a few undeletable rows never hold up newer ones. A failure of the connection to the bucket (or a row that ran out of time) says
+/// nothing about the row: the pass gives up after [`GIVE_UP_AFTER`] of those in a row and the rows are tried again at the next pass.
 async fn finish_rows(
     deps: &Arc<TurnDeps>,
     exports: &Exports,
@@ -150,22 +169,33 @@ async fn finish_rows(
         if streak >= GIVE_UP_AFTER {
             break;
         }
-        match tokio::time::timeout(ROW_BUDGET, remove_object(exports, &row)).await {
+        let transport = match tokio::time::timeout(ROW_BUDGET, remove_object(exports, &row)).await {
             Ok(Ok(())) => {
                 streak = 0;
                 match run_export::delete_row(&deps.pool, row.id, state).await {
-                    Ok(_) => done += 1,
+                    Ok(_) => {
+                        done += 1;
+                        metrics::record_sweep(reason(&row), 1);
+                    }
                     Err(e) => {
                         failed += 1;
                         tracing::warn!(error = ?e, "an export row could not be deleted; it stays for the next pass");
                     }
                 }
+                continue;
             }
-            Ok(Err(_)) | Err(_) => {
-                // The error text can carry a response body, so only the fact is logged.
-                streak += 1;
-                failed += 1;
-                tracing::warn!(export = %row.id, state, "an export object could not be removed; its row stays for the next pass");
+            Ok(Err(e)) => e.is_transport(),
+            Err(_) => true,
+        };
+        // The error text can carry a response body, so only the fact is logged.
+        failed += 1;
+        tracing::warn!(export = %row.id, state, transport, "an export object could not be removed; its row stays for the next pass");
+        if transport {
+            streak += 1;
+        } else {
+            streak = 0;
+            if let Err(e) = run_export::note_sweep_failure(&deps.pool, row.id, state).await {
+                tracing::warn!(error = ?e, "an export row's backoff could not be recorded");
             }
         }
     }

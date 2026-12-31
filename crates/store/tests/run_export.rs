@@ -715,7 +715,7 @@ async fn expire_marks_only_past_retention() {
     for id in [a, turn] {
         assert_eq!(
             state_and_path(&w, id).await,
-            ("erasing".into(), "[erased]".into())
+            ("erasing".into(), "[expired]".into())
         );
     }
     for id in [b, c] {

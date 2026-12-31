@@ -19,6 +19,10 @@ struct Inner {
     calls: Vec<&'static str>,
     fail: HashSet<&'static str>,
     next_upload: u64,
+    /// Keys whose `delete` and `abort` are always refused (a 403 or an object lock).
+    refused: HashSet<String>,
+    /// Every call fails as an unreachable bucket does.
+    unreachable: bool,
 }
 
 #[derive(Default)]
@@ -39,6 +43,11 @@ impl MemoryStore {
     fn enter(&self, op: &'static str) -> Result<std::sync::MutexGuard<'_, Inner>, StoreError> {
         let mut g = self.lock();
         g.calls.push(op);
+        if g.unreachable {
+            return Err(StoreError::Other(anyhow::Error::new(
+                super::store::Unreachable,
+            )));
+        }
         if g.fail.remove(op) {
             return Err(StoreError::Other(anyhow::anyhow!("injected {op} failure")));
         }
@@ -62,6 +71,16 @@ impl MemoryStore {
     /// The next call of `op` (one of the names `calls` reports) fails once.
     pub fn fail_next(&self, op: &'static str) {
         self.lock().fail.insert(op);
+    }
+
+    /// `delete` and `abort_multipart` of `key` fail from now on (a refusal that names the object, not a transport failure).
+    pub fn refuse_key(&self, key: &str) {
+        self.lock().refused.insert(key.to_string());
+    }
+
+    /// Every call fails as an unreachable bucket does, until called with `false`.
+    pub fn set_unreachable(&self, down: bool) {
+        self.lock().unreachable = down;
     }
 
     /// Flips every bit of one byte of a stored object; a missing key or index is a no-op.
@@ -142,9 +161,13 @@ impl ExportStore for MemoryStore {
     }
 
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<(), StoreError> {
-        self.enter("abort")?
-            .uploads
-            .remove(&(key.to_string(), upload_id.to_string()));
+        let mut g = self.enter("abort")?;
+        if g.refused.contains(key) {
+            return Err(StoreError::Other(anyhow::anyhow!(
+                "access denied for the object"
+            )));
+        }
+        g.uploads.remove(&(key.to_string(), upload_id.to_string()));
         Ok(())
     }
 
@@ -166,7 +189,13 @@ impl ExportStore for MemoryStore {
     }
 
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
-        self.enter("delete")?.objects.remove(key);
+        let mut g = self.enter("delete")?;
+        if g.refused.contains(key) {
+            return Err(StoreError::Other(anyhow::anyhow!(
+                "access denied for the object"
+            )));
+        }
+        g.objects.remove(key);
         Ok(())
     }
 }

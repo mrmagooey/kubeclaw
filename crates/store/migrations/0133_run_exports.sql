@@ -20,6 +20,9 @@ CREATE TABLE run_export (
     state           TEXT NOT NULL CHECK (state IN ('uploading', 'ready', 'erasing')),
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     committed_at    TIMESTAMPTZ NULL,
+    -- The retention sweep's backoff for a row whose object could not be removed: failures so far and the earliest next attempt.
+    sweep_attempts  INT NOT NULL DEFAULT 0,
+    sweep_after     TIMESTAMPTZ NULL,
     CONSTRAINT run_export_one_anchor CHECK (num_nonnulls(anchor_task, anchor_run, anchor_turn) = 1),
     CONSTRAINT run_export_turn_shape CHECK (anchor_turn IS NULL OR (capability IS NULL AND run_id IS NULL)),
     CONSTRAINT run_export_ready_shape CHECK (state <> 'ready' OR (sha256 IS NOT NULL AND committed_at IS NOT NULL))
