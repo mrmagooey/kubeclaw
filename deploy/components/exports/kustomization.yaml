@@ -6,7 +6,7 @@
 #
 # Settings it makes, and nothing else:
 #   - the coordinator's KUBECLAW_EXPORTS=true and the S3 endpoint, region and bucket (PLACEHOLDERS in coordinator-env.yaml: replace them
-#     with an overlay patch of your own; an install that still names the placeholder endpoint reports export storage unavailable);
+#     with an overlay patch of your own; the placeholder endpoint is plain http to a dotted name, which the coordinator refuses, so an install that still names it fails to start);
 #   - the two bucket keys, read from the Secret `export-bucket-credentials` (keys `access-key-id` and `secret-access-key`) with
 #     secretKeyRef. The component carries no key value and does not create the Secret: create it before the coordinator starts, or the
 #     pod stays in CreateContainerConfigError;

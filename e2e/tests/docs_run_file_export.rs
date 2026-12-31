@@ -139,7 +139,7 @@ fn the_guide_section_names_the_convention_token_routes_and_limits() {
             "`[exported out/<path>: <size> bytes, sha256 <hex>, export <id>]`",
             "`[not exported out/<path>: <reason>; it will be deleted before the next command in this sandbox]`",
             "a sibling call waits for the move (up to about 10 minutes) instead of failing `the sandbox is busy`",
-            "You can never read the exports of a run the model started or of a live turn",
+            "Outside your own task you can never read the exports of a run the model started or of a live turn",
             "Declare `\"uses\": {\"exports\": true}` in your manifest",
             "The answer of `POST /v1/agent-runs` carries `export_token`",
             "`POST /v1/tasks/<external_id>/export-token` with your service token",
@@ -217,7 +217,7 @@ fn the_dropped_files_sentences_are_amended() {
         &guide,
         &[
             "files a call leaves in `/work/out` are exported and you read them with a retrieval token ([5s](#5s-files-out-of-runs-workout)), other files out are dropped",
-            "Files a warm sandbox call writes under `/work/out/` take another road: they are exported to the install's bucket and you read them with the file retrieval token this response carries ([5s](#5s-files-out-of-runs-workout)).",
+            "Files a warm sandbox call writes under `/work/out/` take another road: they are exported to the install's bucket and you read them with the file retrieval token this response carries when you declare `uses.exports` ([5s](#5s-files-out-of-runs-workout)).",
             "so you can read the files your runs left in `/work/out` (section 5s)",
         ],
     );
@@ -328,6 +328,8 @@ fn install_documents_every_variable_default_and_the_check() {
             "it exits non-zero when any call failed",
             "A store that fails here will fail a real export the same way.",
             "Migration `0133_run_exports.sql` adds the table `run_export`, `warm_sandbox.moving_until` and `sandbox_manifest.export`",
+            "it is a `stop` release: scale the coordinators to 0, apply, scale up",
+            "the capability (`DELETE /v1/exports/:id`), an operator (`DELETE /admin/exports/:id`), a user or conversation erase or run retention removed",
             "`coordinator.exports.enabled: true`",
             "`coordinator.exports.egress` with its `port` and one or both of `to`",
             "and `cidr` (a block for a store outside the cluster",
@@ -418,7 +420,7 @@ fn install_names_garage_and_seaweedfs_and_does_not_recommend_minio() {
             "Neither is shipped in the chart.",
             "**MinIO is not recommended**: the project is no longer maintained",
             "set `metadata_fsync = true` and `data_fsync = true`, and on a single node use the `sqlite` metadata engine (`db_engine = \"sqlite\"`)",
-            "`garage bucket create <bucket>`, `garage key create <name>`, `garage bucket allow --read --write <bucket> --key <name>`",
+            "`garage bucket create <bucket>`, `garage key create <name>`, `garage bucket allow --read --write --owner <bucket> --key <name>`",
             "put a TLS proxy in front of it",
             "Scope the key to that bucket alone",
             "**A Secret** `export-bucket-credentials`",
@@ -574,6 +576,7 @@ fn project_state_has_the_row_the_bullet_and_the_risks() {
         &[
             "so the tool output rules (risk 398) and the `on_tool_result` guards judge only the metadata line the model receives",
             "Rotating the signing keys does not revoke it, because retired keys keep verifying what they signed.",
+            "The result names each refused file (files beyond the per-call limits are only counted) and says they will be deleted.",
             "(8 per coordinator replica, 2 per capability or user",
             "Its durability (Garage's fsync defaults are off), its TLS and its backups are the operator's.",
         ],
@@ -590,7 +593,7 @@ fn the_changelog_doc_tests_and_gate_lists_name_the_work() {
         &[
             "- Run file export: on a warm sandbox the coordinator empties `/work/out/` before each `kubeclaw/sandbox_exec` command",
             "Off unless `KUBECLAW_EXPORTS=true`.",
-            "the migration `0133_run_exports.sql`, the 12 variables `KUBECLAW_EXPORTS` and `KUBECLAW_EXPORT_*`",
+            "the migration `0133_run_exports.sql` (the release carries a migration, so it is a `stop` release",
             "- Sandbox manifests: `\"export\": false` opts a warm sandbox out of run file export",
             "- Gateway: `GET /v1/exports`, `GET /v1/exports/<id>` and `DELETE /v1/exports/<id>`",
             "`POST /v1/tasks/<external_id>/export-token`",
