@@ -14,6 +14,7 @@ pub mod store_result;
 pub mod supervision;
 pub mod sweep;
 pub mod tools;
+pub mod export_sweep;
 pub mod job_registry_sweep;
 pub mod scope_policy_sweep;
 pub mod volume_sweep;
@@ -306,6 +307,8 @@ pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) -> crate::s
     scope_policy_sweep::tick(deps).await;
     // Job registry sweep: ends the rows the end paths missed; the same shape (leader only, at most every 30 s).
     job_registry_sweep::tick(deps).await;
+    // Export sweep: the same shape (leader only, at most every 60 s, needs the export service).
+    export_sweep::tick(deps).await;
     result
 }
 

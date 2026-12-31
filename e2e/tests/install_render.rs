@@ -2077,6 +2077,61 @@ fn warm_sandboxes_component_adds_exactly_one_namespaced_role_and_binding_with_an
     }
 }
 
+// ---- run file export: the opt-in component (deploy/components/exports) ----
+
+#[test]
+fn exports_component_adds_env_secret_refs_and_one_narrow_egress_policy() {
+    for (name, components) in [
+        ("exports", vec!["exports"]),
+        ("exports-single-ns", vec!["exports", "single-namespace"]),
+    ] {
+        let base = render_metrics_overlay(&format!("{name}-base"), &components[1..]);
+        let rendered = render_metrics_overlay(name, &components);
+        let docs = render_docs(&rendered);
+        let dep = doc_of(&docs, "Deployment", "coordinator").expect("coordinator");
+        for needle in [
+            "- name: KUBECLAW_EXPORTS\n          value: \"true\"",
+            "- name: KUBECLAW_EXPORT_S3_ENDPOINT\n",
+            "- name: KUBECLAW_EXPORT_S3_REGION\n",
+            "- name: KUBECLAW_EXPORT_S3_BUCKET\n",
+            "- name: KUBECLAW_EXPORT_S3_ACCESS_KEY_ID\n          valueFrom:\n            secretKeyRef:\n              key: access-key-id\n              name: export-bucket-credentials",
+            "- name: KUBECLAW_EXPORT_S3_SECRET_ACCESS_KEY\n          valueFrom:\n            secretKeyRef:\n              key: secret-access-key\n              name: export-bucket-credentials",
+        ] {
+            assert!(dep.contains(needle), "coordinator lacks {needle:?}: {dep}");
+        }
+        assert!(
+            !render_docs(&base)
+                .iter()
+                .any(|d| d.contains("KUBECLAW_EXPORT")),
+            "a render without the component carries no export setting"
+        );
+        let np = doc_of(&docs, "NetworkPolicy", "coordinator-export-egress")
+            .expect("the export egress policy");
+        assert!(
+            np.contains("policyTypes:\n  - Egress") && !np.contains("Ingress"),
+            "{np}"
+        );
+        // One rule, one address block, one TCP port.
+        assert_eq!(np.matches("ipBlock:").count(), 1, "{np}");
+        assert_eq!(np.matches("port: ").count(), 1, "{np}");
+        assert!(
+            np.contains("protocol: TCP") && np.contains("port: 3900"),
+            "{np}"
+        );
+        assert!(
+            np.contains("app: coordinator") && !np.contains("0.0.0.0/0"),
+            "{np}"
+        );
+        // The base egress policy is untouched.
+        let (a, b) = (
+            doc_of(&docs, "NetworkPolicy", "coordinator-egress").expect("egress"),
+            doc_of(&render_docs(&base), "NetworkPolicy", "coordinator-egress").expect("egress"),
+        );
+        assert_eq!(a, b);
+        assert_eq!(render_docs(&rendered).len(), render_docs(&base).len() + 1);
+    }
+}
+
 // ---- per-task network policies: the opt-in RBAC component (deploy/components/task-network-policies) ----
 
 #[test]

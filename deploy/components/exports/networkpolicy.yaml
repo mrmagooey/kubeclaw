@@ -1,0 +1,20 @@
+# Coordinator egress to the export bucket: one address, one port. Additive to coordinator-egress (not patched).
+# REPLACE the CIDR (192.0.2.0/24 is a documentation range that matches nothing real) with the object store's address, a /32 for one
+# host, and the port with the endpoint's port. The coordinator never needs any other destination for this feature.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: coordinator-export-egress
+spec:
+  podSelector:
+    matchLabels:
+      app: coordinator
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 192.0.2.0/24
+      ports:
+        - protocol: TCP
+          port: 3900

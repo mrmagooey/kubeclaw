@@ -131,6 +131,47 @@ HA_INGRESS = "{{- if .Values.coordinator.ha.enabled }}\n  - from:\n" + HA_PEER +
 HA_EGRESS = "{{- if .Values.coordinator.ha.enabled }}\n  - " + HA_PEER_PORTS.lstrip() + "    to:\n" + HA_PEER + "{{- end }}\n"
 
 
+EXPORT_ENV_VARS = (
+    ("KUBECLAW_EXPORT_S3_PREFIX", "prefix"),
+    ("KUBECLAW_EXPORT_FILE_MAX_BYTES", "fileMaxBytes"),
+    ("KUBECLAW_EXPORT_TASK_MAX_BYTES", "taskMaxBytes"),
+    ("KUBECLAW_EXPORT_PRINCIPAL_MAX_BYTES", "principalMaxBytes"),
+    ("KUBECLAW_EXPORT_TOTAL_MAX_BYTES", "totalMaxBytes"),
+    ("KUBECLAW_EXPORT_RETAIN_SECONDS", "retainSeconds"),
+)
+_EXPORTS = ".Values.coordinator.exports"
+EXPORT_ENV = (
+    f"{{{{- if {_EXPORTS}.enabled }}}}\n"
+    "        - name: KUBECLAW_EXPORTS\n          value: \"true\"\n"
+    "        - name: KUBECLAW_EXPORT_S3_ENDPOINT\n"
+    f'          value: {{{{ required "coordinator.exports.s3.endpoint is required when coordinator.exports.enabled" {_EXPORTS}.s3.endpoint | quote }}}}\n'
+    "        - name: KUBECLAW_EXPORT_S3_REGION\n"
+    f'          value: {{{{ required "coordinator.exports.s3.region is required when coordinator.exports.enabled" {_EXPORTS}.s3.region | quote }}}}\n'
+    "        - name: KUBECLAW_EXPORT_S3_BUCKET\n"
+    f'          value: {{{{ required "coordinator.exports.s3.bucket is required when coordinator.exports.enabled" {_EXPORTS}.s3.bucket | quote }}}}\n'
+    "        - name: KUBECLAW_EXPORT_S3_ACCESS_KEY_ID\n          valueFrom:\n            secretKeyRef:\n              key: access-key-id\n"
+    f"              name: {{{{ {_EXPORTS}.credentialsSecret | quote }}}}\n"
+    "        - name: KUBECLAW_EXPORT_S3_SECRET_ACCESS_KEY\n          valueFrom:\n            secretKeyRef:\n              key: secret-access-key\n"
+    f"              name: {{{{ {_EXPORTS}.credentialsSecret | quote }}}}\n"
+    + "".join(
+        f"{{{{- if ne (toString {_EXPORTS}.{k}) \"\" }}}}\n        - name: {n}\n          value: {{{{ {_EXPORTS}.{k} | int64 | quote }}}}\n{{{{- end }}}}\n"
+        if k != "prefix"
+        else f"{{{{- with {_EXPORTS}.s3.prefix }}}}\n        - name: {n}\n          value: {{{{ . | quote }}}}\n{{{{- end }}}}\n"
+        for n, k in EXPORT_ENV_VARS
+    )
+    + "{{- end }}\n"
+)
+EXPORT_EGRESS = (
+    f"{{{{- if {_EXPORTS}.enabled }}}}\n"
+    "  - ports:\n"
+    f"    - port: {{{{ {_EXPORTS}.egress.port | int }}}}\n"
+    "      protocol: TCP\n"
+    "    to:\n    - ipBlock:\n"
+    f'        cidr: {{{{ required "coordinator.exports.egress.cidr is required when coordinator.exports.enabled" {_EXPORTS}.egress.cidr | quote }}}}\n'
+    "{{- end }}\n"
+)
+
+
 def _pvc_class(m):
     return (
         m.group(0)
@@ -357,6 +398,22 @@ TABLE = [
         "        resources:\n{{- toYaml .Values.broker.resources | nindent 10 }}\n",
         1,
         kind="Deployment",
+    ),
+    # coordinator.exports.* rows: each renders nothing different while coordinator.exports.enabled is false.
+    _row(
+        "28 exports-env",
+        r"(        - name: KUBECLAW_DATABASE_URL\n          valueFrom:\n            secretKeyRef:\n              key: database-url\n"
+        r"              name: postgres-credentials\n)(?=\{\{- if \.Values\.coordinator\.ha\.enabled \}\}\n        - name: KUBECLAW_COORDINATOR_MODE\n)",
+        lambda m: m.group(1) + EXPORT_ENV,
+        1,
+        kind="Deployment",
+    ),
+    _row(
+        "29 exports-egress",
+        r"(^  name: coordinator-egress\n(?:.*\n)*?)(?=  podSelector:\n)",
+        lambda m: m.group(1) + EXPORT_EGRESS,
+        1,
+        kind="NetworkPolicy",
     ),
 ]
 

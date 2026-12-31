@@ -50,6 +50,33 @@ coordinator:
     # KUBECLAW_COORDINATOR_DRAIN_SECONDS, 0 to 600: the window a stopping replica spends handing its work to its peers.
     # terminationGracePeriodSeconds is drainSeconds + 45, computed from this value.
     drainSeconds: 120
+  # Run file export (docs/specs/2026-12-30-v2-run-file-export.md): files a warm sandbox call leaves under /work/out are moved into an
+  # S3-compatible bucket the operator runs (the chart installs no object store). Off by default; the coordinator then reads none of this.
+  # On renders KUBECLAW_EXPORTS and the S3 settings, takes the bucket keys from the Secret named by credentialsSecret (create it first:
+  # keys `access-key-id` and `secret-access-key`; the chart never carries key values), and adds one egress rule to coordinator-egress
+  # allowing TCP `egress.port` to `egress.cidr` only. Set egress.cidr to the address (a /32 for one host) and egress.port to the port of the
+  # endpoint. Needs warm sandboxes (docs/INSTALL.md, "Run file export"). Do not set KUBECLAW_EXPORT* in extraEnv.
+  exports:
+    enabled: false
+    s3:
+      # http(s)://host:port. Plain http is accepted only for an in-cluster or private address.
+      endpoint: ""
+      region: ""
+      bucket: ""
+      # Key prefix; empty keeps the coordinator's default (kubeclaw-exports).
+      prefix: ""
+    # An existing Secret in the release namespace with the keys access-key-id and secret-access-key.
+    credentialsSecret: export-bucket-credentials
+    # Byte caps and retention. Empty keeps the coordinator's default; give whole numbers. principalMaxBytes and totalMaxBytes accept 0 (no limit).
+    fileMaxBytes: ""
+    taskMaxBytes: ""
+    principalMaxBytes: ""
+    totalMaxBytes: ""
+    retainSeconds: ""
+    # The one egress rule the coordinator gets for the bucket: TCP egress.port to egress.cidr (required when enabled).
+    egress:
+      cidr: ""
+      port: 3900
 
 broker:
   # The whole catalog.json of the broker-catalog ConfigMap as a string. Empty keeps the rendered fixture catalog (only the

@@ -164,6 +164,14 @@ spec:
         matchLabels:
           app: coordinator
 {{- end }}
+{{- if .Values.coordinator.exports.enabled }}
+  - ports:
+    - port: {{ .Values.coordinator.exports.egress.port | int }}
+      protocol: TCP
+    to:
+    - ipBlock:
+        cidr: {{ required "coordinator.exports.egress.cidr is required when coordinator.exports.enabled" .Values.coordinator.exports.egress.cidr | quote }}
+{{- end }}
   podSelector:
     matchLabels:
       app: coordinator
