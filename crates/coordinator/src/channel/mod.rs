@@ -3566,7 +3566,9 @@ mod ownership_tests {
                     continue;
                 }
                 if p.extension().is_some_and(|x| x == "rs") {
-                    for (n, l) in std::fs::read_to_string(&p).unwrap().lines().enumerate() {
+                    // Production code only: a test module may seed a conversation directly.
+                    let src = crate::source_scan::non_test_code(&std::fs::read_to_string(&p).unwrap());
+                    for (n, l) in src.lines().enumerate() {
                         if l.contains(needle) && !l.trim_start().starts_with("//") {
                             hits.push(format!("{}:{}", p.display(), n + 1));
                         }

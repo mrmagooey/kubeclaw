@@ -109,7 +109,11 @@ pub fn hardened_client_builder_pinned(
     _api_server: Option<std::net::Ipv4Addr>,
 ) -> (reqwest::ClientBuilder, Arc<crate::decision::PinnedResolver>) {
     let pins = crate::decision::PinnedResolver::new();
+    // HTTP/1.1 only: the relay forwards upgrades (a 101 is refused on the ordinary path) and stamps `Host`, both HTTP/1.1 terms.
+    // Without this, a build that unifies reqwest's `http2` feature (the coordinator's object store client turns it on) would
+    // negotiate HTTP/2 through ALPN with any upstream that offers it.
     let builder = reqwest::Client::builder()
+        .http1_only()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .dns_resolver(pins.clone());

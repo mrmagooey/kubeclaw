@@ -207,7 +207,8 @@ async fn spawn_echo_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
     // `local_non_loopback_ipv4`).
     let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    drop(listener);
+    // Served on this listener, never released and bound again: a parallel test could take the port in between.
+    listener.set_nonblocking(true).unwrap();
 
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_for_handler = hits.clone();
@@ -222,7 +223,7 @@ async fn spawn_echo_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
         // The test upstream must not impose its own (2 MiB default) body limit: the body-limit tests send more.
         .layer(axum::extract::DefaultBodyLimit::disable());
     tokio::spawn(async move {
-        axum_server::bind_rustls(addr, config)
+        axum_server::from_tcp_rustls(listener, config)
             .serve(app.into_make_service())
             .await
             .unwrap();
@@ -2459,7 +2460,8 @@ async fn spawn_redirect_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
     // "localhost" is no longer usable here -- see that function's doc).
     let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    drop(listener);
+    // Served on this listener, never released and bound again: a parallel test could take the port in between.
+    listener.set_nonblocking(true).unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_for_handler = hits.clone();
     let app = axum::Router::new().fallback(move || {
@@ -2474,7 +2476,7 @@ async fn spawn_redirect_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
         }
     });
     tokio::spawn(async move {
-        axum_server::bind_rustls(addr, config)
+        axum_server::from_tcp_rustls(listener, config)
             .serve(app.into_make_service())
             .await
             .unwrap();

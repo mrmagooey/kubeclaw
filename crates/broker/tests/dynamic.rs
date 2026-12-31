@@ -105,7 +105,8 @@ async fn spawn_tls_upstream(
     .unwrap();
     let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    drop(listener);
+    // Served on this listener, never released and bound again: a parallel test could take the port in between.
+    listener.set_nonblocking(true).unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_for_handler = hits.clone();
     let app = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
@@ -136,7 +137,7 @@ async fn spawn_tls_upstream(
         }
     });
     tokio::spawn(async move {
-        axum_server::bind_rustls(addr, config)
+        axum_server::from_tcp_rustls(listener, config)
             .serve(app.into_make_service())
             .await
             .unwrap();
