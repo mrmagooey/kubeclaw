@@ -500,7 +500,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
         &deps.health,
         None,
         // The restart re-lists with the reachability decided at admission, never a fresh one: it only narrows.
-        Some(crate::turn::sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable: row.approval_reachable, jobs: deps.jobs.as_ref(), volumes: crate::turn::volume::available(deps), scope_task: None }),
+        Some(crate::turn::sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), exports: deps.turn_control.exports().is_some(), approval_reachable: row.approval_reachable, jobs: deps.jobs.as_ref(), volumes: crate::turn::volume::available(deps), scope_task: None }),
     )
     .await
     {

@@ -1378,6 +1378,7 @@ mod tests {
             run_as: None,
             profile_requires_approval: false,
             volumes: vec![],
+            export: true,
         };
         ToolSource::Sandbox(SandboxSnapshot { entries: [("box".to_string(), entry)].into() })
     }

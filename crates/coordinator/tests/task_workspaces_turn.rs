@@ -296,6 +296,7 @@ async fn listing(
         SandboxOffer {
             enabled: true,
             warm,
+            exports: false,
             approval_reachable: reachable,
             jobs: w.jobs.as_ref(),
             volumes: volume::available(&w.deps),

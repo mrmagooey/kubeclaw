@@ -37,3 +37,9 @@ ALTER TABLE warm_sandbox ADD COLUMN moving_until TIMESTAMPTZ NULL;
 
 -- A sandbox manifest may opt out of export (default true); stored by column like the rest of the manifest.
 ALTER TABLE sandbox_manifest ADD COLUMN export BOOLEAN NOT NULL DEFAULT true;
+
+-- The export audit rows (10.3) use the verbs `write` (a committed export) and `delete` beside `read`.
+ALTER TABLE authz_audit DROP CONSTRAINT authz_audit_verb_check;
+ALTER TABLE authz_audit ADD CONSTRAINT authz_audit_verb_check
+    CHECK (verb IN ('invoke', 'read', 'admin', 'write', 'delete')) NOT VALID;
+ALTER TABLE authz_audit VALIDATE CONSTRAINT authz_audit_verb_check;

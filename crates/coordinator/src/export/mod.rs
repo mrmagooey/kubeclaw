@@ -8,6 +8,7 @@ pub mod memory;
 pub mod metrics;
 pub mod protocol;
 pub mod store;
+pub mod upload;
 
 use crate::turn::{TurnContext, TurnKind};
 use kubeclaw_store::run_export::Anchor;

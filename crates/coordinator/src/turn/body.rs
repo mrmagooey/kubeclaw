@@ -403,7 +403,7 @@ async fn visible_tools_and_hook_seed(
         deps.capability_token_ttl,
         &deps.health,
         Some((deps.model.as_str(), deps.turn_control.agent_run_limits().allowed_models.as_slice())),
-        Some(sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable: agent::user_present(ctx), jobs: deps.jobs.as_ref(), volumes: volume::available(deps), scope_task: None }),
+        Some(sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), exports: deps.turn_control.exports().is_some(), approval_reachable: agent::user_present(ctx), jobs: deps.jobs.as_ref(), volumes: volume::available(deps), scope_task: None }),
     )
     .await?;
     let (visible, unavailable) = (visible_tools.tools, visible_tools.unavailable);

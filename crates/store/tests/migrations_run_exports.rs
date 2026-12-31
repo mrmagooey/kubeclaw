@@ -209,3 +209,23 @@ async fn the_new_columns_default_as_specified() {
     .unwrap();
     assert_eq!(nullable, "YES");
 }
+
+#[tokio::test]
+async fn the_audit_verbs_admit_write_and_delete() {
+    let (pool, _g) = pool().await;
+    let audit = |verb: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("INSERT INTO authz_audit (principal, verb, resource, verdict, reason) VALUES ($1, $2, 'export:x', 'allow', '{}')")
+                .bind(Uuid::new_v4())
+                .bind(verb)
+                .execute(&pool)
+                .await
+                .map(|_| ())
+        }
+    };
+    for verb in ["invoke", "read", "admin", "write", "delete"] {
+        audit(verb).await.unwrap();
+    }
+    assert!(check_violation(audit("erase").await));
+}
