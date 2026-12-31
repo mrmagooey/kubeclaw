@@ -5829,3 +5829,83 @@ fn no_new_rbac_or_network_policy_rule() {
         );
     }
 }
+
+/// The value of the coordinator env var `name` in a rendered Deployment document (the line after `- name: <name>`).
+fn env_line_value<'a>(doc: &'a str, name: &str) -> Option<&'a str> {
+    let marker = format!("- name: {name}\n");
+    let at = doc.find(&marker)? + marker.len();
+    doc[at..].lines().next()?.trim().strip_prefix("value: ")
+}
+
+/// docs/specs/2026-12-30-v2-run-file-export.md 5.1: the e2e overlay turns the exports component on and points it at the Garage fixture:
+/// every placeholder is replaced (each variable once), the keys still come from the Secret harness_garage_up writes, and the export egress
+/// rule names the Garage pods on the pod port instead of the documentation CIDR.
+#[test]
+fn e2e_manifests_point_the_exports_component_at_the_garage_fixture() {
+    let rendered = kustomize("e2e/manifests");
+    let coord = deployment_doc(&rendered, "coordinator");
+    for (name, want) in [
+        ("KUBECLAW_EXPORTS", "\"true\""),
+        (
+            "KUBECLAW_EXPORT_S3_ENDPOINT",
+            "http://kubeclaw-garage.kubeclaw-e2e.svc.cluster.local:3900",
+        ),
+        ("KUBECLAW_EXPORT_S3_REGION", "garage"),
+        ("KUBECLAW_EXPORT_S3_BUCKET", "kubeclaw-exports"),
+    ] {
+        assert_eq!(env_line_value(coord, name), Some(want), "{name}");
+        assert_eq!(
+            coord.matches(&format!("- name: {name}\n")).count(),
+            1,
+            "{name} once"
+        );
+    }
+    assert!(
+        !coord.contains("REPLACE-") && !coord.contains("object-store.example.com"),
+        "a placeholder is left"
+    );
+    for key in [
+        "KUBECLAW_EXPORT_S3_ACCESS_KEY_ID",
+        "KUBECLAW_EXPORT_S3_SECRET_ACCESS_KEY",
+    ] {
+        let at = coord
+            .find(&format!("- name: {key}\n"))
+            .unwrap_or_else(|| panic!("{key}"));
+        assert!(
+            coord[at..].contains("name: export-bucket-credentials"),
+            "{key}"
+        );
+    }
+    assert!(
+        !coord.contains("KUBECLAW_EXPORT_RETAIN_SECONDS"),
+        "retention keeps the coordinator's default"
+    );
+    let egress = rules(policy_doc(&rendered, "coordinator-export-egress"), "egress");
+    assert_eq!(egress.len(), 1, "{egress:?}");
+    assert!(
+        egress[0].contains("app: kubeclaw-garage") && egress[0].contains("port: 3900"),
+        "{}",
+        egress[0]
+    );
+    assert!(
+        !egress[0].contains("ipBlock") && !egress[0].contains("192.0.2.0"),
+        "{}",
+        egress[0]
+    );
+    // The fixture itself: digest-pinned Garage, admitted from the coordinator only.
+    let garage = deployment_doc(&rendered, "kubeclaw-garage");
+    assert!(
+        garage.contains("image: dxflrs/garage:v2.6.0@sha256:"),
+        "{garage}"
+    );
+    let ingress = rules(policy_doc(&rendered, "kubeclaw-garage"), "ingress");
+    assert_eq!(ingress.len(), 1, "{ingress:?}");
+    assert!(
+        ingress[0].contains("app: coordinator") && ingress[0].contains("port: 3900"),
+        "{}",
+        ingress[0]
+    );
+    // The production overlay carries none of it.
+    let prod = kustomize("deploy/overlays/production");
+    assert!(!prod.contains("KUBECLAW_EXPORTS") && !prod.contains("kubeclaw-garage"));
+}
