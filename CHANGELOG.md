@@ -98,6 +98,7 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 - Sandbox manifests: `"export": false` opts a warm sandbox out of run file export (default `true`; not part of the pod fingerprint).
 - Gateway: `GET /v1/exports`, `GET /v1/exports/<id>` and `DELETE /v1/exports/<id>` let a capability list, read and delete the files its own work exported, with a file retrieval token (`Authorization: Bearer` or `x-kubeclaw-export-token`). `POST /v1/agent-runs` answers `export_token`, and `POST /v1/tasks/<external_id>/export-token` mints or refreshes one for a reported task, for a capability whose manifest declares `uses.exports`.
 - Capability manifests: `uses.exports` (boolean) opts a capability into receiving file retrieval tokens.
+- Broker: a reply relayed through the broker (both egress planes) keeps the upstream `Content-Length` when the upstream sent exactly one valid value and no `Transfer-Encoding`, instead of always being chunked; a body that ends short of it surfaces as a cut connection at the client. 1xx and 204 replies never carry one. Streaming and SSE replies, which declare no length, are unchanged.
 - Admin API: the user routes `GET /v1/exports`, `GET /v1/exports/<id>` and `GET /v1/exports/<id>/content`, and the operator routes `GET /admin/exports`, `GET /admin/exports/<id>`, `GET /admin/exports/<id>/content` and `DELETE /admin/exports/<id>` under the new resource `admin:exports`.
 
 ### Changed

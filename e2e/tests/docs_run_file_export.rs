@@ -490,7 +490,7 @@ fn the_spec_text_matches_what_was_built() {
         SPEC,
         &spec,
         &[
-            "Status: approved design, not built.",
+            "Status: built; cluster e2e passes.",
             "Deleting the capability from the registry is `403` (`via_unknown`), and so is a live manifest that no longer declares `uses.exports` (`not_declared`); both are read on every use.",
             "A repeated delete is `204` while the row still exists (`erasing`), and the one `404` once the sweep has removed it.",
             "`kubeclaw_export_sweep_deleted_total{reason=\"expired\"|\"erased\"|\"reclaimed\"}`",
