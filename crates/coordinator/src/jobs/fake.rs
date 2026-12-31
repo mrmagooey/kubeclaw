@@ -1171,7 +1171,7 @@ impl JobRunner for FakeJobRunner {
                 ok = false;
             }
             Some(ReadMode::ShortExitOk(n)) => bytes.truncate(n),
-            Some(ReadMode::Long(extra)) => bytes.extend(std::iter::repeat(0xee).take(extra)),
+            Some(ReadMode::Long(extra)) => bytes.extend(std::iter::repeat_n(0xee, extra)),
             Some(ReadMode::Stall(n)) => {
                 bytes.truncate(n);
                 stall = true;

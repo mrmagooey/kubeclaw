@@ -165,6 +165,7 @@ pub(crate) type OutStatus = futures::future::BoxFuture<'static, Option<Result<()
 /// - fails at once when the body proved too long (it aborts the exec instead of waiting for a status that cannot arrive),
 /// - fails at `end` (the same instant that bounds the body),
 /// - otherwise maps the status.
+///
 /// `hold` is kept alive until `done` is dropped (the stdin writer: never shut it down); `abort` ends the exec.
 pub(crate) fn assemble_out_read(
     stdout: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
@@ -179,14 +180,16 @@ pub(crate) fn assemble_out_read(
     let body = Guarded::new(stdout, size, crate::export::protocol::OUT_READ_IDLE, end, too_long.clone());
     let done = async move {
         let _hold = hold;
+        // Biased: a body that proved too long fails `done` even when the status is already there and successful.
         let outcome = tokio::select! {
+            biased;
+            _ = too_long.notified() => Err(E::Status("the file is longer than its declared size".into())),
             r = tokio::time::timeout_at(end, status) => match r {
                 Err(_) => Err(E::Deadline),
                 Ok(Some(Ok(()))) => Ok(()),
                 Ok(Some(Err(m))) => Err(E::Status(m)),
                 Ok(None) => Err(E::Status("no exec status was reported".into())),
             },
-            _ = too_long.notified() => Err(E::Status("the file is longer than its declared size".into())),
         };
         if outcome.is_err() {
             abort();
