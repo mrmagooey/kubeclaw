@@ -807,7 +807,13 @@ pub(crate) fn relay_upstream_response(resp: reqwest::Response) -> Response {
     // as a clean chunked end. Without one the body is chunked. reqwest is built without decompression here, so the upstream's
     // length is the length of the bytes relayed.
     // The header itself, not the body's size hint: a reply to HEAD keeps the length the upstream declared.
-    let length = declared_length(&resp_headers).ok().flatten();
+    // RFC 9110 section 8.6: a server MUST NOT send `Content-Length` in a 1xx or 204 reply, so none is relayed there
+    // (hyper would write a user-set one); HEAD replies and 304 may carry it and keep it.
+    let length = if status.is_informational() || status == StatusCode::NO_CONTENT {
+        None
+    } else {
+        declared_length(&resp_headers).ok().flatten()
+    };
     let mut builder = Response::builder().status(status);
     for (name, value) in resp_headers.iter() {
         if strip.contains(name) {

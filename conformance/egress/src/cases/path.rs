@@ -36,6 +36,7 @@ pub fn cases() -> Vec<Case> {
         case!(path_static_https_reaches_tls_upstream),
         case!(path_status_and_redirect_relayed_verbatim),
         case!(path_response_headers_stripped),
+        case!(path_204_reply_carries_no_content_length),
         case!(path_upstream_101_becomes_502),
         case!(path_upstream_closing_before_headers_becomes_502),
         case!(path_upstream_101_with_upgrade_headers_becomes_502),
@@ -511,6 +512,31 @@ fn path_response_headers_stripped(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
             resp.headers
         );
         assert_eq!(resp.text(), "abcd");
+    }
+    .boxed()
+}
+
+/// RFC 9110 section 8.6: a 204 carries no `Content-Length`. The stub upstream frames every reply with one, so a plane that
+/// relayed it would send it.
+fn path_204_reply_carries_no_content_length(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let reply = Reply::Custom {
+            status: 204,
+            headers: vec![],
+            body: vec![],
+        };
+        let s = setup(
+            "path_204_reply_carries_no_content_length",
+            reply,
+            CredentialPosition::Header,
+            "s3cret-204",
+        )
+        .await;
+        let handle = plane.start(s.fx).await.expect("plane starts");
+        let req = RawReq::get(&format!("/{}/x", s.id)).token(&s.token);
+        let resp = send(handle.workload, req).await.expect("response");
+        assert_eq!(resp.status, 204, "{}", resp.text());
+        assert!(resp.header("content-length").is_none(), "{:?}", resp.headers);
     }
     .boxed()
 }

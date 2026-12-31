@@ -141,6 +141,33 @@ async fn echo_or_101_handler(
             .body(axum::body::Body::from_stream(stream))
             .unwrap();
     }
+    if uri.path() == "/declared-length" {
+        // Declares a 10-byte length and has no body: right for a reply to HEAD.
+        return axum::response::Response::builder()
+            .status(200)
+            .header(axum::http::header::CONTENT_LENGTH, "10")
+            .body(axum::body::Body::empty())
+            .unwrap();
+    }
+    if uri.path() == "/short-body" {
+        // Declares 100 bytes, sends 10, then the stream errors so the connection is cut.
+        let stream = futures_util::stream::unfold(0u8, |i| async move {
+            match i {
+                0 => Some((Ok::<_, std::io::Error>(Bytes::from_static(b"0123456789")), 1)),
+                1 => {
+                    // Let the headers and the first chunk reach the broker before the cut.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    Some((Err(std::io::Error::other("upstream cut")), 2))
+                }
+                _ => None,
+            }
+        });
+        return axum::response::Response::builder()
+            .status(200)
+            .header(axum::http::header::CONTENT_LENGTH, "100")
+            .body(axum::body::Body::from_stream(stream))
+            .unwrap();
+    }
     if uri.path() == "/trigger-101" {
         return axum::response::Response::builder()
             .status(101)
@@ -1014,6 +1041,99 @@ async fn a_relayed_reply_keeps_the_upstream_content_length() {
     let declared = resp.content_length().expect("the upstream's Content-Length is relayed");
     let body = resp.bytes().await.unwrap();
     assert_eq!(declared, body.len() as u64);
+}
+
+/// A TLS upstream that answers every request with the fixed bytes `reply`, written verbatim (a stock HTTP server would
+/// not emit a 204 that carries a `Content-Length`).
+async fn spawn_raw_upstream(reply: &'static [u8]) -> SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    ensure_crypto_provider();
+    let CertifiedKey { cert, key_pair } =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let key = rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).unwrap();
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else { return };
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match tls.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = tls.write_all(reply).await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
+/// A reply to HEAD keeps the length the upstream declared, with no body (RFC 9110 section 9.3.2).
+#[tokio::test]
+async fn a_head_reply_keeps_the_declared_content_length_and_has_no_body() {
+    let (upstream, _) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let broker = spawn_broker(upstream, dir.path(), KeyRing::generate("k1"), false).await;
+
+    let resp = reqwest::Client::new()
+        .head(format!("http://{broker}/open/declared-length"))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(resp.headers().get("content-length").map(|v| v.to_str().unwrap()), Some("10"));
+    assert!(resp.bytes().await.unwrap().is_empty());
+}
+
+/// An upstream that declares more bytes than it sends and then ends must not look like a complete download: the
+/// verified run file export relies on a short body being an error at the client, not a clean end.
+#[tokio::test]
+async fn an_upstream_that_ends_short_of_its_declared_length_is_detectable_by_the_client() {
+    let (upstream, _) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let broker = spawn_broker(upstream, dir.path(), KeyRing::generate("k1"), false).await;
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://{broker}/open/short-body"))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(resp.content_length(), Some(100));
+    let read = resp.bytes().await;
+    assert!(read.is_err(), "a truncated body must surface as a read error, got {read:?}");
+}
+
+/// RFC 9110 section 8.6: a 204 carries no `Content-Length`, even when the upstream sent one.
+#[tokio::test]
+async fn a_204_reply_never_carries_a_content_length() {
+    let upstream =
+        spawn_raw_upstream(b"HTTP/1.1 204 No Content\r\nContent-Length: 10\r\nConnection: close\r\n\r\n").await;
+    let dir = tempfile::tempdir().unwrap();
+    let broker = spawn_broker(upstream, dir.path(), KeyRing::generate("k1"), false).await;
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://{broker}/open/anything"))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+    assert!(resp.headers().get("content-length").is_none(), "{:?}", resp.headers());
 }
 
 /// `GET /keys` is the one route a T2 capability — which can reach the
